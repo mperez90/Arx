@@ -521,6 +521,22 @@ def _parse(s):
         return None
 
 
+def in_maturation(base: dict, now=None) -> bool:
+    """¿Está la base dentro del periodo de maduración tras sellar? 7 días desde el sellado; si se selló inmadura,
+    hasta que madure (acotado también a 7 días para que no se quede abierto para siempre)."""
+    meta = base.get("meta") or {}
+    if not meta.get("sealed"):
+        return False
+    sealed_at = _parse(meta.get("sealed_at"))
+    if sealed_at is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    within = (now - sealed_at) <= timedelta(days=MATURATION_DAYS)
+    if meta.get("sealed_immature"):
+        return within and not maturity(base)["mature"]
+    return within
+
+
 def maturity(base: dict) -> dict:
     """Cuán madura es la base: abarca ≥24 h, muestras en las 4 franjas de 6 h UTC, y las 3 últimas no aportaron
     nada nuevo. No bloquea nada; se calcula y se muestra. Un reloj que retrocede no la adelanta (el lapso se mide

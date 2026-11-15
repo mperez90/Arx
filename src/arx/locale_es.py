@@ -2153,4 +2153,6 @@ ES = {
     '  (missing: {missing})': '  (falta: {missing})',
     '  maturity       ⚠ sealed immature ({pct} %)': '  madurez        ⚠ sellada inmadura ({pct} %)',
     '  maturity       {pct} %  (missing: {missing})': '  madurez        {pct} %  (falta: {missing})',
+    'new {kind} adopted while the baseline matures: {item}':
+        'nuevo {kind} adoptado mientras la base madura: {item}',
 }

@@ -297,6 +297,83 @@ def _quietly(fn, default):
         return default
 
 
+# ── M3: periodo de maduración tras sellar — adopción SOLO de lo verificado ────
+_MATURE_TEMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/")
+
+
+def _systemd_started(exe: str) -> bool:
+    """¿Algún proceso de `exe` corre bajo una unidad de SISTEMA de systemd (no una sesión de login)?"""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+    for d in entries:
+        if not d.isdigit():
+            continue
+        try:
+            if os.readlink(f"/proc/{d}/exe").removesuffix(" (deleted)") != exe:
+                continue
+        except OSError:
+            continue
+        unit = sensors._unit_of_pid(d)  # el .service del cgroup, o None (una sesión de login no tiene .service)
+        if unit and unit.endswith(".service") and not unit.startswith("user@"):
+            return True
+    return False
+
+
+def _service_main_exe(unit: str) -> str | None:
+    out = recon._run(["systemctl", "show", "-p", "MainPID", "--value", unit])
+    try:
+        pid = int((out or "0").strip())
+    except ValueError:
+        return None
+    if pid <= 0:
+        return None
+    try:
+        return os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
+def maturation_adopt(finding: dict, base: dict, verify=None, started=None, now=None) -> bool:
+    """¿Se adopta en silencio por estar la base madurando? SOLO servicios/ejecutables NUEVOS de procedencia
+    VERIFICADA (paquete de un repositorio firmado, intacto) y arrancados por systemd (no por una sesión). Nada
+    más: ni lo no verificado, ni lo de una sesión, ni rutas temporales, ni la integridad (no llega aquí). Fuera
+    del periodo, nunca. Es la parte delicada: ante cualquier duda, NO se adopta."""
+    verify = verify or provenance.verify_file
+    started = started or _systemd_started
+    kind = finding.get("kind")
+    if kind not in ("services", "executables"):
+        return False
+    if not baseline.in_maturation(base, now):
+        return False
+    if kind == "executables":
+        exe = finding.get("item") or (finding.get("target") or {}).get("exe")
+        if not (isinstance(exe, str) and exe.startswith("/")) or exe.startswith(_MATURE_TEMP):
+            return False
+        return bool(verify(exe).get("verified")) and bool(started(exe))
+    exe = _service_main_exe(str(finding.get("item") or ""))  # servicios: su MainPID; systemd-started es inherente
+    return bool(exe and not exe.startswith(_MATURE_TEMP) and verify(exe).get("verified"))
+
+
+def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
+    """Adopta en silencio (info, para el resumen diario) lo que pasa la puerta; deja pasar todo lo demás."""
+    kept = []
+    for f in findings:
+        adopt = False
+        try:
+            adopt = maturation_adopt(f, base) and bool(baseline.accept(f.get("set") or f.get("kind"), f.get("item")))
+        except Exception:  # la adopción es un extra: su fallo JAMÁS convierte un hallazgo en no-hallazgo
+            adopt = False
+        if adopt:
+            response.record({"kind": "adopted_while_maturing", "sev": "info",
+                             "detail": tr("new {kind} adopted while the baseline matures: {item}",
+                                          kind=f.get("kind"), item=f.get("item"))})
+        else:
+            kept.append(f)
+    return kept
+
+
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
           cfg: dict | None = None) -> tuple[list[dict], list[dict]]:
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
@@ -318,6 +395,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     if reset:
         findings.append(reset)
     findings = _new_logins_only(findings, base)
+    findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
     findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))
