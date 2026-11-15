@@ -182,6 +182,29 @@ class InjectionDefense(unittest.TestCase):
         self.assertIn("arx explain", msg)  # remite al detalle completo
 
 
+class AlertForSweep(unittest.TestCase):
+    """alert_for arma la alerta del barrido desde pares (hallazgo, desenlace) y respeta 4096."""
+
+    def _pair(self, diff="+nobody ALL=(ALL) NOPASSWD: ALL"):
+        f = {"kind": "integrity", "sev": "crit", "detail": "/etc/sudoers.d/x changed",
+             "why": "posible persistencia", "target": {"path": "/etc/sudoers.d/x"}, "diff": diff,
+             "by": [{"exe": "/usr/bin/sed", "pid": 10, "uid": 0}], "set": "integrity", "item": "sudoers_d"}
+        o = {"fp": "a1b2c3d4e5", "pending_id": "a1b2c3", "tier": 2, "reversible": True, "status": "PENDING"}
+        return (f, o)
+
+    def test_builds_structured_alert_with_actions(self):
+        msg = explain.alert_for([self._pair()], assessment="el modelo dice que es sospechoso")
+        self.assertIn("NOPASSWD", msg)
+        self.assertIn("arx authorize a1b2c3", msg)
+        self.assertIn("el modelo dice que es sospechoso", msg)  # el análisis va en la alerta
+
+    def test_many_findings_fall_back_to_one_line_each_under_4096(self):
+        pairs = [self._pair(diff="+linea maliciosa larga " * 200) for _ in range(50)]
+        msg = explain.alert_for(pairs)
+        self.assertLessEqual(len(msg), 4096)
+        self.assertIn("arx explain", msg)
+
+
 class IncidentSizeCap(unittest.TestCase):
 
     def test_an_incident_is_capped_at_16kb(self):

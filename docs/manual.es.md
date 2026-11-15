@@ -512,6 +512,19 @@ sudo arx restore <id>          # devolver uno a su sitio (pide tu palabra)
 
 Los ficheros en cuarentena se guardan como evidencia (0600, solo root) en `/var/lib/arx/vault/`.
 
+### 6.7 `arx explain`: toda la historia de un incidente
+
+```bash
+sudo arx explain               # incidentes recientes
+sudo arx explain <id>          # evidencia, modelo, acciones, relacionados, historial
+sudo arx explain <id> --json   # legible por máquinas
+```
+
+`arx explain` muestra qué cambió (el diff redactado), quién lo cambió (autoría de auditd),
+el análisis y el veredicto del modelo si los hubo, las órdenes exactas que puedes ejecutar,
+otros incidentes del mismo fichero o dentro de ±5 minutos, y el historial de ese hallazgo.
+Solo lectura.
+
 ---
 
 ## 7. Cuando llega una alerta

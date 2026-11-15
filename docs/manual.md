@@ -505,6 +505,18 @@ sudo arx restore <id>          # put one back (asks for your word)
 
 Quarantined files are kept as evidence (0600, root only) in `/var/lib/arx/vault/`.
 
+### 6.7 `arx explain`: the whole story of an incident
+
+```bash
+sudo arx explain               # recent incidents
+sudo arx explain <id>          # evidence, model, actions, related, history
+sudo arx explain <id> --json   # machine-readable
+```
+
+`arx explain` shows what changed (the redacted diff), who changed it (author from auditd),
+the model's analysis and verdict if there was one, the exact commands you can run, other
+incidents on the same file or within ±5 minutes, and that finding's history. Read-only.
+
 ---
 
 ## 7. When an alert arrives

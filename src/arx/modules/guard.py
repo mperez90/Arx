@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (baseline, canaries, dnswatch, execwatch, filewatch, fleet, integrity, metrics, pkgdb, profile, provenance, recon,
+from arx.modules import (baseline, canaries, dnswatch, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, profile, provenance, recon,
                          response, sandbox, sensors, service, telegram, vaccines)
 
 SYSTEM_PROMPT = (
@@ -693,7 +693,8 @@ class SlowLayer:
                 self.reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
         alert = [(f, o) for f, o in batch if notify.worth_alerting(f.get("sev"), self.cfg)]
         if alert and notify.channels(self.cfg):
-            notify.send(notify.format_findings(alert, assessment), self.cfg)
+            chan = "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
+            notify.send(explain.alert_for(alert, assessment, channel=chan), self.cfg)  # M1: alerta explicada
         if self.reports and notify.channels(self.cfg):  # siempre: es una decisión que le toca al dueño
             notify.send("\n\n".join(r["summary"] for r in self.reports), self.cfg)
         return assessment

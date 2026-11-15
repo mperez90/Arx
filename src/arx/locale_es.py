@@ -2105,4 +2105,34 @@ ES = {
         'la versión instalada no la sirve ningún repositorio firmado',
     "'{path}' belongs to Arx itself: it is not restored or quarantined":
         "'{path}' es del propio Arx: no se restaura ni se pone en cuarentena",
+    # ── M1: alertas que se explican solas + arx explain ──
+    'Full detail:  arx explain {id}': 'Detalle completo:  arx explain {id}',
+    '  id {fp} · {at} · tier {tier}': '  id {fp} · {at} · nivel {tier}',
+    'give an incident id': 'da el id de un incidente',
+    "no incident with id '{q}'": "no hay incidente con id '{q}'",
+    "'{q}' is ambiguous: {n} incidents match": "'{q}' es ambiguo: casan {n} incidentes",
+    ' …(diff truncated, see `arx explain`)': ' …(diff recortado, ver `arx explain`)',
+    '… (+{n} lines)': '… (+{n} líneas)',
+    'Who: {exe} (pid {pid}, uid {uid})': 'Quién: {exe} (pid {pid}, uid {uid})',
+    'Why it matters: {why}': 'Por qué importa: {why}',
+    '(the change is too large for one message) ': '(el cambio es demasiado grande para un mensaje) ',
+    '[{sev}] {detail}  ·  arx explain {fp}': '[{sev}] {detail}  ·  arx explain {fp}',
+    '  file: {path}': '  fichero: {path}',
+    '  what changed:': '  qué cambió:',
+    '  why it matters: {why}': '  por qué importa: {why}',
+    '  model ({provider}): {verdict} ({confidence})': '  modelo ({provider}): {verdict} ({confidence})',
+    '  what you can do:': '  qué puedes hacer:',
+    '  related ({n}):': '  relacionados ({n}):',
+    '  history ({n}):': '  historial ({n}):',
+    '  who: {exe} (pid {pid}, uid {uid})': '  quién: {exe} (pid {pid}, uid {uid})',
+    'What changed:': 'Qué cambió:',
+    'What you can do:': 'Qué puedes hacer:',
+    'explain an incident: evidence, model, actions, related, history':
+        'explica un incidente: evidencia, modelo, acciones, relacionados, historial',
+    'incident or pending id (prefixes ok; empty: list recent)':
+        'id de incidente o pendiente (valen prefijos; vacío: lista los recientes)',
+    'machine-readable output': 'salida legible por máquinas',
+    'No incidents to explain yet.': 'Aún no hay incidentes que explicar.',
+    'Recent incidents (explain one with:  arx explain <id>):':
+        'Incidentes recientes (explica uno con:  arx explain <id>):',
 }

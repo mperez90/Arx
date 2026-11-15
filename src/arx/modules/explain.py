@@ -165,7 +165,8 @@ def history(incidents: list[dict], inc: dict) -> list[dict]:
 # ── tope de tamaño del incidente ─────────────────────────────────────────────
 def _size(inc: dict) -> int:
     import json
-    return len(json.dumps(inc, ensure_ascii=False).encode("utf-8"))
+    # una ruta no-UTF8 de un atacante llega con surrogates: medir sin caer (como hace response.record)
+    return len(json.dumps(inc, ensure_ascii=False).encode("utf-8", "surrogatepass"))
 
 
 def cap_incident(inc: dict) -> dict:
@@ -234,6 +235,34 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
     short.append(tr("(the change is too large for one message) ") + tail)
     msg = "\n\n".join(short)
     return msg[:limit - len(tail) - 2] + "\n" + tail if len(msg) > limit else msg
+
+
+def _incident_from_pair(finding: dict, outcome: dict) -> dict:
+    """Un incidente para la alerta a partir del par (hallazgo, desenlace) del barrido, con su evidencia M1."""
+    return {"detail": finding.get("detail"), "sev": finding.get("sev"), "why": finding.get("why"),
+            "finding_kind": finding.get("kind"), "target": finding.get("target") or {},
+            "fp": outcome.get("fp"), "pending_id": outcome.get("pending_id"),
+            "reversible": outcome.get("reversible"), "status": outcome.get("status"),
+            "set": finding.get("set"), "item": finding.get("item"), "evidence": evidence_of(finding)}
+
+
+def alert_for(pairs: list, assessment: str | None = None, channel: str = "telegram",
+              limit: int = ALERT_LIMIT) -> str:
+    """El texto de la alerta de un barrido (M1): por hallazgo, qué cambió / quién / por qué / qué puedes hacer.
+    Cabe en `limit`; si no, un resumen de una línea por hallazgo que remite a `arx explain`."""
+    san = safe_telegram if channel == "telegram" else safe_term
+    blocks = [alert_text(_incident_from_pair(f, o), channel=channel, limit=limit) for f, o in pairs]
+    text = "\n\n".join(blocks)
+    if assessment:
+        text += "\n\n" + tr("Analysis:") + "\n" + san(str(assessment).strip())[:600]
+    if len(text) <= limit:
+        return text
+    short = []
+    for f, o in pairs:
+        fp = str(o.get("fp") or o.get("pending_id") or "")[:6]
+        short.append(tr("[{sev}] {detail}  ·  arx explain {fp}", sev=f.get("sev", "?"),
+                        detail=san(str(f.get("detail", ""))), fp=fp))
+    return "\n".join(short)[:limit]
 
 
 # ── render para la terminal / JSON ───────────────────────────────────────────
