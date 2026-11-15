@@ -2135,4 +2135,5 @@ ES = {
     'No incidents to explain yet.': 'Aún no hay incidentes que explicar.',
     'Recent incidents (explain one with:  arx explain <id>):':
         'Incidentes recientes (explica uno con:  arx explain <id>):',
+    'incident too large; see `arx explain`': 'incidente demasiado grande; ver `arx explain`',
 }

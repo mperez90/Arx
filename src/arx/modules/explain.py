@@ -23,7 +23,6 @@ RELATED_WINDOW = timedelta(minutes=5)
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")        # control salvo \t y \n
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")           # secuencias CSI (color, movimiento…)
-_HTML_TAG = re.compile(r"<[^>\n]*>")
 
 
 # ── desinfección (lo escribe un atacante) ────────────────────────────────────
@@ -34,8 +33,9 @@ def safe_term(text) -> str:
 
 
 def safe_telegram(text) -> str:
-    """Para Telegram/webhook: sin etiquetas HTML ni controles. El Markdown se manda como texto plano."""
-    return _HTML_TAG.sub("", safe_term(text))
+    """Telegram/webhook van en texto PLANO (sin parse_mode): NO se quita nada (borrar «<…>» escondería la carga
+    del atacante al humano que lee la alerta), solo se neutralizan los controles como en la terminal (HZ#M1-1)."""
+    return safe_term(text)
 
 
 # ── evidencia por tipo (se construye al registrar, desde el hallazgo) ─────────
@@ -80,13 +80,15 @@ def actions_for(incident: dict) -> list[str]:
     if "locked" in status and (tgt.get("user")):
         acts.append(f"arx unlock {str(tgt['user']).partition('@')[0]}")
     if kind in ("auth_bruteforce", "port_scan", "intel_ip", "reverse_shell") and tgt.get("ip"):
-        acts.append(f"arx unblock {tgt['ip']}")
-    if kind == "listen_ports" and tgt.get("port"):
-        acts.append(f"arx unblock {tgt.get('proto', 'tcp')}:{tgt['port']}")
-    if kind == "integrity" and incident.get("reversible") and fp:
-        acts.append(f"arx restore {fp}")
-    if fp and incident.get("set") not in (None,) or (fp and kind in ("integrity", "login_users", "listen_ports",
-                                                                      "executables", "processes")):
+        acts.append(f"arx unblock {tgt['ip']}")  # unblock resuelve por IP exacta
+    elif kind == "listen_ports" and fp:
+        acts.append(f"arx unblock {fp}")          # un bloqueo de puerto se levanta por su huella, no por «tcp:puerto»
+    # `restore` recibe un id de CUARENTENA (qid): solo se ofrece si lo hay. La restauración de integridad va por
+    # `arx authorize <pending_id>` (Tier 2), que ya se ofrece arriba (HZ#M1-2).
+    if incident.get("qid"):
+        acts.append(f"arx restore {incident['qid']}")
+    if fp and (incident.get("set") or kind in ("integrity", "login_users", "listen_ports",
+                                               "executables", "processes")):
         acts.append(f"arx accept {fp}")
     # sin duplicados, conservando el orden
     seen, out = set(), []
@@ -185,6 +187,25 @@ def cap_incident(inc: dict) -> dict:
         out["model"] = model
     while _size(out) > MAX_INCIDENT_BYTES and out.get("evidence", {}).get("diff"):
         out["evidence"]["diff"] = out["evidence"]["diff"][: len(out["evidence"]["diff"]) // 2]
+    # último recurso (HZ#M1-3): si lo grande es detail/why o una ruta del atacante en target/evidence, se recorta
+    for key in ("detail", "why"):
+        if _size(out) <= MAX_INCIDENT_BYTES:
+            break
+        if isinstance(out.get(key), str) and len(out[key]) > 256:
+            out[key] = out[key][:256] + "…"
+    for holder in (out.get("target"), out.get("evidence")):
+        if isinstance(holder, dict):
+            for k, v in list(holder.items()):
+                if _size(out) <= MAX_INCIDENT_BYTES:
+                    break
+                if isinstance(v, str) and len(v) > 256:
+                    holder[k] = v[:256] + "…"
+    # si aún se pasa (p. ej. muchísimos autores), se deja solo lo imprescindible + aviso
+    if _size(out) > MAX_INCIDENT_BYTES:
+        keep = {k: out.get(k) for k in ("kind", "at", "fp", "pending_id", "sev", "tier", "finding_kind")}
+        keep["detail"] = str(out.get("detail", ""))[:256]
+        keep["evidence"] = {"truncated": tr("incident too large; see `arx explain`")}
+        return keep
     return out
 
 
