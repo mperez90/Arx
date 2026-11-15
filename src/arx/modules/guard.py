@@ -342,22 +342,68 @@ def _unit_files(unit: str) -> tuple[str, list[str]]:
     return frag, drops
 
 
+_EXEC_PROPS = ("ExecStart", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost",
+               "ExecCondition")
+
+
+def _unit_exec_bins(unit: str) -> list[str]:
+    """Las rutas de binario de todos los Exec* de la unidad (lo que de verdad ejecuta): `systemctl show` da
+    `ExecStart={ path=/usr/bin/x ; argv[]=… }`. HZ#M3-6: rc-local.service ejecuta /etc/rc.local (no de paquete)."""
+    args = []
+    for p in _EXEC_PROPS:
+        args += ["-p", p]
+    out = recon._run(["systemctl", "show", *args, unit]) or ""
+    bins = []
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if not k.startswith("Exec") or not v.strip():
+            continue
+        m = re.search(r"\bpath=(\S+)", v)
+        if m:
+            bins.append(m.group(1))
+        else:
+            tok = v.strip().lstrip("-@+!:").split()
+            if tok and tok[0].startswith("/"):
+                bins.append(tok[0])
+    return bins
+
+
+def _mainpid_exe(unit: str) -> str | None:
+    out = recon._run(["systemctl", "show", "-p", "MainPID", "--value", unit])
+    try:
+        pid = int((out or "0").strip())
+    except ValueError:
+        return None
+    if pid <= 0:
+        return None
+    try:
+        return os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
 def _unit_ok(unit: str) -> str:
-    """«ok»|«pending»|«no»: la unidad NO es transitoria y su fichero y TODOS sus drop-ins son de un paquete
-    firmado, intacto y de confianza."""
-    if not unit or _TRANSIENT.search(unit):
+    """«ok»|«pending»|«no»: la unidad NO es transitoria NI una instancia de plantilla (@), y su fichero, TODOS
+    sus drop-ins Y TODOS los binarios de sus Exec* son de un paquete firmado, intacto y de confianza."""
+    if not unit or "@" in unit or _TRANSIENT.search(unit):  # HZ#M3-7: nunca una plantilla (config ajena al paquete)
         return "no"
     frag, drops = _unit_files(unit)
-    if not frag or frag.startswith("/run/systemd/transient") or frag.startswith("/run/"):
-        return "no"  # transitoria o generada: no es de un paquete
-    verdicts = [_pkg_file_strict(frag)] + [_pkg_file_strict(d) for d in drops]
+    if not frag or frag.startswith("/run/"):  # transitoria o generada: no es de un paquete
+        return "no"
+    exec_bins = _unit_exec_bins(unit)
+    if not exec_bins:  # sin Exec* conocidos no se puede probar lo que ejecuta: no se adopta
+        return "no"
+    verdicts = [_pkg_file_strict(frag)] + [_pkg_file_strict(d) for d in drops] \
+        + [_pkg_file_strict(b) for b in exec_bins]   # HZ#M3-6: también lo que arranca
     if "no" in verdicts:
         return "no"
     return "pending" if "pending" in verdicts else "ok"
 
 
 def _starting_unit(exe: str) -> str | None:
-    """La unidad de SISTEMA de systemd que corre un proceso con ese exe (no una sesión de login, no user@)."""
+    """La unidad de SISTEMA que arranca `exe` COMO SU PROPIO binario (ExecStart/MainPID), no un descendiente
+    (HZ#M3-5: socat lanzado desde un crontab bajo cron.service no es cron). None si es un descendiente o una
+    sesión."""
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -371,7 +417,9 @@ def _starting_unit(exe: str) -> str | None:
         except OSError:
             continue
         unit = sensors._unit_of_pid(d)  # el .service del cgroup, o None (una sesión no tiene .service)
-        if unit and unit.endswith(".service") and not unit.startswith("user@"):
+        if not unit or not unit.endswith(".service") or unit.startswith("user@"):
+            continue
+        if exe == _mainpid_exe(unit) or exe in _unit_exec_bins(unit):  # debe ser el binario de la unidad
             return unit
     return None
 

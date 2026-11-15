@@ -152,6 +152,70 @@ class UnitOkRejectsTransientAndNonPackage(unittest.TestCase):
             self.assertEqual(guard._unit_ok("x.service"), "no")
 
 
+class UnitExecAndTemplateChecks(unittest.TestCase):
+    """HZ#M3-6 (Exec* de paquete) y HZ#M3-7 (nunca plantillas @)."""
+
+    def setUp(self):
+        _state_dir()
+
+    def test_a_template_instance_is_never_ok(self):
+        self.assertEqual(guard._unit_ok("openvpn@client.service"), "no")
+        self.assertEqual(guard._unit_ok("getty@tty1.service"), "no")
+
+    def test_a_unit_running_a_nonpackage_script_is_no(self):
+        # rc-local.service: fichero de systemd (ok) pero ExecStart=/etc/rc.local (no de paquete)
+        with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/rc-local.service", [])), \
+             mock.patch.object(guard, "_unit_exec_bins", return_value=["/etc/rc.local"]), \
+             mock.patch.object(guard, "_pkg_file_strict",
+                               side_effect=lambda p: "ok" if p.startswith("/lib/systemd") else "no"):
+            self.assertEqual(guard._unit_ok("rc-local.service"), "no")
+
+    def test_a_unit_with_all_package_execs_is_ok(self):
+        with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/pk.service", [])), \
+             mock.patch.object(guard, "_unit_exec_bins", return_value=["/usr/lib/pk/packagekitd"]), \
+             mock.patch.object(guard, "_pkg_file_strict", return_value="ok"):
+            self.assertEqual(guard._unit_ok("pk.service"), "ok")
+
+    def test_a_unit_without_known_execs_is_not_adopted(self):
+        with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/x.service", [])), \
+             mock.patch.object(guard, "_unit_exec_bins", return_value=[]), \
+             mock.patch.object(guard, "_pkg_file_strict", return_value="ok"):
+            self.assertEqual(guard._unit_ok("x.service"), "no")
+
+
+class StartingUnitRequiresTheUnitsOwnBinary(unittest.TestCase):
+    """HZ#M3-5: el exe debe ser el binario de ExecStart/MainPID de la unidad, no un descendiente."""
+
+    def setUp(self):
+        _state_dir()
+
+    def _with_proc(self, exe, unit, mainpid_exe, exec_bins):
+        return [
+            mock.patch.object(guard.os, "listdir", return_value=["100", "notapid"]),
+            mock.patch.object(guard.os, "readlink", return_value=exe),
+            mock.patch.object(guard.sensors, "_unit_of_pid", return_value=unit),
+            mock.patch.object(guard, "_mainpid_exe", return_value=mainpid_exe),
+            mock.patch.object(guard, "_unit_exec_bins", return_value=exec_bins),
+        ]
+
+    def test_a_descendant_of_a_package_unit_is_not_its_binary(self):
+        # socat corre bajo cron.service (de paquete) pero no es su binario → None
+        patches = self._with_proc("/usr/bin/socat", "cron.service", "/usr/sbin/cron", ["/usr/sbin/cron"])
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            self.assertIsNone(guard._starting_unit("/usr/bin/socat"))
+
+    def test_the_units_main_binary_is_accepted(self):
+        patches = self._with_proc("/usr/lib/pk/packagekitd", "packagekit.service",
+                                  "/usr/lib/pk/packagekitd", ["/usr/lib/pk/packagekitd"])
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            self.assertEqual(guard._starting_unit("/usr/lib/pk/packagekitd"), "packagekit.service")
+
+    def test_a_login_session_process_has_no_unit(self):
+        patches = self._with_proc("/usr/bin/bash", None, None, [])
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            self.assertIsNone(guard._starting_unit("/usr/bin/bash"))
+
+
 class MonotonicWindow(unittest.TestCase):
     """HZ#M3-4: retrasar el reloj no reabre ni alarga la ventana."""
 
