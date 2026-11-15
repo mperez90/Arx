@@ -39,6 +39,10 @@ def cmd_recon(args: argparse.Namespace) -> int:
 
 def cmd_learn(args: argparse.Namespace) -> int:
     from arx.modules import baseline
+    if getattr(args, "auto_tick", False):  # lo ejecuta el temporizador (M3)
+        return baseline.auto_tick()
+    if getattr(args, "auto", False):
+        return baseline.auto_cancel() if getattr(args, "cancel", False) else baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
                         seal=args.seal, status=args.status)
 
@@ -533,6 +537,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn.add_argument("--interval", type=int, default=0, help=tr("seconds between snapshots"))
     p_learn.add_argument("--seal", action="store_true", help=tr("seal the baseline (end of learning)"))
     p_learn.add_argument("--status", action="store_true", help=tr("show the state of the learned baseline"))
+    p_learn.add_argument("--auto", action="store_true",
+                         help=tr("learn by itself: a sample every hour, seal when mature (M3)"))
+    p_learn.add_argument("--days", type=int, default=3, help=tr("minimum days before --auto seals (default 3)"))
+    p_learn.add_argument("--cancel", action="store_true", help=tr("stop --auto without sealing"))
+    p_learn.add_argument("--auto-tick", action="store_true", help=argparse.SUPPRESS)  # interno: lo corre el timer
     p_guard = sub.add_parser("guard", help=tr("operating mode: watch, detect, respond"))
     p_guard.add_argument("--once", action="store_true", help=tr("a single sweep and exit (cron/tests)"))
     p_guard.add_argument("--interval", type=int, default=30, help=tr("seconds between sweeps"))

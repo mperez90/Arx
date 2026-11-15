@@ -2155,4 +2155,19 @@ ES = {
     '  maturity       {pct} %  (missing: {missing})': '  madurez        {pct} %  (falta: {missing})',
     'new {kind} adopted while the baseline matures: {item}':
         'nuevo {kind} adoptado mientras la base madura: {item}',
+    # ── M3 parte 2: learn --auto ──
+    '✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).':
+        '✓ Aprendizaje automático iniciado: una muestra cada hora; sella solo al madurar y tras {days} día(s).',
+    '✓ Auto-learn state saved, but the hourly timer could not be installed (not root/systemd): '
+    'run `arx learn` periodically.':
+        '✓ Estado del aprendizaje automático guardado, pero no se pudo instalar el temporizador (sin root/systemd): '
+        'ejecuta `arx learn` de vez en cuando.',
+    'Auto-learn cancelled (the baseline was NOT sealed).':
+        'Aprendizaje automático cancelado (la base NO se selló).',
+    'Arx: auto-learn finished — the baseline is mature and sealed. Guarding now.':
+        'Arx: aprendizaje automático terminado — la base está madura y sellada. Ya vigila.',
+    'learn by itself: a sample every hour, seal when mature (M3)':
+        'aprende solo: una muestra cada hora, sella al madurar (M3)',
+    'minimum days before --auto seals (default 3)': 'días mínimos antes de que --auto selle (por defecto 3)',
+    'stop --auto without sealing': 'parar --auto sin sellar',
 }

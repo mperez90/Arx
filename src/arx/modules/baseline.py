@@ -569,6 +569,71 @@ def maturity(base: dict) -> dict:
             "recent_new": recent_new, "mature": mature, "pct": pct, "missing": missing}
 
 
+# ── M3 parte 2: aprendizaje automático (arx learn --auto) ────────────────────
+AUTO_DAYS_DEFAULT = 3
+
+
+def _auto_path():
+    return config.state_dir() / "learn-auto.json"
+
+
+def auto_state() -> dict:
+    return config.read_json(_auto_path(), {}) or {}
+
+
+def auto_due_to_seal(base: dict, state: dict, now=None) -> bool:
+    """¿Lista para sellar sola? la base está madura Y han pasado ≥ N días desde que empezó `--auto`."""
+    started = _parse(state.get("started_at"))
+    days = int(state.get("days", AUTO_DAYS_DEFAULT))
+    now = now or datetime.now(timezone.utc)
+    return bool(started) and maturity(base)["mature"] and (now - started) >= timedelta(days=days)
+
+
+def auto_start(days: int = AUTO_DAYS_DEFAULT) -> int:
+    from arx.modules import service
+    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)})
+    run(samples=1)  # una primera muestra
+    ok = service.install_auto_timer()
+    print(tr("✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).",
+             days=days) if ok else
+          tr("✓ Auto-learn state saved, but the hourly timer could not be installed (not root/systemd): "
+             "run `arx learn` periodically."))
+    return 0
+
+
+def auto_cancel() -> int:
+    from arx.modules import service
+    service.remove_auto_timer()
+    try:
+        _auto_path().unlink()
+    except OSError:
+        pass
+    print(tr("Auto-learn cancelled (the baseline was NOT sealed)."))
+    return 0
+
+
+def auto_tick() -> int:
+    """Lo ejecuta el temporizador cada hora: una muestra y, si procede, sella sola y se retira."""
+    state = auto_state()
+    if not state:
+        return 0  # ya no está activo
+    run(samples=1)
+    base = load()
+    if base and auto_due_to_seal(base, state):
+        from arx import notify
+        from arx.modules import service
+        run(seal=True)  # madura: el sellado no interactivo es limpio
+        service.remove_auto_timer()
+        try:
+            _auto_path().unlink()
+        except OSError:
+            pass
+        cfg = config.load_config()
+        if cfg and notify.channels(cfg):
+            notify.send(tr("Arx: auto-learn finished — the baseline is mature and sealed. Guarding now."), cfg)
+    return 0
+
+
 # ── informe / estado ─────────────────────────────────────────────────────────
 def summary(baseline: dict) -> None:
     m = baseline["meta"]
