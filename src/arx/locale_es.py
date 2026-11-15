@@ -2170,4 +2170,13 @@ ES = {
         'aprende solo: una muestra cada hora, sella al madurar (M3)',
     'minimum days before --auto seals (default 3)': 'días mínimos antes de que --auto selle (por defecto 3)',
     'stop --auto without sealing': 'parar --auto sin sellar',
+    # ── M2: incidentes agrupados ──
+    'package transaction: {n} change(s)': 'transacción de paquetes: {n} cambio(s)',
+    'session {k}{who}: {n} change(s)': 'sesión {k}{who}: {n} cambio(s)',
+    'unit {k}: {n} change(s)': 'unidad {k}: {n} cambio(s)',
+    '{k}: {n} change(s)': '{k}: {n} cambio(s)',
+    '  [{sev}] {detail}  · id {fp}': '  [{sev}] {detail}  · id {fp}',
+    '  … and {n} more — arx status': '  … y {n} más — arx status',
+    'Detail of any:  arx explain <id>': 'Detalle de cualquiera:  arx explain <id>',
+    '  … ({n} in total) — arx status': '  … ({n} en total) — arx status',
 }

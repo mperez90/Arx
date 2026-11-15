@@ -266,6 +266,91 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
     return msg[:limit - len(tail) - 2] + "\n" + tail if len(msg) > limit else msg
 
 
+# ── M2: agrupar incidentes por causa común ───────────────────────────────────
+_SEV_ORDER = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
+_PKG_WRITERS = ("dpkg", "apt", "apt-get", "unattended-upgrade", "unattended-upgrades")
+_BAD_AUID = ("", "?", "-1", "4294967295")
+
+
+def cause(finding: dict):
+    """(tipo, clave) de la causa común para agrupar, o None. Prioridad: paquete > sesión > unidad > ruta."""
+    by = finding.get("by") or (evidence_of(finding).get("by") or [])
+    for w in by:
+        if (w.get("exe") or "").rsplit("/", 1)[-1] in _PKG_WRITERS:
+            return ("package", "dpkg")  # misma transacción de paquetes (autoría B77)
+    for w in by:
+        auid, ses = str(w.get("auid", "")), str(w.get("ses", ""))
+        if auid not in _BAD_AUID and ses and ses not in ("", "?"):
+            return ("session", f"{auid}:{ses}")  # misma sesión (auid+ses)
+    if finding.get("kind") == "login_users":
+        return ("session", "login:" + str((finding.get("target") or {}).get("user") or finding.get("item") or ""))
+    tgt = finding.get("target") or {}
+    if tgt.get("unit"):
+        return ("unit", str(tgt["unit"]))
+    if tgt.get("path"):
+        return ("path", str(tgt["path"]))
+    return None
+
+
+def _group_title(key, members: list) -> str:
+    kind, k = key
+    n = len(members)
+    if kind == "package":
+        return tr("package transaction: {n} change(s)", n=n)
+    if kind == "session":
+        who = str((members[0][0].get("target") or {}).get("user") or "")
+        return tr("session {k}{who}: {n} change(s)", k=k, n=n, who=f" · {who}" if who else "")
+    if kind == "unit":
+        return tr("unit {k}: {n} change(s)", k=k, n=n)
+    if kind == "path":
+        return tr("{k}: {n} change(s)", k=k, n=n)
+    return str(members[0][0].get("detail", ""))
+
+
+def group_findings(pairs: list) -> list[dict]:
+    """Agrupa (finding, outcome) por causa común. Un grupo = {cause, key, title, sev (la MÁXIMA), members
+    (ordenados por severidad, el crit primero)}. Lo que no tiene causa es su propio grupo. Nunca pierde un
+    miembro ni baja severidad."""
+    buckets: dict = {}
+    for i, (f, o) in enumerate(pairs):
+        c = cause(f)
+        key = c if c else ("single", o.get("fp") or i)
+        buckets.setdefault(key, []).append((f, o))
+    out = []
+    for key, members in buckets.items():
+        members.sort(key=lambda p: _SEV_ORDER.get(p[0].get("sev"), 9))
+        out.append({"cause": key[0], "key": key[1], "members": members,
+                    "sev": members[0][0].get("sev"), "title": _group_title(key, members)})
+    out.sort(key=lambda g: _SEV_ORDER.get(g["sev"], 9))
+    return out
+
+
+def group_fps(group: dict) -> list[str]:
+    return [o.get("fp") for _f, o in group["members"] if o.get("fp")]
+
+
+def group_alert(group: dict, channel: str = "telegram", limit: int = ALERT_LIMIT) -> str:
+    """Una alerta por grupo: título con la causa, y los miembros (los 10 más graves + recuento) con su id. Un
+    crit siempre va primero (ya lo están, ordenados). Cabe en `limit`; si no, lo más grave + arx status."""
+    members = group["members"]
+    if len(members) == 1:  # un solo miembro: la alerta de siempre
+        return alert_text(_incident_from_pair(*members[0]), channel=channel, limit=limit)
+    san = safe_telegram if channel == "telegram" else safe_term
+    lines = [f"[{group.get('sev', '?')}] {san(group.get('title', ''))}"]
+    for f, o in members[:10]:
+        fp = str(o.get("fp") or "")[:6]
+        lines.append(tr("  [{sev}] {detail}  · id {fp}", sev=f.get("sev", "?"),
+                        detail=san(str(f.get("detail", ""))), fp=fp))
+    if len(members) > 10:
+        lines.append(tr("  … and {n} more — arx status", n=len(members) - 10))
+    lines.append(tr("Detail of any:  arx explain <id>"))
+    msg = "\n".join(lines)
+    if len(msg) <= limit:
+        return msg
+    short = [lines[0]] + lines[1:6] + [tr("  … ({n} in total) — arx status", n=len(members))]
+    return "\n".join(short)[:limit]
+
+
 def _incident_from_pair(finding: dict, outcome: dict) -> dict:
     """Un incidente para la alerta a partir del par (hallazgo, desenlace) del barrido, con su evidencia M1."""
     return {"detail": finding.get("detail"), "sev": finding.get("sev"), "why": finding.get("why"),
