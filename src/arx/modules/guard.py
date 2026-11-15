@@ -912,7 +912,16 @@ class SlowLayer:
         alert = [(f, o) for f, o in batch if notify.worth_alerting(f.get("sev"), self.cfg)]
         if alert and notify.channels(self.cfg):
             chan = "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
-            notify.send(explain.alert_for(alert, assessment, channel=chan), self.cfg)  # M1: alerta explicada
+            groups = explain.group_findings(alert)  # M2: una alerta por causa común
+            for i, g in enumerate(groups):
+                msg = explain.group_alert(g, channel=chan)
+                if i == 0 and assessment:  # el análisis del modelo, en el grupo más grave
+                    msg += "\n\n" + tr("Engine: {a}", a=(explain.safe_telegram if chan == "telegram"
+                                                          else explain.safe_term)(assessment.strip())[:800])
+                notify.send(msg, self.cfg)
+                if len(g["members"]) > 1:  # registro del grupo con los fp de sus miembros
+                    response.record({"kind": "incident_group", "sev": g.get("sev"), "detail": g.get("title"),
+                                     "members": explain.group_fps(g), "cause": g.get("cause")})
         if self.reports and notify.channels(self.cfg):  # siempre: es una decisión que le toca al dueño
             notify.send("\n\n".join(r["summary"] for r in self.reports), self.cfg)
         return assessment

@@ -2179,4 +2179,5 @@ ES = {
     '  … and {n} more — arx status': '  … y {n} más — arx status',
     'Detail of any:  arx explain <id>': 'Detalle de cualquiera:  arx explain <id>',
     '  … ({n} in total) — arx status': '  … ({n} en total) — arx status',
+    'Engine: {a}': 'Motor: {a}',
 }
