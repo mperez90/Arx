@@ -735,6 +735,10 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
              **({"facts": _login_facts(f, base)} if f.get("kind") == "login_users" else {})}
             for f, o in new
         ],
+        # M2: el modelo recibe la estructura de grupos (una sesión entera, una transacción), no trozos sueltos
+        "groups": [{"cause": g["cause"], "title": g["title"], "sev": g["sev"],
+                    "members": [o.get("fp") for _f, o in g["members"]]}
+                   for g in explain.group_findings(new) if len(g["members"]) > 1],
         "active_blocks": [b.get("detail") for b in response._load_blocks()],
         "pending_tier2": [p.get("detail") for p in response.list_pending()],
         "recent_history": _recent_incidents(),
@@ -919,9 +923,14 @@ class SlowLayer:
                     msg += "\n\n" + tr("Engine: {a}", a=(explain.safe_telegram if chan == "telegram"
                                                           else explain.safe_term)(assessment.strip())[:800])
                 notify.send(msg, self.cfg)
-                if len(g["members"]) > 1:  # registro del grupo con los fp de sus miembros
-                    response.record({"kind": "incident_group", "sev": g.get("sev"), "detail": g.get("title"),
-                                     "members": explain.group_fps(g), "cause": g.get("cause")})
+                if len(g["members"]) > 1:  # registro del grupo con los fp de sus miembros (+ análisis del modelo)
+                    rec = {"kind": "incident_group", "sev": g.get("sev"), "detail": g.get("title"),
+                           "members": explain.group_fps(g), "cause": g.get("cause")}
+                    if i == 0 and assessment:  # M1: model{} del grupo (el expediente va por grupo)
+                        rec["model"] = {"analysis": assessment.strip()[:explain.MAX_ANALYSIS],
+                                        "provider": self.cfg.get("fallback_order", ["?"])[0]
+                                        if self.cfg.get("fallback_order") else "?"}
+                    response.record(rec)
         if self.reports and notify.channels(self.cfg):  # siempre: es una decisión que le toca al dueño
             notify.send("\n\n".join(r["summary"] for r in self.reports), self.cfg)
         return assessment

@@ -143,8 +143,26 @@ def min_sev(cfg: dict | None = None) -> str:
     return settings(cfg).get("min_sev", "high")
 
 
+def in_quiet_hours(cfg: dict | None = None, now=None) -> bool:
+    """M7: ¿estamos en las horas de silencio configuradas (`notify.quiet_hours = "22:00-07:00"`, hora local)?
+    Apagado por defecto. Lo que no es crit se guarda para el resumen; el crit sale igual."""
+    import datetime as _dt
+
+    window = settings(cfg).get("quiet_hours")
+    if not window or not isinstance(window, str):
+        return False
+    try:
+        a, b = window.split("-")
+        start = _dt.datetime.strptime(a.strip(), "%H:%M").time()
+        end = _dt.datetime.strptime(b.strip(), "%H:%M").time()
+    except (ValueError, AttributeError):
+        return False
+    t = (now or _dt.datetime.now()).time()
+    return (start <= t < end) if start <= end else (t >= start or t < end)  # cruza medianoche
+
+
 def worth_alerting(sev: str | None, cfg: dict | None = None) -> bool:
-    if muted() and sev != "crit":  # /callar: lo crítico llega siempre
+    if (muted() or in_quiet_hours(cfg)) and sev != "crit":  # /callar y horas de silencio: lo crítico llega siempre
         return False
     return SEV_RANK.get(sev or "info", 9) <= SEV_RANK.get(min_sev(cfg), 1)
 

@@ -164,8 +164,76 @@ def _informe() -> str:
                quarantined_evidence=r.get('quarantined_evidence', '—')))
 
 
+def _m7_day() -> str:
+    """M7: lo del día — grupos, adopciones (M3/B77), madurez (M3), salud y recordatorios. Compacto."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from arx import config
+    from arx.modules import baseline, guard, metrics, sensors
+
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    groups = adopted_mat = adopted_pkg = 0
+    try:
+        for line in (config.state_dir() / "incidents.jsonl").read_text().splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            at = e.get("at")
+            try:
+                if at and datetime.fromisoformat(at) < since:
+                    continue
+            except (ValueError, TypeError):
+                pass
+            k = e.get("kind")
+            groups += k == "incident_group"
+            adopted_mat += k == "adopted_while_maturing"
+            adopted_pkg += k == "package_update_adopted"
+    except OSError:
+        pass
+    out = [tr("Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.",
+              groups=groups, mat=adopted_mat, pkg=adopted_pkg)]
+    base = baseline.load()
+    if base:
+        mt = baseline.maturity(base)
+        meta = base.get("meta", {})
+        if meta.get("sealed_immature"):
+            out.append(tr("⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto", pct=mt["pct"]))
+        elif not meta.get("sealed"):
+            out.append(tr("Baseline maturity: {pct} %", pct=mt["pct"]))
+    vs = metrics.verdict_stats() or {}
+    asked, valid = vs.get("asked", 0), vs.get("valid", 0)
+    rate = round(100 * valid / asked) if asked else None
+    watch = guard.watch_status() or {}
+    avail = sensors.available() or {}
+    out.append(tr("Health: auditd {auditd} · process watch {pw} · valid verdicts {rate}",
+                  auditd=tr("on") if avail.get("auditd") else tr("off"),
+                  pw=(watch.get("process") or {}).get("capture", {}).get("mode", "?") if isinstance(
+                      watch.get("process"), dict) else "?",
+                  rate=f"{rate} %" if rate is not None else tr("n/a")))
+    rss = _arx_rss_mb()
+    if rss:
+        out.append(tr("Arx memory: {rss} MiB", rss=rss))
+    return "\n".join(out)
+
+
+def _arx_rss_mb():
+    """RSS aproximado de Arx (su propio proceso), en MiB; None si no se puede."""
+    try:
+        for line in open("/proc/self/status", encoding="utf-8"):
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) / 1024)
+    except OSError:
+        return None
+    return None
+
+
 def daily_text() -> str:
-    return tr("Daily summary\n") + _informe() + "\n\n" + _pendientes()
+    text = tr("Daily summary\n") + _informe() + "\n\n" + _m7_day() + "\n\n" + _pendientes()
+    if len(text) <= 4096:
+        return text
+    return text[:4000].rsplit("\n", 1)[0] + "\n\n" + tr("(more on the server: arx status)")
 
 
 def _ask_model(text: str, cfg: dict) -> str:
