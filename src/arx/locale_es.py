@@ -2136,4 +2136,21 @@ ES = {
     'Recent incidents (explain one with:  arx explain <id>):':
         'Incidentes recientes (explica uno con:  arx explain <id>):',
     'incident too large; see `arx explain`': 'incidente demasiado grande; ver `arx explain`',
+    # ── M3: madurez del aprendizaje ──
+    'cover 24 h (the clock went back)': 'abarcar 24 h (el reloj retrocedió)',
+    'cover 24 h (you have {h} h)': 'abarcar 24 h (llevas {h} h)',
+    'a sample from {bands} UTC': 'una muestra de {bands} UTC',
+    'at least {n} samples': 'al menos {n} muestras',
+    '{n} new item(s) in the last 3 samples to settle': 'que las últimas 3 muestras no aporten nada ({n} nuevos)',
+    '⚠ The baseline is not mature yet ({pct} %). Missing: {missing}':
+        '⚠ La base aún no está madura ({pct} %). Falta: {missing}',
+    'Seal it anyway? [y/N] ': '¿Sellar igualmente? [s/N] ',
+    'Not sealed. Keep learning:  arx learn  (or seal automatically: arx learn --auto)':
+        'No sellada. Sigue aprendiendo:  arx learn  (o sella sola: arx learn --auto)',
+    '  maturity       ⚠ sealed immature ({pct} %) — missing: {missing}':
+        '  madurez        ⚠ sellada inmadura ({pct} %) — falta: {missing}',
+    '  maturity       {pct} %{tail}': '  madurez        {pct} %{tail}',
+    '  (missing: {missing})': '  (falta: {missing})',
+    '  maturity       ⚠ sealed immature ({pct} %)': '  madurez        ⚠ sellada inmadura ({pct} %)',
+    '  maturity       {pct} %  (missing: {missing})': '  madurez        {pct} %  (falta: {missing})',
 }

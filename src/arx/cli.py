@@ -163,6 +163,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         estado = tr("sealed") if m.get("sealed") else tr("learning")
         print(tr("  baseline       {estado} ({samples} samples)",
                  estado=estado, samples=m.get('samples', 0)))
+        mt = baseline.maturity(base)  # M3: madurez del aprendizaje
+        if m.get("sealed_immature"):
+            print(tr("  maturity       ⚠ sealed immature ({pct} %)", pct=mt["pct"]))
+        elif not m.get("sealed") and not mt["mature"]:
+            print(tr("  maturity       {pct} %  (missing: {missing})",
+                     pct=mt["pct"], missing="; ".join(mt["missing"])))
     tier, why = lic.effective_tier()
     print(tr("  license        {tier}  ({why})", tier=tier, why=why))
     if service._systemd_available():
