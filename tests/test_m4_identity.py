@@ -58,16 +58,18 @@ D13_CERT = ("Nov 15 07:50:01 lima-arx-deb13-rc9 sshd-session[175225]: Accepted p
 D13_INVALID = ("Nov 15 07:49:20 lima-arx-deb13-rc9 sshd-session[175146]: Connection closed by invalid user "
                "noexiste 127.0.0.1 port 51600 [preauth]")
 
-# Ubuntu 24.04 (OpenSSH 9.x, proceso `sshd`): mismo formato tras «Accepted», prefijo `sshd[pid]:`. El archivo
-# pre-reinstalación no guardó líneas Accepted y arx-u24 no está entre mis recursos; se reproduce el formato real.
-U24_ED25519 = ("2026-11-09T18:40:12.001234+00:00 arx-u24 sshd[2048]: Accepted publickey for ubuntu from "
-               "203.0.113.7 port 54022 ssh2: ED25519 SHA256:n0tARealButWellFormedFingerprint0000000000Ab")
-U24_SK = ("2026-11-09T18:41:00.100000+00:00 arx-u24 sshd[2061]: Accepted publickey for ubuntu from "
-          "203.0.113.7 port 54040 ssh2: ED25519-SK SHA256:SkFidoKeyFingerprintWellFormed0000000000abCd")
-U24_PASSWORD = ("2026-11-09T18:42:30.000000+00:00 arx-u24 sshd[2075]: Accepted password for ubuntu from "
+# Ubuntu 24.04 (OpenSSH 9.6p1, proceso `sshd`, no socket-activated): formato REAL capturado por arx-98
+# (DevelopDocs/pistas/s/sshd-u24-accepted.txt), IP en TEST-NET. La huella se sustituye por una sintética para el
+# test público (no se publica la huella de una clave real). Mismo formato tras «Accepted» que OpenSSH 10.
+_SYN_U24 = "SHA256:Syntheti3U24Ed25519FingerprintForTests00000000Ab"
+U24_ED25519 = ("2026-11-15T12:48:17+00:00 host sshd[1753]: Accepted publickey for root from "
+               "203.0.113.10 port 62283 ssh2: ED25519 " + _SYN_U24)
+U24_SK = ("2026-11-15T12:49:02+00:00 host sshd[1801]: Accepted publickey for root from "
+          "203.0.113.10 port 62401 ssh2: ED25519-SK SHA256:Syntheti3SkFidoKeyFingerprintForTests0000abCd")
+U24_PASSWORD = ("2026-11-15T12:50:30+00:00 host sshd[1840]: Accepted password for root from "
                 "198.51.100.3 port 51999 ssh2")
-U24_KEYBOARD = ("2026-11-09T18:43:10.000000+00:00 arx-u24 sshd[2080]: Accepted keyboard-interactive/pam for "
-                "ubuntu from 198.51.100.3 port 52010 ssh2")
+U24_KEYBOARD = ("2026-11-15T12:51:10+00:00 host sshd[1852]: Accepted keyboard-interactive/pam for "
+                "root from 198.51.100.3 port 52010 ssh2")
 
 # huellas conocidas (como si estuvieran en el authorized_keys sellado)
 FP_ED = "SHA256:MWxFK9KxROPDq/hgywo8+fEgt6+BysR+YCp7pncd5XU"
@@ -101,8 +103,9 @@ class ParsesRealAcceptedLines(unittest.TestCase):
         self.assertEqual(a["cert"]["ca_fingerprint"], CA_FP)
 
     def test_ubuntu2404_sshd_process_and_sk_key(self):
-        a = sensors.parse_accepted(U24_ED25519)
-        self.assertEqual((a["user"], a["origin"], a["key_type"]), ("ubuntu", "203.0.113.7", "ED25519"))
+        a = sensors.parse_accepted(U24_ED25519)  # OpenSSH 9.6p1, proceso `sshd` (no `sshd-session`)
+        self.assertEqual((a["user"], a["origin"], a["key_type"]), ("root", "203.0.113.10", "ED25519"))
+        self.assertEqual(a["fingerprint"], _SYN_U24)
         self.assertEqual(sensors.parse_accepted(U24_SK)["key_type"], "ED25519-SK")
 
     def test_password_and_keyboard_have_no_fingerprint(self):
