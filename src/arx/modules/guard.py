@@ -344,28 +344,58 @@ def _unit_files(unit: str) -> tuple[str, list[str]]:
 
 _EXEC_PROPS = ("ExecStart", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost",
                "ExecCondition")
+_INTERPRETERS = re.compile(r"^(python[0-9.]*|perl|ruby|node|nodejs|php[0-9.]*|java|sh|bash|dash|zsh|"
+                           r"lua[0-9.]*|pwsh|Rscript)$")
 
 
-def _unit_exec_bins(unit: str) -> list[str]:
-    """Las rutas de binario de todos los Exec* de la unidad (lo que de verdad ejecuta): `systemctl show` da
-    `ExecStart={ path=/usr/bin/x ; argv[]=… }`. HZ#M3-6: rc-local.service ejecuta /etc/rc.local (no de paquete)."""
+def _exec_entries(unit: str) -> list[tuple[str, list[str]]]:
+    """[(ruta del binario, argv[])] de los Exec* de la unidad. `systemctl show` da
+    `ExecStart={ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 /opt/x.py ; … }`."""
     args = []
     for p in _EXEC_PROPS:
         args += ["-p", p]
     out = recon._run(["systemctl", "show", *args, unit]) or ""
-    bins = []
+    entries = []
     for line in out.splitlines():
         k, _, v = line.partition("=")
         if not k.startswith("Exec") or not v.strip():
             continue
         m = re.search(r"\bpath=(\S+)", v)
-        if m:
-            bins.append(m.group(1))
-        else:
-            tok = v.strip().lstrip("-@+!:").split()
-            if tok and tok[0].startswith("/"):
-                bins.append(tok[0])
-    return bins
+        am = re.search(r"argv\[\]=(.*?)\s*;", v)
+        argv = am.group(1).split() if am else []
+        path = m.group(1) if m else (argv[0] if argv and argv[0].startswith("/") else None)
+        if path:
+            entries.append((path, argv))
+    return entries
+
+
+def _unit_exec_bins(unit: str) -> list[str]:
+    """Solo las rutas de binario de los Exec* (para identificar el binario propio de la unidad)."""
+    return [p for p, _argv in _exec_entries(unit)]
+
+
+def _interp_scripts(path: str, argv: list[str]) -> list[str]:
+    """Si `path` es un intérprete, las rutas ABSOLUTAS de fichero en argv[] (el script): HZ#M3-8, hay que
+    verificarlas también (de paquete, intactas, firmadas)."""
+    if not _INTERPRETERS.match(os.path.basename(path)):
+        return []
+    return [a for a in argv[1:] if a.startswith("/") and not a.startswith("-")]
+
+
+def _unit_env_files(unit: str) -> list[str]:
+    """Los EnvironmentFiles de la unidad (HZ#M3-9): si alguno no es de paquete, las variables pueden valer
+    cualquier cosa."""
+    out = recon._run(["systemctl", "show", "-p", "EnvironmentFiles", unit]) or ""
+    files = []
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if k != "EnvironmentFiles" or not v.strip():
+            continue
+        for p in re.findall(r"(\S+) \(ignore_errors=", v):
+            p = p.lstrip("-")
+            if p.startswith("/"):
+                files.append(p)
+    return files
 
 
 def _mainpid_exe(unit: str) -> str | None:
@@ -390,11 +420,15 @@ def _unit_ok(unit: str) -> str:
     frag, drops = _unit_files(unit)
     if not frag or frag.startswith("/run/"):  # transitoria o generada: no es de un paquete
         return "no"
-    exec_bins = _unit_exec_bins(unit)
-    if not exec_bins:  # sin Exec* conocidos no se puede probar lo que ejecuta: no se adopta
+    entries = _exec_entries(unit)
+    if not entries:  # sin Exec* conocidos no se puede probar lo que ejecuta: no se adopta
         return "no"
-    verdicts = [_pkg_file_strict(frag)] + [_pkg_file_strict(d) for d in drops] \
-        + [_pkg_file_strict(b) for b in exec_bins]   # HZ#M3-6: también lo que arranca
+    files = [frag, *drops]
+    for path, argv in entries:
+        files.append(path)                       # HZ#M3-6: el binario de cada Exec*
+        files += _interp_scripts(path, argv)     # HZ#M3-8: y el script si es un intérprete
+    files += _unit_env_files(unit)               # HZ#M3-9: y todos los EnvironmentFiles
+    verdicts = [_pkg_file_strict(p) for p in files]
     if "no" in verdicts:
         return "no"
     return "pending" if "pending" in verdicts else "ok"
@@ -419,7 +453,10 @@ def _starting_unit(exe: str) -> str | None:
         unit = sensors._unit_of_pid(d)  # el .service del cgroup, o None (una sesión no tiene .service)
         if not unit or not unit.endswith(".service") or unit.startswith("user@"):
             continue
-        if exe == _mainpid_exe(unit) or exe in _unit_exec_bins(unit):  # debe ser el binario de la unidad
+        # debe ser el binario PROPIO de la unidad (no un descendiente). Por realpath, para no dar un falso «no»
+        # cuando ExecStart apunta a un enlace: el binario resuelto se verifica igual en _unit_ok.
+        rp = os.path.realpath
+        if any(b and rp(exe) == rp(b) for b in [_mainpid_exe(unit), *_unit_exec_bins(unit)]):
             return unit
     return None
 

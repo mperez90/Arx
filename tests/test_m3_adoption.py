@@ -165,22 +165,64 @@ class UnitExecAndTemplateChecks(unittest.TestCase):
     def test_a_unit_running_a_nonpackage_script_is_no(self):
         # rc-local.service: fichero de systemd (ok) pero ExecStart=/etc/rc.local (no de paquete)
         with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/rc-local.service", [])), \
-             mock.patch.object(guard, "_unit_exec_bins", return_value=["/etc/rc.local"]), \
+             mock.patch.object(guard, "_exec_entries", return_value=[("/etc/rc.local", ["/etc/rc.local", "start"])]), \
+             mock.patch.object(guard, "_unit_env_files", return_value=[]), \
              mock.patch.object(guard, "_pkg_file_strict",
                                side_effect=lambda p: "ok" if p.startswith("/lib/systemd") else "no"):
             self.assertEqual(guard._unit_ok("rc-local.service"), "no")
 
     def test_a_unit_with_all_package_execs_is_ok(self):
         with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/pk.service", [])), \
-             mock.patch.object(guard, "_unit_exec_bins", return_value=["/usr/lib/pk/packagekitd"]), \
+             mock.patch.object(guard, "_exec_entries",
+                               return_value=[("/usr/lib/pk/packagekitd", ["/usr/lib/pk/packagekitd"])]), \
+             mock.patch.object(guard, "_unit_env_files", return_value=[]), \
              mock.patch.object(guard, "_pkg_file_strict", return_value="ok"):
             self.assertEqual(guard._unit_ok("pk.service"), "ok")
 
     def test_a_unit_without_known_execs_is_not_adopted(self):
         with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/x.service", [])), \
-             mock.patch.object(guard, "_unit_exec_bins", return_value=[]), \
+             mock.patch.object(guard, "_exec_entries", return_value=[]), \
+             mock.patch.object(guard, "_unit_env_files", return_value=[]), \
              mock.patch.object(guard, "_pkg_file_strict", return_value="ok"):
             self.assertEqual(guard._unit_ok("x.service"), "no")
+
+
+class InterpreterScriptsAndEnvFiles(unittest.TestCase):
+    """HZ#M3-8 (el script de un intérprete) y HZ#M3-9 (EnvironmentFiles) también se verifican."""
+
+    def setUp(self):
+        _state_dir()
+
+    def test_an_interpreter_running_a_nonpackage_script_is_no(self):
+        # ExecStart=/usr/bin/python3 /opt/evil.py: python3 es de paquete, pero el script no
+        with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/x.service", [])), \
+             mock.patch.object(guard, "_exec_entries",
+                               return_value=[("/usr/bin/python3", ["/usr/bin/python3", "/opt/evil.py"])]), \
+             mock.patch.object(guard, "_unit_env_files", return_value=[]), \
+             mock.patch.object(guard, "_pkg_file_strict",
+                               side_effect=lambda p: "no" if p == "/opt/evil.py" else "ok"):
+            self.assertEqual(guard._unit_ok("x.service"), "no")
+
+    def test_an_interpreter_with_a_package_script_is_ok(self):
+        with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/x.service", [])), \
+             mock.patch.object(guard, "_exec_entries",
+                               return_value=[("/usr/bin/python3", ["/usr/bin/python3", "/usr/share/app/run.py"])]), \
+             mock.patch.object(guard, "_unit_env_files", return_value=[]), \
+             mock.patch.object(guard, "_pkg_file_strict", return_value="ok"):
+            self.assertEqual(guard._unit_ok("x.service"), "ok")
+
+    def test_a_nonpackage_environmentfile_blocks_adoption(self):
+        with mock.patch.object(guard, "_unit_files", return_value=("/lib/systemd/system/x.service", [])), \
+             mock.patch.object(guard, "_exec_entries", return_value=[("/usr/sbin/x", ["/usr/sbin/x"])]), \
+             mock.patch.object(guard, "_unit_env_files", return_value=["/etc/default/attacker"]), \
+             mock.patch.object(guard, "_pkg_file_strict",
+                               side_effect=lambda p: "no" if "default" in p else "ok"):
+            self.assertEqual(guard._unit_ok("x.service"), "no")
+
+    def test_interp_scripts_extracts_only_absolute_file_args(self):
+        self.assertEqual(guard._interp_scripts("/usr/bin/python3",
+                                               ["/usr/bin/python3", "-u", "/opt/a.py", "--flag"]), ["/opt/a.py"])
+        self.assertEqual(guard._interp_scripts("/usr/sbin/nginx", ["/usr/sbin/nginx", "/x"]), [])  # no es intérprete
 
 
 class StartingUnitRequiresTheUnitsOwnBinary(unittest.TestCase):
