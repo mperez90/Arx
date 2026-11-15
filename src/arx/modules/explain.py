@@ -200,10 +200,18 @@ def cap_incident(inc: dict) -> dict:
                     break
                 if isinstance(v, str) and len(v) > 256:
                     holder[k] = v[:256] + "…"
-    # si aún se pasa (p. ej. muchísimos autores), se deja solo lo imprescindible + aviso
+    # si aún se pasa (p. ej. muchísimos autores), se deja lo imprescindible + aviso. Se CONSERVAN los campos que
+    # usan accept/authorize/restore/unblock para encontrar el incidente (set, item, status, remediation,
+    # reversible, target): sin ellos la acción sugerida no hallaría su objetivo.
     if _size(out) > MAX_INCIDENT_BYTES:
-        keep = {k: out.get(k) for k in ("kind", "at", "fp", "pending_id", "sev", "tier", "finding_kind")}
+        keep = {k: out.get(k) for k in ("kind", "at", "fp", "pending_id", "sev", "tier", "finding_kind",
+                                        "set", "item", "status", "remediation", "reversible", "qid")
+                if out.get(k) is not None}
         keep["detail"] = str(out.get("detail", ""))[:256]
+        tgt = out.get("target")
+        if isinstance(tgt, dict):
+            keep["target"] = {k: (v[:256] + "…" if isinstance(v, str) and len(v) > 256 else v)
+                              for k, v in tgt.items()}
         keep["evidence"] = {"truncated": tr("incident too large; see `arx explain`")}
         return keep
     return out

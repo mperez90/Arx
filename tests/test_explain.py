@@ -310,6 +310,22 @@ class IncidentSizeCap(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(capped).encode("utf-8")), explain.MAX_INCIDENT_BYTES)
         self.assertEqual(capped["fp"], inc["fp"])  # no se pierde lo esencial
 
+    def test_minimal_capped_incident_still_finds_its_action_targets(self):
+        # el último recurso conserva lo que accept/authorize necesitan para localizar el incidente
+        inc = _integrity_incident()
+        inc["status"] = "PENDING (id a1b2c3)"
+        inc["remediation"] = "revert to a known good copy"
+        inc["by"] = [{"exe": f"/b{i}", "pid": i, "uid": 0} for i in range(5000)]  # fuerza el mínimo
+        inc["evidence"]["by"] = inc["by"]
+        capped = explain.cap_incident(inc)
+        self.assertLessEqual(len(json.dumps(capped, ensure_ascii=False).encode("utf-8", "surrogatepass")),
+                             explain.MAX_INCIDENT_BYTES)
+        for k in ("fp", "set", "item", "finding_kind", "reversible"):
+            self.assertEqual(capped.get(k), inc.get(k), k)
+        acts = explain.actions_for(capped)
+        self.assertIn("arx accept a1b2c3d4e5", acts)
+        self.assertIn("arx authorize a1b2c3", acts)
+
     def test_cap_when_the_big_field_is_a_path_not_the_diff(self):
         # HZ#M1-3: lo grande puede ser detail/why/target (una ruta que elige el atacante)
         inc = _integrity_incident()
