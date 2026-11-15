@@ -521,9 +521,23 @@ def _parse(s):
         return None
 
 
+def _maturation_hwm(now):
+    """Marca MÁXIMA de tiempo vista, persistida: un reloj que retrocede no la encoge, así que no reabre ni alarga
+    la ventana de maduración (HZ#M3-4)."""
+    path = config.state_dir() / "maturation-hwm.json"
+    prev = _parse((config.read_json(path, {}) or {}).get("hwm"))
+    hwm = max(prev, now) if prev else now
+    if hwm != prev:
+        try:
+            config.write_json(path, {"hwm": hwm.isoformat()})
+        except OSError:
+            pass
+    return hwm
+
+
 def in_maturation(base: dict, now=None) -> bool:
-    """¿Está la base dentro del periodo de maduración tras sellar? 7 días desde el sellado; si se selló inmadura,
-    hasta que madure (acotado también a 7 días para que no se quede abierto para siempre)."""
+    """¿Está la base dentro del periodo de maduración tras sellar? 7 días desde el sellado (medidos por una marca
+    de tiempo MONÓTONA, no por el reloj de pared); si se selló inmadura, hasta que madure dentro de esos 7 días."""
     meta = base.get("meta") or {}
     if not meta.get("sealed"):
         return False
@@ -531,7 +545,7 @@ def in_maturation(base: dict, now=None) -> bool:
     if sealed_at is None:
         return False
     now = now or datetime.now(timezone.utc)
-    within = (now - sealed_at) <= timedelta(days=MATURATION_DAYS)
+    within = (_maturation_hwm(now) - sealed_at) <= timedelta(days=MATURATION_DAYS)
     if meta.get("sealed_immature"):
         return within and not maturity(base)["mature"]
     return within

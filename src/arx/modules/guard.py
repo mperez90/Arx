@@ -22,6 +22,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -298,15 +299,69 @@ def _quietly(fn, default):
 
 
 # ── M3: periodo de maduración tras sellar — adopción SOLO de lo verificado ────
+# La parte delicada (4 HZ de arx-98). La adopción exige que la UNIDAD que lo arranca sea de un paquete (no
+# transitoria, no dejada a mano), con installed_only + confianza terminada y buena; mientras la confianza esté
+# pendiente se RETIENE el hallazgo (no se adopta ni se suelta). Ante cualquier duda: «no».
 _MATURE_TEMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/")
+_TRANSIENT = re.compile(r"(^|/)(run-[\w@]+\.(service|scope)|.*\.scope)$")
 
 
-def _systemd_started(exe: str) -> bool:
-    """¿Algún proceso de `exe` corre bajo una unidad de SISTEMA de systemd (no una sesión de login)?"""
+def _pkg_file_strict(path: str) -> str:
+    """«ok» | «pending» | «no»: el fichero es de un paquete cuya versión INSTALADA viene de un repositorio firmado
+    (installed_only, cierra HZ#7/#M3-3), está intacto, y su confianza (trust) ha TERMINADO y es buena. «pending»
+    si la confianza aún no ha terminado: entonces se retiene, nunca se adopta."""
+    from arx.modules import trust
+    try:
+        if not isinstance(path, str) or not path.startswith("/"):
+            return "no"
+        pkg = provenance.package_of(path)
+        if not pkg or provenance.intact(path, pkg) is not True:
+            return "no"
+        if not provenance.signed_origin(pkg, installed_only=True)[0]:
+            return "no"
+        t = trust.assess_async(pkg)
+        if t.get("state") == "pending":
+            return "pending"
+        return "ok" if (t.get("state") == "done" and t.get("trusted")) else "no"
+    except provenance.NoAnswer:
+        return "pending"  # dpkg/apt no contestaron: ni adoptar ni soltar; otro barrido
+    except Exception:  # noqa: BLE001 - ante cualquier duda, no se adopta
+        return "no"
+
+
+def _unit_files(unit: str) -> tuple[str, list[str]]:
+    """(FragmentPath, DropInPaths) de una unidad; vacío si no se puede saber."""
+    out = recon._run(["systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths", unit]) or ""
+    frag, drops = "", []
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if k == "FragmentPath":
+            frag = v.strip()
+        elif k == "DropInPaths":
+            drops = v.split()
+    return frag, drops
+
+
+def _unit_ok(unit: str) -> str:
+    """«ok»|«pending»|«no»: la unidad NO es transitoria y su fichero y TODOS sus drop-ins son de un paquete
+    firmado, intacto y de confianza."""
+    if not unit or _TRANSIENT.search(unit):
+        return "no"
+    frag, drops = _unit_files(unit)
+    if not frag or frag.startswith("/run/systemd/transient") or frag.startswith("/run/"):
+        return "no"  # transitoria o generada: no es de un paquete
+    verdicts = [_pkg_file_strict(frag)] + [_pkg_file_strict(d) for d in drops]
+    if "no" in verdicts:
+        return "no"
+    return "pending" if "pending" in verdicts else "ok"
+
+
+def _starting_unit(exe: str) -> str | None:
+    """La unidad de SISTEMA de systemd que corre un proceso con ese exe (no una sesión de login, no user@)."""
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return False
+        return None
     for d in entries:
         if not d.isdigit():
             continue
@@ -315,60 +370,60 @@ def _systemd_started(exe: str) -> bool:
                 continue
         except OSError:
             continue
-        unit = sensors._unit_of_pid(d)  # el .service del cgroup, o None (una sesión de login no tiene .service)
+        unit = sensors._unit_of_pid(d)  # el .service del cgroup, o None (una sesión no tiene .service)
         if unit and unit.endswith(".service") and not unit.startswith("user@"):
-            return True
-    return False
+            return unit
+    return None
 
 
-def _service_main_exe(unit: str) -> str | None:
-    out = recon._run(["systemctl", "show", "-p", "MainPID", "--value", unit])
-    try:
-        pid = int((out or "0").strip())
-    except ValueError:
-        return None
-    if pid <= 0:
-        return None
-    try:
-        return os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
-    except OSError:
-        return None
-
-
-def maturation_adopt(finding: dict, base: dict, verify=None, started=None, now=None) -> bool:
-    """¿Se adopta en silencio por estar la base madurando? SOLO servicios/ejecutables NUEVOS de procedencia
-    VERIFICADA (paquete de un repositorio firmado, intacto) y arrancados por systemd (no por una sesión). Nada
-    más: ni lo no verificado, ni lo de una sesión, ni rutas temporales, ni la integridad (no llega aquí). Fuera
-    del periodo, nunca. Es la parte delicada: ante cualquier duda, NO se adopta."""
-    verify = verify or provenance.verify_file
-    started = started or _systemd_started
+def maturation_decision(finding: dict, base: dict, strict=None, unit_ok=None, starting_unit=None, now=None) -> str:
+    """«ok» (adoptar) | «pending» (retener) | «no» (alertar). SOLO servicios/ejecutables NUEVOS cuya UNIDAD es de
+    un paquete firmado/intacto/de confianza y NO transitoria, y (ejecutables) cuyo binario cumple lo mismo. Nada
+    de sesiones, rutas temporales, unidades transitorias, `.deb` locales ni integridad. Fuera del periodo: «no»."""
+    strict = strict or _pkg_file_strict
+    unit_ok = unit_ok or _unit_ok
+    starting_unit = starting_unit or _starting_unit
     kind = finding.get("kind")
     if kind not in ("services", "executables"):
-        return False
+        return "no"
     if not baseline.in_maturation(base, now):
-        return False
-    if kind == "executables":
-        exe = finding.get("item") or (finding.get("target") or {}).get("exe")
-        if not (isinstance(exe, str) and exe.startswith("/")) or exe.startswith(_MATURE_TEMP):
-            return False
-        return bool(verify(exe).get("verified")) and bool(started(exe))
-    exe = _service_main_exe(str(finding.get("item") or ""))  # servicios: su MainPID; systemd-started es inherente
-    return bool(exe and not exe.startswith(_MATURE_TEMP) and verify(exe).get("verified"))
+        return "no"
+    if kind == "services":
+        return unit_ok(str(finding.get("item") or ""))  # la unidad del paquete vale por su ExecStart
+    exe = finding.get("item") or (finding.get("target") or {}).get("exe")
+    if not (isinstance(exe, str) and exe.startswith("/")) or exe.startswith(_MATURE_TEMP):
+        return "no"
+    unit = starting_unit(exe)
+    if not unit:
+        return "no"  # no lo arranca ninguna unidad de sistema (sesión, suelto): alerta
+    u = unit_ok(unit)
+    if u != "ok":
+        return u  # unidad transitoria/no-paquete → no; confianza pendiente → pending
+    return strict(exe)  # el binario también: paquete firmado, intacto, de confianza
 
 
 def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
-    """Adopta en silencio (info, para el resumen diario) lo que pasa la puerta; deja pasar todo lo demás."""
+    """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
+    pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
     kept = []
     for f in findings:
-        adopt = False
         try:
-            adopt = maturation_adopt(f, base) and bool(baseline.accept(f.get("set") or f.get("kind"), f.get("item")))
-        except Exception:  # la adopción es un extra: su fallo JAMÁS convierte un hallazgo en no-hallazgo
-            adopt = False
-        if adopt:
-            response.record({"kind": "adopted_while_maturing", "sev": "info",
-                             "detail": tr("new {kind} adopted while the baseline matures: {item}",
-                                          kind=f.get("kind"), item=f.get("item"))})
+            d = maturation_decision(f, base)
+        except Exception:  # noqa: BLE001
+            d = "no"
+        if d == "ok":
+            try:
+                if baseline.accept(f.get("set") or f.get("kind"), f.get("item")):
+                    response.record({"kind": "adopted_while_maturing", "sev": "info",
+                                     "detail": tr("new {kind} adopted while the baseline matures: {item}",
+                                                  kind=f.get("kind"), item=f.get("item"))})
+                    continue
+            except Exception:  # noqa: BLE001 - si no se puede adoptar, se alerta (nunca se pierde)
+                pass
+            kept.append(f)
+        elif d == "pending":
+            f["postponed"] = True  # confianza sin terminar: se retiene (como _ready), ni adoptar ni soltar
+            kept.append(f)
         else:
             kept.append(f)
     return kept

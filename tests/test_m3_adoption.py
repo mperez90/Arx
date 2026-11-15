@@ -1,15 +1,17 @@
-"""Pista Q · M3 parte 3 — adopción durante la maduración: SOLO lo verificado (la parte delicada).
+"""Pista Q · M3 parte 3 — adopción durante la maduración: SOLO lo verificado (reescrita tras los 4 HZ de arx-98).
 
-Un servicio/ejecutable NUEVO de procedencia VERIFICADA y arrancado por systemd se adopta en silencio mientras la
-base madura (≤7 días tras sellar). Todo lo demás alerta. Spec: §3. arx-98 revisa adversarialmente.
+La puerta exige que la UNIDAD que lo arranca sea de un paquete (installed_only + intacto + confianza TERMINADA y
+buena, NO transitoria, NO dejada a mano); mientras la confianza esté pendiente se RETIENE el hallazgo. El reloj
+de pared no reabre la ventana. Spec §3; HZ#M3-1..4.
 """
 import os
 
 os.environ["ARX_LANG"] = "es"
 
 import sys
+import tempfile
 import unittest
-import unittest.mock
+import unittest.mock as mock
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -19,9 +21,19 @@ from arx.modules import baseline, guard  # noqa: E402
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 
 
+def _state_dir():
+    d = tempfile.mkdtemp()
+    os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
+    os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+    os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
+    os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+    import importlib
+    from arx import config
+    importlib.reload(config)
+
+
 def _sealed_base(days_ago=1, immature=False, mature_log=True):
     sealed_at = (NOW - timedelta(days=days_ago)).isoformat(timespec="seconds")
-    # 30 muestras ASCENDENTES en las 30 h previas al sellado (cubren las 4 franjas, >24 h, estables)
     log = [{"at": (NOW - timedelta(days=days_ago) - timedelta(hours=29 - h)).isoformat(), "new": 0}
            for h in range(30)]
     return {"meta": {"sealed": True, "sealed_at": sealed_at, "sealed_immature": immature,
@@ -29,102 +41,166 @@ def _sealed_base(days_ago=1, immature=False, mature_log=True):
             "sets": {"services": {}, "executables": {}}}
 
 
-def _verified(_path):
-    return {"verified": True, "package": "packagekit", "reason": "ok"}
+class MaturationDecision(unittest.TestCase):
+    """La decisión ok/pending/no con la unidad y el binario inyectados (deterministas)."""
 
+    def setUp(self):
+        _state_dir()
 
-def _unverified(_path):
-    return {"verified": False, "reason": "it does not belong to any package"}
+    def _d(self, finding, base=None, unit_ok=lambda u: "ok", strict=lambda p: "ok",
+           starting_unit=lambda e: "pkg.service", now=NOW):
+        return guard.maturation_decision(finding, base or _sealed_base(), strict=strict, unit_ok=unit_ok,
+                                         starting_unit=starting_unit, now=now)
 
+    # ── servicios (HZ#M3-1) ──
+    def test_service_from_a_package_unit_is_adopted(self):
+        self.assertEqual(self._d({"kind": "services", "set": "services", "item": "polkit.service"},
+                                 unit_ok=lambda u: "ok"), "ok")
 
-class AdoptsOnlyTheVerified(unittest.TestCase):
+    def test_service_with_a_transient_or_nonpackage_unit_is_not_adopted(self):
+        f = {"kind": "services", "set": "services", "item": "run-r123.service"}
+        self.assertEqual(self._d(f, unit_ok=lambda u: "no"), "no")
 
-    def _decide(self, finding, base=None, verify=_verified, started=lambda e: True, now=NOW):
-        return guard.maturation_adopt(finding, base or _sealed_base(), verify=verify, started=started, now=now)
+    # ── ejecutables (HZ#M3-2) ──
+    def test_executable_under_a_package_unit_with_package_binary_is_adopted(self):
+        f = {"kind": "executables", "set": "executables", "item": "/usr/lib/pk/packagekitd"}
+        self.assertEqual(self._d(f, unit_ok=lambda u: "ok", strict=lambda p: "ok"), "ok")
 
-    # ── lo que SÍ se adopta ──
-    def test_verified_executable_started_by_systemd_is_adopted(self):
-        f = {"kind": "executables", "set": "executables", "item": "/usr/lib/packagekit/packagekitd"}
-        self.assertTrue(self._decide(f))
+    def test_executable_under_a_transient_unit_is_not_adopted(self):
+        # «apt install socat; systemd-run socat …»: binario de paquete, pero unidad transitoria
+        f = {"kind": "executables", "set": "executables", "item": "/usr/bin/socat"}
+        self.assertEqual(self._d(f, unit_ok=lambda u: "no", starting_unit=lambda e: "run-r9.service"), "no")
 
-    def test_verified_service_is_adopted(self):
-        f = {"kind": "services", "set": "services", "item": "polkit.service"}
-        # servicio: se resuelve su MainPID→exe; aquí inyectamos verify, y _service_main_exe devuelve algo real-ish
-        with unittest.mock.patch.object(guard, "_service_main_exe", lambda u: "/usr/lib/polkit-1/polkitd"):
-            self.assertTrue(guard.maturation_adopt(f, _sealed_base(), verify=_verified, now=NOW))
-
-    # ── lo que NO se adopta (alerta) ──
-    def test_unverified_is_not_adopted(self):
-        f = {"kind": "executables", "set": "executables", "item": "/usr/bin/weird"}
-        self.assertFalse(self._decide(f, verify=_unverified))
-
-    def test_an_executable_from_a_login_session_is_not_adopted(self):
+    def test_executable_not_started_by_any_system_unit_is_not_adopted(self):
         f = {"kind": "executables", "set": "executables", "item": "/usr/bin/python3"}
-        self.assertFalse(self._decide(f, started=lambda e: False))  # no corre bajo un .service de sistema
+        self.assertEqual(self._d(f, starting_unit=lambda e: None), "no")
 
-    def test_a_temp_path_binary_is_not_adopted(self):
+    def test_executable_whose_binary_is_not_from_a_package_is_not_adopted(self):
+        f = {"kind": "executables", "set": "executables", "item": "/opt/x/bin"}
+        self.assertEqual(self._d(f, unit_ok=lambda u: "ok", strict=lambda p: "no"), "no")
+
+    # ── confianza pendiente (HZ#M3-3): se retiene ──
+    def test_pending_trust_on_the_unit_is_retained_not_adopted(self):
+        f = {"kind": "services", "set": "services", "item": "x.service"}
+        self.assertEqual(self._d(f, unit_ok=lambda u: "pending"), "pending")
+
+    def test_pending_trust_on_the_binary_is_retained(self):
+        f = {"kind": "executables", "set": "executables", "item": "/usr/bin/x"}
+        self.assertEqual(self._d(f, unit_ok=lambda u: "ok", strict=lambda p: "pending"), "pending")
+
+    # ── nunca ──
+    def test_temp_paths_integrity_sessions_are_never_adopted(self):
         for p in ("/tmp/x", "/dev/shm/y", "/var/tmp/z", "/run/user/1000/a"):
-            f = {"kind": "executables", "set": "executables", "item": p}
-            self.assertFalse(self._decide(f), p)
-
-    def test_a_relative_or_nonpath_item_is_not_adopted(self):
-        self.assertFalse(self._decide({"kind": "executables", "set": "executables", "item": "bash"}))
-        self.assertFalse(self._decide({"kind": "executables", "set": "executables", "item": None}))
-
-    def test_integrity_and_login_are_never_adopted(self):
+            self.assertEqual(self._d({"kind": "executables", "set": "executables", "item": p}), "no", p)
         for kind in ("integrity", "login_users", "listen_ports", "unexpected_exec"):
-            self.assertFalse(self._decide({"kind": kind, "set": kind, "item": "/usr/bin/x"}))
+            self.assertEqual(self._d({"kind": kind, "item": "/usr/bin/x"}), "no", kind)
 
-    def test_outside_the_maturation_period_nothing_is_adopted(self):
-        old = _sealed_base(days_ago=8)  # 8 días > 7
-        f = {"kind": "executables", "set": "executables", "item": "/usr/lib/packagekit/packagekitd"}
-        self.assertFalse(self._decide(f, base=old))
+    def test_outside_the_period_nothing_is_adopted(self):
+        self.assertEqual(self._d({"kind": "services", "item": "polkit.service"},
+                                 base=_sealed_base(days_ago=8)), "no")
 
-    def test_an_unsealed_base_is_not_in_maturation(self):
-        self.assertFalse(baseline.in_maturation({"meta": {"sealed": False}}, now=NOW))
+
+class StrictVerificationClosesHZ3(unittest.TestCase):
+    """_pkg_file_strict: installed_only + intacto + confianza terminada; .deb local = no; pendiente = pending."""
+
+    def setUp(self):
+        _state_dir()
+
+    def test_local_deb_named_as_repo_is_not_ok(self):
+        with mock.patch("arx.modules.provenance.package_of", return_value="nginx"), \
+             mock.patch("arx.modules.provenance.intact", return_value=True), \
+             mock.patch("arx.modules.provenance.signed_origin",
+                        side_effect=lambda pkg, installed_only=False: (not installed_only, "x")):
+            self.assertEqual(guard._pkg_file_strict("/usr/sbin/nginx"), "no")  # installed_only=True → no firmado
+
+    def test_signed_intact_but_pending_trust_is_pending(self):
+        with mock.patch("arx.modules.provenance.package_of", return_value="nginx"), \
+             mock.patch("arx.modules.provenance.intact", return_value=True), \
+             mock.patch("arx.modules.provenance.signed_origin", return_value=(True, "repo")), \
+             mock.patch("arx.modules.trust.assess_async", return_value={"state": "pending"}):
+            self.assertEqual(guard._pkg_file_strict("/usr/sbin/nginx"), "pending")
+
+    def test_signed_intact_and_trusted_is_ok(self):
+        with mock.patch("arx.modules.provenance.package_of", return_value="nginx"), \
+             mock.patch("arx.modules.provenance.intact", return_value=True), \
+             mock.patch("arx.modules.provenance.signed_origin", return_value=(True, "repo")), \
+             mock.patch("arx.modules.trust.assess_async", return_value={"state": "done", "trusted": True}):
+            self.assertEqual(guard._pkg_file_strict("/usr/sbin/nginx"), "ok")
+
+    def test_not_a_package_is_no(self):
+        with mock.patch("arx.modules.provenance.package_of", return_value=None):
+            self.assertEqual(guard._pkg_file_strict("/opt/x"), "no")
+
+
+class UnitOkRejectsTransientAndNonPackage(unittest.TestCase):
+
+    def setUp(self):
+        _state_dir()
+
+    def test_transient_unit_name_is_no(self):
+        self.assertEqual(guard._unit_ok("run-r123.service"), "no")
+        self.assertEqual(guard._unit_ok("foo.scope"), "no")
+
+    def test_fragmentpath_under_run_is_no(self):
+        with mock.patch.object(guard, "_unit_files", return_value=("/run/systemd/transient/x.service", [])):
+            self.assertEqual(guard._unit_ok("x.service"), "no")
+
+    def test_all_files_must_be_ok(self):
+        with mock.patch.object(guard, "_unit_files",
+                               return_value=("/lib/systemd/system/x.service", ["/etc/systemd/system/x.service.d/e.conf"])), \
+             mock.patch.object(guard, "_pkg_file_strict", side_effect=["ok", "no"]):  # el drop-in no es de paquete
+            self.assertEqual(guard._unit_ok("x.service"), "no")
+
+
+class MonotonicWindow(unittest.TestCase):
+    """HZ#M3-4: retrasar el reloj no reabre ni alarga la ventana."""
+
+    def setUp(self):
+        _state_dir()
+
+    def test_rewinding_the_clock_does_not_reopen_the_window(self):
+        base = _sealed_base(days_ago=1)
+        # primero el reloj avanza más allá de los 7 días: la ventana se cierra para siempre
+        self.assertFalse(baseline.in_maturation(base, now=NOW + timedelta(days=10)))
+        # ahora el atacante retrasa el reloj a dentro de la ventana: no debe reabrirse
+        self.assertFalse(baseline.in_maturation(base, now=NOW + timedelta(hours=1)))
+
+    def test_within_window_is_true(self):
+        self.assertTrue(baseline.in_maturation(_sealed_base(days_ago=3), now=NOW))
 
 
 class MaturationPeriod(unittest.TestCase):
 
-    def test_seven_day_window_from_sealing(self):
-        self.assertTrue(baseline.in_maturation(_sealed_base(days_ago=6), now=NOW))
-        self.assertFalse(baseline.in_maturation(_sealed_base(days_ago=8), now=NOW))
+    def setUp(self):
+        _state_dir()
 
-    def test_sealed_immature_stays_until_mature(self):
-        imm = _sealed_base(days_ago=2, immature=True, mature_log=False)  # inmadura, sin log maduro
-        self.assertTrue(baseline.in_maturation(imm, now=NOW))
-        # una vez madura (log maduro), ya no cuenta como periodo por inmadurez
-        imm_mature = _sealed_base(days_ago=2, immature=True, mature_log=True)
-        self.assertFalse(baseline.in_maturation(imm_mature, now=NOW))
+    def test_sealed_immature_stays_until_mature_within_7_days(self):
+        self.assertTrue(baseline.in_maturation(_sealed_base(days_ago=2, immature=True, mature_log=False), now=NOW))
+        self.assertFalse(baseline.in_maturation(_sealed_base(days_ago=2, immature=True, mature_log=True), now=NOW))
+
+    def test_unsealed_is_not_in_maturation(self):
+        self.assertFalse(baseline.in_maturation({"meta": {"sealed": False}}, now=NOW))
 
 
-class SweepStepAdoptsAndRecords(unittest.TestCase):
-    """El paso del barrido: lo verificado se adopta (no sale como hallazgo), lo demás pasa."""
+class SweepStep(unittest.TestCase):
 
     def setUp(self):
-        import tempfile
-        d = tempfile.mkdtemp()
-        os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
-        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
-        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
-        import importlib
-        from arx import config
-        importlib.reload(config)
+        _state_dir()
 
-    def test_the_verified_one_is_dropped_the_rest_kept(self):
+    def test_ok_adopted_pending_retained_no_kept(self):
         base = _sealed_base()
-        good = {"kind": "executables", "set": "executables", "item": "/usr/lib/pk/d", "sev": "low"}
-        bad = {"kind": "executables", "set": "executables", "item": "/usr/bin/evil", "sev": "high"}
-        session = {"kind": "login_users", "set": "login_users", "item": "root@1.2.3.4", "sev": "high"}
-        with unittest.mock.patch.object(guard, "maturation_adopt", side_effect=lambda f, b, **k: f is good), \
-             unittest.mock.patch.object(guard.baseline, "accept", return_value=True):
-            kept = guard._maturation_step([good, bad, session], base)
-        self.assertNotIn(good, kept)
-        self.assertIn(bad, kept)
-        self.assertIn(session, kept)
+        a = {"kind": "executables", "set": "executables", "item": "/usr/lib/ok", "sev": "low"}
+        b = {"kind": "executables", "set": "executables", "item": "/usr/lib/pend", "sev": "low"}
+        c = {"kind": "login_users", "set": "login_users", "item": "root@1.2.3.4", "sev": "high"}
+        dec = {id(a): "ok", id(b): "pending", id(c): "no"}
+        with mock.patch.object(guard, "maturation_decision", side_effect=lambda f, bse, **k: dec[id(f)]), \
+             mock.patch.object(guard.baseline, "accept", return_value=True):
+            kept = guard._maturation_step([a, b, c], base)
+        self.assertNotIn(a, kept)              # adoptado
+        self.assertIn(b, kept)                 # retenido
+        self.assertTrue(b.get("postponed"))    # marcado para volver
+        self.assertIn(c, kept)                 # alerta
 
 
 if __name__ == "__main__":
-    import unittest.mock  # noqa: F401
     unittest.main()
