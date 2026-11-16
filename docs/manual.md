@@ -691,6 +691,22 @@ The target is fewer than 0.1 high false positives per host per day. An alert cou
 positive only when you mark it (`arx accept`, `arx unlock`). What nobody reviewed is shown as
 "unreviewed".
 
+### 10.7 `arx doctor`: is Arx really protecting this server?
+
+```bash
+sudo arx doctor                # one line per check: ✓ ok, ⚠ warning, ✗ failure, and the fix as one command
+sudo arx doctor --json         # the same for machines
+sudo arx doctor --model        # also asks the model for a real verdict (spends 1 of the daily budget)
+sudo arx doctor --send-test    # also sends a test message to every alert channel
+sudo arx doctor --network      # also checks that the improvement collector is reachable
+```
+
+It only reads: it changes nothing, except what `--model` and `--send-test` do on purpose. It checks the version, the
+24/7 service and the age of its last sweep, the process and sensitive-file watchers, auditd and its rules, the
+isolation of helpers, the baseline, that Arx itself was not changed, the model, the alert channels, the improvement
+program and the host (clock, disk, nftables, cgroup v2). Exit code: 0 everything ok, 1 warnings, 2 failures, so it can
+run from cron or a monitor. A check that cannot run is reported as a warning, never as ok.
+
 ---
 
 ## 11. The improvement program
@@ -876,6 +892,7 @@ tree, behavior watching does not work. LXC containers work like a machine.
 | `arx vaccines` | `list`, `update`, `remove <id>` | signed vaccines |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (word) |
 | `arx metrics` | `--days <n>`, `--json` | noise on this host |
+| `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
 | `arx license` | `activate <KEY>`, `status`, `deactivate` | license |

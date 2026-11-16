@@ -1,0 +1,568 @@
+"""Arx · doctor: ¿está protegiendo de verdad este servidor? (M6, v0.0.9.1)
+
+Una orden, solo lectura (salvo las opciones explícitas `--model` y `--send-test`), rápida (< 5 s sin red): una línea por
+comprobación con ✓ / ⚠ / ✗, lo que se vio y, si no es ✓, el arreglo en una orden. Código de salida 0 todo ✓, 1 hay ⚠,
+2 hay ✗: apto para monitorización y cron.
+
+Cada comprobación es independiente y NUNCA tumba a las demás: si una falla al ejecutarse, sale como ⚠ «no se pudo
+comprobar», no como un ✓ y no como un traceback. Lo que doctor no pudo ver no se da por bueno.
+"""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from arx import __version__, config
+from arx.i18n import tr
+
+OK, WARN, FAIL = "ok", "warn", "fail"
+SYMBOL = {OK: "✓", WARN: "⚠", FAIL: "✗"}
+COLOR = {OK: "32", WARN: "33", FAIL: "31;1"}
+SWEEP_STALE_S = 300          # un guardián cuyo último barrido es más viejo está colgado o parado
+MIN_FREE_BYTES = 50 * 1024 * 1024
+AUDIT_LAG_BYTES = 8 * 1024 * 1024   # lo que el lector de auditd puede ir por detrás sin que sea un problema
+SLICE = "arx-maintenance.slice"
+REVIVE_TIMER = "/etc/systemd/system/arx-revive.timer"
+CGROUP2_MARK = "/sys/fs/cgroup/cgroup.controllers"
+AUDIT_KEYS = ("arx_ident", "arx_denied", "arx_cfg")   # arx_canary solo si hay señuelos plantados
+
+
+# ── costuras (las pruebas las sustituyen) ────────────────────────────────────
+def _run(argv: list[str], timeout: float = 8) -> tuple[int, str] | None:
+    """(código, salida) de una orden del sistema, en inglés y sin shell. None si no se pudo ejecutar."""
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, errors="replace",
+                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.returncode, r.stdout or ""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _uptime_s() -> float | None:
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _check(id_: str, status: str, detail: str, fix: str = "") -> dict:
+    return {"id": id_, "status": status, "detail": detail, "fix": fix if status != OK else ""}
+
+
+def _human_age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return tr("{n} s", n=seconds)
+    if seconds < 3600:
+        return tr("{n} min", n=round(seconds / 60))
+    if seconds < 172800:
+        return tr("{n} h", n=round(seconds / 3600))
+    return tr("{n} d", n=round(seconds / 86400))
+
+
+def _show(unit: str, *props: str) -> dict | None:
+    """`systemctl show` como diccionario; None si no se pudo preguntar."""
+    argv = ["systemctl", "show", unit] + [x for p in props for x in ("-p", p)]
+    out = _run(argv)
+    if out is None or out[0] != 0:
+        return None
+    return {k: v for k, _, v in (line.partition("=") for line in out[1].splitlines())}
+
+
+def _systemd() -> bool:
+    from arx.modules import service
+    return service._systemd_available()
+
+
+def _worst(*statuses: str) -> str:
+    return FAIL if FAIL in statuses else WARN if WARN in statuses else OK
+
+
+# ── 1. version ───────────────────────────────────────────────────────────────
+def check_version(c: dict) -> dict:
+    from arx.modules import service
+    major, minor, micro = tuple(sys.version_info[:3])
+    form = tr("package (deb)") if service._runs_from_package() else (
+        tr("zipapp (pyz)") if str(sys.argv[0]).endswith(".pyz") else tr("source code"))
+    detail = tr("Arx {v} · {form} · Python {py}", v=__version__, form=form, py=f"{major}.{minor}.{micro}")
+    if (major, minor) < (3, 10):
+        return _check("version", WARN, detail + tr(" · Python older than 3.10 is not supported"),
+                      tr("install Python 3.10 or newer"))
+    return _check("version", OK, detail)
+
+
+# ── 2. service ───────────────────────────────────────────────────────────────
+def check_service(c: dict) -> dict:
+    from arx.modules import guard
+    if not _systemd():
+        return _check("service", WARN, tr("systemd is not available here: the 24/7 service cannot be checked"),
+                      tr("run it under a supervisor, or on a systemd host:  arx service install"))
+    state = _show("arx", "ActiveState", "SubState", "NRestarts", "ActiveEnterTimestampMonotonic")
+    if state is None:
+        return _check("service", WARN, tr("could not ask systemd about arx.service"), "systemctl status arx")
+    active = state.get("ActiveState", "")
+    seen = guard.mode_seen()
+    mode = tr("protect (--enforce)") if seen else tr("observe") if seen is False else tr("has not run yet")
+    if active != "active":
+        return _check("service", FAIL, tr("arx.service is {state} · {mode}", state=active or tr("unknown"), mode=mode),
+                      tr("sudo systemctl start arx  ·  if it does not stay up:  journalctl -u arx -n 50"))
+    parts = [tr("active"), mode]
+    up = _uptime_s()
+    try:
+        started = int(state.get("ActiveEnterTimestampMonotonic", "0")) / 1e6
+    except ValueError:
+        started = 0
+    if up is not None and started:
+        parts.append(tr("up {age}", age=_human_age(up - started)))
+    restarts = int(state["NRestarts"]) if str(state.get("NRestarts", "")).isdigit() else 0
+    last = _parse_iso(guard.watch_status().get("at"))
+    status = OK
+    fix = ""
+    if last is None:
+        status, fix = WARN, tr("wait one sweep (30 s) and run doctor again; if it persists: journalctl -u arx -n 50")
+        parts.append(tr("the guard has not reported a sweep yet"))
+    else:
+        age = (c["now"] - last).total_seconds()
+        parts.append(tr("last sweep {age} ago", age=_human_age(age)))
+        if age > SWEEP_STALE_S:
+            status, fix = FAIL, tr("the guard is stuck:  sudo systemctl restart arx  ·  journalctl -u arx -n 50")
+    if restarts > 0:
+        parts.append(tr("{n} automatic restart(s)", n=restarts))
+        if status == OK:
+            status, fix = WARN, tr("find out why it restarted:  journalctl -u arx | grep -i -E 'error|killed|oom'")
+    return _check("service", status, " · ".join(parts), fix)
+
+
+def _parse_iso(text) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+# ── 3 y 4. exec_watch, file_watch ────────────────────────────────────────────
+_MODE_STATUS = {"full": OK, "netlink": OK, "partial": WARN, "degraded": WARN, "scan": WARN,
+                "unavailable": FAIL, "off": FAIL}
+
+
+def _watch_status(mode) -> str:
+    return _MODE_STATUS.get(str(mode), WARN)
+
+
+def check_exec_watch(c: dict) -> dict:
+    from arx.modules import guard
+    process = (guard.watch_status().get("process") or {})
+    if not process:
+        return _check("exec_watch", WARN, tr("the guard has not reported its process watch yet"),
+                      tr("wait one sweep and run doctor again; if the service is not running:  sudo systemctl start arx"))
+    capture = process.get("capture") or {}
+    mode, cap = process.get("mode"), capture.get("mode")
+    status = _worst(_watch_status(mode), _watch_status(cap))
+    detail = tr("exec watch: {mode} · identity capture: {cap} · {n} captured, {d} dropped, {o} overflow(s)",
+                mode=mode or tr("unknown"), cap=cap or tr("unknown"), n=capture.get("captured", 0),
+                d=capture.get("dropped", 0), o=capture.get("overflow", 0))
+    if process.get("lost"):
+        detail += tr(" · {n} lost event(s)", n=process["lost"])
+        status = _worst(status, WARN)
+    fix = ""
+    if status == FAIL:
+        fix = tr("the kernel connector or fanotify is not available here (a container or a locked-down kernel?): "
+                 "run Arx on the host, as root")
+    elif status == WARN:
+        fix = tr("partial coverage: see which marks failed with  journalctl -u arx | grep -i fanotify")
+    return _check("exec_watch", status, detail, fix)
+
+
+def check_file_watch(c: dict) -> dict:
+    from arx.modules import guard
+    files = (guard.watch_status().get("sensitive_files") or {})
+    if not files:
+        return _check("file_watch", WARN, tr("the guard has not reported its sensitive-file watch yet"),
+                      tr("wait one sweep and run doctor again"))
+    mode = files.get("mode")
+    status = _watch_status(mode)
+    detail = tr("sensitive files: {mode}", mode=mode or tr("unknown"))
+    failed = files.get("failed") or []
+    if failed:
+        detail += tr(" · {n} mark(s) failed", n=len(failed))
+        status = _worst(status, WARN)
+    fix = "" if status == OK else tr("fanotify could not watch everything: run Arx as root on the host, not in a container")
+    return _check("file_watch", status, detail, fix)
+
+
+# ── 5. auditd ────────────────────────────────────────────────────────────────
+def check_auditd(c: dict) -> dict:
+    from arx.modules import canaries, sensors
+    if not shutil.which("auditctl"):
+        return _check("auditd", FAIL, tr("auditd is not installed: identity files, canaries and denied reads are not seen"),
+                      "sudo apt-get install auditd")
+    if _systemd():
+        out = _run(["systemctl", "is-active", "auditd"])
+        if out is None or out[1].strip() != "active":
+            return _check("auditd", FAIL, tr("auditd is not running: identity files, canaries, denied reads and authorship "
+                                             "are lost"), "sudo systemctl enable --now auditd")
+    if not _is_root():
+        return _check("auditd", WARN, tr("auditd is running; its rules cannot be read without root"),
+                      tr("run doctor with sudo"))
+    rules = _run(["auditctl", "-l"])
+    if rules is None or rules[0] != 0:
+        return _check("auditd", WARN, tr("could not read the audit rules"), "sudo auditctl -l")
+    wanted = list(AUDIT_KEYS)
+    if canaries._load().get("canaries"):
+        wanted.append("arx_canary")
+    missing = [k for k in wanted if f"key={k}" not in rules[1] and f"-k {k}" not in rules[1]]
+    if missing:
+        return _check("auditd", FAIL, tr("auditd is running but Arx's rules are not loaded: {keys}", keys=", ".join(missing)),
+                      tr("the guard installs them when it starts:  sudo systemctl restart arx"))
+    log = sensors._audit_log_path()
+    if not os.access(log, os.R_OK):
+        return _check("auditd", FAIL, tr("the audit log {log} cannot be read", log=log),
+                      tr("check its permissions and that auditd writes there:  sudo ls -l {log}", log=log))
+    lag = _audit_lag(log)
+    if lag is not None and lag > AUDIT_LAG_BYTES:
+        return _check("auditd", WARN, tr("auditd rules loaded; the reader is {mb} MiB behind the log", mb=lag // (1 << 20)),
+                      tr("the guard may be stalled:  sudo systemctl restart arx"))
+    return _check("auditd", OK, tr("auditd running · rules loaded ({keys}) · log readable", keys=", ".join(wanted)))
+
+
+def _audit_lag(log: str) -> int | None:
+    try:
+        saved = json.loads((config.state_dir() / "audit-tail.json").read_text())
+        size = os.stat(log)
+        if (int(saved["dev"]), int(saved["ino"])) != (size.st_dev, size.st_ino):
+            return None  # rotado: lo lee el lector en su siguiente vuelta
+        return max(0, size.st_size - int(saved["off"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+# ── 6. maintenance ───────────────────────────────────────────────────────────
+def check_maintenance(c: dict) -> dict:
+    if not _systemd():
+        return _check("maintenance", WARN, tr("without systemd, Arx's helpers cannot be isolated from the memory limit"),
+                      tr("run Arx on a systemd host"))
+    state = _show(SLICE, "LoadState")
+    if state is None or state.get("LoadState") != "loaded":
+        return _check("maintenance", FAIL, tr("the isolation slice {slice} is missing: a heavy dpkg query could take the "
+                                              "guard down (out of memory)", slice=SLICE),
+                      "sudo arx service refresh-maintenance")
+    probe = _run(["systemd-run", "--system", "--scope", "--quiet", "--collect", f"--slice={SLICE}", "--", "true"],
+                 timeout=10)
+    if probe is None or probe[0] != 0:
+        return _check("maintenance", FAIL, tr("{slice} exists but a test scope cannot be created in it", slice=SLICE),
+                      tr("sudo arx service refresh-maintenance  ·  journalctl -u arx -n 30"))
+    return _check("maintenance", OK, tr("{slice} present · a test scope was created and collected", slice=SLICE))
+
+
+# ── 7. baseline ──────────────────────────────────────────────────────────────
+def check_baseline(c: dict) -> dict:
+    from arx.modules import baseline, response
+    base = baseline.load()
+    if not base:
+        return _check("baseline", FAIL, tr("there is no baseline: Arx does not know what is normal here"),
+                      tr("sudo arx learn  (a few times, over days)  then  sudo arx learn --seal"))
+    meta = base.get("meta") or {}
+    if not meta.get("sealed"):
+        return _check("baseline", FAIL, tr("the baseline is not sealed ({n} samples): nothing is being compared yet",
+                                           n=meta.get("samples", 0)), "sudo arx learn --seal")
+    parts = [tr("sealed · {n} samples", n=meta.get("samples", 0))]
+    status, fix = OK, ""
+    watched = len(base.get("integrity_files") or {})
+    parts.append(tr("{n} integrity file(s) watched", n=watched))
+    vault = config.state_dir() / "vault" / "manifest.json"
+    backed = len(config.read_json(vault, {}) or {}) if vault.exists() else 0
+    if watched and backed < watched // 2:
+        parts.append(tr("only {n} have a known-good copy in the vault", n=backed))
+        status, fix = WARN, tr("sudo arx learn --seal  (it backs the files up again)")
+    pending = meta.get("integrity_pending") or []
+    waiting = [f for f in response.load_findings().values() if f.get("set")]
+    if pending:
+        parts.append(tr("{n} group(s) waiting for your decision after the migration: {names}", n=len(pending),
+                        names=", ".join(pending[:4])))
+        status, fix = WARN, tr("review them:  arx accept   (nothing is accepted on its own)")
+    elif waiting:
+        parts.append(tr("{n} finding(s) you can accept as normal", n=len(waiting)))
+    updated = _parse_iso(meta.get("updated"))
+    if updated:
+        parts.append(tr("updated {age} ago", age=_human_age((c["now"] - updated).total_seconds())))
+    return _check("baseline", status, " · ".join(parts), fix)
+
+
+# ── 8. self ──────────────────────────────────────────────────────────────────
+def check_self(c: dict) -> dict:
+    from arx.modules import service
+    findings = service.self_check()
+    tamper = [f for f in findings if f.get("kind") == "self_tamper"]
+    if tamper:
+        return _check("self", FAIL, tr("Arx itself was changed: {what}", what=tamper[0].get("detail", "")),
+                      tr("reinstall it from a source you trust (apt install --reinstall ./arx_all.deb) and look at what "
+                         "changed it:  arx forensics"))
+    unavailable = [f for f in findings if f.get("kind") == "self_check_unavailable"]
+    if unavailable:
+        return _check("self", WARN, unavailable[0].get("detail", tr("the integrity check could not run")),
+                      "sudo arx service refresh-maintenance")
+    if not config.read_json(config.state_dir() / "self.json", {}):
+        return _check("self", WARN, tr("Arx's units are not sealed: nothing is checking that Arx itself was not changed"),
+                      "sudo arx service install")
+    parts = [tr("units sealed and intact")]
+    parts.append(tr("files match their package") if service._runs_from_package()
+                 else tr("file check skipped: this is not the packaged copy"))
+    if _systemd() and os.path.exists(REVIVE_TIMER):
+        out = _run(["systemctl", "is-active", "arx-revive.timer"])
+        if out is None or out[1].strip() != "active":
+            return _check("self", WARN, tr("the revive timer is not active: if the guard dies, nothing brings it back"),
+                          "sudo arx service install")
+        parts.append(tr("revive timer active"))
+    return _check("self", OK, " · ".join(parts))
+
+
+# ── 9. model ─────────────────────────────────────────────────────────────────
+def check_model(c: dict) -> dict:
+    from arx.modules import guard, metrics
+    cfg = c["cfg"]
+    providers = list(cfg.get("fallback_order") or cfg.get("providers") or [])
+    if not providers:
+        return _check("model", WARN, tr("no model configured: Arx works without one (it only loses the second opinion "
+                                        "on new logins)"), tr("optional:  sudo arx setup"))
+    keyless = [p for p in providers if p != "local" and not config.get_api_key(p)]
+    total = int(cfg.get("llm_daily_budget", guard.LLM_DAILY_BUDGET))
+    parts = [tr("providers: {names}", names=", ".join(providers)),
+             tr("budget used today: {used}/{total}", used=total - guard._budget_left(cfg), total=total)]
+    status, fix = OK, ""
+    if keyless:
+        parts.append(tr("no key for {names}", names=", ".join(keyless)))
+        status, fix = WARN, tr("sudo arx setup  (step: model keys)")
+    m = metrics.compute(7)
+    if m["model_verdicts_asked"]:
+        rate = m["model_verdict_valid_rate"]
+        parts.append(tr("valid verdicts, last 7 days: {valid}/{asked}", valid=m["model_verdicts_valid"],
+                        asked=m["model_verdicts_asked"]))
+        if rate is not None and rate < 1:
+            status = _worst(status, WARN)
+            fix = fix or tr("some verdicts did not come back valid: try  arx doctor --model  and check the provider")
+    if c["opts"].get("model"):
+        result = _live_verdict(cfg)
+        parts.append(result["detail"])
+        status = _worst(status, result["status"])
+        fix = result["fix"] or fix
+    return _check("model", status, " · ".join(parts), fix)
+
+
+def _live_verdict(cfg: dict) -> dict:
+    """Una consulta real de veredicto estructurado (gasta una del presupuesto diario)."""
+    from arx import engine
+    from arx.modules import guard
+    asked = "doctor-test"
+    messages = [{"role": "user", "content": 'This is a connectivity test. Reply with the JSON object {"verdicts": '
+                 f'[{{"id": "{asked}", "verdict": "unknown", "confidence": 0, "reason": "test"}}]}}.'}]
+    if guard._budget_left(cfg) <= 0:
+        return {"status": WARN, "detail": tr("live check skipped: the daily budget is spent"),
+                "fix": tr("raise llm_daily_budget or try again tomorrow")}
+    guard._spend_budget()
+    started = time.monotonic()
+    try:
+        obj, prov, how = engine.Engine(cfg).ask_json(messages, system=guard.SYSTEM_PROMPT, schema=guard.VERDICT_SCHEMA,
+                                                     name="verdicts")
+    except engine.ProviderError as e:
+        return {"status": FAIL, "detail": tr("live check: no provider answered ({why})", why=str(e)[:160]),
+                "fix": tr("check the keys and the network:  sudo arx setup")}
+    took = time.monotonic() - started
+    if not guard.checked_verdicts(obj, {asked}):
+        return {"status": WARN, "detail": tr("live check: {prov} answered but not with a valid verdict ({how})",
+                                             prov=prov, how=how),
+                "fix": tr("this model does not follow the verdict format: try another provider  ·  sudo arx setup")}
+    return {"status": OK, "detail": tr("live check: valid verdict from {prov} ({how}) in {s:.0f} s", prov=prov, how=how,
+                                       s=took), "fix": ""}
+
+
+# ── 10. alerts ───────────────────────────────────────────────────────────────
+def check_alerts(c: dict) -> dict:
+    from arx import notify
+    channels = notify.channels(c["cfg"])
+    if not channels:
+        return _check("alerts", WARN, tr("no alert channel configured: nobody is told when Arx finds something"),
+                      tr("sudo arx setup  (step 6)  ·  then  arx notify test"))
+    status, parts, fixes = OK, [], []
+    last = notify.last_results()
+    for ch in channels:
+        r = last.get(ch)
+        if not r:
+            parts.append(tr("{ch}: no delivery recorded yet", ch=ch))
+            continue
+        age = _human_age((c["now"] - (_parse_iso(r.get("at")) or c["now"])).total_seconds())
+        if r.get("ok"):
+            parts.append(tr("{ch}: delivered {age} ago", ch=ch, age=age))
+        else:
+            status = WARN
+            parts.append(tr("{ch}: last delivery FAILED {age} ago ({why})", ch=ch, age=age, why=r.get("error", "?")))
+            fixes.append(tr("check the {ch} settings and run  arx notify test", ch=ch))
+    if c["opts"].get("send_test"):
+        results = notify.send(tr("Arx doctor: test message. If you can read this, alerts reach you. ✓"), c["cfg"])
+        bad = {ch: r for ch, r in results.items() if r != "ok"}
+        parts.append(tr("test message: {r}", r=", ".join(f"{ch} {'ok' if ch not in bad else 'FAILED'}" for ch in results)))
+        if bad:
+            status = WARN
+            fixes.append(tr("a test message did not arrive: sudo arx setup (step 6)"))
+    return _check("alerts", status, " · ".join(parts), fixes[0] if fixes else "")
+
+
+# ── 11. telemetry ────────────────────────────────────────────────────────────
+def check_telemetry(c: dict) -> dict:
+    from arx import telemetry
+    cfg = c["cfg"]
+    consent = telemetry.consent(cfg)
+    if consent != "yes":
+        detail = tr("not joined: nothing leaves this host") if consent == "no" else tr("not asked yet")
+        parts = [detail]
+        status, fix = OK, ""
+    else:
+        st = config.read_json(telemetry._state_path(), {}) or {}
+        parts = [tr("joined")]
+        status, fix = OK, ""
+        if st.get("last_sent"):
+            parts.append(tr("last report {age} ago", age=_human_age(time.time() - st["last_sent"])))
+        elif st.get("since"):
+            parts.append(tr("no report sent yet (the first waits a day)"))
+        if str(st.get("last_result", "ok")) not in ("ok", ""):
+            status, fix = WARN, tr("the last report failed ({r}); it retries by itself. Check the network, or: arx telemetry",
+                                   r=st["last_result"])
+            parts.append(tr("last result: {r}", r=st["last_result"]))
+    if c["opts"].get("network"):
+        health = _healthz(telemetry.ENDPOINT)
+        parts.append(health["detail"])
+        status = _worst(status, health["status"])
+        fix = health["fix"] or fix
+    return _check("telemetry", status, " · ".join(parts), fix)
+
+
+def _healthz(endpoint: str) -> dict:
+    parts = urllib.parse.urlsplit(endpoint)
+    url = f"{parts.scheme}://{parts.netloc}/healthz"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": f"arx/{__version__}"}),
+                                    timeout=5) as r:  # noqa: S310 (https fijo)
+            code = r.status
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {"status": WARN, "detail": tr("collector unreachable ({why})", why=type(e).__name__),
+                "fix": tr("check this host's outbound network; Arx works without the collector")}
+    if code != 200:
+        return {"status": WARN, "detail": tr("collector answered {code}", code=code),
+                "fix": tr("try again later; Arx works without the collector")}
+    return {"status": OK, "detail": tr("collector reachable"), "fix": ""}
+
+
+# ── 12. host ─────────────────────────────────────────────────────────────────
+def check_host(c: dict) -> dict:
+    from arx.modules import guard
+    parts, statuses, fixes = [], [OK], []
+    free = shutil.disk_usage(config.state_dir()).free
+    parts.append(tr("{mb} MiB free in the state directory", mb=free // (1 << 20)))
+    if free < MIN_FREE_BYTES:
+        statuses.append(FAIL)
+        fixes.append(tr("free some disk space: Arx cannot write its state (incidents, baseline) without it"))
+    if _systemd():
+        out = _run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+        synced = out is not None and out[0] == 0 and out[1].strip() == "yes"
+        parts.append(tr("clock synchronized") if synced else tr("clock NOT synchronized"))
+        if not synced:
+            statuses.append(WARN)
+            fixes.append(tr("a wrong clock breaks incident times and licenses:  sudo timedatectl set-ntp true"))
+    tables = _run(["nft", "list", "tables"])
+    has_nft = tables is not None and tables[0] == 0
+    has_table = has_nft and "table inet arx" in tables[1]
+    enforce = bool(guard.mode_seen())
+    if not has_nft:
+        parts.append(tr("nftables not available"))
+        if enforce:
+            statuses.append(FAIL)
+            fixes.append(tr("sudo apt-get install nftables  (without it --enforce cannot contain anything)"))
+        else:
+            statuses.append(WARN)
+            fixes.append(tr("sudo apt-get install nftables  (needed to block and confine)"))
+    else:
+        parts.append(tr("nftables: table inet arx present") if has_table else tr("nftables: Arx's table is missing"))
+        if not has_table:
+            statuses.append(FAIL if enforce else WARN)
+            fixes.append(tr("the guard recreates it within one sweep:  sudo systemctl restart arx"))
+    cgroup2 = os.path.exists(CGROUP2_MARK)
+    parts.append(tr("cgroup v2") if cgroup2 else tr("cgroup v1 (per-service rules need v2)"))
+    if not cgroup2:
+        statuses.append(WARN)
+        fixes.append(tr("boot with systemd.unified_cgroup_hierarchy=1"))
+    parts.append(tr("kernel {k}", k=platform.release()))
+    status = _worst(*statuses)
+    return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
+
+
+CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
+          ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
+          ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
+          ("telemetry", check_telemetry), ("host", check_host))
+
+
+# ── ejecución y salida ───────────────────────────────────────────────────────
+def run_checks(model: bool = False, send_test: bool = False, network: bool = False) -> list[dict]:
+    """Todas las comprobaciones, en orden. Ninguna tumba a las demás: una que falla al ejecutarse es un ⚠."""
+    ctx = {"cfg": config.load_config() or {}, "now": _now(),
+           "opts": {"model": model, "send_test": send_test, "network": network}}
+    out = []
+    for id_, fn in CHECKS:
+        try:
+            out.append(fn(ctx))
+        except Exception as e:  # noqa: BLE001 (doctor no puede caerse por lo que va a diagnosticar)
+            out.append(_check(id_, WARN, tr("this check could not run ({name})", name=type(e).__name__),
+                              tr("run it again; if it persists, report it: arx doctor --json")))
+    return out
+
+
+def exit_code(checks: list[dict]) -> int:
+    statuses = {c["status"] for c in checks}
+    return 2 if FAIL in statuses else 1 if WARN in statuses else 0
+
+
+def summary(checks: list[dict]) -> dict:
+    counts = {s: sum(c["status"] == s for c in checks) for s in (OK, WARN, FAIL)}
+    return {**counts, "exit": exit_code(checks)}
+
+
+def render(checks: list[dict], color: bool = False) -> str:
+    width = max(len(c["id"]) for c in checks)
+    lines = [tr("\n▸ Arx: doctor")]
+    for c in checks:
+        sym = SYMBOL[c["status"]]
+        if color:
+            sym = f"\033[{COLOR[c['status']]}m{sym}\033[0m"
+        lines.append(f"  {sym} {c['id']:<{width}}  {c['detail']}")
+        if c["fix"]:
+            lines.append(f"    {tr('fix:')} {c['fix']}")
+    s = summary(checks)
+    lines.append(tr("\n  {ok} ok · {warn} warning(s) · {fail} failure(s)", ok=s[OK], warn=s[WARN], fail=s[FAIL]))
+    return "\n".join(lines) + "\n"
+
+
+def run(as_json: bool = False, model: bool = False, send_test: bool = False, network: bool = False) -> int:
+    checks = run_checks(model=model, send_test=send_test, network=network)
+    if as_json:
+        print(json.dumps({"checks": checks, "summary": summary(checks)}, ensure_ascii=False, indent=1))
+    else:
+        print(render(checks, color=sys.stdout.isatty()))
+    return exit_code(checks)

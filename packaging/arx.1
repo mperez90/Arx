@@ -109,6 +109,14 @@ Noise on this host: high alerts, false positives, unreviewed alerts.
 .B \-\-json
 holds only numbers.
 .TP
+.BR "doctor " [ \-\-json ] " " [ \-\-model ] " " [ \-\-send\-test ] " " [ \-\-network ]
+Checks that Arx is really protecting this host and prints what fails and how to fix it, one line per check.
+Read\-only. Exit code 0 all ok, 1 warnings, 2 failures.
+.B \-\-model
+asks the model for a real verdict,
+.B \-\-send\-test
+sends a test message to the alert channels.
+.TP
 .B notify test
 Send a test message through every configured alert channel.
 .TP

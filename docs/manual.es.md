@@ -701,6 +701,22 @@ El objetivo es menos de 0,1 falsos positivos altos por host y día. Una alerta c
 positivo solo cuando la marcas tú (`arx accept`, `arx unlock`). Lo que nadie revisó se muestra como
 «sin revisar».
 
+### 10.7 `arx doctor`: ¿protege Arx de verdad este servidor?
+
+```bash
+sudo arx doctor                # una línea por comprobación: ✓ bien, ⚠ aviso, ✗ fallo, y el arreglo en una orden
+sudo arx doctor --json         # lo mismo para máquinas
+sudo arx doctor --model        # además pide al modelo un veredicto real (gasta 1 del presupuesto diario)
+sudo arx doctor --send-test    # además envía un mensaje de prueba a cada canal de alerta
+sudo arx doctor --network      # además comprueba que el colector del programa de mejora es alcanzable
+```
+
+Solo lee: no cambia nada, salvo lo que `--model` y `--send-test` hacen a propósito. Comprueba la versión, el servicio
+24/7 y la edad de su último barrido, los vigilantes de procesos y de ficheros sensibles, auditd y sus reglas, el
+aislamiento de los auxiliares, la línea base, que Arx mismo no haya sido modificado, el modelo, los canales de alerta,
+el programa de mejora y el host (reloj, disco, nftables, cgroup v2). Código de salida: 0 todo bien, 1 avisos, 2 fallos,
+para usarlo desde cron o un monitor. Una comprobación que no puede ejecutarse sale como aviso, nunca como bien.
+
 ---
 
 ## 11. El programa de mejora
@@ -889,6 +905,7 @@ una máquina.
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que Arx sugiere (palabra) |
 | `arx metrics` | `--days <n>`, `--json` | ruido en este host |
+| `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
 | `arx license` | `activate <CLAVE>`, `status`, `deactivate` | licencia |

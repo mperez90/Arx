@@ -2121,4 +2121,269 @@ ES = {
         'línea nueva en un fichero que {what}: {items}',
     'line removed from a file that {what}: {items}':
         'línea retirada de un fichero que {what}: {items}',
+    # arx doctor (M6)
+    '{n} d':
+        '{n} d',
+    '{n} s':
+        '{n} s',
+    '{n} min':
+        '{n} min',
+    '{n} h':
+        '{n} h',
+    'Arx {v} · {form} · Python {py}':
+        'Arx {v} · {form} · Python {py}',
+    'package (deb)':
+        'paquete (deb)',
+    'zipapp (pyz)':
+        'zipapp (pyz)',
+    'source code':
+        'código fuente',
+    ' · Python older than 3.10 is not supported':
+        ' · Python anterior a 3.10 no está soportado',
+    'install Python 3.10 or newer':
+        'instala Python 3.10 o posterior',
+    'systemd is not available here: the 24/7 service cannot be checked':
+        'aquí no hay systemd: no se puede comprobar el servicio 24/7',
+    'run it under a supervisor, or on a systemd host:  arx service install':
+        'ejecútalo bajo un supervisor, o en un host con systemd:  arx service install',
+    'could not ask systemd about arx.service':
+        'no se pudo preguntar a systemd por arx.service',
+    'arx.service is {state} · {mode}':
+        'arx.service está {state} · {mode}',
+    'sudo systemctl start arx  ·  if it does not stay up:  journalctl -u arx -n 50':
+        'sudo systemctl start arx  ·  si no se queda arriba:  journalctl -u arx -n 50',
+    'active':
+        'activo',
+    'up {age}':
+        'en marcha desde hace {age}',
+    'wait one sweep (30 s) and run doctor again; if it persists: journalctl -u arx -n 50':
+        'espera un barrido (30 s) y vuelve a ejecutar doctor; si sigue:  journalctl -u arx -n 50',
+    'the guard has not reported a sweep yet':
+        'el guardián aún no ha informado de ningún barrido',
+    'last sweep {age} ago':
+        'último barrido hace {age}',
+    'the guard is stuck:  sudo systemctl restart arx  ·  journalctl -u arx -n 50':
+        'el guardián está colgado:  sudo systemctl restart arx  ·  journalctl -u arx -n 50',
+    '{n} automatic restart(s)':
+        '{n} reinicio(s) automático(s)',
+    "find out why it restarted:  journalctl -u arx | grep -i -E 'error|killed|oom'":
+        "averigua por qué se reinició:  journalctl -u arx | grep -i -E 'error|killed|oom'",
+    'the guard has not reported its process watch yet':
+        'el guardián aún no ha informado de su vigilancia de procesos',
+    'wait one sweep and run doctor again; if the service is not running:  sudo systemctl start arx':
+        'espera un barrido y vuelve a ejecutar doctor; si el servicio no corre:  sudo systemctl start arx',
+    'exec watch: {mode} · identity capture: {cap} · {n} captured, {d} dropped, {o} overflow(s)':
+        'vigilancia de exec: {mode} · captura de identidad: {cap} · {n} capturados, {d} perdidos, {o} desbordamiento(s)',
+    ' · {n} lost event(s)':
+        ' · {n} evento(s) perdido(s)',
+    'the kernel connector or fanotify is not available here (a container or a locked-down kernel?): run Arx on the host, as root':
+        'el conector del kernel o fanotify no está disponible aquí (¿un contenedor o un kernel restringido?): ejecuta Arx en el host, como root',
+    'partial coverage: see which marks failed with  journalctl -u arx | grep -i fanotify':
+        'cobertura parcial: mira qué marcas fallaron con  journalctl -u arx | grep -i fanotify',
+    'the guard has not reported its sensitive-file watch yet':
+        'el guardián aún no ha informado de su vigilancia de ficheros sensibles',
+    'wait one sweep and run doctor again':
+        'espera un barrido y vuelve a ejecutar doctor',
+    'sensitive files: {mode}':
+        'ficheros sensibles: {mode}',
+    ' · {n} mark(s) failed':
+        ' · {n} marca(s) fallaron',
+    'fanotify could not watch everything: run Arx as root on the host, not in a container':
+        'fanotify no pudo vigilarlo todo: ejecuta Arx como root en el host, no en un contenedor',
+    'auditd is not installed: identity files, canaries and denied reads are not seen':
+        'auditd no está instalado: no se ven los ficheros de identidad, los señuelos ni las lecturas denegadas',
+    'auditd is not running: identity files, canaries, denied reads and authorship are lost':
+        'auditd no está corriendo: se pierden los ficheros de identidad, los señuelos, las lecturas denegadas y la autoría',
+    'auditd is running; its rules cannot be read without root':
+        'auditd corre; sus reglas no se pueden leer sin root',
+    'run doctor with sudo':
+        'ejecuta doctor con sudo',
+    'could not read the audit rules':
+        'no se pudieron leer las reglas de auditoría',
+    "auditd is running but Arx's rules are not loaded: {keys}":
+        'auditd corre pero las reglas de Arx no están cargadas: {keys}',
+    'the guard installs them when it starts:  sudo systemctl restart arx':
+        'el guardián las instala al arrancar:  sudo systemctl restart arx',
+    'the audit log {log} cannot be read':
+        'no se puede leer el registro de auditoría {log}',
+    'check its permissions and that auditd writes there:  sudo ls -l {log}':
+        'revisa sus permisos y que auditd escriba ahí:  sudo ls -l {log}',
+    'auditd rules loaded; the reader is {mb} MiB behind the log':
+        'reglas de auditd cargadas; el lector va {mb} MiB por detrás del registro',
+    'the guard may be stalled:  sudo systemctl restart arx':
+        'el guardián puede estar atascado:  sudo systemctl restart arx',
+    'auditd running · rules loaded ({keys}) · log readable':
+        'auditd corre · reglas cargadas ({keys}) · registro legible',
+    "without systemd, Arx's helpers cannot be isolated from the memory limit":
+        'sin systemd, los auxiliares de Arx no se pueden aislar del límite de memoria',
+    'run Arx on a systemd host':
+        'ejecuta Arx en un host con systemd',
+    'the isolation slice {slice} is missing: a heavy dpkg query could take the guard down (out of memory)':
+        'falta el slice de aislamiento {slice}: una consulta pesada de dpkg podría tumbar al guardián (sin memoria)',
+    '{slice} exists but a test scope cannot be created in it':
+        '{slice} existe pero no se puede crear en él un scope de prueba',
+    'sudo arx service refresh-maintenance  ·  journalctl -u arx -n 30':
+        'sudo arx service refresh-maintenance  ·  journalctl -u arx -n 30',
+    '{slice} present · a test scope was created and collected':
+        '{slice} presente · se creó y recogió un scope de prueba',
+    'there is no baseline: Arx does not know what is normal here':
+        'no hay línea base: Arx no sabe qué es normal aquí',
+    'sudo arx learn  (a few times, over days)  then  sudo arx learn --seal':
+        'sudo arx learn  (varias veces, durante días)  y luego  sudo arx learn --seal',
+    'the baseline is not sealed ({n} samples): nothing is being compared yet':
+        'la línea base no está sellada ({n} muestras): aún no se compara nada',
+    'sealed · {n} samples':
+        'sellada · {n} muestras',
+    '{n} integrity file(s) watched':
+        '{n} fichero(s) de integridad vigilados',
+    'only {n} have a known-good copy in the vault':
+        'solo {n} tienen una copia buena conocida en la bóveda',
+    'sudo arx learn --seal  (it backs the files up again)':
+        'sudo arx learn --seal  (vuelve a copiar los ficheros)',
+    '{n} group(s) waiting for your decision after the migration: {names}':
+        '{n} grupo(s) esperan tu decisión tras la migración: {names}',
+    'review them:  arx accept   (nothing is accepted on its own)':
+        'revísalos:  arx accept   (nada se acepta solo)',
+    '{n} finding(s) you can accept as normal':
+        '{n} hallazgo(s) que puedes aceptar como normales',
+    'updated {age} ago':
+        'actualizada hace {age}',
+    'Arx itself was changed: {what}':
+        'Arx mismo fue modificado: {what}',
+    'reinstall it from a source you trust (apt install --reinstall ./arx_all.deb) and look at what changed it:  arx forensics':
+        'reinstálalo desde una fuente de confianza (apt install --reinstall ./arx_all.deb) y mira qué lo cambió:  arx forensics',
+    'the integrity check could not run':
+        'la comprobación de integridad no pudo ejecutarse',
+    "Arx's units are not sealed: nothing is checking that Arx itself was not changed":
+        'las unidades de Arx no están selladas: nadie comprueba que Arx mismo no haya sido modificado',
+    'units sealed and intact':
+        'unidades selladas e intactas',
+    'files match their package':
+        'los ficheros coinciden con su paquete',
+    'file check skipped: this is not the packaged copy':
+        'comprobación de ficheros omitida: no es la copia del paquete',
+    'the revive timer is not active: if the guard dies, nothing brings it back':
+        'el temporizador de reanimación no está activo: si el guardián muere, nada lo devuelve',
+    'revive timer active':
+        'temporizador de reanimación activo',
+    'no model configured: Arx works without one (it only loses the second opinion on new logins)':
+        'sin modelo configurado: Arx funciona sin él (solo pierde la segunda opinión sobre los accesos nuevos)',
+    'optional:  sudo arx setup':
+        'opcional:  sudo arx setup',
+    'providers: {names}':
+        'proveedores: {names}',
+    'budget used today: {used}/{total}':
+        'presupuesto usado hoy: {used}/{total}',
+    'no key for {names}':
+        'sin clave para {names}',
+    'sudo arx setup  (step: model keys)':
+        'sudo arx setup  (paso: claves del modelo)',
+    'valid verdicts, last 7 days: {valid}/{asked}':
+        'veredictos válidos, últimos 7 días: {valid}/{asked}',
+    'some verdicts did not come back valid: try  arx doctor --model  and check the provider':
+        'algunos veredictos no llegaron válidos: prueba  arx doctor --model  y revisa el proveedor',
+    'live check skipped: the daily budget is spent':
+        'comprobación en vivo omitida: se agotó el presupuesto del día',
+    'raise llm_daily_budget or try again tomorrow':
+        'sube llm_daily_budget o inténtalo mañana',
+    'live check: no provider answered ({why})':
+        'comprobación en vivo: ningún proveedor contestó ({why})',
+    'check the keys and the network:  sudo arx setup':
+        'revisa las claves y la red:  sudo arx setup',
+    'live check: {prov} answered but not with a valid verdict ({how})':
+        'comprobación en vivo: {prov} contestó pero sin un veredicto válido ({how})',
+    'this model does not follow the verdict format: try another provider  ·  sudo arx setup':
+        'este modelo no sigue el formato del veredicto: prueba otro proveedor  ·  sudo arx setup',
+    'live check: valid verdict from {prov} ({how}) in {s:.0f} s':
+        'comprobación en vivo: veredicto válido de {prov} ({how}) en {s:.0f} s',
+    'no alert channel configured: nobody is told when Arx finds something':
+        'sin canal de alertas: nadie se entera cuando Arx encuentra algo',
+    'sudo arx setup  (step 6)  ·  then  arx notify test':
+        'sudo arx setup  (paso 6)  ·  y luego  arx notify test',
+    '{ch}: no delivery recorded yet':
+        '{ch}: aún no hay ninguna entrega registrada',
+    '{ch}: delivered {age} ago':
+        '{ch}: entregado hace {age}',
+    '{ch}: last delivery FAILED {age} ago ({why})':
+        '{ch}: la última entrega FALLÓ hace {age} ({why})',
+    'check the {ch} settings and run  arx notify test':
+        'revisa la configuración de {ch} y ejecuta  arx notify test',
+    'Arx doctor: test message. If you can read this, alerts reach you. ✓':
+        'Arx doctor: mensaje de prueba. Si lo lees, las alertas te llegan. ✓',
+    'test message: {r}':
+        'mensaje de prueba: {r}',
+    'a test message did not arrive: sudo arx setup (step 6)':
+        'un mensaje de prueba no llegó: sudo arx setup (paso 6)',
+    'not joined: nothing leaves this host':
+        'no participas: de este host no sale nada',
+    'not asked yet':
+        'aún no se ha preguntado',
+    'last report {age} ago':
+        'último informe hace {age}',
+    'no report sent yet (the first waits a day)':
+        'aún no se ha enviado ningún informe (el primero espera un día)',
+    'the last report failed ({r}); it retries by itself. Check the network, or: arx telemetry':
+        'el último informe falló ({r}); se reintenta solo. Revisa la red, o:  arx telemetry',
+    'last result: {r}':
+        'último resultado: {r}',
+    'collector unreachable ({why})':
+        'colector inalcanzable ({why})',
+    "check this host's outbound network; Arx works without the collector":
+        'revisa la red saliente de este host; Arx funciona sin el colector',
+    'collector answered {code}':
+        'el colector contestó {code}',
+    'try again later; Arx works without the collector':
+        'inténtalo más tarde; Arx funciona sin el colector',
+    'collector reachable':
+        'colector alcanzable',
+    '{mb} MiB free in the state directory':
+        '{mb} MiB libres en el directorio de estado',
+    'free some disk space: Arx cannot write its state (incidents, baseline) without it':
+        'libera espacio en disco: sin él Arx no puede escribir su estado (incidentes, línea base)',
+    'clock synchronized':
+        'reloj sincronizado',
+    'clock NOT synchronized':
+        'reloj SIN sincronizar',
+    'a wrong clock breaks incident times and licenses:  sudo timedatectl set-ntp true':
+        'un reloj mal rompe las horas de los incidentes y las licencias:  sudo timedatectl set-ntp true',
+    'nftables not available':
+        'nftables no disponible',
+    'sudo apt-get install nftables  (without it --enforce cannot contain anything)':
+        'sudo apt-get install nftables  (sin él --enforce no puede contener nada)',
+    'sudo apt-get install nftables  (needed to block and confine)':
+        'sudo apt-get install nftables  (hace falta para bloquear y confinar)',
+    'nftables: table inet arx present':
+        'nftables: la tabla inet arx existe',
+    "nftables: Arx's table is missing":
+        'nftables: falta la tabla de Arx',
+    'the guard recreates it within one sweep:  sudo systemctl restart arx':
+        'el guardián la recrea en un barrido:  sudo systemctl restart arx',
+    'cgroup v2':
+        'cgroup v2',
+    'cgroup v1 (per-service rules need v2)':
+        'cgroup v1 (las reglas por servicio necesitan v2)',
+    'boot with systemd.unified_cgroup_hierarchy=1':
+        'arranca con systemd.unified_cgroup_hierarchy=1',
+    'kernel {k}':
+        'kernel {k}',
+    'this check could not run ({name})':
+        'esta comprobación no pudo ejecutarse ({name})',
+    'run it again; if it persists, report it: arx doctor --json':
+        'vuelve a ejecutarla; si persiste, repórtalo:  arx doctor --json',
+    'fix:':
+        'arreglo:',
+    '\n▸ Arx: doctor':
+        '\n▸ Arx: doctor',
+    '\n  {ok} ok · {warn} warning(s) · {fail} failure(s)':
+        '\n  {ok} bien · {warn} aviso(s) · {fail} fallo(s)',
+    'is Arx really protecting this server? what fails and how to fix it':
+        '¿Arx protege de verdad este servidor? qué falla y cómo arreglarlo',
+    'the same for machines (exit code: 0 ok, 1 warnings, 2 failures)':
+        'lo mismo para máquinas (código de salida: 0 bien, 1 avisos, 2 fallos)',
+    'also ask the model for a real verdict (spends 1 of the daily budget)':
+        'además pide al modelo un veredicto real (gasta 1 del presupuesto diario)',
+    'also send a test message to the alert channels':
+        'además envía un mensaje de prueba a los canales de alerta',
+    'also check that the improvement collector is reachable':
+        'además comprueba que el colector del programa de mejora es alcanzable',
 }

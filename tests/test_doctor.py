@@ -1,0 +1,663 @@
+"""M6 · `arx doctor`: una orden que dice si Arx protege de verdad este servidor, qué falla y cómo arreglarlo.
+
+Un host sano simulado da todo ✓ y exit 0; cada avería simulada da el estado esperado y un arreglo; `--json` es
+estable; el código de salida es 0 / 1 / 2; ninguna comprobación tumba a las demás; solo lee (salvo `--model` y
+`--send-test`). Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "en"  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
+IDS = ["version", "service", "exec_watch", "file_watch", "auditd", "maintenance", "baseline", "self", "model",
+       "alerts", "telemetry", "host"]
+
+
+def _isolate():
+    d = tempfile.mkdtemp()
+    os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
+    os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
+    os.environ["ARX_POLAR_ENV"] = "sandbox"
+    from arx import i18n
+    i18n.set_lang("en")
+    return d
+
+
+class Host(unittest.TestCase):
+    """Un host sano, simulado, con las costuras de `doctor` sustituidas. Cada prueba rompe una cosa."""
+
+    def setUp(self):
+        self.d = _isolate()
+        from arx import config, i18n
+        from arx.modules import baseline, canaries, doctor, guard, response, sensors, service
+        self.doc, self.config, self.guard, self.service = doctor, config, guard, service
+        self.addCleanup(i18n.set_lang, "es")
+        self.cmds: list = []
+        self.answers = {  # argv (como texto) → (código, salida); lo que no está contesta «no existe»
+            "systemctl show arx -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestampMonotonic":
+                (0, "ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic=90000000000\n"),
+            "systemctl is-active auditd": (0, "active\n"),
+            "auditctl -l": (0, "-w /etc/passwd -p wa -k arx_ident\n-a always,exit -S openat -k arx_denied\n"
+                               "-w /etc/sudoers -p wa -k arx_cfg\n"),
+            "systemctl show arx-maintenance.slice -p LoadState": (0, "LoadState=loaded\n"),
+            "systemd-run --system --scope --quiet --collect --slice=arx-maintenance.slice -- true": (0, ""),
+            "systemctl is-active arx-revive.timer": (0, "active\n"),
+            "timedatectl show -p NTPSynchronized --value": (0, "yes\n"),
+            "nft list tables": (0, "table inet arx\ntable inet filter\n"),
+        }
+
+        def run(argv, timeout=8):
+            self.cmds.append(list(argv))
+            return self.answers.get(" ".join(argv))
+        self.state = config.state_dir()
+        self.log = os.path.join(self.d, "audit.log")
+        open(self.log, "w").write("x" * 100)
+        st = os.stat(self.log)
+        (self.state / "audit-tail.json").write_text(json.dumps({"dev": st.st_dev, "ino": st.st_ino, "off": 100}))
+        self.timer = os.path.join(self.d, "arx-revive.timer")
+        open(self.timer, "w").write("[Timer]\n")
+        self.watch = {"process": {"mode": "netlink", "lost": 0, "capture": {"mode": "full", "captured": 120,
+                                                                          "dropped": 0, "overflow": 0}},
+                      "sensitive_files": {"mode": "full", "failed": []},
+                      "at": (NOW - timedelta(seconds=12)).isoformat(timespec="seconds")}
+        self.base = {"meta": {"sealed": True, "samples": 5, "updated": (NOW - timedelta(days=2)).isoformat()},
+                     "sets": {}, "integrity_files": {f"/etc/f{i}": {} for i in range(10)}}
+        (self.state / "vault").mkdir(parents=True, exist_ok=True)
+        (self.state / "vault" / "manifest.json").write_text(json.dumps({f"/etc/f{i}": "x.bak" for i in range(10)}))
+        (self.state / "self.json").write_text(json.dumps({"/etc/systemd/system/arx.service": "abc"}))
+        self.free = [10 * 1024 ** 3]
+        self.root = [True]
+        self.which = {"auditctl": "/usr/sbin/auditctl"}
+        self.findings: list = []
+        config.save_config({"providers": {"openai": "gpt-test"}, "fallback_order": ["openai"],
+                            "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"}})
+        config.save_secrets({"openai": "sk-test-0123456789abcdef"})
+        (self.state / "notify_status.json").write_text(json.dumps(
+            {"webhook": {"at": (NOW - timedelta(hours=3)).isoformat(timespec="seconds"), "ok": True}}))
+        for obj, name, value in [
+                (doctor, "_run", run), (doctor, "_now", lambda: NOW), (doctor, "_uptime_s", lambda: 100000.0),
+                (doctor, "_systemd", lambda: True), (doctor, "_is_root", lambda: self.root[0]),
+                (doctor, "REVIVE_TIMER", self.timer), (doctor, "CGROUP2_MARK", self.log),
+                (doctor.shutil, "which", lambda c: self.which.get(c)),
+                (doctor.shutil, "disk_usage", lambda p: type("U", (), {"free": self.free[0]})()),
+                (doctor.platform, "release", lambda: "6.8.0-test"),
+                (guard, "watch_status", lambda: self.watch), (guard, "mode_seen", lambda: True),
+                (service, "_runs_from_package", lambda: True), (service, "self_check", lambda: list(self.findings)),
+                (baseline, "load", lambda: self.base), (response, "load_findings", lambda: {}),
+                (canaries, "_load", lambda: {"canaries": []}), (sensors, "_audit_log_path", lambda: self.log)]:
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def checks(self, **opts) -> dict:
+        return {c["id"]: c for c in self.doc.run_checks(**opts)}
+
+    def check(self, id_, **opts) -> dict:
+        return self.checks(**opts)[id_]
+
+
+class HealthyHostTests(Host):
+    def test_a_healthy_host_is_all_green_with_exit_zero(self):
+        result = self.doc.run_checks()
+        self.assertEqual([c["id"] for c in result], IDS)
+        self.assertEqual({c["id"]: c["status"] for c in result}, {i: "ok" for i in IDS}, result)
+        self.assertEqual(self.doc.exit_code(result), 0)
+        self.assertTrue(all(c["fix"] == "" for c in result))
+
+    def test_json_is_stable_and_has_the_agreed_shape(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = self.doc.run(as_json=True)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(list(data), ["checks", "summary"])
+        self.assertEqual([c["id"] for c in data["checks"]], IDS)
+        self.assertTrue(all(sorted(c) == ["detail", "fix", "id", "status"] for c in data["checks"]))
+        self.assertEqual(data["summary"], {"ok": 12, "warn": 0, "fail": 0, "exit": 0})
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            self.doc.run(as_json=True)
+        self.assertEqual(buf.getvalue(), buf2.getvalue())  # mismo host, misma salida
+
+    def test_the_text_output_has_one_line_per_check_and_the_fix_only_when_it_is_not_ok(self):
+        text = self.doc.render(self.doc.run_checks())
+        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("  ✓ ")), 12)
+        self.assertNotIn("fix:", text)
+        self.service.self_check = lambda: [{"kind": "self_tamper", "detail": "files differ: /usr/lib/arx/arx.pyz"}]
+        broken = self.doc.render(self.doc.run_checks())
+        self.assertIn("  ✗ self", broken)
+        self.assertEqual(sum(1 for line in broken.splitlines() if "fix:" in line), 1)
+
+    def test_it_only_reads(self):
+        """Ninguna orden que cambie algo: solo `show`, `is-active`, `list`, `-l`, y el scope de prueba."""
+        self.doc.run_checks()
+        for argv in self.cmds:
+            joined = " ".join(argv)
+            self.assertFalse(any(w in joined for w in ("restart", "start ", "stop", "enable", "delete", "add ", "flush")),
+                             joined)
+
+    def test_exit_codes_follow_the_worst_check(self):
+        ok = {"id": "a", "status": "ok", "detail": "", "fix": ""}
+        warn = {**ok, "status": "warn"}
+        fail = {**ok, "status": "fail"}
+        self.assertEqual([self.doc.exit_code(x) for x in ([ok], [ok, warn], [warn, fail], [fail, ok])], [0, 1, 2, 2])
+
+
+class VersionTests(Host):
+    def test_old_python_is_a_warning(self):
+        with mock.patch.object(self.doc.sys, "version_info", (3, 9, 18)):
+            c = self.check("version")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("3.10", c["fix"])
+
+    def test_it_says_how_it_was_installed(self):
+        self.assertIn("package (deb)", self.check("version")["detail"])
+        self.service._runs_from_package = lambda: False
+        self.assertIn("source code", self.check("version")["detail"])
+
+
+class ServiceTests(Host):
+    SHOW = "systemctl show arx -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestampMonotonic"
+
+    def test_a_stopped_service_is_a_failure_with_the_command_to_start_it(self):
+        self.answers[self.SHOW] = (0, "ActiveState=inactive\nSubState=dead\nNRestarts=0\n")
+        c = self.check("service")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("systemctl start arx", c["fix"])
+
+    def test_a_failed_service_too(self):
+        self.answers[self.SHOW] = (0, "ActiveState=failed\nSubState=failed\nNRestarts=3\n")
+        self.assertEqual(self.check("service")["status"], "fail")
+
+    def test_a_guard_whose_last_sweep_is_old_is_stuck(self):
+        self.watch["at"] = (NOW - timedelta(minutes=9)).isoformat(timespec="seconds")
+        c = self.check("service")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("restart arx", c["fix"])
+        self.assertIn("9 min", c["detail"])
+
+    def test_a_sweep_just_under_the_limit_is_fine(self):
+        self.watch["at"] = (NOW - timedelta(seconds=290)).isoformat(timespec="seconds")
+        self.assertEqual(self.check("service")["status"], "ok")
+
+    def test_no_sweep_reported_yet_is_a_warning_not_ok(self):
+        self.watch.pop("at")
+        self.assertEqual(self.check("service")["status"], "warn")
+
+    def test_automatic_restarts_are_a_warning(self):
+        self.answers[self.SHOW] = (0, "ActiveState=active\nSubState=running\nNRestarts=4\n"
+                                      "ActiveEnterTimestampMonotonic=90000000000\n")
+        c = self.check("service")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("4 automatic restart", c["detail"])
+
+    def test_the_mode_and_uptime_are_shown(self):
+        c = self.check("service")
+        self.assertIn("protect (--enforce)", c["detail"])
+        self.assertIn("up ", c["detail"])
+        self.guard.mode_seen = lambda: False
+        self.assertIn("observe", self.check("service")["detail"])
+
+    def test_without_systemd_it_says_so_instead_of_pretending(self):
+        with mock.patch.object(self.doc, "_systemd", lambda: False):
+            c = self.check("service")
+        self.assertEqual(c["status"], "warn")
+
+    def test_systemd_not_answering_is_a_warning(self):
+        self.answers.pop(self.SHOW)
+        self.assertEqual(self.check("service")["status"], "warn")
+
+
+class WatcherTests(Host):
+    def test_the_kernel_connector_missing_is_a_failure(self):
+        self.watch["process"] = {"mode": "unavailable", "capture": {"mode": "unavailable"}}
+        c = self.check("exec_watch")
+        self.assertEqual(c["status"], "fail")
+        self.assertTrue(c["fix"])
+
+    def test_the_sweep_fallback_or_partial_capture_is_a_warning(self):
+        for process in ({"mode": "scan", "capture": {"mode": "full"}}, {"mode": "netlink", "capture": {"mode": "partial"}},
+                        {"mode": "netlink", "capture": {"mode": "degraded"}}):
+            self.watch["process"] = process
+            self.assertEqual(self.check("exec_watch")["status"], "warn", process)
+
+    def test_lost_events_are_a_warning(self):
+        self.watch["process"]["lost"] = 7
+        c = self.check("exec_watch")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("7 lost", c["detail"])
+
+    def test_nothing_reported_is_a_warning_never_ok(self):
+        self.watch.pop("process")
+        self.watch.pop("sensitive_files")
+        self.assertEqual((self.check("exec_watch")["status"], self.check("file_watch")["status"]), ("warn", "warn"))
+
+    def test_file_watch_unavailable_partial_and_failed_marks(self):
+        for files, status in (({"mode": "unavailable"}, "fail"), ({"mode": "partial"}, "warn"),
+                              ({"mode": "full", "failed": ["/etc/x"]}, "warn"), ({"mode": "off"}, "fail")):
+            self.watch["sensitive_files"] = files
+            self.assertEqual(self.check("file_watch")["status"], status, files)
+
+    def test_an_unknown_mode_is_not_taken_for_ok(self):
+        self.watch["sensitive_files"] = {"mode": "something-new"}
+        self.assertEqual(self.check("file_watch")["status"], "warn")
+
+
+class AuditdTests(Host):
+    def test_not_installed_is_a_failure(self):
+        self.which.clear()
+        c = self.check("auditd")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("apt-get install auditd", c["fix"])
+
+    def test_stopped_is_a_failure_with_the_command(self):
+        self.answers["systemctl is-active auditd"] = (3, "inactive\n")
+        c = self.check("auditd")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("enable --now auditd", c["fix"])
+
+    def test_missing_rules_are_a_failure_that_names_them(self):
+        self.answers["auditctl -l"] = (0, "-w /etc/passwd -p wa -k arx_ident\n")
+        c = self.check("auditd")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("arx_denied", c["detail"])
+        self.assertIn("arx_cfg", c["detail"])
+
+    def test_the_canary_rule_is_only_required_when_canaries_exist(self):
+        from arx.modules import canaries
+        with mock.patch.object(canaries, "_load", lambda: {"canaries": [{"path": "/root/x"}]}):
+            c = self.check("auditd")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("arx_canary", c["detail"])
+
+    def test_an_unreadable_log_is_a_failure(self):
+        os.chmod(self.log, 0)
+        self.addCleanup(os.chmod, self.log, 0o600)
+        if os.access(self.log, os.R_OK):
+            self.skipTest("se ejecuta como root: el permiso no se aplica")
+        self.assertEqual(self.check("auditd")["status"], "fail")
+
+    def test_a_reader_far_behind_is_a_warning(self):
+        st = os.stat(self.log)
+        (self.state / "audit-tail.json").write_text(json.dumps({"dev": st.st_dev, "ino": st.st_ino, "off": 0}))
+        open(self.log, "w").write("x" * (20 * 1024 * 1024))
+        self.assertEqual(self.check("auditd")["status"], "warn")
+
+    def test_without_root_the_rules_cannot_be_read_and_it_says_so(self):
+        self.root[0] = False
+        c = self.check("auditd")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("sudo", c["fix"])
+
+    def test_auditctl_failing_is_a_warning_not_ok(self):
+        self.answers["auditctl -l"] = (1, "")
+        self.assertEqual(self.check("auditd")["status"], "warn")
+
+
+class MaintenanceTests(Host):
+    def test_no_slice_is_a_failure(self):
+        self.answers["systemctl show arx-maintenance.slice -p LoadState"] = (0, "LoadState=not-found\n")
+        c = self.check("maintenance")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("refresh-maintenance", c["fix"])
+
+    def test_a_scope_that_cannot_be_created_is_a_failure(self):
+        self.answers["systemd-run --system --scope --quiet --collect --slice=arx-maintenance.slice -- true"] = (1, "")
+        self.assertEqual(self.check("maintenance")["status"], "fail")
+
+    def test_the_test_scope_runs_in_the_maintenance_slice_and_is_collected(self):
+        self.check("maintenance")
+        probe = [c for c in self.cmds if c[0] == "systemd-run"][0]
+        self.assertIn("--collect", probe)
+        self.assertIn("--slice=arx-maintenance.slice", probe)
+
+
+class BaselineTests(Host):
+    def test_no_baseline_and_not_sealed_are_failures(self):
+        self.base = None
+        c = self.check("baseline")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("arx learn", c["fix"])
+        self.base = {"meta": {"sealed": False, "samples": 1}}
+        c = self.check("baseline")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("--seal", c["fix"])
+
+    def test_groups_waiting_after_a_migration_are_a_warning_that_names_them(self):
+        self.base["meta"]["integrity_pending"] = ["sudoers", "apt_sources"]
+        c = self.check("baseline")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("apt_sources", c["detail"])
+        self.assertIn("arx accept", c["fix"])
+
+    def test_files_without_a_good_copy_in_the_vault_are_a_warning(self):
+        (self.state / "vault" / "manifest.json").write_text(json.dumps({"/etc/f0": "x.bak"}))
+        self.assertEqual(self.check("baseline")["status"], "warn")
+
+    def test_it_shows_how_many_files_it_watches_and_how_old_the_baseline_is(self):
+        c = self.check("baseline")
+        self.assertIn("10 integrity file", c["detail"])
+        self.assertIn("2 d", c["detail"])
+
+
+class SelfTests(Host):
+    def test_tampering_is_a_failure(self):
+        self.findings = [{"kind": "self_tamper", "detail": "Arx's own files differ from its package: /usr/lib/arx/arx.pyz"}]
+        c = self.check("self")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("arx.pyz", c["detail"])
+
+    def test_a_check_that_could_not_run_is_a_warning_never_ok(self):
+        self.findings = [{"kind": "self_check_unavailable", "detail": "Arx could not run dpkg --verify"}]
+        self.assertEqual(self.check("self")["status"], "warn")
+
+    def test_an_inactive_revive_timer_is_a_warning(self):
+        self.answers["systemctl is-active arx-revive.timer"] = (3, "inactive\n")
+        self.assertEqual(self.check("self")["status"], "warn")
+
+    def test_units_that_were_never_sealed_are_a_warning(self):
+        (self.state / "self.json").unlink()
+        self.assertEqual(self.check("self")["status"], "warn")
+
+    def test_a_copy_that_is_not_the_package_says_the_file_check_was_skipped(self):
+        self.service._runs_from_package = lambda: False
+        self.assertIn("skipped", self.check("self")["detail"])
+
+
+class ModelTests(Host):
+    def test_no_model_is_only_a_warning_and_says_core_works_without_one(self):
+        self.config.save_config({"notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"}})
+        c = self.check("model")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("works without one", c["detail"])
+
+    def test_a_provider_without_a_key_is_a_warning(self):
+        self.config.save_secrets({})
+        os.environ.pop("ARX_OPENAI_API_KEY", None)
+        c = self.check("model")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("openai", c["detail"])
+
+    def test_the_budget_and_the_valid_verdict_rate_are_shown(self):
+        from arx.modules import metrics
+        metrics.count_verdicts("openai", 4, 4, "native")
+        c = self.check("model")
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("4/4", c["detail"])
+        self.assertIn("budget used today: 0/", c["detail"])
+
+    def test_a_rate_below_one_hundred_percent_is_a_warning(self):
+        from arx.modules import metrics
+        metrics.count_verdicts("kimi", 4, 3, "fallback")
+        self.assertEqual(self.check("model")["status"], "warn")
+
+    def test_the_live_check_asks_for_a_structured_verdict_and_spends_one_query(self):
+        from arx import engine
+        calls = []
+
+        def ask_json(self_, messages, system, schema, name="result", max_tokens=None):
+            calls.append((schema["required"], name))
+            return {"verdicts": [{"id": "doctor-test", "verdict": "unknown", "confidence": 0, "reason": "test"}]}, \
+                "openai", "native"
+        before = self.guard._budget_left({"llm_daily_budget": 48})
+        with mock.patch.object(engine.Engine, "ask_json", ask_json):
+            c = self.check("model", model=True)
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("valid verdict from openai (native)", c["detail"])
+        self.assertEqual(calls, [(["verdicts"], "verdicts")])
+        self.assertEqual(before - self.guard._budget_left({"llm_daily_budget": 48}), 1)
+
+    def test_the_live_check_is_off_by_default_and_spends_nothing(self):
+        from arx import engine
+        with mock.patch.object(engine.Engine, "ask_json", side_effect=AssertionError("no debe llamarse")):
+            self.assertEqual(self.check("model")["status"], "ok")
+
+    def test_a_model_that_is_down_is_a_failure_of_the_live_check(self):
+        from arx import engine
+        with mock.patch.object(engine.Engine, "ask_json", side_effect=engine.ProviderError("no provider responded")):
+            c = self.check("model", model=True)
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("no provider answered", c["detail"])
+
+    def test_an_answer_that_is_not_a_valid_verdict_is_a_warning(self):
+        from arx import engine
+        with mock.patch.object(engine.Engine, "ask_json", lambda *a, **k: ({"verdicts": [{"id": "x"}]}, "kimi", "native")):
+            c = self.check("model", model=True)
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("kimi", c["detail"])
+
+    def test_no_budget_left_skips_the_live_check_and_says_so(self):
+        self.config.save_config({"providers": {"openai": "m"}, "fallback_order": ["openai"], "llm_daily_budget": 0,
+                                 "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"}})
+        c = self.check("model", model=True)
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("skipped", c["detail"])
+
+
+class AlertsTests(Host):
+    def test_no_channel_is_a_warning(self):
+        self.config.save_config({"providers": {"openai": "m"}, "fallback_order": ["openai"], "telemetry": {"consent": "no"}})
+        c = self.check("alerts")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("notify test", c["fix"])
+
+    def test_a_recent_failure_on_a_channel_is_a_warning_with_its_error_type(self):
+        (self.state / "notify_status.json").write_text(json.dumps(
+            {"webhook": {"at": (NOW - timedelta(minutes=20)).isoformat(timespec="seconds"), "ok": False,
+                         "error": "URLError"}}))
+        c = self.check("alerts")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("FAILED", c["detail"])
+        self.assertIn("URLError", c["detail"])
+        self.assertIn("notify test", c["fix"])
+
+    def test_a_channel_never_used_is_ok_but_says_so(self):
+        (self.state / "notify_status.json").unlink()
+        c = self.check("alerts")
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("no delivery recorded yet", c["detail"])
+
+    def test_send_test_sends_one_message_and_reports_the_result(self):
+        from arx import notify
+        sent = []
+        with mock.patch.object(notify, "send", lambda text, cfg=None, **k: sent.append(text) or {"webhook": "ok"}):
+            c = self.check("alerts", send_test=True)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("test message", c["detail"])
+        self.assertEqual(c["status"], "ok")
+
+    def test_a_test_message_that_does_not_arrive_is_a_warning(self):
+        from arx import notify
+        with mock.patch.object(notify, "send", lambda text, cfg=None, **k: {"webhook": "error: URLError"}):
+            self.assertEqual(self.check("alerts", send_test=True)["status"], "warn")
+
+    def test_without_the_option_nothing_is_sent(self):
+        from arx import notify
+        with mock.patch.object(notify, "send", side_effect=AssertionError("no debe enviar nada")):
+            self.check("alerts")
+
+
+class NotifyRecordsItsResultsTests(unittest.TestCase):
+    def setUp(self):
+        _isolate()
+        from arx import notify
+        self.n = notify
+
+    def test_each_delivery_leaves_ok_or_the_error_type_and_never_its_text(self):
+        import urllib.error
+        cfg = {"notify": {"webhook_url": "https://hooks.example/SECRET-TOKEN"}}
+
+        def boom(url, body, timeout=15):
+            raise urllib.error.URLError("failed to reach https://hooks.example/SECRET-TOKEN")
+        self.n.send("hola", cfg, post=boom)
+        r = self.n.last_results()["webhook"]
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "URLError")
+        self.assertNotIn("SECRET-TOKEN", json.dumps(self.n.last_results()))
+        self.n.send("hola", cfg, post=lambda url, body, timeout=15: {})
+        self.assertTrue(self.n.last_results()["webhook"]["ok"])
+        self.assertNotIn("error", self.n.last_results()["webhook"])
+
+    def test_not_being_able_to_write_the_record_never_breaks_a_delivery(self):
+        cfg = {"notify": {"webhook_url": "https://hooks.example/x"}}
+        with mock.patch.object(self.n.config, "write_json", side_effect=OSError("disk full")):
+            self.assertEqual(self.n.send("hola", cfg, post=lambda url, body, timeout=15: {}), {"webhook": "ok"})
+
+    def test_without_a_record_there_is_nothing(self):
+        self.assertEqual(self.n.last_results(), {})
+
+
+class TelemetryTests(Host):
+    def test_not_joined_and_not_asked_are_fine_and_say_so(self):
+        self.assertIn("nothing leaves this host", self.check("telemetry")["detail"])
+        self.config.save_config({"providers": {"openai": "m"}, "notify": {"webhook_url": "https://hooks.example/x"}})
+        self.assertIn("not asked yet", self.check("telemetry")["detail"])
+
+    def test_joined_shows_the_last_report_and_a_failed_one_is_a_warning(self):
+        from arx import telemetry
+        self.config.save_config({"providers": {"openai": "m"}, "fallback_order": ["openai"],
+                                 "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "yes"}})
+        self.config.write_json(telemetry._state_path(), {"since": NOW.timestamp() - 9 * 86400,
+                                                          "last_sent": NOW.timestamp() - 3600, "last_result": "ok"})
+        with mock.patch.object(self.doc.time, "time", lambda: NOW.timestamp()):
+            c = self.check("telemetry")
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("last report 1 h ago", c["detail"])
+        self.config.write_json(telemetry._state_path(), {"since": 1, "last_result": "error: URLError"})
+        self.assertEqual(self.check("telemetry")["status"], "warn")
+
+    def test_network_checks_the_collectors_healthz_and_only_with_the_option(self):
+        urls = []
+
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_open(req, timeout=5):
+            urls.append(req.full_url)
+            return Resp()
+        with mock.patch.object(self.doc.urllib.request, "urlopen", fake_open):
+            self.check("telemetry")
+            self.assertEqual(urls, [])
+            c = self.check("telemetry", network=True)
+        self.assertEqual(urls, ["https://telemetry.adsyslabs.com/healthz"])
+        self.assertEqual(c["status"], "ok")
+
+    def test_an_unreachable_collector_is_a_warning_not_a_failure(self):
+        import urllib.error
+        with mock.patch.object(self.doc.urllib.request, "urlopen", side_effect=urllib.error.URLError("down")):
+            c = self.check("telemetry", network=True)
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("works without the collector", c["fix"])
+
+
+class HostTests(Host):
+    def test_a_nearly_full_disk_is_a_failure(self):
+        self.free[0] = 10 * 1024 * 1024
+        c = self.check("host")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("free some disk space", c["fix"])
+
+    def test_a_clock_that_is_not_synchronized_is_a_warning(self):
+        self.answers["timedatectl show -p NTPSynchronized --value"] = (0, "no\n")
+        c = self.check("host")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("set-ntp", c["fix"])
+
+    def test_no_nftables_is_a_failure_with_enforce_and_a_warning_without(self):
+        self.answers.pop("nft list tables")
+        self.assertEqual(self.check("host")["status"], "fail")
+        self.guard.mode_seen = lambda: False
+        self.assertEqual(self.check("host")["status"], "warn")
+
+    def test_arx_table_missing_is_a_failure_with_enforce(self):
+        self.answers["nft list tables"] = (0, "table inet filter\n")
+        c = self.check("host")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("table is missing", c["detail"])
+
+    def test_cgroup_v1_is_a_warning(self):
+        self.doc.CGROUP2_MARK = os.path.join(self.d, "no-such-file")
+        self.assertEqual(self.check("host")["status"], "warn")
+
+    def test_the_kernel_is_shown(self):
+        self.assertIn("6.8.0-test", self.check("host")["detail"])
+
+
+class RobustnessTests(Host):
+    def test_a_check_that_blows_up_is_a_warning_and_the_rest_still_run(self):
+        def boom(ctx):
+            raise RuntimeError("boom")
+        broken = tuple((i, boom if i == "auditd" else f) for i, f in self.doc.CHECKS)
+        with mock.patch.object(self.doc, "CHECKS", broken):
+            result = {c["id"]: c for c in self.doc.run_checks()}
+        self.assertEqual(result["auditd"]["status"], "warn")
+        self.assertIn("RuntimeError", result["auditd"]["detail"])
+        self.assertNotIn("boom", result["auditd"]["detail"])
+        self.assertEqual(result["host"]["status"], "ok")
+        self.assertEqual(len(result), 12)
+
+    def test_every_broken_thing_at_once_still_gives_twelve_lines_and_exit_two(self):
+        self.answers.clear()
+        self.which.clear()
+        self.watch.clear()
+        self.base = None
+        self.free[0] = 0
+        result = self.doc.run_checks()
+        self.assertEqual([c["id"] for c in result], IDS)
+        self.assertEqual(self.doc.exit_code(result), 2)
+        self.assertNotIn("ok", {c["status"] for c in result if c["id"] in ("service", "auditd", "baseline", "host")})
+
+    def test_a_failure_always_comes_with_a_fix(self):
+        self.answers.clear()
+        self.which.clear()
+        self.watch.clear()
+        self.base = None
+        self.free[0] = 0
+        for c in self.doc.run_checks():
+            if c["status"] != "ok":
+                self.assertTrue(c["fix"], c)
+
+
+class CliTests(Host):
+    def test_the_command_exists_with_its_options_and_returns_the_exit_code(self):
+        from arx import cli
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli.main(["doctor", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(buf.getvalue())["summary"]["exit"], 0)
+        args = cli.build_parser().parse_args(["doctor", "--model", "--send-test", "--network", "--json"])
+        self.assertEqual((args.model, args.send_test, args.network, args.json), (True, True, True, True))
+
+    def test_a_failure_gives_exit_two_from_the_cli(self):
+        from arx import cli
+        self.free[0] = 0
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["doctor"]), 2)
+
+    def test_it_is_fast_without_the_network(self):
+        import time
+        started = time.monotonic()
+        self.doc.run_checks()
+        self.assertLess(time.monotonic() - started, 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
