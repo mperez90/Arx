@@ -2431,4 +2431,11 @@ ES = {
         'registrar y vigilar (una clave que el authorized_keys sellado ya autoriza)',
     "an administrator's own key from another place is normal; the key is what matters":
         'la clave de un administrador desde otro sitio es lo normal; lo que importa es la clave',
+    # M4: las CA de certificados SSH como grupo de integridad
+    'SSH certificate authority removed: {keys}':
+        'autoridad de certificados SSH retirada: {keys}',
+    'new SSH certificate authority trusted: {keys}':
+        'nueva autoridad de certificados SSH de confianza: {keys}',
+    'new line in the SSH certificate authority files (principals?): {items}':
+        'línea nueva en los ficheros de autoridades de certificados SSH (¿principales?): {items}',
 }

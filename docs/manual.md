@@ -481,9 +481,12 @@ enters from an origin Arx has not seen **with an SSH key (or a certificate from 
 alert; it shows in the daily summary) and shows the key's fingerprint, never the key. A key added
 after sealing (integrity already flagged it), a key removed since then, a password, keyboard-interactive
 or a log line Arx cannot read in full is high, as before. If one access from that origin is high, the
-origin is high even if another used the known key. Certificates count only through a `cert-authority`
-line in a sealed `authorized_keys`; a CA configured only in `sshd_config` (`TrustedUserCAKeys`) is not
-sealed by Arx yet, so it stays high.
+origin is high even if another used the known key. A certificate counts when its CA was sealed: either a
+`cert-authority` line in a sealed `authorized_keys`, or the file `sshd_config` names in
+`TrustedUserCAKeys`, which Arx now watches like `authorized_keys` (together with the
+`AuthorizedPrincipalsFile` files). A CA added to it later is critical, and a certificate from it stays
+high. Arx reads the login lines only from what the sshd binaries wrote (journald's `_EXE`), so a program
+renamed `sshd` by a local user cannot forge an access.
 
 ### 6.4 `arx unblock`: lift a block early
 

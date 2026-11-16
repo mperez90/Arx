@@ -89,7 +89,7 @@ ENRICH_SWEEP_BUDGET_S = 10   # análisis estático por barrido: nunca retrasa la
 
 # ── integridad ───────────────────────────────────────────────────────────────
 _CRIT_INTEGRITY = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "ld_preload",
-                   "apt_sources", "apt_keys")
+                   "apt_sources", "apt_keys", "ssh_ca")
 
 
 def _integrity_finding(k: str, detail: str, fp_key: str) -> dict:

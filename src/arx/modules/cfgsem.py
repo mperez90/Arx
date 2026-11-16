@@ -454,7 +454,7 @@ def lines(text: str, sudoers: bool = False) -> Parsed:
 # ── clasificación ────────────────────────────────────────────────────────────
 _ANALYZERS = {
     "apt_sources": apt_sources, "apt_conf": apt_conf, "systemd": systemd_unit,
-    "authorized_keys_root": authorized_keys, "authorized_keys_users": authorized_keys,
+    "authorized_keys_root": authorized_keys, "authorized_keys_users": authorized_keys, "ssh_ca": authorized_keys,
     "sudoers": lines, "sudoers_d": lines, "ld_preload": lines, "cron": lines, "passwd": lines,
     "rc_local": lines, "shell_init": lines, "ld_conf": lines,
 }
@@ -559,6 +559,15 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
             return Change("high" if group == "authorized_keys_root" else "med",
                           tr("unrecognized line in authorized_keys"), added, removed)
         return Change("low", tr("SSH key removed: {keys}", keys=_short(removed)), added, removed)
+    if group == "ssh_ca":  # las CA de certificados de usuario (y los principales que les permite sshd)
+        new_cas = [k for k in added if k[0] == "key"]
+        if new_cas:  # quien tenga esa CA firma un certificado para entrar como cualquiera
+            return Change("crit", tr("new SSH certificate authority trusted: {keys}", keys=_short(new_cas)),
+                          added, removed)
+        if added:  # un principal nuevo deja entrar con certificados que antes no valían para esa cuenta
+            return Change("high", tr("new line in the SSH certificate authority files (principals?): {items}",
+                                     items=_short(added)), added, removed)
+        return Change("low", tr("SSH certificate authority removed: {keys}", keys=_short(removed)), added, removed)
     if group in ("sudoers", "sudoers_d", "ld_preload"):
         if added:
             return Change("crit", tr("{group} grants something new: {items}", group=group, items=_short(added)),

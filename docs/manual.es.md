@@ -488,9 +488,12 @@ cuenta entra desde un origen que Arx no ha visto **con una clave SSH (o un certi
 aviso; sale en el resumen diario) y muestra la huella de la clave, nunca la clave. Una clave añadida después
 del sellado (la integridad ya avisó de ella), una retirada desde entonces, una contraseña, el teclado
 interactivo o una línea del log que Arx no puede leer entera es alta, como antes. Si un acceso desde ese
-origen es alto, el origen es alto aunque otro entrara con la clave conocida. Los certificados cuentan solo
-por una línea `cert-authority` de un `authorized_keys` sellado; una CA configurada solo en `sshd_config`
-(`TrustedUserCAKeys`) todavía no la sella Arx, así que sigue siendo alta.
+origen es alto, el origen es alto aunque otro entrara con la clave conocida. Un certificado cuenta cuando su CA estaba sellada:
+una línea `cert-authority` de un `authorized_keys` sellado, o el fichero que `sshd_config` nombra en
+`TrustedUserCAKeys`, que Arx vigila ahora como `authorized_keys` (junto con los ficheros de
+`AuthorizedPrincipalsFile`). Una CA añadida después es crítica, y un certificado de ella sigue siendo alto.
+Arx lee las líneas de acceso solo de lo que escribieron los binarios de sshd (el `_EXE` de journald), así que
+un programa que un usuario local llame `sshd` no puede falsificar un acceso.
 
 ### 6.4 `arx unblock`: levantar un bloqueo antes de tiempo
 
