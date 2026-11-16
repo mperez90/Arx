@@ -225,6 +225,40 @@ def snapshot(cached: bool = False, writers=None) -> tuple[dict[str, dict], list[
     return out, overflow
 
 
+# ── M4: qué claves SSH autoriza lo sellado ───────────────────────────────────
+_SSH_KEY_FILES = ("authorized_keys", "authorized_keys2")
+
+
+def _ssh_entries(s: dict | None) -> set[tuple[str, bool]]:
+    """{(huella, ¿es una CA?)} del estado de un `authorized_keys`; vacío si no se entendió o ya no es un fichero."""
+    if not (s and s.get("ok") and isinstance(s.get("canon"), (list, tuple))):
+        return set()
+    return {(str(e[2]), "cert-authority" in cfgsem.key_options(str(e[3])))
+            for e in s["canon"] if len(e) >= 4 and e[0] == "key"}
+
+
+def ssh_identities(user: str, sealed: dict[str, dict]) -> tuple[set[str], set[str]]:
+    """(huellas de clave, huellas de CA) que el `authorized_keys`/`authorized_keys2` SELLADO de `user` autoriza y que
+    el fichero de ahora sigue autorizando. Una clave añadida después del sellado no es conocida (la integridad ya
+    avisó de ella); una retirada tampoco: si aun así entra, no vino por este fichero. Sin fichero sellado, o si lo de
+    ahora no se puede leer como fichero, no se conoce ninguna: nunca se rebaja sin prueba."""
+    import pwd
+
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return set(), set()
+    keys, cas = set(), set()
+    for name in _SSH_KEY_FILES:
+        path = os.path.join(home, ".ssh", name)
+        s = sealed.get(path)
+        if not s or s.get("g") not in ("authorized_keys_root", "authorized_keys_users"):
+            continue
+        for fp, is_ca in _ssh_entries(s) & _ssh_entries(state(path, s["g"])):
+            (cas if is_ca else keys).add(fp)
+    return keys, cas
+
+
 # ── piezas propias de Arx (B73) ──────────────────────────────────────────────
 def _own_path():
     return config.state_dir() / OWN_MANIFEST

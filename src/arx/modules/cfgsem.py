@@ -428,6 +428,12 @@ def _split_csv(opts: str) -> list[str]:
     return [o for o in out if o.strip()]
 
 
+def key_options(opts: str) -> list[str]:
+    """Nombres (en minúscula) de las opciones de una clave tal como las guarda `authorized_keys`: respeta las
+    comillas, así que `command="… cert-authority …"` no es la opción `cert-authority`."""
+    return [o.split("=", 1)[0].strip().lower() for o in _split_csv(opts)]
+
+
 # ── líneas (cron, sudoers, ld.so.preload, passwd) ────────────────────────────
 @_safe
 def lines(text: str, sudoers: bool = False) -> Parsed:

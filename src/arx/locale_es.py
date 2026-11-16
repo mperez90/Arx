@@ -2410,4 +2410,25 @@ ES = {
         'sin respuesta dentro del plazo',
     'run it again; if it persists, look at what that check asks the system':
         'vuelve a ejecutarlo; si persiste, mira qué le pide esa comprobación al sistema',
+    # M4: identidad por clave SSH
+    'with {method}':
+        'con {method}',
+    'with a certificate from the CA {ca} (not trusted by the sealed authorized_keys)':
+        'con un certificado de la CA {ca} (que el authorized_keys sellado no autoriza)',
+    'with the SSH key {fp} (not in the sealed authorized_keys)':
+        'con la clave SSH {fp} (no está en el authorized_keys sellado)',
+    'with a password':
+        'con contraseña',
+    '{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)':
+        '{user} desde {origin} con un certificado de la CA {ca} (autorizada desde el sellado)',
+    'the key is one the sealed authorized_keys already trusts: only the origin is new':
+        'la clave es una que el authorized_keys sellado ya autoriza: solo el origen es nuevo',
+    '{user} from {origin} with the key {fp} (known since sealing)':
+        '{user} desde {origin} con la clave {fp} (conocida desde el sellado)',
+    '{user} from {origin} with a key known since sealing':
+        '{user} desde {origin} con una clave conocida desde el sellado',
+    'log and watch (a key the sealed authorized_keys already trusts)':
+        'registrar y vigilar (una clave que el authorized_keys sellado ya autoriza)',
+    "an administrator's own key from another place is normal; the key is what matters":
+        'la clave de un administrador desde otro sitio es lo normal; lo que importa es la clave',
 }

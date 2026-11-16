@@ -475,6 +475,16 @@ For root, system accounts and the last account that can administer the host, `ar
 not lock the account. It blocks the origin of that access (the block expires on its own) and closes
 that one session. The account stays open. The model never triggers this.
 
+An administrator's own key from a new place is not the same as an unknown login. When an account
+enters from an origin Arx has not seen **with an SSH key (or a certificate from a CA) that its sealed
+`authorized_keys` already authorizes**, Arx only records it (severity low, no Tier 2, no model, no
+alert; it shows in the daily summary) and shows the key's fingerprint, never the key. A key added
+after sealing (integrity already flagged it), a key removed since then, a password, keyboard-interactive
+or a log line Arx cannot read in full is high, as before. If one access from that origin is high, the
+origin is high even if another used the known key. Certificates count only through a `cert-authority`
+line in a sealed `authorized_keys`; a CA configured only in `sshd_config` (`TrustedUserCAKeys`) is not
+sealed by Arx yet, so it stays high.
+
 ### 6.4 `arx unblock`: lift a block early
 
 ```bash

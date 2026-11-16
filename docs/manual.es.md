@@ -482,6 +482,16 @@ Para root, las cuentas del sistema y la última cuenta que puede administrar el 
 bloquea la cuenta. Bloquea el origen de ese acceso (el bloqueo caduca solo) y cierra esa sesión, y solo
 esa. La cuenta sigue abierta. El modelo nunca lo dispara.
 
+La clave de un administrador desde un sitio nuevo no es lo mismo que un acceso desconocido. Cuando una
+cuenta entra desde un origen que Arx no ha visto **con una clave SSH (o un certificado de una CA) que su
+`authorized_keys` sellado ya autoriza**, Arx solo lo registra (severidad baja, sin Tier 2, sin modelo, sin
+aviso; sale en el resumen diario) y muestra la huella de la clave, nunca la clave. Una clave añadida después
+del sellado (la integridad ya avisó de ella), una retirada desde entonces, una contraseña, el teclado
+interactivo o una línea del log que Arx no puede leer entera es alta, como antes. Si un acceso desde ese
+origen es alto, el origen es alto aunque otro entrara con la clave conocida. Los certificados cuentan solo
+por una línea `cert-authority` de un `authorized_keys` sellado; una CA configurada solo en `sshd_config`
+(`TrustedUserCAKeys`) todavía no la sella Arx, así que sigue siendo alta.
+
 ### 6.4 `arx unblock`: levantar un bloqueo antes de tiempo
 
 ```bash
