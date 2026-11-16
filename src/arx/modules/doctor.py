@@ -9,6 +9,7 @@ comprobar», no como un ✓ y no como un traceback. Lo que doctor no pudo ver no
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import platform
@@ -32,6 +33,7 @@ SWEEP_STALE_S = 300          # un guardián cuyo último barrido es más viejo e
 MIN_FREE_BYTES = 50 * 1024 * 1024
 AUDIT_LAG_BYTES = 8 * 1024 * 1024   # lo que el lector de auditd puede ir por detrás sin que sea un problema
 SLICE = "arx-maintenance.slice"
+DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
 REVIVE_TIMER = "/etc/systemd/system/arx-revive.timer"
 CGROUP2_MARK = "/sys/fs/cgroup/cgroup.controllers"
 AUDIT_KEYS = ("arx_ident", "arx_denied", "arx_cfg")   # arx_canary solo si hay señuelos plantados
@@ -57,6 +59,24 @@ def _uptime_s() -> float | None:
         return float(Path("/proc/uptime").read_text().split()[0])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def _dpkg_busy() -> bool | None:
+    """¿Otra operación de paquetes tiene el cerrojo de dpkg ahora? dpkg y apt lo toman con `fcntl` (no con `flock`).
+    None si no se puede saber (sin root, sin dpkg)."""
+    try:
+        import fcntl
+        fd = os.open(DPKG_LOCK, os.O_RDWR)
+    except (ImportError, OSError):
+        return None
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(fd, fcntl.LOCK_UN)
+        return False
+    except OSError as e:
+        return True if isinstance(e, (BlockingIOError, PermissionError)) or e.errno in (errno.EAGAIN, errno.EACCES) else None
+    finally:
+        os.close(fd)
 
 
 def _is_root() -> bool:
@@ -144,6 +164,9 @@ def check_service(c: dict) -> dict:
         parts.append(tr("last sweep {age} ago", age=_human_age(age)))
         if age > SWEEP_STALE_S:
             status, fix = FAIL, tr("the guard is stuck:  sudo systemctl restart arx  ·  journalctl -u arx -n 50")
+        elif age < -60:  # el último barrido es del «futuro»: el reloj retrocedió (o salta)
+            status, fix = WARN, tr("the clock is behind the last sweep: it moved backwards.  sudo timedatectl set-ntp true")
+            parts.append(tr("the clock moved backwards"))
     if restarts > 0:
         parts.append(tr("{n} automatic restart(s)", n=restarts))
         if status == OK:
@@ -270,6 +293,10 @@ def check_maintenance(c: dict) -> dict:
     if probe is None or probe[0] != 0:
         return _check("maintenance", FAIL, tr("{slice} exists but a test scope cannot be created in it", slice=SLICE),
                       tr("sudo arx service refresh-maintenance  ·  journalctl -u arx -n 30"))
+    if _dpkg_busy():
+        return _check("maintenance", WARN, tr("{slice} present, but dpkg is busy now: another package operation holds "
+                                              "its lock and Arx's package checks wait for it", slice=SLICE),
+                      tr("wait for it to finish; if it hangs:  ps aux | grep -E 'apt|dpkg'"))
     return _check("maintenance", OK, tr("{slice} present · a test scope was created and collected", slice=SLICE))
 
 

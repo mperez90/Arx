@@ -2386,4 +2386,13 @@ ES = {
         'además envía un mensaje de prueba a los canales de alerta',
     'also check that the improvement collector is reachable':
         'además comprueba que el colector del programa de mejora es alcanzable',
+    # arx doctor (M6)
+    'the clock is behind the last sweep: it moved backwards.  sudo timedatectl set-ntp true':
+        'el reloj va por detrás del último barrido: retrocedió.  sudo timedatectl set-ntp true',
+    'the clock moved backwards':
+        'el reloj retrocedió',
+    "{slice} present, but dpkg is busy now: another package operation holds its lock and Arx's package checks wait for it":
+        '{slice} presente, pero dpkg está ocupado ahora: otra operación de paquetes tiene su cerrojo y las comprobaciones de paquetes de Arx esperan',
+    "wait for it to finish; if it hangs:  ps aux | grep -E 'apt|dpkg'":
+        "espera a que acabe; si se cuelga:  ps aux | grep -E 'apt|dpkg'",
 }

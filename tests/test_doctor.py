@@ -6,7 +6,7 @@ estable; el código de salida es 0 / 1 / 2; ninguna comprobación tumba a las de
 """
 import os
 
-os.environ["ARX_LANG"] = "en"  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
+os.environ["ARX_LANG"] = "es"  # como el resto de la suite: el idioma se fija antes de importar nada (ver Host.setUp)
 
 import io
 import json
@@ -29,8 +29,6 @@ def _isolate():
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
-    from arx import i18n
-    i18n.set_lang("en")
     return d
 
 
@@ -42,6 +40,7 @@ class Host(unittest.TestCase):
         from arx import config, i18n
         from arx.modules import baseline, canaries, doctor, guard, response, sensors, service
         self.doc, self.config, self.guard, self.service = doctor, config, guard, service
+        i18n.set_lang("en")  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
         self.addCleanup(i18n.set_lang, "es")
         self.cmds: list = []
         self.answers = {  # argv (como texto) → (código, salida); lo que no está contesta «no existe»
@@ -77,6 +76,7 @@ class Host(unittest.TestCase):
         (self.state / "vault" / "manifest.json").write_text(json.dumps({f"/etc/f{i}": "x.bak" for i in range(10)}))
         (self.state / "self.json").write_text(json.dumps({"/etc/systemd/system/arx.service": "abc"}))
         self.free = [10 * 1024 ** 3]
+        self.dpkg_busy = [False]
         self.root = [True]
         self.which = {"auditctl": "/usr/sbin/auditctl"}
         self.findings: list = []
@@ -89,6 +89,7 @@ class Host(unittest.TestCase):
                 (doctor, "_run", run), (doctor, "_now", lambda: NOW), (doctor, "_uptime_s", lambda: 100000.0),
                 (doctor, "_systemd", lambda: True), (doctor, "_is_root", lambda: self.root[0]),
                 (doctor, "REVIVE_TIMER", self.timer), (doctor, "CGROUP2_MARK", self.log),
+                (doctor, "_dpkg_busy", lambda: self.dpkg_busy[0]),
                 (doctor.shutil, "which", lambda c: self.which.get(c)),
                 (doctor.shutil, "disk_usage", lambda p: type("U", (), {"free": self.free[0]})()),
                 (doctor.platform, "release", lambda: "6.8.0-test"),
@@ -186,6 +187,13 @@ class ServiceTests(Host):
         self.assertEqual(c["status"], "fail")
         self.assertIn("restart arx", c["fix"])
         self.assertIn("9 min", c["detail"])
+
+    def test_a_clock_that_went_back_is_a_warning(self):
+        self.watch["at"] = (NOW + timedelta(hours=2)).isoformat(timespec="seconds")
+        c = self.check("service")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("moved backwards", c["detail"])
+        self.assertIn("timedatectl", c["fix"])
 
     def test_a_sweep_just_under_the_limit_is_fine(self):
         self.watch["at"] = (NOW - timedelta(seconds=290)).isoformat(timespec="seconds")
@@ -315,6 +323,17 @@ class MaintenanceTests(Host):
     def test_a_scope_that_cannot_be_created_is_a_failure(self):
         self.answers["systemd-run --system --scope --quiet --collect --slice=arx-maintenance.slice -- true"] = (1, "")
         self.assertEqual(self.check("maintenance")["status"], "fail")
+
+    def test_a_dpkg_that_is_busy_is_a_warning_and_says_arx_waits(self):
+        self.dpkg_busy[0] = True
+        c = self.check("maintenance")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("dpkg is busy", c["detail"])
+        self.assertTrue(c["fix"])
+
+    def test_not_knowing_whether_dpkg_is_busy_is_not_a_warning(self):
+        self.dpkg_busy[0] = None
+        self.assertEqual(self.check("maintenance")["status"], "ok")
 
     def test_the_test_scope_runs_in_the_maintenance_slice_and_is_collected(self):
         self.check("maintenance")
@@ -661,3 +680,32 @@ class CliTests(Host):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DpkgLockTests(unittest.TestCase):
+    """`_dpkg_busy` con un cerrojo real: dpkg y apt lo toman con fcntl, no con flock."""
+
+    def setUp(self):
+        _isolate()
+        from arx.modules import doctor
+        self.doc = doctor
+        self.lock = os.path.join(tempfile.mkdtemp(), "lock-frontend")
+        open(self.lock, "w").close()
+        p = mock.patch.object(doctor, "DPKG_LOCK", self.lock)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_free_busy_and_unknown(self):
+        import subprocess
+        self.assertIs(self.doc._dpkg_busy(), False)
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import fcntl, os, sys, time\nfd = os.open(sys.argv[1], os.O_RDWR)\nfcntl.lockf(fd, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\ntime.sleep(30)"), self.lock], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        self.assertIs(self.doc._dpkg_busy(), True)
+        holder.kill()
+        holder.wait()
+        self.assertIs(self.doc._dpkg_busy(), False)
+        os.unlink(self.lock)
+        self.assertIsNone(self.doc._dpkg_busy())  # sin fichero no se puede saber
