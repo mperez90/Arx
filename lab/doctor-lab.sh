@@ -10,7 +10,15 @@ VM=${ARX_LIMA_VICTIM:-arx-victim}
 SETTLE=${DOCTOR_SETTLE:-40}   # un barrido de 30 s y un poco más
 FAILED=0
 JSON=$(mktemp)
-trap 'rm -f "$JSON"' EXIT
+# Si el lab se interrumpe a mitad de una avería, la VM no se queda rota: se reponen servicios, configuración y ficheros.
+restore() {
+  limactl shell "$VM" sudo bash -c 'systemctl start auditd arx 2>/dev/null; rm -f /var/tmp/doctor-fill
+    [ -f /root/config.json.lab ] && cp /root/config.json.lab /etc/arx/config.json
+    [ -f /root/arx.1.gz.lab ] && cp /root/arx.1.gz.lab /usr/share/man/man1/arx.1.gz && rm -f /root/arx.1.gz.lab
+    [ -f /root/arx-maintenance.slice.lab ] && mv /root/arx-maintenance.slice.lab /etc/systemd/system/arx-maintenance.slice && systemctl daemon-reload
+    timedatectl set-ntp true 2>/dev/null; true' >/dev/null 2>&1
+}
+trap 'rm -f "$JSON"; restore' EXIT
 
 v() { limactl shell "$VM" sudo "$@"; }
 vb() { limactl shell "$VM" sudo bash -c "$1"; }
@@ -39,9 +47,9 @@ expect() {
   code=$(doctor "$@")
   read -r st fx < <(field "$check")
   if [[ " $allowed " == *" $st "* ]] && { [ "$st" = ok ] || [ "$fx" = yes ]; }; then
-    pass "$name · «$check» = $st (exit $code) · $(detail "$check")"
+    pass "${name} · «${check}» = ${st} (exit ${code}) · $(detail "$check")"
   else
-    fail "$name · «$check» = $st, arreglo: $fx (esperado: $allowed) · $(detail "$check")"
+    fail "${name} · «${check}» = ${st}, arreglo: ${fx} (esperado: ${allowed}) · $(detail "$check")"
   fi
 }
 

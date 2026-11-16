@@ -283,10 +283,13 @@ def check_maintenance(c: dict) -> dict:
     if not _systemd():
         return _check("maintenance", WARN, tr("without systemd, Arx's helpers cannot be isolated from the memory limit"),
                       tr("run Arx on a systemd host"))
-    state = _show(SLICE, "LoadState")
-    if state is None or state.get("LoadState") != "loaded":
-        return _check("maintenance", FAIL, tr("the isolation slice {slice} is missing: a heavy dpkg query could take the "
-                                              "guard down (out of memory)", slice=SLICE),
+    state = _show(SLICE, "LoadState", "FragmentPath", "MemoryMax")
+    # Sin su fichero de unit, systemd genera un slice implícito: «loaded», pero sin los límites de memoria que son
+    # justo para lo que existe (lab: con el fichero borrado seguía «loaded»).
+    limited = state is not None and state.get("MemoryMax") not in (None, "", "infinity")
+    if state is None or state.get("LoadState") != "loaded" or not state.get("FragmentPath") or not limited:
+        return _check("maintenance", FAIL, tr("the isolation slice {slice} is missing or has no memory limit: a heavy "
+                                              "dpkg query could take the guard down (out of memory)", slice=SLICE),
                       "sudo arx service refresh-maintenance")
     probe = _run(["systemd-run", "--system", "--scope", "--quiet", "--collect", f"--slice={SLICE}", "--", "true"],
                  timeout=10)

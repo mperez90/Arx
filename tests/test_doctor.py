@@ -35,6 +35,8 @@ def _isolate():
 class Host(unittest.TestCase):
     """Un host sano, simulado, con las costuras de `doctor` sustituidas. Cada prueba rompe una cosa."""
 
+    SLICE = "systemctl show arx-maintenance.slice -p LoadState -p FragmentPath -p MemoryMax"
+
     def setUp(self):
         self.d = _isolate()
         from arx import config, i18n
@@ -49,7 +51,8 @@ class Host(unittest.TestCase):
             "systemctl is-active auditd": (0, "active\n"),
             "auditctl -l": (0, "-w /etc/passwd -p wa -k arx_ident\n-a always,exit -S openat -k arx_denied\n"
                                "-w /etc/sudoers -p wa -k arx_cfg\n"),
-            "systemctl show arx-maintenance.slice -p LoadState": (0, "LoadState=loaded\n"),
+            self.SLICE: (0, "LoadState=loaded\nFragmentPath=/etc/systemd/system/arx-maintenance.slice\n"
+                            "MemoryMax=536870912\n"),
             "systemd-run --system --scope --quiet --collect --slice=arx-maintenance.slice -- true": (0, ""),
             "systemctl is-active arx-revive.timer": (0, "active\n"),
             "timedatectl show -p NTPSynchronized --value": (0, "yes\n"),
@@ -315,10 +318,22 @@ class AuditdTests(Host):
 
 class MaintenanceTests(Host):
     def test_no_slice_is_a_failure(self):
-        self.answers["systemctl show arx-maintenance.slice -p LoadState"] = (0, "LoadState=not-found\n")
+        self.answers[self.SLICE] = (0, "LoadState=not-found\nFragmentPath=\nMemoryMax=infinity\n")
         c = self.check("maintenance")
         self.assertEqual(c["status"], "fail")
         self.assertIn("refresh-maintenance", c["fix"])
+
+    def test_a_slice_without_its_unit_file_is_implicit_and_unlimited_so_it_is_a_failure(self):
+        """Lab real: con el fichero borrado systemd sigue diciendo «loaded» (un slice implícito, sin límites)."""
+        self.answers[self.SLICE] = (0, "LoadState=loaded\nFragmentPath=\nMemoryMax=infinity\n")
+        c = self.check("maintenance")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("no memory limit", c["detail"])
+
+    def test_a_slice_whose_memory_limit_was_removed_is_a_failure(self):
+        self.answers[self.SLICE] = (0, "LoadState=loaded\nFragmentPath=/etc/systemd/system/arx-maintenance.slice\n"
+                                       "MemoryMax=infinity\n")
+        self.assertEqual(self.check("maintenance")["status"], "fail")
 
     def test_a_scope_that_cannot_be_created_is_a_failure(self):
         self.answers["systemd-run --system --scope --quiet --collect --slice=arx-maintenance.slice -- true"] = (1, "")

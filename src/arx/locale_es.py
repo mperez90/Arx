@@ -2218,8 +2218,8 @@ ES = {
         'sin systemd, los auxiliares de Arx no se pueden aislar del límite de memoria',
     'run Arx on a systemd host':
         'ejecuta Arx en un host con systemd',
-    'the isolation slice {slice} is missing: a heavy dpkg query could take the guard down (out of memory)':
-        'falta el slice de aislamiento {slice}: una consulta pesada de dpkg podría tumbar al guardián (sin memoria)',
+    'the isolation slice {slice} is missing or has no memory limit: a heavy dpkg query could take the guard down (out of memory)':
+        'falta el slice de aislamiento {slice} o no tiene límite de memoria: una consulta pesada de dpkg podría tumbar al guardián (sin memoria)',
     '{slice} exists but a test scope cannot be created in it':
         '{slice} existe pero no se puede crear en él un scope de prueba',
     'sudo arx service refresh-maintenance  ·  journalctl -u arx -n 30':
