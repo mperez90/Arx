@@ -112,13 +112,60 @@ class SweepGroupsTheBatch(unittest.TestCase):
                 sl.feed([f for f, _ in p], [o for _, o in p], flush=True)
         self.assertTrue(any("silencio" in s for s in sent))   # se volcó lo diferido
 
+    def test_muted_suppresses_noncrit_highs(self):
+        # HZ#M7-4 (regresión de /callar): con mute manual, los high no salen (ni se difieren)
+        sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
+        sl, sent, cm = self._sl_and_sink()
+        with cm, mock.patch("arx.notify.in_quiet_hours", return_value=False), \
+             mock.patch("arx.notify.muted", return_value=True), \
+             mock.patch("arx.notify.defer_findings") as defer:
+            p = [_pair("/etc/a", "high", sess)]
+            sl.feed([f for f, _ in p], [o for _, o in p], flush=True)
+        self.assertEqual(sent, [])          # no sale
+        defer.assert_not_called()           # ni se difiere (es silencio manual)
+
+    def test_deferred_flushes_when_window_ends_even_with_no_new_findings(self):
+        # HZ#M7-5: 07:00 sin hallazgos nuevos → el compendio sale igual
+        sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
+        sl, sent, cm = self._sl_and_sink()
+        with cm:
+            with mock.patch("arx.notify.in_quiet_hours", return_value=True), \
+                 mock.patch("arx.notify.muted", return_value=False):
+                p = [_pair("/etc/a", "high", sess)]
+                sl.feed([f for f, _ in p], [o for _, o in p], flush=True)
+            self.assertEqual(sent, [])
+            with mock.patch("arx.notify.in_quiet_hours", return_value=False), \
+                 mock.patch("arx.notify.muted", return_value=False):
+                sl.feed([], [], flush=True)          # NINGÚN hallazgo nuevo
+        self.assertTrue(any("silencio" in s for s in sent))   # aun así se volcó
+
     def test_a_crit_in_quiet_hours_goes_out_immediately(self):
         sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
         sl, sent, cm = self._sl_and_sink()
-        with cm, mock.patch("arx.notify.in_quiet_hours", return_value=True):
+        with cm, mock.patch("arx.notify.in_quiet_hours", return_value=True), \
+             mock.patch("arx.notify.muted", return_value=False):
             p = [_pair("/etc/a", "crit", sess)]
             sl.feed([f for f, _ in p], [o for _, o in p], flush=True)
         self.assertTrue(sent and "crit" in sent[0])      # el crit sale al momento
+
+    def test_the_late_line_sanitizes_the_title(self):
+        # HZ#M2-6: el título (causa «ruta») lo controla el atacante; la línea «+N» debe desinfectarlo
+        evil = "/etc/x\x1b[31m\x07"
+
+        def pf(fp):  # hallazgo de causa «ruta» (sin autoría): el título es la ruta
+            f = {"kind": "integrity", "sev": "high", "item": evil, "set": "integrity",
+                 "detail": "x changed", "target": {"path": evil}}
+            return f, {"fp": fp, "sev": "high", "new": True, "tier": 2, "detail": "x changed"}
+        sl, sent, cm = self._sl_and_sink()
+        with cm, mock.patch("arx.notify.in_quiet_hours", return_value=False), \
+             mock.patch("arx.notify.muted", return_value=False):
+            p1 = [pf("a"), pf("b")]
+            sl.feed([f for f, _ in p1], [o for _, o in p1], flush=True)
+            p2 = [pf("c")]                      # misma ruta, tardío → línea
+            sl.feed([f for f, _ in p2], [o for _, o in p2], flush=True)
+        self.assertIn("ya avisado", sent[1])
+        self.assertNotIn("\x1b", sent[1])
+        self.assertNotIn("\x07", sent[1])
 
 
 if __name__ == "__main__":

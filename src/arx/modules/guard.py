@@ -891,8 +891,21 @@ class SlowLayer:
         self.min_interval = int(cfg.get("llm_min_interval_s", LLM_MIN_INTERVAL_S))
         self._open_groups: dict = {}  # M2: (causa, clave) → {sev, at} abiertos 5 min (no re-avisar si no sube)
 
+    def _chan(self) -> str:
+        return "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
+
+    def _flush_deferred(self) -> None:
+        """HZ#M7-5: al salir de las horas de silencio se vuelca lo diferido, HAYA o no un lote nuevo (si no, el
+        compendio podría esperar días hasta el próximo hallazgo)."""
+        if notify.in_quiet_hours(self.cfg) or not notify.channels(self.cfg):
+            return
+        pend = notify.take_deferred()
+        if pend:
+            notify.send(explain.quiet_digest(pend, channel=self._chan()), self.cfg)
+
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
         self.queue += [(f, o) for f, o in zip(findings, outcomes) if o.get("new")]
+        self._flush_deferred()  # cada barrido, aunque no haya lote nuevo
         if not self.queue:
             return None
         # con un acceso desconocido dentro no se esperan 5 minutos a agrupar
@@ -914,23 +927,30 @@ class SlowLayer:
                 assessment, _ = parse_verdicts(assessment)
                 verdicts = _verdicts_with_engine(batch, self.base, self.cfg)
                 self.reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
-        # Horas de silencio (M7): lo no-crit se difiere para el resumen; el crit sale igual (HZ#M7-1)
-        quiet = notify.in_quiet_hours(self.cfg)
+        # Silencio (M7): el crit sale siempre; en horas de silencio lo no-crit se DIFIERE (al resumen); con /callar
+        # (mute manual) lo no-crit queda FUERA, como antes de M2 (HZ#M7-4: no perder la consulta a muted()).
+        quiet, muted = notify.in_quiet_hours(self.cfg), notify.muted()
         alert, deferred = [], []
         for f, o in batch:
             if not notify.passes_min_sev(f.get("sev"), self.cfg):
                 continue
-            (deferred if (quiet and f.get("sev") != "crit") else alert).append((f, o))
+            if f.get("sev") == "crit":
+                alert.append((f, o))
+            elif quiet:
+                deferred.append((f, o))
+            elif muted:
+                continue  # /callar: silencio manual, no se avisa (ni se difiere)
+            else:
+                alert.append((f, o))
         if deferred:
             notify.defer_findings(deferred)
-        chan = "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
-        if not quiet and notify.channels(self.cfg):  # al salir de la ventana, volcar lo diferido en un mensaje
-            pend = notify.take_deferred()
-            if pend:
-                notify.send(explain.quiet_digest(pend, channel=chan), self.cfg)
+        chan = self._chan()
         if alert and notify.channels(self.cfg):
             groups = explain.group_findings(alert)  # M2: agrupar por causa común
             now_m = time.monotonic()
+            san = explain.safe_telegram if chan == "telegram" else explain.safe_term
+            self._open_groups = {k: v for k, v in self._open_groups.items()
+                                 if now_m - v["at"] <= 300}  # HZ#M2-6: podar los cerrados (>5 min)
             fresh, late = [], []  # HZ#M2-4: un grupo queda abierto 5 min; si no sube severidad ni entra un crit, línea
             for g in groups:
                 gk = (g["cause"], str(g["key"]))
@@ -944,8 +964,9 @@ class SlowLayer:
             parts = []
             if fresh:
                 parts.append(explain.batch_alert(fresh, assessment, channel=chan))
-            for g in late:  # ya avisado y sin subir: una sola línea, no una alerta completa
-                parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]), title=g.get("title", "")))
+            for g in late:  # ya avisado y sin subir: una sola línea, no una alerta completa (título desinfectado)
+                parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]),
+                                title=san(str(g.get("title", "")))))
             if parts:
                 notify.send("\n\n".join(parts), self.cfg)
             for g in groups:
