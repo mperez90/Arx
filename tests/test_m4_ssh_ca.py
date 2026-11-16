@@ -326,6 +326,95 @@ class KnownCertificateAuthorities(_Sshd):
         self.assertEqual(self.i.ssh_identities("ana", sealed)[1], {self.ca_fp, other_fp})
 
 
+class ARemovedCaNeverStaysLow(_Sshd):
+    """El caso que no debe abrirse: un certificado de una CA que ya NO está en el fichero (borrada, vaciada, sustituida
+    por un enlace, o su línea `cert-authority` retirada) vuelve a ser high, como una clave retirada. De extremo a
+    extremo: el acceso aceptado del log, la base sellada y el hallazgo que sale."""
+
+    ORIGIN = "203.0.113.7"
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import guard, sensors
+        self.g, self.s = guard, sensors
+        self.home = os.path.join(self.d, "home", "ana")
+        os.makedirs(os.path.join(self.home, ".ssh"))
+        self.ca_path = os.path.join(self.ssh, "ca.pub")
+        self.ca, self.ca_fp = pubkey("company-ca")
+        self.write(self.ca_path, self.ca + "\n")
+        self.write(self.conf, "TrustedUserCAKeys %s\n" % self.ca_path)
+        self.effective = "trustedusercakeys %s\nauthorizedprincipalsfile none\n" % self.ca_path
+        self.cert_line = ("sshd[1]: Accepted publickey for ana from %s port 22 ssh2: ED25519-CERT SHA256:certfp "
+                          "ID ana-laptop (serial 0) CA ED25519 %s" % (self.ORIGIN, self.ca_fp))
+        self.homes = [("root", os.path.join(self.d, "root")), ("ana", self.home)]
+        for p in (mock.patch("pwd.getpwnam", lambda u: types.SimpleNamespace(pw_dir=self.home, pw_uid=1000)
+                             if u == "ana" else (_ for _ in ()).throw(KeyError(u))),
+                  mock.patch.object(self.s, "login_session", lambda user, origin: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.base = {"sets": {"login_users": {"ana": 1}}, "integrity_files": {
+            self.ca_path: self.i.state(self.ca_path, "ssh_ca")}}
+
+    def rate(self):
+        access = self.s.parse_accepted(self.cert_line)
+        self.assertEqual(access["cert"]["ca_fingerprint"], self.ca_fp)
+        (f,) = self.g._new_logins_only([self.s.login_finding(f"ana@{self.ORIGIN}", access=access)], self.base)
+        return f
+
+    def test_with_the_ca_in_place_it_is_low(self):  # el control: sin esto, los demás no prueban nada
+        self.assertEqual((self.rate()["kind"], self.rate()["sev"]), ("login_known", "low"))
+
+    def test_a_deleted_ca_file_is_high(self):
+        os.remove(self.ca_path)
+        f = self.rate()
+        self.assertEqual((f["kind"], f["sev"]), ("login_users", "high"))
+
+    def test_an_emptied_ca_file_is_high(self):
+        self.write(self.ca_path, "")
+        self.assertEqual(self.rate()["sev"], "high")
+
+    def test_the_ca_line_removed_among_others_is_high(self):
+        other, _ = pubkey("other-ca")
+        self.write(self.ca_path, other + "\n")
+        self.assertEqual(self.rate()["sev"], "high")
+
+    def test_a_ca_file_replaced_by_a_link_is_high(self):
+        os.remove(self.ca_path)
+        target = self.write(os.path.join(self.d, "elsewhere.pub"), self.ca + "\n")
+        os.symlink(target, self.ca_path)
+        self.assertEqual(self.rate()["sev"], "high")
+
+    def test_sshd_repointed_to_another_file_with_the_same_ca_is_high(self):
+        moved = self.write(os.path.join(self.ssh, "moved.pub"), self.ca + "\n")
+        self.write(self.conf, "TrustedUserCAKeys %s\n" % moved)
+        self.effective = "trustedusercakeys %s\nauthorizedprincipalsfile none\n" % moved
+        self.assertEqual(self.rate()["sev"], "high")
+
+    def test_sshd_no_longer_trusting_any_ca_is_high(self):
+        self.write(self.conf, "Port 22\n")
+        self.effective = "trustedusercakeys none\nauthorizedprincipalsfile none\n"
+        self.assertEqual(self.rate()["sev"], "high")
+
+    def test_a_removed_cert_authority_line_is_high(self):
+        self.write(self.conf, "Port 22\n")
+        self.effective = "trustedusercakeys none\nauthorizedprincipalsfile none\n"
+        ca, _ = pubkey("company-ca", opts="cert-authority")  # la misma CA, ahora como línea de authorized_keys
+        ak = os.path.join(self.home, ".ssh", "authorized_keys")
+        self.write(ak, ca + "\n")
+        self.base["integrity_files"] = {ak: self.i.state(ak, "authorized_keys_users")}
+        self.assertEqual(self.rate()["kind"], "login_known")
+        self.write(ak, "")
+        self.assertEqual(self.rate()["sev"], "high")
+        os.remove(ak)
+        self.assertEqual(self.rate()["sev"], "high")
+
+    def test_the_ca_back_in_the_file_is_low_again(self):  # lo que ahora es lo mismo que lo sellado, es lo sellado
+        self.write(self.ca_path, "")
+        self.assertEqual(self.rate()["sev"], "high")
+        self.write(self.ca_path, self.ca + "\n")
+        self.assertEqual(self.rate()["sev"], "low")
+
+
 class AnUpgradeAdoptsTheCaFiles(unittest.TestCase):
     """Al actualizar a una versión que vigila `ssh_ca`, la CA que ya estaba no es un hallazgo crit: se adopta y se dice."""
 
