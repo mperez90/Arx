@@ -495,6 +495,17 @@ class SshdExecutables(unittest.TestCase):
         self._exe(self.sshd, b"\x7fELF.....%s\x00..." % self.session.encode())
         self.assertIn(self.session, self.s.sshd_exes())
 
+    def test_a_file_that_is_only_named_sshd_is_not_an_executable(self):
+        """El `.list` del paquete también trae /etc/pam.d/sshd (visto en un host real): no es un binario y no puede
+        ser un `_EXE`."""
+        pam = os.path.join(self.d, "etc", "pam.d", "sshd")
+        os.makedirs(os.path.dirname(pam))
+        open(pam, "w").write("auth required pam_unix.so\n")
+        os.chmod(pam, 0o644)
+        self._list(pam, self.sshd)
+        live = {os.path.realpath(p) for p in self.s.sshd_exes() if not p.endswith(" (deleted)")}
+        self.assertEqual(live, {os.path.realpath(self.sshd)})
+
     def test_a_deleted_binary_still_counts(self):  # sshd actualizado y aún sin reiniciar: /proc/pid/exe dice «(deleted)»
         self._list(self.sshd, self.session)
         self.assertIn(self.session + " (deleted)", self.s.sshd_exes())

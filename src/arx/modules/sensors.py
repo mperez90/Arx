@@ -751,7 +751,8 @@ def _discover_sshd_exes() -> tuple[list[str], list[str]]:
     found: list[str] = []
 
     def add(path: str) -> None:
-        if os.path.basename(path) in _SSHD_NAMES and os.path.isfile(path):
+        # ejecutable de verdad: el `.list` del paquete también trae /etc/pam.d/sshd (visto en un host real)
+        if os.path.basename(path) in _SSHD_NAMES and os.path.isfile(path) and os.access(path, os.X_OK):
             for p in (path, os.path.realpath(path)):
                 if p not in found:
                     found.append(p)
