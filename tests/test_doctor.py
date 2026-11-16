@@ -57,6 +57,8 @@ class Host(unittest.TestCase):
             "systemctl is-active arx-revive.timer": (0, "active\n"),
             "timedatectl show -p NTPSynchronized --value": (0, "yes\n"),
             "nft list tables": (0, "table inet arx\ntable inet filter\n"),
+            "nft list sets": (0, "table inet arx {\n\tset block_ipv4 {\n\t}\n\tset ok4 {\n\t}\n\tset watched2 {\n\t}\n}\n"
+                                 "table inet filter {\n\tset blackhole {\n\t}\n}\n"),
         }
 
         def run(argv, timeout=8):
@@ -691,6 +693,152 @@ class CliTests(Host):
         started = time.monotonic()
         self.doc.run_checks()
         self.assertLess(time.monotonic() - started, 5)
+
+
+SECRET = "sk-live-ABCDEF0123456789abcdef"
+
+
+class NothingSecretLeavesTests(Host):
+    """HZ#M6-1/2: el error de un proveedor, o lo que dejó un informe fallido, puede llevar una clave o una URL con
+    credenciales; doctor (y su --json, que se comparte) no las enseña."""
+
+    def run_json(self, *flags):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.doc.run(as_json=True, **{f: True for f in flags})
+        return buf.getvalue()
+
+    def test_a_provider_error_with_a_secret_is_scrubbed_in_the_live_check(self):
+        from arx import engine
+        err = engine.ProviderError(f"openai: <urlopen error https://user:{SECRET}@api.example/v1 key={SECRET}>")
+        with mock.patch.object(engine.Engine, "ask_json", side_effect=err):
+            c = self.check("model", model=True)
+            out = self.run_json("model")
+        self.assertEqual(c["status"], "fail")
+        self.assertNotIn(SECRET, json.dumps(c))
+        self.assertNotIn(SECRET, out)
+
+    def test_a_failed_telemetry_report_with_a_secret_is_scrubbed(self):
+        from arx import telemetry
+        self.config.save_config({"providers": {"openai": "m"}, "notify": {"webhook_url": "https://hooks.example/x"},
+                                 "telemetry": {"consent": "yes"}})
+        self.config.write_json(telemetry._state_path(), {"since": 1, "last_result": f"error: https://u:{SECRET}@c/x"})
+        c = self.check("telemetry")
+        self.assertEqual(c["status"], "warn")
+        self.assertNotIn(SECRET, json.dumps(c))
+
+    def test_whatever_a_check_says_is_scrubbed_on_the_way_out(self):
+        """La última frontera: aunque una comprobación nueva se olvide, `_check` redacta detalle y arreglo."""
+        c = self.doc._check("x", "warn", f"token {SECRET}", f"run with {SECRET}")
+        self.assertNotIn(SECRET, json.dumps(c))
+
+    def test_a_check_that_crashes_with_a_secret_in_its_message_does_not_show_it(self):
+        def boom(ctx):
+            raise RuntimeError(f"password={SECRET}")
+        with mock.patch.object(self.doc, "CHECKS", (("version", boom),) + self.doc.CHECKS[1:]):
+            out = self.run_json()
+        self.assertNotIn(SECRET, out)
+
+
+class EmptiedTableTests(Host):
+    """HZ#M6-3: la tabla `inet arx` presente pero vaciada no es un host sano: faltan sus sets clave."""
+
+    def test_the_table_without_its_key_sets_is_a_failure_with_enforce(self):
+        self.answers["nft list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset blackhole {\n\t}\n}\n")
+        c = self.check("host")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("emptied", c["detail"])
+        self.assertTrue(c["fix"])
+
+    def test_the_sets_of_another_table_do_not_count(self):
+        self.answers["nft list sets"] = (0, "table inet arx {\n}\ntable inet filter {\n\tset ok4 {\n\t}\n"
+                                            "\tset watched2 {\n\t}\n}\n")
+        self.assertEqual(self.check("host")["status"], "fail")
+
+    def test_without_enforce_it_is_a_warning(self):
+        self.answers["nft list sets"] = (0, "table inet arx {\n}\n")
+        self.guard.mode_seen = lambda: False
+        self.assertEqual(self.check("host")["status"], "warn")
+
+    def test_one_missing_key_set_is_enough(self):
+        self.answers["nft list sets"] = (0, "table inet arx {\n\tset ok4 {\n\t}\n}\n")
+        c = self.check("host")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("watched2", c["detail"])
+
+    def test_not_being_able_to_list_the_sets_is_a_warning_never_ok(self):
+        self.answers.pop("nft list sets")
+        self.assertEqual(self.check("host")["status"], "warn")
+
+    def test_a_healthy_table_is_still_ok(self):
+        self.assertEqual(self.check("host")["status"], "ok")
+
+
+class DeadlineTests(Host):
+    """HZ#M6-4: doctor tiene un plazo total; lo que no contesta a tiempo sale ⚠ «sin respuesta», y las demás
+    comprobaciones no esperan a la colgada."""
+
+    def test_a_check_that_hangs_is_a_warning_and_the_rest_are_not_delayed(self):
+        import time
+        release = __import__("threading").Event()
+        self.addCleanup(release.set)
+
+        def hangs(ctx):
+            release.wait(30)
+            return self.doc._check("auditd", "ok", "late")
+        broken = tuple((i, hangs if i == "auditd" else f) for i, f in self.doc.CHECKS)
+        with mock.patch.object(self.doc, "CHECKS", broken), mock.patch.object(self.doc, "BUDGET_S", 0.6):
+            started = time.monotonic()
+            result = {c["id"]: c for c in self.doc.run_checks()}
+            took = time.monotonic() - started
+        self.assertLess(took, 2.0)
+        self.assertEqual(result["auditd"]["status"], "warn")
+        self.assertIn("no answer", result["auditd"]["detail"])
+        self.assertTrue(result["auditd"]["fix"])
+        self.assertEqual(result["host"]["status"], "ok")  # no se quedó esperando a la colgada
+        self.assertEqual([c["id"] for c in self.doc.run_checks()], IDS)
+
+    def test_a_hung_subprocess_is_cut_at_the_deadline_not_after_its_own_timeout(self):
+        import time
+        release = __import__("threading").Event()
+        self.addCleanup(release.set)
+        self.answers.clear()
+        real_run = self.doc._run
+
+        def slow_run(argv, timeout=8):
+            release.wait(30)
+            return None
+        with mock.patch.object(self.doc, "_run", slow_run), mock.patch.object(self.doc, "BUDGET_S", 0.6):
+            started = time.monotonic()
+            result = self.doc.run_checks()
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(len(result), 12)
+        self.assertEqual(self.doc.exit_code(result) >= 1, True)
+        self.assertIs(self.doc._run, real_run)
+
+    def test_the_budget_grows_only_for_the_options_that_use_the_network(self):
+        self.assertEqual(self.doc._budget(False, False, False), self.doc.BUDGET_S)
+        self.assertGreater(self.doc._budget(True, False, False), self.doc.BUDGET_S)
+        self.assertGreater(self.doc._budget(False, True, False), self.doc.BUDGET_S)
+        self.assertGreater(self.doc._budget(False, False, True), self.doc.BUDGET_S)
+
+    def test_a_normal_run_is_well_inside_the_default_budget(self):
+        import time
+        started = time.monotonic()
+        self.doc.run_checks()
+        self.assertLess(time.monotonic() - started, self.doc.BUDGET_S)
+        self.assertEqual(self.doc.BUDGET_S, 4.5)
+
+
+class HelpDocumentsTheTestScopeTests(unittest.TestCase):
+    def test_help_and_manuals_say_that_doctor_creates_a_short_lived_scope(self):
+        from arx import cli
+        text = cli.build_parser().format_help() + [a for a in cli.build_parser()._subparsers._group_actions
+                                                   ][0].choices["doctor"].format_help()
+        self.assertIn("scope", text)
+        root = os.path.join(os.path.dirname(__file__), "..")
+        for name, word in (("docs/manual.md", "scope"), ("docs/manual.es.md", "scope")):
+            self.assertIn(word, open(os.path.join(root, name), encoding="utf-8").read().split("10.7")[1].split("## 11")[0])
 
 
 if __name__ == "__main__":

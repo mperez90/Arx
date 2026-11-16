@@ -13,9 +13,11 @@ import errno
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,7 +25,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from arx import __version__, config
+from arx import __version__, config, redact
 from arx.i18n import tr
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -36,6 +38,8 @@ SLICE = "arx-maintenance.slice"
 DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
 REVIVE_TIMER = "/etc/systemd/system/arx-revive.timer"
 CGROUP2_MARK = "/sys/fs/cgroup/cgroup.controllers"
+BUDGET_S = 4.5               # plazo total de las comprobaciones locales: lo que no conteste a tiempo sale ⚠ «sin respuesta»
+KEY_SETS = ("ok4", "watched2")   # sin ellos la tabla `inet arx` existe pero no contiene nada de lo que hace falta
 AUDIT_KEYS = ("arx_ident", "arx_denied", "arx_cfg")   # arx_canary solo si hay señuelos plantados
 
 
@@ -84,7 +88,10 @@ def _is_root() -> bool:
 
 
 def _check(id_: str, status: str, detail: str, fix: str = "") -> dict:
-    return {"id": id_, "status": status, "detail": detail, "fix": fix if status != OK else ""}
+    # última frontera: un error de un proveedor, una URL con credenciales o un informe fallido pueden traer secretos, y
+    # el --json de doctor se comparte
+    return {"id": id_, "status": status, "detail": redact.scrub(detail),
+            "fix": redact.scrub(fix) if status != OK else ""}
 
 
 def _human_age(seconds: float) -> str:
@@ -413,7 +420,7 @@ def _live_verdict(cfg: dict) -> dict:
         obj, prov, how = engine.Engine(cfg).ask_json(messages, system=guard.SYSTEM_PROMPT, schema=guard.VERDICT_SCHEMA,
                                                      name="verdicts")
     except engine.ProviderError as e:
-        return {"status": FAIL, "detail": tr("live check: no provider answered ({why})", why=str(e)[:160]),
+        return {"status": FAIL, "detail": tr("live check: no provider answered ({why})", why=redact.scrub(str(e))[:160]),
                 "fix": tr("check the keys and the network:  sudo arx setup")}
     took = time.monotonic() - started
     if not guard.checked_verdicts(obj, {asked}):
@@ -473,9 +480,10 @@ def check_telemetry(c: dict) -> dict:
         elif st.get("since"):
             parts.append(tr("no report sent yet (the first waits a day)"))
         if str(st.get("last_result", "ok")) not in ("ok", ""):
+            result = redact.scrub(str(st["last_result"]))
             status, fix = WARN, tr("the last report failed ({r}); it retries by itself. Check the network, or: arx telemetry",
-                                   r=st["last_result"])
-            parts.append(tr("last result: {r}", r=st["last_result"]))
+                                   r=result)
+            parts.append(tr("last result: {r}", r=result))
     if c["opts"].get("network"):
         health = _healthz(telemetry.ENDPOINT)
         parts.append(health["detail"])
@@ -501,6 +509,16 @@ def _healthz(endpoint: str) -> dict:
 
 
 # ── 12. host ─────────────────────────────────────────────────────────────────
+def _missing_key_sets() -> list[str] | None:
+    """Los sets clave que faltan en la tabla `inet arx`; None si no se pudieron listar (solo nombres, sin elementos)."""
+    out = _run(["nft", "list", "sets"])
+    if out is None or out[0] != 0:
+        return None
+    block = re.search(r"table inet arx \{(.*?)\n\}", out[1], re.S)
+    names = set(re.findall(r"\bset (\w+) \{", block.group(1))) if block else set()
+    return [k for k in KEY_SETS if k not in names]
+
+
 def check_host(c: dict) -> dict:
     from arx.modules import guard
     parts, statuses, fixes = [], [OK], []
@@ -533,6 +551,16 @@ def check_host(c: dict) -> dict:
         if not has_table:
             statuses.append(FAIL if enforce else WARN)
             fixes.append(tr("the guard recreates it within one sweep:  sudo systemctl restart arx"))
+        else:
+            missing = _missing_key_sets()
+            if missing is None:
+                parts.append(tr("could not list the sets of Arx's table"))
+                statuses.append(WARN)
+                fixes.append(tr("sudo nft list sets"))
+            elif missing:
+                parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
+                statuses.append(FAIL if enforce else WARN)
+                fixes.append(tr("the guard rebuilds it within one sweep:  sudo systemctl restart arx"))
     cgroup2 = os.path.exists(CGROUP2_MARK)
     parts.append(tr("cgroup v2") if cgroup2 else tr("cgroup v1 (per-service rules need v2)"))
     if not cgroup2:
@@ -550,18 +578,36 @@ CHECKS = (("version", check_version), ("service", check_service), ("exec_watch",
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────
+def _budget(model: bool, send_test: bool, network: bool) -> float:
+    """El plazo total: 4,5 s para lo local; más solo para las opciones que salen a la red."""
+    return BUDGET_S + (40.0 if model else 0.0) + (15.0 if send_test else 0.0) + (8.0 if network else 0.0)
+
+
 def run_checks(model: bool = False, send_test: bool = False, network: bool = False) -> list[dict]:
-    """Todas las comprobaciones, en orden. Ninguna tumba a las demás: una que falla al ejecutarse es un ⚠."""
+    """Todas las comprobaciones, en orden y a la vez, con un plazo total. Ninguna tumba a las demás: una que falla al
+    ejecutarse es un ⚠, y una que no contesta a tiempo es un ⚠ «sin respuesta» (no se espera a la colgada)."""
     ctx = {"cfg": config.load_config() or {}, "now": _now(),
            "opts": {"model": model, "send_test": send_test, "network": network}}
-    out = []
-    for id_, fn in CHECKS:
+    results: dict[str, dict] = {}
+
+    def work(id_: str, fn) -> None:
         try:
-            out.append(fn(ctx))
+            results[id_] = fn(ctx)
         except Exception as e:  # noqa: BLE001 (doctor no puede caerse por lo que va a diagnosticar)
-            out.append(_check(id_, WARN, tr("this check could not run ({name})", name=type(e).__name__),
-                              tr("run it again; if it persists, report it: arx doctor --json")))
-    return out
+            results[id_] = _check(id_, WARN, tr("this check could not run ({name})", name=type(e).__name__),
+                                  tr("run it again; if it persists, report it: arx doctor --json"))
+
+    threads = [threading.Thread(target=work, args=(id_, fn), name=f"arx-doctor-{id_}", daemon=True)
+               for id_, fn in CHECKS]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + _budget(model, send_test, network)
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    done = dict(results)  # lo que llegue tarde ya no cuenta
+    return [done.get(id_) or _check(id_, WARN, tr("no answer within the time limit"),
+                                    tr("run it again; if it persists, look at what that check asks the system"))
+            for id_, _ in CHECKS]
 
 
 def exit_code(checks: list[dict]) -> int:

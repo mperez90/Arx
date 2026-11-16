@@ -704,8 +704,11 @@ sudo arx doctor --network      # also checks that the improvement collector is r
 It only reads: it changes nothing, except what `--model` and `--send-test` do on purpose. It checks the version, the
 24/7 service and the age of its last sweep, the process and sensitive-file watchers, auditd and its rules, the
 isolation of helpers, the baseline, that Arx itself was not changed, the model, the alert channels, the improvement
-program and the host (clock, disk, nftables, cgroup v2). Exit code: 0 everything ok, 1 warnings, 2 failures, so it can
-run from cron or a monitor. A check that cannot run is reported as a warning, never as ok.
+program and the host (clock, disk, nftables, cgroup v2). To check the isolation of Arx's helpers it creates a
+short-lived systemd scope in `arx-maintenance.slice` (it runs `true` and is collected at once). Exit code: 0 everything
+ok, 1 warnings, 2 failures, so it can run from cron or a monitor. The checks run together with a total time limit
+(4.5 s without the network options): one that does not answer in time is reported as a warning ("no answer"), never as
+ok, and it does not hold up the others. A check that cannot run is reported as a warning, never as ok.
 
 ---
 

@@ -2395,4 +2395,19 @@ ES = {
         '{slice} presente, pero dpkg está ocupado ahora: otra operación de paquetes tiene su cerrojo y las comprobaciones de paquetes de Arx esperan',
     "wait for it to finish; if it hangs:  ps aux | grep -E 'apt|dpkg'":
         "espera a que acabe; si se cuelga:  ps aux | grep -E 'apt|dpkg'",
+    # arx doctor (M6)
+    'is Arx really protecting this server? what fails and how to fix it (it creates a short-lived test scope to check the maintenance isolation)':
+        '¿Arx protege de verdad este servidor? qué falla y cómo arreglarlo (crea un scope de prueba efímero para comprobar el aislamiento de mantenimiento)',
+    "Arx's table exists but its sets are missing (emptied?): {names}":
+        'la tabla de Arx existe pero le faltan sus sets (¿vaciada?): {names}',
+    "could not list the sets of Arx's table":
+        'no se pudieron listar los sets de la tabla de Arx',
+    'sudo nft list sets':
+        'sudo nft list sets',
+    'the guard rebuilds it within one sweep:  sudo systemctl restart arx':
+        'el guardián la reconstruye en un barrido:  sudo systemctl restart arx',
+    'no answer within the time limit':
+        'sin respuesta dentro del plazo',
+    'run it again; if it persists, look at what that check asks the system':
+        'vuelve a ejecutarlo; si persiste, mira qué le pide esa comprobación al sistema',
 }

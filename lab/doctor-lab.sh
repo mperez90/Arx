@@ -96,6 +96,12 @@ expect "tabla borrada" host "fail"
 sleep "$SETTLE"
 expect "tabla repuesta" host "ok warn"
 
+step "tabla de nftables de Arx VACÍA (existe, pero sin sets: ni ok4 ni watched2)"
+v bash -c 'nft delete table inet arx; nft add table inet arx' >/dev/null 2>&1
+expect "tabla vaciada" host "fail"
+v systemctl restart arx; sleep "$SETTLE"
+expect "tabla reconstruida" host "ok warn"
+
 step "slice de mantenimiento ausente"
 SLICE=/etc/systemd/system/arx-maintenance.slice
 if v test -f "$SLICE"; then

@@ -535,7 +535,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_met.add_argument("--days", type=int, default=7, help=tr("days to count (default 7)"))
     p_met.add_argument("--json", action="store_true", help=tr("numbers only, no paths or names: safe "
                                                               "to share"))
-    p_doc = sub.add_parser("doctor", help=tr("is Arx really protecting this server? what fails and how to fix it"))
+    p_doc = sub.add_parser("doctor", help=tr("is Arx really protecting this server? what fails and how to fix it (it "
+                                                  "creates a short-lived test scope to check the maintenance isolation)"))
     p_doc.add_argument("--json", action="store_true", help=tr("the same for machines (exit code: 0 ok, 1 warnings, "
                                                               "2 failures)"))
     p_doc.add_argument("--model", action="store_true", help=tr("also ask the model for a real verdict (spends 1 "

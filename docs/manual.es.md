@@ -714,8 +714,11 @@ sudo arx doctor --network      # además comprueba que el colector del programa 
 Solo lee: no cambia nada, salvo lo que `--model` y `--send-test` hacen a propósito. Comprueba la versión, el servicio
 24/7 y la edad de su último barrido, los vigilantes de procesos y de ficheros sensibles, auditd y sus reglas, el
 aislamiento de los auxiliares, la línea base, que Arx mismo no haya sido modificado, el modelo, los canales de alerta,
-el programa de mejora y el host (reloj, disco, nftables, cgroup v2). Código de salida: 0 todo bien, 1 avisos, 2 fallos,
-para usarlo desde cron o un monitor. Una comprobación que no puede ejecutarse sale como aviso, nunca como bien.
+el programa de mejora y el host (reloj, disco, nftables, cgroup v2). Para comprobar el aislamiento de los auxiliares
+de Arx crea un scope de systemd efímero en `arx-maintenance.slice` (ejecuta `true` y se recoge al momento). Código de
+salida: 0 todo bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor. Las comprobaciones corren a la vez con
+un plazo total (4,5 s sin las opciones de red): la que no contesta a tiempo sale como aviso («sin respuesta»), nunca
+como bien, y no retrasa a las demás. Una comprobación que no puede ejecutarse sale como aviso, nunca como bien.
 
 ---
 
