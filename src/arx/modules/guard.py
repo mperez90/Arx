@@ -889,6 +889,7 @@ class SlowLayer:
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
         self.min_interval = int(cfg.get("llm_min_interval_s", LLM_MIN_INTERVAL_S))
+        self._open_groups: dict = {}  # M2: (causa, clave) → {sev, at} abiertos 5 min (no re-avisar si no sube)
 
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
         self.queue += [(f, o) for f, o in zip(findings, outcomes) if o.get("new")]
@@ -913,20 +914,46 @@ class SlowLayer:
                 assessment, _ = parse_verdicts(assessment)
                 verdicts = _verdicts_with_engine(batch, self.base, self.cfg)
                 self.reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
-        alert = [(f, o) for f, o in batch if notify.worth_alerting(f.get("sev"), self.cfg)]
+        # Horas de silencio (M7): lo no-crit se difiere para el resumen; el crit sale igual (HZ#M7-1)
+        quiet = notify.in_quiet_hours(self.cfg)
+        alert, deferred = [], []
+        for f, o in batch:
+            if not notify.passes_min_sev(f.get("sev"), self.cfg):
+                continue
+            (deferred if (quiet and f.get("sev") != "crit") else alert).append((f, o))
+        if deferred:
+            notify.defer_findings(deferred)
+        chan = "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
+        if not quiet and notify.channels(self.cfg):  # al salir de la ventana, volcar lo diferido en un mensaje
+            pend = notify.take_deferred()
+            if pend:
+                notify.send(explain.quiet_digest(pend, channel=chan), self.cfg)
         if alert and notify.channels(self.cfg):
-            chan = "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
-            groups = explain.group_findings(alert)  # M2: una alerta por causa común
-            for i, g in enumerate(groups):
-                msg = explain.group_alert(g, channel=chan)
-                if i == 0 and assessment:  # el análisis del modelo, en el grupo más grave
-                    msg += "\n\n" + tr("Engine: {a}", a=(explain.safe_telegram if chan == "telegram"
-                                                          else explain.safe_term)(assessment.strip())[:800])
-                notify.send(msg, self.cfg)
-                if len(g["members"]) > 1:  # registro del grupo con los fp de sus miembros (+ análisis del modelo)
+            groups = explain.group_findings(alert)  # M2: agrupar por causa común
+            now_m = time.monotonic()
+            fresh, late = [], []  # HZ#M2-4: un grupo queda abierto 5 min; si no sube severidad ni entra un crit, línea
+            for g in groups:
+                gk = (g["cause"], str(g["key"]))
+                prev = self._open_groups.get(gk)
+                rose = bool(prev and explain._SEV_ORDER.get(g["sev"], 9) < explain._SEV_ORDER.get(prev["sev"], 9))
+                if not prev or now_m - prev["at"] > 300 or rose or g["sev"] == "crit":
+                    fresh.append(g)
+                    self._open_groups[gk] = {"sev": g["sev"], "at": now_m}
+                else:
+                    late.append(g)
+            parts = []
+            if fresh:
+                parts.append(explain.batch_alert(fresh, assessment, channel=chan))
+            for g in late:  # ya avisado y sin subir: una sola línea, no una alerta completa
+                parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]), title=g.get("title", "")))
+            if parts:
+                notify.send("\n\n".join(parts), self.cfg)
+            for g in groups:
+                if len(g["members"]) > 1:  # registro del grupo (también el tardío: se le añaden los fp)
                     rec = {"kind": "incident_group", "sev": g.get("sev"), "detail": g.get("title"),
-                           "members": explain.group_fps(g), "cause": g.get("cause")}
-                    if i == 0 and assessment:  # M1: model{} del grupo (el expediente va por grupo)
+                           "members": explain.group_fps(g), "cause": g.get("cause"),
+                           **({"late": True} if g in late else {})}
+                    if g in fresh and g is fresh[0] and assessment:  # M1: model{} del grupo más grave
                         rec["model"] = {"analysis": assessment.strip()[:explain.MAX_ANALYSIS],
                                         "provider": self.cfg.get("fallback_order", ["?"])[0]
                                         if self.cfg.get("fallback_order") else "?"}

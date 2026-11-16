@@ -62,12 +62,63 @@ class SweepGroupsTheBatch(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]["members"]), 3)
 
-    def test_two_different_causes_are_two_alerts(self):
+    def test_two_different_causes_are_one_message_with_two_groups(self):
+        # HZ#M2-1: M2 reduce avisos → UN mensaje por lote, con los dos grupos dentro
         sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
         dpkg = [{"exe": "/usr/bin/dpkg", "auid": "0", "ses": "3", "pid": 2, "uid": 0}]
         sent = self._run([_pair("/etc/a", "high", sess), _pair("/etc/b", "high", sess),
                           _pair("/etc/apt/c", "high", dpkg), _pair("/usr/bin/d", "high", dpkg)])
-        self.assertEqual(len(sent), 2, sent)           # dos causas → dos alertas
+        self.assertEqual(len(sent), 1, sent)           # UN mensaje
+        self.assertIn("sesión", sent[0])               # con ambos grupos
+        self.assertIn("transacción de paquetes", sent[0])
+
+
+    def _sl_and_sink(self):
+        sl = self.guard.SlowLayer({}, {"meta": {}, "sets": {}}, enforce=False)
+        sent = []
+        import contextlib
+        cm = contextlib.ExitStack()
+        cm.enter_context(mock.patch("arx.notify.channels", return_value=["telegram"]))
+        cm.enter_context(mock.patch("arx.notify.passes_min_sev", return_value=True))
+        cm.enter_context(mock.patch("arx.notify.send", side_effect=lambda text, cfg=None, **k: sent.append(text)))
+        Eng = cm.enter_context(mock.patch.object(self.guard.engine, "Engine"))
+        Eng.return_value.providers_in_order.return_value = []
+        return sl, sent, cm
+
+    def test_a_late_member_of_an_open_group_is_a_line_not_a_full_alert(self):
+        # HZ#M2-4: el mismo grupo en un lote posterior, sin subir severidad, va en una línea
+        sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
+        sl, sent, cm = self._sl_and_sink()
+        with cm, mock.patch("arx.notify.in_quiet_hours", return_value=False):
+            p1 = [_pair("/etc/a", "high", sess), _pair("/etc/b", "high", sess)]
+            sl.feed([f for f, _ in p1], [o for _, o in p1], flush=True)
+            p2 = [_pair("/etc/c", "high", sess)]  # misma sesión, no sube severidad
+            sl.feed([f for f, _ in p2], [o for _, o in p2], flush=True)
+        self.assertIn("sesión", sent[0])                 # 1ª: alerta completa
+        self.assertIn("ya avisado", sent[1])             # 2ª: una línea, no alerta completa
+        self.assertNotIn("Detalle de cualquiera", sent[1])
+
+    def test_quiet_hours_defer_then_flush(self):
+        # HZ#M7-1: un high en silencio no sale; al salir de la ventana, se vuelca
+        sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
+        sl, sent, cm = self._sl_and_sink()
+        with cm:
+            with mock.patch("arx.notify.in_quiet_hours", return_value=True):
+                p = [_pair("/etc/a", "high", sess)]
+                sl.feed([f for f, _ in p], [o for _, o in p], flush=True)
+            self.assertEqual(sent, [])                   # nada sale en silencio
+            with mock.patch("arx.notify.in_quiet_hours", return_value=False):
+                p = [_pair("/etc/b", "crit", sess)]
+                sl.feed([f for f, _ in p], [o for _, o in p], flush=True)
+        self.assertTrue(any("silencio" in s for s in sent))   # se volcó lo diferido
+
+    def test_a_crit_in_quiet_hours_goes_out_immediately(self):
+        sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
+        sl, sent, cm = self._sl_and_sink()
+        with cm, mock.patch("arx.notify.in_quiet_hours", return_value=True):
+            p = [_pair("/etc/a", "crit", sess)]
+            sl.feed([f for f, _ in p], [o for _, o in p], flush=True)
+        self.assertTrue(sent and "crit" in sent[0])      # el crit sale al momento
 
 
 if __name__ == "__main__":

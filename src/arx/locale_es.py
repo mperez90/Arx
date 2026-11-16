@@ -2180,6 +2180,17 @@ ES = {
     'Detail of any:  arx explain <id>': 'Detalle de cualquiera:  arx explain <id>',
     '  … ({n} in total) — arx status': '  … ({n} en total) — arx status',
     'Engine: {a}': 'Motor: {a}',
+    '  … and {n} more': '  … y {n} más',
+    '… — arx status': '… — arx status',
+    'During quiet hours ({counts}):': 'Durante las horas de silencio ({counts}):',
+    '+{n} in «{title}» (already alerted)': '+{n} en «{title}» (ya avisado)',
+    '⚠ Integrity groups pending accept (migration): {g} — arx accept':
+        '⚠ Grupos de integridad pendientes de aceptar (migración): {g} — arx accept',
+    'Health: auditd {auditd} · process watch {pw} · sensitive files {files} · valid verdicts {rate}':
+        'Salud: auditd {auditd} · vigilancia {pw} · ficheros sensibles {files} · veredictos válidos {rate}',
+    'Arx consumption: {rss} MiB RSS · {cpu} s CPU total':
+        'Consumo de Arx: {rss} MiB RSS · {cpu} s CPU total',
+    'Deferred during quiet hours: {d}': 'Diferido en horas de silencio: {d}',
     # ── M7: resumen del día ──
     'Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.':
         'Hoy: {groups} incidente(s) agrupado(s); adoptados {mat} durante la maduración, {pkg} por actualización.',

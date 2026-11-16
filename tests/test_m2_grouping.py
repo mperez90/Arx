@@ -89,6 +89,48 @@ class Grouping(unittest.TestCase):
         self.assertEqual(len(explain.group_findings(pairs)), 2)
 
 
+class CauseHardening(unittest.TestCase):
+    """HZ#M2-2 (ruta exacta del gestor) y HZ#M2-3 (login por ses fiable)."""
+
+    def test_a_fake_package_manager_path_is_not_a_package_cause(self):
+        for exe in ("/tmp/dpkg", "/usr/local/bin/apt", "/home/u/apt-get"):
+            c = explain.cause(_f(by=[{"exe": exe, "auid": "1000", "ses": "5", "pid": 1}])[0])
+            self.assertNotEqual(c[0], "package", exe)   # cae a sesión, no «paquete»
+
+    def test_the_real_package_manager_path_is_a_package_cause(self):
+        self.assertEqual(explain.cause(_f(by=[{"exe": "/usr/bin/dpkg"}])[0])[0], "package")
+
+    def test_a_login_with_a_reliable_ses_joins_that_session(self):
+        f = {"kind": "login_users", "target": {"user": "root@1.2.3.4", "auid": "0", "ses": "7"},
+             "item": "root@1.2.3.4"}
+        self.assertEqual(explain.cause(f), ("session", "0:7"))   # se junta con lo que escribió esa sesión
+
+    def test_a_login_without_ses_stays_separate_by_user(self):
+        f = {"kind": "login_users", "target": {"user": "root@1.2.3.4"}, "item": "root@1.2.3.4"}
+        self.assertEqual(explain.cause(f), ("session", "login:root@1.2.3.4"))
+
+
+class BatchAlert(unittest.TestCase):
+    """HZ#M2-1: un mensaje por lote con todos los grupos; cabe en 3900."""
+
+    def test_two_causes_in_one_message(self):
+        sess = _session()
+        dpkg = [{"exe": "/usr/bin/dpkg"}]
+        groups = explain.group_findings([_f(item="/etc/a", by=sess, fp="a"),
+                                         _f(item="/etc/apt/b", by=dpkg, fp="b")])
+        msg = explain.batch_alert(groups, assessment="análisis del motor")
+        self.assertTrue(msg.count("\n\n") >= 1)                       # un solo mensaje, varios bloques
+        self.assertIn("análisis del motor", msg)                      # el análisis, al final
+
+    def test_many_single_groups_fit_in_3900(self):
+        pairs = [_f(item=f"/tmp/x{i}", kind="executables", target={}, sev="high", fp=f"fp{i:03d}")
+                 for i in range(60)]
+        groups = explain.group_findings(pairs)
+        msg = explain.batch_alert(groups, assessment="x" * 500)
+        self.assertLessEqual(len(msg), 3900)
+        self.assertIn("arx status", msg)                              # cae al modo compacto
+
+
 class GroupAlert(unittest.TestCase):
 
     def _session_group(self, n, crit_at=None):

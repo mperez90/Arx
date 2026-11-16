@@ -268,7 +268,10 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
 
 # ── M2: agrupar incidentes por causa común ───────────────────────────────────
 _SEV_ORDER = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
-_PKG_WRITERS = ("dpkg", "apt", "apt-get", "unattended-upgrade", "unattended-upgrades")
+# Rutas EXACTAS del gestor de paquetes (HZ#M2-2): un /tmp/dpkg o /usr/local/bin/apt NO es una transacción de
+# paquetes; su basename «dpkg» no debe titular el grupo como benigno.
+_PKG_PATHS = ("/usr/bin/dpkg", "/usr/bin/apt", "/usr/bin/apt-get", "/usr/bin/aptitude",
+              "/usr/bin/unattended-upgrade", "/usr/bin/unattended-upgrades")
 _BAD_AUID = ("", "?", "-1", "4294967295")
 
 
@@ -276,14 +279,20 @@ def cause(finding: dict):
     """(tipo, clave) de la causa común para agrupar, o None. Prioridad: paquete > sesión > unidad > ruta."""
     by = finding.get("by") or (evidence_of(finding).get("by") or [])
     for w in by:
-        if (w.get("exe") or "").rsplit("/", 1)[-1] in _PKG_WRITERS:
+        if (w.get("exe") or "") in _PKG_PATHS:  # ruta EXACTA, no el basename (HZ#M2-2)
             return ("package", "dpkg")  # misma transacción de paquetes (autoría B77)
     for w in by:
         auid, ses = str(w.get("auid", "")), str(w.get("ses", ""))
         if auid not in _BAD_AUID and ses and ses not in ("", "?"):
             return ("session", f"{auid}:{ses}")  # misma sesión (auid+ses)
     if finding.get("kind") == "login_users":
-        return ("session", "login:" + str((finding.get("target") or {}).get("user") or finding.get("item") or ""))
+        # HZ#M2-3: si el acceso lleva su id de sesión fiable (logind ses == ses de auditoría), se junta con lo que
+        # esa sesión escribió; si no, se deja separado (NUNCA juntar por solo el nombre de usuario).
+        tgt = finding.get("target") or {}
+        auid, ses = str(finding.get("auid") or tgt.get("auid") or ""), str(finding.get("ses") or tgt.get("ses") or "")
+        if auid not in _BAD_AUID and ses and ses not in ("", "?"):
+            return ("session", f"{auid}:{ses}")
+        return ("session", "login:" + str(tgt.get("user") or finding.get("item") or ""))
     tgt = finding.get("target") or {}
     if tgt.get("unit"):
         return ("unit", str(tgt["unit"]))
@@ -349,6 +358,58 @@ def group_alert(group: dict, channel: str = "telegram", limit: int = ALERT_LIMIT
         return msg
     short = [lines[0]] + lines[1:6] + [tr("  … ({n} in total) — arx status", n=len(members))]
     return "\n".join(short)[:limit]
+
+
+NOTIFY_LIMIT = 3900  # notify.send recorta a 3900 (margen de Telegram): se mide contra esto, con el análisis dentro
+
+
+def batch_alert(groups: list, assessment: str | None = None, channel: str = "telegram",
+                limit: int = NOTIFY_LIMIT) -> str:
+    """UN mensaje por barrido (HZ#M2-1): los grupos en orden de severidad (grupo de 1 = su bloque M1; grupo de
+    más = su bloque compacto) y el análisis del modelo al final. Si no cabe: títulos + miembros más graves +
+    recuento + arx status. Cabe en `limit` (medido con el análisis incluido)."""
+    san = safe_telegram if channel == "telegram" else safe_term
+    tail = ("\n\n" + tr("Engine: {a}", a=san(str(assessment).strip())[:800])) if assessment else ""
+    blocks = []
+    for g in groups:
+        if len(g["members"]) == 1:
+            blocks.append(alert_text(_incident_from_pair(*g["members"][0]), channel=channel, limit=limit))
+        else:
+            blocks.append(group_alert(g, channel=channel, limit=limit))
+    full = "\n\n".join(blocks) + tail
+    if len(full) <= limit:
+        return full
+    short = []
+    for g in groups:
+        title = g.get("title") or (g["members"][0][0].get("detail", "") if g["members"] else "")
+        short.append(f"[{g.get('sev', '?')}] {san(str(title))}")
+        for f, o in g["members"][:2]:
+            short.append(tr("  [{sev}] {detail}  · id {fp}", sev=f.get("sev", "?"),
+                            detail=san(str(f.get("detail", ""))), fp=str(o.get("fp") or "")[:6]))
+        if len(g["members"]) > 2:
+            short.append(tr("  … and {n} more", n=len(g["members"]) - 2))
+    body = "\n".join(short)
+    room = limit - len(tail) - 20
+    if len(body) > room:
+        body = body[:room].rsplit("\n", 1)[0] + "\n" + tr("… — arx status")
+    return body + tail
+
+
+def quiet_digest(items: list, channel: str = "telegram", limit: int = NOTIFY_LIMIT) -> str:
+    """El compendio de lo diferido durante las horas de silencio (HZ#M7-1): recuento por severidad y los más
+    graves con su id."""
+    san = safe_telegram if channel == "telegram" else safe_term
+    by_sev: dict = {}
+    for e in items:
+        by_sev[e.get("sev")] = by_sev.get(e.get("sev"), 0) + 1
+    counts = ", ".join(f"{n} {s}" for s, n in sorted(by_sev.items(), key=lambda kv: _SEV_ORDER.get(kv[0], 9)))
+    lines = [tr("During quiet hours ({counts}):", counts=counts)]
+    for e in sorted(items, key=lambda e: _SEV_ORDER.get(e.get("sev"), 9))[:20]:
+        lines.append(tr("  [{sev}] {detail}  · id {fp}", sev=e.get("sev", "?"),
+                        detail=san(str(e.get("detail", ""))), fp=str(e.get("fp") or "")[:6]))
+    if len(items) > 20:
+        lines.append(tr("  … and {n} more", n=len(items) - 20))
+    return "\n".join(lines)[:limit]
 
 
 def _incident_from_pair(finding: dict, outcome: dict) -> dict:
