@@ -36,7 +36,6 @@ class SweepGroupsTheBatch(unittest.TestCase):
     def _run(self, pairs):
         sl = self.guard.SlowLayer({}, {"meta": {}, "sets": {}}, enforce=False)
         sent = []
-        sess = [{"exe": "/usr/bin/sed", "auid": "1000", "ses": "7", "pid": 1, "uid": 0}]
         findings = [f for f, _ in pairs]
         outcomes = [o for _, o in pairs]
         with mock.patch("arx.notify.channels", return_value=["telegram"]), \

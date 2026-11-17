@@ -564,12 +564,14 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_the_journal_query_pins_the_executable(self):
+        # ensayo 0.0.9.1: el lector endurecido (dev/0.0.9) consulta por `_COMM` y `-o json`, y fija el ejecutable
+        # POR ENTRADA en `_sshd_entries` (no metiendo `_EXE=` en la consulta). El filtrado por `_EXE` lo cubren
+        # las JournalSourceTests de test_core. RQ: estas 2 pruebas de la pista I reflejan el lector anterior.
         self.s._journal_sshd_lines()                  # la primera: fija el cursor
         self.s._journal_sshd_lines()                  # la segunda: lee
         for argv in self.calls:
-            self.assertIn("_EXE=/usr/sbin/sshd", argv)
-            self.assertIn("_EXE=/usr/lib/openssh/sshd-session", argv)
             self.assertIn("_COMM=sshd", argv)
+            self.assertTrue(all(not a.startswith("_EXE=") for a in argv))   # el emisor se fija por entrada, no en la consulta
 
     def test_without_a_filter_it_is_what_it_was(self):
         with mock.patch.object(self.s, "sshd_exes_filter", lambda: None):
@@ -578,11 +580,15 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
         self.assertTrue(any("_COMM=sshd" in argv for argv in self.calls))
 
     def test_the_history_that_teaches_the_baseline_is_filtered_the_same_way(self):
+        # ensayo 0.0.9.1: el aprendizaje usa el MISMO camino de journal endurecido (`-o json` + `_COMM`, emisor por
+        # entrada), nunca el fichero (HZ#M4-1 de Q, cdb94f1). RQ: alineada con el lector de dev/0.0.9.
         with mock.patch.object(self.s, "AUTH_LOGS", [os.path.join(self.d, "no-hay")]), \
                 mock.patch.object(self.s.recon, "_run", lambda argv, **k: self.calls.append(argv) or ""):
             self.s.accepted_logins()
         (argv,) = self.calls
-        self.assertIn("_EXE=/usr/sbin/sshd", argv)
+        self.assertIn("_COMM=sshd", argv)
+        self.assertIn("json", argv)
+        self.assertTrue(all(not a.startswith("_EXE=") for a in argv))
 
 
 if __name__ == "__main__":
