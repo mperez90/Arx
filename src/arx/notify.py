@@ -19,6 +19,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 from arx import __version__, config, redact
 from arx.i18n import tr
@@ -106,6 +107,7 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     text = redact.scrub(text)[:3900]  # límite de Telegram: 4096
     host = socket.gethostname()
     results: dict = {}
+    failed_with: dict = {}
     pending = channels(cfg)
     deadline = time.monotonic() + max(0.0, budget_s) if budget_s is not None else None
     for index, ch in enumerate(pending):
@@ -136,7 +138,32 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
         except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as e:
             # el error puede contener la URL con el token del bot → redactar también
             results[ch] = redact.scrub(f"error: {e}")
+            failed_with[ch] = type(e).__name__
+    _record_results(results, failed_with)
     return results
+
+
+def _status_path():
+    return config.state_dir() / "notify_status.json"
+
+
+def _record_results(results: dict, failed_with: dict) -> None:
+    """Qué pasó en la última entrega de cada canal, para `arx doctor`: ok o el TIPO del error, nunca su texto (puede
+    llevar la URL con el token). Escribir esto nunca puede romper un aviso."""
+    try:
+        status = config.read_json(_status_path(), {}) or {}
+        at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for ch, r in results.items():
+            status[ch] = {"at": at, "ok": r == "ok", **({} if r == "ok" else {"error": failed_with.get(ch, "error")})}
+        config.write_json(_status_path(), status)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def last_results() -> dict:
+    """{canal: {"at", "ok", "error"?}} de la última entrega de cada canal."""
+    status = config.read_json(_status_path(), {})
+    return status if isinstance(status, dict) else {}
 
 
 def min_sev(cfg: dict | None = None) -> str:

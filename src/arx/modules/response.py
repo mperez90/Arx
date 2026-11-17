@@ -72,6 +72,9 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                     tr("a new connected account may be a legitimate admin → needs your word or the "
                        "model confirming it as a threat; a closed session cannot be recovered, and "
                        "root and system accounts are never touched")),
+    # M4: la clave de siempre desde un origen nuevo. Se registra y se resume; no se bloquea nada ni se pregunta al modelo.
+    "login_known": (0, tr("log and watch (a key the sealed authorized_keys already trusts)"), True,
+                    tr("an administrator's own key from another place is normal; the key is what matters")),
     "suid_new": (2, tr("remove its SUID bit (chmod u-s); the file stays as evidence"), True,
                  tr("a new SUID gives root to whoever runs it, but it may come from a package → "
                     "needs your word")),

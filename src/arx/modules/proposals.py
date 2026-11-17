@@ -107,7 +107,8 @@ def _repeat_proposals(now: datetime | None = None) -> list[dict]:
     cutoff = now - timedelta(days=MIN_DAYS)
     out = []
     for fp, e in response.load_findings().items():
-        if not e.get("set") or e.get("kind") in ("login_users", "uid0_account", "suid_new", "integrity", "intel_ip"):
+        if not e.get("set") or e.get("kind") in ("login_users", "login_known", "uid0_account", "suid_new", "integrity",
+                                              "intel_ip"):
             continue  # quién entra o qué da root no se normaliza porque lleve días ahí
         try:
             first = datetime.fromisoformat(str(e.get("first_seen")))

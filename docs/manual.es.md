@@ -482,6 +482,19 @@ Para root, las cuentas del sistema y la última cuenta que puede administrar el 
 bloquea la cuenta. Bloquea el origen de ese acceso (el bloqueo caduca solo) y cierra esa sesión, y solo
 esa. La cuenta sigue abierta. El modelo nunca lo dispara.
 
+La clave de un administrador desde un sitio nuevo no es lo mismo que un acceso desconocido. Cuando una
+cuenta entra desde un origen que Arx no ha visto **con una clave SSH (o un certificado de una CA) que su
+`authorized_keys` sellado ya autoriza**, Arx solo lo registra (severidad baja, sin Tier 2, sin modelo, sin
+aviso; sale en el resumen diario) y muestra la huella de la clave, nunca la clave. Una clave añadida después
+del sellado (la integridad ya avisó de ella), una retirada desde entonces, una contraseña, el teclado
+interactivo o una línea del log que Arx no puede leer entera es alta, como antes. Si un acceso desde ese
+origen es alto, el origen es alto aunque otro entrara con la clave conocida. Un certificado cuenta cuando su CA estaba sellada:
+una línea `cert-authority` de un `authorized_keys` sellado, o el fichero que `sshd_config` nombra en
+`TrustedUserCAKeys`, que Arx vigila ahora como `authorized_keys` (junto con los ficheros de
+`AuthorizedPrincipalsFile`). Una CA añadida después es crítica, y un certificado de ella sigue siendo alto.
+Arx lee las líneas de acceso solo de lo que escribieron los binarios de sshd (el `_EXE` de journald), así que
+un programa que un usuario local llame `sshd` no puede falsificar un acceso.
+
 ### 6.4 `arx unblock`: levantar un bloqueo antes de tiempo
 
 ```bash
@@ -714,6 +727,25 @@ El objetivo es menos de 0,1 falsos positivos altos por host y día. Una alerta c
 positivo solo cuando la marcas tú (`arx accept`, `arx unlock`). Lo que nadie revisó se muestra como
 «sin revisar».
 
+### 10.7 `arx doctor`: ¿protege Arx de verdad este servidor?
+
+```bash
+sudo arx doctor                # una línea por comprobación: ✓ bien, ⚠ aviso, ✗ fallo, y el arreglo en una orden
+sudo arx doctor --json         # lo mismo para máquinas
+sudo arx doctor --model        # además pide al modelo un veredicto real (gasta 1 del presupuesto diario)
+sudo arx doctor --send-test    # además envía un mensaje de prueba a cada canal de alerta
+sudo arx doctor --network      # además comprueba que el colector del programa de mejora es alcanzable
+```
+
+Solo lee: no cambia nada, salvo lo que `--model` y `--send-test` hacen a propósito. Comprueba la versión, el servicio
+24/7 y la edad de su último barrido, los vigilantes de procesos y de ficheros sensibles, auditd y sus reglas, el
+aislamiento de los auxiliares, la línea base, que Arx mismo no haya sido modificado, el modelo, los canales de alerta,
+el programa de mejora y el host (reloj, disco, nftables, cgroup v2). Para comprobar el aislamiento de los auxiliares
+de Arx crea un scope de systemd efímero en `arx-maintenance.slice` (ejecuta `true` y se recoge al momento). Código de
+salida: 0 todo bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor. Las comprobaciones corren a la vez con
+un plazo total (4,5 s sin las opciones de red): la que no contesta a tiempo sale como aviso («sin respuesta»), nunca
+como bien, y no retrasa a las demás. Una comprobación que no puede ejecutarse sale como aviso, nunca como bien.
+
 ---
 
 ## 11. El programa de mejora
@@ -902,6 +934,7 @@ una máquina.
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que Arx sugiere (palabra) |
 | `arx metrics` | `--days <n>`, `--json` | ruido en este host |
+| `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
 | `arx license` | `activate <CLAVE>`, `status`, `deactivate` | licencia |

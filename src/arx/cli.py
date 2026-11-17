@@ -432,6 +432,11 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     return metrics.run(days=args.days, as_json=args.json)
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from arx.modules import doctor
+    return doctor.run(as_json=args.json, model=args.model, send_test=args.send_test, network=args.network)
+
+
 def cmd_fleet(args: argparse.Namespace) -> int:
     from arx.modules import fleet
 
@@ -589,6 +594,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_met.add_argument("--days", type=int, default=7, help=tr("days to count (default 7)"))
     p_met.add_argument("--json", action="store_true", help=tr("numbers only, no paths or names: safe "
                                                               "to share"))
+    p_doc = sub.add_parser("doctor", help=tr("is Arx really protecting this server? what fails and how to fix it (it "
+                                                  "creates a short-lived test scope to check the maintenance isolation)"))
+    p_doc.add_argument("--json", action="store_true", help=tr("the same for machines (exit code: 0 ok, 1 warnings, "
+                                                              "2 failures)"))
+    p_doc.add_argument("--model", action="store_true", help=tr("also ask the model for a real verdict (spends 1 "
+                                                               "of the daily budget)"))
+    p_doc.add_argument("--send-test", action="store_true", dest="send_test",
+                       help=tr("also send a test message to the alert channels"))
+    p_doc.add_argument("--network", action="store_true", help=tr("also check that the improvement collector is "
+                                                                 "reachable"))
     p_can = sub.add_parser("canaries", help=tr("canaries / honeytokens"))
     csub = p_can.add_subparsers(dest="caction", required=True)
     p_cp = csub.add_parser("plant", help=tr("plant canaries (default: homes + /root)"))
@@ -662,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {"setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,
-                "restore": cmd_restore, "metrics": cmd_metrics, "vaccines": cmd_vaccines,
+                "restore": cmd_restore, "metrics": cmd_metrics, "doctor": cmd_doctor, "vaccines": cmd_vaccines,
                 "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,

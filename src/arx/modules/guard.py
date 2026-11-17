@@ -90,7 +90,7 @@ ENRICH_SWEEP_BUDGET_S = 10   # análisis estático por barrido: nunca retrasa la
 
 # ── integridad ───────────────────────────────────────────────────────────────
 _CRIT_INTEGRITY = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "ld_preload",
-                   "apt_sources", "apt_keys")
+                   "apt_sources", "apt_keys", "ssh_ca")
 
 
 def _integrity_finding(k: str, detail: str, fp_key: str) -> dict:
@@ -577,15 +577,89 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
 
 def _new_logins_only(findings: list[dict], base: dict) -> list[dict]:
     """auth.log avisa de todo acceso aceptado: solo es hallazgo si la base no lo conoce. Y el
-    mismo acceso visto por `who` y por auth.log en el mismo barrido cuenta una vez."""
+    mismo acceso visto por `who` y por auth.log en el mismo barrido cuenta una vez.
+
+    Un acceso de origen nuevo se juzga por CÓMO entró (M4): ver `_rate_login`."""
     known = (base.get("sets") or {}).get("login_users")
-    seen, out = set(), []
+    seen, out, stored, identities = set(), [], None, {}
     for f in findings:
         if f.get("kind") == "login_users":
             if known is None or f.get("item") in known or f.get("item") in seen:
                 continue  # sin ese conjunto en la base (base antigua): no inundar de "nuevos"
             seen.add(f.get("item"))
+            if stored is None:
+                stored = response.load_findings()
+            f = _rate_login(f, [g for g in findings if g.get("kind") == "login_users" and g.get("item") == f["item"]],
+                            base, stored, identities)
         out.append(f)
+    return out
+
+
+def _known_key_id(item: str) -> str:
+    """La huella (semilla) del hallazgo de un acceso con clave conocida: otro hallazgo que el del mismo acceso sin
+    ella, para que un acceso peor desde el mismo origen (una contraseña) no se pierda detrás de uno ya visto."""
+    return response.fingerprint({"fp_key": f"login_known|{item}"})
+
+
+def _access_note(access: dict, keys: set, cas: set) -> dict:
+    """Del acceso, lo que viaja con el hallazgo y al expediente del modelo: método, tipo, huella (la huella, nunca la
+    clave) y si el sellado la conoce."""
+    cert = access.get("cert")
+    ok = sensors.access_severity(access, keys, cas) == "low"
+    return {"method": access.get("method"), "key_type": access.get("key_type"),
+            "fingerprint": access.get("fingerprint"), "known": ok,
+            **({"cert": {"id": cert["id"], "ca_fingerprint": cert["ca_fingerprint"]}} if cert else {})}
+
+
+def _how(access: dict, note: dict) -> str:
+    """Cómo entró, en una frase corta para el hallazgo."""
+    if note.get("cert"):
+        return tr("with a certificate from the CA {ca} (not trusted by the sealed authorized_keys)",
+                  ca=note["cert"]["ca_fingerprint"])
+    if access.get("fingerprint"):
+        return tr("with the SSH key {fp} (not in the sealed authorized_keys)", fp=access["fingerprint"])
+    if access.get("method") == "password":
+        return tr("with a password")
+    return tr("with {method}", method=access.get("method") or "?")
+
+
+def _rate_login(first: dict, same: list[dict], base: dict, stored: dict, identities: dict) -> dict:
+    """La severidad de un acceso nuevo (M4). Una clave —o un certificado de una CA— que el `authorized_keys` sellado
+    de la cuenta ya autoriza, desde otro origen, es lo normal de un administrador: hallazgo `low` de otro tipo
+    (`login_known`), sin Tier 2, sin modelo y sin alerta. Todo lo demás sigue como siempre: una clave que nadie
+    aprobó, una contraseña, el teclado, una línea que no se entiende, o un acceso que solo vio `who`.
+
+    Nunca se rebaja sin prueba: basta UN acceso peor del mismo origen en el barrido para que sea high. Y como un
+    acceso con clave conocida es otro hallazgo que el mismo origen sin ella, uno peor que llegue después no se
+    pierde detrás del ya registrado. `who` solo ve que la sesión existe: hereda lo ya decidido (`stored`)."""
+    item = first["item"]
+    user, _, origin = item.partition("@")
+    accessed = [g["access"] for g in same if "access" in g]
+    low_id, high_id = _known_key_id(item), response.fingerprint(first)
+    if not accessed:
+        if low_id in stored and high_id not in stored:
+            return sensors.known_login_finding(item, None)
+        if low_id in stored or high_id in stored:
+            return first
+    if user not in identities:
+        identities[user] = integrity.ssh_identities(user, base.get("integrity_files") or {})
+    keys, cas = identities[user]
+    sevs = [sensors.access_severity(a, keys, cas) if a else "high" for a in accessed]
+    shown = next((a for a, v in zip(accessed, sevs) if a and v == "high"), None) \
+        or next((a for a in accessed if a), None)
+    note = _access_note(shown, keys, cas) if shown else None
+    session = sensors.login_session(user, origin)
+    if accessed and all(v == "low" for v in sevs):
+        out = sensors.known_login_finding(item, shown, note)
+    else:
+        out = dict(first)
+        out["target"] = dict(first.get("target") or {})
+        if note:
+            out["detail"] = f"{first['detail']} · {_how(shown, note)}"
+            out["target"]["access"] = note
+    out.pop("access", None)
+    if session:
+        out["target"].update(session)
     return out
 
 
@@ -736,6 +810,7 @@ def _login_facts(finding: dict, base: dict) -> dict:
     """Hechos que comprueba el código para que el modelo no tenga que adivinarlos."""
     user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
     known = (base.get("sets") or {}).get("login_users") or {}
+    access = (finding.get("target") or {}).get("access")
     return {
         "known_account": any(str(k).partition("@")[0] == user for k in known),
         "verified_live_session": response.has_live_session(user, origin),
@@ -743,6 +818,11 @@ def _login_facts(finding: dict, base: dict) -> dict:
             # `ip` falta en lo registrado por versiones anteriores, que solo tienen su texto en español
             e.get("kind") == "auth_bruteforce" and (e.get("ip") == origin or f"desde {origin} " in str(e.get("detail")))
             for e in response.load_findings().values()),
+        # M4: cómo entró. La huella de la clave (nunca la clave) y si la conocía el sellado; el texto de un ID de
+        # certificado lo escribe quien lo firmó, y no viaja
+        **({"method": access.get("method"), "fingerprint": access.get("fingerprint"),
+            "key_known": bool(access.get("known")), "certificate": bool(access.get("cert"))}
+           if isinstance(access, dict) else {}),
     }
 
 
@@ -929,8 +1009,9 @@ class SlowLayer:
             notify.send(explain.quiet_digest(pend, channel=self._chan()), self.cfg)
 
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
-        self.queue += [(f, o) for f, o in zip(findings, outcomes) if o.get("new")]
-        self._flush_deferred()  # cada barrido, aunque no haya lote nuevo
+        # un acceso con la clave de siempre (M4) no pide ni modelo ni aviso: está en el registro y en el resumen
+        self.queue += [(f, o) for f, o in zip(findings, outcomes) if o.get("new") and f.get("kind") != "login_known"]
+        self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
         if not self.queue:
             return None
         # con un acceso desconocido dentro no se esperan 5 minutos a agrupar
