@@ -15,6 +15,7 @@ camino. El texto libre va al modelo, que no tiene actuadores.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -164,8 +165,97 @@ def _informe() -> str:
                quarantined_evidence=r.get('quarantined_evidence', '—')))
 
 
+def _m7_day() -> str:
+    """M7: lo del día — grupos, adopciones (M3/B77), madurez (M3), salud y recordatorios. Compacto."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from arx import config, notify
+    from arx.modules import baseline, guard, metrics, sensors
+
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    groups = adopted_mat = adopted_pkg = 0
+    try:
+        for line in (config.state_dir() / "incidents.jsonl").read_text().splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            at = e.get("at")
+            try:
+                if at and datetime.fromisoformat(at) < since:
+                    continue
+            except (ValueError, TypeError):
+                pass
+            k = e.get("kind")
+            groups += k == "incident_group"
+            adopted_mat += k == "adopted_while_maturing"
+            adopted_pkg += k == "package_update_adopted"
+    except OSError:
+        pass
+    out = [tr("Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.",
+              groups=groups, mat=adopted_mat, pkg=adopted_pkg)]
+    base = baseline.load()
+    if base:
+        mt = baseline.maturity(base)
+        meta = base.get("meta", {})
+        if meta.get("sealed_immature"):
+            out.append(tr("⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto", pct=mt["pct"]))
+        elif not meta.get("sealed"):
+            out.append(tr("Baseline maturity: {pct} %", pct=mt["pct"]))
+    if base and base.get("meta", {}).get("integrity_pending"):  # grupos de integridad pendientes de aceptar
+        out.append(tr("⚠ Integrity groups pending accept (migration): {g} — arx accept",
+                      g=", ".join(base["meta"]["integrity_pending"][:6])))
+    vs = metrics.verdict_stats() or {}
+    asked, valid = vs.get("asked", 0), vs.get("valid", 0)
+    rate = round(100 * valid / asked) if asked else None
+    watch = guard.watch_status() or {}
+    avail = sensors.available() or {}
+    files = (watch.get("sensitive_files") or {}).get("mode", "?") if isinstance(
+        watch.get("sensitive_files"), dict) else "?"
+    out.append(tr("Health: auditd {auditd} · process watch {pw} · sensitive files {files} · valid verdicts {rate}",
+                  auditd=tr("on") if avail.get("auditd") else tr("off"),
+                  pw=(watch.get("process") or {}).get("capture", {}).get("mode", "?") if isinstance(
+                      watch.get("process"), dict) else "?", files=files,
+                  rate=f"{rate} %" if rate is not None else tr("n/a")))
+    rss, cpu = _arx_rss_mb(), _arx_cpu_s()
+    if rss:
+        out.append(tr("Arx consumption: {rss} MiB RSS · {cpu} s CPU total", rss=rss, cpu=cpu if cpu is not None else "?"))
+    deferred = notify.deferred_count() if hasattr(notify, "deferred_count") else {}
+    if deferred:
+        out.append(tr("Deferred during quiet hours: {d}",
+                      d=", ".join(f"{n} {s}" for s, n in deferred.items())))
+    return "\n".join(out)
+
+
+def _arx_cpu_s():
+    """Segundos de CPU acumulados por el proceso de Arx (utime+stime), aprox.; None si no se puede."""
+    try:
+        parts = open("/proc/self/stat", encoding="utf-8").read().rsplit(")", 1)[1].split()
+        clk = os.sysconf("SC_CLK_TCK") or 100
+        return round((int(parts[11]) + int(parts[12])) / clk)
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _arx_rss_mb():
+    """RSS aproximado de Arx (su propio proceso), en MiB; None si no se puede."""
+    try:
+        for line in open("/proc/self/status", encoding="utf-8"):
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) / 1024)
+    except OSError:
+        return None
+    return None
+
+
 def daily_text() -> str:
-    return tr("Daily summary\n") + _informe() + "\n\n" + _pendientes()
+    # HZ#M7-2: lo que pide una decisión (pendientes) va primero, para que no se lo lleve el recorte del final.
+    head = tr("Daily summary\n") + _pendientes() + "\n\n" + _m7_day()
+    text = head + "\n\n" + _informe()  # las estadísticas, al final: son lo primero que se recorta
+    if len(text) <= 4096:
+        return text
+    return text[:4000].rsplit("\n", 1)[0] + "\n\n" + tr("(more on the server: arx status)")
 
 
 def _ask_model(text: str, cfg: dict) -> str:

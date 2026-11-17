@@ -284,6 +284,12 @@ def new_baseline() -> dict:
 def fold(baseline: dict, snap: dict, check_integrity: bool = True) -> dict:
     baseline["meta"]["samples"] += 1
     baseline["meta"]["updated"] = _now()
+    # M3: cuántos elementos NUEVOS aporta esta muestra (para la estabilidad de la madurez), antes de incorporarlos
+    new_count = sum(1 for key, observed in snap["sets"].items()
+                    for item in observed if item not in baseline["sets"].get(key, {}))
+    log = baseline["meta"].setdefault("sample_log", [])
+    log.append({"at": _now(), "new": new_count})
+    del log[:-200]  # acotado
     for key, observed in snap["sets"].items():
         d = baseline["sets"].setdefault(key, {})
         for item in observed:
@@ -515,6 +521,148 @@ def accept(key: str, item: str) -> bool:
     return True
 
 
+# ── M3: madurez del aprendizaje ──────────────────────────────────────────────
+from datetime import timedelta  # noqa: E402
+
+MATURE_HOURS = 24
+STABLE_SAMPLES = 3
+MATURATION_DAYS = 7
+
+
+def _parse(s):
+    try:
+        return datetime.fromisoformat(str(s))
+    except (ValueError, TypeError):
+        return None
+
+
+def _maturation_hwm(now):
+    """Marca MÁXIMA de tiempo vista, persistida: un reloj que retrocede no la encoge, así que no reabre ni alarga
+    la ventana de maduración (HZ#M3-4)."""
+    path = config.state_dir() / "maturation-hwm.json"
+    prev = _parse((config.read_json(path, {}) or {}).get("hwm"))
+    hwm = max(prev, now) if prev else now
+    if hwm != prev:
+        try:
+            config.write_json(path, {"hwm": hwm.isoformat()})
+        except OSError:
+            pass
+    return hwm
+
+
+def in_maturation(base: dict, now=None) -> bool:
+    """¿Está la base dentro del periodo de maduración tras sellar? 7 días desde el sellado (medidos por una marca
+    de tiempo MONÓTONA, no por el reloj de pared); si se selló inmadura, hasta que madure dentro de esos 7 días."""
+    meta = base.get("meta") or {}
+    if not meta.get("sealed"):
+        return False
+    sealed_at = _parse(meta.get("sealed_at"))
+    if sealed_at is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    within = (_maturation_hwm(now) - sealed_at) <= timedelta(days=MATURATION_DAYS)
+    if meta.get("sealed_immature"):
+        return within and not maturity(base)["mature"]
+    return within
+
+
+def maturity(base: dict) -> dict:
+    """Cuán madura es la base: abarca ≥24 h, muestras en las 4 franjas de 6 h UTC, y las 3 últimas no aportaron
+    nada nuevo. No bloquea nada; se calcula y se muestra. Un reloj que retrocede no la adelanta (el lapso se mide
+    por el ORDEN de las muestras, no por el mínimo/máximo: una muestra con fecha pasada lo encoge)."""
+    log = (base.get("meta") or {}).get("sample_log") or []
+    times = [t for t in (_parse(e.get("at")) for e in log) if t]
+    samples = len(log)
+    span = (times[-1] - times[0]) if len(times) >= 2 else timedelta(0)
+    spans_24h = span >= timedelta(hours=MATURE_HOURS)
+    bands = {t.astimezone(timezone.utc).hour // 6 for t in times}
+    all_bands = bands >= {0, 1, 2, 3}
+    recent_new = sum(int(e.get("new", 0) or 0) for e in log[-STABLE_SAMPLES:])
+    stable = samples >= STABLE_SAMPLES and recent_new == 0
+    mature = bool(spans_24h and all_bands and stable)
+    pct = round(100 * sum((spans_24h, all_bands, stable)) / 3)
+    missing = []
+    if not spans_24h:
+        hrs = span.total_seconds() / 3600
+        missing.append(tr("cover 24 h (the clock went back)") if hrs < 0 else
+                       tr("cover 24 h (you have {h} h)", h=round(hrs, 1)))
+    if not all_bands:
+        names = {0: "00–06", 1: "06–12", 2: "12–18", 3: "18–24"}
+        missing.append(tr("a sample from {bands} UTC",
+                          bands=", ".join(names[b] for b in (0, 1, 2, 3) if b not in bands)))
+    if not stable:
+        missing.append(tr("at least {n} samples", n=STABLE_SAMPLES) if samples < STABLE_SAMPLES else
+                       tr("{n} new item(s) in the last 3 samples to settle", n=recent_new))
+    return {"samples": samples, "first": log[0]["at"] if log else None, "last": log[-1]["at"] if log else None,
+            "span_hours": round(span.total_seconds() / 3600, 1), "bands": sorted(bands),
+            "recent_new": recent_new, "mature": mature, "pct": pct, "missing": missing}
+
+
+# ── M3 parte 2: aprendizaje automático (arx learn --auto) ────────────────────
+AUTO_DAYS_DEFAULT = 3
+
+
+def _auto_path():
+    return config.state_dir() / "learn-auto.json"
+
+
+def auto_state() -> dict:
+    return config.read_json(_auto_path(), {}) or {}
+
+
+def auto_due_to_seal(base: dict, state: dict, now=None) -> bool:
+    """¿Lista para sellar sola? la base está madura Y han pasado ≥ N días desde que empezó `--auto`."""
+    started = _parse(state.get("started_at"))
+    days = int(state.get("days", AUTO_DAYS_DEFAULT))
+    now = now or datetime.now(timezone.utc)
+    return bool(started) and maturity(base)["mature"] and (now - started) >= timedelta(days=days)
+
+
+def auto_start(days: int = AUTO_DAYS_DEFAULT) -> int:
+    from arx.modules import service
+    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)})
+    run(samples=1)  # una primera muestra
+    ok = service.install_auto_timer()
+    print(tr("✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).",
+             days=days) if ok else
+          tr("✓ Auto-learn state saved, but the hourly timer could not be installed (not root/systemd): "
+             "run `arx learn` periodically."))
+    return 0
+
+
+def auto_cancel() -> int:
+    from arx.modules import service
+    service.remove_auto_timer()
+    try:
+        _auto_path().unlink()
+    except OSError:
+        pass
+    print(tr("Auto-learn cancelled (the baseline was NOT sealed)."))
+    return 0
+
+
+def auto_tick() -> int:
+    """Lo ejecuta el temporizador cada hora: una muestra y, si procede, sella sola y se retira."""
+    state = auto_state()
+    if not state:
+        return 0  # ya no está activo
+    run(samples=1)
+    base = load()
+    if base and auto_due_to_seal(base, state):
+        from arx import notify
+        from arx.modules import service
+        run(seal=True)  # madura: el sellado no interactivo es limpio
+        service.remove_auto_timer()
+        try:
+            _auto_path().unlink()
+        except OSError:
+            pass
+        cfg = config.load_config()
+        if cfg and notify.channels(cfg):
+            notify.send(tr("Arx: auto-learn finished — the baseline is mature and sealed. Guarding now."), cfg)
+    return 0
+
+
 # ── informe / estado ─────────────────────────────────────────────────────────
 def summary(baseline: dict) -> None:
     m = baseline["meta"]
@@ -523,6 +671,13 @@ def summary(baseline: dict) -> None:
              samples=m['samples'], v='SELLADA' if m.get('sealed') else 'aprendiendo'))
     print(tr("  created        {created}   updated {updated}",
              created=m['created'], updated=m['updated']))
+    mt = maturity(baseline)
+    if m.get("sealed_immature"):
+        print(tr("  maturity       ⚠ sealed immature ({pct} %) — missing: {missing}",
+                 pct=mt['pct'], missing="; ".join(mt['missing']) or "—"))
+    elif not m.get("sealed"):
+        print(tr("  maturity       {pct} %{tail}", pct=mt['pct'],
+                 tail="" if mt["mature"] else tr("  (missing: {missing})", missing="; ".join(mt['missing']))))
     for key, d in baseline.get("sets", {}).items():
         print(tr("  {key:<14} {n} known", key=key, n=len(d)))
     for key, g in baseline.get("gauges", {}).items():
@@ -555,7 +710,23 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
         if baseline["meta"]["samples"] == 0:
             print(tr("You cannot seal an empty baseline. Run `arx learn` first."))
             return 1
+        import sys
+        m = maturity(baseline)
+        if not m["mature"]:
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                print(tr("⚠ The baseline is not mature yet ({pct} %). Missing: {missing}",
+                         pct=m["pct"], missing="; ".join(m["missing"])))
+                try:
+                    answer = input(tr("Seal it anyway? [y/N] ")).strip().lower()
+                except EOFError:
+                    answer = ""
+                if answer not in ("y", "yes", "s", "si", "sí"):
+                    print(tr("Not sealed. Keep learning:  arx learn  (or seal automatically: arx learn --auto)"))
+                    return 1
+            # sin terminal: se sella para no romper la automatización, pero queda marcado
+            baseline["meta"]["sealed_immature"] = True
         baseline["meta"]["sealed"] = True
+        baseline["meta"]["sealed_at"] = _now()  # M3: inicio del periodo de maduración tras sellar
         baseline["meta"]["late_watches"] = True  # sellada con todas las vigilancias: nada se adopta solo
         # la huella dice QUE cambió el conjunto SUID, no cuál: sin la lista no se sabe qué hay de nuevo
         users = recon.collect_users()

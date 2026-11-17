@@ -2959,5 +2959,11 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         st[fp] = entry
         _save_findings(st)
     if outcome["new"] or changed:  # registrar solo lo nuevo o lo que cambia, no cada barrido
-        record({"kind": "incident", **outcome})
+        from arx.modules import explain  # M1: evidencia y acciones del incidente (campos opcionales)
+        inc = {"kind": "incident", **outcome}
+        if (ev := explain.evidence_of(finding)):
+            inc["evidence"] = ev
+        if (acts := explain.actions_for(inc)):
+            inc["actions"] = acts
+        record(explain.cap_incident(inc))
     return outcome

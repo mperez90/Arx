@@ -22,6 +22,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -30,7 +31,7 @@ from datetime import datetime, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (baseline, canaries, dnswatch, execwatch, filewatch, fleet, integrity, metrics, pkgdb, profile, provenance, recon,
+from arx.modules import (baseline, canaries, dnswatch, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, profile, provenance, recon,
                          response, sandbox, sensors, service, sweepcache, telegram, vaccines)
 
 SYSTEM_PROMPT = (
@@ -320,6 +321,222 @@ def _quietly(fn, default):
         return default
 
 
+# ── M3: periodo de maduración tras sellar — adopción SOLO de lo verificado ────
+# La parte delicada (4 HZ de arx-98). La adopción exige que la UNIDAD que lo arranca sea de un paquete (no
+# transitoria, no dejada a mano), con installed_only + confianza terminada y buena; mientras la confianza esté
+# pendiente se RETIENE el hallazgo (no se adopta ni se suelta). Ante cualquier duda: «no».
+_MATURE_TEMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/")
+_TRANSIENT = re.compile(r"(^|/)(run-[\w@]+\.(service|scope)|.*\.scope)$")
+
+
+def _pkg_file_strict(path: str) -> str:
+    """«ok» | «pending» | «no»: el fichero es de un paquete cuya versión INSTALADA viene de un repositorio firmado
+    (installed_only, cierra HZ#7/#M3-3), está intacto, y su confianza (trust) ha TERMINADO y es buena. «pending»
+    si la confianza aún no ha terminado: entonces se retiene, nunca se adopta."""
+    from arx.modules import trust
+    try:
+        if not isinstance(path, str) or not path.startswith("/"):
+            return "no"
+        pkg = provenance.package_of(path)
+        if not pkg or provenance.intact(path, pkg) is not True:
+            return "no"
+        if not provenance.signed_origin(pkg, installed_only=True)[0]:
+            return "no"
+        t = trust.assess_async(pkg)
+        if t.get("state") == "pending":
+            return "pending"
+        return "ok" if (t.get("state") == "done" and t.get("trusted")) else "no"
+    except provenance.NoAnswer:
+        return "pending"  # dpkg/apt no contestaron: ni adoptar ni soltar; otro barrido
+    except Exception:  # noqa: BLE001 - ante cualquier duda, no se adopta
+        return "no"
+
+
+def _unit_files(unit: str) -> tuple[str, list[str]]:
+    """(FragmentPath, DropInPaths) de una unidad; vacío si no se puede saber."""
+    out = recon._run(["systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths", unit]) or ""
+    frag, drops = "", []
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if k == "FragmentPath":
+            frag = v.strip()
+        elif k == "DropInPaths":
+            drops = v.split()
+    return frag, drops
+
+
+_EXEC_PROPS = ("ExecStart", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost",
+               "ExecCondition")
+_INTERPRETERS = re.compile(r"^(python[0-9.]*|perl|ruby|node|nodejs|php[0-9.]*|java|sh|bash|dash|zsh|"
+                           r"lua[0-9.]*|pwsh|Rscript)$")
+
+
+def _exec_entries(unit: str) -> list[tuple[str, list[str]]]:
+    """[(ruta del binario, argv[])] de los Exec* de la unidad. `systemctl show` da
+    `ExecStart={ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 /opt/x.py ; … }`."""
+    args = []
+    for p in _EXEC_PROPS:
+        args += ["-p", p]
+    out = recon._run(["systemctl", "show", *args, unit]) or ""
+    entries = []
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if not k.startswith("Exec") or not v.strip():
+            continue
+        m = re.search(r"\bpath=(\S+)", v)
+        am = re.search(r"argv\[\]=(.*?)\s*;", v)
+        argv = am.group(1).split() if am else []
+        path = m.group(1) if m else (argv[0] if argv and argv[0].startswith("/") else None)
+        if path:
+            entries.append((path, argv))
+    return entries
+
+
+def _unit_exec_bins(unit: str) -> list[str]:
+    """Solo las rutas de binario de los Exec* (para identificar el binario propio de la unidad)."""
+    return [p for p, _argv in _exec_entries(unit)]
+
+
+def _interp_scripts(path: str, argv: list[str]) -> list[str]:
+    """Si `path` es un intérprete, las rutas ABSOLUTAS de fichero en argv[] (el script): HZ#M3-8, hay que
+    verificarlas también (de paquete, intactas, firmadas)."""
+    if not _INTERPRETERS.match(os.path.basename(path)):
+        return []
+    return [a for a in argv[1:] if a.startswith("/") and not a.startswith("-")]
+
+
+def _unit_env_files(unit: str) -> list[str]:
+    """Los EnvironmentFiles de la unidad (HZ#M3-9): si alguno no es de paquete, las variables pueden valer
+    cualquier cosa."""
+    out = recon._run(["systemctl", "show", "-p", "EnvironmentFiles", unit]) or ""
+    files = []
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        if k != "EnvironmentFiles" or not v.strip():
+            continue
+        for p in re.findall(r"(\S+) \(ignore_errors=", v):
+            p = p.lstrip("-")
+            if p.startswith("/"):
+                files.append(p)
+    return files
+
+
+def _mainpid_exe(unit: str) -> str | None:
+    out = recon._run(["systemctl", "show", "-p", "MainPID", "--value", unit])
+    try:
+        pid = int((out or "0").strip())
+    except ValueError:
+        return None
+    if pid <= 0:
+        return None
+    try:
+        return os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
+def _unit_ok(unit: str) -> str:
+    """«ok»|«pending»|«no»: la unidad NO es transitoria NI una instancia de plantilla (@), y su fichero, TODOS
+    sus drop-ins Y TODOS los binarios de sus Exec* son de un paquete firmado, intacto y de confianza."""
+    if not unit or "@" in unit or _TRANSIENT.search(unit):  # HZ#M3-7: nunca una plantilla (config ajena al paquete)
+        return "no"
+    frag, drops = _unit_files(unit)
+    if not frag or frag.startswith("/run/"):  # transitoria o generada: no es de un paquete
+        return "no"
+    entries = _exec_entries(unit)
+    if not entries:  # sin Exec* conocidos no se puede probar lo que ejecuta: no se adopta
+        return "no"
+    files = [frag, *drops]
+    for path, argv in entries:
+        files.append(path)                       # HZ#M3-6: el binario de cada Exec*
+        files += _interp_scripts(path, argv)     # HZ#M3-8: y el script si es un intérprete
+    files += _unit_env_files(unit)               # HZ#M3-9: y todos los EnvironmentFiles
+    verdicts = [_pkg_file_strict(p) for p in files]
+    if "no" in verdicts:
+        return "no"
+    return "pending" if "pending" in verdicts else "ok"
+
+
+def _starting_unit(exe: str) -> str | None:
+    """La unidad de SISTEMA que arranca `exe` COMO SU PROPIO binario (ExecStart/MainPID), no un descendiente
+    (HZ#M3-5: socat lanzado desde un crontab bajo cron.service no es cron). None si es un descendiente o una
+    sesión."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for d in entries:
+        if not d.isdigit():
+            continue
+        try:
+            if os.readlink(f"/proc/{d}/exe").removesuffix(" (deleted)") != exe:
+                continue
+        except OSError:
+            continue
+        unit = sensors._unit_of_pid(d)  # el .service del cgroup, o None (una sesión no tiene .service)
+        if not unit or not unit.endswith(".service") or unit.startswith("user@"):
+            continue
+        # debe ser el binario PROPIO de la unidad (no un descendiente). Por realpath, para no dar un falso «no»
+        # cuando ExecStart apunta a un enlace: el binario resuelto se verifica igual en _unit_ok.
+        rp = os.path.realpath
+        if any(b and rp(exe) == rp(b) for b in [_mainpid_exe(unit), *_unit_exec_bins(unit)]):
+            return unit
+    return None
+
+
+def maturation_decision(finding: dict, base: dict, strict=None, unit_ok=None, starting_unit=None, now=None) -> str:
+    """«ok» (adoptar) | «pending» (retener) | «no» (alertar). SOLO servicios/ejecutables NUEVOS cuya UNIDAD es de
+    un paquete firmado/intacto/de confianza y NO transitoria, y (ejecutables) cuyo binario cumple lo mismo. Nada
+    de sesiones, rutas temporales, unidades transitorias, `.deb` locales ni integridad. Fuera del periodo: «no»."""
+    strict = strict or _pkg_file_strict
+    unit_ok = unit_ok or _unit_ok
+    starting_unit = starting_unit or _starting_unit
+    kind = finding.get("kind")
+    if kind not in ("services", "executables"):
+        return "no"
+    if not baseline.in_maturation(base, now):
+        return "no"
+    if kind == "services":
+        return unit_ok(str(finding.get("item") or ""))  # la unidad del paquete vale por su ExecStart
+    exe = finding.get("item") or (finding.get("target") or {}).get("exe")
+    if not (isinstance(exe, str) and exe.startswith("/")) or exe.startswith(_MATURE_TEMP):
+        return "no"
+    unit = starting_unit(exe)
+    if not unit:
+        return "no"  # no lo arranca ninguna unidad de sistema (sesión, suelto): alerta
+    u = unit_ok(unit)
+    if u != "ok":
+        return u  # unidad transitoria/no-paquete → no; confianza pendiente → pending
+    return strict(exe)  # el binario también: paquete firmado, intacto, de confianza
+
+
+def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
+    """Adopta lo «ok» (info, al resumen diario), RETIENE lo «pending» (postponed, vuelve otro barrido), deja
+    pasar («no») el resto para que alerte. Un fallo nunca convierte un hallazgo en no-hallazgo."""
+    kept = []
+    for f in findings:
+        try:
+            d = maturation_decision(f, base)
+        except Exception:  # noqa: BLE001
+            d = "no"
+        if d == "ok":
+            try:
+                if baseline.accept(f.get("set") or f.get("kind"), f.get("item")):
+                    response.record({"kind": "adopted_while_maturing", "sev": "info",
+                                     "detail": tr("new {kind} adopted while the baseline matures: {item}",
+                                                  kind=f.get("kind"), item=f.get("item"))})
+                    continue
+            except Exception:  # noqa: BLE001 - si no se puede adoptar, se alerta (nunca se pierde)
+                pass
+            kept.append(f)
+        elif d == "pending":
+            f["postponed"] = True  # confianza sin terminar: se retiene (como _ready), ni adoptar ni soltar
+            kept.append(f)
+        else:
+            kept.append(f)
+    return kept
+
+
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
           cfg: dict | None = None) -> tuple[list[dict], list[dict]]:
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
@@ -342,6 +559,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     if reset:
         findings.append(reset)
     findings = _new_logins_only(findings, base)
+    findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
     findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))
@@ -542,6 +760,10 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
              **({"facts": _login_facts(f, base)} if f.get("kind") == "login_users" else {})}
             for f, o in new
         ],
+        # M2: el modelo recibe la estructura de grupos (una sesión entera, una transacción), no trozos sueltos
+        "groups": [{"cause": g["cause"], "title": g["title"], "sev": g["sev"],
+                    "members": [o.get("fp") for _f, o in g["members"]]}
+                   for g in explain.group_findings(new) if len(g["members"]) > 1],
         "active_blocks": [b.get("detail") for b in response._load_blocks()],
         "pending_tier2": [p.get("detail") for p in response.list_pending()],
         "recent_history": _recent_incidents(),
@@ -692,9 +914,23 @@ class SlowLayer:
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
         self.min_interval = int(cfg.get("llm_min_interval_s", LLM_MIN_INTERVAL_S))
+        self._open_groups: dict = {}  # M2: (causa, clave) → {sev, at} abiertos 5 min (no re-avisar si no sube)
+
+    def _chan(self) -> str:
+        return "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
+
+    def _flush_deferred(self) -> None:
+        """HZ#M7-5: al salir de las horas de silencio se vuelca lo diferido, HAYA o no un lote nuevo (si no, el
+        compendio podría esperar días hasta el próximo hallazgo)."""
+        if notify.in_quiet_hours(self.cfg) or not notify.channels(self.cfg):
+            return
+        pend = notify.take_deferred()
+        if pend:
+            notify.send(explain.quiet_digest(pend, channel=self._chan()), self.cfg)
 
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
         self.queue += [(f, o) for f, o in zip(findings, outcomes) if o.get("new")]
+        self._flush_deferred()  # cada barrido, aunque no haya lote nuevo
         if not self.queue:
             return None
         # con un acceso desconocido dentro no se esperan 5 minutos a agrupar
@@ -716,9 +952,58 @@ class SlowLayer:
                 assessment, _ = parse_verdicts(assessment)
                 verdicts = _verdicts_with_engine(batch, self.base, self.cfg)
                 self.reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
-        alert = [(f, o) for f, o in batch if notify.worth_alerting(f.get("sev"), self.cfg)]
+        # Silencio (M7): el crit sale siempre; en horas de silencio lo no-crit se DIFIERE (al resumen); con /callar
+        # (mute manual) lo no-crit queda FUERA, como antes de M2 (HZ#M7-4: no perder la consulta a muted()).
+        quiet, muted = notify.in_quiet_hours(self.cfg), notify.muted()
+        alert, deferred = [], []
+        for f, o in batch:
+            if not notify.passes_min_sev(f.get("sev"), self.cfg):
+                continue
+            if f.get("sev") == "crit":
+                alert.append((f, o))
+            elif quiet:
+                deferred.append((f, o))
+            elif muted:
+                continue  # /callar: silencio manual, no se avisa (ni se difiere)
+            else:
+                alert.append((f, o))
+        if deferred:
+            notify.defer_findings(deferred)
+        chan = self._chan()
         if alert and notify.channels(self.cfg):
-            notify.send(notify.format_findings(alert, assessment), self.cfg)
+            groups = explain.group_findings(alert)  # M2: agrupar por causa común
+            now_m = time.monotonic()
+            san = explain.safe_telegram if chan == "telegram" else explain.safe_term
+            self._open_groups = {k: v for k, v in self._open_groups.items()
+                                 if now_m - v["at"] <= 300}  # HZ#M2-6: podar los cerrados (>5 min)
+            fresh, late = [], []  # HZ#M2-4: un grupo queda abierto 5 min; si no sube severidad ni entra un crit, línea
+            for g in groups:
+                gk = (g["cause"], str(g["key"]))
+                prev = self._open_groups.get(gk)
+                rose = bool(prev and explain._SEV_ORDER.get(g["sev"], 9) < explain._SEV_ORDER.get(prev["sev"], 9))
+                if not prev or now_m - prev["at"] > 300 or rose or g["sev"] == "crit":
+                    fresh.append(g)
+                    self._open_groups[gk] = {"sev": g["sev"], "at": now_m}
+                else:
+                    late.append(g)
+            parts = []
+            if fresh:
+                parts.append(explain.batch_alert(fresh, assessment, channel=chan))
+            for g in late:  # ya avisado y sin subir: una sola línea, no una alerta completa (título desinfectado)
+                parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]),
+                                title=san(str(g.get("title", "")))))
+            if parts:
+                notify.send("\n\n".join(parts), self.cfg)
+            for g in groups:
+                if len(g["members"]) > 1:  # registro del grupo (también el tardío: se le añaden los fp)
+                    rec = {"kind": "incident_group", "sev": g.get("sev"), "detail": g.get("title"),
+                           "members": explain.group_fps(g), "cause": g.get("cause"),
+                           **({"late": True} if g in late else {})}
+                    if g in fresh and g is fresh[0] and assessment:  # M1: model{} del grupo más grave
+                        rec["model"] = {"analysis": assessment.strip()[:explain.MAX_ANALYSIS],
+                                        "provider": self.cfg.get("fallback_order", ["?"])[0]
+                                        if self.cfg.get("fallback_order") else "?"}
+                    response.record(rec)
         if self.reports and notify.channels(self.cfg):  # siempre: es una decisión que le toca al dueño
             notify.send("\n\n".join(r["summary"] for r in self.reports), self.cfg)
         return assessment

@@ -39,6 +39,10 @@ def cmd_recon(args: argparse.Namespace) -> int:
 
 def cmd_learn(args: argparse.Namespace) -> int:
     from arx.modules import baseline
+    if getattr(args, "auto_tick", False):  # lo ejecuta el temporizador (M3)
+        return baseline.auto_tick()
+    if getattr(args, "auto", False):
+        return baseline.auto_cancel() if getattr(args, "cancel", False) else baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
                         seal=args.seal, status=args.status)
 
@@ -163,6 +167,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         estado = tr("sealed") if m.get("sealed") else tr("learning")
         print(tr("  baseline       {estado} ({samples} samples)",
                  estado=estado, samples=m.get('samples', 0)))
+        mt = baseline.maturity(base)  # M3: madurez del aprendizaje
+        if m.get("sealed_immature"):
+            print(tr("  maturity       ⚠ sealed immature ({pct} %)", pct=mt["pct"]))
+        elif not m.get("sealed") and not mt["mature"]:
+            print(tr("  maturity       {pct} %  (missing: {missing})",
+                     pct=mt["pct"], missing="; ".join(mt["missing"])))
     tier, why = lic.effective_tier()
     print(tr("  license        {tier}  ({why})", tier=tier, why=why))
     if service._systemd_available():
@@ -366,6 +376,47 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0 if done and done.startswith(tr("restored")) else 1
 
 
+def cmd_explain(args: argparse.Namespace) -> int:
+    """M1: explica un incidente (solo lectura) con su evidencia, el modelo, las acciones, lo relacionado y su
+    historial. `--json` para máquinas."""
+    import json
+    import sys
+
+    from arx import config
+    from arx.modules import explain
+
+    path = config.state_dir() / "incidents.jsonl"
+    incidents = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                incidents.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    if getattr(args, "fp", None) is None:
+        recent = [e for e in incidents if e.get("kind") == "incident"][-15:]
+        if not recent:
+            print(tr("No incidents to explain yet."))
+            return 0
+        print(tr("Recent incidents (explain one with:  arx explain <id>):"))
+        for e in recent:
+            fp = str(e.get("fp") or e.get("pending_id") or "?")[:10]
+            print(f"  {fp}  [{e.get('sev', '?')}] {explain.safe_term(str(e.get('detail', ''))[:80])}")
+        return 0
+    inc, err = explain.find(incidents, args.fp)
+    if err:
+        print(err)
+        return 1
+    if getattr(args, "json", False):
+        raw = sys.stdout._raw if isinstance(sys.stdout, term.Painter) else sys.stdout
+        raw.write(json.dumps(explain.render_json(inc, incidents), ensure_ascii=False, indent=1) + "\n")
+        return 0
+    print(explain.render(inc, incidents))  # term.install ya pinta rutas/órdenes/usuarios
+    return 0
+
+
 def cmd_vaccines(args: argparse.Namespace) -> int:
     from arx.modules import vaccines
     return vaccines.run(args.vaction or "list", getattr(args, "vid", None))
@@ -486,6 +537,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn.add_argument("--interval", type=int, default=0, help=tr("seconds between snapshots"))
     p_learn.add_argument("--seal", action="store_true", help=tr("seal the baseline (end of learning)"))
     p_learn.add_argument("--status", action="store_true", help=tr("show the state of the learned baseline"))
+    p_learn.add_argument("--auto", action="store_true",
+                         help=tr("learn by itself: a sample every hour, seal when mature (M3)"))
+    p_learn.add_argument("--days", type=int, default=3, help=tr("minimum days before --auto seals (default 3)"))
+    p_learn.add_argument("--cancel", action="store_true", help=tr("stop --auto without sealing"))
+    p_learn.add_argument("--auto-tick", action="store_true", help=argparse.SUPPRESS)  # interno: lo corre el timer
     p_guard = sub.add_parser("guard", help=tr("operating mode: watch, detect, respond"))
     p_guard.add_argument("--once", action="store_true", help=tr("a single sweep and exit (cron/tests)"))
     p_guard.add_argument("--interval", type=int, default=30, help=tr("seconds between sweeps"))
@@ -511,6 +567,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_unb.add_argument("query", nargs="?", help=tr("exact IP or finding id (empty: list blocks in force)"))
     p_res = sub.add_parser("restore", help=tr("view/put back quarantined files"))
     p_res.add_argument("qid", nargs="?", help=tr("file id (no id: list the quarantine)"))
+    p_exp = sub.add_parser("explain", help=tr("explain an incident: evidence, model, actions, related, history"))
+    p_exp.add_argument("fp", nargs="?", help=tr("incident or pending id (prefixes ok; empty: list recent)"))
+    p_exp.add_argument("--json", action="store_true", help=tr("machine-readable output"))
     p_vac = sub.add_parser("vaccines", help=tr("signed vaccines: what other Arx hosts learned"))
     vsub = p_vac.add_subparsers(dest="vaction")
     vsub.add_parser("list", help=tr("show applied and rejected vaccines"))
@@ -608,7 +667,7 @@ def main(argv: list[str] | None = None) -> int:
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
-                "telemetry": cmd_telemetry}
+                "telemetry": cmd_telemetry, "explain": cmd_explain}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.

@@ -2123,4 +2123,103 @@ ES = {
         'línea nueva en un fichero que {what}: {items}',
     'line removed from a file that {what}: {items}':
         'línea retirada de un fichero que {what}: {items}',
+    # ── M1: alertas que se explican solas + arx explain ──
+    'Full detail:  arx explain {id}': 'Detalle completo:  arx explain {id}',
+    '  id {fp} · {at} · tier {tier}': '  id {fp} · {at} · nivel {tier}',
+    'give an incident id': 'da el id de un incidente',
+    "no incident with id '{q}'": "no hay incidente con id '{q}'",
+    "'{q}' is ambiguous: {n} incidents match": "'{q}' es ambiguo: casan {n} incidentes",
+    ' …(diff truncated, see `arx explain`)': ' …(diff recortado, ver `arx explain`)',
+    '… (+{n} lines)': '… (+{n} líneas)',
+    'Who: {exe} (pid {pid}, uid {uid})': 'Quién: {exe} (pid {pid}, uid {uid})',
+    'Why it matters: {why}': 'Por qué importa: {why}',
+    '(the change is too large for one message) ': '(el cambio es demasiado grande para un mensaje) ',
+    '[{sev}] {detail}  ·  arx explain {fp}': '[{sev}] {detail}  ·  arx explain {fp}',
+    '  file: {path}': '  fichero: {path}',
+    '  what changed:': '  qué cambió:',
+    '  why it matters: {why}': '  por qué importa: {why}',
+    '  model ({provider}): {verdict} ({confidence})': '  modelo ({provider}): {verdict} ({confidence})',
+    '  what you can do:': '  qué puedes hacer:',
+    '  related ({n}):': '  relacionados ({n}):',
+    '  history ({n}):': '  historial ({n}):',
+    '  who: {exe} (pid {pid}, uid {uid})': '  quién: {exe} (pid {pid}, uid {uid})',
+    'What changed:': 'Qué cambió:',
+    'What you can do:': 'Qué puedes hacer:',
+    'explain an incident: evidence, model, actions, related, history':
+        'explica un incidente: evidencia, modelo, acciones, relacionados, historial',
+    'incident or pending id (prefixes ok; empty: list recent)':
+        'id de incidente o pendiente (valen prefijos; vacío: lista los recientes)',
+    'machine-readable output': 'salida legible por máquinas',
+    'No incidents to explain yet.': 'Aún no hay incidentes que explicar.',
+    'Recent incidents (explain one with:  arx explain <id>):':
+        'Incidentes recientes (explica uno con:  arx explain <id>):',
+    'incident too large; see `arx explain`': 'incidente demasiado grande; ver `arx explain`',
+    # ── M3: madurez del aprendizaje ──
+    'cover 24 h (the clock went back)': 'abarcar 24 h (el reloj retrocedió)',
+    'cover 24 h (you have {h} h)': 'abarcar 24 h (llevas {h} h)',
+    'a sample from {bands} UTC': 'una muestra de {bands} UTC',
+    'at least {n} samples': 'al menos {n} muestras',
+    '{n} new item(s) in the last 3 samples to settle': 'que las últimas 3 muestras no aporten nada ({n} nuevos)',
+    '⚠ The baseline is not mature yet ({pct} %). Missing: {missing}':
+        '⚠ La base aún no está madura ({pct} %). Falta: {missing}',
+    'Seal it anyway? [y/N] ': '¿Sellar igualmente? [s/N] ',
+    'Not sealed. Keep learning:  arx learn  (or seal automatically: arx learn --auto)':
+        'No sellada. Sigue aprendiendo:  arx learn  (o sella sola: arx learn --auto)',
+    '  maturity       ⚠ sealed immature ({pct} %) — missing: {missing}':
+        '  madurez        ⚠ sellada inmadura ({pct} %) — falta: {missing}',
+    '  maturity       {pct} %{tail}': '  madurez        {pct} %{tail}',
+    '  (missing: {missing})': '  (falta: {missing})',
+    '  maturity       ⚠ sealed immature ({pct} %)': '  madurez        ⚠ sellada inmadura ({pct} %)',
+    '  maturity       {pct} %  (missing: {missing})': '  madurez        {pct} %  (falta: {missing})',
+    'new {kind} adopted while the baseline matures: {item}':
+        'nuevo {kind} adoptado mientras la base madura: {item}',
+    # ── M3 parte 2: learn --auto ──
+    '✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).':
+        '✓ Aprendizaje automático iniciado: una muestra cada hora; sella solo al madurar y tras {days} día(s).',
+    '✓ Auto-learn state saved, but the hourly timer could not be installed (not root/systemd): '
+    'run `arx learn` periodically.':
+        '✓ Estado del aprendizaje automático guardado, pero no se pudo instalar el temporizador (sin root/systemd): '
+        'ejecuta `arx learn` de vez en cuando.',
+    'Auto-learn cancelled (the baseline was NOT sealed).':
+        'Aprendizaje automático cancelado (la base NO se selló).',
+    'Arx: auto-learn finished — the baseline is mature and sealed. Guarding now.':
+        'Arx: aprendizaje automático terminado — la base está madura y sellada. Ya vigila.',
+    'learn by itself: a sample every hour, seal when mature (M3)':
+        'aprende solo: una muestra cada hora, sella al madurar (M3)',
+    'minimum days before --auto seals (default 3)': 'días mínimos antes de que --auto selle (por defecto 3)',
+    'stop --auto without sealing': 'parar --auto sin sellar',
+    # ── M2: incidentes agrupados ──
+    'package transaction: {n} change(s)': 'transacción de paquetes: {n} cambio(s)',
+    'session {k}{who}: {n} change(s)': 'sesión {k}{who}: {n} cambio(s)',
+    'unit {k}: {n} change(s)': 'unidad {k}: {n} cambio(s)',
+    '{k}: {n} change(s)': '{k}: {n} cambio(s)',
+    '  [{sev}] {detail}  · id {fp}': '  [{sev}] {detail}  · id {fp}',
+    '  … and {n} more — arx status': '  … y {n} más — arx status',
+    'Detail of any:  arx explain <id>': 'Detalle de cualquiera:  arx explain <id>',
+    '  … ({n} in total) — arx status': '  … ({n} en total) — arx status',
+    'Engine: {a}': 'Motor: {a}',
+    '  … and {n} more': '  … y {n} más',
+    '… — arx status': '… — arx status',
+    'During quiet hours ({counts}):': 'Durante las horas de silencio ({counts}):',
+    '+{n} in «{title}» (already alerted)': '+{n} en «{title}» (ya avisado)',
+    '⚠ Integrity groups pending accept (migration): {g} — arx accept':
+        '⚠ Grupos de integridad pendientes de aceptar (migración): {g} — arx accept',
+    'Health: auditd {auditd} · process watch {pw} · sensitive files {files} · valid verdicts {rate}':
+        'Salud: auditd {auditd} · vigilancia {pw} · ficheros sensibles {files} · veredictos válidos {rate}',
+    'Arx consumption: {rss} MiB RSS · {cpu} s CPU total':
+        'Consumo de Arx: {rss} MiB RSS · {cpu} s CPU total',
+    'Deferred during quiet hours: {d}': 'Diferido en horas de silencio: {d}',
+    # ── M7: resumen del día ──
+    'Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.':
+        'Hoy: {groups} incidente(s) agrupado(s); adoptados {mat} durante la maduración, {pkg} por actualización.',
+    '⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto':
+        '⚠ Base sellada inmadura ({pct} %): sigue aprendiendo o arx learn --auto',
+    'Baseline maturity: {pct} %': 'Madurez de la base: {pct} %',
+    'Health: auditd {auditd} · process watch {pw} · valid verdicts {rate}':
+        'Salud: auditd {auditd} · vigilancia de procesos {pw} · veredictos válidos {rate}',
+    'Arx memory: {rss} MiB': 'Memoria de Arx: {rss} MiB',
+    'n/a': 'n/d',
+    '(more on the server: arx status)': '(más en el servidor: arx status)',
+    # RQ(ensayo): 'on' ya estaba como "activa" (vigilancia DNS); M7 lo quería como "activo" (salud). Clave duplicada
+    # → se conserva la preexistente "activa". Las pistas deben desambiguar (clave propia para la salud de M7).
 }

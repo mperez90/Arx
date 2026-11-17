@@ -143,10 +143,66 @@ def min_sev(cfg: dict | None = None) -> str:
     return settings(cfg).get("min_sev", "high")
 
 
+def in_quiet_hours(cfg: dict | None = None, now=None) -> bool:
+    """M7: ¿estamos en las horas de silencio configuradas (`notify.quiet_hours = "22:00-07:00"`, hora local)?
+    Apagado por defecto. Lo que no es crit se guarda para el resumen; el crit sale igual."""
+    import datetime as _dt
+
+    window = settings(cfg).get("quiet_hours")
+    if not window or not isinstance(window, str):
+        return False
+    try:
+        a, b = window.split("-")
+        start = _dt.datetime.strptime(a.strip(), "%H:%M").time()
+        end = _dt.datetime.strptime(b.strip(), "%H:%M").time()
+    except (ValueError, AttributeError):
+        return False
+    t = (now or _dt.datetime.now()).time()
+    return (start <= t < end) if start <= end else (t >= start or t < end)  # cruza medianoche
+
+
 def worth_alerting(sev: str | None, cfg: dict | None = None) -> bool:
-    if muted() and sev != "crit":  # /callar: lo crítico llega siempre
+    if (muted() or in_quiet_hours(cfg)) and sev != "crit":  # /callar y horas de silencio: lo crítico llega siempre
         return False
     return SEV_RANK.get(sev or "info", 9) <= SEV_RANK.get(min_sev(cfg), 1)
+
+
+def passes_min_sev(sev: str | None, cfg: dict | None = None) -> bool:
+    """¿La severidad llega al umbral de alerta, ignorando silencio/horas? (para separar lo diferido de lo que no)."""
+    return SEV_RANK.get(sev or "info", 9) <= SEV_RANK.get(min_sev(cfg), 1)
+
+
+def _deferred_path():
+    return config.state_dir() / "deferred-alerts.json"
+
+
+def defer_findings(items: list) -> None:
+    """HZ#M7-1: guarda lo que no se avisa por las horas de silencio, para enviarlo al terminar la ventana y
+    contarlo en el resumen. Acotado a 200."""
+    cur = config.read_json(_deferred_path(), []) or []
+    for f, o in items:
+        cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": str(f.get("detail", ""))[:200],
+                    "fp": o.get("fp")})
+    config.write_json(_deferred_path(), cur[-200:])
+
+
+def take_deferred() -> list:
+    """Devuelve y VACÍA lo diferido (al terminar las horas de silencio)."""
+    cur = config.read_json(_deferred_path(), []) or []
+    if cur:
+        try:
+            _deferred_path().unlink()
+        except OSError:
+            config.write_json(_deferred_path(), [])
+    return cur
+
+
+def deferred_count() -> dict:
+    """{sev: n} de lo diferido pendiente (para el resumen diario)."""
+    out: dict = {}
+    for e in config.read_json(_deferred_path(), []) or []:
+        out[e.get("sev")] = out.get(e.get("sev"), 0) + 1
+    return out
 
 
 def format_findings(pairs: list[tuple[dict, dict]], assessment: str | None = None) -> str:
