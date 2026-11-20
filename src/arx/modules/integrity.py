@@ -17,7 +17,10 @@ import difflib
 import glob
 import hashlib
 import os
+import re
+import shutil
 import stat
+import subprocess
 import time
 
 from arx import config, redact
@@ -73,10 +76,10 @@ def _systemd_paths() -> list[str]:
 
 
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
-               "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf")
+               "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca")
 # Grupos que se vigilan desde después de la primera base por fichero (0.0.9rc3): una base de entonces no guarda
 # `meta.integrity_groups` y no los conocía. Sus ficheros no son «nuevos» al actualizar: ya estaban (piloto A).
-ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf"})
+ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca"})
 
 
 def known_groups(meta: dict) -> set[str]:
@@ -85,6 +88,148 @@ def known_groups(meta: dict) -> set[str]:
     if isinstance(recorded, list):
         return set(recorded)
     return set(GROUP_NAMES) - ADDED_AFTER_PER_FILE
+
+
+# ── ssh_ca: las CA de certificados de usuario que sshd acepta (M4) ───────────
+# `TrustedUserCAKeys` (un fichero de claves públicas de CA) y `AuthorizedPrincipalsFile` (qué nombres puede llevar un
+# certificado para entrar como una cuenta) deciden quién entra con un certificado: se vigilan como `authorized_keys`.
+# Qué ficheros son lo dice `sshd -T` (lo que sshd entiende de verdad, con sus Include); como lanzarlo cada barrido
+# costaría, la respuesta se guarda mientras no cambie ningún fichero de la configuración.
+SSHD_DIR = "/etc/ssh"
+SSHD_CONFIG = "/etc/ssh/sshd_config"
+_ssh_ca_cache: list = [None]  # [(generación, ajustes)]
+_DIRECTIVE = re.compile(r"^\s*([A-Za-z]+)\s*(?:=\s*|\s+)(.*?)\s*$")
+
+
+def clear_ssh_ca_cache() -> None:
+    _ssh_ca_cache[0] = None
+
+
+def _account_homes() -> list[tuple[str, str]]:
+    return [("root", "/root"), *((os.path.basename(h), h) for h in sorted(glob.glob("/home/*")))]
+
+
+def _sshd_T() -> str | None:
+    """La configuración efectiva de sshd según `sshd -T`, o None si aquí no se puede pedir (no hay sshd, no es root,
+    falta /run/sshd con la activación por socket…)."""
+    exe = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-T"], capture_output=True, text=True, errors="replace", timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _directives(path: str, depth: int = 0, seen: set | None = None):
+    """(palabra en minúscula, valor) de un fichero de configuración de sshd, con sus `Include` en su sitio. Avisa del
+    primer `Match` (`("match", …)`): lo que sigue es condicional y quien lea ajustes globales debe pararse ahí."""
+    seen = set() if seen is None else seen
+    if path in seen or depth > 4 or len(seen) >= 64:
+        return
+    seen.add(path)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except OSError:
+        return
+    for line in lines:
+        m = _DIRECTIVE.match(line)
+        if not m or line.lstrip().startswith("#"):
+            continue
+        kw, val = m.group(1).lower(), m.group(2).strip().strip('"')
+        if kw == "include":
+            for pat in val.split():
+                pat = pat if os.path.isabs(pat) else os.path.join(SSHD_DIR, pat)
+                for inc in sorted(glob.glob(pat)):
+                    yield from _directives(inc, depth + 1, seen)
+            continue
+        yield kw, val
+
+
+def _sshd_conf_files() -> list[str]:
+    seen: set = set()
+    for _ in _directives(SSHD_CONFIG, 0, seen):
+        pass  # recorre los Include: `seen` acaba con todos los ficheros leídos
+    return sorted(seen | {SSHD_CONFIG})
+
+
+def _generation() -> tuple:
+    out = []
+    for p in _sshd_conf_files():
+        try:
+            st = os.lstat(p)
+            out.append((p, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        except OSError:
+            out.append((p, None))
+    return tuple(out)
+
+
+def _ssh_ca_from_text(effective: str) -> dict:
+    out: dict = {"trusted": [], "principals": []}
+    for line in effective.splitlines():
+        kw, _, val = line.strip().partition(" ")
+        val = val.strip()
+        if not val or val.lower() == "none":
+            continue
+        if kw == "trustedusercakeys":
+            out["trusted"].append(val)
+        elif kw == "authorizedprincipalsfile":
+            out["principals"].append(val)
+    return out
+
+
+def _ssh_ca_from_config() -> dict:
+    out: dict = {"trusted": [], "principals": []}
+    got: set = set()
+    for kw, val in _directives(SSHD_CONFIG):
+        if kw == "match":
+            break
+        key = {"trustedusercakeys": "trusted", "authorizedprincipalsfile": "principals"}.get(kw)
+        if key and kw not in got:  # como en sshd, vale el primer valor
+            got.add(kw)
+            if val and val.lower() != "none":
+                out[key].append(val)
+    return out
+
+
+def ssh_ca_settings() -> dict:
+    """{"trusted": [ficheros de CA], "principals": [patrones de AuthorizedPrincipalsFile]}, con caché por generación
+    de la configuración."""
+    gen = _generation()
+    hit = _ssh_ca_cache[0]
+    if hit and hit[0] == gen:
+        return hit[1]
+    effective = _sshd_T()
+    settings = _ssh_ca_from_text(effective) if effective is not None else _ssh_ca_from_config()
+    settings["trusted"] = [p if os.path.isabs(p) else os.path.join(SSHD_DIR, p) for p in settings["trusted"]]
+    _ssh_ca_cache[0] = (gen, settings)
+    return settings
+
+
+def _expand_principals(pattern: str, user: str, home: str) -> str | None:
+    """Los tokens de sshd (`%h`, `%u`, `%U`, `%%`); una ruta relativa cuelga del directorio de la cuenta."""
+    uid = ""
+    if "%U" in pattern:
+        import pwd
+        try:
+            uid = str(pwd.getpwnam(user).pw_uid)
+        except KeyError:
+            return None
+    path = pattern.replace("%%", "\0").replace("%h", home).replace("%u", user).replace("%U", uid).replace("\0", "%")
+    return path if os.path.isabs(path) else os.path.join(home, path)
+
+
+def ssh_ca_files() -> list[str]:
+    """Los ficheros que deciden quién entra con un certificado: el de las CA y los de principales de cada cuenta."""
+    st = ssh_ca_settings()
+    files = set(st["trusted"])
+    for pattern in st["principals"]:
+        for user, home in _account_homes():
+            if (p := _expand_principals(pattern, user, home)):
+                files.add(os.path.normpath(p))
+    return sorted(files)
 
 
 def groups() -> dict[str, list[str]]:
@@ -108,6 +253,8 @@ def groups() -> dict[str, list[str]]:
         "shell_init": ["/etc/profile", *glob.glob("/etc/profile.d/*"), "/etc/bash.bashrc", "/etc/environment",
                        "/root/.bashrc", "/root/.profile", "/root/.bash_profile", "/root/.bash_login"],
         "ld_conf": ["/etc/ld.so.conf", *glob.glob("/etc/ld.so.conf.d/*")],
+        # M4: las CA que sshd acepta para certificados de usuario y los principales que les permite
+        "ssh_ca": ssh_ca_files(),
     }
 
 
@@ -265,6 +412,46 @@ def snapshot(cached: bool = False, writers=None) -> tuple[dict[str, dict], list[
         for p in [p for p in _cache if p not in out]:
             _cache.pop(p, None)  # lo que ya no se vigila no ocupa memoria
     return out, overflow
+
+
+# ── M4: qué claves SSH autoriza lo sellado ───────────────────────────────────
+_SSH_KEY_FILES = ("authorized_keys", "authorized_keys2")
+
+
+def _ssh_entries(s: dict | None) -> set[tuple[str, bool]]:
+    """{(huella, ¿es una CA?)} del estado de un `authorized_keys`; vacío si no se entendió o ya no es un fichero."""
+    if not (s and s.get("ok") and isinstance(s.get("canon"), (list, tuple))):
+        return set()
+    return {(str(e[2]), "cert-authority" in cfgsem.key_options(str(e[3])))
+            for e in s["canon"] if len(e) >= 4 and e[0] == "key"}
+
+
+def ssh_identities(user: str, sealed: dict[str, dict]) -> tuple[set[str], set[str]]:
+    """(huellas de clave, huellas de CA) que el `authorized_keys`/`authorized_keys2` SELLADO de `user` autoriza y que
+    el fichero de ahora sigue autorizando. Una clave añadida después del sellado no es conocida (la integridad ya
+    avisó de ella); una retirada tampoco: si aun así entra, no vino por este fichero. Sin fichero sellado, o si lo de
+    ahora no se puede leer como fichero, no se conoce ninguna: nunca se rebaja sin prueba."""
+    import pwd
+
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return set(), set()
+    keys, cas = set(), set()
+    ca_files = [(p, s) for p, s in sealed.items() if s.get("g") == "ssh_ca"]
+    if ca_files:  # M4: las CA de `TrustedUserCAKeys`, selladas, que sshd sigue usando y que siguen ahí
+        trusted = {os.path.normpath(p) for p in ssh_ca_settings()["trusted"]}
+        for path, s in ca_files:
+            if os.path.normpath(path) in trusted:
+                cas |= {fp for fp, _ in _ssh_entries(s) & _ssh_entries(state(path, "ssh_ca"))}
+    for name in _SSH_KEY_FILES:
+        path = os.path.join(home, ".ssh", name)
+        s = sealed.get(path)
+        if not s or s.get("g") not in ("authorized_keys_root", "authorized_keys_users"):
+            continue
+        for fp, is_ca in _ssh_entries(s) & _ssh_entries(state(path, s["g"])):
+            (cas if is_ca else keys).add(fp)
+    return keys, cas
 
 
 # ── piezas propias de Arx (B73) ──────────────────────────────────────────────

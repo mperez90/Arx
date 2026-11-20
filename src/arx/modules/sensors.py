@@ -23,7 +23,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from arx import config
+from arx import config, redact
 from arx.i18n import tr
 from arx.modules import recon
 
@@ -564,13 +564,129 @@ def _prune(win: dict, now: float, ttl: int) -> dict:
     return {k: v for k, v in win.items() if now - v.get("t", 0) <= ttl}
 
 
-def login_finding(item: str) -> dict:
-    """Un acceso `cuenta@origen` que la base no conoce (mismo hallazgo venga de donde venga)."""
-    return {"sev": "high", "kind": "login_users", "detail": tr("new in login_users: {item}",
-                                                               item=item),
-            "why": tr("access from an account or origin the baseline does not know"),
-            "target": {"user": item}, "set": "login_users", "item": item,
-            "fp_key": f"login_users|nuevo en login_users: {item}"}
+def login_finding(item: str, access: dict | None = None) -> dict:
+    """Un acceso `cuenta@origen` que la base no conoce (mismo hallazgo venga de donde venga).
+
+    `access` es lo que dijo el log de ese acceso (`parse_accepted`; `{}` si la línea casó con «Accepted» pero no se
+    pudo entender). Sin él (`who`) no se sabe cómo entró. El sensor nunca rebaja: la severidad la decide el guardián
+    con la base sellada (`guard._rate_login`)."""
+    f = {"sev": "high", "kind": "login_users", "detail": tr("new in login_users: {item}", item=item),
+         "why": tr("access from an account or origin the baseline does not know"),
+         "target": {"user": item}, "set": "login_users", "item": item,
+         "fp_key": f"login_users|nuevo en login_users: {item}"}
+    if access is not None:
+        f["access"] = access
+    return f
+
+
+# ── M4: quién entró y con qué clave ──────────────────────────────────────────
+# `Accepted <método> for <cuenta> from <ip> port <n> ssh2[: <TIPO> SHA256:<huella>[ ID <id> (serial <n>) CA <TIPO>
+# SHA256:<huella de la CA>]]`. OpenSSH 9.x lo escribe desde `sshd`, OpenSSH 10 desde `sshd-session`; el journal
+# (`-o cat`) no lleva prefijo. Se ancla la línea ENTERA: lo que sobra por delante o por detrás no es de sshd.
+_SSHD_TAG = r"(?:.*?\bsshd(?:-session|-auth)?\[\d+\]: )?"
+_FP = r"SHA256:[A-Za-z0-9+/]+=*"
+ACCEPTED_RE = re.compile(
+    rf"^{_SSHD_TAG}Accepted (?P<method>[\w@.-]+)(?:/\w+)? for (?P<user>\S+) from (?P<origin>[0-9a-fA-F.:]+) "
+    rf"port (?P<port>\d+) ssh2"
+    rf"(?:: (?P<ktype>[\w@.-]+) (?P<fp>{_FP})"
+    rf"(?: ID (?P<cid>.*) \(serial (?P<serial>\d+)\) CA (?P<catype>[\w@.-]+) (?P<cafp>{_FP}))?)?\s*$")
+CERT_ID_MAX = 64
+
+
+def parse_accepted(line: str) -> dict | None:
+    """El acceso que describe una línea `Accepted …` de sshd, o None si no es una de verdad entera.
+
+    Una clave sin huella legible, una línea recortada, un «Invalid user …» o texto delante que no sea la etiqueta de
+    sshd no casan: no crean ninguna identidad. El ID de un certificado lo escribe quien lo firmó y puede imitar lo
+    que sigue (` (serial 0) CA … SHA256:…`): el ID es lo ancho y la CA real, siempre, lo último de la línea."""
+    m = ACCEPTED_RE.match(line.rstrip("\r\n"))
+    if not m:
+        return None
+    method, ktype, fp = m.group("method"), m.group("ktype"), m.group("fp")
+    if method == "publickey" and not fp:
+        return None  # sin huella no hay identidad que reconocer (y tampoco una línea de sshd que entendamos)
+    cert = None
+    if m.group("cafp"):
+        cert = {"id": redact.printable(m.group("cid"))[:CERT_ID_MAX], "serial": int(m.group("serial")),
+                "ca_type": m.group("catype"), "ca_fingerprint": m.group("cafp")}
+    return {"user": m.group("user"), "origin": m.group("origin"), "port": int(m.group("port")), "method": method,
+            "key_type": ktype, "fingerprint": fp, "cert": cert}
+
+
+def access_severity(access: dict, known_keys, known_cas) -> str:
+    """Severidad de un acceso desde un ORIGEN NUEVO. Solo una clave (o un certificado de una CA) que el
+    `authorized_keys` sellado de esa cuenta ya autoriza lo deja en `low`: es lo normal de un administrador. Todo lo
+    demás —una clave que nadie aprobó, una contraseña, el teclado, una línea sin huella— es `high`."""
+    if not access or access.get("method") != "publickey" or not access.get("fingerprint"):
+        return "high"
+    cert = access.get("cert")
+    if cert:
+        return "low" if cert.get("ca_fingerprint") in known_cas else "high"
+    return "low" if access["fingerprint"] in known_keys else "high"
+
+
+def known_login_finding(item: str, access: dict | None, note: dict | None = None) -> dict:
+    """El acceso de origen nuevo con una clave (o una CA) que el sellado ya autoriza: se registra y entra en el
+    resumen, sin Tier 2 ni alerta. Es un tipo propio (`login_known`): nada de lo que actúa sobre un `login_users`
+    —bloquear, preguntar al modelo, marcar los procesos de esa cuenta— lo ve. Mantiene `set`/`item` para que una
+    persona pueda aceptar ese origen como normal."""
+    user, _, origin = item.partition("@")
+    cert = (access or {}).get("cert")
+    if cert:
+        detail = tr("{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)",
+                    user=user, origin=origin, ca=cert["ca_fingerprint"])
+    elif access and access.get("fingerprint"):
+        detail = tr("{user} from {origin} with the key {fp} (known since sealing)",
+                    user=user, origin=origin, fp=access["fingerprint"])
+    else:
+        detail = tr("{user} from {origin} with a key known since sealing", user=user, origin=origin)
+    return {"sev": "low", "kind": "login_known", "detail": detail,
+            "why": tr("the key is one the sealed authorized_keys already trusts: only the origin is new"),
+            "target": {"user": item, **({"access": note} if note else {})}, "set": "login_users", "item": item,
+            "fp_key": f"login_known|{item}"}
+
+
+LOGIND_DIR = "/run/systemd/sessions"
+PROC_DIR = "/proc"
+_NO_LOGINUID = ("4294967295", "-1")
+
+
+def login_session(user: str, origin: str) -> dict | None:
+    """`{"auid", "ses"}` de la sesión de login de `user` desde `origin`, o None si no se sabe con certeza.
+
+    logind apunta cada sesión de sshd (cuenta, origen, proceso líder) y, con auditoría, su id ES el `ses` de los
+    registros de auditd. No se fía de eso solo: el kernel, que es quien asigna el `ses`, tiene que dar el mismo id y
+    el `loginuid` de esa cuenta para el líder. Si hay dos sesiones de la misma cuenta desde el mismo origen no se
+    sabe de cuál es el acceso, y no se adivina."""
+    try:
+        names = [n for n in os.listdir(LOGIND_DIR) if n.isdigit()]
+    except OSError:
+        return None
+    found = []
+    for name in names:
+        try:
+            with open(os.path.join(LOGIND_DIR, name), encoding="utf-8", errors="replace") as f:
+                data = dict(line.rstrip("\n").partition("=")[::2] for line in f if "=" in line)
+        except OSError:
+            continue
+        if data.get("SERVICE") == "sshd" and data.get("USER") == user and data.get("REMOTE_HOST") == origin:
+            found.append((name, data))
+    if len(found) != 1:
+        return None
+    sid, data = found[0]
+    leader = data.get("LEADER", "")
+    if not leader.isdigit():
+        return None
+    try:
+        with open(os.path.join(PROC_DIR, leader, "sessionid")) as f:
+            ses = f.read().strip()
+        with open(os.path.join(PROC_DIR, leader, "loginuid")) as f:
+            auid = f.read().strip()
+    except OSError:
+        return None
+    if ses != sid or auid != data.get("UID") or auid in _NO_LOGINUID or not auid.isdigit():
+        return None
+    return {"auid": auid, "ses": ses}
 
 
 def accepted_logins() -> set[str]:
@@ -621,6 +737,7 @@ def _log_vanished(path: str | None) -> dict | None:
             "why": tr("deleting the authentication log is anti-forensic: someone is wiping traces")}
 
 
+# ── quién escribe de verdad las líneas de sshd (M4) ──────────────────────────
 # `_COMM` lo puede imitar cualquier usuario con un binario llamado `sshd`. `_EXE` (el /proc/<pid>/exe que anota
 # journald) no: solo vale lo que escribió un binario de sshd de verdad. Cuáles son depende de la distribución y de la
 # versión (OpenSSH 10 separa `sshd-session` y `sshd-auth`), así que no se adivinan: salen de la lista de ficheros del
@@ -814,7 +931,10 @@ def read_auth_log(now: float | None = None) -> list[dict]:
     for line in lines:
         ok = AUTH_OK_RE.match(line)
         if ok:
-            events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}"))
+            access = parse_accepted(line)
+            if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
+                access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
+            events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
             continue
         m = AUTH_FAIL_RE.search(line)
         if not m:

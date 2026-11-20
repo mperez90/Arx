@@ -85,6 +85,9 @@ List accounts Arx locked, or unlock one (word). Locked accounts never unlock on 
 .TP
 .BR "restore " [ \fIid\fP ]
 List quarantined files, or put one back (word).
+.TP
+.BR "explain " [ \fIid\fP "] [" \-\-json ]
+Explain an incident: evidence (diff, author), the model's analysis, the actions you can take, related incidents and its history. Read-only. No id lists recent incidents.
 .SS Tools
 .TP
 .BR "canaries plant " [ "\-\-in \fIdir\fP" "]... | " list " | " check
@@ -108,6 +111,14 @@ Changes Arx suggests. Nothing applies without the word.
 Noise on this host: high alerts, false positives, unreviewed alerts.
 .B \-\-json
 holds only numbers.
+.TP
+.BR "doctor " [ \-\-json ] " " [ \-\-model ] " " [ \-\-send\-test ] " " [ \-\-network ]
+Checks that Arx is really protecting this host and prints what fails and how to fix it, one line per check.
+Read\-only, except that it creates a short\-lived systemd scope to test the maintenance isolation. The checks run together within a time limit (4.5 s without the network options); one that does not answer in time is a warning. Exit code 0 all ok, 1 warnings, 2 failures.
+.B \-\-model
+asks the model for a real verdict,
+.B \-\-send\-test
+sends a test message to the alert channels.
 .TP
 .B notify test
 Send a test message through every configured alert channel.

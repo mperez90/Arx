@@ -19,6 +19,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 from arx import __version__, config, redact
 from arx.i18n import tr
@@ -106,6 +107,7 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     text = redact.scrub(text)[:3900]  # límite de Telegram: 4096
     host = socket.gethostname()
     results: dict = {}
+    failed_with: dict = {}
     pending = channels(cfg)
     deadline = time.monotonic() + max(0.0, budget_s) if budget_s is not None else None
     for index, ch in enumerate(pending):
@@ -136,17 +138,98 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
         except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as e:
             # el error puede contener la URL con el token del bot → redactar también
             results[ch] = redact.scrub(f"error: {e}")
+            failed_with[ch] = type(e).__name__
+    _record_results(results, failed_with)
     return results
+
+
+def _status_path():
+    return config.state_dir() / "notify_status.json"
+
+
+def _record_results(results: dict, failed_with: dict) -> None:
+    """Qué pasó en la última entrega de cada canal, para `arx doctor`: ok o el TIPO del error, nunca su texto (puede
+    llevar la URL con el token). Escribir esto nunca puede romper un aviso."""
+    try:
+        status = config.read_json(_status_path(), {}) or {}
+        at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for ch, r in results.items():
+            status[ch] = {"at": at, "ok": r == "ok", **({} if r == "ok" else {"error": failed_with.get(ch, "error")})}
+        config.write_json(_status_path(), status)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def last_results() -> dict:
+    """{canal: {"at", "ok", "error"?}} de la última entrega de cada canal."""
+    status = config.read_json(_status_path(), {})
+    return status if isinstance(status, dict) else {}
 
 
 def min_sev(cfg: dict | None = None) -> str:
     return settings(cfg).get("min_sev", "high")
 
 
+def in_quiet_hours(cfg: dict | None = None, now=None) -> bool:
+    """M7: ¿estamos en las horas de silencio configuradas (`notify.quiet_hours = "22:00-07:00"`, hora local)?
+    Apagado por defecto. Lo que no es crit se guarda para el resumen; el crit sale igual."""
+    import datetime as _dt
+
+    window = settings(cfg).get("quiet_hours")
+    if not window or not isinstance(window, str):
+        return False
+    try:
+        a, b = window.split("-")
+        start = _dt.datetime.strptime(a.strip(), "%H:%M").time()
+        end = _dt.datetime.strptime(b.strip(), "%H:%M").time()
+    except (ValueError, AttributeError):
+        return False
+    t = (now or _dt.datetime.now()).time()
+    return (start <= t < end) if start <= end else (t >= start or t < end)  # cruza medianoche
+
+
 def worth_alerting(sev: str | None, cfg: dict | None = None) -> bool:
-    if muted() and sev != "crit":  # /callar: lo crítico llega siempre
+    if (muted() or in_quiet_hours(cfg)) and sev != "crit":  # /callar y horas de silencio: lo crítico llega siempre
         return False
     return SEV_RANK.get(sev or "info", 9) <= SEV_RANK.get(min_sev(cfg), 1)
+
+
+def passes_min_sev(sev: str | None, cfg: dict | None = None) -> bool:
+    """¿La severidad llega al umbral de alerta, ignorando silencio/horas? (para separar lo diferido de lo que no)."""
+    return SEV_RANK.get(sev or "info", 9) <= SEV_RANK.get(min_sev(cfg), 1)
+
+
+def _deferred_path():
+    return config.state_dir() / "deferred-alerts.json"
+
+
+def defer_findings(items: list) -> None:
+    """HZ#M7-1: guarda lo que no se avisa por las horas de silencio, para enviarlo al terminar la ventana y
+    contarlo en el resumen. Acotado a 200."""
+    cur = config.read_json(_deferred_path(), []) or []
+    for f, o in items:
+        cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": str(f.get("detail", ""))[:200],
+                    "fp": o.get("fp")})
+    config.write_json(_deferred_path(), cur[-200:])
+
+
+def take_deferred() -> list:
+    """Devuelve y VACÍA lo diferido (al terminar las horas de silencio)."""
+    cur = config.read_json(_deferred_path(), []) or []
+    if cur:
+        try:
+            _deferred_path().unlink()
+        except OSError:
+            config.write_json(_deferred_path(), [])
+    return cur
+
+
+def deferred_count() -> dict:
+    """{sev: n} de lo diferido pendiente (para el resumen diario)."""
+    out: dict = {}
+    for e in config.read_json(_deferred_path(), []) or []:
+        out[e.get("sev")] = out.get(e.get("sev"), 0) + 1
+    return out
 
 
 def format_findings(pairs: list[tuple[dict, dict]], assessment: str | None = None) -> str:

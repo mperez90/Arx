@@ -475,6 +475,19 @@ For root, system accounts and the last account that can administer the host, `ar
 not lock the account. It blocks the origin of that access (the block expires on its own) and closes
 that one session. The account stays open. The model never triggers this.
 
+An administrator's own key from a new place is not the same as an unknown login. When an account
+enters from an origin Arx has not seen **with an SSH key (or a certificate from a CA) that its sealed
+`authorized_keys` already authorizes**, Arx only records it (severity low, no Tier 2, no model, no
+alert; it shows in the daily summary) and shows the key's fingerprint, never the key. A key added
+after sealing (integrity already flagged it), a key removed since then, a password, keyboard-interactive
+or a log line Arx cannot read in full is high, as before. If one access from that origin is high, the
+origin is high even if another used the known key. A certificate counts when its CA was sealed: either a
+`cert-authority` line in a sealed `authorized_keys`, or the file `sshd_config` names in
+`TrustedUserCAKeys`, which Arx now watches like `authorized_keys` (together with the
+`AuthorizedPrincipalsFile` files). A CA added to it later is critical, and a certificate from it stays
+high. Arx reads the login lines only from what the sshd binaries wrote (journald's `_EXE`), so a program
+renamed `sshd` by a local user cannot forge an access.
+
 ### 6.4 `arx unblock`: lift a block early
 
 ```bash
@@ -504,6 +517,18 @@ sudo arx restore <id>          # put one back (asks for your word)
 ```
 
 Quarantined files are kept as evidence (0600, root only) in `/var/lib/arx/vault/`.
+
+### 6.7 `arx explain`: the whole story of an incident
+
+```bash
+sudo arx explain               # recent incidents
+sudo arx explain <id>          # evidence, model, actions, related, history
+sudo arx explain <id> --json   # machine-readable
+```
+
+`arx explain` shows what changed (the redacted diff), who changed it (author from auditd),
+the model's analysis and verdict if there was one, the exact commands you can run, other
+incidents on the same file or within ±5 minutes, and that finding's history. Read-only.
 
 ---
 
@@ -691,6 +716,25 @@ The target is fewer than 0.1 high false positives per host per day. An alert cou
 positive only when you mark it (`arx accept`, `arx unlock`). What nobody reviewed is shown as
 "unreviewed".
 
+### 10.7 `arx doctor`: is Arx really protecting this server?
+
+```bash
+sudo arx doctor                # one line per check: ✓ ok, ⚠ warning, ✗ failure, and the fix as one command
+sudo arx doctor --json         # the same for machines
+sudo arx doctor --model        # also asks the model for a real verdict (spends 1 of the daily budget)
+sudo arx doctor --send-test    # also sends a test message to every alert channel
+sudo arx doctor --network      # also checks that the improvement collector is reachable
+```
+
+It only reads: it changes nothing, except what `--model` and `--send-test` do on purpose. It checks the version, the
+24/7 service and the age of its last sweep, the process and sensitive-file watchers, auditd and its rules, the
+isolation of helpers, the baseline, that Arx itself was not changed, the model, the alert channels, the improvement
+program and the host (clock, disk, nftables, cgroup v2). To check the isolation of Arx's helpers it creates a
+short-lived systemd scope in `arx-maintenance.slice` (it runs `true` and is collected at once). Exit code: 0 everything
+ok, 1 warnings, 2 failures, so it can run from cron or a monitor. The checks run together with a total time limit
+(4.5 s without the network options): one that does not answer in time is reported as a warning ("no answer"), never as
+ok, and it does not hold up the others. A check that cannot run is reported as a warning, never as ok.
+
 ---
 
 ## 11. The improvement program
@@ -876,6 +920,7 @@ tree, behavior watching does not work. LXC containers work like a machine.
 | `arx vaccines` | `list`, `update`, `remove <id>` | signed vaccines |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (word) |
 | `arx metrics` | `--days <n>`, `--json` | noise on this host |
+| `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
 | `arx license` | `activate <KEY>`, `status`, `deactivate` | license |

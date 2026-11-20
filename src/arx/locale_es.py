@@ -2123,4 +2123,420 @@ ES = {
         'línea nueva en un fichero que {what}: {items}',
     'line removed from a file that {what}: {items}':
         'línea retirada de un fichero que {what}: {items}',
+    # ── M1: alertas que se explican solas + arx explain ──
+    'Full detail:  arx explain {id}': 'Detalle completo:  arx explain {id}',
+    '  id {fp} · {at} · tier {tier}': '  id {fp} · {at} · nivel {tier}',
+    'give an incident id': 'da el id de un incidente',
+    "no incident with id '{q}'": "no hay incidente con id '{q}'",
+    "'{q}' is ambiguous: {n} incidents match": "'{q}' es ambiguo: casan {n} incidentes",
+    ' …(diff truncated, see `arx explain`)': ' …(diff recortado, ver `arx explain`)',
+    '… (+{n} lines)': '… (+{n} líneas)',
+    'Who: {exe} (pid {pid}, uid {uid})': 'Quién: {exe} (pid {pid}, uid {uid})',
+    'Why it matters: {why}': 'Por qué importa: {why}',
+    '(the change is too large for one message) ': '(el cambio es demasiado grande para un mensaje) ',
+    '[{sev}] {detail}  ·  arx explain {fp}': '[{sev}] {detail}  ·  arx explain {fp}',
+    '  file: {path}': '  fichero: {path}',
+    '  what changed:': '  qué cambió:',
+    '  why it matters: {why}': '  por qué importa: {why}',
+    '  model ({provider}): {verdict} ({confidence})': '  modelo ({provider}): {verdict} ({confidence})',
+    '  what you can do:': '  qué puedes hacer:',
+    '  related ({n}):': '  relacionados ({n}):',
+    '  history ({n}):': '  historial ({n}):',
+    '  who: {exe} (pid {pid}, uid {uid})': '  quién: {exe} (pid {pid}, uid {uid})',
+    'What changed:': 'Qué cambió:',
+    'What you can do:': 'Qué puedes hacer:',
+    'explain an incident: evidence, model, actions, related, history':
+        'explica un incidente: evidencia, modelo, acciones, relacionados, historial',
+    'incident or pending id (prefixes ok; empty: list recent)':
+        'id de incidente o pendiente (valen prefijos; vacío: lista los recientes)',
+    'machine-readable output': 'salida legible por máquinas',
+    'No incidents to explain yet.': 'Aún no hay incidentes que explicar.',
+    'Recent incidents (explain one with:  arx explain <id>):':
+        'Incidentes recientes (explica uno con:  arx explain <id>):',
+    'incident too large; see `arx explain`': 'incidente demasiado grande; ver `arx explain`',
+    # ── M3: madurez del aprendizaje ──
+    'cover 24 h (the clock went back)': 'abarcar 24 h (el reloj retrocedió)',
+    'cover 24 h (you have {h} h)': 'abarcar 24 h (llevas {h} h)',
+    'a sample from {bands} UTC': 'una muestra de {bands} UTC',
+    'at least {n} samples': 'al menos {n} muestras',
+    '{n} new item(s) in the last 3 samples to settle': 'que las últimas 3 muestras no aporten nada ({n} nuevos)',
+    '⚠ The baseline is not mature yet ({pct} %). Missing: {missing}':
+        '⚠ La base aún no está madura ({pct} %). Falta: {missing}',
+    'Seal it anyway? [y/N] ': '¿Sellar igualmente? [s/N] ',
+    'Not sealed. Keep learning:  arx learn  (or seal automatically: arx learn --auto)':
+        'No sellada. Sigue aprendiendo:  arx learn  (o sella sola: arx learn --auto)',
+    '  maturity       ⚠ sealed immature ({pct} %) — missing: {missing}':
+        '  madurez        ⚠ sellada inmadura ({pct} %) — falta: {missing}',
+    '  maturity       {pct} %{tail}': '  madurez        {pct} %{tail}',
+    '  (missing: {missing})': '  (falta: {missing})',
+    '  maturity       ⚠ sealed immature ({pct} %)': '  madurez        ⚠ sellada inmadura ({pct} %)',
+    '  maturity       {pct} %  (missing: {missing})': '  madurez        {pct} %  (falta: {missing})',
+    'new {kind} adopted while the baseline matures: {item}':
+        'nuevo {kind} adoptado mientras la base madura: {item}',
+    # ── M3 parte 2: learn --auto ──
+    '✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).':
+        '✓ Aprendizaje automático iniciado: una muestra cada hora; sella solo al madurar y tras {days} día(s).',
+    '✓ Auto-learn state saved, but the hourly timer could not be installed (not root/systemd): '
+    'run `arx learn` periodically.':
+        '✓ Estado del aprendizaje automático guardado, pero no se pudo instalar el temporizador (sin root/systemd): '
+        'ejecuta `arx learn` de vez en cuando.',
+    'Auto-learn cancelled (the baseline was NOT sealed).':
+        'Aprendizaje automático cancelado (la base NO se selló).',
+    'Arx: auto-learn finished — the baseline is mature and sealed. Guarding now.':
+        'Arx: aprendizaje automático terminado — la base está madura y sellada. Ya vigila.',
+    'learn by itself: a sample every hour, seal when mature (M3)':
+        'aprende solo: una muestra cada hora, sella al madurar (M3)',
+    'minimum days before --auto seals (default 3)': 'días mínimos antes de que --auto selle (por defecto 3)',
+    'stop --auto without sealing': 'parar --auto sin sellar',
+    # ── M2: incidentes agrupados ──
+    'package transaction: {n} change(s)': 'transacción de paquetes: {n} cambio(s)',
+    'session {k}{who}: {n} change(s)': 'sesión {k}{who}: {n} cambio(s)',
+    'unit {k}: {n} change(s)': 'unidad {k}: {n} cambio(s)',
+    '{k}: {n} change(s)': '{k}: {n} cambio(s)',
+    '  [{sev}] {detail}  · id {fp}': '  [{sev}] {detail}  · id {fp}',
+    '  … and {n} more — arx status': '  … y {n} más — arx status',
+    'Detail of any:  arx explain <id>': 'Detalle de cualquiera:  arx explain <id>',
+    '  … ({n} in total) — arx status': '  … ({n} en total) — arx status',
+    'Engine: {a}': 'Motor: {a}',
+    '  … and {n} more': '  … y {n} más',
+    '… — arx status': '… — arx status',
+    'During quiet hours ({counts}):': 'Durante las horas de silencio ({counts}):',
+    '+{n} in «{title}» (already alerted)': '+{n} en «{title}» (ya avisado)',
+    '⚠ Integrity groups pending accept (migration): {g} — arx accept':
+        '⚠ Grupos de integridad pendientes de aceptar (migración): {g} — arx accept',
+    'Health: auditd {auditd} · process watch {pw} · sensitive files {files} · valid verdicts {rate}':
+        'Salud: auditd {auditd} · vigilancia {pw} · ficheros sensibles {files} · veredictos válidos {rate}',
+    'Arx consumption: {rss} MiB RSS · {cpu} s CPU total':
+        'Consumo de Arx: {rss} MiB RSS · {cpu} s CPU total',
+    'Deferred during quiet hours: {d}': 'Diferido en horas de silencio: {d}',
+    # ── M7: resumen del día ──
+    'Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.':
+        'Hoy: {groups} incidente(s) agrupado(s); adoptados {mat} durante la maduración, {pkg} por actualización.',
+    '⚠ Baseline sealed immature ({pct} %): keep learning or arx learn --auto':
+        '⚠ Base sellada inmadura ({pct} %): sigue aprendiendo o arx learn --auto',
+    'Baseline maturity: {pct} %': 'Madurez de la base: {pct} %',
+    'Health: auditd {auditd} · process watch {pw} · valid verdicts {rate}':
+        'Salud: auditd {auditd} · vigilancia de procesos {pw} · veredictos válidos {rate}',
+    'Arx memory: {rss} MiB': 'Memoria de Arx: {rss} MiB',
+    'n/a': 'n/d',
+    '(more on the server: arx status)': '(más en el servidor: arx status)',
+    # RQ(ensayo): 'on' ya estaba como "activa" (vigilancia DNS); M7 lo quería como "activo" (salud). Clave duplicada
+    # → se conserva la preexistente "activa". Las pistas deben desambiguar (clave propia para la salud de M7).
+    # arx doctor (M6)
+    '{n} d':
+        '{n} d',
+    '{n} s':
+        '{n} s',
+    '{n} min':
+        '{n} min',
+    '{n} h':
+        '{n} h',
+    'Arx {v} · {form} · Python {py}':
+        'Arx {v} · {form} · Python {py}',
+    'package (deb)':
+        'paquete (deb)',
+    'zipapp (pyz)':
+        'zipapp (pyz)',
+    'source code':
+        'código fuente',
+    ' · Python older than 3.10 is not supported':
+        ' · Python anterior a 3.10 no está soportado',
+    'install Python 3.10 or newer':
+        'instala Python 3.10 o posterior',
+    'systemd is not available here: the 24/7 service cannot be checked':
+        'aquí no hay systemd: no se puede comprobar el servicio 24/7',
+    'run it under a supervisor, or on a systemd host:  arx service install':
+        'ejecútalo bajo un supervisor, o en un host con systemd:  arx service install',
+    'could not ask systemd about arx.service':
+        'no se pudo preguntar a systemd por arx.service',
+    'arx.service is {state} · {mode}':
+        'arx.service está {state} · {mode}',
+    'sudo systemctl start arx  ·  if it does not stay up:  journalctl -u arx -n 50':
+        'sudo systemctl start arx  ·  si no se queda arriba:  journalctl -u arx -n 50',
+    'active':
+        'activo',
+    'up {age}':
+        'en marcha desde hace {age}',
+    'wait one sweep (30 s) and run doctor again; if it persists: journalctl -u arx -n 50':
+        'espera un barrido (30 s) y vuelve a ejecutar doctor; si sigue:  journalctl -u arx -n 50',
+    'the guard has not reported a sweep yet':
+        'el guardián aún no ha informado de ningún barrido',
+    'last sweep {age} ago':
+        'último barrido hace {age}',
+    'the guard is stuck:  sudo systemctl restart arx  ·  journalctl -u arx -n 50':
+        'el guardián está colgado:  sudo systemctl restart arx  ·  journalctl -u arx -n 50',
+    '{n} automatic restart(s)':
+        '{n} reinicio(s) automático(s)',
+    "find out why it restarted:  journalctl -u arx | grep -i -E 'error|killed|oom'":
+        "averigua por qué se reinició:  journalctl -u arx | grep -i -E 'error|killed|oom'",
+    'the guard has not reported its process watch yet':
+        'el guardián aún no ha informado de su vigilancia de procesos',
+    'wait one sweep and run doctor again; if the service is not running:  sudo systemctl start arx':
+        'espera un barrido y vuelve a ejecutar doctor; si el servicio no corre:  sudo systemctl start arx',
+    'exec watch: {mode} · identity capture: {cap} · {n} captured, {d} dropped, {o} overflow(s)':
+        'vigilancia de exec: {mode} · captura de identidad: {cap} · {n} capturados, {d} perdidos, {o} desbordamiento(s)',
+    ' · {n} lost event(s)':
+        ' · {n} evento(s) perdido(s)',
+    'the kernel connector or fanotify is not available here (a container or a locked-down kernel?): run Arx on the host, as root':
+        'el conector del kernel o fanotify no está disponible aquí (¿un contenedor o un kernel restringido?): ejecuta Arx en el host, como root',
+    'partial coverage: see which marks failed with  journalctl -u arx | grep -i fanotify':
+        'cobertura parcial: mira qué marcas fallaron con  journalctl -u arx | grep -i fanotify',
+    'the guard has not reported its sensitive-file watch yet':
+        'el guardián aún no ha informado de su vigilancia de ficheros sensibles',
+    'wait one sweep and run doctor again':
+        'espera un barrido y vuelve a ejecutar doctor',
+    'sensitive files: {mode}':
+        'ficheros sensibles: {mode}',
+    ' · {n} mark(s) failed':
+        ' · {n} marca(s) fallaron',
+    'fanotify could not watch everything: run Arx as root on the host, not in a container':
+        'fanotify no pudo vigilarlo todo: ejecuta Arx como root en el host, no en un contenedor',
+    'auditd is not installed: identity files, canaries and denied reads are not seen':
+        'auditd no está instalado: no se ven los ficheros de identidad, los señuelos ni las lecturas denegadas',
+    'auditd is not running: identity files, canaries, denied reads and authorship are lost':
+        'auditd no está corriendo: se pierden los ficheros de identidad, los señuelos, las lecturas denegadas y la autoría',
+    'auditd is running; its rules cannot be read without root':
+        'auditd corre; sus reglas no se pueden leer sin root',
+    'run doctor with sudo':
+        'ejecuta doctor con sudo',
+    'could not read the audit rules':
+        'no se pudieron leer las reglas de auditoría',
+    "auditd is running but Arx's rules are not loaded: {keys}":
+        'auditd corre pero las reglas de Arx no están cargadas: {keys}',
+    'the guard installs them when it starts:  sudo systemctl restart arx':
+        'el guardián las instala al arrancar:  sudo systemctl restart arx',
+    'the audit log {log} cannot be read':
+        'no se puede leer el registro de auditoría {log}',
+    'check its permissions and that auditd writes there:  sudo ls -l {log}':
+        'revisa sus permisos y que auditd escriba ahí:  sudo ls -l {log}',
+    'auditd rules loaded; the reader is {mb} MiB behind the log':
+        'reglas de auditd cargadas; el lector va {mb} MiB por detrás del registro',
+    'the guard may be stalled:  sudo systemctl restart arx':
+        'el guardián puede estar atascado:  sudo systemctl restart arx',
+    'auditd running · rules loaded ({keys}) · log readable':
+        'auditd corre · reglas cargadas ({keys}) · registro legible',
+    "without systemd, Arx's helpers cannot be isolated from the memory limit":
+        'sin systemd, los auxiliares de Arx no se pueden aislar del límite de memoria',
+    'run Arx on a systemd host':
+        'ejecuta Arx en un host con systemd',
+    'the isolation slice {slice} is missing or has no memory limit: a heavy dpkg query could take the guard down (out of memory)':
+        'falta el slice de aislamiento {slice} o no tiene límite de memoria: una consulta pesada de dpkg podría tumbar al guardián (sin memoria)',
+    '{slice} exists but a test scope cannot be created in it':
+        '{slice} existe pero no se puede crear en él un scope de prueba',
+    'sudo arx service refresh-maintenance  ·  journalctl -u arx -n 30':
+        'sudo arx service refresh-maintenance  ·  journalctl -u arx -n 30',
+    '{slice} present · a test scope was created and collected':
+        '{slice} presente · se creó y recogió un scope de prueba',
+    'there is no baseline: Arx does not know what is normal here':
+        'no hay línea base: Arx no sabe qué es normal aquí',
+    'sudo arx learn  (a few times, over days)  then  sudo arx learn --seal':
+        'sudo arx learn  (varias veces, durante días)  y luego  sudo arx learn --seal',
+    'the baseline is not sealed ({n} samples): nothing is being compared yet':
+        'la línea base no está sellada ({n} muestras): aún no se compara nada',
+    'sealed · {n} samples':
+        'sellada · {n} muestras',
+    '{n} integrity file(s) watched':
+        '{n} fichero(s) de integridad vigilados',
+    'only {n} have a known-good copy in the vault':
+        'solo {n} tienen una copia buena conocida en la bóveda',
+    'sudo arx learn --seal  (it backs the files up again)':
+        'sudo arx learn --seal  (vuelve a copiar los ficheros)',
+    '{n} group(s) waiting for your decision after the migration: {names}':
+        '{n} grupo(s) esperan tu decisión tras la migración: {names}',
+    'review them:  arx accept   (nothing is accepted on its own)':
+        'revísalos:  arx accept   (nada se acepta solo)',
+    '{n} finding(s) you can accept as normal':
+        '{n} hallazgo(s) que puedes aceptar como normales',
+    'updated {age} ago':
+        'actualizada hace {age}',
+    'Arx itself was changed: {what}':
+        'Arx mismo fue modificado: {what}',
+    'reinstall it from a source you trust (apt install --reinstall ./arx_all.deb) and look at what changed it:  arx forensics':
+        'reinstálalo desde una fuente de confianza (apt install --reinstall ./arx_all.deb) y mira qué lo cambió:  arx forensics',
+    'the integrity check could not run':
+        'la comprobación de integridad no pudo ejecutarse',
+    "Arx's units are not sealed: nothing is checking that Arx itself was not changed":
+        'las unidades de Arx no están selladas: nadie comprueba que Arx mismo no haya sido modificado',
+    'units sealed and intact':
+        'unidades selladas e intactas',
+    'files match their package':
+        'los ficheros coinciden con su paquete',
+    'file check skipped: this is not the packaged copy':
+        'comprobación de ficheros omitida: no es la copia del paquete',
+    'the revive timer is not active: if the guard dies, nothing brings it back':
+        'el temporizador de reanimación no está activo: si el guardián muere, nada lo devuelve',
+    'revive timer active':
+        'temporizador de reanimación activo',
+    'no model configured: Arx works without one (it only loses the second opinion on new logins)':
+        'sin modelo configurado: Arx funciona sin él (solo pierde la segunda opinión sobre los accesos nuevos)',
+    'optional:  sudo arx setup':
+        'opcional:  sudo arx setup',
+    'providers: {names}':
+        'proveedores: {names}',
+    'budget used today: {used}/{total}':
+        'presupuesto usado hoy: {used}/{total}',
+    'no key for {names}':
+        'sin clave para {names}',
+    'sudo arx setup  (step: model keys)':
+        'sudo arx setup  (paso: claves del modelo)',
+    'valid verdicts, last 7 days: {valid}/{asked}':
+        'veredictos válidos, últimos 7 días: {valid}/{asked}',
+    'some verdicts did not come back valid: try  arx doctor --model  and check the provider':
+        'algunos veredictos no llegaron válidos: prueba  arx doctor --model  y revisa el proveedor',
+    'live check skipped: the daily budget is spent':
+        'comprobación en vivo omitida: se agotó el presupuesto del día',
+    'raise llm_daily_budget or try again tomorrow':
+        'sube llm_daily_budget o inténtalo mañana',
+    'live check: no provider answered ({why})':
+        'comprobación en vivo: ningún proveedor contestó ({why})',
+    'check the keys and the network:  sudo arx setup':
+        'revisa las claves y la red:  sudo arx setup',
+    'live check: {prov} answered but not with a valid verdict ({how})':
+        'comprobación en vivo: {prov} contestó pero sin un veredicto válido ({how})',
+    'this model does not follow the verdict format: try another provider  ·  sudo arx setup':
+        'este modelo no sigue el formato del veredicto: prueba otro proveedor  ·  sudo arx setup',
+    'live check: valid verdict from {prov} ({how}) in {s:.0f} s':
+        'comprobación en vivo: veredicto válido de {prov} ({how}) en {s:.0f} s',
+    'no alert channel configured: nobody is told when Arx finds something':
+        'sin canal de alertas: nadie se entera cuando Arx encuentra algo',
+    'sudo arx setup  (step 6)  ·  then  arx notify test':
+        'sudo arx setup  (paso 6)  ·  y luego  arx notify test',
+    '{ch}: no delivery recorded yet':
+        '{ch}: aún no hay ninguna entrega registrada',
+    '{ch}: delivered {age} ago':
+        '{ch}: entregado hace {age}',
+    '{ch}: last delivery FAILED {age} ago ({why})':
+        '{ch}: la última entrega FALLÓ hace {age} ({why})',
+    'check the {ch} settings and run  arx notify test':
+        'revisa la configuración de {ch} y ejecuta  arx notify test',
+    'Arx doctor: test message. If you can read this, alerts reach you. ✓':
+        'Arx doctor: mensaje de prueba. Si lo lees, las alertas te llegan. ✓',
+    'test message: {r}':
+        'mensaje de prueba: {r}',
+    'a test message did not arrive: sudo arx setup (step 6)':
+        'un mensaje de prueba no llegó: sudo arx setup (paso 6)',
+    'not joined: nothing leaves this host':
+        'no participas: de este host no sale nada',
+    'not asked yet':
+        'aún no se ha preguntado',
+    'last report {age} ago':
+        'último informe hace {age}',
+    'no report sent yet (the first waits a day)':
+        'aún no se ha enviado ningún informe (el primero espera un día)',
+    'the last report failed ({r}); it retries by itself. Check the network, or: arx telemetry':
+        'el último informe falló ({r}); se reintenta solo. Revisa la red, o:  arx telemetry',
+    'last result: {r}':
+        'último resultado: {r}',
+    'collector unreachable ({why})':
+        'colector inalcanzable ({why})',
+    "check this host's outbound network; Arx works without the collector":
+        'revisa la red saliente de este host; Arx funciona sin el colector',
+    'collector answered {code}':
+        'el colector contestó {code}',
+    'try again later; Arx works without the collector':
+        'inténtalo más tarde; Arx funciona sin el colector',
+    'collector reachable':
+        'colector alcanzable',
+    '{mb} MiB free in the state directory':
+        '{mb} MiB libres en el directorio de estado',
+    'free some disk space: Arx cannot write its state (incidents, baseline) without it':
+        'libera espacio en disco: sin él Arx no puede escribir su estado (incidentes, línea base)',
+    'clock synchronized':
+        'reloj sincronizado',
+    'clock NOT synchronized':
+        'reloj SIN sincronizar',
+    'a wrong clock breaks incident times and licenses:  sudo timedatectl set-ntp true':
+        'un reloj mal rompe las horas de los incidentes y las licencias:  sudo timedatectl set-ntp true',
+    'nftables not available':
+        'nftables no disponible',
+    'sudo apt-get install nftables  (without it --enforce cannot contain anything)':
+        'sudo apt-get install nftables  (sin él --enforce no puede contener nada)',
+    'sudo apt-get install nftables  (needed to block and confine)':
+        'sudo apt-get install nftables  (hace falta para bloquear y confinar)',
+    'nftables: table inet arx present':
+        'nftables: la tabla inet arx existe',
+    "nftables: Arx's table is missing":
+        'nftables: falta la tabla de Arx',
+    'the guard recreates it within one sweep:  sudo systemctl restart arx':
+        'el guardián la recrea en un barrido:  sudo systemctl restart arx',
+    'cgroup v2':
+        'cgroup v2',
+    'cgroup v1 (per-service rules need v2)':
+        'cgroup v1 (las reglas por servicio necesitan v2)',
+    'boot with systemd.unified_cgroup_hierarchy=1':
+        'arranca con systemd.unified_cgroup_hierarchy=1',
+    'kernel {k}':
+        'kernel {k}',
+    'this check could not run ({name})':
+        'esta comprobación no pudo ejecutarse ({name})',
+    'run it again; if it persists, report it: arx doctor --json':
+        'vuelve a ejecutarla; si persiste, repórtalo:  arx doctor --json',
+    'fix:':
+        'arreglo:',
+    '\n▸ Arx: doctor':
+        '\n▸ Arx: doctor',
+    '\n  {ok} ok · {warn} warning(s) · {fail} failure(s)':
+        '\n  {ok} bien · {warn} aviso(s) · {fail} fallo(s)',
+    'is Arx really protecting this server? what fails and how to fix it':
+        '¿Arx protege de verdad este servidor? qué falla y cómo arreglarlo',
+    'the same for machines (exit code: 0 ok, 1 warnings, 2 failures)':
+        'lo mismo para máquinas (código de salida: 0 bien, 1 avisos, 2 fallos)',
+    'also ask the model for a real verdict (spends 1 of the daily budget)':
+        'además pide al modelo un veredicto real (gasta 1 del presupuesto diario)',
+    'also send a test message to the alert channels':
+        'además envía un mensaje de prueba a los canales de alerta',
+    'also check that the improvement collector is reachable':
+        'además comprueba que el colector del programa de mejora es alcanzable',
+    # arx doctor (M6)
+    'the clock is behind the last sweep: it moved backwards.  sudo timedatectl set-ntp true':
+        'el reloj va por detrás del último barrido: retrocedió.  sudo timedatectl set-ntp true',
+    'the clock moved backwards':
+        'el reloj retrocedió',
+    "{slice} present, but dpkg is busy now: another package operation holds its lock and Arx's package checks wait for it":
+        '{slice} presente, pero dpkg está ocupado ahora: otra operación de paquetes tiene su cerrojo y las comprobaciones de paquetes de Arx esperan',
+    "wait for it to finish; if it hangs:  ps aux | grep -E 'apt|dpkg'":
+        "espera a que acabe; si se cuelga:  ps aux | grep -E 'apt|dpkg'",
+    # arx doctor (M6)
+    'is Arx really protecting this server? what fails and how to fix it (it creates a short-lived test scope to check the maintenance isolation)':
+        '¿Arx protege de verdad este servidor? qué falla y cómo arreglarlo (crea un scope de prueba efímero para comprobar el aislamiento de mantenimiento)',
+    "Arx's table exists but its sets are missing (emptied?): {names}":
+        'la tabla de Arx existe pero le faltan sus sets (¿vaciada?): {names}',
+    "could not list the sets of Arx's table":
+        'no se pudieron listar los sets de la tabla de Arx',
+    'sudo nft list sets':
+        'sudo nft list sets',
+    'the guard rebuilds it within one sweep:  sudo systemctl restart arx':
+        'el guardián la reconstruye en un barrido:  sudo systemctl restart arx',
+    'no answer within the time limit':
+        'sin respuesta dentro del plazo',
+    'run it again; if it persists, look at what that check asks the system':
+        'vuelve a ejecutarlo; si persiste, mira qué le pide esa comprobación al sistema',
+    # M4: identidad por clave SSH
+    'with {method}':
+        'con {method}',
+    'with a certificate from the CA {ca} (not trusted by the sealed authorized_keys)':
+        'con un certificado de la CA {ca} (que el authorized_keys sellado no autoriza)',
+    'with the SSH key {fp} (not in the sealed authorized_keys)':
+        'con la clave SSH {fp} (no está en el authorized_keys sellado)',
+    'with a password':
+        'con contraseña',
+    '{user} from {origin} with a certificate from the CA {ca} (trusted since sealing)':
+        '{user} desde {origin} con un certificado de la CA {ca} (autorizada desde el sellado)',
+    'the key is one the sealed authorized_keys already trusts: only the origin is new':
+        'la clave es una que el authorized_keys sellado ya autoriza: solo el origen es nuevo',
+    '{user} from {origin} with the key {fp} (known since sealing)':
+        '{user} desde {origin} con la clave {fp} (conocida desde el sellado)',
+    '{user} from {origin} with a key known since sealing':
+        '{user} desde {origin} con una clave conocida desde el sellado',
+    'log and watch (a key the sealed authorized_keys already trusts)':
+        'registrar y vigilar (una clave que el authorized_keys sellado ya autoriza)',
+    "an administrator's own key from another place is normal; the key is what matters":
+        'la clave de un administrador desde otro sitio es lo normal; lo que importa es la clave',
+    # M4: las CA de certificados SSH como grupo de integridad
+    'SSH certificate authority removed: {keys}':
+        'autoridad de certificados SSH retirada: {keys}',
+    'new SSH certificate authority trusted: {keys}':
+        'nueva autoridad de certificados SSH de confianza: {keys}',
+    'new line in the SSH certificate authority files (principals?): {items}':
+        'línea nueva en los ficheros de autoridades de certificados SSH (¿principales?): {items}',
 }

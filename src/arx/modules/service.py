@@ -173,6 +173,61 @@ WantedBy=timers.target
 """
 
 
+# ── M3 parte 2: temporizador de aprendizaje automático (pieza propia, B73) ────
+AUTO_SERVICE_PATH = "/etc/systemd/system/arx-learn.service"
+AUTO_TIMER_PATH = "/etc/systemd/system/arx-learn.timer"
+
+
+def _auto_texts() -> tuple[str, str]:
+    exe = _default_exec()
+    svc = (f"[Unit]\nDescription=Arx - take a learning sample (auto-learn)\n\n"
+           f"[Service]\nType=oneshot\nExecStart={exe} learn --auto-tick\n")
+    tmr = ("[Unit]\nDescription=Arx - hourly auto-learn sample (random offset per host)\n\n"
+           "[Timer]\nOnBootSec=10min\nOnUnitActiveSec=1h\nRandomizedDelaySec=20min\nPersistent=true\n\n"
+           "[Install]\nWantedBy=timers.target\n")
+    return svc, tmr
+
+
+def _seal_extra(paths: list[str], add: bool) -> None:
+    """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
+    from arx.modules import integrity
+    sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
+    for p in paths:
+        if add:
+            sealed[p] = _sha(p)
+            try:
+                integrity.register_own(p, Path(p).read_text())
+            except OSError:
+                pass
+        else:
+            sealed.pop(p, None)
+            integrity.forget_own(p)
+    config.write_json(config.state_dir() / "self.json", sealed)
+
+
+def install_auto_timer() -> bool:
+    if not (_systemd_available() and _is_root()):
+        return False
+    svc, tmr = _auto_texts()
+    Path(AUTO_SERVICE_PATH).write_text(svc)
+    Path(AUTO_TIMER_PATH).write_text(tmr)
+    _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=True)  # pieza propia: no se acusa a sí misma (B73)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    return subprocess.run(["systemctl", "enable", "--now", "arx-learn.timer"], check=False).returncode == 0
+
+
+def remove_auto_timer() -> None:
+    if _systemd_available() and _is_root():
+        subprocess.run(["systemctl", "disable", "--now", "arx-learn.timer"], check=False)
+        for p in (AUTO_TIMER_PATH, AUTO_SERVICE_PATH):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=False)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+
 def _prereqs_ok() -> bool:
     from arx.modules import baseline
 
