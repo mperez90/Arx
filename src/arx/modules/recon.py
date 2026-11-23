@@ -207,7 +207,51 @@ _NET_FILES = {"tcp": "/proc/net/tcp", "tcp6": "/proc/net/tcp6", "udp": "/proc/ne
 # tres cortafuegos: 5 min como mucho, un proceso que nombra y ya no existe (un worker que se reinicia), y cualquier duda sobre
 # /proc/net. Un puerto nuevo, o uno que cambia de dueño, cambia el inodo y la firma: se pregunta al instante (B78-b, P2).
 PORTS_REFRESH_S = 300
+# Un proceso NUEVO que pasa a tener un listener que ya existía (el worker que hereda el socket de su maestro, un servicio que
+# arranca con el socket de systemd) no cambia el inodo ni mata a nadie de los que nombra `ss`: antes la lista de dueños podía
+# tener hasta 5 min. Ahora, en cada barrido, se mira qué pids hay que no estaban en el anterior y, de esos pocos, si tienen
+# algún socket de los que escuchan (leer los descriptores de un proceso son unos microsegundos; `ss` los de todos). Una
+# avalancha de procesos nuevos (más de NEW_PIDS_SCAN_MAX) pregunta a `ss` directamente. Lo que queda fuera: un listener que
+# se PASA por un socket unix a un proceso que ya existía (SCM_RIGHTS), que sigue pendiente de los 5 min, y un pid que muere y
+# renace con el mismo número entre dos barridos.
+NEW_PIDS_SCAN_MAX = 256
+PROC_ROOT = "/proc"
 _ports_cache: dict = {}
+
+
+def _proc_pids() -> set[int]:
+    try:
+        return {int(n) for n in os.listdir(PROC_ROOT) if n.isdigit()}
+    except OSError:
+        return set()
+
+
+def _socket_inodes(pid: int) -> set[str] | None:
+    """Los inodos de los sockets que tiene abiertos ese proceso (`socket:[1234]` en /proc/<pid>/fd); None si ya no existe o
+    no se puede leer."""
+    inodes: set[str] = set()
+    try:
+        with os.scandir(f"{PROC_ROOT}/{pid}/fd") as entries:
+            for e in entries:
+                try:
+                    target = os.readlink(e.path)
+                except OSError:
+                    continue  # lo cerró mientras tanto
+                if target.startswith("socket:[") and target.endswith("]"):
+                    inodes.add(target[8:-1])
+    except OSError:
+        return None
+    return inodes
+
+
+def _new_owner(hit: dict, now_pids: set[int]) -> bool:
+    """¿Algún pid nuevo desde la última vez tiene un socket de los que escuchan?"""
+    new = now_pids - hit["procs"]
+    if not new or not hit["inodes"]:
+        return False
+    if len(new) > NEW_PIDS_SCAN_MAX:
+        return True
+    return any(found & hit["inodes"] for found in (_socket_inodes(pid) for pid in sorted(new)) if found)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -248,9 +292,11 @@ def count_established() -> int | None:
 
 def _collect_ports() -> list[dict] | None:
     sig, now = _listen_signature(), time.monotonic()  # la firma, ANTES de preguntar: un cambio durante `ss` se ve en la vez siguiente
+    procs = _proc_pids()  # y los pids, por lo mismo: lo que nazca durante `ss` es nuevo en la vez siguiente
     hit = _ports_cache.get("v")
     if sig is not None and hit and hit["sig"] == sig and 0 <= now - hit["at"] < PORTS_REFRESH_S \
-            and all(_pid_alive(p) for p in hit["pids"]):
+            and all(_pid_alive(p) for p in hit["pids"]) and not _new_owner(hit, procs):
+        hit["procs"] = procs  # lo ya mirado no se vuelve a mirar
         return [dict(p) for p in hit["ports"]]
     out = _run(["ss", "-tulpnH"]) or _run(["ss", "-tulpn"])
     if not out:
@@ -271,7 +317,8 @@ def _collect_ports() -> list[dict] | None:
             }
         )
     if sig is not None:
-        _ports_cache["v"] = {"sig": sig, "at": now, "ports": [dict(p) for p in ports],
+        _ports_cache["v"] = {"sig": sig, "at": now, "ports": [dict(p) for p in ports], "procs": procs,
+                             "inodes": frozenset(entry[2] for entry in sig),
                              "pids": sorted({int(m) for p in ports for m in re.findall(r"pid=(\d+)", p["process"])})}
     return ports
 
