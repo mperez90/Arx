@@ -1,0 +1,455 @@
+"""0.0.9.1 · cada congelación, suspensión y muerte de `response` (y el congelado de `execwatch`) pasa por `procsig`: un pidfd
+abierto ANTES de comprobar la identidad. Aquí, sitio por sitio: a quién se señala (con qué identidad), que una suspensión y
+una muerte seguidas comparten descriptor, y que nada llega por `os.kill`.
+
+Corre con: python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+os.environ["ARX_PIDFD"] = "0"  # que ninguna prueba de este módulo abra un pidfd de verdad sobre un pid inventado
+
+import re
+import signal
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import procsig  # noqa: E402
+
+SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
+
+
+def _isolate():
+    d = tempfile.mkdtemp()
+    os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
+    os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
+    os.environ["ARX_POLAR_ENV"] = "sandbox"
+    return d
+
+
+class FakeProc:
+    def __init__(self, world, pid, identity):
+        self.world, self.pid, self.identity, self.closed, self.mode, self.reason = world, pid, identity, False, "pidfd", ""
+
+    def send(self, sig):
+        self.world.sent.append((self.pid, sig))
+        return True
+
+    def close(self):
+        self.closed = True
+
+
+class World:
+    """Un `procsig.acquire` que apunta a quién se abre y con qué identidad, y qué señales salen por cada descriptor."""
+
+    def __init__(self, alive=()):
+        self.alive, self.opened, self.sent, self.handles = set(alive), [], [], []
+
+    def acquire(self, pid, birth=None, exe=None, uid=None):
+        if self.alive and pid not in self.alive:
+            return None
+        identity = {k: v for k, v in (("birth", birth), ("exe", exe), ("uid", uid)) if v is not None}
+        self.opened.append((pid, identity))
+        h = FakeProc(self, pid, identity)
+        self.handles.append(h)
+        return h
+
+
+class SiteCase(unittest.TestCase):
+    def setUp(self):
+        _isolate()
+        from arx.modules import execwatch, response
+        self.r, self.x = response, execwatch
+        self.w = World()
+        self.os_kill = []
+        for obj, name, value in ((procsig, "acquire", self.w.acquire),
+                                 (os, "kill", lambda pid, sig: self.os_kill.append((pid, sig)))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self.assertEqual(self.os_kill, [], "una señal salió por os.kill y no por el pidfd")
+        self.assertTrue(all(h.closed for h in self.w.handles), "un pidfd se quedó abierto")
+
+
+class SuspendAndResume(SiteCase):
+
+    def test_sigcont_of_a_block_goes_by_birth_when_it_has_one_and_by_executable_when_it_does_not(self):
+        revert = {"tool": "sigstop", "exe": "/tmp/miner", "pids": [4242, 4343], "births": {"4242": 777}}
+        out = self.r._apply_revert(revert)
+        self.assertEqual(self.w.opened, [(4242, {"birth": 777}), (4343, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.sent, [(4242, signal.SIGCONT), (4343, signal.SIGCONT)])
+        self.assertTrue(out.startswith("SIGCONT a 2 proceso"), out)
+
+    def test_a_process_that_is_no_longer_the_one_gets_nothing_and_is_not_counted(self):
+        self.w.alive = {4343}
+        out = self.r._apply_revert({"tool": "sigstop", "exe": "/tmp/miner", "pids": [4242, 4343]})
+        self.assertEqual(self.w.sent, [(4343, signal.SIGCONT)])
+        self.assertTrue(out.startswith("SIGCONT a 1 proceso"), out)  # solo cuenta lo que recibió la señal
+
+    def test_releasing_a_confinement_resumes_each_member_with_its_own_program(self):
+        revert = {"tool": "confine", "exe": "/usr/bin/shell", "units": [], "scopes": [], "frozen_cgroups": [],
+                  "stopped": [11, 12], "stopped_exes": {"12": "/usr/bin/child"}}
+        with mock.patch.object(self.r, "_release_ssh_instances", lambda t: []), \
+                mock.patch.object(self.r, "_unpin_ssh_live", lambda: None):
+            out = self.r._release_confinement(revert)
+        self.assertEqual(self.w.opened, [(11, {"exe": "/usr/bin/shell"}), (12, {"exe": "/usr/bin/child"})])
+        self.assertEqual(self.w.sent, [(11, signal.SIGCONT), (12, signal.SIGCONT)])
+        self.assertIn("pid 11", out)
+
+    def test_a_malformed_stopped_list_signals_nobody(self):
+        for bad in (1, 0, "7", None):
+            with mock.patch.object(self.r, "_release_ssh_instances", lambda t: []):
+                self.r._release_confinement({"tool": "confine", "exe": "/x/y", "units": [], "scopes": [],
+                                             "stopped": [bad], "frozen_cgroups": []})
+        self.assertEqual(self.w.sent, [])
+
+
+class ContainAProcess(SiteCase):
+
+    def common(self):
+        for obj, name, value in ((self.r, "_cgroup_of", lambda pid: "system.slice/app.service"),
+                                 (self.r, "_can_confine", lambda: False),
+                                 (self.r, "register_block", lambda *a, **k: None),
+                                 (self.x, "same_process", lambda pid, exe, start: True),
+                                 (self.x, "freeze_family", lambda pid: [])):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_suspension_of_a_process_is_by_its_birth_even_if_it_changed_program(self):
+        self.common()
+        target = {"pid": 4242, "start": 900, "exe": "/usr/bin/new"}
+        status, revert = self.r._contain_process(target, {"kind": "unexpected_exec", "detail": "x"})
+        self.assertEqual(self.w.opened, [(4242, {"birth": 900})])
+        self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP)])
+        self.assertEqual(revert["stopped"], [4242])
+
+    def test_a_process_that_died_or_was_replaced_is_reported_not_contained(self):
+        self.common()
+        self.w.alive = {1}
+        status, revert = self.r._contain_process({"pid": 4242, "start": 900, "exe": "/usr/bin/new"},
+                                                 {"kind": "unexpected_exec", "detail": "x"})
+        self.assertIsNone(revert)
+        self.assertEqual(self.w.sent, [])
+
+    def test_with_signs_of_harm_it_is_stopped_first_and_then_the_scope_is_frozen(self):
+        self.common()
+        target = {"pid": 4242, "start": 900, "exe": "/usr/bin/new"}
+        self.r._contain_process(target, {"kind": "unexpected_exec", "detail": "x", "harm": ["miner"]})
+        self.assertEqual(self.w.opened, [(4242, {"birth": 900})])
+        self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP)])  # una vez: lo que ya estaba parado no se vuelve a parar
+
+
+class WholeAccountAndSessions(SiteCase):
+
+    def test_stop_then_kill_use_the_same_descriptor_of_each_process(self):
+        procs = [{"pid": 5001, "cmd": "bash", "birth": 111}, {"pid": 5002, "cmd": "sleep", "birth": 222}]
+        with mock.patch.object(self.r, "_account_processes", side_effect=[procs, [], []]), \
+                mock.patch.object(self.r.time, "sleep", lambda s: None):
+            closed, alive = self.r._close_sessions(1001)
+        self.assertEqual(self.w.opened, [(5001, {"birth": 111}), (5002, {"birth": 222})])  # uno por proceso: STOP y KILL lo comparten
+        self.assertEqual(self.w.sent, [(5001, signal.SIGSTOP), (5002, signal.SIGSTOP),
+                                       (5001, signal.SIGKILL), (5002, signal.SIGKILL)])
+        self.assertEqual([p["pid"] for p in closed], [5001, 5002])
+
+    def test_a_process_that_vanished_while_enumerating_is_not_signalled(self):
+        procs = [{"pid": 5001, "cmd": "x", "birth": None}, {"pid": 5002, "cmd": "y", "birth": 222}]
+        with mock.patch.object(self.r, "_account_processes", side_effect=[procs, [], []]), \
+                mock.patch.object(self.r.time, "sleep", lambda s: None):
+            self.r._close_sessions(1001)
+        self.assertEqual([pid for pid, _ in self.w.opened], [5002])
+
+    def test_a_process_that_was_replaced_before_it_could_be_opened_gets_nothing(self):
+        self.w.alive = {5002}
+        procs = [{"pid": 5001, "cmd": "x", "birth": 111}, {"pid": 5002, "cmd": "y", "birth": 222}]
+        with mock.patch.object(self.r, "_account_processes", side_effect=[procs, [], []]), \
+                mock.patch.object(self.r.time, "sleep", lambda s: None):
+            self.r._close_sessions(1001)
+        self.assertEqual({pid for pid, _ in self.w.sent}, {5002})
+
+    def test_uids_below_one_thousand_are_never_touched(self):
+        self.assertEqual(self.r._close_sessions(0), ([], []))
+        self.assertEqual(self.w.opened, [])
+
+    def test_the_arx_process_and_its_parent_are_spared(self):
+        procs = [{"pid": os.getpid(), "cmd": "arx", "birth": 1}, {"pid": os.getppid(), "cmd": "sh", "birth": 2}]
+        with mock.patch.object(self.r, "_account_processes", side_effect=[procs, [], []]), \
+                mock.patch.object(self.r.time, "sleep", lambda s: None):
+            self.r._close_sessions(1001)
+        self.assertEqual(self.w.opened, [])
+
+    def test_one_ssh_session_is_closed_with_the_births_of_the_pass_that_built_the_tree(self):
+        def tree(roots, births=None):
+            if births is not None:
+                births.update({4100: 41, 4101: 42, 4102: 43})
+            return {4100, 4101, 4102}
+        import types
+        with mock.patch("pwd.getpwnam", lambda n: types.SimpleNamespace(pw_uid=1001)), \
+                mock.patch.object(self.r, "_ssh_session_pids", side_effect=[{4100}, set(), set()]), \
+                mock.patch.object(self.r, "_tree", tree), mock.patch.object(self.r, "_proc_title", lambda pid: "x"), \
+                mock.patch.object(self.r, "_pid_alive", lambda pid: False), \
+                mock.patch.object(self.r.time, "sleep", lambda s: None):
+            closed, alive = self.r._close_ssh_session("ana", "198.51.100.9")
+        self.assertEqual(self.w.opened, [(4100, {"birth": 41}), (4101, {"birth": 42}), (4102, {"birth": 43})])
+        self.assertEqual(self.w.sent[:3], [(4100, signal.SIGSTOP), (4101, signal.SIGSTOP), (4102, signal.SIGSTOP)])
+        self.assertEqual(self.w.sent[3:], [(4100, signal.SIGKILL), (4101, signal.SIGKILL), (4102, signal.SIGKILL)])
+        self.assertEqual(alive, [])
+
+    def test_a_process_not_in_the_table_of_its_pass_is_not_signalled(self):
+        """El árbol lo armó una pasada por /proc: lo que no estaba en ella ya no existía."""
+        def tree(roots, births=None):
+            births.update({4101: 42})
+            return {4100, 4101}
+        import types
+        with mock.patch("pwd.getpwnam", lambda n: types.SimpleNamespace(pw_uid=1001)), \
+                mock.patch.object(self.r, "_ssh_session_pids", side_effect=[{4100}, set(), set()]), \
+                mock.patch.object(self.r, "_tree", tree), mock.patch.object(self.r, "_proc_title", lambda pid: "x"), \
+                mock.patch.object(self.r, "_pid_alive", lambda pid: False), \
+                mock.patch.object(self.r.time, "sleep", lambda s: None):
+            self.r._close_ssh_session("ana", "198.51.100.9")
+        self.assertEqual([pid for pid, _ in self.w.opened], [4101])
+
+
+class TheTableOfProcesses(SiteCase):
+
+    def test_the_births_come_from_the_same_pass_that_builds_the_tree(self):
+        table = {1: (0, 10), 4100: (1, 41), 4101: (4100, 42), 4102: (4101, 43), 9000: (1, 90)}
+        births = {}
+        with mock.patch.object(self.r, "_proc_stat_map", lambda: table):
+            tree = self.r._tree({4100}, births)
+        self.assertEqual(tree, {4100, 4101, 4102})
+        self.assertEqual(births, {pid: b for pid, (_, b) in table.items()})
+        with mock.patch.object(self.r, "_proc_stat_map", lambda: table):
+            self.assertEqual(self.r._tree({4100}), {4100, 4101, 4102})  # sin tabla de nacimientos: como antes
+
+    @unittest.skipUnless(sys.platform == "linux", "lee /proc")
+    def test_the_real_table_has_this_process_with_its_parent_and_birth(self):
+        table = self.r._proc_stat_map()
+        self.assertEqual(table[os.getpid()], (os.getppid(), procsig.birth_of(os.getpid())))
+        self.assertEqual({pid: ppid for pid, (ppid, _) in table.items()}[os.getpid()], os.getppid())
+        self.assertEqual(self.r._ppid_map()[os.getpid()], os.getppid())
+
+    def test_the_account_processes_carry_the_birth_read_before_anything_else(self):
+        import io
+        files = {"/proc/4001/loginuid": io.StringIO("1001\n"), "/proc/4001/cmdline": io.BytesIO(b"bash\0-l\0")}
+        real_open = open
+
+        def fake_open(path, *a, **k):
+            if path in files:
+                return files[path]
+            return real_open(path, *a, **k)
+        with mock.patch.object(self.r.os, "listdir", lambda p: ["4001", "abc"]), \
+                mock.patch.object(self.r, "_proc_uid", lambda pid: 1001), mock.patch.object(self.r, "_is_zombie", lambda pid: False), \
+                mock.patch.object(procsig, "birth_of", lambda pid: 4242), mock.patch("builtins.open", fake_open):
+            procs = self.r._account_processes(1001)
+        self.assertEqual(procs, [{"pid": 4001, "cmd": "bash -l", "birth": 4242}])
+
+
+class KillAndNewcomers(SiteCase):
+
+    def test_killing_a_process_that_came_back_is_by_pidfd_and_its_executable(self):
+        with mock.patch.object(self.r, "_pids_for_exe", lambda exe: [7001, 7002]), \
+                mock.patch.object(self.r, "quarantine_file", lambda *a, **k: "/q/miner"):
+            out = self.r._kill_and_quarantine({"target": {"exe": "/tmp/miner"}})
+        self.assertEqual(self.w.opened, [(7001, {"exe": "/tmp/miner"}), (7002, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.sent, [(7001, signal.SIGKILL), (7002, signal.SIGKILL)])
+        self.assertIn("2", out)
+
+    def test_a_pid_that_is_no_longer_that_program_is_not_counted_as_killed(self):
+        self.w.alive = {7002}
+        with mock.patch.object(self.r, "_pids_for_exe", lambda exe: [7001, 7002]), \
+                mock.patch.object(self.r, "quarantine_file", lambda *a, **k: "/q/miner"):
+            out = self.r._kill_and_quarantine({"target": {"exe": "/tmp/miner"}})
+        self.assertEqual(self.w.sent, [(7002, signal.SIGKILL)])
+        self.assertIn("1", out.split("·")[0])
+
+    def test_new_processes_of_a_contained_program_are_stopped_by_pidfd(self):
+        blk = {"fp": "f", "detail": "d", "revert": {"tool": "sigstop", "exe": "/tmp/miner", "pids": [4242]}}
+        with mock.patch.object(self.r, "_is_linux_root", lambda: True), \
+                mock.patch.object(self.r, "_pids_for_exe", lambda exe: [4242, 4343]), \
+                mock.patch.object(self.r, "_load_blocks", lambda: [blk]), mock.patch.object(self.r, "_save_blocks", lambda b: None), \
+                mock.patch.object(self.r, "record", lambda e: None):
+            self.assertEqual(self.r._extend_containment(blk), 1)
+        self.assertEqual(self.w.opened, [(4343, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.sent, [(4343, signal.SIGSTOP)])
+
+    def test_a_process_that_cannot_be_confined_is_held_by_pidfd_until_you_decide(self):
+        blk = {"fp": "f", "detail": "d", "revert": {"tool": "confine", "exe": "/tmp/miner", "units": [], "scopes": [],
+                                                    "stopped": []}}
+        with mock.patch.object(self.r, "_is_linux_root", lambda: True), \
+                mock.patch.object(self.r, "_pids_for_exe", lambda exe: [4343]), \
+                mock.patch.object(self.r, "_already_confined", lambda pid, revert: False), \
+                mock.patch.object(self.r, "_confine_pid", lambda pid: None), \
+                mock.patch.object(self.r, "_load_blocks", lambda: [blk]), mock.patch.object(self.r, "_save_blocks", lambda b: None), \
+                mock.patch.object(self.r, "record", lambda e: None):
+            self.assertEqual(self.r._extend_containment(blk), 1)
+        self.assertEqual(self.w.opened, [(4343, {"exe": "/tmp/miner"})])
+        self.assertEqual(blk["revert"]["stopped"], [4343])
+
+
+class SuspendByProgram(SiteCase):
+
+    def common(self):
+        for obj, name, value in ((self.r, "_is_linux_root", lambda: True),
+                                 (self.r, "register_block", lambda *a, **k: None),
+                                 (self.r, "_pids_for_exe", lambda exe: [4242, 4343])):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_program_that_must_be_suspended_is_stopped_by_pidfd_and_executable(self):
+        self.common()
+        status, revert = self.r._execute_tier1({"kind": "processes", "sev": "high", "detail": "x",
+                                                "target": {"exe": "/tmp/miner"}})
+        self.assertEqual(self.w.opened, [(4242, {"exe": "/tmp/miner"}), (4343, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP), (4343, signal.SIGSTOP)])
+        self.assertEqual(revert, {"tool": "sigstop", "exe": "/tmp/miner", "pids": [4242, 4343]})
+
+    def test_a_program_whose_processes_were_replaced_meanwhile_is_not_suspended(self):
+        self.common()
+        self.w.alive = {1}
+        status, revert = self.r._execute_tier1({"kind": "processes", "sev": "high", "detail": "x",
+                                                "target": {"exe": "/tmp/miner"}})
+        self.assertIsNone(revert)
+        self.assertEqual(self.w.sent, [])
+
+
+class ReverseShellOwner(SiteCase):
+
+    def setUp(self):
+        super().setUp()
+
+        class R:
+            returncode, stderr, stdout = 0, "", ""
+        self.calls = []
+        for obj, name, value in ((self.r, "_is_linux_root", lambda: True), (self.r, "ssh_ports", lambda: {22}),
+                                 (self.r.shutil, "which", lambda c: f"/usr/bin/{c}"),
+                                 (self.r.subprocess, "run", lambda argv, **kw: self.calls.append(argv) or R()),
+                                 (self.r.recon, "local_ips", lambda: {"127.0.0.1"}),
+                                 (self.r.recon, "collect_connections", lambda: [])):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def finding(self, births=None):
+        target = {"ip": "10.0.0.2", "port": 4444, "exe": "/bin/bash", "pids": [4242, 5151]}
+        if births:
+            target["births"] = births
+        return {"kind": "reverse_shell", "sev": "crit", "detail": "shell", "target": target,
+                "fp_key": "reverse_shell|/bin/bash|10.0.0.2:4444"}
+
+    def test_the_owner_is_suspended_by_its_birth_when_known_and_by_its_program_when_not(self):
+        self.r.handle(self.finding({"4242": 777}), enforce=True, cfg={})
+        self.assertEqual(self.w.opened, [(4242, {"birth": 777}), (5151, {"exe": "/bin/bash"})])
+        self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP), (5151, signal.SIGSTOP)])
+        sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
+        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242, 5151], "births": {"4242": 777}}])
+
+    def test_an_owner_that_is_no_longer_the_one_is_not_in_the_revert(self):
+        self.w.alive = {5151}
+        self.r.handle(self.finding({"4242": 777}), enforce=True, cfg={})
+        sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
+        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [5151]}])
+        self.assertEqual(self.w.sent, [(5151, signal.SIGSTOP)])
+
+
+class ExecWatchFreezes(SiteCase):
+
+    def test_the_hot_freeze_is_by_birth(self):
+        ev = {"pid": 4242, "start": 900, "exe": "/usr/bin/new"}
+        with mock.patch.object(self.x, "same_process", lambda pid, exe, start: True), \
+                mock.patch.object(self.x, "freeze_family", lambda pid: []), \
+                mock.patch.object(self.x.os, "getpid", lambda: 1):
+            self.assertTrue(self.x._freeze(ev))
+        self.assertEqual(self.w.opened, [(4242, {"birth": 900})])
+        self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP)])
+
+    def test_the_hot_freeze_of_a_replaced_process_is_not_done(self):
+        self.w.alive = {1}
+        ev = {"pid": 4242, "start": 900, "exe": "/usr/bin/new"}
+        with mock.patch.object(self.x, "same_process", lambda pid, exe, start: True), \
+                mock.patch.object(self.x.os, "getpid", lambda: 1):
+            self.assertFalse(self.x._freeze(ev))
+
+    def test_freezing_what_it_already_started_uses_each_ones_birth(self):
+        families = iter([[501, 502], []])
+        stats = {501: (4242, 5010), 502: (4242, 5020)}
+        with mock.patch.object(self.x, "descendants", lambda pid: next(families)), \
+                mock.patch.object(self.x, "_stat", lambda pid: stats.get(pid)), \
+                mock.patch.object(self.x.os, "readlink", lambda p: "/usr/bin/sleep"):
+            out = self.x.freeze_family(4242)
+        self.assertEqual(self.w.opened, [(501, {"birth": 5010}), (502, {"birth": 5020})])
+        self.assertEqual([m["pid"] for m in out], [501, 502])
+
+    def test_a_child_that_cannot_be_frozen_is_not_in_the_family(self):
+        families = iter([[501, 502], []])
+        self.w.alive = {502}
+        stats = {501: (4242, 5010), 502: (4242, 5020)}
+        with mock.patch.object(self.x, "descendants", lambda pid: next(families)), \
+                mock.patch.object(self.x, "_stat", lambda pid: stats.get(pid)), \
+                mock.patch.object(self.x.os, "readlink", lambda p: "/usr/bin/sleep"):
+            out = self.x.freeze_family(4242)
+        self.assertEqual([m["pid"] for m in out], [502])
+
+
+class FallbackIsSaidOnce(unittest.TestCase):
+
+    def setUp(self):
+        _isolate()
+        from arx.modules import response
+        self.r = response
+        self.r._pidfd_noted[0] = False
+        self.addCleanup(self.r._pidfd_noted.__setitem__, 0, False)
+        self.records = []
+        for obj, name, value in ((self.r, "record", lambda e: self.records.append(e)), (sys, "platform", "linux")):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def proc(self, mode="kill", reason="the kernel has no pidfd_open (it needs Linux 5.3)"):
+        return mock.Mock(mode=mode, reason=reason)
+
+    def test_a_kernel_without_pidfd_is_recorded_once(self):
+        self.r._note_fallback(self.proc())
+        self.r._note_fallback(self.proc())
+        self.assertEqual([e["kind"] for e in self.records], ["pidfd_fallback"])
+        self.assertIn("5.3", self.records[0]["detail"])
+
+    def test_pidfd_working_is_not_news(self):
+        self.r._note_fallback(self.proc(mode="pidfd", reason=""))
+        self.assertEqual(self.records, [])
+
+    def test_the_operator_choosing_the_fallback_is_not_a_finding(self):
+        self.r._note_fallback(self.proc(reason="ARX_PIDFD=0"))
+        self.assertEqual(self.records, [])
+
+    def test_a_system_that_is_not_linux_is_not_a_finding(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.r._note_fallback(self.proc())
+        self.assertEqual(self.records, [])
+
+    def test_a_failure_to_record_does_not_stop_the_signal(self):
+        with mock.patch.object(self.r, "record", side_effect=OSError("disco lleno")):
+            self.r._note_fallback(self.proc())  # no propaga
+
+
+class NothingGoesByOsKill(unittest.TestCase):
+    """La regresión barata: ni response ni execwatch vuelven a señalar por número de pid."""
+
+    def test_no_signal_leaves_by_os_kill_in_the_modules_that_contain_processes(self):
+        for name in ("response.py", "execwatch.py", "execfanwatch.py", "profile.py", "guard.py", "sandbox.py"):
+            path = os.path.join(SRC, "modules", name)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertIsNone(re.search(r"\bos\.kill\(", text), f"{name} señala por os.kill")
+            self.assertIsNone(re.search(r"\bos\.killpg\(", text), f"{name} señala por os.killpg")
+
+
+if __name__ == "__main__":
+    unittest.main()

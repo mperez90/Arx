@@ -17,6 +17,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from pidfd_shim import legacy_signals, strict  # noqa: E402,F401
+
 ORIGIN = "198.51.100.9"
 LISTENER, SESSION, SHELL, CMD, OTHER_ROOT, ANA_SESSION, SECOND = 700, 4100, 4101, 4102, 5000, 4300, 4200
 
@@ -86,7 +88,7 @@ class SessionOnly(unittest.TestCase):
                 (response.subprocess, "run", fake_run), (response.os, "kill", fake_kill),
                 (response, "_proc_uid", lambda pid: self.procs[pid][0] if pid in self.procs else None),
                 (response, "_proc_title", lambda pid: self.procs.get(pid, (0, "", 0))[1]),
-                (response, "_ppid_map", lambda: {pid: p[2] for pid, p in self.procs.items()}),
+                (response, "_proc_stat_map", lambda: {pid: (p[2], 1000 + pid) for pid, p in self.procs.items()}),
                 (response, "_pid_alive", lambda pid: pid in self.procs),
                 (recon, "connection_owners", lambda: [dict(c) for c in self.connections])]:
             p = mock.patch.object(obj, name, value)
@@ -156,6 +158,7 @@ class ThePlanOnlyOffersWhatRuns(SessionOnly):
         self.assertIn("cerrar esa sesión", pending[0]["remediation"])
 
 
+@legacy_signals
 class AuthorizingClosesOnlyThatSession(SessionOnly):
     def test_it_blocks_the_origin_and_never_touches_the_account(self):
         res = self.r._execute_tier2(self.login("root"))
@@ -267,6 +270,7 @@ class AuthorizingClosesOnlyThatSession(SessionOnly):
         self.assertIn("bloqueada", res)
 
 
+@legacy_signals
 class TheModelStillCannotTouchRootOrTheLastAdmin(SessionOnly):
     def _pair(self, user):
         f = self.login(user)

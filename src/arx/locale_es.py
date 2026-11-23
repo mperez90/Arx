@@ -1215,6 +1215,8 @@ ES = {
         "proceso marcado fuera-de-límites",
     "path marked out-of-bounds":
         "ruta marcada fuera-de-límites",
+    "signals to processes go by pid, checking who it is right before each one: {why}":
+        "las señales a procesos salen por pid, comprobando quién es justo antes de cada una: {why}",
     "SIGCONT to {done} process(es) of {exe}":
         "SIGCONT a {done} proceso(s) de {exe}",
     "account '{user}' was recreated with another uid: not unlocked":

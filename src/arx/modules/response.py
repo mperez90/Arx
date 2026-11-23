@@ -49,7 +49,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import recon
+from arx.modules import procsig, recon
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
@@ -210,6 +210,37 @@ def _without_secrets(value):
     if isinstance(value, (list, tuple)):
         return [_without_secrets(v) for v in value]
     return value
+
+
+_pidfd_noted = [False]
+
+
+def _note_fallback(p) -> None:
+    """Sin pidfd (kernel anterior a 5.3, Python sin él, un seccomp que lo niega) las señales salen por pid, con la
+    identidad comprobada justo antes de cada una: la ventana se estrecha pero no se cierra. Se dice una vez. Que sea
+    una decisión del operador (`ARX_PIDFD=0`) o un sistema que no es Linux no es un hallazgo."""
+    if p.mode == "pidfd" or _pidfd_noted[0] or sys.platform != "linux" or p.reason == "ARX_PIDFD=0":
+        return
+    _pidfd_noted[0] = True
+    try:
+        record({"kind": "pidfd_fallback", "sev": "info",
+                "detail": tr("signals to processes go by pid, checking who it is right before each one: {why}",
+                             why=p.reason)})
+    except OSError:
+        pass
+
+
+def _signal(pid, sig: int, **identity) -> bool:
+    """Una señal a UN proceso: el que tiene esa identidad (nacimiento, ejecutable, cuenta), no «quien tenga ese número
+    ahora». False si ya no existe, es otro o no hay permiso (ver procsig)."""
+    p = procsig.acquire(pid, **identity)
+    if p is None:
+        return False
+    try:
+        _note_fallback(p)
+        return p.send(sig)
+    finally:
+        p.close()
 
 
 def record(entry: dict) -> None:
@@ -465,23 +496,13 @@ def _apply_revert(revert) -> str | None:
         if not (isinstance(exe, str) and exe.startswith("/") and isinstance(pids, list)
                 and all(isinstance(p, int) and p > 1 for p in pids)):
             return None
-        from arx.modules import execwatch  # perezoso
         births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
         done = 0
         for pid in pids:
-            try:
-                start = births.get(str(pid))
-                if isinstance(start, int):  # el mismo proceso, aunque haya cambiado de programa (B52)
-                    st = execwatch._stat(pid)
-                    if not st or st[1] != start:
-                        continue
-                # anti reutilización de PID sin nacimiento: solo SIGCONT si sigue siendo el mismo binario
-                elif os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)") != exe:
-                    continue
-                os.kill(pid, signal.SIGCONT)
-                done += 1
-            except OSError:
-                continue
+            start = births.get(str(pid))
+            # con nacimiento, el mismo proceso aunque haya cambiado de programa (B52); sin él (anti reutilización de
+            # PID), solo si sigue siendo el mismo binario. Y por pidfd: lo que muera entre medias no recibe nada
+            done += _signal(pid, signal.SIGCONT, **({"birth": start} if isinstance(start, int) else {"exe": exe}))
         return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe)
     if isinstance(revert, dict) and revert.get("tool") == "confine":
         return _release_confinement(revert)
@@ -779,13 +800,7 @@ def _kill_and_quarantine(finding: dict) -> str:
         parts.append(tr("file quarantined (recover it with: arx restore {q})",
                         q=os.path.basename(q)) if q
                      else tr("the file could not be quarantined"))
-    killed = 0
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-            killed += 1
-        except OSError:
-            continue
+    killed = sum(_signal(pid, signal.SIGKILL, exe=exe) for pid in pids)
     parts.insert(0, tr("{killed} process(es) terminated", killed=killed) if pids else tr("no process left alive"))
     return " · ".join(parts)
 
@@ -1075,6 +1090,7 @@ def _account_processes(uid: int) -> list[dict]:
         if not name.isdigit():
             continue
         pid = int(name)
+        birth = procsig.birth_of(pid)  # lo primero: el nacimiento del proceso que se enumera, para señalar a ESE
         try:
             with open(f"/proc/{name}/loginuid", encoding="ascii") as f:
                 loginuid = int(f.read().strip() or -1)
@@ -1087,8 +1103,27 @@ def _account_processes(uid: int) -> list[dict]:
                 cmd = f.read(200).replace(b"\0", b" ").decode("utf-8", "backslashreplace").strip()
         except OSError:
             continue  # murió entre listado y lectura
-        out.append({"pid": pid, "cmd": printable(cmd)})
+        out.append({"pid": pid, "cmd": printable(cmd), "birth": birth})
     return out
+
+
+def _stop_and_kill(targets: dict) -> None:
+    """SIGSTOP a todos y luego SIGKILL a todos, por pidfd: lo que muera y vea su número reutilizado entre una y otra no
+    recibe nada. `targets` es {pid: nacimiento o None}; None sin nacimiento (sin identidad que comprobar) solo si el
+    llamador no lo conoce, no si el proceso ya no estaba."""
+    handles = []
+    try:
+        for pid, birth in targets.items():
+            h = procsig.acquire(pid, birth=birth)
+            if h is not None:
+                _note_fallback(h)
+                handles.append(h)
+        for sig in (signal.SIGSTOP, signal.SIGKILL):
+            for h in handles:
+                h.send(sig)
+    finally:
+        for h in handles:
+            h.close()
 
 
 def _close_sessions(uid: int) -> tuple[list[dict], list[int]]:
@@ -1105,12 +1140,7 @@ def _close_sessions(uid: int) -> tuple[list[dict], list[int]]:
         procs = [p for p in _account_processes(uid) if p["pid"] not in spared]
         if not procs:
             break
-        for sig in (signal.SIGSTOP, signal.SIGKILL):
-            for p in procs:
-                try:
-                    os.kill(p["pid"], sig)
-                except OSError:
-                    continue
+        _stop_and_kill({p["pid"]: p.get("birth") for p in procs if "birth" not in p or p["birth"] is not None})
         closed.update({p["pid"]: p for p in procs})
         time.sleep(0.2)
     alive = [p["pid"] for p in _account_processes(uid) if p["pid"] not in spared]
@@ -1167,9 +1197,9 @@ def _identity_summary(rep: dict) -> str:
     return "\n".join(lines)
 
 
-def _ppid_map() -> dict[int, int]:
-    """{pid: pid del padre} de todo lo que corre, de una sola lectura de /proc."""
-    out: dict[int, int] = {}
+def _proc_stat_map() -> dict[int, tuple[int, int]]:
+    """{pid: (pid del padre, nacimiento)} de todo lo que corre, de una sola lectura de /proc."""
+    out: dict[int, tuple[int, int]] = {}
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -1179,17 +1209,27 @@ def _ppid_map() -> dict[int, int]:
             continue
         try:
             with open(f"/proc/{name}/stat", "rb") as f:
-                out[int(name)] = int(f.read().rpartition(b")")[2].split()[1])
+                rest = f.read().rpartition(b")")[2].split()
+            out[int(name)] = (int(rest[1]), int(rest[19]))
         except (OSError, IndexError, ValueError):
             continue
     return out
 
 
-def _tree(roots: set[int]) -> set[int]:
-    """Los procesos dados y todo lo que nació de ellos (su shell, lo que lanzó esa shell…)."""
+def _ppid_map() -> dict[int, int]:
+    """{pid: pid del padre} de todo lo que corre."""
+    return {pid: ppid for pid, (ppid, _) in _proc_stat_map().items()}
+
+
+def _tree(roots: set[int], births: dict[int, int] | None = None) -> set[int]:
+    """Los procesos dados y todo lo que nació de ellos (su shell, lo que lanzó esa shell…). Si se da `births`, se rellena
+    con el nacimiento de cada proceso del árbol, leído en la MISMA pasada por /proc que lo enumera."""
     children: dict[int, list[int]] = {}
-    for pid, ppid in _ppid_map().items():
+    table = _proc_stat_map()
+    for pid, (ppid, birth) in table.items():
         children.setdefault(ppid, []).append(pid)
+        if births is not None:
+            births[pid] = birth
     seen, todo = set(roots), list(roots)
     while todo:
         for child in children.get(todo.pop(), ()):
@@ -1232,15 +1272,12 @@ def _close_ssh_session(user: str, origin: str) -> tuple[list[dict], list[int]]:
         roots = _ssh_session_pids(user, uid, origin) - spared
         if not roots:
             break
-        pids = _tree(roots) - spared
+        births: dict[int, int] = {}
+        pids = _tree(roots, births) - spared
         for pid in pids:
             closed.setdefault(pid, {"pid": pid, "cmd": printable(_proc_title(pid).strip())})
-        for sig in (signal.SIGSTOP, signal.SIGKILL):
-            for pid in sorted(pids):
-                try:
-                    os.kill(pid, sig)
-                except OSError:
-                    continue
+        # el nacimiento es el de la pasada que armó el árbol; sin tabla de procesos (nada que comprobar) no hay identidad
+        _stop_and_kill({pid: births.get(pid) for pid in sorted(pids) if not births or pid in births})
         time.sleep(0.2)
     alive = [pid for pid in closed if _pid_alive(pid)]
     return [p for pid, p in closed.items() if pid not in alive], alive
@@ -2543,14 +2580,10 @@ def _release_confinement(revert: dict) -> str:
     exe = revert.get("exe")
     exes = revert.get("stopped_exes") if isinstance(revert.get("stopped_exes"), dict) else {}
     for pid in revert.get("stopped") or []:
-        try:  # anti reutilización de PID: solo si sigue siendo el mismo programa
-            mine = exes.get(str(pid), exe)  # cada miembro de la familia, con su propio programa
-            if isinstance(pid, int) and pid > 1 and isinstance(mine, str) and \
-                    os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)") == mine:
-                os.kill(pid, signal.SIGCONT)
-                done.append(f"pid {pid}")
-        except OSError:
-            continue
+        mine = exes.get(str(pid), exe)  # cada miembro de la familia, con su propio programa
+        # anti reutilización de PID: solo si sigue siendo el mismo programa, y por pidfd
+        if isinstance(pid, int) and pid > 1 and isinstance(mine, str) and _signal(pid, signal.SIGCONT, exe=mine):
+            done.append(f"pid {pid}")
     return tr("network restored to: {what}", what=", ".join(done) or "—")
 
 
@@ -2567,11 +2600,8 @@ def _extend_containment(blk: dict) -> int:
         for pid in pids:
             if pid in (revert.get("pids") or []):
                 continue
-            try:
-                os.kill(pid, signal.SIGSTOP)
+            if _signal(pid, signal.SIGSTOP, exe=exe):
                 new.append(pid)
-            except OSError:
-                continue
         revert["pids"] = list(revert.get("pids") or []) + new
     else:
         for pid in pids:
@@ -2582,9 +2612,8 @@ def _extend_containment(blk: dict) -> int:
                 revert["units" if "unit" in done else "scopes"].append(done)
                 new.append(pid)
                 continue
-            try:  # no se pudo confinar: suspendido hasta que decidas, nunca libre y con red
-                os.kill(pid, signal.SIGSTOP)
-            except OSError:
+            # no se pudo confinar: suspendido hasta que decidas, nunca libre y con red
+            if not _signal(pid, signal.SIGSTOP, exe=exe):
                 continue
             revert["stopped"] = list(revert.get("stopped") or []) + [pid]
             new.append(pid)
@@ -2734,11 +2763,7 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
     family = [m for m in target.get("family") or [] if isinstance(m, dict) and isinstance(m.get("pid"), int)
               and execwatch.same_process(m["pid"], str(m.get("exe") or ""), m.get("start"))]
     if finding.get("harm") and not stopped:
-        try:
-            os.kill(pid, signal.SIGSTOP)
-            stopped = True
-        except OSError:
-            pass
+        stopped = _signal(pid, signal.SIGSTOP, birth=start)  # (pid, nacimiento): el mismo proceso, aunque haya hecho exec
         family += execwatch.freeze_family(pid)  # lo que ya lanzó, también
     given = target.get("scope") if isinstance(target.get("scope"), dict) else None
     if given and _CGROUP_PATH_RE.match(str(given.get("path", ""))) and _cgroup_of(pid) == given.get("path"):
@@ -2748,11 +2773,9 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
         scope = _adopt_into_scope(pid, [m["pid"] for m in family]) if _can_confine() else None
         frozen = bool(scope and stopped and _freeze_cgroup(scope["path"], True))  # ni un SIGCONT ajeno lo despierta
     if not scope and not stopped:  # lo que no se puede aislar se congela: nunca libre y con red
-        try:
-            os.kill(pid, signal.SIGSTOP)
-            stopped = True
-        except OSError:
+        if not _signal(pid, signal.SIGSTOP, birth=start):
             return tr("could not suspend (race or permissions)"), None
+        stopped = True
     revert = {"tool": "confine", "exe": exe, "pid_only": True, "units": [], "scopes": [scope] if scope else [],
               "stopped": ([pid] + [m["pid"] for m in family]) if stopped else [],
               "stopped_exes": {str(m["pid"]): m["exe"] for m in family},
@@ -2837,13 +2860,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
             # mover: medido en el kernel de GitHub, dentro de un contenedor), lo seguro es suspender.
             # Nunca queda libre y con red.
             fallback = tr(" (confinement is not possible on this host: suspended instead)")
-        stopped = 0
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGSTOP)
-                stopped += 1
-            except OSError:
-                continue
+        stopped = sum(_signal(pid, signal.SIGSTOP, exe=exe) for pid in pids)
         if not stopped:
             return tr("could not suspend (race or permissions)"), None
         revert = {"tool": "sigstop", "exe": exe, "pids": pids}
@@ -2929,7 +2946,6 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         # 2) suspender SOLO el proceso dueño, nunca por nombre. Con su nacimiento (pid, inicio) es el mismo
         #    proceso aunque ya haya hecho exec a otro programa conservando el socket (B52); sin él (un target
         #    antiguo), solo si /proc/<pid>/exe sigue siendo el mismo binario.
-        from arx.modules import execwatch  # perezoso
         births = target.get("births") if isinstance(target.get("births"), dict) else {}
         stopped, kept = [], {}
         if exe.startswith("/"):
@@ -2937,17 +2953,12 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
                 if not (isinstance(pid, int) and pid > 1 and pid != os.getpid()):
                     continue
                 start = births.get(str(pid))
-                try:
-                    if isinstance(start, int):
-                        if not execwatch.exe_now_if_same_birth(pid, start):
-                            continue
-                        kept[str(pid)] = start
-                    elif os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)") != exe:
-                        continue
-                    os.kill(pid, signal.SIGSTOP)
+                # con su nacimiento (pid, inicio) es el mismo proceso aunque haya hecho exec (B52); sin él, solo si
+                # /proc/<pid>/exe sigue siendo el mismo binario. Por pidfd: nada llega a quien herede el número
+                if _signal(pid, signal.SIGSTOP, **({"birth": start} if isinstance(start, int) else {"exe": exe})):
                     stopped.append(pid)
-                except OSError:
-                    continue
+                    if isinstance(start, int):
+                        kept[str(pid)] = start
         if stopped:
             reverts.append({"tool": "sigstop", "exe": exe, "pids": stopped, **({"births": kept} if kept else {})})
             actions.append(tr("owning process suspended ({n} pid)", n=len(stopped)))

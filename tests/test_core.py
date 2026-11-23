@@ -18,6 +18,8 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from pidfd_shim import legacy_signals, strict  # noqa: E402,F401
+
 PRO = "e03995ef-5765-4fd7-abb9-2350f275aed8"
 
 from arx.modules import sensors as _sensors  # noqa: E402
@@ -671,6 +673,7 @@ class VersionTests(unittest.TestCase):
                          "pyproject debe leer la versión de arx/__init__.py (dynamic)")
 
 
+@legacy_signals
 class SuspendActuatorTests(unittest.TestCase):
     """F5 — suspensión real de procesos (SIGSTOP) con reversión automática (SIGCONT)."""
 
@@ -744,7 +747,8 @@ class SuspendActuatorTests(unittest.TestCase):
         pr = mock.patch.object(self.r.os, "readlink", lambda p: "/usr/bin/otro")
         pr.start()
         later = datetime.now(timezone.utc) + timedelta(minutes=61)
-        self.r.expire_blocks(now=later)
+        with strict():
+            self.r.expire_blocks(now=later)
         pr.stop()
         self.assertEqual(self.kills, [])
         # mismo binario → SIGCONT real
@@ -754,7 +758,8 @@ class SuspendActuatorTests(unittest.TestCase):
         pr2 = mock.patch.object(self.r.os, "readlink", lambda p: "/tmp/miner2")
         pr2.start()
         self.addCleanup(pr2.stop)
-        self.r.expire_blocks(now=later + timedelta(minutes=1))
+        with strict():
+            self.r.expire_blocks(now=later + timedelta(minutes=1))
         self.assertEqual(self.kills, [(5555, signal.SIGCONT)])
 
     def test_malformed_sigstop_revert_rejected(self):
@@ -938,6 +943,8 @@ class PortScanTests(unittest.TestCase):
         p = mock.patch.object(sensors, "_scan_from_nft", lambda: None)  # forzar fallback
         p.start()
         self.addCleanup(p.stop)
+        sensors._scan_read.update(at=None, nft=False)
+        self.addCleanup(sensors._scan_read.update, at=None, nft=False)
 
     def _conns(self, ip, ports):
         return [{"proto": "tcp", "local_port": p, "remote_ip": ip,
@@ -990,6 +997,9 @@ class NftScanTrackTests(unittest.TestCase):
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1", "172.18.0.2"})
         p.start()
         self.addCleanup(p.stop)
+        # la última lectura de nft se recuerda entre llamadas (SCAN_EVERY_S): que no pase a la prueba siguiente
+        sensors._scan_read.update(at=None, nft=False)
+        self.addCleanup(sensors._scan_read.update, at=None, nft=False)
 
     def _run_canned(self, out):
         class R:
@@ -1706,6 +1716,7 @@ class AuditLogTailTests(unittest.TestCase):
             self.assertEqual(self.s._audit_log_path(), "/srv/audit/audit.log")
 
 
+@legacy_signals
 class RevShellActuatorTests(unittest.TestCase):
     """L6 — bloqueo del canal C2 en nftables + suspensión del proceso dueño (reversibles)."""
 
@@ -1760,24 +1771,25 @@ class RevShellActuatorTests(unittest.TestCase):
         """B52: `exec python3 …` conservando el socket. Con su nacimiento, el dueño del canal se sigue aunque
         /proc/<pid>/exe ya no sea la shell; un PID reutilizado (otro nacimiento) no se toca."""
         import signal
-        from arx.modules import execwatch
+        from arx.modules import procsig
         births = {4242: 777, 5151: 900}
-        self._patch(execwatch, "_stat", lambda pid: (1, births[pid]) if pid in births else None)
+        self._patch(procsig, "birth_of", lambda pid: births.get(pid))
         self._patch(self.r.os, "readlink", lambda p: "/usr/bin/python3.12")  # ya no es la shell
         f = self._rev(pids=(4242, 5151))
         f["target"]["births"] = {"4242": 777, "5151": 123}  # 5151 lo reutilizó otro proceso
-        o = self.r.handle(f, enforce=True, cfg={})
-        self.assertEqual(self.kills, [(4242, signal.SIGSTOP)])
-        self.assertIn("suspendido", o["status"])
-        sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
-        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242], "births": {"4242": 777}}])
-        self.kills.clear()
-        self.r._apply_revert(sig[0])
-        self.assertEqual(self.kills, [(4242, signal.SIGCONT)])  # mismo nacimiento, aunque sea otro programa
-        births[4242] = 778  # el pid ya es de otro proceso
-        self.kills.clear()
-        self.r._apply_revert(sig[0])
-        self.assertEqual(self.kills, [])
+        with strict():
+            o = self.r.handle(f, enforce=True, cfg={})
+            self.assertEqual(self.kills, [(4242, signal.SIGSTOP)])
+            self.assertIn("suspendido", o["status"])
+            sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
+            self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242], "births": {"4242": 777}}])
+            self.kills.clear()
+            self.r._apply_revert(sig[0])
+            self.assertEqual(self.kills, [(4242, signal.SIGCONT)])  # mismo nacimiento, aunque sea otro programa
+            births[4242] = 778  # el pid ya es de otro proceso
+            self.kills.clear()
+            self.r._apply_revert(sig[0])
+            self.assertEqual(self.kills, [])
 
     def test_the_detector_records_each_owners_birth(self):
         from arx.modules import execwatch, sensors
@@ -1855,7 +1867,8 @@ class RevShellActuatorTests(unittest.TestCase):
     def test_reused_pid_is_not_suspended_but_channel_stays_cut(self):
         """PID reutilizado por otro binario → no se suspende; el canal sí queda cortado."""
         self._patch(self.r.os, "readlink", lambda p: "/usr/bin/otro")
-        o = self.r.handle(self._rev(), enforce=True, cfg={})
+        with strict():
+            o = self.r.handle(self._rev(), enforce=True, cfg={})
         self.assertEqual(self.kills, [])
         self.assertIn("sin proceso vivo", o["status"])
         self.assertEqual([b["revert"]["tool"] for b in self.r._load_blocks()], ["nft_c2"])
@@ -2332,6 +2345,7 @@ class NftOwnTableTests(unittest.TestCase):
         self.assertNotIn("@block_ipv4", self.r._nft_chain(self.LISTING, "forward"))
 
 
+@legacy_signals
 class Tier2ExecutorGapTests(unittest.TestCase):
     """Si una amenaza reaparece y autorizas, algo debe pasar: antes respondía "plan registrado"."""
 
@@ -4577,6 +4591,7 @@ class ExecFanWatchTests(unittest.TestCase):
         self.assertEqual(status["failed"][0]["path"], "/dev/shm")
 
 
+@legacy_signals
 class ExecWatchTests(unittest.TestCase):
     """F18.2 (DEC#8): lo que lanzan los servicios, al instante; el patrón de xz en sshd, desde el día 1."""
 
@@ -8137,6 +8152,7 @@ class ClassifyByProvenanceTests(unittest.TestCase):
         self.assertFalse(self.r.classify({"kind": "executables", "sev": "med"}).get("confine"))
 
 
+@legacy_signals
 class ConfinementTests(unittest.TestCase):
     """Decisión E. Los comandos exactos aquí; el efecto, medido en un kernel real (lab Lima)."""
 

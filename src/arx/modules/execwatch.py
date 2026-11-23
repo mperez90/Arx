@@ -27,6 +27,8 @@ import subprocess
 import threading
 import time
 
+from arx.modules import procsig
+
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = CN_VAL_PROC = 1
 PROC_CN_MCAST_LISTEN = 1
@@ -611,8 +613,11 @@ def freeze_family(pid: int) -> list[dict]:
             st = _stat(c)
             try:
                 exe = os.readlink(f"/proc/{c}/exe").removesuffix(" (deleted)")
-                os.kill(c, signal.SIGSTOP)
             except OSError:
+                continue
+            # por pidfd y con el nacimiento que acabamos de leer: si murió y su número lo heredó otro, no le llega
+            # (sin nacimiento, con el ejecutable: este proceso aún puede hacer exec y seguir siendo el mismo)
+            if not procsig.send(c, signal.SIGSTOP, **({"birth": st[1]} if st else {"exe": exe})):
                 continue
             family.append({"pid": c, "exe": exe, "start": st[1] if st else None})
     return family
@@ -626,9 +631,9 @@ def _freeze(ev: dict) -> bool:
         if not current:
             return False
         ev["execed_to"] = current  # hizo exec antes del SIGSTOP: se congela lo que corre ahora
-    try:
-        os.kill(ev["pid"], signal.SIGSTOP)
-    except OSError:
+    # por pidfd, con el nacimiento (el mismo proceso aunque haga exec): lo que murió y vio su número reutilizado no recibe nada
+    if not procsig.send(ev["pid"], signal.SIGSTOP,
+                        **({"birth": ev["start"]} if isinstance(ev.get("start"), int) else {"exe": ev["exe"]})):
         return False
     if ev.get("ts"):  # el kernel fecha el exec con el mismo reloj monotónico: lo que tardó el SIGSTOP
         ev["latency_ms"] = max(0, (time.monotonic_ns() - ev["ts"]) // 1_000_000)
