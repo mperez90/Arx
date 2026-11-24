@@ -13,12 +13,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import response
+from arx.modules import procsig, response
 from arx.redact import printable
 
 SSHD_DROPIN_DIR = "/etc/ssh/sshd_config.d"
@@ -134,12 +135,34 @@ def _reload_sshd() -> bool:
                     return True
             except (OSError, subprocess.TimeoutExpired):
                 pass
-    try:  # sin systemd: la señal de recarga de toda la vida
-        with open("/run/sshd.pid", encoding="ascii") as f:
-            os.kill(int(f.read().strip()), 1)
-        return True
+    return _hup_sshd()  # sin systemd: la señal de recarga de toda la vida
+
+
+SSHD_PIDFILE = "/run/sshd.pid"
+
+
+def _argv0(pid: int) -> str | None:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read(512).split(b"\0")[0].decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def _hup_sshd() -> bool:
+    """SIGHUP al sshd que escucha, el del archivo de pid, y a nadie más: el archivo puede ser viejo, y su número, de otro
+    proceso (un HUP mata por defecto). Se lee el nacimiento y el ejecutable del que lo lleva AHORA, que ha de ser el sshd
+    maestro (una sesión se retitula `sshd: ana [priv]`), y la señal sale por pidfd con esa identidad (procsig)."""
+    try:
+        with open(SSHD_PIDFILE, encoding="ascii") as f:
+            pid = int(f.read().strip())
     except (OSError, ValueError):
         return False
+    exe, birth, argv0 = procsig.exe_of(pid), procsig.birth_of(pid), _argv0(pid)
+    if pid <= 1 or not exe or birth is None or os.path.basename(exe) != "sshd" \
+            or os.path.basename(argv0 or "") != "sshd":
+        return False
+    return procsig.send(pid, signal.SIGHUP, birth=birth, exe=exe)
 
 
 def _write_dropin(lines: list[str]) -> None:
