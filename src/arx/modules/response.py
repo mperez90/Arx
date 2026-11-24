@@ -1817,6 +1817,25 @@ def _nft_has(name: str, element: str) -> bool:
         return True  # sin saberlo, no se anuncia que desapareció
 
 
+_kernel_verified: dict = {"gen": None, "sig": None, "at": 0.0}  # M5.3: la última vez que todo estaba
+
+
+def _confined_cgroups(confines: list[dict]) -> list:
+    """(ruta, inodo) del cgroup de cada confinado (None si no existe ahora): cambia si el servicio se reinicia."""
+    out = []
+    for b in confines:
+        rv = b["revert"]
+        paths = [str(e.get("path", "")) for e in (rv.get("units") or []) + (rv.get("scopes") or [])]
+        paths += [f"system.slice/system-{e['template']}.slice" for e in rv.get("templates") or []
+                  if isinstance(e, dict) and e.get("template")]
+        for path in paths:
+            try:
+                out.append((path, os.stat(f"/sys/fs/cgroup/{path}").st_ino))
+            except OSError:
+                out.append((path, None))
+    return sorted(out, key=repr)
+
+
 def restore_kernel_blocks(now=None) -> dict | None:
     """Repone la contención que ya no está en el kernel: un reinicio o `systemctl restart nftables`
     (su configuración empieza con `flush ruleset`) la borran sin avisar, y seguir diciendo
@@ -1827,13 +1846,35 @@ def restore_kernel_blocks(now=None) -> dict | None:
     """
     if not (_is_linux_root() and _nft_available()):
         return None
-    if any(isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"
-           for b in _load_blocks()) and _nft_setup_confine() and (n := _restore_confinements()):
-        record({"kind": "confinement_restored", "detail": tr("{n} confinement(s) put back", n=n)})
     now = now or _now()
-    active = [(b, exp) for b in _load_blocks() if (exp := _parse_dt(b.get("expires_at"))) and exp > now
+    blocks = _load_blocks()
+    confines = [b for b in blocks if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"]
+    active = [(b, exp) for b in blocks if (exp := _parse_dt(b.get("expires_at"))) and exp > now
               and isinstance(b.get("revert"), dict) and b["revert"].get("tool") in _NFT_ELEMENT]
-    if not active or not _nft_setup():
+    # M5.3: un bloqueo solo sale del kernel por una transacción de nftables (un flush, un `delete element`), y cada
+    # transacción sube la generación. Con la misma generación y los mismos bloqueos que la última vez que todo
+    # estaba en su sitio, no hay nada que preguntar (0,12 % de un núcleo en u24: un `nft get` por bloqueo y
+    # barrido). Cada STRUCTURE_EVERY_S se pregunta igual. Solo dentro del barrido: fuera, siempre se mira.
+    # …y el cgroup de cada confinado: un servicio que se reinicia estrena cgroup (otro id) sin tocar nftables, y su
+    # confinamiento hay que ponerlo otra vez AHORA, no dentro de 5 minutos
+    from arx.modules import sweepcache
+    sig = hashlib.blake2b(repr((sorted((str(b.get("fp")), str(b.get("revert")), str(b.get("expires_at")))
+                                       for b in [*confines, *(b for b, _ in active)]),
+                                _confined_cgroups(confines))).encode(), digest_size=8).hexdigest()
+    gen, mono, v = (_ruleset_generation() if sweepcache.in_sweep() else None), time.monotonic(), _kernel_verified
+    if gen is not None and v["gen"] == gen and v["sig"] == sig and mono - v["at"] < STRUCTURE_EVERY_S:
+        return None
+    report = {"failed": 0}
+    if confines:
+        if not _nft_setup_confine():
+            report["failed"] += 1
+        elif (n := _restore_confinements(report)):
+            record({"kind": "confinement_restored", "detail": tr("{n} confinement(s) put back", n=n)})
+    if not active:
+        if gen is not None and not report["failed"]:
+            _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
+        return None
+    if not _nft_setup():
         return None
     missing, restored = 0, 0
     for b, exp in active:
@@ -1852,6 +1893,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
         except (OSError, subprocess.TimeoutExpired):
             continue
         restored += r.returncode == 0
+    if gen is not None and restored == missing and not report["failed"]:  # todo en su sitio: la generación de después
+        _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
     if not missing:
         return None
     return {"sev": "high", "kind": "firewall_reset",
@@ -2640,9 +2683,12 @@ def _extend_containment(blk: dict) -> int:
     return len(new)
 
 
-def _restore_confinements() -> int:
-    """Tras un reinicio o un `flush`, los confinamientos vuelven: no caducan."""
+def _restore_confinements(report: dict | None = None) -> int:
+    """Tras un reinicio o un `flush`, los confinamientos vuelven: no caducan. En `report["failed"]` cuenta lo que no
+    se pudo comprobar o reponer (entonces no se da el estado por bueno)."""
     restored = 0
+    report = report if report is not None else {}
+    report.setdefault("failed", 0)
     asked: set = set()  # varios bloqueos pueden recordar el mismo confinamiento: una pregunta a nft por cada uno
     for b in _load_blocks():
         revert = b.get("revert")
@@ -2659,8 +2705,11 @@ def _restore_confinements() -> int:
                 there = subprocess.run(["nft", "get", "element", "inet", "arx", set_name,
                                         f'{{ "{path}" }}'], capture_output=True, timeout=15).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
+                report["failed"] += 1
                 continue
-            if not there and _nft_cgroup("add", set_name, path):
+            if not there and not _nft_cgroup("add", set_name, path):
+                report["failed"] += 1
+            elif not there:
                 restored += 1
                 if entry.get("unit"):
                     _pin_confinement(str(entry["unit"]), path, set_name)
