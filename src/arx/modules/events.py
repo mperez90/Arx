@@ -135,16 +135,20 @@ class _Watcher:
         wd = libc.inotify_add_watch(self.fd, os.fsencode(path), mask) if libc and self.fd is not None else -1
         return wd if wd >= 0 else None
 
-    def arm(self) -> None:
-        """Pone (o repone) las vigilancias del `spec` actual. Lo que no existe se vigila desde su antepasado."""
+    def arm(self) -> list[str]:
+        """Pone (o repone) las vigilancias del `spec` actual. Lo que no existe se vigila desde su antepasado.
+        Devuelve los motivos de lo que ya había en un directorio que se empieza a vigilar ahora: un `mkdir x.d` seguido
+        de un fichero dentro puede ganar la carrera a la vigilancia nueva (lab de Q: el drop-in caía al barrido)."""
         spec = self.spec if self.spec is not None else watch_spec(include_dpkg=self.sources.get("dpkg", False))
         if not self.sources.get("inotify", False) and not (self.sources.get("dpkg") and DPKG_DIR in spec):
-            return
+            return []
         if not self.sources.get("inotify", False):
             spec = {DPKG_DIR: spec[DPKG_DIR]}
         if not self.sources.get("dpkg", False):
             spec.pop(DPKG_DIR, None)
         failed, seen = [], {(d, c) for d, _, c in self.wds.values()}
+        armed = {d for d, _, c in self.wds.values() if c is None}
+        found: list[str] = []
         for d, names in sorted(spec.items()):
             if os.path.isdir(d):
                 wd = self._add(d, WATCH_MASK)
@@ -152,6 +156,12 @@ class _Watcher:
                     failed.append(d)
                 else:
                     self.wds[wd] = (d, names, None)
+                    if d not in armed and self.counts["rescans"]:  # nuevo tras el arranque: lo que ya trae
+                        try:
+                            found += [f"integrity:{os.path.join(d, n)}" for n in os.listdir(d)
+                                      if names is None or n in names]
+                        except OSError:
+                            pass
                 continue
             # aún no existe: el antepasado más cercano avisa cuando nazca el siguiente tramo
             child, parent = d, os.path.dirname(d)
@@ -167,6 +177,7 @@ class _Watcher:
                 if prev is None or prev[2] is not None:  # no tapar la vigilancia completa de un directorio vigilado
                     self.wds[wd] = (parent, prev[1] if prev else frozenset(), os.path.basename(child))
         self.failed = failed
+        return found
 
     # -- bucle --
     def start(self) -> None:
@@ -253,7 +264,7 @@ class _Watcher:
                 if rescan:
                     self.counts["rescans"] += 1
                     try:
-                        self.arm()
+                        pending += self.arm()
                     except Exception:  # noqa: BLE001 - sin reponer, el barrido sigue cubriendo
                         pass
             if pending:

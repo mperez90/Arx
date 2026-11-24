@@ -110,6 +110,26 @@ class RealInotify(unittest.TestCase):
             self._write(os.path.join(dropin, "override.conf"), "[Service]\nExecStartPre=/tmp/x\n")
             self.assertGreater(len(self._wait(n + 1)), n, "el drop-in dentro de un *.d nuevo no avisó")
 
+    def test_a_dropin_written_with_its_new_dir_is_not_lost(self):
+        """Lab de Q: `mkdir x.d && echo … > x.d/override.conf` gana la carrera a la vigilancia nueva. Al armarla, lo que
+        el directorio ya trae se avisa: el drop-in llega en el mismo aviso o en el siguiente, no al barrido de 30 s."""
+        unit_dir = os.path.join(self.d, "systemd", "system")
+        os.makedirs(unit_dir)
+        with mock.patch.object(events, "_WHOLE", ()), \
+                mock.patch.object(integrity, "_SYSTEMD_DIRS", (unit_dir,)), \
+                mock.patch.object(integrity, "_GENERATOR_DIRS", ()), \
+                mock.patch.object(integrity, "groups", return_value={}), \
+                mock.patch.object(events, "DPKG_DIR", os.path.join(self.d, "no-dpkg")):
+            h = events.start(self._on, sources={"inotify": True, "dpkg": False, "sdbus": False})
+            self.addCleanup(events.stop, h)
+            dropin = os.path.join(unit_dir, "cron.service.d")
+            os.mkdir(dropin)
+            self._write(os.path.join(dropin, "override.conf"), "[Service]\nExecStartPre=/tmp/x\n")
+            end = time.monotonic() + 3
+            while time.monotonic() < end and not any("override.conf" in r for _, r in self.got):
+                time.sleep(0.05)
+            self.assertTrue(any("override.conf" in r for _, r in self.got), self.got)
+
     def test_stop_releases_everything(self):
         conf = os.path.join(self.d, "c")
         os.mkdir(conf)
