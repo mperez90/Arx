@@ -214,6 +214,14 @@ ES = {
         "  vigilancia de procesos: {mode}",
     "in the kernel, in real time":
         "en el kernel, en tiempo real",
+    "  configuration changes: {mode}":
+        "  cambios de configuración: {mode}",
+    "at once (inotify, {n} directories)":
+        "al instante (inotify, {n} directorios)",
+    "each sweep (no event watch here)":
+        "en cada barrido (aquí no hay vigilancia por eventos)",
+    "  ↯ change seen at once: {why}":
+        "  ↯ cambio visto al instante: {why}",
     "each sweep (no kernel connector here)":
         "en cada barrido (aquí no hay conector del kernel)",
     " (the process had already exited; fanotify preserved its exec identity)":

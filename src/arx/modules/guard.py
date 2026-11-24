@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (baseline, canaries, dnswatch, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, profile, provenance, recon,
+from arx.modules import (baseline, canaries, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, profile, provenance, recon,
                          response, sandbox, sensors, service, sweepcache, telegram, vaccines)
 
 SYSTEM_PROMPT = (
@@ -954,6 +954,33 @@ def _watch_path():
     return config.state_dir() / "watch.json"
 
 
+# ── M5: un evento adelanta el barrido ─────────────────────────────────────────
+MIN_GAP_S = 2.0  # entre dos barridos (de un evento a la acción sigue ≤ 5 s): una tormenta no los encadena
+_wake = threading.Event()
+_woken: list[str] = []
+_events: list = [None]  # el vigilante de eventos del bucle (para el estado)
+
+
+def _wakeup(reason: str) -> None:
+    """Lo llama `events` desde su hilo: el barrido siguiente no espera al intervalo."""
+    if len(_woken) < 50:
+        _woken.append(reason)
+    _wake.set()
+
+
+def _wait(interval: float, last_start: float) -> list[str]:
+    """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
+    empezó el anterior). Un evento llegado DURANTE el barrido también adelanta el siguiente: el cambio pudo ser
+    posterior a lo que se leyó. Devuelve los motivos."""
+    _wake.wait(interval)
+    gap = MIN_GAP_S - (time.monotonic() - last_start)
+    if gap > 0:
+        time.sleep(gap)
+    _wake.clear()
+    why, _woken[:] = list(_woken), []
+    return why
+
+
 def watch_status() -> dict:
     """Última cobertura publicada por el daemon; la CLI no comparte su memoria."""
     return config.read_json(_watch_path(), {})
@@ -962,6 +989,7 @@ def watch_status() -> dict:
 def persist_watch_status() -> dict:
     """Solo desde el bucle del guardián: jamás escribir disco antes de un FAN_ALLOW."""
     state = {"process": execwatch.status(), "sensitive_files": filewatch.status(),
+             "config_events": events.status(_events[0]),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     config.write_json(_watch_path(), state)
     return state
@@ -1134,6 +1162,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  exec identity capture: {mode}", mode=tr(execwatch.status()["capture"]["mode"])))
         print(tr("  DNS watch: {mode}", mode=tr("on") if dnswatch.start() else tr("not available here")))
         print(tr("  sensitive files: {mode}", mode=tr(filewatch.status()["mode"])))
+        _events[0] = _quietly(lambda: events.start(_wakeup), None)
+        ev = events.status(_events[0])
+        print(tr("  configuration changes: {mode}", mode=tr("at once (inotify, {n} directories)", n=ev["watches"])
+                 if ev["healthy"] else tr("each sweep (no event watch here)")))
     if not once:
         _quietly(persist_watch_status, None)
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa
@@ -1164,6 +1196,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         include_suid = time.monotonic() - last_suid >= SUID_EVERY_S
         if include_suid:
             last_suid = time.monotonic()
+        last_start = time.monotonic()
         try:
             findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg)
         except Exception as e:  # con Restart=always, morir aquí sería un bucle de ceguera
@@ -1171,7 +1204,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 raise
             print(tr("  ⚠ the sweep failed ({name}: {e}); still on guard.",
                      name=type(e).__name__, e=redact.printable(e)))
-            time.sleep(interval)
+            _wait(interval, last_start)
             continue
         new = [o for o in outcomes if o.get("new")]
         if verbose or new or once:
@@ -1205,5 +1238,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 pass  # la consola nunca bloquea la defensa local (falla-abierto)
         if once:
             break
-        time.sleep(interval)
+        woken = _wait(interval, last_start)
+        if woken and verbose:
+            print(tr("  ↯ change seen at once: {why}", why="; ".join(woken)[:300]))
     return 0
