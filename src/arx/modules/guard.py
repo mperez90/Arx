@@ -535,19 +535,22 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
-          cfg: dict | None = None) -> tuple[list[dict], list[dict]]:
+          cfg: dict | None = None, full: bool = True) -> tuple[list[dict], list[dict]]:
+    """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros, SUID y cuentas
+    uid 0, que viven en /etc/passwd): solo cuando `events` está sano; guard decide."""
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
     response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
     snap = baseline.snapshot()
     findings = (
         baseline.compare(base, snap)
-        + _integrity_drift(base, include_suid)
+        + (_integrity_drift(base, include_suid) if full else [])
         + canaries.check()
         + sensors.collect_events()
     )
     sets = base.get("sets") or {}
-    findings += _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), [])
+    if full:
+        findings += _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
@@ -970,6 +973,13 @@ def _wakeup(reason: str) -> None:
     _wake.set()
 
 
+def _needs_full(woken: list[str], last_full: float) -> bool:
+    """¿Este barrido va entero? Sí si los eventos no están sanos (o algo cambió debajo de una vigilancia), si un
+    evento lo despertó o si toca el respaldo (BACKUP_SWEEP_S). Si no, lo ligero: red, procesos, sensores."""
+    healthy, why = events.check(_events[0])
+    return not healthy or bool(why) or bool(woken) or time.monotonic() - last_full >= events.BACKUP_SWEEP_S
+
+
 def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
     empezó el anterior). Un evento llegado DURANTE el barrido también adelanta el siguiente: el cambio pudo ser
@@ -1156,6 +1166,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
              llm_daily_budget=cfg.get('llm_daily_budget', LLM_DAILY_BUDGET)))
     last_val = time.monotonic()
     last_suid = -SUID_EVERY_S  # primer barrido sí revisa SUID
+    last_full, woken = -float(events.BACKUP_SWEEP_S), []  # el primero, entero
     slow = SlowLayer(cfg, base, enforce)
     if not once and response._is_linux_root():  # cada exec, al instante (F18.2)
         mode = execwatch.start(lambda: slow.enforce)
@@ -1196,18 +1207,21 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if not once:
             _quietly(persist_watch_status, None)
         _quietly(lambda: _daily_report(cfg), None)
-        include_suid = time.monotonic() - last_suid >= SUID_EVERY_S
+        full = _needs_full(woken, last_full)
+        if full:
+            last_full = time.monotonic()
+        include_suid = full and time.monotonic() - last_suid >= SUID_EVERY_S  # solo cuenta si de verdad se mira
         if include_suid:
             last_suid = time.monotonic()
         last_start = time.monotonic()
         try:
-            findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg)
+            findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full)
         except Exception as e:  # con Restart=always, morir aquí sería un bucle de ceguera
             if once:
                 raise
             print(tr("  ⚠ the sweep failed ({name}: {e}); still on guard.",
                      name=type(e).__name__, e=redact.printable(e)))
-            _wait(interval, last_start)
+            woken = _wait(interval, last_start)
             continue
         new = [o for o in outcomes if o.get("new")]
         if verbose or new or once:

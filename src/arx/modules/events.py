@@ -125,6 +125,8 @@ class _Watcher:
         self.rpipe, self.wpipe = os.pipe()
         self.injected: list[str] = []
         self.lock = threading.Lock()
+        self.arm_lock = threading.Lock()  # arm() lo llaman el hilo de eventos (reescaneo) y guard (check)
+        self.ids: dict[str, tuple[int, int]] = {}  # directorio vigilado → (st_dev, st_ino) al armarlo
         self.stopping = False
         self.thread: threading.Thread | None = None
         self.last_dpkg: float | None = None  # último paso de dpkg visto (monotonic)
@@ -136,6 +138,10 @@ class _Watcher:
         return wd if wd >= 0 else None
 
     def arm(self) -> list[str]:
+        with self.arm_lock:
+            return self._arm()
+
+    def _arm(self) -> list[str]:
         """Pone (o repone) las vigilancias del `spec` actual. Lo que no existe se vigila desde su antepasado.
         Devuelve los motivos de lo que ya había en un directorio que se empieza a vigilar ahora: un `mkdir x.d` seguido
         de un fichero dentro puede ganar la carrera a la vigilancia nueva (lab de Q: el drop-in caía al barrido)."""
@@ -156,6 +162,11 @@ class _Watcher:
                     failed.append(d)
                 else:
                     self.wds[wd] = (d, names, None)
+                    try:
+                        st = os.stat(d)
+                        self.ids[d] = (st.st_dev, st.st_ino)
+                    except OSError:
+                        pass
                     if d not in armed and self.counts["rescans"]:  # nuevo tras el arranque: lo que ya trae
                         try:
                             found += [f"integrity:{os.path.join(d, n)}" for n in os.listdir(d)
@@ -304,8 +315,31 @@ class _Watcher:
                     pass
         self.fd = None
 
+    def check(self) -> tuple[bool, list[str]]:
+        """(sana, motivos). Lo que inotify no avisa: un bind mount encima de un directorio vigilado (la vigilancia
+        sigue en el inodo tapado) o un directorio cambiado por otro. Un `stat` por directorio (microsegundos); si
+        algo cambió, se rearma y se devuelve el motivo, para que el barrido lo mire entero (RV de Q, M5.3)."""
+        changed = []
+        for d, ident in list(self.ids.items()):
+            try:
+                st = os.stat(d)
+                now = (st.st_dev, st.st_ino)
+            except OSError:
+                now = None
+            if now != ident:
+                changed.append(f"changed-under:{d}")
+                self.ids.pop(d, None)
+        if changed:
+            self.counts["rescans"] += 1
+            try:
+                self.arm()
+            except Exception:  # noqa: BLE001 - sin rearmar: no sana, el barrido de 30 s cubre
+                self.failed = self.failed + ["rearm"]
+        return self.status()["healthy"] and not changed, changed
+
     def status(self) -> dict:
-        ok = self.sources.get("inotify", False) and self.fd is not None and not self.failed
+        ok = (self.sources.get("inotify", False) and self.fd is not None and not self.failed
+              and self.thread is not None and self.thread.is_alive())
         return {"sources": dict(self.sources), "watches": len(self.wds), "failed": list(self.failed),
                 "healthy": bool(ok), **self.counts}
 
@@ -334,6 +368,11 @@ def stop(handle: _Watcher | None) -> None:
 
 def status(handle: _Watcher | None) -> dict:
     return handle.status() if handle is not None else {"sources": available(), "healthy": False, "watches": 0}
+
+
+def check(handle: _Watcher | None) -> tuple[bool, list[str]]:
+    """¿Se puede fiar el barrido a los eventos ahora mismo? (sana, motivos para barrer entero ya)."""
+    return handle.check() if handle is not None else (False, [])
 
 
 def _simulate_change(path: str) -> None:
