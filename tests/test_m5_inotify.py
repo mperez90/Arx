@@ -123,6 +123,21 @@ class RealInotify(unittest.TestCase):
         self.assertEqual(self.got, [])
 
 
+class Overflow(unittest.TestCase):
+    def test_an_overflow_asks_for_a_sweep_and_a_rescan(self):
+        w = events._Watcher(lambda r: None, {"inotify": False, "dpkg": False}, {})
+        r, wr = os.pipe()
+        os.write(wr, events._EVENT.pack(-1, events.IN_Q_OVERFLOW, 0, 0))
+        w.fd = r
+        try:
+            reasons, rescan = w._read()
+        finally:
+            os.close(r), os.close(wr)
+            w.fd = None
+        self.assertEqual(reasons, ["overflow"])
+        self.assertTrue(rescan, "un *.d nacido durante el desbordamiento debe tener su vigilancia")
+
+
 class DpkgHold(unittest.TestCase):
     """Mientras dpkg trabaja, los avisos esperan a que calle (DPKG_QUIET_S), nunca más de DPKG_HOLD_MAX_S."""
 

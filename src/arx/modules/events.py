@@ -193,9 +193,10 @@ class _Watcher:
             name = buf[off + _EVENT.size: off + _EVENT.size + n].split(b"\0", 1)[0].decode("utf-8", "replace")
             off += _EVENT.size + n
             self.counts["events"] += 1
-            if mask & IN_Q_OVERFLOW:  # se perdieron eventos: que el barrido lo mire todo
-                self.counts["overflow"] += 1
+            if mask & IN_Q_OVERFLOW:  # se perdieron eventos: que el barrido lo mire todo, y reponer vigilancias
+                self.counts["overflow"] += 1  # (un `*.d` nacido en el desbordamiento no tendría la suya: RV de Q)
                 reasons.append("overflow")
+                rescan = True
                 continue
             entry = self.wds.get(wd)
             if entry is None:

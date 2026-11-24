@@ -958,13 +958,15 @@ def _watch_path():
 MIN_GAP_S = 2.0  # entre dos barridos (de un evento a la acción sigue ≤ 5 s): una tormenta no los encadena
 _wake = threading.Event()
 _woken: list[str] = []
+_woken_lock = threading.Lock()
 _events: list = [None]  # el vigilante de eventos del bucle (para el estado)
 
 
 def _wakeup(reason: str) -> None:
     """Lo llama `events` desde su hilo: el barrido siguiente no espera al intervalo."""
-    if len(_woken) < 50:
-        _woken.append(reason)
+    with _woken_lock:
+        if len(_woken) < 50:
+            _woken.append(reason)
     _wake.set()
 
 
@@ -977,7 +979,8 @@ def _wait(interval: float, last_start: float) -> list[str]:
     if gap > 0:
         time.sleep(gap)
     _wake.clear()
-    why, _woken[:] = list(_woken), []
+    with _woken_lock:
+        why, _woken[:] = list(_woken), []
     return why
 
 
