@@ -126,11 +126,13 @@ def _unreaped(fd: int) -> bool:
 
 
 def acquire(pid: int, birth: int | None = None, exe: str | None = None, uid: int | None = None) -> Proc | None:
-    """El proceso `pid` si es el que se describe (nacimiento, ejecutable y/o cuenta; lo que no se da no se comprueba);
-    None si ya no existe o es otro. Nunca el 1 ni algo que no sea un pid."""
+    """El proceso `pid` si es el que se describe (nacimiento, ejecutable y/o cuenta; lo que no se da no se comprueba, pero
+    ha de darse al menos una cosa: falla cerrado); None si ya no existe o es otro. Nunca el 1 ni algo que no sea un pid."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
         return None
     identity = {k: v for k, v in (("birth", birth), ("exe", exe), ("uid", uid)) if v is not None}
+    if not identity:
+        return None  # un pid pelado no se señala: sin pidfd no habría nada que comprobar, y con él, nada que decir de a quién
     st = status()
     fd, reason = None, st["reason"]
     if st["mode"] == "pidfd":

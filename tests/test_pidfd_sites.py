@@ -443,7 +443,7 @@ class NothingGoesByOsKill(unittest.TestCase):
     """La regresión barata: ni response ni execwatch vuelven a señalar por número de pid."""
 
     def test_no_signal_leaves_by_os_kill_in_the_modules_that_contain_processes(self):
-        for name in ("response.py", "execwatch.py", "execfanwatch.py", "profile.py", "guard.py", "sandbox.py"):
+        for name in ("response.py", "execwatch.py", "execfanwatch.py", "profile.py", "guard.py", "sandbox.py", "proposals.py"):
             path = os.path.join(SRC, "modules", name)
             with open(path, encoding="utf-8") as f:
                 text = f.read()

@@ -2703,6 +2703,7 @@ class StatusJsonTests(unittest.TestCase):
             self.assertIn(key, data)
 
 
+@legacy_signals
 class AdminLockoutTests(unittest.TestCase):
     """Pase lo que pase, siempre debe quedar alguien que pueda administrar el servidor."""
 
@@ -2774,7 +2775,7 @@ class AdminLockoutTests(unittest.TestCase):
     def test_close_sessions_spares_itself_and_reports_survivors(self):
         me = os.getpid()
         with mock.patch.object(self.r, "_account_processes",
-                               lambda uid: [{"pid": me, "cmd": "arx"}, {"pid": 91, "cmd": "evil"}]), \
+                               lambda uid: [{"pid": me, "cmd": "arx", "birth": 1}, {"pid": 91, "cmd": "evil", "birth": 2}]), \
              mock.patch.object(self.r.os, "kill") as kill, \
              mock.patch.object(self.r.time, "sleep"):
             closed, alive = self.r._close_sessions(1001)

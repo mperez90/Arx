@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import glob
 import json
+import queue
 import os
 import re
 import sys
@@ -769,10 +770,14 @@ def _budget_left(cfg: dict) -> int:
     return int(cfg.get("llm_daily_budget", LLM_DAILY_BUDGET)) - used
 
 
+_budget_lock = threading.Lock()  # el hilo del modelo y los demás gastan del mismo presupuesto
+
+
 def _spend_budget() -> None:
     today = datetime.now(timezone.utc).date().isoformat()
-    u = config.read_json(_usage_path())
-    config.write_json(_usage_path(), {today: u.get(today, 0) + 1})  # solo el día en curso
+    with _budget_lock:
+        u = config.read_json(_usage_path())
+        config.write_json(_usage_path(), {today: u.get(today, 0) + 1})  # solo el día en curso
 
 
 def _recent_incidents(n: int = 15) -> list[dict]:
@@ -1025,13 +1030,22 @@ def _daily_report(cfg: dict, now: float | None = None) -> bool:
 class SlowLayer:
     """Acumula lo nuevo y decide cuándo despertar al LLM y cuándo alertar."""
 
-    def __init__(self, cfg: dict, base: dict, enforce: bool = False):
-        self.cfg, self.base, self.enforce = cfg, base, enforce
+    MAX_PENDING = 4    # lotes esperando al modelo: si no caben, se quedan en `queue` y se reintentan en el barrido siguiente
+    MAX_QUEUED = 256   # y si ni así caben (el modelo lleva horas sin contestar), lo más viejo avisa SIN modelo: nada se descarta
+
+    def __init__(self, cfg: dict, base: dict, enforce: bool = False, threaded: bool = False):
+        """`threaded`: el modelo se consulta en un hilo propio (M5.1): una consulta de 3 minutos no retrasa ningún barrido.
+        Los lotes van a una cola acotada, y análisis y veredictos vuelven por otra al hilo que llama a `feed`, donde se
+        aplican y se avisa (`response` sigue en un solo hilo). Sin él (`--once`, las pruebas) todo es síncrono."""
+        self.cfg, self.base, self.enforce, self.threaded = cfg, base, enforce, threaded
         self.reports: list[dict] = []  # cuentas sobre las que se actuó (o no) en el último lote
         self.queue: list[tuple[dict, dict]] = []
         self.last_llm: float | None = None  # monotonic() cuenta desde el arranque: no usar 0
         self.min_interval = int(cfg.get("llm_min_interval_s", LLM_MIN_INTERVAL_S))
         self._open_groups: dict = {}  # M2: (causa, clave) → {sev, at} abiertos 5 min (no re-avisar si no sube)
+        self._jobs: queue.Queue = queue.Queue(maxsize=self.MAX_PENDING)
+        self._done: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
 
     def _chan(self) -> str:
         return "telegram" if "telegram" in notify.channels(self.cfg) else "webhook"
@@ -1045,31 +1059,110 @@ class SlowLayer:
         if pend:
             notify.send(explain.quiet_digest(pend, channel=self._chan()), self.cfg)
 
+    # ── el hilo del modelo ───────────────────────────────────────────────────
+    def _ask_model(self, batch: list[tuple[dict, dict]]) -> tuple[str | None, list[dict]]:
+        """Lo que se le pregunta al modelo por un lote: (análisis, veredictos). Es lo único que tarda."""
+        assessment = _assess_with_engine(batch, self.base, self.cfg)
+        if not assessment:
+            return None, []
+        # lo que el modelo escriba para la persona nunca es un canal de órdenes: una última línea
+        # «VERDICTS:» en el análisis (la colaría un modelo manipulado) se quita y no se obedece
+        assessment, _ = parse_verdicts(assessment)
+        return assessment, _verdicts_with_engine(batch, self.base, self.cfg)
+
+    def _work(self) -> None:
+        while True:
+            batch = self._jobs.get()
+            if batch is None:
+                return
+            try:
+                assessment, verdicts = self._ask_model(batch)
+            except Exception:  # noqa: BLE001 - el lote vuelve igual, sin análisis: el aviso no depende del modelo
+                assessment, verdicts = None, []
+            self._done.put((batch, assessment, verdicts))
+
+    def _ensure_worker(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._work, name="arx-llm", daemon=True)
+            self._thread.start()
+
+    def _stop_worker(self) -> None:
+        try:
+            self._jobs.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _submit(self, batch: list[tuple[dict, dict]]) -> bool:
+        """El lote al hilo del modelo; False si la cola está llena (el llamador avisa sin modelo)."""
+        self._ensure_worker()
+        try:
+            self._jobs.put_nowait(batch)
+            return True
+        except queue.Full:
+            return False
+
+    # ── lo que se hace en el hilo del barrido ────────────────────────────────
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
         # un acceso con la clave de siempre (M4) no pide ni modelo ni aviso: está en el registro y en el resumen
         self.queue += [(f, o) for f, o in zip(findings, outcomes) if o.get("new") and f.get("kind") != "login_known"]
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
-        if not self.queue:
-            return None
-        # con un acceso desconocido dentro no se esperan 5 minutos a agrupar
-        urgent = any(f.get("sev") == "crit" or f.get("kind") == "login_users" for f, _ in self.queue)
-        # la ventana es para no gastar consultas al modelo: sin modelo, avisar no tiene por qué esperar
-        no_model = not engine.Engine(self.cfg).providers_in_order()
-        due = (flush or urgent or no_model or self.last_llm is None
-               or time.monotonic() - self.last_llm >= self.min_interval)
-        if not due:
-            return None
-        batch, self.queue = self.queue, []
-        assessment = None
-        if _budget_left(self.cfg) > 0:
-            assessment = _assess_with_engine(batch, self.base, self.cfg)
-            self.last_llm = time.monotonic()
-            if assessment:
-                # lo que el modelo escriba para la persona nunca es un canal de órdenes: una última línea
-                # «VERDICTS:» en el análisis (la colaría un modelo manipulado) se quita y no se obedece
-                assessment, _ = parse_verdicts(assessment)
-                verdicts = _verdicts_with_engine(batch, self.base, self.cfg)
-                self.reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
+        assessment, fresh, errors = None, [], []
+        while True:  # lo que el hilo del modelo terminó desde el barrido anterior, cada lote una vez y en su orden
+            try:
+                batch, answer, verdicts = self._done.get_nowait()
+            except queue.Empty:
+                break
+            self.last_llm = time.monotonic()  # la ventana cuenta desde que el modelo contestó
+            try:
+                assessment = self._deliver(batch, answer, verdicts, fresh) or assessment
+            except Exception as e:  # noqa: BLE001 - los demás lotes ya salidos de la cola no se pierden por éste
+                errors.append(e)
+        if self.queue:
+            # con un acceso desconocido dentro no se esperan 5 minutos a agrupar
+            urgent = any(f.get("sev") == "crit" or f.get("kind") == "login_users" for f, _ in self.queue)
+            # la ventana es para no gastar consultas al modelo: sin modelo, avisar no tiene por qué esperar
+            no_model = not engine.Engine(self.cfg).providers_in_order()
+            due = (flush or urgent or no_model or self.last_llm is None
+                   or time.monotonic() - self.last_llm >= self.min_interval)
+            if due:
+                batch, self.queue = self.queue, []
+                try:
+                    assessment = self._dispatch(batch, no_model, fresh) or assessment
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+        if fresh and notify.channels(self.cfg):  # siempre: es una decisión que le toca al dueño
+            notify.send("\n\n".join(r["summary"] for r in fresh), self.cfg)
+        if errors:
+            raise errors[0]
+        return assessment
+
+    def _dispatch(self, batch: list[tuple[dict, dict]], no_model: bool, fresh: list[dict]) -> str | None:
+        """Un lote que ya toca: al hilo del modelo (y se avisa cuando conteste) o, sin modelo, sin presupuesto, o si el hilo
+        no admite más, ahora mismo."""
+        if _budget_left(self.cfg) <= 0:
+            return self._deliver(batch, None, [], fresh)
+        if self.threaded and not no_model:
+            self.last_llm = time.monotonic()  # desde ya: mientras contesta no sale otro lote por la ventana
+            if self._submit(batch):
+                return None
+            # cola llena: el lote espera su turno (no se le quita su consulta al modelo ni sus veredictos) y se reintenta
+            # en el barrido siguiente; solo lo que ya no cabe en `queue` avisa sin modelo
+            self.queue = batch + self.queue
+            if len(self.queue) <= self.MAX_QUEUED:
+                return None
+            over, self.queue = self.queue[:-self.MAX_QUEUED], self.queue[-self.MAX_QUEUED:]
+            return self._deliver(over, None, [], fresh)
+        assessment, verdicts = self._ask_model(batch)
+        self.last_llm = time.monotonic()
+        return self._deliver(batch, assessment, verdicts, fresh)
+
+    def _deliver(self, batch: list[tuple[dict, dict]], assessment: str | None, verdicts: list[dict],
+                 fresh: list[dict]) -> str | None:
+        """Lo que sigue a la respuesta del modelo (o a su ausencia): aplicar los veredictos y avisar."""
+        if assessment:
+            reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
+            self.reports += reports
+            fresh += reports
         # Silencio (M7): el crit sale siempre; en horas de silencio lo no-crit se DIFIERE (al resumen); con /callar
         # (mute manual) lo no-crit queda FUERA, como antes de M2 (HZ#M7-4: no perder la consulta a muted()).
         quiet, muted = notify.in_quiet_hours(self.cfg), notify.muted()
@@ -1122,8 +1215,6 @@ class SlowLayer:
                                         "provider": self.cfg.get("fallback_order", ["?"])[0]
                                         if self.cfg.get("fallback_order") else "?"}
                     response.record(rec)
-        if self.reports and notify.channels(self.cfg):  # siempre: es una decisión que le toca al dueño
-            notify.send("\n\n".join(r["summary"] for r in self.reports), self.cfg)
         return assessment
 
 
@@ -1166,7 +1257,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     last_val = time.monotonic()
     last_suid = -SUID_EVERY_S  # primer barrido sí revisa SUID
     last_full, woken = -float(events.BACKUP_SWEEP_S), []  # el primero, entero
-    slow = SlowLayer(cfg, base, enforce)
+    slow = SlowLayer(cfg, base, enforce, threaded=not once)  # --once es síncrono: el barrido espera al modelo
     if not once and response._is_linux_root():  # cada exec, al instante (F18.2)
         mode = execwatch.start(lambda: slow.enforce)
         filewatch.start()

@@ -166,7 +166,7 @@ class PidfdPathTests(KernelCase):
 
     def test_a_process_that_no_longer_exists(self):
         self.assertIsNone(procsig.acquire(777, birth=1))
-        self.assertIsNone(procsig.acquire(777))  # ni siquiera sin identidad que comprobar: no hay a quién señalar
+        self.assertIsNone(procsig.acquire(777, exe="/usr/bin/x"))
         self.assertEqual(self.k.signals("kill"), [])
 
     def test_a_zombie_is_harmless_and_still_signalable(self):
@@ -273,17 +273,23 @@ class FallbackTests(KernelCase):
         finally:
             os.pidfd_open = fake
 
-    def test_without_an_identity_the_fallback_is_what_os_kill_always_was(self):
+    def test_a_bare_pid_is_refused_even_without_pidfd(self):
+        """Sin pidfd y sin nada que comprobar, la señal iría a quien tenga ese número: falla cerrado."""
         self.k.open_error = errno.ENOSYS
         self.k.spawn(4242)
-        with procsig.acquire(4242) as p:
-            self.assertTrue(p.send(signal.SIGCONT))
-        self.assertEqual(self.k.signals("kill"), [("kill", 4242, signal.SIGCONT)])
+        self.assertIsNone(procsig.acquire(4242))
+        self.assertFalse(procsig.send(4242, signal.SIGCONT))
+        self.assertEqual(self.k.signals("kill"), [])
+
+    def test_a_bare_pid_is_refused_with_pidfd_too(self):
+        self.k.spawn(4242)
+        self.assertIsNone(procsig.acquire(4242))
+        self.assertEqual(self.k.log, [])      # ni siquiera se abre
 
     def test_a_signal_to_a_process_that_died_is_false(self):
         self.k.open_error = errno.ENOSYS
         self.k.spawn(4242)
-        p = procsig.acquire(4242)
+        p = procsig.acquire(4242, birth=1000)
         self.k.procs[4242]["alive"] = False
         self.assertFalse(p.send(signal.SIGKILL))
 
