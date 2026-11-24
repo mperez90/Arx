@@ -1659,6 +1659,22 @@ def accept(fp: str, scope: str | None = None) -> str | None:
     return "\n".join(out)
 
 
+def untrusted_confinements(path: str, pkg: str) -> list[dict]:
+    """Lo que confina al servicio `path` por una actualización no fiable del paquete `pkg`, de cualquier versión:
+    [{"fp", "version", "applied_at"}]. Lo de otro paquete, otro servicio u otra causa no entra."""
+    findings, out = load_findings(), []
+    for b in _load_blocks():
+        rv = b.get("revert")
+        if not (isinstance(rv, dict) and rv.get("tool") == "confine"
+                and any(u.get("path") == path for u in rv.get("units") or [])):
+            continue
+        e = findings.get(b.get("fp")) or {}
+        name, _, version = str(e.get("item", "")).partition("=")
+        if e.get("set") == "untrusted_update" and name == pkg:
+            out.append({"fp": b["fp"], "version": version, "applied_at": b.get("applied_at")})
+    return out
+
+
 def forget(fp: str) -> dict | None:
     """Olvida un hallazgo aceptado, su pendiente Tier 2 y lo que lo contenía: si dices que es
     normal, tu servicio no puede seguir caído una hora más. Devuelve la entrada o None.

@@ -826,7 +826,7 @@ def _alert_only(unit: str) -> bool:
 
 
 def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = True,
-             enforce: bool = False, incomplete: list | None = None) -> list[dict]:
+             enforce: bool = False, incomplete: list | None = None, confined=frozenset()) -> list[dict]:
     """Una actualización es justo cuando llegaría una versión firmada con código malicioso: se evalúa con
     todas las capas, el modelo investiga si lo hay, y lo que no llegue a la confianza mínima queda
     confinado sin red (sigue atendiendo) hasta que una persona decida. Cuenta igual una actualización
@@ -937,7 +937,19 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
                         unit=s["unit"], pkg=p, version=pv)})
                 continue
             if t["trusted"]:
-                if held.pop(key, None) and response.forget(response.fingerprint({"fp_key": key})):
+                lifted = bool(held.pop(key, None) and response.forget(response.fingerprint({"fp_key": key})))
+                if path in confined:
+                    # lo que dejó un veredicto viejo de ESTE paquete deja de contenerlo (rc12, u24: nginx seguía sin
+                    # red); el incidente se queda en el registro. De esta misma versión (medida con una comprobación
+                    # ya corregida), siempre: lo que corre es lo verificado. De otra versión, solo si todo el servicio
+                    # arrancó después del confinamiento: sin reiniciar, en memoria sigue el código no fiable (RV de Q)
+                    for b in response.untrusted_confinements(path, p):
+                        if b["version"] == pv or _started_after(path, b["applied_at"]):
+                            lifted = bool(response.forget(b["fp"])) or lifted
+                    for k in [k for k in held if k.startswith(f"untrusted_update|{path}|{p}=") and k != key]:
+                        if _started_after(path, held[k]):
+                            held.pop(k)
+                if lifted:
                     response.record({"kind": "trust_confirmed", "detail": tr(
                         "{unit}: {pkg} {version} passed the trust checks; its network is back",
                         unit=s["unit"], pkg=p, version=pv)})
@@ -1092,6 +1104,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         # versiones solo si dpkg cambió; lo ya actualizado se re-evalúa una hora (el modelo llega después)
         incomplete: list = []
         findings += _updates(subjects, cfg, now, check_versions=_dpkg_changed(st), enforce=enforce,
+                             confined=confined,
                              incomplete=incomplete)
         if incomplete:  # dpkg no contestó a todo: el cambio no se da por visto y el barrido siguiente lo repite
             st.pop("dpkg_gen", None)
@@ -1514,6 +1527,26 @@ def _mapped_libs(pid: int) -> tuple[set[str], str | None]:
         return set(), None
     pre = next((e[11:].decode("utf-8", "replace") for e in env if e.startswith(b"LD_PRELOAD=")), None)
     return libs, pre
+
+
+def _started_after(path: str, when) -> bool:
+    """¿Todos los procesos del servicio arrancaron después de `when` (ISO o datetime)? Un servicio parado, también:
+    nada de lo que corre es de antes. Ante cualquier duda (sin hora, un proceso que no se puede leer), no."""
+    when = _parse(when) if isinstance(when, str) else when
+    if not when:
+        return False
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        hz = os.sysconf("SC_CLK_TCK")
+        for pid in _cgroup_pids(path):
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                start = btime + int(f.read().rsplit(")", 1)[1].split()[19]) / hz  # campo 22: starttime
+            if start <= when.timestamp():
+                return False
+    except (OSError, ValueError, StopIteration, IndexError):
+        return False
+    return True
 
 
 def _cgroup_pids(path: str) -> list[int]:
