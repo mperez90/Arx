@@ -42,6 +42,9 @@ IN_ONLYDIR, IN_DONT_FOLLOW, IN_ISDIR = 0x01000000, 0x02000000, 0x40000000
 WATCH_MASK = (IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE
               | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW)
 ANCESTOR_MASK = IN_CREATE | IN_MOVED_TO | IN_ONLYDIR | IN_DONT_FOLLOW  # solo para ver nacer lo que falta
+# cada fichero vigilado, también por su inodo: un enlace duro desde otro directorio (`ln /etc/passwd /var/tmp/p` y
+# escribir por ahí) solo avisa al directorio del enlace usado, nunca a /etc (RV de Q, M5.3)
+FILE_MASK = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF | IN_DONT_FOLLOW
 _EVENT = struct.Struct("iIII")  # wd, mask, cookie, len (struct inotify_event)
 
 DPKG_DIR = "/var/lib/dpkg"
@@ -104,6 +107,12 @@ def watch_spec(include_dpkg: bool = True) -> dict[str, frozenset | None]:
     return {d: (None if names is None else frozenset(names)) for d, names in spec.items()}
 
 
+def watch_files() -> list[str]:
+    """Los ficheros de la integridad que existen ahora (para vigilarlos también por inodo)."""
+    from arx.modules import integrity
+    return sorted({p for paths in integrity.groups().values() for p in paths if os.path.lexists(p)})
+
+
 def integrity_watch_paths() -> list[str]:
     """Los directorios que inotify vigila por la integridad."""
     return sorted(d for d in watch_spec(include_dpkg=False))
@@ -115,9 +124,11 @@ _live_lock = threading.Lock()
 
 
 class _Watcher:
-    def __init__(self, on_event: Callable[[str], None], sources: dict, spec: dict | None):
+    def __init__(self, on_event: Callable[[str], None], sources: dict, spec: dict | None,
+                 files: list[str] | None = None):
         self.on_event, self.sources = on_event, sources
-        self.spec = spec
+        self.spec, self.files = spec, files
+        self.fwds: dict[int, str] = {}  # wd → fichero vigilado por inodo
         self.fd: int | None = None
         self.wds: dict[int, tuple[str, frozenset | None, str | None]] = {}  # wd → (dir, nombres, hijo esperado)
         self.failed: list[str] = []
@@ -187,6 +198,14 @@ class _Watcher:
                 prev = self.wds.get(wd)
                 if prev is None or prev[2] is not None:  # no tapar la vigilancia completa de un directorio vigilado
                     self.wds[wd] = (parent, prev[1] if prev else frozenset(), os.path.basename(child))
+        if self.sources.get("inotify", False):
+            files = self.files if self.files is not None else (watch_files() if self.spec is None else [])
+            for f in files:
+                wd = self._add(f, FILE_MASK)
+                if wd is not None and wd not in self.wds:
+                    self.fwds[wd] = f
+                elif wd is None and os.path.lexists(f):
+                    failed.append(f)
         self.failed = failed
         return found
 
@@ -219,6 +238,14 @@ class _Watcher:
                 self.counts["overflow"] += 1  # (un `*.d` nacido en el desbordamiento no tendría la suya: RV de Q)
                 reasons.append("overflow")
                 rescan = True
+                continue
+            if wd in self.fwds:  # el fichero mismo, por cualquier enlace
+                f = self.fwds[wd]
+                if mask & IN_IGNORED:
+                    self.fwds.pop(wd, None)
+                if mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF):
+                    rescan = True  # sustituido (rename encima) o borrado: vigilar el inodo nuevo
+                reasons.append(f"integrity:{f}")
                 continue
             entry = self.wds.get(wd)
             if entry is None:
@@ -340,16 +367,18 @@ class _Watcher:
     def status(self) -> dict:
         ok = (self.sources.get("inotify", False) and self.fd is not None and not self.failed
               and self.thread is not None and self.thread.is_alive())
-        return {"sources": dict(self.sources), "watches": len(self.wds), "failed": list(self.failed),
+        return {"sources": dict(self.sources), "watches": len(self.wds), "files": len(self.fwds),
+                "failed": list(self.failed),
                 "healthy": bool(ok), **self.counts}
 
 
-def start(on_event: Callable[[str], None], sources: dict | None = None, spec: dict | None = None) -> _Watcher:
+def start(on_event: Callable[[str], None], sources: dict | None = None, spec: dict | None = None,
+          files: list[str] | None = None) -> _Watcher:
     """Arranca la vigilancia. No bloquea: un hilo llama a `on_event(motivo)` ante cada ráfaga de cambios. Con una
     fuente que falta, arranca lo que pueda y lo dice en `status`."""
     have = available()
     use = {k: bool(have.get(k)) and (sources is None or bool(sources.get(k, False))) for k in have}
-    w = _Watcher(on_event, use, spec)
+    w = _Watcher(on_event, use, spec, files)
     w.start()
     with _live_lock:
         _live.append(w)

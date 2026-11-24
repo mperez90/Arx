@@ -130,6 +130,28 @@ class RealInotify(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(any("override.conf" in r for _, r in self.got), self.got)
 
+    def test_a_write_through_a_hardlink_elsewhere_is_noticed(self):
+        """RV de Q: `ln /etc/passwd /var/tmp/p` y escribir por /var/tmp/p no avisa a /etc. Por inodo, sí."""
+        etc, tmp = os.path.join(self.d, "etc"), os.path.join(self.d, "vartmp")
+        os.mkdir(etc), os.mkdir(tmp)
+        passwd = os.path.join(etc, "passwd")
+        self._write(passwd, "root:x:0:0::/root:/bin/sh\n")
+        self._start_files({etc: frozenset({"passwd"})}, [passwd])
+        link = os.path.join(tmp, "p")
+        os.link(passwd, link)
+        time.sleep(0.5)
+        n = len(self.got)
+        with open(link, "a") as f:
+            f.write("evil:x:0:0::/:/bin/sh\n")
+        got = self._wait(n + 1)
+        self.assertGreater(len(got), n, "escribir por un enlace duro no avisó")
+        self.assertIn(passwd, got[-1][1])
+
+    def _start_files(self, spec, files):
+        h = events.start(self._on, sources={"inotify": True, "dpkg": False, "sdbus": False}, spec=spec, files=files)
+        self.addCleanup(events.stop, h)
+        return h
+
     def test_stop_releases_everything(self):
         conf = os.path.join(self.d, "c")
         os.mkdir(conf)

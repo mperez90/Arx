@@ -68,7 +68,7 @@ class LightSweep(unittest.TestCase):
     def test_the_light_sweep_leaves_files_to_the_events(self):
         calls = self._sweep(full=False)
         self.assertNotIn("integrity", calls)
-        self.assertNotIn("uid0", calls)
+        self.assertIn("uid0", calls)      # barato: cada barrido, sin fiarlo a los eventos (RV de Q)
         self.assertIn("sensors", calls)   # la red y los sensores no tienen eventos: siguen cada 30 s
         self.assertIn("profile", calls)
 

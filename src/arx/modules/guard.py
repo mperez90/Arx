@@ -536,8 +536,8 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
           cfg: dict | None = None, full: bool = True) -> tuple[list[dict], list[dict]]:
-    """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros, SUID y cuentas
-    uid 0, que viven en /etc/passwd): solo cuando `events` está sano; guard decide."""
+    """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros y SUID, que ya era
+    horario): solo cuando `events` está sano; guard decide."""
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
     response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
@@ -548,9 +548,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         + canaries.check()
         + sensors.collect_events()
     )
-    sets = base.get("sets") or {}
-    if full:
-        findings += _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), [])
+    sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
+    findings += _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
