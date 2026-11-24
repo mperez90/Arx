@@ -697,7 +697,7 @@ class SuspendActuatorTests(unittest.TestCase):
                 "set": "executables", "item": exe}
 
     def _live(self, pids):
-        p = mock.patch.object(self.r, "_pids_for_exe", lambda exe: list(pids))
+        p = mock.patch.object(self.r, "_pids_for_exe", lambda exe, births=None: list(pids))
         p.start()
         self.addCleanup(p.stop)
 
@@ -2414,7 +2414,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
     def test_a_process_that_came_back_is_killed_and_its_file_kept_as_evidence(self):
         exe = self._file()
         killed = []
-        with mock.patch.object(self.r, "_pids_for_exe", lambda e: [4242]), \
+        with mock.patch.object(self.r, "_pids_for_exe", lambda e, births=None: [4242]), \
              mock.patch.object(self.r.os, "kill", lambda pid, sig: killed.append((pid, sig))):
             out = self.r._execute_tier2(self._exe(exe))
         self.assertEqual(killed, [(4242, self.r.signal.SIGKILL)])
@@ -2424,7 +2424,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
         self.assertEqual(self.r.list_quarantine()[0]["origin"], exe)
 
     def test_a_system_binary_is_never_quarantined(self):
-        with mock.patch.object(self.r, "_pids_for_exe", lambda e: []), \
+        with mock.patch.object(self.r, "_pids_for_exe", lambda e, births=None: []), \
              mock.patch.object(self.r, "quarantine_file") as q:
             out = self.r._execute_tier2(self._exe("/usr/bin/curl"))
         q.assert_not_called()
@@ -8120,7 +8120,7 @@ class ProvenanceTests(unittest.TestCase):
         from arx.modules import response
         self._patch(self.p, "verify_file", lambda path: {"verified": False, "reason": "no paquete"})
         self._patch(self.p, "harm_signals", lambda exe, pids, f: [])
-        self._patch(response, "_pids_for_exe", lambda exe: [])
+        self._patch(response, "_pids_for_exe", lambda exe, births=None: [])
         f = self.p.enrich({"kind": "executables", "sev": "low", "why": "w",
                            "target": {"exe": "/usr/local/bin/x"}})
         self.assertEqual(f["sev"], "med")
@@ -8198,7 +8198,7 @@ class ConfinementTests(unittest.TestCase):
                 "set": "executables", "item": exe, "provenance": {"verified": False}, "harm": harm or []}
 
     def _live(self, pids, units=None):
-        self._patch(self.r, "_pids_for_exe", lambda exe: list(pids))
+        self._patch(self.r, "_pids_for_exe", lambda exe, births=None: list(pids))
         self._patch(self.p, "unit_of", lambda pid: (units or {}).get(pid))
 
     def test_a_service_is_confined_with_nftset_so_a_restart_does_not_free_it(self):

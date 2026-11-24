@@ -459,11 +459,15 @@ def _revert_argv(revert) -> list[str] | None:
     return None
 
 
-def _pids_for_exe(exe: str) -> list[int]:
+def _pids_for_exe(exe: str, births: dict | None = None) -> list[int]:
     """PIDs cuyo ejecutable REAL (readlink de /proc/<pid>/exe) es `exe`.
 
     Jamás se empareja por nombre de proceso: dos binarios distintos pueden llamarse
     igual y el nombre lo pone el propio programa.
+
+    Con `births`, se rellena con el nacimiento de cada uno leído EN LA MISMA pasada (antes y después de su ejecutable, y han de
+    coincidir): quien señala luego a un intérprete (python, sh, nc: otro proceso igual puede heredar el número) lo hace por
+    (nacimiento + ejecutable), no por el ejecutable a secas. Sin nacimiento legible, no está en la lista.
     """
     out = []
     try:
@@ -473,13 +477,29 @@ def _pids_for_exe(exe: str) -> list[int]:
     for name in entries:
         if not name.isdigit():
             continue
+        pid = int(name)
         try:
+            before = procsig.birth_of(pid) if births is not None else None
             # un dropper que se borra a sí mismo sigue vivo con exe "ruta (deleted)"
-            if os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)") == exe:
-                out.append(int(name))
+            if os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)") != exe:
+                continue
+            if births is not None:
+                if before is None or procsig.birth_of(pid) != before:
+                    continue  # no se pudo leer, o el número cambió de dueño a mitad de la lectura
+                births[pid] = before
+            out.append(pid)
         except OSError:
             continue  # murió entre listado y lectura, o sin permiso
     return out
+
+
+def _identity_of(exe: str, births: dict, pid: int) -> dict:
+    """Lo que se sabe de un proceso enumerado por ejecutable: el ejecutable y, si se leyó, su nacimiento."""
+    return {"exe": exe, **({"birth": births[pid]} if births.get(pid) is not None else {})}
+
+
+def _births_json(births: dict, pids) -> dict:
+    return {str(pid): births[pid] for pid in pids if births.get(pid) is not None}
 
 
 def _apply_revert(revert) -> str | None:
@@ -789,7 +809,8 @@ def _kill_and_quarantine(finding: dict) -> str:
     base = exe.rsplit("/", 1)[-1]
     if base in _PROTECTED_EXES or exe == sys.executable:
         return tr("critical process ({base}): never killed", base=base)
-    pids = [p for p in _pids_for_exe(exe) if p > 1 and p != os.getpid()]
+    births: dict = {}
+    pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid()]
     parts = []
     if exe.startswith(baseline._SYSTEM_DIRS):
         parts.append(tr("lives in a system directory: the file is not touched"))
@@ -800,7 +821,7 @@ def _kill_and_quarantine(finding: dict) -> str:
         parts.append(tr("file quarantined (recover it with: arx restore {q})",
                         q=os.path.basename(q)) if q
                      else tr("the file could not be quarantined"))
-    killed = sum(_signal(pid, signal.SIGKILL, exe=exe) for pid in pids)
+    killed = sum(_signal(pid, signal.SIGKILL, **_identity_of(exe, births, pid)) for pid in pids)
     parts.insert(0, tr("{killed} process(es) terminated", killed=killed) if pids else tr("no process left alive"))
     return " · ".join(parts)
 
@@ -2688,15 +2709,18 @@ def _extend_containment(blk: dict) -> int:
     if tool not in ("sigstop", "confine") or not isinstance(exe, str) or revert.get("pid_only") \
             or not _is_linux_root():
         return 0
-    pids = [p for p in _pids_for_exe(exe) if p > 1 and p != os.getpid()]
+    births: dict = {}
+    pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid()]
     new = []
     if tool == "sigstop":
         for pid in pids:
             if pid in (revert.get("pids") or []):
                 continue
-            if _signal(pid, signal.SIGSTOP, exe=exe):
+            if _signal(pid, signal.SIGSTOP, **_identity_of(exe, births, pid)):
                 new.append(pid)
         revert["pids"] = list(revert.get("pids") or []) + new
+        if _births_json(births, new):  # su SIGCONT, por nacimiento
+            revert["births"] = {**(revert.get("births") or {}), **_births_json(births, new)}
     else:
         for pid in pids:
             if _already_confined(pid, revert) or pid in (revert.get("stopped") or []):
@@ -2707,7 +2731,7 @@ def _extend_containment(blk: dict) -> int:
                 new.append(pid)
                 continue
             # no se pudo confinar: suspendido hasta que decidas, nunca libre y con red
-            if not _signal(pid, signal.SIGSTOP, exe=exe):
+            if not _signal(pid, signal.SIGSTOP, **_identity_of(exe, births, pid)):
                 continue
             revert["stopped"] = list(revert.get("stopped") or []) + [pid]
             new.append(pid)
@@ -2947,7 +2971,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         base = exe.rsplit("/", 1)[-1]
         if base in _PROTECTED_EXES:
             return tr("critical process ({base}): never suspended", base=base), None
-        pids = [p for p in _pids_for_exe(exe) if p > 1 and p != os.getpid()]
+        births: dict = {}
+        pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid()]
         if not pids:
             return tr("the process is no longer alive: nothing to suspend"), None
         fallback, confined_status = "", ""
@@ -2960,10 +2985,11 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
             # mover: medido en el kernel de GitHub, dentro de un contenedor), lo seguro es suspender.
             # Nunca queda libre y con red.
             fallback = tr(" (confinement is not possible on this host: suspended instead)")
-        stopped = sum(_signal(pid, signal.SIGSTOP, exe=exe) for pid in pids)
+        stopped = sum(_signal(pid, signal.SIGSTOP, **_identity_of(exe, births, pid)) for pid in pids)
         if not stopped:
             return tr("could not suspend (race or permissions)"), None
-        revert = {"tool": "sigstop", "exe": exe, "pids": pids}
+        revert = {"tool": "sigstop", "exe": exe, "pids": pids,
+                  **({"births": _births_json(births, pids)} if _births_json(births, pids) else {})}
         register_block(finding, revert)
         return ((f"{confined_status} · " if confined_status else "")
                 + tr("process suspended ({stopped} pid): automatic SIGCONT on expiry "

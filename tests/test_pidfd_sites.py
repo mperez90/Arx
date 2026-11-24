@@ -251,19 +251,74 @@ class TheTableOfProcesses(SiteCase):
         self.assertEqual(procs, [{"pid": 4001, "cmd": "bash -l", "birth": 4242}])
 
 
+def pids_with_births(table):
+    """Un `_pids_for_exe` que, además de los pids, deja los nacimientos que leyó al enumerar."""
+    def fake(exe, births=None):
+        if births is not None:
+            births.update({pid: b for pid, b in table.items() if b is not None})
+        return list(table)
+    return fake
+
+
+class TheEnumerationAnchorsTheBirth(SiteCase):
+    """Quien enumera por ejecutable (un intérprete: python, sh, nc, que otro proceso puede heredar) se queda con el nacimiento
+    leído EN LA MISMA pasada, para que el respaldo sin pidfd no señale a otro programa igual que ocupó el número."""
+
+    def fake_proc(self, procs, births_after=None):
+        names = [str(p) for p in procs]
+        reads = {}
+
+        def birth_of(pid):
+            reads[pid] = reads.get(pid, 0) + 1
+            if births_after and pid in births_after and reads[pid] > 1:
+                return births_after[pid]
+            return procs[pid][1] if pid in procs else None
+        return (mock.patch.object(self.r.os, "listdir", lambda p: names + ["self", "cpuinfo"]),
+                mock.patch.object(self.r.os, "readlink", lambda p: procs[int(p.split("/")[2])][0]),
+                mock.patch.object(procsig, "birth_of", birth_of))
+
+    def test_the_births_come_with_the_pids_of_the_same_pass(self):
+        procs = {4242: ("/usr/bin/python3 (deleted)", 11), 4343: ("/usr/bin/python3", 22), 5000: ("/usr/bin/sh", 33)}
+        births = {}
+        with self.fake_proc(procs)[0], self.fake_proc(procs)[1], self.fake_proc(procs)[2]:
+            self.assertEqual(self.r._pids_for_exe("/usr/bin/python3", births), [4242, 4343])
+        self.assertEqual(births, {4242: 11, 4343: 22})
+
+    def test_without_asking_for_the_births_the_answer_is_the_same_list_as_always(self):
+        procs = {4242: ("/usr/bin/python3", 11)}
+        with self.fake_proc(procs)[0], self.fake_proc(procs)[1], self.fake_proc(procs)[2]:
+            self.assertEqual(self.r._pids_for_exe("/usr/bin/python3"), [4242])
+
+    def test_a_process_that_changed_while_it_was_read_is_not_in_the_list(self):
+        """El nacimiento antes y después de leer su ejecutable no coincide: el número cambió de dueño a mitad."""
+        procs = {4242: ("/usr/bin/python3", 11), 4343: ("/usr/bin/python3", 22)}
+        births = {}
+        mocks = self.fake_proc(procs, births_after={4242: 99})
+        with mocks[0], mocks[1], mocks[2]:
+            self.assertEqual(self.r._pids_for_exe("/usr/bin/python3", births), [4343])
+        self.assertEqual(births, {4343: 22})
+
+    def test_a_process_whose_birth_cannot_be_read_is_not_in_the_list(self):
+        procs = {4242: ("/usr/bin/python3", None)}
+        births = {}
+        with self.fake_proc(procs)[0], self.fake_proc(procs)[1], self.fake_proc(procs)[2]:
+            self.assertEqual(self.r._pids_for_exe("/usr/bin/python3", births), [])
+
+
 class KillAndNewcomers(SiteCase):
 
     def test_killing_a_process_that_came_back_is_by_pidfd_and_its_executable(self):
-        with mock.patch.object(self.r, "_pids_for_exe", lambda exe: [7001, 7002]), \
+        with mock.patch.object(self.r, "_pids_for_exe", pids_with_births({7001: 11, 7002: 22})), \
                 mock.patch.object(self.r, "quarantine_file", lambda *a, **k: "/q/miner"):
             out = self.r._kill_and_quarantine({"target": {"exe": "/tmp/miner"}})
-        self.assertEqual(self.w.opened, [(7001, {"exe": "/tmp/miner"}), (7002, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.opened, [(7001, {"exe": "/tmp/miner", "birth": 11}),
+                                         (7002, {"exe": "/tmp/miner", "birth": 22})])
         self.assertEqual(self.w.sent, [(7001, signal.SIGKILL), (7002, signal.SIGKILL)])
         self.assertIn("2", out)
 
     def test_a_pid_that_is_no_longer_that_program_is_not_counted_as_killed(self):
         self.w.alive = {7002}
-        with mock.patch.object(self.r, "_pids_for_exe", lambda exe: [7001, 7002]), \
+        with mock.patch.object(self.r, "_pids_for_exe", pids_with_births({7001: 11, 7002: 22})), \
                 mock.patch.object(self.r, "quarantine_file", lambda *a, **k: "/q/miner"):
             out = self.r._kill_and_quarantine({"target": {"exe": "/tmp/miner"}})
         self.assertEqual(self.w.sent, [(7002, signal.SIGKILL)])
@@ -272,24 +327,25 @@ class KillAndNewcomers(SiteCase):
     def test_new_processes_of_a_contained_program_are_stopped_by_pidfd(self):
         blk = {"fp": "f", "detail": "d", "revert": {"tool": "sigstop", "exe": "/tmp/miner", "pids": [4242]}}
         with mock.patch.object(self.r, "_is_linux_root", lambda: True), \
-                mock.patch.object(self.r, "_pids_for_exe", lambda exe: [4242, 4343]), \
+                mock.patch.object(self.r, "_pids_for_exe", pids_with_births({4242: 41, 4343: 43})), \
                 mock.patch.object(self.r, "_load_blocks", lambda: [blk]), mock.patch.object(self.r, "_save_blocks", lambda b: None), \
                 mock.patch.object(self.r, "record", lambda e: None):
             self.assertEqual(self.r._extend_containment(blk), 1)
-        self.assertEqual(self.w.opened, [(4343, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.opened, [(4343, {"exe": "/tmp/miner", "birth": 43})])
         self.assertEqual(self.w.sent, [(4343, signal.SIGSTOP)])
+        self.assertEqual(blk["revert"]["births"], {"4343": 43})        # y su SIGCONT, por nacimiento
 
     def test_a_process_that_cannot_be_confined_is_held_by_pidfd_until_you_decide(self):
         blk = {"fp": "f", "detail": "d", "revert": {"tool": "confine", "exe": "/tmp/miner", "units": [], "scopes": [],
                                                     "stopped": []}}
         with mock.patch.object(self.r, "_is_linux_root", lambda: True), \
-                mock.patch.object(self.r, "_pids_for_exe", lambda exe: [4343]), \
+                mock.patch.object(self.r, "_pids_for_exe", pids_with_births({4343: 43})), \
                 mock.patch.object(self.r, "_already_confined", lambda pid, revert: False), \
                 mock.patch.object(self.r, "_confine_pid", lambda pid: None), \
                 mock.patch.object(self.r, "_load_blocks", lambda: [blk]), mock.patch.object(self.r, "_save_blocks", lambda b: None), \
                 mock.patch.object(self.r, "record", lambda e: None):
             self.assertEqual(self.r._extend_containment(blk), 1)
-        self.assertEqual(self.w.opened, [(4343, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.opened, [(4343, {"exe": "/tmp/miner", "birth": 43})])
         self.assertEqual(blk["revert"]["stopped"], [4343])
 
 
@@ -298,7 +354,7 @@ class SuspendByProgram(SiteCase):
     def common(self):
         for obj, name, value in ((self.r, "_is_linux_root", lambda: True),
                                  (self.r, "register_block", lambda *a, **k: None),
-                                 (self.r, "_pids_for_exe", lambda exe: [4242, 4343])):
+                                 (self.r, "_pids_for_exe", pids_with_births({4242: 41, 4343: 43}))):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -307,9 +363,11 @@ class SuspendByProgram(SiteCase):
         self.common()
         status, revert = self.r._execute_tier1({"kind": "processes", "sev": "high", "detail": "x",
                                                 "target": {"exe": "/tmp/miner"}})
-        self.assertEqual(self.w.opened, [(4242, {"exe": "/tmp/miner"}), (4343, {"exe": "/tmp/miner"})])
+        self.assertEqual(self.w.opened, [(4242, {"exe": "/tmp/miner", "birth": 41}),
+                                         (4343, {"exe": "/tmp/miner", "birth": 43})])
         self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP), (4343, signal.SIGSTOP)])
-        self.assertEqual(revert, {"tool": "sigstop", "exe": "/tmp/miner", "pids": [4242, 4343]})
+        self.assertEqual(revert, {"tool": "sigstop", "exe": "/tmp/miner", "pids": [4242, 4343],
+                                  "births": {"4242": 41, "4343": 43}})   # el SIGCONT del vencimiento, por nacimiento
 
     def test_a_program_whose_processes_were_replaced_meanwhile_is_not_suspended(self):
         self.common()
