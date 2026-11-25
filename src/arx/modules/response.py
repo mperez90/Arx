@@ -31,6 +31,7 @@ host destino. Fuera de eso se decide y se registra el plan, nunca se finge hecho
 """
 from __future__ import annotations
 
+import atexit
 import glob
 import hashlib
 import ipaddress
@@ -262,12 +263,54 @@ def _findings_path():
     return config.state_dir() / "findings.json"
 
 
+# Contar una vista más de un hallazgo que ya se conoce no cambia nada que alguien necesite al instante: el recuento y la hora se
+# acumulan aquí y se vuelcan a disco cada SEEN_FLUSH_S, o en cuanto algo cambia de verdad (un hallazgo nuevo, un estado
+# distinto, otro que guarda el estado), o al salir. Antes cada barrido reescribía el estado entero, con su fsync, por cada
+# hallazgo persistente que nadie acepta (M5.4). Quien lee desde este proceso (`load_findings`) ve la cuenta exacta; otro
+# proceso (la CLI) la ve con hasta SEEN_FLUSH_S de retraso. Si Arx muere de golpe se pierde, como mucho, ese minuto de cuenta.
+SEEN_FLUSH_S = 60.0
+_pending_seen: dict[str, dict] = {}   # fp → {"n": vistas sin volcar, "last": la hora de la última}
+_seen_flushed = [0.0]
+
+
+def _mono() -> float:
+    return time.monotonic()
+
+
+def _merge_pending(st: dict) -> dict:
+    """Lo pendiente sumado al estado que se acaba de leer; lo de hallazgos que ya no existen se descarta."""
+    for fp, p in list(_pending_seen.items()):
+        e = st.get(fp)
+        if isinstance(e, dict):
+            e["seen"] = int(e.get("seen", 0)) + p["n"]
+            e["last_seen"] = p["last"]
+    return st
+
+
 def load_findings() -> dict:
-    return config.read_json(_findings_path())
+    return _merge_pending(config.read_json(_findings_path())) if _pending_seen else config.read_json(_findings_path())
 
 
 def _save_findings(st: dict) -> None:
+    """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
     config.write_json(_findings_path(), st)
+    _pending_seen.clear()
+    _seen_flushed[0] = _mono()
+
+
+def flush_seen() -> None:
+    """Vuelca a disco las vistas que esperaban (no hace nada si no hay)."""
+    if not _pending_seen:
+        return
+    with config.locked():
+        st = config.read_json(_findings_path())
+        _merge_pending(st)
+        config.write_json(_findings_path(), st)
+        _pending_seen.clear()
+        _seen_flushed[0] = _mono()
+
+
+atexit.register(flush_seen)
 
 
 # ── intocables ───────────────────────────────────────────────────────────────
@@ -3125,7 +3168,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         "why": finding.get("why"),
     }
     with config.locked():
-        st = load_findings()
+        st = config.read_json(_findings_path())  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
         entry = st.get(fp)
         outcome["new"] = entry is None
         entry = entry or {"first_seen": _iso(now), "seen": 0, "kind": finding.get("kind"),
@@ -3191,7 +3234,16 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         changed = entry.get("status") != status
         entry["status"] = status
         st[fp] = entry
-        _save_findings(st)
+        if outcome["new"] or changed or _mono() - _seen_flushed[0] >= SEEN_FLUSH_S:
+            prior = _pending_seen.pop(fp, None)  # lo que este hallazgo llevaba sin volcar, a su cuenta (con la hora de ahora)
+            if prior:
+                entry["seen"] += prior["n"]
+            _merge_pending(st)                    # y lo de los demás
+            _save_findings(st)
+        else:  # un hallazgo conocido, con el mismo estado: una vista más, sin tocar el disco
+            p = _pending_seen.setdefault(fp, {"n": 0, "last": entry["last_seen"]})
+            p["n"] += 1
+            p["last"] = entry["last_seen"]
     if outcome["new"] or changed:  # registrar solo lo nuevo o lo que cambia, no cada barrido
         from arx.modules import explain  # M1: evidencia y acciones del incidente (campos opcionales)
         inc = {"kind": "incident", **outcome}

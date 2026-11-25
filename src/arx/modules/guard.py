@@ -19,7 +19,9 @@ con el análisis del motor si lo hubo. Nada se repite cada barrido.
 """
 from __future__ import annotations
 
+import copy
 import glob
+import hashlib
 import json
 import queue
 import os
@@ -708,6 +710,38 @@ def checked_verdicts(obj, asked: set[str]) -> list[dict]:
     return out
 
 
+# Un hallazgo persistente que nadie acepta (polkit, packagekit…) se enriquecía en cada barrido: leer el paquete, su firma, sus
+# sumas, el estado de apt (M5.4). Si su procedencia está PROBADA y nada de lo que la prueba depende ha cambiado, el resultado
+# de la vez anterior es el de ahora: el fichero (inodo, tamaño, mtime y ctime), la base de dpkg y de apt, y, para un puerto, los
+# sockets que escuchan. Lo no probado (sin paquete, alterado, con señales de daño) se mira siempre de nuevo: es lo que importa, y
+# depende de lo que corre ahora. Tampoco se recuerda una respuesta que no llegó (`postponed`).
+PREPARE_TTL_S = 300
+PREPARE_MAX = 256
+_prepared: dict[str, tuple[float, tuple, dict]] = {}  # huella del hallazgo → (cuándo, firma, resultado)
+
+
+def _prepare_signature(finding: dict) -> tuple | None:
+    kind, target = finding.get("kind"), finding.get("target") or {}
+    if kind in ("executables", "processes"):
+        exe = str(target.get("exe") or target.get("process") or "")
+        if not exe.startswith("/"):
+            return None
+        try:
+            st = os.stat(exe)
+        except OSError:
+            return None
+        return ("file", (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns), provenance._apt_generation())
+    if kind == "listen_ports" and target.get("port"):
+        return ("ports", recon._listen_signature(), provenance._apt_generation())
+    return None
+
+
+def _prepare_remember(key: str, signature: tuple, result: dict) -> None:
+    if key not in _prepared and len(_prepared) >= PREPARE_MAX:
+        _prepared.pop(next(iter(_prepared)))
+    _prepared[key] = (time.monotonic(), signature, copy.deepcopy(result))
+
+
 def _prepare(finding: dict, enrich: bool = True) -> dict:
     """Limpia lo que controla el atacante y añade el veredicto estático si aplica.
 
@@ -719,17 +753,27 @@ def _prepare(finding: dict, enrich: bool = True) -> dict:
     f["why"] = redact.printable(f.get("why", ""))
     if not enrich:  # muchos ficheros-trampa en un barrido: primero responder
         return f
+    key = signature = None
+    if signature := _prepare_signature(f):
+        key = hashlib.sha1(json.dumps(f, sort_keys=True, default=str).encode("utf-8", "surrogateescape")).hexdigest()
+        hit = _prepared.get(key)
+        if hit and hit[1] == signature and 0 <= time.monotonic() - hit[0] < PREPARE_TTL_S:
+            return copy.deepcopy(hit[2])
+        _prepared.pop(key, None)
     try:
         f = sandbox.enrich_finding(f)
     except Exception:  # el análisis es un extra: su fallo jamás frena la respuesta
         pass
     try:  # después del estático: sus señales cuentan para decidir entre suspender y confinar
-        return provenance.enrich(f)
+        out = provenance.enrich(f)
     except provenance.NoAnswer:  # dpkg/apt no contestaron: no es «sin paquete»; se decide en otro barrido
         f["postponed"] = True
         return f
     except Exception:  # sin prueba de procedencia, se contiene como siempre
         return f
+    if key and (out.get("provenance") or {}).get("verified") is True and not out.get("harm") and not out.get("postponed"):
+        _prepare_remember(key, signature, out)
+    return out
 
 
 POSTPONE_SWEEPS = 4  # ~2 min: más que una verificación o una descarga que ocupe la ranura de dpkg

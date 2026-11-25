@@ -18,6 +18,7 @@ import socket
 import struct
 import subprocess
 import threading
+import time
 
 NETLINK_NETFILTER = 12
 NFNL_SUBSYS_ULOG = 4
@@ -32,7 +33,14 @@ CHAIN = "dnslog"
 MAX_EVENTS = 4000
 
 _events: collections.deque = collections.deque(maxlen=MAX_EVENTS)
-_state = {"running": False, "rules": None}
+# Las reglas de la cadena se mantienen por INCREMENTOS (M5.4): un servicio de vida corta (el tick del piloto, sysstat) que entra
+# y sale cambiaba la firma, y cada cambio relistaba la tabla y recargaba todas las reglas (0,07 % de un núcleo). Ahora: la cadena
+# se comprueba una vez por vida de la tabla; un servicio que entra añade SU regla; uno que sale no recarga nada (su regla queda
+# muerta: el cgroup ya no existe); y cuando las muertas pasan de STALE_MAX (y han pasado COMPACT_MIN_S desde la última vez) se
+# reconstruye la cadena una vez. Una tabla nueva (`response.tracking_epoch`) lo reconstruye todo.
+STALE_MAX = 16
+COMPACT_MIN_S = 60.0
+_state = {"running": False, "rules": None, "installed": None, "epoch": None, "stale": 0, "compacted": 0.0}
 _LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
 _UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 _SECOND_LEVEL = {"co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "mil"}
@@ -183,8 +191,8 @@ def drain() -> list[tuple[str, str]]:
 
 
 # ── las reglas: una por servicio, con su prefijo ──────────────────────────────
-def rules_text(paths: list[str]) -> str:
-    lines = [f"flush chain inet arx {CHAIN}"]
+def rules_text(paths: list[str], flush: bool = True) -> str:
+    lines = [f"flush chain inet arx {CHAIN}"] if flush else []
     for path in paths:
         unit = path.rsplit("/", 1)[-1]
         lines.append(f'add rule inet arx {CHAIN} socket cgroupv2 level 2 "{path}" '
@@ -192,24 +200,79 @@ def rules_text(paths: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _epoch() -> int:
+    from arx.modules import response  # perezoso: response no importa este módulo, pero tampoco hace falta antes
+    return response.tracking_epoch()
+
+
+def _mono() -> float:
+    return time.monotonic()
+
+
+def _nft(*argv: str, text: str | None = None):
+    return subprocess.run(["nft", *argv], input=text, capture_output=True, text=True, timeout=15)
+
+
+def _ensure_chain() -> None:
+    """La cadena y el salto a ella, si faltan (se mira UNA vez por vida de la tabla)."""
+    listing = _nft("-t", "list", "table", "inet", "arx").stdout or ""
+    if f"chain {CHAIN} " not in listing:
+        _nft("add", "chain", "inet", "arx", CHAIN)
+    if f"jump {CHAIN}" not in listing:
+        _nft("add", "rule", "inet", "arx", "output", "meta", "l4proto", "udp", "th", "dport", "53", "jump", CHAIN)
+
+
+def _load(paths: list[str], flush: bool) -> list[str]:
+    """Carga las reglas de esos servicios; devuelve las que quedaron cargadas. Si el lote falla (un servicio que se paró entre
+    medias), regla a regla, sin él."""
+    r = _nft("-f", "-", text=rules_text(paths, flush=flush))
+    if r.returncode == 0:
+        return list(paths)
+    if flush:
+        _nft("flush", "chain", "inet", "arx", CHAIN)
+    done = []
+    for path in paths:
+        if _nft("-f", "-", text=rules_text([path], flush=False)).returncode == 0:
+            done.append(path)
+    return done
+
+
 def sync(paths: list[str], signature) -> None:
-    """Reconstruye la cadena si cambiaron los servicios o sus cgroups (un reinicio cambia el cgroup)."""
-    if signature == _state["rules"]:
-        return
+    """Pone la cadena al día con los servicios (y sus cgroups) de `signature`: de forma incremental si puede."""
     try:
-        listing = subprocess.run(["nft", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                                 timeout=15).stdout or ""
-        if f"chain {CHAIN} " not in listing:
-            subprocess.run(["nft", "add", "chain", "inet", "arx", CHAIN], capture_output=True, timeout=15)
-        if f"jump {CHAIN}" not in listing:
-            subprocess.run(["nft", "add", "rule", "inet", "arx", "output", "meta", "l4proto", "udp", "th", "dport",
-                            "53", "jump", CHAIN], capture_output=True, timeout=15)
-        r = subprocess.run(["nft", "-f", "-"], input=rules_text(paths), capture_output=True, text=True, timeout=15)
-        if r.returncode != 0:  # un servicio que se paró entre medias: regla a regla, sin él
-            subprocess.run(["nft", "flush", "chain", "inet", "arx", CHAIN], capture_output=True, timeout=15)
-            for path in paths:
-                subprocess.run(["nft", "-f", "-"], input=rules_text([path]).split("\n", 1)[1], capture_output=True,
-                               text=True, timeout=15)
+        epoch = _epoch()
+        if signature == _state["rules"] and epoch == _state["epoch"]:
+            return
+        current = {path: ident for path, ident in signature}
+        now = _mono()
+        installed = _state["installed"]
+        if installed is None or epoch != _state["epoch"]:  # la primera vez, o la tabla es otra: todo
+            _build(paths, current, epoch, ensure=True, now=now)
+            _state["rules"] = signature
+            return
+        gone = [p for p in installed if p not in current]
+        added = [p for p in paths if installed.get(p, object()) != current.get(p)]
+        replaced = sum(1 for p in added if p in installed)
+        stale = _state["stale"] + len(gone) + replaced
+        if stale > STALE_MAX and now - _state["compacted"] >= COMPACT_MIN_S:
+            _build(paths, current, epoch, ensure=False, now=now)
+            _state["rules"] = signature
+            return
+        for p in gone:
+            installed.pop(p)  # su regla queda muerta en la cadena: no se recarga nada por que un servicio salga
+        _state["stale"] = stale
+        loaded = _load(added, flush=False) if added else []
+        for p in loaded:
+            installed[p] = current[p]
+        if len(loaded) == len(added):
+            _state["rules"] = signature
+        # si alguna no cargó (se paró antes de tiempo), la firma no se da por vista: se reintenta en el barrido siguiente
     except Exception:  # sin la cadena no hay DNS por servicio, pero el barrido sigue
         return
-    _state["rules"] = signature
+
+
+def _build(paths: list[str], current: dict, epoch: int, ensure: bool, now: float) -> None:
+    if ensure:
+        _ensure_chain()
+    loaded = _load(paths, flush=True)
+    _state.update(installed={p: current[p] for p in loaded}, epoch=epoch, stale=0, compacted=now)

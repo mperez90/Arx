@@ -25,7 +25,7 @@ import subprocess
 import time
 
 from arx.i18n import tr
-from arx.modules import maintenance, pkgdb
+from arx.modules import maintenance, pkgdb, sweepcache
 
 DPKG_INFO = "/var/lib/dpkg/info"
 # Lo que depende de apt (origen firmado) se guarda mientras no cambie el estado de apt (`_apt_generation`): con solo
@@ -62,6 +62,12 @@ _cache: dict = {}
 
 
 def _apt_generation() -> str | None:
+    """La identidad del estado de apt, leída una vez por barrido (cada `_cached` de cada hallazgo la pedía de nuevo: unos
+    cuantos `stat` y un `listdir` por llamada, M5.4); fuera de un barrido, siempre. None si no se puede asegurar."""
+    return sweepcache.memo(("apt", "generation"), _apt_generation_now)
+
+
+def _apt_generation_now() -> str | None:
     """Identidad del estado del que depende la respuesta de apt: la base de dpkg, las listas descargadas (`apt update`
     las reemplaza) y cada fichero de fuentes, preferencias y claves (editar uno en su sitio no cambia su directorio).
     None si no se puede asegurar: entonces no se reutiliza nada."""
