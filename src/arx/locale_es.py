@@ -214,6 +214,12 @@ ES = {
         "  vigilancia de procesos: {mode}",
     "in the kernel, in real time":
         "en el kernel, en tiempo real",
+    "  SSH log: {mode}":
+        "  registro de SSH: {mode}",
+    "followed live (journal)":
+        "seguido en vivo (journal)",
+    "read each sweep":
+        "leído en cada barrido",
     "  configuration changes: {mode}":
         "  cambios de configuración: {mode}",
     "at once (inotify, {n} directories)":

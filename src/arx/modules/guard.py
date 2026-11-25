@@ -1267,6 +1267,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  DNS watch: {mode}", mode=tr("on") if dnswatch.start() else tr("not available here")))
         print(tr("  sensitive files: {mode}", mode=tr(filewatch.status()["mode"])))
         _events[0] = _quietly(lambda: events.start(_wakeup), None)
+        following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
+        print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         ev = events.status(_events[0])
         print(tr("  configuration changes: {mode}", mode=tr("at once (inotify, {n} directories)", n=ev["watches"])
                  if ev["healthy"] else tr("each sweep (no event watch here)")))

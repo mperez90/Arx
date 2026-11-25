@@ -907,7 +907,110 @@ def _sshd_entries(out: str) -> list[str]:
     return lines
 
 
-def _journal_sshd_lines() -> list[str] | None:
+# ── M5.4b: un solo `journalctl -f` en vez de uno por barrido ──────────────────
+# Cada barrido lanzaba un `journalctl --cursor-file` (u24 0,023 %, d13 0,038 % de un núcleo). En el daemon, un seguidor
+# persistente deja lo nuevo en una cola; el barrido la vacía y solo entonces avanza el cursor, así que una caída no pierde
+# nada (como mucho relee lo que no se llegó a consumir). Si el seguidor falta o muere, se vuelve a la lectura por barrido.
+FOLLOW_MAX_LINES = 20000  # tope de la cola; lo que no cabe se cuenta y el barrido sigue por el cursor
+FOLLOW_RESTART_S = 30.0
+_follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started": 0.0, "lock": None, "on": False}
+
+
+def _follow_cmd(cursor_text: str | None) -> list[str]:
+    start = [f"--after-cursor={cursor_text}"] if cursor_text else ["-n", "0"]
+    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *start, *_SSHD_COMM]
+
+
+def _follow_reader(proc) -> None:
+    for line in proc.stdout:
+        if not line.strip():
+            continue
+        with _follow["lock"]:
+            if len(_follow["lines"]) < FOLLOW_MAX_LINES:
+                _follow["lines"].append(line)
+            else:
+                _follow["lost"] += 1
+
+
+def follow_start() -> bool:
+    """Arranca (o rearranca) el seguidor. Solo el daemon lo llama; `--once` y la CLI siguen leyendo por barrido."""
+    import threading
+    if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+        return False
+    if _follow["lock"] is None:
+        _follow["lock"] = threading.Lock()
+    cursor = config.state_dir() / "journal-sshd.cursor"
+    fresh = config.state_dir() / "journal-sshd.fresh"
+    if not cursor.exists() and not fresh.exists():
+        if _journal_sshd_lines(follow=False) is None:  # el primer arranque fija el cursor al final, como siempre
+            return False
+    try:
+        text = cursor.read_text(encoding="utf-8").strip() if cursor.exists() else None
+    except OSError:
+        text = None
+    try:
+        proc = subprocess.Popen(_follow_cmd(text or None), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, errors="replace", bufsize=1)
+    except OSError:
+        return False
+    _follow.update(proc=proc, started=time.monotonic(), on=True)
+    threading.Thread(target=_follow_reader, args=(proc,), name="arx-journal", daemon=True).start()
+    return True
+
+
+def follow_stop() -> None:
+    proc, _follow["on"] = _follow.get("proc"), False
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    _follow["proc"] = None
+
+
+def follow_status() -> dict:
+    proc = _follow.get("proc")
+    return {"on": bool(_follow["on"]), "alive": proc is not None and proc.poll() is None, "lost": _follow["lost"],
+            "queued": len(_follow["lines"])}
+
+
+def _follow_drain() -> list[str] | None:
+    """Lo que el seguidor juntó, ya filtrado como siempre; None si no hay seguidor sano (se lee por barrido)."""
+    if not _follow["on"]:
+        return None
+    proc = _follow.get("proc")
+    if proc is None or proc.poll() is not None:  # murió: se rearranca desde el cursor, y este barrido lee como antes
+        if time.monotonic() - _follow["started"] >= FOLLOW_RESTART_S:
+            follow_start()
+        return None
+    with _follow["lock"]:
+        lines, _follow["lines"] = _follow["lines"], []
+        lost, _follow["lost"] = _follow["lost"], 0
+    if lost:  # la cola se llenó: lo perdido está en el journal, desde el cursor; se relee por barrido una vez
+        follow_stop()
+        _follow["on"] = True
+        return None
+    last = None
+    for line in reversed(lines):
+        try:
+            last = json.loads(line).get("__CURSOR")
+        except ValueError:
+            continue
+        if last:
+            break
+    if last:  # el cursor avanza solo con lo consumido: una caída no pierde nada
+        cursor = config.state_dir() / "journal-sshd.cursor"
+        tmp = cursor.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(last)
+        os.replace(tmp, cursor)
+        (config.state_dir() / "journal-sshd.fresh").unlink(missing_ok=True)
+    return _sshd_entries("".join(lines))
+
+
+def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     """Líneas nuevas de sshd según journald, o None si aquí no se puede.
 
     Mejor que el fichero: un `logger` de cualquier usuario no las falsifica, y en Debian 12 o una instalación mínima
@@ -918,6 +1021,8 @@ def _journal_sshd_lines() -> list[str] | None:
     """
     if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
         return None
+    if follow and (got := _follow_drain()) is not None:
+        return got
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
     match = _SSHD_COMM
     cursor = config.state_dir() / "journal-sshd.cursor"
