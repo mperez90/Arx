@@ -136,8 +136,12 @@ class StructureByGeneration(unittest.TestCase):
         self._sweeps([None, None, None])
         self.assertEqual(self.listings, 3)
 
-    def test_at_most_five_minutes(self):
+    def test_the_same_generation_is_not_listed_again_for_an_hour_at_most(self):
         self._sweeps([7, 7, 7], clock=[1000.0, 1200.0, 1301.0])
+        self.assertEqual(self.listings, 1)     # cinco minutos no bastan para volver a listar (M5.5)
+        self.listings = 0
+        response._struct_cache.update(gen=None, at=0.0, text=None)
+        self._sweeps([7, 7, 7], clock=[1000.0, 1200.0, 1000.0 + response.STRUCTURE_GEN_MAX_S + 1])
         self.assertEqual(self.listings, 2)
 
     def test_outside_a_sweep_always_lists(self):

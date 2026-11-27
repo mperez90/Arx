@@ -484,6 +484,15 @@ def _starting_unit(exe: str) -> str | None:
     return None
 
 
+# Un «no» de la maduración (se avisa, no se adopta) es lo estable y lo que se repite en cada barrido mientras nadie acepta el
+# hallazgo: se recuerda MATURE_NO_TTL_S, y no se vuelve a preguntar a systemd por la unidad de cada ejecutable (en Lima, rc1:
+# ~1,3 `systemctl show` por barrido, M5.5). Solo el «no»: a lo sumo retrasa una adopción, y nunca esconde un aviso. Clave: el
+# hallazgo y las comprobaciones que decidieron (quien inyecta las suyas no hereda lo recordado por las de siempre).
+MATURE_NO_TTL_S = 300
+MATURE_NO_MAX = 256
+_mature_no: dict[tuple, float] = {}
+
+
 def maturation_decision(finding: dict, base: dict, strict=None, unit_ok=None, starting_unit=None, now=None) -> str:
     """«ok» (adoptar) | «pending» (retener) | «no» (alertar). SOLO servicios/ejecutables NUEVOS cuya UNIDAD es de
     un paquete firmado/intacto/de confianza y NO transitoria, y (ejecutables) cuyo binario cumple lo mismo. Nada
@@ -496,6 +505,22 @@ def maturation_decision(finding: dict, base: dict, strict=None, unit_ok=None, st
         return "no"
     if not baseline.in_maturation(base, now):
         return "no"
+    key = (kind, str(finding.get("item") or (finding.get("target") or {}).get("exe") or ""),
+           id(strict), id(unit_ok), id(starting_unit))
+    at = _mature_no.get(key)
+    if at is not None and 0 <= time.monotonic() - at < MATURE_NO_TTL_S:
+        return "no"
+    decision = _maturation_decide(finding, kind, strict, unit_ok, starting_unit)
+    if decision == "no":
+        if key not in _mature_no and len(_mature_no) >= MATURE_NO_MAX:
+            _mature_no.pop(next(iter(_mature_no)))
+        _mature_no[key] = time.monotonic()
+    else:
+        _mature_no.pop(key, None)
+    return decision
+
+
+def _maturation_decide(finding: dict, kind: str, strict, unit_ok, starting_unit) -> str:
     if kind == "services":
         return unit_ok(str(finding.get("item") or ""))  # la unidad del paquete vale por su ExecStart
     exe = finding.get("item") or (finding.get("target") or {}).get("exe")

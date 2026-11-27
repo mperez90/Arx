@@ -1819,6 +1819,9 @@ def _nft_available() -> bool:
 
 
 STRUCTURE_EVERY_S = 300  # la estructura de la tabla (sets, cadenas, reglas) se comprueba entera cada tanto
+# …pero listarla (`nft -t list table`: 62–154 ms de CPU) solo hace falta si cambió: toda transacción de nf_tables sube la
+# generación, así que con la misma generación lo listado vale. Una hora como cinturón y tirantes, no cinco minutos (M5.5).
+STRUCTURE_GEN_MAX_S = 3600
 _tracking = {"ok_until": 0.0, "epoch": 0}
 
 
@@ -2031,7 +2034,7 @@ def _table_listing() -> str | None:
         if not sweepcache.in_sweep():
             return read()
         gen, now, c = _ruleset_generation(), time.monotonic(), _struct_cache
-        if gen is not None and c["text"] and c["gen"] == gen and now - c["at"] < STRUCTURE_EVERY_S:
+        if gen is not None and c["text"] and c["gen"] == gen and now - c["at"] < STRUCTURE_GEN_MAX_S:
             return c["text"]
         text = read()
         c.update(gen=gen if text else None, at=now, text=text if gen is not None else None)
