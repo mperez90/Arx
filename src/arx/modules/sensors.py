@@ -25,7 +25,7 @@ from pathlib import Path
 
 from arx import config, redact
 from arx.i18n import tr
-from arx.modules import recon
+from arx.modules import nftnl, recon
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -1118,18 +1118,28 @@ def _scan_from_nft() -> dict[str, set[int]] | None:
     que cierran rápido. La ventana la mantiene el propio set (timeout 10m).
     Devuelve None si nftables no está disponible (el llamador degrada a procfs).
     """
-    if not shutil.which("nft"):
-        return None
     hits: dict[str, set[int]] = {}
     found = False
     for setname in ("scan4", "scan6"):
+        raw = nftnl.set_elements(setname)  # por netlink: ni un proceso `nft` por cada lectura
+        if raw is nftnl.ABSENT:
+            continue  # la tabla aún no existe (primeros barridos): no es un error
+        if raw is not None:
+            found = True
+            for e in raw:
+                k = nftnl.scan_key(e["key"], setname.endswith("6"))
+                if k:
+                    hits.setdefault(k[0], set()).add(k[1])
+            continue
+        if not shutil.which("nft"):  # el kernel no contesta y no hay con qué preguntarle
+            continue
         try:
             r = subprocess.run(["nft", "list", "set", "inet", "arx", setname],
                                capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             continue
         if r.returncode != 0:
-            continue  # la tabla aún no existe (primeros barridos): no es un error
+            continue
         found = True
         for m in re.finditer(r"([0-9a-fA-F.:]+)\s*\.\s*(\d+)", r.stdout):
             hits.setdefault(m.group(1), set()).add(int(m.group(2)))

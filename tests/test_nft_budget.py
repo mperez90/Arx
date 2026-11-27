@@ -163,6 +163,7 @@ class _Sweeps(unittest.TestCase):
                 (profile, "_dns_events", lambda *a, **k: []), (profile, "_library_events", lambda *a, **k: []),
                 (profile, "_read_events", lambda *a, **k: []), (profile, "_doc_review_later", lambda *a: None),
                 (response, "_table_by_netlink", lambda: None),  # estos tests cuentan las órdenes de `nft`: sin netlink real
+                (__import__("arx.modules.nftnl", fromlist=["x"]), "set_elements", lambda *a, **k: self.netlink(*a, **k)),
                 (profile, "_cgroup_exists", lambda path: True),
                 (profile, "_cgroup_id", lambda path: self.cgroup_ids.get(path)),
                 (profile, "_pin", lambda path, s: self.pinned.append(path) or True),
@@ -176,6 +177,10 @@ class _Sweeps(unittest.TestCase):
         self.addCleanup(sweepcache.end_sweep)
 
     CFG = {"profile_observe_days": 10, "profile_jitter_days": 0}
+
+    def netlink(self, name, table="arx", family=1):
+        """El kernel por netlink: en estos bancos no contesta (se cuentan los procesos `nft`); `NetlinkBudgetTests` lo hace hablar."""
+        return None
 
     def sweep(self, t: float):
         """Un barrido de guard: empieza la caché, comprueba la tabla, perfil, y cierra la parte de lectura."""
@@ -294,6 +299,118 @@ class IdleBudgetTests(_Sweeps):
             self.sweep(i * STEP)
         self.assertLessEqual(self.fake.reads("ok4"), 5)
         self.assertEqual(self.fake.sets["ok4"], [])  # y se limpió
+
+
+class NetlinkBudgetTests(_Sweeps):
+    """M5.5: los sets dinámicos (`denied`, `novel`, `seen`, `scan`, `watched`) se leen por netlink: ni un `nft` por cada lectura.
+    El kernel simulado contesta desde el mismo estado que `FakeNft` guarda para el texto de `nft list set`."""
+
+    def setUp(self):
+        super().setUp()
+        self.ids = {f"system.slice/{n}.service": 1000 + i for i, n in enumerate(SVC)}
+        patch = mock.patch.object(self.p, "_live_cgroups", lambda: {i: p for p, i in self.ids.items()})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def netlink(self, name, table="arx", family=1):
+        import struct
+
+        import test_nftnl as nl
+        if not self.fake.table or self.fake.fail_lists:
+            return None if self.fake.fail_lists else __import__("arx.modules.nftnl", fromlist=["x"]).ABSENT
+        elems = []
+        if name in ("watched2", "watched_obs"):
+            members = self.fake.watched if name == "watched2" else self.fake.watched_obs
+            keys = [struct.pack("=Q", int(p) if p.isdigit() else self.ids.get(p, 0)) for p in sorted(members)]
+        elif name.startswith(("scan4", "scan6")):
+            return []
+        else:
+            keys = []
+            for text in self.fake.sets.get(name, []):
+                m = self.p._ELEMENT_RE.search(text)
+                if m:
+                    cg = m.group(1) or m.group(2)
+                    keys.append(nl.egress(self.ids.get(cg, int(cg) if cg.isdigit() else 0),
+                                          6 if m.group(3) == "tcp" else 17, m.group(4), int(m.group(5)),
+                                          v6=":" in m.group(4)))
+        for key in keys:
+            elems.append({"key": key, "key_end": None, "timeout_ms": None, "expires_ms": 1})
+        late = self.fake.after_list.pop(name, [])  # la carrera: llega entre la lectura y lo siguiente
+        self.fake.sets.setdefault(name, []).extend(late)
+        return elems
+
+    def test_an_idle_host_costs_less_than_one_process_per_sweep(self):
+        self.sweep(0)
+        installed = self.fake.processes()
+        for i in range(1, 40):
+            self.sweep(i * STEP)
+        per_sweep = (self.fake.processes() - installed) / 39
+        self.assertLess(per_sweep, 1.5, self.fake.calls[installed:installed + 12])   # antes ≤ 3,0
+
+    def test_no_dynamic_set_is_ever_listed_with_nft(self):
+        for i in range(40):
+            self.sweep(i * STEP)
+        for name in ("seen4", "seen6", "denied4", "denied6", "novel4", "novel6", "watched2", "watched_obs", "seen_ports"):
+            self.assertEqual(self.fake.reads(name), 0, name)
+
+    def test_what_the_kernel_noted_is_still_learned_and_still_removed(self):
+        self.sweep(0)
+        self.fake.sets["seen4"].append(self.elem("app", "93.184.216.34", 443))
+        for i in range(1, 2 + self.p.SEEN_EVERY_S // STEP):
+            self.sweep(i * STEP)
+        self.assertEqual(self.fake.reads("seen4"), 0)
+        self.assertIn("93.184.216.0/24", str(self.subject("app").get("dest")))
+        self.assertEqual(self.fake.sets["seen4"], [])             # y se quitó del kernel (eso sigue siendo un `nft delete`)
+        self.assertGreater(self.fake.count("nft", "delete", "element", "inet", "arx", "seen4"), 0)
+
+    def test_a_flush_of_the_table_still_loads_every_pinned_service_again(self):
+        self.enforce = True
+        self.sweep(0)
+        st = self.p.load()
+        for name in SVC:
+            st["subjects"][f"system.slice/{name}.service"].update(status="watching", enforced=True, mode="fixed", dest={},
+                                                                   watching_since="2026-11-01T00:00:00+00:00")
+        self.p._save(st)
+        self.fake.watched = {f"system.slice/{n}.service" for n in SVC}
+        self.fake.calls.clear()
+        self.sweep(STEP)
+        self.assertEqual([c for c in self.fake.calls if c[1:2] == ["-f"]], [])     # todos ya cargados: nada se recarga
+        self.fake.watched.discard("system.slice/db.service")
+        for i in range(2, 14):
+            self.sweep(i * STEP)
+        self.assertIn("system.slice/db.service", self.fake.watched)
+
+    def test_a_cut_is_reported_in_the_very_sweep_where_the_kernel_has_it(self):
+        self.enforce = True
+        self.sweep(0)
+        st = self.p.load()
+        for name in SVC:
+            st["subjects"][f"system.slice/{name}.service"].update(status="watching", enforced=True, mode="fixed", dest={},
+                                                                   watching_since="2026-11-01T00:00:00+00:00")
+        self.p._save(st)
+        self.fake.watched = {f"system.slice/{n}.service" for n in SVC}
+        self.sweep(STEP)
+        self.fake.sets["denied4"].append(self.elem("app", "203.0.113.50", 4444))
+        found = self.sweep(2 * STEP)
+        self.assertTrue(any("203.0.113.50" in str(f.get("detail")) for f in found), found)
+        self.assertEqual(self.fake.reads("denied4"), 0)
+
+    def test_the_scan_trail_is_read_every_sweep_without_a_process(self):
+        from arx.modules import sensors
+        with mock.patch.object(sensors.subprocess, "run", self.fake.run):
+            for i in range(10):
+                self.sc.begin_sweep()
+                sensors._scan_from_nft()
+                self.sc.end_sweep()
+        self.assertEqual(self.fake.reads("scan4"), 0)
+
+    def test_an_unreadable_kernel_falls_back_to_nft_with_the_same_budget_as_before(self):
+        self.netlink = lambda *a, **k: None
+        self.sweep(0)
+        installed = self.fake.processes()
+        for i in range(1, 40):
+            self.sweep(i * STEP)
+        self.assertLessEqual((self.fake.processes() - installed) / 39, 3.0)
 
 
 class EnforceBudgetTests(_Sweeps):

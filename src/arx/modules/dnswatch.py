@@ -215,7 +215,8 @@ def _nft(*argv: str, text: str | None = None):
 
 def _ensure_chain() -> None:
     """La cadena y el salto a ella, si faltan (se mira UNA vez por vida de la tabla)."""
-    listing = _nft("-t", "list", "table", "inet", "arx").stdout or ""
+    from arx.modules import response  # la estructura de la tabla, por generación si ya se leyó en este barrido
+    listing = response._table_listing() or ""
     if f"chain {CHAIN} " not in listing:
         _nft("add", "chain", "inet", "arx", CHAIN)
     if f"jump {CHAIN}" not in listing:

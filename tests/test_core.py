@@ -9500,7 +9500,8 @@ class ProfileSetMigrationTests(unittest.TestCase):
         for level in ("0", "2"):
             self.cmds.clear()
             listing = self.LISTING.replace("cgroupv2 level 0", f"cgroupv2 level {level}")
-            with mock.patch.object(self.p, "_nft_out", lambda *a: listing):
+            from arx.modules import response
+            with mock.patch.object(response, "_table_listing", lambda: listing):
                 self.assertTrue(self.p.setup())
                 self.assertTrue(self.p.setup())
             self.assertFalse([c for c in self.cmds if c[0] == "delete"], level)

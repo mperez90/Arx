@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import pkgdb, sweepcache
+from arx.modules import nftnl, pkgdb, sweepcache
 from arx.modules.maintenance import NoAnswer
 
 OBSERVE_DAYS = 40
@@ -227,7 +227,9 @@ def _setup_structure(response) -> bool:
         return False
     # -t: sin elementos. La estructura no los necesita, y con ellos listar la tabla costaba 2,3 s de CPU en un VPS
     # con 280 destinos aprendidos (nft resuelve cada cgroup recorriendo /sys/fs/cgroup; piloto A)
-    listing = _nft_out("-t", "list", "table", "inet", "arx")
+    # la misma lectura que acaba de hacer `_nft_setup` si la generación de nf_tables no ha cambiado (154 ms de CPU en u24: la
+    # estructura se listaba dos veces por comprobación)
+    listing = response._table_listing() or ""
     output = response._nft_chain(listing, "output")
     cmds = []
     for fam, addr in (("4", "ip"), ("6", "ip6")):
@@ -341,8 +343,55 @@ def _replace_seen_rules(migrate: list) -> bool:
     return ok
 
 
+# Los sets dinámicos se leen POR NETLINK (`nftnl`): ni un proceso `nft` (4–12 ms de CPU cada uno, y más en el servicio) ni la
+# resolución de la ruta de cada cgroup. El id de un cgroup v2 es el inodo de su directorio en cgroupfs: con el mapa de los que
+# existen ahora (`_live_cgroups`) cada elemento sale como lo escribía `nft` (la ruta si existe, el número si no). Si el kernel
+# no contesta como se espera se vuelve a `nft list set`, con el mismo resultado. `ok4/6` (intervalos con claves concatenadas)
+# siguen por `nft`: su representación cambia entre kernels.
+CGROUP_ROOT = "/sys/fs/cgroup"
+_NL_EGRESS = re.compile(r"^(?:seen|denied|novel)[46]$")
+
+
+def _live_cgroups() -> dict[int, str]:
+    """{id: «slice/unidad»} de los cgroups de nivel 2 que existen ahora, de una pasada por cgroupfs (una vez por barrido)."""
+    def read() -> dict[int, str]:
+        out: dict[int, str] = {}
+        try:
+            with os.scandir(CGROUP_ROOT) as tops:
+                for top in tops:
+                    if not top.is_dir(follow_symlinks=False):
+                        continue
+                    try:
+                        with os.scandir(top.path) as inner:
+                            for e in inner:
+                                if e.is_dir(follow_symlinks=False):
+                                    out[e.stat(follow_symlinks=False).st_ino] = f"{top.name}/{e.name}"
+                    except OSError:
+                        continue  # el slice desapareció entre medias
+        except OSError:
+            pass
+        return out
+    return sweepcache.memo(("cgroup", "names"), read) or {}
+
+
+def _nl_elements(set_name: str):
+    """Los elementos de un set por netlink: una lista, `nftnl.ABSENT` si no existe, None si el kernel no contesta como se
+    espera (quien llama usa `nft`). Una vez por barrido; lo escrito en la tabla (`_nft`) lo invalida."""
+    return sweepcache.memo(("nft", "netlink", set_name), lambda: nftnl.set_elements(set_name))
+
+
+def _cg_name(cg_id: int, names: dict[int, str]) -> str:
+    return names.get(cg_id) or str(cg_id)
+
+
 def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
     """(cgroup, protocolo, destino, puerto). El cgroup sale como número si ya no existe."""
+    if _NL_EGRESS.match(set_name):
+        raw = _nl_elements(set_name)
+        if raw is not None:
+            names = _live_cgroups()
+            keys = (nftnl.egress_key(e["key"], set_name.endswith("6")) for e in ([] if raw is nftnl.ABSENT else raw))
+            return [(_cg_name(k[0], names), k[1], k[2], k[3]) for k in keys if k]
     out = []
     for m in _ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name)):
         out.append((m.group(1) or m.group(2), m.group(3), m.group(4), int(m.group(5))))
@@ -351,8 +400,22 @@ def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
 
 def _elements_ports(set_name: str) -> list[tuple[str, str, int]]:
     """(cgroup, protocolo, puerto) de un `seenp`. El cgroup sale como número si ya no existe."""
+    raw = _nl_elements(set_name)
+    if raw is not None:
+        names = _live_cgroups()
+        keys = (nftnl.port_key(e["key"]) for e in ([] if raw is nftnl.ABSENT else raw))
+        return [(_cg_name(k[0], names), k[1], k[2]) for k in keys if k]
     return [(m.group(1) or m.group(2), m.group(3), int(m.group(4)))
             for m in _PORT_ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name))]
+
+
+def _cgroup_set(set_name: str) -> list[int] | None:
+    """Los ids de los cgroups de un set `typeof socket cgroupv2`; None si no se pudo leer por netlink (se usa `nft`)."""
+    raw = _nl_elements(set_name)
+    if raw is None:
+        return None
+    ids = (nftnl.cgroup_key(e["key"]) for e in ([] if raw is nftnl.ABSENT else raw))
+    return [i for i in ids if i is not None]
 
 
 def _observe_pin(items: list) -> None:
@@ -417,6 +480,12 @@ def _novel_findings(subjects: dict) -> list[dict]:
 
 def _watched_members() -> set[str] | None:
     """Los cgroups cargados en `watched2`, de una lectura. None si no se pudo leer (no se recarga nada a ciegas)."""
+    raw = _nl_elements("watched2")
+    if raw is nftnl.ABSENT:
+        return None  # el set no existe (aún): como cuando `nft list set` fallaba
+    if raw is not None:
+        names = _live_cgroups()
+        return {names[i] for i in (nftnl.cgroup_key(e["key"]) for e in raw) if i in names}  # los muertos no tienen ruta
     listing = _nft_out("list", "set", "inet", "arx", "watched2")
     return set(re.findall(r'"([^"]+)"', listing)) if listing else None
 
@@ -1717,6 +1786,12 @@ def _cleanup_dead() -> None:
             if cg.isdigit():
                 _nft("delete", "element", "inet", "arx", name, f"{{ {cg} . {proto} . {net} . {port} }}")
     for name in ("watched2", "watched_obs", "seen_ports"):
+        ids = _cgroup_set(name)
+        if ids is not None:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
+            live = _live_cgroups()
+            for dead in [i for i in ids if i not in live]:
+                _nft("delete", "element", "inet", "arx", name, f"{{ {dead} }}")
+            continue
         # Solo dentro de `elements = { … }`: en un set vacío, la cifra de «typeof socket cgroupv2 level 0» no es un
         # cgroup muerto, y borrar «{ 0 }» fallaba en cada barrido y obligaba a releer la tabla (rc9, piloto A).
         block = re.search(r"elements\s*=\s*\{([^}]*)\}", _nft_out("list", "set", "inet", "arx", name))
