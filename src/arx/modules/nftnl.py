@@ -144,7 +144,10 @@ def set_elements(set_name: str, table: str = "arx", family: int = NFPROTO_INET):
                 sock.send(request(set_name, table, family, seq=attempt + 1))
                 state = "more"
                 while state == "more":
-                    got, state = parse(sock.recv(RECV_BYTES))
+                    data = sock.recv(RECV_BYTES)
+                    if not data:  # netlink no entrega datagramas vacíos; si pasara, sin esto el bucle no avanzaría (RV de Q)
+                        return None
+                    got, state = parse(data)
                     elements += got
                     if len(elements) > MAX_ELEMENTS:
                         return None

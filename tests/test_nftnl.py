@@ -165,6 +165,11 @@ class TheReply(unittest.TestCase):
             with kernel([error(code)]):
                 self.assertIsNone(nftnl.set_elements("seen4"), code)
 
+    def test_an_empty_read_means_use_nft_not_a_spin(self):
+        # RV de Q: netlink no entrega datagramas vacíos, pero si recv devolviera b"", el bucle no avanzaría
+        with kernel([b""]):
+            self.assertIsNone(nftnl.set_elements("seen4"))
+
     def test_an_ack_with_no_error_ends_the_dump(self):
         with kernel([error(0)]):
             self.assertEqual(nftnl.set_elements("seen4"), [])
