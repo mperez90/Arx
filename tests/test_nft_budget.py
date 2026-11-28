@@ -129,6 +129,8 @@ class FakeNft:
             targets = [t.strip() for t in " ".join(args[5:]).strip("{} ").split(", ")]
             if len(targets) > 1 and self.fail_batch_delete:
                 return _R(1, "")
+            if any(t.split(" ")[0].isdigit() for t in targets):  # nft 1.0.9, medido: el número de un cgroup muerto se toma
+                return _R(1, "")                                  # por una ruta («cgroupv2 path fails»); no borra nada
             for target in targets:
                 self.sets[name] = [e for e in self.sets.get(name, [])
                                    if e.split(" timeout")[0] != target.split(" timeout")[0]]
@@ -164,6 +166,7 @@ class _Sweeps(unittest.TestCase):
                 (profile, "_read_events", lambda *a, **k: []), (profile, "_doc_review_later", lambda *a: None),
                 (response, "_table_by_netlink", lambda: None),  # estos tests cuentan las órdenes de `nft`: sin netlink real
                 (__import__("arx.modules.nftnl", fromlist=["x"]), "set_elements", lambda *a, **k: self.netlink(*a, **k)),
+                (__import__("arx.modules.nftnl", fromlist=["x"]), "delete_elements", lambda *a, **k: self.nl_delete(*a, **k)),
                 (profile, "_cgroup_exists", lambda path: True),
                 (profile, "_cgroup_id", lambda path: self.cgroup_ids.get(path)),
                 (profile, "_pin", lambda path, s: self.pinned.append(path) or True),
@@ -180,6 +183,10 @@ class _Sweeps(unittest.TestCase):
 
     def netlink(self, name, table="arx", family=1):
         """El kernel por netlink: en estos bancos no contesta (se cuentan los procesos `nft`); `NetlinkBudgetTests` lo hace hablar."""
+        return None
+
+    def nl_delete(self, name, items, table="arx", family=1):
+        """El borrado por netlink: aquí no sirve (None: se usa `nft`); `NetlinkBudgetTests` lo hace borrar."""
         return None
 
     def sweep(self, t: float):
@@ -258,7 +265,9 @@ class IdleBudgetTests(_Sweeps):
         for i in range(1, self.p.SEEN_EVERY_S // STEP + 2):
             self.sweep(i * STEP)
         self.assertIn("tcp|203.0.113.0/24|8443", self.subject("app")["dest"])
-        self.assertEqual(self.fake.sets["seen4"], [])
+        # sin netlink, `nft` no sabe borrar el número de un cgroup muerto: ni se intenta (un proceso que no puede servir);
+        # el elemento caduca por su timeout y por netlink sí se borra (NetlinkBudgetTests)
+        self.assertEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "seen4"), 0)
 
     def test_a_new_destination_is_learned_within_five_minutes(self):
         self.sweep(0)
@@ -293,12 +302,17 @@ class IdleBudgetTests(_Sweeps):
                 self.sc.end_sweep()
         self.assertEqual(self.fake.reads("scan4"), 10)
 
-    def test_dead_cgroups_are_cleaned_up_every_five_minutes_not_every_sweep(self):
-        self.fake.sets["ok4"].append('12345 . tcp . 10.0.0.0/24 . 443')  # un cgroup que ya no existe
+    def test_dead_cgroups_are_looked_at_every_five_minutes_not_every_sweep(self):
+        """Sin netlink, `nft` no sabe escribir el número de un cgroup muerto («cgroupv2 path fails»; medido en nft 1.0.9): se
+        mira cada 5 minutos, y con un intento por set basta (los demás fallarían igual)."""
+        for i in range(50):
+            self.fake.sets["ok4"].append(f'{12345 + i} . tcp . 10.0.0.0/24 . 443')  # cgroups que ya no existen
         for i in range(40):
             self.sweep(i * STEP)
         self.assertLessEqual(self.fake.reads("ok4"), 5)
-        self.assertEqual(self.fake.sets["ok4"], [])  # y se limpió
+        attempts = self.fake.count("nft", "delete", "element", "inet", "arx", "ok4")
+        self.assertGreaterEqual(attempts, 1)
+        self.assertLessEqual(attempts, 5, attempts)    # una por comprobación, no una por elemento (50) ni por barrido
 
 
 class NetlinkBudgetTests(_Sweeps):
@@ -308,36 +322,79 @@ class NetlinkBudgetTests(_Sweeps):
     def setUp(self):
         super().setUp()
         self.ids = {f"system.slice/{n}.service": 1000 + i for i, n in enumerate(SVC)}
-        patch = mock.patch.object(self.p, "_live_cgroups", lambda: {i: p for p, i in self.ids.items()})
+        self.nl_index, self.nl_deleted = {}, []
+        patch = mock.patch.object(self.p, "_live_cgroups", lambda fresh=False: {i: p for p, i in self.ids.items()})
         patch.start()
         self.addCleanup(patch.stop)
 
     def netlink(self, name, table="arx", family=1):
+        import ipaddress
+        import re
         import struct
 
         import test_nftnl as nl
+        nftnl = __import__("arx.modules.nftnl", fromlist=["x"])
         if not self.fake.table or self.fake.fail_lists:
-            return None if self.fake.fail_lists else __import__("arx.modules.nftnl", fromlist=["x"]).ABSENT
-        elems = []
-        if name in ("watched2", "watched_obs"):
-            members = self.fake.watched if name == "watched2" else self.fake.watched_obs
-            keys = [struct.pack("=Q", int(p) if p.isdigit() else self.ids.get(p, 0)) for p in sorted(members)]
+            return None if self.fake.fail_lists else nftnl.ABSENT
+        built = []                                         # (clave en bruto, fin de rango, texto de nft de ese elemento)
+        if name in ("watched2", "watched_obs", "seen_ports"):
+            members = {"watched2": self.fake.watched, "watched_obs": self.fake.watched_obs}.get(name) \
+                or getattr(self.fake, "seen_ports", set())
+            for p in sorted(members):
+                built.append((struct.pack("=Q", int(p) if p.isdigit() else self.ids.get(p, 0)), None, p))
         elif name.startswith(("scan4", "scan6")):
             return []
+        elif name.startswith("ok"):                        # intervalos concatenados: cada campo en orden de red
+            for text in self.fake.sets.get(name, []):
+                m = re.match(r'(?:"([^"]+)"|(\d+)) \. (tcp|udp) \. ([0-9a-fA-F.:/]+) \. (\d+)', text)
+                if m:
+                    cg = m.group(1) or m.group(2)
+                    net = ipaddress.ip_network(m.group(4), strict=False)
+                    head = struct.pack(">Q", self.ids.get(cg, int(cg) if cg.isdigit() else 0)) \
+                        + bytes([6 if m.group(3) == "tcp" else 17]) + b"\0\0\0"
+                    tail = struct.pack("!H", int(m.group(5))) + b"\0\0"
+                    built.append((head + net.network_address.packed + tail, head + net.broadcast_address.packed + tail, text))
+        elif name.startswith("seenp"):
+            for text in self.fake.sets.get(name, []):
+                m = self.p._PORT_ELEMENT_RE.search(text)
+                if m:
+                    cg = m.group(1) or m.group(2)
+                    built.append((struct.pack("=Q", self.ids.get(cg, int(cg) if cg.isdigit() else 0))
+                                  + bytes([6 if m.group(3) == "tcp" else 17]) + b"\0\0\0" + struct.pack("!H", int(m.group(4)))
+                                  + b"\0\0", None, text))
         else:
-            keys = []
             for text in self.fake.sets.get(name, []):
                 m = self.p._ELEMENT_RE.search(text)
                 if m:
                     cg = m.group(1) or m.group(2)
-                    keys.append(nl.egress(self.ids.get(cg, int(cg) if cg.isdigit() else 0),
-                                          6 if m.group(3) == "tcp" else 17, m.group(4), int(m.group(5)),
-                                          v6=":" in m.group(4)))
-        for key in keys:
-            elems.append({"key": key, "key_end": None, "timeout_ms": None, "expires_ms": 1})
+                    built.append((nl.egress(self.ids.get(cg, int(cg) if cg.isdigit() else 0),
+                                            6 if m.group(3) == "tcp" else 17, m.group(4), int(m.group(5)),
+                                            v6=":" in m.group(4)), None, text))
+        elems = []
+        for key, end, text in built:
+            self.nl_index[(name, key)] = text
+            elems.append({"key": key, "key_end": end, "timeout_ms": None, "expires_ms": 1})
         late = self.fake.after_list.pop(name, [])  # la carrera: llega entre la lectura y lo siguiente
         self.fake.sets.setdefault(name, []).extend(late)
         return elems
+
+    def nl_delete(self, name, items, table="arx", family=1):
+        """El kernel borra por la clave en bruto, también el número de un cgroup muerto (lo que `nft` no puede escribir)."""
+        self.nl_deleted.append((name, list(items)))
+        for item in items:
+            key = item[0] if isinstance(item, tuple) else item
+            text = self.nl_index.pop((name, key), None)
+            if text is None:
+                continue                                    # ya no estaba: cuenta como borrado
+            if name == "watched2":
+                self.fake.watched.discard(text)
+            elif name == "watched_obs":
+                self.fake.watched_obs.discard(text)
+            elif name == "seen_ports":
+                self.fake.seen_ports.discard(text)
+            else:
+                self.fake.sets[name] = [e for e in self.fake.sets.get(name, []) if e != text]
+        return []
 
     def test_an_idle_host_costs_less_than_one_process_per_sweep(self):
         self.sweep(0)
@@ -360,8 +417,107 @@ class NetlinkBudgetTests(_Sweeps):
             self.sweep(i * STEP)
         self.assertEqual(self.fake.reads("seen4"), 0)
         self.assertIn("93.184.216.0/24", str(self.subject("app").get("dest")))
-        self.assertEqual(self.fake.sets["seen4"], [])             # y se quitó del kernel (eso sigue siendo un `nft delete`)
-        self.assertGreater(self.fake.count("nft", "delete", "element", "inet", "arx", "seen4"), 0)
+        self.assertEqual(self.fake.sets["seen4"], [])             # y se quitó del kernel, también por netlink
+        self.assertEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "seen4"), 0)
+        self.assertEqual([n for n, _ in self.nl_deleted], ["seen4"])
+
+    def window(self, start=1):
+        for i in range(start, start + 2 + self.p.SEEN_EVERY_S // STEP):
+            self.sweep(i * STEP)
+
+    def dead6(self, n, base=500000):
+        return [f'{base + i} . tcp . 2a01:4ff:ff00::3:{i:x} . 443 timeout 1d expires 23h' for i in range(n)]
+
+    def test_the_destinations_of_dead_cgroups_are_removed_by_netlink_not_by_hundreds_of_failing_processes(self):
+        """Piloto B: `seen6` llegó a 1.661 elementos de cgroups muertos (scopes de mantenimiento, oneshots que conectan por
+        IPv6) y no bajaba: `nft` no sabe escribir ese número, el lote fallaba y se reintentaba con un proceso por elemento."""
+        self.sweep(0)
+        self.fake.sets["seen6"].extend(self.dead6(300))
+        self.window()
+        self.assertEqual(self.fake.sets["seen6"], [])
+        self.assertEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "seen6"), 0)
+        (name, items), = [d for d in self.nl_deleted if d[0] == "seen6"]
+        self.assertEqual(len(items), 300)                                    # todos, en una llamada
+
+    def test_the_cycle_dead_element_read_deleted_and_the_next_read_finds_nothing(self):
+        self.sweep(0)
+        self.fake.sets["seen6"].extend(self.dead6(40))
+        self.window()
+        self.assertEqual(self.fake.sets["seen6"], [])
+        before = len(self.nl_deleted)
+        self.window(self.p.SEEN_EVERY_S // STEP + 4)                         # la lectura siguiente: nada que leer, nada que borrar
+        self.assertEqual(len(self.nl_deleted), before)
+        self.fake.sets["seen6"].extend(self.dead6(3, base=600000))           # y lo que muera después se vuelve a limpiar
+        self.window(2 * (self.p.SEEN_EVERY_S // STEP + 4))
+        self.assertEqual(self.fake.sets["seen6"], [])
+
+    def test_a_dead_cgroup_attributed_by_its_history_is_learned_and_removed(self):
+        self.sweep(0)
+        st = self.p.load()
+        st["subjects"]["system.slice/app.service"].setdefault("ids", []).append("4242")
+        self.p._save(st)
+        self.fake.sets["seen4"].append('4242 . tcp . 203.0.113.8 . 8443 timeout 1d expires 23h')
+        self.window()
+        self.assertIn("tcp|203.0.113.0/24|8443", self.subject("app")["dest"])
+        self.assertEqual(self.fake.sets["seen4"], [])
+
+    def test_the_ports_of_a_dead_cgroup_are_removed_by_netlink(self):
+        self.sweep(0)
+        self.fake.sets["seenp4"] = ['777777 . udp . 3478 timeout 1d expires 23h', '"system.slice/app.service" . udp . 3479 timeout 1d']
+        self.window()
+        self.assertEqual(self.fake.sets["seenp4"], [])
+        self.assertEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "seenp4"), 0)
+
+    def test_what_arrives_between_the_read_and_the_removal_is_not_removed(self):
+        """HZ#1 de Q, ahora por netlink: se borra lo leído, no el set."""
+        self.sweep(0)
+        self.fake.sets["seen6"].extend(self.dead6(2))
+        self.fake.after_list["seen6"] = ['999999 . tcp . 2a01:4ff:ff00::9 . 443 timeout 1d']
+        self.window()
+        self.assertEqual(self.fake.sets["seen6"], ['999999 . tcp . 2a01:4ff:ff00::9 . 443 timeout 1d'])
+
+    def test_if_netlink_cannot_delete_only_what_nft_can_write_is_tried(self):
+        """Sin netlink para borrar: los de ruta, en una orden de `nft`; los de un cgroup muerto no (fallarían todos)."""
+        self.sweep(0)
+        self.fake.sets["seen6"].extend(self.dead6(50))
+        self.fake.sets["seen6"].append('"system.slice/app.service" . tcp . 2a01:4ff:ff00::1 . 443 timeout 1d expires 23h')
+        with mock.patch.object(self, "nl_delete", lambda *a, **k: None):
+            self.window()
+        self.assertEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "seen6"), 1)
+        self.assertEqual(len(self.fake.sets["seen6"]), 50)                   # los muertos siguen: caducan por su timeout
+
+    def test_what_netlink_left_in_place_goes_by_nft_if_it_has_a_path(self):
+        self.sweep(0)
+        named = '"system.slice/app.service" . tcp . 2a01:4ff:ff00::1 . 443 timeout 1d expires 23h'
+        self.fake.sets["seen6"].extend([named, *self.dead6(3)])
+
+        def partial(name, items, table="arx", family=1):
+            self.nl_deleted.append((name, list(items)))
+            return list(items)[:1]                                           # un elemento sigue ahí
+        with mock.patch.object(self, "nl_delete", partial):
+            self.window()
+        self.assertLessEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "seen6"), 1)
+
+    def test_dead_cgroups_of_the_allow_sets_are_removed_by_netlink_with_the_end_of_their_range(self):
+        """`ok4/6` (intervalos concatenados): `nft` tampoco puede borrar a un muerto; por netlink van la clave y el fin de rango."""
+        self.sweep(0)
+        self.fake.sets["ok4"].extend(['12345 . tcp . 10.0.0.0/24 . 443', '"system.slice/app.service" . tcp . 10.0.0.0/24 . 443',
+                                      '12346 . udp . 8.8.8.8 . 53'])
+        for i in range(1, 14):
+            self.sweep(i * STEP)
+        self.assertEqual(self.fake.sets["ok4"], ['"system.slice/app.service" . tcp . 10.0.0.0/24 . 443'])
+        (_, items), = [d for d in self.nl_deleted if d[0] == "ok4"]
+        self.assertEqual(len(items), 2)
+        self.assertTrue(all(isinstance(i, tuple) and len(i[0]) == 20 and len(i[1]) == 20 for i in items))
+        self.assertEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "ok4"), 0)
+
+    def test_a_live_cgroups_allow_rule_is_never_deleted(self):
+        self.sweep(0)
+        self.fake.sets["ok4"].append('"system.slice/db.service" . tcp . 10.0.0.0/24 . 443')
+        for i in range(1, 30):
+            self.sweep(i * STEP)
+        self.assertEqual(len(self.fake.sets["ok4"]), 1)
+        self.assertEqual([d for d in self.nl_deleted if d[0] == "ok4"], [])
 
     def test_a_flush_of_the_table_still_loads_every_pinned_service_again(self):
         self.enforce = True

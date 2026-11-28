@@ -163,6 +163,133 @@ def set_elements(set_name: str, table: str = "arx", family: int = NFPROTO_INET):
     return None
 
 
+# ── borrar elementos ─────────────────────────────────────────────────────────
+# `nft delete element` escribe la clave como texto, y el número de un cgroup que ya no existe no se puede escribir: nft lo
+# toma por una ruta («cgroupv2 path fails: No such file or directory»; medido en nft 1.0.9, kernel 6.8, también en un set
+# plano). Esos elementos solo caducaban por su timeout y se acumulaban. Por netlink se borra con la clave en bruto que dio el
+# volcado, que es lo único que el kernel guarda: sin ruta, sin cgroupfs y sin lanzar `nft`.
+NFT_MSG_DELSETELEM = 14
+NFNL_MSG_BATCH_BEGIN = 16    # NLMSG_MIN_TYPE
+NFNL_MSG_BATCH_END = 17
+NLM_F_ACK = 0x4
+NLA_F_NESTED = 0x8000
+CHUNK = 200                  # claves por mensaje: un atributo de netlink mide como mucho 65.535 bytes (cada clave, ~50)
+BATCH_KEYS = 1000            # claves por transacción: el kernel rechaza un envío mayor que el buffer del socket
+# con estos errores netlink no sirve (sin permiso, sin nf_tables): quien llama usa `nft`
+_UNUSABLE = frozenset({errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT,
+                       errno.ENOSYS, errno.ENOPROTOOPT})
+
+
+def _nested(kind: int, payload: bytes) -> bytes:
+    return _attr(kind | NLA_F_NESTED, payload)
+
+
+def _element(item) -> bytes:
+    """Un elemento a borrar: la clave en bruto o, en un set de intervalos, (clave, fin de rango), tal como los dio el volcado."""
+    key, end = item if isinstance(item, tuple) else (item, None)
+    body = _nested(NFTA_SET_ELEM_KEY, _attr(NFTA_DATA_VALUE, key))
+    if end is not None:
+        body += _nested(NFTA_SET_ELEM_KEY_END, _attr(NFTA_DATA_VALUE, end))
+    return _nested(NFTA_LIST_ELEM, body)
+
+
+def delete_message(set_name: str, keys: list, table: str = "arx", family: int = NFPROTO_INET, seq: int = 1) -> bytes:
+    """NFT_MSG_DELSETELEM: borra esos elementos (en bruto, como los dio el volcado) de un set."""
+    elements = b"".join(_element(item) for item in keys)
+    body = struct.pack("=BBH", family, 0, 0)
+    body += _attr(NFTA_SET_ELEM_LIST_TABLE, table.encode() + b"\0")
+    body += _attr(NFTA_SET_ELEM_LIST_SET, set_name.encode() + b"\0")
+    body += _nested(NFTA_SET_ELEM_LIST_ELEMENTS, elements)
+    return struct.pack("=IHHII", 16 + len(body), (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELSETELEM,
+                       NLM_F_REQUEST | NLM_F_ACK, seq, 0) + body
+
+
+def _marker(kind: int, seq: int) -> bytes:
+    """El principio o el fin de un batch: el subsistema (nftables) va en el res_id, en orden de red."""
+    return struct.pack("=IHHII", 20, kind, NLM_F_REQUEST, seq, 0) + struct.pack("=BB", 0, 0) + struct.pack("!H", NFNL_SUBSYS_NFTABLES)
+
+
+def _acknowledgements(sock) -> list[int]:
+    """Los códigos de los acuses ya en cola (0 o -errno). nfnetlink procesa el batch dentro de la llamada de quien envía: al
+    volver de `send` todas las respuestas están ahí, y no se espera a ninguna."""
+    sock.setblocking(False)
+    codes: list[int] = []
+    while True:
+        try:
+            data = sock.recv(RECV_BYTES)
+        except BlockingIOError:
+            return codes
+        if not data:
+            return codes
+        off = 0
+        while off + 16 <= len(data):
+            length, kind = struct.unpack_from("=IH", data, off)
+            if length < 16 or off + length > len(data):
+                break
+            if kind == NLMSG_ERROR and length >= 20:
+                codes.append(struct.unpack_from("=i", data, off + 16)[0])
+            off += (length + 3) & ~3
+
+
+def _transact(sock, set_name: str, groups: list[list], table: str, family: int, seq: int) -> int | None:
+    """Una transacción: cada grupo de claves, un mensaje. 0 si el kernel la aplicó; si no, el errno del primer fallo (la
+    transacción entera se descarta); None si no acusó todo (no se sabe qué hizo)."""
+    messages = [delete_message(set_name, group, table, family, seq + 1 + i) for i, group in enumerate(groups)]
+    sock.settimeout(TIMEOUT_S)
+    sock.send(_marker(NFNL_MSG_BATCH_BEGIN, seq) + b"".join(messages) + _marker(NFNL_MSG_BATCH_END, seq + 1 + len(messages)))
+    codes = _acknowledgements(sock)
+    failures = [code for code in codes if code]
+    if failures:
+        return -failures[0]
+    return 0 if len(codes) >= len(messages) else None
+
+
+def delete_elements(set_name: str, keys: list, table: str = "arx", family: int = NFPROTO_INET):
+    """Borra esos elementos del set: cada uno, su clave en bruto o, en un set de intervalos, (clave, fin de rango), como los dio
+    el volcado. Devuelve los que siguen ahí (vacía: todos fuera; el que ya no estaba cuenta como fuera: caducó entre la lectura
+    y el borrado) o None si netlink no sirve (sin permiso, sin respuesta, un kernel que no acusa): quien llama usa `nft`.
+    Todos en una transacción; si el kernel la rechaza (un elemento ya no está: el batch entero se descarta) se repite por
+    mensajes y, si hace falta, de uno en uno."""
+    todo = list(dict.fromkeys(keys))
+    if not todo:
+        return []
+    failed: list = []
+    seq = 1
+    try:
+        with socket.socket(_AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER) as sock:
+            sock.bind((0, 0))
+
+            def transact(groups):
+                nonlocal seq
+                first, seq = seq, seq + len(groups) + 2      # el principio, un mensaje por grupo y el fin
+                return _transact(sock, set_name, groups, table, family, first)
+
+            for start in range(0, len(todo), BATCH_KEYS):
+                batch = todo[start:start + BATCH_KEYS]
+                groups = [batch[i:i + CHUNK] for i in range(0, len(batch), CHUNK)]
+                code = transact(groups)
+                if code == 0:
+                    continue
+                if code is None or code in _UNUSABLE:
+                    return None
+                for group in groups:
+                    code = transact([group])
+                    if code == 0:
+                        continue
+                    if code is None or code in _UNUSABLE:
+                        return None
+                    for key in group:
+                        code = transact([[key]])
+                        if code in (0, errno.ENOENT):
+                            continue
+                        if code is None or code in _UNUSABLE:
+                            return None
+                        failed.append(key)
+    except (OSError, ValueError, struct.error):
+        return None
+    return failed
+
+
 # ── las claves, según cómo Arx define cada set ───────────────────────────────
 def _padded(width: int) -> int:
     return (width + 3) & ~3

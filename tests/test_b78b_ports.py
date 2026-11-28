@@ -430,7 +430,8 @@ class LearningByPortsTests(_Ports):
         self.fake.sets["seenp4"].append(self.portelem("app", "udp", 3480, cg="4242"))
         self.window()
         self.assertIn("udp|0.0.0.0/0|3480", self.subject("app")["dest"])
-        self.assertEqual(self.fake.sets["seenp4"], [])
+        # sin netlink, `nft` no sabe borrar el número de un cgroup muerto: ni se intenta (por netlink sí se borra)
+        self.assertEqual(self.fake.count("nft", "delete", "element", "inet", "arx", "seenp4"), 0)
 
     def test_an_unknown_cgroup_is_ignored_but_still_cleaned(self):
         self.fake.sets["seenp4"].append(self.portelem("ghost", "tcp", 1234))
@@ -463,6 +464,164 @@ class LearningByPortsTests(_Ports):
         self.fake.sets["seen4"].append(self.elem("db", "203.0.113.7", 8443))
         self.window()
         self.assertIn("tcp|203.0.113.0/24|8443", self.subject("db")["dest"])
+
+
+PREVIOUS_SEEN = ('meta oifname != lo ct state new ct direction original meta l4proto {{ tcp, udp }} meta nfproto {nf} '
+                 'socket cgroupv2 level 1 "system.slice" socket cgroupv2 level 2 != @seen_ports add @seen{fam} '
+                 '{{ socket cgroupv2 level 2 . meta l4proto . {addr} daddr . th dport }}')
+PREVIOUS_PORTS = ('meta oifname != lo ct state new ct direction original meta l4proto {{ tcp, udp }} meta nfproto {nf} '
+                  'socket cgroupv2 level 1 "system.slice" socket cgroupv2 level 2 @seen_ports add @seenp{fam} '
+                  '{{ socket cgroupv2 level 2 . meta l4proto . th dport }}')
+
+
+class SeenTimeoutTests(_Ports):
+    """Lo que la regla anota en `seen`/`seenp` caduca a la hora (se lee y se quita cada 15 min), no al día: lo de un cgroup que
+    muere y que no se pudo borrar no se acumula 24 h (piloto B: 839 y 1.661 elementos). Va en la REGLA, no en el set: el set
+    que ya existe, con lo aprendido, no se toca."""
+
+    def previous_install(self, with_ports_rule=True):
+        """Lo que dejó la versión anterior: sets y reglas con la exclusión de `seen_ports`, pero sin timeout en lo que anotan."""
+        self.fake.seed_old_rules()
+        for fam, addr, nf in (("4", "ip", "ipv4"), ("6", "ip6", "ipv6")):
+            old = next(r for r in self.fake.chains["output"] if re.search(rf"add @seen{fam}\b", r))
+            h = self.fake.handles[self.fake.chains["output"].index(old)]
+            self.fake.add_rule(PREVIOUS_SEEN.format(fam=fam, addr=addr, nf=nf), before=h)
+            if with_ports_rule:
+                self.fake.add_rule(PREVIOUS_PORTS.format(fam=fam, nf=nf), before=h)
+            i = self.fake.chains["output"].index(old)
+            del self.fake.chains["output"][i], self.fake.handles[i]
+        self.fake.declared_sets += ["seen_ports", "seenp4", "seenp6"]
+        self.fake.min_seen_rules = {"4": None, "6": None}
+        self.fake._watch_seen_rules()
+        self.fake.log.clear()
+
+    def test_a_new_install_notes_with_a_timeout_of_an_hour_in_both_rules(self):
+        self.sweep(0)
+        self.assertEqual(self.p.SEEN_TIMEOUT, "1h")
+        for fam in ("4", "6"):
+            (seen,), (ports,) = self.fake.seen_rules(fam), self.fake.ports_rules(fam)
+            self.assertRegex(seen, r"add @seen%s \{ .*dport timeout 1h \}$" % fam)
+            self.assertRegex(ports, r"add @seenp%s \{ .*dport timeout 1h \}$" % fam)
+
+    def test_what_cuts_or_observes_keeps_the_timeouts_of_its_sets_and_the_sets_are_not_recreated(self):
+        self.sweep(0)
+        text = " ".join(" ".join(c) for c in self.fake.calls if c[:5] == ["nft", "add", "set", "inet", "arx"])
+        self.assertIn("timeout 1d; size 65535;", text)                                 # seen/denied/seenp: el del set, intacto
+        out = " ".join(self.fake.chains["output"])
+        self.assertNotIn("timeout 1h", " ".join(r for r in self.fake.chains["output"] if "@denied" in r or "@novel" in r))
+        self.assertIn("@denied4", out)
+
+    def test_the_previous_rules_are_replaced_once_and_what_was_learned_is_kept(self):
+        self.previous_install()
+        self.fake.sets["seen4"].append(self.elem("app", "203.0.113.7", 8443))          # lo aprendido antes de actualizar
+        self.fake.sets["seenp4"].append(self.portelem("app", "udp", 3478))
+        self.fake.seen_ports.add("system.slice/app.service")
+        self.sweep(0)
+        for fam in ("4", "6"):
+            (seen,), (ports,) = self.fake.seen_rules(fam), self.fake.ports_rules(fam)
+            self.assertIn("timeout 1h", seen)
+            self.assertIn("timeout 1h", ports)
+        self.assertEqual(sorted(e[0] for e in self.fake.log if e[0] != "add"), ["delete"] * 4 + ["insert"] * 4, self.fake.log)
+        dest = self.subject("app")["dest"]                                             # lo aprendido antes, aprendido
+        self.assertIn("tcp|203.0.113.0/24|8443", dest)
+        self.assertIn("udp|0.0.0.0/0|3478", dest)
+        self.assertEqual(self.fake.seen_ports, {"system.slice/app.service"})
+        self.assertEqual(self.fake.count("nft", "add", "set", "inet", "arx", "seen4"), 0)   # los sets no se vuelven a crear
+        self.assertEqual(self.fake.count("nft", "add", "set", "inet", "arx", "seenp4"), 0)
+        self.assertEqual(self.fake.count("nft", "flush"), 0)
+        self.assertEqual(self.fake.count("nft", "delete", "set"), 0)
+        self.assertEqual(self.fake.count("nft", "delete", "table"), 0)
+
+    def test_there_is_never_an_instant_without_a_rule_that_learns(self):
+        self.previous_install()
+        self.sweep(0)
+        self.assertEqual(self.fake.min_seen_rules, {"4": 1, "6": 1})
+
+    def test_the_new_rules_keep_the_place_of_the_old_ones_before_the_cut(self):
+        self.previous_install()
+        self.sweep(0)
+        out = self.fake.chains["output"]
+        for fam in ("4", "6"):
+            deny = next(i for i, r in enumerate(out) if f"@denied{fam}" in r)
+            for r in self.fake.seen_rules(fam) + self.fake.ports_rules(fam):
+                self.assertLess(out.index(r), deny)
+
+    def test_it_is_idempotent(self):
+        self.previous_install()
+        self.sweep(0)
+        n_log, rules = len(self.fake.log), list(self.fake.chains["output"])
+        for i in range(1, 40):
+            self.sweep(i * STEP)
+        self.assertEqual(len(self.fake.log), n_log)
+        self.assertEqual(self.fake.chains["output"], rules)
+
+    def test_only_the_ports_rule_being_old_is_enough_to_replace_it(self):
+        """Una sustitución que se quedó a medias (la regla de `seen` ya es la de hoy y la de puertos, no)."""
+        self.sweep(0)
+        for fam, nf in (("4", "ipv4"), ("6", "ipv6")):
+            old = next(r for r in self.fake.chains["output"] if f"add @seenp{fam}" in r)
+            i = self.fake.chains["output"].index(old)
+            self.fake.chains["output"][i] = PREVIOUS_PORTS.format(fam=fam, nf=nf)
+        self.fake.log.clear()
+        self.sweep(self.p.SETUP_EVERY_S + STEP)
+        for fam in ("4", "6"):
+            self.assertEqual(len(self.fake.seen_rules(fam)), 1)
+            (ports,) = self.fake.ports_rules(fam)
+            self.assertIn("timeout 1h", ports)
+        self.assertEqual(sorted(e[0] for e in self.fake.log), ["delete"] * 2 + ["insert"] * 2, self.fake.log)
+
+    def test_a_failed_insertion_is_reported_so_the_check_is_repeated_soon(self):
+        """Sin regla de `seen` y con la de puertos de antes: si no se puede insertar, la estructura NO está bien."""
+        self.sweep(0)
+        out, handles = self.fake.chains["output"], self.fake.handles
+        i = next(n for n, r in enumerate(out) if re.search(r"add @seen4\b", r))
+        del out[i], handles[i]
+        j = next(n for n, r in enumerate(out) if "add @seenp4" in r)
+        out[j] = PREVIOUS_PORTS.format(fam="4", nf="ipv4")
+        real = self.fake.run
+
+        def no_insert(argv, **kw):                       # solo la de `seen` falla; la de puertos se inserta bien
+            return _R(1, "") if list(argv)[1:3] == ["insert", "rule"] and "add @seen4 " in " ".join(argv) else real(argv, **kw)
+        import unittest.mock as mock
+        with mock.patch.object(self.p.subprocess, "run", no_insert):
+            self.assertFalse(self.p._setup_structure(self.r))
+
+    def test_the_new_rules_take_the_place_of_the_first_old_one(self):
+        """Una regla ajena entre la de `seen` y la de puertos de antes queda DETRÁS de las nuevas: ocupan el sitio de la primera."""
+        self.previous_install()
+        ports = next(h for r, h in zip(self.fake.chains["output"], self.fake.handles) if "add @seenp4" in r)
+        self.fake.add_rule("tcp dport 9999 accept # una regla ajena entre las dos", before=ports)
+        self.sweep(0)
+        out = self.fake.chains["output"]
+        foreign = out.index("tcp dport 9999 accept # una regla ajena entre las dos")
+        self.assertLess(out.index(self.fake.seen_rules("4")[0]), foreign)
+        self.assertLess(out.index(self.fake.ports_rules("4")[0]), foreign)
+
+    def test_the_old_rule_is_never_deleted_if_the_new_one_could_not_be_inserted(self):
+        self.previous_install()
+        real = self.fake.run
+
+        def no_insert(argv, **kw):
+            if list(argv)[1:3] == ["insert", "rule"]:
+                return _R(1, "")
+            return real(argv, **kw)
+        import unittest.mock as mock
+        with mock.patch.object(self.p.subprocess, "run", no_insert):
+            self.sweep(0)
+        for fam in ("4", "6"):
+            self.assertEqual(len(self.fake.seen_rules(fam)), 1)
+            self.assertEqual(len(self.fake.ports_rules(fam)), 1)
+            self.assertNotIn("timeout 1h", self.fake.seen_rules(fam)[0])                # sigue la de antes: aprender no se detiene
+        self.assertEqual([e for e in self.fake.log if e[0] == "delete"], [])
+
+    def test_a_host_that_still_has_the_oldest_rules_ends_with_the_current_ones(self):
+        self.fake.seed_old_rules()                                                      # sin exclusión de `seen_ports` ni timeout
+        self.sweep(0)
+        for fam in ("4", "6"):
+            (seen,), (ports,) = self.fake.seen_rules(fam), self.fake.ports_rules(fam)
+            self.assertIn("@seen_ports", seen)
+            self.assertIn("timeout 1h", seen)
+            self.assertIn("timeout 1h", ports)
 
 
 class ListingCostTests(_Ports):

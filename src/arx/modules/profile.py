@@ -34,6 +34,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,11 @@ LIBS_MIN_S = 60       # entre un intento y el siguiente, aunque el cgroup no par
 # cuesta ~8 ms de CPU por elemento (piloto A: tailscaled en aprendizaje, ~200 destinos STUN por ventana, 1,7 s cada
 # lectura = 0,6 % de CPU cada 300 s); cada 900 s, la tercera parte.
 SEEN_EVERY_S = 900
+# Cuánto vive en `seen`/`seenp` lo que la regla anota: se lee y se quita cada SEEN_EVERY_S, así que más de unas lecturas es
+# colchón. Un día entero dejaba allí, si no se podía borrar, lo de los cgroups que mueren (scopes de mantenimiento, oneshots):
+# 1.661 elementos en un VPS, y cada lectura crecía. Va en la REGLA (`add @seen4 { … timeout 1h }`), no en el set: así el set
+# que ya existe, con lo aprendido, no se toca, y solo lo que se anote desde ahora caduca antes.
+SEEN_TIMEOUT = "1h"
 NOVEL_TIMEOUT = "10m"  # lo que se sale de lo permitido, en «observar»: se lee cada barrido y se vacía
 NOVEL_SIZE = 4096      # lleno, el kernel deja de anotar y en «observar» no hay corte: se avisa antes (HZ#2 de Q)
 NOVEL_ALARM = NOVEL_SIZE * 3 // 4
@@ -297,49 +303,70 @@ def _setup_structure(response) -> bool:
 
 def _seen_rules(new: list, fam: str, key: list) -> tuple[list, list]:
     """(la regla de `seen`, la de `seenp`) tal como se escriben hoy. La de `seen` deja fuera `@seen_ports`; la otra apunta
-    (cgroup, protocolo, puerto) de lo que SÍ está en él. Ninguna corta nada."""
+    (cgroup, protocolo, puerto) de lo que SÍ está en él. Ninguna corta nada; lo que anotan caduca a la hora (SEEN_TIMEOUT)."""
     head = [*new, "meta", "nfproto", "ipv4" if fam == "4" else "ipv6", "socket", "cgroupv2", "level", "1",
             '"system.slice"', "socket", "cgroupv2", "level", "2"]
-    seen = [*head, "!=", "@seen_ports", "add", f"@seen{fam}", *key]
+    seen = [*head, "!=", "@seen_ports", "add", f"@seen{fam}", *key[:-1], "timeout", SEEN_TIMEOUT, key[-1]]
     ports = [*head, "@seen_ports", "add", f"@seenp{fam}", "{", "socket", "cgroupv2", "level", "2", ".", "meta", "l4proto",
-             ".", "th", "dport", "}"]
+             ".", "th", "dport", "timeout", SEEN_TIMEOUT, "}"]
     return seen, ports
 
 
+def _is_current_seen(rule: str) -> bool:
+    return "@seen_ports" in rule and f"timeout {SEEN_TIMEOUT}" in rule
+
+
 def _seen_rule_state(output: str, fam: str) -> tuple[bool, bool, bool]:
-    """(hay una regla de `seen` de antes —sin la exclusión—, hay la nueva, hay la de puertos) en la cadena `output`."""
+    """(hay una regla de `seen` o de `seenp` de antes —sin la exclusión o sin el timeout—, hay la de `seen` de hoy, hay la de
+    puertos de hoy) en la cadena `output`."""
     rules = output.splitlines()
     adds = [r for r in rules if re.search(rf"add @seen{fam}\b", r)]
-    return (any("@seen_ports" not in r for r in adds), any("@seen_ports" in r for r in adds),
-            any(f"add @seenp{fam}" in r for r in rules))
+    ports = [r for r in rules if f"add @seenp{fam}" in r]
+    return (any(not _is_current_seen(r) for r in adds) or any(f"timeout {SEEN_TIMEOUT}" not in r for r in ports),
+            any(_is_current_seen(r) for r in adds), any(f"timeout {SEEN_TIMEOUT}" in r for r in ports))
 
 
 def _replace_seen_rules(migrate: list) -> bool:
-    """Sustituye, por su handle y solo la de Arx, la regla de `seen` de antes: primero se inserta la nueva (y la de puertos)
-    JUSTO ANTES de la vieja, luego se borra la vieja. En ningún instante el kernel se queda sin regla de aprendizaje, y la
-    nueva ocupa el sitio de la vieja (antes del corte). Idempotente: si la vieja sobrevive a un fallo, la comprobación
-    siguiente solo la borra."""
+    """Sustituye, por su handle y solo las de Arx, las reglas de `seen` y de `seenp` de antes (sin la exclusión de
+    `seen_ports`, o sin el timeout de lo que anotan): primero se inserta la nueva (y la de puertos) JUSTO ANTES de la primera
+    vieja, luego se borran las viejas. En ningún instante el kernel se queda sin regla de aprendizaje, y la nueva ocupa el
+    sitio de la vieja (antes del corte). Idempotente: si una vieja sobrevive a un fallo, la comprobación siguiente solo la
+    borra."""
     listing = _nft_raw("-a", "list", "chain", "inet", "arx", "output")
     if not listing:
         return False
     ok = True
     for fam, seen_rule, ports_rule, have_new, have_ports in migrate:
-        olds = [int(m.group(1)) for line in listing.splitlines()
-                if re.search(rf"add @seen{fam}\b", line) and "@seen_ports" not in line
-                and (m := re.search(r"# handle (\d+)", line))]
-        if not olds:
+        old_seen, old_ports, order = [], [], []
+        for line in listing.splitlines():
+            handle = re.search(r"# handle (\d+)", line)
+            if not handle:
+                continue
+            if re.search(rf"add @seen{fam}\b", line) and not _is_current_seen(line):
+                old_seen.append(int(handle.group(1)))
+            elif f"add @seenp{fam}" in line and f"timeout {SEEN_TIMEOUT}" not in line:
+                old_ports.append(int(handle.group(1)))
+            else:
+                continue
+            order.append(int(handle.group(1)))
+        if not order:
             continue
-        anchor = str(olds[0])
+        anchor = str(order[0])
         learned = have_new
         if not have_new:
             learned = _nft("insert", "rule", "inet", "arx", "output", "position", anchor, *seen_rule)
+        ports_ok = have_ports
         if not have_ports:
-            ok = _nft("insert", "rule", "inet", "arx", "output", "position", anchor, *ports_rule) and ok
+            ports_ok = _nft("insert", "rule", "inet", "arx", "output", "position", anchor, *ports_rule)
+            ok = ports_ok and ok
         if learned:  # nunca se borra la vieja sin que la nueva exista
-            for h in olds:
+            for h in old_seen:
                 ok = _nft("delete", "rule", "inet", "arx", "output", "handle", str(h)) and ok
         else:
             ok = False
+        if ports_ok:
+            for h in old_ports:
+                ok = _nft("delete", "rule", "inet", "arx", "output", "handle", str(h)) and ok
     return ok
 
 
@@ -352,8 +379,10 @@ CGROUP_ROOT = "/sys/fs/cgroup"
 _NL_EGRESS = re.compile(r"^(?:seen|denied|novel)[46]$")
 
 
-def _live_cgroups() -> dict[int, str]:
-    """{id: «slice/unidad»} de los cgroups de nivel 2 que existen ahora, de una pasada por cgroupfs (una vez por barrido)."""
+def _live_cgroups(fresh: bool = False) -> dict[int, str]:
+    """{id: «slice/unidad»} de los cgroups de nivel 2 que existen ahora, de una pasada por cgroupfs (una vez por barrido).
+    `fresh`: sin la memoria del barrido. Para decidir quién ha MUERTO no vale un mapa tomado al empezar: un servicio que se
+    reinició después, y ya se fijó, parecería muerto."""
     def read() -> dict[int, str]:
         out: dict[int, str] = {}
         try:
@@ -371,7 +400,7 @@ def _live_cgroups() -> dict[int, str]:
         except OSError:
             pass
         return out
-    return sweepcache.memo(("cgroup", "names"), read) or {}
+    return read() if fresh else sweepcache.memo(("cgroup", "names"), read) or {}
 
 
 def _nl_elements(set_name: str):
@@ -384,14 +413,30 @@ def _cg_name(cg_id: int, names: dict[int, str]) -> str:
     return names.get(cg_id) or str(cg_id)
 
 
+class _Read(tuple):
+    """Un elemento leído de un set: la tupla de siempre y, si vino por netlink, su clave en bruto (`raw`), con la que el
+    kernel lo borra. El número de un cgroup que ya no existe no se puede escribir para `nft`."""
+    raw: bytes | None = None
+
+
+def _read(values: tuple, raw: bytes) -> _Read:
+    item = _Read(values)
+    item.raw = raw
+    return item
+
+
 def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
     """(cgroup, protocolo, destino, puerto). El cgroup sale como número si ya no existe."""
     if _NL_EGRESS.match(set_name):
         raw = _nl_elements(set_name)
         if raw is not None:
-            names = _live_cgroups()
-            keys = (nftnl.egress_key(e["key"], set_name.endswith("6")) for e in ([] if raw is nftnl.ABSENT else raw))
-            return [(_cg_name(k[0], names), k[1], k[2], k[3]) for k in keys if k]
+            names, v6 = _live_cgroups(), set_name.endswith("6")
+            out = []
+            for e in ([] if raw is nftnl.ABSENT else raw):
+                k = nftnl.egress_key(e["key"], v6)
+                if k:
+                    out.append(_read((_cg_name(k[0], names), k[1], k[2], k[3]), e["key"]))
+            return out
     out = []
     for m in _ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name)):
         out.append((m.group(1) or m.group(2), m.group(3), m.group(4), int(m.group(5))))
@@ -403,19 +448,42 @@ def _elements_ports(set_name: str) -> list[tuple[str, str, int]]:
     raw = _nl_elements(set_name)
     if raw is not None:
         names = _live_cgroups()
-        keys = (nftnl.port_key(e["key"]) for e in ([] if raw is nftnl.ABSENT else raw))
-        return [(_cg_name(k[0], names), k[1], k[2]) for k in keys if k]
+        out = []
+        for e in ([] if raw is nftnl.ABSENT else raw):
+            k = nftnl.port_key(e["key"])
+            if k:
+                out.append(_read((_cg_name(k[0], names), k[1], k[2]), e["key"]))
+        return out
     return [(m.group(1) or m.group(2), m.group(3), int(m.group(4)))
             for m in _PORT_ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name))]
 
 
-def _cgroup_set(set_name: str) -> list[int] | None:
-    """Los ids de los cgroups de un set `typeof socket cgroupv2`; None si no se pudo leer por netlink (se usa `nft`)."""
-    raw = _nl_elements(set_name)
-    if raw is None:
+def _dead_members(raw, live: dict) -> list[bytes] | None:
+    """Las claves en bruto de los cgroups de un set `typeof socket cgroupv2` (lo que dio el volcado) que ya no existen en
+    cgroupfs (`live`); None si no se pudo leer por netlink (se usa `nft`) o si no se ve ningún cgroup (cgroupfs ilegible: sin
+    mapa no se sabe cuál murió)."""
+    if raw is None or not live:
         return None
-    ids = (nftnl.cgroup_key(e["key"]) for e in ([] if raw is nftnl.ABSENT else raw))
-    return [i for i in ids if i is not None]
+    return [e["key"] for e in ([] if raw is nftnl.ABSENT else raw)
+            if (i := nftnl.cgroup_key(e["key"])) is not None and i not in live]
+
+
+def _dead_ok(raw, live: dict) -> list | None:
+    """Los elementos de `ok4/6` (intervalos con claves concatenadas) de cgroups que ya no existen, como el volcado los da
+    (clave, fin de rango), para borrarlos por netlink. El id va en orden de red en estos sets y nativo en los otros: solo es
+    de un muerto si NINGUNA de las dos lecturas es un cgroup vivo (leer mal uno vivo borraría su permiso y cortaría al
+    servicio). None si no se pudo leer por netlink o no se ve ningún cgroup."""
+    if raw is None or not live:
+        return None
+    out = []
+    for e in ([] if raw is nftnl.ABSENT else raw):
+        key = e["key"]
+        if len(key) not in (20, 32):  # cgroup . proto . dirección . puerto, de ipv4 o de ipv6
+            continue
+        if not {int.from_bytes(key[:8], "big"), int.from_bytes(key[:8], sys.byteorder)}.isdisjoint(live):
+            continue
+        out.append((key, e["key_end"]) if e["key_end"] is not None else key)
+    return out
 
 
 def _observe_pin(items: list) -> None:
@@ -442,9 +510,24 @@ def _port_element_key(cg: str, proto: str, port: int) -> str:
 
 def _forget_read(set_name: str, found: list, key_of=None) -> None:
     """Quita del conjunto SOLO lo leído: vaciarlo entero borraría sin leer lo que el kernel anotó entre la lectura y
-    el vaciado, y una conexión de un disparo no vuelve a anotarse (HZ#1 de Q). Una sola orden; si falla (un elemento
-    caducó entretanto), uno a uno."""
-    keys = [(key_of or _element_key)(*e) for e in found]
+    el vaciado, y una conexión de un disparo no vuelve a anotarse (HZ#1 de Q).
+
+    Por netlink, con la clave en bruto de cada elemento (`_Read.raw`): así salen también los de un cgroup que ya murió, que
+    `nft` no sabe escribir (el número lo toma por una ruta: «cgroupv2 path fails»). Con `nft` un lote con uno así fallaba
+    entero y se reintentaba con un proceso por elemento —hasta 1.661 en un VPS, cada 15 min, y sin borrar ninguno—. Si netlink no
+    sirve se vuelve a `nft`, una sola orden (y, si falla porque un elemento caducó entretanto, uno a uno) solo con los que
+    tienen ruta; los de un cgroup muerto caducan por su timeout."""
+    if not found:
+        return
+    left = list(found)
+    raw = [e.raw for e in found if getattr(e, "raw", None)]
+    if raw:
+        gone = nftnl.delete_elements(set_name, raw)
+        sweepcache.forget(("nft",))  # lo leído antes de este cambio ya no vale
+        if gone is not None:
+            stay = set(gone)
+            left = [e for e in found if not getattr(e, "raw", None) or e.raw in stay]
+    keys = [(key_of or _element_key)(*e) for e in left if not str(e[0]).isdigit()]
     if not keys or _nft("delete", "element", "inet", "arx", set_name, "{ " + ", ".join(keys) + " }"):
         return
     for k in keys:
@@ -1780,23 +1863,38 @@ def accept_domain(item: str) -> bool:
 
 
 def _cleanup_dead() -> None:
-    """Lo cargado para un cgroup que ya no existe (el servicio se reinició) sobra: fuera."""
+    """Lo cargado para un cgroup que ya no existe (el servicio se reinició) sobra: fuera.
+
+    `nft` no sabe escribir el número de un cgroup muerto («cgroupv2 path fails», tampoco en un set plano): los sets planos se
+    limpian por netlink con la clave en bruto, y `ok4/6` (intervalos concatenados) con la clave y el fin de rango. Si hay que
+    usar `nft`, un fallo basta para dejarlo: los demás fallarían igual (un proceso por elemento y por pasada, sin borrar nada)."""
+    # Los sets se leen ANTES de mirar qué cgroups existen, y el mapa es de ahora, no el del principio del barrido: lo anotado
+    # o fijado después (un servicio recién reiniciado) no está en lo leído, y nada vivo puede parecer muerto.
+    raws = {name: _nl_elements(name) for name in ("ok4", "ok6", "watched2", "watched_obs", "seen_ports")}
+    live = _live_cgroups(fresh=True)
     for name in ("ok4", "ok6"):
+        dead = _dead_ok(raws[name], live)
+        if dead is not None:
+            if dead:
+                nftnl.delete_elements(name, dead)
+                sweepcache.forget(("nft",))
+            continue
         for cg, proto, net, port in _elements(name):
-            if cg.isdigit():
-                _nft("delete", "element", "inet", "arx", name, f"{{ {cg} . {proto} . {net} . {port} }}")
+            if cg.isdigit() and not _nft("delete", "element", "inet", "arx", name, f"{{ {cg} . {proto} . {net} . {port} }}"):
+                break
     for name in ("watched2", "watched_obs", "seen_ports"):
-        ids = _cgroup_set(name)
-        if ids is not None:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
-            live = _live_cgroups()
-            for dead in [i for i in ids if i not in live]:
-                _nft("delete", "element", "inet", "arx", name, f"{{ {dead} }}")
+        dead = _dead_members(raws[name], live)
+        if dead is not None:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
+            if dead:
+                nftnl.delete_elements(name, dead)
+                sweepcache.forget(("nft",))
             continue
         # Solo dentro de `elements = { … }`: en un set vacío, la cifra de «typeof socket cgroupv2 level 0» no es un
         # cgroup muerto, y borrar «{ 0 }» fallaba en cada barrido y obligaba a releer la tabla (rc9, piloto A).
         block = re.search(r"elements\s*=\s*\{([^}]*)\}", _nft_out("list", "set", "inet", "arx", name))
         for m in re.finditer(r"(?<![\w\"/.])(\d+)(?=\s*(?:,|$))", block.group(1) if block else ""):
-            _nft("delete", "element", "inet", "arx", name, f"{{ {m.group(1)} }}")
+            if not _nft("delete", "element", "inet", "arx", name, f"{{ {m.group(1)} }}"):
+                break
 
 
 def accept_exec(item: str, scope: str | None = None) -> bool:

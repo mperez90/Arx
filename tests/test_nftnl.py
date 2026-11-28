@@ -12,6 +12,7 @@ os.environ["ARX_LANG"] = "es"
 
 import errno
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -233,6 +234,262 @@ class TheReply(unittest.TestCase):
             self.assertEqual(len(nftnl.set_elements("seen4")), 1)
 
 
+def walk(data):
+    """(tipo, banderas, contenido) de cada atributo de un bloque. Decodificador propio de la prueba: no es el de nftnl."""
+    out, off = [], 0
+    while off < len(data):
+        length, kind = struct.unpack_from("=HH", data, off)
+        out.append((kind & 0x3FFF, kind & 0xC000, data[off + 4:off + length]))
+        off += (length + 3) // 4 * 4
+    return out
+
+
+class _KernelSocket:
+    """La conexión de un proceso con `KernelOfDeletions`: lo que se envía lo procesa el kernel al instante (como nfnetlink,
+    que corre en la llamada de quien envía) y las respuestas quedan en cola, para leerlas sin bloquear."""
+
+    def __init__(self, kernel):
+        self.kernel, self.replies, self.blocking = kernel, [], True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def bind(self, addr):
+        pass
+
+    def settimeout(self, t):
+        self.blocking = t is None or t > 0
+
+    def setblocking(self, flag):
+        self.blocking = bool(flag)
+
+    def send(self, data):
+        self.kernel.receive(self, data)
+
+    def recv(self, n, flags=0):
+        if self.replies:
+            return self.replies.pop(0)
+        if self.blocking:
+            raise TimeoutError("el kernel no contesta")
+        raise BlockingIOError(errno.EAGAIN, "sin datos")
+
+
+class KernelOfDeletions:
+    """El lado del kernel de un batch de nftables, leído con un decodificador independiente del de nftnl. Aplica los borrados
+    como él: todos o ninguno (una clave que no está aborta la transacción con ENOENT, y los demás mensajes se procesan igual)."""
+
+    def __init__(self, **sets):
+        self.sets = {name: set(keys) for name, keys in sets.items()}
+        self.log = []              # cada mensaje recibido: dict con tipo, banderas, familia, tabla, set, claves, longitud
+        self.batches = 0
+        self.refuse = {}           # clave → errno con el que el kernel la rechaza (EINVAL…)
+        self.begin_error = 0       # errno con el que rechaza el batch entero (EPERM…)
+        self.silent = False        # no manda acuses
+        self.sockets = []
+
+    def connect(self, *a, **k):
+        self.sockets.append(_KernelSocket(self))
+        return self.sockets[-1]
+
+    def receive(self, sock, data):
+        msgs, off = [], 0
+        while off < len(data):
+            length, kind, flags, seq, pid = struct.unpack_from("=IHHII", data, off)
+            assert length >= 16 and off + length <= len(data), "mensaje mal formado"
+            msgs.append((kind, flags, seq, data[off + 16:off + length], length))
+            off += (length + 3) // 4 * 4
+        assert off == len(data) and len(data) % 4 == 0
+        assert msgs[0][0] == nftnl.NFNL_MSG_BATCH_BEGIN and msgs[-1][0] == nftnl.NFNL_MSG_BATCH_END, "falta el batch"
+        self.batches += 1
+        if self.begin_error:
+            sock.replies.append(error(-self.begin_error, seq=msgs[0][2]))
+            return
+        tentative = {name: set(keys) for name, keys in self.sets.items()}
+        failed, acks = False, []
+        for kind, flags, seq, body, length in msgs[1:-1]:
+            family, version, res_id = struct.unpack_from("=BBH", body)
+            attrs = walk(body[4:])
+            info = {"kind": kind, "flags": flags, "family": family, "length": length, "version": version, "res_id": res_id}
+            keys = []
+            for t, nested, payload in attrs:
+                if t == nftnl.NFTA_SET_ELEM_LIST_TABLE:
+                    info["table"] = payload
+                elif t == nftnl.NFTA_SET_ELEM_LIST_SET:
+                    info["set"] = payload
+                elif t == nftnl.NFTA_SET_ELEM_LIST_ELEMENTS:
+                    info["elements_nested"] = bool(nested)
+                    for et, enested, epayload in walk(payload):
+                        assert et == nftnl.NFTA_LIST_ELEM and enested, "elemento sin NLA_F_NESTED"
+                        key = end = None
+                        for kt, knested, kpayload in walk(epayload):
+                            assert knested and kt in (nftnl.NFTA_SET_ELEM_KEY, nftnl.NFTA_SET_ELEM_KEY_END)
+                            (dt, dnested, value), = walk(kpayload)
+                            assert dt == nftnl.NFTA_DATA_VALUE
+                            if kt == nftnl.NFTA_SET_ELEM_KEY:
+                                key = value
+                            else:
+                                end = value
+                        keys.append(key if end is None else (key, end))
+            info["keys"] = keys
+            self.log.append(info)
+            code = 0
+            name = info["set"].rstrip(b"\0").decode()
+            if kind == (nftnl.NFNL_SUBSYS_NFTABLES << 8) | nftnl.NFT_MSG_DELSETELEM:
+                have = tentative.get(name)
+                for key in keys:
+                    if key in self.refuse:
+                        code = -self.refuse[key]
+                    elif have is None or key not in have:
+                        code = -errno.ENOENT
+                    else:
+                        have.discard(key)
+                    if code:
+                        break
+            failed = failed or bool(code)
+            if flags & nftnl.NLM_F_ACK:
+                acks.append(error(code, seq=seq))
+        if not failed:
+            self.sets = tentative
+        if not self.silent:
+            sock.replies.extend(acks)
+
+
+def dead(cg, port=443, v6=True):
+    return egress(cg, 6, "2a01:4ff:ff00::3:3" if v6 else "1.2.3.4", port, v6=v6)
+
+
+class TheDeletion(unittest.TestCase):
+    """`delete_elements`: NFT_MSG_DELSETELEM en un batch, con la clave en bruto que dio el volcado. `nft` no puede escribir el
+    número de un cgroup muerto («cgroupv2 path fails: No such file or directory»), y esa clave es lo único que el kernel guarda."""
+
+    def setUp(self):
+        self.a, self.b, self.c = dead(361026), dead(361027, 80), dead(361028, 22)
+        self.k = KernelOfDeletions(seen6={self.a, self.b, self.c})
+        patch = mock.patch.object(nftnl.socket, "socket", self.k.connect)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def left(self):
+        return self.k.sets["seen6"]
+
+    def test_the_message_is_what_nftables_expects(self):
+        self.assertEqual(nftnl.delete_elements("seen6", [self.a]), [])
+        self.assertEqual(self.k.batches, 1)
+        (m,) = self.k.log
+        self.assertEqual(m["kind"], (10 << 8) | 14)                                  # NFT_MSG_DELSETELEM
+        self.assertEqual(m["flags"], nftnl.NLM_F_REQUEST | nftnl.NLM_F_ACK)
+        self.assertEqual((m["family"], m["version"], m["res_id"]), (nftnl.NFPROTO_INET, 0, 0))
+        self.assertEqual((m["table"], m["set"]), (b"arx\0", b"seen6\0"))
+        self.assertTrue(m["elements_nested"])
+        self.assertEqual(m["keys"], [self.a])                                        # la clave en bruto, sin tocar
+        self.assertEqual(m["length"] % 4, 0)
+
+    def test_the_batch_is_framed_for_the_nftables_subsystem(self):
+        sent = []
+        real = _KernelSocket.send
+        with mock.patch.object(_KernelSocket, "send", lambda s, d: (sent.append(d), real(s, d))[1]):
+            nftnl.delete_elements("seen6", [self.a])
+        (data,) = sent
+        blen, bkind, bflags, _s, bpid = struct.unpack_from("=IHHII", data)
+        res = struct.unpack_from("!H", data, 18)[0]                                  # res_id: el subsistema, en orden de red
+        self.assertEqual((blen, bkind, bflags, bpid, res), (20, 16, nftnl.NLM_F_REQUEST, 0, 10))
+        elen, ekind, eflags, _s, epid = struct.unpack_from("=IHHII", data, len(data) - 20)
+        self.assertEqual((elen, ekind, eflags, epid), (20, 17, nftnl.NLM_F_REQUEST, 0))
+        self.assertEqual(struct.unpack_from("!H", data, len(data) - 2)[0], 10)
+
+    def test_a_dead_cgroups_element_is_deleted_by_its_raw_key(self):
+        self.assertEqual(nftnl.delete_elements("seen6", [self.a, self.b, self.c]), [])
+        self.assertEqual(self.left(), set())
+        self.assertEqual(self.k.batches, 1)                                          # una transacción para todos
+
+    def test_only_what_was_asked_is_deleted(self):
+        self.assertEqual(nftnl.delete_elements("seen6", [self.b]), [])
+        self.assertEqual(self.left(), {self.a, self.c})
+
+    def test_what_arrived_after_the_read_is_not_touched(self):
+        new = dead(555555, 8443)
+        self.k.sets["seen6"].add(new)
+        self.assertEqual(nftnl.delete_elements("seen6", [self.a, self.b, self.c]), [])
+        self.assertEqual(self.left(), {new})
+
+    def test_nothing_to_delete_opens_no_socket(self):
+        self.assertEqual(nftnl.delete_elements("seen6", []), [])
+        self.assertEqual(self.k.sockets, [])
+
+    def test_an_interval_element_goes_with_the_end_of_its_range(self):
+        """`ok4/6` (intervalos con claves concatenadas): el kernel pide la clave Y el fin de rango, como los dio el volcado."""
+        lo, hi = struct.pack(">Q", 361026) + b"\x06\0\0\0" + b"\x0a\0\0\x00" + b"\x01\xbb\0\0", \
+            struct.pack(">Q", 361026) + b"\x06\0\0\0" + b"\x0a\0\0\xff" + b"\x01\xbb\0\0"
+        self.k.sets["ok4"] = {(lo, hi)}
+        self.assertEqual(nftnl.delete_elements("ok4", [(lo, hi)]), [])
+        self.assertEqual(self.k.sets["ok4"], set())
+        self.assertEqual(self.k.log[-1]["keys"], [(lo, hi)])
+
+    def test_a_key_given_twice_is_sent_once(self):
+        self.assertEqual(nftnl.delete_elements("seen6", [self.a, self.a, self.b]), [])
+        self.assertEqual(self.k.log[0]["keys"], [self.a, self.b])
+
+    def test_a_key_that_already_expired_does_not_stop_the_rest(self):
+        """Un elemento que caducó entre la lectura y el borrado aborta la transacción entera: se reintenta por partes y los
+        demás se borran igual; el que ya no está cuenta como borrado."""
+        self.k.sets["seen6"].discard(self.b)
+        self.assertEqual(nftnl.delete_elements("seen6", [self.a, self.b, self.c]), [])
+        self.assertEqual(self.left(), set())
+        self.assertGreater(self.k.batches, 1)
+
+    def test_a_key_the_kernel_refuses_is_given_back_and_the_rest_go(self):
+        self.k.refuse[self.b] = errno.EINVAL
+        self.assertEqual(nftnl.delete_elements("seen6", [self.a, self.b, self.c]), [self.b])
+        self.assertEqual(self.left(), {self.b})
+
+    def test_a_refusal_after_a_missing_key_is_still_found_one_by_one(self):
+        self.k.sets["seen6"].discard(self.a)
+        self.k.refuse[self.c] = errno.EINVAL
+        self.assertEqual(nftnl.delete_elements("seen6", [self.a, self.b, self.c]), [self.c])
+        self.assertEqual(self.left(), {self.c})
+
+    def test_without_permission_nft_must_be_used(self):
+        for code in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EAFNOSUPPORT):
+            self.k.begin_error, self.k.batches = code, 0
+            self.assertIsNone(nftnl.delete_elements("seen6", [self.a, self.b, self.c]), code)
+            self.assertEqual(self.k.batches, 1, "sin permiso no se reintenta por partes: es un envío y a `nft`")
+        self.assertEqual(self.left(), {self.a, self.b, self.c})
+
+    def test_a_socket_that_cannot_be_opened_means_use_nft(self):
+        with mock.patch.object(nftnl.socket, "socket", side_effect=OSError(errno.EAFNOSUPPORT, "x")):
+            self.assertIsNone(nftnl.delete_elements("seen6", [self.a]))
+
+    def test_a_kernel_that_does_not_acknowledge_is_not_believed(self):
+        """Sin acuses no se sabe si borró: que `nft` lo compruebe (nunca se da por borrado lo que no se vio borrar)."""
+        self.k.silent = True
+        self.assertIsNone(nftnl.delete_elements("seen6", [self.a]))
+
+    def test_a_set_that_does_not_exist_has_nothing_left_to_delete(self):
+        self.assertEqual(nftnl.delete_elements("nope", [self.a, self.b]), [])
+
+    def test_a_big_set_goes_in_messages_that_fit_and_batches_that_fit(self):
+        keys = [dead(1000 + i, 1 + i % 60000) for i in range(2500)]
+        self.k.sets["seen6"] = set(keys)
+        self.assertEqual(nftnl.delete_elements("seen6", keys), [])
+        self.assertEqual(self.left(), set())
+        self.assertTrue(all(len(m["keys"]) <= nftnl.CHUNK and m["length"] < 60000 for m in self.k.log))
+        self.assertEqual(self.k.batches, -(-2500 // nftnl.BATCH_KEYS))
+
+    def test_the_kernel_is_asked_once_without_blocking_for_acks(self):
+        nftnl.delete_elements("seen6", [self.a])
+        self.assertFalse(self.k.sockets[0].blocking)                                 # los acuses ya están en cola
+        self.assertEqual(len(self.k.sockets), 1)
+
+    def test_every_attribute_of_the_message_is_aligned(self):
+        for n in (1, 2, 3):
+            msg = nftnl.delete_message("a", [b"\1" * 8] * n, table="t")
+            self.assertEqual(len(msg) % 4, 0)
+            self.assertEqual(struct.unpack_from("=I", msg)[0], len(msg))
+
+
 class TheKeys(unittest.TestCase):
 
     def test_an_egress_key_of_ipv4(self):
@@ -338,6 +595,66 @@ class AgainstARealKernel(unittest.TestCase):
         self.assertEqual(nftnl.set_elements("vacio", table=self.TABLE), [])
         self.assertIs(nftnl.set_elements("nope", table=self.TABLE), nftnl.ABSENT)
         self.assertIs(nftnl.set_elements("vacio", table="no_such_table"), nftnl.ABSENT)
+
+    DEAD = 0x7FFF0000          # un id que ningún directorio de cgroupfs tiene: el kernel no comprueba que exista al anotarlo
+
+    def note(self, set_name, items):
+        """Anota elementos con su clave en bruto (NEWSETELEM), como el kernel anota la de un cgroup que luego muere."""
+        msg = nftnl.delete_message(set_name, items, table=self.TABLE)
+        kind = (nftnl.NFNL_SUBSYS_NFTABLES << 8) | nftnl.NFT_MSG_NEWSETELEM
+        msg = struct.pack("=IHHII", len(msg), kind, nftnl.NLM_F_REQUEST | nftnl.NLM_F_ACK | 0x400, 2, 0) + msg[16:]
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, nftnl.NETLINK_NETFILTER) as sock:
+            sock.bind((0, 0))
+            sock.send(nftnl._marker(nftnl.NFNL_MSG_BATCH_BEGIN, 1) + msg + nftnl._marker(nftnl.NFNL_MSG_BATCH_END, 3))
+            self.assertEqual(nftnl._acknowledgements(sock), [0], "el kernel no aceptó el elemento de prueba")
+
+    def test_the_element_of_a_dead_cgroup_is_deleted_by_its_raw_key(self):
+        """El defecto del piloto B: `nft delete element` no puede escribir el número de un cgroup muerto («cgroupv2 path fails»)
+        y esos elementos solo caducaban al día. Por netlink, con la clave que dio el volcado, salen."""
+        (pa, ia), _ = self.cg
+        v6 = "typeof socket cgroupv2 level 2 . meta l4proto . ip6 daddr . th dport; flags dynamic,timeout; timeout 1d; size 65535;"
+        self.add("seen6", v6, f'"{pa}" . tcp . 2a01:4ff:ff00::3:3 . 443')
+        dead = egress(self.DEAD, 6, "2a01:4ff:ff00::3:3", 443, v6=True)
+        self.note("seen6", [dead, egress(self.DEAD + 1, 6, "2a01:4ff:ff00::3:4", 443, v6=True)])
+        got = {nftnl.egress_key(e["key"], True)[0]: e["key"] for e in nftnl.set_elements("seen6", table=self.TABLE)}
+        self.assertEqual(set(got), {ia, self.DEAD, self.DEAD + 1})
+        self.assertEqual(nftnl.delete_elements("seen6", [got[self.DEAD], got[self.DEAD + 1]], table=self.TABLE), [])
+        self.assertEqual([nftnl.egress_key(e["key"], True)[0] for e in nftnl.set_elements("seen6", table=self.TABLE)], [ia])
+
+    def test_a_missing_key_does_not_stop_the_others_and_the_live_one_is_untouched(self):
+        (pa, ia), _ = self.cg
+        v4 = "typeof socket cgroupv2 level 2 . meta l4proto . ip daddr . th dport; flags dynamic,timeout; timeout 1d;"
+        self.add("seen4", v4, f'"{pa}" . tcp . 93.184.216.34 . 443')
+        keys = [egress(self.DEAD + i, 6, "10.0.0.7", 443) for i in range(3)]
+        self.note("seen4", keys[:2])                                   # la tercera "caducó" antes de borrarla
+        self.assertEqual(nftnl.delete_elements("seen4", keys, table=self.TABLE), [])
+        self.assertEqual([nftnl.egress_key(e["key"], False)[0] for e in nftnl.set_elements("seen4", table=self.TABLE)], [ia])
+
+    def test_a_plain_set_of_cgroups(self):
+        (pa, ia), _ = self.cg
+        self.add("watched2", "typeof socket cgroupv2 level 2;", f'"{pa}"')
+        self.note("watched2", [struct.pack("=Q", self.DEAD)])
+        self.assertEqual(nftnl.delete_elements("watched2", [struct.pack("=Q", self.DEAD)], table=self.TABLE), [])
+        self.assertEqual({nftnl.cgroup_key(e["key"]) for e in nftnl.set_elements("watched2", table=self.TABLE)}, {ia})
+
+    def test_an_interval_set_with_concatenated_keys_goes_with_the_end_of_the_range(self):
+        """`ok4/6`: el kernel pide la clave y el fin de rango; el id va en orden de red en estos sets."""
+        (pa, ia), _ = self.cg
+        r = subprocess.run(["nft", "add", "set", "inet", self.TABLE, "ok4", "{ typeof socket cgroupv2 level 2 . meta l4proto . "
+                            "ip daddr . th dport; flags interval; }"], capture_output=True, text=True)
+        if r.returncode:
+            self.skipTest("este kernel no admite intervalos con claves concatenadas: " + r.stderr.strip())
+        self.sh("add", "element", "inet", self.TABLE, "ok4", f'{{ "{pa}" . tcp . 10.0.0.0/24 . 443 }}')
+        head = struct.pack(">Q", self.DEAD) + b"\x06\0\0\0"
+        tail = b"\x01\xbb\0\0"
+        self.note("ok4", [(head + bytes([10, 0, 0, 0]) + tail, head + bytes([10, 0, 0, 255]) + tail)])
+        elements = nftnl.set_elements("ok4", table=self.TABLE)
+        self.assertEqual(len(elements), 2)
+        dead = [e for e in elements if struct.unpack(">Q", e["key"][:8])[0] == self.DEAD]
+        self.assertEqual(len(dead), 1)
+        self.assertEqual(nftnl.delete_elements("ok4", [(dead[0]["key"], dead[0]["key_end"])], table=self.TABLE), [])
+        left = nftnl.set_elements("ok4", table=self.TABLE)
+        self.assertEqual([struct.unpack(">Q", e["key"][:8])[0] for e in left], [ia])
 
     def test_a_big_set_is_read_whole(self):
         self.sh("add", "set", "inet", self.TABLE, "grande", "{ type ipv4_addr . inet_service; flags dynamic,timeout; "
