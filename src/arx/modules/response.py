@@ -1655,6 +1655,12 @@ def _save_pending(pend: list[dict]) -> None:
 def _add_pending(finding: dict, plan: dict) -> str:
     pid = fingerprint(finding)[:6]  # estable por amenaza → dedup natural
     pend = _load_pending()
+    if finding.get("burst"):  # una ráfaga del mismo fichero: el pendiente cuenta el último estado (es el mismo incidente)
+        for p in pend:
+            if p["id"] == pid:
+                p.update(sev=finding.get("sev"), detail=finding.get("detail", ""), target=finding.get("target"))
+                _save_pending(pend)
+                return pid
     if not any(p["id"] == pid for p in pend):
         pend.append(
             {
@@ -3156,6 +3162,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     plan = classify(finding)
     tier = plan["tier"]
     fp = fingerprint(finding)
+    burst = finding.get("burst") if isinstance(finding.get("burst"), dict) else None  # un estado más de la ráfaga de un fichero
     outcome = {
         "fp": fp,
         "sev": finding.get("sev"),
@@ -3181,6 +3188,12 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                           **({"human_cleared": True} if finding.get("kind") == "login_users" and _was_cleared(fp) else {})}
         entry["seen"] += 1
         entry["last_seen"] = _iso(now)
+        revised = bool(burst) and not outcome["new"]
+        if revised:  # el mismo incidente con el estado más reciente (lo nuevo ya lo trae `entry`)
+            entry["detail"] = finding.get("detail")
+            outcome["revision"] = burst.get("n")
+            if burst.get("phase") in ("escalated", "closing"):
+                outcome["renotify"] = burst["phase"]  # lo que el barrido siguiente avisa aunque no sea nuevo
 
         reason = protected_reason(finding, cfg) if tier == 1 else None
         if tier == 0:
@@ -3237,7 +3250,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         changed = entry.get("status") != status
         entry["status"] = status
         st[fp] = entry
-        if outcome["new"] or changed or _mono() - _seen_flushed[0] >= SEEN_FLUSH_S:
+        if outcome["new"] or changed or revised or _mono() - _seen_flushed[0] >= SEEN_FLUSH_S:
             prior = _pending_seen.pop(fp, None)  # lo que este hallazgo llevaba sin volcar, a su cuenta (con la hora de ahora)
             if prior:
                 entry["seen"] += prior["n"]
@@ -3247,7 +3260,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             p = _pending_seen.setdefault(fp, {"n": 0, "last": entry["last_seen"]})
             p["n"] += 1
             p["last"] = entry["last_seen"]
-    if outcome["new"] or changed:  # registrar solo lo nuevo o lo que cambia, no cada barrido
+    if outcome["new"] or changed or revised:  # registrar solo lo nuevo o lo que cambia, no cada barrido
         from arx.modules import explain  # M1: evidencia y acciones del incidente (campos opcionales)
         inc = {"kind": "incident", **outcome}
         if (ev := explain.evidence_of(finding)):

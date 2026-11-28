@@ -18,6 +18,7 @@ MAX_INCIDENT_BYTES = 16 * 1024
 MAX_AUTHORS = 3
 MAX_DIFF_LINES_ALERT = 6
 MAX_ANALYSIS = 2000
+MAX_CHANGES_SHOWN = 20
 ALERT_LIMIT = 4096
 RELATED_WINDOW = timedelta(minutes=5)
 
@@ -52,6 +53,12 @@ def evidence_of(finding: dict) -> dict:
         ev = {"path": tgt.get("path") or tgt.get("file"),
               "diff": redact.scrub(finding["diff"]) if finding.get("diff") else None,
               "by": [_author(w) for w in (finding.get("by") or [])[:MAX_AUTHORS] if isinstance(w, dict)] or None}
+        burst = finding.get("burst")
+        if isinstance(burst, dict) and burst.get("n", 1) > 1:  # varios cambios seguidos del mismo fichero: un incidente
+            ev.update(count=burst.get("n"), window_s=burst.get("window_s"), phase=burst.get("phase"),
+                      omitted=burst.get("omitted") or None,
+                      changes=[{k: redact.scrub(str(c.get(k))) if k == "what" else c.get(k) for k in ("at", "sev", "what")}
+                               for c in (burst.get("changes") or []) if isinstance(c, dict)] or None)
     elif kind == "login_users":
         user, _, origin = str(tgt.get("user") or finding.get("item") or "").partition("@")
         ev = {"user": user or None, "origin": origin or None,
@@ -137,6 +144,8 @@ def related(incidents: list[dict], inc: dict) -> list[dict]:
         if e is inc or e.get("kind") != "incident" or not (e.get("fp") or e.get("pending_id")):
             continue
         same_fp = inc.get("fp") and e.get("fp") == inc.get("fp")
+        if same_fp and e.get("revision"):
+            continue  # una actualización del mismo incidente (una ráfaga de cambios): no es otro
         same_path = path and (e.get("target") or {}).get("path") == path
         et = _dt(e.get("at"))
         in_window = when and et and abs(et - when) <= RELATED_WINDOW
@@ -156,7 +165,8 @@ def history(incidents: list[dict], inc: dict) -> list[dict]:
     out = []
     for e in incidents:
         if fp and e.get("fp") == fp:
-            out.append(e)
+            if not e.get("revision"):  # las actualizaciones de una ráfaga van en `evidence.changes`, no en el historial
+                out.append(e)
         elif e.get("kind") in _LIFECYCLE:
             d = str(e.get("detail") or "")
             if d and (d == item or d == detail or (path and path in d)):
@@ -187,6 +197,11 @@ def cap_incident(inc: dict) -> dict:
         out["model"] = model
     while _size(out) > MAX_INCIDENT_BYTES and out.get("evidence", {}).get("diff"):
         out["evidence"]["diff"] = out["evidence"]["diff"][: len(out["evidence"]["diff"]) // 2]
+    ev = out.get("evidence")
+    if _size(out) > MAX_INCIDENT_BYTES and isinstance(ev, dict) and len(ev.get("changes") or []) > 6:
+        changes = ev["changes"]  # el primero y los últimos; el recuento (`count`) sigue siendo el exacto
+        out["evidence"] = dict(ev, changes=changes[:2] + changes[-4:],
+                               omitted=(ev.get("omitted") or 0) + len(changes) - 6)
     # último recurso (HZ#M1-3): si lo grande es detail/why o una ruta del atacante en target/evidence, se recorta
     for key in ("detail", "why"):
         if _size(out) <= MAX_INCIDENT_BYTES:
@@ -235,6 +250,12 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
     head = f"[{incident.get('sev', '?')}] {san(incident.get('detail', ''))}"
     tail = tr("Full detail:  arx explain {id}", id=str(fp)[:6])
     blocks = [head]
+    if (ev.get("count") or 1) > 1:
+        n, secs = ev["count"], ev.get("window_s") or 0
+        blocks.append(tr("Final state after {n} successive changes in {secs} s", n=n, secs=secs) if ev.get("phase") == "closing"
+                      else tr("Severity rose after {n} successive changes in {secs} s", n=n, secs=secs)
+                      if ev.get("phase") == "escalated"
+                      else tr("{n} successive changes in {secs} s so far", n=n, secs=secs))
     if ev.get("diff"):
         blocks.append(tr("What changed:") + "\n" + "\n".join(san(ln) for ln in _diff_summary(ev["diff"],
                                                                                               MAX_DIFF_LINES_ALERT)))
@@ -474,6 +495,15 @@ def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
     if ev.get("diff"):
         out.append(tr("  what changed:"))
         out += [f"    {safe_term(ln)}" for ln in ev["diff"].splitlines()[:40]]
+    if (ev.get("count") or 1) > 1:
+        out.append(tr("  {n} successive changes in {secs} s (the diff above is the latest state):", n=ev["count"],
+                      secs=ev.get("window_s") or 0))
+        for c in (ev.get("changes") or [])[:MAX_CHANGES_SHOWN]:
+            out.append(f"    {safe_term(str(c.get('at', '?')))}  [{safe_term(str(c.get('sev', '?')))}] "
+                       f"{safe_term(str(c.get('what', '')))[:120]}")
+        hidden = (ev.get("omitted") or 0) + max(0, len(ev.get("changes") or []) - MAX_CHANGES_SHOWN)
+        if hidden:
+            out.append(tr("    … and {n} more changes in between", n=hidden))
     if ev.get("by"):
         for w in ev["by"]:
             out.append(tr("  who: {exe} (pid {pid}, uid {uid})", exe=paint("path", str(w.get("exe", "?"))),

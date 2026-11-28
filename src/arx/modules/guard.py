@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (baseline, canaries, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, profile, provenance, recon,
+from arx.modules import (baseline, burst, canaries, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, profile, provenance, recon,
                          response, sandbox, sensors, service, sweepcache, telegram, vaccines)
 
 SYSTEM_PROMPT = (
@@ -251,7 +251,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
         for path, st in adopt.items():
             response.record({"kind": "package_update_adopted" if st.get("by_package") else "own_artifact_adopted",
                              "detail": path})
-    findings += found
+    findings += burst.coalesce(found)  # los cambios seguidos de un mismo fichero son UN incidente (rc4)
     known_suid = (base.get("sets") or {}).get("suid_binaries")
     if include_suid and "suid_set" in sealed and known_suid is not None:
         grew, known_suid = _suid_scope_grew(base, known_suid)
@@ -1050,14 +1050,17 @@ def _needs_full(woken: list[str], last_full: float) -> bool:
     """¿Este barrido va entero? Sí si los eventos no están sanos (o algo cambió debajo de una vigilancia), si un
     evento lo despertó o si toca el respaldo (BACKUP_SWEEP_S). Si no, lo ligero: red, procesos, sensores."""
     healthy, why = events.check(_events[0])
-    return not healthy or bool(why) or bool(woken) or time.monotonic() - last_full >= events.BACKUP_SWEEP_S
+    # una ventana de cambios de un fichero que venció: su aviso de cierre no espera al barrido de respaldo
+    return (not healthy or bool(why) or bool(woken) or time.monotonic() - last_full >= events.BACKUP_SWEEP_S
+            or burst.due())
 
 
 def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
     empezó el anterior). Un evento llegado DURANTE el barrido también adelanta el siguiente: el cambio pudo ser
     posterior a lo que se leyó. Devuelve los motivos."""
-    _wake.wait(interval)
+    left = burst.next_deadline()  # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
+    _wake.wait(interval if left is None else max(1.0, min(interval, left)))
     gap = MIN_GAP_S - (time.monotonic() - last_start)
     if gap > 0:
         time.sleep(gap)
@@ -1173,7 +1176,9 @@ class SlowLayer:
     # ── lo que se hace en el hilo del barrido ────────────────────────────────
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
         # un acceso con la clave de siempre (M4) no pide ni modelo ni aviso: está en el registro y en el resumen
-        self.queue += [(f, o) for f, o in zip(findings, outcomes) if o.get("new") and f.get("kind") != "login_known"]
+        # y lo que sube de gravedad o cierra su ventana de cambios (rc4): es el mismo incidente, pero hay algo que decir
+        self.queue += [(f, o) for f, o in zip(findings, outcomes)
+                       if (o.get("new") or o.get("renotify")) and f.get("kind") != "login_known"]
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
         assessment, fresh, errors = None, [], []
         while True:  # lo que el hilo del modelo terminó desde el barrido anterior, cada lote una vez y en su orden
@@ -1188,7 +1193,8 @@ class SlowLayer:
                 errors.append(e)
         if self.queue:
             # con un acceso desconocido dentro no se esperan 5 minutos a agrupar
-            urgent = any(f.get("sev") == "crit" or f.get("kind") == "login_users" for f, _ in self.queue)
+            urgent = any(f.get("sev") == "crit" or f.get("kind") == "login_users" or o.get("renotify")
+                         for f, o in self.queue)
             # la ventana es para no gastar consultas al modelo: sin modelo, avisar no tiene por qué esperar
             no_model = not engine.Engine(self.cfg).providers_in_order()
             due = (flush or urgent or no_model or self.last_llm is None
@@ -1261,7 +1267,8 @@ class SlowLayer:
                 gk = (g["cause"], str(g["key"]))
                 prev = self._open_groups.get(gk)
                 rose = bool(prev and explain._SEV_ORDER.get(g["sev"], 9) < explain._SEV_ORDER.get(prev["sev"], 9))
-                if not prev or now_m - prev["at"] > 300 or rose or g["sev"] == "crit":
+                again = any(o.get("renotify") for _f, o in g["members"])  # subió de gravedad o cerró su ventana: se dice
+                if not prev or now_m - prev["at"] > 300 or rose or g["sev"] == "crit" or again:
                     fresh.append(g)
                     self._open_groups[gk] = {"sev": g["sev"], "at": now_m}
                 else:

@@ -3495,14 +3495,17 @@ class AcceptFlowTests(unittest.TestCase):
 
     def test_a_second_different_change_to_the_same_file_alerts_again(self):
         """B51: la huella sin contenido condenaba al silencio la 2.ª modificación del mismo fichero:
-        ni incidente, ni pendiente, ni Telegram (prueba real F2, llave trampa 2 vueltas)."""
+        ni incidente, ni pendiente, ni Telegram (prueba real F2, llave trampa 2 vueltas). La segunda vuelta ocurre FUERA de la
+        ventana de ráfaga (rc4: dentro de ella es el mismo incidente, ver test_burst)."""
         import base64
         key = lambda n: "ssh-ed25519 " + base64.b64encode(bytes([n]) * 51).decode() + "\n"  # noqa: E731
         crit = os.path.join(self.d, "authorized_keys")
         open(crit, "w").write(key(1))
-        from arx.modules import integrity
+        from arx.modules import burst, integrity
+        clock = [1_000_000.0]
         with mock.patch.object(self.b, "integrity_paths", lambda: {"authorized_keys_root": [crit]}), \
              mock.patch.object(integrity, "groups", lambda: {"authorized_keys_root": [crit]}), \
+             mock.patch.object(burst, "_now", lambda: clock[0]), \
              mock.patch.object(self.b, "suid_fingerprint", lambda: None):
             self.b.save({**self.b.new_baseline(), "integrity": self.b.integrity_fingerprint(),
                          "integrity_files": integrity.snapshot()[0]})
@@ -3513,6 +3516,7 @@ class AcceptFlowTests(unittest.TestCase):
             self.assertTrue(o1["new"])
             self.assertEqual(len(self.r.list_pending()), 1)
             # segunda vuelta, contenido DISTINTO, fichero aún sin resolver: tiene que sonar otra vez
+            clock[0] += burst.WINDOW_S + 1
             open(crit, "w").write(key(1) + key(3))
             d2 = self.g._integrity_drift(self.b.load(), False)
             self.assertEqual(len(d2), 1)

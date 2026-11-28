@@ -2559,6 +2559,13 @@ ES = {
     # M4: las CA de certificados SSH como grupo de integridad
     'SSH certificate authority removed: {keys}':
         'autoridad de certificados SSH retirada: {keys}',
+    # ── rc4: cambios seguidos del mismo fichero, un incidente ──
+    'Final state after {n} successive changes in {secs} s': 'Estado final tras {n} cambios seguidos en {secs} s',
+    'Severity rose after {n} successive changes in {secs} s': 'La gravedad subió tras {n} cambios seguidos en {secs} s',
+    '{n} successive changes in {secs} s so far': '{n} cambios seguidos en {secs} s hasta ahora',
+    '  {n} successive changes in {secs} s (the diff above is the latest state):':
+        '  {n} cambios seguidos en {secs} s (el diff de arriba es el último estado):',
+    '    … and {n} more changes in between': '    … y {n} cambios más entre medias',
     'new SSH certificate authority trusted: {keys}':
         'nueva autoridad de certificados SSH de confianza: {keys}',
     'new line in the SSH certificate authority files (principals?): {items}':
