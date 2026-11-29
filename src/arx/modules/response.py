@@ -442,6 +442,9 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
             "detail": finding.get("detail"),
             "revert": revert,
             **({"origin_of": finding["origin_of"]} if finding.get("origin_of") else {}),
+            # la causa viaja con el bloqueo: levantarlo no depende de que su hallazgo siga en findings.json (piloto B)
+            **({"cause": {"set": finding["set"], "item": str(finding["item"])}}
+               if finding.get("set") and finding.get("item") is not None else {}),
             "applied_at": _iso(now),
             "expires_at": None if ttl_min is None else _iso(now + timedelta(minutes=ttl_min)),
         }
@@ -1764,33 +1767,53 @@ def accept(fp: str, scope: str | None = None) -> str | None:
     return "\n".join(out)
 
 
-def untrusted_confinements(path: str, pkg: str) -> list[dict]:
-    """Lo que confina al servicio `path` por una actualización no fiable del paquete `pkg`, de cualquier versión:
-    [{"fp", "version", "applied_at"}]. Lo de otro paquete, otro servicio u otra causa no entra."""
-    findings, out = load_findings(), []
-    for b in _load_blocks():
-        rv = b.get("revert")
-        if not (isinstance(rv, dict) and rv.get("tool") == "confine"
-                and any(u.get("path") == path for u in rv.get("units") or [])):
+def untrusted_causes(path: str, versions: dict) -> list[dict]:
+    """Lo que confina al servicio `path` por una actualización no fiable de alguno de los paquetes de `versions`
+    ({paquete: versión instalada o None}), de cualquier versión: [{"fp", "package", "version", "applied_at"}].
+    La causa sale del propio bloqueo; los de antes de 0.0.9.1, de su hallazgo y, si ya no está (findings.json vacío o
+    perdido), de su huella, que es la de `untrusted_update|path|paquete=versión` (o `…|verdict`) con la versión
+    instalada. Lo de otro paquete, otro servicio u otra causa no entra. Un fichero de cada, una vez."""
+    blocks = [b for b in _load_blocks() if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"
+              and any(u.get("path") == path for u in b["revert"].get("units") or [])]
+    findings, out = None, []
+    for b in blocks:
+        cause = b.get("cause")
+        if not isinstance(cause, dict):
+            if findings is None:
+                findings = load_findings()
+            cause = findings.get(b.get("fp")) or {}
+        name, _, version = str(cause.get("item", "")).partition("=")
+        if cause:
+            if cause.get("set") == "untrusted_update" and name in versions:
+                out.append({"fp": b["fp"], "package": name, "version": version, "applied_at": b.get("applied_at")})
             continue
-        e = findings.get(b.get("fp")) or {}
-        name, _, version = str(e.get("item", "")).partition("=")
-        if e.get("set") == "untrusted_update" and name == pkg:
-            out.append({"fp": b["fp"], "version": version, "applied_at": b.get("applied_at")})
+        for pkg, ver in versions.items():
+            key = f"untrusted_update|{path}|{pkg}={ver}"
+            if ver is not None and b.get("fp") in (fingerprint({"fp_key": key}),
+                                                   fingerprint({"fp_key": f"{key}|verdict"})):
+                out.append({"fp": b["fp"], "package": pkg, "version": ver, "applied_at": b.get("applied_at")})
+                break
     return out
+
+
+def untrusted_confinements(path: str, pkg: str, version: str | None = None) -> list[dict]:
+    """`untrusted_causes` de un solo paquete: [{"fp", "version", "applied_at"}]."""
+    return [{k: c[k] for k in ("fp", "version", "applied_at")} for c in untrusted_causes(path, {pkg: version})]
 
 
 def forget(fp: str) -> dict | None:
     """Olvida un hallazgo aceptado, su pendiente Tier 2 y lo que lo contenía: si dices que es
-    normal, tu servicio no puede seguir caído una hora más. Devuelve la entrada o None.
+    normal, tu servicio no puede seguir caído una hora más. Devuelve la entrada; si ya no estaba pero contenía algo,
+    una mínima con "orphan"; si no, None.
     Un bloqueo de cuenta no se levanta por aquí: eso es `arx unlock`, con tu palabra."""
     with config.locked():
         st = load_findings()
         entry = st.pop(fp, None)
-        if entry is None:
-            return None
-        _save_findings(st)
-        _save_pending([p for p in _load_pending() if p["id"] != fp[:6]])
+        if entry is not None:
+            _save_findings(st)
+            _save_pending([p for p in _load_pending() if p["id"] != fp[:6]])
+        # lo que contiene se levanta aunque el hallazgo ya no esté (findings.json vacío o perdido): un bloqueo sin su
+        # hallazgo no tenía otra salida y dejaba el servicio sin red para siempre (piloto B, u24, 39 h)
         blocks = _load_blocks()
         lifted = [b for b in blocks if b.get("fp") == fp and not _is_account_lock(b)]
         for b in lifted:
@@ -1798,6 +1821,8 @@ def forget(fp: str) -> dict | None:
                 _apply_revert(b.get("revert"))
         if lifted:
             _save_blocks([b for b in blocks if b not in lifted])
+    if entry is None and lifted:
+        return {"fp": fp, "detail": lifted[0].get("detail"), "orphan": True}
     return entry
 
 
@@ -1942,6 +1967,20 @@ def _confined_cgroups(confines: list[dict]) -> list:
             except OSError:
                 out.append((path, None))
     return sorted(out, key=repr)
+
+
+def own_change(run):
+    """Corre `run` (una transacción de Arx que no toca nada de lo que repone `restore_kernel_blocks`: la cadena de DNS
+    por servicio) sin que obligue a preguntar otra vez a nft por cada bloqueo. Si todo estaba en su sitio justo antes y
+    la generación subió solo en una, la nuestra, sigue en su sitio; si se coló otra transacción, la próxima comprobación
+    pregunta como siempre. Piloto B, u24: un servicio nuevo por minuto (un temporizador) cargaba su regla de DNS, y con
+    tres confinamientos eran 3 `nft get` y un `nft -t list` por minuto, 0,35 % de un núcleo. Devuelve lo que `run`."""
+    g0, v = _ruleset_generation(), _kernel_verified
+    r = run()
+    if g0 is not None and v["gen"] == g0 and getattr(r, "returncode", 1) == 0 and \
+            _ruleset_generation() == ((g0 + 1) & 0xFFFFFFFF or 1):  # el kernel salta el 0 al dar la vuelta
+        v["gen"] = (g0 + 1) & 0xFFFFFFFF or 1
+    return r
 
 
 def restore_kernel_blocks(now=None) -> dict | None:

@@ -1053,6 +1053,8 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
                 s["libs"] = {**s["libs"], **known}
         since = _parse(s.get("recheck"))
         if not since:
+            if path in confined:
+                _lift_settled(path, s, pkg, version)
             continue
         if (now - since).total_seconds() > RECHECK_S:
             s.pop("recheck", None)
@@ -1095,7 +1097,7 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
                     # red); el incidente se queda en el registro. De esta misma versión (medida con una comprobación
                     # ya corregida), siempre: lo que corre es lo verificado. De otra versión, solo si todo el servicio
                     # arrancó después del confinamiento: sin reiniciar, en memoria sigue el código no fiable (RV de Q)
-                    for b in response.untrusted_confinements(path, p):
+                    for b in response.untrusted_confinements(path, p, pv):
                         if b["version"] == pv or _started_after(path, b["applied_at"]):
                             lifted = bool(response.forget(b["fp"])) or lifted
                     for k in [k for k in held if k.startswith(f"untrusted_update|{path}|{p}=") and k != key]:
@@ -1124,6 +1126,29 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
             sure = any(c.get("result") == "fail" for c in t.get("checks") or [])
             findings.append({**base, "fp_key": f"{key}|verdict", "detail": detail, **({"sev": "crit"} if sure else {})})
     return findings
+
+
+def _lift_settled(path: str, s: dict, pkg: str, version: str | None) -> int:
+    """Pasada la hora que sigue a una actualización, lo que aún confina este servicio por un paquete (el suyo o una
+    librería que carga) que ya es de fiar se levanta con las reglas de dentro: de esta misma versión, siempre; de otra,
+    solo si todo el servicio arrancó después. Aquí no se confina ni se alerta de nada: lo que no es de fiar sigue como
+    estaba, esperando a una persona. Sin esto, un confinamiento cuya hora pasó sin veredicto (Arx parado tras la
+    actualización) o cuyo hallazgo se perdió (findings.json vacío) dejaba el servicio sin red para siempre (piloto B,
+    u24: rsyslog, multipathd y qemu-guest-agent, 39 h). Devuelve cuántos levantó."""
+    from arx.modules import response, trust
+    versions = {pkg: version, **{lib: v for lib, v in (s.get("libs") or {}).items() if lib != pkg}}
+    lifted = 0
+    for c in response.untrusted_causes(path, versions):
+        t = trust.assess_async(c["package"], deep=True)  # hecho, de la caché; si no, una prueba por versión, en su hilo
+        if not (t["state"] == "done" and t.get("trusted")):
+            continue
+        if (c["version"] == versions.get(c["package"]) or _started_after(path, c["applied_at"])) \
+                and response.forget(c["fp"]):
+            lifted += 1
+            response.record({"kind": "trust_confirmed", "detail": tr(
+                "{unit}: {pkg} {version} passed the trust checks; its network is back",
+                unit=s["unit"], pkg=c["package"], version=versions.get(c["package"]))})
+    return lifted
 
 
 def _mode(s: dict) -> str:
