@@ -223,6 +223,21 @@ class OwnTransactionKeepsTheGate(unittest.TestCase):
         self.assertEqual(self.gen[0], 8)
         self.assertEqual(self._asked(), 0)
 
+    def test_a_flush_alone_carries_nothing(self):
+        # vaciar una cadena ya vacía no sube la generación: un +1 ajeno entre medias no puede pasar por nuestro
+        self._asked()
+
+        def flush_and_theirs(argv, **kw):
+            self.gen[0] += 1  # la de otro, en el hueco
+
+            class R:
+                stdout, stderr, returncode = "", "", 0
+            return R()
+        with mock.patch.object(dnswatch.subprocess, "run", flush_and_theirs):
+            dnswatch._load([], flush=True)
+            dnswatch._nft("flush", "chain", "inet", "arx", dnswatch.CHAIN)
+        self.assertGreater(self._asked(), 0)
+
     def test_someone_elses_transaction_in_between_does(self):
         self._asked()
 
