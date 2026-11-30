@@ -154,6 +154,21 @@ class InTheSweep(_State):
         self._sweep(uid0=[])
         self.assertEqual(len(self._sweep(uid0=[UID0])), 1)
 
+    def test_an_overflowing_group_gives_no_file_up(self):
+        # con un grupo desbordado no se miró cada fichero: lo que no salió puede seguir ahí (RV de Q)
+        overflow = {"sev": "high", "kind": "integrity", "set": "integrity", "item": "cron",
+                    "detail": "demasiados ficheros en cron", "fp_key": "integrity|overflow|cron",
+                    "target": {"file": "cron"}}
+        self._sweep(files=[grant()])
+        self._sweep(files=[overflow])
+        self.assertEqual(self._sweep(files=[grant(), overflow]), [])
+
+    def test_a_broken_burst_registry_does_not_break_the_sweep(self):
+        self._sweep(files=[grant()])
+        with mock.patch.object(guard.burst, "open_roots", side_effect=OSError("disco")):
+            self._sweep(files=[])  # sin poder saber qué ráfagas siguen abiertas, no se da nada por ido
+        self.assertNotIn("gone_at", response.load_findings()[response.fingerprint(grant())])
+
     def test_an_open_burst_survives_a_clean_moment(self):
         # en mitad de la escritura el fichero se ve un instante «limpio» (vacío = mismo significado): la ráfaga sigue
         self._sweep(files=[grant("n")])

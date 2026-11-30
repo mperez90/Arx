@@ -588,6 +588,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings.append(reset)
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
     scopes = {"files", *(["suid"] if include_suid else [])} if full else set()
+    if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):
+        scopes.discard("files")  # un grupo desbordado no se miró entero: lo que no salió puede seguir ahí (RV de Q)
     if uid0 is not None:  # su detección no falló: lo que no salió, no está
         scopes.add("uid0")
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
@@ -606,8 +608,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
                              "status": tr("error processing the finding ({name})",
                                           name=type(e).__name__)})
     if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
-        present |= {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}
-        _quietly(lambda: response.settle_state(present, scopes), 0)
+        _quietly(lambda: response.settle_state(
+            present | {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}, scopes), 0)
     return findings, outcomes
 
 
