@@ -198,6 +198,21 @@ class DoctorPending(_StateDir):
                 self.assertIn("learn --seal", got["fix"])
                 self.assertNotIn("systemctl start arx", got["fix"])
 
+    def test_unsealed_host_does_not_count_the_missing_nft_table(self):
+        from arx.modules import doctor
+        with mock.patch.object(doctor, "_baseline_sealed", return_value=False), \
+                mock.patch.object(doctor, "_run", return_value=(0, "table inet filter\n")):
+            got = doctor.check_host({"now": None, "cfg": {}})
+        self.assertNotIn("systemctl restart arx", got["fix"])
+        self.assertIn("al sellar", got["detail"])
+
+    def test_sealed_host_without_the_nft_table_is_still_flagged(self):
+        from arx.modules import doctor
+        with mock.patch.object(doctor, "_baseline_sealed", return_value=True), \
+                mock.patch.object(doctor, "_run", return_value=(0, "table inet filter\n")):
+            got = doctor.check_host({"now": None, "cfg": {}})
+        self.assertIn("systemctl restart arx", got["fix"])
+
     def test_inactive_without_pending_is_still_a_failure(self):
         from arx.modules import doctor
         with mock.patch.object(doctor, "_systemd", return_value=True), \

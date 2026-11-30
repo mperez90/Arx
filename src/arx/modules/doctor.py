@@ -212,6 +212,15 @@ def _not_reported_fix() -> str:
     return tr("wait one sweep and run doctor again; if the service is not running:  sudo systemctl start arx")
 
 
+def _baseline_sealed() -> bool:
+    from arx.modules import baseline
+    try:
+        base = baseline.load()
+    except Exception:  # noqa: BLE001 (una línea base ilegible la diagnostica su propia comprobación)
+        return True
+    return bool(base and (base.get("meta") or {}).get("sealed"))
+
+
 def check_exec_watch(c: dict) -> dict:
     from arx.modules import guard
     process = (guard.watch_status().get("process") or {})
@@ -560,11 +569,15 @@ def check_host(c: dict) -> dict:
             statuses.append(WARN)
             fixes.append(tr("sudo apt-get install nftables  (needed to block and confine)"))
     else:
-        parts.append(tr("nftables: table inet arx present") if has_table else tr("nftables: Arx's table is missing"))
-        if not has_table:
+        if not has_table and not _baseline_sealed():
+            # la tabla nace con el sellado: antes no falta nada (y reiniciar arx sin línea base sellada no la crea)
+            parts.append(tr("nftables: Arx's table is created when the baseline is sealed"))
+        elif not has_table:
+            parts.append(tr("nftables: Arx's table is missing"))
             statuses.append(FAIL if enforce else WARN)
             fixes.append(tr("the guard recreates it within one sweep:  sudo systemctl restart arx"))
         else:
+            parts.append(tr("nftables: table inet arx present"))
             missing = _missing_key_sets()
             if missing is None:
                 parts.append(tr("could not list the sets of Arx's table"))

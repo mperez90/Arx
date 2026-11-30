@@ -820,10 +820,12 @@ ES = {
         "⚠ El servicio de Arx esperaba el sellado, pero no arrancó. Revisa:  systemctl status arx",
     "Arx: auto-learn finished — the baseline is mature and sealed. To guard 24/7:  sudo arx service install":
         "Arx: aprendizaje automático terminado — la base está madura y sellada. Para vigilar 24/7:  sudo arx service install",
+    "nftables: Arx's table is created when the baseline is sealed":
+        "nftables: la tabla de Arx se crea al sellar la línea base",
     "arx.service is installed and waits for the baseline to be sealed":
-        "arx.service está instalado y espera a que se selle la baseline",
+        "arx.service está instalado y espera a que se selle la línea base",
     "it starts by itself when the baseline is sealed:  sudo arx learn --seal  (or wait for arx learn --auto)":
-        "arranca solo cuando se selle la baseline:  sudo arx learn --seal  (o espera a arx learn --auto)",
+        "arranca solo cuando se selle la línea base:  sudo arx learn --seal  (o espera a arx learn --auto)",
     "ℹ OBSERVE mode: Arx detects, logs and alerts, but does not apply Tier 1 actions.\n  Review its findings for a few days (arx status) and, if they are reliable, reinstall with:\n  arx service install --enforce\n":
         "ℹ Modo OBSERVAR: Arx detecta, registra y alerta, pero no aplica acciones Tier 1.\n  Revisa unos días sus hallazgos (arx status) y, si son fiables, reinstala con:\n  arx service install --enforce\n",
     "✓ Arx installed as a systemd service and started (enable --now).":
