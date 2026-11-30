@@ -1,0 +1,8 @@
+# A small stack brought up and down during the field lab, like a self-hosted app being updated.
+services:
+  app:
+    image: nginx:alpine
+    ports: ["8082:80"]
+  worker:
+    image: alpine:3.20
+    command: ["sh", "-c", "while true; do date > /tmp/beat; sleep 30; done"]

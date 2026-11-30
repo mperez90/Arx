@@ -1,0 +1,83 @@
+name: field-lab
+
+# Arx on hosts like our users': Docker servers on Ubuntu 22.04, 24.04 and ARM, and an LXC guest.
+# Nothing is attacked except one positive control, so every high or critical alert is a false positive.
+# Results: the job summary and the field-* artifacts (lab/field/summarize.py).
+
+on:
+  push:
+    branches: ["lab/**"]
+  workflow_dispatch:
+    inputs:
+      soak_min:
+        description: "Minutes of guarded ordinary activity on each Docker host"
+        default: "240"
+  schedule:
+    - cron: "17 3 * * 1"   # weekly; scheduled runs use the default branch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: field-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build .deb
+        run: packaging/build-deb.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: field-deb
+          path: dist/arx_all.deb
+
+  docker-host:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: field-deb
+          path: dist
+      - name: Field lab (Docker host, observe mode)
+        run: sudo -E env SOAK_MIN="${{ inputs.soak_min || '25' }}" STEP_S=120 LEARN_GAP_S=180 DEB=dist/arx_all.deb OUT=field-out bash lab/field-lab.sh
+      - name: Make the results readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" field-out || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: field-${{ matrix.os }}
+          path: field-out
+          retention-days: 30
+
+  lxc-guest:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: field-deb
+          path: dist
+      - name: Field lab (Arx inside an unprivileged LXC container)
+        run: sudo -E env DEB=dist/arx_all.deb OUT=lxc-out GUARD_MIN=20 bash lab/field-lxc.sh
+      - name: Make the results readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" lxc-out || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: field-lxc-guest
+          path: lxc-out
+          retention-days: 30
