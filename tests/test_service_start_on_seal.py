@@ -148,6 +148,31 @@ class AutoLearnNotice(_StateDir):
         self.assertIn("sudo arx service install", msg)
 
 
+class LearnCancel(unittest.TestCase):
+    """`arx learn --cancel` sin --auto cancelaba nada y tomaba una muestra: ahora cancela siempre."""
+
+    def _cli(self, *argv):
+        from arx import cli
+        from arx.modules import baseline
+        with mock.patch.object(baseline, "auto_cancel", return_value=0) as cancel, \
+                mock.patch.object(baseline, "auto_start", return_value=0) as start, \
+                mock.patch.object(baseline, "run", return_value=0) as run:
+            args = cli.build_parser().parse_args(["learn", *argv])
+            cli.cmd_learn(args)
+        return cancel, start, run
+
+    def test_cancel_alone_cancels_and_never_samples(self):
+        cancel, start, run = self._cli("--cancel")
+        cancel.assert_called_once()
+        start.assert_not_called()
+        run.assert_not_called()
+
+    def test_auto_cancel_still_cancels(self):
+        cancel, start, run = self._cli("--auto", "--cancel")
+        cancel.assert_called_once()
+        start.assert_not_called()
+
+
 class DoctorPending(_StateDir):
 
     def test_waiting_for_the_seal_is_a_warning_with_the_right_fix(self):

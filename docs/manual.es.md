@@ -326,6 +326,19 @@ normal.
 Una línea base sellada es contra lo que compara `arx guard`. Puedes volver a aprender y sellar
 cuando quieras; `arx accept` añade cambios sueltos sin reaprender.
 
+**Aprender solo** (`--auto`). En lugar de ejecutar `arx learn` a mano durante unos días:
+
+```bash
+sudo arx learn --auto             # una muestra cada hora; sella sola cuando la línea base madura
+sudo arx learn --auto --days 5    # y al menos 5 días después de empezar (3 por defecto)
+sudo arx learn --cancel           # pararlo sin sellar
+```
+
+La línea base está madura cuando sus muestras abarcan al menos 24 horas, cubren todas las partes del
+día (cuatro franjas de 6 horas, UTC) y las tres últimas no añadieron nada nuevo. `arx learn --status`
+y `arx status` muestran cuánto le falta. Si ya instalaste el servicio (sección 5), empieza a vigilar
+en cuanto se sella; si no, el aviso te dice que ejecutes `sudo arx service install`.
+
 ### 4.4 `arx guard`: en guardia
 
 ```bash
@@ -374,6 +387,10 @@ sudo arx service uninstall
 
 Sin systemd o sin root, `install` no finge: escribe el unit en el directorio de estado y muestra los
 comandos exactos para instalarlo.
+
+**Instalar antes de sellar.** Sin línea base sellada el guardián no puede funcionar, así que `install`
+escribe y prepara todo pero no arranca `arx.service`. Sellar la línea base, a mano (`arx learn --seal`)
+o con `arx learn --auto`, lo arranca. `arx doctor` lo muestra en espera.
 
 Para cambiar entre observar y proteger, vuelve a instalar con o sin `--enforce`, o usa `/modo` desde
 Telegram.
@@ -586,6 +603,11 @@ sudo arx notify test           # envía un mensaje de prueba por cada canal
 `ok` significa que el canal aceptó el mensaje, no que alguien lo leyera. Una vez al día Arx también
 envía un resumen de lo que espera tu decisión y de cuánto ruido hizo. Para quitar ese resumen, pon
 `"daily_report": false` dentro de `"notify"` en `/etc/arx/config.json`.
+
+**Horas de silencio.** Pon `"quiet_hours": "22:00-07:00"` dentro de `"notify"` (hora local; apagado por
+defecto). En esas horas, las alertas que no son críticas se guardan y se envían en un solo compendio al
+terminar. Las críticas se envían siempre al momento. `/callar` desde Telegram es distinto: durante las
+horas que le digas, lo que no es crítico no se envía.
 
 ### 8.2 Comandos de Telegram
 
@@ -872,8 +894,9 @@ Sin root, la configuración y el estado van a `~/.arx/` y `~/.arx/state/`.
 **`arx status` dice «configurado no», pero ejecuté setup.** Lo ejecutaste sin `sudo`. Sin root la
 configuración va a `~/.arx`. Vuelve a ejecutar `sudo arx setup`.
 
-**El servicio no arranca.** `journalctl -u arx -n 50` dice por qué. «No hay línea base sellada»
-significa ejecutar antes `sudo arx learn` y `sudo arx learn --seal`.
+**El servicio no arranca.** `journalctl -u arx -n 50` dice por qué. Si `arx doctor` dice que espera a
+que se selle la línea base, arranca solo cuando ejecutes `sudo arx learn --seal` (o cuando
+`arx learn --auto` la selle).
 
 **No llegan alertas.** `sudo arx notify test`. Si Telegram dice `ok` pero no llega nada, revisa el
 chat id en `sudo arx setup --show`. Por debajo de la severidad que elegiste, los hallazgos no se

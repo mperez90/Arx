@@ -319,6 +319,19 @@ Arx is learning, it tells you, so it does not learn an intruder as normal.
 A sealed baseline is what `arx guard` compares against. You can learn again and seal again at any
 time; `arx accept` adds single changes without relearning.
 
+**Learning by itself** (`--auto`). Instead of running `arx learn` by hand over a few days:
+
+```bash
+sudo arx learn --auto             # a sample every hour; seals by itself when the baseline is mature
+sudo arx learn --auto --days 5    # and at least 5 days after starting (3 by default)
+sudo arx learn --cancel           # stop it without sealing
+```
+
+The baseline is mature when its samples span at least 24 hours, cover every part of the day (four
+6-hour bands, UTC) and the last three added nothing new. `arx learn --status` and `arx status` show
+how far it is. If you already installed the service (section 5), it starts guarding as soon as the
+baseline is sealed; if not, the notice tells you to run `sudo arx service install`.
+
 ### 4.4 `arx guard`: on guard
 
 ```bash
@@ -367,6 +380,10 @@ sudo arx service uninstall
 
 Without systemd or root, `install` does not pretend: it writes the unit to the state directory and
 prints the exact commands to install it.
+
+**Installing before the baseline is sealed.** Without a sealed baseline the guardian cannot run, so
+`install` writes and prepares everything but does not start `arx.service`. Sealing the baseline, by
+hand (`arx learn --seal`) or by `arx learn --auto`, starts it. `arx doctor` shows it as waiting.
 
 To switch between observe and protect mode, install again with or without `--enforce`, or use
 `/mode` from Telegram.
@@ -577,6 +594,11 @@ sudo arx notify test           # sends a test message through every channel
 `ok` means the channel accepted the message, not that someone read it. Once a day Arx also sends a
 summary of what is waiting for your decision and how much noise it made. To turn that summary off,
 set `"daily_report": false` inside `"notify"` in `/etc/arx/config.json`.
+
+**Quiet hours.** Set `"quiet_hours": "22:00-07:00"` inside `"notify"` (local time; off by default).
+During those hours alerts that are not critical are held and sent as one digest when the hours end.
+Critical alerts are always sent at once. `/mute` from Telegram is different: for the hours you give
+it, non-critical alerts are not sent at all.
 
 ### 8.2 Telegram commands
 
@@ -860,8 +882,9 @@ Without root, configuration and state go to `~/.arx/` and `~/.arx/state/`.
 **`arx status` says "configured no" but I ran setup.** You ran it without `sudo`. Without root the
 configuration goes to `~/.arx`. Run `sudo arx setup` again.
 
-**The service does not start.** `journalctl -u arx -n 50` shows why. "No sealed baseline" means
-running `sudo arx learn` and `sudo arx learn --seal` first.
+**The service does not start.** `journalctl -u arx -n 50` shows why. If `arx doctor` says it waits
+for the baseline to be sealed, it starts by itself when you run `sudo arx learn --seal` (or when
+`arx learn --auto` seals it).
 
 **No alerts arrive.** `sudo arx notify test`. If Telegram says `ok` but nothing arrives, check the
 chat id in `sudo arx setup --show`. Below the severity you chose, findings are not sent.

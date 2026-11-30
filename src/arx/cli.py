@@ -41,8 +41,10 @@ def cmd_learn(args: argparse.Namespace) -> int:
     from arx.modules import baseline
     if getattr(args, "auto_tick", False):  # lo ejecuta el temporizador (M3)
         return baseline.auto_tick()
+    if getattr(args, "cancel", False):  # `arx learn --cancel` a secas también cancela: nunca toma una muestra
+        return baseline.auto_cancel()
     if getattr(args, "auto", False):
-        return baseline.auto_cancel() if getattr(args, "cancel", False) else baseline.auto_start(days=args.days)
+        return baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
                         seal=args.seal, status=args.status)
 

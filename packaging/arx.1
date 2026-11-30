@@ -46,10 +46,16 @@ Read-only map of the host: hardware, packages, services, ports, users, SUID, cro
 Saves the inventory as JSON unless
 .BR \-\-no\-save .
 .TP
-.BR "learn " [ "\-\-samples \fIn\fP" ] " " [ "\-\-interval \fIs\fP" ] " " [ \-\-seal ] " " [ \-\-status ]
+.BR "learn " [ "\-\-samples \fIn\fP" ] " " [ "\-\-interval \fIs\fP" ] " " [ \-\-seal ] " " [ \-\-status ] " " [ \-\-auto " " [ "\-\-days \fIn\fP" ]] " " [ \-\-cancel ]
 Take snapshots of normal behavior and merge them into the baseline. Repeat over a few days, then
 .B \-\-seal
 to close it (also backs up critical files and loads Arx's nftables table).
+.B \-\-auto
+takes a sample every hour and seals by itself when the baseline is mature and at least
+.I n
+days old (3 by default);
+.B \-\-cancel
+stops it without sealing. A service installed before the seal starts when the baseline is sealed.
 .TP
 .BR "guard " [ \-\-enforce ] " " [ "\-\-interval \fIs\fP" ] " " [ \-\-once ] " " [ \-\-verbose ] " " [ \-\-chat ]
 Watch, detect and respond in the foreground. Sweeps every 30 seconds by default.
