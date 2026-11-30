@@ -188,6 +188,16 @@ class DoctorPending(_StateDir):
         self.assertIn("learn --seal", got["fix"])
         self.assertNotIn("systemctl start arx", got["fix"])
 
+    def test_watch_checks_do_not_suggest_starting_a_pending_service(self):
+        from arx.modules import doctor, guard
+        from arx import config
+        config.write_json(self.service._pending_path(), {"at": "x"})
+        with mock.patch.object(guard, "watch_status", return_value={}):
+            for check in (doctor.check_exec_watch, doctor.check_file_watch):
+                got = check({"now": None})
+                self.assertIn("learn --seal", got["fix"])
+                self.assertNotIn("systemctl start arx", got["fix"])
+
     def test_inactive_without_pending_is_still_a_failure(self):
         from arx.modules import doctor
         with mock.patch.object(doctor, "_systemd", return_value=True), \

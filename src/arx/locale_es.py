@@ -2317,8 +2317,6 @@ ES = {
         'cobertura parcial: mira qué marcas fallaron con  journalctl -u arx | grep -i fanotify',
     'the guard has not reported its sensitive-file watch yet':
         'el guardián aún no ha informado de su vigilancia de ficheros sensibles',
-    'wait one sweep and run doctor again':
-        'espera un barrido y vuelve a ejecutar doctor',
     'sensitive files: {mode}':
         'ficheros sensibles: {mode}',
     ' · {n} mark(s) failed':

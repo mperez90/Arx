@@ -203,12 +203,20 @@ def _watch_status(mode) -> str:
     return _MODE_STATUS.get(str(mode), WARN)
 
 
+def _not_reported_fix() -> str:
+    """El guardián aún no informó: si el servicio espera el sellado, arrancarlo a mano sería volver al bucle."""
+    from arx.modules import service
+    if service.start_pending():
+        return tr("it starts by itself when the baseline is sealed:  sudo arx learn --seal  (or wait for "
+                  "arx learn --auto)")
+    return tr("wait one sweep and run doctor again; if the service is not running:  sudo systemctl start arx")
+
+
 def check_exec_watch(c: dict) -> dict:
     from arx.modules import guard
     process = (guard.watch_status().get("process") or {})
     if not process:
-        return _check("exec_watch", WARN, tr("the guard has not reported its process watch yet"),
-                      tr("wait one sweep and run doctor again; if the service is not running:  sudo systemctl start arx"))
+        return _check("exec_watch", WARN, tr("the guard has not reported its process watch yet"), _not_reported_fix())
     capture = process.get("capture") or {}
     mode, cap = process.get("mode"), capture.get("mode")
     status = _worst(_watch_status(mode), _watch_status(cap))
@@ -232,7 +240,7 @@ def check_file_watch(c: dict) -> dict:
     files = (guard.watch_status().get("sensitive_files") or {})
     if not files:
         return _check("file_watch", WARN, tr("the guard has not reported its sensitive-file watch yet"),
-                      tr("wait one sweep and run doctor again"))
+                      _not_reported_fix())
     mode = files.get("mode")
     status = _watch_status(mode)
     detail = tr("sensitive files: {mode}", mode=mode or tr("unknown"))
