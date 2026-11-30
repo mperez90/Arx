@@ -49,7 +49,7 @@ def main(out):
     fp, control, other = [], [], collections.Counter()
     for e in lines(os.path.join(out, "incidents.jsonl")):
         t = epoch(e.get("at"))
-        sev, kind, detail = e.get("sev"), e.get("kind"), str(e.get("detail") or "")
+        sev, kind = e.get("sev"), e.get("kind")
         if sev in ("high", "crit"):
             if c0 and c1 and t is not None and c0 <= t <= c1:
                 control.append(e)
@@ -80,7 +80,34 @@ def main(out):
     tracebacks = journal.count("Traceback (most recent call last)")
     detected = marks.get("control_detected") == "1"
 
+    flight = list(lines(os.path.join(out, "flight.jsonl")))
+    health = None
+    if flight:
+        ts = [f["ts"] for f in flight if isinstance(f.get("ts"), int)]
+        execs = sorted(f["exec_ms"] for f in flight if isinstance(f.get("exec_ms"), int))
+        nets = [f["net"] for f in flight if f.get("net") is not None]
+
+        def peak(key):
+            vals = [f[key] for f in flight if isinstance(f.get(key), (int, float))]
+            return max(vals) if vals else None
+        avail = [f["memavail_mb"] for f in flight if isinstance(f.get("memavail_mb"), int)]
+        health = {
+            "records": len(flight), "longest_gap_s": max((b - a for a, b in zip(ts, ts[1:])), default=None),
+            "exec_ms_max": execs[-1] if execs else None,
+            "exec_ms_p99": execs[min(len(execs) - 1, int(len(execs) * 0.99))] if execs else None,
+            "memavail_mb_min": min(avail) if avail else None, "swap_mb_max": peak("swap_mb"),
+            "psi_cpu_max": peak("psi_cpu"), "psi_mem_full_max": peak("psi_mem_full"),
+            "psi_io_full_max": peak("psi_io_full"), "dstate_max": peak("dstate"),
+            "net_failures": sum(1 for n in nets if not str(n).startswith("200:")), "net_checks": len(nets),
+            "fan_groups_last": flight[-1].get("fan_groups"), "nft_lines_max": peak("nft_lines"),
+        }
+    saved = sorted(k[len("saved_"):] for k in marks if k.startswith("saved_"))
+
     problems = []
+    if health and health["longest_gap_s"] and health["longest_gap_s"] > 120:
+        problems.append(f"the host stalled: {health['longest_gap_s']} s between flight records")
+    if health and health["exec_ms_max"] and health["exec_ms_max"] > 5000:
+        problems.append(f"an exec took {health['exec_ms_max']} ms")
     if not samples:
         problems.append("no samples: the guard never ran")
     if down:
@@ -99,6 +126,7 @@ def main(out):
         "mem_mb": [round(min(mem) / 2**20), round(max(mem) / 2**20)] if mem else None,
         "samples": len(samples), "restarts": restarts, "tracebacks": tracebacks, "problems": problems,
         "other_alerts": {f"{s} {k}": n for (s, k), n in other.most_common()},
+        "host": health, "phases_saved": saved,
     }
     md = ["# Field lab", "", "```", env, "```", ""]
     md.append(f"- **False positives (high/critical): {len(fp)}**")
@@ -107,6 +135,14 @@ def main(out):
     md.append(f"- CPU of arx.service: {summary['cpu_pct']} % of one core (hourly: {hourly})")
     md.append(f"- Memory of arx.service (cgroup): {summary['mem_mb']} MB min/max")
     md.append(f"- Samples: {len(samples)} · restarts: {restarts} · tracebacks: {tracebacks}")
+    if health:
+        md.append(f"- Host (flight recorder, {health['records']} records): exec max {health['exec_ms_max']} ms"
+                  f" (p99 {health['exec_ms_p99']}), longest gap {health['longest_gap_s']} s, MemAvailable min"
+                  f" {health['memavail_mb_min']} MB, swap max {health['swap_mb_max']} MB, PSI max cpu"
+                  f" {health['psi_cpu_max']} / mem {health['psi_mem_full_max']} / io {health['psi_io_full_max']},"
+                  f" D-state max {health['dstate_max']}, network failures {health['net_failures']}/{health['net_checks']},"
+                  f" fanotify groups at the end {health['fan_groups_last']}")
+    md.append(f"- Phases saved: {', '.join(saved) or 'none'}")
     if problems:
         md += ["", "## Problems", ""] + [f"- {p}" for p in problems]
     if fp:

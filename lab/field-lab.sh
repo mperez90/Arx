@@ -11,13 +11,24 @@
 # Nothing in steps 1-3 is an attack, so every high or critical alert outside the control is a false positive.
 # It measures what pilots on our own servers cannot: noise and cost on hosts like our users'.
 #
+# In one go:
 #   sudo SOAK_MIN=240 DEB=dist/arx_all.deb OUT=field-out bash lab/field-lab.sh
+# Or by phases, saving OUT between them (the workflow does this, so a run that takes its runner down still leaves
+# its results up to the last phase; lab/field/flight.sh records the host's health in between):
+#   PHASE=prepare · PHASE=guard · PHASE=soak PART_MIN=n [RESTART_DOCKER=1] (repeat) · PHASE=finish
 set -uo pipefail
+PHASE=${PHASE:-all}
 SOAK_MIN=${SOAK_MIN:-240}
+PART_MIN=${PART_MIN:-$SOAK_MIN}
+if [ -n "${PART24:-}" ]; then          # a share of the soak, in 24ths (the workflow's parts)
+    PART_MIN=$(( SOAK_MIN * PART24 / 24 )); [ "$PART_MIN" -ge 1 ] || PART_MIN=1
+fi
+RESTART_DOCKER=${RESTART_DOCKER:-}
 STEP_S=${STEP_S:-300}            # one ordinary action every 5 minutes while guarding
 LEARN_GAP_S=${LEARN_GAP_S:-300}  # between learning passes
 DEB=${DEB:-dist/arx_all.deb}
 OUT=${OUT:-field-out}
+VARIANT=${VARIANT:-default}
 WORD=field-lab-word
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -25,11 +36,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 LOG="$OUT/actions.log"
-: > "$LOG"
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 mark() { printf '%s=%s\n' "$1" "$2" >> "$OUT/marks.env"; }
 export DEBIAN_FRONTEND=noninteractive
-: > "$OUT/marks.env"
 # shellcheck source=lab/field/workload.sh
 source "$HERE/field/workload.sh"
 # An ordinary action that hangs (a slow pull, a database that never comes up) must not stall the run.
@@ -41,87 +50,114 @@ run_step() {
     wait "$p"
     kill "$w" 2>/dev/null
 }
+# The step number goes on across phases, so the run is the same whether it is done in one go or by phases.
+next_step() { local s; s=$(cat "$OUT/step" 2>/dev/null || echo 0); echo $((s + 1)) > "$OUT/step"; echo "$s"; }
 
-{
-    echo "kernel: $(uname -r) $(uname -m)"
-    grep -E '^(PRETTY_NAME)=' /etc/os-release
-    echo "python3: $(python3 --version 2>&1)"
-    echo "docker: $(docker --version 2>/dev/null || echo none)"
-    echo "cpus: $(nproc) · mem: $(free -m | awk '/Mem:/ {print $2}') MB"
-} > "$OUT/env.txt"
-cat "$OUT/env.txt"
+# What a phase leaves behind: enough to read the run if the next phase never ends.
+save() {
+    cp /var/lib/arx/incidents.jsonl "$OUT/" 2>/dev/null || : > "$OUT/incidents.jsonl"
+    journalctl -u arx --no-pager > "$OUT/journal.txt" 2>&1
+    journalctl -k --no-pager -o short-monotonic > "$OUT/kernel.txt" 2>&1
+    systemctl show arx > "$OUT/arx-unit.txt" 2>&1
+    arx status > "$OUT/status.txt" 2>&1
+    mark "saved_$1" "$(date -u +%FT%TZ)"
+    [ -n "${SUDO_UID:-}" ] && chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$OUT"
+    return 0
+}
 
-log "== 1. install (containers already running)"
-workload_start
-apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq "./$DEB" >"$OUT/install.txt" 2>&1 || apt-get install -y -qq "$DEB" >>"$OUT/install.txt" 2>&1
-arx --version | tee -a "$OUT/env.txt" || { log "FAIL: arx did not install"; tail -20 "$OUT/install.txt"; exit 1; }
+prepare() {
+    : > "$LOG"
+    : > "$OUT/marks.env"
+    echo 0 > "$OUT/step"
+    {
+        echo "kernel: $(uname -r) $(uname -m)"
+        grep -E '^(PRETTY_NAME)=' /etc/os-release
+        echo "python3: $(python3 --version 2>&1)"
+        echo "docker: $(docker --version 2>/dev/null || echo none)"
+        echo "cpus: $(nproc) · mem: $(free -m | awk '/Mem:/ {print $2}') MB · swap: $(free -m | awk '/Swap:/ {print $2}') MB"
+        echo "variant: $VARIANT"
+    } > "$OUT/env.txt"
+    cat "$OUT/env.txt"
+    # The recorder starts before Arx: what the host looked like before is part of the comparison.
+    systemd-run --unit field-flight --collect /bin/bash "$HERE/field/flight.sh" "$OUT" \
+        >/dev/null 2>&1 || log "flight recorder did not start"
 
-log "== 2. setup, recon, learn and seal, with ordinary activity in between"
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | arx setup >"$OUT/setup.txt" 2>&1
-arx recon >"$OUT/recon.txt" 2>&1
-step=0
-for pass in 1 2; do
-    arx learn >>"$OUT/learn.txt" 2>&1; log "learn pass $pass rc=$?"
-    end=$(( $(date +%s) + LEARN_GAP_S ))
-    while [ "$(date +%s)" -lt "$end" ]; do run_step $step; step=$((step + 1)); sleep 20; done
-done
-arx learn --seal >>"$OUT/learn.txt" 2>&1; log "seal rc=$?"
-arx service install >"$OUT/service.txt" 2>&1; log "service install (observe) rc=$?"
-sleep 20
-systemctl is-active -q arx || { log "FAIL: arx.service is not active after install"; journalctl -u arx --no-pager | tail -40; }
+    log "== 1. install (containers already running)"
+    workload_start
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq "./$DEB" >"$OUT/install.txt" 2>&1 || apt-get install -y -qq "$DEB" >>"$OUT/install.txt" 2>&1
+    arx --version | tee -a "$OUT/env.txt" || { log "FAIL: arx did not install"; tail -20 "$OUT/install.txt"; return 1; }
 
-log "== 3. guard in observe mode for $SOAK_MIN min"
-mark soak_start "$(date -u +%FT%TZ)"
-sample() {
-    while true; do
-        printf '{"ts": %s, "active": "%s", "cpu_ns": %s, "mem": %s, "restarts": %s}\n' "$(date +%s)" \
-            "$(systemctl is-active arx)" \
-            "$(systemctl show arx -p CPUUsageNSec --value | sed 's/[^0-9]//g; s/^$/0/')" \
-            "$(systemctl show arx -p MemoryCurrent --value | sed 's/[^0-9]//g; s/^$/0/')" \
-            "$(systemctl show arx -p NRestarts --value | sed 's/[^0-9]//g; s/^$/0/')" >> "$OUT/samples.jsonl"
-        sleep 60
+    log "== 2. setup, recon, learn and seal, with ordinary activity in between"
+    printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" | arx setup >"$OUT/setup.txt" 2>&1
+    arx recon >"$OUT/recon.txt" 2>&1
+    for pass in 1 2; do
+        arx learn >>"$OUT/learn.txt" 2>&1; log "learn pass $pass rc=$?"
+        end=$(( $(date +%s) + LEARN_GAP_S ))
+        while [ "$(date +%s)" -lt "$end" ]; do run_step "$(next_step)"; sleep 20; done
+    done
+    arx learn --seal >>"$OUT/learn.txt" 2>&1; log "seal rc=$?"
+}
+
+guard() {
+    arx service install >"$OUT/service.txt" 2>&1; log "service install (observe) rc=$?"
+    sleep 20
+    systemctl is-active -q arx || { log "FAIL: arx.service is not active after install"; journalctl -u arx --no-pager | tail -40; }
+    mark soak_start "$(date -u +%FT%TZ)"
+    log "== 3. guard in observe mode for $SOAK_MIN min"
+}
+
+soak() {
+    local end=$(( $(date +%s) + PART_MIN * 60 ))
+    if [ -n "$RESTART_DOCKER" ]; then
+        log "restart the docker daemon (containers come back on their own)"
+        systemctl restart docker
+    fi
+    while [ "$(date +%s)" -lt "$end" ]; do
+        run_step "$(next_step)"
+        sleep "$STEP_S"
     done
 }
-sample &
-SAMPLER=$!
-trap 'kill $SAMPLER 2>/dev/null' EXIT
-end=$(( $(date +%s) + SOAK_MIN * 60 ))
-half=$(( $(date +%s) + SOAK_MIN * 30 ))
-restarted_docker=0
-while [ "$(date +%s)" -lt "$end" ]; do
-    run_step $step; step=$((step + 1))
-    if [ $restarted_docker = 0 ] && [ "$(date +%s)" -ge "$half" ]; then
-        log "step $step: restart the docker daemon (containers come back on their own)"
-        systemctl restart docker; restarted_docker=1
-    fi
-    sleep "$STEP_S"
-done
-mark soak_end "$(date -u +%FT%TZ)"
 
-log "== 4. positive control: a sudoers grant"
-mark control_start "$(date -u +%FT%TZ)"
-t0=$(date +%s)
-printf 'nobody ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/zz-field-control
-chmod 440 /etc/sudoers.d/zz-field-control
-detected=0
-for _ in $(seq 1 24); do
-    if grep -q 'zz-field-control' /var/lib/arx/incidents.jsonl 2>/dev/null; then detected=1; break; fi
-    sleep 5
-done
-mark control_detected_after_s "$(( $(date +%s) - t0 ))"
-mark control_detected "$detected"
-rm -f /etc/sudoers.d/zz-field-control
-sleep 40
-mark control_end "$(date -u +%FT%TZ)"
-log "control detected: $detected"
+finish() {
+    mark soak_end "$(date -u +%FT%TZ)"
+    log "== 4. positive control: a sudoers grant"
+    mark control_start "$(date -u +%FT%TZ)"
+    local t0 detected=0
+    t0=$(date +%s)
+    printf 'nobody ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/zz-field-control
+    chmod 440 /etc/sudoers.d/zz-field-control
+    for _ in $(seq 1 24); do
+        if grep -q 'zz-field-control' /var/lib/arx/incidents.jsonl 2>/dev/null; then detected=1; break; fi
+        sleep 5
+    done
+    mark control_detected_after_s "$(( $(date +%s) - t0 ))"
+    mark control_detected "$detected"
+    rm -f /etc/sudoers.d/zz-field-control
+    sleep 40
+    mark control_end "$(date -u +%FT%TZ)"
+    log "control detected: $detected"
 
-log "== 5. collect"
-kill $SAMPLER 2>/dev/null
-cp /var/lib/arx/incidents.jsonl "$OUT/" 2>/dev/null || : > "$OUT/incidents.jsonl"
-journalctl -u arx --no-pager > "$OUT/journal.txt" 2>&1
-arx status > "$OUT/status.txt" 2>&1
-arx doctor > "$OUT/doctor.txt" 2>&1
-docker ps -a > "$OUT/docker-ps.txt" 2>&1
-systemctl --failed --no-pager > "$OUT/failed-units.txt" 2>&1
-python3 "$HERE/field/summarize.py" "$OUT"
+    log "== 5. collect"
+    systemctl stop field-flight 2>/dev/null
+    arx doctor > "$OUT/doctor.txt" 2>&1
+    docker ps -a > "$OUT/docker-ps.txt" 2>&1
+    systemctl --failed --no-pager > "$OUT/failed-units.txt" 2>&1
+    save finish
+    python3 "$HERE/field/summarize.py" "$OUT"
+    local rc=$?
+    [ -n "${SUDO_UID:-}" ] && chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$OUT"
+    return $rc
+}
+
+case $PHASE in
+    prepare) prepare; rc=$?; save prepare; exit $rc ;;
+    guard)   guard; save guard ;;
+    soak)    soak; save "soak_$(date +%s)" ;;
+    finish)  finish; exit $? ;;
+    all)     prepare || exit 1; guard
+             PART_MIN=$((SOAK_MIN / 2)); soak
+             PART_MIN=$((SOAK_MIN - SOAK_MIN / 2)); RESTART_DOCKER=1; soak
+             finish ;;
+    *)       echo "PHASE: prepare, guard, soak, finish or all"; exit 2 ;;
+esac

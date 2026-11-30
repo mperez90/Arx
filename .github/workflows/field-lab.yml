@@ -29,36 +29,87 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build .deb
         run: packaging/build-deb.sh
+      # The same package with Arx's fanotify permission groups switched off (lab/field/variant.py): a host problem
+      # that shows up in the default build and not in these points at those groups.
+      - name: Build the variants
+        run: |
+          set -e
+          mkdir -p dist/variants && cp dist/arx_all.deb dist/variants/arx_default.deb
+          python3 lab/field/variant.py noexecperm && packaging/build-deb.sh
+          cp dist/arx_all.deb dist/variants/arx_noexecperm.deb && git checkout -- src
+          python3 lab/field/variant.py noperm && packaging/build-deb.sh
+          cp dist/arx_all.deb dist/variants/arx_noperm.deb && git checkout -- src
+          cp dist/variants/arx_default.deb dist/arx_all.deb
+          sha256sum dist/arx_all.deb dist/variants/*.deb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: field-deb
-          path: dist/arx_all.deb
+          path: |
+            dist/arx_all.deb
+            dist/variants/
 
   docker-host:
     needs: package
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - {os: ubuntu-22.04, variant: default}
+          - {os: ubuntu-24.04, variant: default}
+          - {os: ubuntu-24.04-arm, variant: default}
+          - {os: ubuntu-24.04, variant: noexecperm}
+          - {os: ubuntu-24.04, variant: noperm}
+    name: docker-host (${{ matrix.os }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
+    env:
+      SOAK: ${{ inputs.soak_min || '240' }}
+      LAB: sudo -E env DEB=dist/variants/arx_${{ matrix.variant }}.deb VARIANT=${{ matrix.variant }} OUT=field-out
+      ART: field-${{ matrix.os }}-${{ matrix.variant }}
+    # Phases, each followed by an upload of everything so far: if a run takes its runner down, the artifact still
+    # holds the results and the flight recorder (lab/field/flight.sh) up to the last phase that ended.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: field-deb
           path: dist
-      - name: Field lab (Docker host, observe mode)
-        run: sudo -E env SOAK_MIN="${{ inputs.soak_min || '240' }}" DEB=dist/arx_all.deb OUT=field-out bash lab/field-lab.sh
-      - name: Make the results readable
+      - name: Install, learn and seal (containers running)
+        run: $LAB PHASE=prepare bash lab/field-lab.sh
+      - &save
+        name: Save so far
         if: always()
-        run: sudo chown -R "$(id -u):$(id -g)" field-out || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: field-${{ matrix.os }}
+          name: ${{ env.ART }}
           path: field-out
           retention-days: 30
+          overwrite: true
+          include-hidden-files: false
+      - name: Start guarding (observe mode)
+        run: $LAB PHASE=guard bash lab/field-lab.sh
+      - *save
+      - name: Guard, part 1 (1/24 of the soak)
+        run: $LAB PHASE=soak SOAK_MIN=$SOAK PART24=1 bash lab/field-lab.sh
+      - *save
+      - name: Guard, part 2 (2/24)
+        run: $LAB PHASE=soak SOAK_MIN=$SOAK PART24=2 bash lab/field-lab.sh
+      - *save
+      - name: Guard, part 3 (3/24)
+        run: $LAB PHASE=soak SOAK_MIN=$SOAK PART24=3 bash lab/field-lab.sh
+      - *save
+      - name: Guard, part 4 (6/24, after restarting the Docker daemon)
+        run: $LAB PHASE=soak RESTART_DOCKER=1 SOAK_MIN=$SOAK PART24=6 bash lab/field-lab.sh
+      - *save
+      - name: Guard, part 5 (6/24)
+        run: $LAB PHASE=soak SOAK_MIN=$SOAK PART24=6 bash lab/field-lab.sh
+      - *save
+      - name: Guard, part 6 (6/24)
+        run: $LAB PHASE=soak SOAK_MIN=$SOAK PART24=6 bash lab/field-lab.sh
+      - *save
+      - name: Positive control, collect and summarize
+        run: $LAB PHASE=finish bash lab/field-lab.sh
+      - *save
 
   lxc-guest:
     needs: package
