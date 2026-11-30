@@ -3190,6 +3190,37 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
     return tr("proposal (no safe automatic executor for this type)"), None
 
 
+# Un hallazgo de ESTADO (un fichero desviado, un SUID nuevo, una cuenta con uid 0) sale en cada barrido que lo mira
+# mientras siga ahí. Cuando uno de esos barridos ya no lo ve, se anota que se fue (`gone_at`); si vuelve, es OTRA VEZ,
+# aunque su huella ya se conociera. Piloto B, f5-lenta-2: la misma concesión de sudoers que se había limpiado 16 h antes
+# volvió letra a letra con las mismas huellas (`integrity|ruta|sha`) y no dio ningún crit. Lo de comportamiento
+# (puertos, procesos, ejecutables) va y viene por naturaleza: queda fuera, como antes.
+def state_scope(f: dict) -> str | None:
+    """Qué barrido ve este hallazgo de estado: "files" (integridad, en el completo), "suid" (cuando se miran los SUID) o
+    "uid0" (cuentas); None si no es de estado. Vale para un hallazgo y para su entrada guardada (mismos kind e item)."""
+    kind = f.get("kind")
+    if kind == "uid0_account":
+        return "uid0"
+    if kind == "suid_new" or kind == "integrity" and f.get("item") == "suid_set":
+        return "suid"
+    return "files" if kind == "integrity" else None
+
+
+def settle_state(present: set, scopes: set, now=None) -> int:
+    """Tras un barrido que miró `scopes`: lo de esos ámbitos que no salió en él (`present`, sus huellas) se anota como
+    ido. Devuelve cuántos. Solo escribe si alguno cambia."""
+    now = now or _now()
+    with config.locked():
+        st = load_findings()
+        gone = [fp for fp, e in st.items() if isinstance(e, dict) and not e.get("gone_at") and fp not in present
+                and state_scope(e) in scopes]
+        if gone:
+            for fp in gone:
+                st[fp]["gone_at"] = _iso(now)
+            _save_findings(st)
+    return len(gone)
+
+
 def handle(finding: dict, enforce: bool = False, authorized: bool = False,
            cfg: dict | None = None, now=None) -> dict:
     """Decide y registra la respuesta a un hallazgo. Devuelve el desenlace.
@@ -3219,7 +3250,10 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     with config.locked():
         st = config.read_json(_findings_path())  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
         entry = st.get(fp)
-        outcome["new"] = entry is None
+        back = isinstance(entry, dict) and bool(entry.get("gone_at"))  # se fue y vuelve: otra vez (reinfección)
+        outcome["new"] = entry is None or back
+        if back:
+            outcome["reappeared"] = entry.pop("gone_at")
         entry = entry or {"first_seen": _iso(now), "seen": 0, "kind": finding.get("kind"),
                           "detail": finding.get("detail"), "set": finding.get("set"),
                           "item": finding.get("item"), "vaccine": finding.get("vaccine"),

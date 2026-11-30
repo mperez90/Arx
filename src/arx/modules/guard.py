@@ -577,7 +577,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         + sensors.collect_events()
     )
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
-    findings += _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), [])
+    uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
+    findings += uid0 or []
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
@@ -585,6 +586,11 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings += _quietly(lambda: service.self_check(), [])
     if reset:
         findings.append(reset)
+    # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
+    scopes = {"files", *(["suid"] if include_suid else [])} if full else set()
+    if uid0 is not None:  # su detección no falló: lo que no salió, no está
+        scopes.add("uid0")
+    present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
     findings = _new_logins_only(findings, base)
     findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
@@ -599,6 +605,9 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
             outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
                              "status": tr("error processing the finding ({name})",
                                           name=type(e).__name__)})
+    if scopes:  # después de registrar lo de ahora: lo que se va hoy y vuelve mañana avisa otra vez
+        present |= {response.fingerprint({"fp_key": r}) for r in burst.open_roots()}
+        _quietly(lambda: response.settle_state(present, scopes), 0)
     return findings, outcomes
 
 

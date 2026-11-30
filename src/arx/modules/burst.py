@@ -162,6 +162,12 @@ def coalesce(findings: list[dict], now: float | None = None) -> list[dict]:
     return findings
 
 
+def open_roots() -> list[str]:
+    """Las huellas raíz (`fp_key`) de las ventanas abiertas: su incidente sigue vivo aunque, en mitad de una escritura,
+    el fichero se vea un momento «limpio» (si no, darlo por ido y que vuelva reabriría la tormenta que esto evita)."""
+    return [b["root"] for b in _registry().values() if not b["closed"]]
+
+
 def due(now: float | None = None) -> bool:
     """¿Hay una ventana vencida sin cerrar? Entonces toca un barrido completo (el aviso de cierre no espera al de respaldo)."""
     now = _now() if now is None else now
