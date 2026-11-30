@@ -266,6 +266,11 @@ takes it away if nothing else needs it.
 scope enforced in code and human approval per exercise.** Arx never attacks third parties.
 That rules out hack-back, including against whoever is attacking you.
 
+## Reporting a vulnerability
+
+Please report it privately through GitHub's **Report a vulnerability** (Security tab), not in a
+public issue. See [`SECURITY.md`](SECURITY.md).
+
 ## License
 
 Core is **source-available, not open source**: it's licensed under the Business Source
