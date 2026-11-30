@@ -26,6 +26,8 @@ DOWN_UNIT_PATH = "/etc/systemd/system/arx-down.service"
 REVIVE_UNIT_PATH = "/etc/systemd/system/arx-revive.service"
 REVIVE_TIMER_PATH = "/etc/systemd/system/arx-revive.timer"
 MAINTENANCE_SLICE_PATH = "/etc/systemd/system/arx-maintenance.slice"
+# instalado antes de sellar: espera al sellado para arrancar (no un bucle de reinicios)
+START_PENDING = "start-when-sealed.json"
 
 
 def _is_root() -> bool:
@@ -249,12 +251,52 @@ def _manual_instructions(dest: Path) -> None:
     print("  sudo systemctl daemon-reload && sudo systemctl enable --now arx")
 
 
+def _pending_path() -> Path:
+    return config.state_dir() / START_PENDING
+
+
+def start_pending() -> bool:
+    """¿Hay un servicio instalado que espera el sellado para arrancar?"""
+    return _pending_path().exists()
+
+
+def start_if_pending() -> str:
+    """Tras sellar: el servicio que se instaló antes de la línea base se habilita y arranca.
+
+    'started' | 'failed' | 'none' (no había nada pendiente, o aún faltan requisitos y sigue pendiente)."""
+    if not start_pending() or not _prereqs_ok() or not os.path.exists(UNIT_PATH):
+        return "none"
+    if not (_systemd_available() and _is_root()):
+        return "none"
+    try:
+        ok = subprocess.run(["systemctl", "enable", "--now", "arx"], check=False, timeout=90).returncode == 0
+    except subprocess.TimeoutExpired:
+        ok = False
+    if ok:
+        try:
+            _pending_path().unlink()
+        except OSError:
+            pass
+    return "started" if ok else "failed"
+
+
+def guarding() -> bool:
+    """El servicio está en marcha (o arrancando)."""
+    if not _systemd_available():
+        return False
+    try:
+        r = subprocess.run(["systemctl", "is-active", "arx"], check=False, capture_output=True, text=True,
+                           timeout=20)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.stdout.strip() in ("active", "activating", "reloading")
+
+
 def install(exec_start: str | None = None, enforce: bool = False) -> int:
-    if not _prereqs_ok():
+    pending = not _prereqs_ok()
+    if pending:
         print(tr("⚠ Prerequisites missing to run 24/7:"))
         print(tr("  run  setup → recon → learn → learn --seal  before starting the service."))
-        print(tr("  (Without a sealed baseline, guard exits with an error and systemd would retry "
-                 "in a loop.)\n"))
     text = unit_text(exec_start or _default_exec(), enforce)
     if not enforce:
         print(tr("ℹ OBSERVE mode: Arx detects, logs and alerts, but does not apply Tier 1 "
@@ -278,6 +320,19 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     subprocess.run(["systemctl", "enable", "arx-firewall"], check=False)
     subprocess.run(["systemctl", "enable", "--now", "arx-revive.timer"], check=False)
+    if pending and not was_active:
+        # Sin línea base sellada, guard sale con error: arrancarlo sería un bucle de reinicios con un aviso de
+        # caída en cada uno durante días de aprendizaje. Queda instalado y sin habilitar; lo arranca el sellado.
+        config.write_json(_pending_path(), {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                            "enforce": bool(enforce)})
+        print(tr("✓ Arx installed as a systemd service. It starts by itself when the baseline is sealed "
+                 "(arx learn --seal, or arx learn --auto once it is mature)."))
+        return 0
+    if not pending:
+        try:
+            _pending_path().unlink()  # ya no espera nada: se arranca ahora
+        except OSError:
+            pass
     r = subprocess.run(["systemctl", "enable", "--now", "arx"], check=False)
     if r.returncode == 0 and was_active:
         r = subprocess.run(["systemctl", "restart", "arx"], check=False)

@@ -812,8 +812,18 @@ ES = {
         "⚠ Prerequisitos incompletos para operar 24/7:",
     "  run  setup → recon → learn → learn --seal  before starting the service.":
         "  ejecuta  setup → recon → learn → learn --seal  antes de arrancar el servicio.",
-    "  (Without a sealed baseline, guard exits with an error and systemd would retry in a loop.)\n":
-        "  (Sin baseline sellada, guard sale con error y systemd reintentaría en bucle.)\n",
+    "✓ Arx installed as a systemd service. It starts by itself when the baseline is sealed (arx learn --seal, or arx learn --auto once it is mature).":
+        "✓ Arx instalado como servicio systemd. Arranca solo cuando se selle la baseline (arx learn --seal, o arx learn --auto cuando madure).",
+    "✓ The Arx service was waiting for the seal: it is guarding now.":
+        "✓ El servicio de Arx esperaba el sellado: ya está vigilando.",
+    "⚠ The Arx service was waiting for the seal but did not start. Check:  systemctl status arx":
+        "⚠ El servicio de Arx esperaba el sellado, pero no arrancó. Revisa:  systemctl status arx",
+    "Arx: auto-learn finished — the baseline is mature and sealed. To guard 24/7:  sudo arx service install":
+        "Arx: aprendizaje automático terminado — la base está madura y sellada. Para vigilar 24/7:  sudo arx service install",
+    "arx.service is installed and waits for the baseline to be sealed":
+        "arx.service está instalado y espera a que se selle la baseline",
+    "it starts by itself when the baseline is sealed:  sudo arx learn --seal  (or wait for arx learn --auto)":
+        "arranca solo cuando se selle la baseline:  sudo arx learn --seal  (o espera a arx learn --auto)",
     "ℹ OBSERVE mode: Arx detects, logs and alerts, but does not apply Tier 1 actions.\n  Review its findings for a few days (arx status) and, if they are reliable, reinstall with:\n  arx service install --enforce\n":
         "ℹ Modo OBSERVAR: Arx detecta, registra y alerta, pero no aplica acciones Tier 1.\n  Revisa unos días sus hallazgos (arx status) y, si son fiables, reinstala con:\n  arx service install --enforce\n",
     "✓ Arx installed as a systemd service and started (enable --now).":

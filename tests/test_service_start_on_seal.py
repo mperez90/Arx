@@ -1,0 +1,176 @@
+"""`arx service install` antes de sellar no deja un bucle de reinicios: el servicio queda pendiente y lo arranca
+el sellado (a mano o el de `arx learn --auto`). El aviso final de --auto solo dice «ya vigila» si es verdad."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import importlib  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+
+class _StateDir(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        d = self._tmp.name
+        self._env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "s"),
+                                                 "ARX_CONFIG_DIR": os.path.join(d, "c")})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        from arx import config
+        importlib.reload(config)
+        from arx.modules import service
+        self.service = service
+        self.units = {n: str(Path(d) / n) for n in ("UNIT_PATH", "EARLY_UNIT_PATH", "DOWN_UNIT_PATH",
+                                                     "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH",
+                                                     "MAINTENANCE_SLICE_PATH")}
+
+    def _systemd(self, rc_for=None):
+        calls = []
+
+        def run(cmd, check=False, **kw):
+            calls.append(cmd)
+            rc = (rc_for or {}).get(tuple(cmd), 0)
+            if cmd[:2] == ["systemctl", "is-active"] and tuple(cmd) not in (rc_for or {}):
+                rc = 3
+            return subprocess.CompletedProcess(cmd, rc, stdout="inactive\n" if rc else "active\n")
+        return calls, run
+
+    def _install(self, sealed: bool, active: bool = False):
+        calls, run = self._systemd({("systemctl", "is-active", "--quiet", "arx"): 0} if active else None)
+        s = self.service
+        with mock.patch.multiple(s, **self.units), \
+                mock.patch.object(s, "_prereqs_ok", return_value=sealed), \
+                mock.patch.object(s, "_systemd_available", return_value=True), \
+                mock.patch.object(s, "_is_root", return_value=True), \
+                mock.patch.object(s, "_seal_units"), \
+                mock.patch.object(s.subprocess, "run", side_effect=run), \
+                mock.patch("builtins.print") as out:
+            rc = s.install("/usr/bin/arx", enforce=False)
+        return rc, calls, " ".join(str(c.args[0]) for c in out.call_args_list if c.args)
+
+
+class InstallBeforeSeal(_StateDir):
+
+    def test_unsealed_install_does_not_start_or_enable_the_guard(self):
+        rc, calls, out = self._install(sealed=False)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(["systemctl", "enable", "--now", "arx"], calls)
+        self.assertNotIn(["systemctl", "start", "arx"], calls)
+        self.assertTrue(self.service.start_pending())
+        self.assertIn("Arranca solo cuando se selle", out)
+        # la unit está escrita y el resto de piezas, habilitadas: solo falta arrancar
+        self.assertTrue(Path(self.units["UNIT_PATH"]).exists())
+        self.assertIn(["systemctl", "enable", "--now", "arx-revive.timer"], calls)
+
+    def test_sealed_install_starts_now_and_clears_a_stale_pending_mark(self):
+        self._install(sealed=False)
+        self.assertTrue(self.service.start_pending())
+        rc, calls, _ = self._install(sealed=True)
+        self.assertEqual(rc, 0)
+        self.assertIn(["systemctl", "enable", "--now", "arx"], calls)
+        self.assertFalse(self.service.start_pending())
+
+
+class StartIfPending(_StateDir):
+
+    def _start(self, rc=0, pending=True, sealed=True, unit=True):
+        s = self.service
+        if pending:
+            from arx import config
+            config.write_json(s._pending_path(), {"at": "x"})
+        if unit:
+            Path(self.units["UNIT_PATH"]).write_text("[Unit]\n")
+        calls, run = self._systemd({("systemctl", "enable", "--now", "arx"): rc})
+        with mock.patch.multiple(s, **self.units), \
+                mock.patch.object(s, "_prereqs_ok", return_value=sealed), \
+                mock.patch.object(s, "_systemd_available", return_value=True), \
+                mock.patch.object(s, "_is_root", return_value=True), \
+                mock.patch.object(s.subprocess, "run", side_effect=run):
+            return s.start_if_pending(), calls
+
+    def test_nothing_pending_touches_nothing(self):
+        got, calls = self._start(pending=False)
+        self.assertEqual((got, calls), ("none", []))
+
+    def test_pending_service_starts_after_the_seal(self):
+        got, calls = self._start()
+        self.assertEqual(got, "started")
+        self.assertEqual(calls, [["systemctl", "enable", "--now", "arx"]])
+        self.assertFalse(self.service.start_pending())
+
+    def test_a_failed_start_keeps_it_pending(self):
+        got, _ = self._start(rc=1)
+        self.assertEqual(got, "failed")
+        self.assertTrue(self.service.start_pending())
+
+    def test_still_unsealed_stays_pending_without_starting(self):
+        got, calls = self._start(sealed=False)
+        self.assertEqual((got, calls), ("none", []))
+        self.assertTrue(self.service.start_pending())
+
+    def test_removed_unit_is_not_started(self):
+        got, calls = self._start(unit=False)
+        self.assertEqual((got, calls), ("none", []))
+
+
+class AutoLearnNotice(_StateDir):
+
+    def _tick(self, guarding: bool):
+        from arx.modules import baseline
+        importlib.reload(baseline)
+        s = self.service
+        with mock.patch.object(baseline, "auto_state", return_value={"started_at": "x", "days": 3}), \
+                mock.patch.object(baseline, "run"), \
+                mock.patch.object(baseline, "load", return_value={"meta": {}}), \
+                mock.patch.object(baseline, "auto_due_to_seal", return_value=True), \
+                mock.patch.object(s, "remove_auto_timer"), \
+                mock.patch.object(s, "guarding", return_value=guarding), \
+                mock.patch("arx.config.load_config", return_value={"x": 1}), \
+                mock.patch("arx.notify.channels", return_value=["telegram"]), \
+                mock.patch("arx.notify.send") as send, \
+                mock.patch("builtins.print"):
+            baseline.auto_tick()
+        return send.call_args.args[0]
+
+    def test_says_it_guards_only_when_the_service_runs(self):
+        self.assertIn("Ya vigila", self._tick(guarding=True))
+
+    def test_otherwise_says_how_to_start_guarding(self):
+        msg = self._tick(guarding=False)
+        self.assertNotIn("Ya vigila", msg)
+        self.assertIn("sudo arx service install", msg)
+
+
+class DoctorPending(_StateDir):
+
+    def test_waiting_for_the_seal_is_a_warning_with_the_right_fix(self):
+        from arx.modules import doctor
+        s = self.service
+        from arx import config
+        config.write_json(s._pending_path(), {"at": "x"})
+        with mock.patch.object(doctor, "_systemd", return_value=True), \
+                mock.patch.object(doctor, "_show", return_value={"ActiveState": "inactive", "SubState": "dead",
+                                                                 "NRestarts": "0"}):
+            got = doctor.check_service({"now": None})
+        self.assertEqual(got["status"], doctor.WARN)
+        self.assertIn("learn --seal", got["fix"])
+        self.assertNotIn("systemctl start arx", got["fix"])
+
+    def test_inactive_without_pending_is_still_a_failure(self):
+        from arx.modules import doctor
+        with mock.patch.object(doctor, "_systemd", return_value=True), \
+                mock.patch.object(doctor, "_show", return_value={"ActiveState": "inactive", "SubState": "dead",
+                                                                 "NRestarts": "0"}):
+            got = doctor.check_service({"now": None})
+        self.assertEqual(got["status"], doctor.FAIL)
+
+
+if __name__ == "__main__":
+    unittest.main()

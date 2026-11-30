@@ -661,8 +661,14 @@ def auto_tick() -> int:
         except OSError:
             pass
         cfg = config.load_config()
+        if service.guarding():
+            msg = tr("Arx: auto-learn finished — the baseline is mature and sealed. Guarding now.")
+        else:
+            msg = tr("Arx: auto-learn finished — the baseline is mature and sealed. To guard 24/7:  "
+                     "sudo arx service install")
+        print(msg)
         if cfg and notify.channels(cfg):
-            notify.send(tr("Arx: auto-learn finished — the baseline is mature and sealed. Guarding now."), cfg)
+            notify.send(msg, cfg)
     return 0
 
 
@@ -750,6 +756,12 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
         print(tr("✓ Backup of {n} critical file(s) in the vault (enables Tier 2 restore).", n=n))
         if tracked:
             print(tr("✓ nft scan trail active (inet arx: scan4/scan6 + block sets)."))
+        from arx.modules import service
+        started = service.start_if_pending()  # el servicio se instaló antes de sellar y esperaba esto
+        if started == "started":
+            print(tr("✓ The Arx service was waiting for the seal: it is guarding now."))
+        elif started == "failed":
+            print(tr("⚠ The Arx service was waiting for the seal but did not start. Check:  systemctl status arx"))
         return 0
 
     from arx.modules import sensors

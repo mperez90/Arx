@@ -149,6 +149,11 @@ def check_service(c: dict) -> dict:
     seen = guard.mode_seen()
     mode = tr("protect (--enforce)") if seen else tr("observe") if seen is False else tr("has not run yet")
     if active != "active":
+        from arx.modules import service
+        if active in ("inactive", "") and service.start_pending():
+            return _check("service", WARN, tr("arx.service is installed and waits for the baseline to be sealed"),
+                          tr("it starts by itself when the baseline is sealed:  sudo arx learn --seal  (or wait for "
+                             "arx learn --auto)"))
         return _check("service", FAIL, tr("arx.service is {state} · {mode}", state=active or tr("unknown"), mode=mode),
                       tr("sudo systemctl start arx  ·  if it does not stay up:  journalctl -u arx -n 50"))
     parts = [tr("active"), mode]
