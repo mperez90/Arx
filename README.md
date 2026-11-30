@@ -225,8 +225,10 @@ Read these before you rely on it.
   matched. On large files it reads the start and the end, and says so.
 - **The forensic seal has a limit.** It detects later edits to a report, but not edits made
   to the log before the report was generated, and root on the same host can re-sign one.
-- **False-positive rates on real servers haven't been measured.** That's what this testing
-  phase is for, and why observe mode comes first.
+- **False-positive rates are only measured on our own servers.** Two servers exposed to the
+  internet for 72 hours, with scripted attacks and ordinary admin work, raised no false high or
+  critical alert; a Docker host did (see above). Yours are what this testing phase is for, and
+  why observe mode comes first.
 - **Linux only.** The package targets Debian and Ubuntu.
 
 ## How it's built
