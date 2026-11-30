@@ -36,6 +36,7 @@ sudo arx setup           # authorization word; LLM keys and alerts are optional
 sudo arx recon           # map this server
 sudo arx learn           # learn what's normal; repeat over a few days
 sudo arx learn --seal    # close the baseline
+                         # or: sudo arx learn --auto, which samples hourly and seals when it is mature
 sudo arx guard           # watch, in observe mode (Ctrl-C to stop)
 ```
 
@@ -97,6 +98,8 @@ covers every command. These are the ones you'll use most; `arx --help` lists the
 | Command | What it's for |
 |---|---|
 | `arx status` | How things stand. `--json` for scripts |
+| `arx doctor` | Whether Arx is really protecting this server, and the command that fixes each problem |
+| `arx explain <id>` | The whole story of one incident: evidence, analysis, actions, related incidents |
 | `arx authorize` | What's waiting for your decision |
 | `arx unlock` | Accounts Arx has locked. They stay locked until you say so |
 | `arx accept` | "This is normal": it stops flagging it and lifts its block right away |
@@ -157,8 +160,13 @@ worst to the free tier.
 
 Read these before you rely on it.
 
-- **It sweeps, it isn't instantaneous.** Checks run every 30 seconds by default, so a fast
-  attacker has that long. Scan tracking runs in the kernel; most other checks do not.
+- **Not everything is an event.** A change to a watched configuration file wakes Arx at once (about
+  2 seconds in our pilots), and new processes, SSH logins and port scans are followed live. Network
+  use and new listening ports are checked every 30 seconds, so a fast attacker has that long there.
+- **On a Docker host, a container Arx didn't see while learning raises a high alert.** A new
+  published port or a container on the host network shows up as a new listening port, and the
+  program inside it as a new executable. Learn while your usual containers run (`arx learn --auto`
+  samples for days). Telling containers apart is the next step.
 - **Reverse shells written in Python, Perl or PHP aren't caught yet.** Those interpreters
   are common in legitimate servers, so this detection is limited to shells and `nc`/`socat`.
   A legitimate long-lived `nc` client would be flagged; mark its IP out of bounds in setup.
@@ -184,8 +192,10 @@ Read these before you rely on it.
   them. Matching is done by the rules (`socket cgroupv2 level 2`), and a process in a nested cgroup
   under a confined service is still matched (measured on Ubuntu 24.04).
 - **Run Arx on the host, not inside a container that shares the host's cgroup tree.** There, proof
-  of origin and confinement work, but behavior watching doesn't. LXC containers (tested unprivileged,
-  with Incus) work like a machine.
+  of origin and confinement work, but behavior watching doesn't. In an unprivileged LXC container
+  (tested with Incus and LXD) Arx installs and detects configuration changes, but checks processes on
+  each sweep instead of following them from the kernel, and can't watch reads of sensitive files.
+  `arx doctor` lists what is missing.
 - **Blocks work best with `nftables`.** The package recommends it. With only `ufw`, a block doesn't
   cut connections already open and won't touch a port you already have a rule for. With neither,
   it reports that it can't block. Cutting a reverse-shell channel always needs `nftables`.
