@@ -1,0 +1,36 @@
+name: Performance improvement
+description: CPU, memory, disk or latency you think Arx could reduce.
+labels: ["performance"]
+body:
+  - type: dropdown
+    id: resource
+    attributes:
+      label: Resource
+      multiple: true
+      options: ["CPU", "memory", "disk", "detection latency", "startup time"]
+    validations:
+      required: true
+  - type: textarea
+    id: measurement
+    attributes:
+      label: What you measured, and how
+      description: For example `systemctl status arx` (CPU and memory lines), or `top` over some minutes.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host size and workload
+      placeholder: 2 vCPU, 4 GB, Docker with 12 containers
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Arx version
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Ideas, if you have any

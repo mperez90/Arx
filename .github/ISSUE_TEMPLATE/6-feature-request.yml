@@ -1,0 +1,21 @@
+name: Feature request
+description: A new capability for Arx.
+labels: ["feature request"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem it solves
+      description: What happens on your hosts today that Arx does not handle.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you use or do today instead

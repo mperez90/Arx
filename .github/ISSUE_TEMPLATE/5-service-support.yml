@@ -1,0 +1,37 @@
+name: Service support request
+description: Software Arx should understand (Docker, a database, a panel…) or a service it should integrate with.
+labels: ["service support"]
+body:
+  - type: input
+    id: service
+    attributes:
+      label: Software or service
+      placeholder: Docker, Proxmox, Postgres, Nextcloud, Discord, ntfy…
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What you need
+      options:
+        - "Arx should understand it (fewer false alerts, better detection)"
+        - "Arx should integrate with it (alerts, reports, control)"
+        - "Both"
+    validations:
+      required: true
+  - type: textarea
+    id: usage
+    attributes:
+      label: How you use it
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What Arx does with it today
+      description: Noise, missing detections, nothing at all…
+  - type: textarea
+    id: links
+    attributes:
+      label: Links
+      description: Documentation, APIs or examples that would help.

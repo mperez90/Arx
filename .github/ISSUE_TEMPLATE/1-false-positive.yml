@@ -1,0 +1,67 @@
+name: False positive
+description: Arx alerted on something legitimate.
+labels: ["false positive"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. False positives are the reports that improve Arx the most.
+        **Remove tokens, keys, host names and addresses you consider private before posting.**
+  - type: input
+    id: version
+    attributes:
+      label: Arx version
+      description: Output of `arx --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution and kernel
+      placeholder: Ubuntu 24.04, kernel 6.8.0-49
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: ["observe", "--enforce"]
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity of the alert
+      options: ["critical", "high", "medium", "low / info"]
+    validations:
+      required: true
+  - type: textarea
+    id: alert
+    attributes:
+      label: What Arx reported
+      description: The alert text, or the output of `sudo arx explain <id>`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: legit
+    attributes:
+      label: What was actually happening
+      description: The legitimate activity behind it (an update, a deploy, a container, a backup…).
+    validations:
+      required: true
+  - type: textarea
+    id: action
+    attributes:
+      label: What Arx did about it
+      description: With `--enforce`, did it block, suspend or confine anything? Did it undo it?
+  - type: input
+    id: frequency
+    attributes:
+      label: How often
+      placeholder: once / every update / several times a day
+  - type: textarea
+    id: environment
+    attributes:
+      label: Anything unusual about this host
+      description: Docker or other containers, a VM or LXC guest, a control panel, custom repositories…

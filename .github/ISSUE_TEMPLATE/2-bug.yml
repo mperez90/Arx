@@ -1,0 +1,49 @@
+name: Bug
+description: Arx does not work as documented (a crash, a missing alert, a wrong action).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If the bug lets someone evade, fool or disable Arx, **do not file it here**: report it privately
+        (see SECURITY.md). Remove tokens, keys and private addresses before posting.
+  - type: input
+    id: version
+    attributes:
+      label: Arx version
+      description: Output of `arx --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution and kernel
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: ["observe", "--enforce", "not running (CLI only)"]
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the relevant output of `sudo arx status`, `sudo arx doctor` or `journalctl -u arx`.
+      render: text
+    validations:
+      required: true

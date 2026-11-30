@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/mperez90/Arx/security/advisories/new
+    about: Report it privately, never in a public issue. See SECURITY.md.
+  - name: Questions and ideas
+    url: https://github.com/mperez90/Arx/discussions
+    about: Ask how something works or share how you use Arx.
