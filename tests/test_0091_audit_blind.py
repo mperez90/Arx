@@ -1,0 +1,170 @@
+"""0.0.9.1: Arx no se queda ciego si auditd pierde sus reglas, y nunca nombra como autor a quien no lo fue.
+
+Piloto C (u24 y d13, 2026-12-01): un stop/start de auditd borró las reglas de Arx y pasaron 11 h sin autoría, señuelos
+ni lecturas denegadas, sin un aviso. Y el apt hook nuevo salía «por /usr/bin/rm»: la limpieza de cuatro días antes.
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import i18n  # noqa: E402
+from arx.modules import sensors  # noqa: E402
+
+
+class AuthorsTests(unittest.TestCase):
+    PATH = "/etc/apt/apt.conf.d/99-f5-hook"
+
+    def setUp(self):
+        self.data = {}
+        p = mock.patch.object(sensors, "_writers_load", lambda: self.data)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _event(self, serial, at, exe, comm, nametypes):
+        recs = [f'type=SYSCALL msg=audit({at}:{serial}): arch=c000003e syscall=257 success=yes exit=3 ppid=1 '
+                f'pid={serial} auid=0 uid=0 ses=1 comm="{comm}" exe="{exe}" key="arx_cfg"',
+                f'type=CWD msg=audit({at}:{serial}): cwd="/root"']
+        recs += [f'type=PATH msg=audit({at}:{serial}): item={i} name="{self.PATH}" nametype={nt}'
+                 for i, nt in enumerate(nametypes)]
+        with mock.patch.object(sensors, "_boot_id", lambda: "b"):
+            self.assertTrue(sensors._note_writer(recs))
+
+    def test_a_delete_is_never_the_author_nor_anyone_before_it(self):
+        self._event(1, 1000.0, "/usr/bin/bash", "bash", ["CREATE"])   # 27-nov: la campaña lo escribe
+        self._event(2, 2000.0, "/usr/bin/rm", "rm", ["DELETE"])       # 27-nov: la limpieza lo borra
+        self.assertEqual(self.data[self.PATH][-1]["op"], "delete")
+        self.assertEqual(sensors.authors_of(self.PATH), [])  # 1-dic, sin la escritura de ese día: sin autor, no rm
+        self._event(3, 3000.0, "/usr/bin/bash", "bash", ["CREATE"])   # con las reglas, la escritura nueva sí está
+        self.assertEqual([w["exe"] for w in sensors.authors_of(self.PATH)], ["/usr/bin/bash"])
+
+    def test_an_atomic_replace_by_rename_is_a_write(self):
+        self._event(1, 1000.0, "/usr/bin/sed", "sed", ["DELETE", "CREATE"])  # sed -i: rename sobre el existente
+        self.assertNotIn("op", self.data[self.PATH][-1])
+        self.assertEqual([w["exe"] for w in sensors.authors_of(self.PATH)], ["/usr/bin/sed"])
+
+    def test_records_from_before_this_version_are_read_too(self):
+        self.data[self.PATH] = [{"at": 1.0, "exe": "/usr/bin/bash", "comm": "bash"},
+                                {"at": 2.0, "exe": "/usr/bin/rm", "comm": "rm"}]  # sin `op`: 0.0.9
+        self.assertEqual(sensors.authors_of(self.PATH), [])
+
+    def test_writers_of_still_sees_every_event_for_the_cache(self):
+        self._event(1, 1000.0, "/usr/bin/bash", "bash", ["CREATE"])
+        self._event(2, 2000.0, "/usr/bin/rm", "rm", ["DELETE"])
+        self.assertEqual(len(sensors.writers_of(self.PATH)), 2)  # integrity.cached_state invalida con un borrado
+
+
+class R:
+    def __init__(self, rc=0, out=""):
+        self.returncode, self.stdout = rc, out
+
+
+class AuditRulesCheckTests(unittest.TestCase):
+    def setUp(self):
+        i18n.set_lang("en")
+        self.addCleanup(i18n.set_lang, "es")
+        sensors._audit_watch.update(ident=None, checked=None, down_n=0, down_since=None)
+        self.ident = (700, 12345)
+        self.missing = 0  # cuántas reglas faltan en la siguiente comprobación
+        self.installs = 0
+        for name, value in (("_is_root", lambda: True), ("_auditd_identity", lambda: self.ident),
+                            ("_install_audit_rules", self._install)):
+            p = mock.patch.object(sensors, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(sensors.shutil, "which", lambda n: f"/sbin/{n}")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _install(self, canaries):
+        self.installs += 1
+        n, self.missing = self.missing, 0
+        return n
+
+    def test_at_start_nothing_is_reported(self):
+        self.missing = 3  # lo que ensure_audit_rules no pudo poner al arrancar no es una retirada
+        self.assertEqual(sensors.audit_rules_check(now=0), [])
+
+    def test_unchanged_auditd_is_checked_only_every_minute(self):
+        sensors.audit_rules_check(now=0)
+        self.assertEqual(sensors.audit_rules_check(now=30), [])
+        self.assertEqual(self.installs, 1)  # sin auditctl entre medias: el pid y el arranque se leen de /proc
+        sensors.audit_rules_check(now=61)
+        self.assertEqual(self.installs, 2)
+
+    def test_a_restart_that_dropped_the_rules_is_repaired_at_once_and_reported_medium(self):
+        sensors.audit_rules_check(now=0)
+        self.ident, self.missing = (901, 99999), 14  # systemctl restart auditd (o su paquete se actualizó)
+        f = sensors.audit_rules_check(now=5)
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "med")])
+        self.assertIn("14 put back", f[0]["detail"])
+
+    def test_rules_flushed_with_auditd_running_is_high(self):
+        sensors.audit_rules_check(now=0)
+        self.missing = 14  # auditctl -D
+        f = sensors.audit_rules_check(now=61)
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "high")])
+        self.assertIn("auditctl -D", f[0]["why"])
+
+    def test_auditd_stopped_is_high_once_after_two_checks_and_repaired_when_it_returns(self):
+        sensors.audit_rules_check(now=0)
+        self.ident = None  # systemctl stop auditd
+        self.assertEqual(sensors.audit_rules_check(now=30), [])  # un reinicio de paquete dura menos que esto
+        f = sensors.audit_rules_check(now=60)
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "high")])
+        self.assertEqual(sensors.audit_rules_check(now=90), [])  # una vez por caída
+        self.ident, self.missing = (950, 777), 14  # vuelve, con sus reglas y sin las de Arx
+        f = sensors.audit_rules_check(now=120)
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "med")])
+        self.assertEqual(self.missing, 0)
+
+    def test_nothing_missing_says_nothing(self):
+        sensors.audit_rules_check(now=0)
+        self.ident = (901, 99999)  # reiniciado, pero con las reglas (auditd las guardaba en rules.d)
+        self.assertEqual(sensors.audit_rules_check(now=5), [])
+
+    def test_canary_paths_are_only_computed_when_installing(self):
+        calls = []
+        sensors.audit_rules_check(lambda: calls.append(1) or [], now=0)
+        sensors.audit_rules_check(lambda: calls.append(1) or [], now=10)
+        self.assertEqual(len(calls), 1)
+
+
+class InstallCountTests(unittest.TestCase):
+    def test_a_rule_that_already_exists_does_not_count_as_missing(self):
+        runs = []
+
+        def run(argv, **kw):
+            runs.append(argv)
+            return R(1)  # «Rule exists»: auditctl -l tenía otro formato, pero la regla está
+        with mock.patch.object(sensors.recon, "_run", lambda argv, **k: ""), \
+                mock.patch.object(sensors.subprocess, "run", run), \
+                mock.patch.object(sensors.os.path, "exists", lambda p: True), \
+                mock.patch("arx.modules.filewatch.sensitive_files", lambda: ["/etc/shadow"]):
+            self.assertEqual(sensors._install_audit_rules(["/root/canary"]), 0)
+        self.assertTrue(runs)
+
+
+class AuditdIdentityTests(unittest.TestCase):
+    def test_the_pidfile_and_proc_identify_the_daemon_without_a_process(self):
+        d = tempfile.mkdtemp()
+        pidfile = os.path.join(d, "auditd.pid")
+        open(pidfile, "w").write(f"{os.getpid()}\n")
+        own = open(f"/proc/{os.getpid()}/stat").read() if os.path.exists("/proc/self/stat") else None
+        with mock.patch.object(sensors, "AUDITD_PIDFILE", pidfile), \
+                mock.patch.object(sensors.recon, "_run", lambda argv, **k: "enabled 1\npid 0\n"):
+            # este proceso no se llama auditd: no lo es, y el núcleo dice que no hay daemon
+            self.assertIsNone(sensors._auditd_identity())
+        if own:
+            comm = own[own.find("(") + 1:own.rfind(")")]
+            self.assertEqual(sensors._proc_start(os.getpid(), comm)[0], os.getpid())
+
+
+if __name__ == "__main__":
+    unittest.main()

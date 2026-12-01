@@ -1568,7 +1568,8 @@ class DeniedSensitiveOpenTests(unittest.TestCase):
                 mock.patch.object(self.s.recon, "_run",
                                   return_value="-a always,exit -F arch=b64 -S openat -F path=/etc/sudoers "
                                                "-F success=0 -F key=arx_denied\n"), \
-                mock.patch.object(self.s.subprocess, "run", side_effect=lambda argv, **k: calls.append(argv)):
+                mock.patch.object(self.s.subprocess, "run",
+                                  side_effect=lambda argv, **k: calls.append(argv) or mock.Mock(returncode=0)):
             self.assertTrue(self.s.ensure_audit_rules([]))
         self.assertEqual([c[c.index("-S") + 1] for c in calls], ["openat", "open", "openat2"])
         for argv in calls:

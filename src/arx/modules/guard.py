@@ -243,7 +243,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
                                                    f"{legacy_now.get(g)}"))
     own, skip = _own_artifacts()
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
-                                   skip=skip | skip_legacy, writers=sensors.writers_of,
+                                   skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote)
     if adopt:
         baseline.adopt_integrity_files(adopt)
@@ -579,6 +579,9 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
+    # ¿sigue auditd con las reglas de Arx? Un reinicio de auditd las borra (piloto C: 11 h ciego sin avisar)
+    findings += _quietly(lambda: sensors.audit_rules_check(
+        lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)

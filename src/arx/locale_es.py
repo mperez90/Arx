@@ -2591,6 +2591,25 @@ ES = {
         'lo publica el daemon de Docker para un contenedor ({flags}): se avisa, no se bloquea',
     'a container port': 'un puerto de contenedor',
     'log and alert (container port)': 'registrar y avisar (puerto de contenedor)',
+    "log and alert: Arx's audit rules are put back by itself":
+        'registrar y avisar: Arx repone él mismo sus reglas de auditoría',
+    'without them Arx loses authorship, canaries and denied reads':
+        'sin ellas Arx pierde la autoría, los señuelos y las lecturas denegadas',
+    'auditd is not running: writes to identity files, canaries, denied reads and authorship are not seen':
+        'auditd no está en marcha: no se ven las escrituras en ficheros de identidad, los señuelos, las lecturas '
+        'denegadas ni la autoría',
+    'stopping auditd is a classic step to blind a host; it can also be an admin':
+        'parar auditd es un paso clásico para dejar ciego un servidor; también puede ser un administrador',
+    "auditd restarted and dropped Arx's audit rules: {n} put back":
+        'auditd se reinició y perdió las reglas de auditoría de Arx: {n} repuestas',
+    "restarting auditd reloads its own rules and drops Arx's: a package upgrade does it, and so does someone "
+    "trying to blind Arx":
+        'reiniciar auditd recarga sus propias reglas y borra las de Arx: lo hace una actualización del paquete, y '
+        'también quien quiera dejar ciego a Arx',
+    "Arx's audit rules were removed while auditd kept running: {n} put back":
+        'las reglas de auditoría de Arx desaparecieron con auditd en marcha: {n} repuestas',
+    'someone flushed the audit rules (auditctl -D?): an attempt to blind Arx':
+        'alguien vació las reglas de auditoría (¿auditctl -D?): un intento de dejar ciego a Arx',
     'published by the Docker daemon for a container: a deployment, not blocked':
         'lo publica el daemon de Docker para un contenedor: es un despliegue, no se bloquea',
 }

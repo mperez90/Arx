@@ -108,6 +108,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                         tr("a program its service never started: the service keeps running")),
     "self_tamper": (0, tr("log and alert outside the host"), True,
                     tr("someone changed Arx itself: it may be an attempt to blind it")),
+    "audit_blind": (0, tr("log and alert: Arx's audit rules are put back by itself"), True,
+                    tr("without them Arx loses authorship, canaries and denied reads")),
     "injected_library": (1, tr("confine the service: no outbound network, it keeps running (until you decide)"), True,
                          tr("a library injected into a service: cutting its network stops it from calling home")),
     "sensitive_read": (1, tr("confine the service: no outbound network, it keeps running (until you decide)"), True,

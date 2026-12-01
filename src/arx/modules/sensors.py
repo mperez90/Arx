@@ -164,24 +164,110 @@ def ensure_audit_rules(canary_paths: list[str] | None = None) -> bool:
     """Instala (idempotente) las reglas de Arx en auditd. Requiere root + auditctl."""
     if not (_is_root() and shutil.which("auditctl")):
         return False
+    _install_audit_rules(canary_paths)
+    return True
+
+
+def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
+    """Las reglas de Arx que faltaban y se pusieron (por el código de salida de auditctl: una que ya está da error,
+    así que un formato de `auditctl -l` distinto no cuenta como «faltaba»)."""
     current = recon._run(["auditctl", "-l"]) or ""
+    added = 0
     wanted = [(p, "wa", "arx_ident") for p in IDENT_WATCH if os.path.exists(p)]
     wanted += [(p, "wa", CFG_KEY) for p in CFG_WATCH + glob.glob("/home/*/.ssh") if os.path.exists(p)]
     wanted += [(p, "rwa", "arx_canary") for p in (canary_paths or []) if os.path.exists(p)]
     for path, perm, key in wanted:
         if f"-w {path} " in current and f"-k {key}" in current:
             continue
-        subprocess.run(["auditctl", "-w", path, "-p", perm, "-k", key],
-                       capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["auditctl", "-w", path, "-p", perm, "-k", key],
+                           capture_output=True, text=True, timeout=10)
+        added += r.returncode == 0
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         if any(f"path={path} " in f"{line} " and f"key={DENIED_KEY}" in line for line in current.splitlines()):
             continue
         for syscall in DENIED_SYSCALLS:
-            subprocess.run(["auditctl", "-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall,
-                            "-F", f"path={path}", "-F", "success=0", "-k", DENIED_KEY],
-                           capture_output=True, text=True, timeout=10)
-    return True
+            r = subprocess.run(["auditctl", "-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall,
+                                "-F", f"path={path}", "-F", "success=0", "-k", DENIED_KEY],
+                               capture_output=True, text=True, timeout=10)
+            added += r.returncode == 0
+    return added
+
+
+# Reiniciar auditd (a mano, o al actualizarse su paquete) recarga sus reglas desde /etc/audit/rules.d y borra las que
+# Arx puso con auditctl; `auditctl -D` las borra sin reiniciar nada. Piloto C: tras un stop/start de auditd, u24 y d13
+# pasaron 11 h sin autoría, señuelos ni lecturas denegadas, sin un aviso (solo `arx doctor` lo veía). Ahora, en cada
+# barrido, la identidad del daemon (pid + arranque, de /run/auditd.pid y /proc: sin procesos); si cambió, o cada
+# AUDIT_RULES_CHECK_S, se reponen las reglas que falten y se avisa: medio si auditd se reinició, alto si siguió en
+# marcha y las reglas desaparecieron, alto si auditd sigue parado dos comprobaciones seguidas.
+AUDITD_PIDFILE = "/run/auditd.pid"
+AUDIT_RULES_CHECK_S = 60
+AUDITD_DOWN_CHECKS = 2
+_audit_watch: dict = {"ident": None, "checked": None, "down_n": 0, "down_since": None}
+
+
+def _proc_start(pid: int, comm: str = "auditd") -> tuple | None:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    if stat[stat.find("(") + 1:stat.rfind(")")] != comm:
+        return None
+    try:
+        return (pid, int(stat[stat.rfind(")") + 2:].split()[19]))
+    except (IndexError, ValueError):
+        return None
+
+
+def _auditd_identity() -> tuple | None:
+    """(pid, arranque) del daemon de auditd, o None si no corre. El fichero de pid primero; si no está, lo que el
+    núcleo dice que es su daemon (`auditctl -s`, pid 0 = ninguno)."""
+    try:
+        with open(AUDITD_PIDFILE) as f:
+            ident = _proc_start(int(f.read().strip()))
+        if ident:
+            return ident
+    except (OSError, ValueError):
+        pass
+    out = recon._run(["auditctl", "-s"]) or ""
+    m = re.search(r"^pid (\d+)", out, re.M)
+    return _proc_start(int(m.group(1))) if m and m.group(1) != "0" else None
+
+
+def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]:
+    """Repone las reglas de Arx si auditd las perdió, y lo avisa. `canary_paths` se pide solo si hace falta."""
+    if not (_is_root() and shutil.which("auditctl")):
+        return []
+    w, mono = _audit_watch, time.monotonic() if now is None else now
+    ident = _auditd_identity()
+    if ident is None:  # parado: dos comprobaciones seguidas (un reinicio del paquete dura menos de un barrido)
+        w["down_n"] += 1
+        w["down_since"] = w["down_since"] or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if w["down_n"] != AUDITD_DOWN_CHECKS:
+            return []
+        return [{"sev": "high", "kind": "audit_blind", "fp_key": f"audit_blind|down|{w['down_since']}",
+                 "detail": tr("auditd is not running: writes to identity files, canaries, denied reads and "
+                              "authorship are not seen"),
+                 "why": tr("stopping auditd is a classic step to blind a host; it can also be an admin")}]
+    first, was_down = w["checked"] is None, w["down_n"] > 0
+    restarted = w["ident"] is not None and ident != w["ident"]
+    w.update(ident=ident, down_n=0, down_since=None)
+    if not (first or restarted or was_down or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
+        return []
+    w["checked"] = mono
+    added = _install_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
+    if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
+        return []
+    if restarted or was_down:
+        return [{"sev": "med", "kind": "audit_blind", "fp_key": f"audit_blind|restored|{ident[0]}:{ident[1]}",
+                 "detail": tr("auditd restarted and dropped Arx's audit rules: {n} put back", n=added),
+                 "why": tr("restarting auditd reloads its own rules and drops Arx's: a package upgrade does it, "
+                           "and so does someone trying to blind Arx")}]
+    return [{"sev": "high", "kind": "audit_blind",
+             "fp_key": f"audit_blind|removed|{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+             "detail": tr("Arx's audit rules were removed while auditd kept running: {n} put back", n=added),
+             "why": tr("someone flushed the audit rules (auditctl -D?): an attempt to blind Arx")}]
 
 
 # Lectura incremental PROPIA del log de auditd. `ausearch --checkpoint` no entrega los eventos nuevos en auditd 4.0
@@ -338,6 +424,7 @@ def _writers_save() -> None:
 def _note_writer(records: list[str]) -> bool:
     """Apunta quién escribió cada ruta de un evento de auditd (SYSCALL + CWD + PATH). True si apuntó algo."""
     sc, cwd, names, at = {}, "", [], None
+    kinds: dict[str, set] = {}
     for line in records:
         e = _AUDIT_EVENT.search(line)
         if e and at is None:
@@ -348,7 +435,9 @@ def _note_writer(records: list[str]) -> bool:
         elif line.startswith("type=CWD"):
             cwd = fields.get("cwd", "")
         elif line.startswith("type=PATH") and fields.get("name") and fields.get("nametype") != "PARENT":
-            names.append(fields["name"])
+            if fields["name"] not in kinds:
+                names.append(fields["name"])
+            kinds.setdefault(fields["name"], set()).add(fields.get("nametype", ""))
     if not sc or sc.get("success") != "yes" or not names:
         return False
     serial = None
@@ -363,7 +452,9 @@ def _note_writer(records: list[str]) -> bool:
     data = _writers_load()
     for name in names:
         path = os.path.normpath(name if name.startswith("/") or not cwd else os.path.join(cwd, name))
-        data.setdefault(path, []).append(who)
+        # solo DELETE (rm, unlink, el origen de un mv): se borró, no se escribió. Un rename sobre un fichero existente
+        # trae DELETE y CREATE del mismo nombre: eso es una escritura
+        data.setdefault(path, []).append({**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else who)
         del data[path][:-WRITERS_PER_PATH]
     return True
 
@@ -386,6 +477,22 @@ def writers_of(path: str, since: float | None = None) -> list[dict]:
     """Quién escribió `path` (lo más reciente al final), desde `since` si se da. Vacío si auditd no lo vio."""
     ws = _writers_load().get(path, [])
     return [w for w in ws if since is None or float(w.get("at", 0)) >= since]
+
+
+def authors_of(path: str, since: float | None = None) -> list[dict]:
+    """Quién pudo escribir el contenido que hay AHORA: lo escrito después del último borrado de la ruta, sin borrados.
+
+    Piloto C (u24 y d13): el apt hook nuevo salía «por /usr/bin/rm», la limpieza de cuatro días antes. La escritura de
+    ese día no estaba (auditd había perdido las reglas) y el último de la lista era un borrado de otra vida del fichero.
+    Sin autor seguro, ninguno: mejor «sin autoría» que un autor falso."""
+    ws = writers_of(path, since)
+    last_delete = max((i for i, w in enumerate(ws) if _is_delete(w)), default=-1)
+    return [w for w in ws[last_delete + 1:] if not _is_delete(w)]
+
+
+def _is_delete(w: dict) -> bool:
+    # lo apuntado antes de la 0.0.9.1 no trae `op`: un rm o unlink de entonces también era un borrado
+    return w.get("op") == "delete" or ("op" not in w and w.get("comm") in ("rm", "unlink"))
 
 
 def poll_writers() -> None:
