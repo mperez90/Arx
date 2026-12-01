@@ -29,6 +29,7 @@ NLMSG_ERROR, NLMSG_DONE = 2, 3
 TCP_LISTEN = 10
 
 _state: dict = {"mode": "off", "error": None}
+_stop = threading.Event()  # espera propia, no time.sleep: se puede parar, y no comparte reloj con nadie
 _known: set[str] = set()
 _pending: list[dict] = []
 _lock = threading.Lock()
@@ -144,7 +145,7 @@ def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
 
 def _loop(wake) -> None:
     prev = None
-    while True:
+    while not _stop.is_set():
         try:
             prev = poll(prev, wake)
         except OSError as e:
@@ -153,21 +154,30 @@ def _loop(wake) -> None:
         except Exception as e:  # noqa: BLE001 - un fallo del vigía no tumba al guardián: se queda en el barrido
             _state.update(mode="failed", error=type(e).__name__)
             return
-        time.sleep(PORTWATCH_S)
+        _stop.wait(PORTWATCH_S)
+    _state.update(mode="off")
 
 
 def start(wake) -> bool:
     """Arranca el vigía en un hilo si el núcleo responde a sock_diag."""
     if _state["mode"] == "on":
         return True
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):  # sin root no se ve de quién es cada socket
+        _state.update(mode="unavailable", error="not root")
+        return False
     try:
         listening()
     except OSError as e:
         _state.update(mode="unavailable", error=type(e).__name__)
         return False
     _state.update(mode="on", error=None)
+    _stop.clear()
     threading.Thread(target=_loop, args=(wake,), name="arx-portwatch", daemon=True).start()
     return True
+
+
+def stop() -> None:
+    _stop.set()
 
 
 def status() -> dict:

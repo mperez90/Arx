@@ -173,6 +173,14 @@ class LearnCancel(unittest.TestCase):
         start.assert_not_called()
 
 
+def _host_run(argv, *a, **k):
+    """Un host con el reloj en hora y sin la tabla de Arx (en un runner con systemd, timedatectl también se consulta:
+    con la salida de nft, el reloj salía «no sincronizado» y su arreglo tapaba el que se comprueba)."""
+    if argv and argv[0] == "timedatectl":
+        return 0, "yes\n"
+    return 0, "table inet filter\n"
+
+
 class DoctorPending(_StateDir):
 
     def test_waiting_for_the_seal_is_a_warning_with_the_right_fix(self):
@@ -201,7 +209,7 @@ class DoctorPending(_StateDir):
     def test_unsealed_host_does_not_count_the_missing_nft_table(self):
         from arx.modules import doctor
         with mock.patch.object(doctor, "_baseline_sealed", return_value=False), \
-                mock.patch.object(doctor, "_run", return_value=(0, "table inet filter\n")):
+                mock.patch.object(doctor, "_run", _host_run):
             got = doctor.check_host({"now": None, "cfg": {}})
         self.assertNotIn("systemctl restart arx", got["fix"])
         self.assertIn("al sellar", got["detail"])
@@ -209,7 +217,7 @@ class DoctorPending(_StateDir):
     def test_sealed_host_without_the_nft_table_is_still_flagged(self):
         from arx.modules import doctor
         with mock.patch.object(doctor, "_baseline_sealed", return_value=True), \
-                mock.patch.object(doctor, "_run", return_value=(0, "table inet filter\n")):
+                mock.patch.object(doctor, "_run", _host_run):
             got = doctor.check_host({"now": None, "cfg": {}})
         self.assertIn("systemctl restart arx", got["fix"])
 

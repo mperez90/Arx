@@ -124,6 +124,28 @@ class ClosedListenerTests(unittest.TestCase):
         self.assertNotIn("\x1b", f["detail"])
 
 
+class StartTests(unittest.TestCase):
+    def test_without_root_it_does_not_start(self):
+        portwatch._state.update(mode="off", error=None)
+        with mock.patch.object(portwatch.os, "geteuid", lambda: 1000):
+            self.assertFalse(portwatch.start(lambda r: None))
+        self.assertEqual(portwatch.status()["mode"], "unavailable")
+
+    def test_it_stops_when_asked(self):
+        portwatch._state.update(mode="off", error=None)
+        with mock.patch.object(portwatch.os, "geteuid", lambda: 0), \
+                mock.patch.object(portwatch, "listening", lambda: {}), \
+                mock.patch.object(portwatch, "PORTWATCH_S", 0.01):
+            self.assertTrue(portwatch.start(lambda r: None))
+            portwatch.stop()
+            for _ in range(200):
+                if portwatch.status()["mode"] == "off":
+                    break
+                import time
+                time.sleep(0.01)
+        self.assertEqual(portwatch.status()["mode"], "off")
+
+
 @unittest.skipUnless(hasattr(socket, "AF_NETLINK"), "sock_diag es de Linux")
 class RealKernelTests(unittest.TestCase):
     def test_the_kernel_lists_a_socket_we_open_and_forgets_it_when_closed(self):
