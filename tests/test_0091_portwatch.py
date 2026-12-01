@@ -1,0 +1,147 @@
+"""0.0.9.1: un oyente TCP que abre y cierra entre dos barridos ya no pasa sin verse.
+
+El vigía pregunta al núcleo (sock_diag) cada 2 s por lo que escucha; lo nuevo y desconocido se apunta con su dueño en
+ese momento. En el barrido, lo que ya cerró se avisa con lo apuntado: alto (y bloqueado con --enforce), medio si era
+de un contenedor, sin bloqueo si era un programa de un paquete arrancado por su servicio.
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import socket
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import i18n  # noqa: E402
+from arx.modules import guard, portwatch, response  # noqa: E402
+
+
+class PollTests(unittest.TestCase):
+    def setUp(self):
+        portwatch.take()
+        portwatch.set_known(["tcp 22 all"])
+        self.now = {("0.0.0.0", 22, 100): 0}
+        p = mock.patch.object(portwatch, "listening", lambda: dict(self.now))
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(portwatch, "_owner",
+                              lambda inode: {"pid": 4242, "exe": "/usr/bin/python3.12", "cgroup": "/user.slice/x"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_first_pass_only_takes_the_picture(self):
+        self.assertEqual(portwatch.poll(None), self.now)
+        self.assertEqual(portwatch.take(), [])
+
+    def test_a_new_unknown_listener_is_noted_with_its_owner_and_wakes_the_guard(self):
+        prev = portwatch.poll(None)
+        self.now[("0.0.0.0", 4444, 200)] = 1000
+        woken = []
+        portwatch.poll(prev, woken.append, now=5.0)
+        rec = portwatch.take()
+        self.assertEqual([(r["item"], r["pid"], r["uid"]) for r in rec], [("tcp 4444 all", 4242, 1000)])
+        self.assertEqual(woken, ["port"])
+        self.assertEqual(portwatch.take(), [])  # se entrega una vez
+
+    def test_a_known_port_reopening_is_not_noted(self):
+        prev = portwatch.poll(None)
+        del self.now[("0.0.0.0", 22, 100)]
+        self.now[("::", 22, 101)] = 0  # sshd reiniciado: otro inodo, el mismo puerto conocido
+        portwatch.poll(prev)
+        self.assertEqual(portwatch.take(), [])
+
+    def test_loopback_and_one_interface_keep_their_exposure(self):
+        self.assertEqual(portwatch.item("127.0.0.1", 5432), "tcp 5432 local")
+        self.assertEqual(portwatch.item("::1", 5432), "tcp 5432 local")
+        self.assertEqual(portwatch.item("::", 80), "tcp 80 all")
+        self.assertEqual(portwatch.item("10.0.0.5", 80), "tcp 80 iface")
+
+    def test_the_queue_is_bounded(self):
+        prev = portwatch.poll(None)
+        for i in range(portwatch.PENDING_MAX + 20):
+            self.now[("0.0.0.0", 10000 + i, 300 + i)] = 0
+        portwatch.poll(prev)
+        self.assertEqual(len(portwatch.take()), portwatch.PENDING_MAX)
+
+
+class ClosedListenerTests(unittest.TestCase):
+    def setUp(self):
+        i18n.set_lang("en")
+        self.addCleanup(i18n.set_lang, "es")
+
+    def _rec(self, **kw):
+        return {"at": 1.0, "item": "tcp 4444 all", "host": "0.0.0.0", "port": 4444, "uid": 1000,
+                "pid": 4242, "exe": "/usr/bin/python3.12", "cgroup": "/user.slice/user-1000.slice/session-3.scope",
+                **kw}
+
+    def test_a_bind_shell_that_closed_is_high_named_and_blockable(self):
+        f = guard._closed_listeners([self._rec()], set())
+        self.assertEqual(len(f), 1)
+        f = f[0]
+        self.assertEqual((f["sev"], f["kind"], f["item"]), ("high", "listen_ports", "tcp 4444 all"))
+        self.assertIn("closed before the sweep, by /usr/bin/python3.12 (pid 4242, uid 1000)", f["detail"])
+        self.assertEqual(f["fp_key"], "listen_ports|nuevo en listen_ports: tcp 4444 all")  # la huella de siempre
+        self.assertEqual(response.classify(f)["tier"], 1)  # con --enforce, que no vuelva a abrirse
+
+    def test_what_is_still_open_goes_the_usual_way(self):
+        self.assertEqual(guard._closed_listeners([self._rec()], {"tcp 4444 all"}), [])
+
+    def test_the_same_port_twice_is_one_finding(self):
+        self.assertEqual(len(guard._closed_listeners([self._rec(), self._rec(pid=4243)], set())), 1)
+
+    def test_a_container_port_is_medium_and_not_blocked(self):
+        box = {"id": "a" * 12, "name": "job", "image": "alpine:3.20", "via": "docker-proxy"}
+        f = guard._closed_listeners([self._rec(container=box)], set())[0]
+        self.assertEqual(f["sev"], "med")
+        self.assertIn("container job (alpine:3.20)", f["detail"])
+        self.assertEqual(response.classify(f)["tier"], 0)
+
+    def test_a_packaged_program_of_its_service_is_alerted_not_blocked(self):
+        rec = self._rec(exe="/usr/bin/certbot", cgroup="/system.slice/certbot.service", uid=0)
+        with mock.patch.object(guard.provenance, "package_of", lambda p: "certbot"):
+            f = guard._closed_listeners([rec], set())[0]
+        self.assertTrue(f["provenance"]["verified"])
+        self.assertEqual(response.classify(f)["tier"], 0)
+
+    def test_the_same_program_from_a_login_session_is_not_trusted(self):
+        rec = self._rec(exe="/usr/bin/certbot")  # paquete, pero desde una sesión: no su servicio
+        with mock.patch.object(guard.provenance, "package_of", lambda p: "certbot"):
+            f = guard._closed_listeners([rec], set())[0]
+        self.assertFalse(f["provenance"]["verified"])
+
+    def test_enrichment_keeps_what_the_watcher_saw(self):
+        f = guard._closed_listeners([self._rec()], set())[0]
+        with mock.patch.object(guard.provenance, "_listener_pids", lambda proto, port: []):
+            e = guard.provenance.enrich(f)
+        self.assertEqual(e["provenance"]["reason"], "it closed before it could be checked")
+
+    def test_hostile_exe_names_are_printable(self):
+        f = guard._closed_listeners([self._rec(exe="/tmp/x\nfake line\x1b[2J")], set())[0]
+        self.assertNotIn("\n", f["detail"])
+        self.assertNotIn("\x1b", f["detail"])
+
+
+@unittest.skipUnless(hasattr(socket, "AF_NETLINK"), "sock_diag es de Linux")
+class RealKernelTests(unittest.TestCase):
+    def test_the_kernel_lists_a_socket_we_open_and_forgets_it_when_closed(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        port = s.getsockname()[1]
+        try:
+            now = portwatch.listening()
+        except OSError:
+            self.skipTest("sock_diag no disponible en este núcleo")
+        mine = [k for k in now if k[1] == port]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0][0], "127.0.0.1")
+        self.assertEqual(portwatch._owner(mine[0][2]).get("pid"), os.getpid())
+        s.close()
+        self.assertFalse([k for k in portwatch.listening() if k[1] == port])
+
+
+if __name__ == "__main__":
+    unittest.main()

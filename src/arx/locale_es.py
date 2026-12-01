@@ -2610,6 +2610,17 @@ ES = {
         'las reglas de auditoría de Arx desaparecieron con auditd en marcha: {n} repuestas',
     'someone flushed the audit rules (auditctl -D?): an attempt to blind Arx':
         'alguien vació las reglas de auditoría (¿auditctl -D?): un intento de dejar ciego a Arx',
+    '  new TCP listeners: {mode}': '  oyentes TCP nuevos: {mode}',
+    'every {s} s, from the kernel': 'cada {s} s, desde el núcleo',
+    'each sweep': 'en cada barrido',
+    'by {exe} (pid {pid}, uid {uid})': 'por {exe} (pid {pid}, uid {uid})',
+    'it listened and closed before the sweep, {who}': 'escuchó y cerró antes del barrido, {who}',
+    'a listener that opens and closes between sweeps is how a bind shell hides':
+        'un oyente que abre y cierra entre dos barridos es como se esconde una bind shell',
+    'container {container}': 'contenedor {container}',
+    'a packaged program started by its service ({unit})':
+        'un programa de un paquete arrancado por su servicio ({unit})',
+    'it closed before it could be checked': 'cerró antes de poder comprobarlo',
     'published by the Docker daemon for a container: a deployment, not blocked':
         'lo publica el daemon de Docker para un contenedor: es un despliegue, no se bloquea',
 }

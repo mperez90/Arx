@@ -1,0 +1,174 @@
+"""Vigía de puertos TCP: lo que empieza a escuchar, visto en segundos aunque cierre antes del barrido siguiente.
+
+El barrido (cada 30 s, antes si arranca un programa) compara los puertos en escucha con la línea base. Un oyente que
+abre y cierra entre dos barridos, desde un proceso que ya corría (sin exec que despierte a Arx), no salía en ninguno: es
+como se esconde una bind shell. Cada PORTWATCH_S se pregunta al núcleo por los sockets TCP en LISTEN (sock_diag, el
+mismo mecanismo que `ss`, filtrado en el núcleo: el coste no crece con las conexiones). Lo nuevo que no está en la línea
+base se apunta con su dueño en ese momento (pid, ejecutable, usuario, unit o contenedor) y despierta al guardián. Si
+en el barrido el puerto sigue abierto, lo trata el camino de siempre; si ya cerró, el guardián lo avisa con lo apuntado.
+
+UDP queda en el barrido: los sockets UDP sin conectar de clientes (DNS, DHCP) vistos cada 2 s serían ruido.
+Sin sock_diag (núcleo sin el módulo), el vigía no arranca y todo sigue como antes; `status()` lo dice.
+"""
+from __future__ import annotations
+
+import os
+import socket
+import struct
+import threading
+import time
+
+PORTWATCH_S = 2.0
+PENDING_MAX = 64
+FD_SCAN_MAX = 8192          # procesos que se miran como mucho para encontrar al dueño de un socket
+PROC_ROOT = "/proc"
+NETLINK_SOCK_DIAG = 4
+SOCK_DIAG_BY_FAMILY = 20
+NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
+NLMSG_ERROR, NLMSG_DONE = 2, 3
+TCP_LISTEN = 10
+
+_state: dict = {"mode": "off", "error": None}
+_known: set[str] = set()
+_pending: list[dict] = []
+_lock = threading.Lock()
+
+
+def _query(family: int) -> list[tuple[str, int, int, int]]:
+    """(host local, puerto, uid, inodo) de los sockets TCP en LISTEN de una familia."""
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_SOCK_DIAG)
+    try:
+        s.settimeout(2)
+        req = struct.pack("=BBBxI", family, socket.IPPROTO_TCP, 0, 1 << TCP_LISTEN) + b"\0" * 48
+        s.send(struct.pack("=LHHLL", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req)
+        out = []
+        while True:
+            data = s.recv(1 << 16)
+            if not data:
+                return out
+            off = 0
+            while off + 16 <= len(data):
+                ln, typ = struct.unpack_from("=LH", data, off)
+                if typ == NLMSG_DONE or ln < 16:
+                    return out
+                if typ == NLMSG_ERROR:
+                    raise OSError("sock_diag")
+                body = data[off + 16:off + ln]
+                if len(body) >= 72:
+                    fam, port = body[0], struct.unpack_from("!H", body, 4)[0]
+                    uid, inode = struct.unpack_from("=II", body, 64)
+                    host = socket.inet_ntop(fam, body[8:12] if fam == socket.AF_INET else body[8:24])
+                    out.append((host, port, uid, inode))
+                off += (ln + 3) & ~3
+    finally:
+        s.close()
+
+
+def listening() -> dict[tuple, int]:
+    """{(host, puerto, inodo): uid} de todo lo TCP en escucha, IPv4 e IPv6."""
+    return {(h, p, i): u for fam in (socket.AF_INET, socket.AF_INET6) for h, p, u, i in _query(fam)}
+
+
+def item(host: str, port: int) -> str:
+    from arx.modules import recon
+    local = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return f"tcp {port} {recon._classify_exposure(local)}"
+
+
+def _owner(inode: int) -> dict:
+    """El proceso que tiene ese socket, buscado en /proc/*/fd (acotado). Se busca solo para lo nuevo y desconocido."""
+    target = f"socket:[{inode}]"
+    try:
+        pids = [n for n in os.listdir(PROC_ROOT) if n.isdigit()][:FD_SCAN_MAX]
+    except OSError:
+        return {}
+    for pid in pids:
+        try:
+            with os.scandir(f"{PROC_ROOT}/{pid}/fd") as fds:
+                if not any(_link(e.path) == target for e in fds):
+                    continue
+        except OSError:
+            continue
+        info = {"pid": int(pid), "exe": _link(f"{PROC_ROOT}/{pid}/exe") or "?"}
+        try:
+            with open(f"{PROC_ROOT}/{pid}/cgroup", encoding="utf-8") as f:
+                info["cgroup"] = f.read(512).strip().rsplit("::", 1)[-1][:200]
+        except OSError:
+            pass
+        from arx.modules import containers
+        box = containers.of_pid(int(pid))
+        if box:
+            info["container"] = box
+        return info
+    return {}
+
+
+def _link(path: str) -> str | None:
+    try:
+        return os.readlink(path)
+    except OSError:
+        return None
+
+
+def set_known(items) -> None:
+    """Lo que la línea base ya conoce (el guardián lo pone en cada barrido): eso no se apunta."""
+    global _known
+    _known = set(items or ())
+
+
+def take() -> list[dict]:
+    with _lock:
+        out, _pending[:] = list(_pending), []
+    return out
+
+
+def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
+    """Una pasada: apunta lo nuevo y desconocido respecto a `prev`. Devuelve lo de ahora (el `prev` de la siguiente)."""
+    cur = listening()
+    if prev is None:
+        return cur
+    for key in cur.keys() - prev.keys():
+        host, port, inode = key
+        it = item(host, port)
+        if it in _known:
+            continue
+        rec = {"at": time.time() if now is None else now, "item": it, "host": host, "port": port,
+               "uid": cur[key], **_owner(inode)}
+        with _lock:
+            _pending.append(rec)
+            del _pending[:-PENDING_MAX]
+        if wake:
+            wake("port")
+    return cur
+
+
+def _loop(wake) -> None:
+    prev = None
+    while True:
+        try:
+            prev = poll(prev, wake)
+        except OSError as e:
+            _state.update(mode="unavailable", error=type(e).__name__)
+            return
+        except Exception as e:  # noqa: BLE001 - un fallo del vigía no tumba al guardián: se queda en el barrido
+            _state.update(mode="failed", error=type(e).__name__)
+            return
+        time.sleep(PORTWATCH_S)
+
+
+def start(wake) -> bool:
+    """Arranca el vigía en un hilo si el núcleo responde a sock_diag."""
+    if _state["mode"] == "on":
+        return True
+    try:
+        listening()
+    except OSError as e:
+        _state.update(mode="unavailable", error=type(e).__name__)
+        return False
+    _state.update(mode="on", error=None)
+    threading.Thread(target=_loop, args=(wake,), name="arx-portwatch", daemon=True).start()
+    return True
+
+
+def status() -> dict:
+    return dict(_state)

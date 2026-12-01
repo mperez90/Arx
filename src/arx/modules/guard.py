@@ -34,8 +34,8 @@ from datetime import datetime, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (baseline, burst, canaries, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, profile, provenance, recon,
-                         response, sandbox, sensors, service, sweepcache, telegram, vaccines)
+from arx.modules import (baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, profile, provenance,
+                         recon, response, sandbox, sensors, service, sweepcache, telegram, vaccines)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -570,8 +570,10 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
     response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
     snap = baseline.snapshot()
+    portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
     findings = (
         baseline.compare(base, snap)
+        + _closed_listeners(portwatch.take(), set((snap.get("sets") or {}).get("listen_ports") or ()))
         + (_integrity_drift(base, include_suid) if full else [])
         + canaries.check()
         + sensors.collect_events()
@@ -757,6 +759,43 @@ def checked_verdicts(obj, asked: set[str]) -> list[dict]:
 PREPARE_TTL_S = 300
 PREPARE_MAX = 256
 _prepared: dict[str, tuple[float, tuple, dict]] = {}  # huella del hallazgo → (cuándo, firma, resultado)
+
+
+def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
+    """Lo que el vigía de puertos vio escuchar y ya no escucha en este barrido: abrió y cerró entre dos barridos.
+
+    Lo que sigue abierto lo trata `baseline.compare` con la comprobación completa del proceso. De lo cerrado queda lo
+    que el vigía apuntó en el momento: programa de un paquete arrancado por su servicio → se avisa sin bloquear; de un
+    contenedor → medio, sin bloquear; cualquier otra cosa → alto, y con --enforce el puerto queda bloqueado (que no
+    vuelva a abrirse)."""
+    out, seen = [], set()
+    for r in records:
+        item = r.get("item")
+        if not item or item in open_now or item in seen:
+            continue
+        seen.add(item)
+        who = tr("by {exe} (pid {pid}, uid {uid})", exe=redact.printable(str(r.get("exe", "?")))[:200],
+                 pid=r.get("pid", "?"), uid=r.get("uid", "?"))
+        f = {"sev": "high", "kind": "listen_ports", "set": "listen_ports", "item": item,
+             "fp_key": f"listen_ports|nuevo en listen_ports: {item}",
+             "detail": tr("new in {key}: {item}", key="listen_ports", item=item) + " · " +
+             tr("it listened and closed before the sweep, {who}", who=who),
+             "why": tr("a listener that opens and closes between sweeps is how a bind shell hides"),
+             "target": {"proto": "tcp", "port": int(r.get("port", 0)), "exposed": item.rsplit(" ", 1)[-1],
+                        "gone": True, "pid": r.get("pid"), "exe": r.get("exe")}}
+        box = r.get("container")
+        unit = str(r.get("cgroup") or "")
+        if isinstance(box, dict):
+            f["container"], f["sev"] = box, "med"
+            f["detail"] += " · " + tr("container {container}", container=containers.describe(box))
+        elif unit.startswith("/system.slice/") and unit.endswith(".service") and \
+                _quietly(lambda: provenance.package_of(str(r.get("exe") or "")), None):
+            f["provenance"] = {"verified": True, "reason": tr("a packaged program started by its service ({unit})",
+                                                              unit=unit.rsplit("/", 1)[-1])}
+        else:
+            f["provenance"] = {"verified": False, "reason": tr("it closed before it could be checked")}
+        out.append(f)
+    return out
 
 
 def _prepare_signature(finding: dict) -> tuple | None:
@@ -1363,6 +1402,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  DNS watch: {mode}", mode=tr("on") if dnswatch.start() else tr("not available here")))
         print(tr("  sensitive files: {mode}", mode=tr(filewatch.status()["mode"])))
         _events[0] = _quietly(lambda: events.start(_wakeup), None)
+        print(tr("  new TCP listeners: {mode}", mode=tr("every {s} s, from the kernel", s=int(portwatch.PORTWATCH_S))
+                 if _quietly(lambda: portwatch.start(_wakeup), False) else tr("each sweep")))
         following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         ev = events.status(_events[0])

@@ -595,7 +595,7 @@ def enrich(finding: dict) -> dict:
     kind = finding.get("kind")
     target = finding.get("target") or {}
     f = dict(finding)
-    if kind == "listen_ports" and target.get("port"):
+    if kind == "listen_ports" and target.get("port") and not target.get("gone"):  # lo que ya cerró trae lo suyo
         pids = _listener_pids(str(target.get("proto", "tcp")), int(target["port"]))
         if not pids:
             f["provenance"] = {"verified": False, "reason": tr("no owning process found")}
