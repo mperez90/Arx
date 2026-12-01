@@ -573,7 +573,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
     findings = (
         baseline.compare(base, snap)
-        + _closed_listeners(portwatch.take(), set((snap.get("sets") or {}).get("listen_ports") or ()))
+        + _quietly(lambda: _closed_listeners(portwatch.take(),
+                                             set((snap.get("sets") or {}).get("listen_ports") or ())), [])
         + (_integrity_drift(base, include_suid) if full else [])
         + canaries.check()
         + sensors.collect_events()
