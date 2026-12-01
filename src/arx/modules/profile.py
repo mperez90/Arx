@@ -1086,7 +1086,10 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
             if t["state"] == "pending":
                 if enforce and not _critical(s["unit"]) and key not in held:  # mientras se prueba, sin salida
                     held[key] = _iso(now)
-                    findings.append({**base, "fp_key": key, "detail": tr(
+                    # medio, no alto: casi siempre es una actualización legítima (unattended-upgrades) que pasa en
+                    # segundos, y un aviso alto por cada una es ruido (piloto C, u24: rsyslog). El corte se hace
+                    # igual (el nivel lo da el tipo, no la gravedad); lo alto o crítico es el veredicto, si falla
+                    findings.append({**base, "sev": "med", "fp_key": key, "detail": tr(
                         "{unit}: {pkg} {version} was just updated; no outbound network while its trust is checked",
                         unit=s["unit"], pkg=p, version=pv)})
                 continue

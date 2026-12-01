@@ -8692,7 +8692,8 @@ class BehaviorWatchTests(unittest.TestCase):
             self.assertEqual(len(found), 1)
             self.assertIn("no outbound network while its trust is checked", found[0]["detail"])
             self.assertEqual(found[0]["fp_key"], "untrusted_update|system.slice/app.service|app-pkg=2.0")
-            self.assertEqual(self.r.classify(found[0])["tier"], 1)
+            self.assertEqual(self.r.classify(found[0])["tier"], 1)  # el corte va igual...
+            self.assertEqual(found[0]["sev"], "med")  # ...pero el aviso es medio: lo alto es un veredicto que falla
             self.assertEqual(self._sweep(12.001, enforce=True), [])  # una vez
             del self.state_of["app-pkg"]  # llegó el veredicto: de fiar
             released = []
