@@ -403,8 +403,14 @@ def _sha(path: str) -> str | None:
 
 
 def _seal_units() -> None:
-    """La huella de las units que Arx acaba de escribir: otra cosa en su lugar es manipulación."""
-    config.write_json(config.state_dir() / "self.json", {p: _sha(p) for p in _units()})
+    """La huella de las units que Arx acaba de escribir: otra cosa en su lugar es manipulación.
+
+    Lo sellado aparte (el temporizador de `learn --auto`, por `_seal_extra`) se conserva con su huella de entonces:
+    reinstalar el servicio (pasar a --enforce) no lo escribió, y borrarlo lo convertiría en una unidad ajena."""
+    path = config.state_dir() / "self.json"
+    sealed = config.read_json(path, {}) or {}
+    ours = _units()
+    config.write_json(path, {**{p: s for p, s in sealed.items() if p not in ours}, **{p: _sha(p) for p in ours}})
 
 
 def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:

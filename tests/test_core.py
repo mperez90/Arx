@@ -6173,6 +6173,18 @@ class SelfProtectionTests(unittest.TestCase):
         self.assertIn("MemoryMax=512M", open(self.s.MAINTENANCE_SLICE_PATH).read())
         systemctl.assert_called_once_with(["systemctl", "daemon-reload"], check=False, timeout=20)
 
+    def test_reinstalling_the_service_keeps_what_learn_auto_sealed(self):
+        """`arx service install --enforce` después de `learn --auto`: el temporizador sigue siendo de Arx."""
+        path = self.s.config.state_dir() / "self.json"
+        sealed = self.s.config.read_json(path)
+        sealed[self.s.AUTO_TIMER_PATH] = "sealed-by-learn-auto"
+        sealed[self.unit] = "stale"
+        self.s.config.write_json(path, sealed)
+        self.s._seal_units()
+        sealed = self.s.config.read_json(path)
+        self.assertEqual(sealed[self.s.AUTO_TIMER_PATH], "sealed-by-learn-auto")  # su huella de entonces, no otra
+        self.assertEqual(sealed[self.unit], self.s._sha(self.unit))  # lo que acaba de escribir, resellado
+
     def test_a_stuck_daemon_reload_does_not_hang_a_package_upgrade(self):
         with mock.patch.object(self.s, "_systemd_available", lambda: True), \
                 mock.patch.object(self.s, "_is_root", lambda: True), \
