@@ -59,6 +59,21 @@ def available() -> dict:
     }
 
 
+def audit_working() -> bool | None:
+    """¿Llega auditd al subsistema de auditoría del núcleo? Instalado no basta: en un LXC sin privilegios
+    `auditctl -s` falla (el núcleo no lo permite) y no habrá ni un evento. None si no se puede saber (sin root)."""
+    if not (shutil.which("auditctl") and shutil.which("ausearch")):
+        return False
+    if not _is_root():
+        return None
+    try:
+        r = subprocess.run(["auditctl", "-s"], capture_output=True, text=True, timeout=10,
+                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.returncode == 0 and "enabled 0" not in r.stdout
+
+
 def osquery(sql: str, timeout: int = 10) -> list[dict] | None:
     if not shutil.which("osqueryi"):
         return None

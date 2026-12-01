@@ -1724,6 +1724,9 @@ ES = {
         "Arx · chat  (escribe 'salir' para terminar)",
     "▸ Arx on guard  ·  tier {tier} ({why})":
         "▸ Arx en guardia  ·  tier {tier} ({why})",
+    "  ⚠ auditd is installed but cannot reach the kernel's audit (an unprivileged container?): see arx doctor":
+        "  ⚠ auditd está instalado pero no llega a la auditoría del núcleo (¿un contenedor sin privilegios?): "
+        "mira arx doctor",
     "  sensors: {active}  ·  enforce={v}  ·  {v2}":
         "  sensores: {active}  ·  enforce={v}  ·  {v2}",
     "one sweep":

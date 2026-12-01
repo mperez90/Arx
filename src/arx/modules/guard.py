@@ -1331,6 +1331,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     tier, why = lic.effective_tier()
     enforce = telegram.effective_enforce(enforce)  # lo último que dijo el dueño desde el chat
     sens = sensors.available()
+    dead_audit = bool(sens.get("auditd")) and sensors.audit_working() is False
+    if dead_audit:  # instalado no es activo: en un LXC sin privilegios el banner decía «auditd» sin un evento
+        sens["auditd"] = False
     active = [k for k, v in sens.items() if v] or [tr("base collectors (/proc)")]
     sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])])
     chans = notify.channels(cfg)
@@ -1338,6 +1341,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     print(tr("  sensors: {active}  ·  enforce={v}  ·  {v2}",
              active=', '.join(active), v='ON' if enforce else 'OFF',
              v2=tr("one sweep") if once else tr("every {interval}s", interval=interval)))
+    if dead_audit:
+        print(tr("  ⚠ auditd is installed but cannot reach the kernel's audit (an unprivileged container?): "
+                 "see arx doctor"))
     print(tr("  alerts: {v}  ·  LLM: only on new findings (max {llm_daily_budget}/day)",
              v=', '.join(chans) or tr("none (configure them in arx setup)"),
              llm_daily_budget=cfg.get('llm_daily_budget', LLM_DAILY_BUDGET)))
