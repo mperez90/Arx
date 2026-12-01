@@ -140,6 +140,11 @@ _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 def classify(finding: dict) -> dict:
     kind = finding.get("kind")
     prov = finding.get("provenance")
+    # Un puerto que Docker publica para un contenedor (atribuido por containers.of_pids): bloquearlo rompería el
+    # despliegue, y por INPUT ni siquiera lo cortaría (llega por FORWARD). Se avisa con el contenedor y la imagen.
+    if kind == "listen_ports" and isinstance(finding.get("container"), dict):
+        return {"tier": 0, "action": tr("log and alert (container port)"), "reversible": True,
+                "why": tr("published by the Docker daemon for a container: a deployment, not blocked")}
     # Procedencia probada (decisión D): paquete de un repositorio firmado, intacto y, si atiende la
     # red, arrancado por su propio unit. Se avisa y no se toca.
     if prov and prov.get("verified") and kind in ("listen_ports", "executables", "processes"):

@@ -600,6 +600,20 @@ def enrich(finding: dict) -> dict:
         if not pids:
             f["provenance"] = {"verified": False, "reason": tr("no owning process found")}
             return f
+        from arx.modules import containers
+        box = containers.of_pids(pids)
+        if box:  # un despliegue (docker run -p, compose up), no un programa que abre un puerto por su cuenta
+            f["container"] = box
+            f["sev"] = "med"
+            f["detail"] = tr("{detail} · container {container}", detail=f.get("detail", ""),
+                             container=containers.describe(box))
+            extra = [tr("privileged") if box.get("privileged") else "",
+                     tr("host network") if box.get("host_network") else ""]
+            f["why"] = f"{f.get('why', '')} · " + tr(
+                "published by the Docker daemon for a container ({flags}): alerted, not blocked",
+                flags=", ".join(x for x in extra if x) or tr("bridge network"))
+            f["provenance"] = {"verified": False, "reason": tr("a container port"), "pids": pids}
+            return f
         results = [verify_process(p) for p in pids]
         bad = next((r for r in results if not r["verified"]), None)
         f["provenance"] = {**(bad or results[0]), "pids": pids}  # todos los que escuchan deben probarlo

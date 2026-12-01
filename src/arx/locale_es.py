@@ -2583,4 +2583,14 @@ ES = {
         'nueva autoridad de certificados SSH de confianza: {keys}',
     'new line in the SSH certificate authority files (principals?): {items}':
         'línea nueva en los ficheros de autoridades de certificados SSH (¿principales?): {items}',
+    '{detail} · container {container}': '{detail} · contenedor {container}',
+    'privileged': 'privilegiado',
+    'host network': 'red del host',
+    'bridge network': 'red puente',
+    'published by the Docker daemon for a container ({flags}): alerted, not blocked':
+        'lo publica el daemon de Docker para un contenedor ({flags}): se avisa, no se bloquea',
+    'a container port': 'un puerto de contenedor',
+    'log and alert (container port)': 'registrar y avisar (puerto de contenedor)',
+    'published by the Docker daemon for a container: a deployment, not blocked':
+        'lo publica el daemon de Docker para un contenedor: es un despliegue, no se bloquea',
 }
