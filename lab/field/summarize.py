@@ -123,10 +123,13 @@ def main(out):
         problems.append(f"{tracebacks} traceback(s) in the journal")
     if not detected:
         problems.append("positive control NOT detected: the false-positive count means nothing")
+    detected2 = marks.get("control2_detected")  # absent in runs from before the port watcher
+    if detected2 == "0":
+        problems.append("short-listener control NOT detected: a 3 s bind shell went unseen")
 
     summary = {
         "env": env, "false_positives": len(fp), "control_detected": detected,
-        "control_after_s": marks.get("control_detected_after_s"), "control_alerts": len(control),
+        "control_after_s": marks.get("control_detected_after_s"), "control2_detected": detected2, "control_alerts": len(control),
         "cpu_pct": None if cpu is None else round(cpu, 3), "cpu_pct_hourly": hourly,
         "mem_mb": [round(min(mem) / 2**20), round(max(mem) / 2**20)] if mem else None,
         "samples": len(samples), "restarts": restarts, "tracebacks": tracebacks, "problems": problems,
@@ -137,6 +140,9 @@ def main(out):
     md.append(f"- **False positives (high/critical): {len(fp)}**")
     md.append(f"- Positive control: {'detected' if detected else 'NOT detected'}"
               f" after {marks.get('control_detected_after_s', '?')} s")
+    if detected2 is not None:
+        md.append(f"- Short-listener control (3 s, only the port watcher sees it): "
+                  f"{'detected' if detected2 == '1' else 'NOT detected'}")
     md.append(f"- CPU of arx.service: {summary['cpu_pct']} % of one core (hourly: {hourly})")
     md.append(f"- Memory of arx.service (cgroup): {summary['mem_mb']} MB min/max")
     md.append(f"- Samples: {len(samples)} · restarts: {restarts} · tracebacks: {tracebacks}")

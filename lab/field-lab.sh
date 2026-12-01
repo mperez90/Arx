@@ -134,6 +134,18 @@ finish() {
     mark control_detected_after_s "$(( $(date +%s) - t0 ))"
     mark control_detected "$detected"
     rm -f /etc/sudoers.d/zz-field-control
+    # A bind shell that hides between sweeps: a process that has been running for 45 s (its exec already woke Arx
+    # and found nothing) opens a port for 3 s. Only the port watcher (sock_diag every 2 s) can see it.
+    log "== 4b. positive control: a 3 s listener from a process that was already running"
+    local detected2=0
+    python3 -c "import socket, time; time.sleep(45); s = socket.socket(); \
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', 47999)); s.listen(); time.sleep(3)"
+    for _ in $(seq 1 12); do
+        if grep -q 'tcp 47999' /var/lib/arx/incidents.jsonl 2>/dev/null; then detected2=1; break; fi
+        sleep 5
+    done
+    mark control2_detected "$detected2"
+    log "short listener detected: $detected2"
     sleep 40
     mark control_end "$(date -u +%FT%TZ)"
     log "control detected: $detected"
