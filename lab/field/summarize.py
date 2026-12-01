@@ -59,6 +59,11 @@ def main(out):
             other[(sev, kind)] += 1
 
     samples = list(lines(os.path.join(out, "samples.jsonl")))
+    # The flight recorder starts before Arx is installed (the host before is part of the comparison), so the guard's
+    # cost and availability count from soak_start: before it, "not active" is not installed yet, not down.
+    s0 = epoch(marks.get("soak_start"))
+    if s0:
+        samples = [s for s in samples if isinstance(s.get("ts"), int) and s["ts"] >= s0]
     cpu = None
     hourly = []
     if len(samples) > 1:
