@@ -1,0 +1,65 @@
+name: field-diag
+
+# Diagnosis of the ubuntu-24.04 (x64) runner loss in the field lab ("the hosted runner lost communication"): three
+# runs of each variant, the guard watched live from the step log (lab/field/diag-watch.sh), since a dead runner
+# leaves no artifact. default = Arx as shipped; noexecperm = without the FAN_OPEN_EXEC_PERM group; execnoread = with
+# it, answering at once without reading /proc. Pushed on diag/** branches only.
+
+on:
+  push:
+    branches: ["diag/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: field-diag-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build the variants
+        run: |
+          set -e
+          packaging/build-deb.sh
+          mkdir -p dist/variants && cp dist/arx_all.deb dist/variants/arx_default.deb
+          for v in noexecperm execnoread; do
+            python3 lab/field/variant.py "$v" && packaging/build-deb.sh
+            cp dist/arx_all.deb "dist/variants/arx_$v.deb" && git checkout -- src
+          done
+          sha256sum dist/variants/*.deb
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: diag-deb
+          path: dist/variants/
+
+  watch:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, noexecperm, execnoread]
+        n: [1, 2, 3]
+    name: watch (${{ matrix.variant }} ${{ matrix.n }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: diag-deb
+          path: dist/variants
+      - name: Install, learn and seal (containers running)
+        run: sudo -E env DEB=dist/variants/arx_${{ matrix.variant }}.deb VARIANT=${{ matrix.variant }} OUT=field-out LEARN_GAP_S=120 PHASE=prepare bash lab/field-lab.sh
+      - name: Guard, watched live (100 min)
+        run: sudo bash lab/field/diag-watch.sh 100 field-out
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: diag-${{ matrix.variant }}-${{ matrix.n }}
+          path: field-out
+          overwrite: true
