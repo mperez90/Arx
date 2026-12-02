@@ -1,6 +1,6 @@
 name: field-diag
 
-# Diagnosis of the ubuntu-24.04 (x64) runner loss in the field lab ("the hosted runner lost communication"): three
+# Diagnosis of the ubuntu-24.04 (x64) runner loss in the field lab ("the hosted runner lost communication"): several
 # runs of each variant, the guard watched live from the step log (lab/field/diag-watch.sh), since a dead runner
 # leaves no artifact. default = Arx as shipped; noexecperm = without the FAN_OPEN_EXEC_PERM group; execnoread = with
 # it, answering at once without reading /proc. Pushed on diag/** branches only.
@@ -42,8 +42,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [default, noexecperm, execnoread]
-        n: [1, 2, 3]
+        # 0.0.9.1rc7: by default the exec capture only gets notifications (it never holds an exec). Five runs of
+        # the default; the variants stay buildable for a comparison (noexecperm, execnoread).
+        variant: [default]
+        n: [1, 2, 3, 4, 5]
     name: watch (${{ matrix.variant }} ${{ matrix.n }})
     runs-on: ubuntu-24.04
     timeout-minutes: 150
