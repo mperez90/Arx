@@ -69,11 +69,12 @@ class AuditRulesCheckTests(unittest.TestCase):
     def setUp(self):
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
-        sensors._audit_watch.update(ident=None, checked=None, down_n=0, down_since=None)
+        sensors._audit_watch.update(ident=None, checked=None, down_n=0, down_since=None, seen=False,
+                                    disabled=False, kernel_at=None)
         self.ident = (700, 12345)
         self.missing = 0  # cuántas reglas faltan en la siguiente comprobación
         self.installs = 0
-        for name, value in (("_is_root", lambda: True), ("_auditd_identity", lambda: self.ident),
+        for name, value in (("_is_root", lambda: True), ("_auditd_identity", lambda **k: self.ident),
                             ("_install_audit_rules", self._install)):
             p = mock.patch.object(sensors, name, value)
             p.start()
@@ -114,15 +115,38 @@ class AuditRulesCheckTests(unittest.TestCase):
 
     def test_auditd_stopped_is_high_once_after_two_checks_and_repaired_when_it_returns(self):
         sensors.audit_rules_check(now=0)
-        self.ident = None  # systemctl stop auditd
-        self.assertEqual(sensors.audit_rules_check(now=30), [])  # un reinicio de paquete dura menos que esto
-        f = sensors.audit_rules_check(now=60)
+        self.ident = None  # systemctl stop auditd: su fichero de pid desaparece
+        self.assertEqual(sensors.audit_rules_check(now=30), [])  # primera pregunta al núcleo: puede ser un reinicio
+        self.assertEqual(sensors.audit_rules_check(now=60), [])  # sin preguntar otra vez antes de un minuto
+        f = sensors.audit_rules_check(now=90)  # segunda pregunta: sigue parado
         self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "high")])
-        self.assertEqual(sensors.audit_rules_check(now=90), [])  # una vez por caída
+        self.assertEqual(sensors.audit_rules_check(now=150), [])  # una vez por caída
         self.ident, self.missing = (950, 777), 14  # vuelve, con sus reglas y sin las de Arx
-        f = sensors.audit_rules_check(now=120)
+        f = sensors.audit_rules_check(now=160)
         self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "med")])
         self.assertEqual(self.missing, 0)
+
+    def test_an_auditd_never_seen_running_is_not_a_fall(self):
+        """Laboratorio de campo (LXC sin privilegios): «auditd is not running» salía como alto en cada arranque."""
+        self.ident = None
+        for t in (0, 60, 120, 180):
+            self.assertEqual(sensors.audit_rules_check(now=t), [])
+
+    def test_where_audit_cannot_work_nothing_is_checked(self):
+        sensors._audit_watch["disabled"] = True
+        self.assertEqual(sensors.audit_rules_check(now=0), [])
+        self.assertEqual(self.installs, 0)
+
+    def test_without_a_pidfile_the_kernel_is_asked_at_most_once_a_minute(self):
+        asked = []
+
+        def ident(ask_kernel=True):
+            asked.append(ask_kernel)
+            return None
+        with mock.patch.object(sensors, "_auditd_identity", ident):
+            for t in range(0, 121, 30):
+                sensors.audit_rules_check(now=t)
+        self.assertEqual(asked, [True, False, True, False, True])
 
     def test_nothing_missing_says_nothing(self):
         sensors.audit_rules_check(now=0)

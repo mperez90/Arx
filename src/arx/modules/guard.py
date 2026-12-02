@@ -1377,6 +1377,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     dead_audit = bool(sens.get("auditd")) and sensors.audit_working() is False
     if dead_audit:  # instalado no es activo: en un LXC sin privilegios el banner decía «auditd» sin un evento
         sens["auditd"] = False
+    sensors._audit_watch["disabled"] = dead_audit  # y no hay reglas que vigilar ni caídas de las que avisar
     active = [k for k, v in sens.items() if v] or [tr("base collectors (/proc)")]
     sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])])
     chans = notify.channels(cfg)

@@ -203,7 +203,10 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
 AUDITD_PIDFILE = "/run/auditd.pid"
 AUDIT_RULES_CHECK_S = 60
 AUDITD_DOWN_CHECKS = 2
-_audit_watch: dict = {"ident": None, "checked": None, "down_n": 0, "down_since": None}
+# `disabled`: el guardián vio al arrancar que auditd no llega al núcleo (un LXC sin privilegios): no aplica.
+# `seen`: solo se avisa de que auditd está parado si este guardián lo vio en marcha (en un LXC nunca lo estuvo).
+_audit_watch: dict = {"ident": None, "checked": None, "down_n": 0, "down_since": None, "seen": False,
+                      "disabled": False, "kernel_at": None}
 
 
 def _proc_start(pid: int, comm: str = "auditd") -> tuple | None:
@@ -220,9 +223,9 @@ def _proc_start(pid: int, comm: str = "auditd") -> tuple | None:
         return None
 
 
-def _auditd_identity() -> tuple | None:
+def _auditd_identity(ask_kernel: bool = True) -> tuple | None:
     """(pid, arranque) del daemon de auditd, o None si no corre. El fichero de pid primero; si no está, lo que el
-    núcleo dice que es su daemon (`auditctl -s`, pid 0 = ninguno)."""
+    núcleo dice que es su daemon (`auditctl -s`, pid 0 = ninguno), solo si `ask_kernel` (es un proceso)."""
     try:
         with open(AUDITD_PIDFILE) as f:
             ident = _proc_start(int(f.read().strip()))
@@ -230,6 +233,8 @@ def _auditd_identity() -> tuple | None:
             return ident
     except (OSError, ValueError):
         pass
+    if not ask_kernel:
+        return None
     out = recon._run(["auditctl", "-s"]) or ""
     m = re.search(r"^pid (\d+)", out, re.M)
     return _proc_start(int(m.group(1))) if m and m.group(1) != "0" else None
@@ -237,11 +242,19 @@ def _auditd_identity() -> tuple | None:
 
 def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]:
     """Repone las reglas de Arx si auditd las perdió, y lo avisa. `canary_paths` se pide solo si hace falta."""
-    if not (_is_root() and shutil.which("auditctl")):
-        return []
     w, mono = _audit_watch, time.monotonic() if now is None else now
-    ident = _auditd_identity()
+    if w["disabled"] or not (_is_root() and shutil.which("auditctl")):
+        return []
+    # sin fichero de pid, preguntar al núcleo es un proceso: como mucho cada AUDIT_RULES_CHECK_S (LXC: 0,07 % → ~0)
+    ask = w["kernel_at"] is None or mono - w["kernel_at"] >= AUDIT_RULES_CHECK_S
+    ident = _auditd_identity(ask_kernel=ask)
+    if ident is None and ask:
+        w["kernel_at"] = mono
+    if ident is None and not ask:
+        return []  # sin saberlo todavía: se decide en la próxima pregunta al núcleo
     if ident is None:  # parado: dos comprobaciones seguidas (un reinicio del paquete dura menos de un barrido)
+        if not w["seen"]:
+            return []  # nunca estuvo en marcha con este guardián: doctor lo dice, no es una caída
         w["down_n"] += 1
         w["down_since"] = w["down_since"] or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if w["down_n"] != AUDITD_DOWN_CHECKS:
@@ -252,7 +265,7 @@ def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]
                  "why": tr("stopping auditd is a classic step to blind a host; it can also be an admin")}]
     first, was_down = w["checked"] is None, w["down_n"] > 0
     restarted = w["ident"] is not None and ident != w["ident"]
-    w.update(ident=ident, down_n=0, down_since=None)
+    w.update(ident=ident, down_n=0, down_since=None, seen=True)
     if not (first or restarted or was_down or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
         return []
     w["checked"] = mono
