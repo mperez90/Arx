@@ -4496,6 +4496,9 @@ class ExecFanWatchTests(unittest.TestCase):
         close.assert_called_once_with(10)
 
     def test_start_delegates_marking_to_the_watched_listener_and_requests_nonblock(self):
+        _perm = mock.patch("arx.modules.execfanwatch.PERMISSION", True)  # lo que prueba es el modo de permiso
+        _perm.start()
+        self.addCleanup(_perm.stop)
         class InlineThread:
             def __init__(self, target, args=(), name=None, daemon=None):
                 self.target, self.args = target, args
@@ -4523,6 +4526,9 @@ class ExecFanWatchTests(unittest.TestCase):
 
     def test_start_disables_gil_holding_posix_spawn_before_creating_the_group(self):
         """Un exec propio no puede esperar al listener mientras el padre retiene su GIL."""
+        _perm = mock.patch("arx.modules.execfanwatch.PERMISSION", True)  # lo que prueba es el modo de permiso
+        _perm.start()
+        self.addCleanup(_perm.stop)
         class InlineThread:
             def __init__(self, target, args=(), name=None, daemon=None):
                 self.target, self.args = target, args
@@ -4551,6 +4557,59 @@ class ExecFanWatchTests(unittest.TestCase):
             self.assertEqual(self.x.start(""), "full")
             self.assertFalse(self.x.subprocess._USE_POSIX_SPAWN)
         libc.fanotify_init.assert_called_once()
+
+    def test_by_default_it_only_notifies_and_never_holds_an_exec(self):
+        """field-diag 46790517308: el permiso colgaba ubuntu-24.04 x64. Por defecto, notificación: ni retiene exec,
+        ni watchdog que libere nada, ni renuncia a posix_spawn/vfork (lanzar un auxiliar vuelve a ser barato)."""
+        class InlineThread:
+            started = []
+
+            def __init__(self, target, args=(), name=None, daemon=None):
+                self.target, self.args, self.name = target, args, name
+
+            def start(self):
+                InlineThread.started.append(self.name)
+                if self.name == "arx-exec-fan":
+                    self.target(*self.args)
+
+        def listener(libc, fd, root, ready):
+            self.x._state["marks"] = ["/"]
+            ready.set()
+
+        self.assertFalse(self.x.PERMISSION)
+        self.x._state.update(running=False, fd=-1, mode="off")
+        libc = mock.Mock()
+        libc.fanotify_init.return_value = 10
+        with mock.patch.object(self.x.subprocess, "_USE_POSIX_SPAWN", True), \
+                mock.patch.object(self.x, "_libc", return_value=libc), \
+                mock.patch.object(self.x, "_listen", side_effect=listener), \
+                mock.patch.object(self.x.threading, "Thread", InlineThread):
+            self.assertEqual(self.x.start(""), "full")
+            self.assertTrue(self.x.subprocess._USE_POSIX_SPAWN)
+        libc.fanotify_init.assert_called_once_with(
+            self.x.FAN_CLASS_NOTIF | self.x.FAN_CLOEXEC | self.x.FAN_NONBLOCK,
+            os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC)
+        self.assertEqual(InlineThread.started, ["arx-exec-fan"])  # sin watchdog
+        self.assertEqual(self.x.status()["kind"], "notification")
+
+    def test_marks_ask_for_notifications_by_default(self):
+        libc = mock.Mock()
+        libc.fanotify_mark.return_value = 0
+        with mock.patch.object(self.x, "_mounts", return_value=[("dev", "/", "ext4")]):
+            self.x._mark_mounts(libc, 10)
+        self.assertEqual(libc.fanotify_mark.call_args[0][2], self.x.FAN_OPEN_EXEC)
+
+    def test_a_notification_is_noted_and_its_fd_closed_without_answering(self):
+        snap = {"pid": 4242, "start": 7, "exe": "/usr/bin/true", "unit": "system.slice/x.service",
+                "_captured_ns": 1, "_root": ""}
+        with mock.patch.object(self.x, "_snapshot", return_value=dict(snap)), \
+                mock.patch.object(self.x, "_respond") as respond, \
+                mock.patch.object(self.x.os, "close") as close:
+            self.x._notified(7, 4242, "")
+        respond.assert_not_called()
+        close.assert_called_once_with(7)
+        ev, _ = self.x.claim(4242, "", None)
+        self.assertEqual(ev["exe"], "/usr/bin/true")
 
     def test_close_invalidates_the_fd_without_holding_the_lock_in_the_kernel(self):
         with mock.patch.object(self.x.os, "close") as close:
@@ -5049,6 +5108,41 @@ class ExecWatchTests(unittest.TestCase):
         self.assertEqual(got["chain"], ["/tmp/x.sh", "/usr/bin/dash"])
         freeze.assert_called_once()
 
+    def test_the_late_notice_of_a_process_that_already_ended_is_still_used(self):
+        """Notificación: netlink puede llegar antes que el aviso de fanotify de un exec que ya terminó. Se espera
+        un momento acotado (30 ms como mucho) y se conserva como forense parcial, sin contención retroactiva."""
+        from arx.modules import execfanwatch
+        fan = self._fresh_capture()
+        base = self._ev(exe="/tmp/.x/beacon", unit="system.slice/web.service", parent_exe="/usr/sbin/nginx",
+                        parent_user="www-data", user="www-data")
+        calls = []
+        real_claim = execfanwatch.claim
+
+        def claim(pid, root, ts=None):
+            calls.append(ts)
+            if len(calls) == 2:  # el aviso llega mientras se espera
+                fan._store({**base, "uid": 33, "parent_uid": 33, "_captured_ns": 900, "_root": ""})
+            return real_claim(pid, root, ts)
+        with mock.patch.object(execfanwatch, "PERMISSION", False), \
+                mock.patch.object(execfanwatch, "claim", side_effect=claim), \
+                mock.patch.object(self.x, "describe", return_value=None), \
+                mock.patch.object(self.x.time, "sleep"), \
+                mock.patch.object(self.x, "_freeze") as freeze:
+            got = self.x.handle_pid(4242, "", lambda: True, ts=150)
+        self.assertEqual(got["exe"], "/tmp/.x/beacon")
+        self.assertTrue(got["partial"] and got["gone"])
+        self.assertEqual(calls[0], None)  # sin frontera de tiempo: el aviso se toma después del exec
+        freeze.assert_not_called()
+
+    def test_without_the_notice_the_wait_is_bounded(self):
+        from arx.modules import execfanwatch
+        self._fresh_capture()
+        with mock.patch.object(execfanwatch, "PERMISSION", False), \
+                mock.patch.object(self.x, "describe", return_value=None), \
+                mock.patch.object(self.x.time, "sleep") as sleep:
+            self.assertIsNone(self.x.handle_pid(4242, "", lambda: True, ts=150))
+        self.assertEqual(sleep.call_count, self.x.ASYNC_WAIT_STEPS)
+
     def test_a_failed_exec_cannot_lend_its_known_identity_to_the_next_one(self):
         """Revisión independiente: execve(app conocida) que falla tras su permiso y luego execve(implante). El
         primer snapshot del grupo no puede tapar al programa que de verdad corre."""
@@ -5081,6 +5175,9 @@ class ExecWatchTests(unittest.TestCase):
 
     def test_a_delayed_netlink_event_cannot_inherit_the_identity_of_a_later_reexec(self):
         """El snapshot fecha CADA exec; describir el re-exec final no puede reetiquetar el evento anterior."""
+        _perm = mock.patch("arx.modules.execfanwatch.PERMISSION", True)  # lo que prueba es el modo de permiso
+        _perm.start()
+        self.addCleanup(_perm.stop)
         from arx.modules import execfanwatch
         self.x._events.clear()
         self.x._recent.clear()

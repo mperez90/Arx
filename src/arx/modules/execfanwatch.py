@@ -1,9 +1,16 @@
-"""Arx · execfanwatch — identidad mínima antes de permitir cada exec (B59).
+"""Arx · execfanwatch — la identidad de cada exec, aunque el proceso termine antes que netlink (B59).
 
 Netlink confirma que un `exec` ocurrió, pero su aviso puede llegar cuando el proceso ya terminó.
-Este grupo fanotify retiene `FAN_OPEN_EXEC_PERM` solo mientras guarda el ejecutable aportado por el
-fd y la identidad de `/proc`; responde `FAN_ALLOW` en `finally`. No lee contenido, no calcula hashes,
-no consulta perfiles ni ejecuta ningún auxiliar en ese camino.
+Por defecto, un grupo fanotify de NOTIFICACIÓN (`FAN_OPEN_EXEC`) apunta el ejecutable aportado por el fd y la
+identidad de `/proc` en cuanto el kernel encola el aviso. Nunca retiene un exec: el kernel no espera a Arx.
+
+El modo de permiso (`FAN_OPEN_EXEC_PERM`, PERMISSION = True) retenía cada exec hasta haber guardado su identidad, y
+así no se perdía ni el más breve. En ubuntu-24.04 x64 (núcleo 7.0 azure) dejaba el host sin comunicación: 5 de 7
+arranques del guardián con el grupo, 0 de 4 sin él, 1 de 3 contestando al instante sin leer nada (field-diag
+46790517308). Un agente de seguridad no puede colgar un host: la notificación es el modo por defecto y el permiso
+queda solo para pruebas. El precio: de un proceso que termina antes de que se lea su aviso se conserva el ejecutable
+si `/proc` aún responde, y si no, nada (como antes de B59). No lee contenido, no calcula hashes, no consulta perfiles
+ni ejecuta ningún auxiliar en ese camino.
 
 Sin `FAN_UNLIMITED_QUEUE`: el desbordamiento y toda pérdida quedan contados. Si el lector se bloquea,
 el watchdog cierra el grupo: el kernel libera entonces todos los permisos pendientes (fail-open) y la
@@ -22,8 +29,10 @@ import sys
 import threading
 import time
 
-FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x4, 0x1, 0x2
+FAN_CLASS_NOTIF, FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x4, 0x1, 0x2
+FAN_OPEN_EXEC = 0x00001000
 FAN_OPEN_EXEC_PERM = 0x00040000
+PERMISSION = False  # ver el docstring: el permiso puede colgar un host; solo para pruebas
 FAN_Q_OVERFLOW = 0x00004000
 FAN_ALLOW = 0x01
 FANOTIFY_METADATA_VERSION = 3
@@ -200,7 +209,10 @@ def claim(pid: int, root: str, ts: int | None = None) -> tuple[dict | None, bool
         start = eligible[-1][1].get("start")
         # Con timestamp, todo lo ya confirmado de este nacimiento pertenece al mismo exec. Esto incluye
         # binario/script + intérprete + cargador. Sin timestamp solo puede reclamarse el último.
-        group = [pair for pair in eligible if pair[1].get("start") == start] if timed else [eligible[-1]]
+        # Con notificación tampoco hay frontera, pero los avisos llegan en el orden del kernel: el mismo nacimiento
+        # es el mismo exec (binario, intérprete y cargador), salvo un re-exec que no se puede separar sin ella.
+        group = [pair for pair in eligible if pair[1].get("start") == start] \
+            if timed or asynchronous() else [eligible[-1]]
         selected = group[0][1]
         for key, _ in group:
             _snapshots.pop(key, None)
@@ -295,6 +307,27 @@ def _permission(fd: int, efd: int, pid: int, root: str) -> None:
                 pass
 
 
+def _notified(efd: int, pid: int, root: str) -> None:
+    """Un aviso (no un permiso): el exec ya siguió su curso; se apunta lo que `/proc` todavía diga."""
+    try:
+        snapshot = _snapshot(efd, pid, root)
+        if snapshot:
+            snapshot["_async"] = True
+            _store(snapshot)
+    except Exception:
+        _state["errors"] += 1
+    finally:
+        try:
+            os.close(efd)
+        except OSError:
+            pass
+
+
+def asynchronous() -> bool:
+    """¿Los snapshots llegan después del exec (notificación)? Entonces no marcan una frontera de tiempo."""
+    return not PERMISSION
+
+
 def _unescape(path: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
 
@@ -331,8 +364,8 @@ def _mark_mounts(libc, fd: int) -> tuple[list[str], list[dict]]:
     marked, failed = [], []
     for _, path, _ in _mounts():
         ctypes.set_errno(0)
-        rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_OPEN_EXEC_PERM,
-                                AT_FDCWD, os.fsencode(path))
+        rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
+                                FAN_OPEN_EXEC_PERM if PERMISSION else FAN_OPEN_EXEC, AT_FDCWD, os.fsencode(path))
         if rc == 0:
             marked.append(path)
         else:
@@ -409,6 +442,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                     continue
                 if mask & FAN_OPEN_EXEC_PERM:
                     _permission(fd, efd, pid, root)
+                elif mask & FAN_OPEN_EXEC:
+                    _notified(efd, pid, root)
                 else:
                     try:
                         os.close(efd)
@@ -427,10 +462,11 @@ def start(root: str) -> str:
         _state[key] = []
     for key in ("captured", "dropped", "expired", "superseded", "overflow", "late", "errors", "responses"):
         _state[key] = 0
-    _disable_gil_holding_spawn()
+    if PERMISSION:
+        _disable_gil_holding_spawn()  # solo hace falta si un exec puede esperar a este proceso
     try:
         libc = _libc()
-        fd = libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK,
+        fd = libc.fanotify_init((FAN_CLASS_CONTENT if PERMISSION else FAN_CLASS_NOTIF) | FAN_CLOEXEC | FAN_NONBLOCK,
                                 os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC)
     except (OSError, AttributeError):
         _state["mode"] = "unavailable"
@@ -442,7 +478,8 @@ def start(root: str) -> str:
     ready = threading.Event()
     try:
         threading.Thread(target=_listen, args=(libc, fd, root, ready), name="arx-exec-fan", daemon=True).start()
-        threading.Thread(target=_watchdog, args=(fd,), name="arx-exec-fan-wd", daemon=True).start()
+        if PERMISSION:  # una notificación no deja a nadie esperando: no hay nada que liberar
+            threading.Thread(target=_watchdog, args=(fd,), name="arx-exec-fan-wd", daemon=True).start()
     except (OSError, RuntimeError):
         _close(fd)
         _state["mode"] = "unavailable"
@@ -467,4 +504,5 @@ def stop() -> None:
 def status() -> dict:
     with _lock:
         return {key: (list(value) if isinstance(value, list) else value) for key, value in _state.items()
-                if key != "fd"} | {"snapshots": len(_snapshots)}
+                if key != "fd"} | {"snapshots": len(_snapshots),
+                                   "kind": "permission" if PERMISSION else "notification"}

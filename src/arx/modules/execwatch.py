@@ -39,6 +39,7 @@ MAX_EVENTS = 4000
 # `sshd -T` y la lectura de la configuración de sshd y de PAM cada 15 min por edad (B78-b, P7: cada minuto era ~0,02 % de CPU
 # para no ver nada). Un cambio de lo leído se ve al instante por el sello de cada fichero y directorio (`_changed`).
 ALLOW_REFRESH_S = 900
+ASYNC_WAIT_STEPS, ASYNC_WAIT_S = 6, 0.005  # hasta 30 ms por el aviso de un proceso que ya terminó
 SSHD_PIECES = {"sshd", "sshd-session", "sshd-auth"}
 # sshd como servicio, o una instancia por conexión (socket con Accept=yes: Debian 13, por ejemplo)
 SSH_UNIT_RE = re.compile(r"^(?:.+/)?system\.slice/(?:system-sshd?\.slice/sshd?@[^/]+|sshd?)\.service$")
@@ -732,8 +733,18 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None) -> dict | No
     from arx.modules import execfanwatch
     # Fanotify fija la identidad de ESTE exec. Netlink puede llegar tras uno o varios re-execs: leer
     # primero `/proc` reetiquetaba el evento anterior con el programa final, aunque (pid,start) no cambie.
-    snapshot, later = execfanwatch.claim(pid, root, ts)
+    # Con avisos de notificación (por defecto) el snapshot se toma DESPUÉS del exec: su hora no separa execs, y el
+    # aviso de un proceso que ya murió puede llegar un instante después que netlink.
+    lag = execfanwatch.asynchronous()
+    frontier = None if lag else ts
+    snapshot, later = execfanwatch.claim(pid, root, frontier)
     live = describe(pid, root)
+    if lag and not snapshot and (not live or live.get("gone")):
+        for _ in range(ASYNC_WAIT_STEPS):  # acotado: solo para lo que ya terminó
+            time.sleep(ASYNC_WAIT_S)
+            snapshot, later = execfanwatch.claim(pid, root, None)
+            if snapshot:
+                break
     ev, extra = None, []
     if snapshot:
         chain = [e for e in (snapshot.pop("chain", None) or [snapshot.get("exe")]) if e]
@@ -749,7 +760,7 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None) -> dict | No
             ev = live  # argv/títulos solo se enriquecen cuando todavía representan al exec confirmado
             if len(primaries) > 1:
                 ev["chain"] = primaries
-            execfanwatch.discard_through(pid, live["start"], ts)
+            execfanwatch.discard_through(pid, live["start"], frontier)
         else:
             snapshot.pop("_captured_ns", None)
             snapshot.update(partial=True, gone=True)
@@ -758,9 +769,9 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None) -> dict | No
             ev = _complete_partial(snapshot)
             # Sin el proceso no se sabe cuál de ellos corrió: todos son evidencia, ninguno tapa a otro.
             extra = [_complete_partial({**snapshot, "exe": exe}) for exe in primaries if exe != ev.get("exe")]
-    elif live and not later and not execfanwatch.has_pending(pid, root):
+    elif live and not later and (lag or not execfanwatch.has_pending(pid, root)):
         ev = live
-        execfanwatch.discard_through(pid, live["start"], ts)
+        execfanwatch.discard_through(pid, live["start"], frontier)
     if not ev:
         return None
     _remember(ev)  # identidad fuerte: un lector efímero no hereda nunca un pid reutilizado
