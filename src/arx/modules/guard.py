@@ -172,6 +172,41 @@ def _watch_added(newly: list[str], now_files: dict, own: set) -> dict:
             "fp_key": f"integrity_watch_added|{len(newly)}|{newly[0]}"}
 
 
+AUTHOR_WAIT_S = 3.0  # lo más que espera un barrido al autor de un cambio que acaba de ocurrir
+
+
+def _await_authors(found: list[dict], sealed: dict) -> None:
+    """Un cambio recién hecho se ve por inotify antes de que su evento de auditd se pueda leer (el último evento se
+    aplaza AUDIT_YOUNG_S por si está a medio escribir). Piloto D: el apt hook salía sin autor a los 3 s. Si auditd
+    está en marcha y algún cambio sin autor es de hace segundos, se espera lo justo (AUTHOR_WAIT_S como mucho, una
+    vez por barrido) y se vuelve a leer. Solo cuenta lo escrito después del estado sellado (un fichero nuevo: desde
+    poco antes de su modificación): nunca un autor anterior."""
+    w = sensors._audit_watch
+    if not found or not w.get("seen") or w.get("disabled"):
+        return
+    now, fresh = time.time(), []
+    for f in found:
+        path = (f.get("target") or {}).get("path")
+        if f.get("kind") != "integrity" or f.get("by") or not path:
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue  # borrado: un borrado nunca es el autor de nada
+        if now - st.st_ctime < sensors.AUDIT_YOUNG_S + AUTHOR_WAIT_S:
+            since = (sealed.get(path) or {}).get("at") or st.st_mtime - 120
+            fresh.append((f, path, st.st_ctime, since))
+    if not fresh:
+        return
+    time.sleep(min(AUTHOR_WAIT_S, max(0.0, max(c for _, _, c, _ in fresh) + sensors.AUDIT_YOUNG_S + 0.3 - now)))
+    sensors.poll_writers()
+    for f, path, _, since in fresh:
+        ws = sensors.authors_of(path, since)
+        if ws:
+            f["by"] = ws[-3:]
+            f["detail"] += f" — {integrity.who(ws[-1])}"
+
+
 def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     """Ficheros críticos contra la base sellada, fichero a fichero (B77).
 
@@ -245,6 +280,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote)
+    _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)
         files.update(adopt)
