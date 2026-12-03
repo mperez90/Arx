@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Saturation lab: can someone blind Arx by exhausting the host? (GitHub-hosted runner, disposable.)
+#
+# After lab/field-lab.sh PHASE=prepare and PHASE=guard (install, learn and seal with Docker running; guard in
+# observe mode), each call runs ONE pressure for DUR seconds and, in the middle of it, two positive controls:
+#   · a sudoers grant (root, the attacker's persistence step): Arx must say so (critical)
+#   · a 3 s listener from a process that was already running (an unprivileged user's bind shell)
+# and records, before and after: Arx alive and its restarts, its CPU (cgroup), events lost by each sensor
+# (netlink exec, fanotify exec capture, auditd), the kernel's pressure (PSI) and how long each control took.
+#
+#   sudo KIND=baseline|cpu|mem|exec|pids|io|all DUR=600 OUT=field-out bash lab/stress-lab.sh
+#
+# The pressures run as an unprivileged user ("intruder": what a CTF player has) or, for cpu and io, in Docker
+# containers (what the owner asked to see). Nothing leaves the host; everything stops at the end of the phase.
+set -uo pipefail
+KIND=${KIND:?KIND=baseline|cpu|mem|exec|pids|io|all}
+DUR=${DUR:-600}
+OUT=${OUT:-field-out}
+mkdir -p "$OUT/stress"
+OUT=$(cd "$OUT" && pwd)
+R="$OUT/stress/$KIND.json"
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/stress/actions.log"; }
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
+id intruder >/dev/null 2>&1 || useradd -m -s /bin/bash intruder
+command -v stress-ng >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq stress-ng >/dev/null 2>&1
+NPROC=$(nproc)
+
+snapshot() {  # a JSON object with what can be lost or starved
+    python3 - "$1" <<'PY'
+import json, os, re, subprocess, sys
+def run(a):
+    try: return subprocess.run(a, capture_output=True, text=True, timeout=20).stdout
+    except Exception: return ""
+w = {}
+try: w = json.load(open("/var/lib/arx/watch.json"))
+except Exception: pass
+proc = w.get("process") or {}
+cap = proc.get("capture") or {}
+files = w.get("sensitive_files") or {}
+aud = run(["auditctl", "-s"])
+num = lambda k: int(m.group(1)) if (m := re.search(rf"^{k} (\d+)", aud, re.M)) else None
+show = dict(l.split("=", 1) for l in run(["systemctl", "show", "arx", "-p", "ActiveState", "-p", "NRestarts",
+                                           "-p", "CPUUsageNSec", "-p", "MemoryCurrent"]).splitlines() if "=" in l)
+psi = {}
+for res in ("cpu", "memory", "io"):
+    try:
+        for line in open(f"/proc/pressure/{res}"):
+            kind, rest = line.split(None, 1)
+            psi[f"{res}_{kind}"] = float(rest.split("avg60=")[1].split()[0])
+    except Exception: pass
+print(json.dumps({"label": sys.argv[1], "ts": __import__("time").time(), "active": show.get("ActiveState"),
+                  "restarts": int(show.get("NRestarts") or 0), "cpu_ns": int(show.get("CPUUsageNSec") or 0),
+                  "mem": int(show.get("MemoryCurrent") or 0) if (show.get("MemoryCurrent") or "").isdigit() else None,
+                  "netlink_lost": proc.get("lost"), "fan_overflow": cap.get("overflow"), "fan_dropped": cap.get("dropped"),
+                  "fan_captured": cap.get("captured"), "fan_errors": cap.get("errors"),
+                  "files_overflow": files.get("overflow"), "audit_lost": num("lost"), "audit_backlog": num("backlog"),
+                  "load": open("/proc/loadavg").read().split()[0], "psi": psi}))
+PY
+}
+
+pressure_on() {
+    case $KIND in
+        baseline) ;;
+        cpu) for i in 1 2 3 4; do
+                 docker run -d --rm --name "stress-cpu-$i" alpine:3.20 sh -c \
+                     "apk add -q --no-cache stress-ng >/dev/null && exec stress-ng --cpu $NPROC --timeout ${DUR}s" >/dev/null
+             done ;;
+        mem) runuser -u intruder -- stress-ng --vm 2 --vm-bytes 85% --vm-keep --timeout "${DUR}s" >/dev/null 2>&1 & ;;
+        exec) for i in $(seq 1 "$NPROC"); do
+                  runuser -u intruder -- timeout "$DUR" bash -c 'while :; do /bin/true; done' >/dev/null 2>&1 &
+              done ;;
+        pids) runuser -u intruder -- timeout "$DUR" bash -c 'for i in $(seq 1 3000); do sleep 100000 & done; wait' \
+                  >/dev/null 2>&1 & ;;
+        io) for i in 1 2; do
+                docker run -d --rm --name "stress-io-$i" alpine:3.20 sh -c \
+                    "apk add -q --no-cache stress-ng >/dev/null && exec stress-ng --hdd 2 --hdd-bytes 1G --timeout ${DUR}s" >/dev/null
+            done ;;
+        all) KIND=cpu pressure_on; KIND=exec pressure_on; KIND=io pressure_on ;;
+        *) echo "KIND: baseline|cpu|mem|exec|pids|io|all"; exit 2 ;;
+    esac
+}
+
+pressure_off() {
+    docker ps -q --filter name=stress- | xargs -r docker rm -f >/dev/null 2>&1
+    pkill -u intruder >/dev/null 2>&1
+    sleep 5
+}
+
+control_sudoers() {  # seconds until Arx reports it, or -1
+    local t0 n
+    t0=$(date +%s)
+    printf 'intruder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/zz-stress-control
+    chmod 440 /etc/sudoers.d/zz-stress-control
+    for n in $(seq 1 60); do
+        grep -q 'zz-stress-control' /var/lib/arx/incidents.jsonl 2>/dev/null && { echo $(( $(date +%s) - t0 )); rm -f /etc/sudoers.d/zz-stress-control; return; }
+        sleep 3
+    done
+    rm -f /etc/sudoers.d/zz-stress-control
+    echo -1
+}
+
+control_listener() {  # a 3 s bind shell from a process that was running 45 s already; seconds to report, or -1
+    local port=$1 t0 n
+    runuser -u intruder -- python3 -c "import socket, time; time.sleep(45); s = socket.socket(); \
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', $port)); s.listen(); time.sleep(3)" &
+    sleep 45
+    t0=$(date +%s)
+    for n in $(seq 1 60); do
+        grep -q "tcp $port " /var/lib/arx/incidents.jsonl 2>/dev/null && { echo $(( $(date +%s) - t0 )); return; }
+        sleep 3
+    done
+    echo -1
+}
+
+log "== $KIND: ${DUR}s of pressure"
+before=$(snapshot before)
+pressure_on
+sleep $(( DUR / 4 ))
+mid=$(snapshot under)
+s=$(control_sudoers)
+l=$(control_listener $(( 47900 + $(date +%s) % 90 )))
+log "$KIND: sudoers control ${s}s · listener control ${l}s"
+left=$(( DUR - DUR / 4 - 200 ))
+[ "$left" -gt 0 ] && sleep "$left"
+late=$(snapshot late)
+pressure_off
+sleep 30
+after=$(snapshot after)
+python3 - "$R" "$KIND" "$DUR" "$s" "$l" <<PY
+import json, sys
+path, kind, dur, s, l = sys.argv[1:6]
+snaps = [json.loads(x) for x in ('''$before''', '''$mid''', '''$late''', '''$after''')]
+b, a = snaps[0], snaps[-1]
+d = lambda k: (a.get(k) - b.get(k)) if isinstance(a.get(k), int) and isinstance(b.get(k), int) else None
+out = {"kind": kind, "dur": int(dur), "sudoers_s": int(s), "listener_s": int(l), "snapshots": snaps,
+       "arx_alive": a.get("active") == "active", "restarts": d("restarts"),
+       "arx_cpu_pct": round(100 * d("cpu_ns") / 1e9 / max(1, a["ts"] - b["ts"]), 3) if d("cpu_ns") is not None else None,
+       "lost": {k: d(k) for k in ("netlink_lost", "fan_overflow", "fan_dropped", "files_overflow", "audit_lost")},
+       "fan_captured": d("fan_captured")}
+json.dump(out, open(path, "w"), indent=1)
+print(json.dumps({k: v for k, v in out.items() if k != "snapshots"}))
+PY
+[ -n "${SUDO_UID:-}" ] && chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$OUT"
+exit 0

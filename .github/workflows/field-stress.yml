@@ -1,0 +1,89 @@
+name: field-stress
+
+# Saturation lab: can someone blind Arx by exhausting the host? Arx installed and sealed on a Docker host, guarding
+# in observe mode, then one pressure at a time for 10 min (CPU in containers, an exec storm, thousands of processes,
+# disk, memory near the limit, and all at once), each with two positive controls in the middle (a sudoers grant and
+# a 3 s listener). lab/stress-lab.sh measures detection, Arx's CPU and restarts, events lost and the kernel's
+# pressure; everything is uploaded after each phase, in case one takes the runner down. Pushed on stress/** only.
+
+on:
+  push:
+    branches: ["stress/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: field-stress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build .deb
+        run: packaging/build-deb.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stress-deb
+          path: dist/arx_all.deb
+
+  stress:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      LAB: sudo -E env DEB=dist/arx_all.deb OUT=field-out LEARN_GAP_S=120
+      ST: sudo -E env OUT=field-out DUR=600
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: stress-deb
+          path: dist
+      - name: Install, learn and seal (containers running)
+        run: $LAB PHASE=prepare bash lab/field-lab.sh
+      - name: Start guarding (observe mode)
+        run: $LAB PHASE=guard bash lab/field-lab.sh
+      - name: Pressure baseline (none)
+        run: $ST KIND=baseline bash lab/stress-lab.sh
+      - &save
+        if: always()
+        name: Save so far
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stress-${{ matrix.os }}
+          path: field-out
+          overwrite: true
+      - name: Pressure cpu (containers)
+        run: $ST KIND=cpu bash lab/stress-lab.sh
+      - *save
+      - name: Pressure exec storm
+        run: $ST KIND=exec bash lab/stress-lab.sh
+      - *save
+      - name: Pressure pids
+        run: $ST KIND=pids bash lab/stress-lab.sh
+      - *save
+      - name: Pressure io (containers)
+        run: $ST KIND=io bash lab/stress-lab.sh
+      - *save
+      - name: Pressure mem
+        run: $ST KIND=mem bash lab/stress-lab.sh
+      - *save
+      - name: Pressure all at once
+        run: $ST KIND=all bash lab/stress-lab.sh
+      - name: Summary
+        if: always()
+        run: |
+          sudo journalctl -u arx --no-pager > field-out/journal.txt 2>&1 || true
+          sudo journalctl -k --no-pager -o short-monotonic > field-out/kernel.txt 2>&1 || true
+          sudo cp /var/lib/arx/incidents.jsonl field-out/ 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" field-out
+          python3 lab/field/stress_summary.py field-out | tee -a "$GITHUB_STEP_SUMMARY"
+      - *save
