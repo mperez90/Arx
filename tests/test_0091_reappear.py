@@ -60,7 +60,8 @@ class Scope(unittest.TestCase):
         self.assertEqual(response.state_scope(UID0), "uid0")
         self.assertEqual(response.state_scope(SUID), "suid")
         self.assertEqual(response.state_scope({"kind": "integrity", "item": "suid_set"}), "suid")
-        for f in (PORT, {"kind": "processes"}, {"kind": "executables"}, {"kind": "login_users"},
+        self.assertEqual(response.state_scope(PORT), "ports")  # piloto E: el mismo puerto reabierto no avisaba
+        for f in ({"kind": "processes"}, {"kind": "executables"}, {"kind": "login_users"},
                   {"kind": "unexpected_exec"}, {"kind": "auditd"}, {}):
             self.assertIsNone(response.state_scope(f))
 
@@ -94,6 +95,14 @@ class GoneAndBack(_State):
         self.assertEqual(response.settle_state(set(), {"files", "suid", "uid0"}), 0)
         self.assertFalse(response.handle(PORT)["new"])
 
+    def test_a_port_that_closed_and_reopens_is_new_again(self):
+        self.assertTrue(response.handle(PORT)["new"])
+        self.assertFalse(response.handle(PORT)["new"], "mientras escucha, el mismo incidente")
+        self.assertEqual(response.settle_state(set(), {"ports"}), 1)  # el barrido ya no lo ve escuchar
+        o = response.handle(PORT)
+        self.assertTrue(o["new"])
+        self.assertIn("reappeared", o)
+
     def test_gone_twice_is_marked_once(self):
         response.handle(grant())
         self.assertEqual(response.settle_state(set(), {"files"}), 1)
@@ -103,7 +112,7 @@ class GoneAndBack(_State):
 class InTheSweep(_State):
     """El guardián: qué da por ido cada barrido."""
 
-    def _sweep(self, files=(), uid0=(), full=True, include_suid=False, uid0_broken=False):
+    def _sweep(self, files=(), uid0=(), full=True, include_suid=False, uid0_broken=False, ports=None):
         def detect(**k):
             if uid0_broken:
                 raise OSError("getent")
@@ -113,7 +122,9 @@ class InTheSweep(_State):
                  (guard.sensors, "collect_events"): lambda: [],
                  (guard.response, "restore_kernel_blocks"): lambda: None,
                  (guard.response, "ensure_nft_tracking"): lambda: True,
-                 (guard.baseline, "snapshot"): lambda: {}, (guard.baseline, "compare"): lambda b, s: [],
+                 (guard.baseline, "snapshot"): lambda: {"sets": {"listen_ports": ["tcp 22 all"] + [
+                     p["item"] for p in ports or []]}} if ports is not None else {},
+                 (guard.baseline, "compare"): lambda b, s: [dict(p) for p in ports or []],
                  (guard.canaries, "check"): lambda: [], (guard.vaccines, "findings"): lambda **k: [],
                  (guard.profile, "sweep"): lambda **k: []}
         ps = [mock.patch.object(o, n, v) for (o, n), v in stubs.items()]
@@ -134,6 +145,17 @@ class InTheSweep(_State):
         again = self._sweep(files=[grant()])                         # f5-lenta-2, 16 h después
         self.assertEqual(len(again), 1)
         self.assertEqual(again[0]["sev"], "crit")
+
+    def test_a_listener_reopened_on_the_same_port_alerts_again_even_in_light_sweeps(self):
+        self.assertEqual(len(self._sweep(ports=[PORT], full=False)), 1)
+        self.assertEqual(self._sweep(ports=[PORT], full=False), [])     # sigue escuchando
+        self.assertEqual(self._sweep(ports=[], full=False), [])         # cerró
+        self.assertEqual(len(self._sweep(ports=[PORT], full=False)), 1)  # reabierto: otra vez
+
+    def test_an_empty_port_reading_closes_nothing(self):
+        self._sweep(ports=[PORT])
+        self._sweep()  # sin lectura de puertos (ss falló): no se da nada por cerrado
+        self.assertEqual(self._sweep(ports=[PORT]), [])
 
     def test_a_light_sweep_does_not_give_files_up(self):
         self._sweep(files=[grant()])

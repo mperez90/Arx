@@ -634,6 +634,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         scopes.discard("files")  # un grupo desbordado no se miró entero: lo que no salió puede seguir ahí (RV de Q)
     if uid0 is not None:  # su detección no falló: lo que no salió, no está
         scopes.add("uid0")
+    if (snap.get("sets") or {}).get("listen_ports"):  # una lectura vacía (ss falló) no cierra nada
+        scopes.add("ports")
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
     findings = _new_logins_only(findings, base)
     findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura

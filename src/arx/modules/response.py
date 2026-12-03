@@ -3203,11 +3203,13 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
 # volvió letra a letra con las mismas huellas (`integrity|ruta|sha`) y no dio ningún crit. Lo de comportamiento
 # (puertos, procesos, ejecutables) va y viene por naturaleza: queda fuera, como antes.
 def state_scope(f: dict) -> str | None:
-    """Qué barrido ve este hallazgo de estado: "files" (integridad, en el completo), "suid" (cuando se miran los SUID) o
-    "uid0" (cuentas); None si no es de estado. Vale para un hallazgo y para su entrada guardada (mismos kind e item)."""
+    """Qué barrido ve este hallazgo de estado: "files" (integridad, en el completo), "suid" (cuando se miran los SUID),
+    "uid0" (cuentas) o "ports" (puertos en escucha, en cada barrido); None si no es de estado. Vale para un hallazgo y para su entrada guardada (mismos kind e item)."""
     kind = f.get("kind")
     if kind == "uid0_account":
         return "uid0"
+    if kind == "listen_ports":  # piloto E (d13, observe): el mismo puerto reabierto un día después no volvía a avisar
+        return "ports"
     if kind == "suid_new" or kind == "integrity" and f.get("item") == "suid_set":
         return "suid"
     return "files" if kind == "integrity" else None
