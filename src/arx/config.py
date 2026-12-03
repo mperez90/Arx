@@ -118,11 +118,13 @@ def write_json(path: Path, data) -> None:
     fichero no ha cambiado desde entonces (otro proceso, la CLI, pudo tocarlo), no se escribe."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    text = json.dumps(data, indent=2, ensure_ascii=False)
+    # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
+    # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
+    text = json.dumps(data, ensure_ascii=False)
     try:
         raw = text.encode("utf-8")
     except UnicodeEncodeError:  # ruta no UTF-8 de un atacante: se escapa (ida y vuelta exacta)
-        raw = json.dumps(data, indent=2).encode("ascii")
+        raw = json.dumps(data).encode("ascii")
     key, digest = str(path), hashlib.sha256(raw).digest()
     prev = _last_written.get(key)
     if prev is not None and prev[0] == digest and prev[1] is not None and prev[1] == _file_sig(path):

@@ -58,3 +58,39 @@ class StateDirCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WriteCostTests(unittest.TestCase):
+    """arx profile en u24 (Python 3.12): el estado se escribía con sangría (codificador en Python puro) y la marca de
+    madurez se reescribía, con fsync, en cada barrido."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.env = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(self.env)))
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
+        config._dirs.clear()
+        self.addCleanup(config._dirs.clear)
+
+    def test_state_is_written_compact_and_reads_back_the_same(self):
+        p = config.state_dir() / "x.json"
+        data = {"a": [1, 2, {"b": "ñ"}], "c": None}
+        config.write_json(p, data)
+        self.assertNotIn("\n", p.read_text(encoding="utf-8"))
+        self.assertEqual(config.read_json(p), data)
+
+    def test_the_maturation_mark_is_saved_every_few_minutes_not_every_sweep(self):
+        from datetime import datetime, timedelta, timezone
+
+        from arx.modules import baseline
+        t0 = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+        writes = []
+        real = config.write_json
+        with mock.patch.object(config, "write_json", lambda p, d: writes.append(d) or real(p, d)):
+            for i in range(20):  # 20 barridos de 30 s
+                self.assertEqual(baseline._maturation_hwm(t0 + timedelta(seconds=30 * i)),
+                                 t0 + timedelta(seconds=30 * i))
+        self.assertEqual(len(writes), 2)  # la primera y a los 5 minutos
+        # un reloj que retrocede no encoge la marca guardada
+        self.assertGreaterEqual(baseline._maturation_hwm(t0 - timedelta(days=3)), t0 + timedelta(seconds=300))

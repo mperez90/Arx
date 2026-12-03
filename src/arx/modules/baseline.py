@@ -569,13 +569,18 @@ def _parse(s):
         return None
 
 
+HWM_PERSIST_S = 300
+
+
 def _maturation_hwm(now):
     """Marca MÁXIMA de tiempo vista, persistida: un reloj que retrocede no la encoge, así que no reabre ni alarga
     la ventana de maduración (HZ#M3-4)."""
     path = config.state_dir() / "maturation-hwm.json"
     prev = _parse((config.read_json(path, {}) or {}).get("hwm"))
     hwm = max(prev, now) if prev else now
-    if hwm != prev:
+    # se guarda cuando avanza HWM_PERSIST_S, no en cada barrido (se reescribía con fsync cada 30 s): un reloj que
+    # retrocede sigue sin poder encogerla, y lo que no se guardó son como mucho unos minutos de los 7 días
+    if prev is None or hwm - prev >= timedelta(seconds=HWM_PERSIST_S):
         try:
             config.write_json(path, {"hwm": hwm.isoformat()})
         except OSError:
