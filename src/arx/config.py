@@ -45,10 +45,32 @@ def _first_writable(candidates: list[Path], private: bool) -> Path:
                         "ARX_CONFIG_DIR / ARX_STATE_DIR.", v=', '.join(map(str, candidates))))
 
 
+# Lo ya resuelto, por (qué, variable de entorno, usuario). `arx profile` en u24: resolver el directorio en cada uso era
+# un 25 % de la CPU del barrido (Path.home() bajo systemd, sin HOME, consulta la base de usuarios cada vez), más un
+# mkdir y un chmod. Se vuelve a resolver si cambia la variable o si el directorio ya no existe.
+_dirs: dict[tuple, Path] = {}
+
+
+def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
+    env = os.environ.get(env_name)
+    key = (kind, env, os.geteuid() if hasattr(os, "geteuid") else None)
+    hit = _dirs.get(key)
+    if hit is not None and hit.is_dir():
+        return hit
+    if env:
+        p = _first_writable([Path(env)], True)
+    else:
+        try:  # el del sistema primero: Path.home() solo si no se puede
+            p = _first_writable([Path(system)], True)
+        except SystemExit:
+            p = _first_writable([Path.home().joinpath(*home_tail)], True)
+    _dirs[key] = p
+    return p
+
+
 def config_dir() -> Path:
     """Preferencia: $ARX_CONFIG_DIR → /etc/arx (root) → ~/.arx (dev/sin permiso)."""
-    env = os.environ.get("ARX_CONFIG_DIR")
-    return _first_writable([Path(env)] if env else [Path("/etc/arx"), Path.home() / ".arx"], True)
+    return _resolved("config", "ARX_CONFIG_DIR", "/etc/arx", (".arx",))
 
 
 def config_path() -> Path:
@@ -64,9 +86,7 @@ def state_dir() -> Path:
 
     Producción: /var/lib/arx (root). Desarrollo/sin permiso: ~/.arx/state.
     """
-    env = os.environ.get("ARX_STATE_DIR")
-    return _first_writable(
-        [Path(env)] if env else [Path("/var/lib/arx"), Path.home() / ".arx" / "state"], True)
+    return _resolved("state", "ARX_STATE_DIR", "/var/lib/arx", (".arx", "state"))
 
 
 # ── E/S de estado: atómica, privada y con bloqueo ────────────────────────────
