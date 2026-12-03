@@ -71,7 +71,9 @@ def audit_working() -> bool | None:
                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return r.returncode == 0 and "enabled 0" not in r.stdout
+    # sin daemon registrado (pid 0) no se escribe un solo evento: laboratorio de campo, LXC con la auditoría del host
+    # activa contestaba «enabled 1 … pid 0» y el banner seguía diciendo «auditd»
+    return r.returncode == 0 and "enabled 0" not in r.stdout and not re.search(r"^pid 0$", r.stdout, re.M)
 
 
 def osquery(sql: str, timeout: int = 10) -> list[dict] | None:

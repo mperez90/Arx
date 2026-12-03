@@ -39,6 +39,11 @@ class AuditWorkingTests(unittest.TestCase):
     def test_an_unprivileged_container_is_not(self):
         self.assertFalse(self._call(run=lambda *a, **k: R(255, "")))  # Operation not permitted
 
+    def test_no_daemon_registered_is_not(self):
+        """LXC: la auditoría del host contesta, pero en el contenedor no hay daemon (pid 0): ni un evento."""
+        self.assertFalse(self._call(run=lambda *a, **k: R(0, "enabled 1\nfailure 1\npid 0\nrate_limit 0\n")))
+        self.assertTrue(self._call(run=lambda *a, **k: R(0, "enabled 1\nfailure 1\npid 812\n")))
+
     def test_audit_disabled_in_the_kernel_is_not(self):
         self.assertFalse(self._call(run=lambda *a, **k: R(0, "enabled 0\n")))
 
