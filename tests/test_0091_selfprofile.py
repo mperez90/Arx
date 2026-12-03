@@ -83,6 +83,7 @@ class MeasureTests(unittest.TestCase):
         self.assertIs(subprocess.Popen.__init__, original)
         self.assertIn("## programs launched", report)
         self.assertIn(os.path.basename(sys.executable), report)
+        self.assertIn("from test_0091_selfprofile.py:worker", report)  # quién lo lanzó, por encima de subprocess
 
     def test_a_busy_thread_shows_where_it_spends(self):
         stop = threading.Event()

@@ -114,8 +114,22 @@ def _frames_key(frame) -> list[str]:
     return stack[::-1]  # de fuera hacia dentro
 
 
-def _count_spawns(counter: collections.Counter, lock: threading.Lock):
-    """Envuelve subprocess.Popen mientras dura el perfilado para contar qué órdenes se lanzan."""
+_WRAPPERS = {"subprocess.py", "maintenance.py"}  # quien lanza de verdad está por encima de estos
+
+
+def _caller(depth: int = 2) -> str:
+    """«recon.py:_run ← baseline.py:_who»: las dos funciones de Arx más cercanas por encima de subprocess."""
+    f, out = sys._getframe(2), []
+    while f is not None and os.path.basename(f.f_code.co_filename) in _WRAPPERS:
+        f = f.f_back
+    while f is not None and len(out) < depth:
+        out.append(f"{os.path.basename(f.f_code.co_filename)}:{f.f_code.co_name}")
+        f = f.f_back
+    return " ← ".join(out) or "?"
+
+
+def _count_spawns(counter: collections.Counter, lock: threading.Lock, callers: collections.Counter | None = None):
+    """Envuelve subprocess.Popen mientras dura el perfilado para contar qué órdenes se lanzan, y desde dónde."""
     original = subprocess.Popen.__init__
 
     def init(self, args, *a, **k):
@@ -124,8 +138,11 @@ def _count_spawns(counter: collections.Counter, lock: threading.Lock):
             name = os.path.basename(str(argv[0])) if argv else "?"
             if name in ("systemd-run",) and "--" in argv:  # el auxiliar real del ámbito de mantenimiento
                 name = f"systemd-run→{os.path.basename(str(argv[argv.index('--') + 1]))}"
+            where = _caller()
             with lock:
                 counter[name] += 1
+                if callers is not None:
+                    callers[(name, where)] += 1
         except Exception:  # noqa: BLE001 - contar nunca rompe un lanzamiento
             pass
         return original(self, args, *a, **k)
@@ -151,8 +168,9 @@ def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
     me = threading.get_ident()
     names = {t.native_id: t.name for t in threading.enumerate() if getattr(t, "native_id", None)}
     spawns: collections.Counter = collections.Counter()
+    callers: collections.Counter = collections.Counter()
     lock = threading.Lock()
-    original, wrapped = _count_spawns(spawns, lock)
+    original, wrapped = _count_spawns(spawns, lock, callers)
     subprocess.Popen.__init__ = wrapped
     t0, c0, tc0 = time.monotonic(), _process_cpu(), _threads_cpu()
     samples: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
@@ -205,6 +223,9 @@ def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
     lines += ["", f"## programs launched ({sum(spawns.values())} in {wall:.0f} s)"]
     for name, n in spawns.most_common(TOP):
         lines.append(f"  {n:5d}  {name}  ({60.0 * n / max(wall, 1):.1f}/min)")
+        for (cname, where), m in callers.most_common():
+            if cname == name:
+                lines.append(f"           {m:4d}  from {where}")
     for name in sorted(busy_samples, key=lambda n: -busy_samples[n]):
         if not busy_samples[name]:
             continue
