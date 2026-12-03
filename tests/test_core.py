@@ -42,8 +42,9 @@ def _isolate():
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
     os.environ["ARX_POLAR_ENV"] = "sandbox"
-    from arx.modules import profile, response, sweepcache
+    from arx.modules import baseline, profile, response, sweepcache
     profile._reset_cadence()  # lo que se hace «de vez en cuando» (B78/A#4) no pasa de una prueba a otra
+    baseline._who_cache.clear()  # ni la salida de `who` de otra prueba
     response._tracking.update(ok_until=0.0, epoch=0)
     sweepcache.end_sweep()
     return d
@@ -10973,3 +10974,47 @@ class IntegrityAttributionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WhoCacheTests(unittest.TestCase):
+    """`arx profile`: `who` era el programa más lanzado (2 por minuto). Se reutiliza mientras las sesiones no cambien."""
+
+    def setUp(self):
+        self.d = _isolate()
+        from arx.modules import baseline
+        self.b = baseline
+        self.utmp = os.path.join(self.d, "utmp")
+        open(self.utmp, "wb").write(b"x" * 384)
+        p = mock.patch.object(baseline, "WHO_SOURCES", (self.utmp, os.path.join(self.d, "sessions")))
+        p.start()
+        self.addCleanup(p.stop)
+        self.calls = []
+        p = mock.patch.object(baseline.recon, "_run",
+                              lambda argv, **k: self.calls.append(argv) or "ana pts/0 2026-12-03 10:00 (1.2.3.4)\n")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_same_sessions_same_answer_without_running_who_again(self):
+        self.assertEqual(self.b._login_users(), ["ana@1.2.3.4"])
+        self.assertEqual(self.b._login_users(), ["ana@1.2.3.4"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_new_session_runs_who_at_once(self):
+        self.b._login_users()
+        with open(self.utmp, "ab") as f:
+            f.write(b"y" * 384)  # login: utmp crece
+        self.b._login_users()
+        self.assertEqual(len(self.calls), 2)
+
+    def test_at_most_every_few_minutes_it_asks_anyway(self):
+        self.b._login_users()
+        sig, t, out = self.b._who_cache["v"]
+        self.b._who_cache["v"] = (sig, t - self.b.WHO_MAX_AGE_S - 1, out)
+        self.b._login_users()
+        self.assertEqual(len(self.calls), 2)
+
+    def test_a_failed_who_is_not_remembered(self):
+        with mock.patch.object(self.b.recon, "_run", lambda argv, **k: self.calls.append(argv) or None):
+            self.assertEqual(self.b._login_users(), [])
+            self.b._login_users()
+        self.assertEqual(len(self.calls), 2)

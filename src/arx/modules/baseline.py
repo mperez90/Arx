@@ -107,8 +107,38 @@ def _listen_ports() -> list[str]:
     return sorted(i for i in items if i)
 
 
-def _login_users() -> list[str]:
+# `who` se lanzaba en cada barrido (2 por minuto: el programa más lanzado según `arx profile`). Su salida solo cambia
+# cuando cambian las sesiones: utmp o las de logind. Con la misma firma se reutiliza, y como mucho cada WHO_MAX_AGE_S
+# se pregunta igual (una sesión cuyo proceso murió sin tocar utmp deja de salir en `who`).
+WHO_SOURCES = ("/run/utmp", "/var/run/utmp", "/run/systemd/sessions")
+WHO_MAX_AGE_S = 300
+_who_cache: dict = {}
+
+
+def _who_signature() -> tuple:
+    sig = []
+    for p in WHO_SOURCES:
+        try:
+            st = os.stat(p)
+            sig.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append((p, None))
+    return tuple(sig)
+
+
+def _who() -> str | None:
+    sig, now = _who_signature(), time.monotonic()
+    hit = _who_cache.get("v")
+    if hit and hit[0] == sig and 0 <= now - hit[1] < WHO_MAX_AGE_S:
+        return hit[2]
     out = recon._run(["who"])
+    if out is not None:  # un fallo no se guarda: se vuelve a preguntar
+        _who_cache["v"] = (sig, now, out)
+    return out
+
+
+def _login_users() -> list[str]:
+    out = _who()
     if not out:
         return []
     users = set()
