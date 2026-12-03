@@ -434,6 +434,13 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     return metrics.run(days=args.days, as_json=args.json)
 
 
+def cmd_profile(args: argparse.Namespace) -> int:
+    from arx.modules import selfprofile
+    if args.last:
+        return selfprofile.print_last()
+    return selfprofile.run_cli(args.seconds, wait=not args.no_wait)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     from arx.modules import doctor
     return doctor.run(as_json=args.json, model=args.model, send_test=args.send_test, network=args.network)
@@ -596,6 +603,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_met.add_argument("--days", type=int, default=7, help=tr("days to count (default 7)"))
     p_met.add_argument("--json", action="store_true", help=tr("numbers only, no paths or names: safe "
                                                               "to share"))
+    p_prof = sub.add_parser("profile", help=tr("where the running guard spends its CPU (measured inside the service, "
+                                               "without restarting it)"))
+    p_prof.add_argument("--seconds", type=int, default=300, help=tr("how long to measure (default 300)"))
+    p_prof.add_argument("--no-wait", action="store_true", dest="no_wait",
+                        help=tr("leave the request and return; read it later with --last"))
+    p_prof.add_argument("--last", action="store_true", help=tr("show the last report"))
     p_doc = sub.add_parser("doctor", help=tr("is Arx really protecting this server? what fails and how to fix it (it "
                                                   "creates a short-lived test scope to check the maintenance isolation)"))
     p_doc.add_argument("--json", action="store_true", help=tr("the same for machines (exit code: 0 ok, 1 warnings, "
@@ -679,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {"setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,
-                "restore": cmd_restore, "metrics": cmd_metrics, "doctor": cmd_doctor, "vaccines": cmd_vaccines,
+                "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "vaccines": cmd_vaccines,
                 "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,

@@ -2621,6 +2621,20 @@ ES = {
     'a packaged program started by its service ({unit})':
         'un programa de un paquete arrancado por su servicio ({unit})',
     'it closed before it could be checked': 'cerró antes de poder comprobarlo',
+    "where the running guard spends its CPU (measured inside the service, without restarting it)":
+        "en qué gasta CPU el guardián en marcha (medido dentro del servicio, sin reiniciarlo)",
+    'how long to measure (default 300)': 'cuánto medir (por defecto 300)',
+    'leave the request and return; read it later with --last': 'deja la petición y vuelve; léelo luego con --last',
+    'show the last report': 'muestra el último informe',
+    "arx profile needs root (it reads Arx's state)": 'arx profile necesita root (lee el estado de Arx)',
+    'the guard (arx.service) is not running: there is nothing to profile':
+        'el guardián (arx.service) no está en marcha: no hay nada que medir',
+    'profile requested for {s} s: the guard starts it at its next sweep (30 s at most)':
+        'perfilado pedido para {s} s: el guardián lo empieza en su próximo barrido (30 s como mucho)',
+    'the profile failed: {e}': 'el perfilado falló: {e}',
+    'saved in {path}': 'guardado en {path}',
+    'no report yet: look later with  arx profile --last': 'aún no hay informe: míralo luego con  arx profile --last',
+    'there is no profile yet:  sudo arx profile --seconds 300': 'todavía no hay perfilado:  sudo arx profile --seconds 300',
     'published by the Docker daemon for a container: a deployment, not blocked':
         'lo publica el daemon de Docker para un contenedor: es un despliegue, no se bloquea',
 }

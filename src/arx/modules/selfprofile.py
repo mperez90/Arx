@@ -1,0 +1,274 @@
+"""Arx · selfprofile — en qué gasta CPU el guardián, medido dentro de su propio proceso y sin reiniciarlo.
+
+`arx profile --seconds N` deja una petición en el estado de Arx; el guardián la recoge en su barrido siguiente y, durante
+N segundos, mide:
+
+  · la CPU de cada hilo (utime+stime de /proc/self/task/<tid>/stat, por el nombre del hilo de Python),
+  · la de los procesos que lanza (cutime+cstime: nft, auditctl, ss… cuentan en la CPU del servicio) y cuántos lanza de
+    cada orden,
+  · y, a SAMPLE_HZ, la pila de cada hilo (sys._current_frames): lo que no es una espera de Python (wait, sleep…) dice
+    dónde se va esa CPU, función a función. Una espera dentro de C (recv, poll) aparece como la función de Python que
+    la hace: por eso manda la CPU por hilo, y las pilas de un hilo que casi no gasta se leen como esperas.
+
+Escribe el informe en el estado de Arx (profile-<hora>.txt, solo root) y borra la petición. Solo nombres de funciones y
+ficheros del propio Arx: ningún dato del host. El muestreo cuesta algo de CPU; el informe la descuenta (hilo
+«arx-profile») para que no se confunda con lo medido.
+"""
+from __future__ import annotations
+
+import collections
+import os
+import subprocess
+import sys
+import threading
+import time
+
+from arx import config
+
+SAMPLE_HZ = 50
+MAX_SECONDS = 3600
+REQUEST = "profile.request"
+TOP = 25
+# hojas que son esperas: un hilo parado ahí no gasta CPU
+_IDLE_LEAVES = {"wait", "poll", "select", "recv", "recv_into", "recvfrom", "read", "readline", "sleep", "accept",
+                "_wait_for_tstate_lock", "acquire", "get", "readinto", "epoll", "communicate", "_try_wait", "waitpid",
+                "_wait", "pause", "sigwait", "join", "wait_for"}
+_running = threading.Event()
+
+
+def _path(name: str):
+    return config.state_dir() / name
+
+
+def request(seconds: int) -> dict:
+    """Lo que hace `arx profile`: deja la petición para el guardián en marcha."""
+    seconds = max(10, min(int(seconds), MAX_SECONDS))
+    req = {"seconds": seconds, "at": time.time()}
+    config.write_json(_path(REQUEST), req)
+    return req
+
+
+def pending() -> dict | None:
+    req = config.read_json(_path(REQUEST), None)
+    return req if isinstance(req, dict) and isinstance(req.get("seconds"), (int, float)) else None
+
+
+def maybe_start() -> bool:
+    """El guardián lo llama en cada vuelta: si hay petición y no hay un perfilado en curso, lo arranca en un hilo."""
+    req = pending()
+    if not req or _running.is_set():
+        return False
+    try:
+        os.unlink(_path(REQUEST))
+    except OSError:
+        pass
+    _running.set()
+    threading.Thread(target=_run, args=(int(req["seconds"]),), name="arx-profile", daemon=True).start()
+    return True
+
+
+def _clk() -> int:
+    try:
+        return os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError, AttributeError):
+        return 100
+
+
+def _stat_fields(path: str) -> list[str] | None:
+    try:
+        with open(path) as f:
+            raw = f.read()
+    except OSError:
+        return None
+    return raw[raw.rfind(")") + 2:].split()
+
+
+def _threads_cpu() -> dict[int, int]:
+    """tid → ticks (utime+stime) de cada hilo de este proceso."""
+    out = {}
+    try:
+        tids = os.listdir("/proc/self/task")
+    except OSError:
+        return out
+    for tid in tids:
+        f = _stat_fields(f"/proc/self/task/{tid}/stat")
+        if f and len(f) > 12:
+            out[int(tid)] = int(f[11]) + int(f[12])
+    return out
+
+
+def _process_cpu() -> tuple[int, int]:
+    """(ticks propios, ticks de los hijos ya recogidos) del proceso."""
+    f = _stat_fields("/proc/self/stat")
+    if not f or len(f) < 15:
+        return 0, 0
+    return int(f[11]) + int(f[12]), int(f[13]) + int(f[14])
+
+
+def _frames_key(frame) -> list[str]:
+    stack = []
+    while frame is not None and len(stack) < 40:
+        code = frame.f_code
+        stack.append(f"{os.path.basename(code.co_filename)}:{code.co_name}")
+        frame = frame.f_back
+    return stack[::-1]  # de fuera hacia dentro
+
+
+def _count_spawns(counter: collections.Counter, lock: threading.Lock):
+    """Envuelve subprocess.Popen mientras dura el perfilado para contar qué órdenes se lanzan."""
+    original = subprocess.Popen.__init__
+
+    def init(self, args, *a, **k):
+        try:
+            argv = args if isinstance(args, (list, tuple)) else [str(args)]
+            name = os.path.basename(str(argv[0])) if argv else "?"
+            if name in ("systemd-run",) and "--" in argv:  # el auxiliar real del ámbito de mantenimiento
+                name = f"systemd-run→{os.path.basename(str(argv[argv.index('--') + 1]))}"
+            with lock:
+                counter[name] += 1
+        except Exception:  # noqa: BLE001 - contar nunca rompe un lanzamiento
+            pass
+        return original(self, args, *a, **k)
+    return original, init
+
+
+def _run(seconds: int) -> None:
+    try:
+        report = measure(seconds)
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        path = _path(f"profile-{stamp}.txt")
+        path.write_text(report, encoding="utf-8")
+        os.chmod(path, 0o600)
+        config.write_json(_path("profile-last.json"), {"file": str(path), "at": time.time()})
+    except Exception as e:  # noqa: BLE001 - un perfilado fallido nunca tumba al guardián
+        config.write_json(_path("profile-last.json"), {"error": f"{type(e).__name__}: {e}"[:300], "at": time.time()})
+    finally:
+        _running.clear()
+
+
+def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
+    """Mide `seconds` y devuelve el informe de texto."""
+    me = threading.get_ident()
+    names = {t.native_id: t.name for t in threading.enumerate() if getattr(t, "native_id", None)}
+    spawns: collections.Counter = collections.Counter()
+    lock = threading.Lock()
+    original, wrapped = _count_spawns(spawns, lock)
+    subprocess.Popen.__init__ = wrapped
+    t0, c0, tc0 = time.monotonic(), _process_cpu(), _threads_cpu()
+    samples: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    leaves: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    busy_samples: collections.Counter = collections.Counter()
+    total_samples: collections.Counter = collections.Counter()
+    idents = {t.ident: t.name for t in threading.enumerate()}
+    period = 1.0 / max(1, hz)
+    try:
+        end = t0 + seconds
+        while time.monotonic() < end:
+            for ident, frame in sys._current_frames().items():
+                if ident == me:
+                    continue
+                name = idents.get(ident)
+                if name is None:
+                    idents = {t.ident: t.name for t in threading.enumerate()}
+                    name = idents.get(ident, f"thread-{ident}")
+                stack = _frames_key(frame)
+                total_samples[name] += 1
+                if not stack or stack[-1].rsplit(":", 1)[-1] in _IDLE_LEAVES:
+                    continue
+                busy_samples[name] += 1
+                leaves[name][stack[-1]] += 1
+                for fn in dict.fromkeys(stack):
+                    samples[name][fn] += 1
+            time.sleep(period)
+    finally:
+        subprocess.Popen.__init__ = original
+    wall = time.monotonic() - t0
+    c1, tc1 = _process_cpu(), _threads_cpu()
+    names.update({t.native_id: t.name for t in threading.enumerate() if getattr(t, "native_id", None)})
+    tck = _clk()
+    pct = lambda ticks: 100.0 * ticks / tck / max(wall, 1e-9)  # noqa: E731
+    own, kids = c1[0] - c0[0], c1[1] - c0[1]
+    per_thread = sorted(((names.get(tid, f"tid-{tid}"), tc1[tid] - tc0.get(tid, 0)) for tid in tc1),
+                        key=lambda x: -x[1])
+    prof_ticks = sum(t for n, t in per_thread if n == "arx-profile")
+    lines = [f"# Arx self-profile · {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC · {wall:.0f} s",
+             f"# python {sys.version.split()[0]} · pid {os.getpid()} · sampling {hz} Hz",
+             "",
+             f"process CPU      {pct(own):6.3f} % of one core (the profiler itself: {pct(prof_ticks):.3f} %;"
+             f" without it: {pct(own - prof_ticks):.3f} %)",
+             f"children CPU     {pct(kids):6.3f} % (programs Arx ran and reaped in the window)",
+             f"total            {pct(own + kids - prof_ticks):6.3f} %",
+             "", "## CPU by thread"]
+    for name, ticks in per_thread:
+        if ticks > 0:
+            lines.append(f"  {pct(ticks):6.3f} %  {name}")
+    lines += ["", f"## programs launched ({sum(spawns.values())} in {wall:.0f} s)"]
+    for name, n in spawns.most_common(TOP):
+        lines.append(f"  {n:5d}  {name}  ({60.0 * n / max(wall, 1):.1f}/min)")
+    for name in sorted(busy_samples, key=lambda n: -busy_samples[n]):
+        if not busy_samples[name]:
+            continue
+        share = 100.0 * busy_samples[name] / max(1, total_samples[name])
+        lines += ["", f"## thread {name}: {busy_samples[name]} busy samples of {total_samples[name]} ({share:.1f} %)",
+                  "  where it was (innermost function):"]
+        for fn, n in leaves[name].most_common(12):
+            lines.append(f"    {n:5d}  {fn}")
+        lines.append("  inside (cumulative, outermost first):")
+        for fn, n in samples[name].most_common(TOP):
+            lines.append(f"    {n:5d}  {fn}")
+    return "\n".join(lines) + "\n"
+
+
+def last_report() -> tuple[str | None, str | None]:
+    """(texto del último informe, error) para `arx profile`."""
+    meta = config.read_json(_path("profile-last.json"), {}) or {}
+    if meta.get("error"):
+        return None, meta["error"]
+    try:
+        with open(meta.get("file", ""), encoding="utf-8") as f:
+            return f.read(), None
+    except OSError:
+        return None, None
+
+
+def run_cli(seconds: int, wait: bool = True) -> int:
+    from arx.i18n import tr
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        print(tr("arx profile needs root (it reads Arx's state)"))
+        return 2
+    active = subprocess.run(["systemctl", "is-active", "--quiet", "arx"], check=False).returncode == 0
+    if not active:
+        print(tr("the guard (arx.service) is not running: there is nothing to profile"))
+        return 1
+    before = (config.read_json(_path("profile-last.json"), {}) or {}).get("at", 0)
+    req = request(seconds)
+    print(tr("profile requested for {s} s: the guard starts it at its next sweep (30 s at most)", s=req["seconds"]))
+    if not wait:
+        return 0
+    deadline = time.time() + req["seconds"] + 120
+    while time.time() < deadline:
+        time.sleep(5)
+        meta = config.read_json(_path("profile-last.json"), {}) or {}
+        if meta.get("at", 0) > before:
+            text, err = last_report()
+            if err:
+                print(tr("the profile failed: {e}", e=err))
+                return 1
+            print(text or "")
+            print(tr("saved in {path}", path=meta.get("file", "?")))
+            return 0
+    print(tr("no report yet: look later with  arx profile --last"))
+    return 1
+
+
+def print_last() -> int:
+    from arx.i18n import tr
+    text, err = last_report()
+    if err:
+        print(tr("the profile failed: {e}", e=err))
+        return 1
+    if not text:
+        print(tr("there is no profile yet:  sudo arx profile --seconds 300"))
+        return 1
+    print(text)
+    return 0

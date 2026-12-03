@@ -118,6 +118,11 @@ Noise on this host: high alerts, false positives, unreviewed alerts.
 .B \-\-json
 holds only numbers.
 .TP
+.BR "profile " [ "\-\-seconds \fIn\fP" ] " " [ \-\-no\-wait ] " " [ \-\-last ]
+Where the running guard spends its CPU, measured inside the service without restarting it: CPU of each thread and of
+the programs it runs, how many it runs, and sampled stacks of each thread. The report stays in Arx's state, readable
+only by root.
+.TP
 .BR "doctor " [ \-\-json ] " " [ \-\-model ] " " [ \-\-send\-test ] " " [ \-\-network ]
 Checks that Arx is really protecting this host and prints what fails and how to fix it, one line per check.
 Read\-only, except that it creates a short\-lived systemd scope to test the maintenance isolation. The checks run together within a time limit (4.5 s without the network options); one that does not answer in time is a warning. Exit code 0 all ok, 1 warnings, 2 failures.

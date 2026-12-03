@@ -749,6 +749,19 @@ El objetivo es menos de 0,1 falsos positivos altos por host y día. Una alerta c
 positivo solo cuando la marcas tú (`arx accept`, `arx unlock`). Lo que nadie revisó se muestra como
 «sin revisar».
 
+#### `arx profile`: en qué gasta CPU el guardián
+
+```bash
+sudo arx profile --seconds 300   # medido dentro del servicio en marcha, sin reiniciarlo
+sudo arx profile --last          # el último informe
+```
+
+El guardián recoge la petición en su barrido siguiente y, durante ese tiempo, mide la CPU de cada uno
+de sus hilos, la de los programas que lanza (`nft`, `auditctl`, `ss`…) y cuántos lanza, y muestrea
+dónde la gasta cada hilo. El informe queda en el estado de Arx, legible solo por root, y solo
+contiene nombres de funciones del propio Arx. Sirve cuando Arx cuesta más de lo que debería en un
+servidor; adjúntalo a un informe.
+
 ### 10.7 `arx doctor`: ¿protege Arx de verdad este servidor?
 
 ```bash
@@ -957,6 +970,7 @@ una máquina.
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que Arx sugiere (palabra) |
 | `arx metrics` | `--days <n>`, `--json` | ruido en este host |
+| `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | en qué gasta CPU el guardián en marcha |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |

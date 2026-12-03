@@ -738,6 +738,19 @@ The target is fewer than 0.1 high false positives per host per day. An alert cou
 positive only when you mark it (`arx accept`, `arx unlock`). What nobody reviewed is shown as
 "unreviewed".
 
+#### `arx profile`: where the guard spends its CPU
+
+```bash
+sudo arx profile --seconds 300   # measured inside the running service, without restarting it
+sudo arx profile --last          # the last report
+```
+
+The guard takes the request at its next sweep and, for that long, measures the CPU of each of its
+threads, of the programs it runs (`nft`, `auditctl`, `ss`…) and how many it runs, and samples where
+each thread spends it. The report stays in Arx's state, readable only by root, and holds only
+names of Arx's own functions. Useful when Arx costs more than it should on a host; attach it to a
+report.
+
 ### 10.7 `arx doctor`: is Arx really protecting this server?
 
 ```bash
@@ -943,6 +956,7 @@ tree, behavior watching does not work. LXC containers work like a machine.
 | `arx vaccines` | `list`, `update`, `remove <id>` | signed vaccines |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (word) |
 | `arx metrics` | `--days <n>`, `--json` | noise on this host |
+| `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | where the running guard spends its CPU |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |

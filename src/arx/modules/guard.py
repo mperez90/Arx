@@ -35,7 +35,7 @@ from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, profile, provenance,
-                         recon, response, sandbox, sensors, service, sweepcache, telegram, vaccines)
+                         recon, response, sandbox, selfprofile, sensors, service, sweepcache, telegram, vaccines)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -1484,6 +1484,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         include_suid = full and time.monotonic() - last_suid >= SUID_EVERY_S  # solo cuenta si de verdad se mira
         if include_suid:
             last_suid = time.monotonic()
+        if not once:
+            _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo
         last_start = time.monotonic()
         try:
             findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full)
