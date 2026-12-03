@@ -578,6 +578,20 @@ def down(notify_send=None) -> int:
     return 0
 
 
+def _restart_job() -> bool:
+    """¿La parada en curso es parte de un `systemctl restart` (el trabajo de arx.service es de tipo restart)?"""
+    try:
+        out = subprocess.run(["systemctl", "list-jobs", "--no-legend", "--plain", "arx.service"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "arx.service" and "restart" in parts[2]:
+            return True
+    return False
+
+
 def stopped(env=None, notify_send=None) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
@@ -589,12 +603,20 @@ def stopped(env=None, notify_send=None) -> int:
         planned = False
     if planned:  # una marca vieja no se traga una parada de verdad
         return 0
+    from arx.modules import response
+    if _restart_job():
+        # systemctl restart (needrestart tras actualizar Python o una librería, o un administrador): Arx vuelve en
+        # segundos. u24, 2026-12-03: unattended-upgrades subió python3.12 y needrestart reinició Arx dos veces; cada
+        # una salía como crítica «Arx se detuvo» y se enviaba. Una parada de verdad (systemctl stop, kill) sigue crítica.
+        response.record({"kind": "self_restarted", "sev": "med",
+                         "detail": tr("Arx was restarted by systemd (systemctl restart, e.g. needrestart after an "
+                                      "update): it is coming back")})
+        return 0
     try:
         state = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=5).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         state = ""
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
-    from arx.modules import response
     response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
     if state == "stopping":  # un apagado: sin red y sin prisa por avisar
         return 0

@@ -6360,6 +6360,31 @@ class SelfProtectionTests(unittest.TestCase):
         self.assertEqual(sum(e.get("kind") == "self_stopped" for e in entries), 3)  # planificada no; apagado, sí
         self.assertEqual(sum(e.get("kind") == "notify_result" for e in entries), 2)  # ni planificada ni apagado
 
+    def test_a_systemd_restart_is_a_medium_notice_not_a_critical_stop(self):
+        """u24, 2026-12-03: unattended-upgrades subió python3.12 y needrestart reinició Arx dos veces; cada una salía
+        como crítica «Arx se detuvo» y se enviaba. Un `systemctl restart` vuelve solo; `systemctl stop` no."""
+        sent = []
+        env = {"SERVICE_RESULT": "success", "EXIT_CODE": "killed", "EXIT_STATUS": "TERM"}
+
+        def run_with(jobs):
+            def run(argv, **k):
+                class R:
+                    stdout = jobs if argv[:2] == ["systemctl", "list-jobs"] else "running\n"
+                return R()
+            return run
+        with mock.patch.object(self.s.subprocess, "run", run_with("4021 arx.service restart running\n")):
+            self.s.stopped(env, notify_send=sent.append)
+        self.assertEqual(sent, [])
+        with mock.patch.object(self.s.subprocess, "run", run_with("4022 arx.service stop running\n")):
+            self.s.stopped(env, notify_send=sent.append)
+        self.assertEqual(len(sent), 1)  # una parada de verdad sigue siendo crítica y se avisa
+        from arx.modules import response
+        import json
+        with open(response._incidents_path()) as f:
+            kinds = [(e.get("kind"), e.get("sev")) for e in map(json.loads, f)]
+        self.assertIn(("self_restarted", "med"), kinds)
+        self.assertEqual(sum(k == ("self_stopped", "crit") for k in kinds), 1)
+
     def test_the_stop_notification_result_is_kept_for_every_channel_outcome(self):
         """F4/C3: un envío «ok», un error ya redactado y la ausencia de canales deben quedar en evidencia."""
         from arx.modules import response
