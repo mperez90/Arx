@@ -44,6 +44,16 @@ class AuditWorkingTests(unittest.TestCase):
         self.assertFalse(self._call(run=lambda *a, **k: R(0, "enabled 1\nfailure 1\npid 0\nrate_limit 0\n")))
         self.assertTrue(self._call(run=lambda *a, **k: R(0, "enabled 1\nfailure 1\npid 812\n")))
 
+    def test_the_status_tells_a_missing_daemon_from_an_unreachable_kernel(self):
+        def status(rc, out):
+            a, b, c = self._with(run=lambda *x, **k: R(rc, out))
+            with a, b, c:
+                return sensors.audit_status()
+        self.assertEqual(status(0, "enabled 1\npid 812\n"), "ok")
+        self.assertEqual(status(0, "enabled 1\npid 0\n"), "no-daemon")  # aún no arrancó: no se desactiva nada
+        self.assertEqual(status(255, ""), "unreachable")
+        self.assertEqual(status(0, "enabled 0\npid 0\n"), "unreachable")
+
     def test_audit_disabled_in_the_kernel_is_not(self):
         self.assertFalse(self._call(run=lambda *a, **k: R(0, "enabled 0\n")))
 

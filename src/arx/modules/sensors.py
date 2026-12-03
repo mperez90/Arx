@@ -59,11 +59,11 @@ def available() -> dict:
     }
 
 
-def audit_working() -> bool | None:
-    """¿Llega auditd al subsistema de auditoría del núcleo? Instalado no basta: en un LXC sin privilegios
-    `auditctl -s` falla (el núcleo no lo permite) y no habrá ni un evento. None si no se puede saber (sin root)."""
+def audit_status() -> str | None:
+    """«ok», «no-daemon» (el núcleo contesta pero no hay daemon registrado: pid 0, aún no arrancó o está parado),
+    «unreachable» (el núcleo no deja: un LXC sin privilegios, o la auditoría desactivada) o None si no se puede saber."""
     if not (shutil.which("auditctl") and shutil.which("ausearch")):
-        return False
+        return "unreachable"
     if not _is_root():
         return None
     try:
@@ -71,9 +71,17 @@ def audit_working() -> bool | None:
                            env={**os.environ, "LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
-    # sin daemon registrado (pid 0) no se escribe un solo evento: laboratorio de campo, LXC con la auditoría del host
-    # activa contestaba «enabled 1 … pid 0» y el banner seguía diciendo «auditd»
-    return r.returncode == 0 and "enabled 0" not in r.stdout and not re.search(r"^pid 0$", r.stdout, re.M)
+    if r.returncode != 0 or "enabled 0" in r.stdout:
+        return "unreachable"
+    # laboratorio de campo, LXC: la auditoría del host contestaba «enabled 1 … pid 0»: sin daemon, ni un evento
+    return "no-daemon" if re.search(r"^pid 0$", r.stdout, re.M) else "ok"
+
+
+def audit_working() -> bool | None:
+    """¿Llega auditd al subsistema de auditoría del núcleo, con su daemon? Instalado no basta: en un LXC sin privilegios
+    `auditctl -s` falla, o contesta sin daemon. None si no se puede saber (sin root)."""
+    st = audit_status()
+    return None if st is None else st == "ok"
 
 
 def osquery(sql: str, timeout: int = 10) -> list[dict] | None:

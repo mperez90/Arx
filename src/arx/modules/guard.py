@@ -1412,10 +1412,12 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     tier, why = lic.effective_tier()
     enforce = telegram.effective_enforce(enforce)  # lo último que dijo el dueño desde el chat
     sens = sensors.available()
-    dead_audit = bool(sens.get("auditd")) and sensors.audit_working() is False
+    audit_st = sensors.audit_status() if sens.get("auditd") else None
+    dead_audit = audit_st in ("unreachable", "no-daemon")
     if dead_audit:  # instalado no es activo: en un LXC sin privilegios el banner decía «auditd» sin un evento
         sens["auditd"] = False
-    sensors._audit_watch["disabled"] = dead_audit  # y no hay reglas que vigilar ni caídas de las que avisar
+    # solo si el núcleo no deja: sin daemon todavía (arranca después que Arx) las reglas se ponen cuando aparezca
+    sensors._audit_watch["disabled"] = audit_st == "unreachable"
     active = [k for k, v in sens.items() if v] or [tr("base collectors (/proc)")]
     sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])])
     chans = notify.channels(cfg)
