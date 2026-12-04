@@ -22,5 +22,14 @@ for kind in ("baseline", "cpu", "exec", "pids", "io", "mem", "all"):
 md = ["# Saturation lab", "",
       "| pressure | Arx alive | sudoers control (s) | 3 s listener (s) | Arx CPU % | load | PSI avg60 under pressure | events lost |",
       "|---|---|---|---|---|---|---|---|", *rows]
+md += ["", "## What Arx said and did about it", ""]
+try:
+    for line in open(os.path.join(out, "incidents.jsonl"), encoding="utf-8"):
+        e = json.loads(line)
+        if e.get("finding_kind") in ("sensor_loss", "saturation") or e.get("kind") == "block_expired":
+            md.append(f"- `{str(e.get('at'))[:19]}` **{e.get('sev')}** {e.get('finding_kind') or e.get('kind')}: "
+                      f"{(e.get('detail') or '')[:220]} → {(e.get('status') or e.get('reverted') or '')[:160]}")
+except OSError:
+    md.append("- (no incidents file)")
 open(os.path.join(out, "stress-summary.md"), "w").write("\n".join(md) + "\n")
 print("\n".join(md))

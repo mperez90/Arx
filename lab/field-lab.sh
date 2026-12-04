@@ -100,7 +100,11 @@ prepare() {
 }
 
 guard() {
-    arx service install >"$OUT/service.txt" 2>&1; log "service install (observe) rc=$?"
+    if [ -n "${ENFORCE:-}" ]; then
+        arx service install --enforce >"$OUT/service.txt" 2>&1; log "service install (enforce) rc=$?"
+    else
+        arx service install >"$OUT/service.txt" 2>&1; log "service install (observe) rc=$?"
+    fi
     sleep 20
     systemctl is-active -q arx || { log "FAIL: arx.service is not active after install"; journalctl -u arx --no-pager | tail -40; }
     mark soak_start "$(date -u +%FT%TZ)"

@@ -36,10 +36,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        mode: [observe, enforce]
+    name: stress (${{ matrix.os }}, ${{ matrix.mode }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
-      LAB: sudo -E env DEB=dist/arx_all.deb OUT=field-out LEARN_GAP_S=120
+      LAB: sudo -E env DEB=dist/arx_all.deb OUT=field-out LEARN_GAP_S=120 ENFORCE=${{ matrix.mode == 'enforce' && '1' || '' }}
       ST: sudo -E env OUT=field-out DUR=600
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -49,7 +51,7 @@ jobs:
           path: dist
       - name: Install, learn and seal (containers running)
         run: $LAB PHASE=prepare bash lab/field-lab.sh
-      - name: Start guarding (observe mode)
+      - name: Start guarding
         run: $LAB PHASE=guard bash lab/field-lab.sh
       - name: Pressure baseline (none)
         run: $ST KIND=baseline bash lab/stress-lab.sh
@@ -58,7 +60,7 @@ jobs:
         name: Save so far
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: stress-${{ matrix.os }}
+          name: stress-${{ matrix.os }}-${{ matrix.mode }}
           path: field-out
           overwrite: true
       - name: Pressure cpu (containers)

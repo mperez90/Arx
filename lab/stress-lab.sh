@@ -24,6 +24,9 @@ log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/stress/actions
 id intruder >/dev/null 2>&1 || useradd -m -s /bin/bash intruder
 command -v stress-ng >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq stress-ng >/dev/null 2>&1
 NPROC=$(nproc)
+# Each intruder pressure in its own transient unit, like an attacker's session (user.slice/…/session-N.scope); with
+# runuser it stayed inside the runner's own service, which Arx never slows down automatically.
+AS_INTRUDER="systemd-run --scope --quiet --uid=intruder --gid=intruder --"
 
 snapshot() {  # a JSON object with what can be lost or starved
     python3 - "$1" <<'PY'
@@ -69,12 +72,12 @@ pressure_on() {
              local avail per
              avail=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
              per=$(( avail * 97 / 100 / 4 ))
-             runuser -u intruder -- stress-ng --vm 4 --vm-bytes "${per}k" --vm-keep --vm-populate --timeout "${DUR}s" \
+             $AS_INTRUDER stress-ng --vm 4 --vm-bytes "${per}k" --vm-keep --vm-populate --timeout "${DUR}s" \
                  >/dev/null 2>&1 & ;;
         exec) for i in $(seq 1 "$NPROC"); do
-                  runuser -u intruder -- timeout "$DUR" bash -c 'while :; do /bin/true; done' >/dev/null 2>&1 &
+                  $AS_INTRUDER timeout "$DUR" bash -c 'while :; do /bin/true; done' >/dev/null 2>&1 &
               done ;;
-        pids) runuser -u intruder -- timeout "$DUR" bash -c 'for i in $(seq 1 3000); do sleep 100000 & done; wait' \
+        pids) $AS_INTRUDER timeout "$DUR" bash -c 'for i in $(seq 1 3000); do sleep 100000 & done; wait' \
                   >/dev/null 2>&1 & ;;
         io) for i in 1 2; do
                 docker run -d --rm --name "stress-io-$i" alpine:3.20 sh -c \
