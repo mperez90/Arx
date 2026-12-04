@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # B59: identidad de execs efímeros en un kernel real, sin ataques externos.
+# Desde 0.0.9.1 la captura fanotify es de NOTIFICACIÓN (nunca retiene un exec: el permiso colgaba ubuntu-24.04 x64).
+# Lo que se mide: la mayoría de los execs que terminan al instante quedan atribuidos (ATTRIB_MIN de 100), ninguno mal
+# atribuido, sin pérdidas, y ningún exec espera a Arx aunque Arx esté detenido. Lo que termina antes de que /proc
+# responda no se atribuye: es la limitación conocida del modo de notificación.
 #   bash lab/ephemeral-exec-lab.sh
 #   ARX_LIMA_VICTIM=arx-deb13 bash lab/ephemeral-exec-lab.sh
 set -uo pipefail
@@ -8,6 +12,7 @@ VM=${ARX_LIMA_VICTIM:-arx-victim}
 WORD=palabra-del-lab
 FAILED=0
 BASE=/tmp/arx-b59
+ATTRIB_MIN=${ATTRIB_MIN:-80}
 
 step() { echo; echo "══ $1 ══"; }
 pass() { echo "[PASS] $1"; }
@@ -142,7 +147,7 @@ v python3 -c 'import json
 w = json.load(open("/var/lib/arx/watch.json"))
 json.dump(w, open("/tmp/arx-b59/watch-before.json", "w"), indent=2)'
 
-step "100 execs únicos e inmediatos; correspondencia uno a uno"
+step "100 execs únicos e inmediatos: la mayoría atribuidos, ninguno mal"
 v python3 - <<'PY'
 import json, os, shutil
 from pathlib import Path
@@ -208,16 +213,20 @@ for record in records:
                       "partial": partial, "alert_only": bool(target.get("alert_only"))})
 json.dump({"attributed": len(found), "partial": sum(x["partial"] for x in found), "events": found},
           open("/tmp/arx-b59/attribution.json", "w"), indent=2)
-sys.exit(0 if len(records) == len(found) == 100 else 1)'
+wrong = [i for i in incidents if i.get("finding_kind") == "unexpected_exec"
+         and str(i.get("target", {}).get("exe", "")).startswith("/tmp/arx-b59/arx-b59-ephemeral-")
+         and (i["target"].get("pid"), i["target"].get("exe")) not in {(r["pid"], r["path"]) for r in records}]
+print("  atribuidos", len(found), "de 100 · parciales", sum(x["partial"] for x in found), "· mal atribuidos", len(wrong))
+sys.exit(0 if len(records) == 100 and len(found) >= int(sys.argv[1]) and not wrong else 1)' "$ATTRIB_MIN"
 }
-check "100/100 incidentes emparejados por target PID+exe" wait_for 120 attributed_100
+check "al menos $ATTRIB_MIN/100 incidentes exactos por PID+exe y ninguno mal atribuido" wait_for 120 attributed_100
 no_capture_loss() {
   v python3 -c 'import json, sys
 before = json.load(open("/tmp/arx-b59/watch-before.json"))
 w = json.load(open("/var/lib/arx/watch.json"))
 b, c = before["process"], w["process"]
 bc, cc = b["capture"], c["capture"]
-keys = ("overflow", "dropped", "errors", "late", "expired")
+keys = ("overflow", "dropped", "errors", "late")  # «expired»: avisos que nadie reclamó (cargadores tardíos), no pérdidas
 deltas = {"netlink_lost": c["lost"] - b["lost"]}
 deltas.update({key: cc[key] - bc[key] for key in keys})
 evidence = {"watch_before": before, "watch_after": w, "loss_deltas": deltas,
@@ -233,7 +242,7 @@ check "cobertura sigue full; pérdidas/errores/late/expirados en delta cero" wai
 check "al menos una recuperación parcial, todas sin contención retroactiva" \
   v python3 -c 'import json
 d = json.load(open("/tmp/arx-b59/attribution.json"))
-assert d["attributed"] == 100 and d["partial"] >= 1, d
+assert d["attributed"] >= 1 and d["partial"] >= 1, d
 assert all(x["alert_only"] for x in d["events"] if x["partial"]), d'
 v bash -c 'cp /tmp/arx-b59/records.jsonl /tmp/arx-b59/records-direct.jsonl; rm -f /tmp/arx-b59/records.jsonl'
 
@@ -295,197 +304,26 @@ check "JSONL netlink final completo y sin errores" v python3 -c 'import json
 e = [json.loads(x) for x in open("/tmp/arx-b59/netlink.jsonl")]
 assert not any("error" in x for x in e)'
 
-step "subprocess propio: el exec no puede retener el GIL del listener"
-v python3 - <<'PY'
-from pathlib import Path
-Path("/tmp/arx-b59/spawn-probe.py").write_text(r"""import faulthandler, json, os, subprocess, sys
-from pathlib import Path
-sys.path.insert(0, "/usr/lib/arx/arx.pyz")
-from arx.modules import execfanwatch as watch
-base = Path("/tmp/arx-b59")
-before = subprocess._USE_POSIX_SPAWN
-coverage = watch.start("")
-after = subprocess._USE_POSIX_SPAWN
-faulthandler.dump_traceback_later(8)
-try:
-    assert coverage == "full", coverage
-    assert after is False, "CPython posix_spawn would hold the GIL until the intercepted exec"
-    result = subprocess.run(["/usr/bin/true"], capture_output=True, timeout=10)
-    status = watch.status()
-    assert result.returncode == 0, result.returncode
-    assert status["running"] and status["responses"] >= 1, status
-    (base / "spawn-done.json").write_text(json.dumps({
-        "coverage": coverage, "posix_spawn_before": before, "posix_spawn_after": after,
-        "returncode": result.returncode, "responses": status["responses"],
-        "watcher_mode": status["mode"], "watcher_running": status["running"]}))
-finally:
-    faulthandler.cancel_dump_traceback_later()
-    watch.stop()
-""")
-PY
-spawn_probe() {
-  v timeout --signal=KILL --kill-after=2 20 python3 /tmp/arx-b59/spawn-probe.py && \
-    v python3 -c 'import json; d = json.load(open("/tmp/arx-b59/spawn-done.json"))
-assert d["returncode"] == 0 and d["posix_spawn_after"] is False and d["responses"] >= 1, d'
+step "ningún exec espera a Arx: notificación, no permiso"
+# Con el permiso (0.0.9), un Arx detenido dejaba cada exec esperando hasta el watchdog. Con la notificación, un exec
+# termina al instante aunque el guardián esté parado (SIGSTOP): el kernel nunca espera a Arx.
+notification_probe() {
+  v bash -c 'set -u
+pid=$(systemctl show -p MainPID --value arx)
+[ "${pid:-0}" -gt 0 ] || exit 1
+python3 -c "import json; w = json.load(open(\"/var/lib/arx/watch.json\")); assert w[\"process\"][\"capture\"][\"kind\"] == \"notification\", w[\"process\"][\"capture\"]" || exit 1
+kill -STOP "$pid"
+t0=$(date +%s%N)
+systemd-run --wait --quiet --collect -p RuntimeMaxSec=10 /usr/bin/true; rc=$?
+t1=$(date +%s%N)
+kill -CONT "$pid"
+ms=$(( (t1 - t0) / 1000000 ))
+printf "{\"rc\": %s, \"ms\": %s}\n" "$rc" "$ms" > /tmp/arx-b59/notification.json
+echo "  exec con Arx detenido: rc=$rc en $ms ms"
+[ "$rc" = 0 ] && [ "$ms" -lt 5000 ]'
 }
-check "subprocess.run termina y el listener responde sin quedar retenido por el GIL" spawn_probe
-
-step "lector bloqueado y vigilante matado: permisos realmente pendientes"
-v python3 - <<'PY'
-from pathlib import Path
-base = Path("/tmp/arx-b59")
-(base / "failopen-watcher.py").write_text(r"""import json, os, sys, time
-from pathlib import Path
-sys.path.insert(0, "/usr/lib/arx/arx.pyz")
-from arx.modules import execfanwatch as watch
-mode = sys.argv[1]
-base = Path("/tmp/arx-b59")
-def save(name, data):
-    path = base / f"{mode}-{name}.json"
-    tmp = base / f"{mode}-{name}.tmp"
-    tmp.write_text(json.dumps(data))
-    os.replace(tmp, path)
-target_path = base / f"{mode}-target.pid"
-original = watch._snapshot
-def capturing(efd, pid, root):
-    try:
-        target = int(target_path.read_text())
-    except (OSError, ValueError):
-        target = -1
-    if pid == target:
-        save("blocked", {"watcher": os.getpid(), "pid": pid, "efd": efd,
-                         "blocked_at": time.monotonic()})
-        time.sleep(30)
-        return None
-    return original(efd, pid, root)
-watch._snapshot = capturing
-coverage = watch.start("")
-if coverage != "full":
-    save("ready", {"watcher": os.getpid(), "mode": coverage})
-    watch.stop()
-    raise SystemExit(2)
-save("ready", {"watcher": os.getpid(), "mode": coverage,
-               "start": watch._stat(os.getpid())[1]})
-try:
-    while not (base / f"{mode}-stop").exists():
-        save("status", watch.status())
-        time.sleep(0.05)
-finally:
-    watch.stop()
-""")
-(base / "failopen-controller.py").write_text(r"""import json, os, signal, subprocess, sys, time
-from pathlib import Path
-mode = sys.argv[1]
-base = Path("/tmp/arx-b59")
-for path in base.glob(f"{mode}-*"):
-    if path.is_file():
-        path.unlink()
-def save(name, data):
-    (base / f"{mode}-{name}.json").write_text(json.dumps(data))
-def load(name):
-    try:
-        return json.loads((base / f"{mode}-{name}.json").read_text())
-    except (OSError, ValueError):
-        return None
-def wait_for(name, predicate, timeout=10):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        data = load(name)
-        if data is not None and predicate(data):
-            return data
-        time.sleep(0.02)
-    raise AssertionError(f"timeout waiting for {mode}-{name}")
-watcher = subprocess.Popen([sys.executable, str(base / "failopen-watcher.py"), mode])
-pidfd = os.pidfd_open(watcher.pid)
-child = None
-try:
-    ready = wait_for("ready", lambda d: d.get("watcher") == watcher.pid)
-    assert ready["mode"] == "full", ready
-    assert watcher.poll() is None
-    child = os.fork()
-    if child == 0:
-        try:
-            os.kill(os.getpid(), signal.SIGSTOP)
-            os.execv("/usr/bin/true", ["/usr/bin/true"])
-        finally:
-            os._exit(127)
-    _, stopped = os.waitpid(child, os.WUNTRACED)
-    assert os.WIFSTOPPED(stopped)
-    (base / f"{mode}-target.pid").write_text(str(child))
-    started = time.monotonic()
-    save("probe", {"watcher": watcher.pid, "watcher_start": ready["start"],
-                   "child": child, "mode": ready["mode"]})
-    os.kill(child, signal.SIGCONT)
-    marker = wait_for("blocked", lambda d: d.get("pid") == child
-                      and d.get("watcher") == watcher.pid and d.get("efd", -1) >= 0)
-    assert watcher.poll() is None
-    assert load("done") is None
-    waited, status = os.waitpid(child, os.WNOHANG)
-    assert (waited, status) == (0, 0), "child was not held by fanotify"
-    current = wait_for("status", lambda d: d.get("running") is True and d.get("mode") == "full")
-    assert current["failed"] == []
-    if mode == "kill":
-        assert time.monotonic() - marker["blocked_at"] < 3, "watchdog won the race"
-        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-        watcher.wait(timeout=5)
-        deadline = time.monotonic() + 15
-        while True:
-            waited, status = os.waitpid(child, os.WNOHANG)
-            if waited == child:
-                break
-            if time.monotonic() >= deadline:
-                raise AssertionError("killed watcher did not release the exec")
-            time.sleep(0.02)
-        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
-        elapsed = time.monotonic() - started
-        save("done", {"mode": "killed", "returncode": os.WEXITSTATUS(status),
-                      "elapsed": elapsed, "watcher_returncode": watcher.returncode,
-                      "blocked_pid": child, "blocked_efd": marker["efd"]})
-    else:
-        deadline = time.monotonic() + 15
-        while True:
-            waited, status = os.waitpid(child, os.WNOHANG)
-            if waited == child:
-                break
-            if time.monotonic() >= deadline:
-                raise AssertionError("watchdog did not release the exec")
-            time.sleep(0.02)
-        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
-        elapsed = time.monotonic() - started
-        assert elapsed < 15, elapsed
-        degraded = wait_for("status", lambda d: d.get("running") is False
-                            and d.get("mode") == "degraded")
-        save("done", {"mode": degraded["mode"], "returncode": os.WEXITSTATUS(status),
-                      "elapsed": elapsed, "blocked_pid": child, "blocked_efd": marker["efd"]})
-finally:
-    if child is not None:
-        try:
-            waited, _ = os.waitpid(child, os.WNOHANG)
-            if waited == 0:
-                os.kill(child, signal.SIGKILL)
-                os.waitpid(child, 0)
-        except ChildProcessError:
-            pass
-    if watcher.poll() is None:
-        (base / f"{mode}-stop").write_text("stop")
-        try:
-            watcher.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-            watcher.wait(timeout=5)
-    os.close(pidfd)
-""")
-PY
-watchdog_probe() {
-  v python3 /tmp/arx-b59/failopen-controller.py watchdog && \
-    v python3 -c 'import json; d = json.load(open("/tmp/arx-b59/watchdog-done.json")); assert d["returncode"] == 0 and d["elapsed"] < 15 and d["mode"] == "degraded", d'
-}
-check "watchdog libera el PID marcado como retenido en menos de 15 s" watchdog_probe
-kill_probe() {
-  v python3 /tmp/arx-b59/failopen-controller.py kill && \
-    v python3 -c 'import json; d = json.load(open("/tmp/arx-b59/kill-done.json")); assert d["returncode"] == 0 and d["elapsed"] < 15 and d["mode"] == "killed" and d["watcher_returncode"] == -9, d'
-}
-check "pidfd + SIGKILL liberan ese mismo exec antes del watchdog" kill_probe
+check "con el guardián detenido (SIGSTOP), un exec de un servicio termina al instante" notification_probe
+check "y el guardián sigue vivo después" wait_for 20 v systemctl is-active -q arx
 
 step "evidencia y limpieza"
 check "evidencia consolidada y cobertura final preservada" v python3 - <<'PY'
@@ -494,9 +332,7 @@ from pathlib import Path
 base = Path("/tmp/arx-b59")
 evidence = json.loads((base / "evidence.json").read_text())
 evidence["reexec"] = json.loads((base / "reexec.json").read_text())
-evidence["spawn"] = json.loads((base / "spawn-done.json").read_text())
-evidence["failopen"] = {mode: json.loads((base / f"{mode}-done.json").read_text())
-                        for mode in ("watchdog", "kill")}
+evidence["notification"] = json.loads((base / "notification.json").read_text())
 evidence["netlink_closed"] = (base / "netlink.stopped").exists()
 (base / "evidence.json").write_text(json.dumps(evidence, indent=2))
 (base / "watch-final.json").write_bytes(Path("/var/lib/arx/watch.json").read_bytes())
