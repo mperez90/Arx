@@ -62,7 +62,9 @@ _state = {
 }
 _lock = threading.Lock()
 _snapshots: collections.OrderedDict = collections.OrderedDict()  # secuencia → snapshot; cota estricta
+_by_pid: dict[int, list[int]] = {}  # pid → sus secuencias: reclamar no recorre los MAX_SNAPSHOTS (tormenta de exec)
 _sequence = 0
+_service_re = None
 
 
 def parse(data: bytes) -> list[tuple[int, int, int]]:
@@ -103,11 +105,25 @@ def _disable_gil_holding_spawn() -> None:
 
 
 def _read(path: str, limit: int = 4096) -> str:
+    """Sin la pila de io de Python: en una tormenta de exec, este hilo lee dos ficheros de /proc por aviso."""
     try:
-        with open(path, "rb") as fh:
-            return fh.read(limit).decode("utf-8", "replace")
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     except OSError:
         return ""
+    try:
+        return os.read(fd, limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
+def _service_match(cg: str):
+    global _service_re
+    if _service_re is None:
+        from arx.modules import execwatch  # ya cargado cuando el hilo corre; solo su regex
+        _service_re = execwatch._SERVICE_RE
+    return _service_re.match(cg)
 
 
 def _stat(pid: int) -> tuple[int, int] | None:
@@ -127,7 +143,21 @@ def _uid(pid: int) -> int | None:
 
 
 def _snapshot(efd: int, pid: int, root: str) -> dict | None:
-    """Solo identidad, antes de FAN_ALLOW. En particular, nunca copia cmdline/environ: son pre-exec."""
+    """Solo identidad, antes de FAN_ALLOW. En particular, nunca copia cmdline/environ: son pre-exec.
+
+    Primero el cgroup: solo los exec de un servicio se guardan, y lo demás (sesiones, contenedores, ámbitos) se
+    descarta con una sola lectura. En la tormenta de exec del laboratorio de saturación, leer antes stat, exe y padre
+    de cada aviso descartado llevaba este hilo al techo de CPU de Arx."""
+    cg = next((line[3:].strip().strip("/") for line in _read(f"/proc/{pid}/cgroup").splitlines()
+               if line.startswith("0::")), "")
+    root = root.strip("/")
+    if root:
+        if not cg.startswith(root + "/"):
+            return None
+        cg = cg[len(root) + 1:]
+    match = _service_match(cg)
+    if not match:
+        return None
     st = _stat(pid)
     if not st:
         return None
@@ -136,16 +166,7 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
         exe = os.readlink(f"/proc/self/fd/{efd}").removesuffix(" (deleted)")
     except OSError:
         return None
-    cg = next((line[3:].strip().strip("/") for line in _read(f"/proc/{pid}/cgroup").splitlines()
-               if line.startswith("0::")), "")
-    root = root.strip("/")
-    if root:
-        if not cg.startswith(root + "/"):
-            return None
-        cg = cg[len(root) + 1:]
-    from arx.modules import execwatch  # ya cargado cuando el hilo corre; solo su regex, ninguna lectura extra
-    match = execwatch._SERVICE_RE.match(cg)
-    if not match or not exe.startswith("/"):
+    if not exe.startswith("/"):
         return None
     try:
         parent_exe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
@@ -158,12 +179,41 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
     }
 
 
+def _drop_locked(key: int) -> dict | None:
+    ev = _snapshots.pop(key, None)
+    if ev is not None:
+        keys = _by_pid.get(ev.get("pid"))
+        if keys is not None:
+            try:
+                keys.remove(key)
+            except ValueError:
+                pass
+            if not keys:
+                _by_pid.pop(ev.get("pid"), None)
+    return ev
+
+
+def _of_pid_locked(pid: int) -> list[tuple[int, dict]]:
+    """(secuencia, snapshot) de un pid, en orden de llegada."""
+    keys = _by_pid.get(pid) or []
+    out = [(key, _snapshots[key]) for key in keys if key in _snapshots]
+    if len(out) != len(keys):  # alguien vació `_snapshots` por fuera (las pruebas): el índice se pone al día
+        if out:
+            _by_pid[pid] = [key for key, _ in out]
+        else:
+            _by_pid.pop(pid, None)
+    return out
+
+
 def _prune_locked() -> None:
+    """Se guardan en orden de llegada: lo caducado está siempre al principio (coste: lo que caduca, no el total)."""
     cutoff = time.monotonic_ns() - SNAPSHOT_TTL_S * 1_000_000_000
-    for key, ev in list(_snapshots.items()):
-        if ev.get("_stored_ns", 0) < cutoff:
-            _snapshots.pop(key, None)
-            _state["expired"] += 1
+    while _snapshots:
+        key, ev = next(iter(_snapshots.items()))
+        if ev.get("_stored_ns", 0) >= cutoff:
+            break
+        _drop_locked(key)
+        _state["expired"] += 1
 
 
 def _store(ev: dict) -> None:
@@ -171,12 +221,13 @@ def _store(ev: dict) -> None:
     with _lock:
         _prune_locked()
         while len(_snapshots) >= MAX_SNAPSHOTS:
-            _snapshots.popitem(last=False)
+            _drop_locked(next(iter(_snapshots)))
             _state["dropped"] += 1
         _sequence += 1
         saved = dict(ev)
         saved["_stored_ns"] = time.monotonic_ns()
         _snapshots[_sequence] = saved
+        _by_pid.setdefault(saved.get("pid"), []).append(_sequence)
         _state["captured"] += 1
 
 
@@ -197,8 +248,8 @@ def claim(pid: int, root: str, ts: int | None = None) -> tuple[dict | None, bool
         root = root.strip("/")
         eligible, later = [], False
         timed = isinstance(ts, int) and ts > 0
-        for key, ev in _snapshots.items():
-            if ev.get("pid") != pid or ev.get("_root", "") != root:
+        for key, ev in _of_pid_locked(pid):
+            if ev.get("_root", "") != root:
                 continue
             if timed and ev.get("_captured_ns", 0) > ts:
                 later = True
@@ -215,15 +266,14 @@ def claim(pid: int, root: str, ts: int | None = None) -> tuple[dict | None, bool
             if timed or asynchronous() else [eligible[-1]]
         selected = group[0][1]
         for key, _ in group:
-            _snapshots.pop(key, None)
+            _drop_locked(key)
         ev = dict(selected)
         # Todo el grupo, en orden: script e intérprete, binario y cargador, y también un exec que falló tras
         # su permiso (no emite EXEC) justo antes del bueno. Quien lo use no puede dejar que uno tape a otro.
         ev["chain"] = [pair[1].get("exe") for pair in group if pair[1].get("exe")]
         captured = ev.get("_captured_ns", 0)
-        later = any(other.get("pid") == pid and other.get("start") == start
-                    and other.get("_captured_ns", 0) > captured
-                    for other in _snapshots.values())
+        later = any(other.get("start") == start and other.get("_captured_ns", 0) > captured
+                    for _, other in _of_pid_locked(pid))
     ev.pop("_stored_ns", None)
     ev.pop("_root", None)
     return ev, later
@@ -235,15 +285,14 @@ def has_later(snapshot: dict) -> bool:
     if not isinstance(captured, int):
         return True
     with _lock:
-        return any(ev.get("pid") == snapshot.get("pid") and ev.get("start") == snapshot.get("start")
-                   and ev.get("_captured_ns", 0) > captured for ev in _snapshots.values())
+        return any(ev.get("start") == snapshot.get("start") and ev.get("_captured_ns", 0) > captured
+                   for _, ev in _of_pid_locked(snapshot.get("pid")))
 
 
 def has_pending(pid: int, root: str) -> bool:
     """Sin snapshot previo, uno concurrente impide confiar en una identidad leída a posteriori."""
     with _lock:
-        return any(ev.get("pid") == pid and ev.get("_root", "") == root.strip("/")
-                   for ev in _snapshots.values())
+        return any(ev.get("_root", "") == root.strip("/") for _, ev in _of_pid_locked(pid))
 
 
 def recover(pid: int, root: str, ts: int | None = None) -> dict | None:
@@ -259,12 +308,12 @@ def recover(pid: int, root: str, ts: int | None = None) -> dict | None:
 def discard_through(pid: int, start: int, ts: int | None) -> None:
     """Una descripción viva sustituye los snapshots que netlink ya ha superado."""
     with _lock:
-        for key, ev in list(_snapshots.items()):
-            if ev.get("pid") != pid or ev.get("start") != start:
+        for key, ev in _of_pid_locked(pid):
+            if ev.get("start") != start:
                 continue
             if isinstance(ts, int) and ts > 0 and ev.get("_captured_ns", 0) > ts:
                 continue
-            _snapshots.pop(key, None)
+            _drop_locked(key)
             _state["superseded"] += 1
 
 

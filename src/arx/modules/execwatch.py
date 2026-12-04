@@ -93,7 +93,7 @@ def recent_exec(pid: int, start: int) -> dict | None:
 
 def status() -> dict:
     from arx.modules import execfanwatch
-    return {"mode": _state.get("mode"), "lost": _state.get("lost", 0),
+    return {"mode": _state.get("mode"), "lost": _state.get("lost", 0), "rcvbuf": _state.get("rcvbuf"),
             "capture": execfanwatch.status()}
 
 
@@ -154,11 +154,28 @@ def _subscribe() -> socket.socket:
     sock.bind((0, CN_IDX_PROC))
     payload = struct.pack("=IIIIHH", CN_IDX_PROC, CN_VAL_PROC, 0, 0, 4, 0) + struct.pack("=I", PROC_CN_MCAST_LISTEN)
     sock.send(struct.pack("=IHHII", 16 + len(payload), NLMSG_DONE, 0, 0, sock.getsockname()[0]) + payload)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-    except OSError:
-        pass
+    _state["rcvbuf"] = _grow_buffer(sock)
     return sock
+
+
+SO_RCVBUFFORCE = getattr(socket, "SO_RCVBUFFORCE", 33)  # x86_64 y arm64 (asm-generic)
+NETLINK_RCVBUF = 8 * 1024 * 1024
+
+
+def _grow_buffer(sock: socket.socket) -> int:
+    """Un búfer que aguante los huecos de CPU: con SO_RCVBUF el kernel lo recorta a net.core.rmem_max (208 KB en Ubuntu
+    y Debian), y en el laboratorio de saturación una tormenta de exec lo desbordaba mientras Arx esperaba su turno de
+    CPU (techo de medio núcleo). Como root, SO_RCVBUFFORCE lo concede entero; solo ocupa memoria mientras hay cola."""
+    for opt in (SO_RCVBUFFORCE, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, NETLINK_RCVBUF)
+        except OSError:
+            continue
+        try:
+            return sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        except OSError:
+            return 0
+    return 0
 
 
 # ── qué proceso es ───────────────────────────────────────────────────────────
