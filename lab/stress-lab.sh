@@ -65,7 +65,12 @@ pressure_on() {
                  docker run -d --rm --name "stress-cpu-$i" alpine:3.20 sh -c \
                      "apk add -q --no-cache stress-ng >/dev/null && exec stress-ng --cpu $NPROC --timeout ${DUR}s" >/dev/null
              done ;;
-        mem) runuser -u intruder -- stress-ng --vm 2 --vm-bytes 85% --vm-keep --timeout "${DUR}s" >/dev/null 2>&1 & ;;
+        mem) # hasta casi agotar lo disponible: 4 procesos, cada uno un cuarto del 97 % de MemAvailable, y sin soltarlo
+             local avail per
+             avail=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
+             per=$(( avail * 97 / 100 / 4 ))
+             runuser -u intruder -- stress-ng --vm 4 --vm-bytes "${per}k" --vm-keep --vm-populate --timeout "${DUR}s" \
+                 >/dev/null 2>&1 & ;;
         exec) for i in $(seq 1 "$NPROC"); do
                   runuser -u intruder -- timeout "$DUR" bash -c 'while :; do /bin/true; done' >/dev/null 2>&1 &
               done ;;
@@ -117,6 +122,10 @@ before=$(snapshot before)
 pressure_on
 sleep $(( DUR / 4 ))
 mid=$(snapshot under)
+# en qué gasta Arx bajo esta presión (arx profile, dentro del servicio): solo si la versión lo tiene
+if arx profile --help >/dev/null 2>&1; then
+    arx profile --seconds 120 >/dev/null 2>&1 && arx profile --last > "$OUT/stress/$KIND-profile.txt" 2>&1 &
+fi
 s=$(control_sudoers)
 l=$(control_listener $(( 47900 + $(date +%s) % 90 )))
 log "$KIND: sudoers control ${s}s · listener control ${l}s"
