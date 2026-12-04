@@ -39,19 +39,49 @@ DROPPED_MIN = 500         # snapshots de exec descartados por barrido que cuenta
 CGROUP_SCAN_MAX = 4000    # cgroups que se miran como mucho para atribuir
 PROBE_WINDOW_S = 1.0      # quién consume AHORA: dos lecturas separadas por esto
 REPROBE_S = 60            # dentro de un episodio de pérdidas, cada cuánto se busca un origen nuevo
-SOURCE_MIN_PCT = 10.0     # por debajo de esto (% de un núcleo) nadie es «el origen» de una inundación
+SOURCE_MIN_PCT = 10.0     # (ya no decide: el origen es quien lanza los programas, ver EXEC_FLOOD_*)
+EXEC_FLOOD_RATE = 50.0    # exec por segundo de un mismo origen para tomarlo por la inundación (normal: < 1)
+EXEC_FLOOD_SHARE = 0.5    # y al menos la mitad de todos los exec del momento
+_EXEC_LOSSES = {"netlink_lost", "exec_overflow", "exec_dropped"}
 TOP = 3
 ADMIN_GROUPS = ("sudo", "admin", "wheel")
 _STAT_FILES = {"cpu": "cpu.stat", "io": "io.stat", "memory": "memory.current"}
 _MIN_SHOWN = {"cpu": 1.0, "io": 1.0, "memory": 50.0}  # % de un núcleo, MB/s, MB
 _state: dict = {"prev": None, "hot": 0, "loss_ep": None, "loss_last": None, "sat_ep": None, "sat_last": None,
-                "named": set(), "probed": None}
+                "named": set(), "probed": None, "execs_at": None}
 _sleep = time.sleep
 
 
 def reset() -> None:
     _state.update(prev=None, hot=0, loss_ep=None, loss_last=None, sat_ep=None, sat_last=None, named=set(),
-                  probed=None)
+                  probed=None, execs_at=None)
+
+
+def _exec_counts() -> dict[str, int]:
+    from arx.modules import execfanwatch
+    return execfanwatch.take_exec_counts()
+
+
+def exec_rates(now: float) -> list[tuple[str, float]]:
+    """[(quién, exec/s)] desde la llamada anterior (lo cuenta el hilo de fanotify), de mayor a menor."""
+    counts, at = _exec_counts(), _state["execs_at"]
+    _state["execs_at"] = now
+    if at is None or now <= at:
+        return []
+    return sorted(((u, n / (now - at)) for u, n in counts.items()), key=lambda p: -p[1])
+
+
+def flood_source(rates: list[tuple[str, float]]) -> str | None:
+    """Quién inunda de programas: el que más lanza, si lanza muchos y la mayoría, y se le puede frenar. Por CPU no:
+    en la tercera vuelta del laboratorio se frenaron contenedores que solo calculaban (una transcodificación legítima
+    también lo haría) mientras la tormenta de exec venía de otro sitio."""
+    if not rates:
+        return None
+    total = sum(r for _, r in rates)
+    unit, rate = rates[0]
+    if rate >= EXEC_FLOOD_RATE and rate >= EXEC_FLOOD_SHARE * total and throttleable(unit):
+        return unit
+    return None
 
 
 def psi() -> dict[str, float] | None:
@@ -232,6 +262,7 @@ def check(counters: dict[str, int], now: float | None = None) -> list[dict]:
             if isinstance(value, int) and isinstance(prev.get(key), int) and value > prev[key]:
                 lost[key] = value - prev[key]
     real = {k: v for k, v in lost.items() if k != "exec_dropped" or v >= DROPPED_MIN}
+    rates = exec_rates(now)  # cada barrido, para que la ventana sea la del barrido
     pressure = psi() or {}
     hot = {res: v for res, v in pressure.items() if v >= PSI_LIMITS[res][1]}
     _state["hot"] = _state["hot"] + 1 if hot else 0
@@ -249,7 +280,7 @@ def check(counters: dict[str, int], now: float | None = None) -> list[dict]:
     if real and (starts or now - (_state["probed"] or now) >= REPROBE_S):
         _state["probed"] = now
         cpu = top(("cpu",))["cpu"]
-        source = next((cg for cg, pct in cpu if pct >= SOURCE_MIN_PCT and throttleable(cg)), None)
+        source = flood_source(rates) if _EXEC_LOSSES & set(real) else None
         if starts or (source and source not in _state["named"]):
             _state["named"].add(source)
             what = ", ".join(f"{k} {v}" for k, v in sorted(real.items()))
@@ -257,12 +288,16 @@ def check(counters: dict[str, int], now: float | None = None) -> list[dict]:
             detail = tr("Arx is losing events ({what}): a flood can hide a program among them · using the CPU: {who}",
                         what=what, who=who) if starts else \
                 tr("Arx is still losing events ({what}) · now using the CPU: {who}", what=what, who=who)
+            if rates and rates[0][1] >= 1:
+                detail += " · " + tr("starting the most programs: {who}", who=", ".join(
+                    f"{describe(u)} {r:.0f}/s" for u, r in rates[:TOP] if r >= 1))
             findings.append({
                 "sev": "high", "kind": "sensor_loss", "fp_key": f"sensor_loss|{int(_state['loss_ep'])}|{source or '-'}",
                 "detail": detail,
                 "why": tr("in normal use no sensor loses a single event; a flood that makes them overflow is how Arx "
                           "would be blinded"),
-                "target": {"cgroup": source, "consumers": [cg for cg, _ in cpu], "lost": real}})
+                "target": {"cgroup": source, "consumers": [cg for cg, _ in cpu], "lost": real,
+                           "exec_rates": {u: round(r, 1) for u, r in rates[:TOP]}}})
     if _episode("sat", _state["hot"] >= SUSTAIN_SWEEPS, now):
         what = ", ".join(f"{res} {v:.0f} %" for res, v in sorted(hot.items()))
         rows = top(sorted(hot))

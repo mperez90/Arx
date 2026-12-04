@@ -41,7 +41,10 @@ class CheckTests(unittest.TestCase):
             rows = {"cpu": self.cpu, "io": [("system.slice/docker-" + "c" * 64 + ".scope", 210.0)],
                     "memory": [(INTRUDER, 14500.0)]}
             return {k: rows[k] for k in kinds}
+        self.execs = {}  # exec por segundo de cada origen (lo cuenta el hilo de fanotify)
+        self.t = 0
         for name, value in (("psi", lambda: dict(self.psi)), ("measure", measure),
+                            ("_exec_counts", lambda: {u: int(r * 30) for u, r in self.execs.items()}),
                             ("describe", lambda cg: cg.rsplit("/", 1)[-1]), ("is_admin", lambda uid: uid < 1000)):
             p = mock.patch.object(pressure, name, value)
             p.start()
@@ -60,10 +63,12 @@ class CheckTests(unittest.TestCase):
 
     def test_lost_events_are_high_once_per_episode_and_name_the_users_whole_slice(self):
         self.sweep(0)
+        self.execs = {INTRUDER: 3000.0, "system.slice/cron.service": 2.0}
         f = self.sweep(30, netlink_lost=7, exec_dropped=5000)
         self.assertEqual([(x["kind"], x["sev"]) for x in f], [("sensor_loss", "high")])
         self.assertIn("netlink_lost 7", f[0]["detail"])
         self.assertIn("user-1001.slice 295.0 %", f[0]["detail"])
+        self.assertIn("starting the most programs: user-1001.slice 3000/s", f[0]["detail"])
         self.assertEqual(f[0]["target"]["cgroup"], INTRUDER)  # el usuario entero, no Arx
         self.assertEqual(self.sweep(60, netlink_lost=3), [])  # el mismo episodio
         self.assertEqual(self.sweep(400), [])  # calma...
@@ -72,11 +77,11 @@ class CheckTests(unittest.TestCase):
         self.assertNotEqual(g[0]["fp_key"], f[0]["fp_key"])
 
     def test_a_source_that_appears_later_in_the_episode_gets_its_own_alert(self):
-        self.cpu = [("system.slice/nginx.service", 80.0)]  # al principio solo hay un servicio: nadie a quien frenar
+        self.execs = {"system.slice/nginx.service": 900.0}  # al principio, un servicio: nadie a quien frenar
         self.sweep(0)
         f = self.sweep(30, netlink_lost=2)
         self.assertIsNone(f[0]["target"]["cgroup"])
-        self.cpu = [(INTRUDER, 300.0)]
+        self.execs = {INTRUDER: 3000.0, "system.slice/nginx.service": 900.0}
         self.assertEqual(self.sweep(60, netlink_lost=2), [])  # aún no toca volver a medir
         g = self.sweep(30 + pressure.REPROBE_S, netlink_lost=2)
         self.assertEqual(len(g), 1)
@@ -84,10 +89,33 @@ class CheckTests(unittest.TestCase):
         self.assertIn("still losing events", g[0]["detail"])
         self.assertEqual(self.sweep(30 + 2 * pressure.REPROBE_S, netlink_lost=2), [])  # ya nombrado
 
-    def test_a_light_consumer_is_not_the_source(self):
-        self.cpu = [(INTRUDER, pressure.SOURCE_MIN_PCT - 1)]
+    def test_who_burns_cpu_without_starting_programs_is_never_the_source(self):
+        """Tercera vuelta del laboratorio: con la tormenta ya frenada, se frenaron contenedores que solo calculaban."""
+        box = "system.slice/docker-" + "d" * 64 + ".scope"
+        self.cpu = [(box, 390.0), (INTRUDER, 19.0)]
+        self.execs = {INTRUDER: 400.0, box: 0.5}
+        self.sweep(0)
+        self.assertEqual(self.sweep(30, netlink_lost=1)[0]["target"]["cgroup"], INTRUDER)
+        pressure.reset()
+        self.execs = {box: 0.5, "system.slice/cron.service": 0.2}
         self.sweep(0)
         self.assertIsNone(self.sweep(30, netlink_lost=1)[0]["target"]["cgroup"])
+
+    def test_a_few_programs_or_no_majority_is_no_flood(self):
+        self.execs = {INTRUDER: pressure.EXEC_FLOOD_RATE - 1}
+        self.sweep(0)
+        self.assertIsNone(self.sweep(30, netlink_lost=1)[0]["target"]["cgroup"])
+        pressure.reset()
+        self.execs = {INTRUDER: 400.0, "user.slice/user-1003.slice": 300.0, "user.slice/user-1004.slice": 300.0}
+        self.sweep(0)
+        self.assertIsNone(self.sweep(30, netlink_lost=1)[0]["target"]["cgroup"])
+
+    def test_a_file_watch_overflow_names_no_one_to_slow_down(self):
+        self.execs = {INTRUDER: 3000.0}
+        self.sweep(0)
+        f = self.sweep(30, file_overflow=1)
+        self.assertEqual(f[0]["kind"], "sensor_loss")
+        self.assertIsNone(f[0]["target"]["cgroup"])
 
     def test_a_few_dropped_exec_snapshots_are_not_a_loss(self):
         self.sweep(0)
@@ -370,6 +398,90 @@ class FanotifyStormTests(unittest.TestCase):
                 execfanwatch._prune_locked()
         self.assertEqual(len(execfanwatch._snapshots), 0)
         self.assertEqual(execfanwatch._by_pid, {})
+
+
+class NetlinkReaderTests(unittest.TestCase):
+    """El lector de netlink no duerme: dormir 30 ms por cada exec breve que no es de un servicio lo dejaba en unos
+    30 exec/s y netlink desbordaba (perfil de la segunda vuelta: el hilo, 99 % del tiempo en esa espera)."""
+
+    def setUp(self):
+        execfanwatch._snapshots.clear()
+        execfanwatch._by_pid.clear()
+        execfanwatch._rejected.clear()
+        for undo in (execfanwatch._snapshots.clear, execfanwatch._by_pid.clear, execfanwatch._rejected.clear):
+            self.addCleanup(undo)
+        for target, name, value in ((execwatch, "describe", lambda pid, root="": None),
+                                    (execwatch.time, "sleep", mock.Mock(side_effect=AssertionError("dormir")))):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_finished_exec_without_its_notice_is_left_pending_not_slept_on(self):
+        self.assertIs(execwatch.handle_pid(4242, "", lambda: False, 1, wait=False), execwatch.PENDING)
+
+    def test_one_that_fanotify_already_read_and_is_not_a_service_is_dropped_at_once(self):
+        execfanwatch._rejected[4242] = None
+        self.assertIsNone(execwatch.handle_pid(4242, "", lambda: False, 1, wait=False))
+        self.assertNotIn(4242, execfanwatch._rejected)  # se consume
+
+    def test_a_late_notice_still_becomes_forensic_evidence_and_the_rest_expire(self):
+        import collections
+        pending = collections.deque([(4242, 100.0), (4343, 100.0)])
+        execfanwatch._store({"pid": 4242, "start": 7, "exe": "/tmp/.x/beacon", "unit": "system.slice/web.service",
+                             "ppid": 1, "uid": 33, "parent_uid": 33, "parent_exe": "/usr/sbin/nginx",
+                             "_captured_ns": 1, "_root": ""})
+        before = len(execwatch._events)
+        execwatch.retry_pending(pending, "", lambda: True, now=100.01)
+        self.assertEqual([p for p, _ in pending], [4343])  # el otro sigue esperando, aún en plazo
+        ev = execwatch._events[-1]
+        self.assertEqual((ev["exe"], ev["partial"], ev["gone"]), ("/tmp/.x/beacon", True, True))
+        self.assertEqual(len(execwatch._events), before + 1)
+        execwatch._events.pop()
+        execwatch.retry_pending(pending, "", lambda: True, now=100.0 + execwatch.ASYNC_WAIT_STEPS * execwatch.ASYNC_WAIT_S)
+        self.assertEqual(len(pending), 0)  # fuera de plazo: perdido, como antes
+
+    def test_the_reader_keeps_reading_and_retries_when_the_socket_is_quiet(self):
+        import struct
+
+        class Stop(BaseException):
+            pass
+
+        def msg(what, tgid):
+            body = struct.pack("=IIIIHH", 1, 1, 0, 0, 24, 0) + struct.pack("=IIQ", what, 0, 5) + \
+                struct.pack("=II", tgid, tgid)
+            return struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
+        timeouts, retries = [], []
+
+        class Sock:
+            calls = 0
+
+            def settimeout(self, t):
+                timeouts.append(t)
+
+            def recv(self, n):
+                Sock.calls += 1
+                if Sock.calls == 1:
+                    return msg(2, 4242) + msg(2, 4343)  # dos exec que ya terminaron, sin aviso aún
+                if Sock.calls == 2:
+                    raise TimeoutError
+                raise Stop
+        execfanwatch._rejected[4343] = None  # el segundo, fanotify ya lo leyó: no es de un servicio
+        with mock.patch.object(execwatch, "retry_pending", lambda pending, root, enforce: retries.append(
+                [p for p, _ in pending])), mock.patch.object(execwatch, "_observe", lambda what, pid: None):
+            with self.assertRaises(Stop):
+                execwatch._listen(Sock(), "", lambda: False)
+        self.assertEqual(timeouts[:2], [None, execwatch.ASYNC_WAIT_S])  # bloqueante solo sin pendientes
+        self.assertEqual(retries[0], [4242])
+
+    def test_fanotify_counts_who_starts_programs_and_marks_what_is_not_a_service(self):
+        execfanwatch.take_exec_counts()
+        with mock.patch.object(execfanwatch, "_read", lambda path, limit=4096: "0::/" + SESSION + "\n"):
+            for pid in (1, 2, 3):
+                self.assertIsNone(execfanwatch._snapshot(5, pid, ""))
+        self.assertEqual(execfanwatch.take_exec_counts(), {INTRUDER: 3})
+        self.assertEqual(execfanwatch.take_exec_counts(), {})
+        self.assertTrue(execfanwatch.rejected(2))
+        self.assertFalse(execfanwatch.rejected(2))
 
 
 if __name__ == "__main__":

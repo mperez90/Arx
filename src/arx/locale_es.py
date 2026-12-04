@@ -2631,6 +2631,7 @@ ES = {
     'host saturated ({what} of the time stalled, last minute)':
         'servidor saturado ({what} del tiempo en espera, último minuto)',
     'using the CPU: {who}': 'usando la CPU: {who}',
+    'starting the most programs: {who}': 'lanzando más programas: {who}',
     'using the disk: {who}': 'usando el disco: {who}',
     'using the memory: {who}': 'usando la memoria: {who}',
     'a backup or a transcode also saturate; an attacker exhausting the host too: who it is decides':
