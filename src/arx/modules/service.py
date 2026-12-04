@@ -9,7 +9,9 @@ modo OBSERVAR; las acciones Tier 1 automáticas exigen `--enforce` explícito.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -70,16 +72,22 @@ ExecStopPost=-{exec_start} service stopped
 TimeoutStopSec=90
 Restart=always
 RestartSec=10
-# Arx never takes the host down: capped and at low priority. MemoryMax already keeps it from starving the
-# host; a positive OOMScoreAdjust would make it the first victim of memory pressure an attacker induces.
+# Arx never takes the host down: it is capped (half a core, 512 MiB, 256 tasks). Inside that cap it is not
+# starved either: an attacker who saturates the host must not blind it (saturation lab, 0.0.9.1). More CPU and
+# I/O weight than an ordinary service, a small memory reserve, and among the last the OOM killer picks: its own
+# leak still hits MemoryMax inside its cgroup, never the host.
+MemoryMin=64M
+MemoryLow=128M
 MemoryHigh=384M
 MemoryMax=512M
 CPUQuota=50%
+CPUWeight=1000
+IOWeight=1000
 TasksMax=256
-Nice=5
 IOSchedulingClass=best-effort
-IOSchedulingPriority=7
-OOMScoreAdjust=0
+IOSchedulingPriority=2
+OOMScoreAdjust=-900
+ManagedOOMPreference=avoid
 # Runs as root: it contains threats (firewall, signals, system files).
 # Hardened without blocking its job. No ProtectHome: authorizing from the chat happens inside this
 # service, and restoring an authorized_keys or removing a dropper from /home would fail.
@@ -356,6 +364,7 @@ def refresh_maintenance() -> int:
     Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
     sealed[MAINTENANCE_SLICE_PATH] = _sha(MAINTENANCE_SLICE_PATH)
+    _refresh_own_units(sealed)
     config.write_json(config.state_dir() / "self.json", sealed)
     try:
         subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
@@ -363,6 +372,41 @@ def refresh_maintenance() -> int:
         # Un refresco opcional no puede retener dpkg para siempre si D-Bus/systemd no responde.
         return 1
     return 0
+
+
+_EXEC_RE = re.compile(r"^ExecStart=(\S+) guard( --enforce)?$", re.M)
+
+
+def _refresh_own_units(sealed: dict) -> list[str]:
+    """Una actualización trae unidades nuevas (0.0.9.1: Arx blindado dentro de su techo ante la saturación), pero
+    `service install` solo corre la primera vez. Se reescribe cada unidad de Arx que siga EXACTAMENTE como Arx la
+    selló, con su misma ruta y su mismo modo (--enforce); la que alguien tocó no se toca, y se dice."""
+    try:
+        current = Path(UNIT_PATH).read_text()
+    except OSError:
+        return []
+    m = _EXEC_RE.search(current)
+    if not m:
+        print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
+                 path=UNIT_PATH))
+        return []
+    exec_start, enforce = m.group(1), bool(m.group(2))
+    wanted = {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
+              DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(),
+              REVIVE_TIMER_PATH: revive_timer_text()}
+    done = []
+    for path, text in wanted.items():
+        now = _sha(path)
+        if now is None or now == hashlib.sha256(text.encode()).hexdigest():
+            continue  # no está, o ya es la de esta versión
+        if sealed.get(path) != now:  # alguien la cambió después del sellado: es suya
+            print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
+                     path=path))
+            continue
+        Path(path).write_text(text)
+        sealed[path] = _sha(path)
+        done.append(path)
+    return done
 
 
 # ── autoprotección (DoD-6): parar o tocar a Arx se avisa fuera del host ───────

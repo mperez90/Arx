@@ -2621,6 +2621,8 @@ ES = {
     'a packaged program started by its service ({unit})':
         'un programa de un paquete arrancado por su servicio ({unit})',
     'it closed before it could be checked': 'cerró antes de poder comprobarlo',
+    '  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)':
+        '  ⚠ {path} no está como Arx la escribió: no se actualiza (ejecuta  arx service install  para reescribirla)',
     'Arx was restarted by systemd (systemctl restart, e.g. needrestart after an update): it is coming back':
         'systemd reinició Arx (systemctl restart, por ejemplo needrestart tras una actualización): vuelve enseguida',
     "where the running guard spends its CPU (measured inside the service, without restarting it)":

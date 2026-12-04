@@ -6152,13 +6152,22 @@ class SelfProtectionTests(unittest.TestCase):
         with mock.patch.object(self.s.maintenance, "run", lambda *a, **k: R()):
             return self.s.self_check(dropin_dirs=dropins)
 
+    def test_capped_but_not_starved_under_saturation(self):
+        """Laboratorio de saturación: dentro de su techo, Arx no puede quedar a merced de quien satura el host."""
+        unit = self.s.unit_text("/usr/bin/arx")
+        for line in ("CPUQuota=50%", "MemoryMax=512M", "TasksMax=256",            # el techo sigue
+                     "CPUWeight=1000", "IOWeight=1000", "MemoryMin=64M", "MemoryLow=128M",
+                     "OOMScoreAdjust=-900", "ManagedOOMPreference=avoid"):
+            self.assertIn(line, unit)
+        self.assertNotIn("Nice=5", unit)  # la prioridad baja dejaba a Arx detrás de cualquiera
+
     def test_stopping_arx_runs_a_report(self):
         self.assertIn("ExecStopPost=-/usr/bin/arx service stopped", self.s.unit_text("/usr/bin/arx"))
 
     def test_on_failure_reports_the_real_restart_state_and_keeps_the_revive_policy(self):
         """B61: OnFailure también corre con auto-restart; no equivale a StartLimit agotado."""
         unit = self.s.unit_text("/usr/bin/arx")
-        self.assertIn("OOMScoreAdjust=0", unit)
+        self.assertIn("OOMScoreAdjust=-900", unit)
         self.assertIn("OnFailure=arx-down.service", unit)
         self.assertIn("TimeoutStopSec=90", unit)
         down_unit = self.s.down_unit_text("/usr/bin/arx")
@@ -6283,6 +6292,32 @@ class SelfProtectionTests(unittest.TestCase):
         sealed = self.s.config.read_json(path)
         self.assertEqual(sealed[self.s.AUTO_TIMER_PATH], "sealed-by-learn-auto")  # su huella de entonces, no otra
         self.assertEqual(sealed[self.unit], self.s._sha(self.unit))  # lo que acaba de escribir, resellado
+
+    def test_an_upgrade_rewrites_the_units_arx_sealed_and_keeps_their_mode(self):
+        """0.0.9.1: `service install` solo corre la primera vez; el blindaje ante la saturación llega por la actualización."""
+        old = self.s.unit_text("/usr/bin/arx", enforce=True).replace("CPUWeight=1000\n", "").replace(
+            "OOMScoreAdjust=-900", "OOMScoreAdjust=0")
+        open(self.unit, "w").write(old)
+        self.s._seal_units()  # así la dejó la versión anterior
+        with mock.patch.object(self.s, "_systemd_available", lambda: True), \
+                mock.patch.object(self.s, "_is_root", lambda: True), \
+                mock.patch.object(self.s.subprocess, "run"):
+            self.assertEqual(self.s.refresh_maintenance(), 0)
+        now = open(self.unit).read()
+        self.assertIn("OOMScoreAdjust=-900", now)
+        self.assertIn("guard --enforce", now)  # su mismo modo
+        sealed = self.s.config.read_json(self.s.config.state_dir() / "self.json")
+        self.assertEqual(sealed[self.unit], self.s._sha(self.unit))  # resellada: no se acusa a sí misma
+        self.assertEqual(self._check(), [])
+
+    def test_an_upgrade_never_rewrites_a_unit_someone_changed(self):
+        text = open(self.unit).read() + "# local change\n"
+        open(self.unit, "w").write(text)  # después del sellado: no es de Arx
+        with mock.patch.object(self.s, "_systemd_available", lambda: True), \
+                mock.patch.object(self.s, "_is_root", lambda: True), \
+                mock.patch.object(self.s.subprocess, "run"), mock.patch("sys.stdout"):
+            self.s.refresh_maintenance()
+        self.assertEqual(open(self.unit).read(), text)
 
     def test_a_stuck_daemon_reload_does_not_hang_a_package_upgrade(self):
         with mock.patch.object(self.s, "_systemd_available", lambda: True), \
