@@ -87,7 +87,16 @@ class Fixture(unittest.TestCase):
 
     def layer(self, cfg=None, threaded=True):
         layer = self.g.SlowLayer({**self.CFG, **(cfg or {})}, self.base, enforce=True, threaded=threaded)
-        self.addCleanup(self.release.set)
+
+        def stop():
+            # El hilo del modelo termina AQUÍ, con los sustitutos de esta prueba aún puestos: si siguiera vivo, en la
+            # prueba siguiente llamaría a su `_assess_with_engine` (se busca en el módulo al llamar) y le apuntaría
+            # sus lotes (CI de 3.13, 47412928224: «asked» con los lotes 1 y 2 de otra prueba).
+            layer._stop_worker()
+            if layer._thread is not None:
+                layer._thread.join(5)
+        self.addCleanup(stop)
+        self.addCleanup(self.release.set)   # antes que stop (LIFO): suelta al motor lento para que el hilo acabe
         return layer
 
     def pump(self, layer, until, timeout=5.0):
