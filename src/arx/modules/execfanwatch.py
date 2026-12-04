@@ -65,6 +65,10 @@ _snapshots: collections.OrderedDict = collections.OrderedDict()  # secuencia →
 _by_pid: dict[int, list[int]] = {}  # pid → sus secuencias: reclamar no recorre los MAX_SNAPSHOTS (tormenta de exec)
 _sequence = 0
 _service_re = None
+REJECTED_MAX = 4096
+_rejected: collections.OrderedDict = collections.OrderedDict()  # pid de execs leídos y que no son de un servicio
+UNITS_MAX = 1024
+_exec_units: dict[str, int] = {}  # cuántos exec lanzó cada usuario, contenedor o unidad desde la última lectura
 
 
 def parse(data: bytes) -> list[tuple[int, int, int]]:
@@ -155,8 +159,14 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
         if not cg.startswith(root + "/"):
             return None
         cg = cg[len(root) + 1:]
+    if cg:
+        _count_unit(cg)
     match = _service_match(cg)
     if not match:
+        if cg:  # leído y no es de un servicio: netlink no tiene que esperar un aviso que nunca se guardará
+            _rejected[pid] = None
+            if len(_rejected) > REJECTED_MAX:
+                _rejected.popitem(last=False)
         return None
     st = _stat(pid)
     if not st:
@@ -193,6 +203,31 @@ def _is_later(ev: dict, start, captured: int) -> bool:
     nuevo (un re-exec de verdad trae antes el aviso de su propio binario). Tomarlo por uno dejaba el exec sin contener:
     xz-lab, 0.0.9.1 (la orden de una puerta trasera en sshd, viva, salía como «ya terminó» y no se congelaba)."""
     return ev.get("start") == start and ev.get("_captured_ns", 0) > captured and not is_loader(ev.get("exe"))
+
+
+def _count_unit(cg: str) -> None:
+    """Quién lanza los programas: el slice entero de un usuario, o la unidad de primer nivel (pressure.unit_of)."""
+    parts = cg.split("/", 3)
+    unit = "/".join(parts[:2])
+    _exec_units[unit] = _exec_units.get(unit, 0) + 1
+    if len(_exec_units) > UNITS_MAX:
+        _exec_units.clear()
+
+
+def take_exec_counts() -> dict[str, int]:
+    """Lo contado desde la llamada anterior, y se empieza de cero."""
+    global _exec_units
+    counts, _exec_units = _exec_units, {}
+    return counts
+
+
+def rejected(pid: int) -> bool:
+    """¿El hilo de fanotify ya leyó este exec y no era de un servicio? Se consume al preguntar."""
+    try:
+        del _rejected[pid]
+        return True
+    except KeyError:
+        return False
 
 
 def _drop_locked(key: int) -> dict | None:

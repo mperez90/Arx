@@ -40,6 +40,8 @@ MAX_EVENTS = 4000
 # para no ver nada). Un cambio de lo leído se ve al instante por el sello de cada fichero y directorio (`_changed`).
 ALLOW_REFRESH_S = 900
 ASYNC_WAIT_STEPS, ASYNC_WAIT_S = 6, 0.005  # hasta 30 ms por el aviso de un proceso que ya terminó
+PENDING_MAX = 1024  # procesos ya terminados esperando su aviso de fanotify, sin bloquear al lector
+PENDING = object()  # handle_pid(wait=False): aún no hay nada; el lector lo reintenta sin dormir
 SSHD_PIECES = {"sshd", "sshd-session", "sshd-auth"}
 # sshd como servicio, o una instancia por conexión (socket con Accept=yes: Debian 13, por ejemplo)
 SSH_UNIT_RE = re.compile(r"^(?:.+/)?system\.slice/(?:system-sshd?\.slice/sshd?@[^/]+|sshd?)\.service$")
@@ -198,22 +200,29 @@ def _stat(pid: int) -> tuple[int, int] | None:
 
 
 def _owner(pid: int) -> str:
+    try:
+        return _user_name(os.stat(f"/proc/{pid}").st_uid)
+    except OSError:
+        return ""
+
+
+def _user_name(uid: int) -> str:
     import pwd
     try:
-        return pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
-    except (OSError, KeyError):
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OverflowError):
         return ""
 
 
 def describe(pid: int, root: str = "") -> dict | None:
-    """Lo que hace falta para decidir, leído al instante: el proceso puede durar milisegundos. Su usuario,
-    lo primero: un comando de claves breve ya habría terminado al final y saldría sin usuario."""
-    user = _owner(pid)
+    """Lo que hace falta para decidir, leído al instante: el proceso puede durar milisegundos. Su usuario (el uid),
+    lo primero: un comando de claves breve ya habría terminado al final y saldría sin usuario. Después el cgroup:
+    lo que no es de un servicio se descarta sin buscar el nombre del usuario (en una tormenta de exec de una sesión
+    o un contenedor, cada búsqueda en la base de usuarios se pagaba por exec)."""
     try:
+        uid = os.stat(f"/proc/{pid}").st_uid
         exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
-        return None
-    if not user:
         return None
     cg = next((ln[3:].strip().strip("/") for ln in _read(f"/proc/{pid}/cgroup").splitlines()
                if ln.startswith("0::")), "")
@@ -222,8 +231,11 @@ def describe(pid: int, root: str = "") -> dict | None:
             return None
         cg = cg[len(root) + 1:]
     m = _SERVICE_RE.match(cg)
+    if not m:
+        return None
+    user = _user_name(uid)
     st = _stat(pid)
-    if not m or not st:
+    if not user or not st:
         return None
     ppid, start = st
     try:
@@ -747,7 +759,12 @@ def _complete_partial(ev: dict) -> dict:
     return ev
 
 
-def handle_pid(pid: int, root: str, enforce, ts: int | None = None) -> dict | None:
+def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool = True, late: bool = False):
+    """El evento de un exec confirmado por netlink, o None. `wait=False` (el lector): si el proceso ya terminó y su
+    aviso de fanotify aún no está, devuelve PENDING en vez de dormir; el lector lo reintenta con `late=True` (solo el
+    aviso: /proc ya no dirá nada). Dormir aquí 30 ms por cada exec breve de una sesión o un contenedor (que no son de
+    un servicio: su aviso nunca llega) dejaba al lector en unos 30 exec/s y netlink desbordaba (laboratorio de
+    saturación, 0.0.9.1: el hilo pasaba el 99 % del tiempo en esa espera)."""
     from arx.modules import execfanwatch
     # Fanotify fija la identidad de ESTE exec. Netlink puede llegar tras uno o varios re-execs: leer
     # primero `/proc` reetiquetaba el evento anterior con el programa final, aunque (pid,start) no cambie.
@@ -756,7 +773,10 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None) -> dict | No
     lag = execfanwatch.asynchronous()
     frontier = None if lag else ts
     snapshot, later = execfanwatch.claim(pid, root, frontier)
-    live = describe(pid, root)
+    live = None if late else describe(pid, root)
+    if lag and not snapshot and live is None and (late or not wait):
+        # lo que el hilo de fanotify ya leyó y no es de un servicio no tendrá aviso: no se espera
+        return None if execfanwatch.rejected(pid) else PENDING
     if lag and not snapshot and (not live or live.get("gone")):
         for _ in range(ASYNC_WAIT_STEPS):  # acotado: solo para lo que ya terminó
             time.sleep(ASYNC_WAIT_S)
@@ -816,10 +836,29 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None) -> dict | No
     return ev
 
 
+def retry_pending(pending: collections.deque, root: str, enforce, now: float | None = None) -> None:
+    """Los exec ya terminados cuyo aviso de fanotify aún no estaba: se reclama otra vez, sin dormir, hasta
+    ASYNC_WAIT_STEPS * ASYNC_WAIT_S desde que netlink los confirmó; después se dan por perdidos (como antes)."""
+    now = time.monotonic() if now is None else now
+    for _ in range(len(pending)):
+        pid, since = pending.popleft()
+        try:
+            if handle_pid(pid, root, enforce, None, wait=False, late=True) is PENDING \
+                    and now - since < ASYNC_WAIT_STEPS * ASYNC_WAIT_S:
+                pending.append((pid, since))
+        except Exception:
+            continue
+
+
 def _listen(sock: socket.socket, root: str, enforce) -> None:
+    pending: collections.deque = collections.deque(maxlen=PENDING_MAX)
+    retried = 0.0
     while True:
         try:
+            sock.settimeout(ASYNC_WAIT_S if pending else None)
             data = sock.recv(1 << 16)
+        except TimeoutError:
+            data = b""
         except OSError:  # ENOBUFS: el kernel tiró eventos; se cuenta y se sigue
             _state["lost"] += 1
             procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
@@ -829,9 +868,13 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
             if what != PROC_EVENT_EXEC:
                 continue
             try:
-                handle_pid(pid, root, enforce, ts)
+                if handle_pid(pid, root, enforce, ts, wait=False) is PENDING:
+                    pending.append((pid, time.monotonic()))
             except Exception:
                 continue
+        if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
+            retry_pending(pending, root, enforce)
+            retried = time.monotonic()
 
 
 def start(enforce) -> str:

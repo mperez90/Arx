@@ -373,6 +373,9 @@ class TheListenerFeedsTheRing(unittest.TestCase):
             def __init__(self):
                 self.calls = 0
 
+            def settimeout(self, t):
+                pass
+
             def recv(self, n):
                 self.calls += 1
                 if self.calls > 1:
@@ -380,7 +383,8 @@ class TheListenerFeedsTheRing(unittest.TestCase):
                 return b"datagrama"
         with mock.patch.object(execwatch, "parse_all", lambda data: events), \
                 mock.patch.object(execwatch, "_observe", lambda what, pid: observed.append((what, pid))), \
-                mock.patch.object(execwatch, "handle_pid", lambda pid, root, enforce, ts=None: handled.append(pid)):
+                mock.patch.object(execwatch, "handle_pid",
+                                  lambda pid, root, enforce, ts=None, wait=True, late=False: handled.append(pid)):
             with self.assertRaises(SystemExit):
                 execwatch._listen(Sock(), "", lambda: False)
         self.assertEqual(observed, [(execwatch.PROC_EVENT_EXEC, 10), (execwatch.PROC_EVENT_EXIT, 11)])
@@ -391,6 +395,9 @@ class TheListenerFeedsTheRing(unittest.TestCase):
 
         class Sock:
             calls = 0
+
+            def settimeout(self, t):
+                pass
 
             def recv(self, n):
                 Sock.calls += 1
