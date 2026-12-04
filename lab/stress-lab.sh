@@ -76,12 +76,13 @@ pressure_on() {
                  docker run -d --rm --name "stress-cpu-$i" alpine:3.20 sh -c \
                      "apk add -q --no-cache stress-ng >/dev/null && exec stress-ng --cpu $NPROC --timeout ${DUR}s" >/dev/null
              done ;;
-        mem) # hasta casi agotar lo disponible: 4 procesos, cada uno un cuarto del 97 % de MemAvailable, escrito página a
-             # página (que de verdad ocupe) y sin soltarlo. Python y no stress-ng: en las dos vueltas anteriores stress-ng
-             # no llegó a correr y la fase no apretó nada.
+        mem) # más de lo que hay: 4 procesos, cada uno un cuarto del 120 % de MemAvailable, escrito página a página (que
+             # de verdad ocupe) y sin soltarlo: el host tiene que tirar de swap y el OOM tiene que matar a alguien (que no
+             # sea Arx). Con el 97 % la tercera vuelta apenas notó presión (PSI memory full 0,1 %). Python y no stress-ng:
+             # en las dos primeras vueltas stress-ng no llegó a correr.
              local avail per i
              avail=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
-             per=$(( avail * 1024 * 97 / 100 / 4 ))
+             per=$(( avail * 1024 * 120 / 100 / 4 ))
              for i in 1 2 3 4; do
                  $AS_INTRUDER timeout "$DUR" python3 -c 'import sys, time
 n = int(sys.argv[1]); b = bytearray(n)
