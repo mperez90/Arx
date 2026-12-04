@@ -108,6 +108,10 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                         tr("a program its service never started: the service keeps running")),
     "self_tamper": (0, tr("log and alert outside the host"), True,
                     tr("someone changed Arx itself: it may be an attempt to blind it")),
+    "sensor_loss": (1, tr("limit the CPU of the flood's source (reversible, expires by itself); never a system "
+                          "service"), True,
+                    tr("a flood that makes Arx lose events blinds it: slowing its source lets it see again")),
+    "saturation": (0, tr("log and alert"), True, tr("saturation alone can be legitimate: who causes it decides")),
     "audit_blind": (0, tr("log and alert: Arx's audit rules are put back by itself"), True,
                     tr("without them Arx loses authorship, canaries and denied reads")),
     "injected_library": (1, tr("confine the service: no outbound network, it keeps running (until you decide)"), True,
@@ -462,8 +466,16 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
 _LEGACY_REVERT = re.compile(r"^ufw delete deny (\d{1,5})/(tcp|udp)$")
 
 
+_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9@_.:\\-]{1,200}\.(?:scope|service|slice)$")
+THROTTLE_QUOTA = "20%"   # lo que le queda al origen de una inundación: lento, pero sigue funcionando
+THROTTLE_TTL_MIN = 30
+
+
 def _revert_argv(revert) -> list[str] | None:
     """Comando de reversión validado. Solo formas conocidas: nunca se ejecuta texto libre."""
+    if isinstance(revert, dict) and revert.get("tool") == "cpuquota":
+        unit = str(revert.get("unit") or "")
+        return ["systemctl", "set-property", "--runtime", unit, "CPUQuota="] if _UNIT_NAME_RE.match(unit) else None
     if isinstance(revert, dict) and revert.get("tool") == "ufw":
         port, proto = revert.get("port"), revert.get("proto")
         if isinstance(port, int) and 0 < port < 65536 and proto in ("tcp", "udp"):
@@ -3011,6 +3023,35 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
     return " · ".join(parts) + tr(" · it does not expire, you decide"), revert
 
 
+def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
+    """Laboratorio de saturación: una tormenta de exec de un usuario sin privilegios hacía perder eventos a Arx. Al
+    origen (una sesión, un contenedor, un ámbito transitorio; nunca un servicio del sistema) se le deja THROTTLE_QUOTA
+    de CPU con systemd (--runtime: no sobrevive a un reinicio) durante THROTTLE_TTL_MIN; Arx vuelve a ver."""
+    from arx.modules import pressure
+    if not cgroup:
+        return tr("no source of the flood could be identified: observed only"), None
+    if not pressure.throttleable(cgroup):
+        return tr("the flood comes from a system service ({unit}): never slowed down automatically, review it",
+                  unit=cgroup.rsplit("/", 1)[-1]), None
+    unit = cgroup.rsplit("/", 1)[-1]
+    if not _UNIT_NAME_RE.match(unit):
+        return tr("the source of the flood is not a unit Arx can limit: observed only"), None
+    try:
+        with open(f"/sys/fs/cgroup/{cgroup}/cpu.max") as f:
+            if not f.read().startswith("max"):  # ya tenía un límite propio (un contenedor con --cpus): no se pisa
+                return tr("{unit} already has its own CPU limit: not touched", unit=unit), None
+    except OSError:
+        pass  # sin controlador de CPU aún en ese subárbol: systemd lo activa
+    r = subprocess.run(["systemctl", "set-property", "--runtime", unit, f"CPUQuota={THROTTLE_QUOTA}"],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        return tr("could not limit {unit} ({v})", unit=unit, v=r.stderr.strip()[:60]), None
+    revert = {"tool": "cpuquota", "unit": unit, "cgroup": cgroup}
+    register_block(finding, revert, ttl_min=THROTTLE_TTL_MIN)
+    return tr("{unit} limited to {q} of one core for {m} min (reversible: arx unblock)", unit=unit, q=THROTTLE_QUOTA,
+              m=THROTTLE_TTL_MIN), revert
+
+
 def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | None]:
     """Ejecuta una remediación Tier 1 reversible SOLO en Linux+root.
 
@@ -3059,6 +3100,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return tr("no ufw or nftables: no safe block executor on this host"), None
     if kind in ("untrusted_update", "injected_library", "sensitive_read"):
         return _confine_unit(str(target.get("unit") or ""), str(target.get("cgroup") or ""), finding)
+    if kind == "sensor_loss":
+        return _throttle(str(target.get("cgroup") or ""), finding)
     if kind == "unexpected_exec":
         return _contain_process(target, finding)
     if kind in ("executables", "processes"):

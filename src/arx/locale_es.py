@@ -2621,6 +2621,32 @@ ES = {
     'a packaged program started by its service ({unit})':
         'un programa de un paquete arrancado por su servicio ({unit})',
     'it closed before it could be checked': 'cerró antes de poder comprobarlo',
+    'user {user} ({unit})': 'usuario {user} ({unit})',
+    'Arx is losing events ({what}): a flood can hide a program among them · using the CPU: {who}':
+        'Arx está perdiendo eventos ({what}): una inundación puede esconder un programa entre ellos · usando la CPU: {who}',
+    'in normal use no sensor loses a single event; a flood that makes them overflow is how Arx would be blinded':
+        'en uso normal ningún sensor pierde un solo evento; una inundación que los desborde es como se dejaría ciego a Arx',
+    'host saturated ({what} of the time stalled, last minute) · using the CPU: {who}':
+        'servidor saturado ({what} del tiempo en espera, último minuto) · usando la CPU: {who}',
+    'a backup or a transcode also saturate; an attacker exhausting the host too: who it is decides':
+        'una copia de seguridad o una transcodificación también saturan; un atacante que agota el servidor, también: '
+        'decide quién es',
+    "limit the CPU of the flood's source (reversible, expires by itself); never a system service":
+        'limitar la CPU del origen de la inundación (reversible, caduca sola); nunca un servicio del sistema',
+    'a flood that makes Arx lose events blinds it: slowing its source lets it see again':
+        'una inundación que hace perder eventos a Arx lo deja ciego: frenar su origen le devuelve la vista',
+    'saturation alone can be legitimate: who causes it decides':
+        'la saturación sola puede ser legítima: decide quién la causa',
+    'no source of the flood could be identified: observed only':
+        'no se pudo identificar el origen de la inundación: solo se observa',
+    'the flood comes from a system service ({unit}): never slowed down automatically, review it':
+        'la inundación viene de un servicio del sistema ({unit}): nunca se frena solo, revísalo',
+    'the source of the flood is not a unit Arx can limit: observed only':
+        'el origen de la inundación no es una unidad que Arx pueda limitar: solo se observa',
+    '{unit} already has its own CPU limit: not touched': '{unit} ya tiene su propio límite de CPU: no se toca',
+    'could not limit {unit} ({v})': 'no se pudo limitar {unit} ({v})',
+    '{unit} limited to {q} of one core for {m} min (reversible: arx unblock)':
+        '{unit} limitado al {q} de un núcleo durante {m} min (reversible: arx unblock)',
     '  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)':
         '  ⚠ {path} no está como Arx la escribió: no se actualiza (ejecuta  arx service install  para reescribirla)',
     'Arx was restarted by systemd (systemctl restart, e.g. needrestart after an update): it is coming back':

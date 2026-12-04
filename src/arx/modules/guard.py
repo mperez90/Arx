@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, profile, provenance,
+from arx.modules import (baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          recon, response, sandbox, selfprofile, sensors, service, sweepcache, telegram, vaccines)
 
 SYSTEM_PROMPT = (
@@ -618,6 +618,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
+    # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
+    findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
     # ¿sigue auditd con las reglas de Arx? Un reinicio de auditd las borra (piloto C: 11 h ciego sin avisar)
     findings += _quietly(lambda: sensors.audit_rules_check(
         lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
@@ -798,6 +800,14 @@ def checked_verdicts(obj, asked: set[str]) -> list[dict]:
 PREPARE_TTL_S = 300
 PREPARE_MAX = 256
 _prepared: dict[str, tuple[float, tuple, dict]] = {}  # huella del hallazgo → (cuándo, firma, resultado)
+
+
+def _sensor_counters() -> dict[str, int]:
+    """Lo que cada sensor ha perdido desde que arrancó (en uso normal, todo cero: pilotos D-E, 27 h)."""
+    p = execwatch.status()
+    cap = p.get("capture") or {}
+    return {"netlink_lost": int(p.get("lost") or 0), "exec_overflow": int(cap.get("overflow") or 0),
+            "exec_dropped": int(cap.get("dropped") or 0), "file_overflow": int(filewatch.status().get("overflow") or 0)}
 
 
 def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
