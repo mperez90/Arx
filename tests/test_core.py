@@ -5109,6 +5109,33 @@ class ExecWatchTests(unittest.TestCase):
         self.assertEqual(got["chain"], ["/tmp/x.sh", "/usr/bin/dash"])
         freeze.assert_called_once()
 
+    def test_the_loaders_late_notice_does_not_turn_a_live_exec_into_a_gone_one(self):
+        """xz-lab (Lima, 0.0.9.1): con avisos de notificación, el del cargador ELF llegaba después de que netlink
+        reclamase el binario; se tomaba por un re-exec posterior, la orden viva de la puerta trasera salía como «ya
+        terminó» y no se congelaba. Un re-exec de verdad trae su propio binario y sigue contando."""
+        fan = self._fresh_capture()
+        base = self._ev(exe="/usr/bin/dash", unit="system.slice/web.service", parent_exe="/usr/sbin/nginx",
+                        parent_user="www-data", user="www-data", argv=["/bin/sh", "/tmp/x.sh"])
+        fan._store({**base, "uid": 33, "parent_uid": 33, "_captured_ns": 100, "_root": ""})
+
+        def describe(pid, root=""):  # mientras se lee /proc, el hilo de fanotify guarda el cargador
+            fan._store({**base, "exe": "/usr/lib/ld-linux-aarch64.so.1", "uid": 33, "parent_uid": 33,
+                        "_captured_ns": 110, "_root": ""})
+            return dict(base)
+        with mock.patch.object(fan, "PERMISSION", False), mock.patch.object(self.x, "describe", describe), \
+                mock.patch.dict(self.x._state, {"hot_fn": lambda ev: "webshell"}), \
+                mock.patch.object(self.x, "_freeze", return_value=True) as freeze, \
+                mock.patch.object(self.x, "_hot_handle"):
+            got = self.x.handle_pid(4242, "", lambda: True, ts=150)
+        self.assertFalse(got.get("partial"))
+        freeze.assert_called_once()
+        self.assertEqual(len(fan._snapshots), 0)  # el cargador tardío se retira con su exec
+        # un re-exec de verdad (otro binario del mismo nacimiento) sí impide dar por bueno lo leído
+        fan._store({**base, "uid": 33, "parent_uid": 33, "_captured_ns": 200, "_root": ""})
+        claimed, _ = fan.claim(4242, "", None)
+        fan._store({**base, "exe": "/tmp/.x/implant", "uid": 33, "parent_uid": 33, "_captured_ns": 210, "_root": ""})
+        self.assertTrue(fan.has_later(claimed))
+
     def test_the_late_notice_of_a_process_that_already_ended_is_still_used(self):
         """Notificación: netlink puede llegar antes que el aviso de fanotify de un exec que ya terminó. Se espera
         un momento acotado (30 ms como mucho) y se conserva como forense parcial, sin contención retroactiva."""

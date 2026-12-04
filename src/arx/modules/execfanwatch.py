@@ -179,6 +179,22 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
     }
 
 
+LOADER_PREFIXES = ("ld-linux", "ld-musl", "ld.so", "ld64.so")
+
+
+def is_loader(exe: str | None) -> bool:
+    """El cargador ELF (ld-linux, ld-musl, ld.so) lo abre el kernel por el binario: no es otro programa."""
+    return os.path.basename(exe or "").startswith(LOADER_PREFIXES)
+
+
+def _is_later(ev: dict, start, captured: int) -> bool:
+    """¿Este snapshot es de un exec POSTERIOR del mismo nacimiento? El cargador ELF de un exec llega después de su binario,
+    y con avisos de notificación puede llegar después de que netlink reclamase el binario: por sí solo no es un exec
+    nuevo (un re-exec de verdad trae antes el aviso de su propio binario). Tomarlo por uno dejaba el exec sin contener:
+    xz-lab, 0.0.9.1 (la orden de una puerta trasera en sshd, viva, salía como «ya terminó» y no se congelaba)."""
+    return ev.get("start") == start and ev.get("_captured_ns", 0) > captured and not is_loader(ev.get("exe"))
+
+
 def _drop_locked(key: int) -> dict | None:
     ev = _snapshots.pop(key, None)
     if ev is not None:
@@ -272,8 +288,7 @@ def claim(pid: int, root: str, ts: int | None = None) -> tuple[dict | None, bool
         # su permiso (no emite EXEC) justo antes del bueno. Quien lo use no puede dejar que uno tape a otro.
         ev["chain"] = [pair[1].get("exe") for pair in group if pair[1].get("exe")]
         captured = ev.get("_captured_ns", 0)
-        later = any(other.get("start") == start and other.get("_captured_ns", 0) > captured
-                    for _, other in _of_pid_locked(pid))
+        later = any(_is_later(other, start, captured) for _, other in _of_pid_locked(pid))
     ev.pop("_stored_ns", None)
     ev.pop("_root", None)
     return ev, later
@@ -285,8 +300,7 @@ def has_later(snapshot: dict) -> bool:
     if not isinstance(captured, int):
         return True
     with _lock:
-        return any(ev.get("start") == snapshot.get("start") and ev.get("_captured_ns", 0) > captured
-                   for _, ev in _of_pid_locked(snapshot.get("pid")))
+        return any(_is_later(ev, snapshot.get("start"), captured) for _, ev in _of_pid_locked(snapshot.get("pid")))
 
 
 def has_pending(pid: int, root: str) -> bool:

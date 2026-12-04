@@ -722,7 +722,8 @@ def set_hot_verdict(fn) -> None:
 
 def _is_loader(exe: str) -> bool:
     """El cargador ELF (ld-linux, ld-musl, ld.so) lo abre el kernel por el binario: no es otro programa."""
-    return os.path.basename(exe).startswith(("ld-linux", "ld-musl", "ld.so", "ld64.so"))
+    from arx.modules import execfanwatch
+    return execfanwatch.is_loader(exe)
 
 
 def _complete_partial(ev: dict) -> dict:
