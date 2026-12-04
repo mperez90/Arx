@@ -66,7 +66,8 @@ _by_pid: dict[int, list[int]] = {}  # pid → sus secuencias: reclamar no recorr
 _sequence = 0
 _service_re = None
 REJECTED_MAX = 4096
-_rejected: collections.OrderedDict = collections.OrderedDict()  # pid de execs leídos y que no son de un servicio
+_rejected: collections.OrderedDict = collections.OrderedDict()  # pid → cuándo se leyó y no era de un servicio
+REJECTED_TTL_S = 2.0  # pasado esto, un pid podría ser ya otro proceso: no se da por descartado
 UNITS_MAX = 1024
 _exec_units: dict[str, int] = {}  # cuántos exec lanzó cada usuario, contenedor o unidad desde la última lectura
 
@@ -164,7 +165,7 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
     match = _service_match(cg)
     if not match:
         if cg:  # leído y no es de un servicio: netlink no tiene que esperar un aviso que nunca se guardará
-            _rejected[pid] = None
+            _rejected[pid] = time.monotonic()
             if len(_rejected) > REJECTED_MAX:
                 _rejected.popitem(last=False)
         return None
@@ -222,12 +223,10 @@ def take_exec_counts() -> dict[str, int]:
 
 
 def rejected(pid: int) -> bool:
-    """¿El hilo de fanotify ya leyó este exec y no era de un servicio? Se consume al preguntar."""
-    try:
-        del _rejected[pid]
-        return True
-    except KeyError:
-        return False
+    """¿El hilo de fanotify acaba de leer este exec y no era de un servicio? Se consume al preguntar. Solo vale lo
+    reciente (REJECTED_TTL_S): un descarte viejo pudo ser de otro proceso con el mismo pid."""
+    at = _rejected.pop(pid, None)
+    return at is not None and time.monotonic() - at <= REJECTED_TTL_S
 
 
 def _drop_locked(key: int) -> dict | None:

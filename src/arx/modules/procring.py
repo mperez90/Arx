@@ -51,11 +51,17 @@ def clear() -> None:
 
 # ── lo que se lee de /proc (aparte, para poder simularlo) ────────────────────
 def _read(path: str, limit: int) -> bytes:
+    """Sin la pila de io de Python: se lee el stat de cada exec del host (laboratorio de saturación)."""
     try:
-        with open(path, "rb") as f:
-            return f.read(limit)
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     except OSError:
         return b""
+    try:
+        return os.read(fd, limit)
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
 
 
 def _stat(pid: int) -> tuple[int, int] | None:

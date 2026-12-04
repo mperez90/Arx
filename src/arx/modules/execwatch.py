@@ -773,10 +773,13 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
     lag = execfanwatch.asynchronous()
     frontier = None if lag else ts
     snapshot, later = execfanwatch.claim(pid, root, frontier)
+    if lag and not snapshot and execfanwatch.rejected(pid):
+        # el hilo de fanotify ya leyó este exec y no es de un servicio (una sesión, un contenedor): ni /proc ni espera.
+        # En una tormenta de exec, volver a leerlo aquí era la mitad del trabajo de este hilo (laboratorio de saturación).
+        return None
     live = None if late else describe(pid, root)
     if lag and not snapshot and live is None and (late or not wait):
-        # lo que el hilo de fanotify ya leyó y no es de un servicio no tendrá aviso: no se espera
-        return None if execfanwatch.rejected(pid) else PENDING
+        return PENDING
     if lag and not snapshot and (not live or live.get("gone")):
         for _ in range(ASYNC_WAIT_STEPS):  # acotado: solo para lo que ya terminó
             time.sleep(ASYNC_WAIT_S)

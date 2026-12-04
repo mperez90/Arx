@@ -419,10 +419,18 @@ class NetlinkReaderTests(unittest.TestCase):
     def test_a_finished_exec_without_its_notice_is_left_pending_not_slept_on(self):
         self.assertIs(execwatch.handle_pid(4242, "", lambda: False, 1, wait=False), execwatch.PENDING)
 
-    def test_one_that_fanotify_already_read_and_is_not_a_service_is_dropped_at_once(self):
-        execfanwatch._rejected[4242] = None
-        self.assertIsNone(execwatch.handle_pid(4242, "", lambda: False, 1, wait=False))
+    def test_one_that_fanotify_already_read_and_is_not_a_service_is_dropped_without_reading_proc(self):
+        execfanwatch._rejected[4242] = time.monotonic()
+        with mock.patch.object(execwatch, "describe", side_effect=AssertionError("ya se leyó en fanotify")):
+            self.assertIsNone(execwatch.handle_pid(4242, "", lambda: False, 1, wait=False))
         self.assertNotIn(4242, execfanwatch._rejected)  # se consume
+
+    def test_an_old_rejection_may_be_another_process_and_is_not_trusted(self):
+        execfanwatch._rejected[4242] = time.monotonic() - execfanwatch.REJECTED_TTL_S - 1
+        seen = []
+        with mock.patch.object(execwatch, "describe", lambda pid, root="": seen.append(pid)):
+            self.assertIs(execwatch.handle_pid(4242, "", lambda: False, 1, wait=False), execwatch.PENDING)
+        self.assertEqual(seen, [4242])  # se mira /proc como siempre
 
     def test_a_late_notice_still_becomes_forensic_evidence_and_the_rest_expire(self):
         import collections
@@ -465,7 +473,7 @@ class NetlinkReaderTests(unittest.TestCase):
                 if Sock.calls == 2:
                     raise TimeoutError
                 raise Stop
-        execfanwatch._rejected[4343] = None  # el segundo, fanotify ya lo leyó: no es de un servicio
+        execfanwatch._rejected[4343] = time.monotonic()  # el segundo, fanotify ya lo leyó: no es de un servicio
         with mock.patch.object(execwatch, "retry_pending", lambda pending, root, enforce: retries.append(
                 [p for p, _ in pending])), mock.patch.object(execwatch, "_observe", lambda what, pid: None):
             with self.assertRaises(Stop):
