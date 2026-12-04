@@ -2626,8 +2626,13 @@ ES = {
         'Arx está perdiendo eventos ({what}): una inundación puede esconder un programa entre ellos · usando la CPU: {who}',
     'in normal use no sensor loses a single event; a flood that makes them overflow is how Arx would be blinded':
         'en uso normal ningún sensor pierde un solo evento; una inundación que los desborde es como se dejaría ciego a Arx',
-    'host saturated ({what} of the time stalled, last minute) · using the CPU: {who}':
-        'servidor saturado ({what} del tiempo en espera, último minuto) · usando la CPU: {who}',
+    'Arx is still losing events ({what}) · now using the CPU: {who}':
+        'Arx sigue perdiendo eventos ({what}) · ahora usando la CPU: {who}',
+    'host saturated ({what} of the time stalled, last minute)':
+        'servidor saturado ({what} del tiempo en espera, último minuto)',
+    'using the CPU: {who}': 'usando la CPU: {who}',
+    'using the disk: {who}': 'usando el disco: {who}',
+    'using the memory: {who}': 'usando la memoria: {who}',
     'a backup or a transcode also saturate; an attacker exhausting the host too: who it is decides':
         'una copia de seguridad o una transcodificación también saturan; un atacante que agota el servidor, también: '
         'decide quién es',
@@ -2641,6 +2646,10 @@ ES = {
         'no se pudo identificar el origen de la inundación: solo se observa',
     'the flood comes from a system service ({unit}): never slowed down automatically, review it':
         'la inundación viene de un servicio del sistema ({unit}): nunca se frena solo, revísalo',
+    'the flood comes from an administrator or root ({unit}): never slowed down automatically, review it':
+        'la inundación viene de un administrador o de root ({unit}): nunca se frena solo, revísalo',
+    'automatic slow-downs: already {n} in the last hour → observing only':
+        'frenadas automáticas: ya {n} en la última hora → solo se observa',
     'the source of the flood is not a unit Arx can limit: observed only':
         'el origen de la inundación no es una unidad que Arx pueda limitar: solo se observa',
     '{unit} already has its own CPU limit: not touched': '{unit} ya tiene su propio límite de CPU: no se toca',

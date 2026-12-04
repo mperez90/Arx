@@ -726,14 +726,20 @@ def _active_block(fp: str, now=None) -> dict | None:
 
 
 # ── freno de seguridad ───────────────────────────────────────────────────────
-def _actions_path():
-    return config.state_dir() / "tier1_actions.json"
+# Frenar el origen de una inundación tiene su propio cupo: si gastara el freno general, un atacante lo agotaría con
+# cinco acciones baratas (un oyente, un fichero) y después dejaría ciego a Arx sin que nadie lo frenase.
+OWN_BUDGET = {"sensor_loss": "throttle"}
+MAX_THROTTLES_PER_HOUR = 5
 
 
-def recent_actions(now=None) -> list[str]:
+def _actions_path(budget: str = ""):
+    return config.state_dir() / (f"tier1_actions-{budget}.json" if budget else "tier1_actions.json")
+
+
+def recent_actions(now=None, budget: str = "") -> list[str]:
     now = now or _now()
     cutoff = now - timedelta(hours=1)
-    return [t for t in config.read_json(_actions_path(), [])
+    return [t for t in config.read_json(_actions_path(budget), [])
             if (_parse_dt(t) or cutoff) > cutoff]
 
 
@@ -742,9 +748,9 @@ def breaker_tripped(now=None, sev: str | None = None) -> bool:
     return len(recent_actions(now)) >= limit
 
 
-def _note_action(now=None) -> None:
+def _note_action(now=None, budget: str = "") -> None:
     now = now or _now()
-    config.write_json(_actions_path(), recent_actions(now) + [_iso(now)])
+    config.write_json(_actions_path(budget), recent_actions(now, budget) + [_iso(now)])
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -3025,15 +3031,20 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
 
 def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
     """Laboratorio de saturación: una tormenta de exec de un usuario sin privilegios hacía perder eventos a Arx. Al
-    origen (una sesión, un contenedor, un ámbito transitorio; nunca un servicio del sistema) se le deja THROTTLE_QUOTA
-    de CPU con systemd (--runtime: no sobrevive a un reinicio) durante THROTTLE_TTL_MIN; Arx vuelve a ver."""
+    origen (todo el slice de un usuario sin privilegios, un contenedor, un ámbito transitorio; nunca un servicio del
+    sistema, root ni un administrador) se le deja THROTTLE_QUOTA de CPU con systemd (--runtime: no sobrevive a un
+    reinicio) durante THROTTLE_TTL_MIN; Arx vuelve a ver. Con su propio cupo por hora (OWN_BUDGET)."""
     from arx.modules import pressure
     if not cgroup:
         return tr("no source of the flood could be identified: observed only"), None
-    if not pressure.throttleable(cgroup):
-        return tr("the flood comes from a system service ({unit}): never slowed down automatically, review it",
-                  unit=cgroup.rsplit("/", 1)[-1]), None
+    cgroup = pressure.unit_of(cgroup)  # el slice entero de un usuario: otra sesión suya no lo esquiva
     unit = cgroup.rsplit("/", 1)[-1]
+    if not pressure.throttleable(cgroup):
+        if cgroup.startswith("user.slice/"):
+            return tr("the flood comes from an administrator or root ({unit}): never slowed down automatically, "
+                      "review it", unit=unit), None
+        return tr("the flood comes from a system service ({unit}): never slowed down automatically, review it",
+                  unit=unit), None
     if not _UNIT_NAME_RE.match(unit):
         return tr("the source of the flood is not a unit Arx can limit: observed only"), None
     try:
@@ -3345,7 +3356,12 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                         "or accept: arx accept {fp}", pid=pid, fp=fp)
         elif tier == 1 and not enforce:
             status = tr("automatic proposal: enable --enforce to apply")
-        elif tier == 1 and breaker_tripped(now, finding.get("sev")) and not (finding.get("target") or {}).get("stopped"):
+        elif tier == 1 and (budget := OWN_BUDGET.get(finding.get("kind"))) and \
+                len(recent_actions(now, budget)) >= MAX_THROTTLES_PER_HOUR:
+            status = tr("automatic slow-downs: already {n} in the last hour → observing only",
+                        n=MAX_THROTTLES_PER_HOUR)
+        elif tier == 1 and not OWN_BUDGET.get(finding.get("kind")) and breaker_tripped(now, finding.get("sev")) \
+                and not (finding.get("target") or {}).get("stopped"):
             # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo
             status = (tr("SAFETY BRAKE: already {MAX_TIER1_PER_HOUR} automatic actions in the last "
                          "hour → observing only", MAX_TIER1_PER_HOUR=MAX_TIER1_PER_HOUR))
@@ -3356,7 +3372,10 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo
                 # queda para lo que aún necesita decisión (B48, prueba real F2)
                 if not (finding.get("target") or {}).get("stopped"):
-                    _note_action(now)
+                    if own := OWN_BUDGET.get(finding.get("kind")):
+                        _note_action(now, own)
+                    else:
+                        _note_action(now)
                 if finding.get("set"):  # lo primero que quiere saber quien acaba de instalar algo
                     status += tr(" · if legitimate:  arx accept {fp}", fp=fp)
         elif tier == 2 and (blk := _active_block(fp, now) or _lock_of(finding)):

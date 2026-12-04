@@ -6,16 +6,23 @@ exec, y netlink perdía mensajes. Un programa malicioso escondido en esa torment
 27 h de uso normal con unos 46.000 exec cada uno: cero eventos perdidos en todos los sensores. Así que perder eventos
 es una anomalía clara:
 
-  · sensor_loss (alto): algún sensor perdió eventos desde el barrido anterior. Dice cuáles, cuántos y quién consumía
+  · sensor_loss (alto): algún sensor perdió eventos desde el barrido anterior. Dice cuáles, cuántos y quién consume
     la CPU en ese momento (el origen probable de la tormenta). Con --enforce, response limita la CPU de ese origen de
-    forma reversible si no es un servicio del sistema (una sesión de usuario, un contenedor, un ámbito transitorio).
-  · saturation (medio): presión sostenida del núcleo (PSI) en CPU, memoria o disco, con los que más consumen. Solo
-    aviso: una copia de seguridad o una transcodificación también saturan.
+    forma reversible si se puede: un usuario sin privilegios (todo su slice: abrir otra sesión no lo esquiva), un
+    contenedor o un ámbito transitorio. Nunca un servicio del sistema, ni root, ni un administrador (sudo, admin,
+    wheel): de ellos solo se avisa.
+  · saturation (medio): presión sostenida del núcleo (PSI) en CPU, memoria o disco, con quién más usa cada recurso.
+    Solo aviso: una copia de seguridad o una transcodificación también saturan.
 
-Un aviso por episodio (termina tras EPISODE_QUIET_S sin pérdidas o sin presión), no uno por barrido.
+Quién consume se mide en el momento del aviso, en una ventana corta (PROBE_WINDOW_S), y no contra una medición de hace
+minutos: la segunda vuelta del laboratorio (47355193534) nombró a Arx en vez de a la tormenta, que había empezado
+después de la medición anterior. Un aviso por episodio (termina tras EPISODE_QUIET_S sin pérdidas o sin presión), no uno
+por barrido; dentro de un episodio de pérdidas, cada REPROBE_S se vuelve a medir y un origen nuevo que se pueda frenar
+da otro aviso (el primero pudo no tener a quién frenar).
 """
 from __future__ import annotations
 
+import grp
 import os
 import pwd
 import re
@@ -30,14 +37,21 @@ SUSTAIN_SWEEPS = 2
 EPISODE_QUIET_S = 300
 DROPPED_MIN = 500         # snapshots de exec descartados por barrido que cuentan como pérdida (normal: 0)
 CGROUP_SCAN_MAX = 4000    # cgroups que se miran como mucho para atribuir
+PROBE_WINDOW_S = 1.0      # quién consume AHORA: dos lecturas separadas por esto
+REPROBE_S = 60            # dentro de un episodio de pérdidas, cada cuánto se busca un origen nuevo
+SOURCE_MIN_PCT = 10.0     # por debajo de esto (% de un núcleo) nadie es «el origen» de una inundación
 TOP = 3
-_state: dict = {"prev": None, "usage": None, "usage_at": None, "hot": 0,
-                "loss_ep": None, "loss_last": None, "sat_ep": None, "sat_last": None}
+ADMIN_GROUPS = ("sudo", "admin", "wheel")
+_STAT_FILES = {"cpu": "cpu.stat", "io": "io.stat", "memory": "memory.current"}
+_MIN_SHOWN = {"cpu": 1.0, "io": 1.0, "memory": 50.0}  # % de un núcleo, MB/s, MB
+_state: dict = {"prev": None, "hot": 0, "loss_ep": None, "loss_last": None, "sat_ep": None, "sat_last": None,
+                "named": set(), "probed": None}
+_sleep = time.sleep
 
 
 def reset() -> None:
-    _state.update(prev=None, usage=None, usage_at=None, hot=0, loss_ep=None, loss_last=None, sat_ep=None,
-                  sat_last=None)
+    _state.update(prev=None, hot=0, loss_ep=None, loss_last=None, sat_ep=None, sat_last=None, named=set(),
+                  probed=None)
 
 
 def psi() -> dict[str, float] | None:
@@ -53,48 +67,93 @@ def psi() -> dict[str, float] | None:
     return out or None
 
 
-def _usage() -> dict[str, int]:
-    """usage_usec de cada cgroup hoja (o de profundidad 3): lo que de verdad corre, no sus padres."""
-    out, seen = {}, 0
+def _leaves() -> list[str]:
+    """Los cgroups hoja (o de profundidad 3): lo que de verdad corre, no sus padres. Acotado a CGROUP_SCAN_MAX."""
+    out, seen = [], 0
     stack = [("", 0)]
     while stack and seen < CGROUP_SCAN_MAX:
         rel, depth = stack.pop()
-        base = os.path.join(CGROUP_ROOT, rel)
         try:
-            kids = [e.name for e in os.scandir(base) if e.is_dir(follow_symlinks=False)]
+            kids = [e.name for e in os.scandir(os.path.join(CGROUP_ROOT, rel)) if e.is_dir(follow_symlinks=False)]
         except OSError:
             continue
         seen += 1
         if rel and (not kids or depth >= 3):
-            try:
-                with open(os.path.join(base, "cpu.stat")) as f:
-                    for line in f:
-                        if line.startswith("usage_usec "):
-                            out[rel] = int(line.split()[1])
-                            break
-            except (OSError, ValueError):
-                pass
+            out.append(rel)
             continue
         stack.extend((os.path.join(rel, k), depth + 1) for k in kids)
     return out
 
 
-def top_consumers(now: float) -> list[tuple[str, float]]:
-    """[(cgroup, % de un núcleo)] desde la medición anterior; la primera vez, nada (falta con qué comparar)."""
-    cur, prev, at = _usage(), _state["usage"], _state["usage_at"]
-    _state.update(usage=cur, usage_at=now)
-    if not prev or not at or now <= at:
-        return []
-    span = (now - at) * 1e6
-    deltas = [(cg, 100.0 * (u - prev.get(cg, u)) / span) for cg, u in cur.items()]
-    return [(cg, round(p, 1)) for cg, p in sorted(deltas, key=lambda x: -x[1])[:TOP] if p >= 1.0]
+def _read_stat(rel: str, kind: str) -> int | None:
+    """cpu: usage_usec · io: bytes leídos y escritos (todos los discos) · memory: bytes en uso."""
+    try:
+        with open(os.path.join(CGROUP_ROOT, rel, _STAT_FILES[kind])) as f:
+            text = f.read()
+    except OSError:
+        return None
+    try:
+        if kind == "cpu":
+            return next(int(line.split()[1]) for line in text.splitlines() if line.startswith("usage_usec "))
+        if kind == "io":
+            return sum(int(tok.split("=", 1)[1]) for tok in text.split() if tok.startswith(("rbytes=", "wbytes=")))
+        return int(text.strip())
+    except (StopIteration, ValueError, IndexError):
+        return None
+
+
+def _sample(kinds) -> dict[str, dict[str, int]]:
+    out = {}
+    for rel in _leaves():
+        vals = {k: v for k in kinds if (v := _read_stat(rel, k)) is not None}
+        if vals:
+            out[rel] = vals
+    return out
+
+
+def unit_of(cg: str) -> str:
+    """A quién se atribuye un cgroup: el slice entero de un usuario (user.slice/user-1001.slice, todas sus sesiones y
+    servicios: abrir otra no lo esquiva) o la unidad de primer nivel (system.slice/docker-….scope, nginx.service)."""
+    parts = [p for p in cg.split("/") if p]
+    if len(parts) >= 2 and parts[0] == "user.slice" and re.fullmatch(r"user-\d+\.slice", parts[1]):
+        return "/".join(parts[:2])
+    return "/".join(parts[:2]) if len(parts) >= 2 else "/".join(parts)
+
+
+def measure(kinds=("cpu",), window: float | None = None) -> dict[str, list[tuple[str, float]]]:
+    """{recurso: [(a quién, cuánto)]} de mayor a menor, agrupado con `unit_of`. cpu: % de un núcleo en la ventana;
+    io: MB/s en la ventana; memory: MB ahora. Lo que nace dentro de la ventana no cuenta (no hay con qué comparar)."""
+    kinds = [k for k in kinds if k in _STAT_FILES]
+    if not kinds:
+        return {}
+    window = PROBE_WINDOW_S if window is None else window
+    rated = [k for k in kinds if k != "memory"]
+    a, t0 = (_sample(rated), time.monotonic()) if rated else ({}, 0.0)
+    if rated:
+        _sleep(window)
+    b = _sample(kinds)
+    span = max(1e-3, time.monotonic() - t0) if rated else 1.0
+    agg: dict[str, dict[str, float]] = {k: {} for k in kinds}
+    for rel, vals in b.items():
+        unit = unit_of(rel)
+        for k, v in vals.items():
+            if k == "memory":
+                amount = v / 1e6
+            elif k in (a.get(rel) or {}):
+                delta = max(0, v - a[rel][k])
+                amount = 100.0 * delta / (span * 1e6) if k == "cpu" else delta / span / 1e6
+            else:
+                continue
+            agg[k][unit] = agg[k].get(unit, 0.0) + amount
+    return {k: [(u, round(x, 1)) for u, x in sorted(agg[k].items(), key=lambda p: -p[1])[:TOP]
+                if x >= _MIN_SHOWN[k]] for k in kinds}
 
 
 _USER_RE = re.compile(r"user-(\d+)\.slice")
 
 
 def describe(cg: str) -> str:
-    """«usuario intruder (session-3.scope)», «contenedor web (nginx:alpine)», «servicio nginx.service»."""
+    """«usuario intruder (user-1001.slice)», «contenedor web (nginx:alpine)», «nginx.service»."""
     from arx.modules import containers
     m = re.search(r"docker-([0-9a-f]{64})\.scope", cg)
     if m:
@@ -111,14 +170,36 @@ def describe(cg: str) -> str:
     return cg.rsplit("/", 1)[-1] or cg
 
 
+def is_admin(uid: int) -> bool:
+    """root o miembro de sudo/admin/wheel: quien puede arreglar el servidor no se queda sin CPU por Arx."""
+    if uid == 0:
+        return True
+    try:
+        pw = pwd.getpwuid(uid)
+    except (KeyError, OverflowError):
+        return False
+    for name in ADMIN_GROUPS:
+        try:
+            g = grp.getgrnam(name)
+        except KeyError:
+            continue
+        if pw.pw_gid == g.gr_gid or pw.pw_name in g.gr_mem:
+            return True
+    return False
+
+
 def throttleable(cg: str) -> bool:
-    """¿Se le puede limitar la CPU sin tocar un servicio del sistema? Sesiones y servicios de usuario, contenedores y
-    ámbitos transitorios, sí; un *.service de system.slice, init o el propio Arx, nunca (solo se avisa)."""
+    """¿Se le puede limitar la CPU sin tocar el sistema ni a quien lo administra? Un usuario sin privilegios (su slice
+    entero), un contenedor y un ámbito transitorio, sí; un *.service de system.slice, init, root, un administrador o el
+    propio Arx, nunca (solo se avisa)."""
     if not cg or ".." in cg.split("/") or cg.startswith("/"):
         return False
-    if cg.startswith("user.slice/") or cg.startswith("machine.slice/"):
+    m = re.match(r"^user\.slice/user-(\d+)\.slice(?:/|$)", cg)
+    if m:
+        return not is_admin(int(m.group(1)))
+    if cg.startswith("machine.slice/"):
         return True
-    leaf = cg.rsplit("/", 1)[-1]
+    leaf = unit_of(cg).rsplit("/", 1)[-1]
     return cg.startswith("system.slice/") and leaf.endswith(".scope") and not leaf.startswith("arx")
 
 
@@ -136,8 +217,12 @@ def _episode(name: str, active: bool, now: float) -> bool:
     return False
 
 
+def _who(rows: list[tuple[str, float]], unit: str) -> str:
+    return ", ".join(f"{describe(cg)} {v} {unit}" for cg, v in rows) or tr("unknown")
+
+
 def check(counters: dict[str, int], now: float | None = None) -> list[dict]:
-    """`counters`: los contadores de pérdida de los sensores (netlink, fanotify, ficheros, auditd)."""
+    """`counters`: los contadores de pérdida de los sensores (netlink, fanotify, ficheros)."""
     now = time.time() if now is None else now
     prev, _state["prev"] = _state["prev"], dict(counters)
     findings: list[dict] = []
@@ -150,25 +235,49 @@ def check(counters: dict[str, int], now: float | None = None) -> list[dict]:
     pressure = psi() or {}
     hot = {res: v for res, v in pressure.items() if v >= PSI_LIMITS[res][1]}
     _state["hot"] = _state["hot"] + 1 if hot else 0
-    top = top_consumers(now) if (real or hot) else []
-    who = ", ".join(f"{describe(cg)} {pct} %" for cg, pct in top) or tr("unknown")
-    if _episode("loss", bool(real), now):
-        what = ", ".join(f"{k} {v}" for k, v in sorted(real.items()))
-        source = next((cg for cg, _ in top if throttleable(cg)), None)
-        findings.append({
-            "sev": "high", "kind": "sensor_loss", "fp_key": f"sensor_loss|{int(now)}",
-            "detail": tr("Arx is losing events ({what}): a flood can hide a program among them · using the CPU: {who}",
-                         what=what, who=who),
-            "why": tr("in normal use no sensor loses a single event; a flood that makes them overflow is how Arx "
-                      "would be blinded"),
-            "target": {"cgroup": source, "consumers": [cg for cg, _ in top], "lost": real}})
+    probe: dict[str, list] = {}
+
+    def top(kinds) -> dict[str, list]:  # una sola medición por barrido, y solo cuando hay algo que decir
+        missing = [k for k in kinds if k not in probe]
+        if missing:
+            probe.update(measure(missing))
+        return probe
+
+    starts = _episode("loss", bool(real), now)
+    if starts:
+        _state.update(named=set(), probed=None)
+    if real and (starts or now - (_state["probed"] or now) >= REPROBE_S):
+        _state["probed"] = now
+        cpu = top(("cpu",))["cpu"]
+        source = next((cg for cg, pct in cpu if pct >= SOURCE_MIN_PCT and throttleable(cg)), None)
+        if starts or (source and source not in _state["named"]):
+            _state["named"].add(source)
+            what = ", ".join(f"{k} {v}" for k, v in sorted(real.items()))
+            who = _who(cpu, "%")
+            detail = tr("Arx is losing events ({what}): a flood can hide a program among them · using the CPU: {who}",
+                        what=what, who=who) if starts else \
+                tr("Arx is still losing events ({what}) · now using the CPU: {who}", what=what, who=who)
+            findings.append({
+                "sev": "high", "kind": "sensor_loss", "fp_key": f"sensor_loss|{int(_state['loss_ep'])}|{source or '-'}",
+                "detail": detail,
+                "why": tr("in normal use no sensor loses a single event; a flood that makes them overflow is how Arx "
+                          "would be blinded"),
+                "target": {"cgroup": source, "consumers": [cg for cg, _ in cpu], "lost": real}})
     if _episode("sat", _state["hot"] >= SUSTAIN_SWEEPS, now):
         what = ", ".join(f"{res} {v:.0f} %" for res, v in sorted(hot.items()))
+        rows = top(sorted(hot))
+        parts = []
+        if "cpu" in hot:
+            parts.append(tr("using the CPU: {who}", who=_who(rows.get("cpu") or [], "%")))
+        if "io" in hot:
+            parts.append(tr("using the disk: {who}", who=_who(rows.get("io") or [], "MB/s")))
+        if "memory" in hot:
+            parts.append(tr("using the memory: {who}", who=_who(rows.get("memory") or [], "MB")))
         findings.append({
             "sev": "med", "kind": "saturation", "fp_key": f"saturation|{int(now)}",
-            "detail": tr("host saturated ({what} of the time stalled, last minute) · using the CPU: {who}",
-                         what=what, who=who),
+            "detail": tr("host saturated ({what} of the time stalled, last minute)", what=what) + " · " +
+            " · ".join(parts),
             "why": tr("a backup or a transcode also saturate; an attacker exhausting the host too: who it is "
                       "decides"),
-            "target": {"consumers": [cg for cg, _ in top], "psi": pressure}})
+            "target": {"consumers": {res: [cg for cg, _ in rows.get(res) or []] for res in hot}, "psi": pressure}})
     return findings
