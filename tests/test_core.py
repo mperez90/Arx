@@ -5175,6 +5175,8 @@ class ExecWatchTests(unittest.TestCase):
             for captured, exe in ((150, sh), (160, loader), (170, cat)):  # el intérprete del real, con cat
                 notice(captured, exe)
             third = self.x.handle_pid(6300, "", lambda: True, wait=False, late=True)
+            notice(180, loader)  # el cargador de cat, solo y más tarde aún (Debian 13)
+            self.assertIsNone(self.x.handle_pid(6300, "", lambda: True, wait=False, late=True))
             stray = self._ev(pid=6400, start=901, exe=sh, user="nobody", argv=[], gone=True, partial=True,
                              parent_exe="/usr/lib/openssh/sshd-session", unit=base["unit"])
             self.assertTrue(self.x.sshd_preauth(stray, allowed, sessions=True))  # sin cadena: aviso, como siempre
@@ -5191,6 +5193,20 @@ class ExecWatchTests(unittest.TestCase):
         self.assertEqual(third["exe"], sh)
         self.assertEqual([(e["exe"], e["preauth"]) for e in self.x._events],
                          [(sh, False), (real, False), (sh, False), (sh, False), (cat, False)])
+        freeze.assert_not_called()
+
+    def test_the_loader_as_the_first_exec_of_a_process_still_counts(self):
+        """`ld.so /tmp/x`: el kernel solo avisa del cargador. Si es el primer exec del proceso, es un programa."""
+        fan = self._fresh_capture()
+        loader = "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+        base = self._ev(pid=6600, start=990, exe=loader, unit="system.slice/web.service", parent_exe="/usr/sbin/nginx",
+                        parent_user="www-data", user="www-data", argv=[])
+        fan._store({**base, "uid": 33, "parent_uid": 33, "_captured_ns": 100, "_root": ""})
+        with mock.patch.object(fan, "PERMISSION", False), mock.patch.object(self.x, "describe", return_value=None), \
+                mock.patch.object(self.x, "_freeze") as freeze:
+            got = self.x.handle_pid(6600, "", lambda: True, wait=False, late=True)
+        self.assertEqual(got["exe"], loader)
+        self.assertTrue(got["partial"])
         freeze.assert_not_called()
 
     def test_the_late_notice_of_a_process_that_already_ended_is_still_used(self):

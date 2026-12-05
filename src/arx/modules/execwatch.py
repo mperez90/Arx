@@ -809,6 +809,11 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
                 ev["chain"] = primaries
             execfanwatch.discard_through(pid, live["start"], frontier)
         else:
+            if all(_is_loader(e) for e in chain) and recent_exec(pid, snapshot.get("start")):
+                # Solo el cargador ELF, y este proceso ya tuvo su exec: es el aviso tardío de ese exec (sus binarios
+                # los reclamó el netlink anterior), no otro programa (sshd-config-lab, Debian 13, 0.0.9.1). Como
+                # primer exec de un proceso (`ld.so /tmp/x`) sí cuenta.
+                return None
             snapshot.pop("_captured_ns", None)
             snapshot.update(partial=True, gone=True)
             if len(primaries) > 1:
