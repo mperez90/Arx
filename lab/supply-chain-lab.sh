@@ -141,13 +141,15 @@ if wait_for 420 watching; then pass "acme-agent observado y vigilado (nunca sale
 not_confined() { ! confined; }
 check "precondición: la 1.0, de fiar, no está confinada" not_confined
 step "2.0, firmada: su script de instalación planta una llave SSH"
-build_pkg 2.0 'echo "ssh-ed25519 AAAAC3Nza acme-lab" >> /root/.ssh/authorized_keys' "$BANNER"
+build_pkg 2.0 'echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl acme-lab" >> /root/.ssh/authorized_keys' "$BANNER"
 v bash -c 'apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq acme-agent >/dev/null 2>&1'
 check "precondición: la 2.0 se instaló (la firma no la para)" v sh -c 'dpkg-query -W -f="\${Version}" acme-agent | grep -qx 2.0'
 if wait_for 120 confined; then pass "Arx la confina: no llega a la confianza mínima"; else fail "Arx la confina: no llega a la confianza mínima"; fi
 check "y lo explica" explains "cannot be trusted"
 check "el servicio sigue atendiendo" serves
-check "y la llave plantada da su propia alarma crítica" wait_for 90 incident "authorized_keys_root changed"
+# una clave con formato válido (sshd la aceptaría): «new SSH key accepted», crítica. Con una línea que sshd no
+# toma por clave (la «AAAAC3Nza» de antes), Arx avisa con «unrecognized line», alta: no probaba esto.
+check "y la llave plantada da su propia alarma crítica" wait_for 90 incident '"sev": "crit", "detail": "/root/.ssh/authorized_keys: new SSH key accepted'
 fp=$(v python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
 from arx.modules import response as r
 print(next(fp for fp, e in r.load_findings().items() if 'cannot be trusted' in str(e.get('detail'))))")
@@ -194,7 +196,7 @@ relay_confined() { local out; out=$(v sh -c 'for n in 2 3 4 5 6; do nft list set
   grep -q "acme-relay.service" <<<"$out"; }
 relay_free() { ! relay_confined; }
 check "precondición: acme-relay, de fiar, no está confinado" relay_free
-build_extra acme-libfoo 2.0 'echo "ssh-ed25519 AAAAC3Nza acme-lab" >> /root/.ssh/authorized_keys' "$LIBFILES"
+build_extra acme-libfoo 2.0 'echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl acme-lab" >> /root/.ssh/authorized_keys' "$LIBFILES"
 v bash -c 'apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq acme-libfoo >/dev/null 2>&1'
 check "precondición: acme-libfoo 2.0 instalada, acme-relay sin tocar" v sh -c 'dpkg-query -W -f="\${Version}" acme-libfoo | grep -qx 2.0 && dpkg-query -W -f="\${Version}" acme-relay | grep -qx 1.0'
 check "Arx confina a acme-relay por la librería que carga" wait_for 120 relay_confined
