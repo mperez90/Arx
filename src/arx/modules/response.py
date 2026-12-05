@@ -1953,9 +1953,7 @@ def ensure_nft_tracking() -> bool:
     present = _arx_table_present()
     if present and time.monotonic() < _tracking["ok_until"]:
         return True
-    if present is False:
-        _tracking["epoch"] += 1  # desapareció: lo que se cargó en ella hay que volver a cargarlo
-    ok = _nft_setup()
+    ok = _nft_setup()  # si la tabla había desaparecido, sube la época: lo que se cargó en ella hay que volver a cargarlo
     _tracking["ok_until"] = time.monotonic() + STRUCTURE_EVERY_S if ok else 0.0
     return ok
 
@@ -2160,6 +2158,10 @@ def _nft_setup() -> bool:
     cmds = []
     if "table inet arx" not in ruleset:
         cmds.append(["nft", "add", "table", "inet", "arx"])
+        # La tabla se recrea AQUÍ, la llame quien la llame: con bloqueos activos, restore_kernel_blocks llega antes que
+        # ensure_nft_tracking y la volvía a crear sin que nadie supiera que había desaparecido; los sets del perfil
+        # (ok, watched2, seen…) faltaban hasta 5 min (doctor-lab tras files-lab, 0.0.9.1)
+        _tracking["epoch"] += 1
     if "block_tcp" not in ruleset:
         cmds += [["nft", "add", "set", "inet", "arx", "block_tcp",
                   "{", "type", "inet_service;", "flags", "timeout;", "}"],

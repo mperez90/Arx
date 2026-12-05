@@ -972,6 +972,21 @@ class TrackingTests(_Sweeps):
         self.assertEqual(self.r.tracking_epoch(), 1)
         self.assertTrue(self.fake.table)
 
+    def test_a_table_recreated_by_the_block_restore_still_rebuilds_the_profile_sets(self):
+        """doctor-lab tras files-lab (0.0.9.1): con bloqueos activos, `restore_kernel_blocks` (el primer paso del barrido)
+        volvía a crear la tabla antes que `ensure_nft_tracking`; nadie sabía que había desaparecido y los sets del perfil
+        (ok, watched2, seen…) faltaban hasta 5 minutos. La época sube allí donde se crea la tabla."""
+        self.sweep(0)
+        whole = self.fake.count("nft", "-t", "list", "table", "inet", "arx")
+        self.fake.table = False
+        self.now[0] = 1000.0 + STEP
+        self.r._nft_setup()  # lo que hace restore_kernel_blocks con un bloqueo activo, antes de ensure_nft_tracking
+        self.assertTrue(self.fake.table)
+        self.assertEqual(self.r.tracking_epoch(), 1)
+        self.sweep(STEP)
+        self.assertEqual(self.p._setup_state["epoch"], 1)  # el perfil rehízo su estructura en ese mismo barrido
+        self.assertGreater(self.fake.count("nft", "-t", "list", "table", "inet", "arx"), whole)
+
     def test_the_whole_structure_is_looked_at_again_after_five_minutes(self):
         self.sweep(0)
         whole = self.fake.count("nft", "-t", "list", "table", "inet", "arx")
