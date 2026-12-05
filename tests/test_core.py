@@ -5179,6 +5179,12 @@ class ExecWatchTests(unittest.TestCase):
                              parent_exe="/usr/lib/openssh/sshd-session", unit=base["unit"])
             self.assertTrue(self.x.sshd_preauth(stray, allowed, sessions=True))  # sin cadena: aviso, como siempre
             self.assertTrue(stray["akc_unknown"])
+            # /proc leído en mitad del exec siguiente: exe ya es el intérprete y cmdline aún vacío (Ubuntu 24.04)
+            midway = {**base, "argv": [""]}
+            self.assertFalse(self.x.sshd_preauth(midway, allowed, sessions=True))
+            outside = {**base, "pid": 6500, "start": 902, "argv": [""]}
+            self.assertTrue(self.x.sshd_preauth(outside, allowed, sessions=True))
+            self.assertTrue(outside["akc_unknown"])
         self.assertFalse(first["preauth"])
         self.assertEqual(second["exe"], real)  # nunca el cargador
         self.assertTrue(second["partial"])

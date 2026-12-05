@@ -583,8 +583,11 @@ def sshd_preauth(ev: dict, allowed: set[str] | None = None, sessions: bool | Non
         # comando no se puede decir más, y no se avisa de cada login. Lo que solo guardó fanotify (sin argv) además
         # tiene que ser de una cadena que ya empezó como su comando: con notificación, el aviso del intérprete de
         # un script llega a veces después que el del script y va con el exec siguiente (sshd-config-lab, 0.0.9.1)
-        gone = ev.get("gone") and f"akci:{os.path.realpath(exe)}" in allowed and \
-            (not ev.get("partial") or key in _declared)
+        # Con /proc leído en mitad del exec siguiente (exe ya es el intérprete y cmdline aún vacío: argv [""]) pasa
+        # lo mismo, y también solo dentro de su cadena (sshd-config-lab, Ubuntu 24.04, 0.0.9.1)
+        unread = ev.get("partial") or argv in ([], [""])
+        gone = f"akci:{os.path.realpath(exe)}" in allowed and \
+            ((ev.get("gone") and not ev.get("partial")) or (unread and key in _declared))
         # lo que el script solo nombra corre como hijo suyo: como hijo directo de sshd, solo dentro de la misma
         # cadena de exec que ya empezó como su comando (DEC#15)
         chained = key in _declared and any(f"akcn:{n}" in allowed for n in (exe, os.path.realpath(exe)))
