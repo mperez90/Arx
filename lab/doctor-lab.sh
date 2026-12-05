@@ -82,7 +82,10 @@ step "reglas de auditd borradas (auditd sigue corriendo)"
 v auditctl -D >/dev/null 2>&1
 expect "reglas borradas" auditd "fail"
 v systemctl restart arx; sleep "$SETTLE"
-expect "reglas repuestas por el guardián" auditd "ok"
+# ok; o ⚠ solo si un lab anterior dejó un señuelo borrado (files-lab): esa ⚠ es correcta, las reglas sí están
+gone_canary_only() { detail auditd | grep -q "canary file(s) are gone"; }
+doctor >/dev/null; if gone_canary_only; then expect "reglas repuestas por el guardián" auditd "ok warn"
+else expect "reglas repuestas por el guardián" auditd "ok"; fi
 
 step "servicio de Arx parado"
 v systemctl stop arx; sleep 3
