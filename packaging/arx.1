@@ -1,4 +1,4 @@
-.TH ARX 1 2026-11-13 "Arx 0.0.9rc2" "Arx manual"
+.TH ARX 1 2026-12-05 "Arx 0.0.9.1" "Arx manual"
 .SH NAME
 arx \- autonomous defensive security agent for Linux servers
 .SH SYNOPSIS
@@ -160,6 +160,17 @@ Built-ins:
 .BR help ", " cd ", " pwd ", " history ", " clear ", " exit .
 A failing command never closes the console. Without a terminal it reads one command per line from
 standard input.
+.SH TELEGRAM
+Alerts and the daily summary can go to a Telegram bot of your own (\fBarx setup\fP, step 6: create the
+bot with @BotFather, paste its token, then send the bot any message so Arx learns your chat). Only that
+chat is answered. With control from the chat enabled, the bot also answers:
+.BR /status ", " /findings ", " /pending ", " /report ", " "/mute \fIhours\fP" ,
+and, with a 6\-digit one\-time code from an authenticator app,
+.BR "/authorize \fIid code\fP" ", " "/accept \fIid code\fP" ", " "/unlock \fIaccount code\fP" ", " "/mode observe|protect \fIcode\fP" .
+Spanish names work too
+.RB ( /estado ", " /hallazgos ", " /pendientes ", " /informe ", " /callar ", " /autorizar ", " /aceptar ", " /desbloquear ", " /modo ).
+Each code works once; five wrong codes block codes for 15 minutes. The authorization word never travels
+through the chat. Step by step, for someone new to Telegram: the manual, section 9.
 .SH COLORS
 On a terminal Arx colors user names blue, commands yellow and paths green. Only its own output, and
 never when writing to a pipe, a file, the journal, Telegram or a webhook. The shell's configuration

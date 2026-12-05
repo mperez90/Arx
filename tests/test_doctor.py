@@ -5,6 +5,7 @@ estable; el código de salida es 0 / 1 / 2; ninguna comprobación tumba a las de
 `--send-test`). Corre con:  python -m unittest discover -s tests
 """
 import os
+import re
 
 os.environ["ARX_LANG"] = "es"  # como el resto de la suite: el idioma se fija antes de importar nada (ver Host.setUp)
 
@@ -851,7 +852,11 @@ class HelpDocumentsTheTestScopeTests(unittest.TestCase):
         self.assertIn("scope", text)
         root = os.path.join(os.path.dirname(__file__), "..")
         for name, word in (("docs/manual.md", "scope"), ("docs/manual.es.md", "scope")):
-            self.assertIn(word, open(os.path.join(root, name), encoding="utf-8").read().split("10.7")[1].split("## 11")[0])
+            text = open(os.path.join(root, name), encoding="utf-8").read()
+            # la sección de doctor, por su título (los números cambian cuando el manual crece)
+            section = re.search(r"\n###[^\n]*`arx doctor`[^\n]*\n(.*?)(?=\n##)", text, re.S)
+            self.assertIsNotNone(section, name)
+            self.assertIn(word, section.group(1), name)
 
 
 if __name__ == "__main__":

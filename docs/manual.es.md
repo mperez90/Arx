@@ -1,60 +1,134 @@
 # Manual de Arx Core
 
-Versión 0.0.9rc2 · [English version](manual.md) · `man arx` una vez instalado
+Versión 0.0.9.1 · [English version](manual.md) · `man arx` una vez instalado
 
 Arx se usa desde la terminal. No tiene interfaz web, a propósito: un agente que defiende un servidor
-no debería añadirle otra página de acceso. Este manual recorre cada comando en el orden en que te
-los vas a encontrar y termina con una referencia a la que puedes volver.
+no debería añadirle otra página de inicio de sesión. Desde el móvil lo sigues y le respondes a través
+de un bot de Telegram que es solo tuyo (sección 9).
 
-## Contenido
+Este manual recorre todo en el orden en que te lo vas a encontrar: instalar, configurar, aprender lo
+normal, vigilar, responder a las alertas y gobernar Arx desde Telegram. Termina con la solución de
+problemas y una referencia a la que volver. Si solo quieres el camino más corto, lee
+[2. Inicio rápido](#2-inicio-rápido).
+
+## Índice
 
 1. [Antes de empezar](#1-antes-de-empezar)
-2. [Instalación](#2-instalación)
-3. [La terminal](#3-la-terminal)
-4. [Primera puesta en marcha: setup, recon, learn, guard](#4-primera-puesta-en-marcha-setup-recon-learn-guard)
-5. [Funcionamiento 24/7 con systemd](#5-funcionamiento-247-con-systemd)
-6. [El día a día](#6-el-día-a-día)
-7. [Cuando llega una alerta](#7-cuando-llega-una-alerta)
-8. [Alertas y control desde el móvil](#8-alertas-y-control-desde-el-móvil)
-9. [Cómo responde Arx](#9-cómo-responde-arx)
-10. [Herramientas: señuelos, scan, forense, vacunas, propuestas, métricas](#10-herramientas)
-11. [El programa de mejora](#11-el-programa-de-mejora)
-12. [Licencias y ediciones](#12-licencias-y-ediciones)
-13. [Actualizar y desinstalar](#13-actualizar-y-desinstalar)
-14. [Ficheros y variables de entorno](#14-ficheros-y-variables-de-entorno)
-15. [Problemas frecuentes](#15-problemas-frecuentes)
-16. [Referencia de comandos](#16-referencia-de-comandos)
+2. [Inicio rápido](#2-inicio-rápido)
+3. [Instalación](#3-instalación)
+4. [La terminal](#4-la-terminal)
+5. [Primera vez: setup, recon, learn, guard](#5-primera-vez-setup-recon-learn-guard)
+6. [En marcha 24/7 con systemd](#6-en-marcha-247-con-systemd)
+7. [El día a día](#7-el-día-a-día)
+8. [Cuando llega una alerta](#8-cuando-llega-una-alerta)
+9. [Alertas y control desde el móvil: Telegram, paso a paso](#9-alertas-y-control-desde-el-móvil-telegram-paso-a-paso)
+10. [Cómo responde Arx](#10-cómo-responde-arx)
+11. [Herramientas](#11-herramientas)
+12. [El programa de mejora](#12-el-programa-de-mejora)
+13. [Licencias y ediciones](#13-licencias-y-ediciones)
+14. [Actualizar y desinstalar](#14-actualizar-y-desinstalar)
+15. [Ficheros y variables de entorno](#15-ficheros-y-variables-de-entorno)
+16. [Solución de problemas](#16-solución-de-problemas)
+17. [Referencia de comandos](#17-referencia-de-comandos)
 
 ---
 
 ## 1. Antes de empezar
 
-**Qué necesitas**
+### 1.1 Qué necesitas
 
 | | |
 |---|---|
-| Sistema | Debian o Ubuntu (probado en Ubuntu 22.04 y 24.04 y Debian 13). Otras distribuciones Linux pueden ejecutar `arx.pyz`, sin prueba de origen del software |
+| Sistema | Debian o Ubuntu (probado en Ubuntu 22.04 y 24.04 y Debian 13, en amd64 y arm64). Otras distribuciones Linux pueden ejecutar `arx.pyz`, sin prueba de procedencia del software |
 | Python | 3.10 o superior (solo la biblioteca estándar, nada de pip) |
-| Privilegios | root. Arx bloquea IPs, congela procesos y restaura ficheros, y eso exige root. Sin root, los comandos trabajan sobre una copia privada en `~/.arx` y no protegen nada |
-| systemd | para funcionar 24/7, confinar programas y avisar de los fallos del propio Arx |
-| nftables | recomendado (se instala con el paquete salvo que omitas los recomendados). Los bloqueos y el corte de reverse shells lo usan |
-| auditd | se instala automáticamente con el paquete. De él salen las alertas de ficheros de identidad, de señuelos y de lecturas denegadas |
-| cgroup v2 | para confinar un programa sin red. Sin él, Arx lo suspende |
+| Privilegios | root. Arx bloquea IPs, congela procesos y restaura ficheros, y eso exige root. Sin él, los comandos trabajan sobre una copia privada en `~/.arx` y no protegen nada |
+| systemd | necesario para funcionar 24/7, para confinar programas y para avisar de los fallos del propio Arx |
+| nftables | recomendado (se instala con el paquete salvo que omitas los recomendados). Lo usan los bloqueos, el corte de reverse shells y los perfiles de salida de los servicios |
+| auditd | se instala automáticamente con el paquete. De él vienen las alertas de ficheros de identidad, de señuelos y de lecturas denegadas, y quién hizo un cambio |
+| cgroup v2 | necesario para confinar un programa sin red. Sin él, Arx lo suspende |
 
-**Convenciones de este manual**
+### 1.2 Cómo funciona Arx, en un minuto
 
-- Los comandos se muestran con `sudo`. Si ya eres root, quítalo.
-- `<id>` es un valor que sustituyes: el id de un hallazgo, una cuenta, una ruta.
-- Las salidas de ejemplo están en español; Arx también habla inglés (ver [3.2](#32-idioma)).
+1. **Aprende lo que es normal en tu servidor**: los programas que se ejecutan, los puertos que
+   escuchan, los servicios, las cuentas que entran, los ficheros críticos (`sudoers`,
+   `authorized_keys`, cron, unidades de systemd…), y después qué lanza cada servicio y adónde suele
+   conectarse.
+2. **Tú sellas esa línea base.** Desde entonces Arx compara el servidor con ella, de forma
+   continua: con eventos del kernel (cada programa nuevo, cada cambio en un fichero vigilado, cada
+   puerto nuevo a la escucha) y con un barrido ligero cada 30 segundos.
+3. **Cuando algo no encaja, te lo dice**, con qué cambió, quién lo cambió y qué significa, y
+   **responde** según el nivel de la acción (sección 10):
+   - **Tier 0**: solo registra y avisa.
+   - **Tier 1**: con `--enforce`, actúa solo y de forma reversible (bloquea una IP una hora, corta
+     la red de un programa, congela una reverse shell). Cada acción se deshace sola o te espera.
+   - **Tier 2**: acciones que no se deshacen solas (restaurar un fichero, bloquear una cuenta). Arx
+     las propone; solo tú las ejecutas, con tu palabra de autorización.
+4. **El modelo es opcional.** Con una clave de API (OpenAI, Anthropic o Kimi), Arx explica los
+   hallazgos nuevos en lenguaje claro y da una segunda opinión sobre los accesos desconocidos. Sin
+   modelo defiende exactamente igual.
 
-**Primero observa.** Arx arranca en modo observar: dice lo que habría hecho y no cambia nada fuera de
-sus propios ficheros. Pasa a modo proteger (`--enforce`) cuando te fíes de lo que informa.
+Lo que Arx **nunca** hace: abrir un puerto, actuar sobre tu puerto SSH o tu sesión autenticada,
+actuar sobre el PID 1 o sobre sí mismo, bloquear a root o a la última cuenta que puede administrar el
+servidor, ni enviar nada a ningún sitio que no hayas configurado.
+
+### 1.3 Convenciones de este manual
+
+- Los comandos aparecen con `sudo`. Si ya eres root, quítalo.
+- `<id>` es un valor que sustituyes: el id de un hallazgo, una cuenta, una ruta. El id de un hallazgo
+  es el código de 10 caracteres que acompaña a cada alerta (por ejemplo `8fdf2fc4e7`); una acción
+  Tier 2 pendiente tiene uno de 6 (por ejemplo `a904ad`). Basta con los primeros caracteres del id de
+  un hallazgo si no se repiten.
+- Las salidas de ejemplo están en español. Arx también habla inglés (ver [4.2](#42-idioma)).
+
+### 1.4 Primero observar
+
+Arx empieza en modo **observar**: informa de lo que habría hecho y no cambia nada fuera de sus propios
+ficheros. Pasa al modo **proteger** (`--enforce`) cuando te fíes de lo que informa, normalmente tras
+unos días.
 
 ---
 
-## 2. Instalación
+## 2. Inicio rápido
 
-### 2.1 Con el instalador (recomendado)
+El camino completo, desde cero hasta Arx vigilando 24/7. Cada paso se explica en detalle más
+adelante.
+
+```bash
+# 1. Instalar (lee antes el instalador: es un instalador como root de una herramienta de seguridad)
+curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+less install.sh
+sudo sh install.sh
+
+# 2. Configurar: idioma, palabra de autorización y, si quieres, un modelo y Telegram (sección 5.1)
+sudo arx setup
+
+# 3. Mirar el servidor una vez
+sudo arx recon
+
+# 4. Aprender lo normal, solo, durante al menos 3 días; sella la línea base cuando está madura
+sudo arx learn --auto
+
+# 5. Instalar ya el servicio 24/7: espera al sellado y empieza a vigilar solo
+sudo arx service install
+
+# 6. Comprobar que de verdad funciona todo
+sudo arx doctor
+```
+
+Tras unos días de informes con los que estés de acuerdo, pasa al modo proteger:
+
+```bash
+sudo arx service install --enforce      # o, desde Telegram: /modo proteger <código>
+```
+
+En el día a día usarás sobre todo `arx status`, `arx accept`, `arx authorize` y `arx explain`, o sus
+equivalentes de Telegram.
+
+---
+
+## 3. Instalación
+
+### 3.1 Con el instalador (recomendado)
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
@@ -65,34 +139,37 @@ sudo sh install.sh
 El instalador:
 
 1. comprueba que corre como root en un sistema con `dpkg`;
-2. descarga el `arx_all.deb` de la última release y su `SHA256SUMS`, y no instala nada si la suma
-   no coincide;
-3. instala el paquete en un solo paso de `apt`, que trae sus dependencias (`python3`, `auditd`, y
-   `nftables` como recomendado). La salida de `apt` solo se muestra si algo falla;
-4. se asegura de que `auditd` está en marcha, o te dice por qué no (dentro de un contenedor el núcleo
-   no deja arrancarlo);
-5. pregunta una sola vez si quieres unirte al [programa de mejora](#11-el-programa-de-mejora). La
-   respuesta por defecto es no, y sin terminal no pregunta;
-6. muestra un único mensaje final con los pasos siguientes.
+2. descarga el `arx_all.deb` de la última versión y su `SHA256SUMS`, y se niega a instalar si la
+   suma no coincide;
+3. instala el paquete en un solo paso de `apt`, que trae sus dependencias (`python3`, `auditd` y,
+   como recomendación, `nftables`). La salida de `apt` solo se muestra si algo falla;
+4. se asegura de que `auditd` está en marcha, o te dice por qué no (dentro de un contenedor el
+   kernel no le deja arrancar);
+5. pregunta una vez si quieres unirte al [programa de mejora](#12-el-programa-de-mejora). Por defecto,
+   no; sin terminal no pregunta;
+6. termina con un mensaje con los siguientes pasos.
 
 Variables del instalador:
 
 | Variable | Uso |
 |---|---|
-| `ARX_DEB_URL` | descargar el paquete de otra URL (su `SHA256SUMS` debe estar al lado) |
-| `ARX_DEB_PATH` | instalar un `.deb` local (sin conexión o para pruebas). Se salta la descarga y la suma |
+| `ARX_DEB_URL` | descargar el paquete de otra URL (su `SHA256SUMS` tiene que estar al lado) |
+| `ARX_DEB_PATH` | instalar un `.deb` local (sin conexión o pruebas). Se salta la descarga y la suma |
 
-### 2.2 Con el paquete
+### 3.2 Con el paquete
+
+Descarga `arx_all.deb` y `SHA256SUMS` desde [Releases](https://github.com/mperez90/Arx/releases) y:
 
 ```bash
+sha256sum -c SHA256SUMS --ignore-missing    # tiene que decir: arx_all.deb: OK
 sudo apt install ./arx_all.deb
 ```
 
 `apt` resuelve las dependencias. Con `dpkg -i`, ejecuta después `sudo apt-get install -f`.
 
-### 2.3 Sin paquete (otras distribuciones)
+### 3.3 Sin paquete (otras distribuciones)
 
-Descarga `arx.pyz` de [Releases](https://github.com/mperez90/Arx/releases) y ejecútalo:
+Descarga `arx.pyz` desde [Releases](https://github.com/mperez90/Arx/releases) y ejecútalo:
 
 ```bash
 sudo python3 arx.pyz --version
@@ -100,18 +177,19 @@ sudo python3 arx.pyz setup
 ```
 
 Todos los comandos de este manual funcionan igual con `python3 arx.pyz` en lugar de `arx`. Sin dpkg
-nada cuenta como probado, así que con `--enforce` todo programa nuevo queda contenido.
+nada cuenta como probado, así que con `--enforce` se contiene todo programa nuevo.
 
-### 2.4 Verificar la release
+### 3.4 Verificar la versión descargada
 
-Cada release lleva procedencia de compilación firmada:
+Cada versión lleva una procedencia de compilación firmada (quién la compiló, desde qué commit y con
+qué flujo). Con la CLI de GitHub:
 
 ```bash
 gh attestation verify arx.pyz -R mperez90/Arx
 gh attestation verify arx_all.deb -R mperez90/Arx
 ```
 
-### 2.5 Qué se instala
+### 3.5 Qué se instala
 
 | Ruta | Qué |
 |---|---|
@@ -125,11 +203,11 @@ Instalar no cambia nada más hasta que ejecutas `arx setup` y sellas una línea 
 
 ---
 
-## 3. La terminal
+## 4. La terminal
 
-### 3.1 Colores
+### 4.1 Colores
 
-Cuando Arx escribe en una terminal colorea tres cosas, para que leas su salida de un vistazo:
+Cuando Arx escribe en una terminal, colorea tres cosas para que leas su salida de un vistazo:
 
 | Color | Qué | Ejemplo |
 |---|---|---|
@@ -139,7 +217,7 @@ Cuando Arx escribe en una terminal colorea tres cosas, para que leas su salida d
 
 Los colores existen solo en la salida de Arx y solo en una terminal. Arx no toca la configuración de
 tu shell ni tu prompt. Cuando la salida va a una tubería, a un fichero o al journal, y en los mensajes
-de Telegram y el webhook, el texto va limpio.
+de Telegram y los webhooks, el texto va sin color.
 
 | Ajuste | Efecto |
 |---|---|
@@ -148,33 +226,30 @@ de Telegram y el webhook, el texto va limpio.
 | `ARX_COLOR=always` | colores incluso por una tubería (por ejemplo `ARX_COLOR=always arx status \| less -R`) |
 | `TERM=dumb` | sin colores |
 
-Un comando se colorea solo hasta donde llega de verdad: en «ejecuta `arx learn` varias veces», solo
-`arx learn` va en amarillo. Un usuario se colorea cuando el contexto no deja dudas («cuenta 'x'»,
-«usuario: x», «uid=0(root)»), o detrás de «como» o «por» solo si la cuenta existe en este host.
-
-### 3.2 Idioma
+### 4.2 Idioma
 
 Arx habla español e inglés. El idioma se elige en este orden:
 
 1. `ARX_LANG` (`es` o `en`);
-2. el idioma elegido en `arx setup` (queda en la configuración, así el servicio también lo usa);
+2. el idioma elegido en `arx setup` (queda guardado en la configuración, así que el servicio también
+   lo usa);
 3. el locale del sistema (`LC_ALL`, `LC_MESSAGES`, `LANG`);
 4. inglés.
 
 ```bash
-ARX_LANG=es arx status
+ARX_LANG=en arx status
 ```
 
-Los comandos de Telegram valen en los dos idiomas sea cual sea el de la salida (`/estado` o
+Los comandos de Telegram funcionan en los dos idiomas sea cual sea el de la salida (`/estado` o
 `/status`).
 
-### 3.3 La consola de Arx: `arx shell`
+### 4.3 La consola de Arx: `arx shell`
 
-`arx shell` abre una consola interactiva de Arx:
+`arx shell` abre una consola interactiva de Arx, útil cuando vas a ejecutar varios comandos:
 
 ```
 $ sudo arx shell
-Consola de Arx 0.0.9rc2 · «help» lista los comandos · «exit» o Ctrl+D para salir
+Consola de Arx 0.0.9.1 · «help» lista los comandos · «exit» o Ctrl+D para salir
 root@web01:/etc arx› status
 …
 root@web01:/etc arx› accept
@@ -182,22 +257,19 @@ root@web01:/etc arx› accept
 root@web01:/etc arx› exit
 ```
 
-- En el prompt, `usuario@host` va en azul, el directorio actual en verde y lo que escribes en
-  amarillo. La salida de los comandos usa los mismos colores que en todas partes. Al salir, tu
-  terminal queda exactamente como estaba. (Con la libedit de macOS el prompt queda sin color; los
-  servidores Linux usan GNU readline.)
-- Escribe los comandos de Arx sin el `arx` delante (`status`, `accept <id>`). Con él también vale.
+- Escribe los comandos de Arx sin el `arx` delante (`status`, `accept <id>`). Escribirlo también vale.
 - **Tab** completa comandos, acciones (`license a` → `activate`), opciones (`metrics --` →
-  `--days`, `--json`) y rutas (después de `cd`, de `scan`, o de cualquier cosa que empiece por `/`,
-  `~` o `.`).
-- El historial se guarda en `~/.arx_history` (modo 0600, 1000 líneas). Las flechas arriba y abajo
-  lo recorren.
-- Un error, un `--help` o un fallo en un comando nunca cierran la consola. Ctrl+C detiene el comando
-  en curso (por ejemplo `guard`) y vuelve al prompt.
+  `--days`, `--json`) y rutas (tras `cd`, `scan`, o cualquier cosa que empiece por `/`, `~` o `.`).
+- El historial se guarda en `~/.arx_history` (modo 0600, 1000 líneas). Las flechas arriba y abajo lo
+  recorren.
+- Un error, un `--help` o un fallo de un comando nunca cierran la consola. Ctrl+C detiene el comando en
+  curso (por ejemplo `guard`) y vuelve al prompt.
+- En el prompt, `usuario@host` va en azul, el directorio actual en verde y lo que escribes en amarillo.
+  Al salir, tu terminal queda exactamente como estaba.
 
-Órdenes propias de la consola:
+Comandos de la consola:
 
-| Orden | Qué |
+| Comando | Qué |
 |---|---|
 | `help` o `?` | lista los comandos de Arx con una línea de descripción |
 | `cd <dir>` | cambia de directorio (útil antes de `scan` con rutas relativas) |
@@ -206,14 +278,14 @@ root@web01:/etc arx› exit
 | `clear` | limpia la pantalla |
 | `exit`, `quit`, Ctrl+D | salir |
 
-Sin terminal, la consola lee los comandos de su entrada, uno por línea, sin prompt y sin colores.
-Las líneas que empiezan por `#` se ignoran:
+Sin terminal, la consola lee los comandos de su entrada, uno por línea, sin prompt ni colores. Las
+líneas que empiezan por `#` se ignoran:
 
 ```bash
 printf 'status\nmetrics --json\n' | sudo arx shell
 ```
 
-### 3.4 Ayuda
+### 4.4 Ayuda
 
 ```bash
 arx --help              # todos los comandos
@@ -224,7 +296,7 @@ arx --version
 
 ---
 
-## 4. Primera puesta en marcha: setup, recon, learn, guard
+## 5. Primera vez: setup, recon, learn, guard
 
 El ciclo de vida de Arx son cuatro pasos:
 
@@ -232,141 +304,260 @@ El ciclo de vida de Arx son cuatro pasos:
 setup  →  recon  →  learn  →  guard
 ```
 
-### 4.1 `arx setup`: configuración
+### 5.1 `arx setup`: la configuración, pregunta a pregunta
 
 ```bash
 sudo arx setup
 ```
 
-El asistente pregunta primero el idioma (`en`/`es`) y después recorre ocho pasos. Enter conserva el
-valor que aparece entre corchetes:
+Ejecútalo con `sudo`: sin root, la configuración iría a tu propio `~/.arx` y el servicio no la vería.
+Cada pregunta muestra entre corchetes lo que conserva Enter (`[7]`). Los secretos (claves de API, la
+palabra de autorización, el token del bot, una clave de licencia) se escriben **sin eco**: no aparece
+nada en pantalla mientras los escribes o los pegas; es normal.
 
-1. **Proveedores del modelo** (opcional). Claves de API de OpenAI, Anthropic y Kimi, y el modelo de
-   cada uno. Las claves se escriben sin eco y se guardan en `/etc/arx/secrets.json` (0600). El orden
-   es el orden de respaldo. Sin ningún proveedor Arx defiende exactamente igual; las decisiones que
-   usarían el modelo te esperan a ti.
-2. **Palabra de autorización** (obligatoria). Protege toda acción irreversible (Tier 2). Se pide dos
-   veces y solo se guarda su hash scrypt. Arx nunca la muestra y nunca viaja por un chat. Si la
-   pierdes, vuelve a ejecutar `arx setup`.
-3. **Alcance.** Qué defiende Arx, y qué no debe tocar nunca: puertos, rutas, procesos o cuentas,
-   separados por comas. Tu puerto SSH siempre está protegido.
-4. **Aprendizaje y motor.** La ventana de la línea base en días (7 por defecto) y el máximo de
-   consultas diarias al modelo (48). El modelo solo se consulta cuando aparece algo nuevo.
-5. **Licencia** (`core`, `pro`, `business`). Core es gratuita y no necesita clave. Ver
-   [12](#12-licencias-y-ediciones).
-6. **Alertas** (opcional). El token de un bot de Telegram, tu chat id, si quieres gobernar Arx desde
-   ese chat (con una app de autenticación), una URL de webhook, y desde qué severidad avisar
-   (`crit`, `high`, `med`). Ver [8](#8-alertas-y-control-desde-el-móvil).
-7. **Respuesta automática.** Ante un escaneo de puertos: `block` corta la IP y `tarpit` la frena
-   (mejor si la IP puede ser compartida). Con un modelo configurado: si puede bloquear una cuenta
-   que confirme como amenaza (ver [9.2](#92-la-única-excepción)).
-8. **Programa de mejora** (opcional, por defecto no). Ver [11](#11-el-programa-de-mejora).
+Puedes volver a ejecutar `arx setup` cuando quieras para cambiar algo. Cada vez se te pide de nuevo la
+palabra de autorización (dos veces) y tienes que escribirla entera.
 
-Cuando la entrada no es una terminal y se acaba, las preguntas que quedan toman su valor por defecto.
-Así puedes automatizarlo.
+**Primero, el idioma.**
 
-Ver la configuración actual, con los secretos redactados:
+```
+Language / Idioma (en/es) [es]:
+```
+
+`es` o `en`. Todo lo que Arx escriba desde entonces, incluido el servicio y Telegram, lo usa.
+
+**Paso 1: proveedores LLM (opcional).**
+
+```
+1) Proveedores LLM  (Enter en la clave = omitir ese proveedor)
+   Clave API de openai (vacío = omitir):
+   Clave API de anthropic (vacío = omitir):
+   Clave API de kimi (vacío = omitir):
+```
+
+Para cada proveedor que quieras, pega su clave de API; Enter lo omite. Tras una clave, Arx pregunta qué
+modelo usar, con uno por defecto (`gpt-5.4-mini`, `claude-sonnet-5-5`, `kimi-k3`). El orden es el orden
+de respaldo: si el primero no contesta, Arx pregunta al siguiente. Las claves se guardan en
+`/etc/arx/secrets.json` (0600, solo root). Si los omites todos, Arx dice `⚠ Sin proveedores` y defiende
+exactamente igual: los hallazgos no se explican en lenguaje claro, y las decisiones que usarían el
+modelo te esperan a ti.
+
+Las claves también pueden venir del entorno en vez del fichero: `ARX_OPENAI_API_KEY`,
+`ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY`.
+
+**Paso 2: palabra de autorización (obligatoria).**
+
+```
+2) Palabra de autorización  (para acciones irreversibles · Tier 2)
+   Palabra:
+   Repite la palabra:
+```
+
+Una palabra o frase que escribirás para aprobar cada acción irreversible (Tier 2: restaurar un
+fichero, bloquear una cuenta, poner en cuarentena). Elige algo largo que solo sepas tú. Se pide dos
+veces; solo se guarda su hash scrypt, nunca la palabra. Arx nunca la muestra y nunca viaja por un chat.
+Si la pierdes, vuelve a ejecutar `arx setup` y pon otra. El asistente no termina sin ella.
+
+**Paso 3: alcance.**
+
+```
+3) Alcance
+   Qué defiende Arx [todo el host]:
+   Fuera de límites — puertos, rutas, procesos o cuentas que NUNCA debe tocar, separados por coma (el puerto SSH ya está protegido) [(ninguno)]:
+```
+
+La primera es una descripción para ti (Enter vale). En la segunda, lista lo que Arx no debe tocar
+nunca, por ejemplo `5432, /srv/legacy, backup-agent, deploy`. Tu puerto SSH está siempre protegido,
+sin necesidad de ponerlo.
+
+**Paso 4: aprendizaje y motor.**
+
+```
+4) Aprendizaje y motor
+   Días de ventana de baseline [7]:
+   Máximo de consultas al LLM por día (solo se usa ante hallazgos nuevos) [48]:
+```
+
+La ventana es cuántos días de vida normal debe ver Arx mientras aprende a mano. El máximo de consultas
+limita lo que el modelo puede costarte al día; solo se le pregunta cuando aparece algo nuevo.
+
+**Paso 5: licencia.**
+
+```
+5) Licencia
+   Tier (core/pro/business) [core]:
+```
+
+Core es gratis y no necesita clave: pulsa Enter. Con `pro` o `business` te pide la clave de licencia y
+la activa en este servidor (sección 13).
+
+**Paso 6: alertas.** Aquí conectas Telegram y un webhook. La sección 9 lo explica paso a paso para
+quien nunca ha usado Telegram.
+
+```
+6) Alertas  (Enter = omitir)
+   Telegram: en la app, habla con @BotFather, envíale /newbot y sigue sus pasos. Te dará un token.
+   Crea un bot solo para Arx: es tuyo, y nadie más que tú pasa por él.
+   Token del bot de Telegram (vacío = mantener/omitir):
+   ✓ Bot @web01_arx_bot. Envíale ahora cualquier mensaje desde tu móvil (espero 90 s)…
+   ✓ Tu chat es el 123456789. Solo este chat podrá hablar con Arx.
+   chat_id de Telegram al que avisar [123456789]:
+   ¿Gobernar Arx desde ese chat? (consultar, y autorizar con código de un solo uso) (s/n) [n]:
+   URL de webhook (Slack/Discord/n8n…):
+   Avisar desde severidad (crit/high/med) [high]:
+```
+
+- **Avisar desde severidad**: `crit` envía solo las críticas; `high` (por defecto) envía las altas y
+  las críticas; `med` envía también las medias (más mensajes: despliegues de Docker, actualizaciones
+  de paquetes, saturación…). Los hallazgos bajos e informativos no se envían nunca: quedan en
+  `arx status` y en el resumen del día.
+
+**Paso 7: respuesta automática** (solo actúa en modo proteger).
+
+```
+7) Respuesta automática  (solo actúa con --enforce)
+   Ante un escaneo: block (cortar la IP) o tarpit (estrangularla: útil si la IP puede ser compartida) [block]:
+   Si el modelo confirma como amenaza un acceso desconocido, Arx puede bloquear esa cuenta y
+   cerrar sus sesiones sin esperarte, y te avisa con todo el contexto. Nunca toca root,
+   cuentas de sistema ni la última cuenta de administración.
+   ¿Permitirlo? (s/n) [s]:
+```
+
+- **Ante un escaneo**: `block` corta la IP que escanea durante una hora; `tarpit` la frena en su
+  lugar, más prudente si la dirección puede ser compartida (una oficina, un operador móvil).
+- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-la-única-excepción).
+
+**Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
+
+```
+8) Programa de mejora  (opcional · no se envía nada si no dices que sí)
+   ¿Te unes? (s/n) [n]:
+```
+
+Al final:
+
+```
+✓ Configuración guardada:
+    /etc/arx/config.json  (0600)
+    /etc/arx/secrets.json  (0600)
+
+Siguiente paso:  arx recon
+```
+
+Ver la configuración actual, con los secretos tapados:
 
 ```bash
 sudo arx setup --show
 ```
 
-Las claves del modelo también pueden venir del entorno en vez del fichero: `ARX_OPENAI_API_KEY`,
-`ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY`.
+Cuando la entrada no es una terminal y se acaba, las preguntas restantes toman su valor por defecto.
+Así puedes automatizarlo.
 
-### 4.2 `arx recon`: el mapa del servidor
+### 5.2 `arx recon`: el mapa del servidor
 
 ```bash
 sudo arx recon
 ```
 
-Una mirada profunda, de solo lectura, al host: hardware, sistema operativo, paquetes, servicios y
-puertos en escucha, usuarios, sudo, binarios SUID, cron, contenedores, red y alcance. Muestra la
-superficie de ataque y un plan de defensa a medida, y guarda el inventario en JSON en
+Una mirada profunda y de solo lectura al host: hardware, sistema operativo, paquetes, servicios y
+puertos a la escucha, usuarios, sudo, binarios SUID, cron, contenedores, red y alcance. Muestra la
+superficie de ataque y un plan de defensa a medida del host, y guarda el inventario en JSON en
 `/var/lib/arx/`.
 
 | Opción | Efecto |
 |---|---|
 | `--json <ruta>` | guardar el inventario en otro sitio |
-| `--no-save` | solo mostrar, sin escribir nada |
+| `--no-save` | solo mostrar, no escribir nada |
 
-### 4.3 `arx learn`: aprender lo normal
+### 5.3 `arx learn`: aprender lo normal
 
-```bash
-sudo arx learn            # una instantánea
-sudo arx learn --status   # lo aprendido hasta ahora
-sudo arx learn --seal     # cerrar la línea base
-```
-
-Cada ejecución toma una instantánea del comportamiento del host y la funde en la línea base:
-
-- **conjuntos**: ejecutables por su ruta real, puertos en escucha, servicios, usuarios conectados;
-- **medidores**: carga, memoria, disco, conexiones (mínimo, máximo, media).
-
-Repítelo a distintas horas durante unos días (la ventana de setup, 7 días por defecto) para que la
-línea base vea las copias de seguridad, los cron y las horas punta. Para varias instantáneas en una
-sola ejecución:
+Hay dos maneras. **Solo (recomendada):**
 
 ```bash
-sudo arx learn --samples 12 --interval 300    # 12 instantáneas, cada 5 minutos
-```
-
-**Integridad de arranque.** La primera instantánea toma la huella de los ficheros críticos
-(`authorized_keys`, `sudoers`, `passwd`, cron, units de systemd, `ld.so.preload`, el conjunto de
-binarios SUID). Si cambian mientras Arx aprende, te lo dice, para no aprender a un intruso como
-normal.
-
-**Sellar** (`--seal`) termina el aprendizaje. Además:
-
-- copia los ficheros críticos a la bóveda de Arx, para poder restaurarlos después;
-- carga la tabla `inet arx` de nftables con un rastreador pasivo de escaneos y conjuntos de bloqueo
-  vacíos;
-- registra los binarios SUID presentes.
-
-Una línea base sellada es contra lo que compara `arx guard`. Puedes volver a aprender y sellar
-cuando quieras; `arx accept` añade cambios sueltos sin reaprender.
-
-**Aprender solo** (`--auto`). En lugar de ejecutar `arx learn` a mano durante unos días:
-
-```bash
-sudo arx learn --auto             # una muestra cada hora; sella sola cuando la línea base madura
-sudo arx learn --auto --days 5    # y al menos 5 días después de empezar (3 por defecto)
+sudo arx learn --auto             # una muestra cada hora; sella solo cuando la línea base está madura
+sudo arx learn --auto --days 5    # y no antes de que pasen 5 días (3 por defecto)
+sudo arx learn --status           # cuánto lleva
 sudo arx learn --cancel           # pararlo sin sellar
 ```
 
-La línea base está madura cuando sus muestras abarcan al menos 24 horas, cubren todas las partes del
-día (cuatro franjas de 6 horas, UTC) y las tres últimas no añadieron nada nuevo. `arx learn --status`
-y `arx status` muestran cuánto le falta. Si ya instalaste el servicio (sección 5), empieza a vigilar
-en cuanto se sella; si no, el aviso te dice que ejecutes `sudo arx service install`.
+La línea base está **madura** cuando sus muestras abarcan al menos 24 horas, cubren todas las partes
+del día (cuatro franjas de 6 horas, UTC) y las tres últimas no añadieron nada nuevo. Entonces, y no
+antes de los días mínimos, Arx la sella y te lo dice. Si el servicio ya está instalado (sección 6),
+empieza a vigilar en ese momento.
 
-### 4.4 `arx guard`: en guardia
+**A mano:**
 
 ```bash
-sudo arx guard               # modo observar, cada 30 segundos, hasta Ctrl+C
+sudo arx learn                                 # una instantánea
+sudo arx learn --samples 12 --interval 300     # 12 instantáneas, cada 5 minutos
+sudo arx learn --status                        # lo aprendido hasta ahora
+sudo arx learn --seal                          # cerrar la línea base
+```
+
+Cada instantánea registra:
+
+- **conjuntos**: ejecutables por su ruta real, puertos a la escucha, servicios, usuarios con sesión;
+- **medidas**: carga, memoria, disco, conexiones (mínimo, máximo, media).
+
+Repítela a distintas horas durante unos días, para que la línea base vea copias de seguridad, tareas
+de cron y horas punta.
+
+**Integridad de arranque.** La primera instantánea toma la huella de los ficheros críticos
+(`authorized_keys`, `sudoers`, `passwd`, cron, unidades de systemd, `ld.so.preload`, los binarios
+SUID). Si cambian mientras Arx aprende, te lo dice, para no aprender a un intruso como normal.
+
+**Sellar** (`--seal`, o `--auto` cuando la línea base está madura) termina el aprendizaje. Además:
+
+- copia los ficheros críticos a la bóveda de Arx, para poder restaurarlos después;
+- carga la tabla `inet arx` de nftables con un rastreador pasivo de escaneos y los conjuntos de bloqueo
+  vacíos;
+- registra los binarios SUID presentes.
+
+Tras el sellado, Arx sigue aprendiendo una cosa por su cuenta: **qué hace cada servicio**. Para cada
+servicio de red (un servidor web, una base de datos…) observa durante un tiempo qué programas lanza y
+adónde se conecta. Después lo vigila: un programa o un destino nuevos se avisan y, en modo proteger, se
+contienen. `arx status` muestra cuántos servicios se están aprendiendo y cuántos están vigilados.
+
+Puedes volver a aprender y sellar cuando quieras; `arx accept` añade cambios sueltos sin reaprender.
+
+### 5.4 `arx guard`: de guardia, en primer plano
+
+```bash
+sudo arx guard               # modo observar, hasta Ctrl+C
 sudo arx guard --enforce     # modo proteger: acciones Tier 1 automáticas
 ```
 
 | Opción | Efecto |
 |---|---|
-| `--enforce` | aplica acciones Tier 1 automáticas y reversibles. Sin ella, Arx solo informa |
+| `--enforce` | aplicar las acciones Tier 1, automáticas y reversibles. Sin ella, Arx solo informa |
 | `--interval <s>` | segundos entre barridos (30 por defecto) |
-| `--once` | un barrido y termina (para cron o pruebas) |
-| `--verbose` | muestra todos los hallazgos en cada barrido, no solo los nuevos |
-| `--chat` | habla con el modelo configurado desde la consola (`salir` para terminar). No puede actuar |
+| `--once` | un barrido y salir (para cron o pruebas) |
+| `--verbose` | mostrar todos los hallazgos en cada barrido, no solo los nuevos |
+| `--chat` | hablar con el modelo configurado desde la consola (`exit` para salir). No puede actuar |
 
-Al arrancar muestra su tier, los sensores activos, el modo y los canales de alerta. Después:
+Al arrancar muestra su nivel, los sensores activos, el modo y los canales de alerta, por ejemplo:
 
-- cada barrido compara el host con la línea base sellada y ejecuta los sensores;
-- como root, los procesos se vigilan en tiempo real desde el núcleo (cada `exec`), y los ficheros
-  sensibles con fanotify;
-- los hallazgos nuevos se muestran con lo que hizo Arx. Las acciones Tier 2 esperan tu palabra;
-- con un modelo configurado, los hallazgos nuevos se explican en lenguaje llano.
+```
+  vigilancia de procesos: en el kernel, en tiempo real
+  captura de identidad de exec: completa
+  ficheros sensibles: completa
+  oyentes TCP nuevos: cada 2 s, desde el núcleo
+  registro de SSH: seguido en vivo (journal)
+```
 
-`arx guard` en una terminal sirve para probar Arx. Para dejarlo funcionando, usa systemd.
+Después, cada hallazgo nuevo aparece con lo que hizo Arx, por ejemplo:
+
+```
+— barrido 2026-12-05T10:15:03+00:00 —
+  [high] nuevo en listen_ports: tcp 4444 all
+         → Tier 1: puerto 4444/tcp bloqueado en nftables (timeout nativo 60 min + reversión de Arx) · si es legítimo:  arx accept 8fdf2fc4e7
+```
+
+`arx guard` en una terminal sirve para probar Arx. Para dejarlo funcionando, usa systemd (sección 6).
 
 ---
 
-## 5. Funcionamiento 24/7 con systemd
+## 6. En marcha 24/7 con systemd
 
 ```bash
 sudo arx service install              # modo observar
@@ -377,23 +568,30 @@ sudo arx service uninstall
 
 `install` escribe y arranca:
 
-| Unit | Qué |
+| Unidad | Qué |
 |---|---|
-| `arx.service` | el guardián (`arx guard`), endurecido, se reinicia si falla |
-| `arx-firewall.service` | repone la contención de Arx en el núcleo al principio del arranque (`arx service restore`) |
+| `arx.service` | el guardián (`arx guard`), endurecido, reiniciado si falla |
+| `arx-firewall.service` | repone la contención de Arx en el kernel al principio del arranque |
 | `arx-down.service` | informa del estado real de reinicio de Arx cuando falla |
 | `arx-revive.timer` | cada 15 minutos, vuelve a arrancar Arx si quedó caído tras un fallo |
-| `arx-maintenance.slice` | aquí corren las comprobaciones de apt y dpkg, fuera de la memoria del guardián |
+| `arx-maintenance.slice` | aquí corren las comprobaciones con apt y dpkg, fuera de la memoria del guardián |
 
-Sin systemd o sin root, `install` no finge: escribe el unit en el directorio de estado y muestra los
-comandos exactos para instalarlo.
+`arx.service` tiene un techo (medio núcleo de CPU, 512 MB de memoria), para que nunca se adueñe del
+servidor, y un suelo: más prioridad de CPU y disco que un servicio corriente, una reserva de 64 MB de
+memoria, y es casi el último proceso que mataría el kernel o systemd-oomd. Saturar el servidor no lo
+apaga (sección 10.4).
 
-**Instalar antes de sellar.** Sin línea base sellada el guardián no puede funcionar, así que `install`
-escribe y prepara todo pero no arranca `arx.service`. Sellar la línea base, a mano (`arx learn --seal`)
-o con `arx learn --auto`, lo arranca. `arx doctor` lo muestra en espera.
+**Instalar antes de sellar la línea base.** Sin una línea base sellada el guardián no puede funcionar,
+así que `install` escribe y prepara todo pero no arranca `arx.service`. Sellar la línea base, a mano
+(`arx learn --seal`) o con `arx learn --auto`, lo arranca. `arx doctor` lo muestra en espera.
 
-Para cambiar entre observar y proteger, vuelve a instalar con o sin `--enforce`, o usa `/modo` desde
-Telegram.
+**Cambiar entre observar y proteger.** Vuelve a instalar con o sin `--enforce`, o usa
+`/modo observar <código>` o `/modo proteger <código>` desde Telegram. El modo elegido desde Telegram
+sigue en vigor, también tras reinicios, hasta que lo cambies desde Telegram o vuelvas a instalar el
+servicio en el servidor: lo que pides en el servidor lo sustituye, y Arx lo dice.
+
+Sin systemd o sin root, `install` no finge: escribe la unidad en el directorio de estado y muestra los
+comandos exactos para instalarla.
 
 Comandos útiles:
 
@@ -403,16 +601,18 @@ journalctl -u arx -f                  # la salida del guardián en directo
 journalctl -u arx --since today
 ```
 
-Si alguien detiene Arx, o edita su unit o sus ficheros, te avisa por tus canales de alerta.
+Si alguien para Arx, o edita su unidad o sus ficheros, te avisa por tus canales (crítico). Un
+`systemctl restart`, por ejemplo tras una actualización de Python con needrestart, queda como aviso
+medio y no se envía.
 
-Las demás acciones de `service` (`restore`, `stopped`, `down`, `refresh-maintenance`) las ejecutan
-systemd y el paquete. No hace falta lanzarlas a mano.
+El resto de acciones de `service` (`restore`, `stopped`, `down`, `refresh-maintenance`) las ejecutan
+systemd y el paquete. No hace falta ejecutarlas a mano.
 
 ---
 
-## 6. El día a día
+## 7. El día a día
 
-### 6.1 `arx status`
+### 7.1 `arx status`
 
 ```bash
 sudo arx status
@@ -431,59 +631,57 @@ sudo arx status --json     # lo mismo, para scripts
   bloqueos T1    1 activos
   modo           proteger (--enforce)
   procesos       netlink · identidad de exec: completa
-  capturas       1520 guardadas · 0 descartadas · 0 desbordamiento(s)
-  ficheros sensibles completa
-  alertas        telegram
-  vacunas        0 aplicadas
-  mejora         no participa (arx telemetry)
-  observación    2 servicios aprendiendo · 9 vigilados
-  hallazgos      12 conocidos  ·  aceptar cambios legítimos: arx accept
-  Tier 2 pend.   0
-  incidentes recientes:
-    …
+  …
 ```
 
-| Línea | Significado |
+| Línea | Qué significa |
 |---|---|
-| `configurado`, `proveedores`, `palabra auth` | si se ejecutó setup, qué proveedores del modelo, si existe la palabra |
-| `baseline` | aprendiendo o sellada, y el número de instantáneas |
-| `licencia` | tier efectivo y por qué |
-| `servicio` | estado de `arx.service` en systemd |
+| `configurado`, `proveedores`, `palabra auth` | si se ejecutó setup, qué proveedores de modelo, si existe la palabra |
+| `baseline` | `aprendiendo` o `sellada`, y el número de instantáneas |
+| madurez | mientras aprende: cuánto de madura está la línea base y qué le falta |
+| licencia | nivel efectivo y por qué |
+| servicio | estado de `arx.service` en systemd |
 | `canarios` | señuelos plantados y disparados |
-| `bloqueos T1` | bloqueos automáticos en vigor. `⚠ FRENO DE SEGURIDAD activo` significa que Arx ha dejado de actuar solo por ahora (ver [9.3](#93-salvaguardas)) |
-| `modo` | observar, proteger (`--enforce`), o «aún no ha corrido» |
-| `procesos`, `capturas` | el vigilante de procesos del núcleo y la captura de procesos efímeros. `descartadas` o `desbordamiento` por encima de 0 indican eventos perdidos |
-| `ficheros sensibles` | la vigilancia con fanotify de shadow, claves y credenciales: completa, parcial, degradada o no disponible |
-| `alertas` | canales configurados |
-| `mejora` | si este servidor participa en el programa de mejora |
-| `observación` | servicios cuyo comportamiento se está aprendiendo, y servicios ya vigilados |
-| `hallazgos` | hallazgos conocidos; `arx accept` lista los que puedes aceptar |
-| `Tier 2 pend.` | acciones que esperan tu palabra (`arx authorize`) |
-| `cuentas bloq.` | cuentas que Arx bloqueó (`arx unlock`) |
-| `incidentes recientes` | los cinco últimos |
+| `bloqueos T1` | bloqueos automáticos en vigor. `⚠ FRENO DE SEGURIDAD activo` significa que Arx ha dejado de actuar solo por ahora (ver [10.3](#103-salvaguardas)) |
+| modo | `observar`, `proteger (--enforce)` o `aún no ha corrido` |
+| procesos, captura | el vigilante de procesos del kernel y la captura de procesos breves. `descartados` u `overflow` por encima de 0 significan que se perdieron eventos |
+| ficheros sensibles | la vigilancia con fanotify de shadow, claves y credenciales: `completa`, `parcial`, `degradada` o `no disponible` |
+| alertas | canales configurados |
+| mejora | si este servidor está en el programa de mejora |
+| observación | servicios cuyo comportamiento se está aprendiendo, y servicios ya vigilados |
+| propuestas | cambios que sugiere Arx (`arx proposals`) |
+| hallazgos | hallazgos conocidos; `arx accept` lista los que puedes aceptar |
+| Tier 2 pendientes | acciones que esperan tu palabra (`arx authorize`) |
+| cuentas bloqueadas | cuentas que bloqueó Arx (`arx unlock`) |
+| incidentes recientes | los cinco últimos |
 
-### 6.2 `arx accept`: «esto es normal»
+### 7.2 `arx accept`: «esto es normal»
 
 ```bash
-sudo arx accept                # hallazgos que puedes aceptar
+sudo arx accept                # los hallazgos que puedes aceptar, con sus ids
 sudo arx accept <id>           # aceptar uno
 ```
 
-Aceptar añade el cambio a la línea base, deja de señalarlo y levanta en el acto lo que lo contenía
-(un programa confinado recupera la red, un puerto bloqueado se reabre). Es lo que ejecutas después de
-instalar algo a propósito.
+Aceptar añade el cambio a la línea base, deja de avisar de él y levanta al momento lo que lo contenía
+(un programa confinado recupera la red, un puerto bloqueado se reabre). Es lo que ejecutas tras
+instalar o cambiar algo a propósito.
 
-Para un programa que arrancó un servicio:
+Para un programa que lanzó un servicio:
 
 | Opción | Acepta |
 |---|---|
 | (ninguna) | ese programa exacto para ese servicio |
 | `--dir` | todo su directorio para ese servicio |
-| `--children` | ese programa y lo que arranque |
+| `--children` | ese programa y lo que él lance |
 
 Un paquete actualizado que «no es de fiar» se acepta solo para esa versión exacta.
 
-### 6.3 `arx authorize`: acciones Tier 2
+Instalar un servicio con apt no necesita `arx accept` para su enlace de habilitación: cuando un paquete
+habilita su propia unidad al instalarse (`apt install nginx` crea `multi-user.target.wants/nginx.service`),
+Arx toma el enlace como parte de la actualización del paquete. Habilitar después una unidad a mano sigue
+avisándose.
+
+### 7.3 `arx authorize`: acciones Tier 2
 
 ```bash
 sudo arx authorize             # acciones pendientes, con lo que hará cada una
@@ -492,48 +690,45 @@ sudo arx authorize <id>        # pide tu palabra de autorización y actúa
 
 Las acciones Tier 2 son las que no se deshacen solas: restaurar un fichero crítico desde la bóveda,
 poner en cuarentena un fichero plantado, bloquear una cuenta y cerrar sus sesiones, terminar un
-proceso que volvió, quitar un bit SUID. Arx las propone; solo tú, con tu palabra, las ejecutas. Una
-palabra equivocada no cambia nada.
+proceso que ha vuelto, quitar un bit SUID. Arx las propone; solo tú, con tu palabra, las ejecutas. Una
+palabra equivocada no cambia nada. Desde Telegram, `/autorizar <id> <código>` hace lo mismo con un
+código de un solo uso en vez de la palabra.
 
-Para root, las cuentas del sistema y la última cuenta que puede administrar el host, `arx authorize` no
-bloquea la cuenta. Bloquea el origen de ese acceso (el bloqueo caduca solo) y cierra esa sesión, y solo
-esa. La cuenta sigue abierta. El modelo nunca lo dispara.
+Para root, las cuentas de sistema y la última cuenta que puede administrar el host, `arx authorize`
+no bloquea la cuenta. Bloquea el origen de ese acceso (el bloqueo caduca solo) y cierra esa sesión. La
+cuenta sigue abierta. El modelo nunca dispara esto.
 
-La clave de un administrador desde un sitio nuevo no es lo mismo que un acceso desconocido. Cuando una
-cuenta entra desde un origen que Arx no ha visto **con una clave SSH (o un certificado de una CA) que su
-`authorized_keys` sellado ya autoriza**, Arx solo lo registra (severidad baja, sin Tier 2, sin modelo, sin
-aviso; sale en el resumen diario) y muestra la huella de la clave, nunca la clave. Una clave añadida después
-del sellado (la integridad ya avisó de ella), una retirada desde entonces, una contraseña, el teclado
-interactivo o una línea del log que Arx no puede leer entera es alta, como antes. Si un acceso desde ese
-origen es alto, el origen es alto aunque otro entrara con la clave conocida. Un certificado cuenta cuando su CA estaba sellada:
-una línea `cert-authority` de un `authorized_keys` sellado, o el fichero que `sshd_config` nombra en
-`TrustedUserCAKeys`, que Arx vigila ahora como `authorized_keys` (junto con los ficheros de
-`AuthorizedPrincipalsFile`). Una CA añadida después es crítica, y un certificado de ella sigue siendo alto.
-Arx lee las líneas de acceso solo de lo que escribieron los binarios de sshd (el `_EXE` de journald), así que
-un programa que un usuario local llame `sshd` no puede falsificar un acceso.
+**Tu propia clave desde un sitio nuevo no es un intruso.** Cuando una cuenta entra desde un origen que
+Arx no ha visto **con una clave SSH (o un certificado de una CA) que su `authorized_keys` sellado ya
+autoriza**, Arx solo lo registra (bajo, sin Tier 2, sin modelo, sin alerta; sale en el resumen del día)
+con la huella de la clave, nunca la clave. Una clave añadida tras sellar, una contraseña,
+keyboard-interactive o una línea de registro que Arx no puede leer entera siguen siendo altas. Arx lee
+las líneas de acceso solo de lo que escribieron los binarios de sshd (`_EXE` de journald), así que un
+programa renombrado como `sshd` no puede falsificar un acceso.
 
-### 6.4 `arx unblock`: levantar un bloqueo antes de tiempo
+### 7.4 `arx unblock`: levantar un bloqueo antes de tiempo
 
 ```bash
-sudo arx unblock               # bloqueos temporales en vigor y cuándo vencen
-sudo arx unblock <ip|id>       # levantar uno ahora (pide tu palabra)
+sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
+sudo arx unblock <ip|id>       # levantar uno ya (pide tu palabra)
 ```
 
-Los bloqueos Tier 1 se levantan solos a los 60 minutos. Usa esto para un falso positivo que no
-quieres esperar. Para que no vuelva, `arx accept <id>`.
+Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los
+60 minutos, o a los 30 si es una inundación. Úsalo con un falso positivo que no quieras esperar. Para
+que no vuelva, `arx accept <id>`.
 
-### 6.5 `arx unlock`: cuentas bloqueadas
+### 7.5 `arx unlock`: cuentas bloqueadas
 
 ```bash
-sudo arx unlock                # cuentas que Arx bloqueó, desde cuándo y por qué
+sudo arx unlock                # las cuentas que bloqueó Arx, desde cuándo y por qué
 sudo arx unlock <cuenta>       # desbloquear (pide tu palabra)
 ```
 
-Una cuenta bloqueada tiene cerrado el acceso por contraseña y por clave SSH. Nunca se desbloquea
-sola. Desbloquear restaura su estado anterior. Las sesiones cerradas no se pueden reabrir. Si el
-acceso era legítimo, ejecuta después `arx accept` para que no vuelva a señalarse.
+Una cuenta bloqueada tiene cerrado el acceso por contraseña y por clave SSH. Nunca se desbloquea sola.
+Desbloquearla restaura su estado anterior. Las sesiones cerradas no se pueden reabrir. Si el acceso era
+legítimo, ejecuta después `arx accept` para que no se vuelva a avisar.
 
-### 6.6 `arx restore`: la cuarentena
+### 7.6 `arx restore`: la cuarentena
 
 ```bash
 sudo arx restore               # ficheros en cuarentena, origen, fecha y hash
@@ -542,141 +737,459 @@ sudo arx restore <id>          # devolver uno a su sitio (pide tu palabra)
 
 Los ficheros en cuarentena se guardan como evidencia (0600, solo root) en `/var/lib/arx/vault/`.
 
-### 6.7 `arx explain`: toda la historia de un incidente
+### 7.7 `arx explain`: toda la historia de un incidente
 
 ```bash
 sudo arx explain               # incidentes recientes
 sudo arx explain <id>          # evidencia, modelo, acciones, relacionados, historial
-sudo arx explain <id> --json   # legible por máquinas
+sudo arx explain <id> --json   # para máquinas
 ```
 
-`arx explain` muestra qué cambió (el diff redactado), quién lo cambió (autoría de auditd),
-el análisis y el veredicto del modelo si los hubo, las órdenes exactas que puedes ejecutar,
-otros incidentes del mismo fichero o dentro de ±5 minutos, y el historial de ese hallazgo.
-Solo lectura.
+`arx explain` muestra qué cambió (el diff, con los secretos tapados), quién lo cambió (el autor según
+auditd), el análisis y el veredicto del modelo si los hubo, los comandos exactos que puedes ejecutar,
+otros incidentes del mismo fichero o de ±5 minutos, y el historial de ese hallazgo. Solo lee.
 
 ---
 
-## 7. Cuando llega una alerta
+## 8. Cuando llega una alerta
 
-Cada alerta nombra el id de un hallazgo. La guía completa es [docs/runbook.md](runbook.md). En
+Cada alerta lleva el id de un hallazgo. La guía completa está en [docs/runbook.md](runbook.md). En
 resumen:
 
-1. **Primero guarda la evidencia:** `sudo arx forensics`.
-2. **Mira qué hizo Arx:** `sudo arx status`.
+1. **Primero, guarda la evidencia:** `sudo arx forensics`.
+2. **Mira la historia completa:** `sudo arx explain <id>`.
 3. **Decide:**
 
-| La alerta dice | Arx ya | Decides tú |
+| La alerta dice | Arx ya | Tú decides |
 |---|---|---|
-| Un programa, puerto o servicio nuevo que no puede demostrar su origen | Lo confinó o bloqueó el puerto; sigue funcionando | Es tuyo: `sudo arx accept <id>`. No lo es: detenlo y quítalo |
-| Una actualización «no es de fiar» | Confinó el servicio; sigue sirviendo | Legítima: `sudo arx accept <id>`. Si no, vuelve a la versión anterior del paquete |
-| Un servicio «intentó llegar a … fuera de su comportamiento habitual» | Cortó esa conexión | Un destino nuevo legítimo: `sudo arx accept <id>` |
-| Un servicio «arrancó …, que nunca había ejecutado» | Aisló ese proceso sin red | Era esperado: `sudo arx accept <id>` |
-| sshd «antes de autenticar a nadie, ejecutó …» | Congeló y aisló ese proceso | Trátalo como un compromiso. Solo si configuraste tú ese comando: `sudo arx accept <id>` |
-| Un servidor web o una base de datos «arrancó una shell» | Congeló ese proceso | Busca una webshell y después `sudo arx accept <id>` |
-| Acceso desde un origen desconocido | Cerró esa cuenta (con tu palabra o la del modelo, nunca para root ni para la última cuenta de administración) | `sudo arx unlock <cuenta>` solo cuando sepas que era legítimo. Para root o la última cuenta de administración: `sudo arx authorize <id>` bloquea ese origen y cierra esa sesión |
-| Cron plantado, bit SUID, segunda cuenta root, fichero crítico cambiado | Avisó y pidió tu palabra | `sudo arx authorize <id>`, o `sudo arx accept <id>` si fuiste tú |
+| Un programa, puerto o servicio nuevo que no puede probar su procedencia | Lo confinó o bloqueó el puerto; sigue funcionando | Es tuyo: `sudo arx accept <id>`. No es tuyo: páralo y elimínalo |
+| Un puerto que publica un contenedor de Docker (medio) | Nada: un despliegue no se bloquea | Despliegue esperado: nada que hacer, o `arx accept <id>` |
+| Un oyente que «escuchó y cerró antes del barrido» | Informó de quién lo abrió; con `--enforce` bloquea el puerto si no era un servicio de un paquete | Así se esconde una bind shell: averigua qué lo abrió |
+| Una actualización «no es de fiar» (crítico), o un paquete «se acaba de actualizar» (medio) | Mantuvo el servicio en marcha sin red de salida mientras comprueba la actualización | Legítima: espera a la comprobación, o `sudo arx accept <id>`. Si no, vuelve a la versión anterior |
+| Un servicio «intentó llegar a … fuera de su comportamiento habitual» | Cortó esa conexión | Destino nuevo legítimo: `sudo arx accept <id>` |
+| Un servicio «lanzó …, que nunca lanzó mientras Arx lo observaba» | Aisló ese proceso sin red | Esperado: `sudo arx accept <id>` |
+| sshd «antes de autenticar a nadie, ejecutó …» | Congeló y aisló ese proceso | Trátalo como un compromiso. Solo si configuraste ese comando: `sudo arx accept <id>` |
+| Un servidor web o una base de datos «lanzó una shell» | Congeló ese proceso | Busca una webshell, y después `sudo arx accept <id>` |
+| Acceso desde un origen desconocido | Cerró esa cuenta (con tu palabra o la del modelo; nunca root ni la última cuenta de administración) | `sudo arx unlock <cuenta>` solo cuando sepas que era legítimo. Para root o la última cuenta de administración: `sudo arx authorize <id>` bloquea ese origen y cierra esa sesión |
+| Una tarea de cron plantada, un bit SUID, una segunda cuenta root, un fichero crítico cambiado | Avisó y pidió tu palabra | `sudo arx authorize <id>`, o `sudo arx accept <id>` si fuiste tú |
 | Un intento denegado de abrir un fichero sensible | Avisó (desde auditd), con usuario, programa y proceso | Averigua por qué lo intentó ese servicio |
-| Se leyó o cambió un señuelo | Alerta alta, con el programa si auditd lo vio | Trátalo como un intruso |
-| Arx se detuvo, o cambiaron su unit o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien es root: trabaja desde otra máquina |
+| Se leyó, cambió o borró un señuelo | Alerta alta, con el programa si auditd lo vio | Trátalo como un intruso |
+| «Arx está perdiendo eventos» (alto) | Nombró a quién inundaba el servidor; con `--enforce`, frenó ese origen al 20 % de un núcleo durante 30 minutos | Una inundación puede esconder un programa: mira qué estaba haciendo ese origen |
+| «Servidor saturado» (medio) | Nombró a quién usa la CPU, el disco o la memoria | Suele ser un trabajo pesado; comprueba que es esperado |
+| Se repusieron las reglas de auditoría de Arx (medio o alto) | Las repuso | Un reinicio de auditd las borra (medio); que alguien las vacíe es alto |
+| Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
 
 ---
 
-## 8. Alertas y control desde el móvil
+## 9. Alertas y control desde el móvil: Telegram, paso a paso
 
-### 8.1 Canales
+Arx no tiene app ni página web. En su lugar usa **un bot de Telegram que es tuyo**: un chat privado
+entre tú y tu servidor. A través de él recibes:
 
-Se configuran en el paso 6 de `arx setup`:
+- **alertas**, en el momento, a partir de la severidad que elijas;
+- **un resumen del día** con lo que te espera y cómo va Arx;
+- **respuestas a comandos**: estado, hallazgos, lo pendiente, un informe de 7 días;
+- y, si quieres, **control**: autorizar, aceptar, desbloquear o cambiar de modo, cada cosa con un
+  código de 6 dígitos de una app de autenticación del móvil. Tu palabra de autorización nunca viaja
+  por el chat.
 
-- **Telegram**: crea un bot solo para Arx con @BotFather (`/newbot`), pega su token y envíale
-  cualquier mensaje: Arx detecta tu chat id. Solo ese chat puede hablar con Arx.
-- **Webhook**: Arx envía por POST el JSON `{"source": "arx", "host": "<host>", "text": "<alerta>"}`
-  a la URL (Slack, Discord, n8n…).
+Arx se conecta a Telegram desde el servidor (solo de salida). No abre ningún puerto en tu servidor y
+Telegram nunca se conecta a él.
 
-Las alertas salen desde la severidad que elegiste (`high` por defecto). Todo mensaje sale con los
-secretos redactados. Arx solo hace conexiones salientes y no abre ningún puerto.
+Necesitas tres cosas: la app de Telegram, un bot propio y (solo para el control) una app de
+autenticación. La primera vez lleva unos 10 minutos.
+
+### 9.1 Paso 1: instala Telegram y crea tu cuenta
+
+Si ya usas Telegram, pasa al paso 2.
+
+1. En el móvil, abre la **App Store** (iPhone) o **Google Play** (Android) e instala **Telegram** (de
+   Telegram FZ-LLC). En un ordenador también puedes usar Telegram Desktop desde
+   [telegram.org](https://telegram.org), pero para crear la cuenta hace falta un número de teléfono.
+2. Abre Telegram y toca **Empezar a chatear** (Start Messaging).
+3. Escribe tu número de teléfono. Telegram te envía un código por SMS (o como mensaje en otro
+   dispositivo donde ya uses Telegram). Escríbelo.
+4. Escribe un nombre (vale solo el nombre de pila). La foto puedes saltártela.
+5. Recomendado: en **Ajustes → Privacidad y seguridad → Verificación en dos pasos**, pon una
+   contraseña. Así nadie puede entrar en tu Telegram solo con un código SMS.
+
+Eso es todo. No hace falta añadir contactos ni unirse a nada.
+
+### 9.2 Paso 2: crea tu propio bot con @BotFather
+
+Un **bot** es una cuenta especial de Telegram por la que habla un programa (aquí, Arx). La herramienta
+oficial de Telegram para crear bots es a su vez un bot llamado **@BotFather**.
+
+1. En Telegram, toca el icono de **buscar** (la lupa) y escribe `BotFather`. Elige el que se llama
+   **BotFather** con la marca azul de verificado y el usuario **@BotFather**. Ignora cualquier otro.
+2. Toca **Iniciar** (o envía `/start`). BotFather responde con una lista de comandos.
+3. Envía `/newbot`.
+4. BotFather pide un **nombre**: es lo que verás en tu lista de chats. Por ejemplo `Arx web01`.
+5. BotFather pide un **nombre de usuario**: tiene que ser único en todo Telegram y **terminar en
+   `bot`**. Por ejemplo `web01_arx_bot`. Si está cogido, prueba otro.
+6. BotFather responde **«Done! Congratulations on your new bot.»** con un **token**, una línea como:
+
+   ```
+   7123456789:AAH4kZ0xExampleTokenOnlyForThisManual_x1
+   ```
+
+   Ese token es la llave de tu bot. **Trátalo como una contraseña**: no lo pegues en chats, capturas ni
+   incidencias. Cópialo: lo pegarás en Arx en el paso siguiente.
+
+Usa un bot por servidor, creado solo para Arx. No reutilices un bot que ya use otro programa: dos
+programas no pueden leer los mensajes del mismo bot (Arx avisaría de que «otro programa lee los
+mensajes de este bot» y dejaría Telegram solo para las alertas salientes).
+
+### 9.3 Paso 3: conecta el bot con Arx
+
+En el servidor:
 
 ```bash
-sudo arx notify test           # envía un mensaje de prueba por cada canal
+sudo arx setup
 ```
 
-`ok` significa que el canal aceptó el mensaje, no que alguien lo leyera. Una vez al día Arx también
-envía un resumen de lo que espera tu decisión y de cuánto ruido hizo. Para quitar ese resumen, pon
-`"daily_report": false` dentro de `"notify"` en `/etc/arx/config.json`.
+Recorre los pasos (Enter conserva lo que ya tienes) hasta **6) Alertas**:
 
-**Horas de silencio.** Pon `"quiet_hours": "22:00-07:00"` dentro de `"notify"` (hora local; apagado por
-defecto). En esas horas, las alertas que no son críticas se guardan y se envían en un solo compendio al
-terminar. Las críticas se envían siempre al momento. `/callar` desde Telegram es distinto: durante las
-horas que le digas, lo que no es crítico no se envía.
+1. En `Token del bot de Telegram (vacío = mantener/omitir):` pega el token. **No aparece nada mientras
+   lo pegas**: es a propósito. Pulsa Enter.
+2. Arx comprueba el token con Telegram y responde:
 
-### 8.2 Comandos de Telegram
+   ```
+   ✓ Bot @web01_arx_bot. Envíale ahora cualquier mensaje desde tu móvil (espero 90 s)…
+   ```
 
-| Comando | Qué |
-|---|---|
-| `/estado` (`/status`) | estado |
-| `/hallazgos` (`/findings`) | hallazgos recientes |
-| `/pendientes` (`/pending`) | acciones Tier 2 en espera |
-| `/informe` (`/report`) | los últimos 7 días: alertas, falsos positivos, acciones automáticas, contención, cuarentena |
-| `/callar <horas>` (`/mute`) | silenciar las alertas no críticas |
-| `/autorizar <id> <código>` (`/authorize`) | autorizar una acción Tier 2 |
-| `/desbloquear <cuenta> <código>` (`/unlock`) | desbloquear una cuenta |
-| `/aceptar <id> <código>` (`/accept`) | aceptar un hallazgo |
-| `/modo observar\|proteger <código>` (`/mode observe\|protect`) | cambiar de modo |
-| `/ayuda` (`/help`) | la lista |
+3. Ahora, **antes de 90 segundos**, en el móvil: busca tu bot por su usuario (`@web01_arx_bot`),
+   ábrelo, toca **Iniciar** y envía cualquier mensaje, por ejemplo `hola`.
+4. Arx detecta tu chat y dice:
 
-`<código>` es el código de un solo uso de 6 cifras de tu app de autenticación (Google Authenticator,
-Aegis, 1Password…). La clave se muestra una vez en `arx setup` cuando activas el control desde el
-chat. Tu palabra de autorización nunca viaja por el chat. Cualquier otro texto va al modelo, si lo
-hay; el modelo no puede actuar.
+   ```
+   ✓ Tu chat es el 123456789. Solo este chat podrá hablar con Arx.
+   ```
 
----
+   Ese número es tu **chat id**. Pulsa Enter en la pregunta siguiente para conservarlo:
 
-## 9. Cómo responde Arx
+   ```
+   chat_id de Telegram al que avisar [123456789]:
+   ```
 
-### 9.1 Niveles
+Si no llega ningún mensaje en 90 segundos (o el servidor no pudo llegar a Telegram), Arx dice `No llegó
+ningún mensaje: escribe el chat_id a mano.` Lo más sencillo es volver a ejecutar `sudo arx setup` y
+repetir el paso 3. Envía siempre ese primer mensaje **desde un chat privado con tu bot**, no desde un
+grupo: cualquiera del grupo podría usar el bot.
 
-| Nivel | Qué pasa | Autoridad |
-|---|---|---|
-| **0** | Registrar la evidencia y avisar | Automático, siempre |
-| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso; confinar un programa de origen no probado | Automático con `--enforce`. Cada acción se deshace sola a los 60 minutos, salvo el confinamiento, que te espera |
-| **2** | Restaurar ficheros críticos, poner en cuarentena lo plantado, bloquear una cuenta y cerrar sus sesiones, terminar un proceso que volvió, quitar un bit SUID | Tú, con tu palabra de autorización |
+Si Arx dice `⚠ No pude comprobar ese token ahora (¿es correcto? ¿hay conexión?). Se guarda
+igualmente.`, el token está mal copiado o el servidor no llega a `api.telegram.org` (puerto 443 de
+salida).
 
-El software nuevo se juzga por pruebas, no por su ruta. Un programa de un paquete de un repositorio
-firmado, íntegro, solo se registra. Uno que no puede demostrarlo se confina: sigue funcionando, sin
-red. Solo las señales de daño lo suspenden: una ruta temporal u oculta, un acierto del análisis
-estático, haberlo lanzado un servidor web, o venir de un acceso desconocido.
+### 9.4 Paso 4 (opcional): gobierna Arx desde el chat
 
-### 9.2 La única excepción
+Justo después del chat id, Arx pregunta:
 
-Con un modelo configurado y `--enforce`, si el modelo confirma como amenaza, o como sospecha seria
-(70 % o más), un acceso que las reglas ya habían señalado, Arx cierra el acceso de esa cuenta sin
-esperar y te avisa con todo el contexto. El modelo no puede elegir a quién: su veredicto solo cuenta
-sobre un acceso ya señalado en el mismo lote, y el código valida el resto. Nunca se aplica a root, a
-cuentas del sistema ni a la última cuenta que puede administrar el host, sin una sesión viva que Arx
-pueda verificar, ni más de dos veces por hora. Se desactiva en `arx setup`.
+```
+¿Gobernar Arx desde ese chat? (consultar, y autorizar con código de un solo uso) (s/n) [n]:
+```
 
-Para esas cuentas, la única respuesta es con tu palabra: `sudo arx authorize <id>` bloquea el origen y
-cierra esa sesión. La cuenta en sí sigue abierta.
+- Con **n**, el bot solo te envía las alertas y el resumen del día. No responde a comandos.
+- Con **s**, el bot además responde a comandos, y los que cambian algo en el servidor piden un
+  **código de un solo uso** de 6 dígitos de una app de autenticación del móvil.
 
-### 9.3 Salvaguardas
+Si respondes **s** la primera vez, Arx muestra una clave, una sola vez:
 
-- Arx nunca actúa sobre tu puerto SSH, el PID 1, sí mismo, las IPs del propio host, ni una sesión SSH
-  autenticada que haya visto persistir.
-- Tras 5 acciones automáticas en una hora deja de actuar y solo observa (el freno de seguridad). Los
-  hallazgos críticos conservan una pequeña reserva.
-- No se puede bloquear una cuenta si eso dejaría a nadie capaz de administrar el servidor.
-- Una amenaza que vuelve tras vencer su bloqueo se te consulta a ti; no se rebloquea en bucle.
-- Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla en abierto, como
-  mucho a Core.
+```
+   Añade esta clave a tu app de autenticación (Google Authenticator, Aegis, 1Password…):
+     JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP
+     otpauth://totp/Arx:web01?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Arx&digits=6&period=30
+   Es lo que te pedirá Arx para actuar desde el chat: tu palabra nunca viaja por él.
+```
 
----
+Añádela a una app de autenticación:
 
-## 10. Herramientas
+1. Instala una si no tienes: **Google Authenticator**, **Microsoft Authenticator**, **Aegis**
+   (Android), **2FAS**, o la de tu gestor de contraseñas (1Password, Bitwarden…).
+2. En la app, toca **+** (añadir) y elige **Introducir clave de configuración** (a veces «Introducir
+   clave manualmente»).
+3. Nombre de la cuenta: algo que reconozcas, como `Arx web01`. Clave: la primera línea que mostró Arx
+   (`JBSW…`), sin espacios. Tipo: **basada en tiempo**. Guarda.
+4. La app muestra ahora un código de 6 dígitos que cambia cada 30 segundos. Ese es el `<código>` que
+   piden los comandos de abajo.
 
-### 10.1 `arx canaries`: señuelos
+Algunas apps también pueden importar la línea `otpauth://`; si la tuya puede, úsala en vez de escribir
+la clave.
+
+**Guarda esa clave en privado.** Solo se muestra una vez. Si más adelante vuelves a ejecutar
+`arx setup`, Arx pregunta:
+
+```
+   ¿Conservas la clave que ya está en tu app de autenticación? (n = una nueva, si la perdiste) (s/n) [s]:
+```
+
+Enter conserva la clave actual. Responde **n** solo si perdiste el móvil o la app: Arx crea y muestra
+una clave nueva, y la anterior deja de valer.
+
+Después vienen las preguntas del webhook y de la severidad (sección 5.1). Termina `arx setup`.
+
+El bot responde a los comandos **mientras Arx está de guardia** (el servicio, o `arx guard` en una
+terminal). Las alertas y la prueba de abajo funcionan en cuanto termina el asistente.
+
+### 9.5 Paso 5: pruébalo
 
 ```bash
-sudo arx canaries plant                          # en la home de cada usuario y en /root
+sudo arx notify test
+```
+
+Te debe llegar un mensaje de tu bot en unos segundos, y el comando muestra `ok` por cada canal. `ok`
+significa que Telegram aceptó el mensaje, no que lo hayas leído. Después, si activaste el control,
+envía `/estado` al bot: debe responder con cómo está Arx.
+
+`sudo arx doctor --send-test` comprueba los canales de alerta como parte de la revisión general.
+
+### 9.6 Cómo es una alerta
+
+```
+🛡 Arx · web01
+🟠 nuevo en listen_ports: tcp 4444 all
+   → Tier 1: puerto 4444/tcp bloqueado en nftables (timeout nativo 60 min + reversión de Arx) · si es legítimo:  arx accept 8fdf2fc4e7
+
+Análisis:
+Un programa empezó a escuchar en el puerto 4444, que nada usaba en este servidor mientras Arx aprendía…
+```
+
+- La primera línea dice de qué servidor viene.
+- El punto de color es la severidad: 🔴 crítica, 🟠 alta, 🟡 media.
+- La línea de la flecha dice **qué hizo ya Arx** (`Tier 0`: solo lo registró; `Tier 1`: actuó solo, de
+  forma reversible; `Tier 2: PENDIENTE`: espera tu decisión, con el id para autorizarla) y el comando que lo deshace si era
+  legítimo.
+- **Análisis**, solo con modelo, explica el hallazgo en lenguaje claro. El modelo nunca actúa.
+
+Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes.
+
+### 9.7 Los comandos, uno a uno
+
+Envíalos a tu bot como mensajes normales. Cada uno tiene un nombre en español y otro en inglés; los dos
+valen siempre. Los que llevan `<código>` piden el código de 6 dígitos de tu app de autenticación (paso
+4); los demás solo leen.
+
+**`/estado`** (`/status`): cómo está Arx, de un vistazo.
+
+```
+Arx en guardia
+Modo: proteger
+Bloqueos activos: 1
+Esperan tu decisión: 0
+```
+
+«Arx en guardia» significa que la línea base está sellada (si no: «Arx sin línea base sellada»).
+`Modo` es `observar` o `proteger`. `Bloqueos activos` cuenta los bloqueos temporales Tier 1; `⚠ FRENO`
+detrás significa que el freno de seguridad está puesto (sección 10.3). Si Arx bloqueó cuentas, se
+listan.
+
+**`/hallazgos`** (`/findings`): los 12 hallazgos más recientes, cada uno con su id.
+
+```
+8fdf2fc4e7  nuevo en listen_ports: tcp 4444 all
+3f9c9ab04c  nuevo en executables: /usr/sbin/evild
+```
+
+Usa esos ids con `/aceptar`, o en el servidor con `arx explain <id>`.
+
+**`/pendientes`** (`/pending`): todo lo que espera tu decisión, con lo que haría.
+
+```
+a904ad [crit] /etc/sudoers.d/zz: sudoers_d concede algo nuevo: nobody ALL=(ALL) NOPASSWD: ALL
+  → revertir el fichero crítico a copia buena conocida
+Autoriza con: /autorizar <id> <código>
+Cuenta bloqueada: deploy — /desbloquear deploy <código>
+```
+
+Si no hay nada: «Nada espera tu decisión.»
+
+**`/informe`** (`/report`): los últimos 7 días en cuatro líneas: alertas altas o críticas, cuántas
+marcaste como falso positivo, cuántas no revisó nadie, cuántas acciones automáticas, qué está contenido
+y qué está en cuarentena. El informe completo y sellado es `arx forensics`, en el servidor.
+
+**`/callar <horas>`** (`/mute`): silencia las alertas no críticas durante esas horas (hasta 72). Las
+críticas siguen llegando. `/callar 0` las vuelve a activar.
+
+```
+/callar 8
+→ Alertas no críticas silenciadas 8 h. Las críticas siguen llegando.
+```
+
+Las alertas silenciadas no se envían después. Para retenerlas y recibirlas juntas, usa las horas de
+silencio (sección 9.9).
+
+**`/autorizar <id> <código>`** (`/authorize`): ejecuta una acción Tier 2 de `/pendientes`, igual que
+`sudo arx authorize <id>` en el servidor, pero con el código de un solo uso en vez de la palabra.
+
+```
+/autorizar a904ad 492817
+→ Autorizada: /etc/sudoers.d/zz: sudoers_d concede algo nuevo: …
+  restaurado desde la bóveda
+```
+
+**`/aceptar <id> <código>`** (`/accept`): «esto es normal»: lo mismo que `sudo arx accept <id>`. El
+cambio entra en la línea base y se levanta lo que lo contenía.
+
+**`/desbloquear <cuenta> <código>`** (`/unlock`): desbloquea una cuenta que bloqueó Arx, como
+`sudo arx unlock <cuenta>`.
+
+**`/modo observar <código>`** o **`/modo proteger <código>`** (`/mode observe|protect`): cambia entre
+observar y proteger. Se aplica en el siguiente barrido (antes de 30 segundos) y sigue en vigor, también
+tras reinicios, hasta que lo cambies desde Telegram o vuelvas a instalar el servicio en el servidor
+(`arx service install`), que lo sustituye.
+
+**`/ayuda`** (`/help`, también `/start`): la lista de comandos.
+
+**Sobre los códigos:**
+
+- Un código vale durante sus 30 segundos (y un paso antes o después, por pequeñas diferencias de
+  reloj).
+- **Cada código sirve una sola vez.** Si necesitas hacer dos cosas, espera al código siguiente.
+- Tras **5 códigos incorrectos**, el bot no acepta ninguno durante **15 minutos**.
+- Un código incorrecto no hace nada: «Código incorrecto o ya usado. No se ha hecho nada.»
+- Si fallan todos los códigos, comprueba que el reloj del móvil está en automático.
+
+Cada comando que cambia algo queda registrado en el servidor (`telegram_command` en el registro de
+incidentes), con lo que se hizo.
+
+### 9.8 Hablar con el modelo desde el chat
+
+Cualquier mensaje que no empiece por `/` va al modelo, si configuraste uno, y su respuesta vuelve al
+chat. Por ejemplo: «¿qué significa que un servicio intentó llegar a un destino nuevo?». Gasta del mismo
+presupuesto diario de consultas que todo lo demás. **El modelo no puede actuar**: nada de lo que diga
+cambia el servidor. Sin modelo, el bot responde con la lista de comandos.
+
+### 9.9 El resumen del día, las horas de silencio y `/callar`
+
+**Resumen del día.** Una vez al día (cada 24 horas desde que Arx empezó a vigilar; el primer día no
+hay), Arx envía un mensaje con, en este orden: lo que espera tu decisión; lo que pasó hoy (incidentes
+agrupados, lo adoptado mientras maduraba la línea base o con una actualización de paquete); la salud de
+Arx (auditd, vigilancia de procesos, ficheros sensibles, veredictos válidos del modelo) y su propio
+consumo; lo retenido en las horas de silencio; y el informe de 7 días. Para desactivarlo, pon
+`"daily_report": false` dentro de `"notify"` en `/etc/arx/config.json`.
+
+**Horas de silencio.** Para que no te despierte, pon dentro de `"notify"` en `/etc/arx/config.json`:
+
+```json
+"quiet_hours": "22:00-07:00"
+```
+
+(hora local del servidor; desactivado por defecto). En esas horas, las alertas que no son críticas se
+retienen y se envían juntas, en un único mensaje, cuando terminan. **Las críticas se envían siempre al
+momento.**
+
+**`/callar`** es distinto: durante las horas que le digas, las alertas no críticas no se envían.
+
+Tras editar `config.json`, reinicia el servicio: `sudo systemctl restart arx`.
+
+### 9.10 Seguridad: qué podría hacer alguien y qué no
+
+- **Solo tu chat puede hablar con Arx.** Los mensajes de cualquier otro chat se ignoran sin responder,
+  así que nadie puede saber siquiera que detrás del bot hay un Arx.
+- **Alguien con el token de tu bot** puede enviar mensajes como tu bot y podría leer alertas nuevas si
+  lee los mensajes del bot antes que Arx. No puede gobernar Arx: los comandos solo se aceptan desde tu
+  chat, y los que actúan necesitan tu código.
+- **Alguien con tu móvil desbloqueado** podría leer tus alertas. Para actuar necesitaría además tu app
+  de autenticación (con su propio bloqueo). Tu palabra de autorización nunca está en el chat.
+- **Telegram caído, o sin internet:** las alertas no se entregan, pero la defensa local no depende de
+  Telegram en absoluto. No se detiene nada.
+
+### 9.11 Cambiar o quitar Telegram; móvil perdido
+
+- **Token nuevo** (por ejemplo, si se filtró): en BotFather envía `/revoke`, elige tu bot y copia el
+  token nuevo; después `sudo arx setup` y pégalo en el paso 6.
+- **Móvil perdido:** desde Telegram en otro dispositivo (o [web.telegram.org](https://web.telegram.org)),
+  revoca el token como arriba. Después `sudo arx setup`: pega el token nuevo, responde **s** a gobernar
+  desde el chat y **n** a «¿Conservas la clave que ya está en tu app de autenticación?», y añade la
+  clave nueva a la app de autenticación del móvil nuevo.
+- **Solo alertas, sin control:** `sudo arx setup` y responde **n** a «¿Gobernar Arx desde ese chat?».
+- **Quitar Telegram:** edita `/etc/arx/config.json` y quita `telegram_chat_id` de `"notify"`, y
+  después `sudo systemctl restart arx`. El bot puedes borrarlo en BotFather con `/deletebot`.
+
+### 9.12 Webhook (Slack, Discord, n8n…)
+
+En el paso 6 también puedes dar una URL de webhook. Por cada alerta, Arx envía un POST HTTP con este
+JSON:
+
+```json
+{"source": "arx", "host": "web01", "text": "🟠 nuevo en listen_ports: tcp 4444 all\n   → Tier 1: …"}
+```
+
+Se aplican el mismo filtro de severidad, las horas de silencio, `/callar` y el tapado de secretos. La
+mayoría de herramientas de chat y automatización (los webhooks entrantes de Slack y Discord, n8n,
+Zapier…) pueden recibirlo directamente o con una pequeña transformación.
+
+---
+
+## 10. Cómo responde Arx
+
+### 10.1 Niveles
+
+| Nivel | Qué pasa | Quién decide |
+|---|---|---|
+| **0** | Registrar la evidencia y avisar | Automático, siempre |
+| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso; confinar un programa de procedencia no probada; frenar el origen de una inundación | Automático con `--enforce`. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30); el confinamiento te espera |
+| **2** | Restaurar ficheros críticos, poner en cuarentena lo plantado, bloquear una cuenta y cerrar sus sesiones, terminar un proceso que ha vuelto, quitar un bit SUID | Tú, con tu palabra de autorización (o un código de un solo uso desde Telegram) |
+
+El software nuevo se juzga por pruebas, no por su ruta. Un programa de un paquete de un repositorio
+firmado, intacto, arrancado por su propio servicio, solo se avisa. Uno que no puede probarlo se
+**confina**: sigue funcionando, sin red de salida, hasta que decidas. Solo las señales de daño lo
+**suspenden**: una ruta temporal u oculta, un positivo del análisis estático, que lo lance un servidor
+web, o que venga de un acceso desconocido.
+
+Un paquete **recién actualizado** se retiene sin red de salida un momento mientras Arx comprueba la
+actualización (medio). Si pasa las comprobaciones, recupera la red solo (`trust_confirmed`). Si no, la
+alerta es crítica y la retención sigue hasta que decidas.
+
+### 10.2 La única excepción
+
+Con un modelo configurado y `--enforce`, si el modelo confirma como amenaza, o como sospecha seria (70%
+o más), un acceso que las reglas ya marcaron, Arx cierra el acceso de esa cuenta sin esperar y te avisa
+con todo el contexto. El modelo no puede elegir a quién: su veredicto solo cuenta sobre un acceso ya
+marcado en el mismo lote, y el código valida el resto. Nunca se aplica a root, a las cuentas de sistema
+ni a la última cuenta que puede administrar el host, sin una sesión viva que Arx pueda verificar, ni
+más de dos veces por hora. Se desactiva en `arx setup` (paso 7).
+
+Para esas cuentas la única respuesta es con tu palabra: `sudo arx authorize <id>` bloquea el origen y
+cierra esa sesión. La cuenta sigue abierta.
+
+### 10.3 Salvaguardas
+
+- Arx nunca actúa sobre tu puerto SSH, el PID 1, sí mismo, las IPs del propio host, ni una sesión SSH
+  autenticada que ha visto mantenerse.
+- Tras 5 acciones automáticas en una hora deja de actuar y solo observa (el freno de seguridad). Los
+  hallazgos críticos conservan una pequeña reserva. Se rearma solo.
+- Frenar una inundación tiene su propio límite por hora, para que un atacante no pueda agotar antes el
+  freno de seguridad con acciones baratas.
+- Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
+- Una amenaza que vuelve tras caducar su bloqueo se escala a ti, no se vuelve a bloquear en bucle.
+- Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla abierta, como mucho
+  a Core.
+
+### 10.4 Inundaciones y saturación
+
+Un atacante puede intentar cegar Arx agotando el servidor: miles de programas nuevos por segundo, la
+CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
+
+- **Si algún sensor pierde eventos, Arx da una alerta alta** («Arx está perdiendo eventos»), con qué
+  sensores, cuántos, quién usaba la CPU y quién lanzaba más programas. En uso normal ningún sensor
+  pierde ni uno.
+- **La presión sostenida del kernel (PSI) en CPU, memoria o disco es un aviso medio** («servidor
+  saturado»), con quién usa cada recurso.
+- **Con `--enforce`, el origen de una inundación se frena, no se mata**: un usuario sin privilegios
+  (todas sus sesiones), un contenedor o una unidad transitoria queda limitado al 20 % de un núcleo
+  durante 30 minutos. Caduca solo, `arx unblock` lo levanta y un reinicio lo borra. Arx nunca frena un
+  servicio del sistema, a root ni a un administrador (sudo, admin o wheel); esas inundaciones solo se
+  avisan.
+
+---
+
+## 11. Herramientas
+
+### 11.1 `arx canaries`: señuelos
+
+```bash
+sudo arx canaries plant                          # en el home de cada usuario y en /root
 sudo arx canaries plant --in /srv/data --in /opt/app
 sudo arx canaries list
 sudo arx canaries check                          # comprobarlos ahora
@@ -684,37 +1197,37 @@ sudo arx canaries check                          # comprobarlos ahora
 
 Los señuelos son ficheros que un intruso querría abrir (`.aws_credentials`, `id_rsa_backup`,
 `db_dump.sql`, `.env.prod`, `wallet.dat`), creíbles e inertes, cada uno con un token único. Nadie
-legítimo los abre, así que cualquier acceso es una señal fuerte. Con auditd la alerta nombra el
-programa que lo abrió; sin él, las lecturas se notan por la hora de acceso. Los señuelos son también
-la forma en que Arx nota un ransomware.
+legítimo los abre, así que cualquier acceso es una señal fuerte. Con auditd, la alerta nombra el
+programa que lo abrió; sin él, las lecturas se notan por la hora de acceso. Un señuelo borrado también
+es una alerta alta. Los señuelos son también la forma en que Arx nota un ransomware.
 
-### 10.2 `arx scan`: ¿es malicioso este fichero?
+### 11.2 `arx scan`: ¿es malicioso este fichero?
 
 ```bash
 sudo arx scan /tmp/sospechoso.sh
 ```
 
-Solo análisis estático: el fichero nunca se ejecuta. Arx mira su tipo, hash, tamaño, entropía,
-cadenas y sus propias reglas, y responde `clean`, `suspicious` o `malicious` con las reglas que
-casaron. El código de salida 0 significa limpio. «Limpio» solo quiere decir que ninguna regla casó.
-En ficheros grandes lee el principio y el final, y lo dice.
+Solo análisis estático: el fichero nunca se ejecuta. Arx mira su tipo, hash, tamaño, entropía, cadenas
+y sus propias reglas, y responde `limpio`, `sospechoso` o `malicioso` con las reglas que coincidieron.
+El código de salida 0 significa limpio. «Limpio» solo significa que ninguna regla coincidió. En
+ficheros grandes lee el principio y el final, y lo dice.
 
-### 10.3 `arx forensics`: informe sellado
+### 11.3 `arx forensics`: informe sellado
 
 ```bash
 sudo arx forensics                               # informe completo, guardado y sellado
-sudo arx forensics --since 2026-11-20T00:00:00   # solo incidentes desde entonces (UTC)
+sudo arx forensics --since 2026-11-20T00:00:00   # solo los incidentes desde entonces (UTC)
 sudo arx forensics --verify /var/lib/arx/forensics/forensic-<id>.json
 sudo arx forensics --indicators                  # solo IPs públicas, hashes y tipos de ataque
 ```
 
 El informe reúne la cronología de incidentes, la contención activa, las acciones pendientes, la
-evidencia en cuarentena y el contexto del host, y se guarda en `/var/lib/arx/forensics/`. Va sellado
-con una cadena de hashes y un HMAC con una clave local del host, así que se detectan los cambios
-posteriores. `--indicators` no contiene nada de tu host y se puede compartir. El sello no cubre los
-cambios hechos al registro antes del informe, y root en el mismo host puede volver a firmar uno.
+evidencia en cuarentena y el contexto del host, y se guarda en `/var/lib/arx/forensics/`. Se sella con
+una cadena de hashes y un HMAC con una clave local del host, así que se detectan las ediciones
+posteriores. `--indicators` no contiene nada de tu host y se puede compartir. El sello no cubre
+ediciones hechas al registro antes del informe, y root en el mismo host puede volver a firmar uno.
 
-### 10.4 `arx vaccines`
+### 11.4 `arx vaccines`
 
 ```bash
 sudo arx vaccines              # aplicadas y rechazadas
@@ -722,103 +1235,105 @@ sudo arx vaccines update       # comprobar ahora
 sudo arx vaccines remove <id>
 ```
 
-Actualizaciones firmadas con lo que aprendieron otros hosts Arx. Cada una se valida en tu host antes
-de aplicarse, y en Core una vacuna son datos, nunca código. El canal aún no está abierto.
+Actualizaciones firmadas con lo que aprendieron otros hosts con Arx. Cada una se valida en tu host
+antes de aplicarse, y en Core una vacuna es un dato, nunca código. El canal aún no está abierto.
 
-### 10.5 `arx proposals`
+### 11.5 `arx proposals`
 
 ```bash
-sudo arx proposals                 # lo que Arx sugiere
+sudo arx proposals                 # lo que sugiere Arx
 sudo arx proposals apply <id>      # pide tu palabra
 sudo arx proposals revert <id>     # deshacer una aplicada
 ```
 
-Dos clases: normalizar lo que lleva días viéndose sin que nadie diga nada (nunca de severidad alta),
-y cerrar lo que un ataque demostró abierto (hoy, la configuración de SSH). Nada se aplica solo, y un
-cambio de SSH nunca se ofrece si te podría dejar fuera.
+Dos tipos: normalizar lo que se ha visto durante días sin que nadie objete (nunca de severidad alta),
+y cerrar lo que un ataque demostró que estaba abierto (hoy, ajustes de SSH). Nada se aplica solo, y
+nunca se ofrece un cambio de SSH que pudiera dejarte fuera.
 
-### 10.6 `arx metrics`: cuánto ruido hace
+### 11.6 `arx metrics`: cuánto ruido hace
 
 ```bash
 sudo arx metrics
 sudo arx metrics --days 30
-sudo arx metrics --json        # solo cifras, sin rutas, nombres ni IPs: se puede compartir
+sudo arx metrics --json        # solo números, sin rutas, nombres ni IPs: se puede compartir
 ```
 
 El objetivo es menos de 0,1 falsos positivos altos por host y día. Una alerta cuenta como falso
-positivo solo cuando la marcas tú (`arx accept`, `arx unlock`). Lo que nadie revisó se muestra como
-«sin revisar».
+positivo solo cuando tú la marcas (`arx accept`, `arx unlock`). Lo que nadie revisó aparece como «sin
+revisar».
 
-#### `arx profile`: en qué gasta CPU el guardián
+### 11.7 `arx profile`: en qué gasta CPU el guardián
 
 ```bash
 sudo arx profile --seconds 300   # medido dentro del servicio en marcha, sin reiniciarlo
+sudo arx profile --no-wait       # dejar la petición y volver más tarde
 sudo arx profile --last          # el último informe
 ```
 
-El guardián recoge la petición en su barrido siguiente y, durante ese tiempo, mide la CPU de cada uno
-de sus hilos, la de los programas que lanza (`nft`, `auditctl`, `ss`…) y cuántos lanza, y muestrea
-dónde la gasta cada hilo. El informe queda en el estado de Arx, legible solo por root, y solo
-contiene nombres de funciones del propio Arx. Sirve cuando Arx cuesta más de lo que debería en un
-servidor; adjúntalo a un informe.
+El guardián recoge la petición en su siguiente barrido y, durante ese tiempo, mide la CPU de cada uno
+de sus hilos, de los programas que lanza (`nft`, `auditctl`, `ss`…) y cuántos lanza, y muestrea en qué
+la gasta cada hilo. El informe queda en el estado de Arx, legible solo por root, y contiene solo
+nombres de funciones del propio Arx. Útil cuando Arx gasta más de lo que debería en un host; adjúntalo
+a un informe.
 
-### 10.7 `arx doctor`: ¿protege Arx de verdad este servidor?
+### 11.8 `arx doctor`: ¿de verdad está protegiendo Arx este servidor?
 
 ```bash
-sudo arx doctor                # una línea por comprobación: ✓ bien, ⚠ aviso, ✗ fallo, y el arreglo en una orden
+sudo arx doctor                # una línea por comprobación: ✓ bien, ⚠ aviso, ✗ fallo, y el arreglo en un comando
 sudo arx doctor --json         # lo mismo para máquinas
 sudo arx doctor --model        # además pide al modelo un veredicto real (gasta 1 del presupuesto diario)
 sudo arx doctor --send-test    # además envía un mensaje de prueba a cada canal de alerta
-sudo arx doctor --network      # además comprueba que el colector del programa de mejora es alcanzable
+sudo arx doctor --network      # además comprueba que el recolector del programa de mejora responde
 ```
 
-Solo lee: no cambia nada, salvo lo que `--model` y `--send-test` hacen a propósito. Comprueba la versión, el servicio
-24/7 y la edad de su último barrido, los vigilantes de procesos y de ficheros sensibles, auditd y sus reglas, el
-aislamiento de los auxiliares, la línea base, que Arx mismo no haya sido modificado, el modelo, los canales de alerta,
-el programa de mejora y el host (reloj, disco, nftables, cgroup v2). Para comprobar el aislamiento de los auxiliares
-de Arx crea un scope de systemd efímero en `arx-maintenance.slice` (ejecuta `true` y se recoge al momento). Código de
-salida: 0 todo bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor. Las comprobaciones corren a la vez con
-un plazo total (4,5 s sin las opciones de red): la que no contesta a tiempo sale como aviso («sin respuesta»), nunca
-como bien, y no retrasa a las demás. Una comprobación que no puede ejecutarse sale como aviso, nunca como bien.
+Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, los vigilantes de
+procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
+que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora y el host (reloj,
+disco, nftables, cgroup v2). Cada problema viene con el comando que lo arregla. Código de salida: 0 todo
+bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
+
+Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa: para comprobar el
+aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-maintenance.slice` (ejecuta
+`true` y se recoge al momento). Las comprobaciones corren a la vez con un límite total (4,5 s sin las
+opciones de red): una que no contesta a tiempo sale como aviso, nunca como bien.
 
 ---
 
-## 11. El programa de mejora
+## 12. El programa de mejora
 
 Arx puede enviar un informe de uso anónimo cada pocos días, **solo si dices que sí**. Por defecto no
 se envía nada.
 
 ```bash
-sudo arx telemetry             # si participas y cuándo salió el último informe
+sudo arx telemetry             # si te uniste y cuándo salió el último informe
 sudo arx telemetry show        # exactamente lo que se enviaría, en JSON
-sudo arx telemetry enable      # unirte
+sudo arx telemetry enable      # unirse
 sudo arx telemetry disable     # salir y borrar el id de instalación
-sudo arx telemetry send        # enviar uno ahora (solo si participas)
+sudo arx telemetry send        # enviar uno ya (solo si te uniste)
 ```
 
-Se pregunta una sola vez en el instalador (solo en una terminal) y en el paso 8 de `arx setup`. Un
-informe lleva cifras y valores fijos: versión de Arx, distribución, núcleo, arquitectura, modo, salud
-de los vigilantes y contadores de ruido. Nunca nombres de host, IPs, rutas, usuarios, comandos, textos
-de hallazgos ni secretos. El id de instalación es aleatorio y se borra al salir. `ARX_TELEMETRY=off`
-o `DO_NOT_TRACK=1` lo apagan diga lo que diga la configuración.
+Se pregunta una vez en el instalador (solo en una terminal) y en el paso 8 de `arx setup`. Un informe
+contiene números y valores fijos: versión de Arx, distribución, kernel, arquitectura, modo, salud de
+los vigilantes y contadores de ruido. Nunca nombres de host, IPs, rutas, usuarios, comandos, textos de
+hallazgos ni secretos. El id de instalación es aleatorio y se borra al salir. `ARX_TELEMETRY=off` o
+`DO_NOT_TRACK=1` lo desactivan diga lo que diga la configuración.
 
-La lista completa de campos, y adónde van los informes: [docs/telemetry.md](telemetry.md) (en
-inglés).
+La lista completa de campos, y adónde van los informes: [docs/telemetry.md](telemetry.md).
 
 ---
 
-## 12. Licencias y ediciones
+## 13. Licencias y ediciones
 
-Core es gratuita y no necesita clave. Pro y Business abren después de la fase de pruebas de Core.
+Core es gratis y no necesita clave. Pro y Business se abren tras la fase de pruebas de Core.
 
 ```bash
-sudo arx license status                # tier, clave (redactada), caducidad, última comprobación
+sudo arx license status                # nivel, clave (tapada), caducidad, última comprobación
 sudo arx license activate <CLAVE>      # activar una clave Pro/Business en este servidor
 sudo arx license deactivate            # liberar la activación (antes de reinstalar el servidor)
 ```
 
-La licencia se vuelve a comprobar cada 24 horas. Sin conexión, Arx mantiene su tier un tiempo y,
-como mucho, vuelve a Core: la defensa nunca se detiene.
+La licencia se vuelve a comprobar cada 24 horas. Sin conexión, Arx mantiene su nivel un tiempo y,
+como mucho, baja a Core: la defensa nunca se detiene.
 
 **Flota (Business):**
 
@@ -830,100 +1345,122 @@ sudo arx fleet sync            # latido e incidentes ahora
 
 ---
 
-## 13. Actualizar y desinstalar
+## 14. Actualizar y desinstalar
 
-### 13.1 Actualizar
+### 14.1 Actualizar
 
 ```bash
-sudo apt install ./arx_all.deb     # o vuelve a ejecutar install.sh
+sudo sh install.sh                 # descarga e instala la última versión
+sudo apt install ./arx_all.deb     # o un paquete que descargaste
 ```
 
-El paquete nuevo detiene Arx antes de sustituir sus ficheros y lo vuelve a arrancar después, solo si
-estaba en marcha. Si el arranque falla, el paquete queda a medio configurar; corrige la causa y
-ejecuta `sudo dpkg --configure -a`. Si la parada falla, la actualización se aborta y la versión
-anterior sigue funcionando.
+El paquete nuevo para Arx antes de sustituir sus ficheros y lo vuelve a arrancar después, en el mismo
+modo, con su línea base, sus hallazgos y su contención, solo si estaba en marcha. Las unidades de
+systemd de Arx se reescriben con los ajustes nuevos solo si siguen exactamente como Arx las selló; si
+editaste una, Arx la deja como está y lo dice (`sudo arx service install` la reescribe). Si el arranque
+falla, el paquete queda a medio configurar; arregla la causa y ejecuta `sudo dpkg --configure -a`. Si la
+parada falla, la actualización se aborta y la versión anterior sigue funcionando.
 
-### 13.2 Desinstalar
+### 14.2 Desinstalar
 
 Antes de desinstalar:
 
 ```bash
-sudo arx canaries list       # anota los señuelos que plantaste y bórralos
-sudo arx unlock              # desbloquea las cuentas que dejaste bloqueadas
+sudo arx canaries list       # apunta los señuelos que plantaste y bórralos
+sudo arx unlock              # desbloquea las cuentas que hayan quedado bloqueadas
 sudo arx proposals           # deshaz los cambios aplicados: arx proposals revert <id>
 ```
 
 Después:
 
 ```bash
-sudo apt remove arx          # quita el programa y conserva /etc/arx y /var/lib/arx
+sudo apt remove arx          # quita el programa, conserva /etc/arx y /var/lib/arx
 sudo apt purge arx           # borra también la configuración y el estado (evidencia y bóveda)
 ```
 
-Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus units, drop-ins y su tabla de
+Desinstalar devuelve la red a todo lo que Arx confinó y se lleva sus unidades, drop-ins y la tabla de
 nftables. Sus reglas de auditd desaparecen al reiniciar. auditd sigue instalado; quítalo con
-`sudo apt autoremove` si nada más lo necesita.
+`sudo apt autoremove` si nada más lo necesita. Tu bot de Telegram sigue existiendo; bórralo en
+BotFather con `/deletebot` si ya no lo necesitas.
 
 ---
 
-## 14. Ficheros y variables de entorno
+## 15. Ficheros y variables de entorno
 
-### 14.1 Ficheros
+### 15.1 Ficheros
 
 | Ruta | Qué |
 |---|---|
 | `/etc/arx/config.json` | configuración (0600) |
-| `/etc/arx/secrets.json` | claves del modelo, token del bot, claves locales (0600) |
+| `/etc/arx/secrets.json` | claves de modelo, token del bot, clave de autenticación, claves locales (0600) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |
-| `/var/lib/arx/findings.json` | hallazgos conocidos y sus ids |
+| `/var/lib/arx/findings.json` | los hallazgos conocidos y sus ids |
 | `/var/lib/arx/watch.json` | estado de los vigilantes, tal como lo muestra `arx status` |
+| `/var/lib/arx/mode.json` | el modo elegido desde Telegram, si lo hay |
 | `/var/lib/arx/forensics/` | informes sellados |
 | `/var/lib/arx/vault/` | copias de los ficheros críticos y evidencia en cuarentena |
-| `/var/lib/arx/telemetry.json` | estado del programa de mejora (solo si participas) |
-| `/var/lib/arx/audit-tail.json` | por dónde va Arx leyendo el log de auditd |
+| `/var/lib/arx/telemetry.json` | estado del programa de mejora (solo si te unes) |
+| `/var/lib/arx/audit-tail.json` | por dónde va Arx leyendo el registro de auditd |
 | `~/.arx_history` | historial de `arx shell` |
-| `/etc/systemd/system/arx*.service`, `arx-revive.timer`, `arx-maintenance.slice` | los units |
+| `/etc/systemd/system/arx*.service`, `arx-revive.timer`, `arx-maintenance.slice` | las unidades |
 
 Sin root, la configuración y el estado van a `~/.arx/` y `~/.arx/state/`.
 
-### 14.2 Variables de entorno
+Los ajustes que quizá quieras editar a mano están bajo `"notify"` en `/etc/arx/config.json`
+(`quiet_hours`, `daily_report`, `min_sev`). Reinicia el servicio después de editar: `sudo systemctl
+restart arx`.
+
+### 15.2 Variables de entorno
 
 | Variable | Efecto |
 |---|---|
 | `ARX_LANG` | idioma de la salida (`es`, `en`) |
 | `ARX_COLOR` | `always` o `never` (por defecto: colores solo en una terminal) |
 | `NO_COLOR` | sin colores |
-| `ARX_TELEMETRY` | `off` apaga el programa de mejora |
-| `DO_NOT_TRACK` | `1` apaga el programa de mejora |
-| `ARX_OPENAI_API_KEY`, `ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY` | claves del modelo sin escribirlas a disco |
-| `ARX_CONFIG_DIR`, `ARX_STATE_DIR` | otros directorios de configuración y de estado |
-| `ARX_DEB_URL`, `ARX_DEB_PATH` | solo el instalador (ver [2.1](#21-con-el-instalador-recomendado)) |
+| `ARX_TELEMETRY` | `off` desactiva el programa de mejora |
+| `DO_NOT_TRACK` | `1` desactiva el programa de mejora |
+| `ARX_OPENAI_API_KEY`, `ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY` | claves de modelo sin escribirlas en disco |
+| `ARX_CONFIG_DIR`, `ARX_STATE_DIR` | otros directorios de configuración y estado |
+| `ARX_DEB_URL`, `ARX_DEB_PATH` | solo el instalador (ver [3.1](#31-con-el-instalador-recomendado)) |
 
 ---
 
-## 15. Problemas frecuentes
+## 16. Solución de problemas
 
-**`arx status` dice «configurado no», pero ejecuté setup.** Lo ejecutaste sin `sudo`. Sin root la
+Empieza por `sudo arx doctor`: comprueba casi todo lo de abajo y da el arreglo en un comando.
+
+**`arx status` dice «configurado no» pero ejecuté setup.** Lo ejecutaste sin `sudo`. Sin root, la
 configuración va a `~/.arx`. Vuelve a ejecutar `sudo arx setup`.
 
 **El servicio no arranca.** `journalctl -u arx -n 50` dice por qué. Si `arx doctor` dice que espera a
 que se selle la línea base, arranca solo cuando ejecutes `sudo arx learn --seal` (o cuando
 `arx learn --auto` la selle).
 
-**No llegan alertas.** `sudo arx notify test`. Si Telegram dice `ok` pero no llega nada, revisa el
-chat id en `sudo arx setup --show`. Por debajo de la severidad que elegiste, los hallazgos no se
-envían.
+**No llegan alertas.** `sudo arx notify test`. Si muestra `ok` pero no llega nada, revisa el chat id en
+`sudo arx setup --show`. Por debajo de la severidad elegida los hallazgos no se envían; durante las
+horas de silencio y `/callar`, solo los críticos.
 
-**«auditd is installed but not running».** En un contenedor el núcleo no deja arrancarlo. En una
-máquina: `systemctl status auditd`. Sin él quedan apagadas las alertas de ficheros de identidad,
-señuelos y lecturas denegadas; todo lo demás funciona.
+**El bot no responde a los comandos.** El control desde el chat tiene que estar activado
+(`arx setup`, paso 6, «s»), Arx tiene que estar de guardia (`systemctl status arx`) y tienes que
+escribir desde el chat que detectó Arx. Si el journal dice «Otro programa lee los mensajes de este
+bot», otro programa usa el mismo token: crea un bot solo para Arx (sección 9.2).
 
-**`ficheros sensibles parcial` o `degradada` en `arx status`.** No se pudieron vigilar algunos
-sistemas de ficheros, o el núcleo no ofrece eventos de permiso de fanotify (algunos núcleos de
-contenedor). Arx lo dice en vez de presumir una cobertura que no tiene.
+**Me rechaza todos los códigos.** Pon en automático el reloj del móvil, y el del servidor también
+(`timedatectl`). Cada código sirve una vez: espera al siguiente. Tras 5 códigos incorrectos, espera 15
+minutos.
 
-**Mi propia aplicación en `/opt` se quedó sin red.** No puede demostrar su origen, así que
+**Perdí el móvil o la app de autenticación.** Sección 9.11.
+
+**«auditd está instalado pero no en marcha».** En un contenedor el kernel no le deja arrancar. En una
+máquina: `systemctl status auditd`. Sin él, las alertas de ficheros de identidad, de señuelos y de
+lecturas denegadas quedan apagadas, y los cambios se avisan sin su autor; todo lo demás funciona.
+
+**`ficheros sensibles parcial` o `degradada` en `arx status`.** Algunos sistemas de ficheros no se
+pudieron vigilar, o el kernel no ofrece fanotify ahí (algunos kernels de contenedores). Arx lo dice en
+vez de presumir de una cobertura que no tiene.
+
+**Mi propia aplicación en `/opt` se quedó sin red.** No puede probar su procedencia, así que
 `--enforce` la confinó. Sigue funcionando. `sudo arx accept <id>` le devuelve la red.
 
 **Algo está bloqueado y no quiero esperar 60 minutos.** `sudo arx unblock <ip|id>`, y después
@@ -932,30 +1469,31 @@ contenedor). Arx lo dice en vez de presumir una cobertura que no tiene.
 **`⚠ FRENO DE SEGURIDAD activo`.** Cinco acciones automáticas en una hora. Por ahora Arx solo avisa.
 Revisa `sudo arx status` y los incidentes; se rearma solo.
 
-**No veo colores.** La salida no es una terminal, o están puestos `NO_COLOR` o `ARX_COLOR=never`, o
+**«Arx está perdiendo eventos».** Algo está inundando el servidor de programas nuevos. La alerta dice
+quién. Si es tuyo (una compilación grande, una prueba), no pasa nada; con `--enforce`, un origen sin
+privilegios se frena 30 minutos (`sudo arx unblock` lo levanta).
+
+**No veo colores.** La salida no es una terminal, o están puestos `NO_COLOR`/`ARX_COLOR=never`, o
 `TERM=dumb`. Fuérzalos con `ARX_COLOR=always`.
 
-**Los colores se ven raros con mi tema.** Arx usa el azul, el amarillo y el verde de tu terminal, así
-que el tono exacto lo decide tu tema. Quítalos con `NO_COLOR=1`.
+**Solo `ufw`, sin nftables.** Entonces los bloqueos no cortan las conexiones ya abiertas, y cortar una
+reverse shell necesita nftables: `sudo apt install nftables`.
 
-**Solo `ufw`, sin nftables.** Entonces los bloqueos no cortan las conexiones ya abiertas, y cortar
-una reverse shell necesita nftables: `sudo apt install nftables`.
-
-**Arx dentro de un contenedor.** Ejecútalo en el host. Dentro de un contenedor que comparte el árbol
-de cgroups del host, la vigilancia de comportamiento no funciona. Los contenedores LXC funcionan como
-una máquina.
+**Arx dentro de un contenedor.** Ejecútalo en el host. Dentro de un contenedor que comparte el árbol de
+cgroups del host, la vigilancia de comportamiento no funciona. Los contenedores LXC funcionan como una
+máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrido).
 
 **Perdí mi palabra de autorización.** Vuelve a ejecutar `sudo arx setup` y pon una nueva.
 
 ---
 
-## 16. Referencia de comandos
+## 17. Referencia de comandos
 
 | Comando | Opciones | Qué |
 |---|---|---|
-| `arx setup` | `--show` | asistente de configuración; `--show` la muestra con los secretos redactados |
+| `arx setup` | `--show` | asistente de configuración; `--show` la muestra con los secretos tapados |
 | `arx recon` | `--json <ruta>`, `--no-save` | el mapa del servidor |
-| `arx learn` | `--samples <n>`, `--interval <s>`, `--seal`, `--status` | aprender la línea base |
+| `arx learn` | `--auto [--days <n>]`, `--cancel`, `--samples <n>`, `--interval <s>`, `--seal`, `--status` | aprender la línea base |
 | `arx guard` | `--enforce`, `--interval <s>`, `--once`, `--verbose`, `--chat` | vigilar, detectar, responder |
 | `arx service` | `install [--enforce] [--exec <ruta>]`, `uninstall`, `status`, `restore` | funcionar 24/7 con systemd |
 | `arx status` | `--json` | cómo está todo |
@@ -964,12 +1502,13 @@ una máquina.
 | `arx unblock` | `[<ip\|id>]` | levantar un bloqueo antes de tiempo (palabra) |
 | `arx unlock` | `[<cuenta>]` | desbloquear una cuenta (palabra) |
 | `arx restore` | `[<id>]` | devolver un fichero de la cuarentena (palabra) |
+| `arx explain` | `[<id>] [--json]` | toda la historia de un incidente |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check` | señuelos |
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
-| `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que Arx sugiere (palabra) |
-| `arx metrics` | `--days <n>`, `--json` | ruido en este host |
+| `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que sugiere Arx (palabra) |
+| `arx metrics` | `--days <n>`, `--json` | el ruido en este host |
 | `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | en qué gasta CPU el guardián en marcha |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |
@@ -978,8 +1517,23 @@ una máquina.
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | consola de flota (Business) |
 | `arx shell` | | consola interactiva |
 
-**Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las unidades de systemd y la actualización del paquete. No son para uso manual.
+**Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las
+unidades de systemd y la actualización del paquete. No son para uso manual.
 
-**Códigos de salida.** 0 cuando el comando hizo lo pedido; 1 cuando no pudo, o la respuesta es
-negativa (una palabra equivocada, un fichero que no está limpio, nada enviado); 2 ante un error de
-uso.
+**Comandos de Telegram** (sección 9.7; `<código>` = código de un solo uso de 6 dígitos):
+
+| Comando | En inglés | Qué |
+|---|---|---|
+| `/estado` | `/status` | cómo está Arx |
+| `/hallazgos` | `/findings` | los 12 hallazgos más recientes |
+| `/pendientes` | `/pending` | lo que espera tu decisión |
+| `/informe` | `/report` | los últimos 7 días |
+| `/callar <horas>` | `/mute` | silenciar las alertas no críticas (0–72 h; `0` = activarlas) |
+| `/autorizar <id> <código>` | `/authorize` | ejecutar una acción Tier 2 |
+| `/aceptar <id> <código>` | `/accept` | aceptar un hallazgo como normal |
+| `/desbloquear <cuenta> <código>` | `/unlock` | desbloquear una cuenta |
+| `/modo observar\|proteger <código>` | `/mode observe\|protect` | cambiar de modo |
+| `/ayuda` | `/help` | la lista |
+
+**Códigos de salida.** 0 cuando el comando hizo lo que se le pidió; 1 cuando no pudo, o la respuesta es
+negativa (una palabra equivocada, un fichero que no está limpio, nada enviado); 2 para un error de uso.
