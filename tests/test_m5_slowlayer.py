@@ -189,9 +189,16 @@ class NothingIsLost(Fixture):
         self.slow = True
         layer = self.layer()
         fps = [f"{i:02d}" * 20 for i in range(layer.MAX_PENDING + 5)]
-        for fp in fps:
+        for n, fp in enumerate(fps):
             f, o = _pair(fp, kind="login_users")
             layer.feed([f], [o])
+            if n == 0:
+                # el hilo del modelo ya tiene el primero (y espera al motor lento). Si arrancaba tarde, cogía el primer lote
+                # durante el último `feed` y lo que esperaba cabía de golpe en un solo lote: la cola, vacía (CI 3.14,
+                # 47466070131). Nada se perdía; la prueba dependía del arranque del hilo.
+                end = time.monotonic() + 5
+                while not self.asked and time.monotonic() < end:
+                    time.sleep(0.005)
         self.assertLessEqual(layer._jobs.qsize(), layer.MAX_PENDING)
         self.assertTrue(layer.queue)                         # lo que no cupo espera su turno, con su consulta al modelo
         self.release.set()
