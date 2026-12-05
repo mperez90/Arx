@@ -56,11 +56,16 @@ while :; do
         "$(date +%s)" "$exec_ms" "$l1" ${mem% *} ${mem#* } "$(psi cpu some)" "$(psi memory full)" "$(psi io full)" \
         "${dwait%% *}" "${dwait#* }" ${fan% *} ${fan#* } "$arx_wait" "$net" "$nft_lines" >> "$OUT/flight.jsonl"
     if [ $((tick % 2)) = 0 ]; then
-        printf '{"ts": %s, "active": "%s", "cpu_ns": %s, "mem": %s, "restarts": %s}\n' "$(date +%s)" \
-            "$(systemctl is-active arx)" \
+        # memory.current incluye la caché de ficheros (recuperable): anon y el RSS del proceso dicen lo que es suyo
+        cgm=/sys/fs/cgroup/system.slice/arx.service/memory.stat
+        anon=$(awk '$1=="anon" {print $2}' "$cgm" 2>/dev/null); file=$(awk '$1=="file" {print $2}' "$cgm" 2>/dev/null)
+        rss=""; [ -n "$pid" ] && [ "$pid" != 0 ] && rss=$(awk '/^VmRSS:/ {print $2 * 1024}' /proc/"$pid"/status 2>/dev/null)
+        printf '{"ts": %s, "active": "%s", "cpu_ns": %s, "mem": %s, "restarts": %s, "anon": %s, "file": %s, "rss": %s}\n' \
+            "$(date +%s)" "$(systemctl is-active arx)" \
             "$(systemctl show arx -p CPUUsageNSec --value | sed 's/[^0-9]//g; s/^$/0/')" \
             "$(systemctl show arx -p MemoryCurrent --value | sed 's/[^0-9]//g; s/^$/0/')" \
-            "$(systemctl show arx -p NRestarts --value | sed 's/[^0-9]//g; s/^$/0/')" >> "$OUT/samples.jsonl"
+            "$(systemctl show arx -p NRestarts --value | sed 's/[^0-9]//g; s/^$/0/')" \
+            "${anon:-null}" "${file:-null}" "${rss:-null}" >> "$OUT/samples.jsonl"
     fi
     tick=$((tick + 1))
     sleep 30

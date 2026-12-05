@@ -78,6 +78,8 @@ def main(out):
             if b["ts"] > a["ts"] and b["cpu_ns"] >= a["cpu_ns"]:
                 hourly.append(round(100 * (b["cpu_ns"] - a["cpu_ns"]) / 1e9 / (b["ts"] - a["ts"]), 3))
     mem = [s["mem"] for s in samples if s.get("mem")]
+    anon = [s["anon"] for s in samples if isinstance(s.get("anon"), int)]
+    rss = [s["rss"] for s in samples if isinstance(s.get("rss"), int)]
     down = sum(1 for s in samples if s.get("active") != "active")
     restarts = max((s.get("restarts") or 0 for s in samples), default=0)
     journal = open(os.path.join(out, "journal.txt"), encoding="utf-8", errors="replace").read() \
@@ -132,6 +134,8 @@ def main(out):
         "control_after_s": marks.get("control_detected_after_s"), "control2_detected": detected2, "control_alerts": len(control),
         "cpu_pct": None if cpu is None else round(cpu, 3), "cpu_pct_hourly": hourly,
         "mem_mb": [round(min(mem) / 2**20), round(max(mem) / 2**20)] if mem else None,
+        "anon_mb": [round(min(anon) / 2**20), round(max(anon) / 2**20)] if anon else None,
+        "rss_mb": [round(min(rss) / 2**20), round(max(rss) / 2**20)] if rss else None,
         "samples": len(samples), "restarts": restarts, "tracebacks": tracebacks, "problems": problems,
         "other_alerts": {f"{s} {k}": n for (s, k), n in other.most_common()},
         "host": health, "phases_saved": saved,
@@ -144,7 +148,8 @@ def main(out):
         md.append(f"- Short-listener control (3 s, only the port watcher sees it): "
                   f"{'detected' if detected2 == '1' else 'NOT detected'}")
     md.append(f"- CPU of arx.service: {summary['cpu_pct']} % of one core (hourly: {hourly})")
-    md.append(f"- Memory of arx.service (cgroup): {summary['mem_mb']} MB min/max")
+    md.append(f"- Memory of arx.service (cgroup): {summary['mem_mb']} MB min/max"
+              f" · anonymous {summary['anon_mb']} MB · Python RSS {summary['rss_mb']} MB (the rest is file cache)")
     md.append(f"- Samples: {len(samples)} · restarts: {restarts} · tracebacks: {tracebacks}")
     if health:
         md.append(f"- Host (flight recorder, {health['records']} records): exec max {health['exec_ms_max']} ms"
