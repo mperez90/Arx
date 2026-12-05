@@ -87,7 +87,7 @@ while True:
 
 step "víctima limpia e instalación del paquete construido aquí"
 # `[a]`, `[k]`: sin corchetes, pkill mataba a esta misma limpieza, cuya línea contiene esas palabras
-v bash -c 'systemctl disable --now arx arx-firewall agent sidedoor evild obs quiet 2>/dev/null; rm -rf /etc/systemd/system/agent.service.d /etc/systemd/system/obs.service* /etc/systemd/system/quiet.service*; rm -f /etc/systemd/system/*.service.d/90-arx-profile.conf; pkill -9 -f "[a]rx.pyz"
+v bash -c 'systemctl disable --now arx arx-firewall agent sidedoor evild obs quiet systemd-time-wait-sync 2>/dev/null; rm -rf /etc/systemd/system/agent.service.d /etc/systemd/system/obs.service* /etc/systemd/system/quiet.service*; rm -f /etc/systemd/system/*.service.d/90-arx-profile.conf; pkill -9 -f "[a]rx.pyz"
   # -9: un proceso suspendido no muere con SIGTERM, y el de una corrida anterior entraría en la línea base
   pkill -9 -f "[a]gentpy"; pkill -9 -f "[k]worker"
   # uno a uno: con varios, apt aborta entero si uno no existe y no desinstala ninguno
@@ -151,6 +151,19 @@ port80_verified() { v sh -c "grep 'tcp 80 all' /var/lib/arx/incidents.jsonl | gr
 if wait_for 90 port80_verified; then pass "Arx reconoce el puerto 80 de nginx como paquete verificado"; else fail "Arx reconoce el puerto 80 de nginx como paquete verificado"; fi
 sleep 35
 check "el atacante sigue llegando a nginx tras varios barridos" http_ok 80
+# el enlace que crea el postinst de nginx (deb-systemd-helper) es de su paquete: se adopta, sin el alto de «link …»
+# con «revertir» de Tier 2 que salía antes (0.0.9.1)
+NGINX_LINK=/etc/systemd/system/multi-user.target.wants/nginx.service
+link_adopted() { v sh -c "grep '\"package_update_adopted\"' /var/lib/arx/incidents.jsonl | grep -q '$NGINX_LINK'"; }
+no_link_alert() { ! incident "link $NGINX_LINK"; }
+check "el enlace que habilita nginx al instalarlo se adopta como de su paquete" wait_for 30 link_adopted
+check "y no da el aviso alto de un enlace nuevo" no_link_alert
+# control: una unidad de un paquete firmado, habilitada a mano fuera de una instalación, sigue siendo un aviso alto
+TWS_LINK=/etc/systemd/system/sysinit.target.wants/systemd-time-wait-sync.service
+v systemctl enable systemd-time-wait-sync.service >/dev/null 2>&1
+tws_alert() { v sh -c "grep '\"sev\": \"high\"' /var/lib/arx/incidents.jsonl | grep -q 'link $TWS_LINK'"; }
+check "habilitar a mano una unidad de paquete, fuera de su instalación, sí avisa (alto)" wait_for 60 tws_alert
+v systemctl disable systemd-time-wait-sync.service >/dev/null 2>&1
 
 step "D: un servicio sin paquete, aunque use un binario firmado (socat), se bloquea"
 no_brake
