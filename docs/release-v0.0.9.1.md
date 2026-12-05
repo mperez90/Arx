@@ -79,6 +79,9 @@ arm64, and an unprivileged LXC container) and in a saturation lab that pushes th
 - **`arx profile`.** `sudo arx profile` measures where the running guard spends its CPU, inside the service and
   without restarting it. It reports by thread, by function and by each program Arx starts (with the function that
   started it). `--seconds N` sets the window; `--last` shows the last report.
+- **A manual that walks you through Telegram from zero.** The manual (English and Spanish) now explains every
+  `arx setup` question and, step by step, how to install Telegram, create your own bot, connect it, add the
+  authenticator app and what each chat command does and answers.
 - **Daily summary and quiet hours.** One message a day with what needs your decision first, then incidents,
   adoptions, baseline maturity and Arx's health. Optional quiet hours (`notify.quiet_hours = "22:00-07:00"`)
   hold everything that is not critical and send it as one digest when they end; critical alerts are always
@@ -142,6 +145,12 @@ arm64, and an unprivileged LXC container) and in a saturation lab that pushes th
   `*.d` directory).
 - Each watched file is also tracked by inode, so a hard link cannot hide a change.
 - `arx learn --cancel` on its own cancels automatic learning (it used to take a sample).
+- **Lost your phone? `arx setup` gives you a new authenticator key.** With control from Telegram enabled, setup
+  asks whether to keep the key already in your authenticator app; answering `n` creates and shows a new one, and
+  the old one stops working. Before, the key was shown only once.
+- **Installing the service again replaces a mode chosen from Telegram.** A `/mode` sent earlier from the chat
+  kept overriding `arx service install [--enforce]` without saying so. What you ask for on the server now wins,
+  and Arx says so.
 - `arx doctor` reports a deleted canary as a warning with its path. It used to report the audit rules as broken and
   suggest a restart, which could not fix it.
 - **Installing a service with apt no longer raises a high alert for its enable link.** When a package enables its
