@@ -50,6 +50,8 @@ FP_TARGET = 0.1
 _KEY = re.compile(r"[a-z0-9_]{1,40}")
 _TEXT = re.compile(r"[A-Za-z0-9._+:-]{0,40}")
 _ID = re.compile(r"[0-9a-f]{32}")
+# 0.0.9 · 0.0.9.1 · 0.0.9.1rc13: «0.0.9.1» es también una IPv4 válida y el filtro de direcciones la borraría
+_VERSION = re.compile(r"\d{1,3}(?:\.\d{1,3}){1,3}(?:(?:a|b|rc)\d{1,3})?")
 _DROP = object()
 
 
@@ -100,11 +102,12 @@ def validate(raw: bytes) -> dict:
         raise ValueError("unknown schema")
     if not _ID.fullmatch(str(body.get("install_id", ""))):
         raise ValueError("bad install_id")
-    if not isinstance(body.get("arx"), str) or not _TEXT.fullmatch(body["arx"]):
+    if not isinstance(body.get("arx"), str) or not _VERSION.fullmatch(body["arx"]):
         raise ValueError("bad version")
     clean = sanitize(body)
     if not isinstance(clean, dict):
         raise ValueError("bad shape")
+    clean["arx"] = body["arx"]  # ya validada con su patrón: el filtro de direcciones no la toca
     return clean
 
 

@@ -10392,6 +10392,23 @@ class TelemetryCollectorTests(unittest.TestCase):
     def test_a_real_client_report_passes_unchanged(self):
         self.assertEqual(self.c.validate(json.dumps(self.report).encode()), self.report)
 
+    def test_a_four_part_version_is_not_taken_for_an_address(self):
+        """«0.0.9.1» es también una IPv4 válida: el filtro de direcciones del cliente la borraba y el recolector
+        rechazaba el informe entero («bad version»). Las candidatas (0.0.9.1rcN) pasaban; la versión final, no."""
+        for version in ("0.0.9.1", "0.0.9", "0.0.9.1rc13", "1.2.3b4"):
+            with mock.patch.object(self.t, "__version__", version):
+                report = self.t.build()
+            self.assertEqual(report["arx"], version)
+            self.assertEqual(self.c.validate(json.dumps(report).encode())["arx"], version)  # y se guarda con ella
+        with mock.patch.object(self.t, "__version__", "0.0.9.1; rm -rf /"):
+            self.assertIsNone(self.t.build()["arx"])
+        for bad in ("10.0.0.1/24", "0.0.9.1x", "", "v0.0.9"):
+            with self.assertRaises(ValueError):
+                self.c.validate(json.dumps({**self.report, "arx": bad}).encode())
+        leaky = {**self.report, "extra": {"peer": "10.0.0.1"}}  # una dirección de verdad en otro campo sigue fuera
+        self.assertNotIn("peer", self.c.validate(json.dumps(leaky).encode()).get("extra", {}))
+        self.assertNotIn("peer", self.t.sanitize({"peer": "10.0.0.1"}))
+
     def test_validation_rejects_the_wrong_shape_and_sanitizes_the_rest(self):
         for raw, reason in ((b"not json", "not json"), (b"[]", "not an object"),
                             (json.dumps({**self.report, "schema": 2}).encode(), "unknown schema"),

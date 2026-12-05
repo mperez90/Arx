@@ -45,6 +45,7 @@ MAX_DEPTH = 4
 HEALTH_KINDS = ("self_down", "self_stopped", "self_tamper", "self_check_unavailable")
 _KEY = re.compile(r"[a-z0-9_]{1,40}")
 _TEXT = re.compile(r"[A-Za-z0-9._+:-]{0,40}")
+_VERSION = re.compile(r"\d{1,3}(?:\.\d{1,3}){1,3}(?:(?:a|b|rc)\d{1,3})?")  # 0.0.9 · 0.0.9.1 · 0.0.9.1rc13
 _DROP = object()
 _lock = threading.Lock()
 
@@ -220,10 +221,14 @@ def build(cfg: dict | None = None, now: float | None = None) -> dict:
     cfg = config.load_config() if cfg is None else cfg
     days = _clamp(config.read_json(_state_path(), {}).get("interval_days", INTERVAL_DAYS))
     report = {"schema": SCHEMA, "install_id": (cfg.get("telemetry") or {}).get("install_id"),
-              "arx": __version__, "period_days": days, **_section(_platform),
+              "period_days": days, **_section(_platform),
               "setup": _section(_setup, cfg), "watch": _section(_watch), "noise": _section(_noise, days),
               "health": _section(_health, days, now), "counts": _section(_counts)}
-    return sanitize(report)
+    clean = sanitize(report)
+    # La versión, aparte y con su propio patrón: «0.0.9.1» es también una IPv4 válida y el filtro de direcciones la
+    # borraba; sin versión, el recolector rechazaba el informe entero («bad version»). Las candidatas (rcN) pasaban.
+    clean["arx"] = __version__ if _VERSION.fullmatch(__version__) else None
+    return clean
 
 
 def _host_names() -> set[str]:
