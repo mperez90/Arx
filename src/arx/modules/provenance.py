@@ -484,7 +484,7 @@ def verify_process(pid: int) -> dict:
     """La prueba completa para un proceso que atiende la red: paquete, firma, integridad y unit."""
     exe = _exe(pid)
     if not exe:
-        return {"verified": False, "reason": tr("the process is gone or cannot be read")}
+        return {"verified": False, "gone": True, "reason": tr("the process is gone or cannot be read")}
     if exe.endswith(" (deleted)"):
         return {"verified": False, "reason": tr("its executable was deleted from disk")}
     base = verify_file(exe, deep=True)  # atiende la red: la prueba completa, también contra el repositorio
@@ -614,9 +614,15 @@ def enrich(finding: dict) -> dict:
                 flags=", ".join(x for x in extra if x) or tr("bridge network"))
             f["provenance"] = {"verified": False, "reason": tr("a container port"), "pids": pids}
             return f
-        results = [verify_process(p) for p in pids]
+        # Todos los que escuchan deben probarlo, salvo el que ya no está: un servicio que se demoniza (nginx con
+        # `daemon on`) abre el puerto, se bifurca y el primero termina. Con el vigía de puertos cada 2 s, la lista
+        # podía traer ese pid y el puerto de un nginx recién instalado quedaba bloqueado (lima-lab, Debian 13,
+        # 0.0.9.1). Si no queda ninguno, se decide en otro barrido, nunca «sin probar».
+        results = [r for r in (verify_process(p) for p in pids) if not r.get("gone")]
+        if not results:
+            raise NoAnswer("every process listening on the port exited while it was being checked")
         bad = next((r for r in results if not r["verified"]), None)
-        f["provenance"] = {**(bad or results[0]), "pids": pids}  # todos los que escuchan deben probarlo
+        f["provenance"] = {**(bad or results[0]), "pids": pids}
         f["why"] = f"{f.get('why', '')} · {f['provenance']['reason']}"
         return f
     if kind in ("executables", "processes"):

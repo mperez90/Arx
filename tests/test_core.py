@@ -8393,6 +8393,24 @@ class ProvenanceTests(unittest.TestCase):
         self.assertFalse(f["provenance"]["verified"])
         self.assertEqual(f["provenance"]["pids"], [1, 2])
 
+    def test_a_listener_that_already_exited_does_not_decide_for_the_one_that_stays(self):
+        """lima-lab (Debian 13, 0.0.9.1): nginx con `daemon on` abre el 80, se bifurca y el primero termina. Con el
+        vigía de puertos cada 2 s la lista traía ese pid, «ya no está» contaba como sin probar y el puerto de un nginx
+        de apt quedaba bloqueado. Sin ninguno vivo, se decide en otro barrido."""
+        self._patch(self.p, "_listener_pids", lambda proto, port: [1, 2])
+        self._patch(self.p, "_exe", lambda pid: "/usr/sbin/nginx" if pid == 2 else None)
+        self._patch(self.p, "verify_file", lambda path, deep=False: {"verified": True, "package": "nginx", "reason": "ok"})
+        self._patch(self.p, "source_package", lambda pkg: "nginx")
+        self._patch(self.p, "unit_of", lambda pid: ("system.slice/nginx.service", "nginx.service"))
+        self._patch(self.p, "_unit_files", lambda unit: ("/usr/lib/systemd/system/nginx.service", []))
+        self._patch(self.p, "package_of", lambda path: "nginx")
+        f = self.p.enrich({"kind": "listen_ports", "why": "w", "target": {"proto": "tcp", "port": 80}})
+        self.assertTrue(f["provenance"]["verified"])
+        self.assertEqual(f["provenance"]["pids"], [1, 2])
+        self._patch(self.p, "_exe", lambda pid: None)
+        with self.assertRaises(self.p.NoAnswer):
+            self.p.enrich({"kind": "listen_ports", "why": "w", "target": {"proto": "tcp", "port": 80}})
+
     def test_an_unpackaged_binary_in_a_system_dir_is_no_longer_trusted_by_its_path(self):
         from arx.modules import response
         self._patch(self.p, "verify_file", lambda path: {"verified": False, "reason": "no paquete"})
