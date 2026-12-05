@@ -41,6 +41,7 @@ MAX_EVENTS = 4000
 ALLOW_REFRESH_S = 900
 ASYNC_WAIT_STEPS, ASYNC_WAIT_S = 6, 0.005  # hasta 30 ms por el aviso de un proceso que ya terminó
 PENDING_MAX = 1024  # procesos ya terminados esperando su aviso de fanotify, sin bloquear al lector
+ARGV_RETRIES, ARGV_RETRY_S = 3, 0.001  # cmdline vacío en un proceso vivo: en mitad de su exec; se vuelve a leer
 PENDING = object()  # handle_pid(wait=False): aún no hay nada; el lector lo reintenta sin dormir
 SSHD_PIECES = {"sshd", "sshd-session", "sshd-auth"}
 # sshd como servicio, o una instancia por conexión (socket con Accept=yes: Debian 13, por ejemplo)
@@ -250,6 +251,19 @@ def describe(pid: int, root: str = "") -> dict | None:
             gone = True  # ya terminó: argv puede ser del programa siguiente de la cadena
             break
         if now == exe:
+            break
+        exe, argv = now, _read(f"/proc/{pid}/cmdline", 1024).split("\0")[:3]
+    for _ in range(ARGV_RETRIES):
+        # Vivo y con cmdline vacío: se leyó en mitad de un exec (exe ya es el nuevo programa; sus argumentos aún no).
+        # Decidir con argv vacío tomaba el envoltorio declarado del comando de claves por una shell desconocida
+        # (sshd-config-lab, Ubuntu 24.04 y Debian 13, 0.0.9.1). Esa ventana del kernel dura microsegundos.
+        if gone or argv not in ([], [""]):
+            break
+        time.sleep(ARGV_RETRY_S)
+        try:
+            now = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            gone = True
             break
         exe, argv = now, _read(f"/proc/{pid}/cmdline", 1024).split("\0")[:3]
     return {"pid": pid, "start": start, "exe": exe, "argv": argv, "user": user, "unit": m.group(1), "ppid": ppid,
@@ -779,6 +793,13 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
     lag = execfanwatch.asynchronous()
     frontier = None if lag else ts
     snapshot, later = execfanwatch.claim(pid, root, frontier)
+    if snapshot and all(_is_loader(e) for e in snapshot.get("chain") or [snapshot.get("exe")]) \
+            and recent_exec(pid, snapshot.get("start")):
+        # Solo el cargador ELF, y este proceso ya tuvo su exec: es el aviso tardío de ESE exec (sus binarios los
+        # reclamó el netlink anterior), no este (sshd-config-lab, Debian 13: salía como «ld-linux»). Este sigue como
+        # si aún no tuviera aviso: /proc si vive, o se espera el suyo (exec-lab, Debian 13: el python3 de acme-gen,
+        # vivo, se perdía). Como primer exec de un proceso (`ld.so /tmp/x`) sí cuenta.
+        snapshot, later = None, False
     if lag and not snapshot and execfanwatch.rejected(pid):
         # el hilo de fanotify ya leyó este exec y no es de un servicio (una sesión, un contenedor): ni /proc ni espera.
         # En una tormenta de exec, volver a leerlo aquí era la mitad del trabajo de este hilo (laboratorio de saturación).
@@ -809,11 +830,6 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
                 ev["chain"] = primaries
             execfanwatch.discard_through(pid, live["start"], frontier)
         else:
-            if all(_is_loader(e) for e in chain) and recent_exec(pid, snapshot.get("start")):
-                # Solo el cargador ELF, y este proceso ya tuvo su exec: es el aviso tardío de ese exec (sus binarios
-                # los reclamó el netlink anterior), no otro programa (sshd-config-lab, Debian 13, 0.0.9.1). Como
-                # primer exec de un proceso (`ld.so /tmp/x`) sí cuenta.
-                return None
             snapshot.pop("_captured_ns", None)
             snapshot.update(partial=True, gone=True)
             if len(primaries) > 1:

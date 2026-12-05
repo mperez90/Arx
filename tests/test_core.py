@@ -5175,8 +5175,9 @@ class ExecWatchTests(unittest.TestCase):
             for captured, exe in ((150, sh), (160, loader), (170, cat)):  # el intérprete del real, con cat
                 notice(captured, exe)
             third = self.x.handle_pid(6300, "", lambda: True, wait=False, late=True)
-            notice(180, loader)  # el cargador de cat, solo y más tarde aún (Debian 13)
-            self.assertIsNone(self.x.handle_pid(6300, "", lambda: True, wait=False, late=True))
+            notice(180, loader)  # el cargador de cat, solo y más tarde aún (Debian 13): no es otro programa
+            self.assertIs(self.x.handle_pid(6300, "", lambda: True, wait=False, late=True), self.x.PENDING)
+            self.assertEqual(len(fan._snapshots), 0)
             stray = self._ev(pid=6400, start=901, exe=sh, user="nobody", argv=[], gone=True, partial=True,
                              parent_exe="/usr/lib/openssh/sshd-session", unit=base["unit"])
             self.assertTrue(self.x.sshd_preauth(stray, allowed, sessions=True))  # sin cadena: aviso, como siempre
@@ -5194,6 +5195,69 @@ class ExecWatchTests(unittest.TestCase):
         self.assertEqual([(e["exe"], e["preauth"]) for e in self.x._events],
                          [(sh, False), (real, False), (sh, False), (sh, False), (cat, False)])
         freeze.assert_not_called()
+
+    def test_proc_read_in_the_middle_of_an_exec_is_read_again(self):
+        """sshd-config-lab (Ubuntu 24.04 y Debian 13, 0.0.9.1): /proc leído en mitad del exec, con exe ya nuevo y
+        cmdline aún vacío. Con argv vacío, el envoltorio declarado del comando de claves salía como una shell
+        desconocida. Se vuelve a leer al instante; un proceso que terminó no espera."""
+        reads = {"n": 0}
+
+        def read(path, limit=4096):
+            if path.endswith("/cgroup"):
+                return "0::/system.slice/ssh.service\n"
+            if path == "/proc/7100/cmdline":
+                reads["n"] += 1
+                return "" if reads["n"] == 1 else "/bin/sh\0-e\0/usr/local/bin/akc\0ana\0"
+            return ""
+        st = mock.Mock(st_uid=65534)
+        with mock.patch.object(self.x, "_read", read), mock.patch.object(self.x.os, "stat", return_value=st), \
+                mock.patch.object(self.x.os, "readlink", return_value="/usr/bin/dash"), \
+                mock.patch.object(self.x, "_user_name", return_value="nobody"), \
+                mock.patch.object(self.x, "_stat", return_value=(900, 777)), \
+                mock.patch.object(self.x.time, "sleep") as slept:
+            got = self.x.describe(7100)
+        self.assertEqual(got["argv"], ["/bin/sh", "-e", "/usr/local/bin/akc"])
+        self.assertFalse(got.get("gone"))
+        self.assertEqual(slept.call_count, 1)
+
+        links = {"n": 0}
+
+        def link(path):  # el exe responde al leerlo dos veces; en la espera, el proceso ya terminó
+            if path == "/proc/7101/exe":
+                links["n"] += 1
+                if links["n"] > 2:
+                    raise OSError("ya no está")
+            return "/usr/bin/dash"
+        with mock.patch.object(self.x, "_read", lambda path, limit=4096: "0::/system.slice/ssh.service\n"
+                               if path.endswith("/cgroup") else ""), \
+                mock.patch.object(self.x.os, "stat", return_value=st), \
+                mock.patch.object(self.x.os, "readlink", side_effect=link), \
+                mock.patch.object(self.x, "_user_name", return_value="nobody"), \
+                mock.patch.object(self.x, "_stat", return_value=(900, 778)), \
+                mock.patch.object(self.x.time, "sleep") as slept:
+            ended = self.x.describe(7101)
+        self.assertTrue(ended["gone"])  # terminó: sin más esperas
+        self.assertEqual(slept.call_count, 1)
+
+    def test_a_late_loader_does_not_hide_the_live_program_of_the_next_exec(self):
+        """exec-lab (Debian 13, 0.0.9.1): el manejador de acme-gen (script) hace `exec python3`. El netlink de ese exec
+        solo encontró el cargador tardío del anterior; el aviso de python3 aún no estaba. Descartar el evento perdía el
+        python3 vivo: se toma de /proc, como sin aviso, y se contiene."""
+        fan = self._fresh_capture()
+        loader = "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+        base = self._ev(pid=6700, start=991, exe="/usr/bin/dash", unit="system.slice/acme-gen.service",
+                        parent_exe="/usr/bin/socat", parent_user="root", user="root", argv=["/bin/sh", "/usr/local/bin/h"])
+        self.x._remember(dict(base))  # su exec anterior (el manejador), ya reportado
+        fan._store({**base, "exe": loader, "uid": 0, "parent_uid": 0, "_captured_ns": 120, "_root": ""})
+        live = {**base, "exe": "/usr/bin/python3.13", "argv": ["/usr/bin/python3", "/opt/acme/sleep.py"]}
+        with mock.patch.object(fan, "PERMISSION", False), mock.patch.object(self.x, "describe", return_value=dict(live)), \
+                mock.patch.dict(self.x._state, {"hot_fn": lambda ev: "unexpected"}), \
+                mock.patch.object(self.x, "_freeze", return_value=True) as freeze, \
+                mock.patch.object(self.x, "_hot_handle"):
+            got = self.x.handle_pid(6700, "", lambda: True, wait=False)
+        self.assertEqual(got["exe"], "/usr/bin/python3.13")
+        self.assertFalse(got.get("partial"))
+        freeze.assert_called_once()
 
     def test_the_loader_as_the_first_exec_of_a_process_still_counts(self):
         """`ld.so /tmp/x`: el kernel solo avisa del cargador. Si es el primer exec del proceso, es un programa."""
