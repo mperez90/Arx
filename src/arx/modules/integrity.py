@@ -535,11 +535,14 @@ def who(w: dict) -> str:
 
 
 def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | None = None,
-          vault_read=None, skip=(), writers=None, package_wrote=None) -> tuple[list[dict], dict[str, dict]]:
+          vault_read=None, skip=(), writers=None, package_wrote=None,
+          package_enabled=None) -> tuple[list[dict], dict[str, dict]]:
     """(hallazgos, adopciones) del estado actual contra el sellado, fichero a fichero.
 
     `adopciones` son lo que se incorpora a la base sin alertar: piezas propias de Arx que coinciden con lo
-    esperado, y ficheros de un paquete que solo cambió el dpkg verificado (`package_wrote(path)` lo comprueba).
+    esperado, ficheros de un paquete que solo cambió el dpkg verificado (`package_wrote(path)` lo comprueba) y el
+    enlace de habilitación que un paquete verificado creó para su propia unidad al instalarse
+    (`package_enabled(path, meta)`).
     `vault_read(path) -> bytes|None` da la copia buena para el diff; `writers(path, since)` dice quién escribió
     el fichero según auditd, y eso viaja en la alerta."""
     own = own or {}
@@ -576,6 +579,9 @@ def drift(sealed: dict[str, dict], now: dict[str, dict], own: dict[str, str] | N
                                      tr("a FIFO or device where configuration should be can block or fool readers")))
             continue
         if (a and "link" in a) or (b and "link" in b):
+            if a is not None and "link" in a and package_enabled is not None and package_enabled(path, a):
+                adopt[path] = {**a, "by_package": True}  # `apt install` de un servicio: su enlace de habilitación
+                continue
             if a is None:
                 sev, msg = "low", tr("link removed: {path}", path=path)
             else:

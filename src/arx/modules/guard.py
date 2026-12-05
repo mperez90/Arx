@@ -152,6 +152,59 @@ def _package_wrote(path: str) -> bool:
         return False
 
 
+_INSTALL_DIRS = {".wants": "wantedby", ".requires": "requiredby", ".upholds": "upheldby"}
+
+
+def _install_targets(unit_file: str) -> dict[str, set[str]]:
+    """Lo que la sección [Install] de una unidad pide: {"wantedby": {...}, "requiredby": {...}, "upheldby": {...}}."""
+    out: dict[str, set[str]] = {k: set() for k in _INSTALL_DIRS.values()}
+    try:
+        with open(unit_file, encoding="utf-8", errors="replace") as f:
+            text = f.read(1 << 16)
+    except OSError:
+        return out
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        key, sep, value = line.partition("=")
+        if section == "install" and sep and key.strip().lower() in out:
+            out[key.strip().lower()].update(value.split())
+    return out
+
+
+def _package_enabled(path: str, meta: dict) -> bool:
+    """¿Este enlace lo creó, para su propia unidad, el paquete verificado al instalarse? (`apt install nginx`:
+    deb-systemd-helper, desde su postinst, crea multi-user.target.wants/nginx.service). Solo entonces no es un
+    hallazgo. Las cuatro cosas a la vez, y ante cualquier duda, no:
+    - un enlace de habilitación (`*.wants`, `*.requires`, `*.upholds`) con el nombre de la unidad a la que apunta;
+    - esa unidad es de un paquete de un repositorio firmado, intacta, con dpkg auténtico (`pkgtx.verified_owner`);
+    - su [Install] pide justo ese destino;
+    - el enlace nació dentro de la transacción de dpkg de ese paquete. Por su ctime, que `touch -h` no puede llevar
+      atrás: un `systemctl enable` a mano, o un debug-shell.service activado fuera de una actualización de systemd,
+      sigue siendo un aviso alto."""
+    try:
+        target = str(meta.get("link") or "")
+        if not target or target == "?":
+            return False
+        if not target.startswith("/"):
+            target = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        parent = os.path.basename(os.path.dirname(path))
+        suffix = next((k for k in _INSTALL_DIRS if parent.endswith(k)), None)
+        if not suffix or os.path.basename(target) != os.path.basename(path):
+            return False
+        pkg = pkgtx.verified_owner(target)
+        if not pkg or provenance.intact(target, pkg) is not True:
+            return False
+        if parent[: -len(suffix)] not in _install_targets(target)[_INSTALL_DIRS[suffix]]:
+            return False
+        return pkgtx.transaction(pkg, os.lstat(path).st_ctime) is not None
+    except Exception:  # noqa: BLE001 - sin respuesta de dpkg, o sin poder leer: se avisa como siempre
+        return False
+
+
 def _watch_added(newly: list[str], now_files: dict, own: set) -> dict:
     """Lo que Arx empieza a vigilar ya estaba ahí: se toma como conocido y se dice una vez, nombrando lo arriesgado."""
     risky = integrity.risky_preexisting(newly, now_files, owner=pkgdb.owner, own=own)
@@ -279,7 +332,7 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     own, skip = _own_artifacts()
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
-                                   package_wrote=_package_wrote)
+                                   package_wrote=_package_wrote, package_enabled=_package_enabled)
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)
