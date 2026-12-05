@@ -59,6 +59,7 @@ _state = {
     "running": False, "mode": "off", "fd": -1, "marks": [], "failed": [],
     "captured": 0, "dropped": 0, "expired": 0, "superseded": 0,
     "overflow": 0, "late": 0, "errors": 0, "responses": 0, "last_progress": 0.0,
+    "inherited": 0, "vanished": 0,  # avisos de un proceso que ya no estaba en /proc: con identidad heredada / sin ella
 }
 _lock = threading.Lock()
 _snapshots: collections.OrderedDict = collections.OrderedDict()  # secuencia → snapshot; cota estricta
@@ -70,6 +71,9 @@ _rejected: collections.OrderedDict = collections.OrderedDict()  # pid → cuánd
 REJECTED_TTL_S = 2.0  # pasado esto, un pid podría ser ya otro proceso: no se da por descartado
 UNITS_MAX = 1024
 _exec_units: dict[str, int] = {}  # cuántos exec lanzó cada usuario, contenedor o unidad desde la última lectura
+IDENTITY_TTL_S = 2.0  # como REJECTED_TTL_S: pasado esto, el pid podría ser ya otro proceso
+IDENTITY_MAX = 4096
+_identities: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, identidad del exec de un servicio)
 
 
 def parse(data: bytes) -> list[tuple[int, int, int]]:
@@ -153,8 +157,10 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
     Primero el cgroup: solo los exec de un servicio se guardan, y lo demás (sesiones, contenedores, ámbitos) se
     descarta con una sola lectura. En la tormenta de exec del laboratorio de saturación, leer antes stat, exe y padre
     de cada aviso descartado llevaba este hilo al techo de CPU de Arx."""
-    cg = next((line[3:].strip().strip("/") for line in _read(f"/proc/{pid}/cgroup").splitlines()
-               if line.startswith("0::")), "")
+    raw = _read(f"/proc/{pid}/cgroup")
+    if not raw:  # ya no está en /proc: terminó (y se recogió) antes de leer su aviso
+        return _inherited(efd, pid, root)
+    cg = next((line[3:].strip().strip("/") for line in raw.splitlines() if line.startswith("0::")), "")
     root = root.strip("/")
     if root:
         if not cg.startswith(root + "/"):
@@ -183,11 +189,35 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
         parent_exe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
     except OSError:
         parent_exe = ""
-    return {
+    ev = {
         "pid": pid, "start": start, "ppid": ppid, "exe": exe, "unit": match.group(1),
         "uid": _uid(pid), "parent_uid": _uid(ppid), "parent_exe": parent_exe,
         "_captured_ns": time.monotonic_ns(), "_root": root,
     }
+    _identities.pop(pid, None)
+    _identities[pid] = (time.monotonic(), {k: v for k, v in ev.items() if k not in ("exe", "_captured_ns")})
+    while len(_identities) > IDENTITY_MAX:
+        _identities.popitem(last=False)
+    return ev
+
+
+def _inherited(efd: int, pid: int, root: str) -> dict | None:
+    """El exec de un proceso que ya no está en /proc, con la identidad que dio su exec anterior (el mismo proceso,
+    hace un instante): una cadena breve, script → `exec` del programa final, que termina enseguida. El ejecutable
+    es el del aviso, no el heredado. Sin un exec anterior reciente de un servicio, nada (como antes).
+    ephemeral-exec-lab (0.0.9.1): el programa final de 1-2 de cada 10 cadenas se perdía así, sin contarse."""
+    hit = _identities.get(pid)
+    if not hit or time.monotonic() - hit[0] > IDENTITY_TTL_S or hit[1].get("_root") != root.strip("/"):
+        _state["vanished"] += 1
+        return None
+    try:
+        exe = os.readlink(f"/proc/self/fd/{efd}").removesuffix(" (deleted)")
+    except OSError:
+        return None
+    if not exe.startswith("/"):
+        return None
+    _state["inherited"] += 1
+    return {**hit[1], "exe": exe, "inherited": True, "_captured_ns": time.monotonic_ns()}
 
 
 LOADER_PREFIXES = ("ld-linux", "ld-musl", "ld.so", "ld64.so")

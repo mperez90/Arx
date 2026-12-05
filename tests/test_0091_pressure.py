@@ -373,6 +373,34 @@ class FanotifyStormTests(unittest.TestCase):
         self.assertEqual((ev["exe"], ev["unit"], ev["ppid"], ev["start"], ev["parent_exe"]),
                          ("/usr/bin/dash", "system.slice/nginx.service", 70, 5555, "/usr/sbin/nginx"))
 
+    def test_the_final_program_of_a_short_chain_keeps_the_identity_of_its_process(self):
+        """ephemeral-exec-lab (Debian 13, 0.0.9.1): script → `exec` del programa final, que termina y se recoge antes
+        de que este hilo lea su aviso. Sin /proc se perdía sin contarse; su exec anterior (el mismo proceso, un instante
+        antes) dice de qué servicio era. El ejecutable, el del aviso. Sin exec anterior reciente, nada, como antes."""
+        execfanwatch._identities.clear()
+        self.addCleanup(execfanwatch._identities.clear)
+        files = {"/proc/77/cgroup": "0::/system.slice/web.service\n",
+                 "/proc/77/stat": "77 (sh) R 70 " + " ".join(["0"] * 17) + " 5555 0 0\n"}
+        fd_exe = {"now": "/tmp/script.sh"}
+        with mock.patch.object(execfanwatch, "_read", lambda path, limit=4096: files.get(path, "")), \
+                mock.patch.object(execfanwatch.os, "readlink",
+                                  lambda p: fd_exe["now"] if p.startswith("/proc/self/fd/") else "/usr/sbin/web"), \
+                mock.patch.object(execfanwatch, "_uid", lambda pid: 33), \
+                mock.patch.dict(execfanwatch._state, {"inherited": 0, "vanished": 0}):
+            first = execfanwatch._snapshot(5, 77, "")
+            files.clear()  # el proceso terminó y se recogió
+            fd_exe["now"] = "/tmp/.x/payload"
+            final = execfanwatch._snapshot(6, 77, "")
+            self.assertEqual((final["exe"], final["unit"], final["start"], final["ppid"], final["parent_exe"]),
+                             ("/tmp/.x/payload", first["unit"], 5555, 70, "/usr/sbin/web"))
+            self.assertTrue(final["inherited"])
+            self.assertIsNone(execfanwatch._snapshot(7, 78, ""))  # otro proceso, sin exec anterior: nada
+            self.assertIsNone(execfanwatch._snapshot(8, 77, "machine.slice"))  # otra raíz: nada
+            execfanwatch._identities[77] = (time.monotonic() - execfanwatch.IDENTITY_TTL_S - 1,
+                                            execfanwatch._identities[77][1])
+            self.assertIsNone(execfanwatch._snapshot(9, 77, ""))  # pasado el plazo, el pid podría ser otro
+            self.assertEqual((execfanwatch._state["inherited"], execfanwatch._state["vanished"]), (1, 3))
+
     def test_claiming_one_pid_does_not_walk_every_snapshot(self):
         for pid in range(1, execfanwatch.MAX_SNAPSHOTS):
             execfanwatch._store({"pid": pid, "start": pid, "exe": "/bin/true", "_captured_ns": 1, "_root": ""})
