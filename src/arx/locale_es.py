@@ -826,6 +826,8 @@ ES = {
         "arx.service está instalado y espera a que se selle la línea base",
     "it starts by itself when the baseline is sealed:  sudo arx learn --seal  (or wait for arx learn --auto)":
         "arranca solo cuando se selle la línea base:  sudo arx learn --seal  (o espera a arx learn --auto)",
+    "ℹ The mode chosen earlier from Telegram (/mode) is replaced by this one.":
+        "ℹ El modo elegido antes desde Telegram (/modo) queda sustituido por este.",
     "ℹ OBSERVE mode: Arx detects, logs and alerts, but does not apply Tier 1 actions.\n  Review its findings for a few days (arx status) and, if they are reliable, reinstall with:\n  arx service install --enforce\n":
         "ℹ Modo OBSERVAR: Arx detecta, registra y alerta, pero no aplica acciones Tier 1.\n  Revisa unos días sus hallazgos (arx status) y, si son fiables, reinstala con:\n  arx service install --enforce\n",
     "✓ Arx installed as a systemd service and started (enable --now).":
@@ -1698,6 +1700,8 @@ ES = {
         "   chat_id de Telegram al que avisar",
     "   Control Arx from that chat? (query, and authorize with a one-time code) (y/n)":
         "   ¿Gobernar Arx desde ese chat? (consultar, y autorizar con código de un solo uso) (s/n)",
+    "   Keep the key already in your authenticator app? (n = a new one, if you lost it) (y/n)":
+        "   ¿Conservas la clave que ya está en tu app de autenticación? (n = una nueva, si la perdiste) (s/n)",
     "   Add this key to your authenticator app (Google Authenticator, Aegis, 1Password…):":
         "   Añade esta clave a tu app de autenticación (Google Authenticator, Aegis, 1Password…):",
     "   This is what Arx will ask for to act from the chat: your word never travels through it.":

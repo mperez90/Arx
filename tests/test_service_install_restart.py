@@ -61,3 +61,27 @@ class InstallRestartTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InstallReplacesChatModeTests(unittest.TestCase):
+    def test_installing_again_replaces_the_mode_chosen_from_telegram(self):
+        """Un `/mode observe` anterior desde el chat seguía mandando después de `arx service install --enforce`, sin
+        decirlo: lo que se pide en el servidor manda, y se dice."""
+        from arx import config
+        from arx.modules import telegram
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
+            os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
+            self.addCleanup(os.environ.pop, "ARX_STATE_DIR", None)
+            self.addCleanup(os.environ.pop, "ARX_CONFIG_DIR", None)
+            telegram.set_mode("observe")
+            self.assertFalse(telegram.effective_enforce(True))   # el chat mandaba sobre el --enforce del servicio
+            out = []
+            with mock.patch.object(service, "_systemd_available", return_value=False), \
+                    mock.patch.object(service, "_prereqs_ok", return_value=True), \
+                    mock.patch.object(service, "_manual_instructions"), \
+                    mock.patch("builtins.print", side_effect=lambda *a, **k: out.append(" ".join(map(str, a)))):
+                service.install("/usr/bin/arx", enforce=True)
+            self.assertTrue(telegram.effective_enforce(True))
+            self.assertFalse(config.read_json(telegram._mode_path(), {}))
+            self.assertTrue(any("Telegram" in line for line in out))

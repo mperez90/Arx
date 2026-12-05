@@ -177,7 +177,11 @@ def run(show_only: bool = False) -> int:
                               "one-time code) (y/n)"),
                            tr("y") if notify_cfg.get("telegram_interactive") else "n").lower() in ("y", "s")
         notify_cfg["telegram_interactive"] = interactive
-        if interactive and not store.get("telegram_totp"):
+        # si perdiste el móvil (o el autenticador), «n» aquí te da una clave nueva: la anterior deja de valer
+        renew = interactive and bool(store.get("telegram_totp")) and _ask(
+            tr("   Keep the key already in your authenticator app? (n = a new one, if you lost it) (y/n)"),
+            tr("y")).lower() == "n"
+        if interactive and (renew or not store.get("telegram_totp")):
             store["telegram_totp"] = totp.new_secret()
             print(tr("   Add this key to your authenticator app (Google Authenticator, Aegis, "
                      "1Password…):"))

@@ -8124,6 +8124,42 @@ class LanguageTests(unittest.TestCase):
             self.assertTrue(config.load_config()["notify"]["telegram_interactive"], answer)
 
 
+class SetupAuthenticatorKeyTests(unittest.TestCase):
+    def _run(self, keep: str):
+        from arx.modules import setup
+
+        def ask(p, d=None):
+            if "chat_id" in p:
+                return "4242"
+            if "Control Arx" in p:
+                return "y"
+            if "Keep the key" in p:
+                return keep
+            return d or ""
+        out = io.StringIO()
+        with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p: "palabra"), \
+                mock.patch.object(setup.telegram, "bot_name", lambda *a, **k: None), mock.patch("sys.stdout", new=out):
+            setup.run()
+        return out.getvalue()
+
+    def test_a_lost_authenticator_gets_a_new_key_only_when_asked(self):
+        """Si perdiste el móvil: `arx setup` daba la clave una sola vez y no había forma de pedir otra."""
+        _isolate()
+        from arx import config, i18n
+        i18n.set_lang("en")
+        self.addCleanup(i18n.set_lang, "es")
+        config.save_secrets({"telegram_bot_token": "1:x"})
+        self._run("y")
+        first = config.load_secrets()["telegram_totp"]
+        out = self._run("y")                       # Enter / «y»: la misma clave, y no se vuelve a enseñar
+        self.assertEqual(config.load_secrets()["telegram_totp"], first)
+        self.assertNotIn(first, out)
+        out = self._run("n")                       # «n»: una nueva, que se enseña; la anterior deja de valer
+        second = config.load_secrets()["telegram_totp"]
+        self.assertNotEqual(second, first)
+        self.assertIn(second, out)
+
+
 class VaccineChannelLanguageTests(unittest.TestCase):
     def test_a_closed_channel_is_not_an_error_in_either_language(self):
         """Se decidía buscando «falta la clave» en el mensaje: en inglés salía error."""

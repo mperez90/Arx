@@ -310,6 +310,14 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         print(tr("ℹ OBSERVE mode: Arx detects, logs and alerts, but does not apply Tier 1 "
                  "actions.\n  Review its findings for a few days (arx status) and, if they are "
                  "reliable, reinstall with:\n  arx service install --enforce\n"))
+    # Lo que se pide aquí, en el servidor, manda: un `/mode` anterior desde Telegram seguía en vigor después de reinstalar
+    # y el servicio no hacía caso de --enforce (ni de su ausencia) sin decirlo.
+    from arx.modules import telegram
+    try:
+        telegram._mode_path().unlink()
+        print(tr("ℹ The mode chosen earlier from Telegram (/mode) is replaced by this one."))
+    except OSError:
+        pass
     if not (_systemd_available() and _is_root()):
         dest = config.state_dir() / "arx.service"
         dest.write_text(text)
