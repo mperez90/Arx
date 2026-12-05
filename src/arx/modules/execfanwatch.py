@@ -314,7 +314,9 @@ def claim(pid: int, root: str, ts: int | None = None) -> tuple[dict | None, bool
         # es el mismo exec (binario, intérprete y cargador), salvo un re-exec que no se puede separar sin ella.
         group = [pair for pair in eligible if pair[1].get("start") == start] \
             if timed or asynchronous() else [eligible[-1]]
-        selected = group[0][1]
+        # La identidad es el primer programa del grupo, nunca un cargador ELF: con notificación, el del exec anterior
+        # puede llegar tarde y encabezarlo (sshd-config-lab, 0.0.9.1: el exec salía como «ld-linux»)
+        selected = next((ev for _, ev in group if not is_loader(ev.get("exe"))), group[0][1])
         for key, _ in group:
             _drop_locked(key)
         ev = dict(selected)

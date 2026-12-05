@@ -580,8 +580,11 @@ def sshd_preauth(ev: dict, allowed: set[str] | None = None, sessions: bool | Non
             return f"akc:{p}" in allowed or f"akc:{os.path.realpath(p)}" in allowed
         exe = ev["exe"]
         # terminó antes de leerlo entero (una cadena breve: envoltorio → real → cat): con el intérprete de su
-        # comando no se puede decir más, y no se avisa de cada login
-        gone = ev.get("gone") and not ev.get("partial") and f"akci:{os.path.realpath(exe)}" in allowed
+        # comando no se puede decir más, y no se avisa de cada login. Lo que solo guardó fanotify (sin argv) además
+        # tiene que ser de una cadena que ya empezó como su comando: con notificación, el aviso del intérprete de
+        # un script llega a veces después que el del script y va con el exec siguiente (sshd-config-lab, 0.0.9.1)
+        gone = ev.get("gone") and f"akci:{os.path.realpath(exe)}" in allowed and \
+            (not ev.get("partial") or key in _declared)
         # lo que el script solo nombra corre como hijo suyo: como hijo directo de sshd, solo dentro de la misma
         # cadena de exec que ya empezó como su comando (DEC#15)
         chained = key in _declared and any(f"akcn:{n}" in allowed for n in (exe, os.path.realpath(exe)))
@@ -834,7 +837,10 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
         _hot_handle(ev, hot)
     _events.append(ev)
     for other in extra:  # forense de un proceso ya muerto: sin contención retroactiva, como el principal
-        other["preauth"], other["sure"] = ev["preauth"], ev["sure"]
+        # cada programa por sí mismo: heredar el veredicto del principal sin sus marcas (solo aviso del comando de
+        # claves) convertía el intérprete de un script declarado en un crítico de sshd (sshd-config-lab, 0.0.9.1)
+        other["preauth"] = sshd_preauth(other)
+        other["sure"] = sshd_sure() if other["preauth"] else True
         _events.append(other)
     return ev
 

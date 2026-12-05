@@ -5136,6 +5136,57 @@ class ExecWatchTests(unittest.TestCase):
         fan._store({**base, "exe": "/tmp/.x/implant", "uid": 33, "parent_uid": 33, "_captured_ns": 210, "_root": ""})
         self.assertTrue(fan.has_later(claimed))
 
+    def test_a_keys_command_chain_seen_only_by_fanotify_stays_quiet(self):
+        """sshd-config-lab (Debian 13, 0.0.9.1): con avisos de notificación, envoltorio → real → cat llegan desordenados
+        respecto a netlink. El cargador del exec anterior encabezaba el grupo (el exec salía como «ld-linux»), el
+        intérprete del script real llegaba sin argv con el exec siguiente, y los demás programas del grupo heredaban
+        el veredicto del principal sin su marca de «solo aviso»: tres críticos de sshd en un login legítimo. Fuera de
+        una cadena que ya empezó como su comando, el mismo intérprete suelto sigue avisando."""
+        fan = self._fresh_capture()
+        self.x._declared.clear()
+        self.addCleanup(self.x._declared.clear)
+        sh = os.path.realpath("/bin/sh")
+        d = tempfile.mkdtemp()
+        akc, real, cat = os.path.join(d, "akc"), os.path.join(d, "akc-real"), "/usr/bin/cat"
+        open(akc, "w").write(f"#!/bin/sh -e\nexec {real} \"$@\"\n")
+        open(real, "w").write("#!/bin/sh\nexec cat /etc/keys\n")
+        loader = "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+        allowed = {"user:nobody", f"akc:{akc}", f"akc:{real}", f"akc:{cat}", f"akci:{sh}"}
+        base = self._ev(pid=6300, start=900, exe=sh, user="nobody", parent_exe="/usr/lib/openssh/sshd-session",
+                        unit="system.slice/system-sshd.slice/sshd@1-2:22-3:4.service", argv=["/bin/sh", "-e", akc, "ana"])
+
+        def notice(captured, exe):
+            fan._store({**base, "exe": exe, "uid": 65534, "parent_uid": 0, "_captured_ns": captured, "_root": ""})
+
+        live = {"now": dict(base)}
+        with mock.patch.object(fan, "PERMISSION", False), \
+                mock.patch.object(self.x, "describe", lambda pid, root="": live["now"]), \
+                mock.patch.object(self.x, "sshd_allowed", lambda refresh=False, hot=False: allowed), \
+                mock.patch.object(self.x, "sshd_sure", return_value=True), \
+                mock.patch.object(self.x, "_injected_env", return_value=[]), \
+                mock.patch.object(self.x, "_freeze") as freeze:
+            notice(100, akc)
+            notice(110, sh)
+            first = self.x.handle_pid(6300, "", lambda: True, wait=False)  # vivo: el envoltorio declarado
+            live["now"] = None  # y la cadena termina
+            for captured, exe in ((120, loader), (130, real), (140, sh)):  # el cargador del anterior, tarde
+                notice(captured, exe)
+            second = self.x.handle_pid(6300, "", lambda: True, wait=False, late=True)
+            for captured, exe in ((150, sh), (160, loader), (170, cat)):  # el intérprete del real, con cat
+                notice(captured, exe)
+            third = self.x.handle_pid(6300, "", lambda: True, wait=False, late=True)
+            stray = self._ev(pid=6400, start=901, exe=sh, user="nobody", argv=[], gone=True, partial=True,
+                             parent_exe="/usr/lib/openssh/sshd-session", unit=base["unit"])
+            self.assertTrue(self.x.sshd_preauth(stray, allowed, sessions=True))  # sin cadena: aviso, como siempre
+            self.assertTrue(stray["akc_unknown"])
+        self.assertFalse(first["preauth"])
+        self.assertEqual(second["exe"], real)  # nunca el cargador
+        self.assertTrue(second["partial"])
+        self.assertEqual(third["exe"], sh)
+        self.assertEqual([(e["exe"], e["preauth"]) for e in self.x._events],
+                         [(sh, False), (real, False), (sh, False), (sh, False), (cat, False)])
+        freeze.assert_not_called()
+
     def test_the_late_notice_of_a_process_that_already_ended_is_still_used(self):
         """Notificación: netlink puede llegar antes que el aviso de fanotify de un exec que ya terminó. Se espera
         un momento acotado (30 ms como mucho) y se conserva como forense parcial, sin contención retroactiva."""
