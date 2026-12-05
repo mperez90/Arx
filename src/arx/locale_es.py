@@ -2340,6 +2340,10 @@ ES = {
         'no se pudieron leer las reglas de auditoría',
     "auditd is running but Arx's rules are not loaded: {keys}":
         'auditd corre pero las reglas de Arx no están cargadas: {keys}',
+    "auditd running · rules loaded · {n} canary file(s) are gone: {paths}":
+        "auditd corre · reglas cargadas · {n} señuelo(s) ya no están: {paths}",
+    "Arx already raised a high alert; if it was not you, investigate. New ones:  sudo arx canaries plant":
+        "Arx ya dio una alerta alta; si no fuiste tú, investígalo. Otros nuevos:  sudo arx canaries plant",
     'the guard installs them when it starts:  sudo systemctl restart arx':
         'el guardián las instala al arrancar:  sudo systemctl restart arx',
     'the audit log {log} cannot be read':

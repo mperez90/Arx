@@ -289,10 +289,23 @@ class AuditdTests(Host):
 
     def test_the_canary_rule_is_only_required_when_canaries_exist(self):
         from arx.modules import canaries
-        with mock.patch.object(canaries, "_load", lambda: {"canaries": [{"path": "/root/x"}]}):
+        planted = tempfile.NamedTemporaryFile(delete=False)
+        self.addCleanup(os.unlink, planted.name)
+        with mock.patch.object(canaries, "_load", lambda: {"canaries": [{"path": planted.name}]}):
             c = self.check("auditd")
         self.assertEqual(c["status"], "fail")
         self.assertIn("arx_canary", c["detail"])
+
+    def test_a_deleted_canary_is_a_warning_and_not_a_restart(self):
+        """doctor-lab tras files-lab (0.0.9.1): el señuelo se borró; el guardián no vigila lo que no existe, así que la
+        regla no puede estar. Era un ✗ que mandaba reiniciar (no lo arregla); borrarlo ya dio su alerta alta."""
+        from arx.modules import canaries
+        gone = os.path.join(tempfile.mkdtemp(), ".aws_credentials")
+        with mock.patch.object(canaries, "_load", lambda: {"canaries": [{"path": gone}]}):
+            c = self.check("auditd")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn(gone, c["detail"])
+        self.assertNotIn("restart", c["fix"])
 
     def test_an_unreadable_log_is_a_failure(self):
         os.chmod(self.log, 0)

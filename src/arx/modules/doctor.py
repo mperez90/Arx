@@ -279,7 +279,9 @@ def check_auditd(c: dict) -> dict:
     if rules is None or rules[0] != 0:
         return _check("auditd", WARN, tr("could not read the audit rules"), "sudo auditctl -l")
     wanted = list(AUDIT_KEYS)
-    if canaries._load().get("canaries"):
+    planted = [str(c.get("path")) for c in canaries._load().get("canaries") or [] if isinstance(c, dict) and c.get("path")]
+    gone = [p for p in planted if not os.path.exists(p)]
+    if len(gone) < len(planted):  # el guardián solo vigila los señuelos que existen: sin ninguno, no hay regla que pedir
         wanted.append("arx_canary")
     missing = [k for k in wanted if f"key={k}" not in rules[1] and f"-k {k}" not in rules[1]]
     if missing:
@@ -293,6 +295,11 @@ def check_auditd(c: dict) -> dict:
     if lag is not None and lag > AUDIT_LAG_BYTES:
         return _check("auditd", WARN, tr("auditd rules loaded; the reader is {mb} MiB behind the log", mb=lag // (1 << 20)),
                       tr("the guard may be stalled:  sudo systemctl restart arx"))
+    if gone:  # borrar un señuelo ya dio su alerta alta; reiniciar no lo devuelve (doctor-lab tras files-lab, 0.0.9.1)
+        return _check("auditd", WARN, tr("auditd running · rules loaded · {n} canary file(s) are gone: {paths}",
+                                         n=len(gone), paths=", ".join(gone[:3])),
+                      tr("Arx already raised a high alert; if it was not you, investigate. New ones:  "
+                         "sudo arx canaries plant"))
     return _check("auditd", OK, tr("auditd running · rules loaded ({keys}) · log readable", keys=", ".join(wanted)))
 
 
