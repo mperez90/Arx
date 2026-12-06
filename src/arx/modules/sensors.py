@@ -1291,7 +1291,10 @@ def _scan_from_nft() -> dict[str, set[int]] | None:
     return hits if found else None
 
 
-SCAN_EVERY_S = 60   # la pista de escaneo del kernel dura 10 min (timeout del set): leerla cada 30 s era el doble de lo útil
+# La pista de escaneo se lee en cada barrido (por netlink: no cuesta un proceso). Leerla cada 60 s dejaba un escaneo sin
+# bloquear hasta ~90 s (lab systemd de la CI, v0.0.9.1: fallaba a veces). El mínimo solo frena los barridos que disparan
+# los eventos, para que no la relean varias veces por segundo.
+SCAN_EVERY_S = 10
 _scan_read: dict = {"at": None, "nft": False}
 
 
@@ -1307,7 +1310,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
     now = now if now is not None else time.time()
     last = _scan_read["at"]
     if _scan_read["nft"] and last is not None and 0 <= now - last < SCAN_EVERY_S:
-        return []  # lo que el kernel anota dura 10 min: la lectura de hace < 60 s ya lo vio y su aviso salió (se deduplica)
+        return []  # leída hace un momento (un barrido disparado por un evento): su aviso ya salió (se deduplica)
     own = recon.local_ips()
     hits = _scan_from_nft()
     _scan_read.update(at=now, nft=hits is not None)  # sin nft (o sin tabla aún) no hay pausa: el respaldo corre cada barrido

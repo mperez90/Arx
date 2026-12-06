@@ -205,7 +205,9 @@ class SshdAllowedRefreshTests(unittest.TestCase):
 
 
 class ScanTrackCadenceTests(unittest.TestCase):
-    """P3 (b) · la pista de escaneo del kernel dura 10 min: se lee cada 60 s, no cada 30."""
+    """La pista de escaneo se lee en cada barrido de 30 s (por netlink, sin proceso). P3 (b) la leía cada 60 s y un escaneo
+    podía quedar sin bloquear hasta ~90 s (lab systemd de la CI, v0.0.9.1). Los barridos que disparan los eventos no la
+    releen más de una vez cada SCAN_EVERY_S."""
 
     def setUp(self):
         _isolate()
@@ -229,24 +231,29 @@ class ScanTrackCadenceTests(unittest.TestCase):
     def scan(self, ip="203.0.113.9", n=20):
         return {ip: range(1000, 1000 + n)}
 
-    def test_it_is_read_every_sixty_seconds_not_every_sweep(self):
+    def test_it_is_read_every_sweep(self):
         for i in range(20):  # 10 min de barridos de 30 s
             self.s.detect_port_scan(now=1_000_000.0 + 30 * i)
-        self.assertEqual(len(self.reads), 10)
+        self.assertEqual(len(self.reads), 20)
+
+    def test_sweeps_triggered_by_events_do_not_reread_it_at_once(self):
+        for t in (0.0, 1.0, 2.5, 9.0):  # varios eventos en pocos segundos
+            self.s.detect_port_scan(now=1_000_000.0 + t)
+        self.assertEqual(len(self.reads), 1)
+        self.s.detect_port_scan(now=1_000_000.0 + self.s.SCAN_EVERY_S)
+        self.assertEqual(len(self.reads), 2)
 
     def test_a_scan_is_reported_in_the_sweep_that_reads_the_track(self):
         self.hits = self.scan()
         first = self.s.detect_port_scan(now=1_000_000.0)
         self.assertEqual([e["target"]["ip"] for e in first], ["203.0.113.9"])
-        self.assertEqual(self.s.detect_port_scan(now=1_000_030.0), [])  # el barrido sin lectura no repite el aviso
-        again = self.s.detect_port_scan(now=1_000_060.0)  # la lectura siguiente lo vuelve a ver (se deduplica aguas abajo)
+        again = self.s.detect_port_scan(now=1_000_030.0)  # el barrido siguiente lo vuelve a ver (se deduplica aguas abajo)
         self.assertEqual(len(again), 1)
 
-    def test_a_scan_that_starts_between_reads_is_seen_within_a_minute(self):
+    def test_a_scan_that_starts_between_sweeps_is_seen_in_the_next_one(self):
         self.s.detect_port_scan(now=1_000_000.0)
         self.hits = self.scan()
-        self.assertEqual(self.s.detect_port_scan(now=1_000_030.0), [])
-        self.assertEqual(len(self.s.detect_port_scan(now=1_000_060.0)), 1)
+        self.assertEqual(len(self.s.detect_port_scan(now=1_000_030.0)), 1)  # ≤ 30 s, no hasta ~90 s
 
     def test_a_clock_that_goes_back_does_not_leave_the_track_unread(self):
         self.s.detect_port_scan(now=1_000_000.0)
