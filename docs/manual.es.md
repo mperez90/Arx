@@ -1,6 +1,6 @@
 # Manual de Arx Core
 
-Versión 0.0.9.1 · [English version](manual.md) · `man arx` una vez instalado
+Versión 0.0.9.2 · [English version](manual.md) · `man arx` una vez instalado
 
 Arx se usa desde la terminal. No tiene interfaz web, a propósito: un agente que defiende un servidor
 no debería añadirle otra página de inicio de sesión. Desde el móvil lo sigues y le respondes a través
@@ -249,7 +249,7 @@ Los comandos de Telegram funcionan en los dos idiomas sea cual sea el de la sali
 
 ```
 $ sudo arx shell
-Consola de Arx 0.0.9.1 · «help» lista los comandos · «exit» o Ctrl+D para salir
+Consola de Arx 0.0.9.2 · «help» lista los comandos · «exit» o Ctrl+D para salir
 root@web01:/etc arx› status
 …
 root@web01:/etc arx› accept
