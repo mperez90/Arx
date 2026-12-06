@@ -21,9 +21,9 @@ same settings, same systemd units.
     sweep in 2-5 seconds.
   - Servers, VMs and unprivileged containers are not affected: on the first two the kernel offers the process
     connector, and in unprivileged containers it does not offer fanotify.
-- **A port scan is detected and blocked within 30 seconds again.** Since 0.0.9, Arx read the kernel's scan tracker
-  at most once a minute, and only during a sweep, so a scan that started right after a read could go undetected
-  and unblocked for up to about 90 seconds. Arx now reads it on every sweep, every 30 seconds, over netlink and
+- **A port scan is caught within 30 seconds again.** Since 0.0.9, Arx read the kernel's scan tracker
+  at most once a minute, and only during a sweep, so a scan that started right after a read could go undetected,
+  and so unanswered, for up to about 90 seconds. Arx now reads it on every sweep, every 30 seconds, over netlink and
   without starting any program.
 - **Without systemd, SSH proposals are applied again.** On a host or container without systemd, newer OpenSSH
   renames its listening process (`sshd: /usr/sbin/sshd -D [listener] …`). Arx did not recognize that name, so
@@ -34,14 +34,25 @@ same settings, same systemd units.
 
 ## Performance
 
-PERFORMANCE_PLACEHOLDER
+Measured the same way as for 0.0.9.1 (the whole `arx.service`, helpers included), on our two pilot servers after
+upgrading them from 0.0.9.1:
+
+| Where | Idle CPU (% of one core), 0.0.9.2, 30 min | 0.0.9.1, 27 h |
+|---|---|---|
+| Ubuntu 24.04 VPS, `--enforce` | 0.351 | 0.342 |
+| Debian 13 VPS, observe | 0.243 | 0.238 |
+
+- 30 minutes is a short window: read it as "no visible change", not as a new long-run figure. Reading the scan
+  tracker on every sweep adds one netlink read every 30 seconds.
+- Memory: 41-48 MB resident.
+- In that time: no restart, no traceback in the journal and no alert of medium severity or higher.
 
 ## Upgrading
 
 - From 0.0.9.1: install the package. The service restarts in the same mode with its baseline, findings and
   containment; there is nothing to configure.
-- From 0.0.9: the same, and the [0.0.9.1 notes](https://github.com/mperez90/Arx/releases/tag/v0.0.9.1) apply too (new unit resource settings on
-  upgrade, unless you edited a unit).
+- From 0.0.9: the same, and the [0.0.9.1 notes](https://github.com/mperez90/Arx/releases/tag/v0.0.9.1) apply
+  too (new unit resource settings on upgrade, unless you edited a unit).
 
 ## Known limitations
 
@@ -75,4 +86,6 @@ PERFORMANCE_PLACEHOLDER
   0.0.9.1). It is still very little; we are looking into it.
 - **Without journald**, Arx still reads `/var/log/auth.log` for brute force and log tampering, but never learns
   a login from a file.
-- TESTED_PLACEHOLDER
+- Tested with this release: the unit suite on Python 3.10-3.14, our CI labs (Docker, with and without systemd)
+  and an upgrade from 0.0.9.1 on Ubuntu 24.04 and Debian 13 servers (amd64). The field and saturation labs in the
+  0.0.9.1 notes were not repeated for this patch.
