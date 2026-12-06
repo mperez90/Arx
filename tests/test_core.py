@@ -4486,15 +4486,17 @@ class ExecFanWatchTests(unittest.TestCase):
 
     def test_an_unexpected_listener_exit_also_closes_the_group(self):
         ready = self.x.threading.Event()
+        order = []
         with mock.patch.object(self.x, "_mark_mounts", return_value=(["/"], [])) as mark, \
                 mock.patch.object(self.x.select, "poll", side_effect=RuntimeError("reader died")), \
-                mock.patch.object(self.x, "_close") as close:
+                mock.patch.object(self.x, "_close", side_effect=lambda fd: order.append(("close", fd))), \
+                mock.patch.object(self.x.fanfd, "release", side_effect=lambda fd: order.append(("release", fd))):
             mark.side_effect = lambda libc, fd: self.x._state.update(marks=["/"], failed=[]) or (["/"], [])
             with self.assertRaises(RuntimeError):
                 self.x._listen(None, 10, "", ready)
         mark.assert_called_once_with(None, 10)
         self.assertTrue(ready.is_set())
-        close.assert_called_once_with(10)
+        self.assertEqual(order, [("close", 10), ("release", 10)])  # suelta el grupo y, después, su número
 
     def test_start_delegates_marking_to_the_watched_listener_and_requests_nonblock(self):
         _perm = mock.patch("arx.modules.execfanwatch.PERMISSION", True)  # lo que prueba es el modo de permiso
@@ -4613,10 +4615,13 @@ class ExecFanWatchTests(unittest.TestCase):
         self.assertEqual(ev["exe"], "/usr/bin/true")
 
     def test_close_invalidates_the_fd_without_holding_the_lock_in_the_kernel(self):
-        with mock.patch.object(self.x.os, "close") as close:
-            close.side_effect = lambda fd: self.assertFalse(self.x._lock.locked())
+        """Suelta el grupo (retire) sin liberar el número: eso solo lo hace el lector al salir (fanfd)."""
+        with mock.patch.object(self.x.fanfd, "retire") as retire, \
+                mock.patch.object(self.x.os, "close") as close:
+            retire.side_effect = lambda fd: self.assertFalse(self.x._lock.locked())
             self.x._close(10)
-        close.assert_called_once_with(10)
+        retire.assert_called_once_with(10)
+        close.assert_not_called()
         self.assertFalse(self.x._state["running"])
         self.assertEqual(self.x._state["fd"], -1)
 
@@ -6803,15 +6808,17 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
         self.f._state.update(fd=10, running=True, marks=[], failed=[])
         self.addCleanup(self.f._state.update, running=False, fd=-1)
         ready = self.f.threading.Event()
+        order = []
         with mock.patch.object(self.f, "_mark") as mark, \
                 mock.patch.object(self.f.select, "poll", side_effect=RuntimeError("reader died")), \
-                mock.patch.object(self.f, "_close") as close:
+                mock.patch.object(self.f, "_close", side_effect=lambda fd: order.append(("close", fd))), \
+                mock.patch.object(self.f.fanfd, "release", side_effect=lambda fd: order.append(("release", fd))):
             mark.side_effect = lambda libc, fd: self.f._state.update(marks=["/etc/shadow"], failed=[])
             with self.assertRaises(RuntimeError):
                 self.f._listen(None, 10, "", ready)
         mark.assert_called_once_with(None, 10)
         self.assertTrue(ready.is_set())
-        close.assert_called_once_with(10)
+        self.assertEqual(order, [("close", 10), ("release", 10)])  # suelta el grupo y, después, su número
 
     def test_file_start_delegates_marking_to_the_watched_listener_and_requests_nonblock(self):
         class InlineThread:
@@ -6848,10 +6855,12 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
         self.addCleanup(self.f._state.update, old_state)
         self.addCleanup(self.f._state.clear)
         self.f._state.update(fd=10, running=True)
-        with mock.patch.object(self.f.os, "close") as close:
-            close.side_effect = lambda fd: self.assertFalse(self.f._lock.locked())
+        with mock.patch.object(self.f.fanfd, "retire") as retire, \
+                mock.patch.object(self.f.os, "close") as close:
+            retire.side_effect = lambda fd: self.assertFalse(self.f._lock.locked())
             self.f._close(10)
-        close.assert_called_once_with(10)
+        retire.assert_called_once_with(10)
+        close.assert_not_called()  # el número sigue ocupado hasta que el lector salga (fanfd)
         self.assertFalse(self.f._state["running"])
         self.assertEqual(self.f._state["fd"], -1)
 

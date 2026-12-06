@@ -15,6 +15,8 @@ import struct
 import threading
 import time
 
+from arx.modules import fanfd
+
 FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x4, 0x1, 0x2
 FAN_OPEN_PERM = 0x00010000
 FAN_Q_OVERFLOW = 0x00004000
@@ -150,10 +152,9 @@ def _close(fd: int) -> None:
         # Invalida antes de entrar al kernel: ningún write nuevo usará este fd, y un close lento
         # no deja al listener esperando el mutex que necesita para liberar otros permisos.
         _state.update(running=False, fd=-1, mode="degraded")
-    try:
-        os.close(fd)  # libera en el kernel cualquier apertura que estuviera esperando
-    except OSError:
-        pass
+    # el kernel contesta cualquier apertura que estuviera esperando; el número sigue ocupado hasta que el lector
+    # salga, para que no lea los permisos de otro grupo que lo reciba (fanfd)
+    fanfd.retire(fd)
 
 
 def _watchdog(fd: int) -> None:
@@ -193,6 +194,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                 marked_at = time.monotonic()
             if not ready_events:
                 continue
+            if not _state["running"] or _state["fd"] != fd:
+                break  # parado mientras esperaba: lo que haya en ese número ya no es nuestro
             try:
                 data = os.read(fd, 65536)
             except BlockingIOError:
@@ -218,6 +221,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
     finally:
         ready.set()
         _close(fd)
+        fanfd.release(fd)  # solo el lector libera el número, cuando ya no va a leerlo
 
 
 def start() -> bool:
@@ -243,9 +247,15 @@ def start() -> bool:
     try:
         threading.Thread(target=_listen, args=(libc, fd, provenance.system_root(), ready),
                          name="arx-files", daemon=True).start()
-        threading.Thread(target=_watchdog, args=(fd,), name="arx-files-wd", daemon=True).start()
     except (OSError, RuntimeError):
         _close(fd)
+        fanfd.release(fd)  # sin lector, nadie más lo liberaría
+        _state["mode"] = "unavailable"
+        return False
+    try:
+        threading.Thread(target=_watchdog, args=(fd,), name="arx-files-wd", daemon=True).start()
+    except (OSError, RuntimeError):
+        _close(fd)  # el lector sale y libera el número
         _state["mode"] = "unavailable"
         return False
     deadline = time.monotonic() + WATCHDOG_STALL_S + 1

@@ -29,6 +29,8 @@ import sys
 import threading
 import time
 
+from arx.modules import fanfd
+
 FAN_CLASS_NOTIF, FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x4, 0x1, 0x2
 FAN_OPEN_EXEC = 0x00001000
 FAN_OPEN_EXEC_PERM = 0x00040000
@@ -511,10 +513,9 @@ def _close(fd: int) -> None:
         # Invalida antes de entrar al kernel: ningún write nuevo usará este fd, y un close lento
         # no deja al listener esperando el mutex que necesita para liberar otros permisos.
         _state.update(running=False, fd=-1, mode="degraded")
-    try:
-        os.close(fd)  # el kernel contesta por nosotros todos los permisos pendientes
-    except OSError:
-        pass
+    # el kernel contesta por nosotros todos los permisos pendientes; el número sigue ocupado hasta que el lector
+    # salga: si no, el grupo que filewatch crea justo después lo recibe y este lector le roba los permisos (fanfd)
+    fanfd.retire(fd)
 
 
 def _watchdog(fd: int) -> None:
@@ -554,6 +555,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                 marked_at = time.monotonic()
             if not ready_events:
                 continue
+            if not _state["running"] or _state["fd"] != fd:
+                break  # parado mientras esperaba: lo que haya en ese número ya no es nuestro
             try:
                 data = os.read(fd, 65536)
             except BlockingIOError:
@@ -581,6 +584,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
     finally:
         ready.set()
         _close(fd)  # también si una excepción inesperada mata al hilo
+        fanfd.release(fd)  # solo el lector libera el número, cuando ya no va a leerlo
 
 
 def start(root: str) -> str:
@@ -607,10 +611,16 @@ def start(root: str) -> str:
     ready = threading.Event()
     try:
         threading.Thread(target=_listen, args=(libc, fd, root, ready), name="arx-exec-fan", daemon=True).start()
+    except (OSError, RuntimeError):
+        _close(fd)
+        fanfd.release(fd)  # sin lector, nadie más lo liberaría
+        _state["mode"] = "unavailable"
+        return "unavailable"
+    try:
         if PERMISSION:  # una notificación no deja a nadie esperando: no hay nada que liberar
             threading.Thread(target=_watchdog, args=(fd,), name="arx-exec-fan-wd", daemon=True).start()
     except (OSError, RuntimeError):
-        _close(fd)
+        _close(fd)  # el lector sale y libera el número
         _state["mode"] = "unavailable"
         return "unavailable"
     deadline = time.monotonic() + WATCHDOG_STALL_S + 1
