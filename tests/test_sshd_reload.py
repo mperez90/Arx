@@ -64,11 +64,20 @@ class ReloadWithoutSystemd(unittest.TestCase):
         self.assertTrue(self.p._reload_sshd())
         self.assertEqual(self.sent, [(812, signal.SIGHUP, {"birth": 4242, "exe": "/usr/sbin/sshd"})])
 
+    def test_the_listener_renamed_by_recent_openssh_is_the_one_that_listens(self):
+        """OpenSSH reciente retitula al maestro «sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups». Exigir
+        «sshd» a secas dejaba sin aplicar toda propuesta de SSH sin systemd (mini-lab de la CI, v0.0.9.1)."""
+        self.procs[812] = ("/usr/sbin/sshd", 4242, "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups")
+        self.pid("812")
+        self.assertTrue(self.p._reload_sshd())
+        self.assertEqual(self.sent, [(812, signal.SIGHUP, {"birth": 4242, "exe": "/usr/sbin/sshd"})])
+
     def test_a_session_of_sshd_is_not_the_one_that_listens(self):
         """El pid del archivo ya es de una sesión (retitulada): un HUP ahí la mataría."""
-        self.procs[812] = ("/usr/sbin/sshd", 4242, "sshd: ana [priv]")
-        self.pid("812")
-        self.assertFalse(self.p._reload_sshd())
+        for title in ("sshd: ana [priv]", "sshd: ana@pts/0", "sshd-session: ana [priv]", "sshd: [accepted]"):
+            self.procs[812] = ("/usr/sbin/sshd", 4242, title)
+            self.pid("812")
+            self.assertFalse(self.p._reload_sshd(), title)
         self.assertEqual(self.sent, [])
 
     def test_a_pid_that_is_another_program_gets_nothing(self):

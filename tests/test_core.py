@@ -5148,8 +5148,9 @@ class ExecWatchTests(unittest.TestCase):
         sh = os.path.realpath("/bin/sh")
         d = tempfile.mkdtemp()
         akc, real, cat = os.path.join(d, "akc"), os.path.join(d, "akc-real"), "/usr/bin/cat"
-        open(akc, "w").write(f"#!/bin/sh -e\nexec {real} \"$@\"\n")
-        open(real, "w").write("#!/bin/sh\nexec cat /etc/keys\n")
+        for path, text in ((akc, f"#!/bin/sh -e\nexec {real} \"$@\"\n"), (real, "#!/bin/sh\nexec cat /etc/keys\n")):
+            with open(path, "w") as f:
+                f.write(text)
         loader = "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
         allowed = {"user:nobody", f"akc:{akc}", f"akc:{real}", f"akc:{cat}", f"akci:{sh}"}
         base = self._ev(pid=6300, start=900, exe=sh, user="nobody", parent_exe="/usr/lib/openssh/sshd-session",

@@ -158,9 +158,11 @@ def _hup_sshd() -> bool:
             pid = int(f.read().strip())
     except (OSError, ValueError):
         return False
-    exe, birth, argv0 = procsig.exe_of(pid), procsig.birth_of(pid), _argv0(pid)
-    if pid <= 1 or not exe or birth is None or os.path.basename(exe) != "sshd" \
-            or os.path.basename(argv0 or "") != "sshd":
+    exe, birth, argv0 = procsig.exe_of(pid), procsig.birth_of(pid), _argv0(pid) or ""
+    # el maestro: «/usr/sbin/sshd» o, con OpenSSH reciente, retitulado «sshd: /usr/sbin/sshd -D [listener] 0 of 10-100
+    # startups» (mini-lab, 0.0.9.1: sin esto, sin systemd, ninguna propuesta de SSH llegaba a aplicarse)
+    listener = os.path.basename(argv0) == "sshd" or (argv0.startswith("sshd: ") and "[listener]" in argv0)
+    if pid <= 1 or not exe or birth is None or os.path.basename(exe) != "sshd" or not listener:
         return False
     return procsig.send(pid, signal.SIGHUP, birth=birth, exe=exe)
 
