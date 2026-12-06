@@ -212,6 +212,10 @@ The figures cover the whole `arx.service`, helpers included, measured the same w
     answers.
   - If `/proc` no longer answers, Arx still keeps it when the same process ran another program just before (a
     script that `exec`s its payload, for example). Otherwise nothing is kept, as before 0.0.9.
+- **Without systemd, applying an SSH proposal does not take effect.** On a host or container without systemd,
+  `arx proposals apply` for an SSH setting cannot reload sshd (newer OpenSSH renames its listening process and Arx
+  does not recognize it), so it leaves the setting exactly as it was and says so. Nothing is weakened. Hosts with
+  systemd are not affected. Fixed in the next version.
 - **A flood that Arx cannot slow down can still make it lose events.** Examples are a system service, root or an
   administrator, or a host with many more cores than Arx's half a core. Arx says so (high), with who is using the
   CPU, and keeps working with what it still sees.
