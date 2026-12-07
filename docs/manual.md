@@ -1178,8 +1178,14 @@ closes that session. The account itself stays open.
 
 - Arx never acts on your SSH port, PID 1, itself, the host's own IPs, or an authenticated SSH
   session it has seen persist.
-- After 5 automatic actions in an hour it stops acting and only observes (the safety brake).
-  Critical findings keep a small reserve. It re-arms by itself.
+- The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
+  - per origin: at most 3 for the same IP, unit or program;
+  - per kind of action: 20 for the network (IPs, ports), 10 for processes, 6 for services, 6 for the rest;
+  - in total: 40.
+
+  Critical findings keep a small reserve at every level, and the brake re-arms by itself. Because each
+  kind has its own share, an attacker who makes noise from many IPs cannot use it up to blind the
+  containment of processes.
 - Slowing down a flood has its own hourly limit, so an attacker cannot use up the safety brake with
   cheap actions first.
 - An account cannot be locked if that would leave nobody able to administer the server.
@@ -1483,7 +1489,7 @@ confined it. It keeps running. `sudo arx accept <id>` gives it back its network.
 **Something is blocked and I don't want to wait 60 minutes.** `sudo arx unblock <ip|id>`, then
 `sudo arx accept <id>` so it is not blocked again.
 
-**`⚠ SAFETY BRAKE active`.** Five automatic actions in an hour. Arx only alerts for now. Review
+**`⚠ SAFETY BRAKE active`.** 40 automatic actions in the last hour. Arx only alerts for now. Review
 `sudo arx status` and the incidents; it re-arms by itself.
 
 **"Arx is losing events".** Something is flooding the server with new programs. The alert names

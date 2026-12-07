@@ -1185,8 +1185,15 @@ cierra esa sesión. La cuenta sigue abierta.
 
 - Arx nunca actúa sobre tu puerto SSH, el PID 1, sí mismo, las IPs del propio host, ni una sesión SSH
   autenticada que ha visto mantenerse.
-- Tras 5 acciones automáticas en una hora deja de actuar y solo observa (el freno de seguridad). Los
-  hallazgos críticos conservan una pequeña reserva. Se rearma solo.
+- El freno de seguridad limita las acciones automáticas por hora en tres niveles; al pasar el límite, Arx
+  solo observa:
+  - por origen: como mucho 3 para la misma IP, unidad o programa;
+  - por tipo de acción: 20 para la red (IP, puertos), 10 para procesos, 6 para servicios y 6 para el resto;
+  - en total: 40.
+
+  Los hallazgos críticos conservan una pequeña reserva en cada nivel, y el freno se rearma solo. Como cada
+  tipo tiene su propio cupo, un atacante que hace ruido desde muchas IP no puede agotarlo para dejar
+  ciega la contención de procesos.
 - Frenar una inundación tiene su propio límite por hora, para que un atacante no pueda agotar antes el
   freno de seguridad con acciones baratas.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
@@ -1494,7 +1501,7 @@ vez de presumir de una cobertura que no tiene.
 **Algo está bloqueado y no quiero esperar 60 minutos.** `sudo arx unblock <ip|id>`, y después
 `sudo arx accept <id>` para que no se vuelva a bloquear.
 
-**`⚠ FRENO DE SEGURIDAD activo`.** Cinco acciones automáticas en una hora. Por ahora Arx solo avisa.
+**`⚠ FRENO DE SEGURIDAD activo`.** 40 acciones automáticas en la última hora. Por ahora Arx solo avisa.
 Revisa `sudo arx status` y los incidentes; se rearma solo.
 
 **«Arx está perdiendo eventos».** Algo está inundando el servidor de programas nuevos. La alerta dice
