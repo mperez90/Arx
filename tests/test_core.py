@@ -1852,7 +1852,12 @@ class RevShellActuatorTests(unittest.TestCase):
                          # 0.1.0 (W2): la reverse shell de un contenedor bridge pasa por FORWARD
                          "add rule inet arx forward ip daddr . tcp dport @c2_out4 drop",
                          "add rule inet arx forward ip saddr . tcp sport @c2_out4 drop",
-                         "add rule inet arx forward ip6 daddr . tcp dport @c2_out6 drop"):
+                         "add rule inet arx forward ip6 daddr . tcp dport @c2_out6 drop",
+                         # 0.1.0 (W2): un contenedor aislado de la red, en las dos direcciones
+                         "add set inet arx ctr_iso4", "add set inet arx ctr_iso6",
+                         "add rule inet arx forward ip saddr @ctr_iso4 drop",
+                         "add rule inet arx forward ip daddr @ctr_iso4 drop",
+                         "add rule inet arx forward ip6 daddr @ctr_iso6 drop"):
             self.assertTrue(any(expected in c for c in flat), expected)
 
     def test_revert_shape_channel_validated(self):

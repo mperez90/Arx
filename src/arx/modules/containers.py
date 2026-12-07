@@ -147,6 +147,38 @@ def drifted(path: str, upper: str | None) -> bool | None:
         return False
 
 
+def addresses(pid: int) -> list[str]:
+    """Las IP propias del espacio de red del proceso, si NO es el del propio Arx (un contenedor con red bridge, CNI…).
+    Con red de host comparten el del host: [] (aislar «su» IP sería aislar el host)."""
+    try:
+        if os.readlink(f"{PROC_ROOT}/{pid}/ns/net") == os.readlink(f"{PROC_ROOT}/self/ns/net"):
+            return []
+    except OSError:
+        return []
+    out, candidate = [], None
+    for line in (_read(f"{PROC_ROOT}/{pid}/net/fib_trie", 1 << 20) or "").splitlines():
+        s = line.strip()
+        if s.startswith(("|--", "+--")):
+            candidate = s[3:].strip()
+        elif "32 host LOCAL" in s and candidate:
+            if not candidate.startswith("127.") and candidate not in out:
+                out.append(candidate)
+            candidate = None
+    for line in (_read(f"{PROC_ROOT}/{pid}/net/if_inet6", 65536) or "").splitlines():
+        f = line.split()
+        if len(f) < 6 or f[5] == "lo" or len(f[0]) != 32:
+            continue
+        addr = ":".join(f[0][i:i + 4] for i in range(0, 32, 4))
+        try:
+            import ipaddress
+            a = ipaddress.IPv6Address(addr)
+        except ValueError:
+            continue
+        if not (a.is_link_local or a.is_loopback) and str(a) not in out:
+            out.append(str(a))
+    return out[:8]
+
+
 def of_process(pid: int) -> dict | None:
     """El contenedor de un proceso cualquiera (no solo de uno que escucha), o None si corre en el host."""
     return identify(_cgroup(pid))

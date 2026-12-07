@@ -588,6 +588,12 @@ def _revert_argv(revert) -> list[str] | None:
             return None
         return ["nft", "delete", "element", "inet", "arx", f"c2_out{fam}",
                 f"{{ {revert['ip']} . {port} }}"]
+    if isinstance(revert, dict) and revert.get("tool") == "nft_ctr_iso":
+        try:
+            fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
+        except ValueError:
+            return None
+        return ["nft", "delete", "element", "inet", "arx", f"ctr_iso{fam}", f"{{ {revert['ip']} }}"]
     if isinstance(revert, dict) and revert.get("tool") == "nft_tarpit":
         try:
             fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
@@ -784,19 +790,32 @@ def unblock(query: str, now=None) -> tuple[bool, str]:
                 return False, tr("that one does not expire on its own: lift it with arx unlock "
                                  "(account) or arx accept (confinement)")
             return False, tr("no block in force matches {q}", q=query)
-        if len(hits) > 1:
+        if len({b.get("fp") for b in hits}) > 1:
             return False, tr("several blocks match {q}: be more specific", q=query)
-        b = hits[0]
-        done = _apply_revert(b.get("revert")) if _is_linux_root() else None
-        if _is_linux_root() and done is None:
+        # B85: un hallazgo puede tener varias acciones (el canal C2 y la suspensión de una reverse shell, las dos
+        # direcciones de un contenedor aislado): levantarlo es levantarlas todas, no quedarse a medias
+        lifted, dones = [], []
+        for b in hits:
+            done = _apply_revert(b.get("revert")) if _is_linux_root() else None
+            if _is_linux_root() and done is None:
+                continue  # su reversión no es válida: sigue en vigor y se dice
+            lifted.append(b)
+            dones.append(done)
+        if not lifted:
             return False, tr("the revert of that block is not valid: it stays in force")
-        blocks.remove(b)
+        for b in lifted:
+            blocks.remove(b)
         _save_blocks(blocks)
         st = load_findings()
-        if b.get("fp") in st:
-            st[b["fp"]]["blocked_before"] = True
+        if lifted[0].get("fp") in st:
+            st[lifted[0]["fp"]]["blocked_before"] = True
             _save_findings(st)
-    record({"kind": "block_lifted", "detail": b.get("detail"), "by": "operator", "reverted": done})
+    b = lifted[0]
+    record({"kind": "block_lifted", "detail": b.get("detail"), "by": "operator",
+            "reverted": dones[0] if len(dones) == 1 else dones})
+    if len(lifted) < len(hits):
+        return True, tr("block lifted: {detail} ({n} action(s) could not be reverted and stay in force)",
+                        detail=b.get("detail"), n=len(hits) - len(lifted))
     return True, tr("block lifted: {detail}", detail=b.get("detail"))
 
 
@@ -811,6 +830,7 @@ def undoable(now=None) -> list[dict]:
     """[{id, kind, detail, since, until, user?, ip?}] de lo vigente que Arx aplicó y se puede deshacer."""
     now = now or _now()
     out = []
+    seen: dict[str, dict] = {}
     for b in _load_blocks():
         held = _holds_until_human(b)
         exp = _parse_dt(b.get("expires_at"))
@@ -820,10 +840,19 @@ def undoable(now=None) -> list[dict]:
         kind = "account" if _is_account_lock(b) else "confinement" if revert.get("tool") == "confine" else "block"
         item = {"id": str(b.get("fp") or "")[:10], "kind": kind, "detail": b.get("detail"),
                 "since": b.get("applied_at"), "until": None if held else b.get("expires_at")}
+        if kind == "block" and b.get("fp") and (prev := seen.get(str(b["fp"]))):
+            prev["actions"] += 1  # B85: las acciones de un mismo hallazgo se deshacen juntas
+            if revert.get("ip") and not prev.get("ip"):
+                prev["ip"] = str(revert["ip"])
+            continue
         if kind == "account":
             item["user"] = revert.get("user")
         if revert.get("ip"):
             item["ip"] = str(revert.get("ip"))
+        if kind == "block":
+            item["actions"] = 1
+            if b.get("fp"):
+                seen[str(b["fp"])] = item
         out.append(item)
     for q in list_quarantine():
         if q.get("copy"):
@@ -879,7 +908,7 @@ def undo(ref: str, now=None) -> tuple[bool, str]:
         return True, tr("account '{user}' unlocked: {done}", user=it["user"], done=done)
     if it["kind"] == "confinement":
         return release_confinement(it["id"], now)
-    return unblock(it.get("ip") or it["id"], now)
+    return unblock(it["id"] if it.get("actions", 1) > 1 else (it.get("ip") or it["id"]), now)
 
 
 def _mark_cleared_prefix(prefix: str, now=None) -> None:
@@ -2182,7 +2211,8 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{r.get('proto')}", str(r.get("port")))
                 "nft_ip": lambda r: (f"block_ipv{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
                 "nft_c2": lambda r: (f"c2_out{ipaddress.ip_address(str(r.get('ip'))).version}",
                                      f"{r.get('ip')} . {r.get('port')}"),
-                "nft_tarpit": lambda r: (f"tarpit{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip")))}
+                "nft_tarpit": lambda r: (f"tarpit{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
+                "nft_ctr_iso": lambda r: (f"ctr_iso{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip")))}
 
 
 def _nft_has(name: str, element: str) -> bool:
@@ -2410,6 +2440,12 @@ def _nft_setup() -> bool:
                   "{", "type", "ipv4_addr", ".", "inet_service;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "c2_out6",
                   "{", "type", "ipv6_addr", ".", "inet_service;", "flags", "timeout;", "}"]]
+    # W2 (0.1.0): un contenedor aislado de la red (sus IP propias, en las dos direcciones, por FORWARD)
+    if "ctr_iso4" not in ruleset:
+        cmds += [["nft", "add", "set", "inet", "arx", "ctr_iso4",
+                  "{", "type", "ipv4_addr;", "flags", "timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "ctr_iso6",
+                  "{", "type", "ipv6_addr;", "flags", "timeout;", "}"]]
     if "chain input" not in ruleset:
         cmds.append(["nft", "add", "chain", "inet", "arx", "input",
                      "{", "type", "filter", "hook", "input", "priority", "0;",
@@ -2444,6 +2480,11 @@ def _nft_setup() -> bool:
                   "sport", "@c2_out4", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "forward", "ip6", "saddr", ".", "tcp",
                   "sport", "@c2_out6", "drop"]]
+    if "@ctr_iso4" not in _nft_chain(ruleset, "forward"):
+        cmds += [["nft", "add", "rule", "inet", "arx", "forward", "ip", "saddr", "@ctr_iso4", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "forward", "ip", "daddr", "@ctr_iso4", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "forward", "ip6", "saddr", "@ctr_iso6", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "forward", "ip6", "daddr", "@ctr_iso6", "drop"]]
     if "tcp dport @block_tcp" not in ruleset:
         cmds += [["nft", "add", "rule", "inet", "arx", "input", "tcp", "dport",
                   "@block_tcp", "drop"],
@@ -3237,6 +3278,29 @@ def _freeze_container(cgroup: str, on: bool) -> bool:
         return False
 
 
+def _isolate_container(pid: int, finding: dict) -> list[str]:
+    """W2: corta la red del contenedor de `pid` (sus IP propias, en las dos direcciones, por FORWARD): para lo que el
+    kubelet mataría si se congela. Nada si comparte la red del host. Devuelve las IP aisladas."""
+    from arx.modules import containers
+    ips = []
+    if not (_is_linux_root() and _nft_available() and _nft_setup()):
+        return ips
+    for ip in containers.addresses(pid):
+        try:
+            fam = ipaddress.ip_address(ip).version
+        except ValueError:
+            continue
+        try:
+            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"ctr_iso{fam}",
+                                f"{{ {ip} timeout {DEFAULT_TTL_MIN}m }}"], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            register_block(finding, {"tool": "nft_ctr_iso", "ip": ip})
+            ips.append(ip)
+    return ips
+
+
 def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | None]:
     """W2: primero la evidencia (copia de /proc/<pid>/exe, sin borrar nada), después parar. Crítico en Docker, Podman o
     nerdctl: el contenedor entero se congela (reversible, y un SIGCONT de dentro no lo deshace). En Kubernetes no: el
@@ -3258,13 +3322,16 @@ def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | N
         register_block(finding, revert)
         return tr("container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)",
                   cid=str(box.get("id"))[:12], m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
+    # crítico donde no se congela (Kubernetes, CRI-O, containerd): además de parar el proceso, el contenedor sin red
+    isolated = _isolate_container(pids[0], finding) if finding.get("sev") == "crit" and live else []
+    net = tr("container network cut ({ips})", ips=", ".join(isolated)) if isolated else ""
     stopped = [p for p in pids if _signal(p, signal.SIGSTOP, exe=exe)]
     if not stopped:
-        return tr("could not suspend (race or permissions)") + f" · {evidence}", None
+        return " · ".join(x for x in (tr("could not suspend (race or permissions)"), net, evidence) if x), None
     revert = {"tool": "sigstop", "exe": exe, "pids": stopped}
     register_block(finding, revert)
-    return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=len(stopped),
-              m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
+    return " · ".join(x for x in (tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)",
+                                     n=len(stopped), m=DEFAULT_TTL_MIN), net, evidence) if x), revert
 
 
 def _contained_pids(fp: str) -> set:

@@ -222,6 +222,8 @@ class Contain(unittest.TestCase):
                                   (path, source, remove)) or "/vault/q1"),
             mock.patch.object(response, "register_block", lambda f, r: None),
             mock.patch.object(response, "_is_own_process", lambda pid: False),
+            mock.patch.object(response, "_isolate_container",
+                              lambda pid, f: self.calls.setdefault("iso", []).append(pid) or ["10.42.0.7"]),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -245,11 +247,14 @@ class Contain(unittest.TestCase):
         self.assertEqual(revert["tool"], "sigstop")
         self.assertEqual(self.calls["freeze"], [])
         self.assertEqual(self.calls["stop"], [101])
+        self.assertEqual(self.calls["iso"], [101])  # y el contenedor sin red
+        self.assertIn("10.42.0.7", status)
 
     def test_high_suspends_only_the_process(self):
         status, revert = self.run_("high", DOCKER_CG)
         self.assertEqual(revert["tool"], "sigstop")
         self.assertEqual(self.calls["freeze"], [])
+        self.assertNotIn("iso", self.calls)
 
     def test_info_touches_nothing(self):
         status, revert = self.run_("info", DOCKER_CG)
@@ -297,6 +302,52 @@ class EvidenceCopy(unittest.TestCase):
         self.assertEqual([i["kind"] for i in response.undoable()], ["quarantine"])
         self.assertTrue(response.restore_quarantined(os.path.basename(q)).startswith("restaurado"))
         self.assertTrue(os.path.exists(self.src))
+
+
+class NetworkIsolation(unittest.TestCase):
+    """W2: donde congelar no vale (Kubernetes), el contenedor se queda sin red: sus IP propias, por FORWARD."""
+
+    def setUp(self):
+        self.proc = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.proc, True)
+        for pid, ns in (("self", "net:[1]"), ("50", "net:[2]"), ("60", "net:[1]")):
+            os.makedirs(os.path.join(self.proc, pid, "net"))
+            os.makedirs(os.path.join(self.proc, pid, "ns"))
+            os.symlink(ns, os.path.join(self.proc, pid, "ns", "net"))
+        with open(os.path.join(self.proc, "50", "net", "fib_trie"), "w") as f:
+            f.write("Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 10.42.0.7\n        /32 host LOCAL\n"
+                    "     |-- 127.0.0.1\n        /32 host LOCAL\nLocal:\n     |-- 10.42.0.7\n        /32 host LOCAL\n")
+        with open(os.path.join(self.proc, "50", "net", "if_inet6"), "w") as f:
+            f.write("fd000000000000000000000000000007 02 40 00 80 eth0\n"
+                    "fe800000000000000000000000000007 02 40 20 80 eth0\n"
+                    "00000000000000000000000000000001 01 80 10 80 lo\n")
+        p = mock.patch.object(containers, "PROC_ROOT", self.proc)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_its_own_addresses_only(self):
+        self.assertEqual(containers.addresses(50), ["10.42.0.7", "fd00::7"])
+
+    def test_host_network_means_nothing_to_isolate(self):
+        self.assertEqual(containers.addresses(60), [])
+
+    def test_isolation_registers_one_finding_with_every_address(self):
+        calls, blocks = [], []
+        ok = mock.Mock(returncode=0)
+        with mock.patch.object(response, "_is_linux_root", lambda: True), \
+                mock.patch.object(response, "_nft_available", lambda: True), \
+                mock.patch.object(response, "_nft_setup", lambda: True), \
+                mock.patch.object(response.subprocess, "run", lambda argv, **kw: calls.append(argv) or ok), \
+                mock.patch.object(response, "register_block", lambda f, rv: blocks.append(rv)):
+            self.assertEqual(response._isolate_container(50, {"kind": "container_drift"}), ["10.42.0.7", "fd00::7"])
+        self.assertEqual([c[5] for c in calls], ["ctr_iso4", "ctr_iso6"])
+        self.assertEqual(blocks, [{"tool": "nft_ctr_iso", "ip": "10.42.0.7"}, {"tool": "nft_ctr_iso", "ip": "fd00::7"}])
+
+    def test_revert_and_restore_shapes(self):
+        self.assertEqual(response._revert_argv({"tool": "nft_ctr_iso", "ip": "10.42.0.7"}),
+                         ["nft", "delete", "element", "inet", "arx", "ctr_iso4", "{ 10.42.0.7 }"])
+        self.assertIsNone(response._revert_argv({"tool": "nft_ctr_iso", "ip": "10.42.0.7; rm"}))
+        self.assertEqual(response._NFT_ELEMENT["nft_ctr_iso"]({"ip": "fd00::7"}), ("ctr_iso6", "fd00::7"))
 
 
 def _finding(exe, sev, image="sha256:aaa"):

@@ -2887,4 +2887,8 @@ ES = {
         '{dest}: es solo una copia de evidencia; no se quitó nada, así que nada vuelve a su sitio',
     '      evidence copy only: nothing was removed, nothing to put back':
         '      solo copia de evidencia: no se quitó nada, no hay nada que devolver',
+    'block lifted: {detail} ({n} action(s) could not be reverted and stay in force)':
+        'bloqueo levantado: {detail} ({n} acción(es) no se pudieron revertir y siguen en vigor)',
+    'container network cut ({ips})':
+        'red del contenedor cortada ({ips})',
 }

@@ -91,6 +91,58 @@ class Undo(unittest.TestCase):
         self.assertFalse(r.undo("", NOW)[0])
 
 
+class OneFindingSeveralActions(unittest.TestCase):
+    """B85: una reverse shell contenida son dos acciones con la misma huella (el canal C2 y la suspensión). `undo` y
+    `unblock` decían «varias coinciden» y no había forma de deshacerla."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+        for name, value in (("_is_linux_root", lambda: False), ("record", lambda e: None)):
+            p = mock.patch.object(r, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        exp = iso(NOW + timedelta(minutes=40))
+        r._save_blocks([
+            {"fp": "eeee555555", "detail": "shell → 203.0.113.5:4444", "applied_at": iso(NOW), "expires_at": exp,
+             "revert": {"tool": "nft_c2", "ip": "203.0.113.5", "port": 4444}},
+            {"fp": "eeee555555", "detail": "shell → 203.0.113.5:4444", "applied_at": iso(NOW), "expires_at": exp,
+             "revert": {"tool": "sigstop", "exe": "/bin/sh", "pids": [4242]}},
+            {"fp": "ffff666666", "detail": "otro", "applied_at": iso(NOW), "expires_at": exp,
+             "revert": {"tool": "nft_ip", "ip": "198.51.100.7"}},
+        ])
+
+    def test_listed_once_with_its_actions(self):
+        items = [i for i in r.undoable(NOW) if i["id"] == "eeee555555"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["actions"], 2)
+        self.assertEqual(items[0]["ip"], "203.0.113.5")
+
+    def test_undo_lifts_all_of_them(self):
+        ok, _msg = r.undo("eeee555555", NOW)
+        self.assertTrue(ok)
+        self.assertEqual([b["fp"] for b in r._load_blocks()], ["ffff666666"])
+
+    def test_unblock_by_its_id_too(self):
+        self.assertTrue(r.unblock("eeee", NOW)[0])
+        self.assertEqual([b["fp"] for b in r._load_blocks()], ["ffff666666"])
+
+    def test_two_different_findings_are_still_ambiguous(self):
+        r._save_blocks(r._load_blocks() + [{"fp": "eeee777777", "detail": "x", "applied_at": iso(NOW),
+                                              "expires_at": iso(NOW + timedelta(minutes=5)),
+                                              "revert": {"tool": "nft_ip", "ip": "192.0.2.1"}}])
+        self.assertFalse(r.unblock("eeee", NOW)[0])
+
+    def test_an_invalid_revert_stays_in_force_and_is_said(self):
+        with mock.patch.object(r, "_is_linux_root", lambda: True), \
+                mock.patch.object(r, "_apply_revert", lambda rv: None if rv.get("tool") == "sigstop" else "nft"):
+            ok, msg = r.unblock("eeee555555", NOW)
+        self.assertTrue(ok)
+        self.assertIn("1 acción(es) no se pudieron revertir", msg)
+        self.assertEqual([b["revert"]["tool"] for b in r._load_blocks() if b["fp"] == "eeee555555"], ["sigstop"])
+
+
 class UndoCommand(unittest.TestCase):
     """Deshacer es aflojar: sin la palabra no se deshace nada."""
 
