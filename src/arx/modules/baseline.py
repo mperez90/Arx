@@ -682,8 +682,19 @@ def auto_due_to_seal(base: dict, state: dict, now=None) -> bool:
     return bool(started) and maturity(base)["mature"] and (now - started) >= timedelta(days=days)
 
 
-def auto_start(days: int = AUTO_DAYS_DEFAULT) -> int:
+def configured_days() -> int:
+    """Días mínimos antes de sellar solo: el valor de `arx setup` (baseline_days) o 3. Un solo número para el
+    asistente, `learn --auto` y el manual (W0: antes el asistente preguntaba 7 «de ventana» que nadie usaba)."""
+    try:
+        n = int((config.load_config() or {}).get("baseline_days", AUTO_DAYS_DEFAULT))
+    except (TypeError, ValueError):
+        return AUTO_DAYS_DEFAULT
+    return n if 1 <= n <= 60 else AUTO_DAYS_DEFAULT
+
+
+def auto_start(days: int | None = None) -> int:
     from arx.modules import service
+    days = configured_days() if days is None else days
     config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)})
     run(samples=1)  # una primera muestra
     ok = service.install_auto_timer()

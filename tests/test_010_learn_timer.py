@@ -191,5 +191,33 @@ class OwnPiecesDoNotAccuseThemselves(_Dirs):
         self.assertNotIn("systemd_units", self.fp())
 
 
+class OneNumberOfDays(_Dirs):
+    """W0: el asistente preguntaba «7 días de ventana» que nadie usaba y `learn --auto` usaba 3."""
+
+    def _cfg(self, value):
+        from arx import config
+        config.save_config({"baseline_days": value})
+
+    def test_learn_auto_uses_the_days_from_setup(self):
+        self._cfg(5)
+        self.assertEqual(baseline.configured_days(), 5)
+
+    def test_without_setup_or_with_nonsense_it_is_three(self):
+        self.assertEqual(baseline.configured_days(), 3)
+        for bad in (0, 99, "x", None):
+            self._cfg(bad)
+            self.assertEqual(baseline.configured_days(), 3)
+
+    def test_auto_start_records_the_configured_days_unless_overridden(self):
+        from arx import config
+        self._cfg(4)
+        with mock.patch.object(baseline, "run", lambda **k: 0), \
+                mock.patch.object(service, "install_auto_timer", lambda: True), redirect_stdout(io.StringIO()):
+            baseline.auto_start()
+            self.assertEqual(config.read_json(baseline._auto_path())["days"], 4)
+            baseline.auto_start(days=2)
+            self.assertEqual(config.read_json(baseline._auto_path())["days"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

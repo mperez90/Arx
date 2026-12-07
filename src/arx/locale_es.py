@@ -1620,8 +1620,8 @@ ES = {
         "(todo el host)",
     "  out-of-bounds  {out_of_bounds}":
         "  fuera-límites  {out_of_bounds}",
-    "  baseline       {baseline_days} days":
-        "  baseline       {baseline_days} días",
+    "  baseline       seals by itself after at least {baseline_days} day(s)":
+        "  baseline       se sella sola tras al menos {baseline_days} día(s)",
     "  LLM            only on new findings · max {llm_daily_budget}/day":
         "  LLM            solo ante hallazgos nuevos · máx {llm_daily_budget}/día",
     "  alerts         telegram {tg} · webhook {v} · from sev {min_sev}":
@@ -1668,8 +1668,8 @@ ES = {
         "   Fuera de límites — puertos, rutas, procesos o cuentas que NUNCA debe tocar, separados por coma (el puerto SSH ya está protegido)",
     "\n4) Learning and engine":
         "\n4) Aprendizaje y motor",
-    "   Baseline window in days":
-        "   Días de ventana de baseline",
+    "   Minimum days of learning before Arx seals the baseline by itself":
+        "   Días mínimos de aprendizaje antes de que Arx selle la línea base por sí solo",
     "   Maximum LLM queries per day (only used on new findings)":
         "   Máximo de consultas al LLM por día (solo se usa ante hallazgos nuevos)",
     "\n5) License":
@@ -2233,7 +2233,8 @@ ES = {
         'Arx: aprendizaje automático terminado — la base está madura y sellada. Ya vigila.',
     'learn by itself: a sample every hour, seal when mature (M3)':
         'aprende solo: una muestra cada hora, sella al madurar (M3)',
-    'minimum days before --auto seals (default 3)': 'días mínimos antes de que --auto selle (por defecto 3)',
+    'minimum days before --auto seals (default: the one set in arx setup, or 3)':
+        'días mínimos antes de que --auto selle (por defecto: el de arx setup, o 3)',
     'stop --auto without sealing': 'parar --auto sin sellar',
     # ── M2: incidentes agrupados ──
     'package transaction: {n} change(s)': 'transacción de paquetes: {n} cambio(s)',

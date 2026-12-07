@@ -553,7 +553,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn.add_argument("--status", action="store_true", help=tr("show the state of the learned baseline"))
     p_learn.add_argument("--auto", action="store_true",
                          help=tr("learn by itself: a sample every hour, seal when mature (M3)"))
-    p_learn.add_argument("--days", type=int, default=3, help=tr("minimum days before --auto seals (default 3)"))
+    p_learn.add_argument("--days", type=int, default=None,
+                         help=tr("minimum days before --auto seals (default: the one set in arx setup, or 3)"))
     p_learn.add_argument("--cancel", action="store_true", help=tr("stop --auto without sealing"))
     p_learn.add_argument("--auto-tick", action="store_true", help=argparse.SUPPRESS)  # interno: lo corre el timer
     p_guard = sub.add_parser("guard", help=tr("operating mode: watch, detect, respond"))

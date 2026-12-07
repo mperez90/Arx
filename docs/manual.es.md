@@ -374,11 +374,12 @@ sin necesidad de ponerlo.
 
 ```
 4) Aprendizaje y motor
-   Días de ventana de baseline [7]:
+   Días mínimos de aprendizaje antes de que Arx selle la línea base por sí solo [3]:
    Máximo de consultas al LLM por día (solo se usa ante hallazgos nuevos) [48]:
 ```
 
-La ventana es cuántos días de vida normal debe ver Arx mientras aprende a mano. El máximo de consultas
+Los días mínimos son cuánto sigue aprendiendo `arx learn --auto` antes de poder sellar solo (además espera a que
+la línea base madure, sección 5.3); `--days` lo cambia para una vez. El máximo de consultas
 limita lo que el modelo puede costarte al día; solo se le pregunta cuando aparece algo nuevo.
 
 **Paso 5: licencia.**
@@ -475,7 +476,7 @@ Hay dos maneras. **Solo (recomendada):**
 
 ```bash
 sudo arx learn --auto             # una muestra cada hora; sella solo cuando la línea base está madura
-sudo arx learn --auto --days 5    # y no antes de que pasen 5 días (3 por defecto)
+sudo arx learn --auto --days 5    # y no antes de que pasen 5 días (por defecto: el mínimo de arx setup, 3)
 sudo arx learn --status           # cuánto lleva
 sudo arx learn --cancel           # pararlo sin sellar
 ```

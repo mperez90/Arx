@@ -21,6 +21,7 @@ import socket
 from arx import config, telemetry, totp
 from arx.i18n import SUPPORTED, lang, set_lang, tr
 from arx.modules import telegram
+from arx.modules import baseline as baseline_defaults  # un solo valor de días (W0)
 
 # (proveedor, modelo por defecto). El orden es también el orden de fallback base.
 PROVIDERS = [
@@ -60,7 +61,8 @@ def show() -> int:
     print(tr("  scope          {scope}", scope=cfg.get('scope', tr("(the whole host)"))))
     print(tr("  out-of-bounds  {out_of_bounds}",
              out_of_bounds=cfg.get('out_of_bounds', tr("(none)"))))
-    print(tr("  baseline       {baseline_days} days", baseline_days=cfg.get('baseline_days', '?')))
+    print(tr("  baseline       seals by itself after at least {baseline_days} day(s)",
+             baseline_days=cfg.get('baseline_days', baseline_defaults.AUTO_DAYS_DEFAULT)))
     print(tr("  LLM            only on new findings · max {llm_daily_budget}/day",
              llm_daily_budget=cfg.get('llm_daily_budget', 48)))
     n = cfg.get("notify") or {}
@@ -120,7 +122,8 @@ def run(show_only: bool = False) -> int:
                   "comma-separated (the SSH port is already protected)"), cfg.get("out_of_bounds", tr("(none)")))
 
     print(tr("\n4) Learning and engine"))
-    days = _ask(tr("   Baseline window in days"), "7")
+    days = _ask(tr("   Minimum days of learning before Arx seals the baseline by itself"),
+                str(cfg.get("baseline_days", baseline_defaults.AUTO_DAYS_DEFAULT)))
     budget = _ask(tr("   Maximum LLM queries per day (only used on new findings)"),
                   str(cfg.get("llm_daily_budget", 48)))
 
@@ -222,7 +225,7 @@ def run(show_only: bool = False) -> int:
             "auth_word": auth,
             "scope": scope,
             "out_of_bounds": oob,
-            "baseline_days": int(days) if days.isdigit() else 7,
+            "baseline_days": int(days) if days.isdigit() and 1 <= int(days) <= 60 else baseline_defaults.AUTO_DAYS_DEFAULT,
             "llm_daily_budget": int(budget) if budget.isdigit() else 48,
             "notify": {k: v for k, v in notify_cfg.items() if v},
             "license_tier": tier if tier in ("core", "pro", "business") else "core",

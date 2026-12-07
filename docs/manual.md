@@ -369,11 +369,12 @@ listing it.
 
 ```
 4) Learning and engine
-   Baseline window in days [7]:
+   Minimum days of learning before Arx seals the baseline by itself [3]:
    Maximum LLM queries per day (only used on new findings) [48]:
 ```
 
-The baseline window is how many days of normal life Arx should see while learning by hand. The query
+The minimum days are how long `arx learn --auto` keeps learning before it may seal by itself (it also waits
+until the baseline is mature, section 5.3); `--days` overrides it for one run. The query
 limit caps what the model can cost you per day; the model is only asked when something new appears.
 
 **Step 5: license.**
@@ -470,7 +471,7 @@ There are two ways. **By itself (recommended):**
 
 ```bash
 sudo arx learn --auto             # a sample every hour; seals by itself when the baseline is mature
-sudo arx learn --auto --days 5    # and not before 5 days have passed (3 by default)
+sudo arx learn --auto --days 5    # and not before 5 days have passed (default: the minimum from arx setup, 3)
 sudo arx learn --status           # how far it is
 sudo arx learn --cancel           # stop it without sealing
 ```
