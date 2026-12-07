@@ -16,6 +16,8 @@ muestra la configuración actual con los secretos redactados.
 from __future__ import annotations
 
 import getpass
+import os
+import sys
 import socket
 
 from arx import config, telemetry, totp
@@ -31,7 +33,56 @@ PROVIDERS = [
 ]
 
 
-def _ask(prompt: str, default: str | None = None) -> str:
+# M02: respuestas desde un fichero (`arx setup --answers`), para instalar sin terminal. Cada pregunta tiene un id
+# estable; lo que falte toma el valor por defecto, como en el asistente.
+_ANSWERS: dict | None = None
+SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token")
+
+
+def load_answers(path: str, word_stdin: bool = False) -> dict:
+    """Lee el JSON de respuestas. Un fichero con secretos debe ser 0600 (o de solo el dueño); un valor
+    «env:NOMBRE» se toma de la variable de entorno; con word_stdin, la palabra llega por la entrada estándar."""
+    import json
+    import stat
+    try:
+        st = os.stat(path)
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(tr("Cannot read the answers file {path}: {e}", path=path, e=e))
+    if not isinstance(data, dict):
+        raise SystemExit(tr("The answers file {path} must hold a JSON object", path=path))
+    literal_secrets = [k for k in SECRET_KEYS if isinstance(data.get(k), str) and data[k]
+                       and not data[k].startswith("env:")]
+    if literal_secrets and st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise SystemExit(tr("{path} holds secrets ({keys}) and others can read it: chmod 600 it",
+                            path=path, keys=", ".join(literal_secrets)))
+    out = {}
+    for k, v in data.items():
+        if isinstance(v, str) and v.startswith("env:"):
+            v = os.environ.get(v[4:], "")
+        out[k] = v
+    if word_stdin:
+        out["word"] = sys.stdin.readline().strip()
+    if not out.get("word"):
+        raise SystemExit(tr("The answers need an authorization word (\"word\", \"env:NAME\" or --word-stdin)"))
+    return out
+
+
+def _from_answers(key: str | None, default):
+    v = _ANSWERS.get(key) if (_ANSWERS is not None and key) else None
+    if v is None:
+        return default or ""
+    if isinstance(v, bool):
+        return tr("y") if v else "n"
+    return str(v)
+
+
+def _ask(prompt: str, default: str | None = None, key: str | None = None) -> str:
+    if _ANSWERS is not None:
+        v = _from_answers(key, default)
+        print(f"{prompt}: {v}")
+        return v
     d = f" [{default}]" if default else ""
     try:
         return input(f"{prompt}{d}: ").strip() or (default or "")
@@ -40,7 +91,11 @@ def _ask(prompt: str, default: str | None = None) -> str:
         return default or ""
 
 
-def _ask_secret(prompt: str) -> str:
+def _ask_secret(prompt: str, key: str | None = None) -> str:
+    if _ANSWERS is not None:
+        v = _from_answers(key, "")
+        print(f"{prompt}: {'••••' if v else ''}")
+        return v
     return getpass.getpass(f"{prompt}: ").strip()
 
 
@@ -80,35 +135,44 @@ def show() -> int:
     return 0
 
 
-def run(show_only: bool = False) -> int:
+def run(show_only: bool = False, answers: str | None = None, word_stdin: bool = False) -> int:
+    global _ANSWERS
     if show_only:
         return show()
+    _ANSWERS = load_answers(answers, word_stdin) if answers else None
+    try:
+        return _run()
+    finally:
+        _ANSWERS = None
+
+
+def _run() -> int:
 
     cfg = config.load_config()
     store = config.load_secrets()
-    chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang()).lower()
+    chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang(), key="lang").lower()
     set_lang(chosen if chosen in SUPPORTED else lang())
     print(tr("\n═ Arx · configuration ═"))
 
     print(tr("\n1) LLM providers  (Enter on the key = skip that provider)"))
     providers: dict[str, str] = {}
     for prov, default_model in PROVIDERS:
-        key = _ask_secret(tr("   API key for {prov} (empty = skip)", prov=prov))
+        key = _ask_secret(tr("   API key for {prov} (empty = skip)", prov=prov), key=f"{prov}_key")
         if key:
             store[prov] = key
         if key or prov in store:
-            providers[prov] = _ask(tr("   Model for {prov}", prov=prov), default_model)
+            providers[prov] = _ask(tr("   Model for {prov}", prov=prov), default_model, key=f"{prov}_model")
     if not providers:
         print(tr("   ⚠ No providers: Arx cannot reason until you configure at least one."))
     order = [p for p, _ in PROVIDERS if p in providers]
 
     print(tr("\n2) Authorization word  (for irreversible actions · Tier 2)"))
     for _ in range(5):  # sin terminal (entrada cerrada) las respuestas vacías no se acaban nunca
-        w1 = _ask_secret(tr("   Word"))
+        w1 = _ask_secret(tr("   Word"), key="word")
         if not w1:
             print(tr("   It cannot be empty."))
             continue
-        if w1 != _ask_secret(tr("   Repeat the word")):
+        if w1 != _ask_secret(tr("   Repeat the word"), key="word"):
             print(tr("   They do not match, try again."))
             continue
         break
@@ -117,20 +181,21 @@ def run(show_only: bool = False) -> int:
     auth = config.hash_word(w1)
 
     print(tr("\n3) Scope"))
-    scope = _ask(tr("   What Arx defends"), tr("the whole host"))
+    scope = _ask(tr("   What Arx defends"), tr("the whole host"), key="scope")
     oob = _ask(tr("   Out of bounds: ports, paths, processes or accounts it must NEVER touch, "
-                  "comma-separated (the SSH port is already protected)"), cfg.get("out_of_bounds", tr("(none)")))
+                  "comma-separated (the SSH port is already protected)"), cfg.get("out_of_bounds", tr("(none)")),
+               key="out_of_bounds")
 
     print(tr("\n4) Learning and engine"))
     days = _ask(tr("   Minimum days of learning before Arx seals the baseline by itself"),
-                str(cfg.get("baseline_days", baseline_defaults.AUTO_DAYS_DEFAULT)))
+                str(cfg.get("baseline_days", baseline_defaults.AUTO_DAYS_DEFAULT)), key="baseline_days")
     budget = _ask(tr("   Maximum LLM queries per day (only used on new findings)"),
-                  str(cfg.get("llm_daily_budget", 48)))
+                  str(cfg.get("llm_daily_budget", 48)), key="llm_daily_budget")
 
     print(tr("\n5) License"))
-    tier = _ask("   Tier (core/pro/business)", "core").lower()
+    tier = _ask("   Tier (core/pro/business)", "core", key="tier").lower()
     if tier in ("pro", "business"):
-        key = _ask_secret(tr("   License key (Enter to activate later)"))
+        key = _ask_secret(tr("   License key (Enter to activate later)"), key="license_key")
         if key:
             import platform
 
@@ -157,8 +222,10 @@ def run(show_only: bool = False) -> int:
     print(tr("   Telegram: in the app, talk to @BotFather, send it /newbot and follow its steps. "
              "It will give you a token.\n   Create a bot just for Arx: it is yours, and nobody but "
              "you goes through it."))
-    tg_token = _ask_secret(tr("   Telegram bot token (empty = keep/skip)"))
-    if tg_token:
+    tg_token = _ask_secret(tr("   Telegram bot token (empty = keep/skip)"), key="telegram_token")
+    if tg_token and _ANSWERS is not None:  # sin terminal no se espera 90 s a un mensaje: el chat_id va en las respuestas
+        store["telegram_bot_token"] = tg_token
+    elif tg_token:
         store["telegram_bot_token"] = tg_token
         name = telegram.bot_name(tg_token)
         if name:
@@ -175,15 +242,16 @@ def run(show_only: bool = False) -> int:
                      "Saving it anyway."))
     if tg_token or store.get("telegram_bot_token"):
         notify_cfg["telegram_chat_id"] = _ask(tr("   Telegram chat_id to alert"),
-                                              notify_cfg.get("telegram_chat_id"))
+                                              notify_cfg.get("telegram_chat_id"), key="telegram_chat_id")
         interactive = _ask(tr("   Control Arx from that chat? (query, and authorize with a "
                               "one-time code) (y/n)"),
-                           tr("y") if notify_cfg.get("telegram_interactive") else "n").lower() in ("y", "s")
+                           tr("y") if notify_cfg.get("telegram_interactive") else "n",
+                           key="telegram_interactive").lower() in ("y", "s")
         notify_cfg["telegram_interactive"] = interactive
         # si perdiste el móvil (o el autenticador), «n» aquí te da una clave nueva: la anterior deja de valer
         renew = interactive and bool(store.get("telegram_totp")) and _ask(
             tr("   Keep the key already in your authenticator app? (n = a new one, if you lost it) (y/n)"),
-            tr("y")).lower() == "n"
+            tr("y"), key="telegram_keep_key").lower() == "n"
         if interactive and (renew or not store.get("telegram_totp")):
             store["telegram_totp"] = totp.new_secret()
             print(tr("   Add this key to your authenticator app (Google Authenticator, Aegis, "
@@ -192,25 +260,28 @@ def run(show_only: bool = False) -> int:
             print(f"     {totp.uri(store['telegram_totp'], socket.gethostname())}")
             print(tr("   This is what Arx will ask for to act from the chat: your word never "
                      "travels through it."))
-    notify_cfg["webhook_url"] = _ask(tr("   Webhook URL (Slack/Discord/n8n…)"), notify_cfg.get("webhook_url"))
-    notify_cfg["min_sev"] = _ask(tr("   Alert from severity (crit/high/med)"), notify_cfg.get("min_sev", "high"))
+    notify_cfg["webhook_url"] = _ask(tr("   Webhook URL (Slack/Discord/n8n…)"), notify_cfg.get("webhook_url"),
+                                     key="webhook_url")
+    notify_cfg["min_sev"] = _ask(tr("   Alert from severity (crit/high/med)"), notify_cfg.get("min_sev", "high"),
+                                 key="min_sev")
 
     print(tr("\n7) Automatic response  (only acts with --enforce)"))
     ip_response = _ask(tr("   On a scan: block (cut the IP) or tarpit (throttle it: useful if the "
-                          "IP may be shared)"), cfg.get("ip_response", "block")).lower()
+                          "IP may be shared)"), cfg.get("ip_response", "block"), key="ip_response").lower()
     llm_acts = True
     if providers:
         print(tr("   If the model confirms unknown access as a threat, Arx can lock that account "
                  "and\n   close its sessions without waiting for you, and alerts you with the full "
                  "context. It never touches root,\n   system accounts or the last admin account."))
-        llm_acts = _ask(tr("   Allow it? (y/n)"), "n" if cfg.get("llm_identity_actions") is False else tr("y")).lower() != "n"
+        llm_acts = _ask(tr("   Allow it? (y/n)"), "n" if cfg.get("llm_identity_actions") is False else tr("y"),
+                        key="llm_actions").lower() != "n"
 
     print(tr("\n8) Improvement program  (optional · nothing is sent unless you say yes)"))
     print(tr("   Arx can send an anonymous usage report every few days: version, system, how its "
              "watchers\n   are doing and how much noise it makes. Never host names, IPs, paths, "
              "users, commands or\n   secrets. See it exactly:  arx telemetry show"))
     joined = (cfg.get("telemetry") or {}).get("consent") == "yes"
-    join = _ask(tr("   Join? (y/n)"), tr("y") if joined else "n").lower() in ("y", "s")
+    join = _ask(tr("   Join? (y/n)"), tr("y") if joined else "n", key="telemetry").lower() in ("y", "s")
     if not join:
         telemetry.forget_state()
 

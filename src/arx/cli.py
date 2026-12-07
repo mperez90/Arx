@@ -29,7 +29,8 @@ from arx.i18n import tr
 
 def cmd_setup(args: argparse.Namespace) -> int:
     from arx.modules import setup
-    return setup.run(show_only=args.show)
+    return setup.run(show_only=args.show, answers=getattr(args, "answers", None),
+                     word_stdin=getattr(args, "word_stdin", False))
 
 
 def cmd_recon(args: argparse.Namespace) -> int:
@@ -540,6 +541,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup = sub.add_parser("setup", help=tr("configuration wizard (user side)"))
     p_setup.add_argument("--show", action="store_true",
                          help=tr("show the current configuration (secrets redacted)"))
+    p_setup.add_argument("--answers", metavar=tr("FILE"),
+                         help=tr("take the answers from a JSON file instead of asking (unattended install)"))
+    p_setup.add_argument("--word-stdin", action="store_true",
+                         help=tr("with --answers: read the authorization word from standard input"))
     p_recon = sub.add_parser("recon", help=tr("deep initial reconnaissance of the system"))
     p_recon.add_argument("--json", dest="json_path", metavar=tr("PATH"),
                          help=tr("path of the JSON inventory (default: Arx state dir)"))

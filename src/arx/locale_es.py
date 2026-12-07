@@ -2223,6 +2223,19 @@ ES = {
     'run `arx learn` periodically.':
         '✓ Estado del aprendizaje automático guardado, pero no se pudo instalar el temporizador (sin root/systemd): '
         'ejecuta `arx learn` de vez en cuando.',
+    "Cannot read the answers file {path}: {e}":
+        "No se puede leer el fichero de respuestas {path}: {e}",
+    "The answers file {path} must hold a JSON object":
+        "El fichero de respuestas {path} debe contener un objeto JSON",
+    "{path} holds secrets ({keys}) and others can read it: chmod 600 it":
+        "{path} contiene secretos ({keys}) y otros pueden leerlo: ponle chmod 600",
+    "The answers need an authorization word (\"word\", \"env:NAME\" or --word-stdin)":
+        "Las respuestas necesitan una palabra de autorización (\"word\", \"env:NOMBRE\" o --word-stdin)",
+    "take the answers from a JSON file instead of asking (unattended install)":
+        "toma las respuestas de un fichero JSON en lugar de preguntar (instalación desatendida)",
+    "with --answers: read the authorization word from standard input":
+        "con --answers: lee la palabra de autorización de la entrada estándar",
+    "FILE": "FICHERO",
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":

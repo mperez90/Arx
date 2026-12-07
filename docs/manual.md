@@ -449,6 +449,27 @@ sudo arx setup --show
 When the input is not a terminal and runs out, the remaining questions take their defaults. That
 lets you script it.
 
+**Unattended install (fleets, automation).** Give the answers in a JSON file; anything missing takes the
+wizard's default:
+
+```bash
+sudo arx setup --answers /root/arx-answers.json                 # the word is in the file ("word")
+echo "$ARX_WORD" | sudo arx setup --answers answers.json --word-stdin
+```
+
+```json
+{"lang": "en", "word": "env:ARX_WORD", "anthropic_key": "env:ARX_ANTHROPIC_KEY",
+ "baseline_days": 3, "webhook_url": "https://hooks.example/arx", "min_sev": "high",
+ "telegram_token": "env:ARX_TG", "telegram_chat_id": "123456789", "telemetry": false}
+```
+
+Keys: `lang`, `openai_key`/`anthropic_key`/`kimi_key` and their `*_model`, `word`, `scope`, `out_of_bounds`,
+`baseline_days`, `llm_daily_budget`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`telegram_interactive`, `webhook_url`, `min_sev`, `ip_response`, `llm_actions`, `telemetry`. A value
+`env:NAME` is read from that environment variable. A file that holds a secret written out (not `env:`)
+must be readable only by its owner (`chmod 600`), or Arx refuses it. Telegram does not wait for your
+message here: give `telegram_chat_id`.
+
 ### 5.2 `arx recon`: map the server
 
 ```bash

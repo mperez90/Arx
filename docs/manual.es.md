@@ -454,6 +454,27 @@ sudo arx setup --show
 Cuando la entrada no es una terminal y se acaba, las preguntas restantes toman su valor por defecto.
 Así puedes automatizarlo.
 
+**Instalación desatendida (flotas, automatización).** Da las respuestas en un fichero JSON; lo que falte
+toma el valor por defecto del asistente:
+
+```bash
+sudo arx setup --answers /root/respuestas-arx.json               # la palabra va en el fichero ("word")
+echo "$ARX_WORD" | sudo arx setup --answers respuestas.json --word-stdin
+```
+
+```json
+{"lang": "es", "word": "env:ARX_WORD", "anthropic_key": "env:ARX_ANTHROPIC_KEY",
+ "baseline_days": 3, "webhook_url": "https://hooks.example/arx", "min_sev": "high",
+ "telegram_token": "env:ARX_TG", "telegram_chat_id": "123456789", "telemetry": false}
+```
+
+Claves: `lang`, `openai_key`/`anthropic_key`/`kimi_key` y sus `*_model`, `word`, `scope`, `out_of_bounds`,
+`baseline_days`, `llm_daily_budget`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`telegram_interactive`, `webhook_url`, `min_sev`, `ip_response`, `llm_actions`, `telemetry`. Un valor
+`env:NOMBRE` se lee de esa variable de entorno. Un fichero con un secreto escrito tal cual (no `env:`)
+debe poder leerlo solo su dueño (`chmod 600`); si no, Arx lo rechaza. Aquí Telegram no espera a tu
+mensaje: indica `telegram_chat_id`.
+
 ### 5.2 `arx recon`: el mapa del servidor
 
 ```bash
