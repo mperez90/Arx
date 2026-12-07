@@ -524,6 +524,12 @@ Cada instantánea registra:
 Repítela a distintas horas durante unos días, para que la línea base vea copias de seguridad, tareas
 de cron y horas punta.
 
+**Los accesos de antes de empezar a aprender no se aprenden.** Los inicios de sesión SSH del journal
+cuentan como normales solo desde que empezó el aprendizaje: lo anterior (tu propia puesta en marcha, o
+alguien que ya estaba dentro antes de instalar Arx) no se sella como normal por sí solo.
+`arx learn --status` lista esos accesos anteriores. Si son tuyos (un Ansible semanal, una copia que
+entra por SSH), incluye los últimos 30 días con `sudo arx learn --include-history`.
+
 **Integridad de arranque.** La primera instantánea toma la huella de los ficheros críticos
 (`authorized_keys`, `sudoers`, `passwd`, cron, unidades de systemd, `ld.so.preload`, los binarios
 SUID). Si cambian mientras Arx aprende, te lo dice, para no aprender a un intruso como normal.

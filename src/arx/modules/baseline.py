@@ -745,7 +745,7 @@ def auto_tick() -> int:
 
 
 # ── informe / estado ─────────────────────────────────────────────────────────
-def summary(baseline: dict) -> None:
+def summary(baseline: dict, show_history: bool = False) -> None:
     m = baseline["meta"]
     print(tr("\n▸ Arx baseline"))
     print(tr("  samples        {samples}  ·  {v}",
@@ -759,6 +759,11 @@ def summary(baseline: dict) -> None:
     elif not m.get("sealed"):
         print(tr("  maturity       {pct} %{tail}", pct=mt['pct'],
                  tail="" if mt["mature"] else tr("  (missing: {missing})", missing="; ".join(mt['missing']))))
+        earlier = earlier_logins(baseline) if show_history else set()  # lee 30 días de journal: solo en --status
+        if earlier:
+            print(tr("  history        {n} earlier access(es) not learned (before learning started): {who}. "
+                     "If they are yours:  arx learn --include-history",
+                     n=len(earlier), who=", ".join(sorted(earlier)[:5]) + (" …" if len(earlier) > 5 else "")))
         if auto_state():
             from arx.modules import service
             if service.auto_timer_scheduled() is False:  # B80: sin próxima muestra la base nunca madura
@@ -781,13 +786,32 @@ def summary(baseline: dict) -> None:
 
 
 # ── entrada ──────────────────────────────────────────────────────────────────
-def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = False) -> int:
+def _logins_since(baseline: dict) -> str:
+    """Desde cuándo se aprenden los accesos del journal: el inicio del aprendizaje (M01), o 30 días con
+    --include-history. journalctl acepta «@<epoch>»."""
+    if baseline.get("meta", {}).get("learn_history"):
+        return "-30d"
+    created = _parse(baseline.get("meta", {}).get("created"))
+    return f"@{int(created.timestamp())}" if created else "-30d"
+
+
+def earlier_logins(baseline: dict) -> set[str]:
+    """Accesos aceptados en los 30 días previos al aprendizaje que NO se aprendieron (M01, para `learn --status`)."""
+    if baseline.get("meta", {}).get("learn_history"):
+        return set()
+    from arx.modules import sensors
+    known = set((baseline.get("sets") or {}).get("login_users") or {})
+    return sensors.accepted_logins("-30d") - known
+
+
+def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = False,
+        include_history: bool = False) -> int:
     if status:
         b = load()
         if not b:
             print(tr("No baseline yet. Run:  arx learn"))
             return 0
-        summary(b)
+        summary(b, show_history=True)
         return 0
 
     baseline = load() or new_baseline()
@@ -842,10 +866,15 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
         return 0
 
     from arx.modules import sensors
+    if include_history:
+        baseline["meta"]["learn_history"] = True
     for i in range(max(1, samples)):
         snap = snapshot()
-        # lo normal también son los accesos sin terminal que ya ocurrieron: scp, Ansible, túneles
-        snap["sets"]["login_users"] = sorted(set(snap["sets"]["login_users"]) | sensors.accepted_logins())
+        # lo normal también son los accesos sin terminal que ya ocurrieron: scp, Ansible, túneles. M01: solo desde que
+        # empezó el aprendizaje, salvo --include-history: lo anterior (la puesta en marcha, o quien ya estuviera
+        # dentro antes de instalar Arx) no se sella como normal sin que alguien lo pida.
+        snap["sets"]["login_users"] = sorted(set(snap["sets"]["login_users"])
+                                             | sensors.accepted_logins(since=_logins_since(baseline)))
         fold(baseline, snap)
         if i < samples - 1 and interval > 0:
             time.sleep(interval)

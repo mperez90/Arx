@@ -518,6 +518,12 @@ Each snapshot records:
 
 Repeat it at different times over a few days so the baseline sees backups, cron jobs and peak hours.
 
+**Accesses from before learning started are not learned.** SSH logins found in the journal count as
+normal only from the moment learning began: what happened before (your own setup, or someone who was
+already inside before Arx was installed) is not sealed as normal on its own. `arx learn --status`
+lists those earlier accesses. If they are yours (an Ansible run once a week, a backup that connects by
+SSH), include the last 30 days with `sudo arx learn --include-history`.
+
 **Boot integrity.** The first snapshot fingerprints the critical files (`authorized_keys`, `sudoers`,
 `passwd`, cron, systemd units, `ld.so.preload`, the SUID binaries). If they change while Arx is
 learning, it tells you, so it does not learn an intruder as normal.

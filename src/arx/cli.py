@@ -47,7 +47,8 @@ def cmd_learn(args: argparse.Namespace) -> int:
     if getattr(args, "auto", False):
         return baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
-                        seal=args.seal, status=args.status)
+                        seal=args.seal, status=args.status,
+                        include_history=getattr(args, "include_history", False))
 
 
 def cmd_guard(args: argparse.Namespace) -> int:
@@ -561,6 +562,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn.add_argument("--days", type=int, default=None,
                          help=tr("minimum days before --auto seals (default: the one set in arx setup, or 3)"))
     p_learn.add_argument("--cancel", action="store_true", help=tr("stop --auto without sealing"))
+    p_learn.add_argument("--include-history", action="store_true",
+                         help=tr("also learn the SSH accesses of the 30 days before learning started"))
     p_learn.add_argument("--auto-tick", action="store_true", help=argparse.SUPPRESS)  # interno: lo corre el timer
     p_guard = sub.add_parser("guard", help=tr("operating mode: watch, detect, respond"))
     p_guard.add_argument("--once", action="store_true", help=tr("a single sweep and exit (cron/tests)"))

@@ -877,7 +877,7 @@ def login_session(user: str, origin: str) -> dict | None:
     return {"auid": auid, "ses": ses}
 
 
-def accepted_logins() -> set[str]:
+def accepted_logins(since: str = "-30d") -> set[str]:
     """`cuenta@origen` de los accesos aceptados. Lo usa el aprendizaje: si solo aprendiera de `who`, cada `ssh -T`,
     `scp` o Ansible legítimo saldría como acceso nuevo.
 
@@ -888,7 +888,7 @@ def accepted_logins() -> set[str]:
     acceso nuevo y se acepta con `arx accept`. Avisar de un acceso falso es ruido; sellarlo, un punto ciego."""
     if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
         return set()
-    text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", "-30d", *_SSHD_COMM], timeout=30)
+    text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", since, *_SSHD_COMM], timeout=30)
     if text is None:
         return set()
     return {f"{m.group(1)}@{m.group(2)}" for line in _sshd_entries(text) if (m := AUTH_OK_RE.match(line))}

@@ -2236,6 +2236,10 @@ ES = {
     "with --answers: read the authorization word from standard input":
         "con --answers: lee la palabra de autorización de la entrada estándar",
     "FILE": "FICHERO",
+    "  history        {n} earlier access(es) not learned (before learning started): {who}. If they are yours:  arx learn --include-history":
+        "  historial      {n} acceso(s) anterior(es) sin aprender (antes de empezar el aprendizaje): {who}. Si son tuyos:  arx learn --include-history",
+    "also learn the SSH accesses of the 30 days before learning started":
+        "aprende también los accesos SSH de los 30 días anteriores al inicio del aprendizaje",
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":
