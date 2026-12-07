@@ -153,5 +153,30 @@ class ResponseProtection(unittest.TestCase):
         self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/sbin/sshd", [4245]), {}))
 
 
+class WebshellInterpreters(unittest.TestCase):
+    """W3: un servidor nativo que lanza directamente un intérprete (sin pasar por sh) es un webshell."""
+
+    def ev(self, child, parent, user="www-data"):
+        return {"exe": f"/usr/bin/{child}", "parent_exe": f"/usr/sbin/{parent}", "parent_user": user}
+
+    def test_php_fpm_launching_python_or_perl_directly(self):
+        self.assertTrue(execwatch.webshell(self.ev("python3.12", "php-fpm8.3")))
+        self.assertTrue(execwatch.webshell(self.ev("perl", "mariadbd")))
+        self.assertFalse(execwatch.webshell(self.ev("perl", "apache2")))  # CGI legítimo: lo cubre el aprendizaje
+        self.assertTrue(execwatch.webshell(self.ev("node", "nginx")))
+
+    def test_shells_and_downloaders_as_before(self):
+        self.assertTrue(execwatch.webshell(self.ev("sh", "php-fpm8.3")))
+        self.assertTrue(execwatch.webshell(self.ev("curl", "nginx")))
+
+    def test_an_application_running_its_own_interpreter_is_normal(self):
+        self.assertFalse(execwatch.webshell(self.ev("python3.12", "python3.12")))  # gunicorn, celery
+        self.assertFalse(execwatch.webshell(self.ev("node", "node")))
+        self.assertFalse(execwatch.webshell(self.ev("php8.3", "php-fpm8.3")))  # colas de trabajo de la propia app
+
+    def test_not_the_service_user_not_a_webshell(self):
+        self.assertFalse(execwatch.webshell(self.ev("python3.12", "nginx", user="root")))
+
+
 if __name__ == "__main__":
     unittest.main()

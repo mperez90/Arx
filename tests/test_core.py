@@ -4939,7 +4939,10 @@ class ExecWatchTests(unittest.TestCase):
         web = dict(unit="system.slice/nginx.service", parent_exe="/usr/sbin/nginx", parent_user="www-data")
         self.assertTrue(self.x.webshell(self._ev(**web)))
         self.assertFalse(self.x.webshell(self._ev(**{**web, "parent_user": "root"})))  # logs por tubería al arrancar
-        self.assertFalse(self.x.webshell(self._ev(**web, exe="/usr/bin/php8.3")))
+        # 0.1.0 (W3): nginx nunca ejecuta PHP por sí mismo (eso es php-fpm): si lanza un intérprete, es un webshell
+        self.assertTrue(self.x.webshell(self._ev(**web, exe="/usr/bin/php8.3")))
+        cgi = dict(unit="system.slice/apache2.service", parent_exe="/usr/sbin/apache2", parent_user="www-data")
+        self.assertFalse(self.x.webshell(self._ev(**cgi, exe="/usr/bin/perl")))  # un CGI en Perl es legítimo
 
     def test_a_python_or_ruby_app_server_is_also_a_webshell_parent(self):
         """B52: Flask/Django/Rails sirven la web desde python/ruby; sin ellos en el regex, el veredicto

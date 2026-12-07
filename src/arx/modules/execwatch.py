@@ -645,12 +645,28 @@ def sshd_preauth(ev: dict, allowed: set[str] | None = None, sessions: bool | Non
     return sessions or bool(_PREAUTH_TITLE_RE.search(title))
 
 
+# W3 (0.1.0): un servidor que NUNCA lanza intérpretes y lanza uno directamente: proc_open("python3 …") o popen("perl …")
+# desde un webshell PHP, sin pasar por sh. Fuera quedan los que sí lo hacen de forma legítima: apache2, httpd, lighttpd o
+# fcgiwrap ejecutan CGI en Perl o Python por petición; una aplicación Python que lanza Python es su vida normal. Para
+# esos vale el aprendizaje por servicio (profile): solo avisa de lo que ese servicio no lanzaba.
+_NATIVE_SERVER_RE = re.compile(r"^(?:nginx|caddy|haproxy|php-fpm[0-9.]*|postgres|mysqld|mariadbd|redis-server|"
+                               r"mongod)$")
+_WEB_INTERPRETER_RE = re.compile(r"^(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|"
+                                 r"[gm]?awk|tclsh[0-9.]*|expect)$")
+
+
 def webshell(ev: dict) -> bool:
-    """Un servidor web o una base de datos que, con su usuario de servicio, lanza una shell o un descargador."""
+    """Un servidor web o una base de datos que, con su usuario de servicio, lanza una shell, un descargador o (si es un
+    servidor nativo) directamente un intérprete."""
     from arx.modules import provenance
-    return (os.path.basename(ev["exe"]) in _DOWNLOADERS_AND_SHELLS
-            and bool(provenance._NET_PARENT_RE.match(os.path.basename(ev["parent_exe"])))
-            and ev.get("parent_user") in _SERVICE_USERS)
+    child, parent = os.path.basename(ev["exe"]), os.path.basename(ev["parent_exe"])
+    if ev.get("parent_user") not in _SERVICE_USERS:
+        return False
+    if child in _DOWNLOADERS_AND_SHELLS and provenance._NET_PARENT_RE.match(parent):
+        return True
+    # php-fpm lanzando el php de línea de órdenes de su misma versión es raro pero existe (colas de trabajo): no basta
+    return bool(_NATIVE_SERVER_RE.match(parent) and _WEB_INTERPRETER_RE.match(child)
+                and not (parent.startswith("php-fpm") and child.startswith("php")))
 
 
 # ── el hilo y la cola ────────────────────────────────────────────────────────
