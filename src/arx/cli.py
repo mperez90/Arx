@@ -380,6 +380,42 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0 if done and done.startswith(tr("restored")) else 1
 
 
+def cmd_undo(args: argparse.Namespace) -> int:
+    """W0 (0.1.0): un solo comando para deshacer lo que Arx hizo por su cuenta (bloqueos, confinamientos, cuentas,
+    cuarentena). Sin argumento lo lista; con uno, lo deshace con tu palabra: deshacer es aflojar."""
+    import getpass
+
+    from arx import config
+    from arx.modules import response
+    from arx.redact import printable
+
+    if args.ref is None:
+        items = response.undoable()
+        if not items:
+            print(tr("Arx has nothing in force that can be undone."))
+            return 0
+        print(tr("What Arx did on its own and is still in force:"))
+        names = {"block": tr("block"), "confinement": tr("confinement"), "account": tr("account locked"),
+                 "quarantine": tr("quarantine")}
+        for it in items:
+            until = tr("until you decide") if not it.get("until") else tr("until {t} UTC", t=str(it["until"])[11:16])
+            print(tr("  {id}  {kind:<14} {detail}  ·  {until}", id=printable(it["id"]), kind=names[it["kind"]],
+                     detail=printable(str(it.get("detail") or "")), until=until))
+        print(tr("\nUndo one with:  arx undo <id>"))
+        return 0
+    cfg = config.load_config()
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return 1
+    word = getpass.getpass(tr("Authorization word: ")).strip()
+    if not config.verify_word(word, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing was undone."))
+        return 1
+    ok, msg = response.undo(args.ref)
+    print(("✓ " if ok else "⚠ ") + msg)
+    return 0 if ok else 1
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     """M1: explica un incidente (solo lectura) con su evidencia, el modelo, las acciones, lo relacionado y su
     historial. `--json` para máquinas."""
@@ -584,6 +620,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help=tr("as JSON, for scripts"))
     p_auth = sub.add_parser("authorize", help=tr("view/approve pending Tier 2 actions"))
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
+    p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
+                                            "accounts, quarantine)"))
+    p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
     p_unl = sub.add_parser("unlock", help=tr("view/unlock accounts locked by Arx"))
     p_unl.add_argument("user", nargs="?", help=tr("account to unlock (no account: list locked)"))
     p_unb = sub.add_parser("unblock", help=tr("view/lift a temporary block (IP, port) before it expires"))
@@ -698,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
     term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
-    handlers = {"setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
+    handlers = {"undo": cmd_undo, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,
                 "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "vaccines": cmd_vaccines,

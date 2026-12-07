@@ -2284,6 +2284,46 @@ ES = {
         'corre en el shell de inicio de esa cuenta',
     'decides where host names point':
         'decide adónde apuntan los nombres de host',
+    'several confinements match {q}: be more specific':
+        'varios confinamientos coinciden con {q}: concreta más',
+    'no confinement matches {q}':
+        'ningún confinamiento coincide con {q}',
+    'confinement lifted: {detail}':
+        'confinamiento levantado: {detail}',
+    'say what to undo:  arx undo  lists it':
+        'di qué deshacer:  arx undo  lo lista',
+    'nothing Arx did matches {q}':
+        'nada de lo que hizo Arx coincide con {q}',
+    'several actions match {q}: be more specific':
+        'varias acciones coinciden con {q}: concreta más',
+    '{done}. The account stays locked.':
+        '{done}. La cuenta sigue bloqueada.',
+    "account '{user}' unlocked: {done}":
+        "cuenta '{user}' desbloqueada: {done}",
+    'Arx has nothing in force that can be undone.':
+        'Arx no tiene nada en vigor que se pueda deshacer.',
+    'What Arx did on its own and is still in force:':
+        'Lo que Arx hizo por su cuenta y sigue en vigor:',
+    'block':
+        'bloqueo',
+    'confinement':
+        'confinamiento',
+    'account locked':
+        'cuenta bloqueada',
+    'quarantine':
+        'cuarentena',
+    'until {t} UTC':
+        'hasta las {t} UTC',
+    '  {id}  {kind:<14} {detail}  ·  {until}':
+        '  {id}  {kind:<14} {detail}  ·  {until}',
+    '\nUndo one with:  arx undo <id>':
+        '\nDeshaz una con:  arx undo <id>',
+    'Wrong word. Nothing was undone.':
+        'Palabra incorrecta. No se deshizo nada.',
+    'list or undo what Arx did on its own (blocks, confinements, accounts, quarantine)':
+        'lista o deshace lo que Arx hizo por su cuenta (bloqueos, confinamientos, cuentas, cuarentena)',
+    'id, IP or account (see arx undo)':
+        'id, IP o cuenta (mira arx undo)',
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":

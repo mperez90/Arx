@@ -83,6 +83,10 @@ also what that program starts.
 .BR "authorize " [ \fIid\fP ]
 List pending Tier 2 actions, or carry one out after asking for the authorization word.
 .TP
+.BR "undo " [ \fIid\fP | \fIip\fP | \fIaccount\fP ]
+List everything Arx did on its own that is still in force (blocks, confinements, locked accounts,
+quarantine), or undo one (word). It does not teach the baseline: if it comes back, Arx watches and tells you.
+.TP
 .BR "unblock " [ \fIip\fP | \fIid\fP ]
 List temporary blocks, or lift one now (word).
 .TP

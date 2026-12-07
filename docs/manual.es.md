@@ -734,7 +734,20 @@ keyboard-interactive o una línea de registro que Arx no puede leer entera sigue
 las líneas de acceso solo de lo que escribieron los binarios de sshd (`_EXE` de journald), así que un
 programa renombrado como `sshd` no puede falsificar un acceso.
 
-### 7.4 `arx unblock`: levantar un bloqueo antes de tiempo
+### 7.4 `arx undo`: deshacer cualquier cosa que Arx hizo por su cuenta
+
+```bash
+sudo arx undo                  # todo lo que Arx hizo por su cuenta y sigue en vigor
+sudo arx undo <id|ip|cuenta>   # deshacer una (pide tu palabra)
+```
+
+Un solo sitio para toda acción automática: bloqueos temporales, confinamientos, cuentas que Arx bloqueó
+y ficheros en cuarentena. Deshacer es aflojar, así que siempre pide tu palabra de autorización. No le
+enseña nada a la línea base (eso es `arx accept`): deja anotada tu decisión, y si lo mismo vuelve, Arx
+lo vigila y te avisa recordándote que lo deshiciste. Los comandos específicos de abajo siguen
+funcionando.
+
+### 7.5 `arx unblock`: levantar un bloqueo antes de tiempo
 
 ```bash
 sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
@@ -745,7 +758,7 @@ Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se
 60 minutos, o a los 30 si es una inundación. Úsalo con un falso positivo que no quieras esperar. Para
 que no vuelva, `arx accept <id>`.
 
-### 7.5 `arx unlock`: cuentas bloqueadas
+### 7.6 `arx unlock`: cuentas bloqueadas
 
 ```bash
 sudo arx unlock                # las cuentas que bloqueó Arx, desde cuándo y por qué
@@ -756,7 +769,7 @@ Una cuenta bloqueada tiene cerrado el acceso por contraseña y por clave SSH. Nu
 Desbloquearla restaura su estado anterior. Las sesiones cerradas no se pueden reabrir. Si el acceso era
 legítimo, ejecuta después `arx accept` para que no se vuelva a avisar.
 
-### 7.6 `arx restore`: la cuarentena
+### 7.7 `arx restore`: la cuarentena
 
 ```bash
 sudo arx restore               # ficheros en cuarentena, origen, fecha y hash
@@ -765,7 +778,7 @@ sudo arx restore <id>          # devolver uno a su sitio (pide tu palabra)
 
 Los ficheros en cuarentena se guardan como evidencia (0600, solo root) en `/var/lib/arx/vault/`.
 
-### 7.7 `arx explain`: toda la historia de un incidente
+### 7.8 `arx explain`: toda la historia de un incidente
 
 ```bash
 sudo arx explain               # incidentes recientes
@@ -1534,6 +1547,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx status` | `--json` | cómo está todo |
 | `arx accept` | `[<id>] [--dir \| --children]` | aceptar un cambio legítimo |
 | `arx authorize` | `[<id>]` | aprobar una acción Tier 2 (palabra) |
+| `arx undo` | `[<id\|ip\|cuenta>]` | listar o deshacer lo que Arx hizo por su cuenta (palabra) |
 | `arx unblock` | `[<ip\|id>]` | levantar un bloqueo antes de tiempo (palabra) |
 | `arx unlock` | `[<cuenta>]` | desbloquear una cuenta (palabra) |
 | `arx restore` | `[<id>]` | devolver un fichero de la cuarentena (palabra) |

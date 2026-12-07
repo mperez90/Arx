@@ -735,7 +735,20 @@ with the key's fingerprint, never the key. A key added after sealing, a password
 or a log line Arx cannot read in full is still high. Arx reads login lines only from what the sshd
 binaries wrote (journald's `_EXE`), so a program renamed `sshd` cannot forge an access.
 
-### 7.4 `arx unblock`: lift a block early
+### 7.4 `arx undo`: undo anything Arx did on its own
+
+```bash
+sudo arx undo                  # everything Arx did on its own that is still in force
+sudo arx undo <id|ip|account>  # undo one (asks for your word)
+```
+
+One place for every automatic action: temporary blocks, confinements, accounts Arx locked and files in
+quarantine. Undoing is loosening, so it always asks for your authorization word. It does not teach the
+baseline anything (that is `arx accept`): it leaves your decision on record, and if the same thing comes
+back, Arx watches it and tells you, reminding you that you undid it. The specific commands below still
+work.
+
+### 7.5 `arx unblock`: lift a block early
 
 ```bash
 sudo arx unblock               # temporary blocks in force and when they expire
@@ -746,7 +759,7 @@ Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own afte
 for a flood. Use this for a false positive you do not want to wait for. To stop it coming back,
 `arx accept <id>`.
 
-### 7.5 `arx unlock`: locked accounts
+### 7.6 `arx unlock`: locked accounts
 
 ```bash
 sudo arx unlock                # accounts Arx locked, since when and why
@@ -757,7 +770,7 @@ A locked account has password and SSH-key access closed. It never unlocks on its
 restores its previous state. Closed sessions cannot be reopened. If the login was legitimate, run
 `arx accept` afterwards so it is not flagged again.
 
-### 7.6 `arx restore`: quarantine
+### 7.7 `arx restore`: quarantine
 
 ```bash
 sudo arx restore               # quarantined files, origin, date and hash
@@ -766,7 +779,7 @@ sudo arx restore <id>          # put one back (asks for your word)
 
 Quarantined files are kept as evidence (0600, root only) in `/var/lib/arx/vault/`.
 
-### 7.7 `arx explain`: the whole story of an incident
+### 7.8 `arx explain`: the whole story of an incident
 
 ```bash
 sudo arx explain               # recent incidents
@@ -1522,6 +1535,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx status` | `--json` | how things stand |
 | `arx accept` | `[<id>] [--dir \| --children]` | accept a legitimate change |
 | `arx authorize` | `[<id>]` | approve a Tier 2 action (word) |
+| `arx undo` | `[<id\|ip\|account>]` | list or undo anything Arx did on its own (word) |
 | `arx unblock` | `[<ip\|id>]` | lift a block early (word) |
 | `arx unlock` | `[<account>]` | unlock an account (word) |
 | `arx restore` | `[<id>]` | put a quarantined file back (word) |

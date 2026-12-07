@@ -723,6 +723,93 @@ def unblock(query: str, now=None) -> tuple[bool, str]:
     return True, tr("block lifted: {detail}", detail=b.get("detail"))
 
 
+# ── deshacer (W0, 0.1.0): un solo sitio para todo lo que Arx hizo por su cuenta ─────────────────────────────────
+# `arx unblock`, `arx unlock`, `arx accept` (confinamiento) y `arx restore` siguen; `arx undo` los reúne y es lo que
+# usarán el botón «Revertir» del operador IA y la consola. Deshacer es aflojar: quien llama comprueba la palabra (o el
+# código de un solo uso) antes. Lo deshecho queda anotado como decisión del dueño: si vuelve, se observa y se avisa.
+UNDO_KINDS = ("block", "confinement", "account", "quarantine")
+
+
+def undoable(now=None) -> list[dict]:
+    """[{id, kind, detail, since, until, user?, ip?}] de lo vigente que Arx aplicó y se puede deshacer."""
+    now = now or _now()
+    out = []
+    for b in _load_blocks():
+        held = _holds_until_human(b)
+        exp = _parse_dt(b.get("expires_at"))
+        if not held and exp and exp <= now:
+            continue
+        revert = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        kind = "account" if _is_account_lock(b) else "confinement" if revert.get("tool") == "confine" else "block"
+        item = {"id": str(b.get("fp") or "")[:10], "kind": kind, "detail": b.get("detail"),
+                "since": b.get("applied_at"), "until": None if held else b.get("expires_at")}
+        if kind == "account":
+            item["user"] = revert.get("user")
+        if revert.get("ip"):
+            item["ip"] = str(revert.get("ip"))
+        out.append(item)
+    for q in list_quarantine():
+        out.append({"id": q["id"], "kind": "quarantine", "detail": q.get("origin"), "since": q.get("at"),
+                    "until": None})
+    return out
+
+
+def release_confinement(fp_prefix: str, now=None) -> tuple[bool, str]:
+    """Suelta un confinamiento sin enseñárselo a la base (eso es `arx accept`): si vuelve, se observa y se avisa."""
+    now = now or _now()
+    with config.locked():
+        blocks = _load_blocks()
+        hits = [b for b in blocks if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"
+                and str(b.get("fp") or "").startswith(fp_prefix)]
+        if len(hits) != 1:
+            return False, (tr("several confinements match {q}: be more specific", q=fp_prefix) if hits
+                           else tr("no confinement matches {q}", q=fp_prefix))
+        b = hits[0]
+        done = _release_confinement(b["revert"]) if _is_linux_root() else None
+        blocks.remove(b)
+        _save_blocks(blocks)
+    if b.get("fp"):
+        _mark_cleared(b["fp"], now)
+    record({"kind": "confinement_lifted", "detail": b.get("detail"), "by": "operator", "reverted": done})
+    return True, tr("confinement lifted: {detail}", detail=b.get("detail"))
+
+
+def undo(ref: str, now=None) -> tuple[bool, str]:
+    """Deshace UNA acción por su id (prefijo de huella), id de cuarentena, IP o cuenta."""
+    ref = str(ref or "").strip()
+    if not ref:
+        return False, tr("say what to undo:  arx undo  lists it")
+    items = undoable(now)
+    exact = [i for i in items if i["id"] == ref or i.get("user") == ref or i.get("ip") == ref]
+    hits = exact or [i for i in items if i["kind"] != "quarantine" and i["id"].startswith(ref)]
+    if not hits:
+        return False, tr("nothing Arx did matches {q}", q=ref)
+    if len(hits) > 1:
+        return False, tr("several actions match {q}: be more specific", q=ref)
+    it = hits[0]
+    if it["kind"] == "quarantine":
+        done = restore_quarantined(it["id"])
+        ok = bool(done) and done.startswith(tr("restored"))
+        return ok, str(done)
+    if it["kind"] == "account":
+        done = unlock_account(it["user"])
+        if revert_failed(done):
+            return False, tr("{done}. The account stays locked.", done=done)
+        if it["id"]:
+            _mark_cleared_prefix(it["id"], now)
+        return True, tr("account '{user}' unlocked: {done}", user=it["user"], done=done)
+    if it["kind"] == "confinement":
+        return release_confinement(it["id"], now)
+    return unblock(it.get("ip") or it["id"], now)
+
+
+def _mark_cleared_prefix(prefix: str, now=None) -> None:
+    for fp in load_findings():
+        if isinstance(fp, str) and fp.startswith(prefix):
+            _mark_cleared(fp, now)
+            return
+
+
 def _active_block(fp: str, now=None) -> dict | None:
     now = now or _now()
     for b in _load_blocks():
