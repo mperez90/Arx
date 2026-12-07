@@ -62,7 +62,7 @@ CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
-               "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc",
+               "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "webshell_file": "svc",
                "container_drift": "proc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
@@ -105,6 +105,9 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                            "Tier 2)")),
     "cryptominer": (1, tr("suspend the miner and keep a copy of its program as evidence (auto-expires)"), True,
                     tr("suspending stops the mining at once and is reversible; the copy keeps the evidence")),
+    "webshell_file": (1, tr("move the script to quarantine: the web can no longer run it (arx restore puts it "
+                            "back)"), True,
+                      tr("moving a file is reversible and stops the webshell from being called at once")),
     "ptrace_attach": (1, tr("suspend the process that attached (auto-expires)"), True,
                       tr("suspending is reversible and stops the memory reading at once")),
     "fileless_exec": (1, tr("suspend the process and keep a copy of what it runs as evidence (auto-expires)"), True,
@@ -247,6 +250,10 @@ def classify(finding: dict) -> dict:
         return {"tier": 0, "action": tr("log and watch (new system binary)"),
                 "reversible": True, "why": tr("low-confidence signal: it does not justify "
                                               "suspending anything")}
+    if kind == "webshell_file" and finding.get("sev") in ("info", "low"):
+        return {"tier": 0, "action": tr("log and alert (new script from the web server)"), "reversible": True,
+                "why": tr("installing a plugin from the panel looks the same: no signature and not in an upload "
+                          "directory")}
     if kind == "container_drift" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (started from outside the container)"), "reversible": True,
                 "why": tr("docker exec / kubectl exec from the host: an administrator, not the application")}
@@ -3278,6 +3285,26 @@ def _freeze_container(cgroup: str, on: bool) -> bool:
         return False
 
 
+def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
+    """W3: el script sale de la raíz web a la cuarentena (se recupera con `arx restore`). Solo un fichero normal con
+    extensión de script, dentro de la raíz web que lo declaró y sin enlaces en medio."""
+    from arx.modules import webroots
+    path, root = str(target.get("path") or ""), str(target.get("root") or "")
+    if not (path.startswith("/") and root.startswith("/") and path.startswith(root.rstrip("/") + "/")
+            and ".." not in path.split("/") and webroots.SCRIPT_EXT.search(path)
+            and os.path.realpath(path) == path and root in webroots.roots()):
+        return tr("invalid path: nothing moved"), None
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return tr("invalid path: nothing moved"), None
+    except OSError:
+        return tr("the file is no longer there"), None
+    q = quarantine_file(path)
+    if not q:
+        return tr("could not move it to quarantine"), None
+    return tr("script moved to quarantine: {q} (arx restore puts it back)", q=os.path.basename(q)), None
+
+
 def _isolate_container(pid: int, finding: dict) -> list[str]:
     """W2: corta la red del contenedor de `pid` (sus IP propias, en las dos direcciones, por FORWARD): para lo que el
     kubelet mataría si se congela. Nada si comparte la red del host. Devuelve las IP aisladas."""
@@ -3498,6 +3525,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return _contain_process(target, finding)
     if kind in ("fileless_exec", "cryptominer"):  # copia de /proc/<pid>/exe (sin borrar nada) y suspensión
         return _contain_fileless(target, finding)
+    if kind == "webshell_file":
+        return _quarantine_webshell(target)
     if kind == "ptrace_attach":
         if finding.get("sev") in ("info", "low"):
             return tr("debugging in a login session: logged only"), None

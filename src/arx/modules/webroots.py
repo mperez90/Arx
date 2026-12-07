@@ -1,0 +1,210 @@
+"""Arx · webroots: un script nuevo en la raíz de una web, escrito por el propio servidor web (W3, 0.1.0)
+
+Un webshell casi siempre llega igual: una subida o una vulnerabilidad hace que el servidor web (www-data, nginx,
+apache) escriba un `.php`/`.jsp` en su propia raíz, y después se le llama por HTTP. Lo que una persona despliega
+(rsync, git, un CI) lo escribe otro usuario: eso no se mira.
+
+Lo que se mira, en las raíces que declaran nginx, Apache y Caddy (y /var/www):
+  · un script nuevo con firmas de webshell (eval de base64, system($_GET…), Runtime.exec(request…)) → crit;
+  · un script nuevo en un directorio de subidas (uploads, images, media, files) → high: ahí no va código;
+  · cualquier otro script nuevo del servidor web (un plugin instalado desde el panel) → low.
+
+Coste: los directorios se recorren con su mtime (un fichero nuevo cambia el de su directorio) y solo se listan los
+que cambiaron; con tope de directorios y de lectura por fichero. El primer recorrido solo siembra el estado.
+Límite conocido: un script EXISTENTE que se modifica (código inyectado en index.php) no cambia su directorio y no se
+ve aquí; lo verá la integridad si esa raíz se vigila.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import re
+import stat
+
+from arx import config
+from arx.i18n import tr
+
+ROOTS_MAX = 16
+DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
+READ_MAX = 256 * 1024     # lo que se lee de un script para buscar firmas
+NEW_PER_SWEEP_MAX = 50    # hallazgos por barrido como mucho (una restauración masiva no inunda)
+SCRIPT_EXT = re.compile(r"\.(?:php\d?|phtml|pht|phar|inc|jspx?|aspx?|ashx|cgi|pl)$", re.I)
+UPLOAD_DIRS = re.compile(r"/(?:uploads?|images?|img|media|files|attachments|tmp|cache)(?:/|$)", re.I)
+WEB_USERS = {"www-data", "nginx", "apache", "http", "httpd", "caddy", "lighttpd", "nobody", "wwwrun", "tomcat"}
+SIGNATURES = (
+    re.compile(rb"eval\s*\(\s*(?:base64_decode|gzinflate|gzuncompress|str_rot13|rawurldecode)\s*\(", re.I),
+    re.compile(rb"(?:system|shell_exec|passthru|exec|popen|proc_open|pcntl_exec)\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE|"
+               rb"SERVER)", re.I),
+    re.compile(rb"assert\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)", re.I),
+    re.compile(rb"\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,40}\]\s*\(", re.I),
+    re.compile(rb"preg_replace\s*\(\s*['\"].{0,40}/e['\"]", re.I),
+    re.compile(rb"Runtime\s*\.\s*getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(\s*request\.getParameter", re.I),
+    re.compile(rb"eval\s*\(\s*Request(?:\.Form|\.QueryString|\.Item)?\s*[\(\[]", re.I),
+)
+_CONF_GLOBS = {
+    "nginx": ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"),
+    "apache": ("/etc/apache2/sites-enabled/*", "/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf",
+               "/etc/httpd/conf.d/*.conf"),
+    "caddy": ("/etc/caddy/Caddyfile",),
+}
+_ROOT_RES = {
+    "nginx": re.compile(r"^\s*root\s+([^;\s]+)\s*;", re.M),
+    "apache": re.compile(r"^\s*DocumentRoot\s+\"?([^\"\s]+)\"?", re.M | re.I),
+    "caddy": re.compile(r"^\s*root\s+(?:\*\s+)?(/\S+)", re.M),
+}
+_SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/etc", "/boot", "/bin", "/sbin", "/lib", "/usr/bin", "/usr/sbin",
+                    "/usr/lib", "/run", "/root")
+
+
+def _read(path: str, limit: int = 1 << 20) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def roots(conf_root: str = "") -> list[str]:
+    """Las raíces web declaradas (y /var/www/*), existentes, sin anidadas ni rutas del sistema."""
+    found: list[str] = []
+    for server, patterns in _CONF_GLOBS.items():
+        for pattern in patterns:
+            for path in sorted(glob.glob(conf_root + pattern))[:200]:
+                for m in _ROOT_RES[server].finditer(_read(path)):
+                    found.append(m.group(1).rstrip("/") or "/")
+    found += sorted(glob.glob(conf_root + "/var/www/*"))
+    out: list[str] = []
+    for raw in found:
+        if not raw.startswith("/") or "$" in raw:
+            continue  # una variable de nginx ($document_root): no es una ruta
+        r = os.path.realpath(raw)  # /var/www/html → /srv/sitio: se recorre el real
+        if r == "/" or any(x == p or x.startswith(p + "/") for x in (os.path.normpath(raw), r) for p in _SYSTEM_PREFIXES):
+            continue  # la raíz o una ruta del sistema no es una raíz web que recorrer
+        if not os.path.isdir(r) or any(r == o or r.startswith(o + "/") for o in out):
+            continue
+        out = [o for o in out if not o.startswith(r + "/")] + [r]
+    return sorted(out)[:ROOTS_MAX]
+
+
+def _state_path():
+    return config.state_dir() / "webroots.json"
+
+
+def _web_uids() -> set[int]:
+    import pwd
+    out = set()
+    for name in WEB_USERS:
+        try:
+            out.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            continue
+    return out
+
+
+def signature(path: str) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        data = os.read(fd, READ_MAX)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return any(rx.search(data) for rx in SIGNATURES)
+
+
+def _walk(root: str, dirs: dict, budget: list) -> list[str]:
+    """Recorre `root` sin seguir enlaces. `dirs`: ruta → mtime (se actualiza). Solo se LISTA un directorio cuyo mtime
+    cambió (o nuevo); de los demás bastan sus subdirectorios ya conocidos: un lstat por directorio y barrido.
+    Devuelve los directorios que cambiaron."""
+    children: dict[str, list[str]] = {}
+    for d in dirs:
+        children.setdefault(os.path.dirname(d), []).append(d)
+    changed, seen, stack = [], set(), [root]
+    while stack and budget[0] > 0:
+        d = stack.pop()
+        budget[0] -= 1
+        try:
+            st = os.lstat(d)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        seen.add(d)
+        if dirs.get(d) == st.st_mtime_ns:
+            stack.extend(children.get(d, ()))
+            continue
+        dirs[d] = st.st_mtime_ns
+        changed.append(d)
+        try:
+            with os.scandir(d) as it:
+                stack.extend(e.path for e in it if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+    if not stack:  # recorrido completo: lo que no se vio ya no existe
+        for d in [d for d in dirs if d not in seen]:
+            dirs.pop(d, None)
+    return changed
+
+
+def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> list[dict]:
+    """Hallazgos de scripts nuevos escritos por el servidor web. El primer recorrido de cada raíz solo siembra."""
+    web_roots = roots() if web_roots is None else web_roots
+    uids = _web_uids() if uids is None else uids
+    state = config.read_json(_state_path(), {}) or {}
+    out: list[dict] = []
+    new_state: dict = {}
+    dirty = set(state) != set(web_roots)
+    for root in web_roots:
+        prev = state.get(root) or {}
+        seeded = bool(prev.get("dirs"))
+        dirs: dict = dict(prev.get("dirs") or {})
+        files: dict = dict(prev.get("files") or {})
+        budget = [DIRS_MAX]
+        changed = _walk(root, dirs, budget)
+        for d in changed:
+            try:
+                with os.scandir(d) as it:
+                    entries = [e for e in it if SCRIPT_EXT.search(e.name)]
+            except OSError:
+                continue
+            present = set()
+            for e in entries:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                present.add(e.path)
+                if e.path in files:
+                    continue
+                files[e.path] = st.st_uid
+                if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
+                    out.append(_finding(e.path, root))
+            # lo que se borró de este directorio sale del estado (si vuelve, es nuevo otra vez)
+            for gone in [f for f in files if os.path.dirname(f) == d and f not in present]:
+                files.pop(gone, None)
+        files = {f: u for f, u in files.items() if os.path.dirname(f) in dirs}
+        new_state[root] = {"dirs": dirs, "files": files, "truncated": budget[0] <= 0}
+        dirty = dirty or bool(changed) or len(dirs) != len(prev.get("dirs") or {})
+    if dirty:
+        config.write_json(_state_path(), new_state)
+    return out
+
+
+def _finding(path: str, root: str) -> dict:
+    sig = signature(path)
+    upload = bool(UPLOAD_DIRS.search(path[len(root):]))
+    sev = "crit" if sig else "high" if upload else "low"
+    why = (tr("it carries the signature of a webshell (code that runs what the request sends)") if sig else
+           tr("a script in an upload directory: code does not go there") if upload else
+           tr("written by the web server itself; a plugin installed from the panel does this too"))
+    return {"sev": sev, "kind": "webshell_file",
+            "detail": tr("the web server wrote a new script in {root}: {path}", root=root, path=path),
+            "why": why, "target": {"path": path, "root": root, "signature": sig},
+            "fp_key": f"webshell_file|{path}"}

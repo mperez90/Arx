@@ -2895,4 +2895,28 @@ ES = {
         'el proceso ya había terminado: nada que suspender',
     '{v}, already ended':
         '{v}, ya terminado',
+    'it carries the signature of a webshell (code that runs what the request sends)':
+        'lleva la firma de un webshell (código que ejecuta lo que manda la petición)',
+    'the web server wrote a new script in {root}: {path}':
+        'el servidor web escribió un script nuevo en {root}: {path}',
+    'a script in an upload directory: code does not go there':
+        'un script en un directorio de subidas: ahí no va código',
+    'written by the web server itself; a plugin installed from the panel does this too':
+        'lo escribió el propio servidor web; un plugin instalado desde el panel también lo hace',
+    'move the script to quarantine: the web can no longer run it (arx restore puts it back)':
+        'mover el script a la cuarentena: la web ya no puede ejecutarlo (arx restore lo devuelve)',
+    'moving a file is reversible and stops the webshell from being called at once':
+        'mover un fichero es reversible y deja de poder llamarse al webshell al momento',
+    'script moved to quarantine: {q} (arx restore puts it back)':
+        'script movido a la cuarentena: {q} (arx restore lo devuelve)',
+    'log and alert (new script from the web server)':
+        'registrar y avisar (script nuevo del servidor web)',
+    'installing a plugin from the panel looks the same: no signature and not in an upload directory':
+        'instalar un plugin desde el panel se ve igual: sin firma y fuera de un directorio de subidas',
+    'invalid path: nothing moved':
+        'ruta no válida: no se movió nada',
+    'could not move it to quarantine':
+        'no se pudo mover a la cuarentena',
+    'the file is no longer there':
+        'el fichero ya no está',
 }

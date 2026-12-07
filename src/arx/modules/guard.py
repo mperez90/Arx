@@ -35,7 +35,8 @@ from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
-                         recon, response, sandbox, selfprofile, sensors, service, sweepcache, telegram, vaccines)
+                         recon, response, sandbox, selfprofile, sensors, service, sweepcache, telegram, vaccines,
+                         webroots)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -750,6 +751,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: sensors.detect_miners(), [])    # W3: criptomineros
     findings += _quietly(lambda: _container_drift(sets), [])     # W2: ejecutar en un contenedor lo que no traía su imagen
     findings += _quietly(lambda: _container_exec(base, snap), [])  # W2: lo que sí traía, aprendido por imagen
+    findings += _quietly(lambda: webroots.scan(), [])            # W3: scripts nuevos del servidor web en su raíz
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
     findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
     # ¿sigue auditd con las reglas de Arx? Un reinicio de auditd las borra (piloto C: 11 h ciego sin avisar)
