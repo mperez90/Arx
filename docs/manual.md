@@ -745,8 +745,9 @@ sudo arx undo <id|ip|account>  # undo one (asks for your word)
 One place for every automatic action: temporary blocks, confinements, accounts Arx locked and files in
 quarantine. Undoing is loosening, so it always asks for your authorization word. It does not teach the
 baseline anything (that is `arx accept`): it leaves your decision on record, and if the same thing comes
-back, Arx watches it and tells you, reminding you that you undid it. The specific commands below still
-work.
+back, Arx watches it and tells you, reminding you that you undid it. An incident with several actions
+(a reverse shell: its channel blocked and its process suspended; a container: its network cut and its
+process stopped) is listed once and undone whole. The specific commands below still work.
 
 ### 7.5 `arx unblock`: lift a block early
 
@@ -779,6 +780,10 @@ sudo arx restore <id>          # put one back (asks for your word)
 
 Quarantined files are kept as evidence (0600, root only) in `/var/lib/arx/vault/`.
 
+Some entries are **evidence copies only**: a program that ran from memory, one that ran inside a
+container, a miner. Arx copied it without removing anything, so there is nothing to put back, and
+`restore` refuses. For a container, the path is the one inside the container, not on your host.
+
 ### 7.8 `arx explain`: the whole story of an incident
 
 ```bash
@@ -805,6 +810,10 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 |---|---|---|
 | A new program, port or service that can't prove where it came from | Confined it or blocked the port; it keeps running | Yours: `sudo arx accept <id>`. Not yours: stop and remove it |
 | A port that a Docker container publishes (medium) | Nothing: a deployment is not blocked | Expected deployment: nothing to do, or `arx accept <id>` |
+| A new container image started (info) | Learned what that image runs in its first 15 minutes | Nothing to do |
+| A container "ran a program that was not in its image" (high) | Kept a copy and suspended that process; the container keeps running | Treat the container as compromised: rebuild it from its image. Your image does this on purpose: `sudo arx accept <id>` |
+| The same, critical (from `/tmp`, or a known miner) | Froze the whole container, like `docker pause` (in Kubernetes: suspended the process and cut the container's network) | Rebuild it from its image; `sudo arx undo <id>` thaws it if you need it running first |
+| The same, started from outside with `docker exec` or `kubectl exec` (info) | Logged it: that is an administrator | Nothing to do, if it was you |
 | A listener that "listened and closed before the sweep" | Reported who opened it; with `--enforce`, blocks the port if it was not a packaged service | A bind shell hides like this: find out what opened it |
 | An update "cannot be trusted" (critical), or a package "was just updated" (medium) | Kept the service running without outbound network while it checks the update | Legitimate: wait for the check, or `sudo arx accept <id>`. Otherwise roll the package back |
 | A service "tried to reach … outside its usual behavior" | Cut that connection | New legitimate destination: `sudo arx accept <id>` |

@@ -744,8 +744,9 @@ sudo arx undo <id|ip|cuenta>   # deshacer una (pide tu palabra)
 Un solo sitio para toda acción automática: bloqueos temporales, confinamientos, cuentas que Arx bloqueó
 y ficheros en cuarentena. Deshacer es aflojar, así que siempre pide tu palabra de autorización. No le
 enseña nada a la línea base (eso es `arx accept`): deja anotada tu decisión, y si lo mismo vuelve, Arx
-lo vigila y te avisa recordándote que lo deshiciste. Los comandos específicos de abajo siguen
-funcionando.
+lo vigila y te avisa recordándote que lo deshiciste. Un incidente con varias acciones (una reverse
+shell: su canal bloqueado y su proceso suspendido; un contenedor: su red cortada y su proceso parado)
+sale una sola vez y se deshace entero. Los comandos específicos de abajo siguen funcionando.
 
 ### 7.5 `arx unblock`: levantar un bloqueo antes de tiempo
 
@@ -778,6 +779,10 @@ sudo arx restore <id>          # devolver uno a su sitio (pide tu palabra)
 
 Los ficheros en cuarentena se guardan como evidencia (0600, solo root) en `/var/lib/arx/vault/`.
 
+Algunas entradas son **solo copias de evidencia**: un programa que corría desde memoria, uno que corrió
+dentro de un contenedor, un minero. Arx lo copió sin quitar nada, así que no hay nada que devolver y
+`restore` se niega. En un contenedor, la ruta es la de dentro del contenedor, no la de tu host.
+
 ### 7.8 `arx explain`: toda la historia de un incidente
 
 ```bash
@@ -805,6 +810,10 @@ resumen:
 |---|---|---|
 | Un programa, puerto o servicio nuevo que no puede probar su procedencia | Lo confinó o bloqueó el puerto; sigue funcionando | Es tuyo: `sudo arx accept <id>`. No es tuyo: páralo y elimínalo |
 | Un puerto que publica un contenedor de Docker (medio) | Nada: un despliegue no se bloquea | Despliegue esperado: nada que hacer, o `arx accept <id>` |
+| Arrancó una imagen de contenedor nueva (info) | Aprendió lo que esa imagen ejecuta en sus primeros 15 minutos | Nada que hacer |
+| Un contenedor «ejecutó un programa que no venía en su imagen» (alto) | Guardó una copia y suspendió ese proceso; el contenedor sigue | Trata el contenedor como comprometido: reconstrúyelo desde su imagen. Si tu imagen lo hace a propósito: `sudo arx accept <id>` |
+| Lo mismo, crítico (desde `/tmp`, o un minero conocido) | Congeló el contenedor entero, como `docker pause` (en Kubernetes: suspendió el proceso y cortó la red del contenedor) | Reconstrúyelo desde su imagen; `sudo arx undo <id>` lo descongela si antes lo necesitas en marcha |
+| Lo mismo, lanzado desde fuera con `docker exec` o `kubectl exec` (info) | Lo registró: es un administrador | Nada que hacer, si fuiste tú |
 | Un oyente que «escuchó y cerró antes del barrido» | Informó de quién lo abrió; con `--enforce` bloquea el puerto si no era un servicio de un paquete | Así se esconde una bind shell: averigua qué lo abrió |
 | Una actualización «no es de fiar» (crítico), o un paquete «se acaba de actualizar» (medio) | Mantuvo el servicio en marcha sin red de salida mientras comprueba la actualización | Legítima: espera a la comprobación, o `sudo arx accept <id>`. Si no, vuelve a la versión anterior |
 | Un servicio «intentó llegar a … fuera de su comportamiento habitual» | Cortó esa conexión | Destino nuevo legítimo: `sudo arx accept <id>` |
