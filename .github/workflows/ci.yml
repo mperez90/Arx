@@ -36,6 +36,8 @@ jobs:
         run: bash lab/docker-lab.sh
       - name: Lab systemd (servicio, ufw, reinicio, chat)
         run: bash lab/systemd-lab.sh
+      - name: Lab contenedores (drift, base por imagen, congelar, Docker y Podman; Arx en el host)
+        run: sudo bash lab/containers-lab.sh
 
   build-package:
     needs: test

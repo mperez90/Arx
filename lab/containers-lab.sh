@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Lab de contenedores (W2, 0.1.0): Arx en el HOST que corre los contenedores (en CI, el runner: una VM con systemd,
+# Docker y Podman), no dentro de un contenedor. Lo que mide:
+#   · lo normal de los contenedores (servir, exec de un administrador, los programas de la imagen) no da alertas altas;
+#   · drift crítico (un binario soltado en /tmp con nombre de minero, lanzado DESDE la aplicación): contenedor Docker
+#     congelado entero, evidencia en cuarentena sin borrar nada, y `undo` lo descongela;
+#   · drift alto (soltado en /opt): solo ese proceso suspendido, el contenedor sigue;
+#   · docker exec de un administrador que ejecuta algo soltado: solo se registra;
+#   · lo mismo que el primero en Podman.
+# La «RCE» se simula con un bucle dentro del contenedor que ejecuta lo que aparece en un volumen: el binario soltado
+# lo lanza un proceso del contenedor, como lo haría un exploit contra la aplicación.
+#   sudo bash lab/containers-lab.sh
+set -uo pipefail
+cd "$(dirname "$0")/.."
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
+W=$(mktemp -d /var/tmp/arx-ctr-lab.XXXXXX)
+export PYTHONPATH="$PWD/src" ARX_STATE_DIR="$W/state" ARX_CONFIG_DIR="$W/cfg" ARX_LANG=en
+IMG=docker.io/library/debian:stable-slim
+WEB=docker.io/library/nginx:alpine
+PASS=0; FAIL=0
+pass() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
+fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
+check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
+step() { printf '\n▸ %s\n' "$1"; }
+wait_for() { local t=$1; shift; for _ in $(seq "$t"); do "$@" && return 0; sleep 1; done; return 1; }
+arx() { python3 -m arx.cli "$@"; }
+sweep() { arx guard --once "$@" > "$W/sweep.$((++SWEEPS)).txt" 2>&1; }
+SWEEPS=0
+HAVE_PODMAN=$(command -v podman >/dev/null && echo 1 || echo "")
+
+cleanup() {
+    for d in /sys/fs/cgroup/system.slice/docker-*.scope /sys/fs/cgroup/machine.slice/libpod-*.scope; do
+        [ -w "$d/cgroup.freeze" ] && echo 0 > "$d/cgroup.freeze"
+    done
+    docker rm -f arxlab-web arxlab-app >/dev/null 2>&1
+    [ -n "$HAVE_PODMAN" ] && podman rm -f arxlab-papp >/dev/null 2>&1
+    pkill -CONT -f '/(tmp/xmrig|opt/tool|opt/adm)' 2>/dev/null
+    nft delete table inet arx 2>/dev/null
+    rm -rf "$W"
+}
+trap cleanup EXIT
+
+# El «exploit»: el contenedor ejecuta lo que se deja en /trig/run.sh (desde un proceso suyo, no un docker exec).
+LOOP='while true; do if [ -f /trig/run.sh ]; then mv /trig/run.sh /trig/running.sh; sh /trig/running.sh & fi; date >/dev/null; sleep 1; done'
+rce() { printf '%s\n' "$2" > "$1/run.sh"; }
+hostpid() { pgrep -f "^$1" | head -1; }
+state_of() { ps -o stat= -p "$1" 2>/dev/null | tr -d ' '; }
+cg_of() { python3 -c "import sys; from arx.modules import containers; b = containers.of_process(int(sys.argv[1])); print(b['cgroup'] if b else '')" "$1"; }
+frozen() { grep -qx '1' "/sys/fs/cgroup/$1/cgroup.freeze" 2>/dev/null; }
+incident() {  # incident KIND SEV TEXT → ¿hay un incidente así?
+    python3 - "$ARX_STATE_DIR/incidents.jsonl" "$@" <<'EOF'
+import json, sys
+path, kind, sev, text = sys.argv[1:5]
+for line in open(path, errors="replace"):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get("kind") == kind and e.get("sev") == sev and text in json.dumps(e):
+        sys.exit(0)
+sys.exit(1)
+EOF
+}
+high_alerts() {  # altas o críticas fuera de los contenedores del lab (cada una es un falso positivo)
+    python3 - "$ARX_STATE_DIR/incidents.jsonl" <<'EOF'
+import json, sys
+n = 0
+for line in open(sys.argv[1], errors="replace"):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get("sev") in ("high", "crit") and e.get("kind") != "container_drift":
+        n += 1
+        print("    FP:", e.get("kind"), str(e.get("detail"))[:160])
+sys.exit(1 if n else 0)
+EOF
+}
+
+step "preparación: contenedores corriendo, aprender y sellar"
+mkdir -p "$W/trig" "$W/ptrig"
+docker pull -q "$IMG" >/dev/null && docker pull -q "$WEB" >/dev/null
+docker run -d --name arxlab-web -p 18080:80 "$WEB" >/dev/null
+docker run -d --name arxlab-app -v "$W/trig:/trig" "$IMG" sh -c "$LOOP" >/dev/null
+if [ -n "$HAVE_PODMAN" ]; then
+    podman run -d --name arxlab-papp -v "$W/ptrig:/trig" "$IMG" sh -c "$LOOP" >/dev/null || HAVE_PODMAN=""
+fi
+for _ in 1 2 3; do
+    curl -s -o /dev/null http://127.0.0.1:18080/
+    docker exec arxlab-web nginx -t >/dev/null 2>&1
+    arx learn >/dev/null
+    sleep 3
+done
+arx learn --seal > "$W/seal.txt" 2>&1
+check "base sellada" grep -qi seal "$W/seal.txt"
+check "la base aprendió los programas de las imágenes (no como del host)" \
+    python3 -c "import json,os,sys; b=json.load(open(os.environ['ARX_STATE_DIR']+'/baseline.json')); \
+s=b['sets']; sys.exit(0 if any(i.endswith('|/usr/sbin/nginx') for i in s.get('container_exec',{})) \
+and '/usr/sbin/nginx' not in s.get('executables',{}) else 1)"
+
+step "lo normal de los contenedores no da alertas altas"
+curl -s -o /dev/null http://127.0.0.1:18080/
+docker exec arxlab-app ls / >/dev/null
+docker exec arxlab-web nginx -t >/dev/null 2>&1
+sweep; sweep
+check "0 alertas altas o críticas" high_alerts
+
+step "drift crítico en Docker: el contenedor entero congelado, evidencia sin borrar, undo lo descongela"
+rce "$W/trig" 'cp /bin/sleep /tmp/xmrig && exec /tmp/xmrig 600'
+wait_for 15 hostpid /tmp/xmrig >/dev/null
+P=$(hostpid /tmp/xmrig)
+CG=$(cg_of "${P:-0}")
+sweep --enforce
+check "hallazgo crítico de drift" incident container_drift crit /tmp/xmrig
+check "contenedor congelado ($CG)" frozen "$CG"
+check "el de al lado sigue sirviendo" curl -s -o /dev/null --max-time 5 http://127.0.0.1:18080/
+check "el binario sigue en el contenedor (nada se borra)" test -f "$(docker inspect -f '{{.GraphDriver.Data.UpperDir}}' arxlab-app)/tmp/xmrig"
+check "copia como evidencia (que undo/restore nunca devuelven al host)" python3 -c "import sys; from arx.modules import response; \
+sys.exit(0 if any(q['origin'] == '/tmp/xmrig' and q['copy'] for q in response.list_quarantine()) else 1)"
+UNDO=$(python3 -c "from arx.modules import response; print(next((i['id'] for i in response.undoable() if 'xmrig' in str(i.get('detail'))), ''))")
+python3 -c "import sys; from arx.modules import response; ok, m = response.undo(sys.argv[1]); print(m); sys.exit(0 if ok else 1)" "$UNDO" > "$W/undo.txt" 2>&1
+check "undo lo descongela" bash -c "! grep -qx 1 /sys/fs/cgroup/$CG/cgroup.freeze"
+docker restart -t 1 arxlab-app >/dev/null
+
+step "drift alto (soltado en /opt): solo ese proceso, el contenedor sigue"
+rce "$W/trig" 'cp /bin/sleep /opt/tool && exec /opt/tool 600'
+wait_for 15 hostpid /opt/tool >/dev/null
+P=$(hostpid /opt/tool)
+CG=$(cg_of "${P:-0}")
+sweep --enforce
+check "hallazgo alto de drift" incident container_drift high /opt/tool
+check "proceso suspendido" bash -c "[ \"\$(ps -o stat= -p $P | tr -d ' ' | cut -c1)\" = T ]"
+check "contenedor NO congelado" bash -c "! grep -qx 1 /sys/fs/cgroup/$CG/cgroup.freeze"
+
+step "docker exec de un administrador que ejecuta algo soltado: solo se registra"
+docker exec -d arxlab-app sh -c 'cp /bin/sleep /opt/adm && exec /opt/adm 600'
+wait_for 15 hostpid /opt/adm >/dev/null
+P=$(hostpid /opt/adm)
+sweep --enforce
+check "registrado como info" incident container_drift info /opt/adm
+check "no suspendido" bash -c "[ \"\$(ps -o stat= -p $P | tr -d ' ' | cut -c1)\" != T ]"
+
+if [ -n "$HAVE_PODMAN" ]; then
+    step "Podman: drift crítico, contenedor congelado"
+    rce "$W/ptrig" 'cp /bin/sleep /tmp/xmrig2 && exec /tmp/xmrig2 600'
+    wait_for 15 hostpid /tmp/xmrig2 >/dev/null
+    P=$(hostpid /tmp/xmrig2)
+    CG=$(cg_of "${P:-0}")
+    sweep --enforce
+    check "hallazgo crítico de drift en Podman" incident container_drift crit /tmp/xmrig2
+    check "contenedor Podman congelado ($CG)" frozen "$CG"
+else
+    echo "  · sin Podman en este host: se omite"
+fi
+
+step "al final, sigue sin haber falsos positivos fuera de lo plantado"
+check "0 alertas altas o críticas ajenas" high_alerts
+
+printf '\n%s pasan · %s fallan\n' "$PASS" "$FAIL"
+if [ "$FAIL" -gt 0 ]; then
+    echo "── últimas salidas de guard ──"; tail -n 40 "$W"/sweep.*.txt | cut -c1-220
+    echo "── incidentes ──"; tail -n 20 "$ARX_STATE_DIR/incidents.jsonl" | cut -c1-300
+fi
+[ "$FAIL" -eq 0 ]
