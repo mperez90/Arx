@@ -62,7 +62,7 @@ CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
-               "fileless_exec": "proc", "ptrace_attach": "proc",
+               "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
@@ -102,6 +102,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "auth_bruteforce": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
                         tr("stops the brute force without touching the attacked account (that is "
                            "Tier 2)")),
+    "cryptominer": (1, tr("suspend the miner and keep a copy of its program as evidence (auto-expires)"), True,
+                    tr("suspending stops the mining at once and is reversible; the copy keeps the evidence")),
     "ptrace_attach": (1, tr("suspend the process that attached (auto-expires)"), True,
                       tr("suspending is reversible and stops the memory reading at once")),
     "fileless_exec": (1, tr("suspend the process and keep a copy of what it runs as evidence (auto-expires)"), True,
@@ -3315,7 +3317,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return _throttle(str(target.get("cgroup") or ""), finding)
     if kind == "unexpected_exec":
         return _contain_process(target, finding)
-    if kind == "fileless_exec":
+    if kind in ("fileless_exec", "cryptominer"):  # copia de /proc/<pid>/exe (sin borrar nada) y suspensión
         return _contain_fileless(target, finding)
     if kind == "ptrace_attach":
         if finding.get("sev") in ("info", "low"):

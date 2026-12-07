@@ -685,6 +685,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
     findings += _quietly(lambda: sensors.detect_fileless(), [])  # W3: memfd y ejecutables borrados
+    findings += _quietly(lambda: sensors.detect_miners(), [])    # W3: criptomineros
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
     findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
     # ¿sigue auditd con las reglas de Arx? Un reinicio de auditd las borra (piloto C: 11 h ciego sin avisar)

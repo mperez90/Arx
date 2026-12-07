@@ -2370,6 +2370,20 @@ ES = {
         'suspender es reversible y corta la lectura de memoria al momento',
     'debugging in a login session: logged only':
         'depuración en una sesión de login: solo se registra',
+    'its command line points to a mining pool':
+        'su línea de órdenes apunta a un pool de minería',
+    'it is a known miner':
+        'es un minero conocido',
+    'sustained CPU from a program that is not from any package':
+        'CPU sostenida de un programa que no es de ningún paquete',
+    'probable cryptominer: {exe} (pid {v}, {cpu} % of a core): {why}':
+        'probable criptominero: {exe} (pid {v}, {cpu} % de un núcleo): {why}',
+    'mining on a server that is not yours burns its CPU and is the first thing intruders install':
+        'minar en un servidor ajeno quema su CPU y es lo primero que instalan los intrusos',
+    'suspend the miner and keep a copy of its program as evidence (auto-expires)':
+        'suspender el minero y guardar una copia de su programa como evidencia (caduca solo)',
+    'suspending stops the mining at once and is reversible; the copy keeps the evidence':
+        'suspender corta la minería al momento y es reversible; la copia conserva la evidencia',
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":

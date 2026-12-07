@@ -1,0 +1,100 @@
+"""v0.1.0 · W3 · criptomineros: lo primero que instala quien entra en un servidor expuesto.
+
+Señales: la línea de órdenes de un minero o el nombre de uno conocido (crit, en el mismo barrido en que aparece), o
+CPU sostenida ≥ 75 % de un núcleo durante 3 barridos de un programa que no es de ningún paquete (high). En un
+contenedor solo cuentan las marcas inequívocas. Nunca el propio Arx. La respuesta copia el programa como evidencia (sin
+borrar nada) y lo suspende.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import execwatch, response, sensors  # noqa: E402
+
+HZ = 100
+
+
+class Miners(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        sensors._cpu_seen.clear()
+        sensors._verified_cache.clear()
+        self.verified, self.cg, self.own = set(), {}, set()
+        for target, name, value in ((sensors, "_verified_exe", lambda exe, now: exe in self.verified),
+                                    (sensors, "_proc_cgroup", lambda pid: self.cg.get(pid, "")),
+                                    (response, "_is_own_process", lambda pid: pid in self.own),
+                                    (execwatch, "_stat", lambda pid: None),
+                                    (sensors.os, "sysconf", lambda name: HZ)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def proc(self, pid, exe, cmd, ticks, start=500):
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        fields = ["S", "1"] + ["0"] * 48
+        fields[11], fields[12], fields[19] = str(ticks), "0", str(start)
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{pid} (x) " + " ".join(fields))
+        with open(os.path.join(d, "cmdline"), "wb") as f:
+            f.write(cmd.replace(" ", "\0").encode())
+        link = os.path.join(d, "exe")
+        if not os.path.lexists(link):
+            os.symlink(exe, link)
+
+    def sweep(self, t):
+        return sensors.detect_miners(now=t, proc_root=self.root)
+
+    def test_a_pool_on_the_command_line_is_critical_at_first_sight(self):
+        self.proc(100, "/tmp/.x/systemd-helper", "/tmp/.x/systemd-helper -o stratum+tcp://pool.example:3333 -u w", 0)
+        ev = self.sweep(0)
+        self.assertEqual((ev[0]["kind"], ev[0]["sev"]), ("cryptominer", "crit"))
+        self.assertEqual(ev[0]["target"]["pids"], [100])
+
+    def test_a_known_miner_name_is_critical(self):
+        self.proc(101, "/tmp/kdevtmpfsi", "/tmp/kdevtmpfsi", 0)
+        self.assertEqual(self.sweep(0)[0]["sev"], "crit")
+
+    def test_sustained_cpu_from_an_unpackaged_program_is_high(self):
+        for i in range(5):  # 90 % de un núcleo, un barrido cada 30 s
+            self.proc(102, "/opt/app/worker", "/opt/app/worker", int(i * 30 * HZ * 0.9))
+            ev = self.sweep(i * 30.0)
+        self.assertEqual((ev[0]["sev"], ev[0]["target"]["exe"]), ("high", "/opt/app/worker"))
+
+    def test_a_packaged_program_or_a_container_at_full_cpu_is_normal(self):
+        self.verified.add("/usr/bin/ffmpeg")
+        self.cg[104] = "system.slice/docker-" + "b" * 64 + ".scope"
+        for i in range(5):
+            self.proc(103, "/usr/bin/ffmpeg", "/usr/bin/ffmpeg -i a.mp4 b.webm", int(i * 30 * HZ))
+            self.proc(104, "/usr/local/bin/encoder", "/usr/local/bin/encoder", int(i * 30 * HZ))
+            ev = self.sweep(i * 30.0)
+        self.assertEqual(ev, [])
+
+    def test_a_short_burst_is_not_a_miner(self):
+        for i, frac in enumerate((0, 0.9, 0.9, 0.1, 0.9)):
+            prev = sensors._cpu_seen.get((105, 500), {}).get("ticks", 0)
+            self.proc(105, "/opt/app/job", "/opt/app/job", prev + int(30 * HZ * frac))
+            ev = self.sweep(i * 30.0)
+        self.assertEqual(ev, [])
+
+    def test_never_arx_itself(self):
+        self.own.add(106)
+        self.proc(106, "/usr/bin/python3.12", "python3 -m arx --donate-level 1", 0)
+        self.assertEqual(self.sweep(0), [])
+
+    def test_the_response_suspends_and_keeps_a_copy_without_deleting(self):
+        plan = response.classify({"kind": "cryptominer", "sev": "crit"})
+        self.assertEqual((plan["tier"], plan["reversible"]), (1, True))
+        self.assertEqual(response.brake_class({"kind": "cryptominer"}), "proc")
+
+
+if __name__ == "__main__":
+    unittest.main()

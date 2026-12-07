@@ -1550,6 +1550,106 @@ def detect_fileless(proc_root: str = "/proc") -> list[dict]:
     return events
 
 
+# ── criptomineros (W3, 0.1.0) ────────────────────────────────────────────────
+# Lo primero que instala quien entra en un servidor expuesto. Tres señales, de más a menos segura:
+#   · la línea de órdenes de un minero (pool stratum, --donate-level, nombres de pools conocidos) → crit al verlo;
+#   · el nombre de un minero o de un malware minero conocido (xmrig, kinsing, kdevtmpfsi…) → crit;
+#   · CPU sostenida (≥ MINER_CPU de un núcleo en MINER_SWEEPS barridos seguidos) de un programa que no es de ningún
+#     paquete → high. En un contenedor solo cuentan las dos primeras: allí la CPU alta es normal y el paquete del
+#     host no dice nada (W2 traerá la base por imagen).
+_MINER_ARGS = re.compile(r"stratum\+(?:tcp|ssl|tls)://|--donate-level|--randomx|--cpu-max-threads-hint|"
+                         r"\b(?:xmrig|cryptonight|nicehash|minexmr|supportxmr|moneroocean|c3pool|hashvault|nanopool|"
+                         r"2miners|f2pool|herominers)\b", re.I)
+_MINER_NAMES = re.compile(r"^(?:xmrig.*|xmr-stak.*|cpuminer.*|minerd|ccminer|t-rex|nbminer|lolminer|phoenixminer|"
+                          r"kdevtmpfsi|kinsing|dbused)$", re.I)
+MINER_CPU = 0.75
+MINER_SWEEPS = 3
+_cpu_seen: dict[tuple, dict] = {}       # (pid, arranque) → {ticks, at, streak, marked}
+_verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo)
+
+
+def _verified_exe(exe: str, now: float) -> bool:
+    hit = _verified_cache.get(exe)
+    if hit and now - hit[1] < 3600:
+        return hit[0]
+    from arx.modules import provenance
+    try:
+        ok = bool(provenance.verify_file(exe).get("verified"))
+    except Exception:
+        ok = False
+    _verified_cache[exe] = (ok, now)
+    return ok
+
+
+def detect_miners(now: float | None = None, proc_root: str = "/proc") -> list[dict]:
+    from arx.modules import response
+    now = time.monotonic() if now is None else now
+    try:
+        hz = os.sysconf("SC_CLK_TCK") or 100
+        entries = os.listdir(proc_root)
+    except (OSError, ValueError):
+        return []
+    alive, hits = set(), {}
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                rest = fh.read().rsplit(")", 1)[1].split()
+            ticks, start = int(rest[11]) + int(rest[12]), int(rest[19])
+        except (OSError, ValueError, IndexError):
+            continue
+        pid = int(name)
+        key = (pid, start)
+        alive.add(key)
+        seen = _cpu_seen.get(key)
+        if seen is None:  # primera vez: el nombre y la línea de órdenes, una sola vez en la vida del proceso
+            seen = _cpu_seen[key] = {"ticks": ticks, "at": now, "streak": 0, "marked": None}
+            try:
+                exe = os.readlink(f"{proc_root}/{name}/exe").removesuffix(" (deleted)")
+                with open(f"{proc_root}/{name}/cmdline", "rb") as fh:
+                    cmd = fh.read(4096).replace(b"\0", b" ").decode("utf-8", "replace")
+            except OSError:
+                continue
+            seen["exe"] = exe
+            if _MINER_ARGS.search(cmd):
+                seen["marked"] = tr("its command line points to a mining pool")
+            elif _MINER_NAMES.match(os.path.basename(exe)):
+                seen["marked"] = tr("it is a known miner")
+            if seen["marked"] and not response._is_own_process(pid):  # lo inequívoco, en el mismo barrido
+                hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": 0.0})["pids"].append(pid)
+            continue
+        dt = now - seen["at"]
+        rate = (ticks - seen["ticks"]) / hz / dt if dt > 0 else 0.0
+        seen.update(ticks=ticks, at=now, streak=seen["streak"] + 1 if rate >= MINER_CPU else 0, rate=rate)
+        exe = seen.get("exe") or ""
+        if not exe or response._is_own_process(pid):
+            continue
+        if seen["marked"]:
+            hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
+        elif seen["streak"] >= MINER_SWEEPS and not re.search(
+                r"(?:docker|libpod|cri-containerd|crio|nerdctl)-[0-9a-f]{12,}|/kubepods", _proc_cgroup(pid)) \
+                and not _verified_exe(exe, now):
+            hits.setdefault(exe, {"pids": [], "sev": "high", "why": tr("sustained CPU from a program that is not "
+                                                                       "from any package"),
+                                  "rate": rate})["pids"].append(pid)
+    for key in set(_cpu_seen) - alive:
+        _cpu_seen.pop(key, None)
+    from arx.modules import execwatch
+    out = []
+    for exe, h in sorted(hits.items()):
+        pids = sorted(h["pids"])
+        births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
+        out.append({
+            "sev": h["sev"], "kind": "cryptominer",
+            "detail": tr("probable cryptominer: {exe} (pid {v}, {cpu} % of a core): {why}", exe=exe,
+                         v=", ".join(map(str, pids)), cpu=round(100 * h["rate"]), why=h["why"]),
+            "why": tr("mining on a server that is not yours burns its CPU and is the first thing intruders install"),
+            "target": {"exe": exe, "pids": pids, **({"births": births} if births else {})},
+            "fp_key": f"cryptominer|{exe}"})
+    return out
+
+
 def _stdio_shells(rows: list[dict], scan: dict) -> dict[tuple, dict]:
     """W3: shells remotas por COMPORTAMIENTO, no por nombre. (exe, ip, puerto) → {pids, rule}:
     · «stdio»: dos o más de fd 0/1/2 son el mismo socket saliente (bash -i >& /dev/tcp, os.dup2 en Python, open(STDIN,
