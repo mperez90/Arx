@@ -284,10 +284,36 @@ def mark_integrity_pending(groups: list[str]) -> None:
             save(b)
 
 
+def _without_own_intact(paths: list[str]) -> list[str]:
+    """B81: las piezas propias de Arx (p. ej. el temporizador de `learn --auto`, escrito DESPUÉS de la primera
+    muestra) no cuentan en la huella mientras sigan exactamente como Arx las escribió. Una pieza propia alterada sí
+    cuenta: así se ve el cambio aunque el guardián (y su self_check) aún no corra durante el aprendizaje."""
+    from arx.modules import integrity
+    own = integrity.own_artifacts()
+    if not own:
+        return paths
+    keep = []
+    for p in paths:
+        expected = own.get(p)
+        if expected is not None:
+            try:
+                with open(p, "rb") as f:
+                    if hashlib.sha256(f.read()).hexdigest() == expected:
+                        continue
+            except OSError:
+                pass
+        keep.append(p)
+    return keep
+
+
 def integrity_fingerprint(include_suid: bool = True) -> dict:
     fp: dict = {}
     singles = {"authorized_keys_root", "sudoers", "passwd", "ld_preload"}
     for key, paths in integrity_paths().items():
+        if key not in singles:
+            paths = _without_own_intact(paths)
+            if not paths:
+                continue
         if key in singles:
             data = recon._read(paths[0])
             if data is not None:
@@ -722,6 +748,11 @@ def summary(baseline: dict) -> None:
     elif not m.get("sealed"):
         print(tr("  maturity       {pct} %{tail}", pct=mt['pct'],
                  tail="" if mt["mature"] else tr("  (missing: {missing})", missing="; ".join(mt['missing']))))
+        if auto_state():
+            from arx.modules import service
+            if service.auto_timer_scheduled() is False:  # B80: sin próxima muestra la base nunca madura
+                print(tr("  ⚠ auto-learn   the hourly timer has no next run: no more samples will be taken. "
+                         "Fix:  sudo systemctl restart arx-learn.timer"))
     for key, d in baseline.get("sets", {}).items():
         print(tr("  {key:<14} {n} known", key=key, n=len(d)))
     for key, g in baseline.get("gauges", {}).items():

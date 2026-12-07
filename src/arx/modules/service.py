@@ -192,8 +192,12 @@ def _auto_texts() -> tuple[str, str]:
     exe = _default_exec()
     svc = (f"[Unit]\nDescription=Arx - take a learning sample (auto-learn)\n\n"
            f"[Service]\nType=oneshot\nExecStart={exe} learn --auto-tick\n")
-    tmr = ("[Unit]\nDescription=Arx - hourly auto-learn sample (random offset per host)\n\n"
-           "[Timer]\nOnBootSec=10min\nOnUnitActiveSec=1h\nRandomizedDelaySec=20min\nPersistent=true\n\n"
+    # B80: por reloj, no por la última activación. Con OnBootSec + OnUnitActiveSec, un `learn --cancel` seguido de
+    # `learn --auto` en el mismo arranque dejaba el temporizador sin próxima ejecución: el arranque ya había vencido y
+    # el servicio, recién reescrito, no tenía activación de la que contar la hora. FixedRandomDelay mantiene un
+    # desfase estable por host (systemd ≥ 247; uno anterior ignora la clave y sigue siendo horario).
+    tmr = ("[Unit]\nDescription=Arx - hourly auto-learn sample (fixed random offset per host)\n\n"
+           "[Timer]\nOnCalendar=hourly\nRandomizedDelaySec=20min\nFixedRandomDelay=yes\nPersistent=true\n\n"
            "[Install]\nWantedBy=timers.target\n")
     return svc, tmr
 
@@ -224,6 +228,48 @@ def install_auto_timer() -> bool:
     _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=True)  # pieza propia: no se acusa a sí misma (B73)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     return subprocess.run(["systemctl", "enable", "--now", "arx-learn.timer"], check=False).returncode == 0
+
+
+def auto_timer_scheduled() -> bool | None:
+    """¿Tiene el temporizador de `learn --auto` una próxima ejecución? None si no se puede saber (sin systemd)."""
+    if not _systemd_available():
+        return None
+    try:
+        out = subprocess.run(["systemctl", "show", "arx-learn.timer", "-p", "ActiveState",
+                              "-p", "NextElapseUSecRealtime", "-p", "NextElapseUSecMonotonic"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if props.get("ActiveState") != "active":
+        return False
+    real = props.get("NextElapseUSecRealtime", "").strip()
+    mono = props.get("NextElapseUSecMonotonic", "").strip()
+    return bool(real and real != "n/a") or mono not in ("", "0", "infinity")
+
+
+def _refresh_auto_timer() -> bool:
+    """B80 en instalaciones que ya estaban aprendiendo: reescribe arx-learn.timer si sigue EXACTAMENTE como Arx lo
+    escribió (manifiesto de piezas propias). Uno que alguien tocó no se toca, y se dice."""
+    from arx.modules import integrity
+    current = _sha(AUTO_TIMER_PATH)
+    if current is None:
+        return False
+    _svc, tmr = _auto_texts()
+    if current == hashlib.sha256(tmr.encode()).hexdigest():
+        return False
+    if integrity.own_artifacts().get(AUTO_TIMER_PATH) != current:
+        print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)",
+                 path=AUTO_TIMER_PATH))
+        return False
+    Path(AUTO_TIMER_PATH).write_text(tmr)
+    _seal_extra([AUTO_TIMER_PATH], add=True)
+    try:
+        subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
+        subprocess.run(["systemctl", "restart", "arx-learn.timer"], check=False, timeout=20)
+    except subprocess.TimeoutExpired:
+        pass
+    return True
 
 
 def remove_auto_timer() -> None:
@@ -367,6 +413,7 @@ def refresh_maintenance() -> int:
     """Una actualización instala el slice sin rearrancar ni resellar units que no escribió."""
     if not (_systemd_available() and _is_root()):
         return 1
+    _refresh_auto_timer()  # B80: también si el servicio aún espera al sellado
     if not os.path.exists(UNIT_PATH):
         return 0
     Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())

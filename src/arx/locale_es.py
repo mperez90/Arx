@@ -2225,6 +2225,10 @@ ES = {
         'ejecuta `arx learn` de vez en cuando.',
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
+    "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":
+        "  ⚠ {path} no está como lo escribió Arx: no se actualiza (ejecuta  arx learn --auto  para reescribirlo)",
+    "  ⚠ auto-learn   the hourly timer has no next run: no more samples will be taken. Fix:  sudo systemctl restart arx-learn.timer":
+        "  ⚠ aprendizaje  el temporizador horario no tiene próxima ejecución: no se tomarán más muestras. Arréglalo:  sudo systemctl restart arx-learn.timer",
     'Arx: auto-learn finished — the baseline is mature and sealed. Guarding now.':
         'Arx: aprendizaje automático terminado — la base está madura y sellada. Ya vigila.',
     'learn by itself: a sample every hour, seal when mature (M3)':
