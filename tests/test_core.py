@@ -1863,8 +1863,9 @@ class RevShellActuatorTests(unittest.TestCase):
         self.assertFalse(any("c2_out" in c for c in self._flat()))
 
     def test_critical_owner_is_never_suspended(self):
-        """Un exe crítico (p. ej. python3) no se suspende: se baja a observar."""
-        o = self.r.handle(self._rev(exe="/usr/bin/python3"), enforce=True, cfg={})
+        """Un demonio crítico (p. ej. sshd) no se suspende: se baja a observar. (0.1.0: «python3» ya no protege por su
+        nombre; al propio Arx se le reconoce por pid y cgroup, en test_010_revshell.)"""
+        o = self.r.handle(self._rev(exe="/usr/sbin/sshd"), enforce=True, cfg={})
         self.assertEqual(o["tier"], 0)
         self.assertEqual(self.kills, [])
 

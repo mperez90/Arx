@@ -144,10 +144,10 @@ def net_brute(ip):
 C2_PORT = 4444
 
 
-def _c2_conns(ip):
+def _c2_conns(ip, port=C2_PORT):
     from arx.modules import recon
     return [c for c in recon.connection_owners()
-            if c.get("remote_ip") == ip and c.get("remote_port") == C2_PORT
+            if c.get("remote_ip") == ip and c.get("remote_port") == port
             and c.get("state") == "ESTABLISHED"]
 
 
@@ -194,6 +194,36 @@ def net_revsh(ip):
            f"orden previa ejecutada={executed} · detectado={detected} · "
            f"canal bloqueado={blocked} · dueño suspendido={suspended} · "
            f"otro bash intacto={bystander_ok}")
+    return 0 if all(score) else 1
+
+
+def net_revsh_py(ip, port=4445):
+    """L6b (W3, 0.1.0): `python3 -c '… os.dup2(s.fileno(), 0/1/2); pty.spawn("/bin/sh")'` lanzado por docker-lab.sh.
+
+    Python no está en la lista de shells por nombre: pasa solo si Arx la reconoce por su comportamiento (su entrada y
+    salida son el socket saliente), corta el canal y suspende al dueño, y no a otro python del host."""
+    owner = None
+    for _ in range(40):
+        owner = next((c["pid"] for c in _c2_conns(ip, port) if c.get("pid")), None)
+        if owner:
+            break
+        time.sleep(0.25)
+    if not owner:
+        report(6, False, "la reverse shell en Python no llegó a establecer el canal C2")
+        return 1
+    executed = _wait_file("/tmp/c2py-antes", 5)
+    bystander = subprocess.Popen(["python3", "-c", "import time\nwhile True: time.sleep(1)"])
+    time.sleep(0.5)
+    sweep()
+    detected = any("input and output on an outbound connection" in i.get("detail", "") and ip in i.get("detail", "")
+                   for i in incidents())
+    blocked = f"{ip} . {port}" in _nft_set("c2_out4")
+    suspended = _proc_state(owner).startswith("T")
+    bystander_ok = not _proc_state(bystander.pid).startswith("T")
+    bystander.kill()
+    report(6, executed and detected and blocked and suspended and bystander_ok,
+           f"python: orden previa ejecutada={executed} · detectada por comportamiento={detected} · "
+           f"canal bloqueado={blocked} · dueño suspendido={suspended} · otro python intacto={bystander_ok}")
     return 0 if all(score) else 1
 
 
@@ -740,6 +770,8 @@ def main():
         return net_revsh(sys.argv[2])
     if mode == "net-revsh-verify":
         return net_revsh_verify(sys.argv[2])
+    if mode == "net-revsh-py":
+        return net_revsh_py(sys.argv[2])
     if mode == "net-tarpit":
         return net_tarpit(sys.argv[2])
     if mode == "sandbox":

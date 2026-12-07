@@ -2324,6 +2324,24 @@ ES = {
         'lista o deshace lo que Arx hizo por su cuenta (bloqueos, confinamientos, cuentas, cuarentena)',
     'id, IP or account (see arx undo)':
         'id, IP o cuenta (mira arx undo)',
+    'inside a container':
+        'dentro de un contenedor',
+    'launched by {name}':
+        'lanzado por {name}',
+    'in service {unit}':
+        'en el servicio {unit}',
+    'in an interactive session':
+        'en una sesión interactiva',
+    'origin unknown':
+        'origen desconocido',
+    'process with its input and output on an outbound connection: {exe} → {ip}:{port} (pid {v}; {where})':
+        'proceso con su entrada y salida en una conexión saliente: {exe} → {ip}:{port} (pid {v}; {where})',
+    'terminal relay over an outbound connection: {exe} → {ip}:{port} (pid {v}; {where})':
+        'relé de terminal sobre una conexión saliente: {exe} → {ip}:{port} (pid {v}; {where})',
+    'a program whose input and output are a connection to the outside is a remote shell, whatever its name (python, perl, php, node…): legitimate programs do not do this':
+        'un programa cuya entrada y salida son una conexión hacia fuera es una shell remota, se llame como se llame (python, perl, php, node…): los programas legítimos no hacen esto',
+    'Arx itself: observed only':
+        'el propio Arx: solo se observa',
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":

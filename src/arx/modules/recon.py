@@ -444,6 +444,18 @@ def collect_connections() -> list[dict]:
     return conns
 
 
+# W3 (0.1.0): lo que el mismo recorrido de /proc sabe además del dueño de cada socket. Lo usa el detector de reverse
+# shells que no depende del nombre del programa: fd 0/1/2 sobre un socket, o un pseudo-terminal maestro con un
+# descendiente en /dev/pts (pty.spawn, socat …pty).
+_LAST_SCAN: dict = {"stdio": {}, "ptmx": set(), "pts": set()}
+
+
+def last_socket_scan() -> dict:
+    """{"stdio": {pid: {fd: inode}}, "ptmx": {pids con /dev/ptmx}, "pts": {pids con stdio en /dev/pts}} del último
+    `_socket_inode_owners()`."""
+    return _LAST_SCAN
+
+
 def _socket_inode_owners() -> dict[str, list[tuple[int, str]]]:
     """inode de socket → [(pid, ruta real del ejecutable)] recorriendo /proc/<pid>/fd.
 
@@ -453,6 +465,9 @@ def _socket_inode_owners() -> dict[str, list[tuple[int, str]]]:
     Un socket puede tener varios dueños: un hijo que lo hereda sigue usando el canal.
     """
     owners: dict[str, list[tuple[int, str]]] = {}
+    stdio: dict[int, dict[int, str]] = {}
+    ptmx: set[int] = set()
+    pts: set[int] = set()
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -474,8 +489,15 @@ def _socket_inode_owners() -> dict[str, list[tuple[int, str]]]:
                 continue
             if link.startswith("socket:["):
                 inodes.add(link[8:-1])  # 'socket:[12345]' → '12345'
+                if fd in ("0", "1", "2"):
+                    stdio.setdefault(pid, {})[int(fd)] = link[8:-1]
+            elif link == "/dev/ptmx":
+                ptmx.add(pid)
+            elif fd in ("0", "1", "2") and link.startswith("/dev/pts/"):
+                pts.add(pid)
         for inode in inodes:
             owners.setdefault(inode, []).append((pid, exe))
+    _LAST_SCAN.update({"stdio": stdio, "ptmx": ptmx, "pts": pts})
     return owners
 
 

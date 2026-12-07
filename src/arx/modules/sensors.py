@@ -1375,10 +1375,93 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
 # (Falco/eBPF) en F8 — aquí se prefiere no dar falsos positivos (límite honesto).
 SHELL_EXES = {"bash", "sh", "dash", "zsh", "ash", "busybox",
               "nc", "ncat", "netcat", "socat"}
+# W3 (0.1.0): servidores que no lanzan intérpretes conectados a internet. Un proceso con su entrada/salida en un socket
+# saliente que desciende de uno de estos es la webshell que abrió una shell remota.
+_SERVER_RE = re.compile(r"^(?:nginx|apache2|httpd|lighttpd|caddy|php-fpm[0-9.]*|uwsgi|gunicorn|tomcat[0-9]*|java|unitd|"
+                        r"haproxy|postgres|mysqld|mariadbd|redis-server|mongod|smbd|vsftpd|proftpd)$")
+
+
+def _proc_exe_name(pid: int) -> str:
+    try:
+        return os.path.basename(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)"))
+    except OSError:
+        return ""
+
+
+def _proc_ppid(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _proc_cgroup(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return line.strip()[3:].strip("/")
+    except OSError:
+        pass
+    return ""
+
+
+def _revshell_context(pid: int) -> tuple[str, str]:
+    """(dónde, gravedad) de un proceso que hace de shell remota: crit si lo lanzó un servicio, un servidor de red o
+    vive en un contenedor; high en una sesión interactiva (alguien que ya entró) o si no se sabe."""
+    cg = _proc_cgroup(pid)
+    if re.search(r"(?:docker|libpod|cri-containerd|crio|nerdctl)-[0-9a-f]{12,}|/kubepods|lxc\.payload", cg):
+        return tr("inside a container"), "crit"
+    cur, seen = pid, set()
+    for _ in range(10):
+        cur = _proc_ppid(cur)
+        if not cur or cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        name = _proc_exe_name(cur)
+        if _SERVER_RE.match(name):
+            return tr("launched by {name}", name=name), "crit"
+    if cg.startswith("system.slice/") and cg.endswith(".service"):
+        return tr("in service {unit}", unit=cg.rsplit("/", 1)[-1]), "crit"
+    if cg.startswith("user.slice/"):
+        return tr("in an interactive session"), "high"
+    return tr("origin unknown"), "high"
+
+
+def _stdio_shells(rows: list[dict], scan: dict) -> dict[tuple, dict]:
+    """W3: shells remotas por COMPORTAMIENTO, no por nombre. (exe, ip, puerto) → {pids, rule}:
+    · «stdio»: dos o más de fd 0/1/2 son el mismo socket saliente (bash -i >& /dev/tcp, os.dup2 en Python, open(STDIN,
+      ">&S") en Perl, proc_open en PHP…);
+    · «pty»: el dueño del socket retiene /dev/ptmx y algún descendiente directo tiene su entrada/salida en /dev/pts
+      (pty.spawn, socat …pty, muchos implantes)."""
+    stdio, ptmx, pts = scan.get("stdio") or {}, scan.get("ptmx") or set(), scan.get("pts") or set()
+    out: dict[tuple, dict] = {}
+    children: dict[int, list[int]] | None = None
+    for c in rows:
+        pid, inode = c.get("pid"), c.get("inode")
+        if not isinstance(pid, int) or not inode:
+            continue
+        fds = stdio.get(pid) or {}
+        rule = "stdio" if sum(1 for v in fds.values() if v == inode) >= 2 else None
+        if rule is None and pid in ptmx and pts:
+            if children is None:
+                children = {}
+                for p in pts:
+                    pp = _proc_ppid(p)
+                    if pp:
+                        children.setdefault(pp, []).append(p)
+            if children.get(pid):
+                rule = "pty"
+        if rule:
+            key = (c.get("exe"), c.get("remote_ip"), c.get("remote_port"))
+            entry = out.setdefault(key, {"pids": set(), "rule": rule})
+            entry["pids"].add(pid)
+    return out
 
 
 def detect_reverse_shell(owners: list[dict] | None = None,
-                         listen_ports: set[int] | None = None) -> list[dict]:
+                         listen_ports: set[int] | None = None, scan: dict | None = None) -> list[dict]:
     """Shell/nc que posee una conexión TCP establecida SALIENTE = reverse shell.
 
     Correlación conexión→proceso vía `recon.connection_owners` (inode de socket →
@@ -1399,6 +1482,7 @@ def detect_reverse_shell(owners: list[dict] | None = None,
             except (ValueError, IndexError):
                 continue
     channels: dict[tuple, list] = {}
+    outbound = []
     for c in owners:
         exe = c.get("exe")
         ip = c.get("remote_ip", "")
@@ -1406,10 +1490,12 @@ def detect_reverse_shell(owners: list[dict] | None = None,
             continue
         if c.get("local_port") in listen_ports:
             continue  # conexión ENTRANTE a un listener: no es un reverse shell saliente
+        outbound.append(c)
         if exe.rsplit("/", 1)[-1] not in SHELL_EXES:
             continue
         # un canal, todos sus dueños: un hijo que hereda el socket también debe suspenderse
         channels.setdefault((exe, ip, c.get("remote_port")), []).append(c.get("pid"))
+    by_behaviour = _stdio_shells(outbound, recon.last_socket_scan() if scan is None else scan)
     from arx.modules import execwatch  # perezoso: el nacimiento distingue al dueño de un pid reutilizado
     events: list[dict] = []
     for (exe, ip, port), pids in channels.items():
@@ -1424,6 +1510,24 @@ def detect_reverse_shell(owners: list[dict] | None = None,
                       "shell: nobody legitimate does this"),
             "target": {"ip": ip, "port": port, "exe": exe, "pids": pids, **({"births": births} if births else {})},
             # la huella no incluye el pid (cambia entre barridos); el canal C2 sí es estable
+            "fp_key": f"reverse_shell|{exe}|{ip}:{port}",
+        })
+    for (exe, ip, port), info in by_behaviour.items():
+        if (exe, ip, port) in channels:
+            continue  # ya avisado por nombre (bash, nc, socat): un canal, un aviso
+        pids = sorted(info["pids"])
+        where, sev = _revshell_context(pids[0])
+        births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
+        detail = (tr("process with its input and output on an outbound connection: {exe} → {ip}:{port} (pid {v}; {where})",
+                     exe=exe, ip=ip, port=port, v=", ".join(map(str, pids)), where=where) if info["rule"] == "stdio" else
+                  tr("terminal relay over an outbound connection: {exe} → {ip}:{port} (pid {v}; {where})",
+                     exe=exe, ip=ip, port=port, v=", ".join(map(str, pids)), where=where))
+        events.append({
+            "sev": sev, "kind": "reverse_shell", "detail": detail,
+            "why": tr("a program whose input and output are a connection to the outside is a remote shell, whatever "
+                      "its name (python, perl, php, node…): legitimate programs do not do this"),
+            "target": {"ip": ip, "port": port, "exe": exe, "pids": pids, "rule": info["rule"],
+                       **({"births": births} if births else {})},
             "fp_key": f"reverse_shell|{exe}|{ip}:{port}",
         })
     return events

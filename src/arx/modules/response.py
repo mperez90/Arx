@@ -142,6 +142,23 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
 _PROTECTED_EXES = {"sshd", "systemd", "init", "dbus-daemon", "journald", "systemd-journald",
                    "auditd", "falco", "osqueryd", "python3", "arx"}
 
+# W3 (0.1.0): para las reverse shells, «python3» no protege por su nombre: Arx ya reconoce las escritas en Python, y
+# un atacante que llamara python3 a su shell remota no puede quedar intocable. Al propio Arx se le reconoce por su pid
+# y por el cgroup de su servicio, no por el intérprete.
+_PROTECTED_DAEMONS = _PROTECTED_EXES - {"python3"}
+_OWN_CGROUP_RE = re.compile(r"(?:^|/)(?:arx(?:-[a-z]+)?\.service|arx-maintenance\.slice)(?:/|$)")
+
+
+def _is_own_process(pid) -> bool:
+    """¿Es el propio Arx (o algo que lanzó dentro de su servicio o de su slice de mantenimiento)?"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    cg = _cgroup_of(pid) or ""
+    return bool(_OWN_CGROUP_RE.search(cg))
+
+
 _SSHD_EXES = ("sshd", "sshd-session")
 _SSH_SESSION_RE = re.compile(r"sshd(?:-session)?: [^\s@]+@\S+")
 
@@ -412,8 +429,10 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("IP marked out-of-bounds")
         exe = str(target.get("exe") or "")
         base = exe.rsplit("/", 1)[-1]
-        if base in _PROTECTED_EXES or exe == sys.executable:
+        if base in _PROTECTED_DAEMONS:
             return tr("critical process ({base}): observed only", base=base)
+        if any(_is_own_process(p) for p in target.get("pids") or []):
+            return tr("Arx itself: observed only")
     if kind == "unexpected_exec" and target.get("alert_only") and not target.get("stopped"):
         return str(target.get("alert_reason") or "") or \
             tr("sshd's configuration could not be read with certainty: alert only, nothing frozen")
