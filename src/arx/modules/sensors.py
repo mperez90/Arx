@@ -1429,6 +1429,61 @@ def _revshell_context(pid: int) -> tuple[str, str]:
     return tr("origin unknown"), "high"
 
 
+_RUNTIME_RE = re.compile(r"^(?:runc|crun|containerd-shim.*|conmon|docker-init|dockerd|containerd)$")
+
+
+def detect_fileless(proc_root: str = "/proc") -> list[dict]:
+    """W3 (0.1.0): programas que corren sin fichero en disco.
+    · desde memoria (memfd_create + execve): crit. Lo legítimo conocido es el `memfd:runc_cloned` de los runtimes de
+      contenedores (runc se re-ejecuta desde memoria al arrancar un contenedor);
+    · desde un ejecutable que se borró y no volvió: high. Si la ruta volvió a existir (vista desde la raíz del propio
+      proceso, que en un contenedor es la suya), es una actualización pendiente de reinicio: no se avisa.
+    Se agrupa por programa: varios procesos del mismo implante son un aviso."""
+    groups: dict[tuple, list[int]] = {}
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            link = os.readlink(f"{proc_root}/{name}/exe")
+        except OSError:
+            continue
+        path = link.removesuffix(" (deleted)")
+        pid = int(name)
+        if path.startswith("/memfd:"):
+            if "runc_cloned" in path or _RUNTIME_RE.match(_proc_exe_name(_proc_ppid(pid) or 0) or ""):
+                continue
+            kind = "memfd"
+        elif link.endswith(" (deleted)") and not os.path.exists(f"{proc_root}/{name}/root{path}"):
+            kind = "deleted"
+        else:
+            continue
+        groups.setdefault((kind, path), []).append(pid)
+    from arx.modules import execwatch  # perezoso: el nacimiento distingue al dueño de un pid reutilizado
+    events = []
+    for (kind, path), pids in sorted(groups.items()):
+        pids = sorted(pids)
+        births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
+        memfd = kind == "memfd"
+        events.append({
+            "sev": "crit" if memfd else "high", "kind": "fileless_exec",
+            "detail": (tr("program running from memory, with no file on disk: {path} (pid {v})", path=path,
+                          v=", ".join(map(str, pids))) if memfd else
+                       tr("program still running after its file was deleted: {path} (pid {v})", path=path,
+                          v=", ".join(map(str, pids)))),
+            "why": (tr("running a program straight from memory leaves nothing on disk to find: it is how implants "
+                       "hide") if memfd else
+                    tr("deleting its own executable after starting is how a dropper hides; an update would have "
+                       "put the file back")),
+            "target": {"exe": path, "pids": pids, "fileless": kind, **({"births": births} if births else {})},
+            "fp_key": f"fileless_exec|{path}",
+        })
+    return events
+
+
 def _stdio_shells(rows: list[dict], scan: dict) -> dict[tuple, dict]:
     """W3: shells remotas por COMPORTAMIENTO, no por nombre. (exe, ip, puerto) → {pids, rule}:
     · «stdio»: dos o más de fd 0/1/2 son el mismo socket saliente (bash -i >& /dev/tcp, os.dup2 en Python, open(STDIN,

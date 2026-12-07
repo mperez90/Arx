@@ -69,7 +69,10 @@ def _executables() -> list[str]:
                 exe = os.readlink(d / "exe")
             except OSError:
                 continue  # hilo del kernel, proceso ya terminado o sin permiso
-            exes.add(exe.removesuffix(" (deleted)"))
+            path = exe.removesuffix(" (deleted)")
+            if path.startswith("/memfd:") or (exe.endswith(" (deleted)") and not os.path.exists(f"{d}/root{path}")):
+                continue  # W3: sin fichero en disco; lo avisa sensors.detect_fileless con su gravedad, una vez
+            exes.add(path)
         if exes:
             return sorted(exes)
     out = recon._run(["ps", "-axo", "comm="]) or recon._run(["ps", "-eo", "comm="])

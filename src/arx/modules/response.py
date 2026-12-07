@@ -59,9 +59,10 @@ MAX_QUARANTINE_BYTES = 1024 * 1024 * 1024
 # agotaba a propósito con cinco acciones baratas (cinco IP escaneando) para que lo siguiente ya no se contuviera.
 MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde venga
 CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
-PER_ORIGIN_LIMIT = 3      # un mismo origen (una IP, un ejecutable, una unidad) no gasta más que esto por hora
+PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
+               "fileless_exec": "proc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
@@ -101,6 +102,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "auth_bruteforce": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
                         tr("stops the brute force without touching the attacked account (that is "
                            "Tier 2)")),
+    "fileless_exec": (1, tr("suspend the process and keep a copy of what it runs as evidence (auto-expires)"), True,
+                      tr("suspending is reversible; the copy preserves the evidence even if it only exists in memory")),
     "reverse_shell": (1, tr("block the C2 channel in nftables and suspend the owning process "
                             "(auto-expires)"), True,
                       tr("both actions undo themselves on expiry: no evidence destroyed, no flow "
@@ -147,6 +150,31 @@ _PROTECTED_EXES = {"sshd", "systemd", "init", "dbus-daemon", "journald", "system
 # y por el cgroup de su servicio, no por el intérprete.
 _PROTECTED_DAEMONS = _PROTECTED_EXES - {"python3"}
 _OWN_CGROUP_RE = re.compile(r"(?:^|/)(?:arx(?:-[a-z]+)?\.service|arx-maintenance\.slice)(?:/|$)")
+
+
+def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
+    """W3: primero la evidencia (lo que corre desde memoria solo existe en /proc/<pid>/exe), después suspender. Ningún
+    fichero del sistema se borra: la ruta de un memfd no existe y la de un ejecutable borrado tampoco."""
+    exe = str(target.get("exe") or "")
+    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _is_own_process(p)]
+    if not pids:
+        return tr("the process is no longer alive: nothing to suspend"), None
+    q = None
+    for pid in pids:
+        q = quarantine_file(exe, source=f"/proc/{pid}/exe")
+        if q:
+            break
+    births = target.get("births") or {}
+    stopped = [p for p in pids if _signal(p, signal.SIGSTOP, **({"birth": births[str(p)]} if str(p) in births
+                                                                  else {}))]
+    evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+    if not stopped:
+        return tr("could not suspend (race or permissions)") + f" · {evidence}", None
+    revert = {"tool": "sigstop", "exe": exe, "pids": stopped,
+              **({"births": {k: v for k, v in births.items() if int(k) in stopped}} if births else {})}
+    register_block(finding, revert)
+    return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=len(stopped),
+              m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
 
 
 def _is_own_process(pid) -> bool:
@@ -891,7 +919,12 @@ def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = Non
     cls, origin = brake_class(finding), brake_origin(finding)
     if sum(1 for e in entries if e.get("cls") == cls) >= CLASS_LIMIT.get(cls, CLASS_LIMIT["other"]) + reserve:
         return True
-    return bool(origin) and sum(1 for e in entries if e.get("origin") == origin) >= PER_ORIGIN_LIMIT + reserve
+    # El límite por origen acota el daño de un falso positivo en algo LOCAL (una unidad, un programa, una cuenta). A la IP
+    # de un atacante no se le aplica: volver a cortarla no añade riesgo, y frenarla dejaba sin contener la cuarta fase
+    # de un ataque encadenado desde una sola IP (lab 6b de la 0.1.0: escaneo, fuerza bruta, shell bash, shell python).
+    if not origin or origin.startswith("ip:"):
+        return False
+    return sum(1 for e in entries if e.get("origin") == origin) >= PER_ORIGIN_LIMIT + reserve
 
 
 def _note_action(now=None, budget: str = "", finding: dict | None = None) -> None:
@@ -3265,6 +3298,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return _throttle(str(target.get("cgroup") or ""), finding)
     if kind == "unexpected_exec":
         return _contain_process(target, finding)
+    if kind == "fileless_exec":
+        return _contain_fileless(target, finding)
     if kind in ("executables", "processes"):
         exe = str(target.get("exe") or target.get("process") or "")
         if not exe.startswith("/"):

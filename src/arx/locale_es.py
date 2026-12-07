@@ -2342,6 +2342,24 @@ ES = {
         'un programa cuya entrada y salida son una conexión hacia fuera es una shell remota, se llame como se llame (python, perl, php, node…): los programas legítimos no hacen esto',
     'Arx itself: observed only':
         'el propio Arx: solo se observa',
+    'program running from memory, with no file on disk: {path} (pid {v})':
+        'programa ejecutándose desde memoria, sin fichero en disco: {path} (pid {v})',
+    'program still running after its file was deleted: {path} (pid {v})':
+        'programa que sigue ejecutándose tras borrarse su fichero: {path} (pid {v})',
+    'running a program straight from memory leaves nothing on disk to find: it is how implants hide':
+        'ejecutar un programa directamente desde memoria no deja nada en disco que encontrar: así se esconden los implantes',
+    'deleting its own executable after starting is how a dropper hides; an update would have put the file back':
+        'borrar su propio ejecutable tras arrancar es como se esconde un dropper; una actualización habría vuelto a poner el fichero',
+    'suspend the process and keep a copy of what it runs as evidence (auto-expires)':
+        'suspender el proceso y guardar una copia de lo que ejecuta como evidencia (caduca solo)',
+    'suspending is reversible; the copy preserves the evidence even if it only exists in memory':
+        'suspender es reversible; la copia conserva la evidencia aunque solo exista en memoria',
+    'copy kept in quarantine: {q}':
+        'copia guardada en cuarentena: {q}',
+    'no copy could be kept':
+        'no se pudo guardar una copia',
+    'process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)':
+        'proceso suspendido ({n} pid): SIGCONT automático al caducar ({m} min)',
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":

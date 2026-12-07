@@ -1192,7 +1192,8 @@ closes that session. The account itself stays open.
 - Arx never acts on your SSH port, PID 1, itself, the host's own IPs, or an authenticated SSH
   session it has seen persist.
 - The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
-  - per origin: at most 3 for the same IP, unit or program;
+  - per origin: at most 3 for the same unit, program or account (not for an attacker's IP: cutting it again
+    adds no risk, and every step of an attack from one IP is contained);
   - per kind of action: 20 for the network (IPs, ports), 10 for processes, 6 for services, 6 for the rest;
   - in total: 40.
 

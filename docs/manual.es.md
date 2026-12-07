@@ -1200,7 +1200,8 @@ cierra esa sesión. La cuenta sigue abierta.
   autenticada que ha visto mantenerse.
 - El freno de seguridad limita las acciones automáticas por hora en tres niveles; al pasar el límite, Arx
   solo observa:
-  - por origen: como mucho 3 para la misma IP, unidad o programa;
+  - por origen: como mucho 3 para la misma unidad, programa o cuenta (no para la IP de un atacante: volver a
+    cortarla no añade riesgo, y así se contiene cada paso de un ataque desde una sola IP);
   - por tipo de acción: 20 para la red (IP, puertos), 10 para procesos, 6 para servicios y 6 para el resto;
   - en total: 40.
 
