@@ -2891,4 +2891,8 @@ ES = {
         'bloqueo levantado: {detail} ({n} acción(es) no se pudieron revertir y siguen en vigor)',
     'container network cut ({ips})':
         'red del contenedor cortada ({ips})',
+    'the process had already ended: nothing to suspend':
+        'el proceso ya había terminado: nada que suspender',
+    '{v}, already ended':
+        '{v}, ya terminado',
 }

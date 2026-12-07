@@ -18,7 +18,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import baseline, containers, guard, response, sensors  # noqa: E402
+from arx.modules import baseline, containers, execwatch, guard, response, sensors  # noqa: E402
 
 H = "d" * 64
 K = "e" * 64
@@ -168,6 +168,120 @@ class Drift(_FakeProc):
         shutil.rmtree(os.path.join(self.proc, "102"))
         sensors.container_processes(self.proc)
         self.assertFalse(any(k[0] == 102 for k in sensors._drift_seen))
+
+
+class LayerSymlinks(_FakeProc):
+    """La capa escribible se lee desde el host: un directorio cambiado por un enlace no puede hacer que Arx mire (ni
+    copie) un fichero del HOST."""
+
+    def test_a_directory_swapped_for_a_link_is_not_followed(self):
+        outside = os.path.join(self.tmp, "host-etc")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "shadow"), "w") as f:
+            f.write("root:x")
+        os.symlink(outside, self.upper + "/opt")
+        self.assertFalse(containers.drifted("/opt/shadow", self.upper))
+        self.assertIsNone(containers.open_in_layer(self.upper, "/opt/shadow"))
+
+    def test_a_dropped_file_is_opened_from_the_layer(self):
+        self.drop("/tmp/xmrig")
+        fd = containers.open_in_layer(self.upper, "/tmp/xmrig")
+        self.assertIsNotNone(fd)
+        try:
+            self.assertEqual(os.read(fd, 9), b"#!/bin/sh")
+        finally:
+            os.close(fd)
+        self.assertIsNone(containers.open_in_layer(self.upper, "/tmp/nothing"))
+        self.assertIsNone(containers.open_in_layer(None, "/tmp/xmrig"))
+
+
+class RealTime(_FakeProc):
+    """W2: el hilo de exec ve el drift al momento; el barrido lo juzga aunque el proceso ya haya terminado."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(execwatch, "_ctr_events", execwatch.collections.deque(maxlen=8)),
+                  mock.patch.object(execwatch, "_ctr_budget", {"t": 0.0, "n": 0}),
+                  mock.patch.object(execwatch, "_state", {"mode": None, "lost": 0, "ctr_checked": 0,
+                                                           "ctr_skipped": 0}),
+                  mock.patch.object(execwatch, "_read", lambda path, limit=4096: sensors._read_text(path)),
+                  mock.patch.object(execwatch, "_stat", lambda pid: sensors._stat_of(self.proc, str(pid)))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.drop("/tmp/xmrig")
+        self.ps(100, "/usr/bin/node", DOCKER_CG, ppid=1, nspid="100 1")
+        self.ps(101, "/tmp/xmrig", DOCKER_CG, ppid=100, nspid="101 7", start=2000)
+        self.ps(200, "/usr/bin/vim")
+
+    def test_drift_is_noted_and_nothing_else(self):
+        self.assertIsNone(execwatch.container_exec(100, self.proc, now=1.0))
+        self.assertIsNone(execwatch.container_exec(200, self.proc, now=1.0))
+        ev = execwatch.container_exec(101, self.proc, now=1.0)
+        self.assertEqual((ev["exe"], ev["start"], ev["admin"], ev["upper"]), ("/tmp/xmrig", 2000, False, self.upper))
+        self.assertEqual([e["pid"] for e in execwatch.drain_containers()], [101])
+        self.assertEqual(execwatch.drain_containers(), [])
+
+    def test_a_storm_is_capped_per_second(self):
+        with mock.patch.object(execwatch, "CTR_CHECKS_PER_S", 2):
+            for _ in range(5):
+                execwatch.container_exec(200, self.proc, now=5.0)
+            self.assertEqual(execwatch.status()["containers"], {"checked": 2, "skipped": 3})
+            execwatch.container_exec(200, self.proc, now=6.5)  # otro segundo, otro cupo
+            self.assertEqual(execwatch.status()["containers"]["checked"], 3)
+
+    def test_an_ended_dropper_is_still_a_finding_with_its_layer(self):
+        ev = execwatch.container_exec(101, self.proc, now=1.0)
+        shutil.rmtree(os.path.join(self.proc, "101"))
+        out = sensors.detect_container_drift(proc_root=self.proc, extra=[ev])
+        self.assertEqual(len(out), 1)
+        f = out[0]
+        self.assertEqual((f["sev"], f["target"]["pids"], f["target"]["ended"]), ("crit", [], [101]))
+        self.assertEqual(f["target"]["upper"], self.upper)
+        self.assertIn("ya terminado", f["detail"])
+
+    def test_alive_it_is_one_finding_not_two(self):
+        ev = execwatch.container_exec(101, self.proc, now=1.0)
+        out = sensors.detect_container_drift(proc_root=self.proc, extra=[ev])
+        self.assertEqual([(f["target"]["pids"], f["target"].get("ended")) for f in out], [([101], None)])
+
+
+class EndedContainment(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(self.tmp + "/upper/tmp")
+        with open(self.tmp + "/upper/tmp/xmrig", "wb") as f:
+            f.write(b"\x7fELF")
+        self.calls = {"freeze": [], "quarantine": []}
+        for p in (mock.patch.object(response, "_freeze_container",
+                                    lambda cg, on: self.calls["freeze"].append(cg) or True),
+                  mock.patch.object(response, "quarantine_file", self._quarantine),
+                  mock.patch.object(response, "register_block", lambda f, r: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _quarantine(self, path, source=None, remove=True):
+        with open(source, "rb") as f:
+            self.calls["quarantine"].append((path, f.read(), remove))
+        return "/vault/q2"
+
+    def contain(self, sev):
+        box = containers.identify(DOCKER_CG)
+        return response._contain_container_drift(
+            {"exe": "/tmp/xmrig", "pids": [], "ended": [101], "container": box, "upper": self.tmp + "/upper"},
+            {"kind": "container_drift", "sev": sev, "fp_key": "y"})
+
+    def test_critical_freezes_the_container_and_keeps_the_layer_copy(self):
+        status, revert = self.contain("crit")
+        self.assertEqual(revert["tool"], "ctr_freeze")
+        self.assertEqual(self.calls["quarantine"], [("/tmp/xmrig", b"\x7fELF", False)])
+        self.assertIn("q2", status)
+
+    def test_high_only_keeps_the_evidence(self):
+        status, revert = self.contain("high")
+        self.assertIsNone(revert)
+        self.assertEqual(self.calls["freeze"], [])
+        self.assertIn("ya había terminado", status)
 
 
 class Classify(unittest.TestCase):
@@ -357,14 +471,14 @@ def _finding(exe, sev, image="sha256:aaa"):
 class GuardDrift(unittest.TestCase):
     def test_a_new_baseline_set_passes_findings_through(self):
         found = [_finding("/opt/tool", "high")]
-        with mock.patch.object(sensors, "detect_container_drift", lambda known=(): found), \
+        with mock.patch.object(sensors, "detect_container_drift", lambda known=(), extra=None: found), \
                 mock.patch.object(baseline, "adopt_items") as adopt:
             self.assertEqual(guard._container_drift({"container_drift": {}}), found)
         adopt.assert_not_called()
 
     def test_an_old_baseline_adopts_once_but_never_the_critical(self):
         found = [_finding("/opt/tool", "high"), _finding("/tmp/xmrig", "crit"), _finding("/opt/adm", "info")]
-        with mock.patch.object(sensors, "detect_container_drift", lambda known=(): found), \
+        with mock.patch.object(sensors, "detect_container_drift", lambda known=(), extra=None: found), \
                 mock.patch.object(baseline, "adopt_items") as adopt:
             out = guard._container_drift({})
         adopt.assert_called_once_with("container_drift", ["sha256:aaa|/opt/tool", "sha256:aaa|/opt/adm"])

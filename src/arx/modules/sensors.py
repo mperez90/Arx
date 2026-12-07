@@ -786,7 +786,7 @@ def collect_events() -> list[dict]:
 # que una imagen hace de forma legítima al arrancar (instalar algo, compilar) se aprende por imagen, mientras Arx aprende
 # o con `arx accept`, y no vuelve a avisar. Cada proceso se evalúa una vez en su vida.
 _DRIFT_TMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/")
-_drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva) o None; None = host
+_drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva, capa) o None (host)
 
 
 def _stat_of(proc_root: str, name: str) -> tuple[int | None, int | None]:
@@ -850,16 +850,16 @@ def _container_scan_now(proc_root: str) -> list[dict]:
                 _drift_seen[key] = None
             else:
                 upper, image = containers.layers(int(name), box)
-                _drift_seen[key] = (box, image, containers.drifted(exe, upper))
+                _drift_seen[key] = (box, image, containers.drifted(exe, upper), upper)
         hit = _drift_seen.get(key)
         if hit:
-            box, image, drift = hit
+            box, image, drift, upper = hit
             # docker/kubectl exec: el padre está fuera del contenedor. El init del contenedor también tiene el padre
             # fuera (el shim), pero si el init pasa a ejecutar algo soltado después no lo lanzó ningún administrador.
             admin = bool(drift) and (parent is not None and _ns_pid(proc_root, name) != 1
                                      and containers.identify(_read_text(f"{proc_root}/{parent}/cgroup")) is None)
             out.append({"pid": int(name), "exe": exe, "box": box, "image": image, "drift": bool(drift),
-                        "admin": admin})
+                        "admin": admin, "upper": upper, "start": start})
     for key in set(_drift_seen) - alive:
         _drift_seen.pop(key, None)
     return out
@@ -884,33 +884,39 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def detect_container_drift(known=(), proc_root: str = "/proc") -> list[dict]:
+def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> list[dict]:
     """Hallazgos de drift. high; crit si corre desde un directorio temporal o es un minero conocido; info si lo lanzó
-    un administrador desde fuera (docker exec, kubectl exec: su padre está fuera del contenedor)."""
+    un administrador desde fuera (docker exec, kubectl exec: su padre está fuera del contenedor). `extra`: lo que el
+    hilo de exec vio al momento (execwatch.drain_containers), que puede haber terminado ya."""
     known = set(known or ())
     groups: dict[tuple, dict] = {}
-    for d in _drift_scan(proc_root):
+    live = _drift_scan(proc_root)
+    alive = {(d["pid"], d.get("start")) for d in live}
+    for d in [*live, *(e for e in extra or () if (e.get("pid"), e.get("start")) not in alive)]:
         item = f"{d['image']}|{d['exe']}"
         if item in known:
             continue
-        g = groups.setdefault((d["box"]["id"], d["exe"]), {**d, "pids": [], "item": item})
-        g["pids"].append(d["pid"])
+        g = groups.setdefault((d["box"]["id"], d["exe"]), {**d, "pids": [], "ended": [], "item": item})
+        (g["pids"] if (d["pid"], d.get("start")) in alive else g["ended"]).append(d["pid"])
         g["admin"] = g["admin"] and d["admin"]
+        g["upper"] = g.get("upper") or d.get("upper")
     out = []
     for (_cid, exe), g in sorted(groups.items()):
         sev = ("info" if g["admin"] else
                "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else "high")
         box = g["box"]
+        who = ", ".join(map(str, sorted(g["pids"]))) or tr("{v}, already ended", v=", ".join(map(str, g["ended"])))
         out.append({
             "sev": sev, "kind": "container_drift",
             "detail": tr("container {runtime} {cid} ran a program that was not in its image: {exe} (pid {v})",
-                         runtime=box["runtime"], cid=box["id"][:12], exe=exe, v=", ".join(map(str, sorted(g["pids"])))),
+                         runtime=box["runtime"], cid=box["id"][:12], exe=exe, v=who),
             "why": (tr("an administrator started it from outside the container (docker exec / kubectl exec)")
                     if g["admin"] else
                     tr("an image does not change: an executable that appears in the container's writable layer was "
                        "put there afterwards (a dropper, a miner, an attacker's tool)")),
             "target": {"exe": exe, "pids": sorted(g["pids"]), "container": box, "image": g["image"],
-                       "cgroup": box.get("cgroup")},
+                       "cgroup": box.get("cgroup"), **({"upper": g["upper"]} if g.get("upper") else {}),
+                       **({"ended": sorted(g["ended"])} if g["ended"] else {})},
             "set": "container_drift", "item": g["item"],
             "fp_key": f"container_drift|{box['id'][:12]}|{exe}"})
     return out

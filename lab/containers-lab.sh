@@ -35,6 +35,7 @@ cleanup() {
     docker rm -f arxlab-web arxlab-app arxlab-c2 >/dev/null 2>&1
     [ -n "$HAVE_PODMAN" ] && podman rm -f arxlab-papp >/dev/null 2>&1
     pkill -CONT -f '/(tmp/xmrig|opt/tool|opt/adm)' 2>/dev/null
+    [ -n "${GUARD:-}" ] && kill "$GUARD" 2>/dev/null
     nft delete table inet arx 2>/dev/null
     rm -rf "$W"
 }
@@ -78,7 +79,9 @@ EOF
 }
 
 step "preparación: contenedores corriendo, aprender y sellar"
-mkdir -p "$W/trig" "$W/ptrig"
+mkdir -p "$W/trig" "$W/ptrig" "$ARX_CONFIG_DIR"
+# configurado sin preguntas, como el mini-lab (sin proveedor de IA: lo que se mide aquí es el código)
+python3 -c "from arx import config; config.write_json(config.config_dir() / 'config.json', {'llm_daily_budget': 0})"
 docker pull -q "$IMG" >/dev/null && docker pull -q "$WEB" >/dev/null
 docker run -d --name arxlab-web -p 18080:80 "$WEB" >/dev/null
 docker run -d --name arxlab-app -v "$W/trig:/trig" "$IMG" sh -c "$LOOP" >/dev/null
@@ -164,6 +167,20 @@ if [ -n "$HAVE_PODMAN" ]; then
 else
     echo "  · sin Podman en este host: se omite"
 fi
+
+step "dropper de un instante (termina antes de cualquier barrido), con el guardián corriendo: lo ve el hilo de exec"
+docker restart -t 1 arxlab-app >/dev/null
+for d in /sys/fs/cgroup/system.slice/docker-*.scope; do [ -w "$d/cgroup.freeze" ] && echo 0 > "$d/cgroup.freeze"; done
+python3 -m arx.cli guard --enforce --interval 20 > "$W/guard-live.txt" 2>&1 &
+GUARD=$!
+sleep 8   # arrancado y escuchando exec
+rce "$W/trig" 'cp /bin/true /tmp/xmrig3 && /tmp/xmrig3'
+P=""
+for _ in $(seq 40); do incident container_drift crit /tmp/xmrig3 && break; sleep 1; done
+check "hallazgo crítico de un proceso que ya había terminado" incident container_drift crit /tmp/xmrig3
+check "y su contenedor congelado" frozen "$(python3 -c "import sys; from arx.modules import containers; \
+print(containers.identify(open('/proc/' + sys.argv[1] + '/cgroup').read())['cgroup'])" "$(docker inspect -f '{{.State.Pid}}' arxlab-app)")"
+kill "$GUARD" 2>/dev/null; wait "$GUARD" 2>/dev/null
 
 step "al final, sigue sin haber falsos positivos fuera de lo plantado"
 check "0 alertas altas o críticas ajenas" high_alerts

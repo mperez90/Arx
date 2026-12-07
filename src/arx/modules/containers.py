@@ -136,15 +136,64 @@ def _docker_image_id(cid: str) -> str | None:
     return str(image) if isinstance(image, str) and image.startswith("sha256:") else None
 
 
+def _beneath(upper: str, path: str) -> tuple[int, str] | None:
+    """(fd del directorio, último nombre) de `path` dentro de la capa `upper`, recorrido componente a componente SIN
+    seguir enlaces: dentro de la capa, un directorio cambiado por un enlace (`/opt/x` → `/etc`) apuntaría al HOST si
+    se siguiera. El que llama cierra el fd."""
+    parts = path.split("/")[1:]
+    if not upper.startswith("/") or not path.startswith("/") or not all(parts) or any(p in (".", "..") for p in parts):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(upper, flags)
+    except OSError:
+        return None
+    for name in parts[:-1]:
+        try:
+            nxt = os.open(name, flags, dir_fd=fd)
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        fd = nxt
+    return fd, parts[-1]
+
+
 def drifted(path: str, upper: str | None) -> bool | None:
     """¿El ejecutable `path` (ruta DENTRO del contenedor) está en la capa escribible? None si no se sabe."""
     if not upper or not path.startswith("/") or ".." in path.split("/"):
         return None
+    hit = _beneath(upper, path)
+    if hit is None:
+        return False  # algún directorio de la ruta no está en la capa (o es un enlace): no es de la capa
+    fd, name = hit
     try:
         import stat
-        return stat.S_ISREG(os.lstat(upper + path).st_mode)
+        return stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
     except OSError:
         return False
+    finally:
+        os.close(fd)
+
+
+def open_in_layer(upper: str | None, path: str) -> int | None:
+    """Un fd de solo lectura del ejecutable soltado, leído de la capa escribible sin seguir enlaces (evidencia de un
+    proceso que ya terminó). None si no está o no es un fichero normal. El que llama lo cierra."""
+    hit = _beneath(upper or "", path)
+    if hit is None:
+        return None
+    dfd, name = hit
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+    import stat
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    return fd
 
 
 def addresses(pid: int) -> list[str]:

@@ -58,7 +58,7 @@ _SERVICE_USERS = {"www-data", "nginx", "apache", "http", "httpd", "tomcat", "jet
                   "php-fpm", "mysql", "postgres", "redis", "mongodb"}
 
 _events: collections.deque = collections.deque(maxlen=MAX_EVENTS)
-_state = {"mode": None, "lost": 0}
+_state = {"mode": None, "lost": 0, "ctr_checked": 0, "ctr_skipped": 0}
 _allow = {"at": 0.0, "paths": set(), "sure": False}
 _declared: dict = {}  # (pid, inicio) de comandos declarados: lo que ejecuten en sí mismos sigue siendo suyo
 _seen: set = set()
@@ -97,7 +97,59 @@ def recent_exec(pid: int, start: int) -> dict | None:
 def status() -> dict:
     from arx.modules import execfanwatch
     return {"mode": _state.get("mode"), "lost": _state.get("lost", 0), "rcvbuf": _state.get("rcvbuf"),
-            "capture": execfanwatch.status()}
+            "capture": execfanwatch.status(),
+            "containers": {"checked": _state.get("ctr_checked", 0), "skipped": _state.get("ctr_skipped", 0)}}
+
+
+# ── W2 (0.1.0): drift en contenedores, al momento ────────────────────────────
+# El barrido ve lo que sigue vivo cada 30 s: un dropper que corre y termina antes se perdía. Por cada exec que no es de
+# un servicio (sesiones y contenedores), con tope por segundo: cgroup → contenedor → su capa escribible (leída una vez
+# por contenedor) → un stat. Lo que no venía en la imagen se anota (identidad, imagen y capa) y el barrido lo juzga,
+# aunque ya haya terminado: su evidencia sigue en la capa. Nada de esto actúa aquí: el hilo de netlink no espera a nadie.
+CTR_CHECKS_PER_S = 300
+CTR_EVENTS_MAX = 256
+_ctr_events: collections.deque = collections.deque(maxlen=CTR_EVENTS_MAX)
+_ctr_budget = {"t": 0.0, "n": 0}
+
+
+def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None) -> dict | None:
+    """El exec `pid` si es drift dentro de un contenedor de aplicación (y lo anota para el barrido), o None."""
+    from arx.modules import containers
+    now = time.monotonic() if now is None else now
+    if now - _ctr_budget["t"] >= 1.0:
+        _ctr_budget.update(t=now, n=0)
+    if _ctr_budget["n"] >= CTR_CHECKS_PER_S:
+        _state["ctr_skipped"] += 1  # en una tormenta de exec: lo que siga vivo lo ve el barrido
+        return None
+    _ctr_budget["n"] += 1
+    _state["ctr_checked"] += 1
+    box = containers.identify(_read(f"{proc_root}/{pid}/cgroup"))
+    if not box or box.get("runtime") in containers.SYSTEM_CONTAINERS:
+        return None
+    try:
+        exe = os.readlink(f"{proc_root}/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        return None
+    upper, image = containers.layers(pid, box)
+    if not containers.drifted(exe, upper):
+        return None
+    st = _stat(pid)
+    parent = st[0] if st else None
+    nspid = next((ln.split()[-1] for ln in _read(f"{proc_root}/{pid}/status").splitlines()
+                  if ln.startswith("NSpid:")), "")
+    admin = (parent is not None and nspid != "1"
+             and containers.identify(_read(f"{proc_root}/{parent}/cgroup")) is None)
+    ev = {"pid": pid, "start": st[1] if st else None, "exe": exe, "box": box, "image": image, "upper": upper,
+          "admin": admin, "seen": time.time()}
+    _ctr_events.append(ev)
+    return ev
+
+
+def drain_containers() -> list[dict]:
+    out = []
+    while _ctr_events:
+        out.append(_ctr_events.popleft())
+    return out
 
 
 # ── el conector de procesos ──────────────────────────────────────────────────
@@ -917,8 +969,11 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
             if what != PROC_EVENT_EXEC:
                 continue
             try:
-                if handle_pid(pid, root, enforce, ts, wait=False) is PENDING:
+                got = handle_pid(pid, root, enforce, ts, wait=False)
+                if got is PENDING:
                     pending.append((pid, time.monotonic()))
+                if got is None or got is PENDING:
+                    container_exec(pid)  # W2: no es (aún) de un servicio; ¿es drift en un contenedor?
             except Exception:
                 continue
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:

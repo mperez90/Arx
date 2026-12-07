@@ -709,7 +709,7 @@ def _container_drift(sets: dict) -> list[dict]:
     y se avisa en un único hallazgo informativo: no se congela un contenedor legítimo por actualizar Arx. Lo crítico
     (desde un directorio temporal, un minero conocido) no se adopta nunca: sale como hallazgo."""
     known = sets.get("container_drift")
-    found = sensors.detect_container_drift(known=known or ())
+    found = sensors.detect_container_drift(known=known or (), extra=execwatch.drain_containers())
     if known is not None:
         return found
     adopt = [f for f in found if f.get("sev") != "crit"]

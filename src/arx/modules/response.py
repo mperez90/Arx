@@ -3301,6 +3301,27 @@ def _isolate_container(pid: int, finding: dict) -> list[str]:
     return ips
 
 
+def _contain_ended_drift(exe: str, box: dict, target: dict, finding: dict) -> tuple[str, dict | None]:
+    """Lo vio el hilo de exec y ya terminó (un dropper de un instante): no hay proceso que parar, pero su programa sigue
+    en la capa escribible (evidencia, leída sin seguir enlaces) y un crítico congela igual su contenedor."""
+    from arx.modules import containers
+    q, fd = None, containers.open_in_layer(target.get("upper"), exe)
+    if fd is not None:
+        try:
+            q = quarantine_file(exe, source=f"/dev/fd/{fd}", remove=False)
+        finally:
+            os.close(fd)
+    evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+    cg = str(box.get("cgroup") or "")
+    if finding.get("sev") == "crit" and box.get("runtime") in ("docker", "podman", "nerdctl") and cg \
+            and _freeze_container(cg, True):
+        revert = {"tool": "ctr_freeze", "cgroup": cg, "cid": str(box.get("id"))[:64]}
+        register_block(finding, revert)
+        return tr("container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)",
+                  cid=str(box.get("id"))[:12], m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
+    return tr("the process had already ended: nothing to suspend") + f" · {evidence}", None
+
+
 def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | None]:
     """W2: primero la evidencia (copia de /proc/<pid>/exe, sin borrar nada), después parar. Crítico en Docker, Podman o
     nerdctl: el contenedor entero se congela (reversible, y un SIGCONT de dentro no lo deshace). En Kubernetes no: el
@@ -3310,11 +3331,11 @@ def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | N
     exe = str(target.get("exe") or "")
     box = target.get("container") if isinstance(target.get("container"), dict) else {}
     pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _is_own_process(p)]
+    from arx.modules import containers
     if not pids:
-        return tr("the process is no longer alive: nothing to suspend"), None
+        return _contain_ended_drift(exe, box, target, finding)
     q = next((q for p in pids if (q := quarantine_file(exe, source=f"/proc/{p}/exe", remove=False))), None)
     evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
-    from arx.modules import containers
     live = containers.of_process(pids[0]) or {}
     if finding.get("sev") == "crit" and box.get("runtime") in ("docker", "podman", "nerdctl") \
             and live.get("cgroup") == box.get("cgroup") and _freeze_container(str(box.get("cgroup")), True):
