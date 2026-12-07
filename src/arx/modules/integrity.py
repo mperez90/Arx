@@ -75,11 +75,17 @@ def _systemd_paths() -> list[str]:
     return out
 
 
+# W0 (0.1.0): persistencias que no pasaban por ningún grupo. Cada lugar nuevo va en un grupo NUEVO (no se amplía uno
+# existente): al actualizar, solo los ficheros de un grupo nuevo se adoptan en silencio con un aviso único; un fichero
+# añadido a un grupo ya sellado saldría como «nuevo» (falso positivo en cada servidor que se actualice).
+GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf", "at_jobs", "anacron",
+                "sshd_config", "nss", "initramfs", "user_shell_init", "hosts")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
-               "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca")
+               "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
+               *GROUPS_0_1_0)
 # Grupos que se vigilan desde después de la primera base por fichero (0.0.9rc3): una base de entonces no guarda
 # `meta.integrity_groups` y no los conocía. Sus ficheros no son «nuevos» al actualizar: ya estaban (piloto A).
-ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca"})
+ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0})
 
 
 def known_groups(meta: dict) -> set[str]:
@@ -103,6 +109,37 @@ _DIRECTIVE = re.compile(r"^\s*([A-Za-z]+)\s*(?:=\s*|\s+)(.*?)\s*$")
 
 def clear_ssh_ca_cache() -> None:
     _ssh_ca_cache[0] = None
+
+
+_SYSTEMD_USER_DIRS = ("/etc/systemd/user", "/usr/local/lib/systemd/user")
+_PAM_MODULE_GLOBS = ("/lib/*/security/*.so", "/usr/lib/*/security/*.so", "/lib64/security/*.so",
+                     "/usr/lib64/security/*.so", "/lib/security/*.so", "/usr/lib/security/*.so")
+_USER_SHELL_FILES = (".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".zshrc", ".zprofile")
+
+
+def _systemd_user_paths() -> list[str]:
+    """Unidades de usuario: las de todo el sistema (/etc/systemd/user) y las de cada cuenta (~/.config/systemd/user).
+    Una unidad de usuario con `loginctl enable-linger` corre sin que nadie inicie sesión: persistencia sin root."""
+    dirs = [*_SYSTEMD_USER_DIRS, *(f"{h}/.config/systemd/user" for _u, h in _account_homes())]
+    out = []
+    for d in dirs:
+        for ext in _UNIT_EXT:
+            out += glob.glob(f"{d}/*{ext}")
+        out += glob.glob(f"{d}/*.d/*.conf") + glob.glob(f"{d}/*.wants/*")
+    return out
+
+
+def _pam_modules() -> list[str]:
+    """Módulos PAM (.so): uno sustituido o añadido es la puerta trasera clásica que acepta cualquier contraseña. Con
+    /usr fusionado, /lib es un enlace a /usr/lib: se cuenta cada fichero una vez."""
+    seen, out = set(), []
+    for pattern in _PAM_MODULE_GLOBS:
+        for p in glob.glob(pattern):
+            real = os.path.realpath(p)
+            if real not in seen:
+                seen.add(real)
+                out.append(real)
+    return out
 
 
 def _account_homes() -> list[tuple[str, str]]:
@@ -255,6 +292,23 @@ def groups() -> dict[str, list[str]]:
         "ld_conf": ["/etc/ld.so.conf", *glob.glob("/etc/ld.so.conf.d/*")],
         # M4: las CA que sshd acepta para certificados de usuario y los principales que les permite
         "ssh_ca": ssh_ca_files(),
+        # ── W0 (0.1.0) ──
+        "systemd_user": _systemd_user_paths(),
+        "motd": glob.glob("/etc/update-motd.d/*"),                    # corre como root en cada inicio de sesión
+        "pam": ["/etc/pam.conf", *glob.glob("/etc/pam.d/*")],
+        "pam_modules": _pam_modules(),
+        "udev": glob.glob("/etc/udev/rules.d/*"),                    # RUN+= corre una orden al aparecer un dispositivo
+        "kmod_conf": ["/etc/modules", *glob.glob("/etc/modules-load.d/*"), *glob.glob("/etc/modprobe.d/*")],
+        "at_jobs": [p for p in glob.glob("/var/spool/cron/atjobs/*") + glob.glob("/var/spool/at/*")
+                    if not os.path.basename(p).startswith(".")],
+        "anacron": ["/etc/anacrontab"],
+        "sshd_config": ["/etc/ssh/sshd_config", *glob.glob("/etc/ssh/sshd_config.d/*")],
+        "nss": ["/etc/nsswitch.conf"],
+        "initramfs": ["/etc/initramfs-tools/modules", "/etc/dracut.conf", *glob.glob("/etc/initramfs-tools/hooks/*"),
+                      *glob.glob("/etc/initramfs-tools/scripts/*/*"), *glob.glob("/etc/initramfs-tools/conf.d/*"),
+                      *glob.glob("/etc/dracut.conf.d/*")],
+        "user_shell_init": [f"{h}/{n}" for h in sorted(glob.glob("/home/*")) for n in _USER_SHELL_FILES],
+        "hosts": ["/etc/hosts"],
     }
 
 

@@ -168,16 +168,19 @@ def _hup_sshd() -> bool:
 
 
 def _write_dropin(lines: list[str]) -> None:
+    from arx.modules import integrity
     if not lines:
         try:
             os.unlink(SSHD_DROPIN)
         except OSError:
             pass
+        integrity.forget_own(SSHD_DROPIN)
         return
+    text = "# Arx: proposal approved by the operator. Undo it with: arx proposals revert <id>\n" + "\n".join(lines) + "\n"
     fd = os.open(SSHD_DROPIN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     with os.fdopen(fd, "w") as f:
-        f.write("# Arx: proposal approved by the operator. Undo it with: arx proposals revert <id>\n")
-        f.write("\n".join(lines) + "\n")
+        f.write(text)
+    integrity.register_own(SSHD_DROPIN, text)  # W0: sshd_config se vigila; lo que aplica el dueño no es un ataque
 
 
 def apply_ssh(pid: str) -> str:

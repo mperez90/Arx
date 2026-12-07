@@ -457,7 +457,36 @@ _ANALYZERS = {
     "authorized_keys_root": authorized_keys, "authorized_keys_users": authorized_keys, "ssh_ca": authorized_keys,
     "sudoers": lines, "sudoers_d": lines, "ld_preload": lines, "cron": lines, "passwd": lines,
     "rc_local": lines, "shell_init": lines, "ld_conf": lines,
+    # W0 (0.1.0)
+    "systemd_user": systemd_unit, "motd": lines, "pam": lines, "udev": lines, "kmod_conf": lines, "at_jobs": lines,
+    "anacron": lines, "sshd_config": lines, "nss": lines, "initramfs": lines, "user_shell_init": lines, "hosts": lines,
 }
+
+# sshd: lo que decide quién entra y cómo (una puerta trasera de una línea)
+_SSHD_CRIT = ("authorizedkeyscommand", "authorizedprincipalscommand", "permitemptypasswords yes")
+_SSHD_HIGH = ("authorizedkeysfile", "authorizedprincipalsfile", "trustedusercakeys", "permitrootlogin yes",
+              "passwordauthentication yes", "kbdinteractiveauthentication yes", "challengeresponseauthentication yes",
+              "forcecommand", "match ", "include ", "permituserenvironment yes", "allowusers", "allowgroups",
+              "pubkeyauthentication", "usepam")
+_PAM_CRIT = ("pam_exec", "pam_permit", "pam_script")
+
+
+def _sshd_risk(line: str) -> str:
+    low = line.lower()
+    if any(low.startswith(k) for k in _SSHD_CRIT):
+        return "crit"
+    if any(low.startswith(k) for k in _SSHD_HIGH):
+        return "high"
+    return "med"
+
+
+def _pam_risk(line: str) -> str:
+    low = line.lower()
+    if any(k in low for k in _PAM_CRIT) or re.search(r"\s/[^\s]+\.so\b", low):
+        return "crit"  # una orden en cada autenticación, «vale cualquiera», o un módulo fuera de su sitio
+    if "sufficient" in low.split()[:2] or low.split()[:1] == ["auth"]:
+        return "high"
+    return "med"
 
 
 def analyze(group: str, text, deb822: bool = False) -> Parsed:
@@ -547,6 +576,62 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
         if sens:
             return Change("high", tr("what systemd runs changed: {items}", items=_short(sens)), added, removed)
         return Change("med", tr("systemd setting changed: {items}", items=_short(added or removed)), added, removed)
+    if group == "systemd_user":  # como systemd, pero corre como la cuenta (con linger, sin que nadie entre)
+        if after is None:
+            return Change("low", tr("user systemd unit removed"), added, removed)
+        if before is None:
+            return Change("high", tr("new user systemd unit or drop-in: {items}", items=_short(added)), added, removed)
+        sens = [i for i in added if _unit_sensitive(i)] + [i for i in removed if _unit_sensitive(i)]
+        return Change("high" if sens else "med", tr("what a user systemd unit runs changed: {items}",
+                                                     items=_short(sens or added or removed)), added, removed)
+    if group == "sshd_config":
+        if added:
+            sev = max((_sshd_risk(" ".join(i) if isinstance(i, tuple) else str(i)) for i in added),
+                      key=("med", "high", "crit").index)
+            return Change(sev, tr("SSH server setting changed: {items}", items=_short(added)), added, removed)
+        return Change("med", tr("SSH server setting removed: {items}", items=_short(removed)), added, removed)
+    if group == "pam":
+        if added:
+            sev = max((_pam_risk(str(i)) for i in added), key=("med", "high", "crit").index)
+            return Change(sev, tr("how the system authenticates changed (PAM): {items}", items=_short(added)),
+                          added, removed)
+        return Change("high", tr("PAM lost entries: {items}", items=_short(removed)), added, removed)
+    if group == "pam_modules":
+        if before is None:
+            return Change("crit", tr("new PAM module (code that runs at every authentication)"), added, removed)
+        if after is None:
+            return Change("med", tr("PAM module removed"), added, removed)
+        return Change("crit", tr("PAM module replaced (code that runs at every authentication)"), added, removed)
+    if group == "kmod_conf":
+        if added:
+            cmd = [i for i in added if str(i).lower().startswith(("install ", "remove "))]
+            if cmd:
+                return Change("crit", tr("a command runs when a kernel module loads: {items}", items=_short(cmd)),
+                              added, removed)
+            return Change("high", tr("kernel module settings changed (loaded at boot?): {items}", items=_short(added)),
+                          added, removed)
+        return Change("low", tr("kernel module setting removed: {items}", items=_short(removed)), added, removed)
+    if group == "udev":
+        if added:
+            runs = [i for i in added if re.search(r"\b(RUN|PROGRAM|IMPORT\{program\})", str(i))]
+            return Change("high" if runs else "med", tr("device rule changed{runs}: {items}",
+                          runs=tr(" (runs a command)") if runs else "", items=_short(runs or added)), added, removed)
+        return Change("low", tr("device rule removed: {items}", items=_short(removed)), added, removed)
+    if group in ("at_jobs", "anacron"):
+        if added:
+            return Change("high", tr("new scheduled command: {items}", items=_short(added)), added, removed)
+        return Change("low", tr("scheduled command removed: {items}", items=_short(removed)), added, removed)
+    if group in ("motd", "initramfs", "nss", "user_shell_init", "hosts"):
+        what = {"motd": tr("runs as root at every login"), "initramfs": tr("runs at early boot, before the system"),
+                "nss": tr("decides where the system looks up accounts and hosts"),
+                "user_shell_init": tr("runs in that user's login shell"),
+                "hosts": tr("decides where host names point")}[group]
+        sev = {"motd": "high", "initramfs": "high", "nss": "high", "user_shell_init": "med", "hosts": "med"}[group]
+        if added:
+            return Change(sev, tr("new line in a file that {what}: {items}", what=what, items=_short(added)),
+                          added, removed)
+        return Change("low", tr("line removed from a file that {what}: {items}", what=what, items=_short(removed)),
+                      added, removed)
     if group in ("authorized_keys_root", "authorized_keys_users"):
         new_keys = [k for k in added if k[0] == "key"]
         changed_opts = {k[2] for k in new_keys} & {k[2] for k in removed if k[0] == "key"}

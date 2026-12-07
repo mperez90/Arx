@@ -2242,6 +2242,48 @@ ES = {
         "  historial      {n} acceso(s) anterior(es) sin aprender (antes de empezar el aprendizaje): {who}. Si son tuyos:  arx learn --include-history",
     "also learn the SSH accesses of the 30 days before learning started":
         "aprende también los accesos SSH de los 30 días anteriores al inicio del aprendizaje",
+    'user systemd unit removed':
+        'unidad systemd de usuario eliminada',
+    'new user systemd unit or drop-in: {items}':
+        'unidad o drop-in systemd de usuario nuevo: {items}',
+    'what a user systemd unit runs changed: {items}':
+        'cambió lo que ejecuta una unidad systemd de usuario: {items}',
+    'SSH server setting changed: {items}':
+        'cambió un ajuste del servidor SSH: {items}',
+    'SSH server setting removed: {items}':
+        'se quitó un ajuste del servidor SSH: {items}',
+    'how the system authenticates changed (PAM): {items}':
+        'cambió cómo se autentica el sistema (PAM): {items}',
+    'PAM lost entries: {items}':
+        'PAM perdió entradas: {items}',
+    'new PAM module (code that runs at every authentication)':
+        'módulo PAM nuevo (código que corre en cada autenticación)',
+    'PAM module removed':
+        'módulo PAM eliminado',
+    'PAM module replaced (code that runs at every authentication)':
+        'módulo PAM sustituido (código que corre en cada autenticación)',
+    'a command runs when a kernel module loads: {items}':
+        'una orden se ejecuta al cargar un módulo del kernel: {items}',
+    'kernel module settings changed (loaded at boot?): {items}':
+        'cambiaron ajustes de módulos del kernel (¿se cargan al arrancar?): {items}',
+    'kernel module setting removed: {items}':
+        'se quitó un ajuste de módulos del kernel: {items}',
+    'device rule changed{runs}: {items}':
+        'cambió una regla de dispositivos{runs}: {items}',
+    ' (runs a command)':
+        ' (ejecuta una orden)',
+    'device rule removed: {items}':
+        'se quitó una regla de dispositivos: {items}',
+    'runs as root at every login':
+        'corre como root en cada inicio de sesión',
+    'runs at early boot, before the system':
+        'corre al principio del arranque, antes que el sistema',
+    'decides where the system looks up accounts and hosts':
+        'decide dónde busca el sistema cuentas y hosts',
+    "runs in that user's login shell":
+        'corre en el shell de inicio de esa cuenta',
+    'decides where host names point':
+        'decide adónde apuntan los nombres de host',
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":

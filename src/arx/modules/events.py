@@ -53,7 +53,11 @@ DPKG_NAMES = frozenset({"status"})  # dpkg reescribe status (status-new → stat
 # directorios que son configuración por entero: cualquier fichero nuevo en ellos cuenta
 _WHOLE = ("/etc/sudoers.d", "/etc/cron.d", "/var/spool/cron/crontabs", "/etc/cron.hourly", "/etc/cron.daily",
           "/etc/cron.weekly", "/etc/cron.monthly", "/etc/apt/sources.list.d", "/etc/apt/apt.conf.d",
-          "/etc/apt/trusted.gpg.d", "/etc/apt/keyrings", "/etc/profile.d", "/etc/ld.so.conf.d")
+          "/etc/apt/trusted.gpg.d", "/etc/apt/keyrings", "/etc/profile.d", "/etc/ld.so.conf.d",
+          # W0 (0.1.0): persistencias nuevas
+          "/etc/systemd/user", "/etc/update-motd.d", "/etc/pam.d", "/etc/udev/rules.d", "/etc/modules-load.d",
+          "/etc/modprobe.d", "/var/spool/cron/atjobs", "/var/spool/at", "/etc/ssh/sshd_config.d",
+          "/etc/initramfs-tools/hooks", "/etc/initramfs-tools/conf.d", "/etc/dracut.conf.d")
 
 
 def _libc():
