@@ -62,7 +62,7 @@ CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
-               "fileless_exec": "proc",
+               "fileless_exec": "proc", "ptrace_attach": "proc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
@@ -102,6 +102,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "auth_bruteforce": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
                         tr("stops the brute force without touching the attacked account (that is "
                            "Tier 2)")),
+    "ptrace_attach": (1, tr("suspend the process that attached (auto-expires)"), True,
+                      tr("suspending is reversible and stops the memory reading at once")),
     "fileless_exec": (1, tr("suspend the process and keep a copy of what it runs as evidence (auto-expires)"), True,
                       tr("suspending is reversible; the copy preserves the evidence even if it only exists in memory")),
     "reverse_shell": (1, tr("block the C2 channel in nftables and suspend the owning process "
@@ -152,6 +154,20 @@ _PROTECTED_DAEMONS = _PROTECTED_EXES - {"python3"}
 _OWN_CGROUP_RE = re.compile(r"(?:^|/)(?:arx(?:-[a-z]+)?\.service|arx-maintenance\.slice)(?:/|$)")
 
 
+def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
+    """W3: suspende al que se enganchó. NUNCA pasa por la cuarentena: su ejecutable existe en disco (gdb, o el binario
+    del atacante) y quarantine_file lo movería; aquí solo se para el proceso, con su identidad comprobada."""
+    pid, exe = target.get("pid"), str(target.get("exe") or "")
+    base = exe.rsplit("/", 1)[-1]
+    if not isinstance(pid, int) or pid <= 1 or _is_own_process(pid) or base in _PROTECTED_DAEMONS:
+        return tr("critical process ({base}): observed only", base=base or "?"), None
+    if not _signal(pid, signal.SIGSTOP, exe=exe):
+        return tr("could not suspend (race or permissions)"), None
+    revert = {"tool": "sigstop", "exe": exe, "pids": [pid]}
+    register_block(finding, revert)
+    return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=1, m=DEFAULT_TTL_MIN), revert
+
+
 def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
     """W3: primero la evidencia (lo que corre desde memoria solo existe en /proc/<pid>/exe), después suspender. Ningún
     fichero del sistema se borra: la ruta de un memfd no existe y la de un ejecutable borrado tampoco."""
@@ -161,7 +177,7 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
         return tr("the process is no longer alive: nothing to suspend"), None
     q = None
     for pid in pids:
-        q = quarantine_file(exe, source=f"/proc/{pid}/exe")
+        q = quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
         if q:
             break
     births = target.get("births") or {}
@@ -976,7 +992,7 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
     return n
 
 
-def quarantine_file(path: str, source: str | None = None) -> str | None:
+def quarantine_file(path: str, source: str | None = None, remove: bool = True) -> str | None:
     """Mueve un fichero al vault en cuarentena (evidencia preservada). Devuelve su ruta.
 
     `source` es de dónde leerlo si ya no está en `path`: un dropper que se borró a sí mismo solo
@@ -1004,7 +1020,8 @@ def quarantine_file(path: str, source: str | None = None) -> str | None:
                         "mode": st.st_mode & 0o777, "at": _iso(_now())}
     config.write_json(_vault_manifest_path(), manifest)
     try:
-        os.unlink(path)  # el fichero hostil sale de su sitio
+        if remove:  # W3: la evidencia de lo que corre sin fichero solo se copia (la ruta del host puede ser otra cosa)
+            os.unlink(path)  # el fichero hostil sale de su sitio
     except OSError:
         pass
     return str(q)
@@ -3300,6 +3317,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return _contain_process(target, finding)
     if kind == "fileless_exec":
         return _contain_fileless(target, finding)
+    if kind == "ptrace_attach":
+        if finding.get("sev") in ("info", "low"):
+            return tr("debugging in a login session: logged only"), None
+        return _suspend_tracer(target, finding)
     if kind in ("executables", "processes"):
         exe = str(target.get("exe") or target.get("process") or "")
         if not exe.startswith("/"):

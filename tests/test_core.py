@@ -1574,6 +1574,10 @@ class DeniedSensitiveOpenTests(unittest.TestCase):
                 mock.patch.object(self.s.subprocess, "run",
                                   side_effect=lambda argv, **k: calls.append(argv) or mock.Mock(returncode=0)):
             self.assertTrue(self.s.ensure_audit_rules([]))
+        ptrace = [c for c in calls if c[-1] == "arx_ptrace"]  # 0.1.0 (W3): PTRACE_ATTACH y PTRACE_SEIZE, b64 y b32
+        self.assertEqual(sorted((c[c.index("-F") + 1], c[c.index("-S") + 3]) for c in ptrace),
+                         sorted((f"arch={a}", f"a0={r}") for a in ("b64", "b32") for r in ("0x10", "0x4206")))
+        calls = [c for c in calls if c[-1] == "arx_denied"]
         self.assertEqual([c[c.index("-S") + 1] for c in calls], ["openat", "open", "openat2"])
         for argv in calls:
             self.assertIn("path=/etc/shadow", argv)

@@ -161,6 +161,13 @@ def _is_root() -> bool:
 # B50: fanotify solo ve las aperturas que el kernel permite (la comprobación de permisos va antes del evento).
 # Una regla de syscall de auditd sí registra el intento denegado sobre el propio fichero.
 DENIED_KEY = "arx_denied"
+# W3 (0.1.0): engancharse a otro proceso (PTRACE_ATTACH 0x10, PTRACE_SEIZE 0x4206) para leer o cambiar su memoria: así
+# se roban contraseñas a sshd, sudo o un agente de claves, o se inyecta código en un servicio.
+PTRACE_KEY = "arx_ptrace"
+PTRACE_REQUESTS = ("0x10", "0x4206")
+_PTRACE_SENSITIVE = re.compile(r"^(?:sshd|sshd-session|sshd-auth|sudo|su|ssh-agent|gpg-agent|passwd|login|"
+                               r"systemd-logind|polkitd|python3(?:\.\d+)?|arx)$")
+_PTRACE_DEBUGGERS = re.compile(r"^(?:gdb|strace|ltrace|perf|lldb|valgrind|py-spy|rr)$")
 DENIED_SYSCALLS = ("openat", "open", "openat2")  # no todas existen en cada arquitectura: cada una se prueba
 DENIED_MAX_PATHS = 64
 
@@ -192,6 +199,13 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
         r = subprocess.run(["auditctl", "-w", path, "-p", perm, "-k", key],
                            capture_output=True, text=True, timeout=10)
         added += r.returncode == 0
+    for arch in {_audit_arch(), "b32"}:  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
+        for req in PTRACE_REQUESTS:
+            if f"-S ptrace -F a0={req} " in f"{current} " and f"key={PTRACE_KEY}" in current and f"arch={arch}" in current:
+                continue
+            r = subprocess.run(["auditctl", "-a", "always,exit", "-F", f"arch={arch}", "-S", "ptrace",
+                                "-F", f"a0={req}", "-k", PTRACE_KEY], capture_output=True, text=True, timeout=10)
+            added += r.returncode == 0
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         if any(f"path={path} " in f"{line} " and f"key={DENIED_KEY}" in line for line in current.splitlines()):
@@ -299,7 +313,7 @@ def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]
 AUDIT_CONF = "/etc/audit/auditd.conf"
 AUDIT_LOG = "/var/log/audit/audit.log"
 AUDIT_TAIL_STATE = "audit-tail.json"
-AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY)
+AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
 AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave
@@ -651,6 +665,58 @@ def read_denied_opens(lines: list[str] | None = None) -> list[dict]:
     return out[-MAX_EVENTS:]
 
 
+def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
+    """W3: quién se enganchó a qué proceso. Gravedad por la víctima y el contexto:
+    · víctima sshd, sudo, su, un agente de claves, logind, polkit o el propio Arx → crit (robo de credenciales);
+    · quien se engancha es un servicio o vive en un contenedor → high;
+    · un depurador (gdb, strace…) en una sesión de login → info (alguien depurando);
+    · lo demás → med."""
+    lines = [line for ev in _audit_new(PTRACE_KEY) for line in ev] if lines is None else lines
+    out, seen = [], set()
+    for line in lines:
+        if not line.startswith("type=SYSCALL"):
+            continue
+        f = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
+        if f.get("success") != "yes":
+            continue  # el kernel lo negó (Yama, permisos): nadie leyó nada
+        try:
+            victim = int(f.get("a1", ""), 16)
+        except ValueError:
+            continue
+        tracer, exe = f.get("pid", "?"), f.get("exe", "?")
+        target_exe = ""
+        try:
+            target_exe = os.readlink(f"/proc/{victim}/exe").removesuffix(" (deleted)")
+        except OSError:
+            pass
+        tname, vname = os.path.basename(exe), os.path.basename(target_exe)
+        cg = _proc_cgroup(int(tracer)) if str(tracer).isdigit() else ""
+        login = f.get("auid", "4294967295") not in ("4294967295", "-1")
+        if _PTRACE_SENSITIVE.match(vname):
+            sev = "crit"
+        elif re.search(r"(?:docker|libpod|cri-containerd|crio)-[0-9a-f]{12,}|/kubepods", cg) or \
+                (cg.startswith("system.slice/") and cg.endswith(".service")):
+            sev = "high"
+        elif login and _PTRACE_DEBUGGERS.match(tname):
+            sev = "info"
+        else:
+            sev = "med"
+        key = (exe, target_exe or str(victim))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "sev": sev, "kind": "ptrace_attach",
+            "detail": tr("{exe} (pid {pid}) attached to {victim} (pid {vpid}) and can read its memory",
+                         exe=exe, pid=tracer, victim=target_exe or "?", vpid=victim),
+            "why": tr("attaching to another process reads or changes its memory: it is how passwords are stolen "
+                      "from sshd or sudo and how code is injected into a service"),
+            "target": {"pid": int(tracer) if str(tracer).isdigit() else None, "exe": exe, "victim_pid": victim,
+                       "victim_exe": target_exe, "uid": f.get("uid")},
+            "fp_key": f"ptrace_attach|{exe}|{target_exe or victim}"})
+    return out[-MAX_EVENTS:]
+
+
 def _nothing_there(ev: list[str]) -> bool:
     """Una llamada que falló porque no existía lo que tocaba (ENOENT): no cambió nada. Piloto A: `rm -f` de un
     fichero de /etc/sudoers.d que no existía salía high («root intentó borrar sudoers.d sin éxito»). Un fallo por
@@ -710,8 +776,8 @@ def read_auditd_events() -> list[dict]:
 
 def collect_events() -> list[dict]:
     """Todos los eventos NUEVOS de sensores disponibles, normalizados."""
-    return (read_falco_events() + read_auditd_events() + read_denied_opens() + read_auth_log()
-            + detect_port_scan() + detect_reverse_shell())
+    return (read_falco_events() + read_auditd_events() + read_denied_opens() + read_ptrace_events()
+            + read_auth_log() + detect_port_scan() + detect_reverse_shell())
 
 
 # ── auth.log / secure: fuerza bruta SSH + anti-forense (cierra GAP L2) ───────

@@ -2360,6 +2360,16 @@ ES = {
         'no se pudo guardar una copia',
     'process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)':
         'proceso suspendido ({n} pid): SIGCONT automático al caducar ({m} min)',
+    '{exe} (pid {pid}) attached to {victim} (pid {vpid}) and can read its memory':
+        '{exe} (pid {pid}) se enganchó a {victim} (pid {vpid}) y puede leer su memoria',
+    'attaching to another process reads or changes its memory: it is how passwords are stolen from sshd or sudo and how code is injected into a service':
+        'engancharse a otro proceso lee o cambia su memoria: así se roban contraseñas a sshd o sudo y se inyecta código en un servicio',
+    'suspend the process that attached (auto-expires)':
+        'suspender el proceso que se enganchó (caduca solo)',
+    'suspending is reversible and stops the memory reading at once':
+        'suspender es reversible y corta la lectura de memoria al momento',
+    'debugging in a login session: logged only':
+        'depuración en una sesión de login: solo se registra',
     'Auto-learn cancelled (the baseline was NOT sealed).':
         'Aprendizaje automático cancelado (la base NO se selló).',
     "  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)":

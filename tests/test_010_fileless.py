@@ -78,8 +78,8 @@ class Contain(unittest.TestCase):
     def setUp(self):
         self.blocks, self.signals, self.quarantined = [], [], []
         for name, value in (
-                ("quarantine_file", lambda path, source=None: (self.quarantined.append((path, source)),
-                                                               "/var/lib/arx/vault/q-1-memfd")[1]),
+                ("quarantine_file", lambda path, source=None, remove=True: (self.quarantined.append((path, source, remove)),
+                                                                            "/var/lib/arx/vault/q-1-memfd")[1]),
                 ("_signal", lambda pid, sig, **k: (self.signals.append(pid), True)[1]),
                 ("register_block", lambda finding, revert, **k: self.blocks.append(revert)),
                 ("_is_own_process", lambda pid: pid == 999)):
@@ -91,7 +91,7 @@ class Contain(unittest.TestCase):
         f = {"kind": "fileless_exec", "sev": "crit", "detail": "x",
              "target": {"exe": "/memfd:kworker", "pids": [100, 999], "fileless": "memfd"}}
         status, revert = response._contain_fileless(f["target"], f)
-        self.assertEqual(self.quarantined, [("/memfd:kworker", "/proc/100/exe")])
+        self.assertEqual(self.quarantined, [("/memfd:kworker", "/proc/100/exe", False)])  # copia, nunca borra
         self.assertEqual(self.signals, [100])
         self.assertEqual(revert["tool"], "sigstop")
         self.assertIn("cuarentena", status)
@@ -100,6 +100,66 @@ class Contain(unittest.TestCase):
         plan = response.classify({"kind": "fileless_exec", "sev": "crit"})
         self.assertEqual((plan["tier"], plan["reversible"]), (1, True))
         self.assertEqual(response.brake_class({"kind": "fileless_exec"}), "proc")
+
+
+class EvidenceNeverDeletes(unittest.TestCase):
+    """La copia de /proc/<pid>/exe nunca borra la ruta: en un contenedor, esa ruta del host puede ser otro fichero."""
+
+    def test_copy_only_keeps_the_host_file(self):
+        d = tempfile.mkdtemp()
+        os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+        host_file = os.path.join(d, "usr-bin-foo")
+        with open(host_file, "wb") as f:
+            f.write(b"binario del host")
+        src = os.path.join(d, "proc-exe")
+        with open(src, "wb") as f:
+            f.write(b"lo que corre en el contenedor")
+        q = response.quarantine_file(host_file, source=src, remove=False)
+        self.assertTrue(q and os.path.exists(q))
+        self.assertTrue(os.path.exists(host_file))
+
+
+class Ptrace(unittest.TestCase):
+    def setUp(self):
+        self.cg = {}
+        p = mock.patch.object(sensors, "_proc_cgroup", lambda pid: self.cg.get(pid, ""))
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(sensors.os, "readlink", lambda path: {"/proc/1234/exe": "/usr/sbin/sshd"}.get(path, "/usr/bin/x"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def line(self, exe="/tmp/.k", pid=777, a1="4d2", success="yes", auid="4294967295"):
+        return (f'type=SYSCALL msg=audit(1765000000.1:42): arch=c000003e syscall=101 success={success} exit=0 '
+                f'a0=10 a1={a1} a2=0 a3=0 pid={pid} auid={auid} uid=0 comm="k" exe="{exe}" key="arx_ptrace"')
+
+    def test_attaching_to_sshd_is_critical(self):
+        ev = sensors.read_ptrace_events([self.line()])
+        self.assertEqual((ev[0]["kind"], ev[0]["sev"]), ("ptrace_attach", "crit"))
+        self.assertEqual(ev[0]["target"]["victim_pid"], 1234)
+
+    def test_a_denied_attach_is_not_reported(self):
+        self.assertEqual(sensors.read_ptrace_events([self.line(success="no")]), [])
+
+    def test_a_debugger_in_a_login_session_is_info(self):
+        ev = sensors.read_ptrace_events([self.line(exe="/usr/bin/strace", a1="64", auid="1000")])
+        self.assertEqual(ev[0]["sev"], "info")
+
+    def test_a_service_that_attaches_is_high(self):
+        self.cg[777] = "system.slice/web.service"
+        ev = sensors.read_ptrace_events([self.line(exe="/usr/bin/python3.12", a1="64")])
+        self.assertEqual(ev[0]["sev"], "high")
+
+    def test_the_response_only_suspends_and_never_touches_files(self):
+        calls = []
+        with mock.patch.object(response, "quarantine_file", lambda *a, **k: calls.append(a)), \
+                mock.patch.object(response, "_signal", lambda pid, sig, **k: True), \
+                mock.patch.object(response, "register_block", lambda f, r, **k: None), \
+                mock.patch.object(response, "_is_own_process", lambda pid: False):
+            status, revert = response._suspend_tracer({"pid": 777, "exe": "/usr/bin/gdb"}, {"kind": "ptrace_attach"})
+        self.assertEqual(calls, [])
+        self.assertEqual(revert["pids"], [777])
 
 
 if __name__ == "__main__":
