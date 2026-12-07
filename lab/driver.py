@@ -503,6 +503,34 @@ def uid0():
     return 0 if ok else 1
 
 
+def webshell():
+    """W3 (0.1.0): el servidor web (www-data) escribe un .php con firma de webshell en su raíz: crítico y a la
+    cuarentena; el mismo script desplegado por root no se mira; y `arx restore` lo devuelve."""
+    from arx.modules import guard, response, baseline
+    _slate()
+    sh("mkdir -p /var/www/html/wp-content/uploads && chown -R www-data: /var/www/html")
+    base = baseline.load()
+    guard.sweep(base, enforce=True, include_suid=False, cfg={})  # primer recorrido de la raíz: siembra
+    sh("echo '<?php echo 1;' > /var/www/html/deploy.php")       # lo despliega root: no se mira
+    sh(["su", "-s", "/bin/sh", "www-data", "-c",
+        "printf '<?php @eval(base64_decode($_POST[\"x\"])); ?>' > /var/www/html/wp-content/uploads/404.php"])
+    findings, outcomes = guard.sweep(base, enforce=True, include_suid=False, cfg={})
+    hits = [(f, o) for f, o in zip(findings, outcomes) if f.get("kind") == "webshell_file"]
+    paths = [f["target"]["path"] for f, _ in hits]
+    crit = [f["sev"] for f, _ in hits] == ["crit"]
+    moved = not os.path.exists("/var/www/html/wp-content/uploads/404.php")
+    deploy_ignored = "/var/www/html/deploy.php" not in paths
+    q = next((x for x in response.list_quarantine() if x["origin"].endswith("/404.php")), None)
+    back = bool(q) and str(response.restore_quarantined(q["id"])).startswith(("restored", "restaurado"))
+    ok = crit and moved and deploy_ignored and back
+    print(f"[{'PASS' if ok else 'FAIL'}] webshell en la raíz web: crítico={crit} · a la cuarentena={moved} · "
+          f"despliegue de root ignorado={deploy_ignored} · restore lo devuelve={back} · "
+          f"{(hits[0][1].get('status') or '')[:70] if hits else 'sin hallazgo'}")
+    sh("rm -rf /var/www/html")
+    _slate()
+    return 0 if ok else 1
+
+
 def forward_up():
     """Un "contenedor": otra red con un servicio publicado por DNAT, como hace Docker."""
     sh("""ip netns add c1
@@ -792,6 +820,8 @@ def main():
         return identity_unlock()
     if mode == "uid0":
         return uid0()
+    if mode == "webshell":
+        return webshell()
     if mode == "proposal-apply":
         return proposal_apply()
     if mode == "proposal-revert":

