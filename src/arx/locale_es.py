@@ -1494,6 +1494,8 @@ ES = {
         "propuesta auto — activa --enforce para aplicar",
     "SAFETY BRAKE: already {MAX_TIER1_PER_HOUR} automatic actions in the last hour → observing only":
         "FRENO DE SEGURIDAD: ya hubo {MAX_TIER1_PER_HOUR} acciones automáticas en la última hora → solo observo",
+    "SAFETY BRAKE: too many automatic actions in the last hour for {what} → observing only":
+        "FRENO DE SEGURIDAD: demasiadas acciones automáticas en la última hora para {what} → solo observo",
     " · if legitimate:  arx accept {fp}":
         " · si es legítimo:  arx accept {fp}",
     "already authorized and active {blk}":

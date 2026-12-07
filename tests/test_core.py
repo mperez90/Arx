@@ -419,9 +419,11 @@ class ResponseSafetyTests(unittest.TestCase):
         self.assertTrue(self.r.list_pending())
 
     def test_breaker_stops_automation(self):
-        for port in range(5001, 5001 + self.r.MAX_TIER1_PER_HOUR + 2):
+        # 0.1.0: el freno es por clase (los puertos son «net») además de por origen y del techo total
+        limit = self.r.CLASS_LIMIT["net"]
+        for port in range(5001, 5001 + limit + 2):
             o = self.r.handle(self._port(port), enforce=True, cfg={})
-        self.assertEqual(len(self.calls), self.r.MAX_TIER1_PER_HOUR)
+        self.assertEqual(len(self.calls), limit)
         self.assertIn("FRENO", o["status"])
 
     def test_inactive_ufw_is_not_faked(self):
@@ -5657,7 +5659,7 @@ class ExecWatchTests(unittest.TestCase):
         noted = []
         for name, value in [("_is_linux_root", lambda: True), ("_can_confine", lambda: False),
                             ("_cgroup_of", lambda pid: "system.slice/app.service"),
-                            ("_note_action", lambda now=None: noted.append(now))]:
+                            ("_note_action", lambda now=None, budget="", finding=None: noted.append(now))]:
             p = mock.patch.object(self.r, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -5683,7 +5685,7 @@ class ExecWatchTests(unittest.TestCase):
     def test_what_the_watcher_froze_is_registered_even_with_the_brake_on(self):
         for name, value in [("_is_linux_root", lambda: True), ("_can_confine", lambda: False),
                             ("_cgroup_of", lambda pid: "system.slice/ssh.service"),
-                            ("breaker_tripped", lambda now=None, sev=None: True)]:
+                            ("breaker_tripped", lambda now=None, sev=None, finding=None: True)]:
             p = mock.patch.object(self.r, name, value)
             p.start()
             self.addCleanup(p.stop)

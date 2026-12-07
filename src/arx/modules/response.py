@@ -55,8 +55,15 @@ from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
 MAX_QUARANTINE_BYTES = 1024 * 1024 * 1024
-MAX_TIER1_PER_HOUR = 5
-CRIT_RESERVE = 3       # cupo extra, solo para hallazgos críticos
+# W0 (0.1.0): el freno es por clase y por origen, con un techo total. Antes era uno solo de 5 por hora y un atacante lo
+# agotaba a propósito con cinco acciones baratas (cinco IP escaneando) para que lo siguiente ya no se contuviera.
+MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde venga
+CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
+PER_ORIGIN_LIMIT = 3      # un mismo origen (una IP, un ejecutable, una unidad) no gasta más que esto por hora
+BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
+               "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
+               "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
+CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
 MAX_LLM_LOCKS_PER_HOUR = 2     # freno propio: el modelo puede estar siendo manipulado
 
@@ -736,21 +743,56 @@ def _actions_path(budget: str = ""):
     return config.state_dir() / (f"tier1_actions-{budget}.json" if budget else "tier1_actions.json")
 
 
-def recent_actions(now=None, budget: str = "") -> list[str]:
+def brake_class(finding: dict | None) -> str:
+    return BRAKE_CLASS.get((finding or {}).get("kind"), "other")
+
+
+def brake_origin(finding: dict | None) -> str:
+    """Quién provoca la acción, en lo que el atacante no puede multiplicar gratis dentro de un mismo ataque: la IP
+    de origen; si no hay, la unidad, el ejecutable o la cuenta; si no, la propia huella del hallazgo."""
+    f = finding or {}
+    t = f.get("target") or {}
+    for key in ("ip", "unit", "exe", "user", "path"):
+        if t.get(key):
+            return f"{key}:{t[key]}"
+    return f"fp:{fingerprint(f)}" if f else ""
+
+
+def _action_entries(now=None, budget: str = "") -> list[dict]:
+    """Acciones de la última hora como {at, cls, origin}. Una entrada antigua (solo la hora) cuenta en «other»."""
     now = now or _now()
     cutoff = now - timedelta(hours=1)
-    return [t for t in config.read_json(_actions_path(budget), [])
-            if (_parse_dt(t) or cutoff) > cutoff]
+    out = []
+    for e in config.read_json(_actions_path(budget), []) or []:
+        e = e if isinstance(e, dict) else {"at": e, "cls": "other", "origin": ""}
+        if (_parse_dt(e.get("at")) or cutoff) > cutoff:
+            out.append(e)
+    return out
 
 
-def breaker_tripped(now=None, sev: str | None = None) -> bool:
-    limit = MAX_TIER1_PER_HOUR + (CRIT_RESERVE if sev == "crit" else 0)
-    return len(recent_actions(now)) >= limit
+def recent_actions(now=None, budget: str = "") -> list[str]:
+    return [e.get("at") for e in _action_entries(now, budget)]
 
 
-def _note_action(now=None, budget: str = "") -> None:
+def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = None) -> bool:
+    """¿Se frena esta acción? Sin hallazgo, solo el techo total (lo que muestran status y Telegram)."""
+    entries = _action_entries(now)
+    reserve = CRIT_RESERVE if sev == "crit" else 0
+    if len(entries) >= MAX_TIER1_PER_HOUR + reserve:
+        return True
+    if finding is None:
+        return False
+    cls, origin = brake_class(finding), brake_origin(finding)
+    if sum(1 for e in entries if e.get("cls") == cls) >= CLASS_LIMIT.get(cls, CLASS_LIMIT["other"]) + reserve:
+        return True
+    return bool(origin) and sum(1 for e in entries if e.get("origin") == origin) >= PER_ORIGIN_LIMIT + reserve
+
+
+def _note_action(now=None, budget: str = "", finding: dict | None = None) -> None:
     now = now or _now()
-    config.write_json(_actions_path(budget), recent_actions(now, budget) + [_iso(now)])
+    entry = {"at": _iso(now), "cls": brake_class(finding) if finding else "other",
+             "origin": brake_origin(finding) if finding else ""}
+    config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry])
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -1258,7 +1300,7 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True)
         return tr("its IP {origin} is not blocked: {reason}", origin=origin, reason=reason)
     status, revert = _execute_tier1(f, cfg)
     if revert:
-        _note_action()
+        _note_action(finding=f)
     return status
 
 
@@ -3362,11 +3404,12 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 len(recent_actions(now, budget)) >= MAX_THROTTLES_PER_HOUR:
             status = tr("automatic slow-downs: already {n} in the last hour → observing only",
                         n=MAX_THROTTLES_PER_HOUR)
-        elif tier == 1 and not OWN_BUDGET.get(finding.get("kind")) and breaker_tripped(now, finding.get("sev")) \
+        elif tier == 1 and not OWN_BUDGET.get(finding.get("kind")) \
+                and breaker_tripped(now, finding.get("sev"), finding) \
                 and not (finding.get("target") or {}).get("stopped"):
             # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo
-            status = (tr("SAFETY BRAKE: already {MAX_TIER1_PER_HOUR} automatic actions in the last "
-                         "hour → observing only", MAX_TIER1_PER_HOUR=MAX_TIER1_PER_HOUR))
+            status = tr("SAFETY BRAKE: too many automatic actions in the last hour for {what} → observing only",
+                        what=brake_origin(finding) or brake_class(finding))
         elif tier == 1:
             status, revert = _execute_tier1(finding, cfg)
             if revert:
@@ -3375,9 +3418,9 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 # queda para lo que aún necesita decisión (B48, prueba real F2)
                 if not (finding.get("target") or {}).get("stopped"):
                     if own := OWN_BUDGET.get(finding.get("kind")):
-                        _note_action(now, own)
+                        _note_action(now, own, finding)
                     else:
-                        _note_action(now)
+                        _note_action(now, finding=finding)
                 if finding.get("set"):  # lo primero que quiere saber quien acaba de instalar algo
                     status += tr(" · if legitimate:  arx accept {fp}", fp=fp)
         elif tier == 2 and (blk := _active_block(fp, now) or _lock_of(finding)):
