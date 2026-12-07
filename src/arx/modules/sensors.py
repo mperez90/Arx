@@ -1612,8 +1612,9 @@ def _proc_cgroup(pid: int) -> str:
 def _revshell_context(pid: int) -> tuple[str, str]:
     """(dónde, gravedad) de un proceso que hace de shell remota: crit si lo lanzó un servicio, un servidor de red o
     vive en un contenedor; high en una sesión interactiva (alguien que ya entró) o si no se sabe."""
+    from arx.modules import containers
     cg = _proc_cgroup(pid)
-    if re.search(r"(?:docker|libpod|cri-containerd|crio|nerdctl)-[0-9a-f]{12,}|/kubepods|lxc\.payload", cg):
+    if containers.identify(cg):  # W2: el mismo clasificador para todo, relativo al contenedor del propio Arx
         return tr("inside a container"), "crit"
     cur, seen = pid, set()
     for _ in range(10):
@@ -1817,6 +1818,24 @@ def _stdio_shells(rows: list[dict], scan: dict) -> dict[tuple, dict]:
     return out
 
 
+def _loopback(ip: str) -> bool:
+    return ip.startswith("127.") or ip in ("::1", "::ffff:127.0.0.1")
+
+
+_INTERNAL_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
+                  "fc00::/7", "fe80::/10")
+
+
+def _private(ip: str) -> bool:
+    """Red interna (RFC 1918, CGNAT, ULA, enlace local): donde viven las redes de contenedores y de Kubernetes."""
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
+    except ValueError:
+        return False
+    return any(a in ipaddress.ip_network(n) for n in _INTERNAL_NETS if ipaddress.ip_network(n).version == a.version)
+
+
 def detect_reverse_shell(owners: list[dict] | None = None,
                          listen_ports: set[int] | None = None, scan: dict | None = None) -> list[dict]:
     """Shell/nc que posee una conexión TCP establecida SALIENTE = reverse shell.
@@ -1829,7 +1848,7 @@ def detect_reverse_shell(owners: list[dict] | None = None,
     Una alerta por canal C2 (exe · ip:puerto), con pid y exe para que la respuesta
     pueda bloquear el canal y suspender solo el proceso dueño.
     """
-    owners = recon.connection_owners() if owners is None else owners
+    owners = recon.connection_owners(all_netns=True) if owners is None else owners
     own = recon.local_ips()
     if listen_ports is None:
         listen_ports = set()
@@ -1843,13 +1862,16 @@ def detect_reverse_shell(owners: list[dict] | None = None,
     for c in owners:
         exe = c.get("exe")
         ip = c.get("remote_ip", "")
-        if not exe or c.get("state") != "ESTABLISHED" or not ip or ip in own:
+        boxed = bool(c.get("netns"))  # W2: de otro espacio de red (un contenedor con red propia)
+        if not exe or c.get("state") != "ESTABLISHED" or not ip or (_loopback(ip) if boxed else ip in own):
             continue
-        if c.get("local_port") in listen_ports:
+        if c.get("inbound") if boxed else c.get("local_port") in listen_ports:
             continue  # conexión ENTRANTE a un listener: no es un reverse shell saliente
         outbound.append(c)
         if exe.rsplit("/", 1)[-1] not in SHELL_EXES:
             continue
+        if boxed and _private(ip):
+            continue  # `nc -z db 5432` de un healthcheck entre contenedores; por comportamiento (stdio) sí cuenta
         # un canal, todos sus dueños: un hijo que hereda el socket también debe suspenderse
         channels.setdefault((exe, ip, c.get("remote_port")), []).append(c.get("pid"))
     by_behaviour = _stdio_shells(outbound, recon.last_socket_scan() if scan is None else scan)

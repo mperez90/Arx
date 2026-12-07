@@ -432,8 +432,12 @@ def _parse_procfs_conns(text: str, proto: str) -> list[dict]:
     return conns
 
 
-def collect_connections() -> list[dict]:
-    """Conexiones TCP activas o recientes (cualquier estado salvo LISTEN)."""
+def collect_connections(all_netns: bool = False) -> list[dict]:
+    """Conexiones TCP activas o recientes (cualquier estado salvo LISTEN).
+
+    `all_netns` (W2): también las de los otros espacios de red (contenedores con red bridge, que /proc/net/tcp del
+    host no muestra), una lectura por espacio de red y con tope. Cada fila lleva su `netns` y si es ENTRANTE a un
+    puerto que escucha en ese mismo espacio (`inbound`): los puertos del host no dicen nada dentro de un contenedor."""
     conns: list[dict] = []
     for path, proto in (("/proc/net/tcp", "tcp"), ("/proc/net/tcp6", "tcp6")):
         try:
@@ -441,7 +445,60 @@ def collect_connections() -> list[dict]:
         except OSError:
             continue
         conns += _parse_procfs_conns(text, proto)
+    if all_netns:
+        for ns, pid in other_netns().items():
+            for name in ("tcp", "tcp6"):
+                try:
+                    text = Path(f"{PROC_ROOT}/{pid}/net/{name}").read_text()
+                except OSError:
+                    continue  # el proceso murió entre medias: ese espacio se lee en el barrido siguiente
+                listening = _listen_ports_in(text)
+                for c in _parse_procfs_conns(text, name):
+                    conns.append({**c, "netns": ns, "inbound": c["local_port"] in listening})
     return conns
+
+
+NETNS_MAX = 64  # espacios de red ajenos que se leen por barrido como mucho (cada uno: dos lecturas de /proc)
+
+
+def _netns_of(pid) -> str | None:
+    try:
+        return os.readlink(f"{PROC_ROOT}/{pid}/ns/net")
+    except OSError:
+        return None
+
+
+def other_netns() -> dict[str, int]:
+    """Cada espacio de red distinto del de Arx → un pid que vive en él. Una vez por barrido, con tope."""
+    def produce() -> dict[str, int]:
+        own = _netns_of("self")
+        out: dict[str, int] = {}
+        try:
+            names = os.listdir(PROC_ROOT)
+        except OSError:
+            return out
+        for name in names:
+            if not name.isdigit():
+                continue
+            ns = _netns_of(name)
+            if ns and own and ns != own and ns not in out:
+                out[ns] = int(name)
+                if len(out) >= NETNS_MAX:
+                    break
+        return out
+    return sweepcache.memo(("recon", "netns"), produce) or {}
+
+
+def _listen_ports_in(text: str) -> set[int]:
+    ports = set()
+    for line in text.splitlines()[1:]:
+        f = line.split()
+        if len(f) > 3 and f[3] == "0A":
+            try:
+                ports.add(int(f[1].rpartition(":")[2], 16))
+            except ValueError:
+                continue
+    return ports
 
 
 # W3 (0.1.0): lo que el mismo recorrido de /proc sabe además del dueño de cada socket. Lo usa el detector de reverse
@@ -501,16 +558,17 @@ def _socket_inode_owners() -> dict[str, list[tuple[int, str]]]:
     return owners
 
 
-def connection_owners() -> list[dict]:
+def connection_owners(all_netns: bool = False) -> list[dict]:
     """Conexiones TCP con sus procesos dueños, uniendo por inode: una fila por dueño.
 
     Es la base de la detección de reverse shell (L6): un intérprete que posee un
     socket de red saliente es la anomalía. Sin dueño resoluble, pid/exe quedan None
-    (degradación honesta: sin root no se ve el fd de otros procesos).
+    (degradación honesta: sin root no se ve el fd de otros procesos). Los inodos de socket son únicos en todo el
+    sistema: con `all_netns`, las conexiones de un contenedor se unen a sus procesos igual.
     """
     owners = _socket_inode_owners()
     out = []
-    for c in collect_connections():
+    for c in (collect_connections(all_netns=True) if all_netns else collect_connections()):
         for pid, exe in owners.get(c.get("inode", "")) or [(None, None)]:
             out.append({**c, "pid": pid, "exe": exe})
     return out
