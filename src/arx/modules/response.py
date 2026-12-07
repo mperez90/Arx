@@ -826,6 +826,8 @@ def undoable(now=None) -> list[dict]:
             item["ip"] = str(revert.get("ip"))
         out.append(item)
     for q in list_quarantine():
+        if q.get("copy"):
+            continue  # una copia de evidencia no quitó nada: no hay nada que deshacer
         out.append({"id": q["id"], "kind": "quarantine", "detail": q.get("origin"), "since": q.get("at"),
                     "until": None})
     return out
@@ -1031,7 +1033,10 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True) -
                 dst.write(chunk)
     manifest = config.read_json(_vault_manifest_path(), {})
     manifest[str(q)] = {"quarantined_from": path, "sha256": digest.hexdigest(),
-                        "mode": st.st_mode & 0o777, "at": _iso(_now())}
+                        "mode": st.st_mode & 0o777, "at": _iso(_now()),
+                        # solo una copia (memfd, contenedor, minero): nada salió de su sitio y nada vuelve a él. La
+                        # ruta puede ser la de dentro de un contenedor: «restaurarla» crearía el binario en el host
+                        **({} if remove else {"copy": True})}
     config.write_json(_vault_manifest_path(), manifest)
     try:
         if remove:  # W3: la evidencia de lo que corre sin fichero solo se copia (la ruta del host puede ser otra cosa)
@@ -1044,7 +1049,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True) -
 def list_quarantine() -> list[dict]:
     manifest = config.read_json(_vault_manifest_path(), {})
     return [{"id": os.path.basename(q), "origin": m.get("quarantined_from"), "sha256": m.get("sha256"),
-             "at": m.get("at")} for q, m in manifest.items() if m.get("quarantined_from")]
+             "at": m.get("at"), "copy": bool(m.get("copy"))} for q, m in manifest.items() if m.get("quarantined_from")]
 
 
 def restore_quarantined(qid: str) -> str | None:
@@ -1060,6 +1065,9 @@ def restore_quarantined(qid: str) -> str | None:
             return None
         meta = manifest[q]
         dest = meta["quarantined_from"]
+        if meta.get("copy"):
+            return tr("{dest}: this is only an evidence copy; nothing was removed, so nothing goes back",
+                      dest=printable(dest))
         if os.path.lexists(dest):
             return tr("{dest} already exists: not overwritten. Move it first if you want this one "
                       "back", dest=printable(dest))

@@ -51,6 +51,36 @@ class Identify(unittest.TestCase):
             self.assertIsNone(containers.identify(cg), cg)
 
 
+class RelativeToArx(unittest.TestCase):
+    """Lab systemd (CI, 2026-12-07): Arx corre DENTRO de un contenedor con cgroupns=host y veía sus propios procesos
+    «en un contenedor»: dejó de suspender el dropper de /tmp. Su propio contenedor es su host."""
+
+    OWN = f"system.slice/docker-{H}.scope"
+
+    def setUp(self):
+        p = mock.patch.object(containers, "_own", [self.OWN])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_its_own_container_and_its_services_are_the_host(self):
+        self.assertIsNone(containers.identify(f"0::/{self.OWN}"))
+        self.assertIsNone(containers.identify(f"0::/{self.OWN}/system.slice/dropper1.service"))
+
+    def test_a_container_nested_inside_it_is_still_a_container(self):
+        inner = "a" * 64
+        box = containers.identify(f"0::/{self.OWN}/system.slice/docker-{inner}.scope")
+        self.assertEqual(box["id"], inner)
+        self.assertEqual(box["cgroup"], f"{self.OWN}/system.slice/docker-{inner}.scope")
+
+    def test_a_sibling_container_on_the_host_is_still_a_container(self):
+        other = "b" * 64
+        self.assertEqual(containers.identify(f"0::/system.slice/docker-{other}.scope")["id"], other)
+
+    def test_on_the_host_nothing_changes(self):
+        with mock.patch.object(containers, "_own", [""]):
+            self.assertEqual(containers.identify(f"0::/{self.OWN}")["id"], H)
+
+
 class NeverPullAProcessOutOfItsContainer(unittest.TestCase):
     def setUp(self):
         self.boxes = {4242: {"runtime": "docker", "id": H, "cgroup": "x"}}

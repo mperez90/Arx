@@ -362,6 +362,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
             print(tr("  {v}\n      from {v2}  ·  {v3} UTC  ·  sha256 {v4}…",
                      v=printable(q['id']), v2=printable(q['origin']), v3=str(q['at'])[:16],
                      v4=str(q['sha256'])[:16]))
+            if q.get("copy"):
+                print(tr("      evidence copy only: nothing was removed, nothing to put back"))
         print(tr("\nPut one back with:  arx restore <id>"))
         return 0
     if not any(q["id"] == args.qid for q in items):

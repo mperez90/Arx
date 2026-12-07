@@ -266,6 +266,39 @@ class Contain(unittest.TestCase):
         self.assertEqual(self.calls["freeze"], [])
 
 
+class EvidenceCopy(unittest.TestCase):
+    """Una copia de evidencia (memfd, contenedor, minero) no quitó nada: ni `undo` ni `restore` la «devuelven». La ruta
+    de un contenedor es la de DENTRO: devolverla crearía el binario hostil en el host."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+        self.src = os.path.join(d, "exe")
+        with open(self.src, "wb") as f:
+            f.write(b"\x7fELF miner")
+        self.dest = os.path.join(d, "tmp-xmrig")  # la ruta «de dentro del contenedor», que en el host no existe
+
+    def test_a_copy_is_kept_but_never_put_back(self):
+        q = response.quarantine_file(self.dest, source=self.src, remove=False)
+        self.assertTrue(q and os.path.exists(q))
+        self.assertTrue(os.path.exists(self.src))
+        self.assertEqual([i["copy"] for i in response.list_quarantine()], [True])
+        self.assertEqual(response.undoable(), [])
+        msg = response.restore_quarantined(os.path.basename(q))
+        self.assertIn("copia de evidencia", msg)
+        self.assertFalse(os.path.lexists(self.dest))
+        self.assertTrue(os.path.exists(q))
+
+    def test_a_real_quarantine_still_goes_back(self):
+        q = response.quarantine_file(self.src)
+        self.assertFalse(os.path.exists(self.src))
+        self.assertEqual([i["kind"] for i in response.undoable()], ["quarantine"])
+        self.assertTrue(response.restore_quarantined(os.path.basename(q)).startswith("restaurado"))
+        self.assertTrue(os.path.exists(self.src))
+
+
 def _finding(exe, sev, image="sha256:aaa"):
     return {"sev": sev, "kind": "container_drift", "item": f"{image}|{exe}", "target": {"exe": exe}}
 

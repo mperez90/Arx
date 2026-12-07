@@ -49,15 +49,34 @@ SYSTEM_CONTAINERS = ("lxc", "nspawn")  # un sistema entero dentro: sin base por 
 
 def identify(cgroup: str) -> dict | None:
     """{runtime, id, cgroup} del contenedor al que pertenece esta ruta de cgroup (v2, o el texto entero de
-    /proc/<pid>/cgroup), o None. `cgroup` es la ruta del contenedor (sin lo que cuelga de él): la que se congela."""
+    /proc/<pid>/cgroup), o None. `cgroup` es la ruta del contenedor (sin lo que cuelga de él): la que se congela.
+
+    Relativo a Arx: si el propio Arx corre dentro de un contenedor (con cgroupns=host, que ve las rutas del host), ese
+    contenedor es su «host»: sus procesos no son de otro contenedor, y solo cuenta lo que esté anidado dentro."""
+    own = own_root()
     for line in (cgroup or "").splitlines() or [""]:
         path = line.split("::", 1)[1] if "::" in line else line
+        start = 0
+        if own and (path.strip("/") + "/").startswith(own + "/"):
+            start = path.find(own) + len(own)
         for runtime, rx in _BOX_RES:
-            m = rx.search(path)
+            m = rx.search(path, start)
             if m:
                 return {"runtime": runtime, "id": next(g for g in m.groups() if g),
                         "cgroup": path[:m.end()].strip("/")}
     return None
+
+
+_own: list = []
+
+
+def own_root() -> str:
+    """La ruta del contenedor en el que corre el propio Arx ("" en el host). Una vez por proceso."""
+    if not _own:
+        _own.append("")
+        text = _read(f"{PROC_ROOT}/self/cgroup", 65536) or ""
+        _own[0] = (identify(text) or {}).get("cgroup", "")
+    return _own[0]
 
 
 DOCKER_LAYERDB = "/var/lib/docker/image/overlay2/layerdb/mounts"

@@ -2883,4 +2883,8 @@ ES = {
         'la imagen de contenedor {image} ejecutó un programa suyo que no se había visto: {exe}',
     'it came in the image (it is not drift), but this image had never run it':
         'venía en la imagen (no es drift), pero esta imagen nunca lo había ejecutado',
+    '{dest}: this is only an evidence copy; nothing was removed, so nothing goes back':
+        '{dest}: es solo una copia de evidencia; no se quitó nada, así que nada vuelve a su sitio',
+    '      evidence copy only: nothing was removed, nothing to put back':
+        '      solo copia de evidencia: no se quitó nada, no hay nada que devolver',
 }
