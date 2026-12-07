@@ -9,7 +9,10 @@ La atribución exige las dos mitades: el proceso es de Docker (docker-proxy hijo
 proceso dentro del cgroup de un contenedor) Y ese contenedor existe en el estado de dockerd. Si falta una, None: el
 hallazgo sigue como antes. Nada aquí llama al daemon ni ejecuta nada; las lecturas están acotadas.
 
-Fuera de alcance por ahora: Podman, Docker rootless y Kubernetes (se tratan como cualquier proceso).
+0.1.0 (W2): `identify()` reconoce el contenedor de CUALQUIER proceso por la ruta de su cgroup, en todos los runtimes
+habituales (Docker, Podman con y sin root, containerd/CRI de Kubernetes, CRI-O, nerdctl, LXC/LXD/Incus y nspawn), sin
+ejecutar nada ni hablar con ningún runtime (sus sockets equivalen a root). Lo usan la respuesta (nunca sacar un proceso
+de su contenedor; congelar el contenedor entero), la base por imagen y la detección de drift.
 """
 from __future__ import annotations
 
@@ -27,6 +30,39 @@ _CG_RE = re.compile(r"(?:/docker-|/docker/)([0-9a-f]{64})(?:\.scope)?(?:/|$)")
 _DOCKERD_CG_RE = re.compile(r"(?:^|/)docker\.service(?:/|$)")
 _ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _cache: dict[str, tuple[tuple, dict | None]] = {}  # id → (firma del fichero, resumen)
+
+
+# runtime → regex sobre la ruta del cgroup; el primer grupo no vacío es el id. El conmon de Podman y de CRI-O vive en su
+# propio scope fuera del contenedor: no es el contenedor.
+_BOX_RES = (
+    ("docker", re.compile(r"(?:^|/)docker-([0-9a-f]{64})\.scope(?=/|$)|(?:^|/)docker/([0-9a-f]{64})(?=/|$)")),
+    ("podman", re.compile(r"(?:^|/)libpod-(?!conmon-)([0-9a-f]{64})\.scope(?=/|$)")),
+    ("containerd", re.compile(r"(?:^|/)cri-containerd-([0-9a-f]{64})\.scope(?=/|$)")),
+    ("crio", re.compile(r"(?:^|/)crio-(?!conmon-)([0-9a-f]{64})\.scope(?=/|$)")),
+    ("nerdctl", re.compile(r"(?:^|/)nerdctl-([0-9a-f]{64})\.scope(?=/|$)")),
+    ("kubepods", re.compile(r"(?:^|/)kubepods[a-z/._-]*?/pod[0-9a-f_-]{8,}(?:\.slice)?/([0-9a-f]{64})(?=/|$)")),
+    ("lxc", re.compile(r"(?:^|/)lxc\.payload\.([A-Za-z0-9_.-]{1,64})(?=/|$)")),
+    ("nspawn", re.compile(r"(?:^|/)machine-(?!qemu)([A-Za-z0-9_.\\-]{1,64})\.scope(?=/|$)")),
+)
+SYSTEM_CONTAINERS = ("lxc", "nspawn")  # un sistema entero dentro: sin base por imagen; Arx corre dentro mejor
+
+
+def identify(cgroup: str) -> dict | None:
+    """{runtime, id, cgroup} del contenedor al que pertenece esta ruta de cgroup (v2, o el texto entero de
+    /proc/<pid>/cgroup), o None. `cgroup` es la ruta del contenedor (sin lo que cuelga de él): la que se congela."""
+    for line in (cgroup or "").splitlines() or [""]:
+        path = line.split("::", 1)[1] if "::" in line else line
+        for runtime, rx in _BOX_RES:
+            m = rx.search(path)
+            if m:
+                return {"runtime": runtime, "id": next(g for g in m.groups() if g),
+                        "cgroup": path[:m.end()].strip("/")}
+    return None
+
+
+def of_process(pid: int) -> dict | None:
+    """El contenedor de un proceso cualquiera (no solo de uno que escucha), o None si corre en el host."""
+    return identify(_cgroup(pid))
 
 
 def _read(path: str, limit: int = 65536) -> str | None:

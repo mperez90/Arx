@@ -620,6 +620,8 @@ def _pids_for_exe(exe: str, births: dict | None = None) -> list[int]:
             # un dropper que se borra a sí mismo sigue vivo con exe "ruta (deleted)"
             if os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)") != exe:
                 continue
+            if _in_container(pid):
+                continue  # W2: la misma ruta dentro de un contenedor es OTRO fichero; un hallazgo del host no lo toca
             if births is not None:
                 if before is None or procsig.birth_of(pid) != before:
                     continue  # no se pudo leer, o el número cambió de dueño a mitad de la lectura
@@ -2413,6 +2415,17 @@ def _nft_setup() -> bool:
                   "sport", "@c2_out4", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "input", "ip6", "saddr", ".", "tcp",
                   "sport", "@c2_out6", "drop"]]
+    # W2 (0.1.0): la reverse shell de un contenedor con red bridge sale por FORWARD, no por OUTPUT: sin esto, el canal
+    # «cortado» seguía abierto. Comprobado aparte para que una instalación que ya tenía las de input/output las reciba.
+    if "@c2_out4" not in _nft_chain(ruleset, "forward"):
+        cmds += [["nft", "add", "rule", "inet", "arx", "forward", "ip", "daddr", ".", "tcp",
+                  "dport", "@c2_out4", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "forward", "ip6", "daddr", ".", "tcp",
+                  "dport", "@c2_out6", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "forward", "ip", "saddr", ".", "tcp",
+                  "sport", "@c2_out4", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "forward", "ip6", "saddr", ".", "tcp",
+                  "sport", "@c2_out6", "drop"]]
     if "tcp dport @block_tcp" not in ruleset:
         cmds += [["nft", "add", "rule", "inet", "arx", "input", "tcp", "dport",
                   "@block_tcp", "drop"],
@@ -2904,6 +2917,8 @@ def _confine_pid(pid: int) -> dict | None:
     """Confina el servicio de `pid`, o a `pid` en un scope propio. Lo hecho, o None."""
     from arx.modules import provenance  # perezoso: provenance importa este módulo
 
+    if _in_container(pid):
+        return None  # W2: nunca se confina por su unidad ni se saca de su contenedor
     unit = provenance.unit_of(pid)
     if unit:
         path, name = unit
@@ -2917,10 +2932,19 @@ def _confine_pid(pid: int) -> dict | None:
     return _adopt_into_scope(pid)
 
 
+def _in_container(pid) -> bool:
+    from arx.modules import containers  # perezoso
+    return isinstance(pid, int) and containers.of_process(pid) is not None
+
+
 def _adopt_into_scope(pid: int, also: list[int] | None = None) -> dict | None:
     """Mueve el proceso (y `also`, su familia) a un scope propio y lo deja sin red: solo ellos, no su servicio."""
     scope = f"arxconfine-{pid}.scope"
     pids = [pid] + [p for p in also or [] if isinstance(p, int) and p > 1 and p != pid]
+    if any(_in_container(p) for p in pids):
+        # W2: sacar un proceso de su contenedor lo libraría de los límites de memoria y procesos del contenedor y
+        # rompería el runtime. Quien llama suspende en su lugar; el contenedor entero se contiene aparte.
+        return None
     try:
         r = subprocess.run(["busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                             "org.freedesktop.systemd1.Manager", "StartTransientUnit",
