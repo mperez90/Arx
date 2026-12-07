@@ -651,6 +651,19 @@ def _maturation_step(findings: list[dict], base: dict) -> list[dict]:
     return kept
 
 
+def _only_arx_runs_it(finding: dict) -> bool:
+    """B82 (señuelo HTV-FS01): tras sellar, el `journalctl -f` que lanza el propio Arx salía como «nuevo en
+    executables»: mientras se aprendía no había guardián que lo lanzara. Un ejecutable nuevo que SOLO corre dentro de
+    Arx (su pid o su cgroup) no es del sistema vigilado. Solo se mira cuando aparece un ejecutable nuevo."""
+    if finding.get("kind") != "executables":
+        return False
+    exe = str((finding.get("target") or {}).get("exe") or finding.get("item") or "")
+    if not exe.startswith("/"):
+        return False
+    pids = _quietly(lambda: response._pids_for_exe(exe, {}), [])
+    return bool(pids) and all(response._is_own_process(p) for p in pids)
+
+
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
           cfg: dict | None = None, full: bool = True) -> tuple[list[dict], list[dict]]:
     """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros y SUID, que ya era
@@ -693,6 +706,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     if (snap.get("sets") or {}).get("listen_ports"):  # una lectura vacía (ss falló) no cierra nada
         scopes.add("ports")
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
+    findings = [f for f in findings if not _only_arx_runs_it(f)]  # B82
     findings = _new_logins_only(findings, base)
     findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
