@@ -366,10 +366,38 @@ def fold(baseline: dict, snap: dict, check_integrity: bool = True) -> dict:
         baseline["meta"]["integrity_groups"] = sorted(integrity.GROUP_NAMES)  # qué se vigilaba al aprender
     if not baseline.get("integrity"):
         baseline["integrity"] = fp
-    elif check_integrity and fp != baseline["integrity"]:
+    elif check_integrity:
         changed = [k for k in set(fp) | set(baseline["integrity"]) if fp.get(k) != baseline["integrity"].get(k)]
-        baseline.setdefault("integrity_alerts", []).append({"at": _now(), "changed": changed})
+        paths = _learning_file_changes(baseline.get("integrity_files") or {})
+        groups = {g for _p, g in paths}
+        if changed or paths:
+            alert = {"at": _now(), "changed": sorted(set(changed) | groups)}
+            if paths:
+                alert["paths"] = sorted(p for p, _g in paths)
+            baseline.setdefault("integrity_alerts", []).append(alert)
     return baseline
+
+
+def _learning_file_changes(first: dict[str, dict]) -> list[tuple[str, str]]:
+    """W0 (0.1.0): mientras se aprende, cada fichero vigilado contra la primera muestra, como hace el guardián después
+    de sellar. La huella antigua por grupo solo cubre los grupos de las primeras versiones: un cambio en rc.local, el
+    inicio de shell, ld.so.conf.d, un drop-in de systemd o cron.daily durante el aprendizaje pasaba sin aviso.
+    Devuelve [(ruta, grupo)] nuevas, borradas o con otro contenido; las piezas propias intactas de Arx no cuentan
+    (B81)."""
+    from arx.modules import integrity
+    if not first:
+        return []
+    now, _overflow = integrity.snapshot(cached=True)
+    own = integrity.own_artifacts()
+    out = []
+    for path in set(first) | set(now):
+        before, after = first.get(path), now.get(path)
+        if before and after and before.get("sha") == after.get("sha"):
+            continue
+        if after and own.get(path) and own.get(path) == after.get("sha"):
+            continue  # el temporizador de learn --auto y demás piezas que Arx escribió y siguen intactas
+        out.append((path, (after or before or {}).get("g", "?")))
+    return sorted(out)
 
 
 def _target_for(key: str, item: str) -> dict:
@@ -780,6 +808,8 @@ def summary(baseline: dict, show_history: bool = False) -> None:
         print(tr("  ⚠ integrity    {n} change(s) in critical files during learning:", n=len(alerts)))
         for a in alerts[-3:]:
             print(f"      {a['at']}  →  {', '.join(a['changed'])}")
+            for path in (a.get("paths") or [])[:5]:
+                print(f"          {path}")
     else:
         print(tr("  integrity      no changes in critical files ✓"))
     print()
