@@ -1,0 +1,376 @@
+"""v0.1.0 · W2 · drift en contenedores y base por imagen.
+
+Una imagen no cambia: un ejecutable que aparece en la capa escribible (upperdir) y se ejecuta lo puso alguien después.
+Lo que sí venía en la imagen se aprende por imagen y deja de compararse con los paquetes del host. Un contenedor
+crítico se congela entero (como `docker pause`), nunca se saca un proceso de su contenedor, y nada se borra.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import baseline, containers, guard, response, sensors  # noqa: E402
+
+H = "d" * 64
+K = "e" * 64
+DOCKER_CG = f"0::/system.slice/docker-{H}.scope"
+K8S_CG = f"0::/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-podab12cd34_ef56.slice/cri-containerd-{K}.scope"
+
+
+class _FakeProc(unittest.TestCase):
+    """Un /proc de mentira: exe (enlace), stat (padre y arranque), cgroup, status (NSpid) y mountinfo."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.proc = os.path.join(self.tmp, "proc")
+        self.upper = os.path.join(self.tmp, "upper")
+        os.makedirs(self.proc)
+        os.makedirs(self.upper)
+        for p in (mock.patch.object(containers, "PROC_ROOT", self.proc),
+                  mock.patch.object(containers, "_upper_cache", {}),
+                  mock.patch.object(sensors, "_drift_seen", {})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def drop(self, path: str) -> None:
+        """Un fichero en la capa escribible: lo puso alguien después de arrancar el contenedor."""
+        full = self.upper + path
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write("#!/bin/sh\n")
+
+    def ps(self, pid: int, exe: str, cgroup: str = "0::/system.slice/sshd.service", ppid: int = 1,
+           nspid: str | None = None, start: int = 1000, overlay: bool = True) -> None:
+        d = os.path.join(self.proc, str(pid))
+        os.makedirs(d)
+        os.symlink(exe, os.path.join(d, "exe"))
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{pid} (x) S {ppid} " + " ".join(["0"] * 17) + f" {start} 0 0\n")
+        with open(os.path.join(d, "cgroup"), "w") as f:
+            f.write(cgroup + "\n")
+        with open(os.path.join(d, "status"), "w") as f:
+            f.write(f"Name:\tx\nNSpid:\t{nspid or pid}\n")
+        with open(os.path.join(d, "mountinfo"), "w") as f:
+            if overlay:
+                f.write(f"500 400 0:52 / / rw,relatime master:1 - overlay overlay rw,lowerdir={self.tmp}/l2:"
+                        f"{self.tmp}/l1,upperdir={self.upper},workdir={self.tmp}/work\n")
+            f.write("501 500 0:53 / /proc rw,nosuid - proc proc rw\n")
+
+
+class Layers(_FakeProc):
+    def test_the_writable_layer_and_an_image_key_come_from_the_root_mount(self):
+        self.ps(10, "/usr/bin/node", DOCKER_CG.replace("docker", "libpod"))
+        upper, image = containers.layers(10, {"runtime": "podman", "id": H})
+        self.assertEqual(upper, self.upper)
+        self.assertTrue(image.startswith("lower:"))
+        self.assertEqual(containers.layers(10, {"runtime": "podman", "id": H}), (upper, image))  # una vez por contenedor
+
+    def test_without_overlay_drift_is_unknown_not_invented(self):
+        self.ps(11, "/usr/bin/node", overlay=False)
+        upper, image = containers.layers(11, {"runtime": "podman", "id": K})
+        self.assertIsNone(upper)
+        self.assertEqual(image, f"podman:{K[:12]}")
+        self.assertIsNone(containers.drifted("/usr/bin/node", upper))
+
+    def test_docker_image_id_and_mount_id_when_the_mount_does_not_say(self):
+        mount = "f" * 64
+        layerdb = os.path.join(self.tmp, "layerdb")
+        os.makedirs(os.path.join(layerdb, H))
+        with open(os.path.join(layerdb, H, "mount-id"), "w") as f:
+            f.write(mount)
+        root = os.path.join(self.tmp, "containers")
+        os.makedirs(os.path.join(root, H))
+        with open(os.path.join(root, H, "config.v2.json"), "w") as f:
+            f.write('{"Image": "sha256:0123456789abcdef0123"}')
+        self.ps(12, "/app/run", DOCKER_CG, overlay=False)
+        with mock.patch.object(containers, "DOCKER_LAYERDB", layerdb), \
+                mock.patch.object(containers, "DOCKER_OVERLAY", "/ov"), \
+                mock.patch.object(containers, "DOCKER_ROOT", root):
+            upper, image = containers.layers(12, {"runtime": "docker", "id": H})
+        self.assertEqual(upper, f"/ov/{mount}/diff")
+        self.assertEqual(image, "sha256:0123456789ab")
+
+    def test_drifted_only_for_a_regular_file_in_the_writable_layer(self):
+        self.drop("/tmp/x")
+        os.symlink("/usr/bin/true", self.upper + "/tmp/link")
+        self.assertTrue(containers.drifted("/tmp/x", self.upper))
+        self.assertFalse(containers.drifted("/usr/bin/node", self.upper))
+        self.assertFalse(containers.drifted("/tmp/link", self.upper))
+        self.assertIsNone(containers.drifted("/tmp/../etc/passwd", self.upper))
+        self.assertIsNone(containers.drifted("relative", self.upper))
+        self.assertIsNone(containers.drifted("/tmp/x", None))
+
+
+class Drift(_FakeProc):
+    def setUp(self):
+        super().setUp()
+        self.drop("/tmp/xmrig")
+        self.drop("/opt/tool")
+        self.drop("/opt/adm")
+        self.drop("/srv/evil")
+        self.ps(100, "/usr/bin/node", DOCKER_CG, ppid=1, nspid="100 1")           # el init de la imagen
+        self.ps(101, "/tmp/xmrig", DOCKER_CG, ppid=100, nspid="101 7")
+        self.ps(102, "/opt/tool", DOCKER_CG, ppid=100, nspid="102 8")
+        self.ps(103, "/opt/adm", DOCKER_CG, ppid=1, nspid="103 9")                # docker exec desde el host
+        self.ps(1, "/usr/lib/systemd/systemd", "0::/init.scope", ppid=0)
+        self.ps(200, "/usr/sbin/sshd")
+
+    def by_exe(self, known=()):
+        return {f["target"]["exe"]: f for f in sensors.detect_container_drift(known=known, proc_root=self.proc)}
+
+    def test_severity_follows_how_and_from_where(self):
+        f = self.by_exe()
+        self.assertEqual(set(f), {"/tmp/xmrig", "/opt/tool", "/opt/adm"})
+        self.assertEqual(f["/tmp/xmrig"]["sev"], "crit")
+        self.assertEqual(f["/opt/tool"]["sev"], "high")
+        self.assertEqual(f["/opt/adm"]["sev"], "info")
+        self.assertEqual(f["/opt/tool"]["target"]["container"]["id"], H)
+        self.assertEqual(f["/opt/tool"]["target"]["pids"], [102])
+        self.assertIn("no venía en su imagen", f["/opt/tool"]["detail"])
+
+    def test_a_known_miner_name_is_critical_anywhere(self):
+        self.drop("/opt/kinsing")
+        self.ps(104, "/opt/kinsing", DOCKER_CG, ppid=100, nspid="104 10")
+        self.assertEqual(self.by_exe()["/opt/kinsing"]["sev"], "crit")
+
+    def test_the_container_init_running_a_dropped_file_is_not_an_administrator(self):
+        shutil.rmtree(os.path.join(self.proc, "100"))
+        self.ps(100, "/srv/evil", DOCKER_CG, ppid=1, nspid="100 1")  # el init hizo execve de algo soltado
+        self.assertEqual(self.by_exe()["/srv/evil"]["sev"], "high")
+
+    def test_what_the_baseline_knows_for_this_image_is_not_reported(self):
+        image = sensors.container_processes(self.proc)[0]["image"]
+        self.assertNotIn("/opt/tool", self.by_exe(known={f"{image}|/opt/tool"}))
+
+    def test_items_split_image_programs_from_drift(self):
+        image = containers.layers(100, {"runtime": "docker", "id": H})[1]
+        self.assertEqual(sensors.container_exec_items(self.proc), [f"{image}|/usr/bin/node"])
+        self.assertEqual(sensors.container_drift_items(self.proc),
+                         sorted(f"{image}|{e}" for e in ("/opt/adm", "/opt/tool", "/tmp/xmrig")))
+        self.assertEqual(sensors.container_pids(self.proc), {100, 101, 102, 103})
+
+    def test_system_containers_have_no_image_baseline(self):
+        self.ps(300, "/usr/sbin/nginx", "0::/lxc.payload.web01/system.slice/nginx.service")
+        self.assertNotIn(300, sensors.container_pids(self.proc))
+
+    def test_a_dead_process_leaves_the_cache(self):
+        sensors.container_processes(self.proc)
+        shutil.rmtree(os.path.join(self.proc, "102"))
+        sensors.container_processes(self.proc)
+        self.assertFalse(any(k[0] == 102 for k in sensors._drift_seen))
+
+
+class Classify(unittest.TestCase):
+    def test_an_administrator_exec_is_only_logged(self):
+        self.assertEqual(response.classify({"kind": "container_drift", "sev": "info"})["tier"], 0)
+
+    def test_drift_is_contained(self):
+        self.assertEqual(response.classify({"kind": "container_drift", "sev": "high"})["tier"], 1)
+        self.assertEqual(response.brake_class({"kind": "container_drift"}), "proc")
+
+
+class Freeze(unittest.TestCase):
+    def setUp(self):
+        self.fs = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.fs, True)
+        p = mock.patch.object(response, "CGROUP_FS", self.fs)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _cg(self, path):
+        os.makedirs(os.path.join(self.fs, path), exist_ok=True)
+        return path
+
+    def test_only_a_whole_container_is_frozen(self):
+        good = self._cg(f"system.slice/docker-{H}.scope")
+        self.assertTrue(response._freeze_container(good, True))
+        with open(os.path.join(self.fs, good, "cgroup.freeze")) as f:
+            self.assertEqual(f.read(), "1")
+        for bad in ("system.slice/nginx.service", f"{good}/child", "user.slice"):
+            self.assertFalse(response._freeze_container(self._cg(bad), True), bad)
+        for bad in (f"system.slice/../docker-{H}.scope", ""):
+            self.assertFalse(response._freeze_container(bad, True), bad)
+
+    def test_the_revert_thaws_it(self):
+        good = self._cg(f"system.slice/docker-{H}.scope")
+        response._freeze_container(good, True)
+        msg = response._apply_revert({"tool": "ctr_freeze", "cgroup": good, "cid": H})
+        self.assertIn(H[:12], msg)
+        with open(os.path.join(self.fs, good, "cgroup.freeze")) as f:
+            self.assertEqual(f.read(), "0")
+
+
+class Contain(unittest.TestCase):
+    def setUp(self):
+        self.calls = {"freeze": [], "stop": [], "quarantine": []}
+        for p in (
+            mock.patch.object(response, "_freeze_container",
+                              lambda cg, on: self.calls["freeze"].append((cg, on)) or True),
+            mock.patch.object(response, "_signal", lambda pid, sig, **kw: self.calls["stop"].append(pid) or True),
+            mock.patch.object(response, "quarantine_file",
+                              lambda path, source=None, remove=True: self.calls["quarantine"].append(
+                                  (path, source, remove)) or "/vault/q1"),
+            mock.patch.object(response, "register_block", lambda f, r: None),
+            mock.patch.object(response, "_is_own_process", lambda pid: False),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_(self, sev, cg):
+        box = containers.identify(cg)
+        with mock.patch.object(containers, "of_process", lambda pid: box):
+            return response._contain_container_drift(
+                {"exe": "/tmp/xmrig", "pids": [101], "container": box},
+                {"kind": "container_drift", "sev": sev, "fp_key": "x"})
+
+    def test_critical_docker_freezes_the_container_and_keeps_evidence_without_deleting(self):
+        status, revert = self.run_("crit", DOCKER_CG)
+        self.assertEqual(revert["tool"], "ctr_freeze")
+        self.assertEqual(self.calls["freeze"], [(f"system.slice/docker-{H}.scope", True)])
+        self.assertEqual(self.calls["quarantine"], [("/tmp/xmrig", "/proc/101/exe", False)])
+        self.assertEqual(self.calls["stop"], [])
+
+    def test_kubernetes_suspends_the_process_instead(self):  # el kubelet mataría el contenedor congelado
+        status, revert = self.run_("crit", K8S_CG)
+        self.assertEqual(revert["tool"], "sigstop")
+        self.assertEqual(self.calls["freeze"], [])
+        self.assertEqual(self.calls["stop"], [101])
+
+    def test_high_suspends_only_the_process(self):
+        status, revert = self.run_("high", DOCKER_CG)
+        self.assertEqual(revert["tool"], "sigstop")
+        self.assertEqual(self.calls["freeze"], [])
+
+    def test_info_touches_nothing(self):
+        status, revert = self.run_("info", DOCKER_CG)
+        self.assertIsNone(revert)
+        self.assertEqual(self.calls, {"freeze": [], "stop": [], "quarantine": []})
+
+    def test_a_container_that_moved_is_not_frozen_by_its_old_path(self):
+        box = containers.identify(DOCKER_CG)
+        with mock.patch.object(containers, "of_process", lambda pid: None):
+            _status, revert = response._contain_container_drift(
+                {"exe": "/tmp/xmrig", "pids": [101], "container": box},
+                {"kind": "container_drift", "sev": "crit", "fp_key": "x"})
+        self.assertEqual(revert["tool"], "sigstop")
+        self.assertEqual(self.calls["freeze"], [])
+
+
+def _finding(exe, sev, image="sha256:aaa"):
+    return {"sev": sev, "kind": "container_drift", "item": f"{image}|{exe}", "target": {"exe": exe}}
+
+
+class GuardDrift(unittest.TestCase):
+    def test_a_new_baseline_set_passes_findings_through(self):
+        found = [_finding("/opt/tool", "high")]
+        with mock.patch.object(sensors, "detect_container_drift", lambda known=(): found), \
+                mock.patch.object(baseline, "adopt_items") as adopt:
+            self.assertEqual(guard._container_drift({"container_drift": {}}), found)
+        adopt.assert_not_called()
+
+    def test_an_old_baseline_adopts_once_but_never_the_critical(self):
+        found = [_finding("/opt/tool", "high"), _finding("/tmp/xmrig", "crit"), _finding("/opt/adm", "info")]
+        with mock.patch.object(sensors, "detect_container_drift", lambda known=(): found), \
+                mock.patch.object(baseline, "adopt_items") as adopt:
+            out = guard._container_drift({})
+        adopt.assert_called_once_with("container_drift", ["sha256:aaa|/opt/tool", "sha256:aaa|/opt/adm"])
+        self.assertEqual([f["sev"] for f in out], ["crit", "info"])
+        self.assertIn("2 programa(s)", out[1]["detail"])
+        self.assertNotIn("set", out[1])  # el aviso de adopción no se «acepta» en la base
+
+
+class GuardImages(unittest.TestCase):
+    def setUp(self):
+        self.learned = []
+        p = mock.patch.object(baseline, "learn_container_exec", lambda items: self.learned.extend(items))
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def snap(*items):
+        return {"sets": {"container_exec": list(items)}}
+
+    def test_a_new_image_is_learned_with_one_info_notice(self):
+        base = {"sets": {"container_exec": {"sha256:old|/usr/bin/node": 3}}, "meta": {}}
+        out = guard._container_exec(base, self.snap("sha256:new|/app/a", "sha256:new|/app/b"))
+        self.assertEqual(self.learned, ["sha256:new|/app/a", "sha256:new|/app/b"])
+        self.assertEqual([(f["sev"], f["kind"]) for f in out], [("info", "container_image")])
+
+    def test_a_known_image_running_something_new_is_low_after_its_grace(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(timespec="seconds")
+        base = {"sets": {"container_exec": {"sha256:old|/usr/bin/node": 3}},
+                "meta": {"container_images": {"sha256:old": old}}}
+        out = guard._container_exec(base, self.snap("sha256:old|/usr/bin/node", "sha256:old|/usr/bin/curl"))
+        self.assertEqual([(f["sev"], f["item"]) for f in out], [("low", "sha256:old|/usr/bin/curl")])
+        self.assertEqual(self.learned, [])
+        self.assertEqual(response.classify(out[0])["tier"], 0)
+
+    def test_inside_the_grace_window_it_is_learned(self):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        base = {"sets": {"container_exec": {"sha256:old|/usr/bin/node": 1}},
+                "meta": {"container_images": {"sha256:old": now}}}
+        self.assertEqual(guard._container_exec(base, self.snap("sha256:old|/usr/bin/curl")), [])
+        self.assertEqual(self.learned, ["sha256:old|/usr/bin/curl"])
+
+    def test_an_old_baseline_adopts_what_runs_now(self):
+        with mock.patch.object(baseline, "adopt_items") as adopt:
+            self.assertEqual(guard._container_exec({"sets": {}, "meta": {}}, self.snap("sha256:x|/a")), [])
+        adopt.assert_called_once_with("container_exec", ["sha256:x|/a"])
+
+
+class BaselineSets(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+
+    def test_compare_leaves_container_sets_to_guard(self):
+        base = {"sets": {"container_exec": {}, "container_drift": {}, "executables": {"/usr/bin/a": 1}}, "gauges": {}}
+        snap = {"sets": {"container_exec": ["i|/x"], "container_drift": ["i|/tmp/y"], "executables": ["/usr/bin/a"]},
+                "gauges": {}}
+        self.assertEqual(baseline.compare(base, snap), [])
+
+    def test_adopt_creates_a_set_once(self):
+        b = baseline.new_baseline()
+        baseline.save(b)
+        baseline.adopt_items("container_drift", ["i|/a"])
+        baseline.adopt_items("container_drift", ["i|/b"])
+        self.assertEqual(baseline.load()["sets"]["container_drift"], {"i|/a": 1})
+
+    def test_learning_an_image_records_when_it_was_first_seen(self):
+        baseline.save(baseline.new_baseline())
+        baseline.learn_container_exec(["sha256:n|/a", "sha256:n|/b"])
+        b = baseline.load()
+        self.assertEqual(set(b["sets"]["container_exec"]), {"sha256:n|/a", "sha256:n|/b"})
+        self.assertIn("sha256:n", b["meta"]["container_images"])
+
+    def test_a_drift_finding_can_be_accepted_into_an_old_baseline(self):
+        baseline.save(baseline.new_baseline())
+        self.assertTrue(baseline.accept("container_drift", "sha256:n|/opt/tool"))
+        self.assertIn("sha256:n|/opt/tool", baseline.load()["sets"]["container_drift"])
+
+    def test_host_executables_skip_container_processes(self):
+        fake = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, fake, True)
+        for pid, exe in ((1, "/usr/lib/systemd/systemd"), (50, "/usr/sbin/nginx"), (60, "/usr/local/bin/node")):
+            os.makedirs(os.path.join(fake, str(pid)))
+            os.symlink(exe, os.path.join(fake, str(pid), "exe"))
+        real = baseline.Path
+        with mock.patch.object(baseline, "Path", lambda p: real(fake) if p == "/proc" else real(p)), \
+                mock.patch.object(baseline, "_container_pids", return_value={60}):
+            self.assertEqual(baseline._executables(), ["/usr/lib/systemd/systemd", "/usr/sbin/nginx"])
+
+
+if __name__ == "__main__":
+    unittest.main()

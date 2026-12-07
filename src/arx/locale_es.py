@@ -2851,4 +2851,36 @@ ES = {
     'there is no profile yet:  sudo arx profile --seconds 300': 'todavía no hay perfilado:  sudo arx profile --seconds 300',
     'published by the Docker daemon for a container: a deployment, not blocked':
         'lo publica el daemon de Docker para un contenedor: es un despliegue, no se bloquea',
+    'container {runtime} {cid} ran a program that was not in its image: {exe} (pid {v})':
+        'el contenedor {runtime} {cid} ejecutó un programa que no venía en su imagen: {exe} (pid {v})',
+    'an administrator started it from outside the container (docker exec / kubectl exec)':
+        'lo lanzó un administrador desde fuera del contenedor (docker exec / kubectl exec)',
+    "an image does not change: an executable that appears in the container's writable layer was put there afterwards (a dropper, a miner, an attacker's tool)":
+        'una imagen no cambia: un ejecutable que aparece en la capa escribible del contenedor lo puso alguien después (un dropper, un minero, la herramienta de un atacante)',
+    'keep a copy as evidence and stop it: the process, or the whole container if it is critical (auto-expires)':
+        'guardar una copia como evidencia y pararlo: el proceso, o el contenedor entero si es crítico (caduca solo)',
+    'freezing a container is like docker pause: reversible, nothing is deleted':
+        'congelar un contenedor es como docker pause: reversible, no se borra nada',
+    'log and alert (started from outside the container)':
+        'registrar y avisar (lanzado desde fuera del contenedor)',
+    'docker exec / kubectl exec from the host: an administrator, not the application':
+        'docker exec / kubectl exec desde el host: un administrador, no la aplicación',
+    'container {cid} thawed':
+        'contenedor {cid} descongelado',
+    'logged only':
+        'solo registrado',
+    'container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)':
+        'contenedor {cid} congelado entero (como docker pause): se descongela solo al caducar ({m} min)',
+    'new container image started: {image} ({n} program(s) learned)':
+        'arrancó una imagen de contenedor nueva: {image} ({n} programa(s) aprendido(s))',
+    'a deployment: what an image runs in its first {m} minutes is learned; anything that was not in the image is still detected':
+        'un despliegue: lo que una imagen ejecuta en sus primeros {m} minutos se aprende; lo que no venía en la imagen se sigue detectando',
+    '{n} program(s) already running outside their container image were adopted into the baseline on upgrade: {names}':
+        '{n} programa(s) que ya corrían fuera de la imagen de su contenedor se adoptaron en la línea base al actualizar: {names}',
+    'the baseline predates container drift: what was already running is taken as normal once; review it with  arx status':
+        'la línea base es anterior a la detección de drift en contenedores: lo que ya corría se toma como normal una vez; revísalo con  arx status',
+    'container image {image} ran a program of its own not seen before: {exe}':
+        'la imagen de contenedor {image} ejecutó un programa suyo que no se había visto: {exe}',
+    'it came in the image (it is not drift), but this image had never run it':
+        'venía en la imagen (no es drift), pero esta imagen nunca lo había ejecutado',
 }

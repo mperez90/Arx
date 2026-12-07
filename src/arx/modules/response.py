@@ -63,6 +63,7 @@ PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más q
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
                "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc",
+               "container_drift": "proc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
@@ -108,6 +109,9 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                       tr("suspending is reversible and stops the memory reading at once")),
     "fileless_exec": (1, tr("suspend the process and keep a copy of what it runs as evidence (auto-expires)"), True,
                       tr("suspending is reversible; the copy preserves the evidence even if it only exists in memory")),
+    "container_drift": (1, tr("keep a copy as evidence and stop it: the process, or the whole container if it is "
+                              "critical (auto-expires)"), True,
+                        tr("freezing a container is like docker pause: reversible, nothing is deleted")),
     "reverse_shell": (1, tr("block the C2 channel in nftables and suspend the owning process "
                             "(auto-expires)"), True,
                       tr("both actions undo themselves on expiry: no evidence destroyed, no flow "
@@ -201,8 +205,7 @@ def _is_own_process(pid) -> bool:
         return False
     if pid == os.getpid():
         return True
-    cg = _cgroup_of(pid) or ""
-    return bool(_OWN_CGROUP_RE.search(cg))
+    return bool(_OWN_CGROUP_RE.search(_cgroup_of(pid) or ""))
 
 
 _SSHD_EXES = ("sshd", "sshd-session")
@@ -244,6 +247,9 @@ def classify(finding: dict) -> dict:
         return {"tier": 0, "action": tr("log and watch (new system binary)"),
                 "reversible": True, "why": tr("low-confidence signal: it does not justify "
                                               "suspending anything")}
+    if kind == "container_drift" and finding.get("sev") in ("info", "low"):
+        return {"tier": 0, "action": tr("log and alert (started from outside the container)"), "reversible": True,
+                "why": tr("docker exec / kubectl exec from the host: an administrator, not the application")}
     if kind == "login_users":
         # root, cuentas de sistema y la última de administración no se bloquean: no se ofrece lo que no se ejecutaría
         user = str((finding.get("target") or {}).get("user") or "").partition("@")[0]
@@ -665,6 +671,10 @@ def _apply_revert(revert) -> str | None:
         return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe)
     if isinstance(revert, dict) and revert.get("tool") == "confine":
         return _release_confinement(revert)
+    if isinstance(revert, dict) and revert.get("tool") == "ctr_freeze":
+        cg = str(revert.get("cgroup") or "")
+        return (tr("container {cid} thawed", cid=str(revert.get("cid") or "?")[:12])
+                if _freeze_container(cg, False) else None)
     if isinstance(revert, dict) and revert.get("tool") == "usermod":
         import pwd
 
@@ -3200,6 +3210,55 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
         return False
 
 
+CGROUP_FS = "/sys/fs/cgroup"
+
+
+def _freeze_container(cgroup: str, on: bool) -> bool:
+    """W2: congela o descongela un contenedor ENTERO (lo mismo que `docker pause`): solo una ruta que
+    containers.identify() reconoce como contenedor, y nada que cuelgue de ella ni de fuera."""
+    from arx.modules import containers
+    path = str(cgroup or "").strip("/")
+    box = containers.identify(path)
+    if not box or box["cgroup"] != path or ".." in path.split("/") or not re.fullmatch(r"[A-Za-z0-9@_.:/\\-]{1,512}", path):
+        return False
+    try:
+        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", "w") as f:
+            f.write("1" if on else "0")
+        return True
+    except OSError:
+        return False
+
+
+def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | None]:
+    """W2: primero la evidencia (copia de /proc/<pid>/exe, sin borrar nada), después parar. Crítico en Docker, Podman o
+    nerdctl: el contenedor entero se congela (reversible, y un SIGCONT de dentro no lo deshace). En Kubernetes no: el
+    kubelet mataría el contenedor congelado y con él la evidencia; allí se suspende el proceso."""
+    if finding.get("sev") in ("info", "low"):
+        return tr("logged only"), None
+    exe = str(target.get("exe") or "")
+    box = target.get("container") if isinstance(target.get("container"), dict) else {}
+    pids = [p for p in target.get("pids") or [] if isinstance(p, int) and p > 1 and not _is_own_process(p)]
+    if not pids:
+        return tr("the process is no longer alive: nothing to suspend"), None
+    q = next((q for p in pids if (q := quarantine_file(exe, source=f"/proc/{p}/exe", remove=False))), None)
+    evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+    from arx.modules import containers
+    live = containers.of_process(pids[0]) or {}
+    if finding.get("sev") == "crit" and box.get("runtime") in ("docker", "podman", "nerdctl") \
+            and live.get("cgroup") == box.get("cgroup") and _freeze_container(str(box.get("cgroup")), True):
+        revert = {"tool": "ctr_freeze", "cgroup": box["cgroup"], "cid": str(box.get("id"))[:64]}
+        register_block(finding, revert)
+        return tr("container {cid} frozen whole (like docker pause): automatic thaw on expiry ({m} min)",
+                  cid=str(box.get("id"))[:12], m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
+    stopped = [p for p in pids if _signal(p, signal.SIGSTOP, exe=exe)]
+    if not stopped:
+        return tr("could not suspend (race or permissions)") + f" · {evidence}", None
+    revert = {"tool": "sigstop", "exe": exe, "pids": stopped}
+    register_block(finding, revert)
+    return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=len(stopped),
+              m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
+
+
 def _contained_pids(fp: str) -> set:
     pids = set()
     for b in _load_blocks():
@@ -3347,6 +3406,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         if finding.get("sev") in ("info", "low"):
             return tr("debugging in a login session: logged only"), None
         return _suspend_tracer(target, finding)
+    if kind == "container_drift":
+        return _contain_container_drift(target, finding)
     if kind in ("executables", "processes"):
         exe = str(target.get("exe") or target.get("process") or "")
         if not exe.startswith("/"):

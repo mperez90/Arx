@@ -60,6 +60,74 @@ def identify(cgroup: str) -> dict | None:
     return None
 
 
+DOCKER_LAYERDB = "/var/lib/docker/image/overlay2/layerdb/mounts"
+DOCKER_OVERLAY = "/var/lib/docker/overlay2"
+_upper_cache: dict[str, tuple[str | None, str]] = {}  # id del contenedor → (upperdir, clave de imagen)
+
+
+def _root_overlay(pid: int) -> dict:
+    """Opciones de la raíz overlay del proceso, de /proc/<pid>/mountinfo: {upperdir, lowerdir} o {} si no es overlay
+    (fuse-overlayfs, un contenedor sin overlay: el drift queda «desconocido», nunca se inventa)."""
+    for line in (_read(f"{PROC_ROOT}/{pid}/mountinfo", 1 << 20) or "").splitlines():
+        parts = line.split(" - ", 1)
+        head = parts[0].split()
+        if len(parts) != 2 or len(head) < 5 or head[4] != "/":
+            continue
+        tail = parts[1].split()
+        if not tail or tail[0] != "overlay" or len(tail) < 3:
+            continue
+        opts = dict(o.split("=", 1) for o in tail[2].split(",") if "=" in o)
+        return {"upperdir": opts.get("upperdir", ""), "lowerdir": opts.get("lowerdir", "")}
+    return {}
+
+
+def layers(pid: int, box: dict) -> tuple[str | None, str]:
+    """(capa escribible del contenedor en el host, clave de su imagen). La capa escribible es donde aparece todo lo que
+    el contenedor crea o modifica: un ejecutable ahí NO venía en la imagen (drift). La clave de imagen es el id de
+    imagen de Docker o, si no, una huella de sus capas de solo lectura."""
+    hit = _upper_cache.get(box["id"])
+    if hit:
+        return hit
+    ov = _root_overlay(pid)
+    upper = ov.get("upperdir") or ""
+    if box.get("runtime") == "docker" and not upper.startswith("/"):
+        mount_id = (_read(os.path.join(DOCKER_LAYERDB, box["id"], "mount-id"), 256) or "").strip()
+        upper = os.path.join(DOCKER_OVERLAY, mount_id, "diff") if re.fullmatch(r"[0-9a-f]{64}", mount_id) else ""
+    image = ""
+    if box.get("runtime") == "docker":
+        image = (_docker_image_id(box["id"]) or "")[:19]
+    if not image and ov.get("lowerdir"):
+        import hashlib
+        image = "lower:" + hashlib.sha256(ov["lowerdir"].encode()).hexdigest()[:12]
+    out = (upper if upper.startswith("/") else None, image or f"{box.get('runtime')}:{box['id'][:12]}")
+    if len(_upper_cache) >= CONTAINERS_MAX:
+        _upper_cache.pop(next(iter(_upper_cache)))
+    _upper_cache[box["id"]] = out
+    return out
+
+
+def _docker_image_id(cid: str) -> str | None:
+    if not _ID_RE.match(cid):
+        return None
+    try:
+        c = json.loads(_read(os.path.join(DOCKER_ROOT, cid, "config.v2.json"), CONFIG_MAX_BYTES) or "")
+    except ValueError:
+        return None
+    image = c.get("Image") if isinstance(c, dict) else None
+    return str(image) if isinstance(image, str) and image.startswith("sha256:") else None
+
+
+def drifted(path: str, upper: str | None) -> bool | None:
+    """¿El ejecutable `path` (ruta DENTRO del contenedor) está en la capa escribible? None si no se sabe."""
+    if not upper or not path.startswith("/") or ".." in path.split("/"):
+        return None
+    try:
+        import stat
+        return stat.S_ISREG(os.lstat(upper + path).st_mode)
+    except OSError:
+        return False
+
+
 def of_process(pid: int) -> dict | None:
     """El contenedor de un proceso cualquiera (no solo de uno que escucha), o None si corre en el host."""
     return identify(_cgroup(pid))

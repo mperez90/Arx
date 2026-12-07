@@ -29,7 +29,7 @@ import re
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
@@ -664,6 +664,68 @@ def _only_arx_runs_it(finding: dict) -> bool:
     return bool(pids) and all(response._is_own_process(p) for p in pids)
 
 
+def _container_exec(base: dict, snap: dict) -> list[dict]:
+    """W2: lo que corre en contenedores y venía en su imagen se aprende por imagen. Una imagen nueva (un despliegue) es
+    un aviso informativo y lo que ejecuta en sus primeros minutos se aprende solo; un programa nuevo de una imagen ya
+    conocida es leve. Lo peligroso dentro de un contenedor es el drift (lo que no traía la imagen), no esto."""
+    seen = (snap.get("sets") or {}).get("container_exec") or []
+    known = (base.get("sets") or {}).get("container_exec")
+    if known is None:  # base anterior a 0.1.0: lo que ya corre es lo normal (una vez)
+        baseline.adopt_items("container_exec", seen)
+        return []
+    new = [i for i in seen if i not in known]
+    if not new:
+        return []
+    first = (base.get("meta") or {}).get("container_images") or {}
+    images = set(first) | {i.partition("|")[0] for i in known}
+    grace = (datetime.now(timezone.utc) - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
+    learn, out, fresh = [], [], {}
+    for item in new:
+        image, _, exe = item.partition("|")
+        if image not in images:
+            fresh.setdefault(image, []).append(exe)
+            learn.append(item)
+        elif first.get(image, "") >= grace:
+            learn.append(item)
+        else:
+            out.append({"sev": "low", "kind": "container_exec", "set": "container_exec", "item": item,
+                        "detail": tr("container image {image} ran a program of its own not seen before: {exe}",
+                                     image=image, exe=exe),
+                        "why": tr("it came in the image (it is not drift), but this image had never run it"),
+                        "target": {"image": image, "exe": exe}, "fp_key": f"container_exec|{item}"})
+    baseline.learn_container_exec(learn)
+    for image, exes in sorted(fresh.items()):
+        out.append({"sev": "info", "kind": "container_image",
+                    "detail": tr("new container image started: {image} ({n} program(s) learned)",
+                                 image=image, n=len(exes)),
+                    "why": tr("a deployment: what an image runs in its first {m} minutes is learned; anything that "
+                              "was not in the image is still detected", m=baseline.IMAGE_GRACE_S // 60),
+                    "target": {"image": image}, "fp_key": f"container_image|{image}"})
+    return out
+
+
+def _container_drift(sets: dict) -> list[dict]:
+    """W2. Con una base sellada antes de 0.1.0 (sin el conjunto), lo que ya corría fuera de su imagen se adopta una vez
+    y se avisa en un único hallazgo informativo: no se congela un contenedor legítimo por actualizar Arx. Lo crítico
+    (desde un directorio temporal, un minero conocido) no se adopta nunca: sale como hallazgo."""
+    known = sets.get("container_drift")
+    found = sensors.detect_container_drift(known=known or ())
+    if known is not None:
+        return found
+    adopt = [f for f in found if f.get("sev") != "crit"]
+    baseline.adopt_items("container_drift", [f["item"] for f in adopt])
+    out = [f for f in found if f.get("sev") == "crit"]
+    if adopt:
+        names = ", ".join(sorted({str((f.get("target") or {}).get("exe")) for f in adopt})[:5])
+        out.append({"sev": "info", "kind": "container_drift",
+                    "detail": tr("{n} program(s) already running outside their container image were adopted into "
+                                 "the baseline on upgrade: {names}", n=len(adopt), names=names),
+                    "why": tr("the baseline predates container drift: what was already running is taken as normal "
+                              "once; review it with  arx status"),
+                    "target": {}, "fp_key": "container_drift|adopted"})
+    return out
+
+
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
           cfg: dict | None = None, full: bool = True) -> tuple[list[dict], list[dict]]:
     """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros y SUID, que ya era
@@ -686,6 +748,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += uid0 or []
     findings += _quietly(lambda: sensors.detect_fileless(), [])  # W3: memfd y ejecutables borrados
     findings += _quietly(lambda: sensors.detect_miners(), [])    # W3: criptomineros
+    findings += _quietly(lambda: _container_drift(sets), [])     # W2: ejecutar en un contenedor lo que no traía su imagen
+    findings += _quietly(lambda: _container_exec(base, snap), [])  # W2: lo que sí traía, aprendido por imagen
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
     findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
     # ¿sigue auditd con las reglas de Arx? Un reinicio de auditd las borra (piloto C: 11 h ciego sin avisar)

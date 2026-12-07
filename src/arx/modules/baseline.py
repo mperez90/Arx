@@ -58,12 +58,14 @@ def _baseline_path():
 # ── instantánea de comportamiento ────────────────────────────────────────────
 def _executables() -> list[str]:
     """Rutas de los binarios en ejecución. Linux: /proc/<pid>/exe (no falsificable por
-    nombre). Sin /proc (macOS/dev): `ps -axo comm=`, que allí ya da la ruta."""
+    nombre). Sin /proc (macOS/dev): `ps -axo comm=`, que allí ya da la ruta. Lo que corre dentro de un contenedor no:
+    su ruta es la de su imagen, no la del host (W2: se aprende aparte, por imagen)."""
     proc = Path("/proc")
     if proc.is_dir():
         exes = set()
+        boxed = _container_pids()
         for d in proc.iterdir():
-            if not d.name.isdigit():
+            if not d.name.isdigit() or int(d.name) in boxed:
                 continue
             try:
                 exe = os.readlink(d / "exe")
@@ -213,9 +215,37 @@ def snapshot() -> dict:
             "listen_ports": _listen_ports(),
             "services": recon.collect_services() or [],
             "login_users": _login_users(),
+            "container_exec": _container_exec(),
+            "container_drift": _container_drift(),
         },
         "gauges": _gauges(),
     }
+
+
+def _container_pids() -> set[int]:
+    try:
+        from arx.modules import sensors
+        return sensors.container_pids()
+    except Exception:  # noqa: BLE001 - sin poder distinguirlos, se comparan como antes (nunca se dejan de ver)
+        return set()
+
+
+def _container_exec() -> list[str]:
+    try:
+        from arx.modules import sensors
+        return sensors.container_exec_items()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _container_drift() -> list[str]:
+    """W2: «imagen|ruta» de lo que corre en un contenedor sin venir en su imagen. Mientras se aprende, se aprende por
+    imagen (lo que una imagen hace al arrancar); sellado, lo compara `sensors.detect_container_drift` desde el barrido."""
+    try:
+        from arx.modules import sensors
+        return sensors.container_drift_items()
+    except Exception:  # noqa: BLE001 - sin /proc legible no hay contenedores que mirar; la muestra sigue
+        return []
 
 
 # ── integridad de arranque ───────────────────────────────────────────────────
@@ -434,8 +464,8 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
     anomalies: list[dict] = []
     sets = baseline.get("sets", {})
     for key, observed in snap["sets"].items():
-        if key not in sets:
-            continue  # la base no aprendió este conjunto (base antigua): no inundar de "nuevos"
+        if key not in sets or key in ("container_exec", "container_drift"):
+            continue  # base antigua sin ese conjunto: no inundar de "nuevos". Los contenedores los juzga guard (W2)
         known = set(sets[key])
         if key == "services":
             known |= _own_services()
@@ -576,6 +606,43 @@ def _accept_integrity_path(b: dict, path: str) -> bool:
     return True
 
 
+def adopt_items(key: str, items) -> None:
+    """Crea el conjunto `key` en una base que no lo tenía (una base anterior a él) con lo que hay ahora. Una vez: si ya
+    existe, no toca nada (lo nuevo se juzga, no se adopta)."""
+    with config.locked("baseline"):
+        b = load()
+        if not b or key in b.get("sets", {}):
+            return
+        b.setdefault("sets", {})[key] = {str(i): 1 for i in items}
+        b["meta"]["updated"] = _now()
+        save(b)
+
+
+IMAGE_GRACE_S = 15 * 60   # lo que una imagen nueva ejecuta en sus primeros minutos se aprende (arranque, cron)
+IMAGES_MAX = 500
+
+
+def learn_container_exec(items) -> None:
+    """W2: incorpora a la base lo que ejecuta una imagen recién vista (o dentro de su gracia) y anota cuándo se vio
+    por primera vez cada imagen."""
+    items = [str(i) for i in items]
+    if not items:
+        return
+    with config.locked("baseline"):
+        b = load()
+        if not b:
+            return
+        s = b.setdefault("sets", {}).setdefault("container_exec", {})
+        images = b["meta"].setdefault("container_images", {})
+        for i in items:
+            s[i] = s.get(i, 0) + 1
+            images.setdefault(i.partition("|")[0], _now())
+        for old in sorted(images, key=images.get)[:max(0, len(images) - IMAGES_MAX)]:
+            images.pop(old, None)
+        b["meta"]["updated"] = _now()
+        save(b)
+
+
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
     with config.locked("baseline"):
@@ -601,7 +668,7 @@ def accept(key: str, item: str) -> bool:
             save(b)
             response.backup_critical({item: integrity_paths().get(item, [])})
             return True
-        if key in ("uid0_accounts", "intel_allow") and b:  # jamás se aprenden solas: nacen al aceptar
+        if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift") and b:  # nacen al aceptar
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False

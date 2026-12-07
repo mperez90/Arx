@@ -780,6 +780,142 @@ def collect_events() -> list[dict]:
             + read_auth_log() + detect_port_scan() + detect_reverse_shell())
 
 
+# ── contenedores: ejecutar lo que no venía en la imagen (W2, 0.1.0) ─────────
+# Una imagen no cambia: un ejecutable que aparece en la capa escribible del contenedor y se ejecuta lo puso alguien
+# después (un dropper, un minero, la herramienta de un atacante). Es la señal más fiable dentro de un contenedor. Lo
+# que una imagen hace de forma legítima al arrancar (instalar algo, compilar) se aprende por imagen, mientras Arx aprende
+# o con `arx accept`, y no vuelve a avisar. Cada proceso se evalúa una vez en su vida.
+_DRIFT_TMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/")
+_drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva) o None; None = host
+
+
+def _stat_of(proc_root: str, name: str) -> tuple[int | None, int | None]:
+    """(padre, arranque en ticks) de /proc/<pid>/stat; (None, None) si el proceso ya no está."""
+    try:
+        with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
+            f = fh.read().rsplit(")", 1)[1].split()
+        return int(f[1]), int(f[19])
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def container_drift_items(proc_root: str = "/proc") -> list[str]:
+    """«imagen|ruta» de lo que corre ahora fuera de su imagen: lo que la base aprende mientras se aprende."""
+    return sorted({f"{d['image']}|{d['exe']}" for d in _drift_scan(proc_root)})
+
+
+def container_exec_items(proc_root: str = "/proc") -> list[str]:
+    """«imagen|ruta» de lo que corre en contenedores y SÍ venía en su imagen (o no se sabe): se aprende por imagen y
+    nunca se compara con los paquetes del host (/usr/bin/node de una imagen no es el del host)."""
+    return sorted({f"{d['image']}|{d['exe']}" for d in container_processes(proc_root) if not d["drift"]})
+
+
+def container_pids(proc_root: str = "/proc") -> set[int]:
+    """Los pids que corren dentro de un contenedor de aplicación (no nspawn/LXC de sistema)."""
+    return {d["pid"] for d in container_processes(proc_root)}
+
+
+def _drift_scan(proc_root: str = "/proc") -> list[dict]:
+    """Lo que corre en un contenedor fuera de su imagen."""
+    return [d for d in container_processes(proc_root) if d["drift"]]
+
+
+def container_processes(proc_root: str = "/proc") -> list[dict]:
+    """Cada proceso de un contenedor de aplicación: {pid, exe, box, image, drift, admin}. Una vez por barrido: lo usan
+    la muestra (executables, container_exec, container_drift) y el detector."""
+    from arx.modules import sweepcache
+    return sweepcache.memo(("containers", proc_root), lambda: _container_scan_now(proc_root)) or []
+
+
+def _container_scan_now(proc_root: str) -> list[dict]:
+    from arx.modules import containers
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return []
+    alive, out = set(), []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            exe = os.readlink(f"{proc_root}/{name}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        parent, start = _stat_of(proc_root, name)
+        key = (int(name), start, exe)
+        alive.add(key)
+        if key not in _drift_seen:
+            box = containers.identify(_read_text(f"{proc_root}/{name}/cgroup"))
+            if box is None or box.get("runtime") in containers.SYSTEM_CONTAINERS:
+                _drift_seen[key] = None
+            else:
+                upper, image = containers.layers(int(name), box)
+                _drift_seen[key] = (box, image, containers.drifted(exe, upper))
+        hit = _drift_seen.get(key)
+        if hit:
+            box, image, drift = hit
+            # docker/kubectl exec: el padre está fuera del contenedor. El init del contenedor también tiene el padre
+            # fuera (el shim), pero si el init pasa a ejecutar algo soltado después no lo lanzó ningún administrador.
+            admin = bool(drift) and (parent is not None and _ns_pid(proc_root, name) != 1
+                                     and containers.identify(_read_text(f"{proc_root}/{parent}/cgroup")) is None)
+            out.append({"pid": int(name), "exe": exe, "box": box, "image": image, "drift": bool(drift),
+                        "admin": admin})
+    for key in set(_drift_seen) - alive:
+        _drift_seen.pop(key, None)
+    return out
+
+
+def _ns_pid(proc_root: str, name: str) -> int | None:
+    """El pid del proceso dentro de su propio espacio de pids (último valor de NSpid)."""
+    for line in _read_text(f"{proc_root}/{name}/status").splitlines():
+        if line.startswith("NSpid:"):
+            try:
+                return int(line.split()[-1])
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def _read_text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read(65536)
+    except OSError:
+        return ""
+
+
+def detect_container_drift(known=(), proc_root: str = "/proc") -> list[dict]:
+    """Hallazgos de drift. high; crit si corre desde un directorio temporal o es un minero conocido; info si lo lanzó
+    un administrador desde fuera (docker exec, kubectl exec: su padre está fuera del contenedor)."""
+    known = set(known or ())
+    groups: dict[tuple, dict] = {}
+    for d in _drift_scan(proc_root):
+        item = f"{d['image']}|{d['exe']}"
+        if item in known:
+            continue
+        g = groups.setdefault((d["box"]["id"], d["exe"]), {**d, "pids": [], "item": item})
+        g["pids"].append(d["pid"])
+        g["admin"] = g["admin"] and d["admin"]
+    out = []
+    for (_cid, exe), g in sorted(groups.items()):
+        sev = ("info" if g["admin"] else
+               "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else "high")
+        box = g["box"]
+        out.append({
+            "sev": sev, "kind": "container_drift",
+            "detail": tr("container {runtime} {cid} ran a program that was not in its image: {exe} (pid {v})",
+                         runtime=box["runtime"], cid=box["id"][:12], exe=exe, v=", ".join(map(str, sorted(g["pids"])))),
+            "why": (tr("an administrator started it from outside the container (docker exec / kubectl exec)")
+                    if g["admin"] else
+                    tr("an image does not change: an executable that appears in the container's writable layer was "
+                       "put there afterwards (a dropper, a miner, an attacker's tool)")),
+            "target": {"exe": exe, "pids": sorted(g["pids"]), "container": box, "image": g["image"],
+                       "cgroup": box.get("cgroup")},
+            "set": "container_drift", "item": g["item"],
+            "fp_key": f"container_drift|{box['id'][:12]}|{exe}"})
+    return out
+
+
 # ── auth.log / secure: fuerza bruta SSH + anti-forense (cierra GAP L2) ───────
 AUTH_LOGS = ["/var/log/auth.log", "/var/log/secure"]  # Debian/Ubuntu · RHEL/Fedora
 # sshd escribe el nombre de usuario que manda el cliente tal cual: `ssh "x from 192.0.2.1 port 1"@host` deja
