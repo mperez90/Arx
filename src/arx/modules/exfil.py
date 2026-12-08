@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -54,20 +55,69 @@ def _nft(text: str):
     return response.own_change(run)
 
 
-def rules_text(paths: list[str], present: str) -> str:
-    """Contadores y reglas que faltan (nunca se recarga lo que ya está: los contadores no se reinician)."""
-    lines = []
+CGROUP_ROOT = "/sys/fs/cgroup"
+# una regla de contador por servicio, con el inodo del cgroup para el que se creó en su comentario
+_RULE_RE = re.compile(r'counter name "?(tx_[0-9a-f]{12})"?(?: comment "arx-tx (\d+)")? # handle (\d+)')
+
+
+def cgroup_ino(path: str) -> int | None:
+    """El inodo (= id) del cgroup del servicio ahora; None si no está en marcha."""
+    try:
+        return os.stat(f"{CGROUP_ROOT}/{path}").st_ino
+    except OSError:
+        return None
+
+
+def rules_plan(paths: list[str], present: str, ino_of=cgroup_ino) -> tuple[list[str], list[str]]:
+    """(lo común, una orden por servicio) que falta o hay que rehacer. `present`: `nft -a list table inet arx`.
+
+    `socket cgroupv2` resuelve la ruta al id del cgroup al AÑADIR la regla: un servicio que no está en marcha no
+    se puede contar (y en una sola transacción tumbaba las de todos), y uno que se reinició tiene otro cgroup, así
+    que su regla vieja deja de contar sin decir nada. Cada regla lleva el inodo para el que se creó; si el de ahora
+    es otro, se borra y se pone de nuevo. El contador con nombre sigue: lo contado no se pierde."""
+    common = []
     if f"chain {CHAIN} " not in present:
-        lines.append(f"add chain inet arx {CHAIN}")
+        common.append(f"add chain inet arx {CHAIN}")
     if f"jump {CHAIN}" not in present:
-        lines.append(f"add rule inet arx output jump {CHAIN}")
+        common.append(f"add rule inet arx output jump {CHAIN}")
+    have: dict[str, list[tuple[int | None, int]]] = {}
+    for m in _RULE_RE.finditer(present):
+        have.setdefault(m.group(1), []).append((int(m.group(2)) if m.group(2) else None, int(m.group(3))))
+    per = []
     for p in paths[:MAX_SERVICES]:
+        ino = ino_of(p)
+        if ino is None:
+            continue
         name = counter_name(p)
-        if f"counter {name} " not in present:
-            lines.append(f"add counter inet arx {name}")
-        if f'counter name "{name}"' not in present and f"counter name {name}" not in present:
-            lines.append(f'add rule inet arx {CHAIN} socket cgroupv2 level 2 "{p}" counter name "{name}"')
-    return "\n".join(lines) + ("\n" if lines else "")
+        rules = have.get(name, [])
+        ops = [f"delete rule inet arx {CHAIN} handle {h}" for i, h in rules if i != ino]
+        if not any(i == ino for i, _h in rules):
+            if f"counter {name} " not in present:
+                ops.append(f"add counter inet arx {name}")
+            ops.append(f'add rule inet arx {CHAIN} socket cgroupv2 level 2 "{p}" counter name "{name}" '
+                       f'comment "arx-tx {ino}"')
+        if ops:
+            per.append("\n".join(ops) + "\n")
+    return common, per
+
+
+def rules_text(paths: list[str], present: str, ino_of=cgroup_ino) -> str:
+    common, per = rules_plan(paths, present, ino_of)
+    return "".join([("\n".join(common) + "\n") if common else ""] + per)
+
+
+def apply_rules(paths: list[str], present: str, ino_of=cgroup_ino) -> int:
+    """Lo que falta, en una transacción; si falla (un servicio paró entre medias), servicio a servicio. Devuelve
+    cuántas órdenes de servicio quedaron sin aplicar."""
+    common, per = rules_plan(paths, present, ino_of)
+    if not common and not per:
+        return 0
+    head = ("\n".join(common) + "\n") if common else ""
+    if getattr(_nft(head + "".join(per)), "returncode", 1) == 0:
+        return 0
+    if head and getattr(_nft(head), "returncode", 1) != 0:
+        return len(per)
+    return sum(1 for text in per if getattr(_nft(text), "returncode", 1) != 0)
 
 
 def read_counters() -> dict[str, int] | None:
@@ -153,13 +203,11 @@ def sweep(now: float | None = None) -> list[dict]:
     if not subjects or not response._nft_setup():
         return []
     try:
-        present = subprocess.run(["nft", "list", "table", "inet", "arx"], capture_output=True, text=True,
+        present = subprocess.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                  timeout=15).stdout
     except (OSError, subprocess.TimeoutExpired):
         return []
-    text = rules_text(sorted(subjects), present)
-    if text:
-        _nft(text)
+    st["unapplied"] = apply_rules(sorted(subjects), present)
     counters = read_counters()
     if counters is None:
         return []

@@ -113,6 +113,45 @@ ev=schema.event_of(rows[-1])
 sys.exit(0 if [t['id'] for t in ev['mitre']]==['T1486'] else 1)\""
 check "arx undo lo lista (y se puede soltar si fuera tuyo)" vm "arx undo 2>/dev/null | grep -qi 'python\\|locker\\|confin'"
 
+step "4. un usuario sin privilegios pasa sus descriptores a journald (SCM_RIGHTS): Arx no congela journald"
+# Revisión de seguridad de la fase 5: fanotify atribuye el cierre a quien suelta la última referencia. journald
+# recibe el descriptor por su socket (0666), no lo acepta y lo cierra: el cierre es suyo. Antes, Arx lo congelaba.
+vm "systemctl stop arxlab-locker 2>/dev/null; rm -rf /srv/arxlab-fd; mkdir -p /srv/arxlab-fd; chown arxlab: /srv/arxlab-fd
+    cat > /tmp/.arxlab-locker/passfd.py <<'PY'
+import array, os, socket, sys, time
+root = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+for i in range(80):
+    d = f'{root}/d{i % 4}'
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(f'{d}/f{i}.bin', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.write(fd, os.urandom(4096))
+    try:
+        s.sendmsg([b'MESSAGE=arxlab\n'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))],
+                  0, '/run/systemd/journal/socket')
+    except OSError as e:
+        print('send', e, file=sys.stderr)
+    os.close(fd)
+    time.sleep(0.05)
+PY
+    chmod a+rx /tmp/.arxlab-locker/passfd.py"
+JPID=$(vm "systemctl show -p MainPID --value systemd-journald")
+before_j=$(vm "grep -c 'systemd-journald' /var/lib/arx/incidents.jsonl 2>/dev/null || true")
+vm "systemd-run -q --uid=arxlab --unit=arxlab-passfd --collect --wait python3 /tmp/.arxlab-locker/passfd.py /srv/arxlab-fd" \
+    >/dev/null 2>&1
+sleep 8
+check "journald sigue vivo, sin parar y en su servicio" vm "test \$(systemctl show -p MainPID --value systemd-journald) = $JPID \
+    && ! grep -q '^State:.*T' /proc/$JPID/status && grep -q 'systemd-journald.service' /proc/$JPID/cgroup \
+    && ! grep -q 1 /sys/fs/cgroup/system.slice/systemd-journald.service/cgroup.freeze 2>/dev/null"
+check "y el journal sigue escribiendo" vm "logger -t arxlab-probe ping-\$\$; sleep 1; journalctl -t arxlab-probe -n 1 --no-pager | grep -q ping"
+got_j=$(vm "grep -c 'systemd-journald' /var/lib/arx/incidents.jsonl 2>/dev/null || true")
+if [ "$got_j" -gt "$before_j" ]; then
+    check "el aviso lo dice: nunca congela un demonio crítico" vm "grep 'systemd-journald' /var/lib/arx/incidents.jsonl | tail -1 | grep -q 'crítico\\|critical'"
+else
+    echo "    (journald no cruzó el umbral en este kernel: nada que congelar ni avisar)"
+fi
+vm "rm -rf /srv/arxlab-fd"
+
 echo
 echo "ransomware-lab: $PASS ok, $FAIL fallos"
 [ "$FAIL" = 0 ]

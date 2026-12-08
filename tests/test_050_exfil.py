@@ -107,15 +107,48 @@ class Response(unittest.TestCase):
 
 
 class Rules(unittest.TestCase):
+    INO = {WEB: 1001, BACKUP: 2002}
+
+    def ino(self, p):
+        return self.INO.get(p)
+
     def test_idempotent(self):
-        text = exfil.rules_text([WEB], "table inet arx {\n chain output {\n }\n}\n")
+        text = exfil.rules_text([WEB], "table inet arx {\n chain output {\n }\n}\n", self.ino)
         name = exfil.counter_name(WEB)
         self.assertIn("add chain inet arx exfil", text)
         self.assertIn("add rule inet arx output jump exfil", text)
         self.assertIn(f"add counter inet arx {name}", text)
-        self.assertIn(f'socket cgroupv2 level 2 "{WEB}" counter name "{name}"', text)
-        present = f'chain exfil {{\njump exfil\ncounter {name} {{\ncounter name "{name}"\n'
-        self.assertEqual(exfil.rules_text([WEB], present), "")
+        self.assertIn(f'socket cgroupv2 level 2 "{WEB}" counter name "{name}" comment "arx-tx 1001"', text)
+        present = (f'chain exfil {{ # handle 9\njump exfil # handle 3\ncounter {name} {{ # handle 5\n'
+                   f'socket cgroupv2 level 2 "{WEB}" counter name "{name}" comment "arx-tx 1001" # handle 12\n')
+        self.assertEqual(exfil.rules_text([WEB], present, self.ino), "")
+
+    def test_a_stopped_service_is_skipped_and_never_breaks_the_others(self):
+        """Lab de red, u24: una sola transacción con un servicio parado (apt-daily) fallaba entera: ningún contador."""
+        common, per = exfil.rules_plan([WEB, "system.slice/apt-daily.service"], "", self.ino)
+        self.assertEqual(len(per), 1)
+        self.assertIn(WEB, per[0])
+        calls = []
+
+        def nft(text):
+            calls.append(text)
+            return mock.Mock(returncode=1 if len(calls) == 1 or BACKUP in text else 0)
+        with mock.patch.object(exfil, "_nft", nft):
+            left = exfil.apply_rules([WEB, BACKUP], "", self.ino)
+        self.assertEqual(left, 1)                       # el que falla, solo; el resto queda puesto
+        self.assertEqual(len(calls), 4)                 # todo junto, lo común, y uno por servicio
+
+    def test_a_restarted_service_gets_a_new_rule_and_keeps_its_counter(self):
+        name = exfil.counter_name(WEB)
+        present = (f'chain exfil {{\njump exfil\ncounter {name} {{\n'
+                   f'socket cgroupv2 level 2 "{WEB}" counter name "{name}" comment "arx-tx 777" # handle 12\n'
+                   f'socket cgroupv2 level 2 4242 counter name "{name}" # handle 15\n')   # de antes, sin inodo
+        common, per = exfil.rules_plan([WEB], present, self.ino)
+        self.assertEqual(common, [])
+        self.assertIn("delete rule inet arx exfil handle 12", per[0])
+        self.assertIn("delete rule inet arx exfil handle 15", per[0])
+        self.assertNotIn("add counter", per[0])           # el contador sigue: lo contado no se pierde
+        self.assertIn('comment "arx-tx 1001"', per[0])
 
 
 if __name__ == "__main__":
