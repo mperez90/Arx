@@ -31,7 +31,7 @@ process; it only reports what it would have done.
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
 less install.sh          # a root installer for a security tool: read it first
-sudo sh install.sh       # Debian/Ubuntu; verifies the package's SHA-256
+sudo sh install.sh       # Debian/Ubuntu (.deb) or RHEL/Rocky/Alma/Fedora/Amazon Linux (.rpm); verifies its SHA-256
 
 sudo arx setup           # authorization word; LLM keys and alerts are optional
 sudo arx recon           # map this server
@@ -85,6 +85,8 @@ shown above. Both only need Docker.
 | Unknown or new-origin login, with or without a terminal | On your word, or the model's (see below): closes password and SSH-key access, its open sessions and whatever they started, and blocks its source IP. Only you lift it | Lab |
 | A second root account (uid 0) | Critical alert; on your word, locks it without touching root | Lab |
 | Authentication log truncated | High-severity alert | Unit tests |
+| SELinux switched to permissive (`setenforce 0`), one domain made permissive (`semanage permissive`), an AppArmor profile put in complain or unloaded | Critical or high alert naming it; putting it back is your call | VM |
+| A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
 
 Real systemd, real `ufw` and a simulated day of normal admin work have their own labs. What needs
 a real kernel (cgroups, a reboot) runs on two VMs, the second one as the attacker:
@@ -181,8 +183,9 @@ Read these before you rely on it.
   repository only raises an alert. Your own app in `/opt` keeps running, but without network, and a
   port it exposes is blocked, until you run `arx accept`. That's deliberate: a planted program looks
   exactly the same.
-- **The proof of origin starts from dpkg.** It only exists on Debian and Ubuntu; elsewhere nothing
-  counts as proven, so everything new is contained. A signature alone isn't enough: after an update,
+- **The proof of origin starts from the package database:** dpkg on Debian and Ubuntu, rpm on the
+  RHEL family (read directly from `rpmdb.sqlite`, with the signing key checked against the keys your
+  repositories trust). Elsewhere nothing counts as proven, so everything new is contained. A signature alone isn't enough: after an update,
   Arx also checks the package against a fresh copy from its repository, known-malicious databases
   and its install scripts, and watches what the service does and what it starts. sshd running anything
   before authenticating (the xz backdoor's pattern) is frozen on the spot. Still hard: a backdoor that
@@ -230,7 +233,8 @@ Read these before you rely on it.
   internet for 72 hours, with scripted attacks and ordinary admin work, raised no false high or
   critical alert; a Docker host did (see above). Yours are what this testing phase is for, and
   why observe mode comes first.
-- **Linux only.** The package targets Debian and Ubuntu.
+- **Linux only.** Packages for Debian and Ubuntu (`.deb`) and for the RHEL family (`.rpm`: RHEL,
+  Rocky, AlmaLinux, Fedora, Amazon Linux 2023). EL8 is not supported (cgroup v1 and kernel 4.18).
 
 ## How it's built
 

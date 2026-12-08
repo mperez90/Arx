@@ -39,7 +39,7 @@ problemas y una referencia a la que volver. Si solo quieres el camino más corto
 
 | | |
 |---|---|
-| Sistema | Debian o Ubuntu (probado en Ubuntu 22.04 y 24.04 y Debian 13, en amd64 y arm64). Otras distribuciones Linux pueden ejecutar `arx.pyz`, sin prueba de procedencia del software |
+| Sistema | Debian o Ubuntu (probado en Ubuntu 22.04 y 24.04 y Debian 13), o la familia RHEL: RHEL, Rocky Linux y AlmaLinux 9 y 10, Fedora y Amazon Linux 2023 (probado en Rocky 9 con SELinux en enforcing). amd64 y arm64. Otras distribuciones Linux pueden ejecutar `arx.pyz`, sin prueba de procedencia del software |
 | Python | 3.10 o superior (solo la biblioteca estándar, nada de pip) |
 | Privilegios | root. Arx bloquea IPs, congela procesos y restaura ficheros, y eso exige root. Sin él, los comandos trabajan sobre una copia privada en `~/.arx` y no protegen nada |
 | systemd | necesario para funcionar 24/7, para confinar programas y para avisar de los fallos del propio Arx |
@@ -138,11 +138,12 @@ sudo sh install.sh
 
 El instalador:
 
-1. comprueba que corre como root en un sistema con `dpkg`;
-2. descarga el `arx_all.deb` de la última versión y su `SHA256SUMS`, y se niega a instalar si la
-   suma no coincide;
-3. instala el paquete en un solo paso de `apt`, que trae sus dependencias (`python3`, `auditd` y,
-   como recomendación, `nftables`). La salida de `apt` solo se muestra si algo falla;
+1. comprueba que corre como root en Debian o Ubuntu (`apt`) o en la familia RHEL (`dnf`);
+2. descarga el paquete de la última versión (`arx_all.deb` o `arx.noarch.rpm`) y su `SHA256SUMS`, y se
+   niega a instalar si la suma no coincide;
+3. instala el paquete en un solo paso de `apt` o de `dnf`, que trae sus dependencias (`python3`, o
+   `python3.11` en EL9; `auditd` o `audit`; y, como recomendación, `nftables`). Su salida solo se muestra si
+   algo falla;
 4. se asegura de que `auditd` está en marcha, o te dice por qué no (dentro de un contenedor el
    kernel no le deja arrancar);
 5. pregunta una vez si quieres unirte al [programa de mejora](#12-el-programa-de-mejora). Por defecto,
@@ -155,6 +156,7 @@ Variables del instalador:
 |---|---|
 | `ARX_DEB_URL` | descargar el paquete de otra URL (su `SHA256SUMS` tiene que estar al lado) |
 | `ARX_DEB_PATH` | instalar un `.deb` local (sin conexión o pruebas). Se salta la descarga y la suma |
+| `ARX_RPM_URL`, `ARX_RPM_PATH` | lo mismo para el `.rpm` |
 
 ### 3.2 Con el paquete
 
@@ -166,6 +168,25 @@ sudo apt install ./arx_all.deb
 ```
 
 `apt` resuelve las dependencias. Con `dpkg -i`, ejecuta después `sudo apt-get install -f`.
+
+En la familia RHEL, descarga `arx.noarch.rpm` y `SHA256SUMS` y:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing    # tiene que decir: arx.noarch.rpm: OK
+sudo dnf install ./arx.noarch.rpm
+```
+
+`dnf` trae `audit` y un Python 3.10 o más nuevo. En EL9 el Python del sistema es el 3.9, así que instala
+`python3.11` a su lado; `/usr/bin/arx` elige el más nuevo que haya. Con SELinux, Arx corre como servicio del
+sistema sin confinar y no deja denegaciones: `arx doctor` lo dice en su línea `mac`.
+
+Lo que cambia en la familia RHEL es de dónde sale la prueba de procedencia. Arx lee la base de rpm por sí
+mismo (`rpmdb.sqlite`, sin un proceso `rpm` por pregunta): qué paquete es dueño de un fichero, el resumen de
+cada fichero tal como lo instaló rpm y qué llave firmó el paquete. Un paquete cuenta como firmado cuando esa
+llave es una en la que confían tus repositorios (`gpgkey` en `/etc/yum.repos.d`, con `gpgcheck` activado).
+Tras una actualización, la comparación con una copia recién bajada se hace con `dnf download` y los resúmenes
+de su cabecera firmada, comprobada con `rpmkeys`. Un repositorio que apaga `gpgcheck`, o uno nuevo sin él, es
+crítico.
 
 ### 3.3 Sin paquete (otras distribuciones)
 
@@ -1381,8 +1402,10 @@ sudo arx doctor --network      # además comprueba que el recolector del program
 
 Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, los vigilantes de
 procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
-que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora y el host (reloj,
-disco, nftables, cgroup v2). Cada problema viene con el comando que lo arregla. Código de salida: 0 todo
+que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
+(`mac`: el modo, los dominios puestos en permissive, cuántos perfiles están en enforce y si la política le
+negó algo a Arx) y el host (reloj, disco, nftables, cgroup v2). Cada problema viene con el comando que lo
+arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 
 Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa: para comprobar el

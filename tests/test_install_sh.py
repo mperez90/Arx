@@ -5,6 +5,7 @@ Debian 13) lo comprueban en el lab de instalación. Corre con:  python -m unitte
 """
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -50,7 +51,7 @@ exit 0
 echo "curl $*" >> "$FAKE_LOG"
 url="$2"; out="$4"
 case "$url" in
-  */SHA256SUMS) printf '%s  arx_all.deb\n' "$FAKE_SUM" > "$out";;
+  */SHA256SUMS) printf '%s  %s\n' "$FAKE_SUM" "${FAKE_ASSET:-arx_all.deb}" > "$out";;
   *) cp "$FAKE_DEB" "$out";;
 esac
 """,
@@ -160,6 +161,103 @@ class InstallShTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.count("auditd is installed but not running"), 1, r.stdout)
         self.assertEqual(r.stdout.count("Arx installed"), 1, r.stdout)
+
+
+RPM_BYTES = b"\xed\xab\xee\xdb fake rpm\n"
+DNF = r"""#!/bin/sh
+echo "dnf $*" >> "$FAKE_LOG"
+if [ -n "$FAKE_DNF_FAIL" ]; then
+  echo "Error: Unable to find a match: audit" >&2
+  exit 1
+fi
+echo "Installed: arx-0.1.0-1.noarch audit python3.11"
+exit 0
+"""
+
+
+class RpmInstallTests(unittest.TestCase):
+    """W9: en la familia RHEL el instalador baja el .rpm, lo verifica igual y lo instala con un solo dnf. El PATH es
+    cerrado (los falsos y las utilidades básicas): en el runner de la CI hay dpkg y apt-get de verdad."""
+
+    TOOLS = ("mktemp", "rm", "awk", "cut", "cat", "tr", "chmod", "cp")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.bin = os.path.join(self.dir, "bin")
+        os.mkdir(self.bin)
+        stubs = {k: v for k, v in STUBS.items() if k not in ("dpkg", "dpkg-query", "apt-get")}
+        stubs["dnf"] = DNF
+        for name, body in stubs.items():
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(body)
+            os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        for tool in self.TOOLS + ("sha256sum", "shasum"):
+            real = shutil.which(tool)
+            if real and not os.path.exists(os.path.join(self.bin, tool)):
+                os.symlink(real, os.path.join(self.bin, tool))
+        self.rpm = os.path.join(self.dir, "arx.noarch.rpm")
+        with open(self.rpm, "wb") as f:
+            f.write(RPM_BYTES)
+        self.log = os.path.join(self.dir, "calls.log")
+        open(self.log, "w").close()
+
+    def run_install(self, **env):
+        full = {"PATH": self.bin, "FAKE_LOG": self.log, "FAKE_DEB": self.rpm, "FAKE_ASSET": "arx.noarch.rpm",
+                "HOME": self.dir, "TMPDIR": self.dir, **env}
+        return subprocess.run([shutil.which("sh"), SCRIPT], capture_output=True, text=True, env=full, cwd=self.dir)
+
+    def calls(self):
+        return open(self.log).read().splitlines()
+
+    def dnf_installs(self):
+        return [c for c in self.calls() if c.startswith("dnf ") and " install " in c]
+
+    def test_one_dnf_call_installs_the_local_package(self):
+        r = self.run_install(ARX_RPM_PATH=self.rpm)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.dnf_installs(), [f"dnf -y -q install {self.rpm}"])
+        self.assertFalse([c for c in self.calls() if c.startswith("apt-get")])
+        self.assertEqual(r.stdout.count("Arx installed"), 1, r.stdout)
+        self.assertNotIn("Installed: arx", r.stdout + r.stderr)  # la salida de dnf, solo si falla
+        self.assertEqual(self.calls().count("arx telemetry ask"), 1)
+
+    def test_a_verified_download_is_installed_once(self):
+        good = hashlib.sha256(RPM_BYTES).hexdigest()
+        r = self.run_install(ARX_RPM_URL="https://example.invalid/releases/latest/download/arx.noarch.rpm",
+                             FAKE_SUM=good)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"Integrity verified (sha256 {good})", r.stdout)
+        self.assertEqual(len(self.dnf_installs()), 1)
+
+    def test_a_download_whose_hash_does_not_match_is_never_installed(self):
+        r = self.run_install(ARX_RPM_URL="https://example.invalid/releases/latest/download/arx.noarch.rpm",
+                             FAKE_SUM="0" * 64)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOT installing", r.stdout)
+        self.assertEqual(self.dnf_installs(), [])
+
+    def test_the_sum_of_another_file_never_counts(self):
+        """La suma tiene que ser la de arx.noarch.rpm, no la de un nombre que termina igual."""
+        good = hashlib.sha256(RPM_BYTES).hexdigest()
+        r = self.run_install(ARX_RPM_URL="https://example.invalid/releases/latest/download/arx.noarch.rpm",
+                             FAKE_SUM=good, FAKE_ASSET="evil-arx.noarch.rpm")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.dnf_installs(), [])
+
+    def test_a_failed_install_shows_dnf_s_output_and_does_not_claim_success(self):
+        r = self.run_install(ARX_RPM_PATH=self.rpm, FAKE_DNF_FAIL="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Unable to find a match: audit", r.stderr)
+        self.assertNotIn("Arx installed", r.stdout)
+
+    def test_without_apt_or_dnf_it_says_what_to_do(self):
+        os.unlink(os.path.join(self.bin, "dnf"))
+        r = self.run_install(ARX_RPM_PATH=self.rpm)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("arx.pyz", r.stdout)
+        self.assertIn("RHEL", r.stdout)
+
 
 
 if __name__ == "__main__":

@@ -23,6 +23,44 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
+  # W9: la suite y el .rpm en la familia RHEL. La suite como usuario normal (como root se niega: test_000), el .rpm
+  # construido, instalado, usado y desinstalado con dnf. SELinux de verdad no hay en un contenedor: eso es el lab RPM
+  # en una VM (lab/rpm-lab.sh).
+  test-el:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: rockylinux/rockylinux:9
+            py: python3.11
+          - image: almalinux:10
+            py: python3
+          - image: fedora:latest
+            py: python3
+          - image: amazonlinux:2023
+            py: python3.11
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Unit tests and the .rpm on ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD":/src:ro -e PY=${{ matrix.py }} ${{ matrix.image }} bash -c '
+            set -euo pipefail
+            dnf -y -q install "$PY" rpm-build shadow-utils procps-ng findutils >/dev/null
+            useradd -m t
+            cp -r /src /home/t/arx && chown -R t /home/t/arx
+            echo "▸ suite como usuario normal con $($PY --version)"
+            su t -c "cd /home/t/arx && $PY -m unittest discover -s tests" 2>&1 | tail -4
+            echo "▸ el .rpm"
+            cd /home/t/arx && bash packaging/build-rpm.sh >/dev/null
+            dnf -y -q install dist/arx.noarch.rpm >/dev/null
+            rpm -q arx && arx --version && arx status >/dev/null && arx service status
+            arx doctor > /tmp/doctor.txt || true   # sin servicio ni base: avisos, no es lo que se prueba
+            grep -q "package (rpm)" /tmp/doctor.txt
+            dnf -y -q remove arx >/dev/null && ! rpm -q arx >/dev/null'
+
   # Ataques reales en contenedores desechables, y lo que se instala de verdad. Solo donde importa:
   # tardan más que toda la suite.
   lab:
@@ -66,6 +104,19 @@ jobs:
       - name: Build .deb
         run: packaging/build-deb.sh
 
+      - name: Build .rpm (W9; rpmbuild from Ubuntu's rpm package)
+        run: |
+          sudo apt-get install -y -qq rpm >/dev/null
+          packaging/build-rpm.sh
+
+      - name: Install & verify the .rpm on Rocky 9 (python3.11) and Fedora, without systemd
+        run: |
+          for img in rockylinux/rockylinux:9 fedora:latest; do
+            docker run --rm -v "$PWD":/src "$img" bash -c '
+              cd /src && dnf -y -q install dist/arx.noarch.rpm >/dev/null
+              arx --version && arx service status && arx status >/dev/null && dnf -y -q remove arx >/dev/null'
+          done
+
       - name: Install & verify on the runner (has systemd)
         run: |
           sudo dpkg -i dist/arx_all.deb || sudo apt-get install -f -y
@@ -84,7 +135,7 @@ jobs:
       - name: Checksums
         run: |
           cp arx.pyz dist/arx.pyz
-          cd dist && sha256sum arx_all.deb arx.pyz > SHA256SUMS && cat SHA256SUMS
+          cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz > SHA256SUMS && cat SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -92,6 +143,7 @@ jobs:
           name: arx-packages
           path: |
             dist/arx_all.deb
+            dist/arx.noarch.rpm
             dist/arx.pyz
             dist/SHA256SUMS
 
@@ -119,6 +171,7 @@ jobs:
         with:
           subject-path: |
             dist/arx_all.deb
+            dist/arx.noarch.rpm
             dist/arx.pyz
             dist/SHA256SUMS
       - name: GitHub Release
@@ -129,5 +182,5 @@ jobs:
           channel="--latest"
           case "$GITHUB_REF_NAME" in *rc[0-9]*|*a[0-9]*|*b[0-9]*) channel="--prerelease --latest=false" ;; esac
           # shellcheck disable=SC2086
-          gh release create "$GITHUB_REF_NAME" dist/arx_all.deb dist/arx.pyz dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz dist/SHA256SUMS \
             --title "Arx $GITHUB_REF_NAME" --generate-notes $channel

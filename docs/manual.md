@@ -39,7 +39,7 @@ troubleshooting and a reference you can come back to. If you only want the short
 
 | | |
 |---|---|
-| System | Debian or Ubuntu (tested on Ubuntu 22.04 and 24.04 and Debian 13, on amd64 and arm64). Other Linux distributions can run `arx.pyz`, without proof of origin for software |
+| System | Debian or Ubuntu (tested on Ubuntu 22.04 and 24.04 and Debian 13), or the RHEL family: RHEL, Rocky Linux and AlmaLinux 9 and 10, Fedora and Amazon Linux 2023 (tested on Rocky 9 with SELinux enforcing). amd64 and arm64. Other Linux distributions can run `arx.pyz`, without proof of origin for software |
 | Python | 3.10 or newer (standard library only, nothing from pip) |
 | Privileges | root. Arx blocks IPs, freezes processes and restores files, which needs root. Without it, commands work on a private copy in `~/.arx` and protect nothing |
 | systemd | needed to run 24/7, to confine programs and to report Arx's own failures |
@@ -136,11 +136,12 @@ sudo sh install.sh
 
 The installer:
 
-1. checks that it runs as root on a system with `dpkg`;
-2. downloads the latest release's `arx_all.deb` and its `SHA256SUMS`, and refuses to install if
-   the checksum does not match;
-3. installs the package in one `apt` step, which brings its dependencies (`python3`, `auditd`, and
-   `nftables` as a recommendation). `apt`'s own output is shown only if something fails;
+1. checks that it runs as root on Debian or Ubuntu (`apt`) or on the RHEL family (`dnf`);
+2. downloads the latest release's package (`arx_all.deb` or `arx.noarch.rpm`) and its `SHA256SUMS`,
+   and refuses to install if the checksum does not match;
+3. installs the package in one `apt` or `dnf` step, which brings its dependencies (`python3`, or
+   `python3.11` on EL9; `auditd` or `audit`; and `nftables` as a recommendation). Their own output is
+   shown only if something fails;
 4. makes sure `auditd` is running, or tells you why it is not (inside a container the kernel does
    not let it start);
 5. asks once whether you want to join the [improvement program](#12-the-improvement-program). The
@@ -153,6 +154,7 @@ Installer variables:
 |---|---|
 | `ARX_DEB_URL` | download the package from another URL (its `SHA256SUMS` must sit next to it) |
 | `ARX_DEB_PATH` | install a local `.deb` (offline or testing). Skips the download and the checksum |
+| `ARX_RPM_URL`, `ARX_RPM_PATH` | the same for the `.rpm` |
 
 ### 3.2 With the package
 
@@ -165,6 +167,24 @@ sudo apt install ./arx_all.deb
 ```
 
 `apt` resolves the dependencies. With `dpkg -i`, run `sudo apt-get install -f` afterwards.
+
+On the RHEL family, download `arx.noarch.rpm` and `SHA256SUMS`, then:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing    # must say: arx.noarch.rpm: OK
+sudo dnf install ./arx.noarch.rpm
+```
+
+`dnf` brings `audit` and a Python of 3.10 or newer. On EL9 the system Python is 3.9, so it installs
+`python3.11` next to it; `/usr/bin/arx` picks the newest one there is. With SELinux, Arx runs as an
+unconfined system service and leaves no denials behind: `arx doctor` says so in its `mac` line.
+
+What changes on the RHEL family is where the proof of origin comes from. Arx reads the rpm database
+itself (`rpmdb.sqlite`, no `rpm` process per question): which package owns a file, the digest of each
+file as rpm installed it, and which key signed the package. A package counts as signed when that key
+is one your repositories trust (`gpgkey` in `/etc/yum.repos.d`, with `gpgcheck` on). After an update,
+the comparison with a fresh copy is made with `dnf download` and the digests of its signed header,
+checked with `rpmkeys`. A repository that turns `gpgcheck` off, or a new one without it, is critical.
 
 ### 3.3 Without a package (other distributions)
 
@@ -1370,8 +1390,9 @@ sudo arx doctor --network      # also checks that the improvement collector is r
 
 It checks the version, the 24/7 service and the age of its last sweep, the process and
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
-was not changed, the model, the alert channels, the improvement program and the host (clock, disk,
-nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
+was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
+mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
+the host (clock, disk, nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
