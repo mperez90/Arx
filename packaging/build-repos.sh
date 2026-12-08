@@ -67,7 +67,9 @@ EOF
 # ── dnf ──
 NAME=$(basename "$RPM")
 cp "$RPM" "$OUT/rpm/$NAME"
-rpmsign --addsign --define "_gpg_name $KEY" --define "_gpg_digest_algo sha512" "$OUT/rpm/$NAME" >/dev/null
+# %__gpg explícito: el rpm de Debian/Ubuntu apunta a /usr/bin/gpg2, que allí no existe.
+rpmsign --addsign --define "__gpg $(command -v gpg)" --define "_gpg_name $KEY" --define "_gpg_digest_algo sha512" \
+  "$OUT/rpm/$NAME" >/dev/null
 createrepo_c --quiet "$OUT/rpm"
 gpg --batch --yes --local-user "$KEY" --digest-algo SHA512 --armor --detach-sign \
   -o "$OUT/rpm/repodata/repomd.xml.asc" "$OUT/rpm/repodata/repomd.xml"

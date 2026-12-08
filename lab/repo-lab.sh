@@ -25,7 +25,7 @@ IP=$(limactl shell "$B" bash -c "ip -4 -o addr show | awk '\$4 ~ /^192\\.168\\./
 REPO="http://$IP:$PORT"
 
 cleanup() {
-    bb "pkill -f 'http.server $PORT' 2>/dev/null; rm -rf /tmp/arxrepo /etc/apt/sources.list.d/arxlab.sources \
+    bb "systemctl stop arx-repo-http 2>/dev/null; rm -rf /tmp/arxrepo /etc/apt/sources.list.d/arxlab.sources \
         /usr/share/keyrings/arxlab-keyring.gpg; apt-get update -qq >/dev/null 2>&1" >/dev/null 2>&1
     eb "rm -f /etc/yum.repos.d/arxlab.repo; rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1
         for k in \$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' | awk '/Arx lab repo/ {print \$1}'); do
@@ -46,8 +46,10 @@ check "build-repos.sh firma y se verifica a sí mismo" bb "cd /tmp/arxrepo/src &
     ARX_REPO_URL=$REPO ARX_REPO_INSECURE_URL=1 packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out >/dev/null"
 check "sin https:// se niega" bb "cd /tmp/arxrepo/src && ! GNUPGHOME=/tmp/arxrepo/gpg ARX_REPO_KEY=$FPR ARX_REPO_URL=$REPO \
     packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out2 >/dev/null 2>&1"
-bb "cd /tmp/arxrepo/out && setsid nohup python3 -m http.server $PORT --bind $IP >/dev/null 2>&1 < /dev/null &"
-sleep 1
+# Servidor en una unidad transitoria: nada queda colgado de la sesión de limactl (sudo con use_pty la retiene).
+bb "systemctl stop arx-repo-http 2>/dev/null; systemd-run -q --unit=arx-repo-http --collect \
+    --working-directory=/tmp/arxrepo/out python3 -m http.server $PORT --bind $IP"
+check "el servidor del lab sirve el repositorio" bb "for _ in \$(seq 20); do curl -fsS -o /dev/null --max-time 2 $REPO/arx.repo && exit 0; sleep 0.5; done; exit 1"
 
 step "2. dnf (Rocky)"
 eb 'rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1; true'  # lo que haya: se instala el del repositorio
@@ -56,18 +58,21 @@ check "dnf install arx desde el repositorio (gpgcheck y repo_gpgcheck)" eb 'dnf 
     --setopt=arxlab.skip_if_unavailable=0 install arx >/dev/null 2>&1 && rpm -q arx >/dev/null'
 check "el rpm instalado lleva la firma de la llave del repositorio" eb "rpm -q --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}\n' arx | grep -qi '${FPR: -16}'"
 eb 'dnf -y -q remove arx >/dev/null 2>&1; dnf clean all >/dev/null 2>&1'
+# Lo alterado se rechaza por la firma, no por otra cosa: primero el bueno pasa, luego el alterado falla diciendo GPG.
+check "makecache con el repomd.xml bueno" eb 'dnf -y -q --disablerepo="*" --enablerepo=arxlab makecache >/dev/null 2>&1'
 bb 'cd /tmp/arxrepo/out/rpm/repodata && cp repomd.xml repomd.xml.good && sed -i "s/<revision>/<revision>9/" repomd.xml'
-check "un repomd.xml alterado se rechaza" eb '! dnf -y -q --disablerepo="*" --enablerepo=arxlab makecache >/dev/null 2>&1'
+check "un repomd.xml alterado se rechaza por su firma" eb 'dnf clean all >/dev/null 2>&1
+    ! out=$(dnf -y --disablerepo="*" --enablerepo=arxlab makecache 2>&1) && echo "$out" | grep -qi "gpg\|signature"'
 bb 'cd /tmp/arxrepo/out/rpm/repodata && mv repomd.xml.good repomd.xml'
 
 step "3. apt (Ubuntu)"
 bb "cp /tmp/arxrepo/out/arx-archive-keyring.gpg /usr/share/keyrings/arxlab-keyring.gpg
     sed -e 's#arx-archive-keyring#arxlab-keyring#' /tmp/arxrepo/out/arx.sources > /etc/apt/sources.list.d/arxlab.sources"
-check "apt-get update verifica InRelease con signed-by" bb "apt-get update 2>&1 | grep -q '$IP:$PORT/apt stable InRelease' && \
+check "apt-get update verifica InRelease con signed-by" bb "apt-get update 2>&1 | grep -Eq '^(Get|Hit):[0-9]+ $REPO/apt stable InRelease' && \
     ! apt-get update 2>&1 | grep -qi 'NO_PUBKEY\\|not signed\\|BADSIG\\|is not signed'"
 check "el paquete viene de ese repositorio y baja verificado" bb 'cd /tmp && apt-get download -qq arx >/dev/null 2>&1 && ls /tmp/arx_*_all.deb >/dev/null && rm -f /tmp/arx_*_all.deb'
 bb 'cd /tmp/arxrepo/out/apt/dists/stable && cp InRelease InRelease.good && sed -i "s/^Codename: stable$/Codename: stable9/" InRelease'
-check "un InRelease alterado se rechaza" bb "apt-get update 2>&1 | grep -qi 'BADSIG\\|signatures were invalid\\|not valid\\|Clearsigned'"
+check "un InRelease alterado se rechaza por su firma" bb "apt-get update 2>&1 | grep -qi 'BADSIG\\|signatures were invalid'"
 bb 'cd /tmp/arxrepo/out/apt/dists/stable && mv InRelease.good InRelease'
 
 echo
