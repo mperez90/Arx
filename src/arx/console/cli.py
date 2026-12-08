@@ -126,6 +126,7 @@ def _init(args) -> int:
     rc = ws.install(args.listen, console_ui=args.ui or web.DEFAULT_UI)
     if rc != 0:
         return rc
+    ws.publish_tier()               # con la licencia de este host (Business: más de 5 servidores)
     base = Path(ws.STATE)
     ws.drop_privileges(base)        # a partir de aquí, como el usuario de la consola: nada de root dentro
     for _ in range(60):             # el servicio crea console.json al arrancar

@@ -571,11 +571,54 @@ class Witness:
         return {**v.report(), "host": a.get("host"), "agent": a["id"]}
 
 
+TIER_DIR = "/run/arx-console"
+TIER_FILE = f"{TIER_DIR}/tier.json"
+TIER_TTL_S = 15 * 86400          # lo que root dijo vale como la gracia de la licencia (14 días) y un margen
+
+
 def _fleet_licensed() -> bool:
+    """¿Más de 5 servidores? La consola corre con su propio usuario y no lee la licencia de root: root (el guardián
+    tras validarla, y `arx console init`) publica su nivel en TIER_FILE, de root y solo legible por el grupo de la
+    consola: la consola lo lee pero no lo puede escribir. Fuera de ese servicio (root, pruebas), la licencia misma."""
+    try:
+        with open(TIER_FILE) as f:
+            d = json.load(f)
+        if isinstance(d, dict) and d.get("tier") == "business" and time.time() < float(d.get("until") or 0):
+            return True
+    except (OSError, ValueError, TypeError):
+        pass
     try:
         from arx import license
         return license.tier_allows("console_fleet")
     except Exception:  # noqa: BLE001
+        return False
+
+
+def publish_tier() -> bool:
+    """Como root, si en este host hay una consola: su nivel de licencia, para que la consola lo lea."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0 or not os.path.exists(UNIT):
+        return False
+    try:
+        import pwd
+        gid = pwd.getpwnam(USER).pw_gid
+        from arx import license
+        tier, _why = license.effective_tier()
+        os.makedirs(TIER_DIR, mode=0o750, exist_ok=True)
+        st = os.lstat(TIER_DIR)
+        import stat as _stat
+        if not _stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+            return False                   # un directorio que no es de root: nada se escribe ahí
+        os.chown(TIER_DIR, 0, gid)
+        os.chmod(TIER_DIR, 0o750)
+        now = time.time()
+        tmp = f"{TIER_FILE}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"tier": tier, "at": now, "until": now + TIER_TTL_S}, f)
+        os.chown(tmp, 0, gid)
+        os.replace(tmp, TIER_FILE)
+        return True
+    except (OSError, KeyError, ValueError):
         return False
 
 

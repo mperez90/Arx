@@ -51,7 +51,7 @@ def toy_btf() -> bytes:
     b = BTFBuilder()
     u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))           # 1
     ptr = b.add("", 2, 0, u64)                                             # 2: un puntero cualquiera
-    b.struct_("super_block", 128, [("s_dev", u64, 0), ("s_magic", u64, 96 * 8)])
+    b.struct_("super_block", 128, [("s_dev", u64, 16 * 8), ("s_magic", u64, 96 * 8)])
     b.struct_("inode", 256, [("i_mode", u64, 0), ("i_sb", ptr, 40 * 8), ("i_ino", u64, 64 * 8)])
     anon = b.struct_("", 16, [("f_llist", u64, 0), ("f_inode", ptr, 8 * 8)], kind=5)   # union anónima
     b.struct_("file", 200, [("f_lock", u64, 0), ("", anon, 32 * 8)])     # f_inode = 32 + 8 = 40
@@ -67,7 +67,7 @@ class BTFParse(unittest.TestCase):
     def test_offsets_from_a_toy_kernel(self):
         off = bpflsm.offsets(bpflsm.BTF(toy_btf()))
         self.assertEqual({k: v for k, v in off.items() if k != "hook"},
-                         {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96})
+                         {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16})
         self.assertGreater(off["hook"], 0)
 
     def test_not_btf(self):
@@ -111,6 +111,10 @@ class VM:
                 r[dst] = (r[dst] + imm) & 0xFFFFFFFFFFFFFFFF
             elif code == 0x79:
                 r[dst] = self.mem.get(r[src] + off, 0)
+            elif code == 0x61:
+                r[dst] = self.mem.get(r[src] + off, 0) & 0xFFFFFFFF
+            elif code == 0x63:
+                self.mem[r[dst] + off] = r[src] & 0xFFFFFFFF
             elif code == 0x7B:
                 self.mem[r[dst] + off] = r[src]
             elif code == 0x7A:
@@ -150,20 +154,22 @@ class VM:
         raise AssertionError(n)
 
 
-OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "hook": 1}
+OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16, "hook": 1}
+SHM_DEV, MEMFD_DEV = 25, 9          # el /dev/shm vigilado y el montaje interno de shmem (memfd)
 
 
 class Program(unittest.TestCase):
-    def kernel(self, magic, cgroup, protected):
-        vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}}, cgroup)
+    def kernel(self, magic, cgroup, protected, dev=SHM_DEV):
+        vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}, 5: {"vs": 4, "d": {}}}, cgroup)
         for cg in protected:
             vm.maps[3]["d"][cg] = vm.alloc(4)
+        vm.maps[5]["d"][SHM_DEV] = vm.alloc(4)
         ctx, bprm, f, ino, sb = 0x1000, 0x2000, 0x3000, 0x4000, 0x5000
-        vm.mem.update({ctx: bprm, bprm + 64: f, f + 40: ino, ino + 64: 4242, ino + 40: sb, sb + 96: magic})
+        vm.mem.update({ctx: bprm, bprm + 64: f, f + 40: ino, ino + 64: 4242, ino + 40: sb, sb + 96: magic, sb + 16: dev})
         return vm, ctx
 
     def test_a_protected_service_running_from_tmpfs_is_denied_and_counted(self):
-        prog = bpflsm.program(OFF, 3, 4)
+        prog = bpflsm.program(OFF, 3, 4, 5)
         vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 77, {77})
         self.assertEqual(vm.run(prog, ctx), -bpflsm.EPERM)
         a = vm.maps[4]["d"][77]
@@ -172,10 +178,12 @@ class Program(unittest.TestCase):
         self.assertEqual(vm.mem[a], 2)                                     # la segunda vez, suma
 
     def test_everything_else_is_allowed(self):
-        prog = bpflsm.program(OFF, 3, 4)
+        prog = bpflsm.program(OFF, 3, 4, 5)
         vm, ctx = self.kernel(0xEF53, 77, {77})                            # ext4: /usr/bin
         self.assertEqual(vm.run(prog, ctx), 0)
         vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 78, {77})                # otro cgroup (tu sesión)
+        self.assertEqual(vm.run(prog, ctx), 0)
+        vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 77, {77}, dev=MEMFD_DEV)  # revisión: un memfd (runc) o /run
         self.assertEqual(vm.run(prog, ctx), 0)
         self.assertEqual(vm.maps[4]["d"], {})
 
@@ -184,7 +192,7 @@ class Program(unittest.TestCase):
         self.assertEqual(bpflsm.ld_map_fd(1, 9)[:2], bytes([0x18, 0x11]))
         prog = bpflsm.assemble([("ja", "end"), bpflsm.mov_imm(0, 1), "end", bpflsm.exit_()])
         self.assertEqual(struct.unpack_from("<BBhi", prog, 0)[2], 1)        # salta la instrucción siguiente
-        self.assertEqual(len(bpflsm.program(OFF, 3, 4)) % 8, 0)
+        self.assertEqual(len(bpflsm.program(OFF, 3, 4, 5)) % 8, 0)
 
 
 # ── el mapa de servicios y el encaje con fanotify ────────────────────────────
@@ -195,12 +203,14 @@ class Wiring(unittest.TestCase):
         self.d = Path(d)
 
     def test_service_cgroups_skip_arx_and_units_with_their_own_allows(self):
-        for unit in ("nginx.service", "arx.service", "arx-gate.service", "app.service", "user@1000.service"):
+        for unit in ("nginx.service", "arx.service", "arx-gate.service", "app.service", "user@1000.service",
+                     "arxlab-bpf.service"):
             (self.d / "system.slice" / unit / "sub").mkdir(parents=True)
         (self.d / "system.slice" / "foo.slice").mkdir()
         got = gate.service_cgroups(skip={"app.service"}, root=str(self.d))
-        self.assertEqual(set(got.values()), {"nginx.service", "user@1000.service"})
-        self.assertEqual(len(got), 4)                                     # la unidad y su subgrupo
+        # lab de eBPF-LSM: «arxlab-bpf.service» no es de Arx (antes se saltaba todo lo que empezara por «arx»)
+        self.assertEqual(set(got.values()), {"nginx.service", "user@1000.service", "arxlab-bpf.service"})
+        self.assertEqual(len(got), 6)                                     # cada unidad y su subgrupo
 
     def test_fanotify_lets_the_kernel_decide_for_protected_services(self):
         pol = gate.Policy({"gate": {"mode": "prevent"}})
@@ -208,21 +218,53 @@ class Wiring(unittest.TestCase):
         with mock.patch.object(gate, "who", lambda pid: dict(svc)):
             deny, _why, _w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol)
             self.assertTrue(deny)
-            deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol,
-                                        kernel_units={"nginx.service"})
-            self.assertFalse(deny)
-            self.assertTrue(w["kernel"])
-            deny, _why, _w = gate.decide("/var/tmp/x", 1, {"kind": "dir", "name": "/var/tmp"}, pol,
-                                         kernel_units={"nginx.service"})
-            self.assertTrue(deny)                                         # fuera de un tmpfs, sigue fanotify
+            with mock.patch.object(gate, "_cgroup_id", lambda cg: 501):
+                deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol,
+                                            kernel_cgroups={501})
+                self.assertFalse(deny)
+                self.assertTrue(w["kernel"])
+                deny, _why, _w = gate.decide("/var/tmp/x", 1, {"kind": "dir", "name": "/var/tmp"}, pol,
+                                             kernel_cgroups={501})
+                self.assertTrue(deny)                                     # fuera de un tmpfs, sigue fanotify
+            # revisión: un servicio reiniciado tiene otro cgroup que el núcleo aún no conoce: decide fanotify
+            with mock.patch.object(gate, "_cgroup_id", lambda cg: 777):
+                deny, _why, _w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol,
+                                             kernel_cgroups={501})
+                self.assertTrue(deny)
 
     def test_known_bad_hashes_stay_with_fanotify(self):
         pol = gate.Policy({"gate": {"mode": "prevent", "deny_sha256": ["ab" * 32]}})
         with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "unit": "nginx.service"}), \
                 mock.patch.object(pol, "sha256", lambda fd: "ab" * 32):
-            deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs"}, pol, fd=5, kernel_units={"nginx.service"})
+            deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs"}, pol, fd=5, kernel_cgroups={501})
         self.assertTrue(deny)
         self.assertEqual(w["rule"], "hash")
+
+    def test_a_global_allow_added_later_hands_back_to_fanotify(self):
+        """Revisión: con el backend ya cargado, un permiso sin servicio no tenía efecto (el núcleo seguía negando)."""
+        closed = []
+        g = gate.Gate.__new__(gate.Gate)
+        g.cfg = {"gate": {"mode": "prevent", "backend": "bpf-lsm", "allow": [{"path": "/dev/shm/legit"}]}}
+        g.policy, g.mode, g.root, g.bpf_why = gate.Policy(g.cfg), "prevent", "", None
+        g.bpf = mock.Mock(close=lambda: closed.append(1))
+        g.bpf_sync()
+        self.assertEqual(closed, [1])
+        self.assertIsNone(g.bpf)
+        self.assertIn("--unit", g.bpf_why)
+
+    def test_kernel_dev(self):
+        self.assertEqual(bpflsm.kernel_dev(os.makedev(0, 25)), 25)
+        self.assertEqual(bpflsm.kernel_dev(os.makedev(8, 1)), (8 << 20) | 1)
+        self.assertEqual(bpflsm.kernel_dev(os.makedev(0, 300)), 300)
+
+    def test_kernel_denials_get_their_path_off_the_hot_loop(self):
+        f = self.d / "shm" / "payload"
+        f.parent.mkdir()
+        f.write_text("x")
+        items = gate._kernel_paths([{"backend": "bpf-lsm", "path": None, "ino": f.stat().st_ino,
+                                     "tops": [str(self.d / "shm")]}])
+        self.assertEqual(items[0]["path"], str(f))
+        self.assertNotIn("tops", items[0])
 
     def test_the_backend_refuses_global_allows_and_reports_why(self):
         g = gate.Gate.__new__(gate.Gate)

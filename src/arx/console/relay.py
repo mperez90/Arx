@@ -35,8 +35,16 @@ MUTE_MAX_H = 24
 ACTIONS = ("undo", "authorize", "mute", "block")
 NEEDS_CODE = {"undo", "authorize", "mute"}
 _ID_RE = re.compile(r"^[0-9a-f]{16}$")
-_REF_RE = re.compile(r"^[0-9A-Za-z@._:/-]{1,64}$")
 _CODE_RE = re.compile(r"^\d{6}$")
+# lo que cada acción acepta como referencia (lo mismo en la consola y aquí): un id de `arx undo` puede llevar el
+# nombre de un fichero en cuarentena, con espacios; nunca caracteres de control
+_REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compile(r"^[0-9A-Za-z_-]{1,40}$"),
+         "mute": re.compile(r"^\d{1,2}$"), "block": re.compile(r"^[0-9A-Fa-f.:]{2,45}$")}
+
+
+def valid_ref(action: str, ref: str) -> bool:
+    rx = _REFS.get(action)
+    return bool(rx and isinstance(ref, str) and rx.match(ref))
 
 _lock = threading.Lock()
 
@@ -97,8 +105,10 @@ def summary(url: str, cfg: dict | None = None) -> dict:
                          "detail": _txt(p.get("detail")), "action": _txt(p.get("remediation"), 160),
                          "at": _txt(p.get("created") or p.get("at"), 32)}
                         for p in response.list_pending()[:MAX_ITEMS]]
-        s["undoable"] = [{"id": _txt(u.get("id"), 40), "kind": _txt(u.get("kind"), 20), "detail": _txt(u.get("detail")),
-                          "until": _txt(u.get("until"), 32), "since": _txt(u.get("since"), 32)}
+        # la referencia ENTERA (un id de cuarentena lleva el nombre del fichero); sin id, su IP o su cuenta
+        s["undoable"] = [{"id": _txt(u.get("id") or u.get("ip") or u.get("user"), 200), "kind": _txt(u.get("kind"), 20),
+                          "detail": _txt(u.get("detail")), "until": _txt(u.get("until"), 32),
+                          "since": _txt(u.get("since"), 32)}
                          for u in response.undoable()[:MAX_ITEMS]]
         s["brake"] = bool(response.breaker_tripped())
     except Exception:  # noqa: BLE001
@@ -209,7 +219,7 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
             results.append({"id": aid, "ok": False, "msg": tr("actions from the console are off on this host "
                                                                "(arx console actions on, there)")})
             continue
-        if action not in ACTIONS or not _REF_RE.match(ref):
+        if action not in ACTIONS or not valid_ref(action, ref):
             results.append({"id": aid, "ok": False, "msg": tr("Unknown action.")})
             continue
         if action in NEEDS_CODE:

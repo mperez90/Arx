@@ -49,6 +49,7 @@ BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID = 1, 2, 80
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
+MAX_ZONES = 64
 LOG_SIZE = 1 << 20
 
 
@@ -135,7 +136,7 @@ def offsets(btf: BTF) -> dict | None:
     out = {"hook": btf.find(BTF.KIND_FUNC, HOOK),
            "file": btf.member("linux_binprm", "file"), "f_inode": btf.member("file", "f_inode"),
            "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
-           "s_magic": btf.member("super_block", "s_magic")}
+           "s_magic": btf.member("super_block", "s_magic"), "s_dev": btf.member("super_block", "s_dev")}
     return out if all(v is not None for v in out.values()) else None
 
 
@@ -158,6 +159,14 @@ def add_imm(dst, imm):
 
 def ldx_dw(dst, src, off):
     return insn(0x79, dst, src, off)
+
+
+def ldx_w(dst, src, off):
+    return insn(0x61, dst, src, off)
+
+
+def stx_w(dst, src, off):
+    return insn(0x63, dst, src, off)
 
 
 def stx_dw(dst, src, off):
@@ -207,8 +216,11 @@ def assemble(parts: list) -> bytes:
     return bytes(out)
 
 
-def program(off: dict, protect_fd: int, denied_fd: int) -> bytes:
-    """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de quien ejecuta."""
+def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int) -> bytes:
+    """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de quien ejecuta.
+
+    Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
+    montaje interno de shmem (runc se re-ejecuta desde uno) y /run es de root; ni uno ni otro se tocan aquí."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(2, 6, 0),                       # bprm (primer argumento del gancho)
@@ -218,6 +230,12 @@ def program(off: dict, protect_fd: int, denied_fd: int) -> bytes:
         ldx_dw(2, 2, off["i_sb"]),             # inode->i_sb
         ldx_dw(3, 2, off["s_magic"]),          # sb->s_magic
         ("jne_imm", 3, TMPFS_MAGIC, "allow"),
+        ldx_w(3, 2, off["s_dev"]),             # sb->s_dev (dev_t del núcleo)
+        stx_w(10, 3, -32),
+        ld_map_fd(1, zones_fd),
+        mov_reg(2, 10), add_imm(2, -32),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),            # un tmpfs que el gate no vigila
         call(HELPER_CGROUP_ID),
         mov_reg(8, 0),
         stx_dw(10, 8, -8),                     # la clave (el cgroup), en la pila
@@ -375,6 +393,11 @@ def available() -> tuple[bool, str]:
     return True, ",".join(lsms)
 
 
+def kernel_dev(st_dev: int) -> int:
+    """st_dev (glibc) → dev_t del núcleo (MKDEV: mayor << 20 | menor), el que el programa lee de sb->s_dev."""
+    return (os.major(st_dev) << 20) | os.minor(st_dev)
+
+
 def cgroup_id(path: str) -> int | None:
     try:
         return os.stat(os.path.join(CGROUP_ROOT, path.strip("/"))).st_ino
@@ -393,16 +416,28 @@ class Enforcer:
             raise BpfError(0, tr("this kernel's BTF lacks what the program needs"))
         self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect")
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
+        self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones")
         try:
-            self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd), self.off["hook"])
+            self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd, self.zones_fd),
+                                               self.off["hook"])
             self.link_fd = attach(self.prog_fd)
         except BaseException:
-            for fd in (self.protect_fd, self.denied_fd, getattr(self, "prog_fd", -1)):
+            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, getattr(self, "prog_fd", -1)):
                 if fd >= 0:
                     os.close(fd)
             raise
         self.protected: dict[int, str] = {}       # cgroup id → unidad
+        self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
         self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
+
+    def set_zones(self, st_devs: set[int]) -> None:
+        """Los tmpfs que el gate vigila (su st_dev visto desde aquí): al formato dev_t del núcleo."""
+        want = {kernel_dev(d) for d in list(st_devs)[:MAX_ZONES]}
+        for d in self.zones - want:
+            map_delete(self.zones_fd, struct.pack("<I", d))
+        for d in want - self.zones:
+            map_update(self.zones_fd, struct.pack("<I", d), struct.pack("<I", 1))
+        self.zones = want
 
     def protect(self, cgroups: dict[int, str]) -> None:
         """Deja en el mapa exactamente esos cgroups (id → unidad)."""
@@ -429,7 +464,7 @@ class Enforcer:
 
     def close(self) -> None:
         """Suelta el enlace: el núcleo deja de preguntar al programa (todo abierto)."""
-        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd"):
+        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd"):
             fd = getattr(self, name, -1)
             if fd >= 0:
                 try:

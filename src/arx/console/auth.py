@@ -9,12 +9,19 @@ Todo en el directorio de la consola, 0600, a nombre de su usuario.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
+import os
 import secrets
 import threading
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 from arx import config, totp
 
@@ -36,6 +43,21 @@ class Auth:
     def __init__(self, base: Path, now_fn=None):
         self.base = base
         self.now = now_fn or time.time
+
+    @contextlib.contextmanager
+    def _locked(self):
+        """Entre hilos y entre PROCESOS: `arx console sessions --revoke` y `code --reset` corren en otro; sin esto, el
+        servidor podía reescribir su copia vieja y devolver a la vida una sesión revocada."""
+        with _lock:
+            if fcntl is None:
+                yield
+                return
+            fd = os.open(self.base / ".console-auth.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)
 
     # estado
     def _path(self) -> Path:
@@ -60,8 +82,9 @@ class Auth:
 
     # entrar
     def login(self, code: str, agent: str = "") -> tuple[str, str] | str:
-        """(token de la cookie, token CSRF) si el código vale; si no, por qué no."""
-        with _lock:
+        """(token de la cookie, token CSRF) si el código vale; si no, por qué no: «bad code», «locked» (ya bloqueado)
+        o «lockout» (este intento empezó el bloqueo)."""
+        with self._locked():
             d = self._load()
             now = self.now()
             if now < float(d.get("locked_until") or 0):
@@ -70,11 +93,12 @@ class Auth:
             counter = totp.counter_for(str(code or "").strip(), secret, now) if secret else None
             if counter is None or counter <= int(d.get("last_counter", -1)):
                 d["fails"] = int(d.get("fails") or 0) + 1
-                if d["fails"] >= MAX_FAILS:
+                started = d["fails"] >= MAX_FAILS
+                if started:
                     d["locked_until"], d["fails"] = now + LOCKOUT_S, 0
                     d["lockouts"] = int(d.get("lockouts") or 0) + 1
                 self._save(d)
-                return "locked" if d.get("fails") == 0 else "bad code"
+                return "lockout" if started else "bad code"
             d["last_counter"], d["fails"] = counter, 0
             token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
             sessions = d["sessions"]
@@ -95,7 +119,7 @@ class Auth:
         """La sesión de esa cookie, si vive."""
         if not token or len(token) > 200:
             return None
-        with _lock:
+        with self._locked():
             d = self._load()
             s = d["sessions"].get(_hash(token))
             now = self.now()
@@ -112,7 +136,7 @@ class Auth:
     def logout(self, token: str | None) -> None:
         if not token:
             return
-        with _lock:
+        with self._locked():
             d = self._load()
             if d["sessions"].pop(_hash(token), None) is not None:
                 self._save(d)
@@ -125,7 +149,7 @@ class Auth:
 
     def revoke(self, sid: str | None = None) -> int:
         """Revoca una sesión por su id, o todas (sid None)."""
-        with _lock:
+        with self._locked():
             d = self._load()
             keep = {k: v for k, v in d["sessions"].items() if sid is not None and v.get("sid") != sid}
             n = len(d["sessions"]) - len(keep)

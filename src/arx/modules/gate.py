@@ -254,9 +254,11 @@ class Policy:
 
 
 def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
-           kernel_units: set | None = None) -> tuple[bool, str, dict]:
-    """(¿se denegaría?, por qué, quién). Nunca lanza: lo que no se puede saber, se permite. `kernel_units`: los
-    servicios cuyo exec desde un tmpfs ya decide el núcleo (backend bpf-lsm): aquí se deja pasar, allí se niega."""
+           kernel_cgroups: set | None = None) -> tuple[bool, str, dict]:
+    """(¿se denegaría?, por qué, quién). Nunca lanza: lo que no se puede saber, se permite. `kernel_cgroups`: los ids
+    de cgroup cuyo exec desde un tmpfs vigilado ya decide el núcleo (backend bpf-lsm): aquí se deja pasar, allí se
+    niega. Por el id del cgroup de ESE proceso, no por el nombre de su unidad: un servicio reiniciado tiene otro
+    cgroup, que el núcleo aún no conoce hasta el siguiente repaso, y ahí decide fanotify."""
     w = who(pid)
     digest_cache: list = []
 
@@ -276,13 +278,19 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
         return False, "", w
     if w["kind"] not in ("service", "container"):
         return False, "", w
-    if kernel_units and w["kind"] == "service" and zone.get("kind") == "tmpfs" and w.get("unit") in kernel_units:
+    if kernel_cgroups and w["kind"] == "service" and zone.get("kind") == "tmpfs" and \
+            _cgroup_id(w.get("cgroup")) in kernel_cgroups:
         return False, "", {**w, "kernel": True}
     if policy.allowed(path, w.get("unit"), digest):
         return False, "", w
     who_text = w.get("unit") or tr("a container ({c})", c=w.get("container"))
     return True, tr("{who} tried to run a file from a writable place ({zone})", who=who_text,
                     zone=zone.get("name") or "?"), w
+
+
+def _cgroup_id(cg: str | None) -> int | None:
+    from arx.modules import bpflsm
+    return bpflsm.cgroup_id(cg) if cg else None
 
 
 def _in_upper(upper: str, rel: str) -> bool:
@@ -418,10 +426,11 @@ class Gate:
         self.bpf = None                # backend bpf-lsm (bpflsm.Enforcer) si está activo
         self.bpf_why: str | None = None
         self.bpf_denied = 0
+        self.bpf_polled = 0.0
 
     # backend bpf-lsm (experimental)
-    def kernel_units(self) -> set:
-        return set(self.bpf.protected.values()) if self.bpf is not None else set()
+    def kernel_cgroups(self) -> set:
+        return set(self.bpf.protected) if self.bpf is not None else set()
 
     def bpf_sync(self) -> None:
         """Pone o quita el backend del núcleo según el modo y la configuración, y deja en su mapa los cgroups de los
@@ -434,11 +443,16 @@ class Gate:
                 self.bpf = None
             self.bpf_why = None if settings(self.cfg)["backend"] != "bpf-lsm" else tr("only in prevent mode")
             return
+        if any(not a.get("unit") for a in self.policy.allow):
+            # también si aparecen con el backend ya cargado: el núcleo no sabe de rutas, y negaría lo que permitiste
+            if self.bpf is not None:
+                self.bpf.close()
+                self.bpf = None
+            self.bpf_why = tr("there are allows without a service (by path or hash): the kernel cannot match them; "
+                              "scope them with --unit, or stay on fanotify")
+            return
         if self.bpf is None:
             ok, why = bpflsm.available()
-            if ok and any(not a.get("unit") for a in self.policy.allow):
-                ok, why = False, tr("there are allows without a service (by path or hash): the kernel cannot match "
-                                    "them; scope them with --unit, or stay on fanotify")
             if not ok:
                 self.bpf_why = why
                 return
@@ -451,12 +465,20 @@ class Gate:
                 print(tr("⚠ gate: bpf-lsm could not load ({e}); fanotify decides", e=self.bpf_why), flush=True)
                 return
         own = {u for a in self.policy.allow if (u := a.get("unit"))}
-        self.bpf.protect(service_cgroups(skip=own))
+        try:
+            self.bpf.set_zones({dev for dev, z in self.zones.items() if z.get("kind") == "tmpfs"})
+            self.bpf.protect(service_cgroups(skip=own))
+        except OSError as e:     # el mapa no se pudo poner al día: mejor fanotify que una protección a medias
+            self.bpf.close()
+            self.bpf = None
+            self.bpf_why = f"{type(e).__name__}: {str(e)[:200]}"
 
     def bpf_poll(self) -> None:
-        """Lo que el núcleo negó desde la última vez: a la cola de eventos, como lo que niega fanotify."""
-        if self.bpf is None:
+        """Lo que el núcleo negó desde la última vez (como mucho una lectura por segundo: este es el hilo que contesta
+        a fanotify): a la cola de eventos, como lo que niega fanotify. La ruta la busca el hilo que escribe."""
+        if self.bpf is None or time.monotonic() - self.bpf_polled < 1.0:
             return
+        self.bpf_polled = time.monotonic()
         try:
             got = self.bpf.denials()
         except OSError:
@@ -464,13 +486,13 @@ class Gate:
         for d in got:
             self.bpf_denied += d["n"]
             self.counts["denied"] += d["n"]
-            path = _path_of_inode(d["ino"], [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"])
             w = {"kind": "service", "unit": d.get("unit") or "?", "rule": "bpf-lsm"}
-            self._avalanche(time.monotonic(), w, path or f"tmpfs:{d['ino']}")
-            self.queue.append({"at": time.time(), "path": path or f"(tmpfs inode {d['ino']})", "pid": None, "who": w,
+            self._avalanche(time.monotonic(), w, f"tmpfs:{d['ino']}")
+            self.queue.append({"at": time.time(), "path": None, "ino": d["ino"], "pid": None, "who": w,
                                "why": tr("{who} tried to run a file from a writable place ({zone})",
                                          who=w["unit"], zone="tmpfs") + tr(" · denied in the kernel (bpf-lsm)"),
-                               "action": "denied", "mode": "prevent", "count": d["n"], "backend": "bpf-lsm"})
+                               "action": "denied", "mode": "prevent", "count": d["n"], "backend": "bpf-lsm",
+                               "tops": [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"]})
             self.written.set()
         if self.mode != "prevent":       # una avalancha lo devolvió a observar: el núcleo deja de negar ya
             self.bpf_sync()
@@ -603,7 +625,7 @@ class Gate:
             zone = self.zones.get(dev) or {"kind": "dir", "name": "?"}
             if zone.get("kind") == "dir":
                 zone = {**zone, "name": next((t for t in self.tops if path.startswith(t.rstrip("/") + "/")), "?")}
-            deny, why, w = decide(path, pid, zone, self.policy, efd, self.kernel_units())
+            deny, why, w = decide(path, pid, zone, self.policy, efd, self.kernel_cgroups())
             if time.monotonic() - start > DECIDE_BUDGET_S:
                 deny, why = False, why + tr(" (decided too late: allowed)")
         except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
@@ -680,6 +702,9 @@ class Gate:
             self._walk_dirs()
 
 
+_OWN_UNIT_RE = re.compile(r"^arx(?:-[a-z]+)?\.service$")   # los de Arx; «arxlab-…» o «arxiv.service» no lo son
+
+
 def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[int, str]:
     """{id de cgroup: unidad} de los servicios en marcha (y sus subgrupos): los que el backend del núcleo protege.
     Nunca los de Arx ni los que tienen permisos propios (`skip`: esos los decide fanotify, que sabe de rutas)."""
@@ -691,7 +716,7 @@ def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[in
     except OSError:
         return out
     for unit in entries:
-        if not unit.endswith(".service") or unit.startswith("arx") or unit in (skip or set()):
+        if not unit.endswith(".service") or _OWN_UNIT_RE.match(unit) or unit in (skip or set()):
             continue
         top = os.path.join(base, unit)
         for dirpath, dirs, _files in os.walk(top):
@@ -704,6 +729,15 @@ def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[in
             if len(out) >= bpflsm.MAX_PROTECT:
                 return out
     return out
+
+
+def _kernel_paths(items: list[dict]) -> list[dict]:
+    """Lo que negó el núcleo trae el inodo: su ruta se busca aquí (en el hilo que escribe), fuera del que contesta."""
+    for e in items:
+        if e.get("backend") == "bpf-lsm" and e.get("path") is None:
+            e["path"] = _path_of_inode(e.get("ino") or 0, e.pop("tops", []) or []) or f"(tmpfs inode {e.get('ino')})"
+        e.pop("tops", None)
+    return items
 
 
 def _path_of_inode(ino: int, tops: list[str], limit: int = 20000) -> str | None:
@@ -781,7 +815,7 @@ def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s)."""
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
-           g.bpf is not None, g.bpf_why, len(g.kernel_units()))
+           g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()))
     if getattr(g, "_saved_sig", None) == sig:
         return
     g._saved_sig = sig
@@ -794,7 +828,8 @@ def _save_status(g: Gate) -> None:
         {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
         "failed": g.failed[:20], "counts": dict(g.counts),
         "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
-                    "protected": len(g.kernel_units()), "denied": g.bpf_denied}})
+                    "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
+                    "denied": g.bpf_denied}})
     config.write_json(_state_path(), st)
 
 
@@ -865,7 +900,7 @@ def run_service(cfg: dict | None = None) -> int:
             items = []
             while g.queue:
                 items.append(g.queue.popleft())
-            _append_events(items)
+            _append_events(_kernel_paths(items))
             reads = []
             while g.files:
                 reads.append(g.files.popleft())
@@ -922,7 +957,7 @@ def run_service(cfg: dict | None = None) -> int:
         g.stop.set()
         if g.bpf is not None:
             g.bpf.close()
-        _append_events(list(g.queue))
+        _append_events(_kernel_paths(list(g.queue)))
         _save_status(g)
     return 0
 

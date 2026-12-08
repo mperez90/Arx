@@ -465,6 +465,11 @@ def _offers(groups: list[dict]) -> list[dict]:
     return out
 
 
+def _publish_console_tier() -> bool:
+    from arx.modules import witness_server
+    return witness_server.publish_tier()
+
+
 def _quietly(fn, default):
     """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia."""
     try:
@@ -1801,6 +1806,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  "re-learn.\n  (arx learn several times and then arx learn --seal)"))
 
     lic.validate()  # best-effort: refresca la caché; nunca bloquea el arranque (fallar-abierto)
+    _quietly(_publish_console_tier, False)
     tier, why = lic.effective_tier()
     enforce = telegram.effective_enforce(enforce)  # lo último que dijo el dueño desde el chat
     sens = sensors.available()
@@ -1880,6 +1886,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     while True:
         if time.monotonic() - last_val >= 86400:  # re-validar licencia cada 24 h
             lic.validate()
+            _quietly(_publish_console_tier, False)   # W10: el nivel, para la consola de este host (si la hay)
             last_val = time.monotonic()
         if not once and vaccines.due():  # en un hilo: la capa rápida no espera a la red
             threading.Thread(target=vaccines.update_safely, daemon=True).start()

@@ -220,7 +220,7 @@ function pendingView(box, h) {
 }
 
 function undoView(box, h) {
-  const rows = (h.undoable || []).map((u) => el("tr", {}, el("td", {}, u.kind),
+  const rows = (h.undoable || []).filter((u) => u.id).map((u) => el("tr", {}, el("td", {}, u.kind),
     el("td", {}, el("div", { class: "detail" }, u.detail), el("div", { class: "muted" }, u.id + (u.until ? " · " + u.until : ""))),
     el("td", {}, el("button", { class: "btn small", disabled: !h.actions, on: { click: () => askAction(h, "undo", u.id) } },
       t("undo")))));

@@ -381,7 +381,9 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
     sent_lines = 0
     want_retries = 0
     console = None
-    if target.get("console"):   # W10: el resumen y los resultados de sus acciones, en el primer lote
+    # W10: el resumen y los resultados de sus acciones, en el primer lote y SOLO en el latido del servicio: la
+    # consola no los toma de un latido de la CLI (arx witness test|pause) y se perderían
+    if target.get("console") and _SOURCE[0] == "service":
         from arx.console import relay
         try:
             console = {"console": relay.summary(url), "console_results": relay.take_results(url)}
@@ -408,13 +410,14 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             return _update_target(url, last_error=f"{type(e).__name__}: {e}"[:200], last_try=time.time())
         now = time.time()
         if console is not None and resp.get("ok"):
-            console = None   # entregado; las acciones de la respuesta, ahora (TLS fijado: es esa consola)
-            if resp.get("actions"):
-                from arx.console import relay
-                try:
-                    relay.handle(url, resp.get("actions"))
-                except Exception:  # noqa: BLE001
-                    pass
+            console = None   # entregado
+        if target.get("console") and resp.get("actions"):
+            # en cualquier lote que las traiga (la consola vacía su cola al entregarlas); TLS fijado: es esa consola
+            from arx.console import relay
+            try:
+                relay.handle(url, resp.get("actions"))
+            except Exception:  # noqa: BLE001
+                pass
         if resp.get("ok"):
             ack = resp.get("ack") or {}
             values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}

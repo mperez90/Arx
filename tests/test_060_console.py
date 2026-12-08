@@ -105,7 +105,8 @@ class Access(Base):
     def test_five_wrong_codes_lock_everyone_out(self):
         for _ in range(4):
             self.assertEqual(self.a.login("000000"), "bad code")
-        self.assertEqual(self.a.login("000000"), "locked")
+        self.assertEqual(self.a.login("000000"), "lockout")                     # el que empieza el bloqueo
+        self.assertEqual(self.a.login("000000"), "locked")                      # los demás, ya bloqueados
         self.assertEqual(self.a.login(code_for(self.secret, self.clock.t)), "locked")   # ni el bueno, un rato
         self.assertGreater(self.a.locked_for(), 800)
         self.clock.t += cauth.LOCKOUT_S + 1
@@ -233,6 +234,38 @@ class Screen(Base):
         self.assertEqual(self.req("GET", "/api/host?id=../../etc")[0].status, 404)
 
 
+class LockoutAlert(Screen):
+    def test_one_alert_per_lockout_not_per_attempt(self):
+        """Revisión: cada intento durante el bloqueo mandaba otro aviso (y ocupaba un hilo 10 s)."""
+        sent = []
+        with mock.patch.object(web, "_notify_lockout", lambda c: sent.append(1)):
+            for _ in range(9):
+                r, raw = self.req("POST", "/api/login", {"code": "000000"})
+        self.assertEqual(r.status, 403)
+        self.assertEqual(json.loads(raw)["error"], "locked")
+        self.assertEqual(sent, [1])
+
+
+class Revocation(Base):
+    def test_a_revoked_session_does_not_come_back(self):
+        """Revisión: el servidor guardaba su copia vieja y devolvía a la vida una sesión que la CLI revocó."""
+        a, cli = cauth.Auth(self.d / "w", now_fn=self.clock), cauth.Auth(self.d / "w", now_fn=self.clock)
+        token, _ = a.login(code_for(self.cfg["totp"], self.clock.t))
+        self.clock.t += 120
+        orig = a._save
+
+        def slow_save(d):        # la CLI revoca justo entre la lectura y la escritura del servidor
+            cli_done = getattr(slow_save, "done", False)
+            if not cli_done:
+                slow_save.done = True
+            orig(d)
+        a._save = slow_save
+        a.session(token)                                              # toca «last»
+        self.assertEqual(cli.revoke(None), 1)
+        self.assertIsNone(a.session(token))
+        self.assertTrue((self.d / "w" / ".console-auth.lock").exists())
+
+
 class StaticScreen(unittest.TestCase):
     def test_the_script_never_builds_html(self):
         js = (STATIC / "app.js").read_text()
@@ -335,6 +368,44 @@ class ConsoleWitness(Base):
         self.assertEqual((res[-1]["id"], res[-1]["ok"]), (qid, True))
         self.assertIn("deshecho abc123", res[-1]["msg"])
 
+    def test_a_cli_beat_never_takes_the_results(self):
+        """Revisión: `arx witness test` se llevaba los resultados y la consola los tiraba."""
+        aid = self.pair()
+        relay._remember(URL, [{"id": "ab" * 8, "ok": True, "msg": "hecho"}], [])
+        witness.set_source("cli")
+        self.addCleanup(witness.set_source, "service")
+        witness.beat_once()
+        self.assertEqual(len(relay.take_results(URL)), 1)             # sigue esperando al latido del servicio
+        relay._remember(URL, [{"id": "ab" * 8, "ok": True, "msg": "hecho"}], [])
+        witness.set_source("service")
+        witness.beat_once()
+        self.assertEqual(self.w.agents[aid]["console_results"][-1]["msg"], "hecho")
+
+    def test_actions_in_any_batch_are_run(self):
+        """Revisión: las acciones que llegaban en el 2º lote (o sin resumen) se perdían."""
+        aid = self.pair()
+        config.save_config({**config.load_config(), "console": {"actions_from": [URL]}})
+        witness.beat_once()
+        self.w.queue_action(aid, "block", "203.0.113.5", "")
+        blocked = []
+        with mock.patch.object(relay, "summary", side_effect=RuntimeError("roto")), \
+                mock.patch.object(response, "block_source", lambda ip, by: blocked.append(ip) or (True, "ok")):
+            witness.beat_once()
+        self.assertEqual(blocked, ["203.0.113.5"])
+
+    def test_business_is_read_from_what_root_published(self):
+        """Revisión: la consola (su propio usuario) no lee la licencia de root; root publica el nivel."""
+        tier = self.d / "tier.json"
+        with mock.patch.object(ws, "TIER_FILE", str(tier)), \
+                mock.patch("arx.license.tier_allows", lambda f, tier=None: False):
+            self.assertFalse(ws._fleet_licensed())
+            tier.write_text(json.dumps({"tier": "business", "at": time.time(), "until": time.time() + 3600}))
+            self.assertTrue(ws._fleet_licensed())
+            tier.write_text(json.dumps({"tier": "business", "at": 0, "until": time.time() - 1}))
+            self.assertFalse(ws._fleet_licensed())                       # caducado: Core
+            tier.write_text(json.dumps({"tier": "pro", "until": time.time() + 3600}))
+            self.assertFalse(ws._fleet_licensed())
+
     def test_an_action_nobody_picks_up_expires(self):
         aid = self.pair()
         self.w.agents[aid]["console_state"] = {"actions": True}
@@ -381,6 +452,25 @@ class Relay(Base):
             out = relay.handle(URL, [self.act(id="09" * 8, action="block", ref="not-an-ip", code="")])
         self.assertEqual(blocked, [("203.0.113.7", "console")])
         self.assertFalse(out[0]["ok"])
+
+    def test_refs_by_action(self):
+        """Revisión: un id de cuarentena lleva el nombre del fichero (largo, con espacios): se cortaba y no casaba."""
+        qid = "q-20261208101010-ab12-suspicious installer script with a long name.sh"
+        self.assertTrue(relay.valid_ref("undo", qid))
+        self.assertTrue(relay.valid_ref("undo", "203.0.113.7"))
+        self.assertFalse(relay.valid_ref("undo", "a\nb"))
+        self.assertFalse(relay.valid_ref("undo", ""))
+        self.assertTrue(relay.valid_ref("authorize", "f97f79"))
+        self.assertFalse(relay.valid_ref("authorize", "../x"))
+        self.assertTrue(relay.valid_ref("mute", "4"))
+        self.assertFalse(relay.valid_ref("mute", "999"))
+        self.assertTrue(relay.valid_ref("block", "2001:db8::7"))
+        self.assertFalse(relay.valid_ref("block", "1.2.3.4; rm"))
+        undo = [{"id": qid, "kind": "quarantine", "detail": "x"}, {"id": "", "ip": "203.0.113.9", "kind": "block"}]
+        with mock.patch.object(response, "list_pending", lambda: []), \
+                mock.patch.object(response, "undoable", lambda: undo), mock.patch.object(relay, "_hardening", lambda: 1):
+            s = relay.summary(URL)
+        self.assertEqual([u["id"] for u in s["undoable"]], [qid, "203.0.113.9"])
 
     def test_bad_shapes_are_ignored(self):
         config.save_config({"console": {"actions_from": [URL]}})

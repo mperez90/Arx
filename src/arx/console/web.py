@@ -43,7 +43,6 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 _AID_RE = re.compile(r"^[0-9a-f]{32}$")
-_REF_RE = re.compile(r"^[0-9A-Za-z@._:/-]{1,64}$")
 
 
 def _static(name: str) -> bytes:
@@ -350,9 +349,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/login":
             r = c.auth.login(str(body.get("code") or ""), self.headers.get("User-Agent") or "")
             if isinstance(r, str):
-                if r == "locked":
+                if r == "lockout":            # el intento que empezó el bloqueo: un aviso, no uno por intento
                     _notify_lockout(c)
-                return self._json(403, {"error": r, "locked_s": c.auth.locked_for()})
+                return self._json(403, {"error": "locked" if r == "lockout" else r, "locked_s": c.auth.locked_for()})
             token, csrf = r
             return self._json(200, {"ok": True, "csrf": csrf}, {"Set-Cookie": self._cookie(token, IDLE_S)})
         s = self._session()
@@ -366,7 +365,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/action":
             aid, action = str(body.get("id") or ""), str(body.get("action") or "")
             ref, code = str(body.get("ref") or ""), str(body.get("code") or "")
-            if not _AID_RE.match(aid) or action not in ACTIONS or not _REF_RE.match(ref) or \
+            from arx.console import relay
+            if not _AID_RE.match(aid) or action not in ACTIONS or not relay.valid_ref(action, ref) or \
                     (code and not re.fullmatch(r"\d{6}", code)):
                 return self._json(400, {"error": "bad action"})
             ok, out = c.w.queue_action(aid, action, ref, code)
