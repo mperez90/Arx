@@ -1411,6 +1411,32 @@ def persist_watch_status() -> dict:
     return state
 
 
+def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
+    """Lo que el operador IA te dice por su cuenta, como mucho una vez: un día de gasto anómalo (alguien provocando
+    alertas para gastar tokens) y que ya tiene historia para salir de la sombra. Sin canales, nada."""
+    from arx.ai import cli as ai_cli
+    from arx.ai import usage
+    if not notify.channels(cfg):
+        return []
+    path = config.state_dir() / "ai_notices.json"
+    seen = config.read_json(path, {}) or {}
+    today = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).strftime("%Y-%m-%d")
+    sent = []
+    if seen.get("anomaly_day") != today and (a := usage.anomaly(now)):
+        sent.append(tr("Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing "
+                       "explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; "
+                       "details:  arx ai spend", t=a["today"], m=a["mean"]))
+        seen["anomaly_day"] = today
+    if not seen.get("offer_sent") and (o := ai_cli.offer(cfg)):
+        sent.append(o)
+        seen["offer_sent"] = today
+    for text in sent:
+        notify.send(text, cfg)
+    if sent:
+        config.write_json(path, seen)
+    return sent
+
+
 def _daily_report(cfg: dict, now: float | None = None) -> bool:
     """Una vez al día, lo que espera tu decisión y cómo va el ruido. Sin canales, nada."""
     if not notify.channels(cfg) or (cfg.get("notify") or {}).get("daily_report") is False:
@@ -1771,6 +1797,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if not once:
             _quietly(persist_watch_status, None)
         _quietly(lambda: _daily_report(cfg), None)
+        _quietly(lambda: _ai_notices(cfg), None)
         full = _needs_full(woken, last_full)
         if full:
             last_full = time.monotonic()

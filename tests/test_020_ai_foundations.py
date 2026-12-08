@@ -172,3 +172,22 @@ class ReversalFlow(_State):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Notices(_State):
+    """El operador avisa por su cuenta como mucho una vez: gasto anómalo (al día) y la oferta de salir de la sombra."""
+
+    def test_anomaly_once_a_day_and_offer_once(self):
+        from arx.modules import guard
+        sent = []
+        for i in range(4):
+            usage.record("openai", "m", 1000, 0, now=T0 + i * DAY)
+        usage.record("openai", "m", 9000, 0, now=T0 + 4 * DAY)
+        with mock.patch.object(guard.notify, "channels", lambda cfg=None: ["telegram"]), \
+                mock.patch.object(guard.notify, "send", lambda text, cfg=None, **k: sent.append(text)), \
+                mock.patch("arx.ai.cli.offer", lambda cfg: "oferta"):
+            guard._ai_notices({}, now=T0 + 4 * DAY)
+            guard._ai_notices({}, now=T0 + 4 * DAY + 60)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("9000", sent[0])
+        self.assertEqual(sent[1], "oferta")

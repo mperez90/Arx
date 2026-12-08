@@ -3169,4 +3169,6 @@ ES = {
         'el operador IA propone: {a}',
     'waiting for your word:  arx authorize {pid}':
         'espera tu palabra:  arx authorize {pid}',
+    'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; details:  arx ai spend':
+        'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; detalle:  arx ai spend',
 }
