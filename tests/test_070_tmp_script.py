@@ -220,3 +220,46 @@ class Piped(unittest.TestCase):
         self.assertEqual(f["sev"], "high")
         self.assertIn("curl https://x | bash", f["detail"])
         self.assertEqual(attack.technique_ids("unexpected_exec", f["target"]), ["T1059.004"])
+
+
+class SetcapFromAService(unittest.TestCase):
+    """Atomic Red Team T1548.001 «Provide the SetUID capability to a file»: `setcap cap_setuid=ep /tmp/evilBinary`.
+    El recorrido de cada hora solo veía los directorios de binarios; ahora también las zonas escribibles, y lo que pone
+    `setcap` lanzado por un servicio se mira en el barrido."""
+
+    def setUp(self):
+        profile._CAPS_PENDING.clear()
+        self.addCleanup(profile._CAPS_PENDING.clear)
+
+    def test_el_recorrido_mira_las_zonas_escribibles(self):
+        from arx.modules import recon
+        for d in ("/tmp", "/var/tmp", "/dev/shm"):
+            self.assertIn(d, recon.CAP_DIRS)
+
+    def test_setcap_de_un_servicio_se_mira_al_terminar(self):
+        from arx.modules import baseline, recon
+        e = ev(["setcap", "cap_setuid=ep", "/tmp/evilBinary"], exe="/usr/sbin/setcap")
+        self.assertEqual(profile._setcap_targets(e), ["/tmp/evilBinary"])
+        self.assertEqual(profile._setcap_targets(ev(["bash", "/tmp/x"])), [])
+        profile._CAPS_PENDING.append(("/tmp/evilBinary", 50, 1, "/usr/sbin/setcap", "system.slice/run-u7.service"))
+        alive = {"v": True}
+        with mock.patch.object(execwatch, "same_process", lambda pid, exe, start: alive["v"]), \
+                mock.patch.object(recon, "caps_of", lambda p: "cap_setuid"), \
+                mock.patch.object(baseline, "load", lambda: {"sets": {"file_caps": ["/usr/bin/ping|cap_net_raw"]}}):
+            self.assertEqual(profile._caps_findings(), [])               # setcap aún corre: espera
+            self.assertEqual(len(profile._CAPS_PENDING), 1)
+            alive["v"] = False
+            got = profile._caps_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["fp_key"]) for f in got],
+                         [("file_caps_new", "crit", "file_caps_new|/tmp/evilBinary|cap_setuid")])   # la del recorrido
+        self.assertIn("run-u7.service", got[0]["detail"])
+        self.assertEqual(profile._CAPS_PENDING, [])
+
+    def test_lo_que_la_base_conoce_o_sin_capacidades_no(self):
+        from arx.modules import baseline, recon
+        profile._CAPS_PENDING.append(("/usr/bin/ping", 50, 1, "/usr/sbin/setcap", "system.slice/x.service"))
+        profile._CAPS_PENDING.append(("/tmp/none", 51, 1, "/usr/sbin/setcap", "system.slice/x.service"))
+        with mock.patch.object(execwatch, "same_process", lambda *a: False), \
+                mock.patch.object(recon, "caps_of", lambda p: "cap_net_raw" if p == "/usr/bin/ping" else None), \
+                mock.patch.object(baseline, "load", lambda: {"sets": {"file_caps": ["/usr/bin/ping|cap_net_raw"]}}):
+            self.assertEqual(profile._caps_findings(), [])

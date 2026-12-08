@@ -4409,6 +4409,8 @@ ES = {
         'un servicio pasó a un intérprete, por una tubería, algo descargado o decodificado',
     '{unit} ran what came through a pipe with {exe}: {cmd}':
         '{unit} ejecutó con {exe} lo que le llegó por una tubería: {cmd}',
+    ' (set by {unit})':
+        ' (lo puso {unit})',
     'auditd configuration changed: {items}':
         'cambió la configuración de auditd: {items}',
     'auditd rules or settings removed (it sees less): {items}':

@@ -1724,6 +1724,48 @@ def _writable_script_known(s: dict | None, ev: dict, now: datetime, cfg: dict) -
     return phase == "open"
 
 
+# W12: lo que `setcap` lanzado por un servicio deja en un fichero se mira en el barrido, no en el recorrido de cada
+# hora (que además solo veía los directorios de binarios). Lo que aún corre espera al barrido siguiente.
+_CAPS_PENDING: list = []
+CAPS_PENDING_MAX = 32
+
+
+def _setcap_targets(ev: dict) -> list[str]:
+    if os.path.basename(str(ev.get("exe") or "")) != "setcap":
+        return []
+    return [a for a in (ev.get("argv") or [])[1:] if isinstance(a, str) and a.startswith("/")][:2]
+
+
+def _caps_findings(now_mono: float | None = None) -> list[dict]:
+    from arx.modules import baseline, execwatch, recon
+    out, keep = [], []
+    known = None
+    for item in list(_CAPS_PENDING):
+        path, pid, start, exe, unit = item
+        if execwatch.same_process(pid, exe, start):
+            keep.append(item)   # setcap aún no terminó: el barrido siguiente
+            continue
+        caps = recon.caps_of(path)
+        if not caps:
+            continue
+        if known is None:
+            known = set(((baseline.load() or {}).get("sets") or {}).get("file_caps") or ())
+        it = f"{path}|{caps}"
+        if it in known:
+            continue
+        bad = sorted(set(caps.split(",")) & recon.DANGEROUS_CAPS)
+        out.append({"sev": "crit" if bad else "high", "kind": "file_caps_new",
+                    "detail": tr("new file capabilities on {p}: {caps}", p=path, caps=caps)
+                    + tr(" (set by {unit})", unit=unit.rsplit("/", 1)[-1]),
+                    "why": (tr("{caps} on a program gives root powers to whoever runs it, with no SUID bit "
+                               "to notice", caps=", ".join(bad)) if bad else
+                            tr("capabilities give part of root's powers to whoever runs it")),
+                    "target": {"path": path, "caps": caps}, "set": "file_caps", "item": it,
+                    "fp_key": f"file_caps_new|{it}"})
+    _CAPS_PENDING[:] = keep
+    return out
+
+
 def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = None) -> list[dict]:
     """Aprende lo que lanza cada servicio mientras se le observa; después, lo nuevo se aísla y se avisa."""
     from arx.modules import execwatch
@@ -1737,6 +1779,9 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
     except Exception:  # noqa: BLE001 - una regla rota no deja sin perfil a los servicios
         pass
     for ev in drained:
+        for path in _setcap_targets(ev):
+            if len(_CAPS_PENDING) < CAPS_PENDING_MAX:
+                _CAPS_PENDING.append((path, ev["pid"], ev["start"], ev["exe"], ev["unit"]))
         if ev.get("handled_hot"):  # el vigilante ya lo registró en caliente (B45): no contarlo dos veces
             continue
         if ev.get("akc_unknown") and akc_phase == "learn" and st is not None:  # lo del comando de claves, aprendido
@@ -1769,6 +1814,8 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
         # response.handle deduplica por servicio/programa sin borrar ejecutables ni PIDs distintos.
         if why:
             findings.append(_exec_finding(ev, why))
+    if _CAPS_PENDING:
+        findings += _caps_findings()
     return findings
 
 

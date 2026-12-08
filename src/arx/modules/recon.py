@@ -713,7 +713,10 @@ def last_sgid() -> list[str] | None:
 
 # W6: capacidades de fichero (`setcap cap_setuid+ep /usr/bin/python3` es una puerta trasera de root que no deja bit
 # SUID). Se leen del xattr en los directorios de ejecutables: un recorrido de todo el disco en Python costaría demasiado.
-CAP_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/libexec")
+CAP_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/libexec",
+            # W12 (Atomic Red Team, T1548.001 «Provide the SetUID capability to a file»): `cp python3 /tmp/.p; setcap
+            # cap_setuid+ep /tmp/.p` es una puerta de root sin bit SUID, y en /tmp no la miraba nadie
+            "/tmp", "/var/tmp", "/dev/shm")
 CAP_NAMES = ("cap_chown", "cap_dac_override", "cap_dac_read_search", "cap_fowner", "cap_fsetid", "cap_kill",
              "cap_setgid", "cap_setuid", "cap_setpcap", "cap_linux_immutable", "cap_net_bind_service",
              "cap_net_broadcast", "cap_net_admin", "cap_net_raw", "cap_ipc_lock", "cap_ipc_owner", "cap_sys_module",
@@ -735,6 +738,19 @@ def decode_caps(raw: bytes) -> list[str]:
     p1 = struct.unpack_from("<I", raw, 12)[0] if (magic & 0xFF000000) >= 0x02000000 and len(raw) >= 16 else 0
     bits = p0 | p1 << 32
     return [CAP_NAMES[i] if i < len(CAP_NAMES) else f"cap_{i}" for i in range(64) if bits >> i & 1]
+
+
+def caps_of(path: str) -> str | None:
+    """«cap_a,cap_b» de un fichero regular (sin seguir enlaces), o None si no tiene o no se puede leer."""
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        if not os.path.isfile(path) or os.path.islink(path):
+            return None
+        caps = decode_caps(os.getxattr(path, "security.capability", follow_symlinks=False))
+    except OSError:
+        return None
+    return ",".join(caps) or None
 
 
 def file_caps(dirs=CAP_DIRS) -> dict[str, str] | None:
