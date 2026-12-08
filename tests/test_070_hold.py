@@ -91,3 +91,42 @@ class Hold(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Rehold(Hold):
+    """Lo que ya se escapó (con una versión anterior, o antes de esta regla) y sigue ahí con señales claras se vuelve a
+    suspender y queda retenido; si lo soltaste tú (arx undo), no."""
+
+    def known_escaped(self, finding):
+        fp = response.fingerprint(finding)
+        response._save_findings({fp: {"first_seen": "x", "seen": 3, "kind": finding["kind"], "blocked_before": True,
+                                      "status": "reappeared"}})
+        return fp
+
+    def run_handle(self, finding):
+        def tier1(f, cfg=None):
+            revert = {"tool": "sigstop", "exe": f["target"]["exe"], "pids": [44232], "births": {"44232": 777}}
+            response.register_block(f, revert, now=self.now)
+            return "proceso suspendido (1 pid)", revert
+        with mock.patch.object(response, "_execute_tier1", tier1), \
+                mock.patch.object(response, "_reverted_by_you", lambda f: None), \
+                mock.patch.object(response, "_learned_exception", lambda f: None), \
+                mock.patch.object(response, "breaker_tripped", lambda *a, **k: False):
+            return response.handle(finding, enforce=True, now=self.now)
+
+    def test_the_escaped_bot_is_suspended_again_and_held(self):
+        f = self.bot()
+        self.known_escaped(f)
+        out = self.run_handle(f)
+        self.assertEqual(out["revert"]["tool"], "sigstop")
+        self.assertTrue(out.get("pending_id"))
+        b = response._load_blocks()[0]
+        self.assertIsNone(b["expires_at"])                      # retenido desde ya
+        self.assertIn(out["pending_id"], [p["id"] for p in response._load_pending()])
+
+    def test_without_clear_harm_it_is_still_only_escalated(self):
+        f = self.bot(harm=[tr("runs from a temporary directory")])
+        self.known_escaped(f)
+        out = self.run_handle(f)
+        self.assertNotIn("revert", out)
+        self.assertEqual(out["tier"], 2)

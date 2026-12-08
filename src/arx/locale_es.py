@@ -4415,6 +4415,8 @@ ES = {
         'sigue ahí y sigue suspendido: terminarlo y guardar su programa como evidencia',
     'kept suspended: it does not resume on its own. Release it with  arx undo  or end it with  arx authorize {pid}':
         'sigue suspendido: no se reanuda solo. Suéltalo con  arx undo  o termínalo con  arx authorize {pid}',
+    'came back after its block expired, with clear signs of harm: {done} · it stays suspended until you decide: arx authorize {pid} ends it · arx undo releases it':
+        'volvió tras caducar su bloqueo, con señales claras de daño: {done} · sigue suspendido hasta que decidas: arx authorize {pid} lo termina · arx undo lo suelta',
     'auditd configuration changed: {items}':
         'cambió la configuración de auditd: {items}',
     'auditd rules or settings removed (it sees less): {items}':

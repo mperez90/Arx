@@ -4293,6 +4293,28 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("you reverted this same behavior on {at}: watching it, not acting again on my own. To have "
                         "Arx act again:  arx ai decisions --forget {bfp}", at=str(rev.get("at"))[:16],
                         bfp=finding.get("bfp"))
+        elif tier == 1 and entry.get("blocked_before") and enforce and _hold_worthy(finding, {"tool": "sigstop"}) \
+                and not breaker_tripped(now, finding.get("sev"), finding):
+            # Volvió tras caducar su bloqueo y sigue con señales claras de daño (señuelo HTV-FS01: el bot corrió 19 h
+            # así). Con la retención no hay bucle de bloquear y soltar: se suspende otra vez y queda retenido hasta que
+            # decidas; la decisión de terminarlo queda pendiente. También lo que se escapó con una versión anterior.
+            pid = _add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
+                                                      action=plan['action'])})
+            outcome["pending_id"] = pid
+            done, revert = _execute_tier1(finding, cfg)
+            if revert:
+                _note_action(now, finding=finding)
+                for b in (blocks := _load_blocks()):
+                    if b.get("fp") == fp and b.get("revert") == revert:   # retenido ya: no espera a otra hora
+                        b["expires_at"], b["held_at"] = None, _iso(now)
+                _save_blocks(blocks)
+                outcome["revert"] = revert
+                status = tr("came back after its block expired, with clear signs of harm: {done} · it stays suspended "
+                            "until you decide: arx authorize {pid} ends it · arx undo releases it", done=done, pid=pid)
+            else:
+                outcome["tier"] = 2
+                status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
+                            "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {done}"
         elif tier == 1 and entry.get("blocked_before"):
             outcome["tier"] = 2
             pid = _add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
