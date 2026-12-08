@@ -292,8 +292,11 @@ class SameBudgetAndSameWindow(Fixture):
         layer.feed([f1], [o1])
         f2, o2 = _pair("2" * 40, sev="crit")
         layer.feed([f2], [o2])
+        self.assertEqual(layer.queue, [])                             # el urgente no se queda en la ventana
+        deadline = time.monotonic() + 1.0                             # el primero puede estar camino del modelo
+        while layer._jobs.qsize() + len(self.asked) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
         self.assertEqual(layer._jobs.qsize() + len(self.asked), 2)   # en el hilo o en su cola, ya
-        self.assertEqual(layer.queue, [])
 
     def test_the_spend_of_the_budget_is_made_by_the_model_call_as_before(self):
         spent = []

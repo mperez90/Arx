@@ -1,0 +1,141 @@
+"""Arx · intel_cli — `arx intel …`: la reputación de las IP (AbuseIPDB) y, si lo decides, reportar.
+
+  arx intel                                   estado: clave, consultas de hoy, reportar sí/no
+  arx intel abuseipdb --key-stdin             tu clave de AbuseIPDB (por la entrada estándar o preguntada)
+  arx intel abuseipdb --report on|off         reportar lo que Arx bloqueó (APAGADO por defecto; encenderlo avisa y
+                                              pide tu palabra)
+  arx intel abuseipdb --off                   dejar de consultar (y borrar la clave)
+  arx intel check <ip>                        consultar una IP ahora
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import sys
+import time
+
+from arx import config
+from arx.i18n import tr
+from arx.redact import printable
+
+WARNING = (
+    "Reporting sends to AbuseIPDB, for every IP that Arx blocks for brute force, a port scan or a guessed password:\n"
+    "  · the IP, the attack category and the time;\n"
+    "  · a fixed comment: «Blocked by Arx (arx security agent): brute force against SSH» (or the service).\n"
+    "Never your server's name or address, account names, paths or anything else of yours.\n"
+    "What you report becomes public in AbuseIPDB's database and is used by others to block that IP: a customer of\n"
+    "yours who mistyped a password many times could end up listed. Each IP is reported at most once a day, and only\n"
+    "public addresses. AbuseIPDB's terms apply to your key (abuseipdb.com/legal). You can turn it off at any time:\n"
+    "  arx intel abuseipdb --report off")
+
+
+def register(sub) -> None:
+    p = sub.add_parser("intel", help=tr("IP reputation with AbuseIPDB (your key); reporting what Arx blocked, only if "
+                                        "you turn it on"))
+    s = p.add_subparsers(dest="intel_cmd")
+    s.add_parser("status", help=tr("key, checks today, reporting on or off"))
+    a = s.add_parser("abuseipdb", help=tr("set up AbuseIPDB"))
+    a.add_argument("--key-stdin", action="store_true", help=tr("read the API key from standard input"))
+    a.add_argument("--key", action="store_true", help=tr("ask for the API key (not shown)"))
+    a.add_argument("--report", choices=("on", "off"), default=None,
+                   help=tr("report what Arx blocked (off by default; turning it on warns and asks for your word)"))
+    a.add_argument("--off", action="store_true", help=tr("stop checking and forget the key"))
+    c = s.add_parser("check", help=tr("check an IP now"))
+    c.add_argument("ip")
+
+
+def run(args: argparse.Namespace) -> int:
+    cmd = getattr(args, "intel_cmd", None) or "status"
+    return {"status": _status, "abuseipdb": _abuseipdb, "check": _check}[cmd](args)
+
+
+def _status(_args=None) -> int:
+    from arx.modules import intel
+    s = intel.settings()
+    st = intel._load()
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    if not intel.key():
+        print(tr("AbuseIPDB: off (no key). To check the reputation of the IPs in your alerts:  "
+                 "arx intel abuseipdb --key"))
+        return 0
+    print(tr("AbuseIPDB: {state} · {n} of {max} checks today · {c} IPs in cache", state=tr("on") if s["enabled"]
+             else tr("off"), n=int(st["day"].get(today, 0)), max=s["daily_checks"], c=len(st["cache"])))
+    print(tr("  reporting: {v}", v=tr("ON ({n} IPs reported)", n=len(st["reported"])) if s["report"]
+             else tr("off (arx intel abuseipdb --report on)")))
+    return 0
+
+
+def _set(**values) -> None:
+    cfg = config.load_config()
+    intel = cfg.setdefault("intel", {})
+    a = intel.setdefault("abuseipdb", {})
+    for k, v in values.items():
+        if v is None:
+            a.pop(k, None)
+        else:
+            a[k] = v
+    config.save_config(cfg)
+
+
+def _abuseipdb(args) -> int:
+    from arx.modules import intel, response
+    if args.off:
+        sec = config.load_secrets()
+        if sec.pop(intel.SECRET, None) is not None:
+            config.save_secrets(sec)
+        _set(report=None, off=None)
+        response.record({"kind": "intel_off", "sev": "info", "detail": tr("AbuseIPDB turned off")})
+        print(tr("✓ AbuseIPDB off: no checks, no reports, key forgotten."))
+        return 0
+    if args.key or args.key_stdin:
+        key = sys.stdin.readline().strip() if args.key_stdin or not sys.stdin.isatty() \
+            else getpass.getpass(tr("AbuseIPDB API key (not shown): ")).strip()
+        if not key or len(key) < 32 or not key.isalnum():
+            print(tr("That does not look like an AbuseIPDB key (letters and digits, about 80 characters)."))
+            return 1
+        sec = config.load_secrets()
+        sec[intel.SECRET] = key
+        config.save_secrets(sec)
+        _set(off=None)
+        print(tr("✓ key saved. The IPs in your alerts now carry their AbuseIPDB reputation. Reporting stays off."))
+    if args.report == "on":
+        if not intel.key():
+            print(tr("First the key:  arx intel abuseipdb --key"))
+            return 1
+        print(tr(WARNING))
+        cfg = config.load_config()
+        if not cfg.get("auth_word"):
+            print(tr("No authorization word configured. Run:  arx setup"))
+            return 1
+        word = getpass.getpass(tr("To turn reporting on, your authorization word: ")).strip()
+        if not config.verify_word(word, cfg.get("auth_word", {})):
+            print(tr("Wrong word. Nothing changed."))
+            return 1
+        _set(report=True)
+        response.record({"kind": "intel_report_on", "sev": "info",
+                         "detail": tr("reporting to AbuseIPDB turned on")})
+        print(tr("✓ reporting on. Arx reports what it blocks (brute force, scans, guessed passwords)."))
+    elif args.report == "off":
+        _set(report=None)
+        response.record({"kind": "intel_report_off", "sev": "info",
+                         "detail": tr("reporting to AbuseIPDB turned off")})
+        print(tr("✓ reporting off. Checking the reputation continues."))
+    if not (args.key or args.key_stdin or args.report or args.off):
+        return _status()
+    return 0
+
+
+def _check(args) -> int:
+    from arx.modules import intel
+    if not intel.public_ip(args.ip):
+        print(tr("{ip} is not a public IP: nothing to check.", ip=printable(args.ip)))
+        return 1
+    if not intel.key():
+        print(tr("First the key:  arx intel abuseipdb --key"))
+        return 1
+    rep = intel.check(args.ip)
+    if not rep:
+        print(tr("No answer from AbuseIPDB (network, key or today's budget)."))
+        return 1
+    print(f"{args.ip}: {intel.line(rep)}")
+    return 0

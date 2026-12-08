@@ -4129,4 +4129,62 @@ ES = {
         'la contraseña funcionó tras una ráfaga de fallos: cámbiala; el bloqueo da tiempo',
     'a new place for a known account can be travel or a stolen password: you know which':
         'un sitio nuevo para una cuenta conocida puede ser un viaje o una contraseña robada: tú sabes cuál',
+    'AbuseIPDB: {score}% abuse confidence, {n} reports{extra}{cc}':
+        'AbuseIPDB: {score} % de confianza de abuso, {n} reportes{extra}{cc}',
+    'reported to AbuseIPDB: {ip}':
+        'reportada a AbuseIPDB: {ip}',
+    'AbuseIPDB: {state} · {n} of {max} checks today · {c} IPs in cache':
+        'AbuseIPDB: {state} · {n} de {max} consultas hoy · {c} IP en caché',
+    '  reporting: {v}':
+        '  reportar: {v}',
+    'IP reputation with AbuseIPDB (your key); reporting what Arx blocked, only if you turn it on':
+        'reputación de IP con AbuseIPDB (tu clave); reportar lo que Arx bloqueó, solo si lo activas',
+    'key, checks today, reporting on or off':
+        'clave, consultas de hoy, reportar sí o no',
+    'set up AbuseIPDB':
+        'configurar AbuseIPDB',
+    'read the API key from standard input':
+        'leer la clave de la API de la entrada estándar',
+    'ask for the API key (not shown)':
+        'pedir la clave de la API (no se muestra)',
+    'report what Arx blocked (off by default; turning it on warns and asks for your word)':
+        'reportar lo que Arx bloqueó (apagado por defecto; encenderlo avisa y pide tu palabra)',
+    'stop checking and forget the key':
+        'dejar de consultar y olvidar la clave',
+    'check an IP now':
+        'consultar una IP ahora',
+    'AbuseIPDB: off (no key). To check the reputation of the IPs in your alerts:  arx intel abuseipdb --key':
+        'AbuseIPDB: apagado (sin clave). Para ver la reputación de las IP de tus avisos:  arx intel abuseipdb --key',
+    '✓ AbuseIPDB off: no checks, no reports, key forgotten.':
+        '✓ AbuseIPDB apagado: ni consultas ni reportes; clave olvidada.',
+    '✓ key saved. The IPs in your alerts now carry their AbuseIPDB reputation. Reporting stays off.':
+        '✓ clave guardada. Las IP de tus avisos llevan ya su reputación de AbuseIPDB. Reportar sigue apagado.',
+    '✓ reporting on. Arx reports what it blocks (brute force, scans, guessed passwords).':
+        '✓ reportar encendido. Arx reporta lo que bloquea (fuerza bruta, escaneos, contraseñas adivinadas).',
+    '{ip} is not a public IP: nothing to check.':
+        '{ip} no es una IP pública: nada que consultar.',
+    'First the key:  arx intel abuseipdb --key':
+        'Primero la clave:  arx intel abuseipdb --key',
+    "No answer from AbuseIPDB (network, key or today's budget).":
+        'Sin respuesta de AbuseIPDB (red, clave o el presupuesto de hoy).',
+    'AbuseIPDB turned off':
+        'AbuseIPDB apagado',
+    'That does not look like an AbuseIPDB key (letters and digits, about 80 characters).':
+        'Eso no parece una clave de AbuseIPDB (letras y números, unos 80 caracteres).',
+    'reporting to AbuseIPDB turned on':
+        'reportar a AbuseIPDB encendido',
+    '✓ reporting off. Checking the reputation continues.':
+        '✓ reportar apagado. La consulta de reputación sigue.',
+    'ON ({n} IPs reported)':
+        'ENCENDIDO ({n} IP reportadas)',
+    'off (arx intel abuseipdb --report on)':
+        'apagado (arx intel abuseipdb --report on)',
+    'To turn reporting on, your authorization word: ':
+        'Para encender el reporte, tu palabra de autorización: ',
+    'reporting to AbuseIPDB turned off':
+        'reportar a AbuseIPDB apagado',
+    'AbuseIPDB API key (not shown): ':
+        'Clave de la API de AbuseIPDB (no se muestra): ',
+    "Reporting sends to AbuseIPDB, for every IP that Arx blocks for brute force, a port scan or a guessed password:\n  · the IP, the attack category and the time;\n  · a fixed comment: «Blocked by Arx (arx security agent): brute force against SSH» (or the service).\nNever your server's name or address, account names, paths or anything else of yours.\nWhat you report becomes public in AbuseIPDB's database and is used by others to block that IP: a customer of\nyours who mistyped a password many times could end up listed. Each IP is reported at most once a day, and only\npublic addresses. AbuseIPDB's terms apply to your key (abuseipdb.com/legal). You can turn it off at any time:\n  arx intel abuseipdb --report off":
+        'Reportar envía a AbuseIPDB, por cada IP que Arx bloquea por fuerza bruta, escaneo de puertos o contraseña adivinada:\n  · la IP, la categoría del ataque y la hora;\n  · un comentario fijo: «Blocked by Arx (arx security agent): brute force against SSH» (o el servicio).\nNunca el nombre ni la dirección de tu servidor, nombres de cuenta, rutas ni nada más tuyo.\nLo que reportas se vuelve público en la base de AbuseIPDB y otros lo usan para bloquear esa IP: un cliente\ntuyo que se equivocó muchas veces de contraseña podría acabar en la lista. Cada IP se reporta como mucho una vez\nal día, y solo direcciones públicas. Tu clave se rige por las condiciones de AbuseIPDB (abuseipdb.com/legal).\nPuedes apagarlo cuando quieras:\n  arx intel abuseipdb --report off',
 }

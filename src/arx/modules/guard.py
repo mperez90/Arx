@@ -35,7 +35,7 @@ from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
-                         ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
+                         intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, webroots)
 
 SYSTEM_PROMPT = (
@@ -923,6 +923,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
+    _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
     outcomes = []
     for f in findings:
         try:
@@ -1557,6 +1558,7 @@ class SlowLayer:
         ningún juicio (sin salida estructurada, sin clave), se cae al análisis de texto de siempre."""
         from arx.ai import operator
         judgements: list[tuple] = []
+        _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
         groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
         started, low = time.monotonic(), 0
         for g in groups:
@@ -1748,6 +1750,7 @@ class SlowLayer:
                     late.append(g)
             parts = []
             if fresh:
+                _quietly(lambda: intel.annotate([f for g in fresh for f, _o in g["members"]]), None)
                 parts.append(explain.batch_alert(fresh, assessment, channel=chan))
             for g in late:  # ya avisado y sin subir: una sola línea, no una alerta completa (título desinfectado)
                 parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]),
