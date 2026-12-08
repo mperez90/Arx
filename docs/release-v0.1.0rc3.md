@@ -94,6 +94,9 @@ candidate:
   `fchmodat2`) were retried every minute with three more `auditctl` calls; the exfiltration counters listed the whole
   nftables table on every read. Measured on Rocky 9 before the fix: 0.70 % of a core at rest.
 
+- A critical drift in a container whose program ended between the sweep and the response ("could not suspend") left
+  the container running; it is now frozen, as when the exec watch sees it.
+
 ## Upgrading from rc2
 
 - In-place upgrade with `apt install ./arx_all.deb` (or `dnf install ./arx.noarch.rpm`). The ransomware watcher,
