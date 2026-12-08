@@ -160,6 +160,19 @@ Your YARA rules, used by
 the yara program if it is installed, otherwise Arx's own engine for the common subset (modules and loops are refused
 at import).
 .TP
+.BR "console " [ init | serve | pair | sessions | code | actions | status ]
+The light web console: a witness with a screen, hosted by you. On the console host,
+.B init
+installs it as a service (beats on 8445, the screen only on 127.0.0.1:8446, its own login code shown once) and
+.B pair
+gives a one-time code for
+.BR "arx witness add" .
+Login with the console's TOTP code, a device cookie and CSRF; everything a server sends is shown as text. On a
+protected server,
+.B actions on
+(with your word) lets that console relay undo, authorize and mute, each with that server's own 6-digit code, checked
+by the server. Core: up to 5 servers per console.
+.TP
 .BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
 The incident log is chained and sealed with a key that moves on every hour.
 .B verify

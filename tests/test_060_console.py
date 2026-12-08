@@ -246,6 +246,26 @@ class StaticScreen(unittest.TestCase):
         self.assertNotIn("onclick", html)
 
 
+class Packaged(unittest.TestCase):
+    def test_the_screen_ships_inside_the_zipapp(self):
+        """El .deb y el .rpm llevan Arx en un zipapp: la pantalla se lee con importlib.resources desde dentro."""
+        import subprocess
+        import zipapp
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        pyz = Path(d) / "arx.pyz"
+        src = Path(__file__).resolve().parent.parent / "src"
+        zipapp.create_archive(src, pyz, main="arx.cli:entry",
+                              filter=lambda p: "__pycache__" not in p.parts and p.suffix != ".pyc")
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                            "from arx.console import web; print(len(web._static('app.js')), len(web._static('index.html')))",
+                            str(pyz)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        js, html = (int(x) for x in r.stdout.split())
+        self.assertGreater(js, 5000)
+        self.assertGreater(html, 200)
+
+
 class Pages(unittest.TestCase):
     def test_tail_pages_through_everything_once(self):
         d = tempfile.mkdtemp()

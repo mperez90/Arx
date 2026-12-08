@@ -1697,6 +1697,55 @@ import. Supported: maps, lists, `*` and `?` wildcards (case-insensitive), the `c
 act on its own, and its level is kept up to high (a «critical» rule alerts as high). Its `attack.tNNNN` tags travel
 with the alert and the exported event.
 
+### 11.15 `arx console`: your servers on one screen
+
+A light web console you host yourself: the state of every server, their incidents with ATT&CK, what waits on you
+and what Arx contained, on one screen. It **is a witness with a screen** (section 11.9): servers send it their
+signed beat and the new lines of their sealed log, so it also tells you when one goes silent or its log is
+touched. No server listens for it; the data travels in the beat.
+
+On the console host (a separate machine, or the least exposed one):
+
+```bash
+sudo arx console init                        # service on port 8445 (beats) + the screen on 127.0.0.1:8446
+                                             # shows the screen's login code ONCE: add it to your authenticator
+sudo arx console pair                        # a one-time code (15 min) and the command for the server
+sudo arx console sessions [--revoke ID | --revoke-all]
+sudo arx console code --reset                # a new login code (closes every session)
+```
+
+On each server: `sudo arx witness add https://console:8445 --pin <sha256> --code <code>` (it is recognised as a
+console by itself). Then open the screen from your computer through an SSH tunnel:
+
+```bash
+ssh -L 8446:127.0.0.1:8446 console-host      # and open http://127.0.0.1:8446
+```
+
+The screen **only listens on 127.0.0.1**. Behind a reverse proxy with TLS: `arx console init --host
+console.example.com --behind-tls` (the cookie becomes `Secure`, that name is allowed).
+
+**Getting in.** The screen's own TOTP code (each code works once; 5 wrong codes lock everyone out for 15 minutes
+and Arx alerts if this host has channels), then a device cookie (HttpOnly, SameSite=Strict; on disk only its
+hash; 12 h without use, 7 days at most). Every change needs the session's CSRF token, JSON and an allowed Origin
+and Host (DNS rebinding). The page is static, with a strict Content-Security-Policy and no inline code, and paints
+everything a server sends **as text**: a process name or a file name with HTML in it is shown, never run.
+
+**Acting from the console (off by default).** It is each **server** that decides, not the console:
+
+```bash
+sudo arx console actions on                  # on that server, with your word (off: no word)
+sudo arx console status                      # its consoles and whether they may act
+```
+
+Undo, authorize a pending action and mute alerts need the **6-digit code of that server** (the same one as in
+Telegram; `actions on` creates it if the server has none). The console only relays it with the request; the server
+checks it with its own secret, once (a used code is refused and recorded). A stolen or compromised console cannot
+act without a fresh code from each server. Blocking an IP hardens and needs no code. A request nobody picked up in
+10 minutes expires.
+
+**Editions.** Core: up to 5 servers per console. More: an Arx Business license on the console host. (`arx fleet`,
+section 13, is something else: the managed central console of the Business edition.)
+
 ## 12. The improvement program
 
 Arx can send an anonymous usage report every few days, **only if you say yes**. Nothing is sent by
@@ -1920,6 +1969,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
 | `arx sigma` | `import <file\|folder>`, `list`, `test <rule> <event.json>`, `rm <id>` | imported Sigma rules: they warn, never act (section 11.14) |
 | `arx yara` | `import <file\|folder>`, `list`, `rm <file>` | your YARA rules for `arx scan` (section 11.2) |
+| `arx console` | `init`, `serve`, `pair`, `sessions`, `code --reset`, `actions on\|off`, `status` | the light web console (section 11.15) |
 | `arx shell` | | interactive console |
 
 **Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the

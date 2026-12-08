@@ -1714,6 +1714,56 @@ rechazan al importar. Se entienden mapas, listas, comodines `*` y `?` (sin disti
 solo avisa:** nunca hace que Arx actúe solo, y su nivel se respeta hasta alto (una regla «critical» avisa como alta).
 Sus etiquetas `attack.tNNNN` viajan con el aviso y con el evento exportado.
 
+### 11.15 `arx console`: tus servidores en una pantalla
+
+Una consola web ligera que alojas tú: el estado de cada servidor, sus incidentes con ATT&CK, lo que espera tu
+decisión y lo que Arx contuvo, en una sola pantalla. **Es un testigo con pantalla** (sección 11.9): los servidores
+le mandan su latido firmado y las líneas nuevas de su registro sellado, así que también te avisa si uno se calla o
+le tocan el registro. Ningún servidor escucha para ella: los datos viajan en el latido.
+
+En el host de la consola (una máquina aparte, o la menos expuesta):
+
+```bash
+sudo arx console init                        # servicio en el puerto 8445 (latidos) + la pantalla en 127.0.0.1:8446
+                                             # muestra UNA vez el código de acceso: añádelo a tu autenticador
+sudo arx console pair                        # un código de un solo uso (15 min) y la orden para el servidor
+sudo arx console sessions [--revoke ID | --revoke-all]
+sudo arx console code --reset                # un código de acceso nuevo (cierra todas las sesiones)
+```
+
+En cada servidor: `sudo arx witness add https://consola:8445 --pin <sha256> --code <código>` (se reconoce sola
+como consola). Luego abre la pantalla desde tu ordenador por un túnel SSH:
+
+```bash
+ssh -L 8446:127.0.0.1:8446 host-consola       # y abre http://127.0.0.1:8446
+```
+
+La pantalla **solo escucha en 127.0.0.1**. Detrás de un proxy inverso con TLS: `arx console init --host
+consola.ejemplo.com --behind-tls` (la cookie pasa a ser `Secure` y ese nombre queda permitido).
+
+**Entrar.** El código TOTP propio de la pantalla (cada código vale una vez; 5 códigos malos bloquean el acceso a
+todos durante 15 minutos y Arx avisa si este host tiene canales), y después una cookie de dispositivo (HttpOnly,
+SameSite=Strict; en disco solo su hash; 12 h sin uso, 7 días como mucho). Cada cambio pide el token CSRF de la
+sesión, JSON y un Origin y un Host permitidos (contra DNS rebinding). La página es estática, con una
+Content-Security-Policy estricta y sin código en línea, y pinta todo lo que manda un servidor **como texto**: un
+nombre de proceso o de fichero con HTML se muestra, nunca se ejecuta.
+
+**Actuar desde la consola (apagado por defecto).** Lo decide cada **servidor**, no la consola:
+
+```bash
+sudo arx console actions on                  # en ese servidor, con tu palabra (apagar: sin palabra)
+sudo arx console status                      # sus consolas y si pueden actuar
+```
+
+Deshacer, autorizar un pendiente y silenciar avisos piden el **código de 6 dígitos de ese servidor** (el mismo de
+Telegram; `actions on` lo crea si el servidor no tiene). La consola solo lo transmite con la petición; el servidor
+lo comprueba con su propio secreto, una vez (un código usado se rechaza y queda anotado). Una consola robada o
+comprometida no puede actuar sin un código fresco de cada servidor. Bloquear una IP endurece y no pide código. Una
+petición que nadie recoge en 10 minutos caduca.
+
+**Ediciones.** Core: hasta 5 servidores por consola. Más: una licencia Arx Business en el host de la consola.
+(`arx fleet`, sección 13, es otra cosa: la consola central gestionada de la edición Business.)
+
 ## 12. El programa de mejora
 
 Arx puede enviar un informe de uso anónimo cada pocos días, **solo si dices que sí**. Por defecto no
@@ -1938,6 +1988,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |
 | `arx sigma` | `import <fichero\|carpeta>`, `list`, `test <regla> <evento.json>`, `rm <id>` | reglas Sigma importadas: avisan, nunca actúan (sección 11.14) |
 | `arx yara` | `import <fichero\|carpeta>`, `list`, `rm <fichero>` | tus reglas YARA para `arx scan` (sección 11.2) |
+| `arx console` | `init`, `serve`, `pair`, `sessions`, `code --reset`, `actions on\|off`, `status` | la consola web ligera (sección 11.15) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las
