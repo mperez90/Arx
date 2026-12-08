@@ -513,10 +513,27 @@ _ANALYZERS = {
 
 # auditd: lo que lo deja ciego (una regla «never», borrar o apagar, el registro a otra parte o sin escribir) o lo que
 # ejecuta algo con cada evento (un plugin activo)
-_AUDIT_BLIND = re.compile(r"(?:^|\s)-a\s*(?:never\b|\w+,never\b)|(?:^|\s)-A\s*(?:never\b|\w+,never\b)|^-D\b|"
-                          r"^-e\s*0\b|^active\s*=\s*yes\b|^(?:log_file|write_logs|log_format|max_log_file_action|"
-                          r"disk_full_action|disk_error_action|space_left_action|admin_space_left_action|"
-                          r"overflow_action|q_depth|dispatcher|path)\s*=", re.I)
+# Por su VALOR, no por la clave: auditd instalado después del sellado trae su configuración de serie (log_file, las
+# acciones SUSPEND, un `-D` y un `-b` en sus reglas), que no ciega nada (revisión de la fase 7). Ciegan: una regla
+# «never» o un filtro «exclude» (descarta, p. ej., todos los SYSCALL, con las claves de Arx), `-e 0`, no escribir el
+# registro o llevarlo a otra parte; ejecutan algo: una acción `exec` y un plugin activo que no es del sistema.
+_AUDIT_RULE_BLIND = re.compile(r"(?:^|\s)-[aA]\s*(?:never\b|\w+,never\b|exclude\b|\w+,exclude\b|exclude,\w+)|"
+                               r"^-e\s*0\b", re.I)
+_AUDIT_CONF_BLIND = re.compile(r"^(?:write_logs\s*=\s*no\b|log_format\s*=\s*nolog\b|"
+                               r"log_file\s*=\s*(?!/var/log/audit/)\S|\w+_action\s*=\s*(?:exec|ignore)\b|"
+                               r"dispatcher\s*=)", re.I)
+_AUDIT_SYSTEM_BIN = ("/sbin/", "/usr/sbin/", "/usr/bin/", "/bin/", "/usr/lib/", "/usr/libexec/", "/lib/", "/usr/lib64/")
+
+
+def _audit_blinding(added, after) -> list:
+    out = [i for i in added if _AUDIT_RULE_BLIND.search(str(i)) or _AUDIT_CONF_BLIND.search(str(i))]
+    if any(re.match(r"^active\s*=\s*yes\b", str(i), re.I) for i in added):
+        lines = [str(x) for x in ((after.canon or ()) if after is not None else ())]
+        path = next((m.group(1) for x in lines if (m := re.match(r"^path\s*=\s*(\S+)", x, re.I))), "")
+        if not path.startswith(_AUDIT_SYSTEM_BIN) or ".." in path:
+            out += [i for i in added if re.match(r"^(?:active|path)\s*=", str(i), re.I)]
+    return out
+
 
 # sshd: lo que decide quién entra y cómo (una puerta trasera de una línea)
 _SSHD_CRIT = ("authorizedkeyscommand", "authorizedprincipalscommand", "permitemptypasswords yes")
@@ -748,7 +765,7 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
         return Change("low", tr("line removed from a file that {what}: {items}", what=what, items=_short(removed)),
                       added, removed)
     if group == "audit_conf":
-        blind = [i for i in added if _AUDIT_BLIND.search(str(i))]
+        blind = _audit_blinding(added, after)
         if blind:
             return Change("high", tr("auditd: a change that can blind it or runs a program with every event: {items}",
                                      items=_short(blind)), added, removed)

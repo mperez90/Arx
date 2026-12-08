@@ -273,6 +273,11 @@ def _user_name(uid: int) -> str:
         return ""
 
 
+# Los argumentos que se guardan de cada exec: con tres, `bash -O extglob /tmp/x.sh` perdía el script (revisión de la
+# fase 7). Sigma también ve más de la línea de órdenes.
+ARGV_KEEP = 8
+
+
 def describe(pid: int, root: str = "") -> dict | None:
     """Lo que hace falta para decidir, leído al instante: el proceso puede durar milisegundos. Su usuario (el uid),
     lo primero: un comando de claves breve ya habría terminado al final y saldría sin usuario. Después el cgroup:
@@ -301,7 +306,7 @@ def describe(pid: int, root: str = "") -> dict | None:
         pexe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
     except OSError:
         pexe = ""
-    argv, gone = _read(f"/proc/{pid}/cmdline", 1024).split("\0")[:3], False
+    argv, gone = _read(f"/proc/{pid}/cmdline", 1024).rstrip("\0").split("\0")[:ARGV_KEEP], False
     for _ in range(3):  # una cadena de exec rápida: que exe y argv sean del mismo programa
         try:
             now = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
@@ -310,7 +315,7 @@ def describe(pid: int, root: str = "") -> dict | None:
             break
         if now == exe:
             break
-        exe, argv = now, _read(f"/proc/{pid}/cmdline", 1024).split("\0")[:3]
+        exe, argv = now, _read(f"/proc/{pid}/cmdline", 1024).rstrip("\0").split("\0")[:ARGV_KEEP]
     for _ in range(ARGV_RETRIES):
         # Vivo y con cmdline vacío: se leyó en mitad de un exec (exe ya es el nuevo programa; sus argumentos aún no).
         # Decidir con argv vacío tomaba el envoltorio declarado del comando de claves por una shell desconocida
@@ -323,7 +328,7 @@ def describe(pid: int, root: str = "") -> dict | None:
         except OSError:
             gone = True
             break
-        exe, argv = now, _read(f"/proc/{pid}/cmdline", 1024).split("\0")[:3]
+        exe, argv = now, _read(f"/proc/{pid}/cmdline", 1024).rstrip("\0").split("\0")[:ARGV_KEEP]
     return {"pid": pid, "start": start, "exe": exe, "argv": argv, "user": user, "unit": m.group(1), "ppid": ppid,
             "parent_exe": pexe, **({"gone": True} if gone else {}),
             "parent_title": _read(f"/proc/{ppid}/cmdline", 512).replace("\0", " ").strip(),
@@ -735,20 +740,61 @@ def webshell(ev: dict) -> bool:
 # scriptlets de rpm son `/bin/sh /var/tmp/rpm-tmp.XXXX`).
 _SCRIPT_INTERPRETER_RE = re.compile(r"^(?:sh|dash|bash|zsh|ksh|mksh|ash|python[0-9.]*|perl[0-9.]*|php[0-9.]*|"
                                     r"ruby[0-9.]*|node|nodejs|lua[0-9.]*|tclsh[0-9.]*)$")
-_INLINE = (("sh", "dash", "bash", "zsh", "ksh", "mksh", "ash"), "c"), (("python",), "cm"), (("perl",), "eE"),     (("php",), "r"), (("ruby",), "e"), (("node", "nodejs"), "ep"), (("lua",), "e")
+# Por familia de intérprete: las letras de código en línea (también agrupadas: `bash -ec`, `perl -pe`), las opciones
+# que se llevan el argumento siguiente (`bash -O extglob`, `python3 -W ignore`, `perl -I /tmp`, `ruby -r x`) y la que
+# nombra el script (`php -f /tmp/x.php`).
+_FAMILIES = (
+    (("sh", "dash", "bash", "zsh", "ksh", "mksh", "ash"), "c", {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}, None),
+    (("python",), "cm", {"-W", "-X", "--check-hash-based-pycs"}, None),
+    (("perl",), "eE", {"-I", "-M", "-m", "-x"}, None),
+    (("php",), "r", {"-c", "-d", "-z", "-t"}, "-f"),
+    (("ruby",), "e", {"-I", "-r", "-C", "-E", "-x"}, None),
+    (("node", "nodejs"), "ep", {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
+                                "--conditions", "--input-type"}, None),
+    (("lua",), "e", {"-l"}, None),
+    (("tclsh",), "", set(), None),
+)
 _INLINE_LONG = frozenset({"--command", "--eval", "--print"})
 WRITABLE_ZONES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/", "/run/user/")
+# un script que es una tubería o una sustitución de procesos (`bash <(curl …)`): /dev/fd/63, /proc/self/fd/63
+_FD_SCRIPT_RE = re.compile(r"^/(?:dev/fd|proc/(?:self|\d+)/fd)/\d+$")
 
 
 def _in_writable_zone(path: str) -> bool:
     return path.startswith(WRITABLE_ZONES)
 
 
-def _inline_letters(interp: str) -> str:
-    for names, letters in _INLINE:
-        if any(interp == n or (n in ("python", "perl", "php", "ruby", "lua") and interp.startswith(n)) for n in names):
-            return letters
-    return ""
+def _family(interp: str) -> tuple[str, set, str | None]:
+    """(letras en línea, opciones con argumento, opción que nombra el script) de un intérprete."""
+    for names, letters, takes_arg, script_flag in _FAMILIES:
+        if any(interp == n or (n in ("python", "perl", "php", "ruby", "lua", "tclsh") and interp.startswith(n))
+               for n in names):
+            return letters, takes_arg, script_flag
+    return "", set(), None
+
+
+def _script_argument(interp: str, argv: list) -> tuple[str | None, bool]:
+    """(el script que nombra la línea de órdenes, ¿es código en línea?)."""
+    inline, takes_arg, script_flag = _family(interp)
+    args = [a for a in argv if isinstance(a, str)][1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in _INLINE_LONG or (arg.startswith("-") and not arg.startswith("--") and len(arg) > 1
+                                   and any(c in inline for c in arg[1:])):
+            return None, True   # código en línea (`sh -c`, `bash -ec`, `python3 -m`, `perl -pe`, `php -r`…)
+        if script_flag and arg == script_flag:
+            return (args[i + 1] if i + 1 < len(args) else None), False
+        if arg in takes_arg:   # `--rcfile=/x` lleva el valor dentro: es una opción más
+            i += 2   # la opción y su valor
+            continue
+        if arg == "--":
+            return (args[i + 1] if i + 1 < len(args) else None), False
+        if arg.startswith("-") or arg.startswith("+"):
+            i += 1
+            continue
+        return arg, False
+    return None, False
 
 
 # Lo descargado o decodificado que entra a un intérprete por una tubería (`curl … | bash`, `echo … | base64 -d | sh`):
@@ -758,10 +804,14 @@ _PIPED_SOURCE = r"(?:\b(?:curl|wget|fetch|tftp|ftp)\b|\bbase64\s+(?:-\w*d\w*|--d
 _PIPED_INTO = (r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+)?(?:\S*/)?(?:sh|dash|bash|zsh|ksh|mksh|ash|python[0-9.]*|"
                r"perl[0-9.]*|php[0-9.]*|ruby[0-9.]*|node|nodejs)\b")
 _PIPED_RE = re.compile(_PIPED_SOURCE + r"[^;&]*?" + _PIPED_INTO)
+_SUBST_RE = re.compile(r"(?:^|\s)(?:\S*/)?(?:sh|dash|bash|zsh|ksh|mksh|ash|python[0-9.]*|perl[0-9.]*|php[0-9.]*|ruby[0-9.]*|"
+                       r"node|nodejs)\s+(?:-\S+\s+)*<\(\s*[^)]*" + _PIPED_SOURCE)
 
 
 def _piped(ev: dict) -> str | None:
     title = str(ev.get("parent_title") or "")
+    if _SUBST_RE.search(title):   # `bash <(curl …)`: lo descargado llega por /dev/fd/N
+        return "| " + " ".join(title.split())[:200]
     if not _PIPED_RE.search(title):
         return None
     try:   # si se puede ver, su entrada tiene que ser una tubería (no un `bash` cualquiera de ese mismo padre)
@@ -774,22 +824,16 @@ def _piped(ev: dict) -> str | None:
 
 def writable_script(ev: dict) -> str | None:
     """La ruta del script que este intérprete lee de un sitio escribible; «| <orden>» si lo que lee le llega por una
-    tubería desde una descarga o una decodificación; si no, None."""
+    tubería (o una sustitución de procesos) desde una descarga o una decodificación; si no, None."""
     interp = os.path.basename(str(ev.get("exe") or ""))
     if not _SCRIPT_INTERPRETER_RE.match(interp):
         return None
-    inline = _inline_letters(interp)
-    script = None
-    for arg in [a for a in (ev.get("argv") or []) if isinstance(a, str)][1:]:
-        if arg in _INLINE_LONG or (arg.startswith("-") and not arg.startswith("--") and any(c in inline for c in arg[1:])):
-            return None   # código en línea (`sh -c`, `bash -ec`, `python3 -m`, `perl -pe`, `php -r`…): no hay script
-        if arg.startswith("-"):
-            continue
-        script = arg
-        break
-    if not script:
+    script, inline = _script_argument(interp, ev.get("argv") or [])
+    if inline:
+        return None
+    ppid = ev.get("ppid")
+    if not script or _FD_SCRIPT_RE.match(script):
         piped = _piped(ev)
-        ppid = ev.get("ppid")
         return None if not piped or (ppid and procring.package_manager(ppid)) else piped
     if not script.startswith("/"):
         try:
@@ -805,9 +849,6 @@ def writable_script(ev: dict) -> str | None:
             return None
         if not _in_writable_zone(real):
             return None
-    if os.path.isdir(path):   # el argumento de una opción (`perl -I /tmp/lib …`), no un script
-        return None
-    ppid = ev.get("ppid")
     if ppid and procring.package_manager(ppid):
         return None
     return path

@@ -128,7 +128,7 @@ vm "cp /usr/bin/sleep /var/lib/arxlab-exec/arxlab-dropper; chmod 755 /var/lib/ar
 check "su fichero ya no existe" waitfor 10 vm "! test -e /var/lib/arxlab-exec/arxlab-dropper && pgrep -f arxlab-dropper"
 check "incidente alto: sigue corriendo borrado" waitfor 90 incident "$N" fileless_exec high "arxlab-dropper"
 echo "    a los $(latency "$T0" fileless_exec 'arxlab-dropper') s"
-check "suspendido" waitfor 30 vm "grep -q '^State:.*[Tt] ' /proc/\$(pgrep -f arxlab-dropper | head -1)/status"
+check "suspendido" waitfor 30 vm "grep -q '^State:.*[Tt] ' /proc/\$(pgrep -x arxlab-dropper | head -1)/status"
 
 step "4. un servicio que se engancha con ptrace a otro proceso"
 N=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
@@ -193,7 +193,7 @@ sleep 8
 check "desde una sesión no avisa" vm "! tail -n +$((N + 1)) /var/lib/arx/incidents.jsonl | grep -q arxlab-loop.sh"
 
 step "7. arx undo lo devuelve todo"
-vm "python3 -c \"$(undo_py "arxlab|xmrig|memfd")\" >/dev/null 2>&1"
+vm "python3 -c \"$(undo_py "arxlab|xmrig|memfd|attached to")\" >/dev/null 2>&1"
 check "el minero vuelve a correr" waitfor 30 not_stopped arxlab-xmrig
 check "el programa de memoria vuelve a correr" waitfor 30 not_stopped arxlab-memfd
 check "el que se enganchó vuelve a correr" waitfor 30 not_stopped arxlab-tracer

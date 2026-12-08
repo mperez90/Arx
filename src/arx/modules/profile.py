@@ -107,6 +107,30 @@ _PATH_RE = re.compile(r"^system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # Unidades de un solo uso de `systemd-run` (run-u123, run-r9f…): nada que aprender de ellas, nunca son «lo normal»
 # (systemd 257, Debian 13: run-p<pid>-i<n>.service)
 _TRANSIENT_RE = re.compile(r"^run-(?:[ur][0-9a-f]+|p\d+-i\d+)\.service$")
+# cualquier servicio, también en un slice propio (system-postgresql.slice/postgresql@15-main.service)
+_ANY_SERVICE_PATH_RE = re.compile(r"^(?:[A-Za-z0-9@_.:\\-]+/)*[A-Za-z0-9@_.:\\-]+\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
+
+
+def _package_transaction(pid, unit: str) -> bool:
+    """¿Corre esto dentro de una transacción de paquetes de verdad? Un antepasado vivo que es un gestor de paquetes
+    (por su ejecutable y sus argumentos, nunca por el nombre), o uno en el cgroup de la misma unidad (dnf corre en
+    una unidad de systemd-run en Rocky 9: run-r<hex>.service, y sus scriptlets ya pueden haber terminado)."""
+    from arx.modules import execwatch, procring
+    seen, cur = set(), pid
+    for _ in range(8):
+        if not isinstance(cur, int) or cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        if procring.package_manager(cur):
+            return True
+        st = execwatch._stat(cur)
+        cur = st[0] if st else None
+    try:
+        with open(f"/sys/fs/cgroup/{unit}/cgroup.procs") as f:
+            pids = [int(x) for x in f.read().split()[:64] if x.isdigit()]
+    except OSError:
+        return False
+    return any(procring.package_manager(p) for p in pids)
 MAX_WRITABLE_SCRIPTS = 16
 # sshd (y sus unidades por conexión) tiene su propia regla: antes de autenticar, solo lo que declara su configuración
 _SSHD_UNIT_RE = re.compile(r"(?:^|/)system-sshd\.slice/|(?:^|/)sshd?(?:@[^/]*)?\.service$")
@@ -1564,9 +1588,51 @@ def _hot_subject_now(path: str) -> dict | None:
     except OSError:
         return None
     if _HOT_DISK.get("path") != str(state) or _HOT_DISK.get("stamp") != stamp:
-        subjects = (load().get("subjects") or {})
-        _HOT_DISK.update(path=str(state), stamp=stamp, subjects=subjects)
+        disk = load()
+        _HOT_DISK.update(path=str(state), stamp=stamp, subjects=disk.get("subjects") or {},
+                         scripts=disk.get("writable_scripts") or {})
     return _HOT_DISK["subjects"].get(path)
+
+
+def _script_unit(unit: str) -> str:
+    """La clave de una unidad para lo aceptado de scripts: las instancias de plantilla cuentan como una
+    (postgresql@15-main → postgresql@.service), como sshd@<conexión>."""
+    return _ONE_INSTANCE_RE.sub("@.service", unit)
+
+
+def _accepted_scripts(unit: str, st: dict | None = None) -> set:
+    """Lo que una persona aceptó como normal para esa unidad (`arx accept`). Sin `st`, del disco (con caché por firma:
+    lo llama la vía caliente)."""
+    if st is None:
+        state = _state_path()
+        try:
+            stamp = statsig.sig(os.stat(state))
+        except OSError:
+            return set()
+        if _HOT_DISK.get("path") != str(state) or _HOT_DISK.get("stamp") != stamp:
+            disk = load()
+            _HOT_DISK.update(path=str(state), stamp=stamp, subjects=disk.get("subjects") or {},
+                             scripts=disk.get("writable_scripts") or {})
+        table = _HOT_DISK.get("scripts") or {}
+    else:
+        table = st.get("writable_scripts") or {}
+    return set(table.get(_script_unit(unit)) or ())
+
+
+def accept_writable_script(item: str) -> bool:
+    """«Que este servicio ejecute scripts así (de /tmp, o por una tubería) es normal»: lo decide una persona. Vale
+    también para una unidad sin perfil (una instancia de plantilla), por su plantilla."""
+    path, sep, key = str(item).partition("|")
+    if not (sep and _ANY_SERVICE_PATH_RE.match(path) and re.fullmatch(r"\|?[A-Za-z0-9._+-]{1,40}", key)):
+        return False
+    with config.locked("profiles"):
+        st = load()
+        table = st.setdefault("writable_scripts", {})
+        keys = set(table.get(_script_unit(path)) or ())
+        keys.add(key)
+        table[_script_unit(path)] = sorted(keys)[:MAX_WRITABLE_SCRIPTS]
+        _save(st)
+    return True
 
 
 def _hot_writable_script(ev: dict) -> bool:
@@ -1578,13 +1644,18 @@ def _hot_writable_script(ev: dict) -> bool:
     if _EXEC_FREE.match(name) or _OBSERVE_ONLY.match(name) or _SSHD_UNIT_RE.search(unit):
         return False
     interp = _script_key(ev)
+    if interp in _accepted_scripts(unit):
+        return False
     s = _HOT.get(unit)
     if s is not None:
         current = _hot_subject_now(unit) or s
         return interp not in (s.get("writable_scripts") or []) and \
             interp not in (current.get("writable_scripts") or [])
-    current = _hot_subject_now(unit)
-    return current is None or bool(_TRANSIENT_RE.match(name))   # con perfil y fuera de _HOT: aprende (o abierto)
+    if _TRANSIENT_RE.match(name):
+        return True   # de un solo uso: nada que aprender, nunca lo tendrá
+    # Sin perfil vigilado: si el barrido le hará un perfil (un servicio normal, recién arrancado), aprenderá; lo
+    # decide él. Solo lo que nunca tendrá perfil (una instancia de plantilla) se congela ya, como avisaría el barrido.
+    return _hot_subject_now(unit) is None and not _PATH_RE.match(unit)
 
 
 def hot_verdict(ev: dict) -> str | None:
@@ -1675,11 +1746,17 @@ def _exec_finding(ev: dict, why: str) -> dict:
                        **({"alert_only": True, "alert_reason": tr("the process already exited; its exec identity "
                                                                   "was captured before FAN_ALLOW, so retroactive "
                                                                   "containment is unavailable")} if ev.get("partial") else {})},
-            # con el usuario de claves, lo que se acepta es el script que corrió, nunca su intérprete suelto
-            "set": "unexpected_exec", "item": f"{ev['unit']}|{ev.get('akc_learn') or exe}",
+            # con el usuario de claves, lo que se acepta es el script que corrió, nunca su intérprete suelto; un
+            # script de un sitio escribible se acepta como tal (por intérprete), nunca el intérprete para todo
+            **({"set": "writable_script", "item": f"{ev['unit']}|{_script_key(ev)}",
+                "fp_key": f"writable_script|{_ONE_INSTANCE_RE.sub('@.service', ev['unit'])}|{_script_key(ev)}"}
+               if why == "tmp_script" else {
+                "set": "unexpected_exec", "item": f"{ev['unit']}|{ev.get('akc_learn') or exe}"}),
             # uno por servicio y programa (las instancias por conexión, sshd@…, cuentan como una): los procesos
             # siguientes se contienen bajo el mismo aviso
-            "fp_key": f"unexpected_exec|{_ONE_INSTANCE_RE.sub('@.service', ev['unit'])}|{ev.get('akc_learn') or exe}"}
+            **({} if why == "tmp_script" else {
+                "fp_key": f"unexpected_exec|{_ONE_INSTANCE_RE.sub('@.service', ev['unit'])}|"
+                          f"{ev.get('akc_learn') or exe}"})}
 
 
 def _sha256_file(path: str) -> str:
@@ -1711,9 +1788,11 @@ def _writable_script_known(s: dict | None, ev: dict, now: datetime, cfg: dict) -
         return True
     if _EXEC_FREE.match(name):
         ev["script_alert_only"] = True
+    interp = _script_key(ev)
+    if interp in _accepted_scripts(ev["unit"]):
+        return True
     if s is None or _TRANSIENT_RE.match(name):
         return False
-    interp = _script_key(ev)
     learned = s.setdefault("writable_scripts", [])
     if interp in learned:
         return True
@@ -1732,9 +1811,14 @@ CAPS_PENDING_MAX = 32
 
 
 def _setcap_targets(ev: dict) -> list[str]:
+    """Los ficheros a los que `setcap` pone capacidades, con su directorio real (/bin/ping es /usr/bin/ping con /usr
+    fusionado: así lo guarda la base). Nunca lo de una transacción de paquetes (el postinst de iputils-ping)."""
     if os.path.basename(str(ev.get("exe") or "")) != "setcap":
         return []
-    return [a for a in (ev.get("argv") or [])[1:] if isinstance(a, str) and a.startswith("/")][:2]
+    paths = [a for a in (ev.get("argv") or [])[1:] if isinstance(a, str) and a.startswith("/")][:2]
+    if not paths or _package_transaction(ev.get("ppid"), ev.get("unit") or ""):
+        return []
+    return [os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p)) for p in paths]
 
 
 def _caps_findings(now_mono: float | None = None) -> list[dict]:
@@ -2009,8 +2093,9 @@ def _read_events(subjects: dict, now: datetime, cfg: dict) -> list[dict]:
         name = ev["unit"].rsplit("/", 1)[-1]
         if _TRANSIENT_RE.match(name):
             # W12 (Atomic Red Team, T1003.008): una unidad de un solo uso de systemd-run no tiene nada aprendido ni lo
-            # tendrá; leer shadow o unas llaves desde ahí es lo que hace quien ya tiene root y quiere llevárselas
-            if (ev["unit"], ev["file"]) not in said:
+            # tendrá; leer shadow o unas llaves desde ahí es lo que hace quien ya tiene root y quiere llevárselas.
+            # Salvo un gestor de paquetes (dnf en Rocky 9 corre así: sus scriptlets crean cuentas y abren shadow)
+            if (ev["unit"], ev["file"]) not in said and not _package_transaction(ev.get("pid"), ev["unit"]):
                 said.add((ev["unit"], ev["file"]))
                 findings.append({
                     "sev": "high", "kind": "sensitive_read", "set": "read_profile", "item": f"{ev['unit']}|{ev['file']}",

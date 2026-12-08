@@ -32,6 +32,7 @@ host destino. Fuera de eso se decide y se registra el plan, nunca se finge hecho
 from __future__ import annotations
 
 import atexit
+import errno
 import glob
 import hashlib
 import ipaddress
@@ -223,16 +224,24 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
     return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=1, m=DEFAULT_TTL_MIN), revert
 
 
-def _keep_script(path: str) -> str:
-    """Copia de evidencia (sin moverlo: lo ve quien investiga) del script que leyó un intérprete. Solo un fichero
-    regular, sin seguir enlaces: la ruta la eligió el atacante."""
+def _keep_script(path: str, pid=None) -> str:
+    """Copia de evidencia (sin moverlo: lo ve quien investiga) del script que leyó un intérprete. La ruta la eligió el
+    atacante: se abre UNA vez, sin seguir un enlace en el último tramo, vista desde la raíz de ese proceso (su espacio
+    de montajes, si vive), y se copia de ese mismo descriptor: cambiarla por un enlace a /etc/shadow entre la
+    comprobación y la copia no sirve (revisión de la fase 7)."""
+    where = f"/proc/{pid}/root{path}" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") \
+        else path
     try:
-        st = os.lstat(path)
-    except OSError:
-        return tr("the script is already gone: no copy")
-    if not stat.S_ISREG(st.st_mode):
-        return tr("not a regular file: no copy")
-    q = quarantine_file(path, remove=False)
+        fd = os.open(where, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        return tr("the script is already gone: no copy") if e.errno == errno.ENOENT else tr("not a regular file: no copy")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return tr("not a regular file: no copy")
+        q = quarantine_file(path, source=f"/proc/self/fd/{fd}" if os.path.isdir("/proc/self/fd") else where,
+                            remove=False)
+    finally:
+        os.close(fd)
     return tr("copy of the script kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
 
 
@@ -2382,6 +2391,7 @@ def accept(fp: str, scope: str | None = None) -> str | None:
                 else profile.accept_domain(e["item"]) if e["set"] == "dns_profile"
                 else profile.accept_library(e["item"]) if e["set"] == "library_profile"
                 else profile.accept_read(e["item"]) if e["set"] == "read_profile"
+                else profile.accept_writable_script(e["item"]) if e["set"] == "writable_script"
                 else trust.accept(e["item"]) if e["set"] == "untrusted_update"
                 else baseline.accept(e["set"], e["item"]))
     if not accepted:
@@ -3925,7 +3935,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
     if kind == "unexpected_exec":
         status, revert = _contain_process(target, finding)
         if target.get("script") and not str(target["script"]).startswith("|"):   # W12: el script es la prueba
-            status += " · " + _keep_script(str(target["script"]))
+            status += " · " + _keep_script(str(target["script"]), target.get("pid"))
         return status, revert
     if kind == "ransomware":   # W6: congelado y sin red; el vigía ya lo congeló si podía (target.stopped)
         return _contain_process(target, {**finding, "harm": True})

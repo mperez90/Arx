@@ -5321,7 +5321,7 @@ class ExecWatchTests(unittest.TestCase):
                 mock.patch.object(self.x, "_stat", return_value=(900, 777)), \
                 mock.patch.object(self.x.time, "sleep") as slept:
             got = self.x.describe(7100)
-        self.assertEqual(got["argv"], ["/bin/sh", "-e", "/usr/local/bin/akc"])
+        self.assertEqual(got["argv"][:3], ["/bin/sh", "-e", "/usr/local/bin/akc"])
         self.assertFalse(got.get("gone"))
         self.assertEqual(slept.call_count, 1)
 
