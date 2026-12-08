@@ -1,0 +1,141 @@
+"""Arx · attack — de cada hallazgo a su técnica de MITRE ATT&CK (Enterprise, Linux).
+
+Lo usa la exportación (W11: el campo `mitre` de `arx.event/1`, CEF `cs3`) y la tabla de cobertura (W12), que lo
+comprueba con Atomic Red Team. Solo se asigna una técnica cuando el hallazgo la demuestra por sí mismo: «puerto nuevo a
+la escucha» o «ejecutable nuevo» no dicen qué técnica es y se quedan sin ella. Mejor sin etiqueta que con una falsa: un
+SIEM correlaciona por este campo.
+"""
+from __future__ import annotations
+
+ATTACK_VERSION = "16"
+
+NAMES = {
+    "T1003.008": "OS Credential Dumping: /etc/passwd and /etc/shadow",
+    "T1005": "Data from Local System",
+    "T1014": "Rootkit",
+    "T1037": "Boot or Logon Initialization Scripts",
+    "T1037.004": "Boot or Logon Initialization Scripts: RC Scripts",
+    "T1053.002": "Scheduled Task/Job: At",
+    "T1053.003": "Scheduled Task/Job: Cron",
+    "T1055.008": "Process Injection: Ptrace System Calls",
+    "T1059": "Command and Scripting Interpreter",
+    "T1059.004": "Command and Scripting Interpreter: Unix Shell",
+    "T1070.002": "Indicator Removal: Clear Linux or Mac System Logs",
+    "T1071": "Application Layer Protocol",
+    "T1078": "Valid Accounts",
+    "T1098.004": "Account Manipulation: SSH Authorized Keys",
+    "T1105": "Ingress Tool Transfer",
+    "T1110": "Brute Force",
+    "T1136.001": "Create Account: Local Account",
+    "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
+    "T1496": "Resource Hijacking",
+    "T1505.003": "Server Software Component: Web Shell",
+    "T1543.002": "Create or Modify System Process: Systemd Service",
+    "T1546": "Event Triggered Execution",
+    "T1546.004": "Event Triggered Execution: Unix Shell Configuration Modification",
+    "T1546.017": "Event Triggered Execution: Udev Rules",
+    "T1547.006": "Boot or Logon Autostart Execution: Kernel Modules and Extensions",
+    "T1548": "Abuse Elevation Control Mechanism",
+    "T1548.001": "Abuse Elevation Control Mechanism: Setuid and Setgid",
+    "T1548.003": "Abuse Elevation Control Mechanism: Sudo and Sudo Caching",
+    "T1552": "Unsecured Credentials",
+    "T1556": "Modify Authentication Process",
+    "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
+    "T1562.001": "Impair Defenses: Disable or Modify Tools",
+    "T1562.004": "Impair Defenses: Disable or Modify System Firewall",
+    "T1562.012": "Impair Defenses: Disable or Modify Linux Audit System",
+    "T1565.001": "Data Manipulation: Stored Data Manipulation",
+    "T1574.006": "Hijack Execution Flow: Dynamic Linker Hijacking",
+    "T1595": "Active Scanning",
+    "T1609": "Container Administration Command",
+    "T1610": "Deploy Container",
+    "T1620": "Reflective Code Loading",
+}
+
+# Por tipo de hallazgo (finding_kind, o el kind del registro si no es un incidente).
+BY_KIND: dict[str, tuple[str, ...]] = {
+    "auth_bruteforce": ("T1110",),
+    "local_auth_failure": ("T1110",),
+    "login_known": ("T1078",),
+    "login_users": ("T1078",),
+    "port_scan": ("T1595",),
+    "reverse_shell": ("T1059.004",),
+    "webshell_file": ("T1505.003",),
+    "script": ("T1505.003",),
+    "fileless_exec": ("T1620",),
+    "ptrace_attach": ("T1055.008",),
+    "injected_library": ("T1574.006",),
+    "cryptominer": ("T1496",),
+    "kernel_module_new": ("T1547.006",),
+    "kernel_module_hidden": ("T1014", "T1547.006"),
+    "suid_new": ("T1548.001",),
+    "sgid_new": ("T1548.001",),
+    "file_caps_new": ("T1548",),
+    "uid0_account": ("T1136.001",),
+    "mac_weakened": ("T1562.001",),
+    "firewall_reset": ("T1562.004",),
+    "audit_blind": ("T1562.012",),
+    "self_tamper": ("T1562.001",),
+    "self_stopped": ("T1562.001",),
+    "log_tamper": ("T1070.002",),
+    "canary": ("T1005",),
+    "sensitive_read": ("T1552",),
+    "sensitive_denied": ("T1552",),
+    "intel_ip": ("T1071",),
+    "container": ("T1610",),
+    "container_exec": ("T1609",),
+    "container_drift": ("T1105",),
+    "untrusted_update": ("T1195.002",),
+    "services": ("T1543.002",),
+}
+
+# Los cambios de integridad, por el grupo del fichero (integrity.groups).
+BY_GROUP: dict[str, tuple[str, ...]] = {
+    "authorized_keys_root": ("T1098.004",),
+    "authorized_keys_users": ("T1098.004",),
+    "sudoers": ("T1548.003",),
+    "sudoers_d": ("T1548.003",),
+    "passwd": ("T1136.001",),
+    "ld_preload": ("T1574.006",),
+    "ld_conf": ("T1574.006",),
+    "cron": ("T1053.003",),
+    "cron_spool": ("T1053.003",),
+    "anacron": ("T1053.003",),
+    "at_jobs": ("T1053.002",),
+    "systemd": ("T1543.002",),
+    "systemd_user": ("T1543.002",),
+    "apt_sources": ("T1195.002",),
+    "apt_keys": ("T1195.002",),
+    "rpm_repos": ("T1195.002",),
+    "rpm_keys": ("T1195.002",),
+    "apt_conf": ("T1546",),
+    "dnf_conf": ("T1546",),
+    "dnf_plugins": ("T1546",),
+    "rc_local": ("T1037.004",),
+    "rc_local_rhel": ("T1037.004",),
+    "shell_init": ("T1546.004",),
+    "shell_init_rhel": ("T1546.004",),
+    "user_shell_init": ("T1546.004",),
+    "ssh_ca": ("T1556",),
+    "sshd_config": ("T1556",),
+    "nss": ("T1556",),
+    "pam": ("T1556.003",),
+    "pam_modules": ("T1556.003",),
+    "udev": ("T1546.017",),
+    "kmod_conf": ("T1547.006",),
+    "motd": ("T1037",),
+    "initramfs": ("T1037",),
+    "hosts": ("T1565.001",),
+}
+
+
+def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
+    """Las técnicas que el hallazgo demuestra (puede no haber ninguna)."""
+    if kind == "integrity":
+        group = (target or {}).get("file") if isinstance(target, dict) else None
+        return list(BY_GROUP.get(group or "", ()))
+    return list(BY_KIND.get(kind or "", ()))
+
+
+def techniques(kind: str | None, target: dict | None = None) -> list[dict]:
+    return [{"id": t, "name": NAMES.get(t, "")} for t in technique_ids(kind, target)]

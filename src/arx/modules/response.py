@@ -597,6 +597,18 @@ def _reverted_by_you(finding: dict) -> dict | None:
         return None
 
 
+def _learned_exception(finding: dict) -> dict | None:
+    """E6: ¿dijiste tú que este mismo comportamiento es normal (misma huella, gravedad no mayor, sin caducar)?"""
+    from arx.ai import decisions
+    from arx.ai import fingerprint as bfp
+    if finding.get("kind") in decisions.NEVER_LEARN:
+        return None
+    try:
+        return decisions.learned(bfp.of(finding), finding.get("sev"))
+    except Exception:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+        return None
+
+
 def _bfp(finding: dict) -> str | None:
     from arx.ai import fingerprint as bfp
     try:
@@ -1758,6 +1770,28 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True)
     if revert:
         _note_action(finding=f)
     return status
+
+
+def block_source(ip: str, by: str, detail: str | None = None, cfg: dict | None = None) -> tuple[bool, str]:
+    """E7: «bloquear el origen», decidido por una persona (botón o terminal). Endurecer: sin código, pero con las
+    mismas salvaguardas que lo automático (tu IP de gestión, las del host, la lista que nunca se bloquea) y con
+    caducidad. No gasta el freno de lo automático: no lo decidió Arx."""
+    try:
+        addr = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return False, tr("{ip} is not an IP address", ip=ip)
+    f = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": str(addr)}, "by_operator": by,
+         "fp_key": f"operator_block|{addr}", "detail": detail or tr("origin blocked by you: {ip}", ip=str(addr))}
+    cfg = cfg if cfg is not None else config.load_config()
+    reason = protected_reason(f, cfg)
+    if reason:
+        return False, tr("{ip} is not blocked: {reason}", ip=str(addr), reason=reason)
+    if not _is_linux_root():
+        return False, tr("only the service (root on Linux) can block")
+    status, revert = _execute_tier1(f, cfg)
+    record({"kind": "operator_block", "sev": "info", "detail": f["detail"], "target": {"ip": str(addr)}, "by": by,
+            "result": status})
+    return bool(revert), status
 
 
 def _identity_summary(rep: dict) -> str:
@@ -4059,6 +4093,13 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 more, revert = _contain_process(finding.get("target") or {}, finding)
                 if revert:
                     status += f" · {more}"
+        elif tier in (1, 2) and (exc := _learned_exception(finding)):
+            # E6: lo confirmaste tú como normal. Queda en el registro, sin acción ni aviso, hasta que caduque
+            outcome["tier"] = 0
+            outcome["learned"] = exc.get("expires")
+            status = tr("matches what you confirmed as normal on {at} (until {until}): logged, no action. To undo it:  "
+                        "arx ai learned --forget {bfp}", at=str(exc.get("at"))[:10], until=str(exc.get("expires"))[:10],
+                        bfp=finding.get("bfp"))
         elif tier == 1 and (rev := _reverted_by_you(finding)):
             # E5: lo deshiciste tú. El mismo comportamiento no se vuelve a contener solo: se vigila y se avisa
             outcome["tier"] = 0

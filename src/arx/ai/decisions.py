@@ -35,6 +35,7 @@ def _iso(dt: datetime) -> str:
 def _load() -> dict:
     data = config.read_json(_path(), {}) or {}
     data.setdefault("reverted", {})
+    data.setdefault("learned", {})
     return data
 
 
@@ -100,5 +101,100 @@ def listed(now: datetime | None = None) -> list[dict]:
     out = []
     for bfp, e in sorted(_load()["reverted"].items(), key=lambda kv: kv[1].get("at", ""), reverse=True):
         if reverted(bfp, now):
+            out.append({"bfp": bfp, **e})
+    return out
+
+
+# ── E6 · excepciones aprendidas ──────────────────────────────────────────────
+# «Esto es normal», dicho por ti y solo por ti (botón con código, o `arx ai learned add` con la palabra). Una excepción
+# es estrecha: la huella de comportamiento entera, nunca un comodín; caduca a los LEARNED_TTL_DAYS; se lista y se borra.
+# Regla asimétrica: para AFLOJAR hace falta algo que el atacante no pueda escribir. Una huella cuyo único ancla es un
+# nombre, una ruta o una unidad (todo eso lo elige quien ejecuta) no se aprende; endurecer no pide nada.
+LEARNED_TTL_DAYS = 90
+# Lo que es malicioso por naturaleza nunca se aprende como normal: se acepta caso a caso o se arregla.
+NEVER_LEARN = frozenset({
+    "reverse_shell", "fileless_exec", "ptrace_attach", "injected_library", "log_tamper", "self_tamper",
+    "self_stopped", "kernel_module_hidden", "cryptominer", "webshell_file", "canary", "uid0_account",
+    "mac_weakened", "firewall_reset", "audit_blind", "sensitive_read",
+})
+# Anclas que el atacante no fabrica: el contenido (hash) de lo que corre o se toca, la imagen, la llave, el origen o
+# el destino de red.
+ANCHORS = ("exe_sha256", "path_sha256", "image", "key", "origin", "dest", "module")
+WRITABLE = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/lock/", "/home/", "/root/")
+
+
+def learnable(parts: dict) -> str | None:
+    """None si esa huella se puede aprender como normal; si no, por qué no."""
+    from arx.i18n import tr
+    kind = parts.get("kind")
+    if kind in NEVER_LEARN:
+        return tr("a {kind} is never normal: accept it case by case, or fix it", kind=kind)
+    if not any(parts.get(a) for a in ANCHORS):
+        return tr("nothing in it identifies the behavior beyond names and paths an attacker can choose: it cannot be "
+                  "made a narrow exception")
+    exe = parts.get("exe")
+    if isinstance(exe, str) and exe.startswith(WRITABLE):
+        return tr("it runs from a place others can write ({exe}): not an exception", exe=exe)
+    return None
+
+
+def learn(bfp: str | None, parts: dict, by: str, detail: str | None = None, sev: str | None = None,
+          now: datetime | None = None) -> tuple[bool, str | None]:
+    """Anota la excepción. (False, motivo) si la huella no se puede aprender."""
+    if not isinstance(bfp, str) or not bfp:
+        return False, "no fingerprint"
+    why = learnable(parts or {})
+    if why:
+        return False, why
+    now = now or _now()
+    with _lock:
+        data = _load()
+        data["learned"][bfp] = {"at": _iso(now), "expires": _iso(now + timedelta(days=LEARNED_TTL_DAYS)),
+                                "by": str(by)[:40], "detail": str(detail or "")[:300], "kind": parts.get("kind"),
+                                "sev": sev, "anchors": sorted(a for a in ANCHORS if parts.get(a))}
+        if len(data["learned"]) > MAX_ENTRIES:
+            for old in sorted(data["learned"], key=lambda k: data["learned"][k].get("at", ""))[
+                    :len(data["learned"]) - MAX_ENTRIES]:
+                data["learned"].pop(old, None)
+        config.write_json(_path(), data)
+    return True, None
+
+
+def learned(bfp: str | None, sev: str | None = None, now: datetime | None = None) -> dict | None:
+    """La excepción vigente de esa huella, si la gravedad de ahora no es mayor que la de entonces."""
+    if not isinstance(bfp, str) or not bfp:
+        return None
+    e = _load()["learned"].get(bfp)
+    if not e:
+        return None
+    try:
+        if (now or _now()) >= datetime.fromisoformat(e["expires"]):
+            return None
+    except (KeyError, ValueError):
+        return None
+    from arx import notify
+    rank = notify.SEV_RANK
+    if sev and e.get("sev") and rank.get(sev, 9) < rank.get(e["sev"], 9):
+        return None   # más grave que cuando dijiste que era normal: caso nuevo
+    return e
+
+
+def unlearn(bfp: str) -> bool:
+    with _lock:
+        data = _load()
+        if data["learned"].pop(bfp, None) is None:
+            return False
+        config.write_json(_path(), data)
+    return True
+
+
+def learned_list(now: datetime | None = None) -> list[dict]:
+    out = []
+    for bfp, e in sorted(_load()["learned"].items(), key=lambda kv: kv[1].get("at", ""), reverse=True):
+        try:
+            alive = (now or _now()) < datetime.fromisoformat(e["expires"])
+        except (KeyError, ValueError):
+            alive = False
+        if alive:
             out.append({"bfp": bfp, **e})
     return out

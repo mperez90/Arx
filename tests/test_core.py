@@ -540,7 +540,7 @@ class AlertWindowTests(unittest.TestCase):
         slow = guard.SlowLayer({}, {"meta": {}, "sets": {}})
         slow.last_llm = time.monotonic()
         with mock.patch.object(guard.notify, "channels", lambda c=None: ["webhook"]), \
-             mock.patch.object(guard.notify, "send", lambda text, c=None: sent.append(text)):
+             mock.patch.object(guard.notify, "send", lambda text, c=None, **k: sent.append(text)):
             slow.feed([f], [{"new": True, "tier": 2, "status": "x"}])
         self.assertIn("cambió cron", sent[0])
 
@@ -556,7 +556,7 @@ class SlowLayerTests(unittest.TestCase):
         for obj, name, value in [
             (guard, "_assess_with_engine", lambda new, base, cfg: (self.asked.append(len(new)), "análisis")[1]),
             (guard.notify, "channels", lambda cfg=None: ["telegram"]),
-            (guard.notify, "send", lambda text, cfg=None: self.sent.append(text)),
+            (guard.notify, "send", lambda text, cfg=None, **k: self.sent.append(text)),
         ]:
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -3034,7 +3034,7 @@ class VerdictTests(unittest.TestCase):
              mock.patch.object(self.g, "_verdicts_with_engine", lambda *a: verdicts), \
              mock.patch.object(self.g.notify, "channels", lambda cfg=None: ["webhook"]), \
              mock.patch.object(self.g.notify, "worth_alerting", lambda *a: False), \
-             mock.patch.object(self.g.notify, "send", lambda text, cfg=None: sent.append(text)):
+             mock.patch.object(self.g.notify, "send", lambda text, cfg=None, **k: sent.append(text)):
             slow = self.g.SlowLayer({"notify": {"min_sev": "crit"}}, base, enforce=True)
             out = slow.feed([pair[0]], [pair[1]])
         self.assertEqual(out, "Intruso probable.")
@@ -3479,7 +3479,7 @@ class GuardResilienceTests(unittest.TestCase):
         sent = []
         cfg = {}
         with mock.patch.object(self.g.notify, "channels", lambda c=None: ["webhook"]), \
-             mock.patch.object(self.g.notify, "send", lambda text, c=None: sent.append(text)):
+             mock.patch.object(self.g.notify, "send", lambda text, c=None, **k: sent.append(text)):
             self.assertFalse(self.g._daily_report(cfg, now=1000))
             self.assertFalse(self.g._daily_report(cfg, now=1000 + 3600))
             self.assertTrue(self.g._daily_report(cfg, now=1000 + 86400))

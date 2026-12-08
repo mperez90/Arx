@@ -447,6 +447,24 @@ SELF_CHECK_EVERY_S = 300
 _self_checked = [-SELF_CHECK_EVERY_S]
 
 
+MAX_OFFERS = 9
+
+
+def _offers(groups: list[dict]) -> list[dict]:
+    """E7: las acciones de lo que se avisa (botones en Telegram), lo más grave primero y sin pasarse."""
+    from arx.modules import actions
+    out: list[dict] = []
+    try:
+        for g in sorted(groups, key=lambda g: explain._SEV_ORDER.get(g.get("sev"), 9)):
+            for f, o in g.get("members") or []:
+                out += actions.offers(f, o)
+                if len(out) >= MAX_OFFERS:
+                    return out[:MAX_OFFERS]
+    except Exception:  # noqa: BLE001 - sin botones el aviso sale igual
+        return out[:MAX_OFFERS]
+    return out
+
+
 def _quietly(fn, default):
     """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia."""
     try:
@@ -1608,8 +1626,10 @@ class SlowLayer:
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
         # un acceso con la clave de siempre (M4) no pide ni modelo ni aviso: está en el registro y en el resumen
         # y lo que sube de gravedad o cierra su ventana de cambios (rc4): es el mismo incidente, pero hay algo que decir
+        # y lo que tú confirmaste como normal (E6) queda solo en el registro
         self.queue += [(f, o) for f, o in zip(findings, outcomes)
-                       if (o.get("new") or o.get("renotify")) and f.get("kind") != "login_known"]
+                       if (o.get("new") or o.get("renotify")) and f.get("kind") != "login_known"
+                       and not o.get("learned")]
         self._flush_deferred()  # cada barrido, aunque no haya lote nuevo (M7)
         assessment, fresh, errors = None, [], []
         while True:  # lo que el hilo del modelo terminó desde el barrido anterior, cada lote una vez y en su orden
@@ -1729,7 +1749,7 @@ class SlowLayer:
                 parts.append(tr("+{n} in «{title}» (already alerted)", n=len(g["members"]),
                                 title=san(str(g.get("title", "")))))
             if parts:
-                notify.send("\n\n".join(parts), self.cfg)
+                notify.send("\n\n".join(parts), self.cfg, actions=_offers(fresh))
             for g in groups:
                 if len(g["members"]) > 1:  # registro del grupo (también el tardío: se le añaden los fp)
                     rec = {"kind": "incident_group", "sev": g.get("sev"), "detail": g.get("title"),
@@ -1826,6 +1846,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  external witness: {v}", v=tr("{n} witness(es), a signed beat every {s} s",
                                                   n=len(ws["targets"]), s=ws["interval_s"]) if ws["targets"]
                  else tr("none (arx witness add): if someone stops Arx, only its own alert reports it")))
+    if not once and response._is_linux_root():  # W11: los incidentes hacia fuera (SIEM, chats, correo, métricas)
+        from arx import export
+        n_sinks = _quietly(lambda: len(export.start(cfg).workers), 0)
+        print(tr("  export: {v}", v=tr("{n} destination(s), from the sealed log", n=n_sinks) if n_sinks
+                 else tr("none (arx export add: SIEM, Slack/Discord/Teams, email, Prometheus)")))
     started_with = enforce
     config.write_json(_mode_seen_path(), {"enforce": enforce})
     reported: set = set()  # dedup de eventos ya enviados a la consola en esta sesión

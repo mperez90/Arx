@@ -832,6 +832,7 @@ sudo arx ai history                  # lo que juzgó, lo que propuso, lo que dec
 sudo arx ai label <id> tp|fp|unsure  # tu etiqueta: con ellas se mide la precisión
 sudo arx ai decisions                # lo que revertiste y Arx recuerda (--forget para que vuelva a actuar)
 sudo arx ai spend                    # consultas, tokens y coste de los últimos 7 días
+sudo arx ai learned                  # lo que confirmaste como normal (add <fp> pide tu palabra; --forget)
 ```
 
 Con un modelo configurado, el operador investiga cada incidente nuevo con comprobaciones de solo lectura (árbol de
@@ -846,6 +847,14 @@ alto y crítico). Lo irreversible, solo en crítico con certeza ≥ 85. Por defe
 **en modo sombra**: decide y anota lo que habría hecho mientras Arx actúa como siempre. Pasados unos días, `arx ai`
 enseña su historial y su precisión y te ofrece salir de la sombra; nunca sale solo. Si deshaces algo, Arx recuerda
 ese comportamiento y no vuelve a actuar sobre él por su cuenta.
+
+**Aprendido como normal.** Cuando confirmas que algo es normal (el botón «Es normal», o
+`arx ai learned add <fp>` con tu palabra), Arx aprende exactamente ese comportamiento: el mismo contenido del
+ejecutable (hash), la misma imagen, llave, origen o destino, durante 90 días. Desde entonces solo se registra: sin
+acción y sin aviso. Algo más grave que cuando lo confirmaste es un caso nuevo. Lo que un atacante puede elegir (un
+nombre, una ruta, una unidad) nunca basta para aprender una excepción, nada que corra desde un sitio que otros pueden
+escribir se aprende, y lo que es malicioso por naturaleza (una reverse shell, una ejecución sin fichero, un registro
+manipulado…) no se aprende nunca. `arx ai learned` las lista; `--forget` quita una.
 
 Gasto: los tokens se cuentan como los cobra cada proveedor. Pon precios en `ai.prices` para ver dinero, y un tope
 blando diario en `ai.soft_budget_usd` o `ai.soft_budget_tokens`: por encima, lo bajo y lo medio no va al modelo; lo
@@ -1068,6 +1077,19 @@ Un programa empezó a escuchar en el puerto 4444, que nada usaba en este servido
 - **Análisis**, solo con modelo, explica el hallazgo en lenguaje claro. El modelo nunca actúa.
 
 Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes.
+
+**Botones.** Con el control desde el chat activado (paso 4), una alerta lleva botones para lo que puedes decidir:
+
+- **↩ Deshacer** lo que Arx hizo solo (bloqueo, confinamiento, cuenta, cuarentena) · **✓ Es normal**: a la base, o
+  una excepción estrecha durante 90 días (sección 7.9). Los dos **aflojan**, así que Arx pide tu código de 6
+  dígitos (tienes 2 minutos para mandarlo).
+- **▶ Autorizar** la acción pendiente de nivel 2 (con código solo si no se puede deshacer) · **⛔ Bloquear el origen**
+  (con caducidad, nunca tu IP de gestión) · **👍 Bien hecho** (actuar fue lo correcto: cuenta para la precisión del
+  operador IA). Estos **endurecen**: se ejecutan al momento.
+
+Cada botón vale una vez, solo desde tu chat, y caduca a los 15 minutos; usado uno, los botones de esa alerta
+desaparecen. Todo lo que hace un botón queda registrado con quién lo decidió, y es lo mismo que su comando en la
+terminal (`arx undo`, `arx accept`, `arx authorize`, `arx ai learned`).
 
 ### 9.7 Los comandos, uno a uno
 
@@ -1527,6 +1549,82 @@ cargada con `LD_PRELOAD` tampoco (de eso se ocupan los otros sensores). Un direc
 marca al aparecer: un exec en el mismo milisegundo puede adelantarse (lo siguen viendo la vigilancia de exec y el
 barrido).
 
+### 11.12 `arx export`: tu SIEM, tu chat, tu correo, tus métricas
+
+```bash
+sudo arx export add syslog siem --host 10.0.0.5 --transport tls --format cef   # un SIEM (CEF o JSON por syslog)
+sudo arx export add json fichero                  # JSON Lines en /var/log/arx/events.json (Wazuh, Filebeat, Vector…)
+sudo arx export add slack equipo --min-sev high   # pide la URL del webhook (no se muestra ni va a config.json)
+sudo arx export add discord ops                   # o teams (un webhook de Workflows)
+sudo arx export add webhook n8n --hmac            # tu propio receptor, firmado; la clave se enseña una vez
+sudo arx export add smtp correo --host smtp.example.com --from arx@example.com --to ops@example.com --user arx@example.com
+sudo arx export add prometheus prom               # un fichero textfile para node_exporter: ningún puerto abierto
+sudo arx export list                              # cada destino: estado, eventos enviados, cuánto va por detrás, último error
+sudo arx export test <nombre>                     # un evento de prueba ahora, con el resultado
+sudo arx export rm <nombre>                       # dejar de enviar allí (palabra: es aflojar)
+```
+
+Cada línea del registro sellado de incidentes sale como un evento estable, `arx.event/1`: `id` (cadena:línea), `at`,
+`host`, `kind`, `sev` y `severity` (0-10), `detail`, `why`, `target` (quién y dónde: usuario, IP, puerto, ruta,
+ejecutable, unidad, contenedor; nunca contenidos), `action` (nivel, qué hizo Arx, el id del pendiente), `fp` (para
+`arx explain`) y `mitre` (las técnicas de ATT&CK que el hallazgo demuestra; ninguna si no demuestra ninguna). Se añaden
+campos sin cambiar la versión; quitar o cambiar uno la sube.
+
+Cómo viaja:
+- **El registro es la cola.** Cada destino lleva su propio cursor en el registro: uno caído lo recibe todo cuando
+  vuelve, también tras reiniciar Arx; uno lento nunca retrasa a los demás ni a la defensa. Un destino nuevo empieza por
+  el final (`--backfill` manda también el historial). La entrega es «al menos una vez»: deduplica por `id` (también en
+  la cabecera `X-Arx-Event`).
+- **Reintentos:** 2 s, 5 s, 15 s… hasta 5 min, o lo que pida el destino (`Retry-After`). Un evento que el destino
+  rechaza para siempre (un HTTP 4xx) se cuenta como rechazado (`arx export list`, `arx doctor`) y el resto sigue.
+- **Gravedad y tipos:** `--min-sev` (por defecto: todo a ficheros y syslog; de media para arriba a webhooks; de alta
+  para arriba a chats y correo), `--kinds` y `--exclude-kinds`.
+- **Los chats** reciben un mensaje por tanda, con hasta 10 eventos y «+N más», como mucho uno cada 2 s: una ráfaga
+  nunca inunda el canal. **El correo** espera hasta 5 minutos para juntar lo alto en un solo mensaje (`--digest`); lo
+  crítico sale al momento.
+
+Seguridad:
+- Las URL de webhook, la contraseña SMTP y la clave de firma viven en `secrets.json` (`export_<nombre>_url`, …), nunca
+  en `config.json`, y se tapan en todo lo que Arx escribe o envía.
+- HTTPS y TLS verifican el certificado (las CA del sistema o `--ca`) y, con `--pin`, también su sha256. Las
+  redirecciones de un webhook no se siguen. `http://` en claro y SMTP sin cifrar, solo hacia este mismo host (un relé
+  local). Syslog por TLS admite certificado de cliente (`--cert`, `--key`).
+- El texto que escribe un atacante (rutas, títulos de proceso, nombres de usuario) se escapa para cada formato:
+  cabeceras de CEF y syslog, `<!channel>` y enlaces de Slack, Markdown de Discord y Teams (y en Discord ninguna
+  mención se resuelve nunca), cabeceras de correo.
+- Los webhooks firmados llevan `X-Arx-Signature: t=<unix>,v1=<hex>`: HMAC-SHA256 de `<t>.<cuerpo>` con tu clave.
+  Compruébalo en el receptor y rechaza lo que tenga más de 5 minutos:
+
+```python
+import hashlib, hmac, time
+def valido(clave: bytes, cuerpo: bytes, cabecera: str) -> bool:
+    partes = dict(p.split("=", 1) for p in cabecera.split(","))
+    if abs(time.time() - int(partes["t"])) > 300:
+        return False
+    esperado = hmac.new(clave, partes["t"].encode() + b"." + cuerpo, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(esperado, partes["v1"])
+```
+
+Los formatos, en detalle:
+- **syslog**: RFC 5424 (`--rfc 3164` para receptores viejos), facility `auth` por defecto (`--facility`),
+  `APP-NAME arx`, `MSGID` = el tipo, y el mensaje es el evento en JSON (o CEF con `--format cef`). UDP (2 KiB por
+  datagrama: lo que no cabe se recorta dejando un JSON válido), TCP o TLS (puerto 6514) con «octet counting»
+  (`--framing lf` si tu receptor quiere un salto de línea). Datos estructurados (`[arx@PEN …]`) solo con tu propio
+  número de empresa de IANA (`--pen`, se pide gratis).
+- **CEF**: `CEF:0|Arx|Arx Core|<versión>|<tipo>|<detalle>|<0-10>|…` con `rt`, `dvchost`, `externalId`, `msg`, `act`,
+  `src`, `suser`, `filePath`, `sproc`, `spid`, `dpt` y cadenas propias para la huella, el nivel, ATT&CK y el
+  contenedor.
+- **json**: un evento por línea, 0640 root:adm, rotado por tamaño (50 MiB × 5; que `logrotate` lo mueva también vale).
+- **prometheus**: `arx_up`, `arx_build_info`, `arx_events_total{sev,kind}`, `arx_incident_actions_total{tier}`,
+  `arx_last_event_timestamp_seconds`, `arx_pending_authorizations`, `arx_active_blocks`,
+  `arx_last_sweep_timestamp_seconds`, `arx_witness_last_ok_timestamp_seconds`, `arx_ai_tokens_today{direction}`,
+  `arx_ai_calls_today`, `arx_process_cpu_seconds_total`, `arx_process_resident_memory_bytes`. El fichero va al
+  directorio textfile de node_exporter que encuentre (`/var/lib/prometheus/node-exporter` en Debian/Ubuntu,
+  `/var/lib/node_exporter/textfile_collector` en RHEL) o a `--path`.
+
+`arx doctor` tiene una línea `export`: cada destino al día, por detrás, fallando o con eventos rechazados. El proxy se
+toma de `HTTPS_PROXY` en el entorno del servicio, o de `--proxy`.
+
 ## 12. El programa de mejora
 
 Arx puede enviar un informe de uso anónimo cada pocos días, **solo si dices que sí**. Por defecto no
@@ -1747,6 +1845,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx witness` | `add <URL> --pin <sha256> --code <código>`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
+| `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>` | SIEM, chats, webhooks, correo, Prometheus (sección 11.12) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las

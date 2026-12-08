@@ -1,0 +1,230 @@
+"""Arx · export.cli — `arx export …`.
+
+  arx export list                                   destinos, estado, retraso y último error
+  arx export add syslog siem --host 10.0.0.5 --transport tls --format cef
+  arx export add json file [--path /var/log/arx/events.json]
+  arx export add slack team --min-sev high          (la URL del webhook por la entrada estándar o preguntada)
+  arx export add webhook ops --hmac                 (genera la clave de firma y la enseña UNA vez)
+  arx export add smtp mail --host smtp.example.com --from arx@example.com --to ops@example.com --user arx@…
+  arx export add prometheus prom [--path …/arx.prom]
+  arx export test NOMBRE                            un evento de prueba ahora, con el resultado
+  arx export rm NOMBRE                              quitarlo (pide tu palabra: es dejar de vigilar fuera)
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import secrets
+import sys
+import time
+
+from arx import config
+from arx.i18n import tr
+from arx.redact import printable
+
+
+def register(sub) -> None:
+    from arx.export import sinks
+    p = sub.add_parser("export", help=tr("send Arx events out: SIEM (syslog/CEF/JSON), Slack/Discord/Teams, "
+                                         "webhooks, email, Prometheus"))
+    s = p.add_subparsers(dest="export_cmd")
+    s.add_parser("list", help=tr("destinations, state, lag and last error"))
+    pa = s.add_parser("add", help=tr("a new destination (sends a test event)"))
+    pa.add_argument("type", choices=sinks.TYPES)
+    pa.add_argument("name")
+    pa.add_argument("--min-sev", choices=("info", "low", "med", "high", "crit"), default=None)
+    pa.add_argument("--kinds", default=None, help=tr("only these kinds (comma separated)"))
+    pa.add_argument("--exclude-kinds", default=None, help=tr("never these kinds (comma separated)"))
+    pa.add_argument("--host", default=None)
+    pa.add_argument("--port", type=int, default=None)
+    pa.add_argument("--transport", choices=("udp", "tcp", "tls"), default=None)
+    pa.add_argument("--format", choices=("json", "cef"), default=None)
+    pa.add_argument("--rfc", choices=("5424", "3164"), default=None)
+    pa.add_argument("--facility", default=None)
+    pa.add_argument("--pen", type=int, default=None, help=tr("your IANA Private Enterprise Number (syslog SD-ID)"))
+    pa.add_argument("--framing", choices=("octet", "lf"), default=None)
+    pa.add_argument("--ca", default=None, help=tr("CA file to verify the server (default: the system's)"))
+    pa.add_argument("--cert", default=None, help=tr("client certificate (mutual TLS)"))
+    pa.add_argument("--key", default=None, help=tr("client key (mutual TLS)"))
+    pa.add_argument("--pin", default=None, help=tr("sha256 of the server certificate, checked as well"))
+    pa.add_argument("--server-name", default=None)
+    pa.add_argument("--path", default=None)
+    pa.add_argument("--url-stdin", action="store_true", help=tr("read the URL from standard input"))
+    pa.add_argument("--hmac", action="store_true", help=tr("sign webhooks (X-Arx-Signature); shows the key once"))
+    pa.add_argument("--proxy", default=None, help="http://proxy:3128")
+    pa.add_argument("--from", dest="sender", default=None)
+    pa.add_argument("--to", default=None, help=tr("addresses, comma separated"))
+    pa.add_argument("--user", default=None)
+    pa.add_argument("--security", choices=("starttls", "tls", "none"), default=None)
+    pa.add_argument("--password-stdin", action="store_true")
+    pa.add_argument("--digest", type=int, default=None, help=tr("email: seconds to gather events (crit: never waits)"))
+    pa.add_argument("--evidence", action="store_true", help=tr("include the evidence summary (never file contents)"))
+    pa.add_argument("--backfill", action="store_true", help=tr("also send what is already in the log"))
+    pa.add_argument("--no-test", action="store_true")
+    pt = s.add_parser("test", help=tr("send a test event now"))
+    pt.add_argument("name")
+    pr = s.add_parser("rm", help=tr("remove a destination (asks for your word)"))
+    pr.add_argument("name")
+
+
+def run(args: argparse.Namespace) -> int:
+    cmd = getattr(args, "export_cmd", None) or "list"
+    return {"list": _list, "add": _add, "test": _test, "rm": _rm}[cmd](args)
+
+
+def _ago(ts) -> str:
+    if not ts:
+        return tr("never")
+    s = max(0, int(time.time() - float(ts)))
+    return f"{s} s" if s < 120 else f"{s // 60} min" if s < 7200 else f"{s // 3600} h"
+
+
+def _list(_args) -> int:
+    from arx.export import status
+    rows = status()
+    if not rows:
+        print(tr("No export destinations. Add one with:  arx export add TYPE NAME  (arx export add -h)"))
+        return 0
+    for r in rows:
+        st = r["state"]
+        if r["errors"]:
+            state = tr("INVALID: {e}", e="; ".join(r["errors"]))
+        elif r["disabled"]:
+            state = tr("disabled")
+        elif st.get("broken") or (st.get("last_error") and not st.get("last_ok")):
+            state = tr("FAILING: {e}", e=printable(st.get("last_error")))
+        elif st.get("last_error"):
+            state = tr("retrying: {e}", e=printable(st.get("last_error")))
+        else:
+            state = tr("ok")
+        lag = r["lag"]
+        print(f"  {printable(r['name']):<14} {printable(r['type']):<10} ≥{r['spec'].get('min_sev') or '-':<5} "
+              + tr("{state} · sent {n} · last ok {ago} · behind {lag}", state=state, n=int(st.get("sent") or 0),
+                   ago=_ago(st.get("last_ok")), lag=tr("nothing") if not lag else f"{lag} B"))
+    return 0
+
+
+def _read_secret(prompt: str, from_stdin: bool) -> str:
+    if from_stdin or not sys.stdin.isatty():
+        return sys.stdin.readline().strip()
+    return getpass.getpass(prompt).strip()
+
+
+def _split(v):
+    return [x.strip() for x in v.split(",") if x.strip()] if v else None
+
+
+def _add(args) -> int:
+    from arx.export import sinks
+    cfg = config.load_config()
+    exp = cfg.setdefault("export", {})
+    lst = exp.setdefault("sinks", [])
+    if any(isinstance(s, dict) and s.get("name") == args.name for s in lst):
+        print(tr("There is already a destination called {n} (arx export rm {n} first).", n=printable(args.name)))
+        return 1
+    spec = {"name": args.name, "type": args.type}
+    opt = {"min_sev": args.min_sev, "kinds": _split(args.kinds), "exclude_kinds": _split(args.exclude_kinds),
+           "host": args.host, "port": args.port, "transport": args.transport, "format": args.format,
+           "rfc": args.rfc, "facility": args.facility, "pen": args.pen, "framing": args.framing, "ca": args.ca,
+           "cert": args.cert, "key": args.key, "pin": args.pin, "server_name": args.server_name, "path": args.path,
+           "proxy": args.proxy, "from": args.sender, "to": _split(args.to), "user": args.user,
+           "security": args.security, "digest_s": args.digest, "evidence": args.evidence or None,
+           "backfill": args.backfill or None}
+    spec.update({k: v for k, v in opt.items() if v is not None})
+    if args.type == "prometheus" and not spec.get("path"):
+        from arx.export import prom
+        spec["path"] = prom.default_path()
+        if not spec["path"]:
+            print(tr("No node_exporter textfile directory here; give one with --path DIR/arx.prom"))
+            return 1
+    errs = sinks.validate(spec)
+    if errs:
+        print(tr("Not valid: {e}", e="; ".join(errs)))
+        return 1
+    new_secrets = {}
+    if args.type in ("webhook", *sinks.CHAT_TYPES):
+        url = _read_secret(tr("Webhook URL (not shown): "), args.url_stdin)
+        try:
+            from arx.export.transports import check_url
+            check_url(url)
+        except Exception as e:
+            print(tr("Not valid: {e}", e=str(e)))
+            return 1
+        new_secrets["url"] = url
+    if args.type == "webhook" and args.hmac:
+        new_secrets["hmac"] = secrets.token_urlsafe(32)
+    if args.type == "smtp" and spec.get("user"):
+        new_secrets["password"] = _read_secret(tr("SMTP password (not shown): "), args.password_stdin)
+    if new_secrets:
+        sec = config.load_secrets()
+        for k, v in new_secrets.items():
+            sec[sinks.secret_key(args.name, k)] = v
+        config.save_secrets(sec)
+    lst.append(spec)
+    config.save_config(cfg)
+    from arx.modules import response
+    response.record({"kind": "export_added", "sev": "info",
+                     "detail": tr("export destination {n} added ({t})", n=args.name, t=args.type)})
+    print(tr("✓ destination {n} added ({t}). The guard starts sending within a minute.", n=printable(args.name),
+             t=args.type))
+    if "hmac" in new_secrets:
+        print(tr("  signing key (give it to the receiver; it is not shown again):"))
+        print(f"    {new_secrets['hmac']}")
+    if not args.no_test:
+        return _test(args)
+    return 0
+
+
+def send_test(name: str) -> str | None:
+    """Manda el evento de prueba por ese destino, aquí y ahora. None si llegó; si no, el error."""
+    from arx.export import schema, sinks
+    from arx.export.transports import Permanent, Transient
+    spec = next((s for s in ((config.load_config().get("export") or {}).get("sinks") or [])
+                 if isinstance(s, dict) and s.get("name") == name), None)
+    if spec is None:
+        return tr("no destination called {n}", n=name)
+    if (errs := sinks.validate(spec)):
+        return "; ".join(errs)
+    try:
+        sink = sinks.build(spec)
+        try:
+            sink.deliver([schema.test_event()])
+        finally:
+            sink.close()
+    except (Transient, Permanent) as e:
+        return str(e)
+    return None
+
+
+def _test(args) -> int:
+    err = send_test(args.name)
+    if err is None:
+        print(tr("✓ test event delivered to {n}", n=printable(args.name)))
+        return 0
+    print(tr("✗ {n}: {e}", n=printable(args.name), e=printable(err)))
+    return 1
+
+
+def _rm(args) -> int:
+    from arx.export import runner, sinks
+    from arx.modules.witness_cli import _word
+    cfg = config.load_config()
+    lst = (cfg.get("export") or {}).get("sinks") or []
+    keep = [s for s in lst if not (isinstance(s, dict) and s.get("name") == args.name)]
+    if len(keep) == len(lst):
+        print(tr("No destination called {n}.", n=printable(args.name)))
+        return 1
+    print(tr("Removing {n}: Arx stops sending its events there (it is loosening: your word).", n=printable(args.name)))
+    if not _word(cfg):
+        return 1
+    cfg["export"]["sinks"] = keep
+    config.save_config(cfg)
+    sec = config.load_secrets()
+    if any(sec.pop(sinks.secret_key(args.name, f), None) for f in ("url", "hmac", "password")):
+        config.save_secrets(sec)
+    runner.forget(args.name)
+    from arx.modules import response
+    response.record({"kind": "export_removed", "sev": "med", "detail": tr("export destination {n} removed",
+                                                                         n=args.name)})
+    print(tr("✓ removed."))
+    return 0
