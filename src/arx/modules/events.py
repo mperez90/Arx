@@ -57,7 +57,9 @@ _WHOLE = ("/etc/sudoers.d", "/etc/cron.d", "/var/spool/cron/crontabs", "/etc/cro
           # W0 (0.1.0): persistencias nuevas
           "/etc/systemd/user", "/etc/update-motd.d", "/etc/pam.d", "/etc/udev/rules.d", "/etc/modules-load.d",
           "/etc/modprobe.d", "/var/spool/cron/atjobs", "/var/spool/at", "/etc/ssh/sshd_config.d",
-          "/etc/initramfs-tools/hooks", "/etc/initramfs-tools/conf.d", "/etc/dracut.conf.d")
+          "/etc/initramfs-tools/hooks", "/etc/initramfs-tools/conf.d", "/etc/dracut.conf.d",
+          # W9: RHEL, Fedora, Amazon Linux
+          "/etc/yum.repos.d", "/etc/pki/rpm-gpg", "/etc/dnf/plugins", "/var/spool/cron")
 
 
 def _libc():

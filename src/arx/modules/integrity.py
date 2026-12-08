@@ -79,7 +79,9 @@ def _systemd_paths() -> list[str]:
 # existente): al actualizar, solo los ficheros de un grupo nuevo se adoptan en silencio con un aviso único; un fichero
 # añadido a un grupo ya sellado saldría como «nuevo» (falso positivo en cada servidor que se actualice).
 GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf", "at_jobs", "anacron",
-                "sshd_config", "nss", "initramfs", "user_shell_init", "hosts")
+                "sshd_config", "nss", "initramfs", "user_shell_init", "hosts",
+                # W9: RHEL, Fedora, Amazon Linux (en Debian, grupos vacíos)
+                "rpm_repos", "rpm_keys", "dnf_conf", "dnf_plugins", "cron_spool", "rc_local_rhel", "shell_init_rhel")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
                *GROUPS_0_1_0)
@@ -309,6 +311,15 @@ def groups() -> dict[str, list[str]]:
                       *glob.glob("/etc/dracut.conf.d/*")],
         "user_shell_init": [f"{h}/{n}" for h in sorted(glob.glob("/home/*")) for n in _USER_SHELL_FILES],
         "hosts": ["/etc/hosts"],
+        # ── W9 (0.1.0): RHEL, Fedora, Amazon Linux ──
+        "rpm_repos": glob.glob("/etc/yum.repos.d/*.repo"),        # la cadena de confianza de dnf, como sources.list
+        "rpm_keys": glob.glob("/etc/pki/rpm-gpg/*"),              # una llave nueva hace «firmado» lo que firme
+        "dnf_conf": ["/etc/dnf/dnf.conf", "/etc/yum.conf"],
+        "dnf_plugins": [*glob.glob("/etc/dnf/plugins/*"),         # código de dnf: corre como root en cada dnf
+                        *glob.glob("/usr/lib/python3*/site-packages/dnf-plugins/*.py")],
+        "cron_spool": [p for p in glob.glob("/var/spool/cron/*") if os.path.isfile(p)],   # crontabs de RHEL
+        "rc_local_rhel": ["/etc/rc.d/rc.local"],
+        "shell_init_rhel": ["/etc/bashrc", "/etc/csh.cshrc", "/etc/csh.login"],
     }
 
 

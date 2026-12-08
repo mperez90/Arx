@@ -182,6 +182,50 @@ def _repo_risky(r: tuple) -> bool:
     return trusted or any(k in _INSECURE_OPTS and _yes(v) for k, v in other)
 
 
+# ── dnf/yum: repositorios (.repo) y dnf.conf (W9, 0.1.0) ──────────────────────
+_DNF_TRUE = ("1", "true", "yes", "on")
+
+
+def dnf_repos(text: str) -> Parsed:
+    """Repositorios que dnf usará: (sección, url, habilitado, gpgcheck, repo_gpgcheck, llaves). Un fichero que no se
+    entiende como INI no se da por bueno."""
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read_string(text)
+    except configparser.Error:
+        return Parsed(False, None, "not an ini file")
+    out = []
+    for sec in cp.sections():
+        g = lambda k, d="": cp.get(sec, k, fallback=d).strip()  # noqa: E731
+        urls = " ".join(sorted(re.split(r"[\s,]+", " ".join(g(k) for k in ("baseurl", "metalink", "mirrorlist")))
+                              )).strip()
+        out.append(("repo", sec, urls, g("enabled", "1").lower() in _DNF_TRUE,
+                    g("gpgcheck", "").lower() or "-", g("repo_gpgcheck", "").lower() or "-",
+                    " ".join(sorted(re.split(r"[\s,]+", g("gpgkey")))).strip(), g("sslverify", "").lower() or "-"))
+    return Parsed(True, tuple(sorted(out)))
+
+
+def dnf_conf(text: str) -> Parsed:
+    """Las opciones de [main] que deciden qué se instala sin comprobar (gpgcheck, localpkg_gpgcheck, sslverify…)."""
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read_string(text)
+    except configparser.Error:
+        return Parsed(False, None, "not an ini file")
+    out = []
+    for sec in cp.sections():
+        for k, v in cp.items(sec):
+            out.append((f"{sec}.{k}", v.strip()))
+    return Parsed(True, tuple(sorted(out)))
+
+
+def _dnf_repo_unsigned(r: tuple) -> bool:
+    _kind, _sec, _urls, enabled, gpgcheck, _repo_gpg, _keys, sslverify = r
+    return enabled and (gpgcheck in ("0", "false", "no", "off") or sslverify in ("0", "false", "no", "off"))
+
+
 # ── APT: apt.conf ────────────────────────────────────────────────────────────
 _DANGER_TRUE = ("apt::get::allowunauthenticated", "acquire::allowinsecurerepositories",
                 "acquire::allowdowngradetoinsecurerepositories", "acquire::allowweakrepositories")
@@ -460,6 +504,9 @@ _ANALYZERS = {
     # W0 (0.1.0)
     "systemd_user": systemd_unit, "motd": lines, "pam": lines, "udev": lines, "kmod_conf": lines, "at_jobs": lines,
     "anacron": lines, "sshd_config": lines, "nss": lines, "initramfs": lines, "user_shell_init": lines, "hosts": lines,
+    # W9 (0.1.0): RHEL, Fedora, Amazon Linux
+    "rpm_repos": dnf_repos, "dnf_conf": dnf_conf, "cron_spool": lines, "rc_local_rhel": lines,
+    "shell_init_rhel": lines,
 }
 
 # sshd: lo que decide quién entra y cómo (una puerta trasera de una línea)
@@ -539,6 +586,27 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
             sev = "high" if group in ("sudoers", "sudoers_d") else "med"
             return Change(sev, tr("the order of entries changed"))
         return None
+    if group == "rpm_repos":
+        unsigned = [r for r in added if _dnf_repo_unsigned(r)]
+        if unsigned:
+            return Change("crit", tr("dnf repository without signature check: {repos}",
+                                     repos=", ".join(r[1] for r in unsigned[:3])), added, removed)
+        new = {r[1] for r in added if r[3]} - {r[1] for r in removed}
+        if new:
+            # como en APT: lo que llegue firmado de un repositorio nuevo pasaría por bueno
+            return Change("crit", tr("new dnf repository: {repos}", repos=", ".join(sorted(new)[:3])), added, removed)
+        if added:
+            return Change("med", tr("dnf repository options changed: {repos}",
+                                    repos=", ".join(sorted({r[1] for r in added})[:3])), added, removed)
+        return Change("low", tr("dnf repository removed: {repos}", repos=", ".join(r[1] for r in removed[:3])),
+                      added, removed)
+    if group == "dnf_conf":
+        weak = [k for k, v in added if k.endswith(("gpgcheck", "sslverify", "localpkg_gpgcheck", "repo_gpgcheck"))
+                and v.lower() in ("0", "false", "no", "off")]
+        if weak:
+            return Change("crit", tr("dnf stops checking signatures: {opts}", opts=", ".join(weak[:3])), added,
+                          removed)
+        return Change("med", tr("dnf configuration changed: {opts}", opts=_short(added or removed)), added, removed)
     if group == "apt_sources":
         risky = [r for r in added if _repo_risky(r)]
         if risky:

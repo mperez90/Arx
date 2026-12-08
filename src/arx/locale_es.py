@@ -3689,4 +3689,16 @@ ES = {
         'firmado con la llave {k} ({repos})',
     'signed with key {k}, imported by hand: no enabled repository with gpgcheck uses it':
         'firmado con la llave {k}, importada a mano: ningún repositorio habilitado con gpgcheck la usa',
+    'dnf repository removed: {repos}':
+        'repositorio de dnf quitado: {repos}',
+    'dnf configuration changed: {opts}':
+        'configuración de dnf cambiada: {opts}',
+    'dnf repository without signature check: {repos}':
+        'repositorio de dnf sin comprobación de firma: {repos}',
+    'new dnf repository: {repos}':
+        'repositorio de dnf nuevo: {repos}',
+    'dnf repository options changed: {repos}':
+        'opciones de un repositorio de dnf cambiadas: {repos}',
+    'dnf stops checking signatures: {opts}':
+        'dnf deja de comprobar firmas: {opts}',
 }
