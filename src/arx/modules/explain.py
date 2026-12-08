@@ -276,6 +276,10 @@ def alert_text(incident: dict, channel: str = "telegram", limit: int = ALERT_LIM
         w = ev["by"][-1]
         blocks.append(tr("Who: {exe} (pid {pid}, uid {uid})", exe=san(w.get("exe", "?")),
                          pid=w.get("pid", "?"), uid=w.get("uid", "?")))
+    rep = (incident.get("target") or {}).get("reputation") if isinstance(incident.get("target"), dict) else None
+    if isinstance(rep, dict):   # W11: lo que AbuseIPDB sabe de esa IP (si tienes clave)
+        from arx.modules import intel
+        blocks.append(san(intel.line(rep) or ""))
     if incident.get("why"):
         blocks.append(tr("Why it matters: {why}", why=san(incident["why"])))
     actions = actions_for(incident)

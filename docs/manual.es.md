@@ -1629,6 +1629,32 @@ Los formatos, en detalle:
 `arx doctor` tiene una línea `export`: cada destino al día, por detrás, fallando o con eventos rechazados. El proxy se
 toma de `HTTPS_PROXY` en el entorno del servicio, o de `--proxy`.
 
+### 11.13 `arx intel`: reputación de las IP (AbuseIPDB)
+
+```bash
+sudo arx intel abuseipdb --key        # tu clave de la API de AbuseIPDB (cuenta gratuita; no se muestra, va a secrets.json)
+sudo arx intel                        # estado: consultas de hoy, caché, reportar sí o no
+sudo arx intel check 203.0.113.9      # una IP, ahora
+sudo arx intel abuseipdb --report on  # reportar lo que Arx bloqueó: APAGADO por defecto (avisa y pide tu palabra)
+sudo arx intel abuseipdb --report off
+sudo arx intel abuseipdb --off        # ni consultas ni reportes; clave olvidada
+```
+
+**Consultar** (con tu clave): la IP pública de un ataque o de un acceso (fuerza bruta, escaneos, accesos desde un
+sitio nuevo, contraseñas adivinadas, el destino de una reverse shell) se busca en AbuseIPDB. Su reputación (confianza
+de abuso, número de reportes, país, Tor) va en el aviso y en el expediente del operador IA como dato de fuera, que por
+sí solo nunca sube su certeza. Las consultas van en segundo plano (la defensa nunca espera; un aviso espera como mucho
+1,5 s la respuesta), cada IP se guarda 24 horas y hay un presupuesto diario de 500 consultas
+(`intel.abuseipdb.daily_checks`; el plan gratuito de AbuseIPDB da 1.000).
+
+> **Reportar viene apagado y sigue apagado salvo que lo actives tú.** Encendido, por cada IP que Arx bloquea por fuerza
+> bruta, escaneo de puertos o contraseña adivinada, Arx envía a AbuseIPDB la IP, la categoría del ataque, la hora y un
+> comentario fijo («Blocked by Arx (arx security agent): brute force against SSH»). Nunca el nombre ni la dirección de
+> tu servidor, nombres de cuenta, rutas ni nada más tuyo. Lo que reportas se vuelve público en la base de AbuseIPDB y
+> otros lo usan para bloquear esa IP: un cliente tuyo que se equivocó muchas veces de contraseña podría acabar en la
+> lista. Cada IP se reporta como mucho una vez al día, y solo direcciones públicas. Encenderlo enseña este aviso y pide
+> tu palabra de autorización; tu clave se rige por las condiciones de AbuseIPDB.
+
 ## 12. El programa de mejora
 
 Arx puede enviar un informe de uso anónimo cada pocos días, **solo si dices que sí**. Por defecto no
@@ -1850,6 +1876,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>` | SIEM, chats, webhooks, correo, Prometheus (sección 11.12) |
+| `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>` | reputación de IP; reportar solo si lo activas (sección 11.13) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las

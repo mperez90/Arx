@@ -141,6 +141,13 @@ Secrets (webhook URLs, SMTP password, signing key) live in secrets.json.
 .B rm
 asks for the word.
 .TP
+.BR "intel " [ status | abuseipdb | check ]
+IP reputation with AbuseIPDB and your own key: the public IPs of attacks and logins carry their abuse confidence
+in alerts and in the AI operator's dossier.
+.B "abuseipdb \-\-report on"
+reports what Arx blocked (brute force, scans, guessed passwords); it is off by default, and turning it on shows
+what is sent and asks for the word.
+.TP
 .BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
 The incident log is chained and sealed with a key that moves on every hour.
 .B verify

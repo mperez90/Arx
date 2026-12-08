@@ -1612,6 +1612,32 @@ Formats in detail:
 `arx doctor` has an `export` line: each destination up to date, behind, failing or refused events. A proxy is taken
 from `HTTPS_PROXY` in the service environment, or `--proxy`.
 
+### 11.13 `arx intel`: IP reputation (AbuseIPDB)
+
+```bash
+sudo arx intel abuseipdb --key        # your AbuseIPDB API key (free account; not shown, kept in secrets.json)
+sudo arx intel                        # state: checks today, cache, reporting on or off
+sudo arx intel check 203.0.113.9      # one IP, now
+sudo arx intel abuseipdb --report on  # report what Arx blocked: OFF by default (shows a warning, asks for your word)
+sudo arx intel abuseipdb --report off
+sudo arx intel abuseipdb --off        # no checks, no reports, key forgotten
+```
+
+**Checking** (with your key): the public IP of an attack or of a login (brute force, scans, logins from a new place,
+guessed passwords, a reverse shell's destination) is looked up in AbuseIPDB. Its reputation (abuse confidence, number
+of reports, country, Tor) goes into the alert and into the AI operator's dossier as outside data, which never raises
+its certainty on its own. Lookups run in the background (the defense never waits; an alert waits at most 1.5 s for
+the answer), each IP is cached for 24 hours, and there is a daily budget of 500 checks (`intel.abuseipdb.daily_checks`;
+AbuseIPDB's free plan allows 1,000).
+
+> **Reporting is off by default and stays off unless you turn it on.** When on, for every IP that Arx blocks for
+> brute force, a port scan or a guessed password, Arx sends AbuseIPDB the IP, the attack category, the time and a
+> fixed comment («Blocked by Arx (arx security agent): brute force against SSH»). Never your server's name or
+> address, account names, paths or anything else of yours. What you report becomes public in AbuseIPDB's database and
+> others use it to block that IP: a customer of yours who mistyped a password many times could end up listed. Each IP
+> is reported at most once a day, and only public addresses. Turning it on shows this warning and asks for your
+> authorization word; AbuseIPDB's terms apply to your key.
+
 ## 12. The improvement program
 
 Arx can send an anonymous usage report every few days, **only if you say yes**. Nothing is sent by
@@ -1832,6 +1858,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <name>`, `rm <name>` | SIEM, chats, webhooks, email, Prometheus (section 11.12) |
+| `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>` | IP reputation; reporting only if you turn it on (section 11.13) |
 | `arx shell` | | interactive console |
 
 **Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the

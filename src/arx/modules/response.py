@@ -4140,6 +4140,11 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status, revert = _execute_tier1(finding, cfg)
             if revert:
                 outcome["revert"] = revert
+                try:   # W11: a AbuseIPDB, solo si lo activaste (en otro hilo; nunca espera)
+                    from arx.modules import intel
+                    intel.queue_report(finding)
+                except Exception:  # noqa: BLE001
+                    pass
                 # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo
                 # queda para lo que aún necesita decisión (B48, prueba real F2)
                 if not (finding.get("target") or {}).get("stopped"):
