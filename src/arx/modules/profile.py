@@ -1940,6 +1940,21 @@ def _read_events(subjects: dict, now: datetime, cfg: dict) -> list[dict]:
     from arx.modules import filewatch
     findings, said = [], set()
     for ev in filewatch.drain():
+        name = ev["unit"].rsplit("/", 1)[-1]
+        if _TRANSIENT_RE.match(name):
+            # W12 (Atomic Red Team, T1003.008): una unidad de un solo uso de systemd-run no tiene nada aprendido ni lo
+            # tendrá; leer shadow o unas llaves desde ahí es lo que hace quien ya tiene root y quiere llevárselas
+            if (ev["unit"], ev["file"]) not in said:
+                said.add((ev["unit"], ev["file"]))
+                findings.append({
+                    "sev": "high", "kind": "sensitive_read", "set": "read_profile", "item": f"{ev['unit']}|{ev['file']}",
+                    "detail": tr("{unit}, a one-off unit (systemd-run), opened {file} with {exe}", unit=name,
+                                 file=ev["file"], exe=ev["exe"]),
+                    "why": tr("a service reaching for keys or passwords it never used is what an intruder does"),
+                    "target": {"unit": name, "cgroup": ev["unit"], "pid": ev["pid"], "start": ev.get("start"),
+                               "exe": ev["exe"]},
+                    "fp_key": f"sensitive_read|{ev['unit']}|{ev['file']}"})
+            continue
         s = subjects.get(ev["unit"])
         # cron, atd, sshd, getty autentican usuarios: PAM abre shadow en cada tarea o login
         if not s or _OBSERVE_ONLY.match(s["unit"]) or _EXEC_FREE.match(s["unit"]):

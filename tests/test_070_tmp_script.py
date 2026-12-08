@@ -164,3 +164,22 @@ class Hot(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OneOffUnitSecrets(unittest.TestCase):
+    """Atomic Red Team T1003.008 («Access /etc/shadow»), como un servicio: una unidad de systemd-run no tiene perfil
+    (nada aprendido) y su lectura de shadow se descartaba."""
+
+    def test_una_unidad_de_un_solo_uso_que_lee_shadow_avisa(self):
+        from arx.modules import filewatch
+        evs = [{"unit": "system.slice/run-u42.service", "file": "/etc/shadow", "pid": 77, "start": 5,
+                "exe": "/usr/bin/cat"},
+               {"unit": "system.slice/run-u42.service", "file": "/etc/shadow", "pid": 78, "start": 6,
+                "exe": "/usr/bin/cat"},
+               {"unit": "system.slice/cron.service", "file": "/etc/shadow", "pid": 79, "start": 7,
+                "exe": "/usr/sbin/cron"}]
+        with mock.patch.object(filewatch, "drain", lambda: list(evs)):
+            got = profile._read_events({}, NOW, {})
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["unit"]) for f in got],
+                         [("sensitive_read", "high", "run-u42.service")])     # una vez; cron, no
+        self.assertIn("systemd-run", got[0]["detail"])

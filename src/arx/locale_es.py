@@ -4403,6 +4403,8 @@ ES = {
         'copia del script guardada en cuarentena: {q}',
     'auditd: a change that can blind it or runs a program with every event: {items}':
         'auditd: un cambio que puede dejarlo ciego o que ejecuta un programa con cada evento: {items}',
+    '{unit}, a one-off unit (systemd-run), opened {file} with {exe}':
+        '{unit}, una unidad de un solo uso (systemd-run), abrió {file} con {exe}',
     'auditd configuration changed: {items}':
         'cambió la configuración de auditd: {items}',
     'auditd rules or settings removed (it sees less): {items}':
