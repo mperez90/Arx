@@ -263,10 +263,10 @@ def check_file_watch(c: dict) -> dict:
 
 # ── 5. auditd ────────────────────────────────────────────────────────────────
 def check_auditd(c: dict) -> dict:
-    from arx.modules import canaries, sensors
+    from arx.modules import canaries, pkgdb, sensors
     if not shutil.which("auditctl"):
         return _check("auditd", FAIL, tr("auditd is not installed: identity files, canaries and denied reads are not seen"),
-                      "sudo apt-get install auditd")
+                      "sudo dnf install audit" if pkgdb.backend() == "rpm" else "sudo apt-get install auditd")
     if _systemd():
         out = _run(["systemctl", "is-active", "auditd"])
         if out is None or out[1].strip() != "active":
@@ -284,6 +284,14 @@ def check_auditd(c: dict) -> dict:
     if len(gone) < len(planted):  # el guardián solo vigila los señuelos que existen: sin ninguno, no hay regla que pedir
         wanted.append("arx_canary")
     missing = [k for k in wanted if f"key={k}" not in rules[1] and f"-k {k}" not in rules[1]]
+    if missing and sensors.audit_immutable():
+        # -e 2 (perfiles STIG/CIS): nada cambia las reglas hasta reiniciar; el fichero de Arx las trae en el arranque
+        persisted = os.path.exists(sensors.ARX_AUDIT_RULES)
+        return _check("auditd", WARN if persisted else FAIL,
+                      tr("the audit rules are locked until reboot (-e 2) and Arx's are not loaded: {keys}",
+                         keys=", ".join(missing)),
+                      tr("they load at the next boot from {path}", path=sensors.ARX_AUDIT_RULES) if persisted
+                      else tr("write them for the next boot:  sudo arx service install  (then reboot)"))
     if missing:
         return _check("auditd", FAIL, tr("auditd is running but Arx's rules are not loaded: {keys}", keys=", ".join(missing)),
                       tr("the guard installs them when it starts:  sudo systemctl restart arx"))

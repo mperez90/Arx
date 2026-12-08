@@ -667,6 +667,31 @@ class TelemetryTests(Host):
         self.assertIn("works without the collector", c["fix"])
 
 
+class ImmutableAuditTests(Host):
+    """W9: con -e 2 nada cambia las reglas hasta reiniciar; el fichero de Arx las trae en el arranque."""
+
+    def test_locked_rules_with_the_file_are_a_warning_that_says_when(self):
+        from arx.modules import sensors
+        self.answers["auditctl -l"] = (0, "-w /etc/passwd -p wa -k other\n")
+        path = os.path.join(self.d, "50-arx.rules")
+        open(path, "w").write("-c\n")
+        with mock.patch.object(sensors, "audit_immutable", lambda: True), \
+                mock.patch.object(sensors, "ARX_AUDIT_RULES", path):
+            c = self.check("auditd")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("-e 2", c["detail"])
+        self.assertIn("next boot", c["fix"])
+
+    def test_locked_rules_without_the_file_fail_with_how_to_write_it(self):
+        from arx.modules import sensors
+        self.answers["auditctl -l"] = (0, "")
+        with mock.patch.object(sensors, "audit_immutable", lambda: True), \
+                mock.patch.object(sensors, "ARX_AUDIT_RULES", os.path.join(self.d, "none.rules")):
+            c = self.check("auditd")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("arx service install", c["fix"])
+
+
 class MacTests(Host):
     """W9: SELinux y AppArmor siguen defendiendo, y la política no le niega nada a Arx."""
 

@@ -3761,4 +3761,10 @@ ES = {
         'se descargó el perfil de AppArmor {name}',
     'its program is still there and now runs unconfined (aa-disable, or apparmor_parser -R)':
         'su programa sigue ahí y ahora corre sin confinar (aa-disable, o apparmor_parser -R)',
+    "the audit rules are locked until reboot (-e 2) and Arx's are not loaded: {keys}":
+        'las reglas de auditoría están bloqueadas hasta reiniciar (-e 2) y las de Arx no están cargadas: {keys}',
+    'they load at the next boot from {path}':
+        'se cargan en el próximo arranque desde {path}',
+    'write them for the next boot:  sudo arx service install  (then reboot)':
+        'escríbelas para el próximo arranque:  sudo arx service install  (y reinicia)',
 }

@@ -386,6 +386,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     was_active = subprocess.run(["systemctl", "is-active", "--quiet", "arx"], check=False).returncode == 0
     _seal_units()
     _install_gate(exec_start or _default_exec(), start=False)
+    _persist_audit_rules()
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     subprocess.run(["systemctl", "enable", "arx-firewall"], check=False)
     subprocess.run(["systemctl", "enable", "--now", "arx-revive.timer"], check=False)
@@ -419,6 +420,15 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     return 1
 
 
+def _persist_audit_rules() -> None:
+    """W9: las reglas de auditd de Arx también en /etc/audit/rules.d (arranque, reinicio de auditd, `-e 2`)."""
+    try:
+        from arx.modules import canaries, sensors
+        sensors.persist_audit_rules([c["path"] for c in canaries._load().get("canaries", [])], create=True)
+    except Exception:  # noqa: BLE001 - sin el fichero, las reglas siguen poniéndose en caliente como antes
+        pass
+
+
 def _install_gate(exec_start: str, start: bool = True) -> bool:
     """Escribe (y sella) arx-gate.service; con `start`, lo habilita y arranca. Un fallo aquí nunca impide lo demás:
     sin el gate, el guardián vigila los ficheros sensibles por notificación."""
@@ -446,6 +456,7 @@ def refresh_maintenance() -> int:
     sealed[MAINTENANCE_SLICE_PATH] = _sha(MAINTENANCE_SLICE_PATH)
     _refresh_own_units(sealed)
     config.write_json(config.state_dir() / "self.json", sealed)
+    _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
         m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
@@ -835,6 +846,8 @@ def uninstall() -> int:
         except OSError:
             pass
     _seal_extra([gate.UNIT_PATH], add=False)
+    from arx.modules import sensors
+    sensors.remove_audit_rules_file()  # las reglas cargadas se quedan hasta que auditd se reinicie: no estorban
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     print(tr("✓ Arx service removed."))
     return 0

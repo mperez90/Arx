@@ -141,7 +141,7 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \\
       /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \\
       /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \\
-      /etc/systemd/system/arx-gate.service
+      /etc/systemd/system/arx-gate.service /etc/audit/rules.d/50-arx.rules
     systemctl daemon-reload 2>/dev/null || true
   fi
 fi

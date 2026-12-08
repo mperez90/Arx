@@ -186,37 +186,124 @@ def ensure_audit_rules(canary_paths: list[str] | None = None) -> bool:
     return True
 
 
-def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
-    """Las reglas de Arx que faltaban y se pusieron (por el código de salida de auditctl: una que ya está da error,
-    así que un formato de `auditctl -l` distinto no cuenta como «faltaba»)."""
-    current = recon._run(["auditctl", "-l"]) or ""
-    added = 0
-    wanted = [(p, "wa", "arx_ident") for p in IDENT_WATCH if os.path.exists(p)]
-    wanted += [(p, "wa", CFG_KEY) for p in CFG_WATCH + glob.glob("/home/*/.ssh") if os.path.exists(p)]
-    wanted += [(p, "rwa", "arx_canary") for p in (canary_paths or []) if os.path.exists(p)]
-    for path, perm, key in wanted:
-        if f"-w {path} " in current and f"-k {key}" in current:
-            continue
-        r = subprocess.run(["auditctl", "-w", path, "-p", perm, "-k", key],
-                           capture_output=True, text=True, timeout=10)
-        added += r.returncode == 0
-    for arch in {_audit_arch(), "b32"}:  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
-        for req in PTRACE_REQUESTS:
-            if f"-S ptrace -F a0={req} " in f"{current} " and f"key={PTRACE_KEY}" in current and f"arch={arch}" in current:
-                continue
-            r = subprocess.run(["auditctl", "-a", "always,exit", "-F", f"arch={arch}", "-S", "ptrace",
-                                "-F", f"a0={req}", "-k", PTRACE_KEY], capture_output=True, text=True, timeout=10)
-            added += r.returncode == 0
+def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
+    """Las reglas de Arx (lo que va detrás de `auditctl`), solo de rutas que existen ahora."""
+    rules: list[list[str]] = []
+    watches = [(p, "wa", "arx_ident") for p in IDENT_WATCH if os.path.exists(p)]
+    watches += [(p, "wa", CFG_KEY) for p in CFG_WATCH + glob.glob("/home/*/.ssh") if os.path.exists(p)]
+    watches += [(p, "rwa", "arx_canary") for p in (canary_paths or []) if os.path.exists(p)]
+    rules += [["-w", path, "-p", perm, "-k", key] for path, perm, key in watches]
+    for arch in sorted({_audit_arch(), "b32"}):  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
+        rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", "ptrace", "-F", f"a0={req}", "-k", PTRACE_KEY]
+                  for req in PTRACE_REQUESTS]
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
-        if any(f"path={path} " in f"{line} " and f"key={DENIED_KEY}" in line for line in current.splitlines()):
+        rules += [["-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall, "-F", f"path={path}",
+                   "-F", "success=0", "-k", DENIED_KEY] for syscall in DENIED_SYSCALLS]
+    return rules
+
+
+def _rule_present(rule: list[str], current: str) -> bool:
+    """¿Está ya cargada? (por lo que dice `auditctl -l`, que escribe las reglas a su manera)."""
+    if rule[0] == "-w":
+        return f"-w {rule[1]} " in current and f"-k {rule[5]}" in current
+    key = rule[-1]
+    fields = [v for k, v in zip(rule, rule[1:]) if k == "-F"]
+    if key == PTRACE_KEY:
+        arch = next(v for v in fields if v.startswith("arch="))
+        req = next(v for v in fields if v.startswith("a0="))
+        return f"-S ptrace -F {req} " in f"{current} " and f"key={PTRACE_KEY}" in current and arch in current
+    path = next((v for v in fields if v.startswith("path=")), None)
+    return any(f"{path} " in f"{line} " and f"key={key}" in line for line in current.splitlines())
+
+
+def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
+    """Las reglas de Arx que faltaban y se pusieron (por el código de salida de auditctl: una que ya está da error,
+    así que un formato de `auditctl -l` distinto no cuenta como «faltaba»). Si el fichero persistente de Arx existe,
+    queda al día con lo que se cargó."""
+    current = recon._run(["auditctl", "-l"]) or ""
+    added = 0
+    for rule in _wanted_rules(canary_paths):
+        if _rule_present(rule, current):
             continue
-        for syscall in DENIED_SYSCALLS:
-            r = subprocess.run(["auditctl", "-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall,
-                                "-F", f"path={path}", "-F", "success=0", "-k", DENIED_KEY],
-                               capture_output=True, text=True, timeout=10)
-            added += r.returncode == 0
+        r = subprocess.run(["auditctl", *rule], capture_output=True, text=True, timeout=10)
+        added += r.returncode == 0
+    try:
+        persist_audit_rules(canary_paths)
+    except Exception:  # noqa: BLE001 - el fichero persistente es un extra: nunca tumba la carga en caliente
+        pass
     return added
+
+
+# W9: las reglas también en /etc/audit/rules.d. auditd las carga en cada arranque y al reiniciarse: sin ellas, cada
+# reinicio de auditd dejaba a Arx sin autoría hasta su comprobación siguiente, y con las reglas inmutables (`-e 2`,
+# perfiles STIG/CIS de RHEL) no entraban nunca: auditctl rechaza cualquier cambio hasta reiniciar. Lo escribe
+# `arx service install` (y la actualización); el guardián lo mantiene al día; se va con `arx service uninstall`.
+AUDIT_RULES_D = "/etc/audit/rules.d"
+ARX_AUDIT_RULES = f"{AUDIT_RULES_D}/50-arx.rules"
+_ARX_RULES_HEADER = (
+    "## Arx: its audit rules, so that they load at boot and when auditd restarts (arx service install).\n"
+    "## Arx rewrites this file; it goes away with arx service uninstall.\n"
+    "## -c: a rule here that fails to load (a path that disappeared) never stops the rules that follow from\n"
+    "## loading, such as an -e 2 that makes them immutable.\n-c\n")
+
+
+def audit_immutable() -> bool:
+    """¿Las reglas de auditoría están bloqueadas hasta reiniciar (`-e 2`)?"""
+    out = recon._run(["auditctl", "-s"]) or ""
+    return bool(re.search(r"^enabled 2\b", out, re.M))
+
+
+def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = False) -> bool:
+    """Escribe 50-arx.rules con las reglas de Arx que están cargadas (con las reglas inmutables, las que quiere: no
+    se pueden probar hasta el arranque). Sin `create`, solo pone al día uno que ya existe. True si quedó escrito."""
+    if not _is_root() or not os.path.isdir(AUDIT_RULES_D):
+        return False
+    if not create and not os.path.exists(ARX_AUDIT_RULES):
+        return False
+    rules = _wanted_rules(canary_paths)
+    if not audit_immutable():
+        current = recon._run(["auditctl", "-l"]) or ""
+        rules = [r for r in rules if _rule_present(r, current)]
+    # una línea por regla: lo que lleve espacios o caracteres de control partiría la línea (nunca se escribe)
+    lines = [" ".join(r) for r in rules if all(a and a.isprintable() and not any(c.isspace() for c in a) for a in r)]
+    text = _ARX_RULES_HEADER + "".join(line + "\n" for line in lines)
+    try:
+        with open(ARX_AUDIT_RULES, encoding="utf-8") as f:
+            if f.read() == text:
+                return True
+    except OSError:
+        pass
+    tmp = f"{ARX_AUDIT_RULES}.arx-tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o640)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, ARX_AUDIT_RULES)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+    from arx.modules import integrity
+    try:
+        integrity.register_own(ARX_AUDIT_RULES, text)
+    except OSError:
+        pass
+    return True
+
+
+def remove_audit_rules_file() -> None:
+    try:
+        os.unlink(ARX_AUDIT_RULES)
+    except OSError:
+        pass
+    from arx.modules import integrity
+    try:
+        integrity.forget_own(ARX_AUDIT_RULES)
+    except OSError:
+        pass
 
 
 # Reiniciar auditd (a mano, o al actualizarse su paquete) recarga sus reglas desde /etc/audit/rules.d y borra las que
