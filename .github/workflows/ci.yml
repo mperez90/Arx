@@ -225,7 +225,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: CrowdSec LAPI
         run: |
-          docker run -d --name cs -p 127.0.0.1:8080:8080 -e DISABLE_ONLINE_API=true crowdsecurity/crowdsec:v1.8.3 >/dev/null
+          # su base local va en un volumen (sin él, la imagen se niega a arrancar)
+          docker run -d --name cs -p 127.0.0.1:8080:8080 -e DISABLE_ONLINE_API=true -v arx-cs-data:/var/lib/crowdsec/data \
+            crowdsecurity/crowdsec:v1.8.3 >/dev/null
           for _ in $(seq 90); do docker exec cs cscli lapi status >/dev/null 2>&1 && break; sleep 2; done
           docker exec cs cscli bouncers add arx-ci -o raw > "$RUNNER_TEMP/bouncer.key"
           docker exec cs cscli machines add arx-ci --password ci-machine-password-123 -f /tmp/arx-ci.yaml --force >/dev/null
