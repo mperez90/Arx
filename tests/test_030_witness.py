@@ -390,6 +390,16 @@ class LocalSide(Base):
             hb.tick()
         self.assertEqual(sent, ["WATCHDOG=1"])
 
+    def test_a_heartbeater_whose_dirs_changed_stops_instead_of_beating_for_someone_else(self):
+        """CI 2026-12-08: un hilo de latido de otra prueba latía con la configuración de la siguiente."""
+        hb = witness.Heartbeater({})
+        os.environ["ARX_STATE_DIR"] = str(self.d / "otro")
+        sent = []
+        with mock.patch.object(witness, "beat_once", lambda *a, **k: sent.append(1)):
+            hb.tick()
+        self.assertEqual(sent, [])
+        self.assertTrue(hb.stop.is_set())
+
     def test_fleet_goes_out_of_the_sweep(self):
         hb = witness.Heartbeater({})
         sent = []

@@ -205,7 +205,10 @@ UNIT
 systemctl daemon-reload; systemctl restart arxlab-ne; sleep 2
 check "sin la propuesta, el servicio ejecuta desde /tmp" bash -c "journalctl -u arxlab-ne --no-pager -o cat | grep -q '^ran'"
 py "
-from arx.modules import noexec
+from arx.modules import noexec, profile
+# lo que Arx habría aprendido observándolo: solo ejecuta /bin/sh (NoExecPaths solo se aplica a lo ya observado)
+profile._save({'subjects': {'system.slice/arxlab-ne.service': {'unit': 'arxlab-ne.service', 'execs': ['/usr/bin/sh'],
+               'status': 'watching', 'exec_until': '2020-01-01T00:00:00+00:00'}}})
 print('    ', noexec.apply('noexec:arxlab-ne.service'))"
 systemctl restart arxlab-ne; sleep 2
 check "con ella (tras reiniciarlo), el kernel lo deniega" bash -c "journalctl -u arxlab-ne --no-pager -o cat | tail -n 3 | grep -qiE 'permission denied|rc=126'"

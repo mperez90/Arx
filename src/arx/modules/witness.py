@@ -573,6 +573,9 @@ class Heartbeater(threading.Thread):
         self.cfg = cfg
         self.stop = threading.Event()
         self.beats = 0
+        # atado a los directorios con que nació: en un servicio no cambian nunca; si cambian (las pruebas cambian de
+        # estado entre una y otra), este hilo ya no es de nadie y se para en vez de latir con lo de otro
+        self.dirs = (str(config.config_dir()), str(config.state_dir()))
 
     def _fleet(self) -> None:
         from arx.modules import fleet
@@ -587,6 +590,9 @@ class Heartbeater(threading.Thread):
             fleet.report(fresh)
 
     def tick(self, state: str = "running") -> None:
+        if (str(config.config_dir()), str(config.state_dir())) != self.dirs:
+            self.stop.set()
+            return
         for step in (logchain.tick, lambda: beat_once(config.load_config() or self.cfg, state), self._fleet):
             try:
                 step()
