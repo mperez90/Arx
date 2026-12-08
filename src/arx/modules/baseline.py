@@ -459,6 +459,20 @@ def _own_services() -> set[str]:
     return {os.path.basename(p) for p in service._units() if p in sealed and p.endswith(".service")}
 
 
+# M03 (señuelo HTV-FS01): 24 h de un servidor tranquilo aprenden rangos estrechísimos (load1 [0,0-0,1], memoria
+# [12,9-13,7] %, disco [8,6-8,9] %) y cualquier variación normal salía como anomalía. Además de la mitad del rango
+# aprendido, un margen mínimo absoluto (y relativo para las conexiones) que una variación normal no alcanza.
+GAUGE_MIN_MARGIN = {"load1": 1.0, "mem_used_pct": 15.0, "disk_used_pct": 5.0, "conn_count": 20.0}
+GAUGE_MIN_RELATIVE = {"load1": 0.5, "conn_count": 0.5}
+
+
+def gauge_ceiling(key: str, g: dict) -> float:
+    """Por encima de esto, un indicador está fuera de lo aprendido."""
+    span = max(g["max"] - g["min"], 0.0)
+    margin = max(span * 0.5, GAUGE_MIN_MARGIN.get(key, 0.0), abs(g["max"]) * GAUGE_MIN_RELATIVE.get(key, 0.0))
+    return g["max"] + max(margin, 1e-9)
+
+
 def compare(baseline: dict, snap: dict) -> list[dict]:
     """Desvíos de una instantánea contra la base sellada. Lo usa `guard`."""
     anomalies: list[dict] = []
@@ -494,8 +508,7 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
     for key, val in snap["gauges"].items():
         g = gauges.get(key)
         if g and g["n"] >= 3:
-            span = max(g["max"] - g["min"], 1e-9)
-            if val > g["max"] + span * 0.5:
+            if val > gauge_ceiling(key, g):
                 anomalies.append(
                     {
                         "sev": "low",
