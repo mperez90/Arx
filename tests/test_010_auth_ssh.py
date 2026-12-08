@@ -89,3 +89,59 @@ class KeyOnly(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _entry(comm, exe, msg):
+    import json
+    return json.dumps({"_COMM": comm, "_EXE": exe, "MESSAGE": msg})
+
+
+class SudoSu(unittest.TestCase):
+    """W7: fallos de sudo y su, del journal y solo con el `_EXE` de verdad."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+        sensors._local_auth.clear()
+        self.addCleanup(sensors._local_auth.clear)
+        for p in (mock.patch.object(sensors, "sshd_exes_filter", lambda: ["/usr/sbin/sshd"]),
+                  mock.patch.object(sensors, "_service_account", lambda u: u in ("www-data", "postgres"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def feed(self, *entries):
+        lines = sensors._sshd_entries("\n".join(entries))
+        self.assertEqual(lines, [], "sudo/su nunca son líneas de sshd")
+        return sensors.local_auth_findings(now=1000.0)
+
+    def test_a_service_account_trying_sudo_is_high_at_once(self):
+        out = self.feed(_entry("sudo", "/usr/bin/sudo",
+                               "www-data : user NOT in sudoers ; TTY=unknown ; PWD=/var/www ; USER=root ; COMMAND=list"))
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["user"]) for f in out],
+                         [("local_auth_failure", "high", "www-data")])
+
+    def test_a_person_s_typo_is_not_an_alert_but_three_are(self):
+        typo = _entry("sudo", "/usr/bin/sudo",
+                      "  bob : 1 incorrect password attempt ; TTY=pts/0 ; PWD=/home/bob ; USER=root ; COMMAND=/bin/ls")
+        self.assertEqual(self.feed(typo), [])
+        more = _entry("sudo", "/usr/bin/sudo",
+                      "  bob : 2 incorrect password attempts ; TTY=pts/0 ; PWD=/home/bob ; USER=root ; COMMAND=/bin/ls")
+        out = self.feed(more)
+        self.assertEqual([(f["sev"], f["target"]["to"]) for f in out], [("med", "root")])
+        self.assertEqual(self.feed(more), [])  # una vez por ventana
+
+    def test_su_failures(self):
+        out = self.feed(*[_entry("su", "/usr/bin/su", "FAILED SU (to root) bob on pts/1") for _ in range(3)])
+        self.assertEqual([f["detail"] for f in out], ["bob no consiguió hacerse root con su (3 contraseña(s) "
+                                                     "errónea(s), 0 denegado(s))"])
+
+    def test_an_imitated_sudo_is_ignored(self):
+        fake = _entry("sudo", "/tmp/sudo", "www-data : user NOT in sudoers ; TTY=x ; PWD=/ ; USER=root ; COMMAND=x")
+        self.assertEqual(self.feed(fake), [])
+
+    def test_the_follower_also_asks_for_sudo_and_su(self):
+        cmd = sensors._follow_cmd("s=1;i=0")
+        self.assertIn("_COMM=sudo", cmd)
+        self.assertIn("_COMM=su", cmd)
+        self.assertEqual(cmd[-4:-3], ["--after-cursor=s=1;i=0"])

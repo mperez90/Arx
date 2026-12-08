@@ -1246,6 +1246,12 @@ def sshd_exes_filter() -> list[str] | None:
 
 
 _SSHD_COMM = ["_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"]  # OpenSSH 10 separa la parte de antes de autenticar
+# W7 (0.1.0): sudo y su van por el mismo seguidor (un solo journalctl). `_COMM` se imita: solo cuenta lo que lleva el
+# `_EXE` del binario de verdad; sin journald (auth.log, que escribe cualquiera con `logger`) no se leen.
+_LOCAL_AUTH_COMM = ["_COMM=sudo", "_COMM=su"]
+_LOCAL_AUTH_EXES = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/su", "/bin/su", "/usr/sbin/su"}
+_LOCAL_AUTH_MAX = 2000
+_local_auth: list[tuple[str, str]] = []   # (comm, mensaje) pendientes para el barrido
 
 
 def _sshd_entries(out: str) -> list[str]:
@@ -1269,6 +1275,10 @@ def _sshd_entries(out: str) -> list[str]:
         if not isinstance(msg, str):
             continue
         exe = e.get("_EXE")
+        if e.get("_COMM") in ("sudo", "su"):
+            if exe in _LOCAL_AUTH_EXES and len(_local_auth) < _LOCAL_AUTH_MAX:
+                _local_auth.append((e["_COMM"], msg))
+            continue  # nunca como línea de sshd
         if exes is not None and exe not in exes:
             continue
         lines.append(msg)
@@ -1286,7 +1296,7 @@ _follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started"
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
     start = [f"--after-cursor={cursor_text}"] if cursor_text else ["-n", "0"]
-    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *start, *_SSHD_COMM]
+    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_LOCAL_AUTH_COMM, *start, *_SSHD_COMM]
 
 
 def _follow_reader(proc) -> None:
@@ -1392,7 +1402,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     if follow and (got := _follow_drain()) is not None:
         return got
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
-    match = _SSHD_COMM
+    match = [*_SSHD_COMM, *_LOCAL_AUTH_COMM]
     cursor = config.state_dir() / "journal-sshd.cursor"
     fresh = config.state_dir() / "journal-sshd.fresh"  # sshd aún no había escrito nada
     try:
@@ -1490,7 +1500,63 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 "target": {"ip": ip, "user": user},
             })
     config.write_json(_window_path("auth"), win)
-    return events + fired
+    return events + fired + local_auth_findings(now)
+
+
+SUDO_FAIL_RE = re.compile(r"^\s*([a-z_][a-z0-9_.-]{0,31}\$?) : (\d+) incorrect password attempts? ;.*?\bUSER=(\S+) ;")
+SUDO_DENY_RE = re.compile(r"^\s*([a-z_][a-z0-9_.-]{0,31}\$?) : (?:user NOT in sudoers|user NOT authorized on host|"
+                          r"command not allowed) ;.*?\bUSER=(\S+) ;")
+SU_FAIL_RE = re.compile(r"^FAILED SU \(to (\S+)\) ([a-z_][a-z0-9_.-]{0,31}\$?) on (\S+)")
+LOCAL_AUTH_THRESHOLD = 3   # contraseñas mal escritas por una persona en la ventana: menos es un despiste
+
+
+def _service_account(user: str) -> bool:
+    """Una cuenta de servicio (www-data, postgres…): nadie escribe su contraseña; si intenta sudo/su, es lo que hace
+    quien acaba de entrar por una aplicación."""
+    import pwd
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return False
+    return pw.pw_uid != 0 and (pw.pw_uid < 1000 or pw.pw_shell.endswith(("nologin", "/false")))
+
+
+def local_auth_findings(now: float | None = None) -> list[dict]:
+    """W7: fallos de sudo y su (del journal, con el `_EXE` de verdad). Una cuenta de servicio que lo intenta → high; una
+    persona fuera de sudoers → med; contraseñas mal escritas → med a partir de LOCAL_AUTH_THRESHOLD en la ventana."""
+    now = now if now is not None else time.time()
+    pending, _local_auth[:] = list(_local_auth), []
+    win = _prune(config.read_json(_window_path("local_auth"), {}), now, AUTH_WINDOW_S)
+    out = []
+    for comm, msg in pending:
+        if (m := SUDO_FAIL_RE.match(msg)):
+            user, n, to, how = m.group(1), int(m.group(2)), m.group(3), "sudo"
+        elif (m := SUDO_DENY_RE.match(msg)):
+            user, n, to, how = m.group(1), 0, m.group(2), "sudo-denied"
+        elif comm == "su" and (m := SU_FAIL_RE.match(msg)):
+            user, n, to, how = m.group(2), 1, m.group(1), "su"
+        else:
+            continue
+        e = win.setdefault(user, {"t": now, "fails": 0, "denied": 0, "to": to})
+        e["t"], e["to"] = now, to
+        e["fails"] += n
+        e["denied"] += how == "sudo-denied"
+        service = _service_account(user)
+        if e.get("fired") or not (service or e["denied"] or e["fails"] >= LOCAL_AUTH_THRESHOLD):
+            continue
+        e["fired"] = True
+        sev = "high" if service else "med"
+        why = (tr("a service account does not type passwords: trying sudo or su is what someone who got in through "
+                  "an application does") if service else
+               tr("an account outside sudoers trying to become {to}", to=to) if e["denied"] else
+               tr("several wrong passwords to become {to}: a typo is one or two", to=to))
+        out.append({"sev": sev, "kind": "local_auth_failure",
+                    "detail": tr("{user} failed to become {to} with {how} ({n} wrong password(s), {d} denied)",
+                                 user=user, to=to, how="su" if how == "su" else "sudo", n=e["fails"], d=e["denied"]),
+                    "why": why, "target": {"user": user, "to": to},
+                    "fp_key": f"local_auth_failure|{user}|{to}"})
+    config.write_json(_window_path("local_auth"), win)
+    return out
 
 
 def _scan_from_nft() -> dict[str, set[int]] | None:

@@ -2919,4 +2919,12 @@ ES = {
         'no se pudo mover a la cuarentena',
     'the file is no longer there':
         'el fichero ya no está',
+    'a service account does not type passwords: trying sudo or su is what someone who got in through an application does':
+        'una cuenta de servicio no escribe contraseñas: intentar sudo o su es lo que hace quien entró por una aplicación',
+    'an account outside sudoers trying to become {to}':
+        'una cuenta fuera de sudoers intentando hacerse {to}',
+    'several wrong passwords to become {to}: a typo is one or two':
+        'varias contraseñas erróneas para hacerse {to}: un despiste es una o dos',
+    '{user} failed to become {to} with {how} ({n} wrong password(s), {d} denied)':
+        '{user} no consiguió hacerse {to} con {how} ({n} contraseña(s) errónea(s), {d} denegado(s))',
 }
