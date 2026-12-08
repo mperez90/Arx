@@ -105,7 +105,8 @@ _SERVICE_PATH_RE = re.compile(r"^(?:[A-Za-z0-9@_.:\\-]+/)*system\.slice/[A-Za-z0
 _EXEC_FREE = re.compile(r"^(?:cron|crond|anacron|atd|ssh|sshd|getty@[\w-]*|serial-getty@[\w-]*)\.service$")
 _PATH_RE = re.compile(r"^system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # Unidades de un solo uso de `systemd-run` (run-u123, run-r9f…): nada que aprender de ellas, nunca son «lo normal»
-_TRANSIENT_RE = re.compile(r"^run-[ur][0-9a-f]+\.service$")
+# (systemd 257, Debian 13: run-p<pid>-i<n>.service)
+_TRANSIENT_RE = re.compile(r"^run-(?:[ur][0-9a-f]+|p\d+-i\d+)\.service$")
 MAX_WRITABLE_SCRIPTS = 16
 # sshd (y sus unidades por conexión) tiene su propia regla: antes de autenticar, solo lo que declara su configuración
 _SSHD_UNIT_RE = re.compile(r"(?:^|/)system-sshd\.slice/|(?:^|/)sshd?(?:@[^/]*)?\.service$")

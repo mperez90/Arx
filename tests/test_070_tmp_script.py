@@ -76,6 +76,11 @@ class Learned(unittest.TestCase):
         e = ev(["bash", "/tmp/x"])
         self.assertFalse(profile._writable_script_known(None, e, NOW, {}))
         self.assertFalse(profile._writable_script_known(self.subject(unit="run-u42.service"), e, NOW, {}))
+        # systemd 257 (Debian 13) las llama de otra forma
+        e2 = ev(["bash", "/tmp/x"], unit="system.slice/run-p104622-i104922.service")
+        self.assertFalse(profile._writable_script_known(self.subject(unit="run-p104622-i104922.service"), e2, NOW, {}))
+        self.assertTrue(profile._TRANSIENT_RE.match("run-r9f3a.service"))
+        self.assertFalse(profile._TRANSIENT_RE.match("run-parts.service"))
 
     def test_se_aprende_por_interprete_mientras_se_observa(self):
         s = self.subject(status="observing")
