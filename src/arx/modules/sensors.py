@@ -230,18 +230,25 @@ def _rule_present(rule: list[str], current: str) -> bool:
 
 
 def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
-    """Las reglas de Arx que faltaban y se pusieron (por el código de salida de auditctl: una que ya está da error,
-    así que un formato de `auditctl -l` distinto no cuenta como «faltaba»). Si el fichero persistente de Arx existe,
-    queda al día con lo que se cargó."""
+    """Las reglas de Arx que FALTABAN y se volvieron a poner (por el código de salida de auditctl: una que ya está da
+    error, así que un formato de `auditctl -l` distinto no cuenta como «faltaba»). Una regla que se pone por primera
+    vez (una ruta vigilada que acaba de aparecer: el ~/.ssh de una cuenta nueva) no faltaba: no cuenta. Si el fichero
+    persistente de Arx existe, queda al día con lo que se cargó."""
     current = recon._run(["auditctl", "-l"]) or ""
-    added = tried = 0
+    readded = tried = 0
     wanted = _wanted_rules(canary_paths)
+    loaded: set = _audit_watch.setdefault("loaded", set())
     for rule in wanted:
+        ident = " ".join(rule)
         if _rule_present(rule, current):
+            loaded.add(ident)
             continue
         tried += 1
         r = subprocess.run(["auditctl", *rule], capture_output=True, text=True, timeout=10)
-        added += r.returncode == 0
+        if r.returncode == 0:
+            readded += ident in loaded
+            loaded.add(ident)
+    added = readded
     try:  # sin nada nuevo, lo cargado es lo de antes: no hace falta otro `auditctl -l`
         persist_audit_rules(canary_paths, current=None if tried else current, wanted=wanted)
     except Exception:  # noqa: BLE001 - el fichero persistente es un extra: nunca tumba la carga en caliente
