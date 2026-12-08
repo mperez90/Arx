@@ -187,5 +187,8 @@ jobs:
           channel="--latest"
           case "$GITHUB_REF_NAME" in *rc[0-9]*|*a[0-9]*|*b[0-9]*) channel="--prerelease --latest=false" ;; esac
           # shellcheck disable=SC2086
+          # las notas escritas de esa versión (docs/release-<tag>.md); si no las hay, las generadas
+          notes="--generate-notes"
+          [ -f "docs/release-$GITHUB_REF_NAME.md" ] && notes="--notes-file docs/release-$GITHUB_REF_NAME.md"
           gh release create "$GITHUB_REF_NAME" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz dist/SHA256SUMS \
-            --title "Arx $GITHUB_REF_NAME" --generate-notes $channel
+            --title "Arx $GITHUB_REF_NAME" $notes $channel
