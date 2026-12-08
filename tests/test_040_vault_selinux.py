@@ -204,18 +204,17 @@ class VaultRestore(unittest.TestCase):
         self.assertEqual(rec[0]["sev"], "high")
         self.assertIn("restorecon -v", rec[0]["result"])
 
-    def test_a_backup_from_before_0_1_0_takes_the_owner_of_what_is_there_or_of_its_directory(self):
-        self.r.backup_critical({"shadow": [self.p]})
-        m = self.manifest()
-        for k in ("uid", "gid"):
-            m[self.p].pop(k)
-        self.r.config.write_json(self.r._vault_manifest_path(), m)
-        st = os.stat(self.p)
-        self.assertEqual(self.r._restore_owner(self.p, m[self.p]), (st.st_uid, st.st_gid))
-        os.unlink(self.p)
-        parent = os.stat(self.tmp)
-        want = (parent.st_uid, parent.st_gid) if parent.st_uid != 0 else None
-        self.assertEqual(self.r._restore_owner(self.p, m[self.p]), want)
+    def test_a_backup_from_before_0_1_0_never_takes_the_owner_of_the_hostile_file(self):
+        """Revisión de W9: el atacante cambia /etc/passwd y le hace chown a su usuario; sin dueño respaldado, la
+        restauración no puede devolverlo con el dueño que él eligió."""
+        m = {"mode": 0o644}
+        self.assertIsNone(self.r._restore_owner("/etc/passwd", m))  # root
+        with mock.patch.object(self.r.os, "lstat", side_effect=lambda p: os.stat_result(
+                (0o40755, 0, 0, 0, 1000 if p == "/home/u" else 0, 1000 if p == "/home/u" else 0, 0, 0, 0, 0))):
+            self.assertEqual(self.r._restore_owner("/home/u/.bashrc", m), (1000, 1000))  # su home, su dueño
+            import grp
+            with mock.patch.object(grp, "getgrnam", lambda name: type("G", (), {"gr_gid": 42})()):
+                self.assertEqual(self.r._restore_owner("/etc/shadow", m), (0, 42))
 
     def test_without_a_saved_label_the_policy_default_is_used(self):
         with mock.patch.object(selinux, "enabled", lambda: True), \

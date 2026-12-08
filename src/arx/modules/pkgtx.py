@@ -312,21 +312,29 @@ def transaction(name: str, ts: float, pids=None) -> dict | None:
     return open_one
 
 
-def _manager_alive(pid, comm: str | None = None) -> bool:
-    """¿Sigue vivo ese gestor de paquetes (rpm, dnf, PackageKit)? Su transacción aún no ha cerrado. Con `comm`, el
-    proceso tiene que seguir llamándose igual que cuando escribió (un número que ya lleva otro no cuenta)."""
+def _impostor(sc: dict) -> bool:
+    """¿El proceso del evento sigue vivo, con el mismo nombre, y NO es un gestor de paquetes de verdad?"""
     try:
-        pid = int(pid)
+        alive_as = procring._comm(int(sc.get("pid")))
     except (TypeError, ValueError):
         return False
-    if pid <= 1:
+    if not alive_as:
+        return False  # ya salió (o el número no se lee): no se puede saber así
+    return alive_as == sc.get("comm") and not procring.package_manager(sc.get("pid"))
+
+
+def _manager_alive(pid, comm: str | None = None) -> bool:
+    """¿Sigue vivo ese gestor de paquetes? Su transacción aún no ha cerrado. Tiene que serlo de verdad (por su
+    ejecutable y sus argumentos: un script llamado «dnf» no lo es) y, con `comm`, llamarse igual que cuando escribió
+    (un número que ya lleva otro no cuenta). Es lo que alarga la espera a media hora: nunca por el nombre solo."""
+    if not procring.package_manager(pid):
         return False
+    if comm is None:
+        return True
     try:
-        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
-            now = f.read().strip()
-    except OSError:
+        return procring._comm(int(pid)) == comm
+    except (TypeError, ValueError):
         return False
-    return now == comm if comm else (now in MANAGER_COMMS or now == "rpm")
 
 
 def in_transaction(name: str, ts: float) -> bool:
@@ -461,16 +469,23 @@ def _watched_inodes() -> dict:
 
 
 def _parent_dir(f: dict) -> str | None:
-    """El directorio del evento según su registro PARENT: absoluto, o el directorio vigilado con ese inodo."""
+    """El directorio del evento según su registro PARENT, por su INODO: el directorio vigilado con ese inodo o, si su
+    nombre es absoluto, ese nombre solo si sigue siendo ese inodo. El nombre solo no vale: con un *at relativo a un
+    descriptor de directorio el kernel apunta ahí el cwd, y con un nombre relativo («sudoers.d/») el tramo relativo."""
     for p in f["paths"]:
         if p.get("nametype") != "PARENT":
             continue
-        name = p.get("name") or ""
-        if name.startswith("/") and not name.startswith("/proc/"):
-            return name
-        known = _watched_inodes().get((p.get("dev"), p.get("inode")))
+        ident = (p.get("dev"), p.get("inode"))
+        known = _watched_inodes().get(ident)
         if known:
             return known
+        name = p.get("name") or ""
+        if name.startswith("/") and not name.startswith("/proc/"):
+            try:
+                st = os.stat(name)
+            except OSError:
+                return None
+            return name if (_dev(st.st_dev), str(st.st_ino)) == ident else None
     return None
 
 
@@ -490,8 +505,8 @@ def _files(f: dict) -> list[str] | None:
             continue
         if name and not name.startswith("/") and name != "(null)":
             parent = _parent_dir(f)
-            if parent:  # relativo a un descriptor de directorio (los *at de librpm), no al cwd
-                out.append(os.path.normpath(os.path.join(parent, name)))
+            if parent:  # el directorio que el PARENT prueba, más el último tramo del nombre (los *at de librpm)
+                out.append(os.path.normpath(os.path.join(parent, os.path.basename(name.rstrip("/")))))
                 continue
         if name == "(null)" or not name:
             # el nombre más reciente que se le conoció a ese inodo hasta este evento (un inodo se reutiliza); si no,
@@ -609,7 +624,10 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
     elif rpm_host and (exe == RPM or (sc.get("comm") in MANAGER_COMMS and checker.tool(exe)
                                       and sc.get("uid") == "0")):
         # rpm, o dnf (python con librpm): el gestor mismo, tenga o no sesión, como dpkg. Que el «comm» sea dnf lo
-        # puede imitar un root; la ventana de ese paquete y que el fichero quede intacto siguen mandando
+        # puede imitar un root: si el proceso sigue vivo con ese nombre y no es un gestor de verdad (por su ejecutable
+        # y su script), no lo es. Si ya salió, la ventana de ese paquete y que el fichero quede intacto mandan
+        if _impostor(sc):
+            return "unexplained", None
         writer = "dpkg"
     else:
         if sc.get("uid") != "0" or sc.get("euid", sc.get("uid")) != "0" or not checker.tool(exe):

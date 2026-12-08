@@ -81,11 +81,68 @@ def keyids(blob: bytes) -> set[str]:
     return out
 
 
-def _key_files(spec: str) -> list[str]:
+_BASEARCH = {"i386": "i386", "i486": "i386", "i586": "i386", "i686": "i386", "armv7l": "armhfp", "armv7hl": "armhfp",
+             "armv6l": "armhfp", "ppc64le": "ppc64le", "ppc64": "ppc64", "s390x": "s390x", "x86_64": "x86_64",
+             "aarch64": "aarch64", "riscv64": "riscv64"}
+DNF_VAR_DIRS = ("/etc/dnf/vars", "/etc/yum/vars")
+OS_RELEASE = "/etc/os-release"
+
+
+def _releasever() -> str | None:
+    """Lo que dnf llama $releasever: la versión con que el paquete de la distribución provee
+    `system-release(releasever)` («9» en Rocky 9, «41» en Fedora); si no, el VERSION_ID de os-release."""
+    try:
+        db = rpmdb.db()
+        v = db.provided_version("system-release(releasever)") if db else None
+    except (rpmdb.NoAnswer, rpmdb.HeaderError):
+        v = None
+    if v:
+        return v
+    try:
+        with open(OS_RELEASE, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, val = line.strip().partition("=")
+                if k == "VERSION_ID" and val:
+                    return val.strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def dnf_vars() -> dict[str, str]:
+    """Las variables de dnf para expandir un `gpgkey=` (las de Fedora y EPEL llevan $releasever y $basearch)."""
+    machine = os.uname().machine
+    out = {"arch": machine, "basearch": _BASEARCH.get(machine, machine)}
+    rel = _releasever()
+    if rel:
+        out["releasever"] = rel
+        out["releasever_major"], _, out["releasever_minor"] = rel.partition(".")
+    for d in DNF_VAR_DIRS:  # /etc/dnf/vars manda, como en dnf (también sobre releasever)
+        for path in sorted(glob.glob(os.path.join(d, "*"))):
+            name = os.path.basename(path)
+            if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", name):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    value = f.read(256).strip().splitlines()[0] if os.path.isfile(path) else ""
+            except (OSError, IndexError):
+                continue
+            if value and re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", value):
+                out[name] = value
+    return out
+
+
+def _expand(text: str, variables: dict[str, str]) -> str:
+    return re.sub(r"\$\{?([A-Za-z0-9_]+)\}?", lambda m: variables.get(m.group(1), m.group(0)), text)
+
+
+def _key_files(spec: str, variables: dict[str, str] | None = None) -> list[str]:
     out = []
     for url in re.split(r"[\s,]+", spec or ""):
         if url.startswith("file://"):
-            out.append(url[len("file://"):])
+            path = _expand(url[len("file://"):], variables or {})
+            if "$" not in path and ".." not in path.split("/"):  # una variable sin valor no se abre a ciegas
+                out.append(path)
     return out
 
 
@@ -102,6 +159,7 @@ def repo_keys() -> dict[str, list[str]]:
             default_gpgcheck = cp.get("main", "gpgcheck").strip()
             break
     out: dict[str, list[str]] = {}
+    variables = dnf_vars()
     for d in REPO_DIRS:
         for path in sorted(glob.glob(os.path.join(d, "*.repo"))):
             cp = configparser.ConfigParser(interpolation=None, strict=False)
@@ -114,7 +172,7 @@ def repo_keys() -> dict[str, list[str]]:
                 gpgcheck = cp.get(section, "gpgcheck", fallback=default_gpgcheck).strip()
                 if enabled not in ("1", "true", "yes") or gpgcheck not in ("1", "true", "yes"):
                     continue
-                for kf in _key_files(cp.get(section, "gpgkey", fallback="")):
+                for kf in _key_files(cp.get(section, "gpgkey", fallback=""), variables):
                     try:
                         with open(kf, encoding="ascii", errors="replace") as f:
                             text = f.read(KEY_MAX)
@@ -150,19 +208,38 @@ def _all_including_pubkeys(db: rpmdb.Db):
 
 
 # ── origen e integridad ──────────────────────────────────────────────────────
+def _headers(pkg: str) -> list:
+    """Las cabeceras instaladas de un paquete (varias: dos kernels, x86_64 e i686). Sin respuesta de la base, ninguna."""
+    try:
+        db = rpmdb.db()
+        return db.headers_of(pkg.partition(":")[0]) if db else []
+    except (rpmdb.NoAnswer, rpmdb.HeaderError):
+        return []
+
+
 def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
-    """(firmado por un repositorio, por qué). Ver el módulo."""
-    db = rpmdb.db()
+    """(firmado por un repositorio, por qué). Ver el módulo. Con varias versiones instaladas, todas."""
+    try:
+        db = rpmdb.db()
+    except rpmdb.NoAnswer:
+        db = None
     if db is None:
         return False, tr("there is no rpm database here")
-    h = db.header_of(pkg.partition(":")[0])
-    if h is None:
+    headers = _headers(pkg)
+    if not headers:
         return False, tr("rpm does not know this package")
+    try:
+        repos, imported = repo_keys(), imported_keys(db)
+    except (rpmdb.NoAnswer, rpmdb.HeaderError):
+        return False, tr("rpm does not know this package")
+    verdicts = [_signed_header(h, repos, imported) for h in headers]
+    return next((v for v in verdicts if not v[0]), verdicts[0])
+
+
+def _signed_header(h, repos: dict, imported: set) -> tuple[bool, str]:
     signer = h.signer()
     if not signer:
         return False, tr("the installed package carries no signature (a local build, or installed with --nosignature)")
-    repos = repo_keys()
-    imported = imported_keys(db)
     if signer in repos and signer[-8:] in imported:
         return True, tr("signed with key {k} ({repos})", k=signer, repos=", ".join(sorted(set(repos[signer]))[:3]))
     if signer[-8:] in imported:
@@ -171,29 +248,36 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
 
 
 def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | None:
-    db = rpmdb.db()
-    if db is None:
+    """(cambiados, que faltan) de todas sus versiones instaladas; None si no se puede saber."""
+    headers = _headers(pkg)
+    if not headers:
         return None
-    h = db.header_of(pkg.partition(":")[0])
-    if h is None:
+    changed, missing = [], []
+    try:
+        for h in headers:
+            c, m = rpmdb.verify(h, root=root)
+            changed += [p for p in c if p not in changed]
+            missing += [p for p in m if p not in missing]
+    except (rpmdb.HeaderError, OSError):
         return None
-    return rpmdb.verify(h, root=root)
+    return changed, missing
 
 
 def intact(path: str, pkg: str, variants=None) -> bool | None:
-    """¿El fichero es el que instaló rpm? None si la cabecera no lo describe (o no es un fichero regular)."""
-    db = rpmdb.db()
-    if db is None:
-        return None
-    h = db.header_of(pkg.partition(":")[0])
-    if h is None:
-        return None
+    """¿El fichero es el que instaló rpm? None si ninguna versión instalada lo describe, no es un fichero regular o
+    no se puede leer la base: lo que no se puede probar nunca es «cambiado»."""
     wanted = set(variants(path) if variants else [path])
-    algo = h.digest_algo()
-    for f in h.files():
-        if f.path in wanted and f.digest:
-            current = rpmdb._digest(path, algo)
-            return None if current is None else current == f.digest
+    try:
+        for h in _headers(pkg):
+            algo = h.digest_algo()
+            for f in h.files():
+                if f.path in wanted and f.digest:
+                    if not f.vflags & rpmdb.VERIFY_DIGEST:
+                        return None  # %verify(not md5): el paquete no promete su contenido
+                    current = rpmdb._digest(path, algo)
+                    return None if current is None else current == f.digest
+    except (rpmdb.HeaderError, OSError):
+        return None
     return None
 
 
@@ -201,16 +285,17 @@ def intact(path: str, pkg: str, variants=None) -> bool | None:
 def installed_at(pkg: str):
     """Cuándo se instaló (INSTALLTIME de la cabecera), o None."""
     from datetime import datetime, timezone
-    db = rpmdb.db()
-    h = db.header_of(pkg.partition(":")[0]) if db else None
-    t = h.int("INSTALLTIME") if h else None
-    return datetime.fromtimestamp(t, timezone.utc) if t else None
+    times = [t for t in (h.int("INSTALLTIME") for h in _headers(pkg)) if t]
+    return datetime.fromtimestamp(max(times), timezone.utc) if times else None
 
 
 def scripts(pkg: str) -> dict[str, str]:
-    db = rpmdb.db()
-    h = db.header_of(pkg.partition(":")[0]) if db else None
-    return h.scripts() if h else {}
+    """Los scriptlets de la versión instalada más reciente."""
+    headers = sorted(_headers(pkg), key=lambda h: h.int("INSTALLTIME") or 0)
+    try:
+        return headers[-1].scripts() if headers else {}
+    except rpmdb.HeaderError:
+        return {}
 
 
 def official_copy(pkg: str, version: str, arch: str, workdir: str, run) -> str | None:

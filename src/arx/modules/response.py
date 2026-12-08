@@ -1165,24 +1165,27 @@ def _sealed_files() -> set[str] | None:
     return set(files) if isinstance(files, dict) else None
 
 
+_SHADOW_FILES = ("/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-")
+
+
 def _restore_owner(path: str, meta: dict) -> tuple[int, int] | None:
-    """El dueño con el que vuelve: el respaldado; en un respaldo de antes de 0.1.0, el del fichero que hay (si sigue
-    siendo un fichero normal) o, si ya no está, el del directorio cuando es de un usuario (su ~/.bashrc). Sin nada
-    de eso, root (None)."""
+    """El dueño con el que vuelve: el respaldado. En un respaldo de antes de 0.1.0 (sin dueño), NUNCA el del fichero
+    que hay ahora (es el que dejó el atacante: un chown a su usuario le daría /etc/passwd): el del directorio cuando
+    es de un usuario (su ~/.bashrc); los de contraseñas, root con el grupo shadow si existe; lo demás, root (None)."""
     if isinstance(meta.get("uid"), int) and isinstance(meta.get("gid"), int):
         return meta["uid"], meta["gid"]
-    try:
-        st = os.lstat(path)
-        if stat.S_ISREG(st.st_mode):
-            return st.st_uid, st.st_gid
-    except OSError:
-        pass
     try:
         parent = os.lstat(os.path.dirname(path) or "/")
         if stat.S_ISDIR(parent.st_mode) and parent.st_uid != 0:
             return parent.st_uid, parent.st_gid
     except OSError:
         pass
+    if path in _SHADOW_FILES:
+        import grp
+        try:
+            return 0, grp.getgrnam("shadow").gr_gid
+        except KeyError:
+            return 0, 0
     return None
 
 

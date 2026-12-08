@@ -35,7 +35,10 @@ TAG = {"NAME": 1000, "VERSION": 1001, "RELEASE": 1002, "EPOCH": 1003, "INSTALLTI
        "FILEDIGESTS": 1035, "FILELINKTOS": 1036, "FILEFLAGS": 1037, "SOURCERPM": 1044, "PREINPROG": 1085,
        "POSTINPROG": 1086, "PREUNPROG": 1087, "POSTUNPROG": 1088, "DIRINDEXES": 1116, "BASENAMES": 1117,
        "DIRNAMES": 1118, "FILEDIGESTALGO": 5011, "RSAHEADER": 268, "DSAHEADER": 267, "SHA256HEADER": 273,
-       "PRETRANS": 1151, "POSTTRANS": 1152, "VENDOR": 1011, "PACKAGER": 1015, "FILESTATES": 1029}
+       "PRETRANS": 1151, "POSTTRANS": 1152, "VENDOR": 1011, "PACKAGER": 1015, "FILESTATES": 1029,
+       "FILEVERIFYFLAGS": 1045, "LONGFILESIZES": 5008, "PROVIDENAME": 1047, "PROVIDEVERSION": 1113}
+# FILEVERIFYFLAGS (rpmvf.h): lo que `rpm -V` comprueba de cada fichero; `%verify(not md5 size mtime)` los quita
+VERIFY_DIGEST, VERIFY_SIZE, VERIFY_LINKTO = 1 << 0, 1 << 1, 1 << 2
 NULL, CHAR, INT8, INT16, INT32, INT64, STRING, BIN, STRING_ARRAY, I18NSTRING = range(10)
 FILE_CONFIG, FILE_DOC, FILE_GHOST = 1, 2, 64
 DIGEST_ALGOS = {1: "md5", 2: "sha1", 8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
@@ -59,6 +62,7 @@ class FileEntry(NamedTuple):
     digest: str
     link: str
     state: int = 0     # FILESTATES: 0 normal, 1 sustituido, 2 no instalado (--nodocs, otro idioma), 3 compartido, 4 color
+    vflags: int = -1   # FILEVERIFYFLAGS; -1: todo (el valor por defecto de rpm)
 
 
 # ── la cabecera ──────────────────────────────────────────────────────────────
@@ -153,21 +157,24 @@ class Header:
             return []
         n = len(names)
         modes = self.ints("FILEMODES") or [0] * n
-        sizes = self.ints("FILESIZES") or [0] * n
+        sizes = self.ints("FILESIZES") or self.ints("LONGFILESIZES") or [0] * n  # ≥ 4 GiB: solo LONGFILESIZES
         flags = self.ints("FILEFLAGS") or [0] * n
         digests = self.strs("FILEDIGESTS") or [""] * n
         links = self.strs("FILELINKTOS") or [""] * n
         states = self.ints("FILESTATES") or [0] * n
+        vflags = self.ints("FILEVERIFYFLAGS") or [-1] * n
         if not (len(idx) == len(modes) == len(sizes) == len(flags) == len(digests) == len(links) == n):
             raise HeaderError("file arrays of different lengths")
         if len(states) != n:
             states = [0] * n
+        if len(vflags) != n:
+            vflags = [-1] * n
         out = []
         for i in range(n):
             if not 0 <= idx[i] < len(dirs):
                 raise HeaderError("dir index out of range")
             out.append(FileEntry(dirs[idx[i]] + names[i], modes[i], sizes[i], flags[i], digests[i], links[i],
-                                 states[i]))
+                                 states[i], vflags[i]))
         return out
 
     def digest_algo(self) -> str:
@@ -364,6 +371,23 @@ class Db:
         found = self.headers_of(name, limit=1)
         return found[0] if found else None
 
+    def provided_version(self, capability: str) -> str | None:
+        """La versión con que un paquete instalado provee `capability` (`system-release(releasever)` → «9»)."""
+        def run(con):
+            try:
+                rows = con.execute("SELECT hnum, idx FROM Providename WHERE key = ?", (capability,)).fetchall()
+            except sqlite3.Error:
+                return None
+            for hnum, i in rows:
+                h = self._header(con, hnum)
+                if h is None:
+                    continue
+                vers = h.strs("PROVIDEVERSION")
+                if 0 <= i < len(vers) and vers[i]:
+                    return vers[i]
+            return None
+        return self._query(run)
+
     def headers_of(self, name: str, limit: int = 8) -> list[Header]:
         """Las cabeceras instaladas con ese nombre: más de una con multilib (x86_64 e i686) o un kernel por versión."""
         def run(con):
@@ -441,7 +465,9 @@ def _digest(path: str, algo: str) -> str | None:
 
 def verify(h: Header, root: str = "") -> tuple[list[str], list[str]]:
     """(cambiados, que faltan) de un paquete, como `rpm -V` pero en proceso. No cuentan %config (los cambia su
-    dueño), %ghost (los crea el programa), directorios ni dispositivos; un enlace se compara por su destino."""
+    dueño), %ghost (los crea el programa), directorios ni dispositivos; un enlace se compara por su destino; lo que el
+    paquete marca `%verify(not md5 size)` (ficheros que se rehacen al usarse) no se compara. Lo que no se puede leer o
+    resumir (un algoritmo que el sistema no da, como md5 en FIPS) no se puede probar: no cuenta como cambiado."""
     algo = h.digest_algo()
     changed, missing = [], []
     for f in h.files():
@@ -456,6 +482,8 @@ def verify(h: Header, root: str = "") -> tuple[list[str], list[str]]:
         except OSError:
             continue
         if stat.S_ISLNK(f.mode):
+            if not f.vflags & VERIFY_LINKTO:
+                continue
             try:
                 if os.readlink(p) != f.link:
                     changed.append(f.path)
@@ -464,6 +492,25 @@ def verify(h: Header, root: str = "") -> tuple[list[str], list[str]]:
             continue
         if not stat.S_ISREG(f.mode) or not f.digest:
             continue
-        if not stat.S_ISREG(st.st_mode) or st.st_size != f.size or _digest(p, algo) != f.digest:
+        if not stat.S_ISREG(st.st_mode):
             changed.append(f.path)
+            continue
+        if f.vflags & VERIFY_SIZE and st.st_size != f.size:
+            changed.append(f.path)
+            continue
+        if f.vflags & VERIFY_DIGEST:
+            got = _digest(p, algo)
+            if got is not None and got != f.digest:
+                changed.append(f.path)
     return changed, missing
+
+
+def header_listing(headers: list[Header], path: str) -> Header | None:
+    """De las versiones instaladas de un paquete (dos kernels, x86_64 e i686), la que lista esa ruta."""
+    for h in headers:
+        try:
+            if any(f.path == path for f in h.files()):
+                return h
+        except HeaderError:
+            continue
+    return None

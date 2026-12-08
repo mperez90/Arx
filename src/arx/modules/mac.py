@@ -86,9 +86,15 @@ def state() -> list[str]:
         items.add(f"selinux-config:{cfg}")
     if mode != "disabled":
         items |= {f"selinux-permissive:{d}" for d in permissive_domains(ptype)}
-    for name, m in (apparmor_profiles() or {}).items():
+    profiles = apparmor_profiles()
+    if profiles is not None:  # AppArmor está (aunque sin perfiles: aa-teardown los descarga todos)
+        items.add("apparmor-present")
+    for name, m in (profiles or {}).items():
         items.add(f"apparmor:{m}:{name}")
     return sorted(items)
+
+
+UNLOAD_MANY = 5   # más perfiles descargados de golpe: un solo aviso (aa-teardown, systemctl stop apparmor)
 
 
 def _snap(name: str) -> bool:
@@ -123,7 +129,13 @@ def detect(known, now: list[str] | None = None) -> list[dict]:
                             tr("semanage permissive leaves one service without policy while the rest keeps "
                                "enforcing: it does not show in getenforce")))
     profiles = {i.split(":", 2)[2]: i.split(":", 2)[1] for i in now_items if i.startswith("apparmor:")}
-    have_aa = any(i.startswith("apparmor:") for i in now_items)
+    # presente = su lista se puede leer, aunque esté vacía (si no, descargarlos TODOS no avisaba)
+    have_aa = "apparmor-present" in now_items or any(i.startswith("apparmor:") for i in now_items)
+    if "apparmor-present" in known and not have_aa and "apparmor-off" not in known:
+        out.append(_finding("high", "apparmor-off", tr("AppArmor is no longer active"),
+                            tr("no profile confines anything (the system started without it, or its filesystem "
+                               "is gone)")))
+    unloaded: list[str] = []
     for item in sorted(i for i in known if i.startswith("apparmor:")):
         _, was, name = item.split(":", 2)
         if was not in _STRONG:
@@ -139,11 +151,20 @@ def detect(known, now: list[str] | None = None) -> list[dict]:
                                     tr("in complain mode the profile only logs: the program it confines can do "
                                        "anything its user can")))
         elif cur is None and have_aa and not _snap(name) and not _gone_program(name):
-            gone = f"apparmor-unloaded:{name}"
-            if gone not in known:
-                out.append(_finding("med", gone, tr("AppArmor profile {name} was unloaded", name=name),
-                                    tr("its program is still there and now runs unconfined (aa-disable, or "
-                                       "apparmor_parser -R)")))
+            if f"apparmor-unloaded:{name}" not in known:
+                unloaded.append(name)
+    if len(unloaded) > UNLOAD_MANY and "apparmor-teardown" not in known:
+        out.append(_finding("high", "apparmor-teardown",
+                            tr("{n} AppArmor profiles were unloaded at once: {names}", n=len(unloaded),
+                               names=", ".join(unloaded[:5])),
+                            tr("unloading every profile (aa-teardown, systemctl stop apparmor) leaves every program "
+                               "it confined unconfined")))
+    elif len(unloaded) <= UNLOAD_MANY:
+        for name in unloaded:
+            out.append(_finding("med", f"apparmor-unloaded:{name}", tr("AppArmor profile {name} was unloaded",
+                                                                       name=name),
+                                tr("its program is still there and now runs unconfined (aa-disable, or "
+                                   "apparmor_parser -R)")))
     return out
 
 

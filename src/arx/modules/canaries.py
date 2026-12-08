@@ -144,6 +144,15 @@ def _finding(sev: str, detail: str, why: str, path: str, seed: str) -> dict:
             "fp_key": f"canary|{seed}"}
 
 
+def _read_finding(c: dict, cur: dict) -> dict:
+    when = datetime.fromtimestamp(cur["atime_ns"] / 1e9, timezone.utc).strftime("%Y-%m-%d %H:%M")
+    return _finding("high", tr("canary READ: {path} ({when} UTC)", path=c['path'], when=when),
+                    tr("someone opened a honeytoken (possible credential "
+                       "hunting). Note: a backup that reads the whole disk "
+                       "triggers it too."),
+                    c["path"], f"señuelo LEÍDO: {c['path']} ({when} UTC)")
+
+
 def check() -> list[dict]:
     findings: list[dict] = []
     st = _load()
@@ -170,6 +179,7 @@ def check() -> list[dict]:
             except OSError:
                 pass
             continue
+        read_before = int(c.get("atime_ns") or 0)  # antes de que la verificación de Arx pueda absorber su lectura
         if cur["inode"] != c["inode"]:
             findings.append(_finding("med", tr("canary RECREATED: {path}", path=c['path']),
                                      tr("the bait file was replaced (different inode)"), c["path"],
@@ -187,16 +197,12 @@ def check() -> list[dict]:
                                      tr("its permissions or times were changed (resetting the access time hides a "
                                         "read). A backup that preserves times does this too."), c["path"],
                                      f"señuelo TOCADO: {c['path']}"))
+            if cur["atime_ns"] > read_before:  # leído Y tocado (un `cat` y luego un `chmod`): la lectura cuenta
+                findings.append(_read_finding(c, cur))
             c["ctime_ns"], c["atime_ns"] = cur["ctime_ns"], max(c["atime_ns"], cur["atime_ns"])
             dirty = True
         elif cur["atime_ns"] > c["atime_ns"]:
-            when = datetime.fromtimestamp(cur["atime_ns"] / 1e9, timezone.utc).strftime("%Y-%m-%d %H:%M")
-            findings.append(_finding("high", tr("canary READ: {path} ({when} UTC)",
-                                                path=c['path'], when=when),
-                                     tr("someone opened a honeytoken (possible credential "
-                                        "hunting). Note: a backup that reads the whole disk "
-                                        "triggers it too."),
-                                     c["path"], f"señuelo LEÍDO: {c['path']} ({when} UTC)"))
+            findings.append(_read_finding(c, cur))
             c["atime_ns"] = cur["atime_ns"]  # la próxima lectura será un hallazgo distinto
             dirty = True
         if "ctime_ns" not in c and cur["inode"] == c["inode"] and _same_content(p, c):

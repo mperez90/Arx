@@ -25,13 +25,13 @@ def header(tags: dict) -> bytes:
     """Una cabecera de rpm (sin la marca de 8 bytes, como en la base) con esas etiquetas: {tag: (tipo, valor)}."""
     index, data = [], b""
     for tag, (typ, value) in tags.items():
-        if typ in (rpmdb.INT32, rpmdb.INT16):
-            size = 4 if typ == rpmdb.INT32 else 2
+        if typ in (rpmdb.INT64, rpmdb.INT32, rpmdb.INT16):
+            size = {rpmdb.INT64: 8, rpmdb.INT32: 4, rpmdb.INT16: 2}[typ]
             while len(data) % size:
                 data += b"\0"
             off = len(data)
             vals = value if isinstance(value, list) else [value]
-            data += struct.pack(f">{len(vals)}{'I' if size == 4 else 'H'}", *vals)
+            data += struct.pack(f">{len(vals)}{ {8: 'Q', 4: 'I', 2: 'H'}[size] }", *vals)
             count = len(vals)
         elif typ == rpmdb.STRING:
             off = len(data)
@@ -57,7 +57,8 @@ def pgp_v4_sig(keyid: bytes) -> bytes:
     return bytes([0xC2, len(body)]) + body
 
 
-def package(name, version, files, *, epoch=None, config=(), keyid=None, scripts=None, arch="x86_64"):
+def package(name, version, files, *, epoch=None, config=(), keyid=None, scripts=None, arch="x86_64",
+            vflags=None, long_sizes=False, provides=None, installtime=None):
     dirs = sorted({os.path.dirname(f) + "/" for f, _ in files})
     tags = {
         T["NAME"]: (rpmdb.STRING, name), T["VERSION"]: (rpmdb.STRING, version), T["RELEASE"]: (rpmdb.STRING, "1.el9"),
@@ -66,7 +67,8 @@ def package(name, version, files, *, epoch=None, config=(), keyid=None, scripts=
         T["DIRNAMES"]: (rpmdb.STRING_ARRAY, dirs),
         T["DIRINDEXES"]: (rpmdb.INT32, [dirs.index(os.path.dirname(f) + "/") for f, _ in files]),
         T["FILEMODES"]: (rpmdb.INT16, [0o100755] * len(files)),
-        T["FILESIZES"]: (rpmdb.INT32, [len(c) for _, c in files]),
+        **({T["LONGFILESIZES"]: (rpmdb.INT64, [len(c) for _, c in files])} if long_sizes else
+           {T["FILESIZES"]: (rpmdb.INT32, [len(c) for _, c in files])}),
         T["FILEFLAGS"]: (rpmdb.INT32, [rpmdb.FILE_CONFIG if f in config else 0 for f, _ in files]),
         T["FILEDIGESTS"]: (rpmdb.STRING_ARRAY, [hashlib.sha256(c).hexdigest() for _, c in files]),
         T["FILELINKTOS"]: (rpmdb.STRING_ARRAY, [""] * len(files)),
@@ -74,6 +76,13 @@ def package(name, version, files, *, epoch=None, config=(), keyid=None, scripts=
     }
     if epoch:
         tags[T["EPOCH"]] = (rpmdb.INT32, epoch)
+    if vflags is not None:
+        tags[T["FILEVERIFYFLAGS"]] = (rpmdb.INT32, [vflags.get(f, -1) & 0xFFFFFFFF for f, _ in files])
+    if provides:
+        tags[T["PROVIDENAME"]] = (rpmdb.STRING_ARRAY, [k for k, _ in provides])
+        tags[T["PROVIDEVERSION"]] = (rpmdb.STRING_ARRAY, [v for _, v in provides])
+    if installtime:
+        tags[T["INSTALLTIME"]] = (rpmdb.INT32, installtime)
     if keyid:
         tags[T["RSAHEADER"]] = (rpmdb.BIN, pgp_v4_sig(keyid))
     for phase, text in (scripts or {}).items():
@@ -91,6 +100,7 @@ class Base(unittest.TestCase):
         con.execute("CREATE TABLE Packages (hnum INTEGER PRIMARY KEY AUTOINCREMENT, blob BLOB NOT NULL)")
         con.execute("CREATE TABLE Basenames (key TEXT NOT NULL, hnum INTEGER NOT NULL, idx INTEGER NOT NULL)")
         con.execute("CREATE TABLE Name (key TEXT NOT NULL, hnum INTEGER NOT NULL, idx INTEGER NOT NULL)")
+        con.execute("CREATE TABLE Providename (key TEXT NOT NULL, hnum INTEGER NOT NULL, idx INTEGER NOT NULL)")
         con.commit()
         con.close()
         self.files = {}
@@ -108,6 +118,8 @@ class Base(unittest.TestCase):
         for i, (p, _) in enumerate(files):
             con.execute("INSERT INTO Basenames VALUES (?, ?, ?)", (os.path.basename(p), hnum, i))
         con.execute("INSERT INTO Name VALUES (?, ?, 0)", (name, hnum))
+        for i, (cap, _v) in enumerate(kw.get("provides") or ()):
+            con.execute("INSERT INTO Providename VALUES (?, ?, ?)", (cap, hnum, i))
         con.commit()
         con.close()
 
@@ -179,6 +191,106 @@ class Database(Base):
     def test_no_database_is_no_answer_never_no_packages(self):
         with self.assertRaises(rpmdb.NoAnswer):
             rpmdb.Db(os.path.join(self.root, "missing.sqlite")).packages()
+
+
+class ReviewOfW9(Base):
+    """Lo que encontró `/code-review high` de W9 en el lector de rpm y en rpmtrust."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+
+        from arx.modules import rpmtrust
+        self.rt = rpmtrust
+        self.mock = mock
+
+    def db(self):
+        db = rpmdb.Db(self.dbfile)
+        p = self.mock.patch.object(rpmdb, "db", lambda: db)
+        p.start()
+        self.addCleanup(p.stop)
+        return db
+
+    def test_verify_respects_what_the_package_does_not_promise(self):
+        """%verify(not md5 size mtime): selinux-policy-targeted rehace esos ficheros al usarse; rpm -V no los mira."""
+        self.install("selinux-policy-targeted", "38.1", [("/etc/selinux/targeted/policy/policy.33", b"orig"),
+                                                         ("/usr/bin/semodule", b"bin")],
+                     vflags={"/etc/selinux/targeted/policy/policy.33": ~(rpmdb.VERIFY_DIGEST | rpmdb.VERIFY_SIZE)})
+        with open(self.root + "/etc/selinux/targeted/policy/policy.33", "wb") as f:
+            f.write(b"rebuilt by semodule, longer")
+        h = self.db().header_of("selinux-policy-targeted")
+        self.assertEqual(rpmdb.verify(h, root=self.root), ([], []))
+        with open(self.root + "/usr/bin/semodule", "wb") as f:
+            f.write(b"evl")
+        self.assertEqual(rpmdb.verify(h, root=self.root), (["/usr/bin/semodule"], []))
+
+    def test_long_file_sizes_are_read(self):
+        self.install("big", "1", [("/usr/share/big/data", b"0123456789")], long_sizes=True)
+        h = self.db().header_of("big")
+        self.assertEqual(h.files()[0].size, 10)
+        self.assertEqual(rpmdb.verify(h, root=self.root), ([], []))
+
+    def test_a_digest_that_cannot_be_computed_is_unprovable_not_changed(self):
+        self.install("tool", "1", [("/usr/bin/tool", b"x")])
+        h = self.db().header_of("tool")
+        with self.mock.patch.object(rpmdb, "_digest", lambda path, algo: None):  # md5 en FIPS, una lectura fallida
+            self.assertEqual(rpmdb.verify(h, root=self.root), ([], []))
+
+    def test_two_kernels_each_file_against_its_own_version(self):
+        self.install("kernel-core", "5.14.0-1", [("/lib/modules/5.14.0-1/vmlinuz", b"old")], installtime=1000)
+        self.install("kernel-core", "5.14.0-2", [("/lib/modules/5.14.0-2/vmlinuz", b"new")], installtime=2000)
+        self.db()
+        variants = lambda p: [self.root + p, p]  # noqa: E731
+        with self.mock.patch.object(rpmdb, "_digest", lambda path, algo: rpmdb.hashlib.sha256(
+                open(self.root + path if not path.startswith(self.root) else path, "rb").read()).hexdigest()):
+            self.assertTrue(self.rt.intact("/lib/modules/5.14.0-2/vmlinuz", "kernel-core", variants))
+            self.assertTrue(self.rt.intact("/lib/modules/5.14.0-1/vmlinuz", "kernel-core", variants))
+        self.assertEqual(self.rt.verify_package("kernel-core", root=self.root), ([], []))
+        self.assertEqual(self.rt.installed_at("kernel-core").timestamp(), 2000)
+
+    def test_every_installed_version_has_to_be_signed(self):
+        kid = bytes.fromhex("702d426d350d275d")
+        self.install("kernel-core", "1", [("/boot/a", b"a")], keyid=kid)
+        self.install("kernel-core", "2", [("/boot/b", b"b")])  # una versión sin firma
+        self.db()
+        with self.mock.patch.object(self.rt, "repo_keys", lambda: {kid.hex(): ["baseos"]}), \
+                self.mock.patch.object(self.rt, "imported_keys", lambda db=None: {kid.hex()[-8:]}):
+            ok, why = self.rt.signed_origin("kernel-core")
+        self.assertFalse(ok, why)
+
+    def test_no_answer_from_the_database_is_unknown_never_an_exception(self):
+        self.install("tool", "1", [("/usr/bin/tool", b"x")])
+        db = self.db()
+        with self.mock.patch.object(db, "headers_of", side_effect=rpmdb.NoAnswer("locked")):
+            self.assertIsNone(self.rt.verify_package("tool"))
+            self.assertIsNone(self.rt.intact("/usr/bin/tool", "tool"))
+            self.assertEqual(self.rt.scripts("tool"), {})
+            self.assertFalse(self.rt.signed_origin("tool")[0])
+
+    def test_dnf_variables_in_gpgkey_are_expanded(self):
+        """Fedora: RPM-GPG-KEY-fedora-$releasever-$basearch; EPEL: RPM-GPG-KEY-EPEL-$releasever_major."""
+        self.install("fedora-release-common", "41", [("/etc/fedora-release", b"x")],
+                     provides=[("system-release(releasever)", "41"), ("fedora-release", "41")])
+        self.db()
+        with self.mock.patch.object(self.rt.os, "uname", lambda: type("U", (), {"machine": "aarch64"})()), \
+                self.mock.patch.object(self.rt, "DNF_VAR_DIRS", ()):
+            v = self.rt.dnf_vars()
+        self.assertEqual((v["releasever"], v["releasever_major"], v["basearch"]), ("41", "41", "aarch64"))
+        got = self.rt._key_files("file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch "
+                                 "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-${releasever_major} "
+                                 "file:///etc/pki/$unknown/key https://x/key", v)
+        self.assertEqual(got, ["/etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-41-aarch64", "/etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-41"])
+
+    def test_the_package_manager_is_known_by_what_it_runs_not_its_name(self):
+        from arx.modules import procring
+        procs = {10: ("/usr/bin/rpm", ["rpm", "-i"]), 11: ("/usr/bin/dnf5", ["dnf5", "upgrade"]),
+                 12: ("/usr/bin/python3.9", ["/usr/bin/python3", "-s", "/usr/bin/dnf", "upgrade"]),
+                 13: ("/usr/bin/python3.9", ["/usr/bin/python3", "/root/dnf"]),       # un script llamado dnf
+                 14: ("/usr/bin/bash", ["/bin/bash", "/usr/bin/dnf"])}
+        with self.mock.patch.object(procring, "_exe", lambda pid: procs.get(pid, ("",))[0]), \
+                self.mock.patch.object(procring, "_argv", lambda pid: procs.get(pid, ("", []))[1]):
+            self.assertEqual([procring.package_manager(p) for p in (10, 11, 12, 13, 14, 1, "x")],
+                             [True, True, True, False, False, False, False])
 
 
 class Multilib(Base):
@@ -396,6 +508,29 @@ class RpmAuditOps(unittest.TestCase):
         self.assertEqual(len([g for g in got if g.startswith("type=SOFTWARE_UPDATE")]), 2)
 
 
+class RelativeNames(unittest.TestCase):
+    """Revisión de W9: el directorio de un nombre relativo sale del INODO del registro PARENT."""
+
+    def setUp(self):
+        from unittest import mock
+        from arx.modules import pkgtx
+        self.t = pkgtx
+        p = mock.patch.object(pkgtx, "_watched_inodes", lambda: {("fd:00", "77"): "/etc/sudoers.d"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def facts(self, parent_name, name, cwd="/"):
+        return {"at": 1.0, "cwd": cwd, "sc": {}, "paths": [
+            {"nametype": "PARENT", "name": parent_name, "dev": "fd:00", "inode": "77"},
+            {"nametype": "CREATE", "name": name, "dev": "fd:00", "inode": "90"}]}
+
+    def test_a_relative_name_with_a_slash_is_not_doubled(self):
+        self.assertEqual(self.t._files(self.facts("sudoers.d/", "sudoers.d/x", cwd="/etc")), ["/etc/sudoers.d/x"])
+
+    def test_a_dirfd_relative_name_is_not_put_under_the_cwd(self):
+        self.assertEqual(self.t._files(self.facts("/", "sudoers;6936e1a4")), ["/etc/sudoers.d/sudoers;6936e1a4"])
+
+
 class ManagerStillRunning(unittest.TestCase):
     """Lo que escribe un gestor aún vivo espera a que cierre su transacción (el plugin escribe al cerrar)."""
 
@@ -444,6 +579,21 @@ class ManagerStillRunning(unittest.TestCase):
         state, v = self.t.judge(self.records(), self.checker())
         self.assertEqual(state, "explained")
         self.assertEqual(v["package"], "openssh-server")
+
+    def test_a_live_impostor_named_dnf_is_not_the_package_manager(self):
+        """Revisión de W9: `/root/dnf` (un script) escribe /etc/sudoers y se queda dormido: ni espera media hora ni
+        cuenta como el gestor."""
+        from unittest import mock
+
+        from arx.modules import procring
+        self.ops = [{"at": 1100.0, "pid": 5036, "name": "openssh-server", "ver": "9.9p1-16", "op": "update"}]
+        rec = self.records(comm="dnf", exe="/usr/bin/python3.9")
+        with mock.patch.object(procring, "_comm", lambda pid: "dnf"), \
+                mock.patch.object(procring, "package_manager", lambda pid: False):
+            self.assertEqual(self.t.judge(rec, self.checker())[0], "unexplained")
+        with mock.patch.object(procring, "_comm", lambda pid: "dnf"), \
+                mock.patch.object(procring, "package_manager", lambda pid: True):
+            self.assertEqual(self.t.judge(rec, self.checker())[0], "explained")  # el dnf de verdad, ligado por pid
 
     def test_another_process_long_before_does_not(self):
         self.ops = [{"at": 2000.0, "pid": 5036, "name": "openssh-server", "ver": "9.9p1-16", "op": "update"}]

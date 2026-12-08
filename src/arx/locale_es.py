@@ -3769,4 +3769,12 @@ ES = {
         'escríbelas para el próximo arranque:  sudo arx service install  (y reinicia)',
     'not a package name and version dnf can be asked about':
         'no es un nombre y una versión de paquete por los que se pueda preguntar a dnf',
+    'AppArmor is no longer active':
+        'AppArmor ya no está activo',
+    'no profile confines anything (the system started without it, or its filesystem is gone)':
+        'ningún perfil confina nada (el sistema arrancó sin él, o su sistema de ficheros ya no está)',
+    '{n} AppArmor profiles were unloaded at once: {names}':
+        'se descargaron de golpe {n} perfiles de AppArmor: {names}',
+    'unloading every profile (aa-teardown, systemctl stop apparmor) leaves every program it confined unconfined':
+        'descargar todos los perfiles (aa-teardown, systemctl stop apparmor) deja sin confinar a todos los programas que confinaban',
 }

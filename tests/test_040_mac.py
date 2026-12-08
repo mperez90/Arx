@@ -53,7 +53,8 @@ class State(Fs):
         with open(self.aa, "w") as f:
             f.write("/usr/sbin/cupsd (enforce)\n/usr/sbin/cupsd//third_party (enforce)\nsnap.lxd.lxc (complain)\n"
                     "unix-chkpwd (kill)\nbroken line\n")
-        self.assertEqual(mac.state(), ["apparmor:complain:snap.lxd.lxc", "apparmor:enforce:/usr/sbin/cupsd",
+        self.assertEqual(mac.state(), ["apparmor-present", "apparmor:complain:snap.lxd.lxc",
+                                       "apparmor:enforce:/usr/sbin/cupsd",
                                        "apparmor:enforce:/usr/sbin/cupsd//third_party", "apparmor:kill:unix-chkpwd"])
 
     def test_a_host_without_either_has_no_items(self):
@@ -119,12 +120,28 @@ class Detect(Fs):
         # el de un programa desinstalado y el de un snap se van con ellos: solo avisa el del programa que sigue
         self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known)], [("med", f"apparmor-unloaded:{prog}")])
 
-    def test_apparmor_gone_entirely_is_not_every_profile_unloaded(self):
+    def test_apparmor_gone_entirely_is_one_alert_not_one_per_profile(self):
         self.mode[0] = "disabled"
         self.profiles(**{"unix-chkpwd": "enforce"})
         known = self.sealed()
-        os.unlink(self.aa)  # securityfs sin montar o AppArmor apagado: no hay lista que comparar
-        self.assertEqual(mac.detect(known), [])
+        os.unlink(self.aa)  # arrancó sin AppArmor: ni su lista existe
+        self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known)], [("high", "apparmor-off")])
+
+    def test_aa_teardown_unloading_everything_is_one_high_alert(self):
+        """Revisión de W9: sin perfiles cargados no se avisaba de nada (la presencia salía de que quedara alguno)."""
+        self.mode[0] = "disabled"
+        progs = []
+        for i in range(8):
+            p = os.path.join(self.d, f"daemon{i}")
+            open(p, "w").close()
+            progs.append(p)
+        with open(self.aa, "w") as f:
+            f.write("".join(f"{p} (enforce)\n" for p in progs))
+        known = self.sealed()
+        open(self.aa, "w").close()  # aa-teardown: la lista sigue ahí, vacía
+        out = mac.detect(known)
+        self.assertEqual([(f["sev"], f["item"]) for f in out], [("high", "apparmor-teardown")])
+        self.assertIn("8 perfiles de AppArmor", out[0]["detail"])
 
     def test_new_profiles_in_complain_are_not_a_weakening(self):
         self.mode[0] = "disabled"

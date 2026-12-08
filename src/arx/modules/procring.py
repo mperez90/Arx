@@ -35,6 +35,11 @@ RPM = "/usr/bin/rpm"
 # W9: rpm (o dnf con librpm) escribe cada scriptlet en /var/tmp/rpm-tmp.XXXXXX y lo ejecuta con /bin/sh
 _RPM_SCRIPT = re.compile(r"^/var/tmp/rpm-tmp\.[A-Za-z0-9]{6,}$")
 _RPM_PARENT_COMMS = ("dnf", "dnf5", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd", "rpm")
+# Quién hace de verdad una transacción de rpm, por lo que ejecuta (el «comm» lo elige cualquiera: un script llamado
+# dnf). Los binarios propios, y dnf4/yum: un Python que corre su script de sistema.
+MANAGER_EXES = ("/usr/bin/rpm", "/usr/bin/dnf5", "/usr/libexec/packagekitd", "/usr/bin/microdnf")
+MANAGER_SCRIPTS = ("/usr/bin/dnf", "/usr/bin/dnf-3", "/usr/bin/dnf4", "/usr/bin/yum", "/usr/bin/dnf-automatic")
+_PYTHON_EXE = re.compile(r"^/usr/(?:bin/python3(?:\.\d+)?|libexec/platform-python(?:3(?:\.\d+)?)?)$")
 TTL_S = 3600          # cuánto se recuerda un proceso; una transacción larga, o un evento que espera, caben de sobra
 MAX_ENTRIES = 2048
 SLACK_S = 2.0         # solo hacia atrás desde el exec: el instante de Arx y el del kernel no son el mismo reloj
@@ -86,6 +91,23 @@ def _exe(pid: int) -> str | None:
 
 def _argv(pid: int) -> list[str]:
     return _read(f"/proc/{pid}/cmdline", 2048).decode("utf-8", "replace").split("\0")[:6]
+
+
+def package_manager(pid) -> bool:
+    """¿Es ese proceso un gestor de paquetes rpm de verdad (rpm, dnf5, PackageKit, microdnf, o dnf4/yum: Python con su
+    script de sistema)? Por su ejecutable y sus argumentos, nunca por su nombre."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    exe = _exe(pid) or ""
+    if exe in MANAGER_EXES:
+        return True
+    if _PYTHON_EXE.match(exe):
+        return any(a in MANAGER_SCRIPTS for a in _argv(pid)[1:4])  # «python3 -s /usr/bin/dnf …»
+    return False
 
 
 def _env_package(pid: int) -> str | None:
@@ -150,7 +172,7 @@ def observe_exec(pid: int, now: float | None = None) -> None:
             # rpm: el padre es rpm o dnf (python con librpm) y el hijo, la shell con el scriptlet temporal
             argv = _argv(pid)
             script = next((a for a in argv[1:3] if _RPM_SCRIPT.match(a)), None)
-            if script and (_exe(ppid) == RPM or _comm(ppid) in _RPM_PARENT_COMMS):
+            if script and package_manager(ppid):
                 _store({"pid": pid, "start": start, "ppid": ppid, "at": now, "exit": None, "kind": "script",
                         "parent": None, "pkg": "", "script": script, "exe": _exe(pid), "argv": argv[:3],
                         "manager": ppid}, now)  # rpm no dice de qué paquete es: sí qué proceso hizo la transacción

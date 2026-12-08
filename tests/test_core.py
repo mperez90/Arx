@@ -504,6 +504,22 @@ class CanaryRealismTests(unittest.TestCase):
         self.assertEqual([(x["sev"], "TOCADO" in x["detail"]) for x in f], [("med", True)])
         self.assertEqual(self.c.check(), [])  # una vez
 
+    def test_a_read_followed_by_a_chmod_is_still_a_read(self):
+        """Revisión de W9: «TOCADO» absorbía el atime y la lectura (alta) no salía nunca."""
+        planted = self.c.plant([self.lab])
+        p = planted[-1]["path"]
+        time.sleep(0.05)
+        os.chmod(p, 0o600)  # el ctime cambia; el contenido no
+        real = self.c._stat_record
+
+        def read_later(path):
+            r = real(path)
+            r["atime_ns"] += 5_000_000_000
+            return r
+        with mock.patch.object(self.c, "_stat_record", read_later):
+            f = self.c.check()
+        self.assertEqual(sorted((x["sev"], "LEÍDO" in x["detail"]) for x in f), [("high", True), ("med", False)])
+
     def test_a_canary_planted_without_ctime_adopts_it_once_its_content_is_proved(self):
         planted = self.c.plant([self.lab])
         st = self.c._load()

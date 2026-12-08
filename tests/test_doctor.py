@@ -319,11 +319,15 @@ class WatcherTests(Host):
 
 
 class AuditdTests(Host):
-    def test_not_installed_is_a_failure(self):
+    def test_not_installed_is_a_failure_with_the_package_of_this_family(self):
+        from arx.modules import pkgdb
         self.which.clear()
-        c = self.check("auditd")
+        with mock.patch.object(pkgdb, "backend", lambda: "dpkg"):
+            c = self.check("auditd")
         self.assertEqual(c["status"], "fail")
         self.assertIn("apt-get install auditd", c["fix"])
+        with mock.patch.object(pkgdb, "backend", lambda: "rpm"):  # W9: en RHEL el paquete es audit
+            self.assertIn("dnf install audit", self.check("auditd")["fix"])
 
     def test_stopped_is_a_failure_with_the_command(self):
         self.answers["systemctl is-active auditd"] = (3, "inactive\n")
