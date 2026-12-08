@@ -48,13 +48,13 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/src:ro -e PY=${{ matrix.py }} ${{ matrix.image }} bash -c '
             set -euo pipefail
-            dnf -y -q install "$PY" rpm-build shadow-utils procps-ng findutils >/dev/null
+            dnf -y -q install "$PY" rpm-build shadow-utils util-linux procps-ng findutils >/dev/null
             useradd -m t
             cp -r /src /home/t/arx && chown -R t /home/t/arx
             echo "▸ suite como usuario normal con $($PY --version)"
             if ! su t -c "cd /home/t/arx && $PY -m unittest discover -s tests" > /tmp/suite.log 2>&1; then
               grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400
-              grep -E "^(Ran |FAILED)" /tmp/suite.log
+              tail -25 /tmp/suite.log
               exit 1
             fi
             grep -E "^(Ran |OK)" /tmp/suite.log
