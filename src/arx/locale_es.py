@@ -3675,4 +3675,6 @@ ES = {
         '✓ Bloqueo previo apagado (arx-gate sigue vigilando quién abre los ficheros sensibles).',
     'not applied: Arx has not observed {unit} long enough to know what it runs':
         'no se aplicó: Arx aún no ha observado {unit} lo bastante para saber qué ejecuta',
+    'The witness did not create its certificate: journalctl -u arx-witness':
+        'El testigo no creó su certificado: journalctl -u arx-witness',
 }

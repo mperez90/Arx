@@ -96,6 +96,19 @@ class Pairing(Base):
                                 "203.0.113.9")
         self.assertEqual(status, 429)
 
+    def test_pairing_needs_the_private_key_not_just_the_public_one(self):
+        """/security-review de la fase 3: con un código válido y la pública de otro servidor se suplantaba su registro."""
+        aid = self.pair()
+        victim_pub = self.w.agents[aid]["pub"]
+        status, _ = self.w.pair({"code": ws.new_code(self.d / "w"), "pub": victim_pub, "host": "impostor",
+                                 "anchor": {}, "proof": "00" * 64}, "198.51.100.7")
+        self.assertEqual(status, 403)
+        self.assertEqual(self.w.agents[aid]["host"], self.w.agents[aid]["host"])
+        self.assertNotEqual(self.w.agents[aid]["host"], "impostor")
+
+    def test_the_cli_never_drops_privileges_when_not_root(self):
+        self.assertFalse(ws.drop_privileges(self.d / "w"))
+
     def test_a_bad_pin_is_refused_before_anything_is_sent(self):
         self.assertFalse(witness.pair(URL, "zz", "code")["ok"])
 
@@ -264,6 +277,13 @@ class Pause(Base):
         self.assertEqual(self.w.check_silence(), 0)
         self.clock.t += 400
         self.assertEqual(self.w.check_silence(), 1)
+
+    def test_the_witness_caps_a_pause_too(self):
+        """Un root con la llave del latido no puede declarar una pausa eterna (ni NaN) ante el testigo."""
+        now = 1_000_000.0
+        self.assertEqual(ws._pause_until({"until": now + 10 * 86400}, now), now + 86400)
+        self.assertEqual(ws._pause_until({"until": float("inf")}, now), now)
+        self.assertEqual(ws._pause_until({"until": "nan"}, now), now)
 
     def test_a_pause_is_never_longer_than_a_day(self):
         p = witness.set_pause(10 * 86400, "x")

@@ -198,15 +198,36 @@ class Loop(unittest.TestCase):
             self.g.handle(self.f.fileno(), 1)
         self.assertEqual(self.responses(), [gate.FAN_ALLOW])
 
-    def test_an_avalanche_goes_back_to_observing(self):
-        with mock.patch.object(gate, "decide", lambda *a, **k: (True, "x", {"kind": "service"})):
-            for _ in range(gate.AVALANCHE + 3):
-                self.g.handle(self.f.fileno(), 1)
+    def exec_as(self, who, path):
+        with mock.patch.object(gate, "_fd_path", lambda efd: path), \
+                mock.patch.object(gate, "decide", lambda *a, **k: (True, "x", dict(who))):
+            self.g.handle(self.f.fileno(), 1)
+
+    def test_an_attacker_repeating_his_exec_never_turns_the_gate_off(self):
+        """/security-review de la fase 3: 21 reintentos del mismo exec apagaban el gate y el 21.º corría."""
+        for _ in range(gate.AVALANCHE * 3):
+            self.exec_as({"kind": "service", "unit": "nginx.service"}, "/tmp/x")
+        for i in range(gate.AVALANCHE * 2):     # ni con nombres distintos desde el mismo servicio
+            self.exec_as({"kind": "service", "unit": "nginx.service"}, f"/tmp/x{i}")
+        self.assertTrue(all(x == gate.FAN_DENY for x in self.responses()))
+        self.assertEqual(self.g.mode, "prevent")
+
+    def test_a_general_breakage_goes_back_to_observing_but_the_trigger_is_denied(self):
+        units = [f"app{i}.service" for i in range(gate.AVALANCHE_UNITS)]
+        for i in range(gate.AVALANCHE + 1):
+            self.exec_as({"kind": "service", "unit": units[i % len(units)]}, f"/tmp/tool{i}")
         r = self.responses()
-        self.assertEqual(r[:gate.AVALANCHE], [gate.FAN_DENY] * gate.AVALANCHE)
-        self.assertTrue(all(x == gate.FAN_ALLOW for x in r[gate.AVALANCHE:]))
+        self.assertEqual(r, [gate.FAN_DENY] * (gate.AVALANCHE + 1))    # el que la dispara también se deniega
         self.assertEqual(self.g.mode, "observe")
         self.assertTrue(any(e["action"] == "avalanche" for e in self.g.queue))
+        self.exec_as({"kind": "service", "unit": "app0.service"}, "/tmp/tool0")
+        self.assertEqual(self.responses(), [gate.FAN_ALLOW])
+
+    def test_a_known_malicious_hash_never_relaxes(self):
+        for i in range(gate.AVALANCHE * 2):
+            self.exec_as({"kind": "service", "unit": f"s{i}.service", "rule": "hash"}, f"/tmp/m{i}")
+        self.assertTrue(all(x == gate.FAN_DENY for x in self.responses()))
+        self.assertEqual(self.g.mode, "prevent")
 
 
 class SensitiveFiles(Base):

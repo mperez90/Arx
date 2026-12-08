@@ -73,8 +73,9 @@ POLL_MS = 1000                 # los eventos despiertan al instante; esto solo m
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 REMARK_EVERY_S = 15            # zonas nuevas (tmpfs montados, contenedores de imágenes inmutables)
 MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno
-AVALANCHE = 20                 # denegaciones en AVALANCHE_S: software legítimo, no un ataque; vuelve a observar
-AVALANCHE_S = 60
+AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S…
+AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
+AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
 HASH_MAX_BYTES = 32 * 1024 * 1024
 OBSERVE_DAYS = 7
 EVENTS_MAX_BYTES = 8 * 1024 * 1024
@@ -258,7 +259,7 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1) -> tup
         return digest_cache[0]
 
     if policy.deny_sha256 and digest() in policy.deny_sha256:
-        return True, tr("a known malicious file"), w
+        return True, tr("a known malicious file"), {**w, "rule": "hash"}
     if zone.get("kind") == "container":
         if zone.get("upper") and w.get("kind") == "container":
             rel = path[len(zone["merged"]):] if path.startswith(zone["merged"]) else None
@@ -540,8 +541,8 @@ class Gate:
         except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
             deny, why = False, f"error: {type(e).__name__}"
         block = deny and self.mode == "prevent"
-        if block and self._avalanche(start):
-            block = False
+        if block:
+            self._avalanche(start, w, path)   # puede pasar a observar desde el SIGUIENTE; este se deniega igual
         self._respond(efd, not block)
         self.pending_since = 0.0
         self.counts["decided"] += 1
@@ -551,18 +552,29 @@ class Gate:
                                "action": "denied" if block else "would_deny", "mode": self.mode})
             self.written.set()
 
-    def _avalanche(self, now: float) -> bool:
-        """Demasiadas denegaciones seguidas: lo más probable es software legítimo que no se aprendió. El gate vuelve a
-        observar (no deja un servidor roto por su culpa) y lo anota para avisarte."""
-        self.denies.append(now)
-        while self.denies and now - self.denies[0] > AVALANCHE_S:
+    def _avalanche(self, now: float, w: dict, path: str) -> bool:
+        """Muchas costumbres distintas denegadas a la vez, en varios servicios: lo más probable es algo general (una
+        actualización, una configuración) que dejaría un servidor roto; el gate vuelve a observar y te avisa.
+
+        Revisión de seguridad de la fase 3: contar denegaciones a secas dejaba a un atacante repetir su exec 21 veces y
+        apagar el gate. Ahora: los reintentos de la misma costumbre (servicio, forma de la ruta) cuentan una vez, hacen
+        falta varios servicios o contenedores, el exec que la dispara se deniega igual y un hash maligno no se relaja
+        nunca."""
+        if w.get("rule") == "hash":
+            return False
+        key = (w.get("unit") or w.get("container") or w.get("kind") or "?", shape(path))
+        self.denies.append((now, key))
+        while self.denies and now - self.denies[0][0] > AVALANCHE_S:
             self.denies.popleft()
-        if len(self.denies) <= AVALANCHE:
+        habits = {k for _, k in self.denies}
+        if len(habits) <= AVALANCHE or len({k[0] for k in habits}) < AVALANCHE_UNITS:
             return False
         self.mode = "observe"
         self.avalanched = time.time()
-        self.queue.append({"at": time.time(), "action": "avalanche", "count": len(self.denies)})
+        self.queue.append({"at": time.time(), "action": "avalanche", "count": len(habits),
+                           "units": sorted({k[0] for k in habits})[:10]})
         self.written.set()
+        self.denies.clear()
         return True
 
     def loop_once(self) -> None:

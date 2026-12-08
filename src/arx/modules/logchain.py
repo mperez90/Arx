@@ -82,16 +82,21 @@ def genesis_prev(chain_id: str) -> str:
     return hashlib.sha256(GENESIS + chain_id.encode()).hexdigest()
 
 
-def evolve(key: bytes) -> bytes:
-    return hmac.new(key, EVOLVE, hashlib.sha256).digest()
+def evolve(key: bytes, head: str) -> bytes:
+    """K[e+1] = HMAC(K[e], «evolve» ‖ cabeza de la cadena en ese instante). Atada a la historia: quien llega en la época
+    t solo tiene K[t], y una K[t] derivada de otra historia (líneas borradas o reetiquetadas como época t) es otra
+    llave. Revisión de seguridad de la fase 3: sin la cabeza, un root posterior reetiquetaba todo como su época y
+    el ancla lo daba por intacto."""
+    return hmac.new(key, EVOLVE + str(head or "").encode("ascii", "replace"), hashlib.sha256).digest()
 
 
-def key_at(key: bytes, ep: int, target: int) -> bytes | None:
-    """La llave de la época `target` desde la de `ep`; hacia atrás no se puede (esa es la gracia)."""
+def key_at(key: bytes, ep: int, target: int, head: str) -> bytes | None:
+    """La llave de la época `target` desde la de `ep` si entre ambas no se escribió nada (la misma cabeza); hacia
+    atrás no se puede (esa es la gracia)."""
     if target < ep or target - ep > MAX_KEY_STEPS:
         return None
     for _ in range(target - ep):
-        key = evolve(key)
+        key = evolve(key, head)
     return key
 
 
@@ -139,7 +144,7 @@ def _maybe_evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, byte
         if now < at - CLOCK_BACK_S:  # el reloj volvió atrás: la época cuenta desde ahora
             st["ep_at"] = now
         return k
-    key = evolve(key)
+    key = evolve(key, st.get("head") or "")
     _write_key(ep + 1, key)
     st["ep_at"] = now
     return ep + 1, key
@@ -409,7 +414,11 @@ class Verifier:
 
     def __init__(self, keys: dict[int, bytes] | None = None, keys_for: str | None = None,
                  chain_id: str | None = None, seq: int | None = None, head: str | None = None):
-        self.keys, self.keys_for = dict(keys or {}), keys_for
+        ks = dict(keys or {})
+        self.keys_for = keys_for
+        # la llave conocida más antigua: desde ella se avanza por la propia cadena (cada evolución con su cabeza)
+        self.kep = min(ks) if ks else None
+        self.kkey = ks[self.kep] if ks else None
         self.id, self.seq, self.head, self.ep = chain_id, seq, head, None
         self.partial = chain_id is not None   # empieza a media cadena (el testigo): no ve lo de antes del ancla
         self.problems: list[dict] = []
@@ -425,18 +434,16 @@ class Verifier:
             self.problems.append({"line": n, "seq": seq, "what": what})
 
     def _key(self, ep: int) -> bytes | None:
+        """La llave de la época `ep` para la línea que se está leyendo: se avanza desde la conocida con la cabeza de la
+        cadena justo antes de esta línea (la que había cuando Arx la hizo avanzar)."""
         if self.keys_for is not None and self.keys_for != self.id:
             return None
-        if ep in self.keys:
-            return self.keys[ep]
-        below = [e for e in self.keys if e < ep]
-        if not below:
+        if self.kkey is None or ep < self.kep or ep - self.kep > MAX_KEY_STEPS:
             return None
-        base = max(below)
-        key = key_at(self.keys[base], base, ep)
-        if key is not None:
-            self.keys[ep] = key
-        return key
+        while self.kep < ep:
+            self.kkey = evolve(self.kkey, self.head or "")
+            self.kep += 1
+        return self.kkey
 
     def _consume(self, raw: bytes) -> None:
         self._all.update(raw + b"\n")

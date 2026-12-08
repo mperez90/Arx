@@ -182,7 +182,7 @@ class ForwardSecure(Base):
         ep, key = logchain._read_key()
         self.assertEqual(ep, 1)
         self.assertNotEqual(key.hex(), anchor["key"])
-        self.assertEqual(logchain.evolve(bytes.fromhex(anchor["key"])), key)
+        self.assertEqual(logchain.evolve(bytes.fromhex(anchor["key"]), anchor["head"]), key)
         # un root de ahora (la llave de la época 1) reescribe una línea de la época 0: sin ancla solo la cadena lo ve…
         rows = self.lines()
         forged = dict(rows[0], detail="nada")
@@ -193,6 +193,33 @@ class ForwardSecure(Base):
         # …y con el ancla de fuera, ni rehaciendo toda la cadena puede (no tiene la llave 0)
         anchored = logchain.verify(self.log, anchor_key=logchain.parse_anchor(logchain.format_anchor(anchor)))
         self.assertFalse(anchored["ok"])
+
+    def test_a_later_root_cannot_relabel_history_as_its_own_epoch(self):
+        """/security-review de la fase 3 (PoC): con la llave de la época 4, borrar una línea de la época 2 y volver a
+        sellar todo como época 4 pasaba la verificación con el ancla. La llave atada a la cabeza lo impide."""
+        t = 7_000_000.0
+        logchain.append(self.log, {"kind": "incident", "detail": "inicio"}, now=t)
+        anchor = logchain.parse_anchor(logchain.format_anchor(logchain.anchor()))
+        for i, text in enumerate(("uno", "ATTACKER logged in", "tres"), 1):
+            logchain.append(self.log, {"kind": "incident", "detail": text}, now=t + i * (logchain.EPOCH_S + 1))
+        logchain.tick(now=t + 4 * (logchain.EPOCH_S + 1), path=self.log)
+        ep, key = logchain._read_key()
+        self.assertEqual(ep, 4)
+        rows = [r for r in self.lines() if r["detail"] != "ATTACKER logged in"]
+        head, seq, out = rows[0]["logchain"]["prev"], -1, []
+        for r in rows:          # el atacante rehace la cadena entera con lo único que tiene: K[4]
+            body = {k: v for k, v in r.items() if k != "logchain"}
+            chain = {"seq": seq + 1, "ep": 4, "prev": head}
+            if "id" in r["logchain"]:
+                chain.update({k: r["logchain"][k] for k in ("id", "legacy_bytes", "legacy_sha256")})
+            body["logchain"] = chain
+            chain["mac"] = logchain.mac_of(key, body)
+            seq, head = seq + 1, logchain.head_of(body)
+            out.append(body)
+        wr(self.log, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in out), "w")
+        rep = logchain.verify(self.log, anchor_key=anchor, local=False)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(any("sello" in p["what"] for p in rep["problems"]))
 
     def test_with_the_anchor_every_seal_from_then_on_checks(self):
         t = 2_000_000.0

@@ -78,20 +78,8 @@ def base_dir() -> Path:
 
 
 def _json_write(path: Path, data) -> None:
-    """Escritura atómica y, si la escribe root (la CLI) en el directorio del servicio, del usuario del servicio."""
+    """Escritura atómica. Quien escribe aquí es el usuario del testigo (la CLI baja a él antes: drop_privileges)."""
     config.write_json(path, data)
-    _own(path)
-
-
-def _own(path: Path) -> None:
-    if not hasattr(os, "geteuid") or os.geteuid() != 0:
-        return
-    try:
-        st = os.stat(path.parent)
-        if st.st_uid != 0:
-            os.chown(path, st.st_uid, st.st_gid)
-    except OSError:
-        pass
 
 
 @contextlib.contextmanager
@@ -100,9 +88,9 @@ def _flock(base: Path, name: str):
         yield
         return
     base.mkdir(parents=True, exist_ok=True)
-    fd = os.open(base / f".{name}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(base / f".{name}.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
-        _own(base / f".{name}.lock")
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
@@ -215,6 +203,20 @@ class Witness:
         pub, host, anchor = body.get("pub"), body.get("host"), body.get("anchor") or {}
         if not _hex(pub, 64) or not isinstance(host, str) or not isinstance(anchor, dict):
             return 400, {"ok": False, "error": "bad request"}
+        # prueba de posesión de la llave privada (revisión de seguridad, fase 3): con un código válido y la pública de
+        # otro servidor se podía sobrescribir su registro
+        from arx import ed25519
+        from arx.modules import witness
+        proof = body.get("proof")
+        try:
+            proved = _hex(proof, 128) and ed25519.verify(bytes.fromhex(pub), witness.pair_message(body.get("code") or "",
+                                                                                                  pub),
+                                                         bytes.fromhex(proof))
+        except (ValueError, TypeError):
+            proved = False
+        if not proved:
+            self._fails[ip] = fails + [now]
+            return 403, {"ok": False, "error": "no proof of key"}
         if not _take_code(self.base, str(body.get("code") or ""), now):
             self._fails[ip] = fails + [now]
             return 403, {"ok": False, "error": tr("unknown or expired pairing code")}
@@ -324,7 +326,7 @@ class Witness:
                 a["expect"] = {"why": "shutdown", "until": now + REBOOT_GRACE_S}
                 self.event(a, tr("the host is shutting down or rebooting"))
             elif why == "pause" and isinstance(p.get("pause"), dict):
-                a["expect"] = {"why": "pause", "until": float(p["pause"].get("until") or now) + PAUSE_GRACE_S}
+                a["expect"] = {"why": "pause", "until": _pause_until(p["pause"], now) + PAUSE_GRACE_S}
                 self.event(a, tr("Arx stopped during the declared pause"))
             elif why == "uninstall":
                 a["status"] = "uninstalled"
@@ -372,7 +374,7 @@ class Witness:
     def _pause(self, a: dict, p: dict, now: float) -> list[str]:
         pause, old_pause = p.get("pause"), (a.get("last") or {}).get("pause")
         if isinstance(pause, dict) and (not isinstance(old_pause, dict) or pause.get("since") != old_pause.get("since")):
-            until = float(pause.get("until") or now)
+            until = _pause_until(pause, now)
             self.alert(a, "med", f"pause:{pause.get('since')}",
                        tr("pause declared until {until} ({reason}). If it wasn't you, someone with root on that server "
                           "may be preparing to stop Arx.", until=_iso(until)[:16].replace("T", " "),
@@ -438,14 +440,12 @@ class Witness:
                 os.close(fd)
             a["copy_lines"] = a.get("copy_lines", 0) + len(accepted)
             chain["seq"], chain["head"], chain["ep"] = v.seq, v.head, v.ep
-            if v.ep is not None and keys:
-                k = v._key(v.ep)
-                if k is not None:     # la llave avanza también aquí: el testigo guarda la de la época actual
-                    chain["key"], chain["key_ep"] = k.hex(), v.ep
+            if v.kkey is not None:    # la llave avanza también aquí, por la misma cadena: el testigo guarda la de ahora
+                chain["key"], chain["key_ep"] = v.kkey.hex(), v.kep
             for prob in v.problems[:3]:
                 self.alert(a, "crit", f"chain:{prob.get('seq')}", tr("its incident log does not add up at line "
                                                                      "{seq}: {what}", seq=prob.get("seq"),
-                                                                     what=prob["what"]))
+                                                                     what=printable(prob["what"])[:200]))
             for t in v.tampers[:3]:
                 self.alert(a, "crit", f"tamper:{t.get('seq')}", tr("Arx noted on that server: {what}",
                                                                    what=printable(t.get("detail") or "?")[:200]))
@@ -503,12 +503,25 @@ class Witness:
             for n, raw in logchain.lines_of(self._copy_path(a["id"])):
                 _cid, seq = _seq(raw)
                 if _is_genesis(raw) and v.id != _cid:
-                    v.keys, v.keys_for = {}, None  # una cadena nueva: su ancla llegó en un latido
+                    v.kkey, v.kep, v.keys_for = None, None, None  # una cadena nueva: su ancla llegó en un latido
                 v.feed(raw, n)
         except FileNotFoundError:
             pass
         v.finish()
         return {**v.report(), "host": a.get("host"), "agent": a["id"]}
+
+
+def _pause_until(pause: dict, now: float) -> float:
+    """Hasta cuándo vale una pausa, para el testigo: número finito y nunca más de 24 h (revisión de seguridad: un root
+    con la llave del latido callaba el aviso de silencio para siempre)."""
+    import math
+    try:
+        until = float(pause.get("until") or now)
+    except (TypeError, ValueError):
+        return now
+    if not math.isfinite(until):
+        return now
+    return min(until, now + 24 * 3600)
 
 
 def _seq(raw: bytes) -> tuple[str | None, int | None]:
@@ -544,9 +557,6 @@ def ensure_cert(base: Path | None = None) -> str:
             raise RuntimeError(tr("could not create the witness certificate with openssl: {e}",
                                   e=(r.stderr or "").strip()[:200]))
         os.chmod(key, 0o600)
-        _own(cert.parent)
-        _own(cert)
-        _own(key)
     return pin_of(cert)
 
 
@@ -716,8 +726,9 @@ STATE = "/var/lib/arx-witness"
 
 
 def unit_text(exec_start: str, listen: str, with_creds: bool) -> str:
-    creds = ("# the Arx alert channels of this host (Telegram/webhook), read-only and private to the service\n"
-             "LoadCredential=config.json:/etc/arx/config.json\nLoadCredential=secrets.json:/etc/arx/secrets.json\n"
+    # solo los canales de aviso de este host (nunca llaves de API ni el hash de la palabra), privados al servicio
+    creds = ("# the alert channels of this host only (Telegram/webhook), read-only and private to the service\n"
+             f"LoadCredential=config.json:{CREDS_DIR}/config.json\nLoadCredential=secrets.json:{CREDS_DIR}/secrets.json\n"
              "Environment=ARX_CONFIG_DIR=%d\n") if with_creds else ""
     return f"""[Unit]
 Description=Arx witness - notices when a protected server goes silent or its log is tampered with
@@ -764,7 +775,30 @@ WantedBy=multi-user.target
 """
 
 
+CREDS_DIR = "/etc/arx/witness-credentials"
+
+
+def _write_creds() -> bool:
+    """Solo lo que el testigo necesita para avisarte: los canales (Telegram, webhook) y el idioma. Nunca las llaves de
+    API, la licencia ni el hash de tu palabra (revisión de seguridad de la fase 3)."""
+    cfg, sec = config.load_config() or {}, config.load_secrets() or {}
+    if not (cfg.get("notify") or sec.get("telegram_bot_token")):
+        return False
+    os.makedirs(CREDS_DIR, mode=0o700, exist_ok=True)
+    for name, data in (("config.json", {k: cfg[k] for k in ("notify", "language") if k in cfg}),
+                       ("secrets.json", {k: sec[k] for k in ("telegram_bot_token",) if k in sec})):
+        path = os.path.join(CREDS_DIR, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+    return True
+
+
 def install(listen: str | None = None, exec_start: str | None = None) -> int:
+    """Como root solo lo que exige root (el usuario, la unidad, las credenciales de aviso). El directorio del testigo
+    lo crea systemd (StateDirectory) a nombre del usuario y el certificado lo genera el propio servicio sin root: root
+    nunca escribe ni cambia el dueño de nada dentro de un directorio que controla otro usuario (revisión de seguridad
+    de la fase 3: un enlace plantado ahí convertía un chown de root en la lectura de /etc/shadow)."""
     from arx.modules import service
     if not (sys.platform.startswith("linux") and os.geteuid() == 0):
         print(tr("Requires Linux + root with systemd."))
@@ -777,27 +811,48 @@ def install(listen: str | None = None, exec_start: str | None = None) -> int:
         if r.returncode != 0:
             print(tr("could not create the {u} user: {e}", u=USER, e=r.stderr.strip()[:200]))
             return 1
-    import pwd
-    pw = pwd.getpwnam(USER)
-    base = Path(STATE)
-    for d in (base, base / "state", base / "agents", base / "tls"):
-        d.mkdir(parents=True, exist_ok=True)
-        os.chmod(d, 0o700)
-        os.chown(d, pw.pw_uid, pw.pw_gid)
-    os.environ["ARX_WITNESS_DIR"] = str(base)
-    pin = ensure_cert(base)
-    with_creds = os.path.exists("/etc/arx/config.json") and os.path.exists("/etc/arx/secrets.json")
+    with_creds = _write_creds()
     Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds))
     os.chmod(UNIT, 0o644)
     for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", "arx-witness.service"]):
         subprocess.run(cmd, capture_output=True, timeout=60)
     _accept_own_port(port)
+    cert, _key = tls_paths(Path(STATE))
+    for _ in range(60):          # el servicio crea su certificado al arrancar
+        if cert.exists():
+            break
+        time.sleep(0.5)
+    drop_privileges(Path(STATE))  # leer el pin ya como el usuario del testigo
+    try:
+        pin = pin_of(cert)
+    except (OSError, ValueError):
+        print(tr("The witness did not create its certificate: journalctl -u arx-witness"))
+        return 1
     print(tr("✓ Arx witness installed and running on port {p} (user {u}, no root).", p=port, u=USER))
     print(tr("  certificate pin: {pin}", pin=pin))
     print(tr("  alerts: {v}", v=tr("this host's Arx channels") if with_creds else
              tr("journal only (configure Arx alerts on this host with arx setup, then run install again)")))
     print(tr("  next: arx witness pair  (here) → arx witness add … (on each server to protect)"))
     return 0
+
+
+def drop_privileges(base: Path | None = None) -> bool:
+    """Si somos root y el directorio del testigo es de otro usuario, este proceso pasa a ser ese usuario antes de
+    tocar nada dentro (la CLI: pair, agents, verify; el final de install). Sin vuelta atrás: el proceso termina."""
+    base = base or base_dir()
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    try:
+        st = os.lstat(base)
+    except OSError:
+        return False
+    import stat as _stat
+    if not _stat.S_ISDIR(st.st_mode) or st.st_uid == 0:
+        return False
+    os.setgroups([])
+    os.setgid(st.st_gid)
+    os.setuid(st.st_uid)
+    return True
 
 
 def _accept_own_port(port: int) -> None:

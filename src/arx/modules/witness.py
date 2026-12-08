@@ -635,6 +635,8 @@ def final(why: str) -> dict:
 
 
 # ── emparejar y quitar ───────────────────────────────────────────────────────
+def pair_message(code: str, pub: str) -> bytes:
+    return f"arx-witness-pair|{str(code).strip().upper()}|{pub}".encode()
 def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
     """Presenta este servidor a un testigo con el código de un solo uso que te dio `arx witness pair` allí. Le da la
     llave pública del latido y el ancla del registro (la llave de ahora: con ella verifica todo lo que venga)."""
@@ -650,6 +652,8 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
     pub = public_hex(sec)
     body = {"code": str(code).strip(), "pub": pub, "host": socket.gethostname()[:128], "version": __version__,
             "anchor": logchain.anchor(), "interval": settings()["interval_s"], "boot_id": _boot_id()}
+    # prueba de que tenemos la llave privada: con solo la pública de otro servidor no se suplanta su registro
+    body["proof"] = ed25519.sign(sec, pair_message(body["code"], pub)).hex()
     try:
         resp = post(url, pin, "/v1/pair", body)
     except (PinError, OSError, ValueError, http.client.HTTPException) as e:

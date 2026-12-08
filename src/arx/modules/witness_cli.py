@@ -99,6 +99,8 @@ def run(args: argparse.Namespace) -> int:
     cmd = getattr(args, "witness_cmd", None) or "status"
     if cmd in ("install", "serve", "pair", "agents", "verify"):
         from arx.modules import witness_server as ws
+        if cmd in ("pair", "agents", "verify"):
+            ws.drop_privileges()   # root nunca toca el directorio de otro usuario (revisión de seguridad, fase 3)
         if cmd == "install":
             return ws.install(args.listen)
         if cmd == "serve":
@@ -211,7 +213,7 @@ def _print_verify(rep: dict) -> int:
     for t in rep.get("tampers") or []:
         print(tr("  ⚠ line {line}: Arx noted: {d}", line=t.get("line"), d=printable(t.get("detail"))[:200]))
     for p in (rep.get("problems") or [])[:30]:
-        print(tr("  ✗ line {line}: {what}", line=p.get("line"), what=p.get("what")))
+        print(tr("  ✗ line {line}: {what}", line=p.get("line"), what=printable(p.get("what"))))
     if ok:
         print(tr("  ✓ the chain is intact") + ("" if rep.get("anchored") else
                                                 tr(" (with an anchor from off the server, the seals of every "
