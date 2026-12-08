@@ -31,7 +31,8 @@ TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
 LOOSEN = {"undo", "normal"}
 ACTIONS = ("undo", "normal", "authorize", "block", "keep")
-BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure")
+BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
+             "credential_guessed")
 
 _lock = threading.Lock()
 

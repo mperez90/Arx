@@ -5,8 +5,10 @@ en poco tiempo, en varios directorios de las raíces de datos, y cuyo contenido,
 alta y ninguna cabecera de formato comprimido conocido. Un `gzip -r`, una copia o un `tar` no lo son: o su contenido
 es legible o lleva la cabecera de su formato.
 
-Captura: un grupo fanotify de NOTIFICACIÓN (`FAN_CLOSE_WRITE`) sobre los montajes que contienen las raíces de datos.
-Nunca retiene nada: el kernel no espera a Arx. Por evento solo se resuelve la ruta (y si no es de una raíz, se olvida).
+Captura: un grupo fanotify de NOTIFICACIÓN (`FAN_CLOSE_WRITE`) sobre los sistemas de ficheros que contienen las
+raíces de datos. Marca de sistema de ficheros (por superbloque), no de montaje: el servicio corre en su propio espacio
+de montajes (ProtectKernelTunables…) y una marca de montaje solo vería lo que pasa dentro de él. Nunca retiene nada:
+el kernel no espera a Arx. Por evento solo se resuelve la ruta (y si no es de una raíz, se olvida).
 
 Respuesta (con --enforce): el vigía congela al momento el proceso, lo que ya lanzó y su scope (SIGSTOP por
 nacimiento y cgroup congelado: un SIGCONT de un cómplice no lo despierta) y el barrido lo registra como contención
@@ -35,7 +37,7 @@ from arx.modules import fanfd
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
 FAN_CLOSE_WRITE = 0x00000008
 FAN_Q_OVERFLOW = 0x00004000
-FAN_MARK_ADD, FAN_MARK_MOUNT = 0x1, 0x10
+FAN_MARK_ADD, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM = 0x1, 0x10, 0x100
 AT_FDCWD = -100
 FANOTIFY_METADATA_VERSION = 3
 _EVENT = struct.Struct("=IBBHQii")
@@ -330,14 +332,25 @@ class Watch:
 
     def mark(self, libc) -> None:
         mounts = _mount_points()
-        wanted = sorted({_mount_of(r, mounts) for r in self.roots})
+        wanted, devs = [], set()
+        for m in sorted({_mount_of(r, mounts) for r in self.roots}):
+            try:
+                dev = os.stat(m).st_dev
+            except OSError:
+                continue
+            if dev not in devs:   # una marca por sistema de ficheros: dos montajes del mismo no duplican eventos
+                devs.add(dev)
+                wanted.append(m)
         marked, failed = [], []
         for m in wanted:
-            ctypes.set_errno(0)
-            if libc.fanotify_mark(self.fd, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_CLOSE_WRITE, AT_FDCWD,
-                                  os.fsencode(m)) == 0:
-                marked.append(m)
-            else:
+            ok = False
+            for how in (FAN_MARK_FILESYSTEM, FAN_MARK_MOUNT):   # el de montaje, solo en un kernel anterior a 4.20
+                ctypes.set_errno(0)
+                if libc.fanotify_mark(self.fd, FAN_MARK_ADD | how, FAN_CLOSE_WRITE, AT_FDCWD, os.fsencode(m)) == 0:
+                    marked.append(m if how == FAN_MARK_FILESYSTEM else f"{m} (mount)")
+                    ok = True
+                    break
+            if not ok:
                 failed.append({"path": m, "errno": ctypes.get_errno()})
         _state.update(marks=marked, failed=failed)
 
@@ -351,16 +364,26 @@ class Watch:
         _state["events"] += 1
         if pid == os.getpid() or not under(path, self.roots):
             return
+        self.note(pid, path)
+
+    def note(self, pid: int, path: str, proc=None) -> None:
+        """Una escritura de una raíz de datos: a su ventana, y a juicio si cruzó el umbral (una vez)."""
+        proc = proc or _proc
         _state["matched"] += 1
         hit = self.tracker.add(f"pid:{pid}", path)
         info = None
-        if hit is None:
-            info = _proc(pid)
+        if hit is None and f"pid:{pid}" not in self.tracker.flagged:
+            info = proc(pid)
             sess = _session_key(info)
             if sess:
                 hit = self.tracker.add(f"cg:{sess}", path)
         if hit is not None:
-            self.analyze(pid, info or _proc(pid), hit)
+            info = info or proc(pid)
+            sess = _session_key(info)
+            if sess:   # juzgado por su pid: su sesión no lo vuelve a juzgar (ni al revés), un aviso
+                self.tracker.flagged[f"cg:{sess}"] = self.tracker.flagged.get(f"pid:{pid}", self.tracker.now())
+            self.tracker.flagged.setdefault(f"pid:{pid}", self.tracker.now())
+            self.analyze(pid, info, hit)
 
     def analyze(self, pid: int, info: dict, paths: list[str]) -> None:
         judged = judge(paths)

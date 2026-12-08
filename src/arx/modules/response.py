@@ -61,6 +61,7 @@ MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde ve
 CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
+               "credential_guessed": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
                "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "webshell_file": "svc",
                "container_drift": "proc", "ransomware": "proc",
@@ -120,6 +121,10 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                  tr("it comes from a vaccine validated on this host: blocking it is reversible")),
     "port_scan": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
                   tr("cutting reconnaissance is reversible and touches nothing local")),
+    "credential_guessed": (1, tr("block the source IP in the firewall (temporary, auto-expires) and tell you"), True,
+                           tr("the password worked after a burst of failures: change it; the block buys time")),
+    "service_login_new": (0, tr("log and alert"), True,
+                          tr("a new place for a known account can be travel or a stolen password: you know which")),
     "auth_bruteforce": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
                         tr("stops the brute force without touching the attacked account (that is "
                            "Tier 2)")),
@@ -534,7 +539,7 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("SSH port: blocking it would lock you out of the server")
         if str(port) in oob:
             return tr("port marked out-of-bounds")
-    if kind in ("port_scan", "auth_bruteforce", "intel_ip") and target.get("ip"):
+    if kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed") and target.get("ip"):
         ip = str(target["ip"])
         if ip in _never_block_ips():
             return tr("untouchable IP (the host's own or with an active operator session)")
@@ -2185,7 +2190,7 @@ def _execute_tier2(finding: dict) -> str:
         if reason:  # root, de sistema o la última de administración: origen + esa sesión, la cuenta no se toca
             return contain_session(finding, by, reason, config.load_config())["summary"]
         return contain_identity(finding, by)["summary"]
-    if kind in ("listen_ports", "port_scan", "auth_bruteforce", "reverse_shell", "intel_ip"):
+    if kind in ("listen_ports", "port_scan", "auth_bruteforce", "reverse_shell", "intel_ip", "credential_guessed"):
         # reapareció tras expirar y decidiste tú: la misma contención, otra hora
         cfg = config.load_config()
         reason = protected_reason(finding, cfg)
@@ -3898,7 +3903,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
                 + fallback), revert
     if kind == "canary":
         return tr("alert level raised and context captured"), None
-    if kind in ("port_scan", "auth_bruteforce", "intel_ip") and target.get("ip"):
+    if kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed") and target.get("ip"):
         ip = str(target["ip"])
         try:
             fam = ipaddress.ip_address(ip).version
