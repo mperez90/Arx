@@ -3077,4 +3077,92 @@ ES = {
         'preguntarte',
     'the AI operator could not act ({name})':
         'el operador IA no pudo actuar ({name})',
+    '\nTo have Arx act again on one:  arx ai decisions --forget <fingerprint>':
+        '\nPara que Arx vuelva a actuar sobre uno:  arx ai decisions --forget <huella>',
+    '  last 7 days    {c} queries · {t} tokens · {r} reused{m}':
+        '  últimos 7 días {c} consultas · {t} tokens · {r} reutilizadas{m}',
+    '  levels         {v}':
+        '  niveles        {v}',
+    '  mode           {m}':
+        '  modo           {m}',
+    '  models         triage {t} · decision {d}':
+        '  modelos        clasificar {t} · decidir {d}',
+    '  no model configured: the deterministic layer defends on its own. Run:  arx setup':
+        '  sin modelo configurado: la capa determinista defiende por su cuenta. Ejecuta:  arx setup',
+    '  {at}  {id}  [{sev}] {kind}: {verdict} {c}%  {p} → {d} ({how})  label {tag}':
+        '  {at}  {id}  [{sev}] {kind}: {verdict} {c} %  {p} → {d} ({how})  etiqueta {tag}',
+    '  {bfp}  {at}  by {by}  ×{n}  {detail}':
+        '  {bfp}  {at}  por {by}  ×{n}  {detail}',
+    '  {day}  {c} queries · {i} in / {o} out tokens · {r} reused{m}':
+        '  {day}  {c} consultas · {i} de entrada / {o} de salida · {r} reutilizadas{m}',
+    '  {model:<14} judged {j} · threats {t} (confirmed {c}, refuted {f}) · precision {p}':
+        '  {model:<14} juzgados {j} · amenazas {t} (confirmadas {c}, desmentidas {f}) · precisión {p}',
+    ' (some models without a price)':
+        ' (algún modelo sin precio)',
+    ', precision {v}%':
+        ', precisión {v} %',
+    'ACTING within its levels':
+        'ACTUANDO dentro de sus niveles',
+    'Arx · AI operator':
+        'Arx · operador IA',
+    'Leaving shadow mode: within its levels the operator will act on its own, and every action can be undone with  arx undo.':
+        'Salir de la sombra: dentro de sus niveles el operador actuará por su cuenta, y cada acción se puede deshacer con  arx undo.',
+    'No queries to the model yet.':
+        'Aún no hay consultas al modelo.',
+    'SHADOW: it decides and records what it would do; Arx acts as always':
+        'SOMBRA: decide y anota lo que haría; Arx actúa como siempre',
+    'The operator has judged {n} incidents in shadow over {d} days{p}. If what it would have done looks right to you:  arx ai shadow off':
+        'El operador ha juzgado {n} incidentes en sombra durante {d} días{p}. Si te parece bien lo que habría hecho:  arx ai shadow off',
+    'The operator has not judged anything yet.':
+        'El operador aún no ha juzgado nada.',
+    'Use severity=level, with severity crit, high, med or low and level 0-3: {p}':
+        'Usa gravedad=nivel, con gravedad crit, high, med o low y nivel 0-3: {p}',
+    'Wrong word. Nothing changed.':
+        'Palabra incorrecta. No se cambió nada.',
+    'You have not reverted anything Arx remembers.':
+        'No has revertido nada que Arx recuerde.',
+    'acting':
+        'actuando',
+    'ask':
+        'consulta',
+    'explain':
+        'explica',
+    'operator':
+        'operador',
+    'reversible':
+        'reversible',
+    'shadow':
+        'sombra',
+    'autonomy level per severity (0-3)':
+        'nivel de autonomía por gravedad (0-3)',
+    'e.g. high=3 med=2':
+        'p. ej. high=3 med=2',
+    'label an incident: tp (it was a threat), fp (false positive), unsure':
+        'etiqueta un incidente: tp (era una amenaza), fp (falso positivo), unsure',
+    'leave (off) or enter (on) shadow mode':
+        'salir (off) o entrar (on) en el modo sombra',
+    'levels, shadow mode, models, spend and precision':
+        'niveles, modo sombra, modelos, gasto y precisión',
+    'no incident with that id':
+        'ningún incidente con ese id',
+    'no labels yet':
+        'aún sin etiquetas',
+    'nothing with that fingerprint':
+        'nada con esa huella',
+    'queries, tokens and cost of the last 7 days':
+        'consultas, tokens y coste de los últimos 7 días',
+    'the AI operator: autonomy, shadow mode, history, spend':
+        'el operador IA: autonomía, modo sombra, historial, gasto',
+    'what the operator judged, proposed and did':
+        'lo que el operador juzgó, propuso e hizo',
+    'what you reverted and Arx remembers':
+        'lo que revertiste y Arx recuerda',
+    '✓ forgotten: Arx will act again on that behavior':
+        '✓ olvidado: Arx volverá a actuar sobre ese comportamiento',
+    '✓ labeled':
+        '✓ etiquetado',
+    '✓ levels: {v}':
+        '✓ niveles: {v}',
+    '✓ shadow mode {s}':
+        '✓ modo sombra {s}',
 }

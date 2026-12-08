@@ -418,6 +418,11 @@ def cmd_undo(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_ai(args: argparse.Namespace) -> int:
+    from arx.ai import cli as ai_cli
+    return ai_cli.run(args)
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     """M1: explica un incidente (solo lectura) con su evidencia, el modelo, las acciones, lo relacionado y su
     historial. `--json` para máquinas."""
@@ -622,6 +627,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--json", action="store_true", help=tr("as JSON, for scripts"))
     p_auth = sub.add_parser("authorize", help=tr("view/approve pending Tier 2 actions"))
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
+    from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
+    ai_cli.register(sub)
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
@@ -747,7 +754,7 @@ def main(argv: list[str] | None = None) -> int:
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
-                "telemetry": cmd_telemetry, "explain": cmd_explain}
+                "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.

@@ -798,6 +798,37 @@ the same file or within ±5 minutes, and that finding's history. It only reads.
 
 ---
 
+### 7.9 `arx ai`: the AI operator
+
+```bash
+sudo arx ai                          # levels, shadow mode, models, spend and precision
+sudo arx ai level high=3 med=2       # autonomy per severity (raising it asks for your word)
+sudo arx ai shadow off               # let it act within its levels (asks for your word); `on` to go back
+sudo arx ai history                  # what it judged, what it proposed, what it decided
+sudo arx ai label <id> tp|fp|unsure  # your label: precision is measured with them
+sudo arx ai decisions                # what you reverted and Arx remembers (--forget to let it act again)
+sudo arx ai spend                    # queries, tokens and cost of the last 7 days
+```
+
+With a model configured, the operator investigates each new incident with read-only checks (process tree,
+connections, file and package, sessions, logins, history) and gives a verdict. The **certainty is computed by
+code** from what the detection proves and the trustworthy facts the model cites; the model's own confidence
+weighs little, and text an attacker could write (names, paths, log lines) never raises it. Loosening anything
+needs trustworthy evidence.
+
+Levels, per severity: **0** explain · **1** ask (it proposes, you authorize) · **2** reversible (contain,
+block the origin, release what it contained) · **3** operator (also quarantine, restore and lock an account in
+high and critical). Anything irreversible only in critical with certainty ≥ 85. Default: critical and high 3,
+medium 1, low 0, **in shadow mode**: it decides and records what it would have done while Arx acts as always.
+After some days, `arx ai` shows its record and precision and offers to leave shadow mode; it never leaves on
+its own. If you undo something, Arx remembers that behavior and does not act on it again on its own.
+
+Spend: tokens are counted as each provider charges them. Set prices in `ai.prices` to see money, and a daily
+soft cap in `ai.soft_budget_usd` or `ai.soft_budget_tokens`: above it, low and medium incidents are not sent to
+the model; high and critical always are. Use a key dedicated to Arx with a spending limit at your provider.
+Optional: `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and
+`ai.anonymize` (account names, host name and internal IPs go out as tokens).
+
 ## 8. When an alert arrives
 
 Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md). In short:

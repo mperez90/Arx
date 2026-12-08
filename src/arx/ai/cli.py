@@ -1,0 +1,210 @@
+"""Arx · ai.cli: `arx ai`, el operador IA desde la terminal
+
+  arx ai                         estado: niveles, sombra, modelos, gasto, precisión y si conviene salir de la sombra
+  arx ai level high=3 med=2      nivel por gravedad (subirlo pide tu palabra; bajarlo, no)
+  arx ai shadow off|on           salir de la sombra (pide tu palabra) o volver a ella
+  arx ai history [-n 20]         lo que juzgó, lo que propuso, lo que decidió y si lo ejecutó
+  arx ai label <id> tp|fp|unsure tu etiqueta de un incidente (la precisión se mide con ellas)
+  arx ai decisions [--forget H]  lo que revertiste y Arx recuerda; --forget para que vuelva a actuar
+  arx ai spend                   consultas, tokens y coste de los últimos 7 días
+"""
+from __future__ import annotations
+
+import argparse
+
+from arx import config
+from arx.i18n import tr
+from arx.redact import printable
+
+SEVS = ("crit", "high", "med", "low")
+OFFER_MIN_DAYS = 7
+OFFER_MIN_JUDGED = 20
+OFFER_MIN_PRECISION = 80
+
+
+def register(sub) -> None:
+    p = sub.add_parser("ai", help=tr("the AI operator: autonomy, shadow mode, history, spend"))
+    s = p.add_subparsers(dest="ai_cmd")
+    s.add_parser("status", help=tr("levels, shadow mode, models, spend and precision"))
+    lv = s.add_parser("level", help=tr("autonomy level per severity (0-3)"))
+    lv.add_argument("pairs", nargs="+", help=tr("e.g. high=3 med=2"))
+    sh = s.add_parser("shadow", help=tr("leave (off) or enter (on) shadow mode"))
+    sh.add_argument("state", choices=["on", "off"])
+    hi = s.add_parser("history", help=tr("what the operator judged, proposed and did"))
+    hi.add_argument("-n", type=int, default=20)
+    la = s.add_parser("label", help=tr("label an incident: tp (it was a threat), fp (false positive), unsure"))
+    la.add_argument("id")
+    la.add_argument("label", choices=["tp", "fp", "unsure"])
+    de = s.add_parser("decisions", help=tr("what you reverted and Arx remembers"))
+    de.add_argument("--forget", metavar="FINGERPRINT")
+    s.add_parser("spend", help=tr("queries, tokens and cost of the last 7 days"))
+
+
+def _word(cfg: dict) -> bool:
+    import getpass
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return False
+    word = getpass.getpass(tr("Authorization word: ")).strip()
+    if not config.verify_word(word, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing changed."))
+        return False
+    return True
+
+
+def offer(cfg: dict) -> str | None:
+    """¿Conviene ofrecer salir de la sombra? Solo con historia suficiente y sin desmentidos de más."""
+    from arx.ai import autonomy, corpus
+    if not autonomy.settings(cfg)["shadow"]:
+        return None
+    judged = corpus.entries(days=30)
+    if len(judged) < OFFER_MIN_JUDGED:
+        return None
+    first = min(e.get("at", "") for e in judged)
+    from datetime import datetime, timezone
+    try:
+        days = (datetime.now(timezone.utc) - datetime.fromisoformat(first)).days
+    except ValueError:
+        return None
+    if days < OFFER_MIN_DAYS:
+        return None
+    prec = [m["precision"] for m in corpus.precision().values() if m["precision"] is not None]
+    if prec and min(prec) < OFFER_MIN_PRECISION:
+        return None
+    return tr("The operator has judged {n} incidents in shadow over {d} days{p}. If what it would have done looks "
+              "right to you:  arx ai shadow off", n=len(judged), d=days,
+              p=tr(", precision {v}%", v=min(prec)) if prec else "")
+
+
+def status(cfg: dict) -> int:
+    from arx import engine
+    from arx.ai import autonomy, corpus, usage
+    s = autonomy.settings(cfg)
+    eng = engine.Engine(cfg)
+    provs = eng.providers_in_order()
+    print(tr("Arx · AI operator"))
+    if not provs:
+        print(tr("  no model configured: the deterministic layer defends on its own. Run:  arx setup"))
+    else:
+        tri = engine.Engine(cfg, role="triage")
+        dec = engine.Engine(cfg, role="decision")
+        print(tr("  models         triage {t} · decision {d}", t=", ".join(f"{p}/{tri.model_for(p)}" for p in provs),
+                 d=", ".join(f"{p}/{dec.model_for(p)}" for p in provs)))
+    print(tr("  mode           {m}", m=tr("SHADOW: it decides and records what it would do; Arx acts as always")
+                                       if s["shadow"] else tr("ACTING within its levels")))
+    names = {0: tr("explain"), 1: tr("ask"), 2: tr("reversible"), 3: tr("operator")}
+    print(tr("  levels         {v}", v="  ".join(f"{sev}={s['levels'][sev]} ({names[s['levels'][sev]]})"
+                                                 for sev in SEVS)))
+    u = usage.summary(7)
+    money = (f" · {u['usd']:.2f} USD" + ("" if u["priced"] else tr(" (some models without a price)"))) \
+        if u["usd"] else ""
+    print(tr("  last 7 days    {c} queries · {t} tokens · {r} reused{m}", c=u["calls"], t=u["in"] + u["out"],
+             r=u["reused"], m=money))
+    for model, m in sorted(corpus.precision().items()):
+        print(tr("  {model:<14} judged {j} · threats {t} (confirmed {c}, refuted {f}) · precision {p}",
+                 model=printable(model)[:14], j=m["judged"], t=m["threats"], c=m["confirmed"], f=m["refuted"],
+                 p=f"{m['precision']}%" if m["precision"] is not None else tr("no labels yet")))
+    if (o := offer(cfg)):
+        print("\n" + o)
+    return 0
+
+
+def level(cfg: dict, pairs: list[str]) -> int:
+    from arx.ai import autonomy
+    cur = autonomy.settings(cfg)["levels"]
+    new = dict(cur)
+    for pair in pairs:
+        sev, _, val = pair.partition("=")
+        if sev not in SEVS or not val.isdigit() or not 0 <= int(val) <= 3:
+            print(tr("Use severity=level, with severity crit, high, med or low and level 0-3: {p}", p=printable(pair)))
+            return 1
+        new[sev] = int(val)
+    if any(new[s] > cur[s] for s in SEVS) and not _word(cfg):
+        return 1
+    cfg.setdefault("ai", {})["level"] = {s: new[s] for s in SEVS}
+    config.save_config(cfg)
+    print(tr("✓ levels: {v}", v="  ".join(f"{s}={new[s]}" for s in SEVS)))
+    return 0
+
+
+def shadow(cfg: dict, state: str) -> int:
+    if state == "off":
+        print(tr("Leaving shadow mode: within its levels the operator will act on its own, and every action can be "
+                 "undone with  arx undo."))
+        if not _word(cfg):
+            return 1
+    cfg.setdefault("ai", {})["shadow"] = state == "on"
+    config.save_config(cfg)
+    print(tr("✓ shadow mode {s}", s=tr("on") if state == "on" else tr("off")))
+    return 0
+
+
+def history(n: int) -> int:
+    from arx.ai import corpus
+    lab = corpus.labels()
+    rows = corpus.entries(days=90)[-max(1, n):]
+    if not rows:
+        print(tr("The operator has not judged anything yet."))
+        return 0
+    for e in rows:
+        tag = (lab.get(e.get("id")) or {}).get("label") or "-"
+        how = tr("shadow") if e.get("shadow") else tr("acting")
+        print(tr("  {at}  {id}  [{sev}] {kind}: {verdict} {c}%  {p} → {d} ({how})  label {tag}",
+                 at=str(e.get("at", ""))[:16], id=str(e.get("id", ""))[:8], sev=e.get("sev"), kind=e.get("kind"),
+                 verdict=tr(str(e.get("verdict"))), c=e.get("certainty"), p=tr(str(e.get("proposed"))),
+                 d=tr(str(e.get("decided"))), how=how, tag=tag))
+    return 0
+
+
+def decisions_cmd(forget: str | None) -> int:
+    from arx.ai import decisions
+    if forget:
+        ok = decisions.forget(forget)
+        print(tr("✓ forgotten: Arx will act again on that behavior") if ok else tr("nothing with that fingerprint"))
+        return 0 if ok else 1
+    rows = decisions.listed()
+    if not rows:
+        print(tr("You have not reverted anything Arx remembers."))
+        return 0
+    for r in rows:
+        print(tr("  {bfp}  {at}  by {by}  ×{n}  {detail}", bfp=r["bfp"], at=str(r.get("at", ""))[:16], by=r.get("by"),
+                 n=r.get("n", 1), detail=printable(str(r.get("detail") or ""))[:100]))
+    print(tr("\nTo have Arx act again on one:  arx ai decisions --forget <fingerprint>"))
+    return 0
+
+
+def spend() -> int:
+    from arx.ai import usage
+    days = (config.read_json(usage._path(), {}) or {}).get("days") or {}
+    if not days:
+        print(tr("No queries to the model yet."))
+        return 0
+    for day in sorted(days)[-7:]:
+        d = days[day]
+        money = f" · {d['usd']:.4f} USD" + ("" if d.get("priced", True) else "+") if d.get("usd") else ""
+        print(tr("  {day}  {c} queries · {i} in / {o} out tokens · {r} reused{m}", day=day, c=d.get("calls", 0),
+                 i=d.get("in", 0), o=d.get("out", 0), r=d.get("reused", 0), m=money))
+    return 0
+
+
+def run(args: argparse.Namespace) -> int:
+    cfg = config.load_config()
+    cmd = getattr(args, "ai_cmd", None) or "status"
+    if cmd == "status":
+        return status(cfg)
+    if cmd == "level":
+        return level(cfg, args.pairs)
+    if cmd == "shadow":
+        return shadow(cfg, args.state)
+    if cmd == "history":
+        return history(args.n)
+    if cmd == "label":
+        from arx.ai import corpus
+        ok = corpus.label(args.id, args.label, by="user")
+        print(tr("✓ labeled") if ok else tr("no incident with that id"))
+        return 0 if ok else 1
+    if cmd == "decisions":
+        return decisions_cmd(args.forget)
+    if cmd == "spend":
+        return spend()
+    return 1

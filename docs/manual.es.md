@@ -797,6 +797,37 @@ otros incidentes del mismo fichero o de ±5 minutos, y el historial de ese halla
 
 ---
 
+### 7.9 `arx ai`: el operador IA
+
+```bash
+sudo arx ai                          # niveles, modo sombra, modelos, gasto y precisión
+sudo arx ai level high=3 med=2       # autonomía por gravedad (subirla pide tu palabra)
+sudo arx ai shadow off               # que actúe dentro de sus niveles (pide tu palabra); `on` para volver
+sudo arx ai history                  # lo que juzgó, lo que propuso, lo que decidió
+sudo arx ai label <id> tp|fp|unsure  # tu etiqueta: con ellas se mide la precisión
+sudo arx ai decisions                # lo que revertiste y Arx recuerda (--forget para que vuelva a actuar)
+sudo arx ai spend                    # consultas, tokens y coste de los últimos 7 días
+```
+
+Con un modelo configurado, el operador investiga cada incidente nuevo con comprobaciones de solo lectura (árbol de
+procesos, conexiones, fichero y paquete, sesiones, accesos, historial) y da un veredicto. La **certeza la calcula el
+código** con lo que prueba la detección y los hechos de fiar que cita el modelo; la confianza del propio modelo pesa
+poco, y lo que un atacante puede escribir (nombres, rutas, líneas de registro) nunca la sube. Aflojar cualquier cosa
+exige evidencia de fiar.
+
+Niveles, por gravedad: **0** explica · **1** consulta (propone y tú autorizas) · **2** reversible (contener,
+bloquear el origen, soltar lo que contuvo) · **3** operador (además cuarentena, restaurar y bloquear una cuenta en
+alto y crítico). Lo irreversible, solo en crítico con certeza ≥ 85. Por defecto: crítico y alto 3, medio 1, bajo 0,
+**en modo sombra**: decide y anota lo que habría hecho mientras Arx actúa como siempre. Pasados unos días, `arx ai`
+enseña su historial y su precisión y te ofrece salir de la sombra; nunca sale solo. Si deshaces algo, Arx recuerda
+ese comportamiento y no vuelve a actuar sobre él por su cuenta.
+
+Gasto: los tokens se cuentan como los cobra cada proveedor. Pon precios en `ai.prices` para ver dinero, y un tope
+blando diario en `ai.soft_budget_usd` o `ai.soft_budget_tokens`: por encima, lo bajo y lo medio no va al modelo; lo
+alto y crítico, siempre. Usa una clave solo para Arx con límite de gasto en tu proveedor. Opcional:
+`ai.models.triage` y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y
+`ai.anonymize` (las cuentas, el nombre del servidor y las IP internas salen como fichas).
+
 ## 8. Cuando llega una alerta
 
 Cada alerta lleva el id de un hallazgo. La guía completa está en [docs/runbook.md](runbook.md). En

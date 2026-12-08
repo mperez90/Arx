@@ -87,6 +87,11 @@ List pending Tier 2 actions, or carry one out after asking for the authorization
 List everything Arx did on its own that is still in force (blocks, confinements, locked accounts,
 quarantine), or undo one (word). It does not teach the baseline: if it comes back, Arx watches and tells you.
 .TP
+.BR "ai " [ status | level | shadow | history | label | decisions | spend ]
+The AI operator: autonomy level per severity (0 explain, 1 ask, 2 reversible, 3 operator), shadow mode (it
+decides and records what it would do; on by default), what it judged and did, your labels, what you reverted
+and Arx remembers, and the model spend. Raising its autonomy or leaving shadow mode asks for the word.
+.TP
 .BR "unblock " [ \fIip\fP | \fIid\fP ]
 List temporary blocks, or lift one now (word).
 .TP
