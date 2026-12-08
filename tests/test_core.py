@@ -6503,6 +6503,20 @@ class SelfProtectionTests(unittest.TestCase):
         self.assertEqual(sealed[self.unit], self.s._sha(self.unit))  # resellada: no se acusa a sí misma
         self.assertEqual(self._check(), [])
 
+    def test_an_upgrade_also_refreshes_a_package_install_whose_exec_has_spaces(self):
+        """B91: lo instalado por paquete arranca con «/usr/bin/env python3 /usr/lib/arx/arx.pyz»."""
+        exe = "/usr/bin/env python3 /usr/lib/arx/arx.pyz"
+        old = self.s.unit_text(exe, enforce=True).replace("OOMScoreAdjust=-900", "OOMScoreAdjust=0")
+        open(self.unit, "w").write(old)
+        self.s._seal_units()
+        with mock.patch.object(self.s, "_systemd_available", lambda: True), \
+                mock.patch.object(self.s, "_is_root", lambda: True), \
+                mock.patch.object(self.s.subprocess, "run"):
+            self.assertEqual(self.s.refresh_maintenance(), 0)
+        now = open(self.unit).read()
+        self.assertIn("OOMScoreAdjust=-900", now)
+        self.assertIn(f"ExecStart={exe} guard --enforce", now)
+
     def test_an_upgrade_never_rewrites_a_unit_someone_changed(self):
         text = open(self.unit).read() + "# local change\n"
         open(self.unit, "w").write(text)  # después del sellado: no es de Arx

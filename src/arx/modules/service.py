@@ -429,7 +429,9 @@ def refresh_maintenance() -> int:
     return 0
 
 
-_EXEC_RE = re.compile(r"^ExecStart=(\S+) guard( --enforce)?$", re.M)
+# B91: el ExecStart de una instalación por paquete es «/usr/bin/env python3 /usr/lib/arx/arx.pyz» (con espacios); con
+# `\S+` ninguna actualización refrescaba sus unidades (0.0.9.x → 0.1.0rc1 se quedaron con las de su instalación)
+_EXEC_RE = re.compile(r"^ExecStart=(\S.*?) guard( --enforce)?$", re.M)
 
 
 def _refresh_own_units(sealed: dict) -> list[str]:
