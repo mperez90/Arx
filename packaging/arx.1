@@ -154,6 +154,12 @@ makes Arx act, and its level is kept up to high.
 .B rm
 asks for the word.
 .TP
+.BR "yara " [ import | list | rm ]
+Your YARA rules, used by
+.BR "arx scan" :
+the yara program if it is installed, otherwise Arx's own engine for the common subset (modules and loops are refused
+at import).
+.TP
 .BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
 The incident log is chained and sealed with a key that moves on every hour.
 .B verify

@@ -1351,6 +1351,15 @@ y sus propias reglas, y responde `limpio`, `sospechoso` o `malicioso` con las re
 El código de salida 0 significa limpio. «Limpio» solo significa que ninguna regla coincidió. En
 ficheros grandes lee el principio y el final, y lo dice.
 
+**Tus reglas YARA** se suman al análisis: `sudo arx yara import reglas.yar|carpeta`, `arx yara list`,
+`arx yara rm <fichero>`. Si el programa `yara` está instalado, Arx lo usa (todo YARA). Si no, su propio motor ejecuta
+el subconjunto habitual: cadenas de texto con `nocase`, `wide`, `ascii` y `fullword`; cadenas hex con comodines `??` y
+`?A`, saltos acotados `[n-m]` y alternativas; `/regex/` con `i` y `s`; condiciones con `and`, `or`, `not`,
+`any/all/N of them`, `N of ($a, $b*)`, `#a > N`, `$a at N`, `filesize` y `uint8/16/32(be)()`. Los módulos
+(`import "pe"`), los bucles `for … of` y otras construcciones se rechazan al importar, con el motivo: una regla leída a
+medias que nunca casa daría una falsa tranquilidad. Una regla con `severity` baja o media en su meta la marca como
+sospechoso; si no, malicioso. YARA corre solo en `arx scan`, no dentro del barrido del guardián.
+
 ### 11.3 `arx forensics`: informe sellado
 
 ```bash
@@ -1918,6 +1927,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |
 | `arx sigma` | `import <fichero\|carpeta>`, `list`, `test <regla> <evento.json>`, `rm <id>` | reglas Sigma importadas: avisan, nunca actúan (sección 11.14) |
+| `arx yara` | `import <fichero\|carpeta>`, `list`, `rm <fichero>` | tus reglas YARA para `arx scan` (sección 11.2) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las
