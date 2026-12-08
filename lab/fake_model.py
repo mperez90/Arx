@@ -7,14 +7,18 @@
     «contain» citando los hechos del núcleo (kernel) que tenga;
   · el chat contesta con el número de hechos que recibió (prueba que le llegó el estado del servidor).
 
-Escucha en 127.0.0.1 (por defecto :11999). Cuenta las peticiones en /tmp/fake_model.count.
+Escucha en 127.0.0.1 (por defecto :11999). Cuenta las peticiones en /tmp/fake_model.count. Con FAKE_MODEL_DELAY=s
+tarda eso en cada respuesta (el lab de inundación: un modelo lento de verdad), y atiende varias a la vez.
   python3 lab/fake_model.py [puerto]
 """
 import json
+import os
 import re
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+DELAY = float(os.environ.get("FAKE_MODEL_DELAY") or 0)
 NULL_ARGS = {"pid": None, "path": None, "ip": None, "user": None, "package": None, "set": None, "item": None}
 
 
@@ -61,6 +65,8 @@ class Handler(BaseHTTPRequestHandler):
         fmt = body.get("response_format") or {}
         name = ((fmt.get("json_schema") or {}).get("name")) or "step"
         obj = decide(body.get("messages") or [], name)
+        if DELAY:
+            time.sleep(DELAY)
         try:
             with open("/tmp/fake_model.count", "a") as f:
                 f.write(name + "\n")
@@ -77,4 +83,4 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 11999), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 11999), Handler).serve_forever()

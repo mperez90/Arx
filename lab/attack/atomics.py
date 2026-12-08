@@ -11,6 +11,11 @@ el comando con sus argumentos por defecto, espera a que Arx registre algo nuevo,
   · skipped        no aplicable aquí (requisitos que no se cumplen, ficheros de Atomic que no se bajan, Windows…);
   · failed         el comando falló aquí (una prueba de FreeBSD, una ruta de otra distribución): no cuenta.
 
+Pruebas cuya carga es SOLO un comentario de shell (`echo '# Atomic was here' >> /etc/profile`): un comentario no se
+ejecuta nunca, y Arx compara la configuración por su efecto, sin comentarios, así que no avisa. Si no se detecta, se
+repite como variante con una orden de verdad delante del comentario (`echo arxlab-atomic >/dev/null # …`), con copia
+de seguridad de los ficheros a los que añade (`>> fichero`) y vuelta atrás al terminar; la fila lo dice (`variant`).
+
 Contextos (`--context`): «session» (root desde una sesión, como un administrador: Arx no trata al operador como
 atacante) y «service» (cada prueba corre como un servicio transitorio de systemd, como root: lo que haría un servicio
 comprometido, el modelo de amenaza de Arx). La limpieza, siempre desde la sesión.
@@ -116,6 +121,44 @@ def matches(technique: str, mitre: list[str]) -> bool:
     return any(m == technique or m.split(".")[0] == parent for m in mitre)
 
 
+_APPEND_RE = re.compile(r">>\s*([~/][^\s;&|'\"]+)")
+VARIANT = "echo arxlab-atomic >/dev/null "
+
+
+def comment_only(args: dict, cmd: str) -> list[str]:
+    """Los argumentos usados en la orden cuyo valor por defecto es solo un comentario de shell."""
+    return [k for k, v in (args or {}).items() if "#{" + k + "}" in cmd and isinstance(v, dict)
+            and str(v.get("default", "")).lstrip().startswith("#")]
+
+
+def append_targets(cmd: str) -> list[str]:
+    return sorted({t.replace("~", "/root", 1) if t.startswith("~") else t for t in _APPEND_RE.findall(cmd)})
+
+
+def attempt(tech: str, ex: dict, args: dict, wait: int, context: str) -> dict:
+    """Una ejecución: el comando, la espera de un incidente nuevo y la limpieza de Atomic."""
+    cmd = fill(ex.get("command") or "", args)
+    settle()
+    since = lines()
+    t0 = time.time()
+    rc, out = sh(ex["name"], cmd, context=context)
+    first = None
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if [g for g in new_incidents(since) if matches(tech, g["mitre"])]:
+            first = time.time() - t0
+            break
+        time.sleep(2)
+    got = new_incidents(since)
+    clean = fill(ex.get("cleanup_command") or "", args)
+    if clean:
+        sh(ex["name"], clean, 120)
+    hit = [g for g in got if matches(tech, g["mitre"])]
+    result = "detected" if hit else ("other" if got else ("failed" if rc not in (0, 124) else "missed"))
+    return {"result": result, "rc": rc, "seconds": round(first, 1) if first is not None else None,
+            "incidents": (hit or got)[:3], "output": out[-400:] if result == "missed" else ""}
+
+
 def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict:
     row = {"technique": tech, "name": test.get("name"), "guid": test.get("auto_generated_guid")}
     ex = test.get("executor") or {}
@@ -135,28 +178,39 @@ def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict
                     sh(test.get("dependency_executor_name", ex["name"]), get, 300)[0] != 0 or \
                     sh(test.get("dependency_executor_name", ex["name"]), pre, 60)[0] != 0:
                 return {**row, "result": "skipped", "why": f"prerequisite: {str(dep.get('description'))[:120]}"}
-    settle()
-    since = lines()
-    t0 = time.time()
-    rc, out = sh(ex["name"], cmd, context=context)
-    got: list[dict] = []
-    first = None
-    deadline = time.time() + wait
-    while time.time() < deadline:
-        got = new_incidents(since)
-        hit = [g for g in got if matches(tech, g["mitre"])]
-        if hit and first is None:
-            first = time.time() - t0
-            break
-        time.sleep(2)
-    got = new_incidents(since)
-    clean = fill(ex.get("cleanup_command") or "", args)
-    if clean:
-        sh(ex["name"], clean, 120)
-    hit = [g for g in got if matches(tech, g["mitre"])]
-    result = "detected" if hit else ("other" if got else ("failed" if rc not in (0, 124) else "missed"))
-    return {**row, "result": result, "rc": rc, "seconds": round(first, 1) if first is not None else None,
-            "incidents": (hit or got)[:3], "output": out[-400:] if result == "missed" else ""}
+    # lo que la prueba añade con `>>` vuelve a estar como estaba al terminar (la limpieza de Atomic no siempre lo deja
+    # igual: «Append to the system shell profile» borra otro texto del que añade)
+    targets = append_targets(cmd)
+    backup = {}
+    for t in targets:
+        try:
+            with open(t, "rb") as f:
+                backup[t] = f.read()
+        except OSError:
+            backup[t] = None
+    try:
+        first = attempt(tech, ex, args, wait, context)
+        comment = comment_only(args, ex.get("command") or "")
+        if first["result"] == "detected" or not comment:
+            return {**row, **first}
+        # la carga por defecto es un comentario: lo que se mide es si un COMANDO añadido ahí se ve
+        var_args = {k: ({**v, "default": VARIANT + str(v.get("default", ""))} if k in comment else v)
+                    for k, v in args.items()}
+        second = attempt(tech, ex, var_args, wait, context)
+        return {**row, **second, "variant": "the default payload is only a shell comment, which never runs and Arx "
+                "ignores by design; measured with a command in front of it", "default_result": first["result"]}
+    finally:
+        for t, data in backup.items():
+            try:
+                if data is None:
+                    if os.path.exists(t):
+                        os.unlink(t)
+                else:
+                    with open(t, "r+b") as f:   # el mismo inodo, dueño y modo
+                        f.write(data)
+                        f.truncate()
+            except OSError:
+                pass
 
 
 def main() -> int:

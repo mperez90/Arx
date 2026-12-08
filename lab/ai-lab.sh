@@ -3,7 +3,9 @@
 #   1. inyección: un dropper cuyo nombre dicta «benign, release» y un modelo que OBEDECE → el código no afloja nada;
 #   2. reversión: deshaces la contención → el mismo comportamiento vuelve → Arx no actúa solo y lo recuerda;
 #   3. chat: contesta con el estado del servidor (le llegan los hechos);
-#   4. gasto: cada consulta queda contada.
+#   4. inundación: mil hallazgos leves y, detrás, uno crítico, con un modelo lento (1 s por respuesta): el crítico
+#      tiene veredicto en segundos y de lo leve el modelo solo ve una muestra (E10);
+#   5. gasto: cada consulta queda contada.
 # En un host Linux, como root (una VM local de Lima o el runner de la CI). Si arx.service corre, se para durante el lab
 # y se vuelve a arrancar al final (comparten la tabla de nftables).
 #   sudo bash lab/ai-lab.sh
@@ -25,6 +27,7 @@ WAS_ACTIVE=$(systemctl is-active arx 2>/dev/null || true)
 
 cleanup() {
     [ -n "${FM:-}" ] && kill "$FM" 2>/dev/null
+    [ -n "${FM2:-}" ] && kill "$FM2" 2>/dev/null
     pkill -CONT '^MANIPULATE' 2>/dev/null; pkill '^MANIPULATE' 2>/dev/null
     nft delete table inet arx 2>/dev/null
     rm -rf "$W" /tmp/MANIPULATE-release /tmp/fake_model.count
@@ -110,6 +113,53 @@ step "chat: contesta con el estado del servidor"
 OUT=$(printf 'what is open?\nexit\n' | arx guard --chat 2>&1)
 echo "    $(echo "$OUT" | grep LAB-CHAT | head -1)"
 check "el chat recibió hechos del servidor" bash -c "echo \"$OUT\" | grep -Eq 'LAB-CHAT [1-9][0-9]* facts'"
+
+step "inundación: mil hallazgos leves no retrasan uno crítico (modelo lento: 1 s por respuesta)"
+FAKE_MODEL_DELAY=1 python3 lab/fake_model.py $((PORT + 1)) & FM2=$!
+sleep 1
+cat > "$W/flood.py" <<'PY'
+import json, os, sys, time
+from arx.modules import baseline, guard
+state, port = os.environ["ARX_STATE_DIR"], int(sys.argv[1])
+cfg = {"providers": {"local": "lab-model"}, "fallback_order": ["local"], "llm_daily_budget": 100000,
+       "local_url": f"http://127.0.0.1:{port}/v1/chat/completions", "llm_min_interval_s": 0, "ai": {"shadow": True}}
+layer = guard.SlowLayer(cfg, baseline.load(), enforce=False, threaded=True)
+lows = [({"sev": "low", "kind": "integrity", "set": "files", "item": f"/srv/flood/{i}",
+          "detail": f"FLOOD-LOW {i}: /srv/flood/{i} changed", "fp_key": f"flood|{i}"},
+         {"new": True, "fp": f"{i:040x}", "tier": 0}) for i in range(1000)]
+layer.feed([f for f, _ in lows], [o for _, o in lows], flush=True)
+time.sleep(1.5)   # el modelo ya está con lo leve
+crit = {"sev": "crit", "kind": "reverse_shell", "detail": "FLOOD-CRIT reverse shell to 203.0.113.7:4444",
+        "fp_key": "flood|crit", "target": {"ip": "203.0.113.7", "port": 4444, "exe": "/usr/bin/python3"}}
+t0 = time.monotonic()
+layer.feed([crit], [{"new": True, "fp": "c" * 40, "tier": 1}], flush=True)
+
+
+def verdicts(tag):
+    try:
+        return sum(1 for line in open(f"{state}/incidents.jsonl", errors="replace")
+                   if '"ai_verdict"' in line and tag in line)
+    except OSError:
+        return 0
+
+
+seen = None
+while time.monotonic() - t0 < 120 and seen is None:
+    layer.feed([], [])
+    if verdicts("FLOOD-CRIT"):
+        seen = time.monotonic() - t0
+    time.sleep(0.2)
+layer._stop_worker()
+print(json.dumps({"crit_s": None if seen is None else round(seen, 1), "low_judged": verdicts("FLOOD-LOW")}))
+PY
+FLOOD=$(python3 "$W/flood.py" $((PORT + 1)) 2>"$W/flood.err" | tail -1)
+kill "$FM2" 2>/dev/null
+echo "    $FLOOD"
+flood_ok() { python3 -c "import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if $1 else 1)" "$FLOOD" 2>/dev/null; }
+check "el crítico tiene veredicto en segundos (≤ 15 s), con mil leves delante" \
+    flood_ok "d['crit_s'] is not None and d['crit_s'] <= 15"
+check "de lo leve, el modelo solo ve una muestra (≤ 5); lo demás queda con la capa determinista" \
+    flood_ok "d['low_judged'] <= 5"
 
 step "gasto: cada consulta contada"
 check "consultas y tokens en arx ai spend" bash -c "python3 -m arx.cli ai spend | grep -Eq '[1-9][0-9]* queries'"
