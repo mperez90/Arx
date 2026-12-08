@@ -1,0 +1,187 @@
+"""Arx · actions — lo que puedes decidir sobre un aviso, con un toque (E7, 0.1.0).
+
+Cada aviso que pide o admite una decisión lleva sus acciones: un botón en Telegram, un enlace firmado por webhook o
+un comando en la terminal. Todas pasan por aquí, con las mismas reglas:
+
+  · Una acción es un testigo aleatorio de un solo uso, ligado a ESE aviso y a ESA decisión, que caduca a los
+    TOKEN_TTL_S. Pulsar dos veces, reenviar el mensaje o adivinar no hace nada.
+  · Aflojar pide tu código TOTP (deshacer una contención, «es normal», autorizar algo irreversible); endurecer no
+    (bloquear el origen, mantener, autorizar algo reversible): quien te robe el chat puede, como mucho, endurecer.
+  · Lo que se ejecuta es lo mismo que en la terminal (`arx undo`, `arx authorize`, `arx accept`, …), con sus
+    salvaguardas de siempre, y queda en el registro con quién lo decidió.
+
+Acciones:
+  undo       deshacer lo que Arx hizo solo (bloqueo, confinamiento, cuenta, cuarentena)        aflojar · código
+  normal     «es normal»: a la base si es un conjunto aprendido; si no, excepción estrecha (E6)  aflojar · código
+  authorize  ejecutar el pendiente de nivel 2                                               según sea reversible
+  block      bloquear el origen (IP) con caducidad                                          endurecer
+  keep       «bien hecho»: confirma el hallazgo (etiqueta del corpus) y quita los botones   endurecer
+"""
+from __future__ import annotations
+
+import ipaddress
+import secrets
+import threading
+import time
+
+from arx import config
+from arx.i18n import tr
+
+TOKEN_TTL_S = 15 * 60
+MAX_TOKENS = 500
+LOOSEN = {"undo", "normal"}
+ACTIONS = ("undo", "normal", "authorize", "block", "keep")
+BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure")
+
+_lock = threading.Lock()
+
+
+def _path():
+    return config.state_dir() / "actions.json"
+
+
+def _load() -> dict:
+    data = config.read_json(_path(), {}) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def label(action: str) -> str:
+    return {"undo": tr("↩ Undo"), "normal": tr("✓ It is normal"), "authorize": tr("▶ Authorize"),
+            "block": tr("⛔ Block the source"), "keep": tr("👍 Well done")}[action]
+
+
+def _blockable_ip(ip) -> str | None:
+    """Una IP que tiene sentido bloquear (también de la red local: un equipo comprometido de la oficina). Las que
+    nunca se bloquean (la del host, tu gestión, las listas de siempre) las filtra luego response.protected_reason."""
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return None
+    return None if a.is_loopback or a.is_unspecified or a.is_multicast or a.is_link_local else str(a)
+
+
+def offers(finding: dict, outcome: dict) -> list[dict]:
+    """Las acciones que admite este aviso, en orden: lo que más probablemente quieras, primero."""
+    from arx.ai import decisions
+    from arx.ai import fingerprint as bfp
+    out: list[dict] = []
+    fp = outcome.get("fp")
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    ctx = {"fp": fp, "sev": finding.get("sev"), "kind": finding.get("kind"),
+           "detail": str(finding.get("detail") or "")[:300]}
+    if outcome.get("pending_id"):
+        out.append({"action": "authorize", "ref": outcome["pending_id"],
+                    "reversible": bool(outcome.get("reversible")), **ctx})
+    if outcome.get("revert") and fp:
+        out.append({"action": "undo", "ref": str(fp)[:10], **ctx})
+    if finding.get("set"):
+        out.append({"action": "normal", "ref": fp, "set": finding.get("set"), **ctx})
+    else:
+        try:
+            beh = bfp.behavior(finding)
+        except Exception:  # noqa: BLE001
+            beh = None
+        if beh and not decisions.learnable(beh["parts"]):
+            out.append({"action": "normal", "ref": fp, "bfp": beh["fp"], "parts": beh["parts"], **ctx})
+    ip = _blockable_ip(t.get("ip") or str(t.get("user") or "").partition("@")[2])
+    if ip and finding.get("kind") in BLOCKABLE and not outcome.get("revert"):
+        out.append({"action": "block", "ref": ip, **ctx})
+    if fp and finding.get("sev") in ("high", "crit"):
+        out.append({"action": "keep", "ref": fp, "bfp": finding.get("bfp"), **ctx})
+    return out
+
+
+def issue(offer: dict, now: float | None = None) -> str:
+    """Un testigo de un solo uso para esa oferta (22 caracteres: cabe en los 64 bytes de callback_data)."""
+    now = time.time() if now is None else now
+    token = secrets.token_urlsafe(16)
+    with _lock, config.locked("actions"):
+        data = _load()
+        for k in [k for k, v in data.items() if not isinstance(v, dict) or v.get("expires", 0) < now
+                  or v.get("used")]:
+            data.pop(k, None)
+        if len(data) >= MAX_TOKENS:
+            for k in sorted(data, key=lambda k: data[k].get("expires", 0))[:len(data) - MAX_TOKENS + 1]:
+                data.pop(k, None)
+        data[token] = {**offer, "issued": now, "expires": now + TOKEN_TTL_S}
+        config.write_json(_path(), data)
+    return token
+
+
+def peek(token: str, now: float | None = None) -> dict | None:
+    now = time.time() if now is None else now
+    e = _load().get(str(token or ""))
+    if not isinstance(e, dict) or e.get("used") or e.get("expires", 0) < now:
+        return None
+    return e
+
+
+def needs_code(entry: dict) -> bool:
+    """Aflojar pide código; autorizar algo que no se puede deshacer, también."""
+    if entry.get("action") in LOOSEN:
+        return True
+    return entry.get("action") == "authorize" and not entry.get("reversible")
+
+
+def describe(entry: dict) -> str:
+    what = {"undo": tr("undo what Arx did"), "normal": tr("treat it as normal"),
+            "authorize": tr("run the pending action {id}", id=entry.get("ref")),
+            "block": tr("block {ip}", ip=entry.get("ref")), "keep": tr("confirm the finding")}[entry["action"]]
+    return f"{what}: {entry.get('detail') or ''}".strip(": ")
+
+
+def _take(token: str, now: float) -> dict | None:
+    """Lo marca usado ANTES de ejecutar: dos toques a la vez, una sola ejecución."""
+    with _lock, config.locked("actions"):
+        data = _load()
+        e = data.get(token)
+        if not isinstance(e, dict) or e.get("used") or e.get("expires", 0) < now:
+            return None
+        e["used"] = now
+        config.write_json(_path(), data)
+        return e
+
+
+def execute(token: str, by: str, code_ok: bool = False, now: float | None = None) -> tuple[bool, str]:
+    """Ejecuta la acción del testigo. `code_ok`: el llamador ya comprobó el código TOTP (si hacía falta)."""
+    from arx.modules import response
+    now = time.time() if now is None else now
+    e = peek(token, now)
+    if e is None:
+        return False, tr("That button expired or was already used. Nothing was done.")
+    if needs_code(e) and not code_ok:
+        return False, tr("This needs your 6-digit code.")
+    e = _take(token, now)
+    if e is None:
+        return False, tr("That button expired or was already used. Nothing was done.")
+    action, ref = e["action"], str(e.get("ref") or "")
+    response.record({"kind": "operator_action", "sev": "info", "detail": describe(e), "action": action,
+                     "ref": ref, "by": by})
+    if action == "undo":
+        return response.undo(ref)
+    if action == "authorize":
+        item = response.authorize_pending(ref)
+        if not item:
+            return False, tr("No pending action with id {target}.", target=ref)
+        return True, tr("Authorized: {detail}\n{executed}", detail=item["detail"], executed=item.get("executed", "—"))
+    if action == "block":
+        return response.block_source(ref, by)
+    if action == "normal":
+        if e.get("set"):
+            msg = response.accept(ref)
+            return (True, msg) if msg else (False, tr("No acceptable finding with id {target}.", target=ref))
+        from arx.ai import decisions
+        ok, why = decisions.learn(e.get("bfp"), e.get("parts") or {}, by, detail=e.get("detail"), sev=e.get("sev"))
+        if not ok:
+            return False, tr("Not learned: {why}", why=why)
+        return True, tr("Learned as normal for {d} days (only this exact behavior). See or remove it:  "
+                        "arx ai learned", d=decisions.LEARNED_TTL_DAYS)
+    if action == "keep":
+        if e.get("bfp"):
+            from arx.ai import corpus
+            try:
+                corpus.label_by_behavior(e["bfp"], "tp", by="user")
+            except Exception:  # noqa: BLE001
+                pass
+        return True, tr("Noted: it was right to act.")
+    return False, tr("Unknown action.")

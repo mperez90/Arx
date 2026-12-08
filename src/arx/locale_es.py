@@ -3777,4 +3777,180 @@ ES = {
         'se descargaron de golpe {n} perfiles de AppArmor: {names}',
     'unloading every profile (aa-teardown, systemctl stop apparmor) leaves every program it confined unconfined':
         'descargar todos los perfiles (aa-teardown, systemctl stop apparmor) deja sin confinar a todos los programas que confinaban',
+    '✓ destination {n} added ({t}). The guard starts sending within a minute.':
+        '✓ destino {n} añadido ({t}). El guardián empieza a enviar en menos de un minuto.',
+    'no destination called {n}':
+        'no hay ningún destino llamado {n}',
+    '✗ {n}: {e}':
+        '✗ {n}: {e}',
+    'Removing {n}: Arx stops sending its events there (it is loosening: your word).':
+        'Quitar {n}: Arx deja de enviar allí sus eventos (es aflojar: tu palabra).',
+    '✓ removed.':
+        '✓ quitado.',
+    'send Arx events out: SIEM (syslog/CEF/JSON), Slack/Discord/Teams, webhooks, email, Prometheus':
+        'sacar los eventos de Arx: SIEM (syslog/CEF/JSON), Slack/Discord/Teams, webhooks, correo, Prometheus',
+    'destinations, state, lag and last error':
+        'destinos, estado, retraso y último error',
+    'a new destination (sends a test event)':
+        'un destino nuevo (manda un evento de prueba)',
+    'only these kinds (comma separated)':
+        'solo estos tipos (separados por comas)',
+    'never these kinds (comma separated)':
+        'nunca estos tipos (separados por comas)',
+    'your IANA Private Enterprise Number (syslog SD-ID)':
+        'tu número de empresa de IANA (SD-ID de syslog)',
+    "CA file to verify the server (default: the system's)":
+        'fichero de CA para verificar el servidor (por defecto, las del sistema)',
+    'client certificate (mutual TLS)':
+        'certificado de cliente (TLS mutuo)',
+    'client key (mutual TLS)':
+        'llave de cliente (TLS mutuo)',
+    'sha256 of the server certificate, checked as well':
+        'sha256 del certificado del servidor, que también se comprueba',
+    'read the URL from standard input':
+        'leer la URL de la entrada estándar',
+    'sign webhooks (X-Arx-Signature); shows the key once':
+        'firmar los webhooks (X-Arx-Signature); enseña la clave una vez',
+    'addresses, comma separated':
+        'direcciones, separadas por comas',
+    'email: seconds to gather events (crit: never waits)':
+        'correo: segundos para juntar eventos (lo crítico no espera nunca)',
+    'include the evidence summary (never file contents)':
+        'incluir el resumen de la evidencia (nunca el contenido de ficheros)',
+    'also send what is already in the log':
+        'enviar también lo que ya está en el registro',
+    'send a test event now':
+        'mandar ahora un evento de prueba',
+    'remove a destination (asks for your word)':
+        'quitar un destino (pide tu palabra)',
+    'No export destinations. Add one with:  arx export add TYPE NAME  (arx export add -h)':
+        'No hay destinos de exportación. Añade uno con:  arx export add TIPO NOMBRE  (arx export add -h)',
+    'INVALID: {e}':
+        'NO VÁLIDO: {e}',
+    'There is already a destination called {n} (arx export rm {n} first).':
+        'Ya hay un destino llamado {n} (antes: arx export rm {n}).',
+    'Not valid: {e}':
+        'No es válido: {e}',
+    'Webhook URL (not shown): ':
+        'URL del webhook (no se muestra): ',
+    'SMTP password (not shown): ':
+        'Contraseña SMTP (no se muestra): ',
+    'export destination {n} added ({t})':
+        'destino de exportación {n} añadido ({t})',
+    '  signing key (give it to the receiver; it is not shown again):':
+        '  clave de firma (dásela al receptor; no se vuelve a mostrar):',
+    '✓ test event delivered to {n}':
+        '✓ evento de prueba entregado a {n}',
+    'No destination called {n}.':
+        'No hay ningún destino llamado {n}.',
+    'export destination {n} removed':
+        'destino de exportación {n} quitado',
+    'disabled':
+        'desactivado',
+    '{state} · sent {n} · last ok {ago} · behind {lag}':
+        '{state} · enviados {n} · último bien hace {ago} · pendiente {lag}',
+    'No node_exporter textfile directory here; give one with --path DIR/arx.prom':
+        'Aquí no hay directorio textfile de node_exporter; indica uno con --path DIR/arx.prom',
+    'FAILING: {e}':
+        'FALLA: {e}',
+    'retrying: {e}':
+        'reintentando: {e}',
+    'ok':
+        'bien',
+    'no destinations: events stay on this host (arx export add …)':
+        'sin destinos: los eventos se quedan en este host (arx export add …)',
+    '{n}: not valid ({e})':
+        '{n}: no es válido ({e})',
+    'arx export rm {n}  and add it again:  arx export add -h':
+        'arx export rm {n}  y añádelo de nuevo:  arx export add -h',
+    '{n}: disabled':
+        '{n}: desactivado',
+    '{n}: failing ({e}), {b} bytes of the log waiting':
+        '{n}: falla ({e}), {b} bytes del registro esperando',
+    'sudo arx export test {n}':
+        'sudo arx export test {n}',
+    '{n}: {d} event(s) refused by the destination':
+        '{n}: {d} evento(s) rechazados por el destino',
+    '{n}: not started yet (the guard picks it up within a minute)':
+        '{n}: aún sin empezar (el guardián lo recoge en menos de un minuto)',
+    '{n}: up to date · {k} sent':
+        '{n}: al día · {k} enviados',
+    '{n}: {b} bytes behind · {k} sent':
+        '{n}: {b} bytes por detrás · {k} enviados',
+    '  export: {v}':
+        '  exportación: {v}',
+    '{n} destination(s), from the sealed log':
+        '{n} destino(s), desde el registro sellado',
+    'none (arx export add: SIEM, Slack/Discord/Teams, email, Prometheus)':
+        'ninguno (arx export add: SIEM, Slack/Discord/Teams, correo, Prometheus)',
+    '\nTo forget one:  arx ai learned --forget <fingerprint>':
+        '\nPara olvidar una:  arx ai learned --forget <huella>',
+    'what you confirmed as normal (narrow, 90 days): list, add, forget':
+        'lo que confirmaste como normal (estrecho, 90 días): listar, añadir, olvidar',
+    'add <incident fp> (asks for your word)':
+        'add <fp del incidente> (pide tu palabra)',
+    'Treat as normal for {d} days exactly this: {detail}':
+        'Tratar como normal durante {d} días exactamente esto: {detail}',
+    'Nothing confirmed as normal. From an alert: the «It is normal» button, or  arx ai learned add <fp>':
+        'Nada confirmado como normal. Desde un aviso: el botón «Es normal», o  arx ai learned add <fp>',
+    '  {bfp}  until {until}  by {by}  [{anchors}]  {detail}':
+        '  {bfp}  hasta {until}  por {by}  [{anchors}]  {detail}',
+    '✓ forgotten: that behavior is judged again like any other':
+        '✓ olvidada: ese comportamiento se juzga otra vez como cualquier otro',
+    'Say which incident:  arx ai learned add <fp>  (the fp is in the alert and in arx explain)':
+        'Di qué incidente:  arx ai learned add <fp>  (el fp está en el aviso y en arx explain)',
+    'No incident with fp {fp}.':
+        'No hay ningún incidente con fp {fp}.',
+    'Not learned: {why}':
+        'No se aprende: {why}',
+    '✓ learned: {bfp}':
+        '✓ aprendido: {bfp}',
+    'a {kind} is never normal: accept it case by case, or fix it':
+        'un {kind} nunca es normal: acéptalo caso a caso, o arréglalo',
+    'nothing in it identifies the behavior beyond names and paths an attacker can choose: it cannot be made a narrow exception':
+        'nada en él identifica el comportamiento más allá de nombres y rutas que un atacante puede elegir: no puede ser una excepción estrecha',
+    'it runs from a place others can write ({exe}): not an exception':
+        'se ejecuta desde un sitio que otros pueden escribir ({exe}): no es una excepción',
+    'Unknown action.':
+        'Acción desconocida.',
+    '↩ Undo':
+        '↩ Deshacer',
+    '✓ It is normal':
+        '✓ Es normal',
+    '▶ Authorize':
+        '▶ Autorizar',
+    '⛔ Block the source':
+        '⛔ Bloquear el origen',
+    '👍 Well done':
+        '👍 Bien hecho',
+    'undo what Arx did':
+        'deshacer lo que hizo Arx',
+    'treat it as normal':
+        'tratarlo como normal',
+    'run the pending action {id}':
+        'ejecutar la acción pendiente {id}',
+    'block {ip}':
+        'bloquear {ip}',
+    'confirm the finding':
+        'confirmar el hallazgo',
+    'That button expired or was already used. Nothing was done.':
+        'Ese botón caducó o ya se usó. No se hizo nada.',
+    'This needs your 6-digit code.':
+        'Esto necesita tu código de 6 dígitos.',
+    'Learned as normal for {d} days (only this exact behavior). See or remove it:  arx ai learned':
+        'Aprendido como normal durante {d} días (solo este comportamiento exacto). Verlo o quitarlo:  arx ai learned',
+    'Noted: it was right to act.':
+        'Anotado: actuar fue lo correcto.',
+    'origin blocked by you: {ip}':
+        'origen bloqueado por ti: {ip}',
+    '{ip} is not blocked: {reason}':
+        '{ip} no se bloquea: {reason}',
+    'only the service (root on Linux) can block':
+        'solo el servicio (root en Linux) puede bloquear',
+    '{ip} is not an IP address':
+        '{ip} no es una dirección IP',
+    'matches what you confirmed as normal on {at} (until {until}): logged, no action. To undo it:  arx ai learned --forget {bfp}':
+        'coincide con lo que confirmaste como normal el {at} (hasta {until}): registrado, sin acción. Para deshacerlo:  arx ai learned --forget {bfp}',
+    'To {what}, send your 6-digit code now (2 minutes).':
+        'Para {what}, manda ahora tu código de 6 dígitos (2 minutos).',
 }

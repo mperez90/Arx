@@ -278,6 +278,8 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     parts = text.strip().split()
     if not parts:
         return HELP
+    if len(parts) == 1 and parts[0].isdigit() and len(parts[0]) == 6 and (waiting := _awaiting(now)):
+        return _confirm_with_code(waiting, parts[0], now)
     typed = parts[0].split("@")[0].lower()
     cmd = _ALIASES.get(typed, typed)
     args = parts[1:]
@@ -329,6 +331,71 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     return tr("Mode {target}: applies on the next sweep.", target=target)
 
 
+# ── botones (E7) ─────────────────────────────────────────────────────────────
+AWAIT_CODE_S = 120
+
+
+def _awaiting(now: float | None = None) -> str | None:
+    """El testigo de un botón que espera tu código (si aún está a tiempo)."""
+    now = time.time() if now is None else now
+    w = _load().get("await") or {}
+    return w.get("token") if isinstance(w, dict) and w.get("until", 0) >= now else None
+
+
+def _set_awaiting(token: str | None, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    st = _load()
+    if token:
+        st["await"] = {"token": token, "until": now + AWAIT_CODE_S}
+    else:
+        st.pop("await", None)
+    _save(st)
+
+
+def _confirm_with_code(token: str, code: str, now: float | None = None) -> str:
+    from arx.modules import actions
+    problem = _check_code(code, now)
+    if problem:
+        return problem
+    _set_awaiting(None, now)
+    _ok, msg = actions.execute(token, by="telegram", code_ok=True, now=now)
+    return msg
+
+
+def _on_button(cfg: dict, cq: dict, allowed: str, post=_post, now: float | None = None) -> int:
+    """Un toque en un botón. Solo del chat configurado; a cualquier otro, ni respuesta."""
+    from arx.modules import actions
+    msg = cq.get("message") or {}
+    chat = (msg.get("chat") or {}).get("id")
+    if str(chat) != allowed:
+        return 0   # el mismo criterio que los mensajes: solo el chat configurado
+    try:   # que deje de girar el reloj del botón (y nada más: el resultado va en un mensaje)
+        _api(cfg, "answerCallbackQuery", {"callback_query_id": cq.get("id")}, post)
+    except Exception:  # noqa: BLE001
+        pass
+    data = str(cq.get("data") or "")
+    token = data[2:] if data.startswith("a:") else ""
+    entry = actions.peek(token, now)
+    if entry is None:
+        answer = tr("That button expired or was already used. Nothing was done.")
+    elif actions.needs_code(entry):
+        _set_awaiting(token, now)
+        answer = tr("To {what}, send your 6-digit code now (2 minutes).", what=actions.describe(entry))
+    else:
+        try:
+            _ok, answer = actions.execute(token, by="telegram", now=now)
+        except Exception as e:  # noqa: BLE001 - un botón roto no para el canal
+            answer = tr("Could not handle it ({name}).", name=type(e).__name__)
+    if entry is not None and msg.get("message_id") is not None and not actions.needs_code(entry):
+        try:   # los botones de ese aviso ya no valen: se quitan para que nadie dude
+            _api(cfg, "editMessageReplyMarkup", {"chat_id": chat, "message_id": msg["message_id"],
+                                                 "reply_markup": {"inline_keyboard": []}}, post)
+        except Exception:  # noqa: BLE001
+            pass
+    _reply(cfg, chat, answer, post)
+    return 1
+
+
 # ── modo: el servicio arranca con uno; el dueño puede cambiarlo desde el chat ─
 def _mode_path():
     return config.state_dir() / "mode.json"
@@ -349,7 +416,8 @@ def effective_enforce(started_with: bool | None) -> bool:
 def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = POLL_S) -> int:
     """Una ronda de long-polling. Devuelve cuántos mensajes atendió."""
     st = _load()
-    res = _api(cfg, "getUpdates", {"offset": st.get("offset", 0), "timeout": timeout, "allowed_updates": ["message"]},
+    res = _api(cfg, "getUpdates", {"offset": st.get("offset", 0), "timeout": timeout,
+                                   "allowed_updates": ["message", "callback_query"]},
                post, timeout=timeout + 10)
     allowed = str((cfg.get("notify") or {}).get("telegram_chat_id"))
     handled = 0
@@ -357,6 +425,9 @@ def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = PO
         st = _load()
         st["offset"] = int(up.get("update_id", 0)) + 1  # antes de actuar: un mensaje nunca se atiende dos veces
         _save(st)
+        if up.get("callback_query"):
+            handled += _on_button(cfg, up["callback_query"], allowed, post, now)
+            continue
         msg = up.get("message") or {}
         chat = (msg.get("chat") or {}).get("id")
         if str(chat) != allowed or not isinstance(msg.get("text"), str):

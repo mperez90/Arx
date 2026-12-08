@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 IDS = ["version", "service", "exec_watch", "file_watch", "auditd", "maintenance", "baseline", "self", "model",
-       "alerts", "witness", "telemetry", "mac", "host"]
+       "alerts", "witness", "export", "telemetry", "mac", "host"]
 
 
 def _isolate():
@@ -139,7 +139,7 @@ class HealthyHostTests(Host):
         self.assertEqual(list(data), ["checks", "summary"])
         self.assertEqual([c["id"] for c in data["checks"]], IDS)
         self.assertTrue(all(sorted(c) == ["detail", "fix", "id", "status"] for c in data["checks"]))
-        self.assertEqual(data["summary"], {"ok": 14, "warn": 0, "fail": 0, "exit": 0})
+        self.assertEqual(data["summary"], {"ok": len(IDS), "warn": 0, "fail": 0, "exit": 0})
         buf2 = io.StringIO()
         with redirect_stdout(buf2):
             self.doc.run(as_json=True)
@@ -147,7 +147,7 @@ class HealthyHostTests(Host):
 
     def test_the_text_output_has_one_line_per_check_and_the_fix_only_when_it_is_not_ok(self):
         text = self.doc.render(self.doc.run_checks())
-        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("  ✓ ")), 14)
+        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("  ✓ ")), len(IDS))
         self.assertNotIn("fix:", text)
         self.service.self_check = lambda: [{"kind": "self_tamper", "detail": "files differ: /usr/lib/arx/arx.pyz"}]
         broken = self.doc.render(self.doc.run_checks())
@@ -775,7 +775,7 @@ class RobustnessTests(Host):
         self.assertIn("RuntimeError", result["auditd"]["detail"])
         self.assertNotIn("boom", result["auditd"]["detail"])
         self.assertEqual(result["host"]["status"], "ok")
-        self.assertEqual(len(result), 14)
+        self.assertEqual(len(result), len(IDS))
 
     def test_every_broken_thing_at_once_still_gives_twelve_lines_and_exit_two(self):
         self.answers.clear()
@@ -940,7 +940,7 @@ class DeadlineTests(Host):
             started = time.monotonic()
             result = self.doc.run_checks()
         self.assertLess(time.monotonic() - started, 2.0)
-        self.assertEqual(len(result), 14)
+        self.assertEqual(len(result), len(IDS))
         self.assertEqual(self.doc.exit_code(result) >= 1, True)
         self.assertIs(self.doc._run, real_run)
 

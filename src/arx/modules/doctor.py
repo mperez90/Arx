@@ -715,10 +715,50 @@ def check_mac(c: dict) -> dict:
     return _check("mac", OK, detail)
 
 
+EXPORT_STALE_S = 15 * 60
+
+
+def check_export(c: dict) -> dict:
+    """W11: los destinos de exportación reciben lo que toca (y lo que no valida, se dice)."""
+    from arx import export
+    rows = export.status()
+    if not rows:
+        return _check("export", OK, tr("no destinations: events stay on this host (arx export add …)"))
+    parts, fixes, status = [], [], OK
+    now = c["now"].timestamp()
+    for r in rows:
+        name, st = r["name"], r["state"]
+        if r["errors"]:
+            status = _worst(status, FAIL)
+            parts.append(tr("{n}: not valid ({e})", n=name, e="; ".join(r["errors"])))
+            fixes.append(tr("arx export rm {n}  and add it again:  arx export add -h", n=name))
+            continue
+        if r["disabled"]:
+            parts.append(tr("{n}: disabled", n=name))
+            continue
+        lag = r["lag"] or 0
+        last_ok = st.get("last_ok")
+        if st.get("broken") or (st.get("last_error") and lag and (not isinstance(last_ok, (int, float))
+                                                                    or now - last_ok > EXPORT_STALE_S)):
+            status = _worst(status, FAIL if st.get("broken") else WARN)
+            parts.append(tr("{n}: failing ({e}), {b} bytes of the log waiting", n=name,
+                            e=st.get("last_error") or "?", b=lag))
+            fixes.append(tr("sudo arx export test {n}", n=name))
+        elif "offset" not in st:
+            parts.append(tr("{n}: not started yet (the guard picks it up within a minute)", n=name))
+        else:
+            parts.append(tr("{n}: up to date · {k} sent", n=name, k=int(st.get("sent") or 0)) if not lag
+                         else tr("{n}: {b} bytes behind · {k} sent", n=name, b=lag, k=int(st.get("sent") or 0)))
+        if st.get("dropped"):
+            status = _worst(status, WARN)
+            parts.append(tr("{n}: {d} event(s) refused by the destination", n=name, d=st["dropped"]))
+    return _check("export", status, " · ".join(parts), fixes[0] if fixes else "")
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
-          ("witness", check_witness), ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
+          ("witness", check_witness), ("export", check_export), ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

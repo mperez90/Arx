@@ -44,6 +44,30 @@ CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 written = threading.Event()          # algo grave se acaba de escribir: el latido (witness) lo envía ya
 
 
+class Pulse:
+    """«Se escribió una línea», para varios lectores a la vez (cada exportador espera la suya sin quitársela a otro,
+    como haría un Event que uno limpia). Solo despierta a los de este proceso; los demás miran el tamaño del fichero."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self.gen = 0
+
+    def notify(self) -> None:
+        with self._cond:
+            self.gen += 1
+            self._cond.notify_all()
+
+    def wait(self, seen: int, timeout: float) -> int:
+        """Espera hasta que haya algo después de `seen` (o el plazo). Devuelve la generación actual."""
+        with self._cond:
+            if self.gen == seen:
+                self._cond.wait(timeout)
+            return self.gen
+
+
+appended = Pulse()                   # cualquier línea nueva: los exportadores (W11) la sacan en segundos
+
+
 def _state_path() -> Path:
     return config.state_dir() / "logchain.json"
 
@@ -353,6 +377,7 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
             post = os.fstat(fd)
             st.update(size=post.st_size, ino=post.st_ino, dev=post.st_dev)
             _save_state(st)
+            appended.notify()
             return {"seq": st["seq"], "head": st["head"], "ep": k[0], "id": st["id"],
                     "tamper": bool(tampers) or restarted}
         finally:
@@ -368,6 +393,7 @@ def append_unsealed(path: Path, entry: dict, error: str) -> None:
         os.write(fd, _line_bytes(entry))
     finally:
         os.close(fd)
+    appended.notify()
 
 
 def tick(now: float | None = None, path: Path | None = None) -> int | None:

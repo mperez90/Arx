@@ -133,6 +133,14 @@ places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images mar
 (word; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
 marked; it fails open. It also records who opens the sensitive files.
 .TP
+.BR "export " [ list | add | test | rm ]
+Send every event of the sealed incident log out, as a stable JSON event (arx.event/1): syslog (RFC 5424 or 3164,
+UDP, TCP or TLS; JSON or CEF), a JSON Lines file, Slack, Discord, Teams, signed webhooks, email (SMTP with STARTTLS)
+and a Prometheus textfile. Each destination keeps its own cursor in the log, so nothing is lost while it is down.
+Secrets (webhook URLs, SMTP password, signing key) live in secrets.json.
+.B rm
+asks for the word.
+.TP
 .BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
 The incident log is chained and sealed with a key that moves on every hour.
 .B verify

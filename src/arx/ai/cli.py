@@ -38,6 +38,10 @@ def register(sub) -> None:
     de = s.add_parser("decisions", help=tr("what you reverted and Arx remembers"))
     de.add_argument("--forget", metavar="FINGERPRINT")
     s.add_parser("spend", help=tr("queries, tokens and cost of the last 7 days"))
+    le = s.add_parser("learned", help=tr("what you confirmed as normal (narrow, 90 days): list, add, forget"))
+    le.add_argument("add", nargs="?", choices=["add"], help=tr("add <incident fp> (asks for your word)"))
+    le.add_argument("fp", nargs="?")
+    le.add_argument("--forget", metavar="FINGERPRINT")
 
 
 def _word(cfg: dict) -> bool:
@@ -173,6 +177,65 @@ def decisions_cmd(forget: str | None) -> int:
     return 0
 
 
+def _finding_of(fp: str) -> dict | None:
+    """El hallazgo de un incidente (el más reciente con ese fp), rehecho desde el registro."""
+    import json
+    from arx.modules import response
+    try:
+        lines = response._incidents_path().read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("kind") == "incident" and str(e.get("fp") or "").startswith(fp):
+            return {"kind": e.get("finding_kind"), "sev": e.get("sev"), "detail": e.get("detail"),
+                    "target": e.get("target") if isinstance(e.get("target"), dict) else {}}
+    return None
+
+
+def learned_cmd(cfg: dict, add: str | None, fp: str | None, forget: str | None) -> int:
+    from arx.ai import decisions
+    from arx.ai import fingerprint as bfp
+    if forget:
+        ok = decisions.unlearn(forget)
+        print(tr("✓ forgotten: that behavior is judged again like any other") if ok
+              else tr("nothing with that fingerprint"))
+        return 0 if ok else 1
+    if add:
+        if not fp:
+            print(tr("Say which incident:  arx ai learned add <fp>  (the fp is in the alert and in arx explain)"))
+            return 1
+        f = _finding_of(fp)
+        if f is None:
+            print(tr("No incident with fp {fp}.", fp=fp))
+            return 1
+        beh = bfp.behavior(f)
+        why = decisions.learnable(beh["parts"])
+        if why:
+            print(tr("Not learned: {why}", why=why))
+            return 1
+        print(tr("Treat as normal for {d} days exactly this: {detail}", d=decisions.LEARNED_TTL_DAYS,
+                 detail=printable(str(f.get("detail") or ""))[:200]))
+        if not _word(cfg):
+            return 1
+        ok, why = decisions.learn(beh["fp"], beh["parts"], "terminal", detail=f.get("detail"), sev=f.get("sev"))
+        print(tr("✓ learned: {bfp}", bfp=beh["fp"]) if ok else tr("Not learned: {why}", why=why))
+        return 0 if ok else 1
+    rows = decisions.learned_list()
+    if not rows:
+        print(tr("Nothing confirmed as normal. From an alert: the «It is normal» button, or  arx ai learned add <fp>"))
+        return 0
+    for r in rows:
+        print(tr("  {bfp}  until {until}  by {by}  [{anchors}]  {detail}", bfp=r["bfp"],
+                 until=str(r.get("expires", ""))[:10], by=r.get("by"), anchors=", ".join(r.get("anchors") or []),
+                 detail=printable(str(r.get("detail") or ""))[:100]))
+    print(tr("\nTo forget one:  arx ai learned --forget <fingerprint>"))
+    return 0
+
+
 def spend() -> int:
     from arx.ai import usage
     days = (config.read_json(usage._path(), {}) or {}).get("days") or {}
@@ -207,4 +270,6 @@ def run(args: argparse.Namespace) -> int:
         return decisions_cmd(args.forget)
     if cmd == "spend":
         return spend()
+    if cmd == "learned":
+        return learned_cmd(cfg, args.add, args.fp, args.forget)
     return 1

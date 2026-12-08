@@ -95,7 +95,35 @@ def _deliver(fn, deadline: float | None = None) -> None:
         time.sleep(wait)
 
 
-def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None = None) -> dict:
+MAX_BUTTON_ROWS = 6
+
+
+def keyboard(offers: list[dict] | None, cfg: dict | None = None) -> dict | None:
+    """E7: los botones de Telegram de estas acciones (testigos de un solo uso). Solo si Arx lee el chat (modo
+    interactivo): un botón que nadie atiende sería peor que ninguno."""
+    if not offers:
+        return None
+    from arx.modules import actions, telegram
+    if not telegram.enabled(cfg):
+        return None
+    many = len({o.get("fp") for o in offers}) > 1
+    rows, row, last_fp = [], [], None
+    for o in offers:
+        if o.get("fp") != last_fp and row:
+            rows.append(row)
+            row = []
+        last_fp = o.get("fp")
+        text = actions.label(o["action"]) + (f" · {str(o.get('fp') or '')[:6]}" if many else "")
+        row.append({"text": text, "callback_data": "a:" + actions.issue(o)})
+        if len(rows) >= MAX_BUTTON_ROWS:
+            break
+    if row and len(rows) < MAX_BUTTON_ROWS:
+        rows.append(row)
+    return {"inline_keyboard": rows} if rows else None
+
+
+def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None = None,
+         actions: list[dict] | None = None) -> dict:
     """Envía `text` (redactado) por todos los canales. Devuelve {canal: ok|error}.
 
     `budget_s` reparte el tiempo restante entre los canales pendientes; el transporte real recibe
@@ -121,6 +149,8 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
                 url = f"{n.get('telegram_api') or 'https://api.telegram.org'}/bot{token}/sendMessage"
                 body = {"chat_id": n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
                         "disable_web_page_preview": True}
+                if (kb := keyboard(actions, cfg)):
+                    body["reply_markup"] = kb
             else:
                 url = n["webhook_url"]
                 body = {"source": "arx", "host": host, "text": text}
