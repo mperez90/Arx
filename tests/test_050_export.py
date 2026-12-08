@@ -67,6 +67,16 @@ class SchemaTests(Base):
         self.assertRegex(ev["id"], r"^[0-9a-f]+:\d+$")
         self.assertEqual(ev["seq"], obj["logchain"]["seq"])
 
+    def test_every_line_carries_its_chain_id(self):
+        self.incident(fp="1")
+        self.incident(fp="2")                               # solo la primera línea de la cadena lleva su id escrito
+        first, second = (json.loads(l) for l in self.lines()[-2:])
+        cid = logchain.head()["id"]
+        self.assertNotIn("id", second["logchain"])
+        self.assertEqual(schema.event_of(second)["id"], f"{cid}:{second['logchain']['seq']}")
+        evs, _bad = runner._events_of(self.lines(), {"name": "t", "type": "json"}, None)
+        self.assertTrue(all(e["id"].startswith(cid + ":") for e in evs))
+
     def test_secrets_and_controls_never_leave(self):
         config.save_secrets({"telegram_bot_token": "123456:SECRETSECRETSECRET"})
         obj = {"kind": "incident", "sev": "crit", "finding_kind": "integrity",
@@ -313,6 +323,38 @@ class SyslogTests(unittest.TestCase):
                     break
                 time.sleep(0.02)
             self.assertEqual(got[n - 1], want)
+
+    def test_a_connection_the_receiver_closed_is_not_written_into(self):
+        conns, got = [], []
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(4)
+        self.addCleanup(lsock.close)
+
+        def serve():
+            c, _a = lsock.accept()
+            got.append(c.recv(100))
+            c.close()                                 # el receptor cierra (reinicio de rsyslog, inactividad)
+            c2, _a = lsock.accept()
+            conns.append(c2)
+            got.append(c2.recv(100))
+        threading.Thread(target=serve, daemon=True).start()
+        s = transports.Syslog("127.0.0.1", lsock.getsockname()[1], "tcp")
+        s.send([b"one"])
+        for _ in range(100):
+            if got:
+                break
+            time.sleep(0.01)
+        time.sleep(0.1)                               # su FIN ya llegó
+        s.send([b"two"])                              # sin la comprobación, se escribiría en la muerta y se perdería
+        for _ in range(100):
+            if len(got) >= 2:
+                break
+            time.sleep(0.01)
+        s.close()
+        for c in conns:
+            c.close()
+        self.assertEqual(got, [b"3 one", b"3 two"])
 
     def test_unreachable_is_transient(self):
         s = transports.Syslog("127.0.0.1", 1, "tcp")

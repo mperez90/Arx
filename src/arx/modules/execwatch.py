@@ -778,6 +778,12 @@ def freeze_family(pid: int) -> list[dict]:
     return family
 
 
+def freeze(ev: dict) -> bool:
+    """Para otros vigías (ransomware): congela YA ese proceso (pid + ejecutable + nacimiento), lo que lanzó y su scope;
+    el barrido solo registra lo hecho. Rellena `family`, `scope` y `scope_frozen` en `ev`."""
+    return _freeze(ev)
+
+
 def _freeze(ev: dict) -> bool:
     if ev["pid"] in (os.getpid(), 1):
         return False

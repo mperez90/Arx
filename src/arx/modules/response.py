@@ -63,7 +63,7 @@ PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más q
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
                "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "webshell_file": "svc",
-               "container_drift": "proc",
+               "container_drift": "proc", "ransomware": "proc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
@@ -145,6 +145,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "gauge": (0, tr("log and watch the trend"), True, tr("weak signal; observe first")),
     "egress_profile": (0, tr("cut in the kernel at its first packet; the service keeps running"), True,
                        tr("outside the behavior Arx observed for it; if it is legitimate, accept it")),
+    "ransomware": (1, tr("freeze the process that is encrypting, what it launched and its scope, and cut its network"),
+                   True, tr("every second it runs is more data lost; freezing keeps it intact for you to decide")),
     "unexpected_exec": (1, tr("isolate that process: no network, and suspended if there are signs of harm"), True,
                         tr("a program its service never started: the service keeps running")),
     "self_tamper": (0, tr("log and alert outside the host"), True,
@@ -3850,6 +3852,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return _throttle(str(target.get("cgroup") or ""), finding)
     if kind == "unexpected_exec":
         return _contain_process(target, finding)
+    if kind == "ransomware":   # W6: congelado y sin red; el vigía ya lo congeló si podía (target.stopped)
+        return _contain_process(target, {**finding, "harm": True})
     if kind in ("fileless_exec", "cryptominer"):  # copia de /proc/<pid>/exe (sin borrar nada) y suspensión
         return _contain_fileless(target, finding)
     if kind == "webshell_file":

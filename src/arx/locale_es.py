@@ -4097,4 +4097,22 @@ ES = {
         'En modo protección, hoy Arx habría contenido {c} y el gate habría denegado {g}:',
     '\nTo act instead of only watching:  arx service install --enforce  ·  arx gate prevent':
         '\nPara actuar en vez de solo mirar:  arx service install --enforce  ·  arx gate prevent',
+    '  mass encryption (ransomware): {mode}':
+        '  cifrado masivo (ransomware): {mode}',
+    'watched live, {n} data root(s)':
+        'vigilado al momento, {n} raíz(ces) de datos',
+    'no data roots here':
+        'aquí no hay raíces de datos',
+    'not available':
+        'no disponible',
+    'mass encryption of data: {exe} (pid {pid}) rewrote {n} files in {d} directories in {s} s; {e} of {k} sampled look encrypted':
+        'cifrado masivo de datos: {exe} (pid {pid}) reescribió {n} ficheros en {d} directorios en {s} s; {e} de {k} muestreados parecen cifrados',
+    ' · new extension {x}':
+        ' · extensión nueva {x}',
+    'many of your files rewritten at once with content that looks encrypted: this is what ransomware does; every second counts':
+        'muchos de tus ficheros reescritos de golpe con un contenido que parece cifrado: es lo que hace un ransomware; cada segundo cuenta',
+    'freeze the process that is encrypting, what it launched and its scope, and cut its network':
+        'congelar el proceso que cifra, lo que lanzó y su scope, y cortarle la red',
+    'every second it runs is more data lost; freezing keeps it intact for you to decide':
+        'cada segundo que corre son más datos perdidos; congelarlo lo deja intacto para que decidas',
 }

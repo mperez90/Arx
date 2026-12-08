@@ -132,6 +132,20 @@ check "SMTP TLS: evento de prueba entregado" delivered
 out=$(add "prometheus prom")
 check "prometheus: fichero escrito" delivered
 check "la URL del webhook no está en config.json" vm "! grep -q 'host.lima.internal:28443' /etc/arx/config.json"
+# un lab repetible: lo que una pasada anterior decidió sobre el atacante (lo deshiciste → E5 no vuelve a actuar solo;
+# bloqueado antes → la reaparición te pregunta) se olvida, como si fuera la primera vez
+vm "systemctl stop arx; python3 - <<'PY'
+import json
+for path, key in (('/var/lib/arx/findings.json', None), ('/var/lib/arx/decisions.json', 'reverted')):
+    try:
+        d = json.load(open(path))
+    except (OSError, ValueError):
+        continue
+    box = d.get(key, {}) if key else d
+    for k in [k for k, v in box.items() if '$RXIP' in json.dumps(v)]:
+        box.pop(k)
+    json.dump(d, open(path, 'w'))
+PY"
 # el arranque que cuenta es este: el límite de systemd (10 en 10 min) lo pueden haber gastado otras pruebas
 T0=$(vm "date +%s")
 vm "systemctl reset-failed arx; systemctl restart arx"
@@ -139,12 +153,16 @@ check "el servicio arranca con los destinos y el bot" waitfor 60 vm "systemctl i
     journalctl -u arx --since @$T0 --no-pager | grep -Eq 'export.*[0-9] destino|export.*[0-9] destination'"
 sleep 5
 
-step "3. un cron nuevo llega a todos los destinos"
+# el receptor se reinicia con las conexiones abiertas: lo que se escriba después no puede perderse en ellas
+rx "systemctl restart rsyslog"
+check "rsyslog vuelve tras reiniciarse" waitfor 15 rx "ss -ltn | grep -q ':6514 '"
+
+step "3. un cron nuevo llega a todos los destinos (con rsyslog recién reiniciado)"
 vm "printf '* * * * * root /usr/bin/true # arx export lab\n' > /etc/cron.d/arx-export-lab"
 check "json (T1053.003)" waitfor 90 vm "grep -q 'T1053.003' /var/log/arx/events.json"
 check "rsyslog UDP: RFC 5424 con MSGID integrity" waitfor 30 rx "grep -q ' arx integrity - {' /var/log/arxlab/udp.log"
-check "rsyslog TCP: CEF" waitfor 30 rx "grep -q 'CEF:0|Arx|Arx Core|.*|integrity|' /var/log/arxlab/tcp.log"
-check "rsyslog TLS: SD arx@32473 con la técnica" waitfor 30 rx "grep -q 'arx@32473.*mitre=\"T1053.003\"' /var/log/arxlab/tls.log"
+check "rsyslog TCP: CEF (sin perderse en la conexión vieja)" waitfor 30 rx "grep -q 'CEF:0|Arx|Arx Core|.*|integrity|' /var/log/arxlab/tcp.log"
+check "rsyslog TLS: SD arx@32473 con la técnica (sin perderse)" waitfor 30 rx "grep -q 'arx@32473.*mitre=\"T1053.003\"' /var/log/arxlab/tls.log"
 check "webhook: llegó con firma válida" waitfor 30 python3 -c "
 import json,sys
 rows=[json.loads(l) for l in open('$WORK/webhook.jsonl')]

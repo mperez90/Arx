@@ -62,13 +62,17 @@ def _log_path():
     return response._incidents_path()
 
 
-def _events_of(lines: list[str], spec: dict) -> tuple[list[dict], int]:
-    """Los eventos que este destino quiere de unas líneas, y cuántas líneas no eran JSON (se cuentan, no se envían)."""
+def _events_of(lines: list[str], spec: dict, chain_id: str | None = None) -> tuple[list[dict], int]:
+    """Los eventos que este destino quiere de unas líneas, y cuántas líneas no eran JSON (se cuentan, no se envían).
+    `chain_id`: la cadena en la que está el cursor; una línea que empieza cadena nueva trae la suya."""
     out, bad = [], 0
     with_evidence = bool(spec.get("evidence"))
     for line in lines:
         obj = logchain.parse(line.encode("utf-8", "surrogateescape"))
-        ev = schema.event_of(obj, evidence=with_evidence) if obj is not None else None
+        c = (obj or {}).get(logchain.FIELD)
+        if isinstance(c, dict) and c.get("id"):
+            chain_id = c["id"]
+        ev = schema.event_of(obj, evidence=with_evidence, chain_id=chain_id) if obj is not None else None
         if ev is None:
             bad += 1
             continue
@@ -134,7 +138,7 @@ class Worker(threading.Thread):
             lines, new_off, last_seq, _waiting = logcursor.read_batch(path, cur["offset"], MAX_LINES)
         if not lines:
             return False
-        events, bad = _events_of(lines, self.spec)
+        events, bad = _events_of(lines, self.spec, cur.get("id"))
         if not events:
             self._advance(cur, new_off, last_seq, lines, skipped=len(lines) - bad, unreadable=bad)
             return new_off > cur["offset"] and len(lines) >= MAX_LINES
