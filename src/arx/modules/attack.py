@@ -150,6 +150,7 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
     "motd": ("T1037",),
     "initramfs": ("T1037",),
     "hosts": ("T1565.001",),
+    "audit_conf": ("T1685.004",),
 }
 
 

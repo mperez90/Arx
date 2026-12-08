@@ -81,7 +81,9 @@ def _systemd_paths() -> list[str]:
 GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf", "at_jobs", "anacron",
                 "sshd_config", "nss", "initramfs", "user_shell_init", "hosts",
                 # W9: RHEL, Fedora, Amazon Linux (en Debian, grupos vacíos)
-                "rpm_repos", "rpm_keys", "dnf_conf", "dnf_plugins", "cron_spool", "rc_local_rhel", "shell_init_rhel")
+                "rpm_repos", "rpm_keys", "dnf_conf", "dnf_plugins", "cron_spool", "rc_local_rhel", "shell_init_rhel",
+                # W12: reglas, configuración y plugins de auditd
+                "audit_conf")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
                *GROUPS_0_1_0)
@@ -321,6 +323,13 @@ def groups() -> dict[str, list[str]]:
         "cron_spool": [p for p in glob.glob("/var/spool/cron/*") if os.path.isfile(p)],   # crontabs de RHEL
         "rc_local_rhel": ["/etc/rc.d/rc.local"],
         "shell_init_rhel": ["/etc/bashrc", "/etc/csh.cshrc", "/etc/csh.login"],
+        # W12: lo que decide qué ve auditd y qué corre con cada evento. Una regla `-a never` delante de las de Arx, un
+        # `-e 0`, log_file a otra parte o un plugin activo (corre como root con cada evento) ciegan o persisten. No
+        # /etc/audit/audit.rules: augenrules lo regenera desde rules.d en cada arranque de auditd. Las reglas que
+        # escribe Arx (50-arx.rules) están en su registro de piezas propias.
+        "audit_conf": ["/etc/audit/auditd.conf", *glob.glob("/etc/audit/rules.d/*"),
+                       *glob.glob("/etc/audit/plugins.d/*"), "/etc/audisp/audispd.conf",
+                       *glob.glob("/etc/audisp/plugins.d/*")],
     }
 
 

@@ -4401,6 +4401,12 @@ ES = {
         'no es un fichero normal: sin copia',
     'copy of the script kept in quarantine: {q}':
         'copia del script guardada en cuarentena: {q}',
+    'auditd: a change that can blind it or runs a program with every event: {items}':
+        'auditd: un cambio que puede dejarlo ciego o que ejecuta un programa con cada evento: {items}',
+    'auditd configuration changed: {items}':
+        'cambió la configuración de auditd: {items}',
+    'auditd rules or settings removed (it sees less): {items}':
+        'se quitaron reglas o ajustes de auditd (ve menos): {items}',
     'limit its outbound traffic for an hour (it keeps working, slowly) and alert':
         'limitar su tráfico de salida durante una hora (sigue funcionando, despacio) y avisar',
     'data leaving at that rate is what a breach looks like; a limit buys time without breaking the service':

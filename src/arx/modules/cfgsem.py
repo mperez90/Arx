@@ -507,7 +507,16 @@ _ANALYZERS = {
     # W9 (0.1.0): RHEL, Fedora, Amazon Linux
     "rpm_repos": dnf_repos, "dnf_conf": dnf_conf, "cron_spool": lines, "rc_local_rhel": lines,
     "shell_init_rhel": lines,
+    # W12
+    "audit_conf": lines,
 }
+
+# auditd: lo que lo deja ciego (una regla «never», borrar o apagar, el registro a otra parte o sin escribir) o lo que
+# ejecuta algo con cada evento (un plugin activo)
+_AUDIT_BLIND = re.compile(r"(?:^|\s)-a\s*(?:never\b|\w+,never\b)|(?:^|\s)-A\s*(?:never\b|\w+,never\b)|^-D\b|"
+                          r"^-e\s*0\b|^active\s*=\s*yes\b|^(?:log_file|write_logs|log_format|max_log_file_action|"
+                          r"disk_full_action|disk_error_action|space_left_action|admin_space_left_action|"
+                          r"overflow_action|q_depth|dispatcher|path)\s*=", re.I)
 
 # sshd: lo que decide quién entra y cómo (una puerta trasera de una línea)
 _SSHD_CRIT = ("authorizedkeyscommand", "authorizedprincipalscommand", "permitemptypasswords yes")
@@ -737,6 +746,15 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
             return Change("high", tr("new line in a file that {what}: {items}", what=what, items=_short(added)),
                           added, removed)
         return Change("low", tr("line removed from a file that {what}: {items}", what=what, items=_short(removed)),
+                      added, removed)
+    if group == "audit_conf":
+        blind = [i for i in added if _AUDIT_BLIND.search(str(i))]
+        if blind:
+            return Change("high", tr("auditd: a change that can blind it or runs a program with every event: {items}",
+                                     items=_short(blind)), added, removed)
+        if added:
+            return Change("med", tr("auditd configuration changed: {items}", items=_short(added)), added, removed)
+        return Change("med", tr("auditd rules or settings removed (it sees less): {items}", items=_short(removed)),
                       added, removed)
     if group == "passwd":
         return Change("high" if added else "med", tr("accounts changed: {items}", items=_short(added or removed)),
