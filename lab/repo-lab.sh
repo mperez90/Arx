@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Lab de los repositorios firmados (W9): packaging/build-repos.sh de punta a punta, con una llave de usar y tirar.
-#   1. en la VM Ubuntu: construye el .deb y el .rpm, genera la llave (sin contraseña, 1 día) y los repositorios;
-#      los sirve por HTTP SOLO dentro del lab (en producción, HTTPS);
+#   1. en la VM Ubuntu sin Arx (arx-attacker): construye el .deb y el .rpm, genera la llave (sin contraseña, 1 día)
+#      y los repositorios; el Mac los sirve por HTTP en su 127.0.0.1, que las VMs ven como host.lima.internal (en
+#      producción, HTTPS);
 #   2. Rocky: `dnf install arx` desde el repositorio con gpgcheck y repo_gpgcheck; el rpm instalado está firmado por
 #      esa llave; un repomd.xml alterado se rechaza; se desinstala y se quita el repositorio;
-#   3. Ubuntu: `apt-get update` verifica InRelease con signed-by y baja el paquete (sin instalarlo: el Arx de la VM sigue
-#      como está); un Release alterado se rechaza.
+#   3. Ubuntu: `apt-get update` verifica InRelease con signed-by y baja el paquete; un InRelease
+#      alterado se rechaza.
 #
-#   bash lab/repo-lab.sh        ARX_LIMA_BUILD=arx-victim ARX_LIMA_EL=arx-rocky9 bash lab/repo-lab.sh
+#   bash lab/repo-lab.sh        ARX_LIMA_BUILD=arx-attacker ARX_LIMA_EL=arx-rocky9 bash lab/repo-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
-B=${ARX_LIMA_BUILD:-arx-victim}
+# Se construye en una VM sin Arx y se sirve desde el Mac: un intérprete que sirve código fuera de paquete en un puerto
+# nuevo es justo lo que Arx bloquea (listen_ports alto), y las VMs están en redes de usuario distintas de Lima que solo
+# comparten el host (host.lima.internal → el 127.0.0.1 del Mac).
+B=${ARX_LIMA_BUILD:-arx-attacker}
 EL=${ARX_LIMA_EL:-arx-rocky9}
 PORT=8099
 PASS=0; FAIL=0
@@ -20,12 +24,14 @@ fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 bb() { limactl shell "$B" sudo bash -c "$1"; }
 eb() { limactl shell "$EL" sudo bash -c "$1"; }
-IP=$(limactl shell "$B" bash -c "ip -4 -o addr show | awk '\$4 ~ /^192\\.168\\./ {sub(\"/.*\",\"\",\$4); print \$4; exit}'")
-[ -n "$IP" ] || { echo "no lab address on $B"; exit 2; }
-REPO="http://$IP:$PORT"
+REPO="http://host.lima.internal:$PORT"
+WORK=$(mktemp -d)
+SRV=
 
 cleanup() {
-    bb "systemctl stop arx-repo-http 2>/dev/null; rm -rf /tmp/arxrepo /etc/apt/sources.list.d/arxlab.sources \
+    [ -n "$SRV" ] && { kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null; }
+    rm -rf "$WORK"
+    bb "rm -rf /tmp/arxrepo /etc/apt/sources.list.d/arxlab.sources \
         /usr/share/keyrings/arxlab-keyring.gpg; apt-get update -qq >/dev/null 2>&1" >/dev/null 2>&1
     eb "rm -f /etc/yum.repos.d/arxlab.repo; rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1
         for k in \$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' | awk '/Arx lab repo/ {print \$1}'); do
@@ -46,10 +52,11 @@ check "build-repos.sh firma y se verifica a sí mismo" bb "cd /tmp/arxrepo/src &
     ARX_REPO_URL=$REPO ARX_REPO_INSECURE_URL=1 packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out >/dev/null"
 check "sin https:// se niega" bb "cd /tmp/arxrepo/src && ! GNUPGHOME=/tmp/arxrepo/gpg ARX_REPO_KEY=$FPR ARX_REPO_URL=$REPO \
     packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out2 >/dev/null 2>&1"
-# Servidor en una unidad transitoria: nada queda colgado de la sesión de limactl (sudo con use_pty la retiene).
-bb "systemctl stop arx-repo-http 2>/dev/null; systemd-run -q --unit=arx-repo-http --collect \
-    --working-directory=/tmp/arxrepo/out python3 -m http.server $PORT --bind $IP"
-check "el servidor del lab sirve el repositorio" bb "for _ in \$(seq 20); do curl -fsS -o /dev/null --max-time 2 $REPO/arx.repo && exit 0; sleep 0.5; done; exit 1"
+limactl shell "$B" sudo tar cf - -C /tmp/arxrepo out | tar xf - -C "$WORK"
+python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$WORK/out" >/dev/null 2>&1 < /dev/null &
+SRV=$!
+check "el servidor del lab sirve el repositorio a las dos VMs" eb "for _ in \$(seq 20); do curl -fsS -o /dev/null --max-time 2 $REPO/arx.repo && exit 0; sleep 0.5; done; exit 1"
+check "… también a la de construir" bb "curl -fsS -o /dev/null --max-time 5 $REPO/arx.repo"
 
 step "2. dnf (Rocky)"
 eb 'rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1; true'  # lo que haya: se instala el del repositorio
@@ -60,20 +67,23 @@ check "el rpm instalado lleva la firma de la llave del repositorio" eb "rpm -q -
 eb 'dnf -y -q remove arx >/dev/null 2>&1; dnf clean all >/dev/null 2>&1'
 # Lo alterado se rechaza por la firma, no por otra cosa: primero el bueno pasa, luego el alterado falla diciendo GPG.
 check "makecache con el repomd.xml bueno" eb 'dnf -y -q --disablerepo="*" --enablerepo=arxlab makecache >/dev/null 2>&1'
-bb 'cd /tmp/arxrepo/out/rpm/repodata && cp repomd.xml repomd.xml.good && sed -i "s/<revision>/<revision>9/" repomd.xml'
+(cd "$WORK/out/rpm/repodata" && cp repomd.xml repomd.xml.good && perl -pi -e 's/<revision>/<revision>9/' repomd.xml)
 check "un repomd.xml alterado se rechaza por su firma" eb 'dnf clean all >/dev/null 2>&1
     ! out=$(dnf -y --disablerepo="*" --enablerepo=arxlab makecache 2>&1) && echo "$out" | grep -qi "gpg\|signature"'
-bb 'cd /tmp/arxrepo/out/rpm/repodata && mv repomd.xml.good repomd.xml'
+mv "$WORK/out/rpm/repodata/repomd.xml.good" "$WORK/out/rpm/repodata/repomd.xml"
 
 step "3. apt (Ubuntu)"
 bb "cp /tmp/arxrepo/out/arx-archive-keyring.gpg /usr/share/keyrings/arxlab-keyring.gpg
     sed -e 's#arx-archive-keyring#arxlab-keyring#' /tmp/arxrepo/out/arx.sources > /etc/apt/sources.list.d/arxlab.sources"
 check "apt-get update verifica InRelease con signed-by" bb "apt-get update 2>&1 | grep -Eq '^(Get|Hit):[0-9]+ $REPO/apt stable InRelease' && \
     ! apt-get update 2>&1 | grep -qi 'NO_PUBKEY\\|not signed\\|BADSIG\\|is not signed'"
-check "el paquete viene de ese repositorio y baja verificado" bb 'cd /tmp && apt-get download -qq arx >/dev/null 2>&1 && ls /tmp/arx_*_all.deb >/dev/null && rm -f /tmp/arx_*_all.deb'
-bb 'cd /tmp/arxrepo/out/apt/dists/stable && cp InRelease InRelease.good && sed -i "s/^Codename: stable$/Codename: stable9/" InRelease'
+check "el paquete viene de ese repositorio y baja verificado" bb 'd=$(mktemp -d) && chown _apt "$d" && cd "$d" && \
+    { apt-cache policy arx | grep -q "host.lima.internal" || { apt-cache policy arx; false; }; } && \
+    v=$(apt-cache madison arx | awk -F"|" "/host.lima.internal/ {gsub(/ /,\"\",\$2); print \$2; exit}") && [ -n "$v" ] && \
+    { out=$(apt-get download "arx=$v" 2>&1) || { echo "$out" | tail -5; false; }; } && ls arx_*_all.deb >/dev/null; r=$?; cd /; rm -rf "$d"; exit $r'
+(cd "$WORK/out/apt/dists/stable" && cp InRelease InRelease.good && perl -pi -e 's/^Codename: stable$/Codename: stable9/' InRelease)
 check "un InRelease alterado se rechaza por su firma" bb "apt-get update 2>&1 | grep -qi 'BADSIG\\|signatures were invalid'"
-bb 'cd /tmp/arxrepo/out/apt/dists/stable && mv InRelease.good InRelease'
+mv "$WORK/out/apt/dists/stable/InRelease.good" "$WORK/out/apt/dists/stable/InRelease"
 
 echo
 echo "repo-lab: $PASS ok, $FAIL fallos"
