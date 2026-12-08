@@ -86,6 +86,14 @@ candidate:
   delegated subtree could move a thread to a sub-cgroup the program didn't know), and the gate only hands a zone to the
   kernel when the kernel's map holds it.
 
+## Also fixed
+
+- A watched path that appears for the first time (the `~/.ssh` of a new account) got its audit rule, and that counted
+  as "Arx's audit rules were removed": a false high alert. Only a rule Arx had loaded and lost counts now.
+- Idle CPU: audit rules the system cannot load (there is no 64-bit `chmod` on aarch64; Rocky 9's auditctl does not know
+  `fchmodat2`) were retried every minute with three more `auditctl` calls; the exfiltration counters listed the whole
+  nftables table on every read. Measured on Rocky 9 before the fix: 0.70 % of a core at rest.
+
 ## Upgrading from rc2
 
 - In-place upgrade with `apt install ./arx_all.deb` (or `dnf install ./arx.noarch.rpm`). The ransomware watcher,
