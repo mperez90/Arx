@@ -79,12 +79,14 @@ for VM in "${VMS[@]}"; do
     on "$VM" "arx gate | grep 'backend'"
 
     step "$VM: un servicio que ejecuta desde /dev/shm"
+    E0=$(on "$VM" "wc -l < /var/lib/arx/gate_events.jsonl 2>/dev/null || echo 0")   # solo lo de esta pasada
     on "$VM" "cp /usr/bin/true /dev/shm/arxlab-tool; chmod 755 /dev/shm/arxlab-tool; rm -f /run/arxlab-bpf*.rc /run/arxlab-go
         systemctl stop arxlab-bpf arxlab-bpf2 2>/dev/null
         systemd-run -q --unit=arxlab-bpf sh -c 'sleep 25; /dev/shm/arxlab-tool; echo \$? > /run/arxlab-bpf.rc; /usr/bin/true; echo \$? >> /run/arxlab-bpf.rc; sleep 600'"
     check "EPERM desde el núcleo (126 en el shell) y /usr/bin sigue" waitfor 60 on "$VM" "test \"\$(tr '\n' ' ' < /run/arxlab-bpf.rc)\" = '126 0 '"
-    check "el evento del gate dice «en el núcleo»" waitfor 20 on "$VM" "grep -q '\"backend\": \"bpf-lsm\"' /var/lib/arx/gate_events.jsonl"
-    check "fanotify no lo decidió (le dejó pasar al núcleo)" on "$VM" "! tail -50 /var/lib/arx/gate_events.jsonl | \
+    check "el evento del gate dice «en el núcleo»" waitfor 20 on "$VM" "tail -n +$((E0 + 1)) /var/lib/arx/gate_events.jsonl | \
+        grep -q '\"backend\": \"bpf-lsm\"'"
+    check "fanotify no lo decidió (le dejó pasar al núcleo)" on "$VM" "! tail -n +$((E0 + 1)) /var/lib/arx/gate_events.jsonl | \
         grep arxlab-tool | grep -v bpf-lsm | grep -q '\"action\": \"denied\"'"
 
     step "$VM: arx-gate muere: el núcleo suelta el programa al instante"
