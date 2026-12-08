@@ -118,8 +118,10 @@ def show() -> int:
              out_of_bounds=cfg.get('out_of_bounds', tr("(none)"))))
     print(tr("  baseline       seals by itself after at least {baseline_days} day(s)",
              baseline_days=cfg.get('baseline_days', baseline_defaults.AUTO_DAYS_DEFAULT)))
-    print(tr("  LLM            only on new findings · max {llm_daily_budget}/day",
-             llm_daily_budget=cfg.get('llm_daily_budget', 48)))
+    ai = cfg.get("ai") or {}
+    print(tr("  AI operator    {mode} · soft budget {soft}",
+             mode=tr("shadow mode") if ai.get("shadow", True) is not False else tr("acting within its levels"),
+             soft=tr("{n} tokens/day", n=ai["soft_budget_tokens"]) if ai.get("soft_budget_tokens") else tr("none")))
     n = cfg.get("notify") or {}
     tg = tr("yes") if n.get("telegram_chat_id") and config.load_secrets().get("telegram_bot_token") else "no"
     print(tr("  alerts         telegram {tg} · webhook {v} · from sev {min_sev}",
@@ -155,6 +157,8 @@ def _run() -> int:
     print(tr("\n═ Arx · configuration ═"))
 
     print(tr("\n1) LLM providers  (Enter on the key = skip that provider)"))
+    print(tr("   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real "
+             "cap. Arx counts every token the provider charges (arx ai spend)."))
     providers: dict[str, str] = {}
     for prov, default_model in PROVIDERS:
         key = _ask_secret(tr("   API key for {prov} (empty = skip)", prov=prov), key=f"{prov}_key")
@@ -189,8 +193,13 @@ def _run() -> int:
     print(tr("\n4) Learning and engine"))
     days = _ask(tr("   Minimum days of learning before Arx seals the baseline by itself"),
                 str(cfg.get("baseline_days", baseline_defaults.AUTO_DAYS_DEFAULT)), key="baseline_days")
-    budget = _ask(tr("   Maximum LLM queries per day (only used on new findings)"),
-                  str(cfg.get("llm_daily_budget", 48)), key="llm_daily_budget")
+    ai_prev = cfg.get("ai") or {}
+    soft = _ask(tr("   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical "
+                   "incidents go to the model)"), str(ai_prev.get("soft_budget_tokens") or 0),
+                key="ai_soft_budget_tokens")
+    shadow = _ask(tr("   Start the AI operator in shadow mode: it decides and records what it would do while Arx "
+                     "acts as always (y/n)"), "y" if ai_prev.get("shadow", True) is not False else "n",
+                  key="ai_shadow").lower()
 
     print(tr("\n5) License"))
     tier = _ask("   Tier (core/pro/business)", "core", key="tier").lower()
@@ -297,7 +306,9 @@ def _run() -> int:
             "scope": scope,
             "out_of_bounds": oob,
             "baseline_days": int(days) if days.isdigit() and 1 <= int(days) <= 60 else baseline_defaults.AUTO_DAYS_DEFAULT,
-            "llm_daily_budget": int(budget) if budget.isdigit() else 48,
+            "llm_daily_budget": int(cfg.get("llm_daily_budget", 48)),
+            "ai": {**ai_prev, "soft_budget_tokens": int(soft) if soft.isdigit() else 0,
+                   "shadow": shadow not in ("n", "no")},
             "notify": {k: v for k, v in notify_cfg.items() if v},
             "license_tier": tier if tier in ("core", "pro", "business") else "core",
         }

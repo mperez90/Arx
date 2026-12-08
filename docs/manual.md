@@ -370,12 +370,15 @@ listing it.
 ```
 4) Learning and engine
    Minimum days of learning before Arx seals the baseline by itself [3]:
-   Maximum LLM queries per day (only used on new findings) [48]:
+   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model) [0]:
+   Start the AI operator in shadow mode: it decides and records what it would do while Arx acts as always (y/n) [y]:
 ```
 
 The minimum days are how long `arx learn --auto` keeps learning before it may seal by itself (it also waits
-until the baseline is mature, section 5.3); `--days` overrides it for one run. The query
-limit caps what the model can cost you per day; the model is only asked when something new appears.
+until the baseline is mature, section 5.3); `--days` overrides it for one run. The model is only asked when
+something new appears. The real cap on spend is the limit you set at your provider for a key dedicated to Arx;
+the soft budget keeps low and medium incidents away from the model once it is reached, and critical ones always
+go. Shadow mode is explained in section 7.9.
 
 **Step 5: license.**
 

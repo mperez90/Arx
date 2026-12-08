@@ -3171,4 +3171,18 @@ ES = {
         'espera tu palabra:  arx authorize {pid}',
     'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; details:  arx ai spend':
         'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; detalle:  arx ai spend',
+    '   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real cap. Arx counts every token the provider charges (arx ai spend).':
+        '   Usa una clave solo para Arx, con un límite de gasto mensual en tu proveedor: ese límite es el tope de verdad. Arx cuenta cada token que cobra el proveedor (arx ai spend).',
+    '   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model)':
+        '   Tope blando diario del operador IA, en tokens (0 = sin tope; por encima solo lo alto y crítico va al modelo)',
+    '   Start the AI operator in shadow mode: it decides and records what it would do while Arx acts as always (y/n)':
+        '   Empezar el operador IA en modo sombra: decide y anota lo que haría mientras Arx actúa como siempre (s/n)',
+    '  AI operator    {mode} · soft budget {soft}':
+        '  operador IA    {mode} · tope blando {soft}',
+    'shadow mode':
+        'modo sombra',
+    'acting within its levels':
+        'actuando dentro de sus niveles',
+    '{n} tokens/day':
+        '{n} tokens/día',
 }

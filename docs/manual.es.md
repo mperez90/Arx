@@ -375,12 +375,15 @@ sin necesidad de ponerlo.
 ```
 4) Aprendizaje y motor
    Días mínimos de aprendizaje antes de que Arx selle la línea base por sí solo [3]:
-   Máximo de consultas al LLM por día (solo se usa ante hallazgos nuevos) [48]:
+   Tope blando diario del operador IA, en tokens (0 = sin tope; por encima solo lo alto y crítico va al modelo) [0]:
+   Empezar el operador IA en modo sombra: decide y anota lo que haría mientras Arx actúa como siempre (s/n) [y]:
 ```
 
 Los días mínimos son cuánto sigue aprendiendo `arx learn --auto` antes de poder sellar solo (además espera a que
-la línea base madure, sección 5.3); `--days` lo cambia para una vez. El máximo de consultas
-limita lo que el modelo puede costarte al día; solo se le pregunta cuando aparece algo nuevo.
+la línea base madure, sección 5.3); `--days` lo cambia para una vez. Al modelo solo se le pregunta cuando aparece
+algo nuevo. El tope de verdad del gasto es el límite que pongas en tu proveedor a una clave solo para Arx; el tope
+blando deja lo bajo y lo medio fuera del modelo cuando se alcanza, y lo crítico va siempre. El modo sombra se
+explica en la sección 7.9.
 
 **Paso 5: licencia.**
 
