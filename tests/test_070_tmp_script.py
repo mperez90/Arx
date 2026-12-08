@@ -360,3 +360,16 @@ class ReviewPhase7(unittest.TestCase):
             self.assertEqual(profile._setcap_targets(e), ["/usr/bin/ping"])
         with mock.patch.object(profile, "_package_transaction", lambda pid, unit: True):
             self.assertEqual(profile._setcap_targets(e), [])
+
+
+class UrgentExec(unittest.TestCase):
+    """execution-lab (Ubuntu 24.04): un programa desde memoria se vio a los 18 s y un minero a los 30 s, esperando al
+    barrido. Su exec en un servicio lo adelanta."""
+
+    def test_memoria_y_mineros_si_lo_demas_no(self):
+        self.assertTrue(execwatch.urgent_exec({"exe": "/memfd:x", "argv": ["x"]}))
+        self.assertFalse(execwatch.urgent_exec({"exe": "/memfd:runc_cloned:runc", "argv": ["runc"]}))
+        self.assertTrue(execwatch.urgent_exec({"exe": "/usr/local/bin/xmrig", "argv": ["xmrig"]}))
+        self.assertTrue(execwatch.urgent_exec({"exe": "/usr/bin/python3",
+                                               "argv": ["python3", "-c", "x", "-o", "stratum+tcp://p:3333"]}))
+        self.assertFalse(execwatch.urgent_exec({"exe": "/usr/bin/sleep", "argv": ["sleep", "5"]}))

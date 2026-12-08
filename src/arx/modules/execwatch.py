@@ -953,6 +953,24 @@ def _hot_handle(ev: dict, why: str) -> None:
         pass  # si esto falla, el barrido de siempre sigue cubriendo el registro
 
 
+def set_wake(fn) -> None:
+    """guard registra aquí cómo adelantar su barrido: lo que solo el barrido juzga (un programa que corre desde memoria,
+    un minero por su nombre o su línea de órdenes) no espera hasta 30 s (execution-lab: memfd a los 18 s, minero a
+    los 30 s)."""
+    _state["wake"] = fn
+
+
+def urgent_exec(ev: dict) -> bool:
+    """¿Un exec que el barrido tiene que mirar ya? Desde memoria (menos el runc que se re-ejecuta así al arrancar un
+    contenedor) o un minero por su nombre o su línea de órdenes."""
+    exe = str(ev.get("exe") or "")
+    if exe.startswith("/memfd:") and "runc_cloned" not in exe:
+        return True
+    from arx.modules import sensors   # perezoso: sensors importa este módulo
+    argv = " ".join(a for a in (ev.get("argv") or []) if isinstance(a, str))
+    return bool(sensors._MINER_NAMES.match(os.path.basename(exe)) or sensors._MINER_ARGS.search(argv))
+
+
 def set_hot_verdict(fn) -> None:
     """profile registra aquí (None lo quita) el veredicto en caliente: dado un exec, dice si hay que
     pararlo ya. Una reverse shell no espera al siguiente barrido (B44, prueba real F2)."""
@@ -1066,6 +1084,11 @@ def handle_pid(pid: int, root: str, enforce, ts: int | None = None, wait: bool =
         ev["ts"] = ts
         ev["stopped"] = _freeze(ev)
         _hot_handle(ev, hot)
+    elif not ev.get("partial") and _state.get("wake") and urgent_exec(ev):
+        try:
+            _state["wake"]("exec")
+        except Exception:  # noqa: BLE001 - adelantar el barrido es un extra: nunca tumba al lector
+            pass
     _events.append(ev)
     for other in extra:  # forense de un proceso ya muerto: sin contención retroactiva, como el principal
         # cada programa por sí mismo: heredar el veredicto del principal sin sus marcas (solo aviso del comando de

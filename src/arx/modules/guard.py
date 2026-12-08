@@ -1842,6 +1842,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     slow = SlowLayer(cfg, base, enforce, threaded=not once)  # --once es síncrono: el barrido espera al modelo
     if not once and response._is_linux_root():  # cada exec, al instante (F18.2)
         mode = execwatch.start(lambda: slow.enforce)
+        execwatch.set_wake(_wakeup)   # W12: memoria o un minero no esperan al barrido
         filewatch.start()
         print(tr("  process watch: {mode}", mode=tr("in the kernel, in real time") if mode == "netlink"
                  else tr("each sweep (no kernel connector here)")))
