@@ -188,3 +188,41 @@ class UndoCommand(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiftVersusRestore(unittest.TestCase):
+    """Lab de red (u24, 0.1.0 fase 5): el operador soltó el C2 de una reverse shell y, un segundo después, el barrido
+    del guardián (que había leído el registro antes) lo volvió a poner con un aviso alto falso de «firewall vaciado».
+    Y un `nft delete` que falla ya no se da por levantado."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        self.block = {"fp": "e1075a64df", "detail": "reverse shell", "revert": {"tool": "nft_c2", "ip": "203.0.113.4",
+                                                                               "port": 4444},
+                      "applied_at": iso(NOW), "expires_at": iso(NOW + timedelta(minutes=50))}
+
+    def test_a_block_lifted_meanwhile_is_not_put_back(self):
+        added = []
+        loads = iter([[self.block], []])           # la primera lectura (sin cerrojo) lo ve; dentro del cerrojo, ya no
+
+        def fake_run(argv, **k):
+            if argv[:3] == ["nft", "add", "element"]:
+                added.append(argv)
+            return mock.Mock(returncode=1 if argv[:3] == ["nft", "get", "element"] else 0, stderr="", stdout="")
+        with mock.patch.object(r, "_is_linux_root", lambda: True), mock.patch.object(r, "_nft_available", lambda: True), \
+                mock.patch.object(r, "_nft_setup", lambda: True), \
+                mock.patch.object(r, "_load_blocks", lambda: next(loads, [])), \
+                mock.patch.object(r.subprocess, "run", fake_run):
+            got = r.restore_kernel_blocks(now=NOW)
+        self.assertEqual(added, [])
+        self.assertIsNone(got)                      # ni repuesto ni aviso de firewall vaciado
+
+    def test_a_failed_delete_is_not_reported_as_lifted(self):
+        with mock.patch.object(r.subprocess, "run", lambda argv, **k: mock.Mock(
+                returncode=1, stderr="Error: Could not process rule: Device or resource busy")):
+            self.assertIsNone(r._apply_revert(self.block["revert"]))
+        with mock.patch.object(r.subprocess, "run", lambda argv, **k: mock.Mock(
+                returncode=1, stderr="Error: Could not process rule: No such file or directory")):
+            self.assertIn("delete element", r._apply_revert(self.block["revert"]))   # ya no estaba: deshecho
