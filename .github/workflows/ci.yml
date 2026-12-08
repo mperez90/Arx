@@ -246,8 +246,9 @@ jobs:
   repos:
     # W12: los repositorios APT y dnf, firmados con la llave que guarda la CI (secreto ARX_REPO_SIGNING_KEY, sin
     # contraseña; su huella pública está en packaging/arx-archive-keyring.asc y se comprueba aquí, para que nadie la
-    # cambie en silencio). Con una versión ESTABLE (vX.Y.Z, sin rc/a/b) se publican en GitHub Pages; lanzado a mano
-    # (workflow_dispatch) solo se construyen, se firman y se verifican: un artefacto, nada público.
+    # cambie en silencio). Con una versión ESTABLE (vX.Y.Z, sin rc/a/b) se publican en GitHub Pages; con una RC o
+    # lanzado a mano (workflow_dispatch) se construyen, se firman con una llave desechable y se verifican: un
+    # artefacto, nada público, y la llave de release nunca firma código sin publicar.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: build-package
     runs-on: ubuntu-latest
@@ -270,7 +271,8 @@ jobs:
           else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
       - name: Tools
         run: sudo apt-get -qq update && sudo apt-get -qq install -y apt-utils createrepo-c rpm gnupg >/dev/null
-      - name: Signing key from the CI secret, checked against the committed public key
+      - name: Signing key from the CI secret, checked against the committed public key (stable release only)
+        if: steps.kind.outputs.publish == 'true'
         env:
           ARX_REPO_SIGNING_KEY: ${{ secrets.ARX_REPO_SIGNING_KEY }}
         run: |
@@ -284,6 +286,16 @@ jobs:
           [ -n "$have" ] && [ "$have" = "$want" ] || { echo "::error::the secret key is not the committed one"; exit 1; }
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
           echo "ARX_REPO_KEY=$have" >> "$GITHUB_ENV"
+      - name: Throwaway signing key (check only; the release key never signs unpublished code)
+        if: steps.kind.outputs.publish != 'true'
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key "Arx repo CHECK ONLY (throwaway) <ci@invalid>" rsa3072 sign 1d \
+            2>/dev/null
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "ARX_REPO_KEY=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ {print $10; exit}')" \
+            >> "$GITHUB_ENV"
       - name: Build, sign and verify (packaging/build-repos.sh checks its own signatures)
         run: |
           ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
