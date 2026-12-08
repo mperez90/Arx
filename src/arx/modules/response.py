@@ -2128,7 +2128,7 @@ def authorize_pending(pid: str) -> dict | None:
              "certainty": item.get("ai_certainty"), "reason": item.get("ai_reason") or "", "bfp": item.get("bfp"),
              "model": item.get("ai_model")}
         item["executed"] = operator.execute(j, finding, {"fp": fingerprint(finding)}, config.load_config(),
-                                            authorized=True)
+                                            authorized=True)[1]
         if item.get("ai_incident"):
             corpus.label(item["ai_incident"], "tp", by="authorize")
     else:

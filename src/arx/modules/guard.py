@@ -1418,6 +1418,10 @@ def persist_watch_status() -> dict:
     return state
 
 
+AI_NOTICES_EVERY_S = 3600
+_ai_checked = [-AI_NOTICES_EVERY_S]
+
+
 def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     """Lo que el operador IA te dice por su cuenta, como mucho una vez: un día de gasto anómalo (alguien provocando
     alertas para gastar tokens) y que ya tiene historia para salir de la sombra. Sin canales, nada."""
@@ -1425,9 +1429,13 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     from arx.ai import usage
     if not notify.channels(cfg):
         return []
+    t = time.time() if now is None else now
+    if t - _ai_checked[0] < AI_NOTICES_EVERY_S:
+        return []  # leer el corpus cuesta: como mucho cada hora, no cada barrido
+    _ai_checked[0] = t
     path = config.state_dir() / "ai_notices.json"
     seen = config.read_json(path, {}) or {}
-    today = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).strftime("%Y-%m-%d")
+    today = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
     sent = []
     if seen.get("anomaly_day") != today and (a := usage.anomaly(now)):
         sent.append(tr("Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing "
@@ -1560,12 +1568,15 @@ class SlowLayer:
     def _submit(self, batch: list[tuple[dict, dict]]) -> bool:
         """El lote al hilo del modelo; False si la cola está llena (el llamador avisa sin modelo)."""
         self._ensure_worker()
+        urgent = any(f.get("sev") in ("crit", "high") for f, _o in batch)
+        if urgent:
+            self._urgent.set()  # ANTES de encolar: si el hilo lo coge al momento, lo limpia él (sin carrera)
         try:
             self._jobs.put_nowait(batch)
         except queue.Full:
+            if urgent and self._jobs.empty():
+                self._urgent.clear()
             return False
-        if any(f.get("sev") in ("crit", "high") for f, _o in batch):
-            self._urgent.set()  # lo leve que esté juzgando el hilo se corta: esto pasa delante
         return True
 
     # ── lo que se hace en el hilo del barrido ────────────────────────────────
@@ -1634,9 +1645,9 @@ class SlowLayer:
             from arx.ai import operator
             lines = []
             for j, (f, o) in judgements:
-                done = ""
+                executed, done = False, ""
                 try:
-                    done = operator.execute(j, f, o, self.cfg, enforce=self.enforce)
+                    executed, done = operator.execute(j, f, o, self.cfg, enforce=self.enforce)
                 except Exception as e:  # noqa: BLE001 - una ejecución que falla se dice, no tumba el aviso
                     done = tr("the AI operator could not act ({name})", name=type(e).__name__)
                 lines.append(operator.lines(j, done, o.get("status")))
@@ -1645,7 +1656,7 @@ class SlowLayer:
                                                               "confidence": j["certainty"],
                                                               "analysis": j.get("summary", "")[:explain.MAX_ANALYSIS],
                                                               "action": j["decided"], "shadow": j["shadow"],
-                                                              "executed": bool(done)}})
+                                                              "executed": executed}})
             assessment = "\n\n".join(lines)
         if assessment is not None and (assessment or verdicts):
             reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)

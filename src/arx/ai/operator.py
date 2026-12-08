@@ -81,7 +81,7 @@ def _cache_path():
     return config.state_dir() / "ai_verdicts.json"
 
 
-def _cached(bfp: str, key: str, now: float) -> dict | None:
+def _cached(bfp: str, key: str, now: float):
     hit = (config.read_json(_cache_path(), {}) or {}).get(bfp)
     if hit and hit.get("key") == key and now - float(hit.get("t", 0)) < REUSE_S:
         return hit.get("verdict")
@@ -102,6 +102,9 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
     from arx.modules import response
     t = lead.get("target") if isinstance(lead.get("target"), dict) else {}
     ctx: dict = {"bfp": lead.get("bfp")}
+    rev = decisions.still_reverted(lead.get("bfp"), lead.get("sev"))
+    if rev:
+        ctx["reverted"] = rev.get("at")
     try:
         ctx["protected"] = response.protected_reason(lead, cfg)
     except Exception:  # noqa: BLE001
@@ -129,7 +132,8 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     bfp = fingerprint.of(lead)
     d = dossier.build(incident, base)
     key = _trusted_key(bfp, d)
-    v, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
+    hit, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
+    v, cert = (hit.get("verdict"), hit.get("cert")) if isinstance(hit, dict) and "cert" in hit else (None, None)
     if v is not None:
         usage.note_reuse()
         reused = True
@@ -170,8 +174,10 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         if v is None:
             return None
         v["model"] = f"{prov}/{model}" if prov else None
-        _remember(bfp, key, v, now)
-    cert = ver.certainty(v, kind, sev, d)
+        # la certeza se calcula con ESTE expediente (sus ids F…) y se guarda con el veredicto: al reutilizarlo no se
+        # vuelven a resolver ids de otro expediente (revisión de la fase 2)
+        cert = ver.certainty(v, kind, sev, d)
+        _remember(bfp, key, {"verdict": v, "cert": cert}, now)
     ctx = _context(lead, outcome, base, cfg)
     dec = autonomy.decide(v, cert, kind, sev, ctx, cfg)
     j = {"id": outcome.get("fp"), "bfp": bfp, "kind": kind, "sev": sev, "verdict": v["verdict"],
@@ -189,103 +195,136 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
 
 # ── ejecutar (en el hilo del guardián) ───────────────────────────────────────
 def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool = False,
-            enforce: bool = True) -> str:
-    """Ejecuta lo decidido si toca (fuera de la sombra; las acciones, solo con --enforce). Devuelve qué se hizo, en
-    una frase. `authorized`: lo autorizaste tú (`arx authorize`): no cuenta en el tope de acciones automáticas.
-    «Preguntarte» deja la propuesta pendiente de tu palabra también sin --enforce (no actúa)."""
+            enforce: bool = True) -> tuple[bool, str]:
+    """Ejecuta lo decidido si toca (fuera de la sombra; las acciones, solo con --enforce). Devuelve (se ejecutó algo,
+    qué pasó en una frase). `authorized`: lo autorizaste tú (`arx authorize`): no cuenta en el tope de acciones
+    automáticas. «Preguntarte» deja la propuesta pendiente de tu palabra también sin --enforce (no actúa).
+
+    Lo que cambia el estado (bloqueos, pendientes, cuarentena) va bajo el candado de estado, como en `handle`: la CLI
+    (`arx undo`, `unblock`, `authorize`) lee y reescribe los mismos ficheros. Soltar y bloquear una cuenta toman ellos
+    mismos el candado (no es reentrante)."""
     from arx.modules import response
     if j.get("decided") == "escalate":
-        return _ask_you(j, finding)
+        return False, _ask_you(j, finding)
     if not j.get("execute") or not (enforce or authorized):
-        return ""
+        return False, ""
     a = j["decided"]
-    fp = outcome.get("fp") or ""
-    done = ""
-    if a == "contain":
-        if response._active_block(fp):
-            done = tr("it was already contained")
-        else:
-            done, revert = response._execute_tier1(finding, cfg)
-            if not revert:
-                return done
-    elif a == "block_origin":
-        ip = (finding.get("target") or {}).get("ip") or str((finding.get("target") or {}).get("user") or "").partition("@")[2]
-        done = _block_ip(ip, finding, cfg)
-    elif a == "quarantine" and finding.get("kind") == "webshell_file":
-        done = response._quarantine_webshell({**(finding.get("target") or {}), "bfp": j.get("bfp")})[0]
-    elif a == "restore":
-        done = response._execute_tier2(finding)
-    elif a == "lock_account":
-        rep = response.contain_identity(finding, tr("the AI operator"),
-                                        {"verdict": j["verdict"], "confidence": j["certainty"],
-                                         "reason": j.get("reason", "")}, cfg)
-        done = rep.get("summary", "")
-    elif a == "release":
+    fp = outcome.get("fp") or response.fingerprint(finding)
+    if a == "release":
         ok, done = response.unblock(fp[:10], by="ai")
-        if not ok:
-            return done
-    elif a == "end_process":
-        done = end_process(finding)
+        executed = ok
+    elif a == "lock_account":
+        executed, done = _lock_account(j, finding, outcome, cfg)
     else:
-        return ""
-    if not authorized:
+        with config.locked():
+            executed, done = _act(a, j, finding, fp, cfg)
+    if executed and not authorized:
         autonomy.note_action()
     response.record({"kind": "ai_action", "sev": finding.get("sev"), "detail": finding.get("detail"),
-                     "action": a, "certainty": j.get("certainty"), "result": str(done)[:400], "fp": fp,
-                     "model": j.get("model")})
-    return done
+                     "action": a, "executed": executed, "certainty": j.get("certainty"),
+                     "result": str(done)[:400], "fp": fp, "model": j.get("model")})
+    return executed, done
+
+
+def _act(a: str, j: dict, finding: dict, fp: str, cfg: dict) -> tuple[bool, str]:
+    from arx.modules import response
+    if a == "contain":
+        if response._active_block(fp):
+            return False, tr("it was already contained")
+        done, revert = response._execute_tier1(finding, cfg)
+        return bool(revert), done
+    if a == "block_origin":
+        t = finding.get("target") or {}
+        return _block_ip(t.get("ip") or str(t.get("user") or "").partition("@")[2], finding, cfg)
+    if a == "quarantine" and finding.get("kind") == "webshell_file":
+        done, _ = response._quarantine_webshell({**(finding.get("target") or {}), "bfp": j.get("bfp")})
+        moved = tr("script moved to quarantine: {q} (arx restore puts it back)", q="\0").split("\0")[0]
+        return done.startswith(moved), done
+    if a == "restore":
+        done = response._execute_tier2(finding)
+        return not response.revert_failed(done), done
+    if a == "end_process":
+        return end_process(finding)
+    return False, ""
+
+
+def _lock_account(j: dict, finding: dict, outcome: dict, cfg: dict) -> tuple[bool, str]:
+    """Bloquear una cuenta por el MISMO camino que el veredicto de 0.0.9.2 (`apply_verdicts`), con todas sus
+    salvaguardas: `llm_identity_actions`, lo que ya desbloqueaste tú, la sesión viva verificable (una línea de
+    auth.log se falsifica), el tope de bloqueos por hora del modelo y lo aceptado mientras el modelo pensaba."""
+    from arx.modules import response
+    v = {"id": outcome.get("fp") or response.fingerprint(finding), "verdict": j.get("verdict"),
+         "confidence": int(j.get("certainty") or 0), "reason": str(j.get("reason") or "")}
+    reps = response.apply_verdicts([(finding, {**outcome, "fp": v["id"]})], [v], enforce=True, cfg=cfg)
+    if not reps:
+        return False, tr("the account was not locked: below the threshold or no longer pending")
+    rep = reps[0]
+    return bool(rep.get("locked")), rep.get("summary") or ""
 
 
 def _ask_you(j: dict, finding: dict) -> str:
     """«Preguntarte»: la acción que propuso el operador queda pendiente de tu palabra (`arx authorize`), con su
-    veredicto. Solo si propuso algo que haga algo; en sombra no se pregunta nada."""
+    veredicto, en un pendiente PROPIO (nunca mezclado con uno de la capa determinista: lo que ves es lo que se
+    ejecuta). Solo si propuso algo que haga algo; en sombra no se pregunta nada."""
     from arx.modules import response
     prop = j.get("proposed")
     if j.get("shadow") or prop not in ver.ACTION_TIER or ver.ACTION_TIER[prop] < 1:
         return ""
-    pid = response._add_pending(finding, {"action": tr("the AI operator proposes: {a}", a=tr(prop))})
-    pend = response._load_pending()
-    for p in pend:
-        if p["id"] == pid:
-            p.update(ai_action=prop, ai_verdict=j.get("verdict"), ai_certainty=j.get("certainty"),
-                     ai_reason=str(j.get("reason") or "")[:300], ai_model=j.get("model"), ai_incident=j.get("id"),
-                     bfp=j.get("bfp"))
-    response._save_pending(pend)
+    pid = "a" + response.fingerprint(finding)[:5]
+    text = tr("the AI operator proposes: {a}", a=tr(prop))
+    with config.locked():
+        pend = [p for p in response._load_pending() if p["id"] != pid]
+        pend.append({"id": pid, "sev": finding.get("sev"), "kind": finding.get("kind"),
+                     "detail": finding.get("detail", ""), "target": finding.get("target"),
+                     "fp_key": finding.get("fp_key"), "remediation": text, "at": response._iso(response._now()),
+                     "ai_action": prop, "ai_verdict": j.get("verdict"), "ai_certainty": j.get("certainty"),
+                     "ai_reason": str(j.get("reason") or "")[:300], "ai_model": j.get("model"),
+                     "ai_incident": j.get("id"), "bfp": j.get("bfp")})
+        response._save_pending(pend)
     return tr("waiting for your word:  arx authorize {pid}", pid=pid)
 
 
-def _block_ip(ip: str, finding: dict, cfg: dict) -> str:
+def _block_ip(ip: str, finding: dict, cfg: dict) -> tuple[bool, str]:
     import ipaddress
 
     from arx.modules import response
     try:
         ip = str(ipaddress.ip_address(str(ip)))
     except ValueError:
-        return tr("no valid origin IP to block")
+        return False, tr("no valid origin IP to block")
     f = {"kind": "auth_bruteforce", "sev": finding.get("sev") or "high", "target": {"ip": ip},
          "fp_key": f"ai_block|{ip}", "detail": tr("origin {ip}, blocked by the AI operator", ip=ip)}
     reason = response.protected_reason(f, cfg)
     if reason:
-        return tr("its IP {origin} is not blocked: {reason}", origin=ip, reason=reason)
-    return response._execute_tier1(f, cfg)[0]
+        return False, tr("its IP {origin} is not blocked: {reason}", origin=ip, reason=reason)
+    done, revert = response._execute_tier1(f, cfg)
+    return bool(revert), done
 
 
-def end_process(finding: dict) -> str:
-    """Lo irreversible: termina los procesos del hallazgo (solo esos pids, con su identidad), con copia de su programa
-    como evidencia antes. Nunca uno protegido, ni de Arx, ni el PID 1."""
+def end_process(finding: dict) -> tuple[bool, str]:
+    """Lo irreversible: termina los procesos del hallazgo, SOLO los que siguen siendo los mismos (pid y nacimiento:
+    el juicio llega minutos después y el pid pudo pasar a otro), con copia de su programa como evidencia antes. Nunca
+    uno protegido, ni de Arx, ni el PID 1. Sin nacimiento conocido, no se termina nada."""
     import os
 
     from arx.modules import response
     t = finding.get("target") or {}
     exe = str(t.get("exe") or "")
+    births = t.get("births") if isinstance(t.get("births"), dict) else {}
     pids = [p for p in (t.get("pids") or ([t["pid"]] if isinstance(t.get("pid"), int) else []))
             if isinstance(p, int) and p > 1 and not response._is_own_process(p)]
-    if not pids or response.shared_exe(exe) and os.path.basename(exe) in response._PROTECTED_EXES:
-        return tr("nothing to end (protected or already gone)")
-    q = next((q for p in pids if (q := response.quarantine_file(exe, source=f"/proc/{p}/exe", remove=False))), None)
-    ended = [p for p in pids if response._signal(p, signal.SIGKILL, exe=exe)]
+    if os.path.basename(exe) in response._PROTECTED_EXES:
+        return False, tr("nothing to end (protected or already gone)")
+    known = [(p, births.get(str(p)) if str(p) in births else (t.get("start") if p == t.get("pid") else None))
+             for p in pids]
+    known = [(p, b) for p, b in known if isinstance(b, int)]
+    if not known:
+        return False, tr("nothing to end: without the process birth it could be another one now")
+    q = next((q for p, _b in known if (q := response.quarantine_file(exe, source=f"/proc/{p}/exe", remove=False))),
+             None)
+    ended = [p for p, b in known if response._signal(p, signal.SIGKILL, birth=b)]
     evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
-    return tr("{n} process(es) ended", n=len(ended)) + f" · {evidence}"
+    return bool(ended), tr("{n} process(es) ended", n=len(ended)) + f" · {evidence}"
 
 
 def lines(j: dict, done: str, arx_status: str | None) -> str:

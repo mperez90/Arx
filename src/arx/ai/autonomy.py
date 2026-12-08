@@ -101,6 +101,9 @@ def decide(v: dict, cert: dict, kind: str, sev: str | None, ctx: dict, cfg: dict
             down(tr("level {lv} for {sev} does not allow this action on its own", lv=level, sev=sev))
         elif ctx.get("protected"):
             down(tr("protected: {why}", why=ctx["protected"]), to="keep")
+        elif ctx.get("reverted") and action in HARDENING:
+            # E5: lo revertiste tú; el operador tampoco vuelve a actuar solo sobre el mismo comportamiento
+            down(tr("you reverted this same behavior on {at}: asking you instead", at=str(ctx["reverted"])[:16]))
         elif tier >= 2 and ctx.get("learned_service"):
             down(tr("a service the baseline learned: Tier 2 needs your word"))
         elif action == "lock_account" and ctx.get("live_admin_session"):

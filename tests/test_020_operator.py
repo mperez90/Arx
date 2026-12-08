@@ -241,7 +241,8 @@ class Execute(_Op):
                 mock.patch.object(response, "record", lambda e: rec.append(e)):
             j, _ = self.judge([final(evidence=["F5", "F6", "F7"])], cfg={"ai": {"shadow": False}})
             inc = self.incident()
-            out = operator.execute(j, inc["lead"][0], inc["lead"][1], {})
+            executed, out = operator.execute(j, inc["lead"][0], inc["lead"][1], {})
+        self.assertTrue(executed)
         self.assertEqual(out, "contenido")
         self.assertEqual(len(done), 1)
         self.assertEqual(rec[-1]["kind"], "ai_action")
@@ -250,7 +251,7 @@ class Execute(_Op):
         j, _ = self.judge([final(evidence=["F5", "F6", "F7"])])
         inc = self.incident()
         with mock.patch.object(response, "_execute_tier1", lambda f, cfg: self.fail("no debía actuar")):
-            self.assertEqual(operator.execute(j, inc["lead"][0], inc["lead"][1], {}), "")
+            self.assertEqual(operator.execute(j, inc["lead"][0], inc["lead"][1], {}), (False, ""))
         self.assertIn("modo sombra", operator.lines(j, "", "canal cortado"))
 
     def test_what_the_ai_releases_is_not_your_decision(self):
@@ -274,10 +275,12 @@ class AskYou(_Op):
         self.assertEqual((j["proposed"], j["decided"]), ("contain", "escalate"))
         inc = self.incident()
         with mock.patch.object(response, "record", lambda e: None):
-            text = operator.execute(j, inc["lead"][0], inc["lead"][1], cfg, enforce=False)
+            executed, text = operator.execute(j, inc["lead"][0], inc["lead"][1], cfg, enforce=False)
+        self.assertFalse(executed)                                       # preguntar no es ejecutar
         self.assertIn("arx authorize", text)
-        pend = response.list_pending() if hasattr(response, "list_pending") else response._load_pending()
+        pend = response._load_pending()
         self.assertEqual(pend[0]["ai_action"], "contain")
+        self.assertIn("operador IA propone", pend[0]["remediation"])      # lo que ves es lo que se ejecuta
         ran = []
         with mock.patch.object(response, "_execute_tier1", lambda f, c: ran.append(f) or ("contenido", {"t": 1})), \
                 mock.patch.object(response, "_active_block", lambda fp, now=None: None), \
@@ -291,7 +294,7 @@ class AskYou(_Op):
     def test_in_shadow_nothing_is_asked(self):
         j, _ = self.judge([final(evidence=["F7"])], cfg={"ai": {"level": {"crit": 1}}})
         inc = self.incident()
-        self.assertEqual(operator.execute(j, inc["lead"][0], inc["lead"][1], {}), "")
+        self.assertEqual(operator.execute(j, inc["lead"][0], inc["lead"][1], {}), (False, ""))
         self.assertEqual(response._load_pending(), [])
 
     def test_undoing_marks_the_operators_proposal_as_a_false_positive(self):
@@ -302,6 +305,63 @@ class AskYou(_Op):
             response.register_block(f, {"tool": "nft_c2", "ip": "203.0.113.5", "port": 4444})
             response.undo(response._load_blocks()[0]["fp"][:10])
         self.assertEqual(corpus.labels()[j["id"]]["label"], "fp")
+
+
+class ReviewPhase2(_Op):
+    """Revisión de la fase 2: las regresiones de cada hallazgo."""
+
+    def test_out_of_shadow_the_operator_respects_what_you_reverted(self):
+        from arx.ai import decisions
+        f, _o = self.incident()["lead"]
+        decisions.record_reverted(fingerprint.of(dict(f)), "undo", sev="crit")
+        j, _ = self.judge([final(evidence=["F7"])], cfg={"ai": {"shadow": False}})
+        self.assertEqual(j["decided"], "escalate")
+        self.assertIn("revertiste", j["why_not"])
+
+    def test_a_reused_verdict_keeps_its_own_certainty(self):
+        j1, _ = self.judge([final(evidence=["F1"])])                     # solo texto del atacante: techo 60
+        j2, e2 = self.judge([], detail="")                               # sin detalle: los ids se moverían
+        self.assertTrue(j2["reused"])
+        self.assertEqual(j2["certainty"], j1["certainty"])
+
+    def test_lock_account_goes_through_the_old_guards(self):
+        cfg = {"ai": {"shadow": False}, "llm_identity_actions": False}
+        j = {"execute": True, "decided": "lock_account", "verdict": "threat", "certainty": 95, "reason": "x",
+             "id": "a" * 40}
+        f = {"kind": "login_users", "sev": "crit", "detail": "acceso", "fp_key": "login_users|bob@203.0.113.9",
+             "target": {"user": "bob@203.0.113.9"}}
+        with mock.patch.object(response, "contain_identity", lambda *a, **k: self.fail("no debía bloquear")), \
+                mock.patch.object(response, "record", lambda e: None):
+            executed, _text = operator.execute(j, f, {"fp": "a" * 40}, cfg)
+        self.assertFalse(executed)
+
+    def test_end_process_needs_the_birth(self):
+        f = {"kind": "cryptominer", "target": {"exe": "/tmp/x", "pids": [4242]}}
+        with mock.patch.object(response, "_signal", lambda *a, **k: self.fail("sin nacimiento no se mata")):
+            self.assertEqual(operator.end_process(f)[0], False)
+        killed = []
+        f["target"]["births"] = {"4242": 777}
+        with mock.patch.object(response, "_signal", lambda pid, sig, **k: killed.append((pid, k)) or True), \
+                mock.patch.object(response, "quarantine_file", lambda *a, **k: None), \
+                mock.patch.object(response, "_is_own_process", lambda pid: False):
+            self.assertTrue(operator.end_process(f)[0])
+        self.assertEqual(killed, [(4242, {"birth": 777})])
+
+    def test_the_file_tool_normalizes_before_judging_sensitive(self):
+        for p in ("/etc//shadow", "/etc/./shadow"):
+            self.assertIn("invalid", tools.run("file", {"path": p}, {})[0][1])
+
+    def test_the_urgent_flag_is_set_before_queueing(self):
+        from arx.modules import guard
+        layer = guard.SlowLayer({}, {"sets": {}, "meta": {}}, threaded=True)
+        order = []
+        layer._urgent = type("E", (), {"set": lambda s: order.append("set"), "clear": lambda s: order.append("clear"),
+                                       "is_set": lambda s: False})()
+        layer._ensure_worker = lambda: None
+        real_put = layer._jobs.put_nowait
+        layer._jobs.put_nowait = lambda b: (order.append("put"), real_put(b))
+        layer._submit([({"sev": "crit"}, {})])
+        self.assertEqual(order[:2], ["set", "put"])
 
 
 class Flood(_Op):

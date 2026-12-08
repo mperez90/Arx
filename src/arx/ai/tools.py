@@ -157,7 +157,9 @@ def file(args: dict, ctx: dict) -> list[tuple]:
     path = args.get("path")
     if not isinstance(path, str) or not path.startswith("/") or "\0" in path or ".." in path.split("/"):
         raise BadArgs("path")
-    if _SENSITIVE.search(path):
+    if os.path.normpath(path) != path:  # «/etc//shadow», «/etc/./shadow»: la misma ruta con otra forma
+        raise BadArgs("path")
+    if _SENSITIVE.search(path) or _SENSITIVE.search(os.path.realpath(path)):
         return [(f"file[{path}]", "not shown: a sensitive path never leaves the server", "arx")]
     try:
         st = os.lstat(path)

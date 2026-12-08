@@ -3195,4 +3195,10 @@ ES = {
         '  operador IA           {q} consultas · {t} tokens · {r} reutilizadas{money}',
     '    {model:<18} precision {p} ({c} confirmed, {f} refuted)':
         '    {model:<18} precisión {p} ({c} confirmadas, {f} desmentidas)',
+    'you reverted this same behavior on {at}: asking you instead':
+        'revertiste este mismo comportamiento el {at}: te lo pregunto en vez de actuar',
+    'the account was not locked: below the threshold or no longer pending':
+        'la cuenta no se bloqueó: por debajo del umbral o ya no está pendiente',
+    'nothing to end: without the process birth it could be another one now':
+        'nada que terminar: sin el nacimiento del proceso, ahora podría ser otro',
 }
