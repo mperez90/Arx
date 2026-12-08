@@ -1124,19 +1124,16 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
     actualiza sin reescribir la copia: respaldar es un momento de confianza (sellar, aceptar).
     Devuelve cuántos ficheros quedaron respaldados (nuevos o cambiados).
     """
-    from arx.modules import selinux
     manifest = config.read_json(_vault_manifest_path(), {})
     n = 0
     for key, files in paths.items():
         for path in files:
-            try:
-                data = open(path, "rb").read()
-                st = os.stat(path)
-            except OSError:
+            read = _read_for_vault(path)
+            if read is None:
                 continue
+            data, st, label = read
             h = hashlib.sha256(data).hexdigest()
             meta = {"mode": st.st_mode & 0o777, "uid": st.st_uid, "gid": st.st_gid}
-            label = selinux.label_of(path, follow=True)
             if label:
                 meta["selinux"] = label
             entry = manifest.get(path)
@@ -1168,18 +1165,52 @@ def _sealed_files() -> set[str] | None:
 _SHADOW_FILES = ("/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-")
 
 
+def _read_for_vault(path: str) -> tuple[bytes, os.stat_result, str | None] | None:
+    """(contenido, stat, etiqueta) de un fichero a respaldar, todo del MISMO descriptor: leer por ruta y mirar sus
+    metadatos por ruta otra vez dejaba a un usuario emparejar el contenido de un secreto con su propio dueño. Un enlace
+    en el último tramo solo se sigue si es de root y vive en un directorio de root que nadie más puede escribir (la
+    regla de safepath): un ~/.ssh/authorized_keys → /etc/shadow no se respalda."""
+    from arx.modules import selinux
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            parent = os.stat(os.path.dirname(path) or "/")
+        except OSError:
+            return None
+        trusted = (0, os.geteuid())  # root, o quien corre Arx (en el servicio es lo mismo)
+        if lst.st_uid not in trusted or parent.st_uid not in trusted or parent.st_mode & 0o022:
+            return None
+        flags = os.O_RDONLY | os.O_NONBLOCK
+    else:
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_QUARANTINE_BYTES:
+            return None
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks), st, selinux.label_of(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _restore_owner(path: str, meta: dict) -> tuple[int, int] | None:
-    """El dueño con el que vuelve: el respaldado. En un respaldo de antes de 0.1.0 (sin dueño), NUNCA el del fichero
-    que hay ahora (es el que dejó el atacante: un chown a su usuario le daría /etc/passwd): el del directorio cuando
-    es de un usuario (su ~/.bashrc); los de contraseñas, root con el grupo shadow si existe; lo demás, root (None)."""
+    """El dueño con el que vuelve: el respaldado. En un respaldo de antes de 0.1.0 (sin dueño), root: NUNCA el del
+    fichero que hay ahora (es el que dejó el atacante: un chown a su usuario le daría /etc/passwd) ni el del directorio
+    (esas versiones respaldaban siguiendo enlaces: un ~/.ssh/authorized_keys → /etc/shadow volvería a manos del
+    usuario). Los de contraseñas, root con el grupo shadow si existe. El sellado siguiente guarda el dueño de verdad."""
     if isinstance(meta.get("uid"), int) and isinstance(meta.get("gid"), int):
         return meta["uid"], meta["gid"]
-    try:
-        parent = os.lstat(os.path.dirname(path) or "/")
-        if stat.S_ISDIR(parent.st_mode) and parent.st_uid != 0:
-            return parent.st_uid, parent.st_gid
-    except OSError:
-        pass
     if path in _SHADOW_FILES:
         import grp
         try:

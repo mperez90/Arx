@@ -211,10 +211,23 @@ class VaultRestore(unittest.TestCase):
         self.assertIsNone(self.r._restore_owner("/etc/passwd", m))  # root
         with mock.patch.object(self.r.os, "lstat", side_effect=lambda p: os.stat_result(
                 (0o40755, 0, 0, 0, 1000 if p == "/home/u" else 0, 1000 if p == "/home/u" else 0, 0, 0, 0, 0))):
-            self.assertEqual(self.r._restore_owner("/home/u/.bashrc", m), (1000, 1000))  # su home, su dueño
+            self.assertIsNone(self.r._restore_owner("/home/u/.bashrc", m))  # root: esas versiones seguían enlaces
             import grp
             with mock.patch.object(grp, "getgrnam", lambda name: type("G", (), {"gr_gid": 42})()):
                 self.assertEqual(self.r._restore_owner("/etc/shadow", m), (0, 42))
+
+    def test_the_backup_never_follows_a_link_someone_else_planted(self):
+        """Revisión de seguridad de W9: ~/.ssh/authorized_keys → /etc/shadow metía el secreto en el vault."""
+        secret = os.path.join(self.tmp, "secret")
+        with open(secret, "w") as f:
+            f.write("root:$6$hash\n")
+        link = os.path.join(self.tmp, "authorized_keys")
+        os.symlink(secret, link)
+        with mock.patch.object(self.r.os, "geteuid", lambda: 4242):  # el enlace es de otro: no se sigue
+            self.assertIsNone(self.r._read_for_vault(link))
+            self.assertEqual(self.r.backup_critical({"keys": [link]}), 0)
+        data, st, _label = self.r._read_for_vault(secret)
+        self.assertEqual((data, st.st_uid), (b"root:$6$hash\n", os.getuid()))  # contenido y dueño, del mismo fd
 
     def test_without_a_saved_label_the_policy_default_is_used(self):
         with mock.patch.object(selinux, "enabled", lambda: True), \

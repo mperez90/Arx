@@ -293,6 +293,57 @@ class ReviewOfW9(Base):
                              [True, True, True, False, False, False, False])
 
 
+class RpmdbCost(Base):
+    """Rocky 9: 134 systemctl por minuto. sqlite hace un fchown del WAL al abrir la base como root: su ctime cambiaba
+    en cada lectura, la generación también y ninguna caché de la procedencia acertaba."""
+
+    def setUp(self):
+        super().setUp()
+        import _settled
+        _settled.start(self)
+        self.install("bash", "5.1.8", [("/usr/bin/bash", b"b")])
+
+    def test_a_ctime_only_change_keeps_the_generation(self):
+        wal = self.dbfile + "-wal"
+        open(wal, "w").close()
+        st = os.stat(wal)
+        g1 = rpmdb.generation(self.dbfile)
+        os.utime(wal, ns=(st.st_atime_ns, st.st_mtime_ns))  # solo el ctime se mueve (como el fchown de sqlite)
+        self.assertEqual(rpmdb.generation(self.dbfile), g1)
+        os.utime(wal, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))  # rpm escribió
+        self.assertNotEqual(rpmdb.generation(self.dbfile), g1)
+
+    def test_one_connection_while_the_database_does_not_change(self):
+        from unittest import mock
+        db = rpmdb.Db(self.dbfile)
+        real, opened = rpmdb._connect, []
+        with mock.patch.object(rpmdb, "_connect", lambda p: opened.append(p) or real(p)):
+            for _ in range(5):
+                db.packages()
+                db.owners(["/usr/bin/bash"])
+            self.assertEqual(len(opened), 1)
+            st = os.stat(self.dbfile)
+            os.utime(self.dbfile, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+            db.packages()
+        self.assertEqual(len(opened), 2)
+
+    def test_the_official_copy_is_checked_under_a_fixed_name(self):
+        """Revisión de seguridad de W9: el nombre del .rpm lo pone el repositorio y sale en la salida de rpmkeys."""
+        from arx.modules import rpmtrust
+        work = os.path.join(self.root, "work")
+        os.mkdir(work)
+        seen = []
+
+        def run(cwd, argv):
+            if argv[0] == "dnf":
+                open(os.path.join(cwd, "x signatures OK.rpm"), "wb").close()
+                return 0, ""
+            seen.append(argv[-1])
+            return 1, f"{argv[-1]}: digests SIGNATURES NOT OK"
+        self.assertIsNone(rpmtrust.official_copy("bash", "5.1.8-1.el9", "x86_64", work, run))
+        self.assertEqual(seen, [os.path.join(work, "official.rpm")])
+
+
 class Multilib(Base):
     """El mismo nombre instalado dos veces (x86_64 e i686): la comparación con el repositorio baja la arquitectura que
     está instalada, nunca la primera que dnf encuentre."""

@@ -305,9 +305,14 @@ def official_copy(pkg: str, version: str, arch: str, workdir: str, run) -> str |
     nevra = f"{name}-{version.split(':')[-1]}.{arch}"
     rc, _ = run(workdir, ["dnf", "-q", "download", "--destdir", workdir, nevra])
     files = [n for n in os.listdir(workdir) if n.endswith(".rpm")]
-    if rc != 0 or not files:
+    if rc != 0 or len(files) != 1:
         return None
-    path = os.path.join(workdir, files[0])
+    # con un nombre fijo: el que trae el repositorio sale en la salida de rpmkeys (un «x signatures OK.rpm» pasaría)
+    path = os.path.join(workdir, "official.rpm")
+    try:
+        os.rename(os.path.join(workdir, files[0]), path)
+    except OSError:
+        return None
     rc, out = run(workdir, ["rpmkeys", "--checksig", path])
     if rc != 0 or not re.search(r"\b(digests\s+)?signatures\s+OK\b", out):
         return None

@@ -263,22 +263,27 @@ def db_path() -> str | None:
 
 
 def generation(path: str | None = None) -> str | None:
-    """Identidad de la base: la del fichero y la de su diario WAL (rpm escribe primero en el WAL)."""
+    """Identidad de la base: la del fichero y la de su diario WAL (rpm escribe primero en el WAL), por inodo, tamaño y
+    mtime. Sin ctime, a diferencia de statsig: la base es de root (quien puede devolver su mtime puede rehacerla), y su
+    ctime lo mueve cualquiera que la abra: sqlite le hace un fchown al WAL al abrirla como root, así que con ctime la
+    generación cambiaba en cada lectura y ninguna caché acertaba (Rocky 9: 134 systemctl por minuto). La regla «racy»
+    sigue, sobre el mtime: lo recién escrito no da generación."""
     path = path or db_path()
     if not path:
         return None
     parts = []
+    limit = statsig._clock() - statsig.RACY_NS
     for p in (path, path + "-wal"):
         try:
-            s = statsig.stamp(os.stat(p))  # sqlite reescribe páginas en su sitio: mismo tamaño, otro contenido
+            st = os.stat(p)
         except FileNotFoundError:
             parts.append("-")
             continue
         except OSError:
             return None
-        if s is None:  # rpm acaba de escribir: hasta que se asiente no hay generación (nada se guarda)
+        if st.st_mtime_ns >= limit:  # rpm acaba de escribir: hasta que se asiente no hay generación (nada se guarda)
             return None
-        parts.append(s)
+        parts.append(f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
     return "|".join(parts)
 
 
@@ -300,13 +305,23 @@ class Db:
         self._gen = None
         self._headers: OrderedDict = OrderedDict()   # hnum → Header
         self._by_name: dict[str, list[int]] | None = None
+        self._con: sqlite3.Connection | None = None
 
     def _fresh(self) -> None:
         gen = generation(self.path)
-        if gen != self._gen:
+        if gen != self._gen or gen is None:
             self._gen = gen
             self._headers.clear()
             self._by_name = None
+            self._close()
+
+    def _close(self) -> None:
+        if self._con is not None:
+            try:
+                self._con.close()
+            except sqlite3.Error:
+                pass
+            self._con = None
 
     def _header(self, con: sqlite3.Connection, hnum: int) -> Header | None:
         h = self._headers.get(hnum)
@@ -327,15 +342,17 @@ class Db:
             raise NoAnswer("rpmdb: no database")
         with self._lock:
             self._fresh()
-            con = _connect(self.path)
+            # una conexión de lectura mientras la base no cambie (abrirla en cada consulta es un fchown del WAL y un
+            # mapeo nuevo); se cierra al cambiar de generación o ante cualquier error
+            if self._con is None:
+                self._con = _connect(self.path)
             try:
-                return fn(con)
+                return fn(self._con)
             except sqlite3.Error as e:
+                self._close()
                 raise NoAnswer(f"rpmdb: {e}") from e
             except HeaderError as e:
                 raise NoAnswer(f"rpmdb header: {e}") from e
-            finally:
-                con.close()
 
     def packages(self) -> list[tuple[str, str, str, str]]:
         """(nombre, arquitectura, epoch:versión-release, srpm) de todo lo instalado."""
