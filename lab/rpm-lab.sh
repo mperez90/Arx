@@ -11,7 +11,8 @@
 #   6. actualización a otra versión con dnf: gate y guardián paran y vuelven, sin incidentes;
 #   7. auditd: tras `service auditd restart` las reglas de Arx vuelven al momento (50-arx.rules), y con `-e 2` (reglas
 #      inmutables, perfiles STIG/CIS) entran en el arranque: se reinicia la VM con un 99-finalize de verdad;
-#   8. firewalld en marcha: su --reload no se lleva la tabla inet arx;
+#   8. firewalld en marcha: su --reload no se lleva la tabla inet arx; fapolicyd (la lista blanca de RHEL, que también
+#      retiene con fanotify) en marcha: arx y arx-gate arrancan, Arx funciona y lo de /usr/bin no espera;
 #   9. CPU en reposo de arx y arx-gate (ARX_RPM_CPU_S, 300 s);
 #  10. ninguna denegación de SELinux para Arx en todo el lab (y `arx doctor` lo dice);
 #  11. desinstalar: dnf remove → ni unidades, ni tabla nft, ni drop-ins, ni 50-arx.rules.
@@ -162,6 +163,13 @@ vb 'firewall-cmd --reload >/dev/null 2>&1; sleep 2'
 check "su --reload no se lleva la tabla inet arx" vb 'nft list tables | grep -q "inet arx"'
 check "ni sus conjuntos" vb 'nft list sets inet arx 2>/dev/null | grep -q "set block_ipv4"'
 vb 'systemctl disable --now firewalld >/dev/null 2>&1'
+vb 'dnf -y -q install fapolicyd >/dev/null 2>&1; systemctl enable --now fapolicyd >/dev/null 2>&1; sleep 3
+    systemctl restart arx-gate arx >/dev/null 2>&1; sleep 8'
+check "fapolicyd en marcha" v systemctl is-active -q fapolicyd
+check "con fapolicyd, arx y arx-gate arrancan" vb 'systemctl is-active -q arx && systemctl is-active -q arx-gate'
+check "con fapolicyd, la CLI de Arx (instalada por rpm: de confianza) funciona" vb 'arx status >/dev/null 2>&1'
+check "con los dos retenedores, 500 exec de /usr/bin/true en menos de 5 s" vb 's=$(date +%s.%N); for i in $(seq 500); do /usr/bin/true; done; e=$(date +%s.%N); python3 -c "import sys; sys.exit(0 if $e - $s < 5 else 1)"'
+vb 'systemctl disable --now fapolicyd >/dev/null 2>&1; dnf -y -q remove fapolicyd >/dev/null 2>&1; systemctl restart arx-gate arx >/dev/null 2>&1'
 
 step "9. CPU en reposo"
 CPU_S=${ARX_RPM_CPU_S:-300}
