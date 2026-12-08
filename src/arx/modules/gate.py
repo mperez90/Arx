@@ -69,9 +69,10 @@ _RESPONSE = struct.Struct("=iI")
 
 DECIDE_BUDGET_S = 0.1          # una decisión que tarda más, permite
 STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
-POLL_MS = 1000                 # los eventos despiertan al instante; esto solo marca el paso del vigía
+POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
-REMARK_EVERY_S = 15            # zonas nuevas (tmpfs montados, contenedores de imágenes inmutables)
+REMARK_EVERY_S = 15            # ¿cambió la configuración? (por su fecha, sin leerla si no cambió)
+REMARK_FILES_S = 120           # ficheros sensibles reescritos (otro inodo) y zonas nuevas: un repaso cada 2 min
 MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno
 AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S…
 AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
@@ -657,19 +658,45 @@ def _append_events(items: list[dict], path=None) -> None:
         pass
 
 
+def _proc_start() -> int | None:
+    try:
+        with open("/proc/self/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _save_status(g: Gate) -> None:
+    """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
+    no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s)."""
+    sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())))
+    if getattr(g, "_saved_sig", None) == sig:
+        return
+    g._saved_sig = sig
     st = config.read_json(_state_path(), {}) or {}
     st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
                          "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
     st.pop("unavailable", None)
     st["ran"] = True
-    st.update({"at": time.time(), "pid": os.getpid(), "mode": g.mode, "zones": sorted(
+    st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
         {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
         "failed": g.failed[:20], "counts": dict(g.counts)})
     config.write_json(_state_path(), st)
 
 
 RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)
+
+
+def _cfg_sig() -> tuple:
+    """La firma de lo que cambia el comportamiento del gate: la configuración y su estado (avalancha, modo visto)."""
+    out = []
+    for p in (config.config_path(), _state_path(), config.state_dir() / "guard_mode.json"):
+        try:
+            st = os.stat(p)
+            out.append((st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append(None)
+    return tuple(out)
 
 
 def run_service(cfg: dict | None = None) -> int:
@@ -709,7 +736,7 @@ def run_service(cfg: dict | None = None) -> int:
     def watchdog():
         """Fallo abierto nº 2: una respuesta que tarda más de STALL_S suelta el grupo; el kernel permite por nosotros."""
         from arx.modules import fanfd
-        while not g.stop.wait(0.5):
+        while not g.stop.wait(1.0):
             since = g.pending_since
             if since and time.monotonic() - since > STALL_S:
                 print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
@@ -719,7 +746,7 @@ def run_service(cfg: dict | None = None) -> int:
     def writer():
         last_status = 0.0
         while not g.stop.is_set():
-            g.written.wait(5)
+            g.written.wait(60)   # lo que se decide la despierta al instante; en reposo, una vez por minuto
             g.written.clear()
             items = []
             while g.queue:
@@ -733,13 +760,14 @@ def run_service(cfg: dict | None = None) -> int:
                 st = config.read_json(_state_path(), {}) or {}
                 st["avalanche"] = {"at": time.time(), "count": max(e.get("count", 0) for e in items)}
                 config.write_json(_state_path(), st)
-            if time.time() - last_status > 30:
-                _save_status(g)
+            if time.time() - last_status > 60:
+                _save_status(g)   # solo escribe si algo cambió
                 last_status = time.time()
 
     threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
     threading.Thread(target=writer, name="arx-gate-writer", daemon=True).start()
-    last_mark = last_ping = time.monotonic()
+    last_mark = last_ping = last_files = time.monotonic()
+    cfg_sig = _cfg_sig()
     try:
         while True:
             g.loop_once()
@@ -748,6 +776,13 @@ def run_service(cfg: dict | None = None) -> int:
                 _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
+                sig_now = _cfg_sig()
+                due = time.monotonic() - last_files > REMARK_FILES_S
+                if sig_now == cfg_sig and not due:
+                    continue           # nada cambió: ni se lee la configuración ni se repasa nada
+                cfg_sig = sig_now
+                if due:
+                    last_files = time.monotonic()
                 g.cfg = config.load_config() or g.cfg
                 g.policy = Policy(g.cfg)
                 new_mode = effective_mode(g.cfg)

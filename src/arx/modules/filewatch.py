@@ -264,15 +264,15 @@ def gate_active() -> bool:
     st = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
     files = st.get("files") or {}
     pid = st.get("pid")
-    if files.get("mode") not in ("full", "partial") or not isinstance(st.get("at"), (int, float)):
+    if files.get("mode") not in ("full", "partial") or not isinstance(pid, int):
         return False
-    if time.time() - st["at"] > GATE_FRESH_S or not isinstance(pid, int):
-        return False
+    # vivo y el mismo proceso (pid y arranque): el gate no reescribe su estado cada poco para demostrarlo
     try:
-        os.kill(pid, 0)
-    except OSError:
+        with open(f"/proc/{pid}/stat") as f:
+            start = int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
         return False
-    return True
+    return st.get("start") in (None, start)
 
 
 def refresh() -> str:
