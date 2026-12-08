@@ -174,6 +174,7 @@ DENIED_SYSCALLS = ("openat", "open", "openat2")  # no todas existen en cada arqu
 # hora (es caro): un binario SUID que vive menos que eso (soltarlo en /tmp, usarlo, borrarlo) no se veía. La regla solo
 # salta si el modo que se pone lleva esos bits (`a1&0xc00`): un chmod normal ni se registra.
 PRIVBIT_KEY = "arx_privbit"
+_AUDIT_ID = re.compile(r"\bmsg=audit\((\d+\.\d+:\d+)\)")
 PRIVBIT_SYSCALLS = (("chmod", "a1"), ("fchmod", "a1"), ("fchmodat", "a2"), ("fchmodat2", "a2"))
 DENIED_MAX_PATHS = 64
 
@@ -1011,6 +1012,9 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
             continue          # el gestor de paquetes, en su transacción
         names = [p for p in pkgtx.file_names(ev) if isinstance(p, str)] or ["?"]
         exe, who = sc.get("exe", "?"), f"pid {sc.get('pid', '?')}, uid {sc.get('uid', '?')}"
+        # el acto (su número de evento de auditd): otro chmod sobre la misma ruta es OTRA vez, aunque la huella sea la
+        # misma (medido con Atomic Red Team: el mismo /tmp/evilBinary replantado dentro de la hora no avisaba)
+        act = next((m.group(1) for line in ev if (m := _AUDIT_ID.search(line))), None)
         for path in names[:2]:
             gone = "" if os.path.lexists(path) else tr(" (already gone)")
             for bit, kind, sev, setname in ((0o4000, "suid_new", "crit", "suid"), (0o2000, "sgid_new", "high", "sgid")):
@@ -1025,7 +1029,7 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
                     "why": tr("whoever runs it does so with its owner's permissions, usually root") if kind == "suid_new"
                     else tr("whoever runs it gets its group's permissions (shadow, docker, disk…)"),
                     "target": {"path": path, "exe": exe, "pid": int(sc["pid"]) if str(sc.get("pid", "")).isdigit()
-                               else None, "uid": sc.get("uid")},
+                               else None, "uid": sc.get("uid"), **({"act": act} if act else {})},
                     "set": f"{setname}_binaries", "item": path,
                     "fp_key": f"suid_new|binario SUID nuevo: {path}" if kind == "suid_new" else f"sgid_new|{path}"})
     return out

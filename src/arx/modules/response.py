@@ -4145,9 +4145,15 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         st = config.read_json(_findings_path())  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
         entry = st.get(fp)
         back = isinstance(entry, dict) and bool(entry.get("gone_at"))  # se fue y vuelve: otra vez (reinfección)
-        outcome["new"] = entry is None or back
+        # W12: un SUID/SGID puesto OTRA vez (otro acto de auditd sobre la misma ruta) es otra vez, aunque el barrido de
+        # cada hora no haya llegado a ver que se fue entre medias
+        act = (finding.get("target") or {}).get("act") if finding.get("kind") in ("suid_new", "sgid_new") else None
+        again = bool(act) and isinstance(entry, dict) and not back and entry.get("act") != act
+        outcome["new"] = entry is None or back or again
         if back:
             outcome["reappeared"] = entry.pop("gone_at")
+        elif again:
+            outcome["reappeared"] = entry.get("last_seen")
         entry = entry or {"first_seen": _iso(now), "seen": 0, "kind": finding.get("kind"),
                           "detail": finding.get("detail"), "set": finding.get("set"),
                           "item": finding.get("item"), "vaccine": finding.get("vaccine"),
@@ -4155,6 +4161,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                           **({"human_cleared": True} if finding.get("kind") == "login_users" and _was_cleared(fp) else {})}
         entry["seen"] += 1
         entry["last_seen"] = _iso(now)
+        if act:
+            entry["act"] = act
         revised = bool(burst) and not outcome["new"]
         if revised:  # el mismo incidente con el estado más reciente (lo nuevo ya lo trae `entry`)
             entry["detail"] = finding.get("detail")

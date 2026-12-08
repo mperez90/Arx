@@ -60,6 +60,30 @@ class PrivBit(unittest.TestCase):
         with mock.patch.object(pkgtx, "judge", lambda e, checker=None: ("explained", {"package": "sudo"})):
             self.assertEqual(self.read([ev]), [])
 
+    def test_planted_again_is_new_again(self):
+        """Medido con Atomic Red Team: «Set a SetUID flag on file» y su variante replantan el mismo /tmp/evilBinary
+        (borrado entre medias); el segundo no avisaba porque el recorrido de cada hora no había visto que se fue. Cada
+        chmod es un acto con su número de auditd: otro acto sobre la misma ruta es otra vez; el recorrido, no."""
+        from arx.modules import response
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": state, "ARX_CONFIG_DIR": state}):
+            first = self.read([event(53, "7ffd0000a000", "9ed", "/tmp/evilBinary")])[0]
+            self.assertEqual(first["target"]["act"], "1765000000.1:7")
+            with mock.patch.object(response, "record", lambda e: None), \
+                    mock.patch.object(response, "_add_pending", lambda *a, **k: "p1"):
+                self.assertTrue(response.handle(first)["new"])
+                self.assertFalse(response.handle(first)["new"])                    # el mismo acto, visto otra vez
+                scan = {k: v for k, v in first.items()}
+                scan["target"] = {"path": "/tmp/evilBinary"}                       # el recorrido: sin acto
+                self.assertFalse(response.handle(scan)["new"])
+                again = [l.replace("1765000000.1:7", "1765000042.5:9") for l in event(53, "7ffd0000a000", "9ed",
+                                                                                       "/tmp/evilBinary")]
+                second = self.read([again])[0]
+                out = response.handle(second)
+                self.assertTrue(out["new"])
+                self.assertIn("reappeared", out)
+
     def test_failed_or_plain_modes_never_alert(self):
         self.assertEqual(self.read([event(53, "7ffd0000a000", "1ed", "/tmp/x")]), [])          # 0755
         self.assertEqual(self.read([event(53, "7ffd0000a000", "9ed", "/tmp/x", success="no")]), [])
