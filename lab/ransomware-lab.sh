@@ -95,8 +95,9 @@ vm "systemctl stop arxlab-locker 2>/dev/null; systemd-run -q --uid=arxlab --unit
     python3 /tmp/.arxlab-locker/locker.py $D"
 check "incidente crítico de ransomware" waitfor 60 vm "grep '\"finding_kind\": \"ransomware\"' /var/lib/arx/incidents.jsonl | grep -q '\"sev\": \"crit\"'"
 echo "    (detectado en $(( $(date +%s) - T0 )) s)"
-check "el cifrador está congelado" waitfor 20 vm "for p in \$(pgrep -f /tmp/.arxlab-locker/locker.py); do grep -q '^State:.*\\(stopped\\|T \\)' /proc/\$p/status || \
-    grep -q 1 /sys/fs/cgroup\$(cut -d: -f3 /proc/\$p/cgroup)/cgroup.freeze 2>/dev/null || exit 1; done; pgrep -f /tmp/.arxlab-locker/locker.py >/dev/null"
+# locker[.]py: el patrón no se encuentra a sí mismo (el shell de esta comprobación lleva el texto en su línea)
+check "el cifrador está congelado" waitfor 20 vm "for p in \$(pgrep -f 'arxlab-locker/locker[.]py'); do grep -q '^State:.*\\(stopped\\|T \\)' /proc/\$p/status || \
+    grep -q 1 /sys/fs/cgroup\$(cut -d: -f3 /proc/\$p/cgroup)/cgroup.freeze 2>/dev/null || exit 1; done; pgrep -f 'arxlab-locker/locker[.]py' >/dev/null"
 sleep 5
 left=$(vm "find $D -name '*.txt' | wc -l")
 locked=$(vm "find $D -name '*.lockd' | wc -l")
