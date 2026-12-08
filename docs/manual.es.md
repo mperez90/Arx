@@ -860,7 +860,10 @@ Gasto: los tokens se cuentan como los cobra cada proveedor. Pon precios en `ai.p
 blando diario en `ai.soft_budget_usd` o `ai.soft_budget_tokens`: por encima, lo bajo y lo medio no va al modelo; lo
 alto y crítico, siempre. Usa una clave solo para Arx con límite de gasto en tu proveedor. Opcional:
 `ai.models.triage` y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y
-`ai.anonymize` (las cuentas, el nombre del servidor y las IP internas salen como fichas).
+`ai.anonymize` (las cuentas, el nombre del servidor y las IP internas salen como fichas). Con `ai.deliberation: true`,
+lo alto y lo crítico pasa también por un segundo modelo (de otro proveedor si configuraste otro; `ai.models.second`
+elige su modelo), con el mismo expediente: si no coinciden en el veredicto o en la acción, solo sigue lo que se puede
+deshacer y lo demás se te pregunta.
 
 ## 8. Cuando llega una alerta
 

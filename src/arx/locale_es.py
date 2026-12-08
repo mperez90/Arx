@@ -4335,4 +4335,8 @@ ES = {
         'No hay ningún fichero de reglas llamado {n}.',
     '  ✓ {f}: {n} rule(s)':
         '  ✓ {f}: {n} regla(s)',
+    'the second model does not agree ({v}, {a}): only what can be undone goes ahead':
+        'el segundo modelo no está de acuerdo ({v}, {a}): solo sigue lo que se puede deshacer',
+    'the second model does not agree ({v}, {a}): asking you':
+        'el segundo modelo no está de acuerdo ({v}, {a}): preguntándote',
 }
