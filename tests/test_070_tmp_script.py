@@ -1,0 +1,159 @@
+"""W12: un servicio que ejecuta un script desde un sitio escribible (`sh /tmp/x.sh`).
+
+El gate niega a un servicio EJECUTAR un fichero de /tmp; leerlo con un intérprete es un exec de /bin/sh, el rodeo de
+siempre. Medido con Atomic Red Team (T1059.004 «New script file in the tmp directory»): no lo veía nadie."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from arx.modules import attack, execwatch, procring, profile, response  # noqa: E402
+
+NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+
+
+def ev(argv, exe=None, unit="system.slice/run-u42.service", **kw):
+    exe = exe or f"/usr/bin/{argv[0]}"
+    return {"pid": 999999, "start": 1, "exe": exe, "argv": argv, "unit": unit, "user": "root", "ppid": 1,
+            "parent_exe": "/usr/lib/systemd/systemd", **kw}
+
+
+class WritableScript(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(procring, "package_manager", lambda pid: False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_un_script_de_tmp(self):
+        self.assertEqual(execwatch.writable_script(ev(["bash", "/tmp/tmp.Xa1"])), "/tmp/tmp.Xa1")
+        self.assertEqual(execwatch.writable_script(ev(["sh", "-e", "/dev/shm/.x"], exe="/usr/bin/dash")), "/dev/shm/.x")
+        self.assertEqual(execwatch.writable_script(ev(["python3", "-u", "/var/tmp/a.py"], exe="/usr/bin/python3.12")),
+                         "/var/tmp/a.py")
+        self.assertEqual(execwatch.writable_script(ev(["perl", "/tmp/../tmp/p.pl"], exe="/usr/bin/perl5.36")),
+                         "/tmp/p.pl")
+
+    def test_el_codigo_en_linea_no_es_un_script(self):
+        for argv, exe in ((["bash", "-c", "/tmp/x"], None), (["bash", "-ec", "true"], None),
+                          (["sh", "-xc", "true"], "/usr/bin/dash"), (["python3", "-m", "http.server"], None),
+                          (["python3", "-c", "print(1)"], None), (["perl", "-pe", "s/a/b/", "/tmp/f"], None),
+                          (["php", "-r", "echo 1;"], "/usr/bin/php8.3"), (["node", "--eval", "1"], None),
+                          (["ruby", "-e", "p 1"], None)):
+            self.assertIsNone(execwatch.writable_script(ev(argv, exe=exe)), argv)
+
+    def test_fuera_de_un_sitio_escribible_o_sin_interprete(self):
+        self.assertIsNone(execwatch.writable_script(ev(["bash", "/usr/local/bin/backup.sh"])))
+        self.assertIsNone(execwatch.writable_script(ev(["cat", "/tmp/x"])))
+        self.assertIsNone(execwatch.writable_script(ev(["bash"])))
+        self.assertIsNone(execwatch.writable_script(ev(["bash", "--login"])))
+
+    def test_un_directorio_no_es_un_script(self):
+        d = tempfile.mkdtemp(dir="/tmp" if os.path.isdir("/tmp") else None)
+        if not d.startswith("/tmp/"):
+            self.skipTest("sin /tmp")
+        self.assertIsNone(execwatch.writable_script(ev(["perl", d])))
+
+    def test_los_scriptlets_de_un_gestor_de_paquetes_no(self):
+        with mock.patch.object(procring, "package_manager", lambda pid: pid == 4242):
+            self.assertIsNone(execwatch.writable_script(ev(["sh", "/var/tmp/rpm-tmp.Ab12", "1"], exe="/usr/bin/bash",
+                                                            ppid=4242)))
+            self.assertEqual(execwatch.writable_script(ev(["sh", "/var/tmp/rpm-tmp.Ab12", "1"], exe="/usr/bin/bash",
+                                                          ppid=7)), "/var/tmp/rpm-tmp.Ab12")
+
+
+class Learned(unittest.TestCase):
+    def subject(self, status="watching", until=NOW - timedelta(days=1), unit="chef-client.service"):
+        return {"unit": unit, "status": status, "exec_until": until.isoformat(), "execs": []}
+
+    def test_sin_perfil_o_de_un_solo_uso_no_sabe_nada(self):
+        e = ev(["bash", "/tmp/x"])
+        self.assertFalse(profile._writable_script_known(None, e, NOW, {}))
+        self.assertFalse(profile._writable_script_known(self.subject(unit="run-u42.service"), e, NOW, {}))
+
+    def test_se_aprende_por_interprete_mientras_se_observa(self):
+        s = self.subject(status="observing")
+        e = ev(["bash", "/tmp/chef-script123"], unit="system.slice/chef-client.service")
+        self.assertTrue(profile._writable_script_known(s, e, NOW, {}))
+        self.assertEqual(s["writable_scripts"], ["bash"])
+        s["status"] = "watching"
+        self.assertTrue(profile._writable_script_known(s, e, NOW, {}))       # lo aprendido sigue siendo normal
+        py = ev(["python3", "/tmp/x.py"], exe="/usr/bin/python3", unit="system.slice/chef-client.service")
+        self.assertFalse(profile._writable_script_known(s, py, NOW, {}))     # otro intérprete, no
+
+    def test_mantenimiento_no_se_mira_y_cron_solo_avisa(self):
+        self.assertTrue(profile._writable_script_known(
+            None, ev(["sh", "/tmp/x"], unit="system.slice/apt-daily-upgrade.service"), NOW, {}))
+        e = ev(["sh", "/tmp/x"], unit="system.slice/cron.service")
+        self.assertFalse(profile._writable_script_known(self.subject(unit="cron.service"), e, NOW, {}))
+        self.assertTrue(e.get("script_alert_only"))
+        f = profile._exec_finding({**e, "script": "/tmp/x"}, "tmp_script")
+        self.assertEqual(f["sev"], "med")
+        self.assertTrue(f["target"]["alert_only"])
+
+
+class Finding(unittest.TestCase):
+    def test_alto_con_el_script_y_su_tecnica(self):
+        e = ev(["bash", "/tmp/tmp.Xa1"], script="/tmp/tmp.Xa1")
+        f = profile._exec_finding(e, "tmp_script")
+        self.assertEqual((f["kind"], f["sev"]), ("unexpected_exec", "high"))
+        self.assertEqual(f["target"]["script"], "/tmp/tmp.Xa1")
+        self.assertTrue(f["harm"])                                   # con daño: se congela, no solo se aísla
+        self.assertIn("/tmp/tmp.Xa1", f["detail"])
+        self.assertEqual(attack.technique_ids("unexpected_exec", f["target"]), ["T1059.004"])
+        self.assertEqual(attack.technique_ids("unexpected_exec", {"script": "/tmp/a.py", "exe": "/usr/bin/python3"}),
+                         ["T1059.006"])
+        self.assertEqual(attack.technique_ids("unexpected_exec", {"exe": "/usr/bin/bash"}), [])  # sin script: nada
+
+
+class Evidence(unittest.TestCase):
+    def test_copia_solo_de_un_fichero_normal_sin_seguir_enlaces(self):
+        d = tempfile.mkdtemp()
+        script, link = os.path.join(d, "x.sh"), os.path.join(d, "l.sh")
+        Path(script).write_text("id\n")
+        os.symlink("/etc/hostname", link)
+        kept = []
+        with mock.patch.object(response, "quarantine_file", lambda p, **k: kept.append((p, k)) or "/v/q-1-x.sh"):
+            self.assertIn("q-1-x.sh", response._keep_script(script))
+            self.assertIn("no es un fichero normal", response._keep_script(link))
+            self.assertIn("ya no está", response._keep_script(os.path.join(d, "nada.sh")))
+        self.assertEqual(kept, [(script, {"remove": False})])        # se copia, no se mueve
+
+
+class Hot(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(procring, "package_manager", lambda pid: False)
+        p.start()
+        self.addCleanup(p.stop)
+        profile._HOT.clear()
+        self.addCleanup(profile._HOT.clear)
+
+    def test_una_unidad_sin_perfil_se_congela_ya(self):
+        e = ev(["bash", "/tmp/tmp.Xa1"])
+        with mock.patch.object(profile, "_hot_subject_now", lambda unit: None):
+            self.assertEqual(profile.hot_verdict(e), "tmp_script")
+        self.assertEqual(e["script"], "/tmp/tmp.Xa1")
+
+    def test_mientras_aprende_no_y_lo_aprendido_tampoco(self):
+        e = ev(["bash", "/tmp/chef1"], unit="system.slice/chef-client.service")
+        with mock.patch.object(profile, "_hot_subject_now", lambda unit: {"status": "observing"}):
+            self.assertIsNone(profile.hot_verdict(e))
+        profile._HOT["system.slice/chef-client.service"] = {"unit": "chef-client.service",
+                                                             "writable_scripts": ["bash"], "execs": []}
+        with mock.patch.object(profile, "_hot_subject_now", lambda unit: None):
+            self.assertIsNone(profile.hot_verdict(e))
+
+    def test_cron_y_mantenimiento_nunca_se_congelan(self):
+        for unit in ("system.slice/cron.service", "system.slice/unattended-upgrades.service"):
+            with mock.patch.object(profile, "_hot_subject_now", lambda u: None):
+                self.assertIsNone(profile.hot_verdict(ev(["sh", "/tmp/x"], unit=unit)), unit)
+
+
+if __name__ == "__main__":
+    unittest.main()

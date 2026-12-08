@@ -727,6 +727,68 @@ def webshell(ev: dict) -> bool:
                 and not (parent.startswith("php-fpm") and child.startswith("php")))
 
 
+# ── un intérprete que lee su script de un sitio escribible (W12, 0.1.0) ──────────────────────────────────────────
+# El gate niega EJECUTAR un fichero de /tmp a un servicio; `sh /tmp/x.sh` es un exec de /bin/sh, que lee el script: el
+# rodeo de siempre (y el de Atomic Red Team, T1059.004 «New script file in the tmp directory»). Lo que se mira: un
+# intérprete con un script de primer argumento (tras sus opciones) que está en un sitio donde cualquiera puede escribir.
+# Nunca el código en línea (`-c`, `-e`, `-m`…: es otra cosa), ni un hijo de un gestor de paquetes de verdad (los
+# scriptlets de rpm son `/bin/sh /var/tmp/rpm-tmp.XXXX`).
+_SCRIPT_INTERPRETER_RE = re.compile(r"^(?:sh|dash|bash|zsh|ksh|mksh|ash|python[0-9.]*|perl[0-9.]*|php[0-9.]*|"
+                                    r"ruby[0-9.]*|node|nodejs|lua[0-9.]*|tclsh[0-9.]*)$")
+_INLINE = (("sh", "dash", "bash", "zsh", "ksh", "mksh", "ash"), "c"), (("python",), "cm"), (("perl",), "eE"),     (("php",), "r"), (("ruby",), "e"), (("node", "nodejs"), "ep"), (("lua",), "e")
+_INLINE_LONG = frozenset({"--command", "--eval", "--print"})
+WRITABLE_ZONES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/", "/run/user/")
+
+
+def _in_writable_zone(path: str) -> bool:
+    return path.startswith(WRITABLE_ZONES)
+
+
+def _inline_letters(interp: str) -> str:
+    for names, letters in _INLINE:
+        if any(interp == n or (n in ("python", "perl", "php", "ruby", "lua") and interp.startswith(n)) for n in names):
+            return letters
+    return ""
+
+
+def writable_script(ev: dict) -> str | None:
+    """La ruta del script que este intérprete lee de un sitio escribible, o None."""
+    interp = os.path.basename(str(ev.get("exe") or ""))
+    if not _SCRIPT_INTERPRETER_RE.match(interp):
+        return None
+    inline = _inline_letters(interp)
+    script = None
+    for arg in [a for a in (ev.get("argv") or []) if isinstance(a, str)][1:]:
+        if arg in _INLINE_LONG or (arg.startswith("-") and not arg.startswith("--") and any(c in inline for c in arg[1:])):
+            return None   # código en línea (`sh -c`, `bash -ec`, `python3 -m`, `perl -pe`, `php -r`…): no hay script
+        if arg.startswith("-"):
+            continue
+        script = arg
+        break
+    if not script:
+        return None
+    if not script.startswith("/"):
+        try:
+            script = os.path.join(os.readlink(f"/proc/{ev['pid']}/cwd"), script)
+        except (OSError, KeyError, TypeError):
+            return None
+    path = os.path.normpath(script)
+    if not _in_writable_zone(path):
+        try:   # un enlace en /usr/local/bin que lleva a /tmp cuenta como /tmp (visto desde la raíz del proceso)
+            real = os.path.realpath(f"/proc/{ev['pid']}/root{path}")
+            real = real.split(f"/proc/{ev['pid']}/root", 1)[-1] or real
+        except (OSError, KeyError, TypeError):
+            return None
+        if not _in_writable_zone(real):
+            return None
+    if os.path.isdir(path):   # el argumento de una opción (`perl -I /tmp/lib …`), no un script
+        return None
+    ppid = ev.get("ppid")
+    if ppid and procring.package_manager(ppid):
+        return None
+    return path
+
+
 # ── el hilo y la cola ────────────────────────────────────────────────────────
 def descendants(pid: int) -> list[int]:
     """Los procesos que cuelgan de `pid` (hijos, nietos…), leídos de /proc."""

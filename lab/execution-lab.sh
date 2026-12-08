@@ -6,7 +6,9 @@
 #   3. un servicio que se engancha con ptrace a otro proceso (auditd): alto, suspendido el que se engancha;
 #   4. un minero por su nombre (xmrig) y otro por su línea de órdenes (stratum+tcp, --donate-level): críticos,
 #      suspendidos; un proceso con CPU alta y sin nada de minero NO se suspende;
-#   5. todo se deshace con `arx undo`.
+#   5. un servicio que ejecuta un script desde /var/tmp con bash (el rodeo del gate): alto, congelado, con copia del
+#      script; el mismo script lanzado desde una sesión (un administrador) no avisa;
+#   6. todo se deshace con `arx undo`.
 #
 #   bash lab/execution-lab.sh        ARX_LIMA_VM=arx-deb13 bash lab/execution-lab.sh     ARX_LIMA_VM=arx-rocky9 …
 set -uo pipefail
@@ -25,12 +27,12 @@ for u in response.undoable():
     if re.search(r'$1', ' '.join(str(u.get(k) or '') for k in ('id', 'detail', 'ip', 'user', 'kind'))):
         print(response.undo(u['id']))"
 }
-UNITS="arxlab-memfd arxlab-deleted arxlab-tracer arxlab-tracee arxlab-xmrig arxlab-pool arxlab-busy"
+UNITS="arxlab-memfd arxlab-deleted arxlab-tracer arxlab-tracee arxlab-xmrig arxlab-pool arxlab-busy arxlab-tmpscript"
 
 cleanup() {
     vm "for u in $UNITS; do systemctl kill -s CONT \$u 2>/dev/null; systemctl stop \$u 2>/dev/null; done
         python3 -c \"$(undo_py "arxlab")\" >/dev/null 2>&1
-        rm -rf /var/lib/arxlab-exec /usr/local/bin/xmrig; true" >/dev/null 2>&1
+        rm -rf /var/lib/arxlab-exec /usr/local/bin/xmrig /var/tmp/arxlab-loop.sh; pkill -f arxlab-loop.sh; true" >/dev/null 2>&1
 }
 trap cleanup EXIT
 
@@ -49,6 +51,19 @@ not_stopped() { ! stopped "$1"; }
 tracer_only() { stopped arxlab-tracer && ! stopped arxlab-tracee; }
 pool_only() { stopped arxlab-pool && ! stopped arxlab-busy; }
 qcount() { vm "ls /var/lib/arx/vault 2>/dev/null | grep -c ^q-"; }
+has_technique() {   # has_technique N PATRÓN TÉCNICA → ¿algún incidente nuevo que case lleva esa técnica en arx.event/1?
+    vm "python3 - <<'PY'
+import json, sys
+sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.export import schema
+for i, l in enumerate(open('/var/lib/arx/incidents.jsonl', errors='replace')):
+    if i >= $1 and '$2' in l:
+        ev = schema.event_of(json.loads(l)) or {}
+        if '$3' in [m.get('id') for m in ev.get('mitre') or []]:
+            sys.exit(0)
+sys.exit(1)
+PY"
+}
 latency() {   # latency T0 KIND PATRÓN → segundos desde T0 hasta el incidente
     vm "python3 - <<'PY'
 import json, datetime
@@ -156,11 +171,28 @@ sleep 100   # tres barridos con CPU alta
 check "CPU alta sin nada de minero: no se suspende" not_stopped arxlab-busy
 vm "systemctl stop arxlab-busy 2>/dev/null"
 
-step "6. arx undo lo devuelve todo"
+step "6. un servicio que ejecuta un script desde /var/tmp (bash lo lee: el rodeo del gate)"
+N=$(vm "wc -l < /var/lib/arx/incidents.jsonl"); Q0=$(qcount)
+vm "printf 'while :; do sleep 5; done\\n' > /var/tmp/arxlab-loop.sh; chmod 644 /var/tmp/arxlab-loop.sh"
+T0=$(vm "date +%s.%N")
+vm "systemd-run -q --unit=arxlab-tmpscript --collect bash /var/tmp/arxlab-loop.sh"
+check "incidente alto: un script de un sitio escribible" waitfor 30 incident "$N" unexpected_exec high "arxlab-loop.sh"
+echo "    a los $(latency "$T0" unexpected_exec 'arxlab-loop.sh') s"
+check "congelado al instante (en caliente, no al barrido)" waitfor 10 stopped arxlab-tmpscript
+check "con una copia del script como evidencia" test "$(qcount)" -gt "$Q0"
+check "técnica T1059.004" has_technique "$N" arxlab-loop.sh T1059.004
+N=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
+vm "timeout 3 bash /var/tmp/arxlab-loop.sh; true"   # desde la sesión: un administrador, no un servicio
+sleep 8
+check "desde una sesión no avisa" vm "! tail -n +$((N + 1)) /var/lib/arx/incidents.jsonl | grep -q arxlab-loop.sh"
+
+step "7. arx undo lo devuelve todo"
 vm "python3 -c \"$(undo_py "arxlab|xmrig|memfd")\" >/dev/null 2>&1"
 check "el minero vuelve a correr" waitfor 30 not_stopped arxlab-xmrig
 check "el programa de memoria vuelve a correr" waitfor 30 not_stopped arxlab-memfd
 check "el que se enganchó vuelve a correr" waitfor 30 not_stopped arxlab-tracer
+vm "python3 -c \"$(undo_py "arxlab-loop")\" >/dev/null 2>&1"
+check "el script vuelve a correr" waitfor 30 not_stopped arxlab-tmpscript
 
 echo
 echo "execution-lab ($VM): $PASS ok, $FAIL fallos"

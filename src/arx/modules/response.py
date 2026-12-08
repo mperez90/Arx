@@ -223,6 +223,19 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
     return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=1, m=DEFAULT_TTL_MIN), revert
 
 
+def _keep_script(path: str) -> str:
+    """Copia de evidencia (sin moverlo: lo ve quien investiga) del script que leyó un intérprete. Solo un fichero
+    regular, sin seguir enlaces: la ruta la eligió el atacante."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return tr("the script is already gone: no copy")
+    if not stat.S_ISREG(st.st_mode):
+        return tr("not a regular file: no copy")
+    q = quarantine_file(path, remove=False)
+    return tr("copy of the script kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+
+
 def _proc_state(pid: int) -> str:
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
@@ -3910,7 +3923,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
     if kind == "sensor_loss":
         return _throttle(str(target.get("cgroup") or ""), finding)
     if kind == "unexpected_exec":
-        return _contain_process(target, finding)
+        status, revert = _contain_process(target, finding)
+        if target.get("script"):   # W12: el script de /tmp es la prueba; el intérprete, de todos
+            status += " · " + _keep_script(str(target["script"]))
+        return status, revert
     if kind == "ransomware":   # W6: congelado y sin red; el vigía ya lo congeló si podía (target.stopped)
         return _contain_process(target, {**finding, "harm": True})
     if kind == "exfiltration":   # W4: su salida, limitada en el kernel durante una hora

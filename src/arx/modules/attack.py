@@ -35,6 +35,7 @@ NAMES = {
     "T1055.008": "Process Injection: Ptrace System Calls",
     "T1059": "Command and Scripting Interpreter",
     "T1059.004": "Command and Scripting Interpreter: Unix Shell",
+    "T1059.006": "Command and Scripting Interpreter: Python",
     "T1071": "Application Layer Protocol",
     "T1078": "Valid Accounts",
     "T1098": "Account Manipulation",
@@ -178,6 +179,14 @@ def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
                 if isinstance(p, str) and rx.search(p):
                     out += [t for t in techs if t not in out]
         return out
+    if kind == "unexpected_exec":   # W12: un servicio que ejecuta un script de un sitio escribible lo demuestra
+        script = (target or {}).get("script") if isinstance(target, dict) else None
+        if not script:
+            return []
+        interp = str((target or {}).get("exe") or "").rsplit("/", 1)[-1]
+        if re.match(r"^(?:sh|dash|bash|zsh|ksh|mksh|ash)$", interp):
+            return ["T1059.004"]
+        return ["T1059.006"] if interp.startswith("python") else ["T1059"]
     if kind == "integrity":
         group = (target or {}).get("file") if isinstance(target, dict) else None
         return list(BY_GROUP.get(group or "", ()))

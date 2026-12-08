@@ -104,6 +104,9 @@ _SERVICE_PATH_RE = re.compile(r"^(?:[A-Za-z0-9@_.:\\-]+/)*system\.slice/[A-Za-z0
 # Lanzan lo que se les pida por diseño (tareas programadas) o tienen su propia regla (sshd)
 _EXEC_FREE = re.compile(r"^(?:cron|crond|anacron|atd|ssh|sshd|getty@[\w-]*|serial-getty@[\w-]*)\.service$")
 _PATH_RE = re.compile(r"^system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
+# Unidades de un solo uso de `systemd-run` (run-u123, run-r9f…): nada que aprender de ellas, nunca son «lo normal»
+_TRANSIENT_RE = re.compile(r"^run-[ur][0-9a-f]+\.service$")
+MAX_WRITABLE_SCRIPTS = 16
 _ELEMENT_RE = re.compile(r'(?:"([^"]+)"|(\d+)) \. (tcp|udp) \. ([0-9a-fA-F.:/]+) \. (\d+)')
 _PORT_ELEMENT_RE = re.compile(r'(?:"([^"]+)"|(\d+)) \. (tcp|udp) \. (\d+)')
 _rng = random.SystemRandom()
@@ -1563,12 +1566,34 @@ def _hot_subject_now(path: str) -> dict | None:
     return _HOT_DISK["subjects"].get(path)
 
 
+def _hot_writable_script(ev: dict) -> bool:
+    """¿Se congela ya este script de un sitio escribible? Solo si el barrido también lo avisaría: no en los servicios
+    que lanzan lo que se les pida (cron, atd) ni en los de mantenimiento, no mientras el servicio aprende y no si lo
+    aprendió. Una unidad sin perfil (nueva, o de un solo uso de systemd-run) no tiene nada aprendido."""
+    unit = ev.get("unit") or ""
+    name = unit.rsplit("/", 1)[-1]
+    if _EXEC_FREE.match(name) or _OBSERVE_ONLY.match(name):
+        return False
+    interp = os.path.basename(str(ev.get("exe") or ""))
+    s = _HOT.get(unit)
+    if s is not None:
+        current = _hot_subject_now(unit) or s
+        return interp not in (s.get("writable_scripts") or []) and \
+            interp not in (current.get("writable_scripts") or [])
+    current = _hot_subject_now(unit)
+    return current is None or bool(_TRANSIENT_RE.match(name))   # con perfil y fuera de _HOT: aprende (o abierto)
+
+
 def hot_verdict(ev: dict) -> str | None:
     """Veredicto en caliente para execwatch: una shell o un descargador lanzado por un servicio de red ya
     vigilado se congela al instante — una reverse shell no espera al próximo barrido (B44, prueba real F2).
-    Solo lo que el barrido también cazaría; lo ya conocido por el perfil o recién aceptado, nunca."""
+    Solo lo que el barrido también cazaría; lo ya conocido por el perfil o recién aceptado, nunca.
+    W12: también un intérprete que lee su script de un sitio escribible (`sh /tmp/x.sh`)."""
     from arx.modules import execwatch
     unit = ev.get("unit") or ""
+    if (script := execwatch.writable_script(ev)) and _hot_writable_script(ev):
+        ev["script"] = script
+        return "tmp_script"
     s = _HOT.get(unit)
     if not s or not execwatch.webshell(ev):
         return None
@@ -1604,6 +1629,12 @@ def _exec_finding(ev: dict, why: str) -> dict:
     elif why == "webshell":
         sev, harm = "high", [tr("a web or database service started a shell or a downloader")]
         detail = tr("{unit} started {exe} as {user}", unit=unit, exe=exe, user=ev.get("parent_user") or "?")
+    elif why == "tmp_script":
+        sev, harm = "high", [tr("a service ran a script from a place anyone can write")]
+        detail = tr("{unit} ran {script} with {exe}, from a place anyone can write", unit=unit,
+                    script=ev.get("script") or "?", exe=exe)
+        if ev.get("script_alert_only"):
+            sev, harm = "med", []
     else:
         sev, harm = "high", provenance.harm_signals(exe, [ev["pid"]], {})
         detail = tr("{unit} started {exe}, which it never ran while Arx observed it", unit=unit, exe=exe)
@@ -1618,6 +1649,10 @@ def _exec_finding(ev: dict, why: str) -> dict:
                        **({"alert_only": True, "alert_reason": tr("it comes from a verified package and is not a "
                                                                   "shell, interpreter or downloader: alert only")}
                           if why == "verified" else {}),
+                       **({"script": ev["script"]} if ev.get("script") else {}),
+                       **({"alert_only": True, "alert_reason": tr("this service runs whatever it is given (cron, "
+                                                                  "at): alert only")}
+                          if ev.get("script_alert_only") else {}),
                        **({"alert_only": True, "alert_reason": tr("it runs as the keys command's user: alert only, "
                                                                   "nothing frozen, no login is blocked")}
                           if ev.get("akc_unknown") else {}),
@@ -1643,6 +1678,29 @@ def _sha256_file(path: str) -> str:
             return hashlib.sha256(f.read(64 * 1024 * 1024)).hexdigest()
     except OSError:
         return "?"
+
+
+def _writable_script_known(s: dict | None, ev: dict, now: datetime, cfg: dict) -> bool:
+    """¿Es normal para este servicio leer scripts de un sitio escribible con este intérprete? Se aprende mientras el
+    servicio se observa (un agente de configuración que escribe sus scripts en /tmp: Chef, Salt), por intérprete. Lo de
+    mantenimiento no se mira; en cron y atd solo se avisa. Una unidad sin perfil o de un solo uso no sabe nada."""
+    name = ev["unit"].rsplit("/", 1)[-1]
+    if _OBSERVE_ONLY.match(name):
+        return True
+    if _EXEC_FREE.match(name):
+        ev["script_alert_only"] = True
+    if s is None or _TRANSIENT_RE.match(name):
+        return False
+    interp = os.path.basename(ev["exe"])
+    learned = s.setdefault("writable_scripts", [])
+    if interp in learned:
+        return True
+    phase = _exec_phase(s, now, cfg)
+    if phase == "learn":
+        if len(learned) < MAX_WRITABLE_SCRIPTS:
+            learned.append(interp)
+        return True
+    return phase == "open"
 
 
 def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = None) -> list[dict]:
@@ -1671,6 +1729,10 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
         elif execwatch.webshell(ev):
             # lo aceptado por una persona no vuelve a sonar: la vía caliente ya lo honraba (B56, F3)
             why = None if s and _exec_known(s, ev, set(s.get("execs") or [])) else "webshell"
+        elif (script := ev.get("script") or execwatch.writable_script(ev)) and \
+                not _writable_script_known(s, ev, now, cfg):
+            ev["script"] = script
+            why = "tmp_script"
         else:
             why = None
         if not why and s and not (_EXEC_FREE.match(s["unit"]) or _OBSERVE_ONLY.match(s["unit"])):
