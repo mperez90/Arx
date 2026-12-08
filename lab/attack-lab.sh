@@ -15,7 +15,7 @@ mkdir -p "$OUT"
 on() { limactl shell "$VM" sudo env ARX_LANG=en bash -c "$1"; }
 
 cleanup() {
-    on "$VM" "rm -f /etc/arxlab-attack /tmp/atomics.py
+    on "rm -f /etc/arxlab-attack /tmp/atomics.py
         python3 - <<'PY'
 import json, sys
 sys.path.insert(0, '/usr/lib/arx/arx.pyz')
@@ -33,25 +33,25 @@ PY
 trap cleanup EXIT
 
 echo "▸ $VM: paquete de este árbol, auditd y PyYAML"
-on "$VM" "rm -rf /tmp/arxsrc; mkdir -p /tmp/arxsrc"
+on "rm -rf /tmp/arxsrc; mkdir -p /tmp/arxsrc"
 git archive HEAD src packaging | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
-if on "$VM" "command -v dpkg >/dev/null"; then
-    on "$VM" "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq auditd python3-yaml >/dev/null 2>&1
+if on "command -v dpkg >/dev/null"; then
+    on "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq auditd python3-yaml >/dev/null 2>&1
         cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive dpkg -i dist/arx_all.deb >/dev/null 2>&1"
 else
-    on "$VM" "dnf -y -q install audit python3-pyyaml rpm-build >/dev/null 2>&1; cd /tmp/arxsrc && packaging/build-rpm.sh >/dev/null 2>&1 \
+    on "dnf -y -q install audit python3-pyyaml rpm-build >/dev/null 2>&1; cd /tmp/arxsrc && packaging/build-rpm.sh >/dev/null 2>&1 \
         && rpm -Uvh --force dist/arx.noarch.rpm >/dev/null 2>&1"
 fi
-on "$VM" "systemctl is-active -q arx" || { echo "arx no está activo en $VM"; exit 1; }
-MODE=$(on "$VM" "systemctl cat arx | grep -q 'guard --enforce' && echo enforce || echo observe")
+on "systemctl is-active -q arx" || { echo "arx no está activo en $VM"; exit 1; }
+MODE=$(on "systemctl cat arx | grep -q 'guard --enforce' && echo enforce || echo observe")
 echo "  modo: $MODE · Atomic Red Team $COMMIT"
-on "$VM" "touch /etc/arxlab-attack; python3 -c \"
+on "touch /etc/arxlab-attack; python3 -c \"
 import json, sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); from arx.modules import response
 json.dump([u['id'] for u in response.undoable()], open('/var/tmp/arxlab-attack-undo.json', 'w'))\""
 limactl shell "$VM" sudo tee /tmp/atomics.py < lab/attack/atomics.py >/dev/null
 
 echo "▸ las pruebas (cada una: requisitos, comando, hasta ${WAIT} s de espera, limpieza)"
-on "$VM" "python3 /tmp/atomics.py --commit $COMMIT --techniques $TECHS --wait $WAIT --out /tmp/atomics.json"
+on "python3 /tmp/atomics.py --commit $COMMIT --techniques $TECHS --wait $WAIT --out /tmp/atomics.json"
 limactl shell "$VM" sudo cat /tmp/atomics.json > "$OUT/$VM.json"
 python3 - "$OUT/$VM.json" "$VM" "$MODE" <<'PY'
 import json, sys
