@@ -53,6 +53,21 @@ class Modules(unittest.TestCase):
                                             sys_root=self.sys)
         self.assertEqual([(f["kind"], f["target"]["module"]) for f in out], [("kernel_module_hidden", "reptile")])
 
+    def test_one_that_finished_loading_in_between_is_not_hidden(self):
+        reads = []
+        real = sensors.kernel_modules
+
+        def kernel_modules(proc_root="/proc"):
+            reads.append(1)
+            got = real(proc_root)
+            if len(reads) > 1:
+                got["reptile"] = ""  # en la segunda lectura ya está en la lista
+            return got
+        with mock.patch.object(sensors, "kernel_modules", kernel_modules):
+            out = sensors.detect_kernel_modules(known={"nf_tables", "overlay", "diamorphine", "reptile"},
+                                                proc_root=self.proc, sys_root=self.sys)
+        self.assertEqual(out, [])
+
     def test_never_contained_from_user_space(self):
         for kind in ("kernel_module_new", "kernel_module_hidden"):
             self.assertEqual(response.classify({"kind": kind, "sev": "crit"})["tier"], 0)

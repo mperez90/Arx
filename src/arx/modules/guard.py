@@ -819,6 +819,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
     snap = baseline.snapshot()
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
+    sensors.set_known_agents((base.get("sets") or {}).get("remote_agents") or ())
     findings = (
         baseline.compare(base, snap)
         + _quietly(lambda: _closed_listeners(portwatch.take(),
@@ -832,7 +833,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += uid0 or []
     findings += _quietly(lambda: _fileless(sets), [])  # W3: memfd y ejecutables borrados
     findings += _quietly(lambda: _kernel_modules(sets), [])  # W6: módulos nuevos, fuera de árbol o escondidos
-    findings += _quietly(lambda: sensors.detect_miners(), [])    # W3: criptomineros
+    findings += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or ()), [])  # W3: criptomineros
     findings += _quietly(lambda: _container_drift(sets), [])     # W2: ejecutar en un contenedor lo que no traía su imagen
     findings += _quietly(lambda: _container_exec(base, snap), [])  # W2: lo que sí traía, aprendido por imagen
     findings += _quietly(lambda: webroots.scan(), [])            # W3: scripts nuevos del servidor web en su raíz

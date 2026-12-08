@@ -55,6 +55,15 @@ class Web(_Logs):
                          [("auth_bruteforce", IP, "http")])
         self.assertIn("HTTP", out[0]["detail"])
 
+    def test_challenges_without_credentials_are_not_failures(self):
+        self.add("http", *[self.line(user="-") for _ in range(100)])
+        self.assertEqual(self.scan(), [])
+
+    def test_the_window_does_not_stretch_forever(self):
+        for t in range(0, 3000, 300):  # 2 fallos cada 5 min durante 50 min: nunca 20 en 10 min
+            self.add("http", self.line(), self.line())
+            self.assertEqual(authsvc.scan(now=1000.0 + t, sources={"http": (self.logs["http"],)}), [], t)
+
     def test_other_statuses_and_few_401_are_silent(self):
         self.add("http", *[self.line(status=403) for _ in range(50)], *[self.line() for _ in range(5)])
         self.assertEqual(self.scan(), [])

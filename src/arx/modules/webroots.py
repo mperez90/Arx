@@ -7,6 +7,7 @@ apache) escriba un `.php`/`.jsp` en su propia raíz, y después se le llama por 
 Lo que se mira, en las raíces que declaran nginx, Apache y Caddy (y /var/www):
   · un script nuevo con firmas de webshell (eval de base64, system($_GET…), Runtime.exec(request…)) → crit;
   · un script nuevo en un directorio de subidas (uploads, images, media, files) → high: ahí no va código;
+  · en las cachés de los frameworks (que el servidor web regenera con PHP) solo cuenta la firma;
   · cualquier otro script nuevo del servidor web (un plugin instalado desde el panel) → low.
 
 Coste: los directorios se recorren con su mtime (un fichero nuevo cambia el de su directorio) y solo se listan los
@@ -29,7 +30,11 @@ DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio 
 READ_MAX = 256 * 1024     # lo que se lee de un script para buscar firmas
 NEW_PER_SWEEP_MAX = 50    # hallazgos por barrido como mucho (una restauración masiva no inunda)
 SCRIPT_EXT = re.compile(r"\.(?:php\d?|phtml|pht|phar|inc|jspx?|aspx?|ashx|cgi|pl)$", re.I)
-UPLOAD_DIRS = re.compile(r"/(?:uploads?|images?|img|media|files|attachments|tmp|cache)(?:/|$)", re.I)
+UPLOAD_DIRS = re.compile(r"/(?:uploads?|images?|img|media|files|attachments)(?:/|$)", re.I)
+# Cachés de frameworks que el propio servidor web regenera con código PHP (Laravel bootstrap/cache y storage/framework,
+# Symfony var/cache, Twig de Drupal en files/php/twig, Smarty templates_c): ahí solo cuenta un fichero con firma.
+CACHE_DIRS = re.compile(r"/(?:cache|caches|tmp|temp|templates_c|compiled|twig|storage/framework|var/cache)(?:/|$)",
+                        re.I)
 WEB_USERS = {"www-data", "nginx", "apache", "http", "httpd", "caddy", "lighttpd", "nobody", "wwwrun", "tomcat"}
 SIGNATURES = (
     re.compile(rb"eval\s*\(\s*(?:base64_decode|gzinflate|gzuncompress|str_rot13|rawurldecode)\s*\(", re.I),
@@ -185,7 +190,8 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
                     continue
                 files[e.path] = st.st_uid
                 if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
-                    out.append(_finding(e.path, root))
+                    if (f := _finding(e.path, root)) is not None:
+                        out.append(f)
             # lo que se borró de este directorio sale del estado (si vuelve, es nuevo otra vez)
             for gone in [f for f in files if os.path.dirname(f) == d and f not in present]:
                 files.pop(gone, None)
@@ -197,9 +203,12 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
     return out
 
 
-def _finding(path: str, root: str) -> dict:
+def _finding(path: str, root: str) -> dict | None:
     sig = signature(path)
-    upload = bool(UPLOAD_DIRS.search(path[len(root):]))
+    rel = path[len(root):]
+    if not sig and CACHE_DIRS.search(rel):
+        return None  # una caché que el framework regenera: sin firma no es noticia
+    upload = bool(UPLOAD_DIRS.search(rel))
     sev = "crit" if sig else "high" if upload else "low"
     why = (tr("it carries the signature of a webshell (code that runs what the request sends)") if sig else
            tr("a script in an upload directory: code does not go there") if upload else

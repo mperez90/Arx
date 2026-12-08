@@ -134,6 +134,14 @@ class OneFindingSeveralActions(unittest.TestCase):
                                               "revert": {"tool": "nft_ip", "ip": "192.0.2.1"}}])
         self.assertFalse(r.unblock("eeee", NOW)[0])
 
+    def test_the_same_ip_blocked_by_two_findings_is_undone_by_id(self):
+        r._save_blocks(r._load_blocks() + [{"fp": "abab121212", "detail": "fuerza bruta", "applied_at": iso(NOW),
+                                              "expires_at": iso(NOW + timedelta(minutes=30)),
+                                              "revert": {"tool": "nft_ip", "ip": "198.51.100.7"}}])
+        ok, msg = r.undo("ffff666666", NOW)
+        self.assertTrue(ok, msg)
+        self.assertEqual(sorted(b["fp"] for b in r._load_blocks()), ["abab121212", "eeee555555", "eeee555555"])
+
     def test_an_invalid_revert_stays_in_force_and_is_said(self):
         with mock.patch.object(r, "_is_linux_root", lambda: True), \
                 mock.patch.object(r, "_apply_revert", lambda rv: None if rv.get("tool") == "sigstop" else "nft"):

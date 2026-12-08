@@ -162,6 +162,36 @@ class Ptrace(unittest.TestCase):
         self.assertEqual(revert["pids"], [777])
 
 
+class TracerReleasesItsVictim(unittest.TestCase):
+    """Revisión de la fase 1: suspender al rastreador deja a la víctima parada si estaba en «t» (tracing stop): sshd sin
+    aceptar a nadie durante una hora. Entonces se termina al rastreador (el núcleo la suelta), con su copia antes."""
+
+    def run_(self, victim_state):
+        sigs, copies = [], []
+        with mock.patch.object(response, "quarantine_file", lambda *a, **k: copies.append((a, k)) or "/v/q"), \
+                mock.patch.object(response, "_signal", lambda pid, sig, **k: sigs.append(sig) or True), \
+                mock.patch.object(response, "register_block", lambda f, r, **k: None), \
+                mock.patch.object(response, "_is_own_process", lambda pid: False), \
+                mock.patch.object(response, "_proc_state", lambda pid: victim_state):
+            out = response._suspend_tracer({"pid": 777, "exe": "/tmp/.x", "victim_pid": 900, "victim_exe": "sshd"},
+                                           {"kind": "ptrace_attach"})
+        return out, sigs, copies
+
+    def test_a_stopped_victim_is_released(self):
+        import signal
+        (status, revert), sigs, copies = self.run_("t")
+        self.assertEqual(sigs, [signal.SIGSTOP, signal.SIGKILL])
+        self.assertIsNone(revert)
+        self.assertEqual(copies[0][1].get("remove"), False)  # copia de evidencia, nunca borra
+        self.assertIn("sshd", status)
+
+    def test_a_running_victim_only_suspends_the_tracer(self):
+        import signal
+        (status, revert), sigs, _ = self.run_("S")
+        self.assertEqual(sigs, [signal.SIGSTOP])
+        self.assertEqual(revert["tool"], "sigstop")
+
+
 class LearnedAndAdopted(FakeProc):
     """CI (lab de contenedores, 2026-12-08): el agente del runner corre con su binario borrado (/tmp/provjobd…). Un
     agente legítimo así nunca se aprendía y, al actualizar con --enforce, se habría suspendido. Lo borrado se aprende,

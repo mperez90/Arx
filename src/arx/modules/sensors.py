@@ -727,7 +727,11 @@ def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/
             "target": {"module": name, "taint": flags}, "set": "kernel_modules", "item": name,
             "fp_key": f"kernel_module_new|{name}"})
     if check_hidden:
-        for name in hidden_modules(loaded, sys_root):
+        hidden = hidden_modules(loaded, sys_root)
+        if hidden:  # uno que terminó de cargarse entre las dos lecturas no se esconde: se mira otra vez la lista
+            again = kernel_modules(proc_root) or {}
+            hidden = [n for n in hidden if n not in again]
+        for name in hidden:
             out.append({
                 "sev": "crit", "kind": "kernel_module_hidden",
                 "detail": tr("kernel module {name} is loaded but hidden from the module list", name=name),
@@ -1902,8 +1906,12 @@ def _verified_exe(exe: str, now: float) -> bool:
     return ok
 
 
-def detect_miners(now: float | None = None, proc_root: str = "/proc") -> list[dict]:
+def detect_miners(now: float | None = None, proc_root: str = "/proc", known=()) -> list[dict]:
+    """`known`: programas que alguien aceptó como CPU alta normal (`cpu_heavy`). Solo la CPU (sin nombre ni línea de
+    órdenes de minero) es una sospecha: se avisa (med, Tier 0) y se puede aceptar; nunca se suspende por ella sola
+    (revisión de la fase 1: un servicio en Go o Java de /opt, un ffmpeg estático o una compilación cargada)."""
     from arx.modules import response
+    known = set(known or ())
     now = time.monotonic() if now is None else now
     try:
         hz = os.sysconf("SC_CLK_TCK") or 100
@@ -1948,12 +1956,11 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc") -> list[di
             continue
         if seen["marked"]:
             hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
-        elif seen["streak"] >= MINER_SWEEPS and not re.search(
-                r"(?:docker|libpod|cri-containerd|crio|nerdctl)-[0-9a-f]{12,}|/kubepods", _proc_cgroup(pid)) \
+        elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid)) \
                 and not _verified_exe(exe, now):
-            hits.setdefault(exe, {"pids": [], "sev": "high", "why": tr("sustained CPU from a program that is not "
-                                                                       "from any package"),
-                                  "rate": rate})["pids"].append(pid)
+            hits.setdefault(exe, {"pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not "
+                                                                      "from any package"),
+                                  "rate": rate, "heuristic": True})["pids"].append(pid)
     for key in set(_cpu_seen) - alive:
         _cpu_seen.pop(key, None)
     from arx.modules import execwatch
@@ -1966,8 +1973,10 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc") -> list[di
             "detail": tr("probable cryptominer: {exe} (pid {v}, {cpu} % of a core): {why}", exe=exe,
                          v=", ".join(map(str, pids)), cpu=round(100 * h["rate"]), why=h["why"]),
             "why": tr("mining on a server that is not yours burns its CPU and is the first thing intruders install"),
-            "target": {"exe": exe, "pids": pids, **({"births": births} if births else {})},
-            "fp_key": f"cryptominer|{exe}"})
+            "target": {"exe": exe, "pids": pids, **({"births": births} if births else {}),
+                       **({"heuristic": True} if h.get("heuristic") else {})},
+            "fp_key": f"cryptominer|{exe}",
+            **({"set": "cpu_heavy", "item": exe} if h.get("heuristic") else {})})
     return out
 
 
@@ -2018,6 +2027,33 @@ def _private(ip: str) -> bool:
     except ValueError:
         return False
     return any(a in ipaddress.ip_network(n) for n in _INTERNAL_NETS if ipaddress.ip_network(n).version == a.version)
+
+
+# Revisión de la fase 1: la regla «pty» también describe a los agentes de sesión remota legítimos (AWS Session
+# Manager, Teleport): socket saliente + /dev/ptmx + un hijo en /dev/pts, y como servicio salían críticos y se
+# suspendían (la sesión del administrador congelada una hora). Se exceptúan esos nombres SOLO si el binario es de un
+# paquete; y lo que alguien acepte (`remote_agents`) no vuelve a salir.
+_REMOTE_AGENTS = {"ssm-session-worker", "amazon-ssm-agent", "teleport", "google_guest_agent", "waagent"}
+_known_agents: set = set()
+
+
+def set_known_agents(items) -> None:
+    global _known_agents
+    _known_agents = set(items or ())
+
+
+def _remote_agent(exe: str) -> bool:
+    if exe in _known_agents:
+        return True
+    if os.path.basename(exe or "") not in _REMOTE_AGENTS:
+        return False
+    if exe.startswith("/snap/"):
+        return True
+    from arx.modules import provenance
+    try:
+        return bool(provenance.package_of(exe))
+    except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes no se exceptúa nada
+        return False
 
 
 def detect_reverse_shell(owners: list[dict] | None = None,
@@ -2078,6 +2114,8 @@ def detect_reverse_shell(owners: list[dict] | None = None,
     for (exe, ip, port), info in by_behaviour.items():
         if (exe, ip, port) in channels:
             continue  # ya avisado por nombre (bash, nc, socat): un canal, un aviso
+        if info["rule"] == "pty" and _remote_agent(exe):
+            continue
         pids = sorted(info["pids"])
         where, sev = _revshell_context(pids[0])
         births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
@@ -2092,5 +2130,7 @@ def detect_reverse_shell(owners: list[dict] | None = None,
             "target": {"ip": ip, "port": port, "exe": exe, "pids": pids, "rule": info["rule"],
                        **({"births": births} if births else {})},
             "fp_key": f"reverse_shell|{exe}|{ip}:{port}",
+            # un relé de terminal se puede aceptar (un agente de acceso remoto tuyo); stdio sobre un socket, nunca
+            **({"set": "remote_agents", "item": exe} if info["rule"] == "pty" else {}),
         })
     return events

@@ -2515,6 +2515,9 @@ class SuidDiffTests(unittest.TestCase):
         p = mock.patch.object(integrity, "groups", lambda: {})  # solo SUID: nada de ficheros del host
         p.start()
         self.addCleanup(p.stop)
+        p = mock.patch.object(guard, "_new_privileged", lambda sets: [])  # W6 (SGID, capacidades): test_010_privileged
+        p.start()
+        self.addCleanup(p.stop)
 
     def _drift(self, base, current):
         with mock.patch.object(self.rc, "collect_users", lambda: {"suid_binaries": current}), \

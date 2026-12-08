@@ -80,7 +80,9 @@ def _parse(service: str, line: str) -> tuple[str, str] | None:
     """(ip, usuario) de un fallo de autenticación, o None."""
     if service == "http":
         m = _HTTP_RE.match(line)
-        return (m.group(1), m.group(2)) if m else None
+        # sin credenciales («-») es el reto de siempre (Basic, Digest, un cliente WebDAV antes de cada petición):
+        # fallo es una credencial que se probó y no valió
+        return (m.group(1), m.group(2)) if m and m.group(2) != "-" else None
     if service == "ftp":
         m = _FTP_RE.search(line)
         return (m.group(2), m.group(1)) if m else None
@@ -115,7 +117,9 @@ def scan(now: float | None = None, sources: dict | None = None) -> list[dict]:
     now = time.time() if now is None else now
     sources = SOURCES if sources is None else sources
     cursors = config.read_json(_cursor_path(), {}) or {}
-    win = {k: v for k, v in (config.read_json(_window_path(), {}) or {}).items() if now - v.get("t", 0) <= WINDOW_S}
+    # ventana de inicio fijo: renovarla con cada fallo la hacía eterna (20 fallos en horas acababan bloqueando)
+    win = {k: v for k, v in (config.read_json(_window_path(), {}) or {}).items()
+           if now - v.get("start", v.get("t", 0)) <= WINDOW_S}
     own = None
     fired, touched = [], False
     for service, patterns in sources.items():
@@ -132,7 +136,7 @@ def scan(now: float | None = None, sources: dict | None = None) -> list[dict]:
             if _internal(ip, own):
                 continue
             key = f"{service}|{ip}"
-            e = win.setdefault(key, {"t": now, "fails": 0, "users": {}})
+            e = win.setdefault(key, {"start": now, "t": now, "fails": 0, "users": {}})
             e["t"], e["fails"] = now, e["fails"] + 1
             if len(e["users"]) < 50 or user in e["users"]:
                 e["users"][user] = e["users"].get(user, 0) + 1

@@ -2983,4 +2983,10 @@ ES = {
         'un módulo dentro del kernel no se puede contener desde fuera; uno sin firmar significa reinstalar el servidor',
     'a hidden kernel module means the kernel is compromised: reinstall the server':
         'un módulo del kernel escondido significa que el kernel está comprometido: reinstala el servidor',
+    'the process that attached was ended so that {victim} resumes (it had it stopped)':
+        'se terminó el proceso que se enganchó para que {victim} siga (lo tenía parado)',
+    'log and alert (sustained CPU only)':
+        'registrar y avisar (solo CPU sostenida)',
+    'CPU alone does not prove mining: a heavy program of yours looks the same. If it is yours: arx accept':
+        'la CPU sola no prueba que mine: un programa tuyo pesado se ve igual. Si es tuyo: arx accept',
 }

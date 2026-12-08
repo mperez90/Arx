@@ -63,11 +63,21 @@ class Miners(unittest.TestCase):
         self.proc(101, "/tmp/kdevtmpfsi", "/tmp/kdevtmpfsi", 0)
         self.assertEqual(self.sweep(0)[0]["sev"], "crit")
 
-    def test_sustained_cpu_from_an_unpackaged_program_is_high(self):
+    def test_sustained_cpu_from_an_unpackaged_program_is_a_suspicion_you_can_accept(self):
+        # revisión de la fase 1: la CPU sola no prueba que mine (un servicio en Go de /opt, un ffmpeg estático): se
+        # avisa (med), nunca se suspende por ella sola, y se puede aceptar
         for i in range(5):  # 90 % de un núcleo, un barrido cada 30 s
             self.proc(102, "/opt/app/worker", "/opt/app/worker", int(i * 30 * HZ * 0.9))
             ev = self.sweep(i * 30.0)
-        self.assertEqual((ev[0]["sev"], ev[0]["target"]["exe"]), ("high", "/opt/app/worker"))
+        self.assertEqual((ev[0]["sev"], ev[0]["target"]["exe"]), ("med", "/opt/app/worker"))
+        self.assertEqual((ev[0]["set"], ev[0]["item"]), ("cpu_heavy", "/opt/app/worker"))
+        self.assertEqual(response.classify(ev[0])["tier"], 0)
+
+    def test_what_was_accepted_is_not_reported_again(self):
+        for i in range(5):
+            self.proc(105, "/opt/app/worker", "/opt/app/worker", int(i * 30 * HZ * 0.9))
+            ev = sensors.detect_miners(now=i * 30.0, proc_root=self.root, known={"/opt/app/worker"})
+        self.assertEqual(ev, [])
 
     def test_a_packaged_program_or_a_container_at_full_cpu_is_normal(self):
         self.verified.add("/usr/bin/ffmpeg")

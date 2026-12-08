@@ -85,6 +85,16 @@ class Scan(_Root):
         self.write("a.php", SHELL)
         self.assertEqual(len(self.scan()), 1)
 
+    def test_framework_caches_only_count_with_a_signature(self):
+        self.scan()
+        for rel in ("bootstrap/cache/config.php", "var/cache/prod/ContainerAbc/getRouter.php",
+                    "sites/default/files/php/twig/5f/abc.php", "storage/framework/views/1a2b.php",
+                    "templates_c/x.tpl.php"):
+            self.write(rel, b"<?php return [];")
+        self.assertEqual(self.scan(), [])
+        p = self.write("var/cache/prod/evil.php", SHELL)
+        self.assertEqual([(f["sev"], f["target"]["path"]) for f in self.scan()], [("crit", p)])
+
     def test_only_scripts(self):
         self.scan()
         self.write("assets/logo.png", b"\x89PNG")
@@ -175,6 +185,25 @@ class Respond(_Root):
                            {"path": "/etc/passwd", "root": "/etc"}, {"path": p + "/../x.php", "root": self.root}):
                 self.assertIsNone(response._quarantine_webshell(target)[1])
         self.assertTrue(os.path.exists(p))
+
+    def test_a_directory_swapped_for_a_link_does_not_make_root_delete_outside(self):
+        p = self.write("wp-content/uploads/x.php", SHELL)  # lo que se vio
+        outside = os.path.join(self.tmp, "victim")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "x.php"), "wb") as f:
+            f.write(b"<?php // otro sitio")
+        up = os.path.join(self.root, "wp-content", "uploads")
+        shutil.rmtree(up)
+        os.symlink(outside, up)  # el servidor web cambia el directorio por un enlace antes de que Arx actúe
+        with mock.patch.object(webroots, "roots", lambda: [self.root]):
+            self.assertIsNone(response._quarantine_webshell({"path": p, "root": self.root})[1])
+        self.assertTrue(os.path.exists(os.path.join(outside, "x.php")))
+
+    def test_a_moved_script_counts_for_the_brake(self):
+        p = self.write("y.php", SHELL)
+        with mock.patch.object(webroots, "roots", lambda: [self.root]):
+            response._quarantine_webshell({"path": p, "root": self.root})
+        self.assertEqual([e["cls"] for e in response._action_entries()], ["svc"])
 
     def test_low_is_only_logged(self):
         self.assertEqual(response.classify({"kind": "webshell_file", "sev": "low"})["tier"], 0)

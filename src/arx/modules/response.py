@@ -169,7 +169,9 @@ _PROTECTED_EXES = {"sshd", "systemd", "init", "dbus-daemon", "journald", "system
 # un atacante que llamara python3 a su shell remota no puede quedar intocable. Al propio Arx se le reconoce por su pid
 # y por el cgroup de su servicio, no por el intérprete.
 _PROTECTED_DAEMONS = _PROTECTED_EXES - {"python3"}
-_OWN_CGROUP_RE = re.compile(r"(?:^|/)(?:arx(?:-[a-z]+)?\.service|arx-maintenance\.slice)(?:/|$)")
+# Solo las unidades del SISTEMA: sin anclar, `systemd-run --user --unit=arx-minero` (de cualquier usuario, sin root)
+# casaba y su proceso pasaba por el propio Arx (revisión de la fase 1). Relativo al contenedor del propio Arx.
+_OWN_CGROUP_RE = re.compile(r"^(?:system\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
 
 
 def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -181,9 +183,27 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
         return tr("critical process ({base}): observed only", base=base or "?"), None
     if not _signal(pid, signal.SIGSTOP, exe=exe):
         return tr("could not suspend (race or permissions)"), None
+    # Revisión de la fase 1: si la víctima quedó parada por el rastreo (estado «t»), suspender al rastreador la deja
+    # parada toda la hora (sshd sin aceptar a nadie). Solo terminar al rastreador la suelta: el núcleo lo desengancha.
+    # Antes, la copia de su programa como evidencia.
+    victim = target.get("victim_pid")
+    if isinstance(victim, int) and victim > 1 and _proc_state(victim) == "t":
+        q = quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
+        if _signal(pid, signal.SIGKILL, exe=exe):
+            evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
+            return tr("the process that attached was ended so that {victim} resumes (it had it stopped)",
+                      victim=str(target.get("victim_exe") or victim)) + f" · {evidence}", None
     revert = {"tool": "sigstop", "exe": exe, "pids": [pid]}
     register_block(finding, revert)
     return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=1, m=DEFAULT_TTL_MIN), revert
+
+
+def _proc_state(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return ""
 
 
 def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
@@ -217,7 +237,11 @@ def _is_own_process(pid) -> bool:
         return False
     if pid == os.getpid():
         return True
-    return bool(_OWN_CGROUP_RE.search(_cgroup_of(pid) or ""))
+    from arx.modules import containers
+    cg, own = _cgroup_of(pid) or "", containers.own_root()
+    if own and cg.startswith(own + "/"):
+        cg = cg[len(own) + 1:]
+    return bool(_OWN_CGROUP_RE.match(cg))
 
 
 _SSHD_EXES = ("sshd", "sshd-session")
@@ -261,6 +285,10 @@ def classify(finding: dict) -> dict:
         return {"tier": 0, "action": tr("log and watch (new system binary)"),
                 "reversible": True, "why": tr("low-confidence signal: it does not justify "
                                               "suspending anything")}
+    if kind == "cryptominer" and (finding.get("target") or {}).get("heuristic"):
+        return {"tier": 0, "action": tr("log and alert (sustained CPU only)"), "reversible": True,
+                "why": tr("CPU alone does not prove mining: a heavy program of yours looks the same. If it is yours: "
+                          "arx accept")}
     if kind == "webshell_file" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (new script from the web server)"), "reversible": True,
                 "why": tr("installing a plugin from the panel looks the same: no signature and not in an upload "
@@ -926,7 +954,9 @@ def undo(ref: str, now=None) -> tuple[bool, str]:
         return True, tr("account '{user}' unlocked: {done}", user=it["user"], done=done)
     if it["kind"] == "confinement":
         return release_confinement(it["id"], now)
-    return unblock(it["id"] if it.get("actions", 1) > 1 else (it.get("ip") or it["id"]), now)
+    # por la huella del elemento elegido, no por su IP: la misma IP puede estar bloqueada por otro hallazgo, y
+    # `unblock(ip)` se negaría por ambigua (revisión de la fase 1)
+    return unblock(it["id"] or it.get("ip"), now)
 
 
 def _mark_cleared_prefix(prefix: str, now=None) -> None:
@@ -1055,7 +1085,8 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
     return n
 
 
-def quarantine_file(path: str, source: str | None = None, remove: bool = True) -> str | None:
+def quarantine_file(path: str, source: str | None = None, remove: bool = True,
+                    restorable: bool | None = None) -> str | None:
     """Mueve un fichero al vault en cuarentena (evidencia preservada). Devuelve su ruta.
 
     `source` es de dónde leerlo si ya no está en `path`: un dropper que se borró a sí mismo solo
@@ -1083,7 +1114,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True) -
                         "mode": st.st_mode & 0o777, "at": _iso(_now()),
                         # solo una copia (memfd, contenedor, minero): nada salió de su sitio y nada vuelve a él. La
                         # ruta puede ser la de dentro de un contenedor: «restaurarla» crearía el binario en el host
-                        **({} if remove else {"copy": True})}
+                        **({} if (remove if restorable is None else restorable) else {"copy": True})}
     config.write_json(_vault_manifest_path(), manifest)
     try:
         if remove:  # W3: la evidencia de lo que corre sin fichero solo se copia (la ruta del host puede ser otra cosa)
@@ -3328,14 +3359,33 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
             and ".." not in path.split("/") and webroots.SCRIPT_EXT.search(path)
             and os.path.realpath(path) == path and root in webroots.roots()):
         return tr("invalid path: nothing moved"), None
+    # El servidor web puede escribir en esos directorios: entre comprobar y borrar podría cambiar uno por un enlace y
+    # hacer que root borrase fuera de la raíz. Todo relativo a un directorio abierto sin seguir enlaces.
+    from arx.modules import containers
+    hit = containers._beneath(root.rstrip("/"), path[len(root.rstrip("/")):])
+    if hit is None:
+        return tr("invalid path: nothing moved"), None
+    dfd, name = hit
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return tr("invalid path: nothing moved"), None
-    except OSError:
-        return tr("the file is no longer there"), None
-    q = quarantine_file(path)
-    if not q:
-        return tr("could not move it to quarantine"), None
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError:
+            return tr("the file is no longer there"), None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return tr("invalid path: nothing moved"), None
+            q = quarantine_file(path, source=f"/dev/fd/{fd}", remove=False, restorable=True)
+        finally:
+            os.close(fd)
+        if not q:
+            return tr("could not move it to quarantine"), None
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except OSError:
+            return tr("copy kept in quarantine: {q}", q=os.path.basename(q)), None
+    finally:
+        os.close(dfd)
+    _note_action(finding={"kind": "webshell_file", "target": target})  # el freno cuenta también lo que se mueve
     return tr("script moved to quarantine: {q} (arx restore puts it back)", q=os.path.basename(q)), None
 
 
@@ -3439,7 +3489,7 @@ def _contain_process(target: dict, finding: dict) -> tuple[str, dict | None]:
         if not current:
             return tr("the process is no longer alive: nothing to suspend"), None
         exe, transitioned = current, True
-    if "arx.service" in (_cgroup_of(pid) or ""):
+    if _is_own_process(pid):  # no una subcadena: una unidad de usuario «arx.service» no es Arx
         return tr("critical process ({base})", base="arx"), None
     stopped = bool(target.get("stopped"))
     family = [m for m in target.get("family") or [] if isinstance(m, dict) and isinstance(m.get("pid"), int)

@@ -40,3 +40,29 @@ class OwnHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnCgroupIsAnchored(unittest.TestCase):
+    """Revisión de fase 1: sin anclar, `systemd-run --user --unit=arx-minero` (cualquier usuario, sin root) casaba con
+    la expresión y su proceso pasaba por el propio Arx: el minero no se veía y su reverse shell quedaba protegida."""
+
+    def own(self, cg, own_root=""):
+        from arx.modules import containers
+        with mock.patch.object(response, "_cgroup_of", lambda pid: cg), \
+                mock.patch.object(containers, "_own", [own_root]):
+            return response._is_own_process(4242)
+
+    def test_arx_units_are_arx(self):
+        for cg in ("system.slice/arx.service", "system.slice/arx-learn.service",
+                   "arx.slice/arx-maintenance.slice/run-r1.scope"):
+            self.assertTrue(self.own(cg), cg)
+
+    def test_a_user_unit_with_that_name_is_not(self):
+        for cg in ("user.slice/user-1000.slice/user@1000.service/app.slice/arx-miner.service",
+                   "user.slice/user-1000.slice/user@1000.service/arx.service",
+                   "system.slice/notarx.service", "system.slice/docker-ab.scope/system.slice/arx.service"):
+            self.assertFalse(self.own(cg), cg)
+
+    def test_inside_its_own_container_its_units_are_still_its_own(self):
+        own = "system.slice/docker-" + "c" * 64 + ".scope"
+        self.assertTrue(self.own(own + "/system.slice/arx.service", own_root=own))

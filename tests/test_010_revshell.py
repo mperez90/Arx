@@ -77,6 +77,25 @@ class Behaviour(unittest.TestCase):
         self.assertEqual((ev[0]["sev"], ev[0]["target"]["rule"]), ("crit", "pty"))
         self.assertIn("contenedor", ev[0]["detail"])
 
+    def test_a_packaged_remote_session_agent_is_not_a_reverse_shell(self):
+        # revisión de fase 1: AWS Session Manager hace exactamente un relé de terminal sobre una conexión saliente
+        from arx.modules import provenance
+        self.parents[311] = 310
+        scan = {"stdio": {}, "ptmx": {310}, "pts": {311}}
+        exe = "/usr/bin/ssm-session-worker"
+        with mock.patch.object(provenance, "package_of", lambda p: "amazon-ssm-agent" if p == exe else None):
+            self.assertEqual(self.detect([row(310, exe, "790")], scan), [])
+            fake = self.detect([row(310, "/tmp/ssm-session-worker", "790")], scan)  # el nombre solo no basta
+        self.assertEqual([f["target"]["rule"] for f in fake], ["pty"])
+        self.assertEqual((fake[0]["set"], fake[0]["item"]), ("remote_agents", "/tmp/ssm-session-worker"))
+
+    def test_an_accepted_relay_is_not_reported_again(self):
+        self.parents[313] = 312
+        sensors.set_known_agents({"/opt/remote/agent"})
+        self.addCleanup(sensors.set_known_agents, ())
+        self.assertEqual(self.detect([row(312, "/opt/remote/agent", "791")],
+                                     {"stdio": {}, "ptmx": {312}, "pts": {313}}), [])
+
     def test_an_inbound_connection_to_a_listener_is_not_a_reverse_shell(self):
         ev = self.detect([row(305, "/usr/sbin/sshd", "781", local_port=22)],
                          {"stdio": {305: {0: "781", 1: "781", 2: "781"}}, "ptmx": set(), "pts": set()})
@@ -146,7 +165,7 @@ class ResponseProtection(unittest.TestCase):
         self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/python3", [os.getpid()]), {}))
         self.cg[4243] = "system.slice/arx.service"
         self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/python3.12", [4243]), {}))
-        self.cg[4244] = "arx-maintenance.slice/run-r1.scope"
+        self.cg[4244] = "arx.slice/arx-maintenance.slice/run-r1.scope"  # la ruta real (labs de mantenimiento)
         self.assertIsNotNone(self.r.protected_reason(self.finding("/usr/bin/apt-get", [4244]), {}))
 
     def test_critical_daemons_stay_protected_by_name(self):
