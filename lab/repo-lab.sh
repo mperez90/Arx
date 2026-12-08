@@ -46,7 +46,7 @@ check "build-repos.sh firma y se verifica a sí mismo" bb "cd /tmp/arxrepo/src &
     ARX_REPO_URL=$REPO ARX_REPO_INSECURE_URL=1 packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out >/dev/null"
 check "sin https:// se niega" bb "cd /tmp/arxrepo/src && ! GNUPGHOME=/tmp/arxrepo/gpg ARX_REPO_KEY=$FPR ARX_REPO_URL=$REPO \
     packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm /tmp/arxrepo/out2 >/dev/null 2>&1"
-bb "cd /tmp/arxrepo/out && nohup python3 -m http.server $PORT --bind $IP >/dev/null 2>&1 &"
+bb "cd /tmp/arxrepo/out && setsid nohup python3 -m http.server $PORT --bind $IP >/dev/null 2>&1 < /dev/null &"
 sleep 1
 
 step "2. dnf (Rocky)"
