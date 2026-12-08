@@ -29,6 +29,7 @@ from arx.i18n import tr
 CHAIN = "exfil"
 WINDOW_S = 300
 READ_EVERY_S = 60
+RULES_EVERY_S = 600   # el repaso de las reglas aunque nada parezca cambiado
 SUSTAIN = 2
 FACTOR = 5
 ABS_MIN = 200 * 1024 * 1024
@@ -202,15 +203,28 @@ def sweep(now: float | None = None) -> list[dict]:
                 if _PATH_RE.match(p) and s.get("status") in ("observing", "watching")}
     if not subjects or not response._nft_setup():
         return []
-    try:
-        present = subprocess.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                                 timeout=15).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    st["unapplied"] = apply_rules(sorted(subjects), present)
+    # Las reglas solo se repasan (`nft -a list table`, un proceso más) si algo pudo cambiar: otro cgroup (un servicio
+    # reiniciado o nuevo), un contador que falta (la tabla se vació) o cada RULES_EVERY_S. En reposo, un solo `nft`
+    # por minuto (rc3 en Rocky 9: dos, parte de los 0,70 % de CPU en reposo).
+    paths = sorted(subjects)[:MAX_SERVICES]
+    inos = {p: i for p in paths if (i := cgroup_ino(p)) is not None}
     counters = read_counters()
     if counters is None:
         return []
+    stale = (st.get("inos") != {p: i for p, i in inos.items()} or now - float(st.get("rules_at") or 0) >= RULES_EVERY_S
+             or any(counter_name(p) not in counters for p in inos))
+    if stale:
+        try:
+            present = subprocess.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
+                                     timeout=15).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        st["unapplied"] = apply_rules(sorted(subjects), present)
+        st["inos"], st["rules_at"] = inos, now
+        counters = read_counters() if st["unapplied"] or any(counter_name(p) not in counters for p in inos) \
+            else counters
+        if counters is None:
+            return []
     try:
         exposed = set(noexec.exposed_units())
     except Exception:  # noqa: BLE001
