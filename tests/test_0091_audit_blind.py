@@ -175,6 +175,38 @@ class InstallCountTests(unittest.TestCase):
         self.assertTrue(runs)
 
 
+class FirstTimeRulesTests(unittest.TestCase):
+    """Medido con Atomic Red Team (Debian 13, Ubuntu 24.04): una regla que se pone por primera vez (una ruta vigilada
+    que acaba de aparecer, el ~/.ssh de una cuenta nueva) se contaba como «quitada y repuesta»: un audit_blind ALTO,
+    «alguien intenta cegar a Arx», en un día normal. Solo cuenta lo que Arx ya había cargado y falta."""
+
+    def setUp(self):
+        sensors._audit_watch["loaded"] = set()
+        self.addCleanup(sensors._audit_watch.pop, "loaded", None)
+        self.paths = {"/etc/passwd"}
+        self.kernel = set()   # lo que el núcleo tiene cargado
+
+    def install(self, homes=()):
+        def run(argv, **kw):
+            self.kernel.add(" ".join(argv[1:]))
+            return R(0)
+        with mock.patch.object(sensors.recon, "_run", lambda argv, **k: ""), \
+                mock.patch.object(sensors, "_rule_present", lambda rule, current: " ".join(rule) in self.kernel), \
+                mock.patch.object(sensors.subprocess, "run", run), \
+                mock.patch.object(sensors.os.path, "exists", lambda p: p in self.paths or p in homes), \
+                mock.patch.object(sensors.glob, "glob", lambda pat: list(homes) if pat == "/home/*/.ssh" else []), \
+                mock.patch.object(sensors, "persist_audit_rules", lambda *a, **k: True), \
+                mock.patch("arx.modules.filewatch.sensitive_files", lambda: []):
+            return sensors._install_audit_rules([])
+
+    def test_a_new_path_is_not_a_removal_and_a_flush_is(self):
+        self.assertEqual(self.install(), 0)                         # al arrancar: todo por primera vez
+        self.assertEqual(self.install(), 0)                         # nada falta
+        self.assertEqual(self.install(homes=("/home/art/.ssh",)), 0)  # una cuenta nueva: su ~/.ssh, primera vez
+        self.kernel.clear()                                         # auditctl -D
+        self.assertGreater(self.install(homes=("/home/art/.ssh",)), 0)
+
+
 class AuditdIdentityTests(unittest.TestCase):
     def test_the_pidfile_and_proc_identify_the_daemon_without_a_process(self):
         d = tempfile.mkdtemp()
