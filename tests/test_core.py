@@ -7828,7 +7828,12 @@ class PackagingTests(unittest.TestCase):
         with open(os.path.join(root, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
             workflow = f.read()
         step = workflow.split("- name: GitHub Release", 1)[1].split("run: |\n", 1)[1]
-        script = "\n".join(line[10:] for line in step.splitlines() if line.startswith(" " * 10))
+        lines = []
+        for line in step.splitlines():   # el bloque run acaba en la primera línea menos sangrada (otro paso u otro job)
+            if line.strip() and not line.startswith(" " * 10):
+                break
+            lines.append(line[10:])
+        script = "\n".join(lines)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         with open(os.path.join(d, "gh"), "w") as f:
