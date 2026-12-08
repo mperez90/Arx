@@ -13,7 +13,18 @@ WAIT=${ARX_ATTACK_WAIT:-45}
 CONTEXT=${ARX_ATTACK_CONTEXT:-service}     # service (un servicio comprometido) o session (un administrador)
 OUT=lab/attack/results
 mkdir -p "$OUT"
-on() { limactl shell "$VM" sudo env ARX_LANG=en bash -c "$1"; }
+# En una VM de Lima (por defecto) o en un servidor por SSH (ARX_SSH="-F config host", p. ej. un VPS de pruebas):
+#   ARX_SSH="-F ~/.ssh/field host" ARX_LIMA_VM=nombre-para-los-resultados bash lab/attack-lab.sh
+# Con ARX_PACKAGE=/ruta/arx_all.deb (o .rpm) instala ese paquete (el de una release) en vez de construirlo aquí.
+raw() {   # raw ORDEN: como root en la máquina, con la entrada estándar de aquí
+    if [ -n "${ARX_SSH:-}" ]; then
+        # shellcheck disable=SC2086
+        ssh $ARX_SSH "sudo bash -c $(printf %q "$1")"
+    else
+        limactl shell "$VM" sudo bash -c "$1"
+    fi
+}
+on() { raw "export ARX_LANG=en; $1"; }
 
 cleanup() {
     on "rm -f /etc/arxlab-attack /tmp/atomics.py
@@ -35,13 +46,26 @@ trap cleanup EXIT
 
 echo "▸ $VM: paquete de este árbol, auditd y PyYAML"
 on "rm -rf /tmp/arxsrc; mkdir -p /tmp/arxsrc"
-git archive HEAD src packaging | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
-if on "command -v dpkg >/dev/null"; then
-    on "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq auditd python3-yaml >/dev/null 2>&1
-        cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive dpkg -i dist/arx_all.deb >/dev/null 2>&1"
+if [ -n "${ARX_PACKAGE:-}" ]; then
+    raw "cat > /tmp/arxsrc/$(basename "$ARX_PACKAGE")" < "$ARX_PACKAGE"
 else
-    on "dnf -y -q install audit python3-pyyaml rpm-build >/dev/null 2>&1; cd /tmp/arxsrc && packaging/build-rpm.sh >/dev/null 2>&1 \
-        && rpm -Uvh --force dist/arx.noarch.rpm >/dev/null 2>&1"
+    git archive HEAD src packaging | raw "tar xf - -C /tmp/arxsrc"
+fi
+PKG=$(basename "${ARX_PACKAGE:-}")
+if on "command -v dpkg >/dev/null"; then
+    on "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq auditd python3-yaml >/dev/null 2>&1"
+    if [ -n "$PKG" ]; then
+        on "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq /tmp/arxsrc/$PKG >/dev/null 2>&1"
+    else
+        on "cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive dpkg -i dist/arx_all.deb >/dev/null 2>&1"
+    fi
+else
+    on "dnf -y -q install audit python3-pyyaml rpm-build >/dev/null 2>&1"
+    if [ -n "$PKG" ]; then
+        on "dnf -y -q install /tmp/arxsrc/$PKG >/dev/null 2>&1 || rpm -Uvh --force /tmp/arxsrc/$PKG >/dev/null 2>&1"
+    else
+        on "cd /tmp/arxsrc && packaging/build-rpm.sh >/dev/null 2>&1 && rpm -Uvh --force dist/arx.noarch.rpm >/dev/null 2>&1"
+    fi
 fi
 on "systemctl is-active -q arx" || { echo "arx no está activo en $VM"; exit 1; }
 MODE=$(on "systemctl cat arx | grep -q 'guard --enforce' && echo enforce || echo observe")
@@ -59,11 +83,11 @@ PY"
 on "touch /etc/arxlab-attack; python3 -c \"
 import json, sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); from arx.modules import response
 json.dump([u['id'] for u in response.undoable()], open('/var/tmp/arxlab-attack-undo.json', 'w'))\""
-limactl shell "$VM" sudo tee /tmp/atomics.py < lab/attack/atomics.py >/dev/null
+raw "cat > /tmp/atomics.py" < lab/attack/atomics.py
 
 echo "▸ las pruebas (cada una: requisitos, comando, hasta ${WAIT} s de espera, limpieza)"
 on "python3 /tmp/atomics.py --commit $COMMIT --techniques $TECHS --wait $WAIT --context $CONTEXT --out /tmp/atomics.json"
-limactl shell "$VM" sudo cat /tmp/atomics.json > "$OUT/$VM.$CONTEXT.json"
+raw "cat /tmp/atomics.json" > "$OUT/$VM.$CONTEXT.json"
 python3 - "$OUT/$VM.$CONTEXT.json" "$VM" "$MODE · $CONTEXT" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
