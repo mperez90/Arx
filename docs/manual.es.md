@@ -1629,6 +1629,12 @@ Los formatos, en detalle:
 `arx doctor` tiene una línea `export`: cada destino al día, por detrás, fallando o con eventos rechazados. El proxy se
 toma de `HTTPS_PROXY` en el entorno del servicio, o de `--proxy`.
 
+**Wazuh.** En el agente de Wazuh de este servidor, añade el fichero JSON (antes, `sudo arx export add json fichero`):
+`sudo arx export wazuh-rules --agent` imprime el bloque `<localfile>` para `/var/ossec/etc/ossec.conf`. En el manager
+de Wazuh: `arx export wazuh-rules > /var/ossec/etc/rules/arx_rules.xml` y reinícialo. Las reglas (de la 100500 en
+adelante) dan a cada evento un nivel por gravedad (crítico 12, alto 10, medio 7, bajo 4, info 3) y la técnica de ATT&CK
+de su tipo, y se generan del mismo mapa que los eventos: nunca se desincronizan.
+
 ### 11.13 `arx intel`: reputación de las IP (AbuseIPDB)
 
 ```bash
@@ -1875,7 +1881,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx witness` | `add <URL> --pin <sha256> --code <código>`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
-| `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>` | SIEM, chats, webhooks, correo, Prometheus (sección 11.12) |
+| `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>` | reputación de IP; reportar solo si lo activas (sección 11.13) |
 | `arx shell` | | consola interactiva |
 

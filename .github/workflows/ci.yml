@@ -194,6 +194,30 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz dist/SHA256SUMS \
             --title "Arx $GITHUB_REF_NAME" $notes $channel
 
+  wazuh:
+    # W11: las reglas de Arx (arx export wazuh-rules) en un manager de Wazuh de verdad: cada evento de muestra sale por
+    # wazuh-logtest con su regla, su nivel y su técnica de ATT&CK.
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Wazuh manager with Arx's rules
+        run: |
+          PYTHONPATH=src python3 -c "from arx.cli import main; main(['export', 'wazuh-rules'])" > /tmp/arx_rules.xml
+          docker run -d --name wazuh -v /tmp/arx_rules.xml:/var/ossec/etc/rules/arx_rules.xml:ro \
+            wazuh/wazuh-manager:4.14.11 >/dev/null
+          for _ in $(seq 120); do
+            docker exec wazuh /var/ossec/bin/wazuh-control status 2>/dev/null | grep -q "wazuh-analysisd is running" && break
+            sleep 2
+          done
+          docker exec wazuh /var/ossec/bin/wazuh-control status | grep analysisd
+      - name: wazuh-logtest
+        run: python3 lab/wazuh/check.py wazuh
+      - name: Manager log on failure
+        if: failure()
+        run: docker exec wazuh tail -50 /var/ossec/logs/ossec.log || true
+
   repos:
     # W12: los repositorios APT y dnf, firmados con la llave que guarda la CI (secreto ARX_REPO_SIGNING_KEY, sin
     # contraseña; su huella pública está en packaging/arx-archive-keyring.asc y se comprueba aquí, para que nadie la

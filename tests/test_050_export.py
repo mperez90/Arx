@@ -756,6 +756,34 @@ class DoctorTests(Base):
         self.assertIn("arx export test j", r["fix"])
 
 
+class WazuhTests(unittest.TestCase):
+    def test_rules_are_valid_unique_and_carry_attack(self):
+        import xml.etree.ElementTree as ET
+        from arx.export import wazuh
+        xml = wazuh.rules_xml()
+        root = ET.fromstring("<root>" + xml.split("-->", 1)[1] + "</root>")
+        rules = root.findall(".//rule")
+        ids = [int(r.get("id")) for r in rules]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertTrue(all(100000 <= i < 120000 for i in ids))        # el rango de reglas propias de Wazuh
+        by_id = {int(r.get("id")): r for r in rules}
+        k = wazuh.kinds().index("ransomware")
+        crit = by_id[wazuh.KIND_BASE + k * len(wazuh.SEV) + 4]
+        self.assertEqual(crit.get("level"), "12")
+        self.assertEqual([e.text.strip() for e in crit.findall("./mitre/id")], ["T1486"])
+        self.assertEqual(by_id[wazuh.BASE_ID].find("field").text, "^arx.event/1$")
+
+    def test_cli_prints_rules_and_agent_block(self):
+        import io
+        from arx import cli
+        for argv, want in ((["export", "wazuh-rules"], "<group name=\"arx,\">"),
+                           (["export", "wazuh-rules", "--agent"], "<log_format>json</log_format>")):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(cli.main(argv), 0)
+            self.assertIn(want, out.getvalue())
+
+
 class LogcursorTests(Base):
     def test_end_position_and_revalidate(self):
         self.incident(fp="1")

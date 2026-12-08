@@ -65,11 +65,19 @@ def register(sub) -> None:
     pt.add_argument("name")
     pr = s.add_parser("rm", help=tr("remove a destination (asks for your word)"))
     pr.add_argument("name")
+    pw = s.add_parser("wazuh-rules", help=tr("print the Wazuh rules for Arx events (for the Wazuh manager)"))
+    pw.add_argument("--agent", action="store_true", help=tr("print the agent's localfile block instead"))
 
 
 def run(args: argparse.Namespace) -> int:
     cmd = getattr(args, "export_cmd", None) or "list"
-    return {"list": _list, "add": _add, "test": _test, "rm": _rm}[cmd](args)
+    return {"list": _list, "add": _add, "test": _test, "rm": _rm, "wazuh-rules": _wazuh}[cmd](args)
+
+
+def _wazuh(args) -> int:
+    from arx.export import wazuh
+    sys.stdout.write(wazuh.OSSEC_LOCALFILE if args.agent else wazuh.rules_xml())
+    return 0
 
 
 def _ago(ts) -> str:
