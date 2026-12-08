@@ -24,7 +24,12 @@ PKG="$STAGE/pkg"
 trap 'rm -rf "$STAGE"' EXIT
 
 # 1) zipapp
-python3 -m zipapp "$ROOT/src" -m "arx.cli:entry" -o "$STAGE/arx.pyz" -p "/usr/bin/env python3"
+# sin __pycache__ (de quien construye) y comprimido
+python3 - "$ROOT/src" "$STAGE/arx.pyz" <<'PYEOF'
+import sys, zipapp
+zipapp.create_archive(sys.argv[1], sys.argv[2], interpreter="/usr/bin/env python3", main="arx.cli:entry",
+                      filter=lambda p: "__pycache__" not in p.parts and p.suffix != ".pyc", compressed=True)
+PYEOF
 
 # 2) árbol del paquete
 mkdir -p "$PKG/DEBIAN" "$PKG/usr/lib/arx" "$PKG/usr/bin" "$PKG/usr/share/man/man1"
