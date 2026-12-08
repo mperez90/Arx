@@ -1660,6 +1660,24 @@ most 7 days. As a **watcher** (export destination `crowdsec`, with a machine fro
 port scans, guessed passwords and reverse shells detected by Arx reach CrowdSec as alerts, and its profiles decide
 for the rest of your bouncers.
 
+### 11.14 `arx sigma`: your Sigma rules
+
+```bash
+sudo arx sigma import ./rules/            # a file or a folder: each rule is checked; what Arx cannot run is refused, with why
+sudo arx sigma list                       # the imported rules, their level and ATT&CK techniques
+sudo arx sigma test rule.yml event.json   # does it match? (an event with Image, CommandLine, ParentImage, User…)
+sudo arx sigma rm <id>                    # remove one (word: it is watching less)
+```
+
+Arx evaluates `process_creation` rules on what services and containers run (Image, CommandLine, ParentImage,
+ParentCommandLine, User, ProcessId, ParentProcessId). Interactive sessions are not captured command by command, and
+network connections are decided in the kernel: `network_connection`, `file_event` and other categories are refused at
+import. Supported: maps, lists, `*` and `?` wildcards (case-insensitive), the `contains`, `startswith`, `endswith`,
+`all`, `re` and `cidr` modifiers, keyword lists, and conditions with `and`, `or`, `not`, parentheses, `1 of x*`,
+`all of x*` and `them`; aggregations (`| count()`) are refused. **An imported rule only warns:** it never makes Arx
+act on its own, and its level is kept up to high (a «critical» rule alerts as high). Its `attack.tNNNN` tags travel
+with the alert and the exported event.
+
 ## 12. The improvement program
 
 Arx can send an anonymous usage report every few days, **only if you say yes**. Nothing is sent by
@@ -1881,6 +1899,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
+| `arx sigma` | `import <file\|folder>`, `list`, `test <rule> <event.json>`, `rm <id>` | imported Sigma rules: they warn, never act (section 11.14) |
 | `arx shell` | | interactive console |
 
 **Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the

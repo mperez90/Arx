@@ -1677,6 +1677,24 @@ la lista fuera de límites), como mucho 7 días. Como **watcher** (destino de ex
 `cscli machines add`), la fuerza bruta, los escaneos, las contraseñas adivinadas y las reverse shells que detecta Arx
 llegan a CrowdSec como alertas, y sus perfiles deciden para el resto de tus bouncers.
 
+### 11.14 `arx sigma`: tus reglas Sigma
+
+```bash
+sudo arx sigma import ./reglas/           # un fichero o una carpeta: cada regla se comprueba; lo que Arx no puede usar se rechaza, con el motivo
+sudo arx sigma list                       # las reglas importadas, su nivel y sus técnicas de ATT&CK
+sudo arx sigma test regla.yml evento.json # ¿casa? (un evento con Image, CommandLine, ParentImage, User…)
+sudo arx sigma rm <id>                    # quitar una (palabra: es vigilar menos)
+```
+
+Arx evalúa las reglas `process_creation` sobre lo que ejecutan los servicios y los contenedores (Image, CommandLine,
+ParentImage, ParentCommandLine, User, ProcessId, ParentProcessId). Las sesiones interactivas no se capturan comando a
+comando, y las conexiones de red las decide el kernel: `network_connection`, `file_event` y las demás categorías se
+rechazan al importar. Se entienden mapas, listas, comodines `*` y `?` (sin distinguir mayúsculas), los modificadores
+`contains`, `startswith`, `endswith`, `all`, `re` y `cidr`, listas de palabras clave, y condiciones con `and`, `or`,
+`not`, paréntesis, `1 of x*`, `all of x*` y `them`; las agregaciones (`| count()`) se rechazan. **Una regla importada
+solo avisa:** nunca hace que Arx actúe solo, y su nivel se respeta hasta alto (una regla «critical» avisa como alta).
+Sus etiquetas `attack.tNNNN` viajan con el aviso y con el evento exportado.
+
 ## 12. El programa de mejora
 
 Arx puede enviar un informe de uso anónimo cada pocos días, **solo si dices que sí**. Por defecto no
@@ -1899,6 +1917,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |
+| `arx sigma` | `import <fichero\|carpeta>`, `list`, `test <regla> <evento.json>`, `rm <id>` | reglas Sigma importadas: avisan, nunca actúan (sección 11.14) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las

@@ -150,6 +150,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "gauge": (0, tr("log and watch the trend"), True, tr("weak signal; observe first")),
     "egress_profile": (0, tr("cut in the kernel at its first packet; the service keeps running"), True,
                        tr("outside the behavior Arx observed for it; if it is legitimate, accept it")),
+    "sigma": (0, tr("log and alert"), True,
+              tr("a rule you imported: it can only warn, never make Arx act on its own")),
     "ransomware": (1, tr("freeze the process that is encrypting, what it launched and its scope, and cut its network"),
                    True, tr("every second it runs is more data lost; freezing keeps it intact for you to decide")),
     "unexpected_exec": (1, tr("isolate that process: no network, and suspended if there are signs of harm"), True,

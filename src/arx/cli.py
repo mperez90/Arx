@@ -440,6 +440,11 @@ def cmd_ai(args: argparse.Namespace) -> int:
     return ai_cli.run(args)
 
 
+def cmd_sigma(args: argparse.Namespace) -> int:
+    from arx.modules import sigma_cli
+    return sigma_cli.run(args)
+
+
 def cmd_intel(args: argparse.Namespace) -> int:
     from arx.modules import intel_cli
     return intel_cli.run(args)
@@ -680,6 +685,8 @@ def build_parser() -> argparse.ArgumentParser:
     export_cli.register(sub)
     from arx.modules import intel_cli  # 0.1.0 (fase 5): reputación de IP (AbuseIPDB)
     intel_cli.register(sub)
+    from arx.modules import sigma_cli  # 0.1.0 (fase 5): reglas Sigma importadas
+    sigma_cli.register(sub)
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
@@ -806,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
-                "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "export": cmd_export, "intel": cmd_intel}
+                "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.
