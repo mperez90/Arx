@@ -123,8 +123,13 @@ def fetch(startup: bool, cfg: dict | None = None, http=None) -> dict:
 
 # ── nftables ─────────────────────────────────────────────────────────────────
 def _nft(script: str) -> bool:
+    """Una transacción de Arx (own_change): no obliga al barrido siguiente a volver a preguntar por cada bloqueo."""
+    from arx.modules import response
+
+    def run():
+        return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=60)
     try:
-        r = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=60)
+        r = response.own_change(run)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0
