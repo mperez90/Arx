@@ -17,6 +17,9 @@ Reglas que no se negocian:
   · Sin generación (no hay `status`, no se puede leer `updates/`) no se guarda nada: se pregunta cada vez.
 
 El que ejecuta es `provenance._q`, por `maintenance`: mismo aislamiento, mismo `NoAnswer`.
+
+W9 (0.1.0): en un host rpm (EL9/EL10, Fedora, Amazon Linux 2023) las mismas preguntas las contesta `rpmdb`, que lee
+`rpmdb.sqlite` directamente (sin procesos): misma API, misma caché por generación, mismo `NoAnswer`.
 """
 from __future__ import annotations
 
@@ -92,6 +95,31 @@ _owner_gen: str | None = None
 _owner_cache: "OrderedDict[str, str | None]" = OrderedDict()
 
 
+def backend() -> str:
+    """Qué base de paquetes tiene este host: «dpkg», «rpm» (rpmdb.sqlite) o «none». Por lo que hay, no por el nombre
+    de la distribución."""
+    if os.path.exists(STATUS):
+        return "dpkg"
+    from arx.modules import rpmdb
+    if rpmdb.db_path():
+        return "rpm"
+    return "none"
+
+
+def _rpm():
+    from arx.modules import rpmdb
+    return rpmdb
+
+
+def _rpm_source(srpm: str, name: str, evr: str) -> tuple[str, str]:
+    """«openssh-8.7p1-38.el9.src.rpm» → («openssh», «8.7p1-38.el9»)."""
+    base = srpm[:-len(".src.rpm")] if srpm.endswith(".src.rpm") else srpm
+    parts = base.rsplit("-", 2)
+    if len(parts) == 3 and parts[0]:
+        return parts[0], f"{parts[1]}-{parts[2]}"
+    return name, evr
+
+
 def clear() -> None:
     """Olvida todo lo guardado (las pruebas, y quien sepa que dpkg cambió sin dejar rastro)."""
     global _inventory, _owner_gen
@@ -107,6 +135,15 @@ def _q(argv: list[str], timeout: int, ok: tuple = (0,)) -> str | None:
 
 # ── la identidad de la base de dpkg ──────────────────────────────────────────
 def generation() -> str | None:
+    """Identidad de la base de paquetes, o None si no se puede asegurar (entonces nada se guarda).
+
+    En un host rpm, la de rpmdb.sqlite y su diario WAL."""
+    if backend() == "rpm":
+        return _rpm().generation()
+    return _dpkg_generation()
+
+
+def _dpkg_generation() -> str | None:
     """Identidad de la base de dpkg, o None si no se puede asegurar (entonces nada se guarda).
 
     `status`: inodo, tamaño y `mtime_ns` (dpkg lo reemplaza entero, y un `touch` también se nota). `updates/`:
@@ -161,10 +198,19 @@ def versions() -> Inventory:
         with _lock:  # quien esperaba la ranura encuentra ya el resultado de otro
             if gen is not None and _inventory is not None and _inventory.generation == gen:
                 return _inventory
-        out = _q(["dpkg-query", "-W", _FORMAT], INVENTORY_TIMEOUT_S)
-        if out is None and gen is not None:  # en un host dpkg, no poder ejecutar la consulta no es «sin paquetes»
-            raise NoAnswer("dpkg-query: could not run")
-        inv = Inventory(gen, _parse_inventory(out or ""))
+        if backend() == "rpm":
+            rpmdb = _rpm()
+            db = rpmdb.db()
+            try:
+                rows = [Package(n, a, evr, *_rpm_source(src, n, evr)) for n, a, evr, src in db.packages()]
+            except rpmdb.NoAnswer as e:
+                raise NoAnswer(str(e)) from e
+            inv = Inventory(gen, rows)
+        else:
+            out = _q(["dpkg-query", "-W", _FORMAT], INVENTORY_TIMEOUT_S)
+            if out is None and gen is not None:  # en un host dpkg, no poder ejecutar la consulta no es «sin paquetes»
+                raise NoAnswer("dpkg-query: could not run")
+            inv = Inventory(gen, _parse_inventory(out or ""))
         if gen is not None:  # sin generación (no es un host dpkg) se pregunta cada vez y no se guarda
             with _lock:
                 _inventory = inv
@@ -222,7 +268,15 @@ def _batches(paths: list[str]) -> Iterable[list[str]]:
 
 
 def _search(paths: list[str], dpkg_host: bool) -> dict[str, str]:
-    """{ruta: paquete} de las que dpkg conoce, de una llamada por lote. NoAnswer si dpkg no contesta."""
+    """{ruta: paquete} de las que dpkg conoce, de una llamada por lote. NoAnswer si dpkg no contesta. En un host rpm,
+    por el índice de nombres de fichero de rpmdb.sqlite (sin procesos)."""
+    if backend() == "rpm":
+        rpmdb = _rpm()
+        try:
+            got = rpmdb.db().owners(paths)
+        except rpmdb.NoAnswer as e:
+            raise NoAnswer(str(e)) from e
+        return {p: n for p, n in got.items() if n}
     found: dict[str, str] = {}
     wanted = set(paths)
     for batch in _batches(paths):

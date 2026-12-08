@@ -1,0 +1,423 @@
+"""Arx · rpmdb: lo que sabe la base de rpm, leído directamente (W9, 0.1.0)
+
+En EL9/EL10, Fedora y Amazon Linux 2023 la base de rpm es un SQLite (`rpmdb.sqlite`): una tabla `Packages` con la
+cabecera de cada paquete instalado y tablas índice (`Basenames`, `Name`…). Leerla con `sqlite3` (stdlib) en solo
+lectura es más rápido y más robusto que lanzar `rpm` por cada pregunta: ni un proceso por consulta, ni un scope de
+systemd, y SQLite en modo WAL nunca bloquea a rpm mientras escribe.
+
+La cabecera de un paquete (formato de rpm, big-endian): número de entradas, tamaño de los datos, las entradas
+(etiqueta, tipo, desplazamiento, cuenta) y el bloque de datos. De ahí salen el nombre y la versión, los ficheros
+(BASENAMES + DIRNAMES + DIRINDEXES), su modo, tamaño, banderas (%config, %ghost) y digest (con su algoritmo), los
+scriptlets y la firma de la cabecera (de la que sale el id de la llave con que firmó el distribuidor).
+
+Sin `rpmdb.sqlite` (EL8: Berkeley DB; SUSE: ndb) no se adivina nada: quien pregunta recibe None y usa el binario
+`rpm`. Un error de lectura no se convierte nunca en «sin paquetes»: sube como `NoAnswer`.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+import stat
+import struct
+import threading
+from collections import OrderedDict
+from typing import NamedTuple
+
+DB_DIRS = ("/var/lib/rpm", "/usr/lib/sysimage/rpm")
+DB_NAME = "rpmdb.sqlite"
+
+# etiquetas de la cabecera (rpmtag.h)
+TAG = {"NAME": 1000, "VERSION": 1001, "RELEASE": 1002, "EPOCH": 1003, "INSTALLTIME": 1008, "ARCH": 1022,
+       "PREIN": 1023, "POSTIN": 1024, "PREUN": 1025, "POSTUN": 1026, "FILESIZES": 1028, "FILEMODES": 1030,
+       "FILEDIGESTS": 1035, "FILELINKTOS": 1036, "FILEFLAGS": 1037, "SOURCERPM": 1044, "PREINPROG": 1085,
+       "POSTINPROG": 1086, "PREUNPROG": 1087, "POSTUNPROG": 1088, "DIRINDEXES": 1116, "BASENAMES": 1117,
+       "DIRNAMES": 1118, "FILEDIGESTALGO": 5011, "RSAHEADER": 268, "DSAHEADER": 267, "SHA256HEADER": 273,
+       "PRETRANS": 1151, "POSTTRANS": 1152, "VENDOR": 1011, "PACKAGER": 1015}
+NULL, CHAR, INT8, INT16, INT32, INT64, STRING, BIN, STRING_ARRAY, I18NSTRING = range(10)
+FILE_CONFIG, FILE_DOC, FILE_GHOST = 1, 2, 64
+DIGEST_ALGOS = {1: "md5", 2: "sha1", 8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
+HEADER_MAX = 64 * 1024 * 1024
+CACHE_MAX = 4096
+
+
+class NoAnswer(Exception):
+    """La base existe pero no se pudo leer: nunca se toma por «ningún paquete»."""
+
+
+class HeaderError(ValueError):
+    pass
+
+
+class FileEntry(NamedTuple):
+    path: str
+    mode: int
+    size: int
+    flags: int
+    digest: str
+    link: str
+
+
+# ── la cabecera ──────────────────────────────────────────────────────────────
+class Header:
+    """Una cabecera de rpm, leída bajo demanda (solo las etiquetas que se piden)."""
+
+    __slots__ = ("_blob", "_index", "_data")
+
+    def __init__(self, blob: bytes):
+        if len(blob) > HEADER_MAX:
+            raise HeaderError("header too large")
+        if blob[:3] == b"\x8e\xad\xe8":  # con su cabecera de 8 bytes (fichero .rpm), no como en la base
+            blob = blob[8:]
+        if len(blob) < 8:
+            raise HeaderError("short header")
+        il, dl = struct.unpack_from(">ii", blob, 0)
+        if il < 0 or dl < 0 or il > 65536 or 8 + il * 16 + dl > len(blob):
+            raise HeaderError("bad header sizes")
+        self._blob = blob
+        self._data = 8 + il * 16
+        self._index = {}
+        for i in range(il):
+            tag, typ, off, count = struct.unpack_from(">iiii", blob, 8 + i * 16)
+            if 0 <= off <= dl and count >= 0:
+                self._index.setdefault(tag, (typ, off, count))
+
+    def _raw(self, tag: int):
+        hit = self._index.get(tag)
+        if hit is None:
+            return None
+        typ, off, count = hit
+        base = self._data + off
+        end = len(self._blob)
+        if typ in (STRING, I18NSTRING, STRING_ARRAY):
+            n = 1 if typ == STRING else count
+            out, pos = [], base
+            for _ in range(n):
+                nul = self._blob.find(b"\0", pos, end)
+                if nul < 0:
+                    raise HeaderError("unterminated string")
+                out.append(self._blob[pos:nul].decode("utf-8", "surrogateescape"))
+                pos = nul + 1
+            return out[0] if typ == STRING else (out[0] if typ == I18NSTRING and out else out)
+        size = {CHAR: 1, INT8: 1, INT16: 2, INT32: 4, INT64: 8}.get(typ)
+        if size:
+            if base + size * count > end:
+                raise HeaderError("integer array out of bounds")
+            fmt = {1: "B", 2: "H", 4: "I", 8: "Q"}[size]
+            return list(struct.unpack_from(f">{count}{fmt}", self._blob, base))
+        if typ == BIN:
+            if base + count > end:
+                raise HeaderError("binary out of bounds")
+            return self._blob[base:base + count]
+        return None
+
+    def str(self, name: str) -> str | None:
+        v = self._raw(TAG[name])
+        if isinstance(v, list):
+            return v[0] if v else None
+        return v if isinstance(v, str) else None
+
+    def int(self, name: str) -> int | None:
+        v = self._raw(TAG[name])
+        return v[0] if isinstance(v, list) and v and isinstance(v[0], int) else None
+
+    def ints(self, name: str) -> list[int]:
+        v = self._raw(TAG[name])
+        return v if isinstance(v, list) and all(isinstance(x, int) for x in v) else []
+
+    def strs(self, name: str) -> list[str]:
+        v = self._raw(TAG[name])
+        if isinstance(v, str):
+            return [v]
+        return v if isinstance(v, list) and all(isinstance(x, str) for x in v) else []
+
+    def bin(self, name: str) -> bytes | None:
+        v = self._raw(TAG[name])
+        return v if isinstance(v, (bytes, bytearray)) else None
+
+    # lo que importa a Arx
+    @property
+    def name(self) -> str:
+        return self.str("NAME") or ""
+
+    def evr(self) -> str:
+        epoch = self.int("EPOCH")
+        return (f"{epoch}:" if epoch else "") + f"{self.str('VERSION') or ''}-{self.str('RELEASE') or ''}"
+
+    def files(self) -> list[FileEntry]:
+        names, dirs, idx = self.strs("BASENAMES"), self.strs("DIRNAMES"), self.ints("DIRINDEXES")
+        if not names:
+            return []
+        n = len(names)
+        modes = self.ints("FILEMODES") or [0] * n
+        sizes = self.ints("FILESIZES") or [0] * n
+        flags = self.ints("FILEFLAGS") or [0] * n
+        digests = self.strs("FILEDIGESTS") or [""] * n
+        links = self.strs("FILELINKTOS") or [""] * n
+        if not (len(idx) == len(modes) == len(sizes) == len(flags) == len(digests) == len(links) == n):
+            raise HeaderError("file arrays of different lengths")
+        out = []
+        for i in range(n):
+            if not 0 <= idx[i] < len(dirs):
+                raise HeaderError("dir index out of range")
+            out.append(FileEntry(dirs[idx[i]] + names[i], modes[i], sizes[i], flags[i], digests[i], links[i]))
+        return out
+
+    def digest_algo(self) -> str:
+        return DIGEST_ALGOS.get(self.int("FILEDIGESTALGO") or 1, "md5")
+
+    def signer(self) -> str | None:
+        """El id de la llave (16 hex) que firmó la cabecera, o None si no está firmada."""
+        for tag in ("RSAHEADER", "DSAHEADER"):
+            sig = self.bin(tag)
+            if sig:
+                kid = pgp_issuer(bytes(sig))
+                if kid:
+                    return kid
+        return None
+
+    def scripts(self) -> dict[str, str]:
+        out = {}
+        for phase in ("PRETRANS", "PREIN", "POSTIN", "PREUN", "POSTUN", "POSTTRANS"):
+            text = self.str(phase)
+            if text:
+                out[phase.lower()] = text
+        return out
+
+
+# ── la firma (OpenPGP) ───────────────────────────────────────────────────────
+def pgp_issuer(sig: bytes) -> str | None:
+    """El emisor de una firma OpenPGP (v3 o v4): su id de llave en hex, o None. Solo se lee; verificar la firma es
+    cosa de rpm al instalar (lo que se comprueba aquí es QUIÉN firmó lo que quedó instalado)."""
+    try:
+        tag_byte = sig[0]
+        if not tag_byte & 0x80:
+            return None
+        if tag_byte & 0x40:  # formato nuevo
+            l0 = sig[1]
+            if l0 < 192:
+                body, start = l0, 2
+            elif l0 < 224:
+                body, start = ((l0 - 192) << 8) + sig[2] + 192, 3
+            else:
+                body, start = struct.unpack_from(">I", sig, 2)[0], 6
+        else:
+            ltype = tag_byte & 3
+            hdr = {0: 1, 1: 2, 2: 4}.get(ltype)
+            if hdr is None:
+                return None
+            body = int.from_bytes(sig[1:1 + hdr], "big")
+            start = 1 + hdr
+        p = sig[start:start + body]
+        version = p[0]
+        if version == 3:
+            return p[7:15].hex()
+        if version in (4, 5, 6):
+            pos = 4
+            for _area in range(2):  # subpaquetes con hash y sin hash
+                n = struct.unpack_from(">H", p, pos)[0]
+                pos += 2
+                end = pos + n
+                while pos < end:
+                    l0 = p[pos]
+                    if l0 < 192:
+                        sl, pos = l0, pos + 1
+                    elif l0 < 255:
+                        sl, pos = ((l0 - 192) << 8) + p[pos + 1] + 192, pos + 2
+                    else:
+                        sl, pos = struct.unpack_from(">I", p, pos + 1)[0], pos + 5
+                    st = p[pos] & 0x7F
+                    data = p[pos + 1:pos + sl]
+                    if st == 16 and len(data) == 8:          # issuer key id
+                        return data.hex()
+                    if st == 33 and len(data) >= 21:         # issuer fingerprint (v4: 20 bytes)
+                        return data[-8:].hex()
+                    pos += sl
+                pos = end
+        return None
+    except (IndexError, struct.error):
+        return None
+
+
+# ── la base ──────────────────────────────────────────────────────────────────
+def db_path() -> str | None:
+    for d in DB_DIRS:
+        p = os.path.join(d, DB_NAME)
+        if os.path.isfile(p):
+            return os.path.realpath(p)
+    return None
+
+
+def generation(path: str | None = None) -> str | None:
+    """Identidad de la base: la del fichero y la de su diario WAL (rpm escribe primero en el WAL)."""
+    path = path or db_path()
+    if not path:
+        return None
+    parts = []
+    for p in (path, path + "-wal"):
+        try:
+            st = os.stat(p)
+            parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
+        except FileNotFoundError:
+            parts.append("-")
+        except OSError:
+            return None
+    return "|".join(parts)
+
+
+def _connect(path: str) -> sqlite3.Connection:
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5, check_same_thread=False)
+        con.execute("PRAGMA query_only = ON")
+        return con
+    except sqlite3.Error as e:
+        raise NoAnswer(f"rpmdb: {e}") from e
+
+
+class Db:
+    """Una lectura de la base, con caché de cabeceras por generación."""
+
+    def __init__(self, path: str | None = None):
+        self.path = path or db_path()
+        self._lock = threading.Lock()
+        self._gen = None
+        self._headers: OrderedDict = OrderedDict()   # hnum → Header
+        self._by_name: dict[str, list[int]] | None = None
+
+    def _fresh(self) -> None:
+        gen = generation(self.path)
+        if gen != self._gen:
+            self._gen = gen
+            self._headers.clear()
+            self._by_name = None
+
+    def _header(self, con: sqlite3.Connection, hnum: int) -> Header | None:
+        h = self._headers.get(hnum)
+        if h is not None:
+            self._headers.move_to_end(hnum)
+            return h
+        row = con.execute("SELECT blob FROM Packages WHERE hnum = ?", (hnum,)).fetchone()
+        if not row:
+            return None
+        h = Header(bytes(row[0]))
+        self._headers[hnum] = h
+        while len(self._headers) > CACHE_MAX:
+            self._headers.popitem(last=False)
+        return h
+
+    def _query(self, fn):
+        if not self.path:
+            raise NoAnswer("rpmdb: no database")
+        with self._lock:
+            self._fresh()
+            con = _connect(self.path)
+            try:
+                return fn(con)
+            except sqlite3.Error as e:
+                raise NoAnswer(f"rpmdb: {e}") from e
+            except HeaderError as e:
+                raise NoAnswer(f"rpmdb header: {e}") from e
+            finally:
+                con.close()
+
+    def packages(self) -> list[tuple[str, str, str, str]]:
+        """(nombre, arquitectura, epoch:versión-release, srpm) de todo lo instalado."""
+        def run(con):
+            out = []
+            for hnum, in con.execute("SELECT hnum FROM Packages"):
+                h = self._header(con, hnum)
+                if h is None or not h.name or h.name == "gpg-pubkey":
+                    continue
+                out.append((h.name, h.str("ARCH") or "noarch", h.evr(), h.str("SOURCERPM") or ""))
+            return out
+        return self._query(run)
+
+    def owners(self, paths: list[str]) -> dict[str, str | None]:
+        """{ruta: paquete} por el índice de nombres de fichero (`Basenames`): sin recorrer todos los paquetes."""
+        def run(con):
+            out: dict[str, str | None] = {}
+            for path in paths:
+                base = os.path.basename(path)
+                found = None
+                for hnum, _idx in con.execute("SELECT hnum, idx FROM Basenames WHERE key = ?", (base,)):
+                    h = self._header(con, hnum)
+                    if h is None:
+                        continue
+                    if any(f.path == path for f in h.files() if os.path.basename(f.path) == base):
+                        found = h.name
+                        break
+                out[path] = found
+            return out
+        return self._query(run)
+
+    def header_of(self, name: str) -> Header | None:
+        def run(con):
+            rows = con.execute("SELECT hnum FROM Name WHERE key = ?", (name,)).fetchall()
+            for (hnum,) in rows:
+                h = self._header(con, hnum)
+                if h is not None:
+                    return h
+            return None
+        return self._query(run)
+
+
+_db: list = [None]
+
+
+def db() -> Db | None:
+    """La base de este host (una por proceso), o None si no hay rpmdb.sqlite."""
+    path = db_path()
+    if not path:
+        return None
+    if _db[0] is None or _db[0].path != path:
+        _db[0] = Db(path)
+    return _db[0]
+
+
+# ── verificar ficheros contra la cabecera (lo que hace `rpm -V`, en proceso) ─
+def _digest(path: str, algo: str) -> str | None:
+    try:
+        h = hashlib.new(algo)
+    except ValueError:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def verify(h: Header, root: str = "") -> tuple[list[str], list[str]]:
+    """(cambiados, que faltan) de un paquete, como `rpm -V` pero en proceso. No cuentan %config (los cambia su
+    dueño), %ghost (los crea el programa), directorios ni dispositivos; un enlace se compara por su destino."""
+    algo = h.digest_algo()
+    changed, missing = [], []
+    for f in h.files():
+        if f.flags & (FILE_CONFIG | FILE_GHOST):
+            continue
+        p = root + f.path
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            missing.append(f.path)
+            continue
+        except OSError:
+            continue
+        if stat.S_ISLNK(f.mode):
+            try:
+                if os.readlink(p) != f.link:
+                    changed.append(f.path)
+            except OSError:
+                changed.append(f.path)
+            continue
+        if not stat.S_ISREG(f.mode) or not f.digest:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size != f.size or _digest(p, algo) != f.digest:
+            changed.append(f.path)
+    return changed, missing

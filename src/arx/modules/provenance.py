@@ -132,7 +132,10 @@ def _q(argv: list[str], timeout: int = 10, strict: bool = False, ok: tuple = (0,
 
 
 def available() -> bool:
-    """¿Hay una base de paquetes contra la que probar algo? Sin ella, nada queda verificado."""
+    """¿Hay una base de paquetes contra la que probar algo? Sin ella, nada queda verificado. W9: también rpm
+    (rpmdb.sqlite, leída en proceso)."""
+    if pkgdb.backend() == "rpm":
+        return True
     return bool(shutil.which("dpkg-query") and shutil.which("apt-cache") and os.path.isdir(DPKG_INFO))
 
 
@@ -180,7 +183,11 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
 
     Es lo que `dpkg --verify` da por alerta (el md5 distinto y `missing`), sin el scope de systemd que cada llamada
     abre. Rutas absolutas. None si no se puede PROBAR (sin `.md5sums`, una línea que dpkg no escribiría, un fichero
-    que no es regular o no se puede leer): quien lo usa tiene que recurrir a `dpkg --verify`, no darlo por limpio."""
+    que no es regular o no se puede leer): quien lo usa tiene que recurrir a `dpkg --verify`, no darlo por limpio.
+    En un host rpm, contra los digests de la cabecera (como `rpm -V`, en proceso)."""
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        return rpmtrust.verify_package(pkg, root="" if not root or root == "/" else root.rstrip("/"))
     root = root or PKG_ROOT
     try:
         with open(next(s for s in _md5sums_files(pkg) if os.path.isfile(s)), encoding="utf-8", errors="replace") as f:
@@ -228,9 +235,10 @@ def _intact_remember(key: tuple, signature: tuple, value: bool) -> None:
 
 
 def intact(path: str, pkg: str) -> bool | None:
-    """¿El fichero es el que instaló dpkg? None si dpkg no guardó su resumen (no se puede probar)."""
+    """¿El fichero es el que instaló dpkg (o rpm)? None si no guardó su resumen (no se puede probar)."""
     key = (path, pkg)
-    sums = tuple(_file_signature(f) for f in _md5sums_files(pkg))
+    rpm = pkgdb.backend() == "rpm"
+    sums = (pkgdb.generation(),) if rpm else tuple(_file_signature(f) for f in _md5sums_files(pkg))
     signature = (_file_signature(path), sums)
     hit = _intact_cache.get(key)
     if hit and hit[1] == signature and signature[0] is not None and 0 <= time.monotonic() - hit[0] < INTACT_TTL_S:
@@ -244,6 +252,9 @@ def intact(path: str, pkg: str) -> bool | None:
 
 
 def _intact_uncached(path: str, pkg: str) -> bool | None:
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        return rpmtrust.intact(path, pkg, _variants)
     wanted = {p.lstrip("/") for p in _variants(path)}
     for s in _md5sums_files(pkg):
         try:
@@ -291,7 +302,13 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     Que el repo ya no liste la versión instalada (publicó una más nueva y este host aún no actualiza)
     NO la convierte en un .deb suelto: apt verificó su firma cuando la instaló (B43, prueba real F2:
     openssh-server quedó en «suelto» 0,00 para siempre tras un `apt update`, y su confinamiento expulsó
-    sesiones de administración). Suelto es lo que ningún repositorio firmado sirve en ninguna versión."""
+    sesiones de administración). Suelto es lo que ningún repositorio firmado sirve en ninguna versión.
+
+    En un host rpm: la firma de la cabecera instalada, con una llave de un repositorio habilitado con gpgcheck."""
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        return _cached(("origin", pkg, installed_only), lambda: rpmtrust.signed_origin(pkg, installed_only))
+
     def look():
         out = _q(["apt-cache", "policy", pkg.partition(":")[0]], strict=True)
         if not out:

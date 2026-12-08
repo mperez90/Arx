@@ -3677,4 +3677,16 @@ ES = {
         'no se aplicó: Arx aún no ha observado {unit} lo bastante para saber qué ejecuta',
     'The witness did not create its certificate: journalctl -u arx-witness':
         'El testigo no creó su certificado: journalctl -u arx-witness',
+    'signed with key {k}, which this system does not trust':
+        'firmado con la llave {k}, en la que este sistema no confía',
+    'there is no rpm database here':
+        'aquí no hay base de rpm',
+    'rpm does not know this package':
+        'rpm no conoce este paquete',
+    'the installed package carries no signature (a local build, or installed with --nosignature)':
+        'el paquete instalado no lleva firma (construido a mano, o instalado con --nosignature)',
+    'signed with key {k} ({repos})':
+        'firmado con la llave {k} ({repos})',
+    'signed with key {k}, imported by hand: no enabled repository with gpgcheck uses it':
+        'firmado con la llave {k}, importada a mano: ningún repositorio habilitado con gpgcheck la usa',
 }
