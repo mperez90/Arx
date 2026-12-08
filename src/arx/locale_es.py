@@ -3707,4 +3707,6 @@ ES = {
         'dnf no está disponible',
     'rpm has no record of its files':
         'rpm no tiene registro de sus ficheros',
+    "package update {package} ({version}): the package manager and the package's scripts wrote {files}":
+        'actualización del paquete {package} ({version}): el gestor de paquetes y los scripts del paquete escribieron {files}',
 }

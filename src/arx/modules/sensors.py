@@ -40,7 +40,8 @@ IDENT_WATCH = ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc
                "/root/.ssh"]
 # B77: quién escribe la configuración crítica (solo autoría: estos eventos no son hallazgos por sí mismos)
 CFG_KEY = "arx_cfg"
-CFG_WATCH = ["/etc/apt", "/etc/systemd/system", "/usr/local/lib/systemd", "/etc/crontab", "/etc/cron.d",
+CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   # W9: la cadena de confianza de dnf
+             "/etc/systemd/system", "/usr/local/lib/systemd", "/etc/crontab", "/etc/cron.d",
              "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron",
              # persistencias fuera de systemd y cron; en /root, ficheros sueltos (no el historial de la shell)
              "/etc/rc.local", "/etc/profile", "/etc/profile.d", "/etc/bash.bashrc", "/etc/environment",
@@ -842,8 +843,8 @@ def read_auditd_events() -> list[dict]:
         # lo que dpkg y los scripts de mantenimiento del paquete firmado dueño del fichero escribieron dentro de su
         # transacción: no abre un high (piloto d13, sudo). Queda a la vista, y la integridad sigue comparando el contenido
         events.append({"sev": "info", "kind": "auditd",
-                       "detail": tr("package update {package} ({version}): its dpkg and maintainer scripts wrote "
-                                    "{files}", package=u["package"], version=u["version"],
+                       "detail": tr("package update {package} ({version}): the package manager and the package's "
+                                    "scripts wrote {files}", package=u["package"], version=u["version"],
                                     files=", ".join(u["files"][:6]))[:400],
                        "why": tr("written inside the transaction of the signed package that owns the files; the "
                                  "content is still checked against the baseline"),

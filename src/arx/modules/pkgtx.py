@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import collections
 import os
+import re
 import time
 
 from arx.modules import integrity, pkgdb, procring, provenance, sensors
@@ -322,12 +323,54 @@ def remember(events: list[list[str]]) -> None:
                 continue
             key = (p.get("dev"), p["inode"])
             names: list = []
-            for at, path in sorted(_inodes.pop(key, []) + [(f["at"], _absolute(name, f["cwd"]))]):
+            parent = None if name.startswith("/") else _parent_dir(f)
+            full = os.path.normpath(os.path.join(parent, name)) if parent else _absolute(name, f["cwd"])
+            for at, path in sorted(_inodes.pop(key, []) + [(f["at"], full)]):
                 if not names or names[-1][1] != path:  # una racha del mismo nombre cuenta desde la primera vez
                     names.append((at, path))
             _inodes[key] = names[-INODE_NAMES:]
     while len(_inodes) > INODES_MAX:
         _inodes.popitem(last=False)
+
+
+_watched_cache: dict = {"at": 0.0, "map": {}}
+
+
+def _dev(st_dev: int) -> str:
+    return f"{os.major(st_dev):02x}:{os.minor(st_dev):02x}"
+
+
+def _watched_inodes() -> dict:
+    """{(dev, inodo): ruta} de los ficheros de identidad vigilados y de sus directorios (cada 60 s). Con él se nombra
+    lo que auditd ve sin una ruta útil: un `fchownat` de librpm relativo a un descriptor de directorio (el nombre es
+    relativo al directorio, no al cwd) o un `chmod` por /proc/self/fd/N (systemd-tmpfiles). W9, Rocky 9."""
+    now = time.monotonic()
+    if now - _watched_cache["at"] < 60 and _watched_cache["map"]:
+        return _watched_cache["map"]
+    out = {}
+    for path in sensors.IDENT_WATCH:
+        for p in {path, os.path.dirname(path.rstrip("/"))}:
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            out[(_dev(st.st_dev), str(st.st_ino))] = p
+    _watched_cache.update(at=now, map=out)
+    return out
+
+
+def _parent_dir(f: dict) -> str | None:
+    """El directorio del evento según su registro PARENT: absoluto, o el directorio vigilado con ese inodo."""
+    for p in f["paths"]:
+        if p.get("nametype") != "PARENT":
+            continue
+        name = p.get("name") or ""
+        if name.startswith("/") and not name.startswith("/proc/"):
+            return name
+        known = _watched_inodes().get((p.get("dev"), p.get("inode")))
+        if known:
+            return known
+    return None
 
 
 def _files(f: dict) -> list[str] | None:
@@ -337,6 +380,18 @@ def _files(f: dict) -> list[str] | None:
         if p.get("nametype") == "PARENT":
             continue
         name = p.get("name")
+        if name and (name.startswith("/proc/self/fd/") or re.match(r"^/proc/\d+/fd/\d+$", name)):
+            # por un descriptor: el inodo dice qué fichero era (si es uno vigilado)
+            known = _watched_inodes().get((p.get("dev"), p.get("inode")))
+            if not known:
+                return None
+            out.append(known)
+            continue
+        if name and not name.startswith("/") and name != "(null)":
+            parent = _parent_dir(f)
+            if parent:  # relativo a un descriptor de directorio (los *at de librpm), no al cwd
+                out.append(os.path.normpath(os.path.join(parent, name)))
+                continue
         if name == "(null)" or not name:
             # el nombre más reciente que se le conoció a ese inodo hasta este evento (un inodo se reutiliza)
             known = [path for at, path in _inodes.get((p.get("dev"), p.get("inode")), ())
@@ -350,7 +405,11 @@ def _files(f: dict) -> list[str] | None:
 
 
 def _stem(path: str) -> str:
-    """El fichero que dpkg está dejando en su sitio: `README.dpkg-new` es `README`."""
+    """El fichero que dpkg está dejando en su sitio: `README.dpkg-new` es `README`. rpm escribe `sudoers;6936e1a4`
+    y lo renombra al final: es `sudoers`."""
+    m = re.match(r"^(.+);[0-9a-f]{8}$", path)
+    if m:
+        return m.group(1)
     for suffix in _DPKG_SUFFIXES:
         if path.endswith(suffix) and len(path) > len(suffix) and not path.endswith("/" + suffix):
             return path[:-len(suffix)]
