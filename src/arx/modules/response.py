@@ -810,14 +810,21 @@ def _births_json(births: dict, pids) -> dict:
     return {str(pid): births[pid] for pid in pids if births.get(pid) is not None}
 
 
+_GONE_RE = re.compile(r"No such file or directory|does not exist|non-existent|Could not find", re.I)
+
+
 def _apply_revert(revert) -> str | None:
-    """Ejecuta una reversión y la describe. Solo formas conocidas: nunca texto libre."""
+    """Ejecuta una reversión y la describe. Solo formas conocidas: nunca texto libre. None si NO se pudo deshacer:
+    sigue en vigor y se dice (antes se daba por levantado aunque la orden fallara, y el registro y el núcleo
+    dejaban de coincidir). Lo que ya no estaba (caducó, un flush) cuenta como deshecho."""
     argv = _revert_argv(revert)
     if argv:
         try:
-            subprocess.run(argv, capture_output=True, text=True, timeout=15)
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
-            pass  # la herramienta ya no está; no romper el bucle de guardia
+            return None   # la herramienta no responde: sigue en vigor
+        if getattr(r, "returncode", 0) != 0 and not _GONE_RE.search(getattr(r, "stderr", "") or ""):
+            return None
         return " ".join(argv)
     if isinstance(revert, dict) and revert.get("tool") == "sigstop":
         pids, exe = revert.get("pids"), revert.get("exe")
@@ -2648,15 +2655,23 @@ def restore_kernel_blocks(now=None) -> dict | None:
             continue
         if _nft_has(name, element):
             continue
-        missing += 1
-        minutes = max(1, int((exp - now).total_seconds() // 60) + 1)
-        try:
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", name,
-                                f"{{ {element} timeout {minutes}m }}"],
-                               capture_output=True, text=True, timeout=15)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        restored += r.returncode == 0
+        # Bajo el MISMO cerrojo que «deshacer» y releyendo el registro: si una persona lo levantó entre la lectura de
+        # arriba y aquí (otro proceso: la CLI, Telegram, la consola), no se repone ni se anuncia un firewall vaciado
+        # (lab de red, u24: el C2 que el operador acababa de soltar volvía a la lista con un aviso alto falso)
+        with config.locked():
+            if not any(x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert") for x in _load_blocks()):
+                continue
+            if _nft_has(name, element):
+                continue
+            missing += 1
+            minutes = max(1, int((exp - now).total_seconds() // 60) + 1)
+            try:
+                r = subprocess.run(["nft", "add", "element", "inet", "arx", name,
+                                    f"{{ {element} timeout {minutes}m }}"],
+                                   capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            restored += r.returncode == 0
     if gen is not None and restored == missing and not report["failed"]:  # todo en su sitio: la generación de después
         _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
     if not missing:

@@ -36,7 +36,7 @@ PORT=8097
 
 cleanup() {
     att "systemctl stop arxlab-dl arxlab-listen 2>/dev/null; true" >/dev/null 2>&1
-    vm "systemctl stop arxlab-exfil arxlab-rs 2>/dev/null; rm -f /etc/systemd/system/$SVC; systemctl daemon-reload
+    vm "systemctl stop arxlab-exfil arxlab-rs arxlab-rs2 2>/dev/null; rm -f /etc/systemd/system/$SVC; systemctl daemon-reload
         python3 -c \"$(undo_py "arxlab|$A")\" >/dev/null 2>&1
         python3 - <<'PY'
 import json
@@ -142,12 +142,14 @@ a = read(); time.sleep(10); print(int((read() - a) / 10))
 PY"
 }
 T0=$(date +%s)
+N0=$(vm "wc -l < /var/lib/arx/incidents.jsonl")   # solo cuenta lo de ahora: el registro guarda pasadas anteriores
 att "systemctl stop arxlab-dl 2>/dev/null; systemd-run -q --unit=arxlab-dl --collect \
     curl -s --limit-rate 5M -o /dev/null http://$V:$PORT/dump"
 sleep 15
 r0=$(rate); echo "    salida del servicio: $((r0 / 1024)) KB/s"
 check "la descarga sale a ~5 MB/s" test "$r0" -gt 3000000
-check "incidente de exfiltración (alto)" waitfor 1200 vm "grep '\"finding_kind\": \"exfiltration\"' /var/lib/arx/incidents.jsonl | grep -q '$SVC'"
+check "incidente de exfiltración (alto)" waitfor 1200 vm "tail -n +$((N0 + 1)) /var/lib/arx/incidents.jsonl | \
+    grep '\"finding_kind\": \"exfiltration\"' | grep -q '$SVC'"
 echo "    (detectado a los $(( $(date +%s) - T0 )) s; dos ventanas de 5 min por encima de lo aprendido)"
 check "su salida, limitada en el núcleo" waitfor 30 vm "nft list chain inet arx exfil | grep -q 'arx-exfil-'"
 sleep 12
@@ -172,7 +174,8 @@ while True:
     c, _ = s.accept(); time.sleep(300)
 '"
 sleep 2
-vm "cat > /srv/arxlab-net/rs.py <<'PY'
+N1=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
+vm "mkdir -p /srv/arxlab-net; cat > /srv/arxlab-net/rs.py <<'PY'
 import os, socket, sys, time
 time.sleep(20)                       # corre ya: nada se ejecuta después (el barrido de procesos no ve nada nuevo)
 t = time.time()
@@ -185,7 +188,8 @@ PY
 mkdir -p /srv/arxlab-net; chmod a+rx /srv/arxlab-net /srv/arxlab-net/rs.py; rm -f /run/arxlab-rs.t
 systemctl stop arxlab-rs 2>/dev/null; systemd-run -q --unit=arxlab-rs --collect python3 /srv/arxlab-net/rs.py $A"
 check "la reverse shell conecta" waitfor 40 vm "test -s /run/arxlab-rs.t"
-check "incidente de reverse shell" waitfor 40 vm "grep '\"finding_kind\": \"reverse_shell\"' /var/lib/arx/incidents.jsonl | grep -q '$A'"
+check "incidente de reverse shell" waitfor 40 vm "tail -n +$((N1 + 1)) /var/lib/arx/incidents.jsonl | \
+    grep '\"finding_kind\": \"reverse_shell\"' | grep -q '$A'"
 lat=$(vm "python3 - <<'PY'
 import json, datetime
 t = float(open('/run/arxlab-rs.t').read())
@@ -197,6 +201,25 @@ echo "    detectada a los ${lat} s de abrirse la conexión"
 check "en segundos, no al barrido siguiente (≤ 12 s)" python3 -c "import sys; sys.exit(0 if 0 <= float('$lat') <= 12 else 1)"
 check "contenida: el destino cortado o el intérprete parado" waitfor 30 vm "nft list table inet arx | grep -q '$A' || \
     ! systemctl is-active -q arxlab-rs || grep -q '^State:.*T' /proc/\$(systemctl show -p MainPID --value arxlab-rs)/status"
+
+step "4. otra reverse shell al MISMO destino, de otro usuario (nobody), en la ventana de deduplicado"
+# el bloqueo del destino de la primera se levanta: así la segunda conecta (y se ve si Arx la detecta por sí misma)
+vm "python3 -c \"$(undo_py "$A")\" >/dev/null 2>&1; rm -f /run/arxlab-rs.t; mkdir -p /run/arxlab; chmod 777 /run/arxlab
+    sed -i 's|/run/arxlab-rs.t|/run/arxlab/rs2.t|' /srv/arxlab-net/rs.py
+    systemctl stop arxlab-rs2 2>/dev/null; systemd-run -q --unit=arxlab-rs2 --collect -p User=nobody python3 /srv/arxlab-net/rs.py $A"
+N2=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
+check "la segunda conecta" waitfor 40 vm "test -s /run/arxlab/rs2.t"
+check "incidente de la segunda" waitfor 40 vm "tail -n +$((N2 + 1)) /var/lib/arx/incidents.jsonl | \
+    grep '\"finding_kind\": \"reverse_shell\"' | grep -q '$A'"
+lat2=$(vm "python3 - <<'PY'
+import json, datetime
+t = float(open('/run/arxlab/rs2.t').read())
+rows = [json.loads(l) for l in open('/var/lib/arx/incidents.jsonl') if '\"reverse_shell\"' in l and '$A' in l]
+print(round(datetime.datetime.fromisoformat(rows[-1]['at']).timestamp() - t, 1))
+PY")
+echo "    detectada a los ${lat2} s (otro usuario, mismo destino)"
+check "también en segundos" python3 -c "import sys; sys.exit(0 if 0 <= float('$lat2') <= 12 else 1)"
+vm "systemctl stop arxlab-rs2 2>/dev/null; rm -rf /run/arxlab"
 
 echo
 echo "network-lab: $PASS ok, $FAIL fallos"
