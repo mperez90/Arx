@@ -162,5 +162,38 @@ class Ptrace(unittest.TestCase):
         self.assertEqual(revert["pids"], [777])
 
 
+class LearnedAndAdopted(FakeProc):
+    """CI (lab de contenedores, 2026-12-08): el agente del runner corre con su binario borrado (/tmp/provjobd…). Un
+    agente legítimo así nunca se aprendía y, al actualizar con --enforce, se habría suspendido. Lo borrado se aprende,
+    se acepta y una base antigua lo adopta una vez; lo que corre desde memoria, nunca."""
+
+    def test_what_was_learned_is_not_reported_and_memfd_never_is(self):
+        self.proc(120, "/tmp/provjobd123 (deleted)")
+        self.proc(121, "/memfd:x (deleted)")
+        self.assertEqual(sensors.fileless_items(self.root), ["/tmp/provjobd123"])
+        ev = sensors.detect_fileless(self.root, known={"/tmp/provjobd123", "/memfd:x"})
+        self.assertEqual([e["target"]["exe"] for e in ev], ["/memfd:x"])
+        self.assertNotIn("set", ev[0])
+
+    def test_a_deleted_program_can_be_accepted(self):
+        self.proc(122, "/opt/agent/bin/agent (deleted)")
+        ev = self.detect()
+        self.assertEqual((ev[0]["set"], ev[0]["item"]), ("fileless", "/opt/agent/bin/agent"))
+
+    def test_an_old_baseline_adopts_the_deleted_once_and_never_memfd(self):
+        from arx.modules import baseline, guard
+        self.proc(123, "/tmp/provjobd9 (deleted)")
+        self.proc(124, "/memfd:y (deleted)")
+        real = sensors.detect_fileless
+        with mock.patch.object(sensors, "detect_fileless", lambda known=(): real(self.root, known)), \
+                mock.patch.object(baseline, "adopt_items") as adopt:
+            out = guard._fileless({})
+        adopt.assert_called_once_with("fileless", ["/tmp/provjobd9"])
+        self.assertEqual(sorted((f["sev"], f["kind"]) for f in out), [("crit", "fileless_exec"),
+                                                                       ("info", "fileless_exec")])
+        self.assertEqual(response.classify(next(f for f in out if f["sev"] == "info"))["tier"], 0)
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -665,6 +665,27 @@ def _only_arx_runs_it(finding: dict) -> bool:
     return bool(pids) and all(response._is_own_process(p) for p in pids)
 
 
+def _fileless(sets: dict) -> list[dict]:
+    """W3. Con una base anterior a 0.1.0 (sin el conjunto), lo borrado que ya corría (un agente que se actualiza así)
+    se adopta una vez con un aviso: no se suspende por actualizar Arx. Lo que corre desde memoria nunca se adopta."""
+    known = sets.get("fileless")
+    found = sensors.detect_fileless(known=known or ())
+    if known is not None:
+        return found
+    adopt = [f for f in found if f.get("set") == "fileless"]
+    baseline.adopt_items("fileless", [f["item"] for f in adopt])
+    out = [f for f in found if f.get("set") != "fileless"]
+    if adopt:
+        out.append({"sev": "info", "kind": "fileless_exec",
+                    "detail": tr("{n} program(s) already running with their file deleted were adopted into the "
+                                 "baseline on upgrade: {names}", n=len(adopt),
+                                 names=", ".join(sorted(f["item"] for f in adopt)[:5])),
+                    "why": tr("the baseline predates this detection: what was already running is taken as normal "
+                              "once; review it with  arx status"),
+                    "target": {}, "fp_key": "fileless_exec|adopted"})
+    return out
+
+
 def _container_exec(base: dict, snap: dict) -> list[dict]:
     """W2: lo que corre en contenedores y venía en su imagen se aprende por imagen. Una imagen nueva (un despliegue) es
     un aviso informativo y lo que ejecuta en sus primeros minutos se aprende solo; un programa nuevo de una imagen ya
@@ -747,7 +768,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
-    findings += _quietly(lambda: sensors.detect_fileless(), [])  # W3: memfd y ejecutables borrados
+    findings += _quietly(lambda: _fileless(sets), [])  # W3: memfd y ejecutables borrados
     findings += _quietly(lambda: sensors.detect_miners(), [])    # W3: criptomineros
     findings += _quietly(lambda: _container_drift(sets), [])     # W2: ejecutar en un contenedor lo que no traía su imagen
     findings += _quietly(lambda: _container_exec(base, snap), [])  # W2: lo que sí traía, aprendido por imagen

@@ -48,32 +48,39 @@ hostpid() { pgrep -f "^$1" | head -1; }
 state_of() { ps -o stat= -p "$1" 2>/dev/null | tr -d ' '; }
 cg_of() { python3 -c "import sys; from arx.modules import containers; b = containers.of_process(int(sys.argv[1])); print(b['cgroup'] if b else '')" "$1"; }
 frozen() { grep -qx '1' "/sys/fs/cgroup/$1/cgroup.freeze" 2>/dev/null; }
+# El registro guarda el desenlace (sev, detalle, estado), no el tipo del hallazgo: se reconoce por su frase.
 incident() {  # incident KIND SEV TEXT → ¿hay un incidente así?
     python3 - "$ARX_STATE_DIR/incidents.jsonl" "$@" <<'EOF'
-import json, sys
+import json, os, sys
 path, kind, sev, text = sys.argv[1:5]
+phrase = {"container_drift": "not in its image", "reverse_shell": "outbound connection"}[kind]
+if not os.path.exists(path):
+    sys.exit(1)
 for line in open(path, errors="replace"):
     try:
         e = json.loads(line)
     except ValueError:
         continue
-    if e.get("kind") == kind and e.get("sev") == sev and text in json.dumps(e):
+    d = str(e.get("detail") or "")
+    if e.get("kind") == "incident" and e.get("sev") == sev and phrase in d and text in d:
         sys.exit(0)
 sys.exit(1)
 EOF
 }
-high_alerts() {  # altas o críticas fuera de los contenedores del lab (cada una es un falso positivo)
+high_alerts() {  # altas o críticas que no son lo plantado por el lab (cada una es un falso positivo)
     python3 - "$ARX_STATE_DIR/incidents.jsonl" <<'EOF'
-import json, sys
+import json, os, re, sys
+planted = re.compile(r"/tmp/xmrig|/opt/tool|/opt/adm|outbound connection: /usr/bin/bash")
 n = 0
-for line in open(sys.argv[1], errors="replace"):
+for line in open(sys.argv[1], errors="replace") if os.path.exists(sys.argv[1]) else ():
     try:
         e = json.loads(line)
     except ValueError:
         continue
-    if e.get("sev") in ("high", "crit") and e.get("kind") not in ("container_drift", "reverse_shell"):  # lo plantado
+    d = str(e.get("detail") or "")
+    if e.get("kind") == "incident" and e.get("sev") in ("high", "crit") and not planted.search(d):
         n += 1
-        print("    FP:", e.get("kind"), str(e.get("detail"))[:160])
+        print("    FP:", d[:160])
 sys.exit(1 if n else 0)
 EOF
 }
@@ -119,10 +126,11 @@ sweep --enforce
 check "hallazgo crítico de drift" incident container_drift crit /tmp/xmrig
 check "contenedor congelado ($CG)" frozen "$CG"
 check "el de al lado sigue sirviendo" curl -s -o /dev/null --max-time 5 http://127.0.0.1:18080/
-check "el binario sigue en el contenedor (nada se borra)" test -f "$(docker inspect -f '{{.GraphDriver.Data.UpperDir}}' arxlab-app)/tmp/xmrig"
+check "el binario sigue en el contenedor (nada se borra)" test -f "/proc/$P/root/tmp/xmrig"  # congelado: sin docker exec
 check "copia como evidencia (que undo/restore nunca devuelven al host)" python3 -c "import sys; from arx.modules import response; \
 sys.exit(0 if any(q['origin'] == '/tmp/xmrig' and q['copy'] for q in response.list_quarantine()) else 1)"
-UNDO=$(python3 -c "from arx.modules import response; print(next((i['id'] for i in response.undoable() if 'xmrig' in str(i.get('detail'))), ''))")
+UNDO=$(python3 -c "from arx.modules import response; print(next((i['id'] for i in response.undoable() \
+if 'not in its image' in str(i.get('detail')) and '/tmp/xmrig' in str(i.get('detail'))), ''))")
 python3 -c "import sys; from arx.modules import response; ok, m = response.undo(sys.argv[1]); print(m); sys.exit(0 if ok else 1)" "$UNDO" > "$W/undo.txt" 2>&1
 check "undo lo descongela" bash -c "! grep -qx 1 /sys/fs/cgroup/$CG/cgroup.freeze"
 docker restart -t 1 arxlab-app >/dev/null

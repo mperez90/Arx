@@ -222,6 +222,8 @@ _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 def classify(finding: dict) -> dict:
     kind = finding.get("kind")
     prov = finding.get("provenance")
+    if finding.get("sev") == "info":  # informativo por definición (una adopción al actualizar, una imagen nueva)
+        return {"tier": 0, "action": tr("log"), "reversible": True, "why": tr("informational: nothing to contain")}
     # Un puerto que Docker publica para un contenedor (atribuido por containers.of_pids): bloquearlo rompería el
     # despliegue, y por INPUT ni siquiera lo cortaría (llega por FORWARD). Se avisa con el contenedor y la imagen.
     if kind == "listen_ports" and isinstance(finding.get("container"), dict):

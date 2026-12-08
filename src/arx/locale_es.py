@@ -2370,8 +2370,8 @@ ES = {
         'suspender es reversible y corta la lectura de memoria al momento',
     'debugging in a login session: logged only':
         'depuración en una sesión de login: solo se registra',
-    'its command line points to a mining pool':
-        'su línea de órdenes apunta a un pool de minería',
+    'its command line names a miner or a mining pool':
+        'su línea de órdenes nombra un minero o un pool de minería',
     'it is a known miner':
         'es un minero conocido',
     'sustained CPU from a program that is not from any package':
@@ -2927,4 +2927,12 @@ ES = {
         'varias contraseñas erróneas para hacerse {to}: un despiste es una o dos',
     '{user} failed to become {to} with {how} ({n} wrong password(s), {d} denied)':
         '{user} no consiguió hacerse {to} con {how} ({n} contraseña(s) errónea(s), {d} denegado(s))',
+    '{n} program(s) already running with their file deleted were adopted into the baseline on upgrade: {names}':
+        '{n} programa(s) que ya corrían con su fichero borrado se adoptaron en la línea base al actualizar: {names}',
+    'the baseline predates this detection: what was already running is taken as normal once; review it with  arx status':
+        'la línea base es anterior a esta detección: lo que ya corría se toma como normal una vez; revísalo con  arx status',
+    'informational: nothing to contain':
+        'informativo: nada que contener',
+    'log':
+        'registrar',
 }

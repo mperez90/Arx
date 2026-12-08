@@ -1738,7 +1738,13 @@ def _revshell_context(pid: int) -> tuple[str, str]:
 _RUNTIME_RE = re.compile(r"^(?:runc|crun|containerd-shim.*|conmon|docker-init|dockerd|containerd)$")
 
 
-def detect_fileless(proc_root: str = "/proc") -> list[dict]:
+def fileless_items(proc_root: str = "/proc") -> list[str]:
+    """Rutas de los ejecutables borrados que siguen corriendo (nunca memfd): lo que la base aprende mientras se aprende
+    (el agente de un proveedor que se actualiza borrando su binario es así)."""
+    return sorted({f["target"]["exe"] for f in detect_fileless(proc_root) if f["target"].get("fileless") == "deleted"})
+
+
+def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
     """W3 (0.1.0): programas que corren sin fichero en disco.
     · desde memoria (memfd_create + execve): crit. Lo legítimo conocido es el `memfd:runc_cloned` de los runtimes de
       contenedores (runc se re-ejecuta desde memoria al arrancar un contenedor);
@@ -1764,6 +1770,8 @@ def detect_fileless(proc_root: str = "/proc") -> list[dict]:
                 continue
             kind = "memfd"
         elif link.endswith(" (deleted)") and not os.path.exists(f"{proc_root}/{name}/root{path}"):
+            if path in known:
+                continue  # aprendido (o aceptado): un borrado que ya era así al aprender
             kind = "deleted"
         else:
             continue
@@ -1786,6 +1794,8 @@ def detect_fileless(proc_root: str = "/proc") -> list[dict]:
                        "put the file back")),
             "target": {"exe": path, "pids": pids, "fileless": kind, **({"births": births} if births else {})},
             "fp_key": f"fileless_exec|{path}",
+            # lo borrado se puede aceptar; lo que corre desde memoria, nunca (su nombre lo elige quien lo crea)
+            **({} if memfd else {"set": "fileless", "item": path}),
         })
     return events
 
@@ -1853,7 +1863,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc") -> list[di
                 continue
             seen["exe"] = exe
             if _MINER_ARGS.search(cmd):
-                seen["marked"] = tr("its command line points to a mining pool")
+                seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
             if seen["marked"] and not response._is_own_process(pid):  # lo inequívoco, en el mismo barrido
