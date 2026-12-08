@@ -456,6 +456,7 @@ def cmd_explain(args: argparse.Namespace) -> int:
     if err:
         print(err)
         return 1
+    inc = explain.with_operator(inc, incidents)
     if getattr(args, "json", False):
         raw = sys.stdout._raw if isinstance(sys.stdout, term.Painter) else sys.stdout
         raw.write(json.dumps(explain.render_json(inc, incidents), ensure_ascii=False, indent=1) + "\n")

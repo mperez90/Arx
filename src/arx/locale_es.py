@@ -3185,4 +3185,10 @@ ES = {
         'actuando dentro de sus niveles',
     '{n} tokens/day':
         '{n} tokens/día',
+    '  AI operator: decided «{a}»{how}':
+        '  operador IA: decidió «{a}»{how}',
+    ' (shadow mode: not executed)':
+        ' (modo sombra: no se ejecutó)',
+    ' (executed)':
+        ' (ejecutado)',
 }

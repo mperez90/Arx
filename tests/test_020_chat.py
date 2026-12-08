@@ -64,3 +64,17 @@ class Chat(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Explain(unittest.TestCase):
+    def test_explain_shows_the_last_operator_judgement(self):
+        from arx.modules import explain
+        inc = {"kind": "incident", "fp": "abc123", "sev": "crit", "detail": "shell", "tier": 1}
+        judged = {"kind": "ai_verdict", "fp": "abc123", "model": {"provider": "anthropic/m", "verdict": "threat",
+                                                                   "confidence": 88, "analysis": "una shell remota",
+                                                                   "action": "contain", "shadow": True}}
+        out = explain.render(explain.with_operator(inc, [inc, judged]), [inc, judged])
+        self.assertIn("anthropic/m", out)
+        self.assertIn("88", out)
+        self.assertIn("modo sombra", out)
+        self.assertIs(explain.with_operator(inc, [inc]), inc)

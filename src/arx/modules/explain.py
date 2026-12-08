@@ -128,6 +128,19 @@ def find(incidents: list[dict], query: str):
     return pref[-1], None
 
 
+def with_operator(incident: dict, incidents: list[dict]) -> dict:
+    """El incidente con el último juicio del operador IA sobre él (0.1.0): veredicto, certeza que calculó el código,
+    acción decidida, proveedor y modelo que contestaron de verdad. Sin juicio, tal cual."""
+    if not incident:
+        return incident
+    fp = incident.get("fp")
+    judged = [e for e in incidents if e.get("kind") == "ai_verdict" and fp and e.get("fp") == fp
+              and isinstance(e.get("model"), dict)]
+    if not judged:
+        return incident
+    return {**incident, "model": judged[-1]["model"]}
+
+
 def _dt(s):
     try:
         return datetime.fromisoformat(str(s))
@@ -517,6 +530,10 @@ def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
     if model.get("analysis"):
         out.append(tr("  model ({provider}): {verdict} ({confidence})", provider=model.get("provider", "?"),
                       verdict=model.get("verdict", "?"), confidence=model.get("confidence", "?")))
+        if model.get("action"):
+            out.append(tr("  AI operator: decided «{a}»{how}", a=tr(str(model["action"])),
+                          how=tr(" (shadow mode: not executed)") if model.get("shadow")
+                          else tr(" (executed)") if model.get("executed") else ""))
         out += [f"    {safe_term(ln)}" for ln in str(model["analysis"]).splitlines()[:40]]
     actions = incident.get("actions") or actions_for(incident)
     if actions:
