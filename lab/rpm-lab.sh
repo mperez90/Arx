@@ -9,8 +9,12 @@
 #   5. el vault devuelve con su etiqueta: un fichero de cron.d con una etiqueta que no es la de la política, cambiado
 #      por el «atacante» (contenido, dueño, modo y etiqueta), vuelve con la suya, root y su modo;
 #   6. actualización a otra versión con dnf: gate y guardián paran y vuelven, sin incidentes;
-#   7. ninguna denegación de SELinux para Arx en todo el lab (y `arx doctor` lo dice);
-#   8. desinstalar: dnf remove → ni unidades, ni tabla nft, ni drop-ins.
+#   7. auditd: tras `service auditd restart` las reglas de Arx vuelven al momento (50-arx.rules), y con `-e 2` (reglas
+#      inmutables, perfiles STIG/CIS) entran en el arranque: se reinicia la VM con un 99-finalize de verdad;
+#   8. firewalld en marcha: su --reload no se lleva la tabla inet arx;
+#   9. CPU en reposo de arx y arx-gate (ARX_RPM_CPU_S, 300 s);
+#  10. ninguna denegación de SELinux para Arx en todo el lab (y `arx doctor` lo dice);
+#  11. desinstalar: dnf remove → ni unidades, ni tabla nft, ni drop-ins, ni 50-arx.rules.
 # Instala Arx en el sistema: solo en una VM desechable.
 #
 #   bash lab/rpm-lab.sh            ARX_LIMA_EL=arx-alma10 bash lab/rpm-lab.sh
@@ -135,15 +139,50 @@ check "con procesos nuevos" vb "[ \"\$(systemctl show -p MainPID --value arx arx
 sleep 40
 check "ningún high/crit por actualizar" no_inc "$T6"
 
-step "7. SELinux"
-check "ninguna denegación (AVC) de Arx en todo el lab" vb '! ausearch -m AVC -ts today -c python3.11 >/dev/null 2>&1'
+step "7. auditd"
+check "50-arx.rules escrito por service install" vb 'grep -q "arx_ident" /etc/audit/rules.d/50-arx.rules && head -5 /etc/audit/rules.d/50-arx.rules | grep -qx -- "-c"'
+vb 'service auditd restart >/dev/null 2>&1; sleep 3'
+check "tras reiniciar auditd, las reglas de Arx están (sin esperar al guardián)" vb 'auditctl -l | grep -q "key=arx_ident\|-k arx_ident"'
+if [ "${ARX_RPM_REBOOT:-1}" = 1 ]; then
+    vb 'printf -- "-e 2\n" > /etc/audit/rules.d/99-arxlab-finalize.rules'
+    limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+    vb 'for i in $(seq 1 30); do systemctl is-active -q arx && break; sleep 2; done'
+    check "con -e 2, las reglas son inmutables tras el arranque" vb 'auditctl -s | grep -q "^enabled 2"'
+    check "y las de Arx entraron con ellas" vb 'auditctl -l | grep -q arx_ident && auditctl -l | grep -q arx_denied'
+    check "doctor: auditd bien con -e 2" vb 'arx doctor 2>&1 | grep -q "✓ auditd"'
+    vb 'rm -f /etc/audit/rules.d/99-arxlab-finalize.rules'
+    limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+    check "sin el 99-finalize, de vuelta a reglas cambiables" vb 'for i in $(seq 1 30); do systemctl is-active -q arx && break; sleep 2; done; auditctl -s | grep -q "^enabled 1"'
+fi
+
+step "8. firewalld"
+vb 'dnf -y -q install firewalld >/dev/null 2>&1; systemctl enable --now firewalld >/dev/null 2>&1; sleep 3'
+check "firewalld en marcha" v systemctl is-active -q firewalld
+vb 'firewall-cmd --reload >/dev/null 2>&1; sleep 2'
+check "su --reload no se lleva la tabla inet arx" vb 'nft list tables | grep -q "inet arx"'
+check "ni sus conjuntos" vb 'nft list sets inet arx 2>/dev/null | grep -q "set block_ipv4"'
+vb 'systemctl disable --now firewalld >/dev/null 2>&1'
+
+step "9. CPU en reposo"
+CPU_S=${ARX_RPM_CPU_S:-300}
+cpu() { vb "systemctl show -p CPUUsageNSec --value $1"; }
+A0=$(cpu arx); G0=$(cpu arx-gate); sleep "$CPU_S"; A1=$(cpu arx); G1=$(cpu arx-gate)
+ARX_PCT=$(python3 -c "print(round(($A1 - $A0) / 1e9 / $CPU_S * 100, 3))")
+GATE_PCT=$(python3 -c "print(round(($G1 - $G0) / 1e9 / $CPU_S * 100, 3))")
+echo "    arx ${ARX_PCT} % · arx-gate ${GATE_PCT} % de un núcleo en ${CPU_S} s"
+check "arx ≤ 0,6 % de un núcleo" python3 -c "import sys; sys.exit(0 if $ARX_PCT <= 0.6 else 1)"
+check "arx-gate ≤ 0,2 %" python3 -c "import sys; sys.exit(0 if $GATE_PCT <= 0.2 else 1)"
+
+step "10. SELinux"
+check "ninguna denegación (AVC) de Arx en todo el lab" vb '! ausearch --input-logs -m AVC -ts today -c python3.11 >/dev/null 2>&1'
 check "doctor: sin denegaciones para Arx" vb 'arx doctor 2>&1 | grep -q "no SELinux denial for Arx"'
 
-step "8. desinstalar"
+step "11. desinstalar"
 check "dnf remove" vb 'dnf -y -q remove arx >/dev/null 2>&1; ! rpm -q arx >/dev/null'
 check "sin unidades de Arx" vb '! ls /etc/systemd/system/arx*.service /etc/systemd/system/arx-maintenance.slice 2>/dev/null | grep -q .'
 check "sin tabla nft de Arx" vb '! nft list tables | grep -q "inet arx"'
 check "sin drop-ins de Arx" vb '! ls /etc/systemd/system/*.service.d/ 2>/dev/null | grep -q arx'
+check "sin 50-arx.rules" vb '! test -e /etc/audit/rules.d/50-arx.rules'
 
 vb 'rm -f /etc/cron.d/arxlab; dnf -y -q remove tree >/dev/null 2>&1'
 echo
