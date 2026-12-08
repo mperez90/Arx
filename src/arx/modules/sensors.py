@@ -944,6 +944,21 @@ _FILE_SSHD_MSG = re.compile(r"^[^\[\]]*?\bsshd(?:-session|-auth)?\[\d+\]: (.*)$"
 def _file_sshd_message(line: str) -> str | None:
     m = _FILE_SSHD_MSG.match(line)
     return m.group(1) if m else None
+# W7 (0.1.0): en un servidor solo con llaves (lo recomendado) una fuerza bruta no deja «Failed password»: deja usuarios
+# inválidos, cierres antes de autenticar y llaves rechazadas. Cada credencial probada y rechazada cuenta; cada conexión
+# (ip, puerto) que acaba sin entrar cuenta una vez, aunque deje varias líneas (Invalid user → Failed → Connection
+# closed). Siempre el ÚLTIMO «<ip> port <n>» de la línea, el que pone sshd (ver AUTH_FAIL_RE).
+_IP = r"([0-9a-fA-F.:]+)"
+AUTH_TRY_RE = re.compile(r"Failed (?:password|publickey|keyboard-interactive/pam|hostbased) for (?:invalid user )?"
+                         r"(.*) from " + _IP + r" port (\d+) ssh2(?:: [A-Za-z0-9-]{1,40} SHA256:[A-Za-z0-9+/=]{1,64})?\s*$")
+AUTH_PREAUTH_RES = (
+    re.compile(r"^Invalid user (.*) from " + _IP + r" port (\d+)\s*$"),
+    re.compile(r"^(?:Connection closed|Disconnected) (?:by|from) (?:authenticating|invalid) user (.*) " + _IP +
+               r" port (\d+) \[preauth\]\s*$"),
+    re.compile(r"^error: maximum authentication attempts exceeded for (?:invalid user )?(.*) from " + _IP +
+               r" port (\d+) ssh2 \[preauth\]\s*$"),
+)
+AUTH_CONNS_MAX = 64     # conexiones recordadas por IP (para no contar dos veces la misma)
 AUTH_WINDOW_S = 600     # 10 min de memoria
 AUTH_THRESHOLD = 6      # fallos desde una misma IP dentro de la ventana
 
@@ -1437,11 +1452,27 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
             continue
-        m = AUTH_FAIL_RE.search(line)
-        if not m:
-            continue
-        user, ip = m.group(1), m.group(2)
+        m = AUTH_TRY_RE.search(line)
+        pre = None if m else next((x for rx in AUTH_PREAUTH_RES if (x := rx.match(line))), None)
+        if not m and not pre:
+            m = AUTH_FAIL_RE.search(line)  # la forma de siempre, por si sshd la escribe sin puerto/ssh2
+            if not m:
+                continue
+        user, ip = (m or pre).group(1), (m or pre).group(2)
+        port = (m or pre).group(3) if (m or pre).re.groups >= 3 else None
         e = win.setdefault(ip, {"t": now, "fails": 0, "users": {}})
+        conns = e.setdefault("conns", {})
+        if pre is not None:
+            if port in conns:
+                continue  # esa conexión ya contó
+            conns[port] = "pre"  # cuenta una vez; la primera credencial rechazada de esa conexión no suma otra
+        elif port is not None and conns.get(port) == "pre":
+            conns[port] = "try"
+            continue
+        elif port is not None:
+            conns[port] = "try"
+        while len(conns) > AUTH_CONNS_MAX:
+            conns.pop(next(iter(conns)))
         e["t"], e["fails"] = now, e["fails"] + 1
         e["users"][user] = e["users"].get(user, 0) + 1
     fired = []
