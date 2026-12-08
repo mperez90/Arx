@@ -108,6 +108,22 @@ class SchemaTests(Base):
             for t in ids:
                 self.assertTrue(attack.NAMES.get(t), t)
 
+    def test_current_attack_ids_only(self):
+        """ATT&CK v19 revocó Impair Defenses (T1562.x) y Clear Linux or Mac System Logs (T1070.002): un SIEM al día no
+        los reconoce. Arx emite los vigentes (v20) y traduce los que traiga una regla Sigma antigua."""
+        self.assertEqual(attack.ATTACK_VERSION, "20")
+        for ids in (*attack.BY_KIND.values(), *attack.BY_GROUP.values(), *(t for _rx, t in attack.BY_PATH)):
+            for t in ids:
+                self.assertNotIn(t, attack.REVOKED, t)
+        self.assertEqual(attack.technique_ids("firewall_reset"), ["T1686"])
+        self.assertEqual(attack.technique_ids("audit_blind"), ["T1685.004"])
+        self.assertEqual(attack.technique_ids("log_tamper"), ["T1685.006"])
+        self.assertEqual(attack.technique_ids("self_stopped"), ["T1685"])
+        self.assertEqual(attack.technique_ids("sigma", {"techniques": ["T1562.001", "T1685", "T1059.004", "x"]}),
+                         ["T1685", "T1059.004"])
+        for new in attack.REVOKED.values():
+            self.assertTrue(attack.NAMES.get(new), new)
+
     def test_auditd_by_path(self):
         """Medido con Atomic Red Team (lab/attack, Rocky 9): lo que auditd ve en tiempo real salía sin técnica."""
         t = attack.technique_ids

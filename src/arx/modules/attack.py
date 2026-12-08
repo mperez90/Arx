@@ -9,7 +9,19 @@ from __future__ import annotations
 
 import re
 
-ATTACK_VERSION = "16"
+ATTACK_VERSION = "20"
+# ATT&CK v19 (abril de 2026) partió Defense Evasion en Stealth (TA0005) y Defense Impairment (TA0112) y revocó técnicas
+# que Arx usaba. Lo que llega con un ID antiguo (una regla Sigma de antes) se traduce al vigente: un SIEM al día no
+# reconoce el revocado.
+REVOKED = {
+    "T1562": "T1685",          # Impair Defenses → Disable or Modify Tools
+    "T1562.001": "T1685",      # Disable or Modify Tools
+    "T1562.006": "T1685",      # Indicator Blocking
+    "T1562.004": "T1686",      # Disable or Modify System Firewall
+    "T1562.012": "T1685.004",  # Disable or Modify Linux Audit System (Log)
+    "T1562.003": "T1690",      # Impair Command History Logging → Prevent Command History Logging
+    "T1070.002": "T1685.006",  # Clear Linux or Mac System Logs
+}
 
 NAMES = {
     "T1003.008": "OS Credential Dumping: /etc/passwd and /etc/shadow",
@@ -23,7 +35,6 @@ NAMES = {
     "T1055.008": "Process Injection: Ptrace System Calls",
     "T1059": "Command and Scripting Interpreter",
     "T1059.004": "Command and Scripting Interpreter: Unix Shell",
-    "T1070.002": "Indicator Removal: Clear Linux or Mac System Logs",
     "T1071": "Application Layer Protocol",
     "T1078": "Valid Accounts",
     "T1098": "Account Manipulation",
@@ -46,23 +57,24 @@ NAMES = {
     "T1552": "Unsecured Credentials",
     "T1556": "Modify Authentication Process",
     "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
-    "T1562": "Impair Defenses",
-    "T1562.001": "Impair Defenses: Disable or Modify Tools",
-    "T1562.004": "Impair Defenses: Disable or Modify System Firewall",
-    "T1562.012": "Impair Defenses: Disable or Modify Linux Audit System",
     "T1565.001": "Data Manipulation: Stored Data Manipulation",
     "T1574.006": "Hijack Execution Flow: Dynamic Linker Hijacking",
     "T1595": "Active Scanning",
     "T1609": "Container Administration Command",
     "T1610": "Deploy Container",
     "T1620": "Reflective Code Loading",
+    "T1685": "Disable or Modify Tools",
+    "T1685.004": "Disable or Modify Tools: Disable or Modify Linux Audit System Log",
+    "T1685.006": "Disable or Modify Tools: Clear Linux or Mac System Logs",
+    "T1686": "Disable or Modify System Firewall",
+    "T1690": "Prevent Command History Logging",
 }
 
 # Por tipo de hallazgo (finding_kind, o el kind del registro si no es un incidente).
 BY_KIND: dict[str, tuple[str, ...]] = {
     "auth_bruteforce": ("T1110",),
     "credential_guessed": ("T1110", "T1078"),
-    "log_injection": ("T1562",),
+    "log_injection": ("T1685",),
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
     "login_known": ("T1078",),
@@ -83,12 +95,12 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "sgid_new": ("T1548.001",),
     "file_caps_new": ("T1548",),
     "uid0_account": ("T1136.001",),
-    "mac_weakened": ("T1562.001",),
-    "firewall_reset": ("T1562.004",),
-    "audit_blind": ("T1562.012",),
-    "self_tamper": ("T1562.001",),
-    "self_stopped": ("T1562.001",),
-    "log_tamper": ("T1070.002",),
+    "mac_weakened": ("T1685",),
+    "firewall_reset": ("T1686",),
+    "audit_blind": ("T1685.004",),
+    "self_tamper": ("T1685",),
+    "self_stopped": ("T1685",),
+    "log_tamper": ("T1685.006",),
     "canary": ("T1005",),
     "sensitive_read": ("T1552",),
     "sensitive_denied": ("T1552",),
@@ -171,7 +183,13 @@ def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
         return list(BY_GROUP.get(group or "", ()))
     if kind == "sigma":   # las técnicas que declara la regla importada (sus etiquetas attack.tNNNN)
         techs = (target or {}).get("techniques") if isinstance(target, dict) else None
-        return [t for t in (techs or []) if isinstance(t, str) and re.fullmatch(r"T\d{4}(?:\.\d{3})?", t)]
+        out = []
+        for t in techs or []:
+            if isinstance(t, str) and re.fullmatch(r"T\d{4}(?:\.\d{3})?", t):
+                t = REVOKED.get(t, t)
+                if t not in out:
+                    out.append(t)
+        return out
     return list(BY_KIND.get(kind or "", ()))
 
 

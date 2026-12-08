@@ -184,7 +184,7 @@ class PostgresInjection(_Logs):
         self.assertEqual(inj[0]["target"]["claimed"], sorted([self.VICTIM, IP]))
         win = authsvc.config.read_json(authsvc._window_path(), {})
         self.assertNotIn(f"pg|{self.VICTIM}", win)                  # ni a la elegida…
-        self.assertEqual(attack.technique_ids("log_injection"), ["T1562"])
+        self.assertEqual(attack.technique_ids("log_injection"), ["T1685"])
         with mock.patch.object(response, "record", lambda e: None):
             self.assertEqual(response.handle(inj[0], enforce=True, cfg={})["tier"], 0)
 

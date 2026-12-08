@@ -21,6 +21,9 @@ CASES = [  # (incidente del registro, nivel esperado, técnicas esperadas, regla
       "detail": "mass encryption of data: /tmp/x (pid 9)", "target": {"exe": "/tmp/x"}}, 12, ["T1486"], "kind"),
     ({"kind": "incident", "finding_kind": "reverse_shell", "sev": "crit", "fp": "c3",
       "detail": "shell -> 203.0.113.5:4444 | evil=\"x\" <b>", "target": {"ip": "203.0.113.5"}}, 12, ["T1059.004"], "kind"),
+    # ATT&CK v19+: los de Defense Impairment (antes T1562.x); el manager debe aceptarlos y llevarlos al aviso
+    ({"kind": "incident", "finding_kind": "firewall_reset", "sev": "high", "fp": "e5",
+      "detail": "the firewall was flushed", "target": {}}, 10, ["T1686"], "kind"),
     ({"kind": "incident", "finding_kind": "listen_ports", "sev": "med", "fp": "d4",
       "detail": "new in listen_ports: tcp 8099", "target": {"port": 8099}}, 7, [], "sev"),
     ({"kind": "block_lifted", "detail": "203.0.113.5", "by": "operator"}, 3, [], "sev"),
