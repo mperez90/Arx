@@ -353,7 +353,7 @@ def _read_safely(path: str) -> tuple[dict | None, bytes | None]:
         meta["special"] = stat.S_IFMT(st.st_mode)  # un FIFO o un dispositivo donde va configuración
         return meta, None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return meta, None
     with os.fdopen(fd, "rb") as f:
@@ -797,7 +797,7 @@ def migrate(sealed_groups: dict[str, str], now: dict[str, dict], legacy_now: dic
 def _read_target(path: str) -> bytes | None:
     """Contenido al que apunta un enlace (como lo leían las versiones anteriores), sin bloquearse."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError:
         return None
     with os.fdopen(fd, "rb") as f:

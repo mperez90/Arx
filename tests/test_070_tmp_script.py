@@ -152,6 +152,18 @@ class Evidence(unittest.TestCase):
         self.assertTrue(kept[0][1]["source"])                         # del descriptor ya abierto (sin seguir enlaces)
 
 
+class EvidenceDevices(unittest.TestCase):
+    def test_un_dispositivo_tras_un_directorio_enlazado_ni_se_abre(self):
+        """Revisión de seguridad de la fase 7: /tmp/d/p → /dev y `sh /tmp/d/p/pts/N` hacían que root abriera un
+        dispositivo (un pty sin O_NOCTTY pasaría a ser el terminal de control de Arx). Se mira con O_PATH primero."""
+        d = tempfile.mkdtemp()
+        os.symlink("/dev", os.path.join(d, "p"))
+        kept = []
+        with mock.patch.object(response, "quarantine_file", lambda p, **k: kept.append(p) or "/v/q"):
+            self.assertIn("no es un fichero normal", response._keep_script(os.path.join(d, "p", "null")))
+        self.assertEqual(kept, [])
+
+
 class Hot(unittest.TestCase):
     def setUp(self):
         p = mock.patch.object(procring, "package_manager", lambda pid: False)

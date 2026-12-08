@@ -61,7 +61,7 @@ def content_hash(path: str | None = None, pids=()) -> str | None:
         if not isinstance(pid, int) or pid <= 0:
             continue
         try:
-            fd = os.open(f"/proc/{pid}/exe", os.O_RDONLY | os.O_NONBLOCK)
+            fd = os.open(f"/proc/{pid}/exe", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
         except OSError:
             continue
         try:
@@ -73,7 +73,7 @@ def content_hash(path: str | None = None, pids=()) -> str | None:
     if not path or not path.startswith("/"):
         return None
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return None
     try:

@@ -185,7 +185,7 @@ def open_in_layer(upper: str | None, path: str) -> int | None:
         return None
     dfd, name = hit
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
     except OSError:
         return None
     finally:

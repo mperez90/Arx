@@ -232,7 +232,7 @@ def _unknown(path: str, reason: str) -> dict:
 def _analyze(path: str, with_yara: bool = False) -> dict:
     # O_NONBLOCK + fstat sobre el MISMO descriptor: un FIFO no bloquea y no hay carrera
     # entre comprobar el tipo y leerlo.
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     with os.fdopen(fd, "rb") as f:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):

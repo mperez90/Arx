@@ -158,7 +158,7 @@ def package_of(path: str) -> str | None:
 
 def _md5_file(path: str) -> str | None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError:
         return None
     try:

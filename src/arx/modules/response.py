@@ -231,10 +231,22 @@ def _keep_script(path: str, pid=None) -> str:
     comprobación y la copia no sirve (revisión de la fase 7)."""
     where = f"/proc/{pid}/root{path}" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") \
         else path
+    # Primero sin abrir de verdad (O_PATH): abrir un dispositivo ya tiene efecto (el esclavo de un pty sin O_NOCTTY
+    # pasaría a ser el terminal de control de Arx), y un directorio intermedio puede ser un enlace a /dev (revisión de
+    # seguridad de la fase 7). Solo un fichero regular se reabre para leer, desde ese mismo descriptor.
+    o_path = getattr(os, "O_PATH", 0)
     try:
-        fd = os.open(where, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        probe = os.open(where, (o_path or os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY) | getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
         return tr("the script is already gone: no copy") if e.errno == errno.ENOENT else tr("not a regular file: no copy")
+    try:
+        if not stat.S_ISREG(os.fstat(probe).st_mode):
+            return tr("not a regular file: no copy")
+        fd = os.open(f"/proc/self/fd/{probe}", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY) if o_path else os.dup(probe)
+    except OSError:
+        return tr("no copy could be kept")
+    finally:
+        os.close(probe)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return tr("not a regular file: no copy")
@@ -1265,9 +1277,9 @@ def _read_for_vault(path: str) -> tuple[bytes, os.stat_result, str | None] | Non
         trusted = (0, os.geteuid())  # root, o quien corre Arx (en el servicio es lo mismo)
         if lst.st_uid not in trusted or parent.st_uid not in trusted or parent.st_mode & 0o022:
             return None
-        flags = os.O_RDONLY | os.O_NONBLOCK
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
     else:
-        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -1322,7 +1334,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
     bloquearía `open()` para siempre, y un fichero enorme llenaría el disco de evidencia.
     """
     try:
-        fd = os.open(source or path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(source or path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except OSError:
         return None
     digest = hashlib.sha256()
@@ -3694,7 +3706,7 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
     dfd, name = hit
     try:
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW, dir_fd=dfd)
         except OSError:
             return tr("the file is no longer there"), None
         try:
