@@ -3191,4 +3191,8 @@ ES = {
         ' (modo sombra: no se ejecutó)',
     ' (executed)':
         ' (ejecutado)',
+    '  AI operator           {q} queries · {t} tokens · {r} reused{money}':
+        '  operador IA           {q} consultas · {t} tokens · {r} reutilizadas{money}',
+    '    {model:<18} precision {p} ({c} confirmed, {f} refuted)':
+        '    {model:<18} precisión {p} ({c} confirmadas, {f} desmentidas)',
 }

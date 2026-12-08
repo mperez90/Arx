@@ -140,8 +140,19 @@ def compute(days: int = 7, now: datetime | None = None) -> dict:
     }
 
 
+def ai_metrics(days: int = 7) -> dict:
+    """E8: lo que costó y acertó el operador IA (solo números: se puede compartir)."""
+    from arx.ai import corpus, usage
+    u = usage.summary(days)
+    prec = corpus.precision(days=max(days, 30))
+    return {"queries": u["calls"], "tokens_in": u["in"], "tokens_out": u["out"], "reused": u["reused"],
+            "usd": u["usd"] if u["usd"] else None, "priced": u["priced"],
+            "precision": {m: {k: v for k, v in p.items()} for m, p in prec.items()}}
+
+
 def run(days: int = 7, as_json: bool = False) -> int:
     m = compute(days)
+    m["ai_operator"] = ai_metrics(days)
     if as_json:
         print(json.dumps(m, ensure_ascii=False, indent=1))
         return 0
@@ -171,6 +182,14 @@ def run(days: int = 7, as_json: bool = False) -> int:
                  absent=m['model_verdicts_absent']))
     for kind, n in m["high_by_kind"].items():
         print(f"    {kind:<18} {n}")
+    ai = m["ai_operator"]
+    if ai["queries"] or ai["reused"]:
+        print(tr("  AI operator           {q} queries · {t} tokens · {r} reused{money}", q=ai["queries"],
+                 t=ai["tokens_in"] + ai["tokens_out"], r=ai["reused"],
+                 money=f" · {ai['usd']:.2f} USD" if ai["usd"] else ""))
+        for model, p in sorted(ai["precision"].items()):
+            print(tr("    {model:<18} precision {p} ({c} confirmed, {f} refuted)", model=model[:18],
+                     p=f"{p['precision']}%" if p["precision"] is not None else "—", c=p["confirmed"], f=p["refuted"]))
     print(tr("\n  A false positive only counts if you mark it (arx accept, arx unlock): whatever "
              "you do not review"))
     print(tr("  shows as «unreviewed», not as a hit. To share only the numbers: arx metrics "
