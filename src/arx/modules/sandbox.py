@@ -229,7 +229,7 @@ def _unknown(path: str, reason: str) -> dict:
             "rules_version": RULES_VERSION}
 
 
-def _analyze(path: str) -> dict:
+def _analyze(path: str, with_yara: bool = False) -> dict:
     # O_NONBLOCK + fstat sobre el MISMO descriptor: un FIFO no bloquea y no hay carrera
     # entre comprobar el tipo y leerlo.
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -254,6 +254,12 @@ def _analyze(path: str) -> dict:
         hits += vaccines.static_hits(text, digest.hexdigest())
     except Exception:  # una vacuna rota no puede dejar a Arx sin análisis
         pass
+    if with_yara:   # W11: tus reglas YARA (solo en `arx scan`: el guardián no espera a un yara externo)
+        from arx.modules import yara
+        try:
+            hits += yara.hits(data, total, path)
+        except yara.YaraError:
+            pass
     partial = total > len(head) + len(tail)
     verdict = _verdict(hits)
     reasons = [h["why"] for h in hits]
@@ -270,11 +276,11 @@ def _analyze(path: str) -> dict:
     }
 
 
-def analyze(path: str, budget: float = SCAN_BUDGET_S) -> dict:
+def analyze(path: str, budget: float = SCAN_BUDGET_S, with_yara: bool = False) -> dict:
     """Análisis estático de un fichero. Nunca lo ejecuta. Degrada con honestidad."""
     try:
         with _time_budget(budget):
-            return _analyze(path)
+            return _analyze(path, with_yara=True) if with_yara else _analyze(path)
     except OSError as e:
         return _unknown(path, tr("unreadable: {e}", e=e))
     except _TooBusy:
@@ -373,6 +379,6 @@ def render(rep: dict) -> None:
 
 def run(path: str) -> int:
     """`arx scan <fichero>`: 0 si limpio, 1 si sospechoso/malicioso/desconocido."""
-    rep = analyze(path)
+    rep = analyze(path, with_yara=True)
     render(rep)
     return 0 if rep.get("verdict") == "clean" else 1

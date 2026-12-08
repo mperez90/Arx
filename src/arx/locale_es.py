@@ -4273,4 +4273,66 @@ ES = {
         'regla Sigma {id} quitada',
     '✗ {e}':
         '✗ {e}',
+    'YARA modules (import "pe", "elf"…) are not supported by Arx\'s engine':
+        'los módulos de YARA (import "pe", "elf"…) no los entiende el motor de Arx',
+    'hex string with something Arx cannot read: {{{b}}}':
+        'cadena hex con algo que Arx no sabe leer: {{{b}}}',
+    '«{t}» is not supported in a condition':
+        '«{t}» no se admite en una condición',
+    'unexpected «{t}» in the condition':
+        '«{t}» inesperado en la condición',
+    'the rules file is too big':
+        'el fichero de reglas es demasiado grande',
+    'no rule in it':
+        'no tiene ninguna regla',
+    'rule {n}: its braces do not close':
+        'regla {n}: sus llaves no cierran',
+    'string {n} is too long':
+        'la cadena {n} es demasiado larga',
+    'rule {r}: cannot read the string «{s}»':
+        'regla {r}: no se puede leer la cadena «{s}»',
+    'rule {r}: string modifier «{m}» is not supported':
+        'regla {r}: el modificador de cadena «{m}» no se admite',
+    'cannot read the condition at «{s}»':
+        'no se puede leer la condición en «{s}»',
+    "«{t}» in a condition is not supported by Arx's engine":
+        '«{t}» en una condición no lo entiende el motor de Arx',
+    'the condition ends badly near «{t}»':
+        'la condición acaba mal cerca de «{t}»',
+    'expected a comparison, got «{t}»':
+        'se esperaba una comparación y llegó «{t}»',
+    'the condition ends too soon':
+        'la condición acaba antes de tiempo',
+    'rule {r}: no condition':
+        'regla {r}: sin condición',
+    'hex jump {j} is too wide (at most {m})':
+        'el salto hex {j} es demasiado amplio (como mucho {m})',
+    'string {n}: {e}':
+        'cadena {n}: {e}',
+    '«{t}» is not a string name':
+        '«{t}» no es un nombre de cadena',
+    '«{t}» names no string of the rule':
+        '«{t}» no nombra ninguna cadena de la regla',
+    'YARA rule {n}{d}':
+        'regla YARA {n}{d}',
+    'YARA rule {n} ({f})':
+        'regla YARA {n} ({f})',
+    'your YARA rules for arx scan':
+        'tus reglas YARA para arx scan',
+    'validate and add YARA rules (a file or a folder)':
+        'validar y añadir reglas YARA (un fichero o una carpeta)',
+    'remove a rules file':
+        'quitar un fichero de reglas',
+    ' The yara program is installed: arx scan uses it.':
+        ' El programa yara está instalado: arx scan lo usa.',
+    'No YARA rules. Import some with:  arx yara import <file|folder>':
+        'No hay reglas YARA. Importa alguna con:  arx yara import <fichero|carpeta>',
+    'No .yar rules found in {p}.':
+        'No hay reglas .yar en {p}.',
+    '{ok} file(s) imported, {bad} rejected.':
+        '{ok} fichero(s) importados, {bad} rechazados.',
+    'No rules file called {n}.':
+        'No hay ningún fichero de reglas llamado {n}.',
+    '  ✓ {f}: {n} rule(s)':
+        '  ✓ {f}: {n} regla(s)',
 }

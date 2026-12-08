@@ -1340,6 +1340,15 @@ its own rules, and answers `clean`, `suspicious` or `malicious` with the rules t
 code 0 means clean. "Clean" only means no rule matched. On large files it reads the start and the
 end, and says so.
 
+**Your YARA rules** join the analysis: `sudo arx yara import rules.yar|folder`, `arx yara list`, `arx yara rm <file>`.
+If the `yara` program is installed, Arx uses it (all of YARA). If not, its own engine runs the common subset: text
+strings with `nocase`, `wide`, `ascii` and `fullword`; hex strings with `??` and `?A` wildcards, bounded jumps `[n-m]`
+and alternatives; `/regex/` with `i` and `s`; conditions with `and`, `or`, `not`, `any/all/N of them`,
+`N of ($a, $b*)`, `#a > N`, `$a at N`, `filesize` and `uint8/16/32(be)()`. Modules (`import "pe"`), `for … of` loops
+and other constructs are refused at import, with the reason: a half-read rule that never matches would give false
+comfort. A rule's `severity` meta of low or medium makes it suspicious; otherwise malicious. YARA runs only in
+`arx scan`, not inside the guard's sweep.
+
 ### 11.3 `arx forensics`: sealed report
 
 ```bash
@@ -1900,6 +1909,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
 | `arx sigma` | `import <file\|folder>`, `list`, `test <rule> <event.json>`, `rm <id>` | imported Sigma rules: they warn, never act (section 11.14) |
+| `arx yara` | `import <file\|folder>`, `list`, `rm <file>` | your YARA rules for `arx scan` (section 11.2) |
 | `arx shell` | | interactive console |
 
 **Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the
