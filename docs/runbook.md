@@ -1,7 +1,9 @@
 # When Arx alerts: what to do
 
-Every alert names a finding id. `sudo arx status` lists them with what Arx already did. Nothing Arx
-does on its own is irreversible, and whatever it contained stays contained until you decide.
+Every alert names a finding id and says three things: what happened, what Arx did and what it needs from you.
+`sudo arx status` lists them; `sudo arx explain <id>` tells the whole story of one, with its evidence and, if a model
+is configured, its verdict. Nothing Arx does on its own is irreversible, `sudo arx undo` lists and undoes all of it,
+and whatever it contained stays contained until you decide.
 
 ## First, keep the evidence
 
@@ -22,17 +24,33 @@ sudo arx forensics --indicators    # just the indicators (IPs, hashes) to share 
 | sshd ran … "as <user>, outside what its keys command runs" | Alerted only: nothing frozen, logins keep working | You changed your AuthorizedKeysCommand (a new program, or one it now runs directly instead of as its child): `sudo arx accept <id>`. You didn't: treat it as a compromise, as above |
 | sshd ran a declared command "with … in its environment" | Alerted only: nothing frozen | Variables such as `BASH_ENV` or `LD_PRELOAD` make it run something else. Unless you set them on purpose, treat it as a compromise |
 | A web server or database "started a shell" | Froze that process | Look for a webshell in the site's files; then `sudo arx accept <id>` lifts it |
+| A service "ran … from a place anyone can write" (a script in `/tmp` through an interpreter) | Froze that process and what it started, and kept a copy of the script | Read the copy in `/var/lib/arx/vault`. A tool of yours that does this: `sudo arx accept <id>`. Otherwise treat the service as compromised |
+| A new script in a web root (webshell) | Moved it to quarantine; the site no longer runs it | Yours (a deploy): `sudo arx restore` puts it back. Not yours: find how it was written (upload form, plugin) |
+| Reverse shell | Cut the channel in nftables and suspended only that process | Treat it as a compromise of whatever started it: the alert names the service or container. `sudo arx undo <id>` only if it was a legitimate tool |
+| A program running from memory or after deleting its file | Kept a copy as evidence and suspended it | Memory-only is almost never legitimate: keep the copy (`/var/lib/arx/vault`), find its parent. A deleted file can be an update not yet restarted: restart the service and `sudo arx undo <id>` |
+| `ptrace`: a process attached to another | Suspended the one that attached | On sshd, sudo or a key agent: assume credentials were read and rotate them |
+| Probable cryptominer | Suspended it and kept a copy | Find how it got in (a weak password, an exposed service) before you remove it. CPU alone is only a notice: `sudo arx accept <id>` if it is your workload |
+| Ransomware: a process rewriting your files with encrypted content | Froze it, what it launched and its scope, and cut its network | Don't unfreeze it. Keep the evidence, check what it touched (the alert lists files), restore from backups. An encrypting backup tool: `sudo arx undo <id>` and confirm it as normal |
+| A service "sending … more than it learned" (exfiltration) | Limited its outbound rate for an hour; it keeps working, slowly | A legitimate big transfer: `sudo arx undo <id>`. Otherwise look at where it sends and what it read |
+| A container ran a program that wasn't in its image (drift) | Reported it; if critical, froze the container (like `docker pause`) | A legitimate in-container install: rebuild the image instead. Otherwise keep the copy, and `docker unpause` only after you know what it was |
+| The gate "would have denied" or "denied" running a file | In prevent mode, the program never ran | Yours: `sudo arx gate allow <path>`. Otherwise find who wrote it there |
+| A new SUID or SGID bit, or a file capability | Alerted the moment it was set, and asked for your word | `sudo arx authorize <id>` drops it; `sudo arx accept <id>` if you set it |
+| A new, unsigned or hidden kernel module | Alerted; a module in the kernel can't be contained from outside | Hidden: treat the server as compromised and reinstall it. New: check where it came from |
+| A password "worked after a burst of failures" (guessed credential) | Blocked the source IP | Change that password now; the block only buys time |
+| SELinux or AppArmor weakened, or a repository without signature checks | Alerted | Put it back unless you did it on purpose (`setenforce 1`, restore the profile, `gpgcheck=1`) |
+| Something the AI operator did | What the alert says, within its autonomy level | `sudo arx undo <id>` if it was wrong: Arx remembers and won't do it again for that behavior. `sudo arx ai` shows its record |
 | Login from an unknown origin | Closed that account's sessions and access (on your word, or the model's) | `sudo arx unlock` only once you know it was legitimate |
 | A planted cron job, SUID bit, second root account, changed critical file | Alerted and asked for your word | `sudo arx authorize <id>` to restore or remove; `sudo arx accept <id>` if it was you |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it wasn't you, assume someone with root is trying to blind it: work from another machine |
+| The witness: a server went silent, its guard stopped, or its log chain broke | Alerted from the other host | Silence without a declared pause, or a broken chain, means someone may be hiding: check the server from outside, and `sudo arx log verify` on it |
 
 ## Lifting a containment
 
-`sudo arx accept <id>` marks the change as normal and lifts what contained it. Account locks are the
-exception: they only lift with `sudo arx unlock`. A Tier 2 action waiting for you shows its id in
+`sudo arx accept <id>` marks the change as normal and lifts what contained it; `sudo arx undo <id>` undoes what Arx
+did without marking it as normal. Account locks are the exception: they only lift with `sudo arx unlock`. A Tier 2 action waiting for you shows its id in
 `sudo arx status`; authorize it with `sudo arx authorize <id>` and your authorization word.
 
 ## Removing Arx
 
-`sudo apt purge arx` gives the network back to everything Arx confined and leaves nothing of its own
+`sudo apt purge arx` (or `sudo dnf remove arx`) gives the network back to everything Arx confined and leaves nothing of its own
 behind. See "Removing it" in the README for decoys, locked accounts and applied proposals.

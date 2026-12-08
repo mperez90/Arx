@@ -1,6 +1,6 @@
 # Manual de Arx Core
 
-Versión 0.0.9.2 · [English version](manual.md) · `man arx` una vez instalado
+Versión 0.1.0 · [English version](manual.md) · `man arx` una vez instalado
 
 Arx se usa desde la terminal. El agente no tiene interfaz web, a propósito: un agente que defiende un servidor
 no debería añadirle otra página de inicio de sesión. Desde el móvil lo sigues y le respondes a través
@@ -64,9 +64,10 @@ problemas y una referencia a la que volver. Si solo quieres el camino más corto
      la red de un programa, congela una reverse shell). Cada acción se deshace sola o te espera.
    - **Tier 2**: acciones que no se deshacen solas (restaurar un fichero, bloquear una cuenta). Arx
      las propone; solo tú las ejecutas, con tu palabra de autorización.
-4. **El modelo es opcional.** Con una clave de API (OpenAI, Anthropic o Kimi), Arx explica los
-   hallazgos nuevos en lenguaje claro y da una segunda opinión sobre los accesos desconocidos. Sin
-   modelo defiende exactamente igual.
+4. **El modelo es opcional.** Con una clave de API (OpenAI, Anthropic o Kimi), el operador IA investiga
+   cada incidente nuevo con comprobaciones de solo lectura y da un veredicto: qué es, qué hacer y por qué.
+   Empieza en modo sombra (anota lo que habría hecho) y solo actúa cuando tú lo dejas, dentro de límites que
+   pone el código (sección 7.9). Sin modelo, Arx defiende exactamente igual.
 
 Lo que Arx **nunca** hace: abrir un puerto, actuar sobre tu puerto SSH o tu sesión autenticada,
 actuar sobre el PID 1 o sobre sí mismo, bloquear a root o a la última cuenta que puede administrar el
@@ -272,7 +273,7 @@ Los comandos de Telegram funcionan en los dos idiomas sea cual sea el de la sali
 
 ```
 $ sudo arx shell
-Consola de Arx 0.0.9.2 · «help» lista los comandos · «exit» o Ctrl+D para salir
+Consola de Arx 0.1.0 · «help» lista los comandos · «exit» o Ctrl+D para salir
 root@web01:/etc arx› status
 …
 root@web01:/etc arx› accept
@@ -452,7 +453,7 @@ quien nunca ha usado Telegram.
 
 - **Ante un escaneo**: `block` corta la IP que escanea durante una hora; `tarpit` la frena en su
   lugar, más prudente si la dirección puede ser compartida (una oficina, un operador móvil).
-- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-la-única-excepción).
+- **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-una-excepción-anterior).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
 
@@ -1267,8 +1268,8 @@ Zapier…) pueden recibirlo directamente o con una pequeña transformación.
 | Nivel | Qué pasa | Quién decide |
 |---|---|---|
 | **0** | Registrar la evidencia y avisar | Automático, siempre |
-| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso; confinar un programa de procedencia no probada; frenar el origen de una inundación | Automático con `--enforce`. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30); el confinamiento te espera |
-| **2** | Restaurar ficheros críticos, poner en cuarentena lo plantado, bloquear una cuenta y cerrar sus sesiones, terminar un proceso que ha vuelto, quitar un bit SUID | Tú, con tu palabra de autorización (o un código de un solo uso desde Telegram) |
+| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso o congelar un contenedor; confinar un programa de procedencia no probada; poner en cuarentena una webshell nueva; limitar la salida de un servicio; frenar el origen de una inundación | Automático con `--enforce`. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30); el confinamiento te espera. `arx undo` deshace cualquiera ya |
+| **2** | Restaurar ficheros críticos, poner en cuarentena lo plantado, bloquear una cuenta y cerrar sus sesiones, terminar un proceso que ha vuelto, quitar un bit SUID | Tú, con tu palabra de autorización (o un código de un solo uso desde Telegram, un botón del webhook o la consola). El operador IA en el nivel 3, dentro de sus límites (sección 7.9) |
 
 El software nuevo se juzga por pruebas, no por su ruta. Un programa de un paquete de un repositorio
 firmado, intacto, arrancado por su propio servicio, solo se avisa. Uno que no puede probarlo se
@@ -1280,9 +1281,12 @@ Un paquete **recién actualizado** se retiene sin red de salida un momento mient
 actualización (medio). Si pasa las comprobaciones, recupera la red solo (`trust_confirmed`). Si no, la
 alerta es crítica y la retención sigue hasta que decidas.
 
-### 10.2 La única excepción
+### 10.2 El operador IA, y una excepción anterior
 
-Con un modelo configurado y `--enforce`, si el modelo confirma como amenaza, o como sospecha seria (70%
+Lo que el operador IA puede hacer por su cuenta depende de su nivel por gravedad y del modo sombra (sección 7.9):
+por defecto no actúa sobre nada y anota lo que habría hecho.
+
+Fuera de esos niveles sigue una regla anterior. Con un modelo configurado y `--enforce`, si el modelo confirma como amenaza, o como sospecha seria (70%
 o más), un acceso que las reglas ya marcaron, Arx cierra el acceso de esa cuenta sin esperar y te avisa
 con todo el contexto. El modelo no puede elegir a quién: su veredicto solo cuenta sobre un acceso ya
 marcado en el mismo lote, y el código valida el resto. Nunca se aplica a root, a las cuentas de sistema

@@ -31,7 +31,15 @@ Anything that lets someone:
 - disable or crash Arx, or stop it from alerting, without the alert Arx promises for that case;
 - gain privileges or run code through Arx, its package, its installer or its console;
 - read secrets Arx stores, such as the Telegram token, webhook URLs, model API keys or the vault;
-- learn from the improvement program anything beyond what `arx telemetry show` prints.
+- learn from the improvement program anything beyond what `arx telemetry show` prints;
+- make the AI operator do something its autonomy level, the severity or the one-time-code rule does not allow, for
+  example by writing text the model reads (a process title, a file, a log line);
+- forge or replay a heartbeat or a console report, use the console to act on a server whose owner did not turn its
+  actions on, or loosen protection from the console without that server's own code;
+- tamper with the sealed incident log (`arx log verify`) or the forensic seal without it showing;
+- get a program past the gate (`arx gate`, including the experimental eBPF-LSM backend) in a case the manual says it
+  denies;
+- install a package from the Arx APT or dnf repositories that the release key did not sign.
 
 These are **not** vulnerabilities in Arx:
 
@@ -39,7 +47,9 @@ These are **not** vulnerabilities in Arx:
   report them upstream);
 - limitations already listed under "Known limits" in the [README](README.md) or in the release
   notes, unless you found a way to go further than they say;
-- scanner output with no demonstrated effect on Arx.
+- scanner output with no demonstrated effect on Arx;
+- what a model provider does with the data Arx sends it (see [AI-USE.md](AI-USE.md) and the manual for what is sent),
+  or a model giving a wrong opinion that the code then refuses to act on: that is the design working.
 
 ## Testing
 
@@ -48,6 +58,28 @@ tests against ASL's services (`adsyslabs.com`, `telemetry.adsyslabs.com`); repor
 notice through normal use.
 
 We will not take action against good-faith research that follows this policy.
+
+## Scope for audits
+
+For an external audit, these are the parts that hold trust, in the order we would look at them:
+
+| Part | Where | Why it matters |
+|------|-------|----------------|
+| The agent and its response | `src/arx/engine.py`, `src/arx/modules/response.py`, `actions.py`, `guard.py` | runs as root; blocks, confines, quarantines |
+| Parsing of attacker-written input | `authsvc.py`, `events.py`, `logcursor.py`, `recon.py`, `sensors.py` | logs, `/proc` and files the attacker controls |
+| The gate | `gate.py`, `bpflsm.py`, `noexec.py` | a separate unit that can deny an execution |
+| The AI operator | `src/arx/ai/` | what a model may cause; prompt injection |
+| Alert channels and buttons | `telegram.py`, `notify.py`, `src/arx/export/` | one-time codes, signed webhooks |
+| Witness and console | `witness*.py`, `src/arx/console/` | signed heartbeats; a web UI showing attacker text |
+| Sealed log and forensics | `logchain.py`, `forensics.py` | evidence that must not be rewritten |
+| Packaging and update | `packaging/`, `.github/workflows/ci.yml` | install scripts, signed repositories, attestation |
+
+Arx has no runtime dependencies outside the Python standard library, so the code above is all of it.
+
+## Rewards
+
+We credit every confirmed report in the release notes. There is no paid reward program yet; when there is one, this
+file will say so and how it works.
 
 ## What happens next
 
@@ -64,7 +96,7 @@ stable release is published, so please update to it.
 
 | Version | Supported |
 |---------|-----------|
-| Latest stable 0.0.x | Yes |
+| Latest stable 0.1.x | Yes |
 | Earlier versions and release candidates | No |
 
 Past security fixes are described in the **Security** section of each release's notes.

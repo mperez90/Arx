@@ -1,6 +1,6 @@
 # Arx Core manual
 
-Version 0.0.9.2 · [Versión en español](manual.es.md) · `man arx` once installed
+Version 0.1.0 · [Versión en español](manual.es.md) · `man arx` once installed
 
 Arx is used from the terminal. The agent has no web interface, on purpose: an agent that defends a server
 should not add another login page to it. From your phone, you follow it and answer it through a
@@ -63,9 +63,10 @@ troubleshooting and a reference you can come back to. If you only want the short
      cuts a program's network, freezes a reverse shell). Each action undoes itself or waits for you.
    - **Tier 2**: actions that cannot simply undo themselves (restore a file, lock an account). Arx
      proposes them; only you carry them out, with your authorization word.
-4. **A model is optional.** With an API key (OpenAI, Anthropic or Kimi), Arx explains new findings
-   in plain language and gives a second opinion on unknown logins. Without one, it defends exactly the
-   same.
+4. **A model is optional.** With an API key (OpenAI, Anthropic or Kimi), the AI operator investigates
+   each new incident with read-only checks and gives a verdict: what it is, what to do and why. It starts
+   in shadow mode (it records what it would have done) and only acts when you let it, within limits set by
+   code (section 7.9). Without a model, Arx defends exactly the same.
 
 What Arx **never** does: open a port, act on your SSH port or your authenticated session, act on PID
 1 or on itself, lock root or the last account that can administer the server, or send anything
@@ -268,7 +269,7 @@ Telegram commands work in both languages whatever the output language (`/status`
 
 ```
 $ sudo arx shell
-Arx 0.0.9.2 console · «help» lists the commands · «exit» or Ctrl+D to leave
+Arx 0.1.0 console · «help» lists the commands · «exit» or Ctrl+D to leave
 root@web01:/etc arx› status
 …
 root@web01:/etc arx› accept
@@ -446,7 +447,7 @@ by step for someone who has never used Telegram.
 
 - **On a scan**: `block` cuts the scanning IP for an hour; `tarpit` slows it down instead, which is
   kinder if the address may be shared (an office, a mobile carrier).
-- **Allow it?** appears only if you configured a model. See [10.2](#102-the-one-exception).
+- **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
 
 **Step 8: improvement program** (optional, default no). Section 12.
 
@@ -1259,8 +1260,8 @@ transformation.
 | Tier | What happens | Authority |
 |---|---|---|
 | **0** | Record evidence and alert | Automatic, always |
-| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process; confine a program of unproven origin; slow down the source of a flood | Automatic with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30); confinement waits for you |
-| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back, remove a SUID bit | You, with your authorization word (or a one-time code from Telegram) |
+| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate; slow down the source of a flood | Automatic with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30); confinement waits for you. `arx undo` undoes any of them now |
+| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back, remove a SUID bit | You, with your authorization word (or a one-time code from Telegram, a webhook button or the console). The AI operator at level 3, within its limits (section 7.9) |
 
 New software is judged by proof, not by its path. A program from a package in a signed repository,
 intact, started by its own service, is only reported. One that cannot prove it is **confined**: it
@@ -1272,9 +1273,12 @@ A package that was **just updated** is held without outbound network for a momen
 the update (medium). If it passes the checks, its network comes back on its own (`trust_confirmed`).
 If it does not, the alert is critical and the hold stays until you decide.
 
-### 10.2 The one exception
+### 10.2 The AI operator, and one older exception
 
-With a model configured and `--enforce`, if the model confirms as a threat, or as a serious
+What the AI operator may do on its own depends on its level per severity and on shadow mode (section 7.9): by
+default it acts on nothing and records what it would have done.
+
+One older rule still holds outside those levels. With a model configured and `--enforce`, if the model confirms as a threat, or as a serious
 suspicion (70% or more), a login the rules already flagged, Arx closes that account's access without
 waiting and tells you with the full context. The model cannot choose who: its verdict counts only on
 a login already flagged in the same batch, and code validates the rest. It never applies to root,

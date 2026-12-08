@@ -8,8 +8,8 @@ actions it can undo. Anything irreversible waits for you.
 
 <sub>Real output of [`lab/demo.sh`](lab/demo.sh), with long waits shortened.</sub>
 
-> **Status:** v0.0.9.2 (Core) is the stable release; v0.1.0rc2 is a release candidate under test (`install.sh`
-> keeps installing the stable one). **Arx Core is free and available now.** The paid
+> **Status:** v0.0.9.2 (Core) is the stable release; v0.1.0rc2 is the latest release candidate of 0.1.0, under test
+> (`install.sh` keeps installing the stable one). **Arx Core is free and available now.** The paid
 > tiers open after Core completes its public testing phase, **Pro first, Business last**.
 > Founding pricing (half price, first 500 purchases of each plan) is reserved for that
 > opening: [get notified](https://github.com/mperez90/Arx/discussions/1).
@@ -62,41 +62,50 @@ shown above. Both only need Docker.
 | Attack | Arx's response | Verified by |
 |---|---|---|
 | Port scan (`nmap -sS`) | Blocks the source IP | Lab |
-| SSH brute force | Blocks the source IP | Lab |
-| New service from a signed package (`apt install nginx`) | Alerts only: it proves it comes from a signed repository, intact, started by its own unit | VM |
-| New listening port from software that can't prove that (a stray `.deb`, a unit no package owns) | Blocks the port | VM |
+| SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects) | Blocks the source IP | Lab |
+| Brute force on web basic auth (401), FTP, Samba or PostgreSQL; a success right after failures (a guessed credential) | Blocks the source IP; a guessed credential is critical. A first login from a new origin is reported | Lab |
+| New service from a signed package (`apt install nginx`, `dnf install nginx`) | Alerts only: it proves it comes from a signed repository, intact, started by its own unit | VM |
+| New listening port, TCP or UDP, from software that can't prove that | Blocks the port within about 2 seconds | VM |
 | New program of unproven origin, with no sign of harm | Confines it: it keeps running, but can't open connections. Survives restarts and reboots | VM |
-| Dropper in `/tmp`, a hidden path, or started by a web server | Suspends the process | Lab, VM |
+| Dropper in `/tmp`, a hidden path, or started by a web server | Suspends the process; with the gate in prevent mode, a service can't even run it | Lab, VM |
+| A service running a script from `/tmp` through an interpreter (`sh /tmp/x.sh`, `python3 /dev/shm/x.py`), the way around the gate | Freezes it at once, with what it started, and keeps a copy of the script | VM |
+| Reverse shell in any language (bash, Python, Perl, PHP, `nc`, `socat`…), on the host or inside a container | Cuts the channel and suspends only that process, in about a second | Lab, VM |
+| Program running only from memory (`memfd`) or from a deleted file; `ptrace` on another process | Critical; keeps a copy and suspends it | Lab, VM |
+| Webshell: a new script the web server writes into its own document root | Moves it to quarantine; with a webshell signature it is critical | Lab |
+| Cryptominer by name or command line | Suspends it | Lab |
+| Ransomware: one process rewriting many of your data files with encrypted content | Freezes it within about 2 seconds of the first burst (lab: 249 of 300 files intact) | VM |
+| A service sending out five times more than it learned, for 10 minutes | Limits that service's outbound rate for an hour (it keeps working, slowly) and tells you | VM |
+| A container running a program that wasn't in its image (drift) | Reported; from a temporary directory or a known miner it is critical and the container is frozen, like `docker pause` | Lab |
 | A signed update whose install script plants an SSH key | Confines the service: it keeps serving, without network. The key raises its own critical alert | VM |
 | A signed update of a library a service loads, like the xz backdoor (the service itself didn't change) | Confines the services that load it; they keep serving | VM |
-| A trusted service starts doing something it never did, like a tampered update calling home | Cuts that action in the kernel and tells you; the service keeps running | VM |
-| A watched service starts a program it never started | That process loses its network in a scope of its own; the service keeps running. A new tool from a verified package that isn't a shell, interpreter or downloader only raises an alert | VM |
+| A trusted service starts doing something it never did, like a tampered update calling home | Cuts that action in the kernel and tells you within about 2 seconds; the service keeps running | VM |
+| A watched service starts a program it never started | That process loses its network in a scope of its own; the service keeps running | VM |
 | sshd runs anything before authenticating (the xz backdoor's pattern), also with OpenSSH 10 and per-connection sshd | Freezes it and whatever it already started within milliseconds, in a frozen cgroup an outside SIGCONT can't wake; critical alert | VM |
-| A watched service looks up a domain it never used | Alert, higher if the name looks machine-generated; the connection itself is cut by its behavior profile | VM |
+| A watched service looks up a domain it never used | Alert, higher if the name looks machine-generated | VM |
 | A library injected into a service (`/dev/shm`, a hidden path, no package, a new `LD_PRELOAD`) | Critical alert; the service keeps running without outbound network | VM |
 | A service opens shadow, private keys or cloud credentials it never opened | The service keeps running without outbound network; alert | VM |
-| A web server or database starts a shell or a downloader as its service user (webshell) | Freezes that process; the server keeps running | VM |
-| An untrusted OpenSSH update | sshd loses outbound network except DNS and its authentication servers; open sessions and new logins keep working | VM |
-| Someone stops Arx or edits its unit or files | Alert through your channels | VM |
-| Reverse shell from `bash`, `sh`, `nc` or `socat` | Cuts the channel and suspends only that process | Lab |
-| New SUID binary | Critical alert naming it; on your word, drops the bit | Lab |
-| Persistence planted in cron | On your word: restores from the vault and quarantines the planted file | Lab |
-| Decoy (canary) file read | High-severity alert | Lab |
+| New SUID or SGID binary, or a file capability like `cap_setuid+ep` | Critical alert the moment the bit is set; on your word, drops it | Lab, VM |
+| Persistence: cron, systemd units (also per user), shell start-up files, `authorized_keys`, PAM, udev, motd, kernel modules, `sshd_config`, `ld.so.preload`, auditd's own rules and plugins, and more | Alert within about 2 seconds; on your word, restores from the vault and quarantines the planted file | Lab |
+| A new, unsigned or hidden kernel module | Critical alert | VM |
 | Unknown or new-origin login, with or without a terminal | On your word, or the model's (see below): closes password and SSH-key access, its open sessions and whatever they started, and blocks its source IP. Only you lift it | Lab |
 | A second root account (uid 0) | Critical alert; on your word, locks it without touching root | Lab |
-| Authentication log truncated | High-severity alert | Unit tests |
-| SELinux switched to permissive (`setenforce 0`), one domain made permissive (`semanage permissive`), an AppArmor profile put in complain or unloaded | Critical or high alert naming it; putting it back is your call | VM |
+| SELinux switched to permissive, a permissive domain, an AppArmor profile put in complain or unloaded | Critical or high alert naming it; putting it back is your call | VM |
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
+| Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
+| Decoy (canary) file read | High-severity alert | Lab |
 
-Real systemd, real `ufw` and a simulated day of normal admin work have their own labs. What needs
-a real kernel (cgroups, a reboot) runs on two VMs, the second one as the attacker:
-`bash lab/lima-lab.sh`. The full test plan and its results are in [`lab/README.md`](lab/README.md).
+Measured against [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team): every Linux test we ran, what Arx
+did and what it missed, in [docs/attack-coverage.md](docs/attack-coverage.md).
 
-## Everything from the console
+Real systemd, real `ufw`, containers and a simulated day of normal admin work have their own labs. What needs a
+real kernel (cgroups, fanotify, eBPF, a reboot) runs in VMs with Ubuntu 24.04, Debian 13 and Rocky Linux 9 with
+SELinux enforcing, with a second VM as the attacker. Every lab is a script in [`lab/`](lab/README.md).
 
-There is no web UI, on purpose. An agent that defends a server shouldn't add another login page to
-it. The [manual](docs/manual.md) ([en español](docs/manual.es.md), and `man arx` once installed)
-covers every command. These are the ones you'll use most; `arx --help` lists them all:
+## Everything from the terminal
+
+The agent adds no web page and no listening port to the server it defends. The [manual](docs/manual.md)
+([en español](docs/manual.es.md), and `man arx` once installed) covers every command. These are the ones you'll use
+most; `arx --help` lists them all:
 
 | Command | What it's for |
 |---|---|
@@ -104,6 +113,7 @@ covers every command. These are the ones you'll use most; `arx --help` lists the
 | `arx doctor` | Whether Arx is really protecting this server, and the command that fixes each problem |
 | `arx explain <id>` | The whole story of one incident: evidence, analysis, actions, related incidents |
 | `arx authorize` | What's waiting for your decision |
+| `arx undo` | Everything Arx did on its own, and undoing an incident with all its actions |
 | `arx unlock` | Accounts Arx has locked. They stay locked until you say so |
 | `arx accept` | "This is normal": it stops flagging it and lifts its block right away |
 | `arx restore` | Files in quarantine, back to where they were |
@@ -111,13 +121,22 @@ covers every command. These are the ones you'll use most; `arx --help` lists the
 | `arx metrics` | How much noise it makes on this host. `--json` has only numbers, safe to share |
 | `arx scan <file>` | Static verdict on a file, without ever running it |
 | `arx forensics` | A sealed report of what happened |
+| `arx ai` | The AI operator: its record, its autonomy, its spending |
+| `arx gate` | Stop programs before they run from writable places |
+| `arx witness` | Another host that notices if this one goes silent |
+| `arx log verify` | Check the sealed incident log |
+| `arx export` | Send incidents to your SIEM (syslog, CEF, JSON), Slack, Discord, Teams, email, a webhook or Prometheus |
+| `arx intel` | IP reputation (AbuseIPDB, your key) and CrowdSec, both ways |
+| `arx sigma`, `arx yara` | Your own Sigma and YARA rules |
+| `arx console` | Up to 5 servers on one screen, on a host you choose, reachable only through an SSH tunnel |
 | `arx vaccines` | Signed updates with what other Arx hosts learned (the channel isn't open yet) |
 | `arx shell` | An interactive console: colored prompt, history, Tab completion |
 | `arx telemetry` | The opt-in improvement program. `arx telemetry show` prints exactly what would be sent |
 
-If you want to hear from it, or decide from your phone, give it your own Telegram bot in `arx setup`.
-Acting from the chat takes a one-time code from an authenticator app: your authorization word never
-travels through a chat. It only makes outbound connections and opens no port.
+If you want to hear from it, or decide from your phone, give it your own Telegram bot in `arx setup`: each alert
+says what happened, what Arx did and what it needs, with buttons. Anything that loosens protection takes a one-time
+code from an authenticator app: your authorization word never travels through a chat. It only makes outbound
+connections and opens no port. A signed webhook and the terminal can do everything the chat does.
 
 Output is in English; Arx also speaks Spanish. Pick it in `arx setup` or with `ARX_LANG=es`. On a
 terminal, user names are blue, commands yellow and paths green; `NO_COLOR=1` turns that off.
@@ -132,16 +151,33 @@ Reports hold numbers only, never host names, IPs, paths, users or secrets:
 | Tier | What happens | Authority |
 |------|---------|-----------|
 | **0** | Record evidence and alert | Automatic, always |
-| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process; confine a program of unproven origin | Automatic with `--enforce`; each action undoes itself after 60 minutes, except confinement, which waits for you |
-| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | **You**, with your authorization word |
+| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic with `--enforce`; each action undoes itself after 60 minutes, except confinement, which waits for you. `arx undo` undoes any of them now |
+| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | **You**, with your authorization word or a one-time code; or the AI operator at level 3, within the limits below |
 
-**One exception, on purpose.** With a model configured and `--enforce`, if the model confirms as a
-threat, or as a serious suspicion (70% or more), a login the rules already flagged, Arx closes that
-account's access without waiting and tells you with the full context. A closed session can't be
-reopened, so this is the one irreversible thing that doesn't wait for you. The model can't choose
-who: its verdict only counts on a login already flagged in the same batch, and code validates the
-rest. It never applies to root, system accounts or the last account that can administer the host,
-without a live session Arx can verify, or more than twice an hour. Turn it off in `arx setup`.
+**Your AI, your key, and it starts in the shadow.** A model is optional: everything above works without one. With
+one configured (your provider, your key, ideally one with a spending limit), every incident gets a verdict: what it
+is, what to do and why. It investigates first with read-only tools (process tree, connections, package origin,
+sessions). Its certainty is computed by code from what the evidence proves; text an attacker could write never raises
+it. A new installation runs it in **shadow mode**: it records what it would have done while Arx acts as always, and
+`arx ai` shows its record. Only you let it act, per severity:
+
+| Level | What the operator may do on its own |
+|---|---|
+| 0 | Explain |
+| 1 | Propose; the action waits for your word |
+| 2 | Tier 1: contain, block the origin, release what it contained |
+| 3 | Also Tier 2 actions that can be undone (quarantine, restore, lock an account) on high and critical findings; ending a process only on critical ones with a certainty of 85 or more |
+
+Whatever it does on its own, `arx undo` undoes, and Arx remembers what you undid: the same behavior coming back is
+reported, not acted on again. It never touches root, the last account that can administer the host, your SSH port,
+PID 1 or Arx itself; it takes no Tier 2 action on its own on a service Arx learned or an account with a verified
+legitimate session; at most 10 actions an hour. It only releases what it contained itself, on a benign verdict backed
+by evidence the attacker can't write; loosening anything else needs your one-time code.
+
+**One older exception, still there.** With `--enforce`, if the model confirms as a threat, or as a serious suspicion
+(70% or more), a login the rules already flagged, Arx closes that account's access without waiting. A closed session
+can't be reopened. The model can't choose who, it never applies to root, system accounts or the last administrator,
+and never more than twice an hour. Turn it off in `arx setup`.
 
 Guardrails against self-inflicted damage:
 
@@ -151,8 +187,9 @@ Guardrails against self-inflicted damage:
   repository, intact, it's only logged. If it can't prove that, it's confined: it keeps working,
   without network. Only signs of harm suspend it: a temporary or hidden path, a static-analysis hit,
   being started by a web server, or coming from an unknown login. All of this needs `--enforce`.
-- After 5 automatic actions in an hour it stops acting and only observes. Critical findings keep a
-  small reserve, so exhausting the brake on purpose doesn't leave a reverse shell unanswered.
+- The safety brake counts by kind and by origin: 20 network actions, 10 on processes, 6 on services an hour, at most
+  3 on the same program, unit or account, and 40 in all. Critical findings keep a reserve, so cheap actions can't be
+  used to exhaust it before a reverse shell. An attacker's IP is never rationed.
 - An account can't be locked if it would leave nobody able to administer the server.
 - If a threat comes back after its block expires, Arx doesn't re-block in a loop. It asks you.
 
@@ -163,90 +200,67 @@ worst to the free tier.
 
 Read these before you rely on it.
 
-- **Not everything is an event.** A change to a watched configuration file wakes Arx at once (about
-  2 seconds in our pilots), and new processes, SSH logins and port scans are followed live. Network
-  use and new listening ports are checked every 30 seconds, so a fast attacker has that long there.
-- **On a Docker host, a container Arx didn't see while learning raises a high alert.** A new
-  published port or a container on the host network shows up as a new listening port, and the
-  program inside it as a new executable. Learn while your usual containers run (`arx learn --auto`
-  samples for days). Telling containers apart is the next step.
-- **Reverse shells written in Python, Perl or PHP aren't caught yet.** Those interpreters
-  are common in legitimate servers, so this detection is limited to shells and `nc`/`socat`.
-  A legitimate long-lived `nc` client would be flagged; mark its IP out of bounds in setup.
-- **Containment expires by design, except accounts and confinement.** After 60 minutes a suspended
-  process resumes and its channel reopens. If the threat is still there, it is escalated to you, not
-  re-blocked. A locked account stays locked until you run `arx unlock`, and a confined program stays
-  without network until you run `arx accept`.
-- **An attacker can exhaust the safety brake for non-critical findings.** Five actions in an hour
-  trips it on purpose or by accident, and from then on Arx only alerts on those.
-- **Software that can't prove its origin is contained under `--enforce`.** A package from a signed
-  repository only raises an alert. Your own app in `/opt` keeps running, but without network, and a
-  port it exposes is blocked, until you run `arx accept`. That's deliberate: a planted program looks
-  exactly the same.
-- **The proof of origin starts from the package database:** dpkg on Debian and Ubuntu, rpm on the
-  RHEL family (read directly from `rpmdb.sqlite`, with the signing key checked against the keys your
-  repositories trust). Elsewhere nothing counts as proven, so everything new is contained. A signature alone isn't enough: after an update,
-  Arx also checks the package against a fresh copy from its repository, known-malicious databases
-  and its install scripts, and watches what the service does and what it starts. sshd running anything
-  before authenticating (the xz backdoor's pattern) is frozen on the spot. Still hard: a backdoor that
-  neither starts a program nor talks somewhere new.
-- **Confining needs cgroup v2, nftables that can match by cgroup, and systemd.** Without them, Arx
-  suspends instead. Tested on Ubuntu 22.04 and 24.04 and Debian 13 VMs, across service restarts and
-  reboots. nftables 1.0.9 lists Arx's sets as `socket cgroupv2 level 0`; that is only how it prints
-  them. Matching is done by the rules (`socket cgroupv2 level 2`), and a process in a nested cgroup
-  under a confined service is still matched (measured on Ubuntu 24.04).
-- **Run Arx on the host, not inside a container that shares the host's cgroup tree.** There, proof
-  of origin and confinement work, but behavior watching doesn't. In an unprivileged LXC container
-  (tested with Incus and LXD) Arx installs and detects configuration changes, but checks processes on
-  each sweep instead of following them from the kernel, and can't watch reads of sensitive files.
-  `arx doctor` lists what is missing.
-- **Blocks work best with `nftables`.** The package recommends it. With only `ufw`, a block doesn't
-  cut connections already open and won't touch a port you already have a rule for. With neither,
-  it reports that it can't block. Cutting a reverse-shell channel always needs `nftables`.
-- **The model reads data an attacker can write.** At worst, a successful prompt injection could get
-  a flagged login locked. It can't pick another account, reach root or lock you out of the host,
-  and `arx unlock` undoes the lock, but not the closed sessions.
-- **Without journald, `auth.log` can be forged.** Any local user can write to it with `logger`, and
-  that could get an IP blocked for an hour or raise a false login alert. Arx never learns known logins
-  from it. Hosts with journald, which is nearly all of them, read from the journal instead, and only
-  trust lines written by the sshd binary itself.
-- **Root can blind Arx.** Stopping or crashing the service sends an alert through your channels, but an
-  attacker who is already root can suppress it: freeze the process, override its unit at runtime, or cut
-  its network first. A silent Arx isn't proof of a quiet server.
-- **Denied reads of sensitive files come from `auditd`.** A successful open is seen in the kernel. A read
-  the kernel denies (a web user trying `/etc/shadow`) is reported through `auditd`, which is installed with
-  Arx; where it can't run (inside a container), the attempt leaves no trace. Attempts from a login session
-  don't count, and one that fails earlier, at a private home directory, never reaches the watched file.
-- **New SUID binaries are found hourly.** The walk covers every local filesystem where the bit gives
-  privileges (mounted without `nosuid`), not container layers or snaps. When Arx starts covering a
-  filesystem it didn't cover before, what is already there is taken as known and listed for you to review.
-- **Ransomware is only seen through its decoys.** Plant them with `arx canaries plant`. Arx doesn't
-  recognize mass encryption itself, and doesn't prevent it.
-- **Locking an account ends everything running under it,** services included, and lists it for you.
-  It doesn't cover what doesn't go through that account: API tokens, keys stolen for other services,
-  or persistence already installed as root.
-- **`arx scan` is heuristic.** It uses a small rule set, and "clean" only means no rule
-  matched. On large files it reads the start and the end, and says so.
-- **The forensic seal has a limit.** It detects later edits to a report, but not edits made
-  to the log before the report was generated, and root on the same host can re-sign one.
-- **False-positive rates are only measured on our own servers.** Two servers exposed to the
-  internet for 72 hours, with scripted attacks and ordinary admin work, raised no false high or
-  critical alert; a Docker host did (see above). Yours are what this testing phase is for, and
-  why observe mode comes first.
-- **Linux only.** Packages for Debian and Ubuntu (`.deb`) and for the RHEL family (`.rpm`: RHEL,
-  Rocky, AlmaLinux, Fedora, Amazon Linux 2023). EL8 is not supported (cgroup v1 and kernel 4.18).
+- **Fast, but not all of it is an event.** Configuration changes, new processes, logins, scans, new listening ports
+  (TCP and UDP), outbound connections cut by a profile and new outbound connections of a watched service are seen
+  within about 2 seconds. Exfiltration is judged in 5-minute windows, two in a row. CPU used by a miner is a
+  sustained measure, not an instant one.
+- **Containers: what runs inside is judged against its image.** A program not in the image is drift; a new image is
+  a notice, and what it runs in its first 15 minutes is learned. If the storage driver doesn't expose a readable
+  writable layer (btrfs, zfs, fuse-overlayfs), new programs are reported one level higher instead. Tested with
+  Docker and Podman; k3s, CRI-O and LXD are classified but not field-tested yet.
+- **Containment expires by design, except accounts and confinement.** After 60 minutes a suspended process resumes
+  and its channel reopens. If the threat is still there, it is escalated to you, not re-blocked. A locked account
+  stays locked until you run `arx unlock`, and a confined program stays without network until you run `arx accept`.
+- **Software that can't prove its origin is contained under `--enforce`.** A package from a signed repository only
+  raises an alert. Your own app in `/opt` keeps running, but without network, and a port it exposes is blocked, until
+  you run `arx accept`. That's deliberate: a planted program looks exactly the same.
+- **The proof of origin starts from the package database:** dpkg on Debian and Ubuntu, rpm on the RHEL family (read
+  directly from `rpmdb.sqlite`, with the signing key checked against the keys your repositories trust). Elsewhere
+  nothing counts as proven. A signature alone isn't enough: after an update, Arx also checks the package against a
+  fresh copy from its repository, known-malicious databases and its install scripts, and watches what the service
+  does. Still hard: a backdoor that neither starts a program nor talks somewhere new.
+- **Ransomware is caught by its writing, not prevented.** It takes a burst (40 files in 3 directories in 20 seconds,
+  mostly encrypted content) before Arx freezes the process; what it rewrote by then is gone unless you have backups.
+  An encrypting backup (restic, borg) is spared once you confirm it, or if the baseline learned it.
+- **The gate is not a sandbox.** It stops programs run from writable places (`/tmp`, `/var/tmp`, shared memory) by
+  services and containers. An interpreter reading a script from there (`sh /tmp/x.sh`) is an exec of the interpreter,
+  so the gate lets it through; the process watch freezes it instead, unless the service did that while Arx observed
+  it (a configuration agent). Code passed inline (`sh -c`, `python3 -c`) is not a script and isn't judged this way.
+  The eBPF-LSM backend is experimental and needs the `bpf` LSM, which Ubuntu doesn't enable by default.
+- **Confining needs cgroup v2, nftables that can match by cgroup, and systemd.** Without them, Arx suspends instead.
+  Tested on Ubuntu 22.04 and 24.04, Debian 13 and Rocky Linux 9, across service restarts and reboots.
+- **Run Arx on the host, not inside a container that shares the host's cgroup tree.** In an unprivileged LXC
+  container Arx installs and detects configuration changes, but checks processes on each sweep instead of following
+  them from the kernel. `arx doctor` lists what is missing.
+- **Blocks work best with `nftables`.** With only `ufw`, a block doesn't cut connections already open. Cutting a
+  reverse-shell channel always needs `nftables`.
+- **The model reads data an attacker can write.** It reaches the model marked as data, and code decides what the
+  model may cause. At worst, a successful prompt injection could get a flagged login locked, or, at levels 2 and 3,
+  a reversible action taken on the finding at hand. It can't pick another target or reach root, and it can't raise
+  the certainty that irreversible or loosening steps need: code computes it from evidence the attacker can't write.
+- **Root can blind Arx.** Stopping or crashing the service sends an alert through your channels, but an attacker who
+  is already root can suppress it locally. A witness on another host (`arx witness`) is what notices the silence; a
+  silent Arx without one isn't proof of a quiet server.
+- **Locking an account ends everything running under it,** services included, and lists it for you. It doesn't cover
+  API tokens, keys stolen for other services, or persistence already installed as root.
+- **`arx scan` is heuristic.** "Clean" only means no rule matched. YARA rules are yours.
+- **MySQL and PostgreSQL failures need the client address in their logs.** PostgreSQL logs it with
+  `log_connections`; MySQL's default log doesn't, so it isn't read.
+- **False-positive rates are only measured on our own servers** and in our labs. Yours are what observe mode and the
+  shadow mode are for.
+- **Linux only.** Packages for Debian and Ubuntu (`.deb`) and for the RHEL family (`.rpm`: RHEL, Rocky, AlmaLinux,
+  Fedora, Amazon Linux 2023), and signed APT and dnf repositories. EL8 is not supported (cgroup v1 and kernel 4.18).
 
 ## How it's built
 
-Two layers, on purpose. A **fast, deterministic** layer of sensors and rules contains
-threats, with no network and no model involved. An optional **slow** layer, a model using
-**your own API keys**, reads new findings and explains them. It's off the hot path, receives
-telemetry marked as untrusted with secrets redacted, and has one narrow, validated say: the
-exception above. Everything in the table works without any API key: without a model, those
-decisions wait for you.
+Two layers, on purpose. A **fast, deterministic** layer of kernel sensors (the process connector, fanotify, NFLOG,
+netlink, auditd, eBPF) and rules contains threats, with no network and no model involved. An optional **slow** layer,
+a model using **your own API keys**, investigates and decides within the limits above. It's off the hot path,
+receives telemetry marked as untrusted with secrets redacted, and everything in the table works without it. Details
+in [docs/architecture.md](docs/architecture.md); how it was built, in [AI-USE.md](AI-USE.md).
 
-Python standard library only, no pip dependencies. auditd is installed with it; it also uses
-osquery and Falco if you already have them, and falls back to `/proc` for what they would see. The lifecycle is four words:
+Python standard library only, no pip dependencies. auditd is installed with it; it also uses osquery and Falco if you
+already have them. The lifecycle is four words:
 
 ```
 setup  →  recon  →  learn  →  guard
@@ -262,7 +276,7 @@ setup  →  recon  →  learn  →  guard
 sudo arx canaries list       # note any decoys you planted, then delete them
 sudo arx unlock              # unlock any account you left locked
 sudo arx proposals           # undo any applied change: arx proposals revert <id>
-sudo apt purge arx           # also deletes /etc/arx and /var/lib/arx (its evidence and vault)
+sudo apt purge arx           # or: sudo dnf remove arx. Also deletes /etc/arx and /var/lib/arx (its evidence and vault)
 ```
 
 Removing the package gives the network back to everything Arx confined and takes its units, drop-ins
@@ -275,9 +289,9 @@ takes it away if nothing else needs it.
 
 | Edition | For | Availability |
 |---------|-----|--------------|
-| **Core** | The full defense above, on your own servers | **Free, available now** |
+| **Core** | The full defense above, on your own servers, and a console for up to 5 of them | **Free, available now** |
 | **Pro** | Managed threat intelligence, advanced detections, curated self-testing of your own host | Planned, after Core's testing phase |
-| **Business** | Fleet console, hosts that defend each other, compliance reports, authorized assessment of your own fleet | Planned, after Pro |
+| **Business** | The console for any number of servers, hosts that defend each other, compliance reports, authorized assessment of your own fleet | Planned, after Pro |
 
 **Core is defensive only. Paid tiers add authorized assessment of your own assets, with
 scope enforced in code and human approval per exercise.** Arx never attacks third parties.
