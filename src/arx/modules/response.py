@@ -572,12 +572,44 @@ def _save_blocks(blocks: list[dict]) -> None:
     config.write_json(_blocks_path(), blocks)
 
 
+def _reverted_by_you(finding: dict) -> dict | None:
+    """E5: ¿revertiste tú este mismo comportamiento (misma huella, gravedad no mayor)?"""
+    from arx.ai import decisions
+    from arx.ai import fingerprint as bfp
+    try:
+        return decisions.still_reverted(bfp.of(finding), finding.get("sev"))
+    except Exception:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+        return None
+
+
+def _bfp(finding: dict) -> str | None:
+    from arx.ai import fingerprint as bfp
+    try:
+        return bfp.of(finding)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _note_reverted(blocks: list[dict], by: str) -> None:
+    """E5: lo levantado por una persona queda en la memoria de decisiones, por su huella de comportamiento."""
+    from arx.ai import decisions
+    seen = set()
+    for b in blocks:
+        h = b.get("bfp")
+        if h and h not in seen:
+            seen.add(h)
+            decisions.record_reverted(h, by, detail=b.get("detail"), kind=b.get("kind"), sev=b.get("sev"))
+
+
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None) -> None:
     now = now or _now()
     blocks = _load_blocks()
     blocks.append(
         {
             "fp": fingerprint(finding),
+            **({"bfp": h} if (h := _bfp(finding)) else {}),
+            **({"kind": finding["kind"]} if finding.get("kind") else {}),
+            **({"sev": finding["sev"]} if finding.get("sev") else {}),
             "detail": finding.get("detail"),
             "revert": revert,
             **({"origin_of": finding["origin_of"]} if finding.get("origin_of") else {}),
@@ -819,7 +851,7 @@ def active_blocks(now=None) -> list[dict]:
             and not ((exp := _parse_dt(b.get("expires_at"))) and exp <= now)]
 
 
-def unblock(query: str, now=None) -> tuple[bool, str]:
+def unblock(query: str, now=None, by: str = "unblock") -> tuple[bool, str]:
     """Levanta YA un bloqueo temporal por IP exacta o por huella (prefijo, como accept).
     Lo decide una persona; si reaparece, ya no se re-bloquea solo: escala al humano (como al expirar)."""
     now = now or _now()
@@ -856,6 +888,7 @@ def unblock(query: str, now=None) -> tuple[bool, str]:
         for b in lifted:
             blocks.remove(b)
         _save_blocks(blocks)
+        _note_reverted(lifted, by)
         st = load_findings()
         if lifted[0].get("fp") in st:
             st[lifted[0]["fp"]]["blocked_before"] = True
@@ -926,6 +959,7 @@ def release_confinement(fp_prefix: str, now=None) -> tuple[bool, str]:
         done = _release_confinement(b["revert"]) if _is_linux_root() else None
         blocks.remove(b)
         _save_blocks(blocks)
+        _note_reverted([b], "release")
     if b.get("fp"):
         _mark_cleared(b["fp"], now)
     record({"kind": "confinement_lifted", "detail": b.get("detail"), "by": "operator", "reverted": done})
@@ -960,7 +994,7 @@ def undo(ref: str, now=None) -> tuple[bool, str]:
         return release_confinement(it["id"], now)
     # por la huella del elemento elegido, no por su IP: la misma IP puede estar bloqueada por otro hallazgo, y
     # `unblock(ip)` se negaría por ambigua (revisión de la fase 1)
-    return unblock(it["id"] or it.get("ip"), now)
+    return unblock(it["id"] or it.get("ip"), now, by="undo")
 
 
 def _mark_cleared_prefix(prefix: str, now=None) -> None:
@@ -1090,7 +1124,7 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
 
 
 def quarantine_file(path: str, source: str | None = None, remove: bool = True,
-                    restorable: bool | None = None) -> str | None:
+                    restorable: bool | None = None, bfp: str | None = None) -> str | None:
     """Mueve un fichero al vault en cuarentena (evidencia preservada). Devuelve su ruta.
 
     `source` es de dónde leerlo si ya no está en `path`: un dropper que se borró a sí mismo solo
@@ -1118,7 +1152,8 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
                         "mode": st.st_mode & 0o777, "at": _iso(_now()),
                         # solo una copia (memfd, contenedor, minero): nada salió de su sitio y nada vuelve a él. La
                         # ruta puede ser la de dentro de un contenedor: «restaurarla» crearía el binario en el host
-                        **({} if (remove if restorable is None else restorable) else {"copy": True})}
+                        **({} if (remove if restorable is None else restorable) else {"copy": True}),
+                        **({"bfp": bfp} if bfp else {})}
     config.write_json(_vault_manifest_path(), manifest)
     if remove:  # W3: la evidencia de lo que corre sin fichero solo se copia (la ruta del host puede ser otra cosa)
         from arx.modules import safepath
@@ -1166,6 +1201,9 @@ def restore_quarantined(qid: str) -> str | None:
         del manifest[q]
         config.write_json(_vault_manifest_path(), manifest)
     done = tr("restored to {dest}", dest=printable(dest))
+    if meta.get("bfp"):  # E5: lo devolviste tú; si el mismo fichero vuelve a aparecer, se avisa sin moverlo
+        from arx.ai import decisions
+        decisions.record_reverted(meta["bfp"], "restore", detail=dest)
     record({"kind": "quarantine_restored", "detail": dest, "result": done})
     return done
 
@@ -1945,6 +1983,7 @@ def unlock_account(user: str) -> str | None:
             if _is_linux_root():
                 _apply_revert(b.get("revert"))
         _save_blocks([b for b in blocks if b not in mine and b not in origin])
+        _note_reverted(mine, "unlock")
         st = load_findings()
         for e in st.values():
             if e.get("kind") == "login_users" and str(e.get("item", "")).partition("@")[0] == user:
@@ -3397,7 +3436,8 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return tr("invalid path: nothing moved"), None
-            q = quarantine_file(path, source=f"/dev/fd/{fd}", remove=False, restorable=True)
+            q = quarantine_file(path, source=f"/dev/fd/{fd}", remove=False, restorable=True,
+                                bfp=target.get("bfp"))
         finally:
             os.close(fd)
         if not q:
@@ -3633,7 +3673,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
     if kind in ("fileless_exec", "cryptominer"):  # copia de /proc/<pid>/exe (sin borrar nada) y suspensión
         return _contain_fileless(target, finding)
     if kind == "webshell_file":
-        return _quarantine_webshell(target)
+        return _quarantine_webshell({**target, "bfp": _bfp(finding)})
     if kind == "ptrace_attach":
         if finding.get("sev") in ("info", "low"):
             return tr("debugging in a login session: logged only"), None
@@ -3873,6 +3913,13 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 more, revert = _contain_process(finding.get("target") or {}, finding)
                 if revert:
                     status += f" · {more}"
+        elif tier == 1 and (rev := _reverted_by_you(finding)):
+            # E5: lo deshiciste tú. El mismo comportamiento no se vuelve a contener solo: se vigila y se avisa
+            outcome["tier"] = 0
+            outcome["reverted_before"] = rev.get("at")
+            status = tr("you reverted this same behavior on {at}: watching it, not acting again on my own. To have "
+                        "Arx act again:  arx ai decisions --forget {bfp}", at=str(rev.get("at"))[:16],
+                        bfp=finding.get("bfp"))
         elif tier == 1 and entry.get("blocked_before"):
             outcome["tier"] = 2
             pid = _add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",

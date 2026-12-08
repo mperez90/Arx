@@ -2999,4 +2999,6 @@ ES = {
         'la ruta pasa por un enlace que controla otro: no se restauró',
     'the path goes through a link someone else controls':
         'la ruta pasa por un enlace que controla otro',
+    'you reverted this same behavior on {at}: watching it, not acting again on my own. To have Arx act again:  arx ai decisions --forget {bfp}':
+        'revertiste este mismo comportamiento el {at}: lo vigilo y no vuelvo a actuar por mi cuenta. Para que Arx vuelva a actuar:  arx ai decisions --forget {bfp}',
 }

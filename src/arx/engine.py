@@ -179,27 +179,61 @@ def _parse_json(prov: str, resp: dict, name: str) -> dict:
     return _json_object(message.get("content"))
 
 
+def usage_of(prov: str, resp: dict) -> tuple[int, int]:
+    """(tokens de entrada, de salida) que el propio proveedor dice haber cobrado; (0, 0) si no lo dice."""
+    u = resp.get("usage") if isinstance(resp, dict) else None
+    if not isinstance(u, dict):
+        return 0, 0
+    if prov == "anthropic":
+        inp = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        return inp, int(u.get("output_tokens") or 0)
+    return int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+
+
 class Engine:
-    def __init__(self, cfg: dict | None = None, post=_http_post, max_tokens: int = 16000):
+    """`role` (0.1.0, E8): «triage» (barato, para clasificar) o «decision» (fuerte, para alto/crítico o duda). Cada
+    proveedor puede tener un modelo por papel en `ai.models.<papel>.<proveedor>`; si no, el de `providers`.
+    `on_usage(proveedor, modelo, entrada, salida, papel)` recibe lo que cobró cada respuesta (contabilidad real)."""
+
+    def __init__(self, cfg: dict | None = None, post=_http_post, max_tokens: int = 16000, role: str | None = None,
+                 on_usage=None):
         self.cfg = cfg if cfg is not None else config.load_config()
         self._post = post
         self.max_tokens = max_tokens
+        self.role = role
+        self.on_usage = on_usage
+        self.last: dict = {}   # la última respuesta: proveedor, modelo, tokens
 
     def providers_in_order(self) -> list[str]:
         return self.cfg.get("fallback_order") or list(self.cfg.get("providers", {}))
+
+    def model_for(self, prov: str) -> str | None:
+        by_role = (((self.cfg.get("ai") or {}).get("models") or {}).get(self.role or "") or {})
+        return by_role.get(prov) or self.cfg.get("providers", {}).get(prov)
+
+    def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
+        resp = self._post(url, headers, payload)
+        inp, out = usage_of(prov, resp)
+        self.last = {"provider": prov, "model": model, "input": inp, "output": out}
+        if self.on_usage:
+            try:
+                self.on_usage(prov, model, inp, out, self.role)
+            except Exception:  # noqa: BLE001 - contar nunca tumba una respuesta
+                pass
+        return resp
 
     def ask(self, messages: list[dict], system: str | None = None) -> tuple[str, str]:
         """Devuelve (respuesta, proveedor_usado). Lanza ProviderError si todos fallan."""
         errors: list[str] = []
         for prov in self.providers_in_order():
             key = config.get_api_key(prov) or ("" if prov == "local" else None)  # un servidor local puede no pedir clave
-            model = self.cfg.get("providers", {}).get(prov)
+            model = self.model_for(prov)
             if key is None or not model:
                 errors.append(tr("{prov}: no key or model", prov=prov))
                 continue
             try:
                 url, headers, payload = _build(prov, key, model, system, messages, self.max_tokens, self.cfg)
-                return _parse(prov, self._post(url, headers, payload)), prov
+                return _parse(prov, self._post_counted(prov, model, url, headers, payload)), prov
             except (urllib.error.URLError, KeyError, IndexError, ProviderError, TimeoutError, OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")  # una URL con credenciales no sale en el error
                 continue
@@ -218,7 +252,7 @@ class Engine:
         errors: list[str] = []
         for prov in self.providers_in_order():
             key = config.get_api_key(prov) or ("" if prov == "local" else None)
-            model = self.cfg.get("providers", {}).get(prov)
+            model = self.model_for(prov)
             if key is None or not model:
                 errors.append(tr("{prov}: no key or model", prov=prov))
                 continue
@@ -236,7 +270,7 @@ class Engine:
         if time.monotonic() >= _NATIVE_REJECTED.get(prov, 0.0):
             try:
                 url, headers, payload = _build_json(prov, key, model, system, messages, tokens, self.cfg, schema, name)
-                return _parse_json(prov, self._post(url, headers, payload), name), "native"
+                return _parse_json(prov, self._post_counted(prov, model, url, headers, payload), name), "native"
             except ModelDeclined:
                 raise  # otro formato no cambia una negativa
             except urllib.error.HTTPError as e:
@@ -249,7 +283,7 @@ class Engine:
             messages, "Reply with ONLY a JSON object that follows this JSON schema: " + _schema_hint(schema)
             + ". No prose, no explanation, no extra text.")
         url, headers, payload = _build(prov, key, model, system, plain, tokens, self.cfg)
-        obj = _json_object(_parse(prov, self._post(url, headers, payload)))
+        obj = _json_object(_parse(prov, self._post_counted(prov, model, url, headers, payload)))
         if rejected:  # la segunda llamada sí funcionó: el formato nativo era el problema
             _NATIVE_REJECTED[prov] = time.monotonic() + NATIVE_RETRY_S
         return obj, "fallback"
