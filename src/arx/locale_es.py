@@ -2442,8 +2442,8 @@ ES = {
         '{n} h',
     'Arx {v} · {form} · Python {py}':
         'Arx {v} · {form} · Python {py}',
-    'package (deb)':
-        'paquete (deb)',
+    'package ({fmt})':
+        'paquete ({fmt})',
     'zipapp (pyz)':
         'zipapp (pyz)',
     'source code':

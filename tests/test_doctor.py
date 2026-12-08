@@ -211,7 +211,11 @@ class VersionTests(Host):
         self.assertIn("3.10", c["fix"])
 
     def test_it_says_how_it_was_installed(self):
-        self.assertIn("package (deb)", self.check("version")["detail"])
+        from arx.modules import pkgdb
+        with mock.patch.object(pkgdb, "backend", lambda: "dpkg"):
+            self.assertIn("package (deb)", self.check("version")["detail"])
+        with mock.patch.object(pkgdb, "backend", lambda: "rpm"):  # W9: instalado con el .rpm
+            self.assertIn("package (rpm)", self.check("version")["detail"])
         self.service._runs_from_package = lambda: False
         self.assertIn("source code", self.check("version")["detail"])
 

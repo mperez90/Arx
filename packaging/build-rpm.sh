@@ -78,15 +78,20 @@ install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
 %dir /usr/lib/arx
 
 %pre
-# \$1 = 1 instalación, ≥ 2 actualización. En una actualización, antes de sustituir el archive: el gate se para y el
-# guardián se para con una parada planeada y una marca para volver a arrancarlo (como el preinst del .deb)
+# \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
+# B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
+# preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
 MARK=/run/arx/package-upgrade-active
-if [ "\$1" -ge 2 ] && [ -d /run/systemd/system ]; then
+if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/arx.service ]; }; then
   systemctl stop arx-gate.service 2>/dev/null || true
   state=\$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "\$state" in
-    inactive|failed|"") ;;
+    inactive|failed) ;;  # parado; una marca superviviente es de una operación que no llegó a arrancarlo
     deactivating) systemctl stop arx.service ;;
+    "")
+      echo "arx: cannot read the state of arx.service; not replacing Arx under a possibly running daemon" >&2
+      exit 1
+      ;;
     *)
       mkdir -p /run/arx
       : > "\$MARK"
@@ -143,7 +148,10 @@ fi
 exit 0
 EOF
 
-rpmbuild --define "_topdir $TOP" -bb "$TOP/SPECS/arx.spec" >/dev/null
+if ! rpmbuild --define "_topdir $TOP" -bb "$TOP/SPECS/arx.spec" >"$TOP/build.log" 2>&1; then
+  cat "$TOP/build.log" >&2
+  exit 1
+fi
 mkdir -p "$ROOT/dist"
 OUT="$(find "$TOP/RPMS" -name '*.rpm' | head -1)"
 cp "$OUT" "$ROOT/dist/"

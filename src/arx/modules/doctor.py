@@ -125,9 +125,9 @@ def _worst(*statuses: str) -> str:
 
 # ── 1. version ───────────────────────────────────────────────────────────────
 def check_version(c: dict) -> dict:
-    from arx.modules import service
+    from arx.modules import pkgdb, service
     major, minor, micro = tuple(sys.version_info[:3])
-    form = tr("package (deb)") if service._runs_from_package() else (
+    form = tr("package ({fmt})", fmt="rpm" if pkgdb.backend() == "rpm" else "deb") if service._runs_from_package() else (
         tr("zipapp (pyz)") if str(sys.argv[0]).endswith(".pyz") else tr("source code"))
     detail = tr("Arx {v} · {form} · Python {py}", v=__version__, form=form, py=f"{major}.{minor}.{micro}")
     if (major, minor) < (3, 10):

@@ -151,6 +151,12 @@ class _Watcher:
     # -- vigilancias --
     def _add(self, path: str, mask: int) -> int | None:
         libc = _libc()
+        if mask & IN_ONLYDIR and os.path.islink(path):
+            # Un directorio enlazado (/home/u → u.guest en Lima; homes en autofs): IN_DONT_FOLLOW lo rechazaría y un
+            # solo fallo deja toda la vigilancia «no sana» (cada barrido entero). Se vigila su destino: la identidad
+            # (dev, ino) de `ids` sigue el enlace, así que si cambia de destino `check` rearma; y los eventos solo
+            # despiertan el barrido, que es quien lee los ficheros.
+            mask &= ~IN_DONT_FOLLOW
         wd = libc.inotify_add_watch(self.fd, os.fsencode(path), mask) if libc and self.fd is not None else -1
         return wd if wd >= 0 else None
 
