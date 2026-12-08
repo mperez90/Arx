@@ -132,6 +132,8 @@ except urllib.error.HTTPError as e:
     print(e.read().decode()); sys.exit(1)
 PY
 }
+export -f login api      # las comprobaciones con `bash -c` las necesitan
+export UI W
 check "la pantalla responde por el túnel de Lima" waitfor 30 curl -sf "$UI/"
 check "sin sesión, nada" bash -c "test \$(curl -s -o /dev/null -w '%{http_code}' $UI/api/fleet) = 401"
 check "otro Host (DNS rebinding), fuera" bash -c "test \$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' $UI/) = 421"
