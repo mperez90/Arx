@@ -264,6 +264,46 @@ class Execute(_Op):
         self.assertEqual(decisions.listed(), [])
 
 
+class AskYou(_Op):
+    """«Preguntarte»: lo que propone el operador sin poder hacerlo solo queda pendiente de tu palabra; al autorizarlo
+    se ejecuta SU acción y el incidente queda como acierto. Deshacer lo que hizo Arx lo marca como falso positivo."""
+
+    def test_escalation_is_pending_and_authorizing_runs_the_proposal(self):
+        cfg = {"ai": {"shadow": False, "level": {"crit": 1}}}           # crítico en «consulta»
+        j, _ = self.judge([final(evidence=["F7"], action="contain")], cfg=cfg)
+        self.assertEqual((j["proposed"], j["decided"]), ("contain", "escalate"))
+        inc = self.incident()
+        with mock.patch.object(response, "record", lambda e: None):
+            text = operator.execute(j, inc["lead"][0], inc["lead"][1], cfg, enforce=False)
+        self.assertIn("arx authorize", text)
+        pend = response.list_pending() if hasattr(response, "list_pending") else response._load_pending()
+        self.assertEqual(pend[0]["ai_action"], "contain")
+        ran = []
+        with mock.patch.object(response, "_execute_tier1", lambda f, c: ran.append(f) or ("contenido", {"t": 1})), \
+                mock.patch.object(response, "_active_block", lambda fp, now=None: None), \
+                mock.patch.object(response, "record", lambda e: None), \
+                mock.patch.object(response.config, "load_config", lambda: cfg):
+            item = response.authorize_pending(pend[0]["id"])
+        self.assertEqual(item["executed"], "contenido")
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(corpus.labels()[j["id"]]["label"], "tp")
+
+    def test_in_shadow_nothing_is_asked(self):
+        j, _ = self.judge([final(evidence=["F7"])], cfg={"ai": {"level": {"crit": 1}}})
+        inc = self.incident()
+        self.assertEqual(operator.execute(j, inc["lead"][0], inc["lead"][1], {}), "")
+        self.assertEqual(response._load_pending(), [])
+
+    def test_undoing_marks_the_operators_proposal_as_a_false_positive(self):
+        j, _ = self.judge([final(evidence=["F7"])])
+        f, o = self.incident()["lead"]
+        with mock.patch.object(response, "_is_linux_root", lambda: False), \
+                mock.patch.object(response, "record", lambda e: None):
+            response.register_block(f, {"tool": "nft_c2", "ip": "203.0.113.5", "port": 4444})
+            response.undo(response._load_blocks()[0]["fp"][:10])
+        self.assertEqual(corpus.labels()[j["id"]]["label"], "fp")
+
+
 class Flood(_Op):
     """E10: mil hallazgos leves no retrasan uno crítico; lo leve que se juzga por lote tiene tope."""
 

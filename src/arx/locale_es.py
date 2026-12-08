@@ -3165,4 +3165,8 @@ ES = {
         '✓ niveles: {v}',
     '✓ shadow mode {s}':
         '✓ modo sombra {s}',
+    'the AI operator proposes: {a}':
+        'el operador IA propone: {a}',
+    'waiting for your word:  arx authorize {pid}':
+        'espera tu palabra:  arx authorize {pid}',
 }

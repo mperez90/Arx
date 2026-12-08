@@ -593,7 +593,7 @@ def _bfp(finding: dict) -> str | None:
 def _note_reverted(blocks: list[dict], by: str) -> None:
     """E5: lo levantado por una persona queda en la memoria de decisiones, por su huella de comportamiento. Lo que
     suelta el propio operador IA no es una decisión tuya: no se anota."""
-    from arx.ai import decisions
+    from arx.ai import corpus, decisions
     if by == "ai":
         return
     seen = set()
@@ -602,6 +602,10 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
         if h and h not in seen:
             seen.add(h)
             decisions.record_reverted(h, by, detail=b.get("detail"), kind=b.get("kind"), sev=b.get("sev"))
+            try:  # lo que el operador propuso o hizo contra este comportamiento era un falso positivo
+                corpus.label_by_behavior(h, "fp", by=by)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None) -> None:
@@ -2118,7 +2122,17 @@ def authorize_pending(pid: str) -> dict | None:
     record({"kind": "tier2_authorized", "detail": item["detail"], "remediation": item["remediation"]})
     finding = {"kind": item.get("kind"), "target": item.get("target"), "fp_key": item.get("fp_key"),
                "detail": item.get("detail"), "sev": item.get("sev")}
-    item["executed"] = _execute_tier2(finding)
+    if item.get("ai_action"):  # lo que propuso el operador IA y autorizaste: su acción, no la del tipo
+        from arx.ai import corpus, operator
+        j = {"execute": True, "decided": item["ai_action"], "verdict": item.get("ai_verdict") or "threat",
+             "certainty": item.get("ai_certainty"), "reason": item.get("ai_reason") or "", "bfp": item.get("bfp"),
+             "model": item.get("ai_model")}
+        item["executed"] = operator.execute(j, finding, {"fp": fingerprint(finding)}, config.load_config(),
+                                            authorized=True)
+        if item.get("ai_incident"):
+            corpus.label(item["ai_incident"], "tp", by="authorize")
+    else:
+        item["executed"] = _execute_tier2(finding)
     record({"kind": "tier2_executed", "detail": item["detail"], "result": item["executed"]})
     return item
 

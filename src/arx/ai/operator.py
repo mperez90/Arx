@@ -188,10 +188,15 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
 
 
 # ── ejecutar (en el hilo del guardián) ───────────────────────────────────────
-def execute(j: dict, finding: dict, outcome: dict, cfg: dict) -> str:
-    """Ejecuta lo decidido si toca (fuera de la sombra). Devuelve qué se hizo, en una frase."""
+def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool = False,
+            enforce: bool = True) -> str:
+    """Ejecuta lo decidido si toca (fuera de la sombra; las acciones, solo con --enforce). Devuelve qué se hizo, en
+    una frase. `authorized`: lo autorizaste tú (`arx authorize`): no cuenta en el tope de acciones automáticas.
+    «Preguntarte» deja la propuesta pendiente de tu palabra también sin --enforce (no actúa)."""
     from arx.modules import response
-    if not j.get("execute"):
+    if j.get("decided") == "escalate":
+        return _ask_you(j, finding)
+    if not j.get("execute") or not (enforce or authorized):
         return ""
     a = j["decided"]
     fp = outcome.get("fp") or ""
@@ -223,11 +228,30 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict) -> str:
         done = end_process(finding)
     else:
         return ""
-    autonomy.note_action()
+    if not authorized:
+        autonomy.note_action()
     response.record({"kind": "ai_action", "sev": finding.get("sev"), "detail": finding.get("detail"),
                      "action": a, "certainty": j.get("certainty"), "result": str(done)[:400], "fp": fp,
                      "model": j.get("model")})
     return done
+
+
+def _ask_you(j: dict, finding: dict) -> str:
+    """«Preguntarte»: la acción que propuso el operador queda pendiente de tu palabra (`arx authorize`), con su
+    veredicto. Solo si propuso algo que haga algo; en sombra no se pregunta nada."""
+    from arx.modules import response
+    prop = j.get("proposed")
+    if j.get("shadow") or prop not in ver.ACTION_TIER or ver.ACTION_TIER[prop] < 1:
+        return ""
+    pid = response._add_pending(finding, {"action": tr("the AI operator proposes: {a}", a=tr(prop))})
+    pend = response._load_pending()
+    for p in pend:
+        if p["id"] == pid:
+            p.update(ai_action=prop, ai_verdict=j.get("verdict"), ai_certainty=j.get("certainty"),
+                     ai_reason=str(j.get("reason") or "")[:300], ai_model=j.get("model"), ai_incident=j.get("id"),
+                     bfp=j.get("bfp"))
+    response._save_pending(pend)
+    return tr("waiting for your word:  arx authorize {pid}", pid=pid)
 
 
 def _block_ip(ip: str, finding: dict, cfg: dict) -> str:

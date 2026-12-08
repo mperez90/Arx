@@ -1604,7 +1604,7 @@ class SlowLayer:
             for j, (f, o) in judgements:
                 done = ""
                 try:
-                    done = operator.execute(j, f, o, self.cfg) if self.enforce else ""
+                    done = operator.execute(j, f, o, self.cfg, enforce=self.enforce)
                 except Exception as e:  # noqa: BLE001 - una ejecución que falla se dice, no tumba el aviso
                     done = tr("the AI operator could not act ({name})", name=type(e).__name__)
                 lines.append(operator.lines(j, done, o.get("status")))
