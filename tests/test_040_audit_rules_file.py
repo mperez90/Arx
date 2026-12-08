@@ -94,6 +94,18 @@ class RulesFile(unittest.TestCase):
             sensors._install_audit_rules()
         self.assertIn("-w /etc/passwd -p wa -k arx_ident", self.lines())
 
+    def test_an_idle_check_asks_auditctl_once(self):
+        """Con todo cargado, la comprobación de cada minuto sigue costando un `auditctl -l` (no tres)."""
+        loaded = [WANTED[0], WANTED[2]]
+        calls = []
+        real = sensors.recon._run
+        sensors.persist_audit_rules(create=True)
+        with mock.patch.object(sensors, "_wanted_rules", lambda c=None: loaded), \
+                mock.patch.object(sensors.recon, "_run", lambda argv, **k: calls.append(argv) or real(argv, **k)), \
+                mock.patch.object(sensors.subprocess, "run", side_effect=AssertionError("nada que añadir")):
+            sensors._install_audit_rules()
+        self.assertEqual(calls, [["auditctl", "-l"]])
+
     def test_the_packages_remove_it_when_the_cli_cannot(self):
         root = os.path.join(os.path.dirname(__file__), "..")
         for name in ("packaging/build-deb.sh", "packaging/build-rpm.sh"):

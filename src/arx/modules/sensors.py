@@ -222,14 +222,16 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     así que un formato de `auditctl -l` distinto no cuenta como «faltaba»). Si el fichero persistente de Arx existe,
     queda al día con lo que se cargó."""
     current = recon._run(["auditctl", "-l"]) or ""
-    added = 0
-    for rule in _wanted_rules(canary_paths):
+    added = tried = 0
+    wanted = _wanted_rules(canary_paths)
+    for rule in wanted:
         if _rule_present(rule, current):
             continue
+        tried += 1
         r = subprocess.run(["auditctl", *rule], capture_output=True, text=True, timeout=10)
         added += r.returncode == 0
-    try:
-        persist_audit_rules(canary_paths)
+    try:  # sin nada nuevo, lo cargado es lo de antes: no hace falta otro `auditctl -l`
+        persist_audit_rules(canary_paths, current=None if tried else current, wanted=wanted)
     except Exception:  # noqa: BLE001 - el fichero persistente es un extra: nunca tumba la carga en caliente
         pass
     return added
@@ -254,17 +256,22 @@ def audit_immutable() -> bool:
     return bool(re.search(r"^enabled 2\b", out, re.M))
 
 
-def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = False) -> bool:
+def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = False, current: str | None = None,
+                        wanted: list[list[str]] | None = None) -> bool:
     """Escribe 50-arx.rules con las reglas de Arx que están cargadas (con las reglas inmutables, las que quiere: no
-    se pueden probar hasta el arranque). Sin `create`, solo pone al día uno que ya existe. True si quedó escrito."""
+    se pueden probar hasta el arranque). Sin `create`, solo pone al día uno que ya existe. `current` es el listado de
+    `auditctl -l` si ya se tiene. True si quedó escrito."""
     if not _is_root() or not os.path.isdir(AUDIT_RULES_D):
         return False
     if not create and not os.path.exists(ARX_AUDIT_RULES):
         return False
-    rules = _wanted_rules(canary_paths)
-    if not audit_immutable():
+    rules = _wanted_rules(canary_paths) if wanted is None else wanted
+    if current is None:
         current = recon._run(["auditctl", "-l"]) or ""
-        rules = [r for r in rules if _rule_present(r, current)]
+    loaded = [r for r in rules if _rule_present(r, current)]
+    # todas cargadas: esas; falta alguna: si las reglas están bloqueadas (-e 2) van las que se quieren (entran al
+    # arrancar); si no, solo las cargadas (una que no carga no se escribe)
+    rules = loaded if len(loaded) == len(rules) or not audit_immutable() else rules
     # una línea por regla: lo que lleve espacios o caracteres de control partiría la línea (nunca se escribe)
     lines = [" ".join(r) for r in rules if all(a and a.isprintable() and not any(c.isspace() for c in a) for a in r)]
     text = _ARX_RULES_HEADER + "".join(line + "\n" for line in lines)
