@@ -104,9 +104,20 @@ class SchemaTests(Base):
         self.assertEqual(attack.technique_ids("listen_ports"), [])   # no lo demuestra: sin etiqueta
 
     def test_every_mapped_technique_has_a_name(self):
-        for ids in (*attack.BY_KIND.values(), *attack.BY_GROUP.values()):
+        for ids in (*attack.BY_KIND.values(), *attack.BY_GROUP.values(), *(t for _rx, t in attack.BY_PATH)):
             for t in ids:
                 self.assertTrue(attack.NAMES.get(t), t)
+
+    def test_auditd_by_path(self):
+        """Medido con Atomic Red Team (lab/attack, Rocky 9): lo que auditd ve en tiempo real salía sin técnica."""
+        t = attack.technique_ids
+        self.assertEqual(t("auditd", {"paths": ["/root/.ssh/authorized_keys"]}), ["T1098.004"])
+        self.assertEqual(t("auditd", {"paths": ["/etc/shadow+", "/etc/shadow"]}), ["T1136.001", "T1098"])
+        self.assertEqual(t("auditd", {"paths": ["/etc/sudoers.d/90-x"]}), ["T1548.003"])
+        self.assertEqual(t("auditd", {"paths": ["/etc/pam.d/su"]}), ["T1556.003"])
+        self.assertEqual(t("auditd", {"paths": ["/etc/cron.d/x"]}), ["T1053.003"])
+        self.assertEqual(t("auditd", {"paths": ["/home/a/notes.txt"]}), [])
+        self.assertEqual(t("auditd", {}), [])
 
     def test_records_that_are_not_incidents(self):
         ev = schema.event_of({"kind": "block_lifted", "detail": "1.2.3.4", "by": "operator"})

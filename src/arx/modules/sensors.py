@@ -170,6 +170,11 @@ _PTRACE_SENSITIVE = re.compile(r"^(?:sshd|sshd-session|sshd-auth|sudo|su|ssh-age
                                r"systemd-logind|polkitd|python3(?:\.\d+)?|arx)$")
 _PTRACE_DEBUGGERS = re.compile(r"^(?:gdb|strace|ltrace|perf|lldb|valgrind|py-spy|rr)$")
 DENIED_SYSCALLS = ("openat", "open", "openat2")  # no todas existen en cada arquitectura: cada una se prueba
+# W12 (0.1.0, medido con Atomic Red Team): un SUID o SGID nuevo, en el momento. El recorrido de todo el disco va cada
+# hora (es caro): un binario SUID que vive menos que eso (soltarlo en /tmp, usarlo, borrarlo) no se veía. La regla solo
+# salta si el modo que se pone lleva esos bits (`a1&0xc00`): un chmod normal ni se registra.
+PRIVBIT_KEY = "arx_privbit"
+PRIVBIT_SYSCALLS = (("chmod", "a1"), ("fchmod", "a1"), ("fchmodat", "a2"), ("fchmodat2", "a2"))
 DENIED_MAX_PATHS = 64
 
 
@@ -196,6 +201,8 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
     for arch in sorted({_audit_arch(), "b32"}):  # una llamada de 32 bits en un host de 64 no pasa por la regla b64
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", "ptrace", "-F", f"a0={req}", "-k", PTRACE_KEY]
                   for req in PTRACE_REQUESTS]
+        rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"{arg}&0xc00", "-F", "success=1",
+                   "-k", PRIVBIT_KEY] for sc, arg in PRIVBIT_SYSCALLS]
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         rules += [["-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall, "-F", f"path={path}",
@@ -213,6 +220,11 @@ def _rule_present(rule: list[str], current: str) -> bool:
         arch = next(v for v in fields if v.startswith("arch="))
         req = next(v for v in fields if v.startswith("a0="))
         return f"-S ptrace -F {req} " in f"{current} " and f"key={PTRACE_KEY}" in current and arch in current
+    if key == PRIVBIT_KEY:   # auditctl -l reescribe la máscara a su manera: basta la llamada, la clave y la arquitectura
+        arch = next(v for v in fields if v.startswith("arch="))
+        sc = rule[rule.index("-S") + 1]
+        return any(f"-S {sc} " in f"{line} " and f"key={PRIVBIT_KEY}" in line and arch in line
+                   for line in current.splitlines())
     path = next((v for v in fields if v.startswith("path=")), None)
     return any(f"{path} " in f"{line} " and f"key={key}" in line for line in current.splitlines())
 
@@ -408,7 +420,7 @@ def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]
 AUDIT_CONF = "/etc/audit/auditd.conf"
 AUDIT_LOG = "/var/log/audit/audit.log"
 AUDIT_TAIL_STATE = "audit-tail.json"
-AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY)
+AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
 AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave
@@ -935,10 +947,16 @@ def read_auditd_events() -> list[dict]:
         else:
             plain.append(ev)
     pkgtx.save_deferred()
-    for line in _audit_text(plain):
+    for line, ev in zip(_audit_text(plain), plain):
+        try:
+            paths = [p for p in pkgtx.file_names(ev) if isinstance(p, str)][:4]
+        except Exception:  # noqa: BLE001
+            paths = []
         events.append({"sev": "high", "kind": "auditd", "detail": tr("auditd · identity: {line}",
                                                                      line=line)[:400],
                        "fp_key": "auditd|" + f"auditd · identidad: {line}"[:400],
+                       # las rutas, para su técnica ATT&CK (authorized_keys → T1098.004, sudoers → T1548.003…)
+                       **({"target": {"paths": paths}} if paths else {}),
                        "why": tr("write/attribute change on an identity or privilege file")})
     for u in updates.values():
         # lo que dpkg y los scripts de mantenimiento del paquete firmado dueño del fichero escribieron dentro de su
@@ -961,9 +979,61 @@ def read_auditd_events() -> list[dict]:
     return events
 
 
+def read_privbit_events(events: list[list[str]] | None = None, known: dict | None = None) -> list[dict]:
+    """W12: un SUID o un SGID que se acaba de poner (regla `arx_privbit`), aunque el fichero ya no exista cuando se
+    lee el evento. Lo del gestor de paquetes dentro de su transacción (instalar sudo, passwd) no cuenta: lo juzga
+    pkgtx como las escrituras de identidad. Lo que la base ya conoce, tampoco. Misma huella que el recorrido de cada
+    hora: el mismo binario no avisa dos veces."""
+    from arx.modules import baseline, pkgtx  # perezosos: importan este módulo
+    events = _audit_new(PRIVBIT_KEY) if events is None else events
+    if not events:
+        return []
+    if known is None:
+        sets = (baseline.load() or {}).get("sets") or {}
+        known = {"suid": set(sets.get("suid_binaries") or ()), "sgid": set(sets.get("sgid_binaries") or ())}
+    checker, out, seen = pkgtx.Checker(), [], set()
+    for ev in events[-MAX_EVENTS:]:
+        sc = next(({k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)} for line in ev
+                   if line.startswith("type=SYSCALL")), None)
+        if not sc or sc.get("success") != "yes":
+            continue
+        # chmod/fchmod llevan el modo en a1; fchmodat(2) en a2 (a1 es el puntero a la ruta). Un modo nunca pasa de
+        # 0o7777 y un puntero sí: así no hace falta la tabla de números de llamada de cada arquitectura
+        try:
+            a1 = int(sc.get("a1") or "0", 16)
+            mode = a1 if a1 <= 0o7777 else int(sc.get("a2") or "0", 16)
+        except ValueError:
+            continue
+        if not mode & 0o6000:
+            continue
+        state, _verdict = pkgtx.judge(ev, checker)
+        if state in ("explained", "pending"):
+            continue          # el gestor de paquetes, en su transacción
+        names = [p for p in pkgtx.file_names(ev) if isinstance(p, str)] or ["?"]
+        exe, who = sc.get("exe", "?"), f"pid {sc.get('pid', '?')}, uid {sc.get('uid', '?')}"
+        for path in names[:2]:
+            gone = "" if os.path.lexists(path) else tr(" (already gone)")
+            for bit, kind, sev, setname in ((0o4000, "suid_new", "crit", "suid"), (0o2000, "sgid_new", "high", "sgid")):
+                if not mode & bit or path in known[setname] or (kind, path) in seen:
+                    continue
+                seen.add((kind, path))
+                label = "SUID" if kind == "suid_new" else "SGID"
+                out.append({
+                    "sev": sev, "kind": kind,
+                    "detail": tr("{label} set on {p} by {exe} ({who}){gone}", label=label, p=path, exe=exe, who=who,
+                                 gone=gone),
+                    "why": tr("whoever runs it does so with its owner's permissions, usually root") if kind == "suid_new"
+                    else tr("whoever runs it gets its group's permissions (shadow, docker, disk…)"),
+                    "target": {"path": path, "exe": exe, "pid": int(sc["pid"]) if str(sc.get("pid", "")).isdigit()
+                               else None, "uid": sc.get("uid")},
+                    "set": f"{setname}_binaries", "item": path,
+                    "fp_key": f"suid_new|binario SUID nuevo: {path}" if kind == "suid_new" else f"sgid_new|{path}"})
+    return out
+
+
 def collect_events() -> list[dict]:
     """Todos los eventos NUEVOS de sensores disponibles, normalizados."""
-    return (read_falco_events() + read_auditd_events() + read_denied_opens() + read_ptrace_events()
+    return (read_falco_events() + read_auditd_events() + read_denied_opens() + read_ptrace_events() + read_privbit_events()
             + read_auth_log() + detect_port_scan() + detect_reverse_shell())
 
 

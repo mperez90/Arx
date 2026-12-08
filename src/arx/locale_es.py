@@ -4523,4 +4523,8 @@ ES = {
         '🖥 Desde la consola {u}: {a} {r} → {res}. Si no fuiste tú, apaga las acciones de la consola en este servidor: arx console actions off',
     'refused':
         'rechazado',
+    '{label} set on {p} by {exe} ({who}){gone}':
+        '{label} puesto en {p} por {exe} ({who}){gone}',
+    ' (already gone)':
+        ' (ya no está)',
 }

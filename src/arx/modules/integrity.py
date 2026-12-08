@@ -116,7 +116,9 @@ def clear_ssh_ca_cache() -> None:
 _SYSTEMD_USER_DIRS = ("/etc/systemd/user", "/usr/local/lib/systemd/user")
 _PAM_MODULE_GLOBS = ("/lib/*/security/*.so", "/usr/lib/*/security/*.so", "/lib64/security/*.so",
                      "/usr/lib64/security/*.so", "/lib/security/*.so", "/usr/lib/security/*.so")
-_USER_SHELL_FILES = (".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".zshrc", ".zprofile")
+_USER_SHELL_FILES = (".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".zshrc", ".zprofile",
+                     # medido con Atomic Red Team: ~/.shrc (sh/dash con ENV), ksh, csh/tcsh
+                     ".shrc", ".kshrc", ".mkshrc", ".cshrc", ".tcshrc", ".login")
 
 
 def _systemd_user_paths() -> list[str]:
@@ -289,7 +291,7 @@ def groups() -> dict[str, list[str]]:
         # persistencias clásicas que no pasan por systemd ni cron (HZ#M3-6: rc-local.service ejecuta /etc/rc.local)
         "rc_local": ["/etc/rc.local"],
         "shell_init": ["/etc/profile", *glob.glob("/etc/profile.d/*"), "/etc/bash.bashrc", "/etc/environment",
-                       "/root/.bashrc", "/root/.profile", "/root/.bash_profile", "/root/.bash_login"],
+                       *(f"/root/{n}" for n in _USER_SHELL_FILES)],
         "ld_conf": ["/etc/ld.so.conf", *glob.glob("/etc/ld.so.conf.d/*")],
         # M4: las CA que sshd acepta para certificados de usuario y los principales que les permite
         "ssh_ca": ssh_ca_files(),

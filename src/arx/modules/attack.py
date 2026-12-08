@@ -26,6 +26,7 @@ NAMES = {
     "T1070.002": "Indicator Removal: Clear Linux or Mac System Logs",
     "T1071": "Application Layer Protocol",
     "T1078": "Valid Accounts",
+    "T1098": "Account Manipulation",
     "T1098.004": "Account Manipulation: SSH Authorized Keys",
     "T1105": "Ingress Tool Transfer",
     "T1110": "Brute Force",
@@ -139,8 +140,32 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
 }
 
 
+# Lo que auditd ve en tiempo real (kind «auditd»), por la ruta tocada. Medido con Atomic Red Team (lab/attack): sin
+# esto, «abrió /root/.ssh/authorized_keys» o «renombró /etc/shadow» salían sin técnica.
+BY_PATH: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = (
+    (re.compile(r"/\.ssh/authorized_keys2?$"), ("T1098.004",)),
+    (re.compile(r"^/etc/(?:passwd|shadow|group|gshadow)[+-]?$"), ("T1136.001", "T1098")),
+    (re.compile(r"^/etc/sudoers(?:$|\.d/)"), ("T1548.003",)),
+    (re.compile(r"^/etc/pam\.d/|/security/pam_[^/]+\.so$"), ("T1556.003",)),
+    (re.compile(r"^/etc/ssh/sshd_config"), ("T1556",)),
+    (re.compile(r"^/etc/(?:crontab|cron\.(?:d|hourly|daily|weekly|monthly)/)|^/var/spool/cron/"), ("T1053.003",)),
+    (re.compile(r"^/etc/ld\.so\.preload$"), ("T1574.006",)),
+    (re.compile(r"^/(?:etc|usr/lib|lib)/systemd/system/"), ("T1543.002",)),
+    (re.compile(r"^/etc/rc\.local$|^/etc/rc\.d/rc\.local$"), ("T1037.004",)),
+    (re.compile(r"^/etc/(?:profile|bash\.bashrc|bashrc)$|^/etc/profile\.d/"), ("T1546.004",)),
+)
+
+
 def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
     """Las técnicas que el hallazgo demuestra (puede no haber ninguna)."""
+    if kind == "auditd":
+        paths = (target or {}).get("paths") if isinstance(target, dict) else None
+        out: list[str] = []
+        for p in paths or []:
+            for rx, techs in BY_PATH:
+                if isinstance(p, str) and rx.search(p):
+                    out += [t for t in techs if t not in out]
+        return out
     if kind == "integrity":
         group = (target or {}).get("file") if isinstance(target, dict) else None
         return list(BY_GROUP.get(group or "", ()))

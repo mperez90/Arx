@@ -3,7 +3,7 @@
 # propio usuario) y dos servidores protegidos (Ubuntu 24.04 y Debian 13) con el paquete de este árbol:
 #   1. paquete en las tres; `arx console init`; emparejar con código de un solo uso y certificado fijado;
 #   2. la pantalla (desde este Mac por el reenvío de Lima): acceso con el TOTP de la consola; los dos servidores;
-#   3. un fichero con HTML en su nombre en /etc/cron.d: el incidente llega a la pantalla y Chrome lo pinta como texto
+#   3. un programa con HTML en su nombre: el incidente llega a la pantalla y Chrome lo pinta como texto
 #      (sin <img>, sin script ejecutado, con CSP);
 #   4. acciones: apagadas hasta activarlas en el servidor; bloquear una IP (sin código); deshacerlo con el código
 #      TOTP de ESE servidor; el mismo código otra vez, rechazado;
