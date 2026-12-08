@@ -85,10 +85,11 @@ class BTFParse(unittest.TestCase):
 class VM:
     """Memoria por direcciones (u64), mapas hash de Python y los tres helpers que usa el programa."""
 
-    def __init__(self, maps, cgroup):
+    def __init__(self, maps, cgroup, ancestors=None):
         self.mem: dict[int, int] = {}
         self.maps = maps                # fd → {"vs": tamaño del valor, "d": {clave: dirección}}
         self.cgroup = cgroup
+        self.ancestors = ancestors or {2: cgroup}   # nivel → id del cgroup ancestro de quien ejecuta
         self.heap = 0x900000
 
     def alloc(self, size):
@@ -141,6 +142,8 @@ class VM:
     def helper(self, n, r):
         if n == bpflsm.HELPER_CGROUP_ID:
             return self.cgroup
+        if n == bpflsm.HELPER_ANCESTOR_CGROUP:
+            return self.ancestors.get(r[1], 0)
         m = self.maps[r[1][1]]
         key = self.mem[r[2]]
         if n == bpflsm.HELPER_MAP_LOOKUP:
@@ -159,8 +162,8 @@ SHM_DEV, MEMFD_DEV = 25, 9          # el /dev/shm vigilado y el montaje interno 
 
 
 class Program(unittest.TestCase):
-    def kernel(self, magic, cgroup, protected, dev=SHM_DEV):
-        vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}, 5: {"vs": 4, "d": {}}}, cgroup)
+    def kernel(self, magic, cgroup, protected, dev=SHM_DEV, ancestors=None):
+        vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}, 5: {"vs": 4, "d": {}}}, cgroup, ancestors)
         for cg in protected:
             vm.maps[3]["d"][cg] = vm.alloc(4)
         vm.maps[5]["d"][SHM_DEV] = vm.alloc(4)
@@ -176,6 +179,18 @@ class Program(unittest.TestCase):
         self.assertEqual((vm.mem[a], vm.mem[a + 8]), (1, 4242))
         self.assertEqual(vm.run(prog, ctx), -bpflsm.EPERM)
         self.assertEqual(vm.mem[a], 2)                                     # la segunda vez, suma
+
+    def test_the_unit_counts_not_the_threads_sub_cgroup(self):
+        """Revisión de seguridad: con subárbol delegado, un hilo en un sub-cgroup threaded profundo (que el mapa no
+        tenía) ejecutaba sin que nadie lo negara. El programa mira el ancestro de la unidad."""
+        prog = bpflsm.program(OFF, 3, 4, 5)
+        vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 9999, {77}, ancestors={2: 77, 3: 500, 4: 501, 5: 9999})
+        self.assertEqual(vm.run(prog, ctx), -bpflsm.EPERM)
+        self.assertIn(77, vm.maps[4]["d"])                                 # contado por la unidad
+        vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 9999, {88}, ancestors={2: 10, 3: 88, 4: 9999})
+        self.assertEqual(vm.run(prog, ctx), -bpflsm.EPERM)                 # system.slice/y.slice/x.service
+        vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 5, {77}, ancestors={})   # en la raíz (nivel < 2)
+        self.assertEqual(vm.run(prog, ctx), 0)
 
     def test_everything_else_is_allowed(self):
         prog = bpflsm.program(OFF, 3, 4, 5)
@@ -205,38 +220,44 @@ class Wiring(unittest.TestCase):
     def test_service_cgroups_skip_arx_and_units_with_their_own_allows(self):
         for unit in ("nginx.service", "arx.service", "arx-gate.service", "app.service", "user@1000.service",
                      "arxlab-bpf.service"):
-            (self.d / "system.slice" / unit / "sub").mkdir(parents=True)
-        (self.d / "system.slice" / "foo.slice").mkdir()
+            (self.d / "system.slice" / unit / "sub" / "deeper").mkdir(parents=True)
+        (self.d / "system.slice" / "foo.slice" / "inner.service").mkdir(parents=True)
         got = gate.service_cgroups(skip={"app.service"}, root=str(self.d))
         # lab de eBPF-LSM: «arxlab-bpf.service» no es de Arx (antes se saltaba todo lo que empezara por «arx»)
-        self.assertEqual(set(got.values()), {"nginx.service", "user@1000.service", "arxlab-bpf.service"})
-        self.assertEqual(len(got), 6)                                     # cada unidad y su subgrupo
+        self.assertEqual(set(got.values()), {"nginx.service", "user@1000.service", "arxlab-bpf.service",
+                                             "inner.service"})
+        self.assertEqual(len(got), 4)                                     # la unidad: sus subgrupos van con ella
 
     def test_fanotify_lets_the_kernel_decide_for_protected_services(self):
         pol = gate.Policy({"gate": {"mode": "prevent"}})
         svc = {"kind": "service", "unit": "nginx.service", "cgroup": "system.slice/nginx.service"}
+        shm = {"kind": "tmpfs", "name": "/dev/shm", "fs": "tmpfs", "dev": 25}
+        ids = {"system.slice/nginx.service": 501}
+        svc["cgroup"] = "system.slice/nginx.service/workers/w3"               # un subgrupo de la unidad
         with mock.patch.object(gate, "who", lambda pid: dict(svc)):
-            deny, _why, _w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol)
+            deny, _why, _w = gate.decide("/dev/shm/x", 1, shm, pol)
             self.assertTrue(deny)
-            with mock.patch.object(gate, "_cgroup_id", lambda cg: 501):
-                deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol,
-                                            kernel_cgroups={501})
-                self.assertFalse(deny)
+            with mock.patch.object(gate, "_cgroup_id", lambda cg: ids.get(cg)):
+                deny, _why, w = gate.decide("/dev/shm/x", 1, shm, pol, kernel_cgroups={501}, kernel_devs={25})
+                self.assertFalse(deny)                                    # la unidad, no el subgrupo
                 self.assertTrue(w["kernel"])
                 deny, _why, _w = gate.decide("/var/tmp/x", 1, {"kind": "dir", "name": "/var/tmp"}, pol,
-                                             kernel_cgroups={501})
+                                             kernel_cgroups={501}, kernel_devs={25})
                 self.assertTrue(deny)                                     # fuera de un tmpfs, sigue fanotify
+                ramfs = {"kind": "tmpfs", "name": "/tmp", "fs": "ramfs", "dev": 31}
+                deny, _why, _w = gate.decide("/tmp/x", 1, ramfs, pol, kernel_cgroups={501}, kernel_devs={25})
+                self.assertTrue(deny)                                     # revisión: ramfs (o fuera del mapa)
             # revisión: un servicio reiniciado tiene otro cgroup que el núcleo aún no conoce: decide fanotify
             with mock.patch.object(gate, "_cgroup_id", lambda cg: 777):
-                deny, _why, _w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol,
-                                             kernel_cgroups={501})
+                deny, _why, _w = gate.decide("/dev/shm/x", 1, shm, pol, kernel_cgroups={501}, kernel_devs={25})
                 self.assertTrue(deny)
 
     def test_known_bad_hashes_stay_with_fanotify(self):
         pol = gate.Policy({"gate": {"mode": "prevent", "deny_sha256": ["ab" * 32]}})
         with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "unit": "nginx.service"}), \
                 mock.patch.object(pol, "sha256", lambda fd: "ab" * 32):
-            deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs"}, pol, fd=5, kernel_cgroups={501})
+            deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "fs": "tmpfs", "dev": 25}, pol, fd=5,
+                                        kernel_cgroups={501}, kernel_devs={25})
         self.assertTrue(deny)
         self.assertEqual(w["rule"], "hash")
 
@@ -251,6 +272,14 @@ class Wiring(unittest.TestCase):
         self.assertEqual(closed, [1])
         self.assertIsNone(g.bpf)
         self.assertIn("--unit", g.bpf_why)
+
+    def test_kernel_zones_are_tmpfs_only_and_the_usual_ones_first(self):
+        zones = {5: {"kind": "tmpfs", "fs": "tmpfs", "path": "/run/user/1000"},
+                 6: {"kind": "tmpfs", "fs": "ramfs", "path": "/mnt/ram"},
+                 7: {"kind": "tmpfs", "fs": "tmpfs", "path": "/dev/shm"},
+                 8: {"kind": "tmpfs", "fs": "tmpfs", "path": "/srv/scratch"},
+                 9: {"kind": "container", "path": "/var/lib/docker/x"}}
+        self.assertEqual(gate.kernel_zone_devs(zones), [7, 5, 8])
 
     def test_kernel_dev(self):
         self.assertEqual(bpflsm.kernel_dev(os.makedev(0, 25)), 25)

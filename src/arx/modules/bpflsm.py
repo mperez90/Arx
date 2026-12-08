@@ -46,10 +46,11 @@ BPF_PROG_TYPE_LSM = 29
 BPF_LSM_MAC = 27
 BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
-HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID = 1, 2, 80
+HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
+UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
-MAX_ZONES = 64
+MAX_ZONES = 256
 LOG_SIZE = 1 << 20
 
 
@@ -217,10 +218,15 @@ def assemble(parts: list) -> bytes:
 
 
 def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int) -> bytes:
-    """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de quien ejecuta.
+    """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
-    montaje interno de shmem (runc se re-ejecuta desde uno) y /run es de root; ni uno ni otro se tocan aquí."""
+    montaje interno de shmem (runc se re-ejecuta desde uno) y /run es de root; ni uno ni otro se tocan aquí.
+
+    El cgroup que cuenta es el de la unidad (su ancestro de nivel 2, o 3 dentro de un slice), no el exacto del hilo:
+    un servicio con subárbol delegado podía mover el hilo que ejecuta a un sub-cgroup (threaded, profundo o recién
+    creado) que el mapa no tenía (revisión de seguridad de la fase 6). Moverse dentro de su subárbol no cambia el
+    ancestro."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(2, 6, 0),                       # bprm (primer argumento del gancho)
@@ -236,13 +242,23 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int) -> bytes:
         mov_reg(2, 10), add_imm(2, -32),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),            # un tmpfs que el gate no vigila
-        call(HELPER_CGROUP_ID),
+        mov_imm(1, UNIT_LEVELS[0]),
+        call(HELPER_ANCESTOR_CGROUP),
         mov_reg(8, 0),
-        stx_dw(10, 8, -8),                     # la clave (el cgroup), en la pila
+        stx_dw(10, 8, -8),                     # la clave (el cgroup de la unidad), en la pila
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -8),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "hit"),
+        mov_imm(1, UNIT_LEVELS[1]),            # una unidad dentro de un slice (system.slice/y.slice/x.service)
+        call(HELPER_ANCESTOR_CGROUP),
+        mov_reg(8, 0),
+        stx_dw(10, 8, -8),
         ld_map_fd(1, protect_fd),
         mov_reg(2, 10), add_imm(2, -8),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),            # no es un servicio protegido
+        "hit",
         ld_map_fd(1, denied_fd),
         mov_reg(2, 10), add_imm(2, -8),
         call(HELPER_MAP_LOOKUP),
@@ -430,8 +446,8 @@ class Enforcer:
         self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
         self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
 
-    def set_zones(self, st_devs: set[int]) -> None:
-        """Los tmpfs que el gate vigila (su st_dev visto desde aquí): al formato dev_t del núcleo."""
+    def set_zones(self, st_devs) -> None:
+        """Los tmpfs que el gate vigila (su st_dev visto desde aquí, en orden de prioridad): al dev_t del núcleo."""
         want = {kernel_dev(d) for d in list(st_devs)[:MAX_ZONES]}
         for d in self.zones - want:
             map_delete(self.zones_fd, struct.pack("<I", d))

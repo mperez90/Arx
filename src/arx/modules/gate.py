@@ -173,7 +173,7 @@ def who(pid: int) -> dict:
     cgroup sigue siendo el del que lanza)."""
     from arx.modules import containers
     raw = _read(f"/proc/{pid}/cgroup")
-    cg = next((line[3:].strip().strip("/") for line in raw.splitlines() if line.startswith("0::")), "")
+    cg = next((line[3:].strip("/") for line in raw.splitlines() if line.startswith("0::")), "")   # sin recortar
     box = containers.identify(raw) if raw else None
     if box:
         return {"kind": "container", "container": box["id"][:12], "runtime": box.get("runtime"), "cgroup": cg}
@@ -254,11 +254,12 @@ class Policy:
 
 
 def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
-           kernel_cgroups: set | None = None) -> tuple[bool, str, dict]:
+           kernel_cgroups: set | None = None, kernel_devs: set | None = None) -> tuple[bool, str, dict]:
     """(¿se denegaría?, por qué, quién). Nunca lanza: lo que no se puede saber, se permite. `kernel_cgroups`: los ids
     de cgroup cuyo exec desde un tmpfs vigilado ya decide el núcleo (backend bpf-lsm): aquí se deja pasar, allí se
-    niega. Por el id del cgroup de ESE proceso, no por el nombre de su unidad: un servicio reiniciado tiene otro
-    cgroup, que el núcleo aún no conoce hasta el siguiente repaso, y ahí decide fanotify."""
+    niega. Por el id del cgroup de SU UNIDAD (el mismo ancestro que mira el programa), no por el nombre: un servicio
+    reiniciado tiene otro cgroup que el núcleo aún no conoce, y ahí decide fanotify; y solo en una zona que el núcleo
+    vigila de verdad (`kernel_devs`: tmpfs, en su mapa), nunca por ser «de tipo tmpfs» (revisión de seguridad)."""
     w = who(pid)
     digest_cache: list = []
 
@@ -278,14 +279,20 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
         return False, "", w
     if w["kind"] not in ("service", "container"):
         return False, "", w
-    if kernel_cgroups and w["kind"] == "service" and zone.get("kind") == "tmpfs" and \
-            _cgroup_id(w.get("cgroup")) in kernel_cgroups:
+    if kernel_cgroups and kernel_devs and w["kind"] == "service" and zone.get("dev") in kernel_devs and \
+            _cgroup_id(_unit_cgroup(w.get("cgroup"))) in kernel_cgroups:
         return False, "", {**w, "kernel": True}
     if policy.allowed(path, w.get("unit"), digest):
         return False, "", w
     who_text = w.get("unit") or tr("a container ({c})", c=w.get("container"))
     return True, tr("{who} tried to run a file from a writable place ({zone})", who=who_text,
                     zone=zone.get("name") or "?"), w
+
+
+def _unit_cgroup(cg: str | None) -> str | None:
+    """La ruta del cgroup de la unidad (system.slice/[y.slice/]x.service) dentro de la de un proceso."""
+    m = _SERVICE_RE.match(cg or "")
+    return m.group(1) if m else None
 
 
 def _cgroup_id(cg: str | None) -> int | None:
@@ -327,7 +334,7 @@ def tmpfs_zones(mountinfo: str | None = None) -> list[dict]:
                 wanted = False
         if wanted:
             seen.add(f[2])
-            out.append({"kind": "tmpfs", "name": mp, "path": mp, "devno": f[2]})
+            out.append({"kind": "tmpfs", "name": mp, "path": mp, "devno": f[2], "fs": t[0]})
     return out
 
 
@@ -432,6 +439,13 @@ class Gate:
     def kernel_cgroups(self) -> set:
         return set(self.bpf.protected) if self.bpf is not None else set()
 
+    def kernel_devs(self) -> set:
+        """Los st_dev de las zonas que el núcleo vigila DE VERDAD (tmpfs y en su mapa)."""
+        if self.bpf is None:
+            return set()
+        from arx.modules import bpflsm
+        return {d for d, z in self.zones.items() if z.get("fs") == "tmpfs" and bpflsm.kernel_dev(d) in self.bpf.zones}
+
     def bpf_sync(self) -> None:
         """Pone o quita el backend del núcleo según el modo y la configuración, y deja en su mapa los cgroups de los
         servicios que protege ahora (los nuevos aparecen; los que pararon se van)."""
@@ -466,7 +480,7 @@ class Gate:
                 return
         own = {u for a in self.policy.allow if (u := a.get("unit"))}
         try:
-            self.bpf.set_zones({dev for dev, z in self.zones.items() if z.get("kind") == "tmpfs"})
+            self.bpf.set_zones(kernel_zone_devs(self.zones))
             self.bpf.protect(service_cgroups(skip=own))
         except OSError as e:     # el mapa no se pudo poner al día: mejor fanotify que una protección a medias
             self.bpf.close()
@@ -555,7 +569,7 @@ class Gate:
                 continue
             if self._mark(FAN_MARK_FILESYSTEM, FAN_OPEN_EXEC_PERM, z["path"]):
                 self.marked.add(key)
-                self.zones[dev] = z
+                self.zones[dev] = {**z, "dev": dev}
                 n += 1
         self.tops = root_dirs(tmpfs) + settings(self.cfg)["dirs"]
         n += self._walk_dirs()
@@ -625,7 +639,7 @@ class Gate:
             zone = self.zones.get(dev) or {"kind": "dir", "name": "?"}
             if zone.get("kind") == "dir":
                 zone = {**zone, "name": next((t for t in self.tops if path.startswith(t.rstrip("/") + "/")), "?")}
-            deny, why, w = decide(path, pid, zone, self.policy, efd, self.kernel_cgroups())
+            deny, why, w = decide(path, pid, zone, self.policy, efd, self.kernel_cgroups(), self.kernel_devs())
             if time.monotonic() - start > DECIDE_BUDGET_S:
                 deny, why = False, why + tr(" (decided too late: allowed)")
         except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
@@ -706,29 +720,49 @@ _OWN_UNIT_RE = re.compile(r"^arx(?:-[a-z]+)?\.service$")   # los de Arx; «arxla
 
 
 def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[int, str]:
-    """{id de cgroup: unidad} de los servicios en marcha (y sus subgrupos): los que el backend del núcleo protege.
-    Nunca los de Arx ni los que tienen permisos propios (`skip`: esos los decide fanotify, que sabe de rutas)."""
+    """{id del cgroup de la unidad: unidad} de los servicios en marcha (system.slice/x.service y, dentro de un slice,
+    system.slice/y.slice/x.service): el programa mira ese ancestro, así que lo de dentro de cada unidad (sus
+    subgrupos, delegados o no) va con ella. Nunca los de Arx ni los que tienen permisos propios (`skip`: esos los
+    decide fanotify, que sabe de rutas)."""
     from arx.modules import bpflsm
     base = os.path.join(root or bpflsm.CGROUP_ROOT, "system.slice")
     out: dict[int, str] = {}
+
+    def add(path: str, unit: str) -> None:
+        if not unit.endswith(".service") or _OWN_UNIT_RE.match(unit) or unit in (skip or set()):
+            return
+        try:
+            out[os.stat(path).st_ino] = unit
+        except OSError:
+            pass
     try:
         entries = os.listdir(base)
     except OSError:
         return out
-    for unit in entries:
-        if not unit.endswith(".service") or _OWN_UNIT_RE.match(unit) or unit in (skip or set()):
-            continue
-        top = os.path.join(base, unit)
-        for dirpath, dirs, _files in os.walk(top):
+    for name in entries:
+        full = os.path.join(base, name)
+        if name.endswith(".slice"):
             try:
-                out[os.stat(dirpath).st_ino] = unit
+                for unit in os.listdir(full):
+                    add(os.path.join(full, unit), unit)
             except OSError:
                 continue
-            if dirpath.count(os.sep) - top.count(os.sep) >= 3:
-                dirs[:] = []
-            if len(out) >= bpflsm.MAX_PROTECT:
-                return out
+        else:
+            add(full, name)
+        if len(out) >= bpflsm.MAX_PROTECT:
+            break
     return out
+
+
+def kernel_zone_devs(zones: dict) -> list[int]:
+    """Las zonas para el mapa del núcleo: solo tmpfs (el programa no sabe de ramfs) y, si no caben todas, primero las
+    de siempre (/tmp, /dev/shm…), luego las de cada usuario, luego las demás."""
+    def rank(z: dict) -> int:
+        p = z.get("path") or ""
+        return 0 if p in TMPFS_POINTS else 1 if p.startswith("/run/user/") else 2
+    tmpfs = sorted(((d, z) for d, z in zones.items() if z.get("kind") == "tmpfs" and z.get("fs") == "tmpfs"),
+                   key=lambda dz: (rank(dz[1]), dz[1].get("path") or ""))
+    return [d for d, _z in tmpfs]
 
 
 def _kernel_paths(items: list[dict]) -> list[dict]:
