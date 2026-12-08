@@ -17,12 +17,19 @@ fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 vm() { limactl shell "$VM" sudo bash -c "$1"; }
 waitfor() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+# deshacer como el operador root (la API de `arx undo`; la orden pide la palabra y, sin terminal, esperaría)
+undo_py() {   # undo_py PATRÓN_DE_PYTHON → deshace lo que casa con él en id, detalle, IP o cuenta
+    echo "import sys, re; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); from arx.modules import response
+for u in response.undoable():
+    if re.search(r'$1', ' '.join(str(u.get(k) or '') for k in ('id', 'detail', 'ip', 'user', 'kind'))):
+        print(response.undo(u['id']))"
+}
 D=/srv/arxlab-data
 N=300
 
 cleanup() {
     vm "pkill -9 -f /tmp/.arxlab-locker/locker.py 2>/dev/null; rm -rf $D /srv/arxlab-gz /srv/arxlab-copy /tmp/.arxlab-locker
-        for id in \$(arx undo 2>/dev/null | awk '/locker|python/ {print \$1}'); do arx undo \$id >/dev/null 2>&1; done
+        python3 -c \"$(undo_py "locker|python")\" >/dev/null 2>&1
         pkill -9 -f /tmp/.arxlab-locker/locker.py 2>/dev/null; systemctl stop arxlab-locker 2>/dev/null
         userdel -r arxlab 2>/dev/null; true" >/dev/null 2>&1
 }

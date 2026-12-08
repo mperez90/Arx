@@ -21,6 +21,13 @@ check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; f
 vm() { limactl shell "$VM" sudo bash -c "$1"; }
 att() { limactl shell "$ATT" sudo bash -c "$1"; }
 waitfor() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+# deshacer como el operador root (la API de `arx undo`; la orden pide la palabra y, sin terminal, esperaría)
+undo_py() {   # undo_py PATRÓN_DE_PYTHON → deshace lo que casa con él en id, detalle, IP o cuenta
+    echo "import sys, re; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); from arx.modules import response
+for u in response.undoable():
+    if re.search(r'$1', ' '.join(str(u.get(k) or '') for k in ('id', 'detail', 'ip', 'user', 'kind'))):
+        print(response.undo(u['id']))"
+}
 V=$(limactl shell "$VM" hostname -I | awk '{print $1}')
 A=$(limactl shell "$ATT" hostname -I | awk '{print $1}')
 SVC=arxlab-exfil.service
@@ -30,7 +37,7 @@ PORT=8097
 cleanup() {
     att "systemctl stop arxlab-dl arxlab-listen 2>/dev/null; true" >/dev/null 2>&1
     vm "systemctl stop arxlab-exfil arxlab-rs 2>/dev/null; rm -f /etc/systemd/system/$SVC; systemctl daemon-reload
-        for id in \$(arx undo 2>/dev/null | awk '/arxlab|$A|python/ {print \$1}'); do arx undo \$id >/dev/null 2>&1; done
+        python3 -c \"$(undo_py "arxlab|$A")\" >/dev/null 2>&1
         python3 - <<'PY'
 import json
 p = '/etc/arx/config.json'
@@ -72,7 +79,7 @@ for path, key in (('/var/lib/arx/findings.json', None), ('/var/lib/arx/decisions
         box.pop(k)
     json.dump(d, open(path, 'w'))
 PY
-for id in \$(arx undo 2>/dev/null | awk '/$A/ {print \$1}'); do arx undo \$id >/dev/null 2>&1; done
+python3 -c \"$(undo_py "$A")\" >/dev/null 2>&1
 systemctl reset-failed arx; systemctl start arx"
 check "conexiones nuevas por NFLOG" waitfor 60 vm "journalctl -u arx -n 80 --no-pager | grep -Eq 'NFLOG'"
 check "regla de registro en la tabla de Arx" vm "nft list table inet arx | grep -q 'arxnew:'"
@@ -146,8 +153,10 @@ check "su salida, limitada en el núcleo" waitfor 30 vm "nft list chain inet arx
 sleep 12
 r1=$(rate); echo "    con el límite: $((r1 / 1024)) KB/s"
 check "limitada a ~1 MB/s (sigue funcionando, despacio)" test "$r1" -lt 1500000 -a "$r1" -gt 100000
+check "el límite va antes del contador (lo descartado no cuenta)" vm "nft list chain inet arx exfil | \
+    awk '/limit rate over/ {l=NR} /counter name/ {c=NR} END {exit !(l && c && l < c)}'"
 check "arx undo lo lista" vm "arx undo 2>/dev/null | grep -q '$SVC\\|arxlab-exfil'"
-vm "for id in \$(arx undo 2>/dev/null | awk '/arxlab-exfil/ {print \$1}'); do arx undo \$id; done" >/dev/null 2>&1
+vm "python3 -c \"$(undo_py arxlab-exfil)\"" >/dev/null 2>&1
 check "arx undo quita el límite" waitfor 20 vm "! nft list chain inet arx exfil | grep -q 'arx-exfil-'"
 sleep 12
 r2=$(rate); echo "    sin el límite: $((r2 / 1024)) KB/s"

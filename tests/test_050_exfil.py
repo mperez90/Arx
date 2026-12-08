@@ -93,12 +93,14 @@ class Response(unittest.TestCase):
     def test_limit_and_its_undo(self):
         class R:
             returncode = 0
-        with mock.patch.object(exfil, "_nft", lambda text: R()), \
+        sent = []
+        with mock.patch.object(exfil, "_nft", lambda text: sent.append(text) or R()), \
                 mock.patch.object(exfil.subprocess, "run", lambda *a, **k: mock.Mock(
                     stdout=f'socket cgroupv2 level 2 "{WEB}" limit rate over 1 mbytes/second drop comment '
                            f'"arx-exfil-{exfil.counter_name(WEB)[3:]}" # handle 42\n')):
             status, revert = exfil.limit(WEB)
         self.assertEqual(revert["handle"], 42)
+        self.assertTrue(sent[0].startswith("insert rule inet arx exfil"))   # antes del contador: lo descartado no cuenta
         self.assertIn("1 mbytes/second", status)
         self.assertEqual(response._revert_argv(revert),
                          ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", "42"])

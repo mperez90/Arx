@@ -226,7 +226,10 @@ def limit(path: str) -> tuple[str, dict | None]:
     if not _PATH_RE.match(path):
         return tr("invalid service: nothing limited"), None
     tag = "arx-exfil-" + counter_name(path)[3:]
-    r = _nft(f'add rule inet arx {CHAIN} socket cgroupv2 level 2 "{path}" limit rate over {LIMIT} drop '
+    # al PRINCIPIO de la cadena, antes del contador: lo que se descarta no se cuenta como enviado (lab de red: con el
+    # límite detrás, el contador sumaba lo descartado y las retransmisiones, y un servicio ya limitado seguía
+    # pareciendo una fuga activa)
+    r = _nft(f'insert rule inet arx {CHAIN} socket cgroupv2 level 2 "{path}" limit rate over {LIMIT} drop '
              f'comment "{tag}"\n')
     if getattr(r, "returncode", 1) != 0:
         return tr("nft could not limit {unit}", unit=path.rsplit("/", 1)[-1]), None
