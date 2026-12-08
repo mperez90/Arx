@@ -50,6 +50,7 @@ bb "cd /tmp/arxrepo/out && nohup python3 -m http.server $PORT --bind $IP >/dev/n
 sleep 1
 
 step "2. dnf (Rocky)"
+eb 'rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1; true'  # lo que haya: se instala el del repositorio
 eb "curl -fsS $REPO/arx.repo | sed 's/^\\[arx\\]/[arxlab]/' > /etc/yum.repos.d/arxlab.repo"
 check "dnf install arx desde el repositorio (gpgcheck y repo_gpgcheck)" eb 'dnf -y -q --disablerepo="*" --enablerepo=arxlab \
     --setopt=arxlab.skip_if_unavailable=0 install arx >/dev/null 2>&1 && rpm -q arx >/dev/null'
