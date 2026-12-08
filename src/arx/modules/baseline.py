@@ -22,6 +22,7 @@ from __future__ import annotations
 import glob
 import hashlib
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -468,6 +469,9 @@ def _target_for(key: str, item: str) -> dict:
     return {}
 
 
+_TRANSIENT_UNIT = re.compile(r"^run-[ru]?[0-9a-f]{6,}\.service$")
+
+
 def _own_services() -> set[str]:
     """Los servicios de Arx que él mismo instaló y selló (`self.json`): `arx service install` va después de
     `learn --seal`, así que `arx.service` nunca está en la base. Si alguien cambia su unit, lo dice `self_check`
@@ -503,6 +507,8 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
         if key == "services":
             known |= _own_services()
         for item in observed:
+            if key == "services" and _TRANSIENT_UNIT.match(str(item)):
+                continue  # `systemd-run` sin nombre (run-r<hex>.service): un instante, no un servicio (dnf en Rocky 9)
             if item not in known:
                 sev = KIND_SEV.get(key, "med")
                 why = tr("not in the {key} baseline ({n} known)", key=key, n=len(known))

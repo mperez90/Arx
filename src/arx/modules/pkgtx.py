@@ -393,12 +393,14 @@ def _files(f: dict) -> list[str] | None:
                 out.append(os.path.normpath(os.path.join(parent, name)))
                 continue
         if name == "(null)" or not name:
-            # el nombre más reciente que se le conoció a ese inodo hasta este evento (un inodo se reutiliza)
+            # el nombre más reciente que se le conoció a ese inodo hasta este evento (un inodo se reutiliza); si no,
+            # el del fichero o directorio vigilado con ese inodo (un fchown de librpm sobre /etc/sudoers.d, Rocky 9)
             known = [path for at, path in _inodes.get((p.get("dev"), p.get("inode")), ())
                      if 0 <= f["at"] - at <= INODE_TTL_S]
-            if not known:
+            watched = _watched_inodes().get((p.get("dev"), p.get("inode")))
+            if not known and not watched:
                 return None
-            out.append(known[-1])
+            out.append(known[-1] if known else watched)
         else:
             out.append(_absolute(name, f["cwd"]))
     return out or None
@@ -524,6 +526,13 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
     for path in files:
         stem = _stem(path)
         pkg = checker.owner(stem)
+        if not pkg and lineage is not None and exe == TMPFILES and _any_window(f["at"]):
+            # systemd-tmpfiles lanzado por el scriptlet de un paquete (probado) dentro de una transacción: aprovisiona
+            # lo que pide su configuración (los ficheros de /root en Rocky 9), aunque no sean de ningún paquete
+            owners.setdefault("systemd-tmpfiles", {"ver": "-", "t1": 0})
+            if stem not in stems:
+                stems.append(stem)
+            continue
         if not pkg:
             return "unexplained", None
         if lineage is not None and lineage["package"] and pkg.partition(":")[0] != lineage["package"] \
@@ -544,6 +553,18 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
                          "proof": "ancestry" if lineage is not None else ("dpkg" if writer == "dpkg" else "window"),
                          "version": ", ".join(owners[n]["ver"] for n in names),
                          "key": "|".join(f"{n}|{owners[n]['ver']}" for n in names)}
+
+
+TMPFILES = "/usr/bin/systemd-tmpfiles"
+
+
+def _any_window(at: float) -> bool:
+    """¿Hay una transacción de paquetes que cubra ese instante (de cualquier paquete)?"""
+    for ws in windows().values():
+        for w in ws:
+            if w["t0"] <= at and (w["t1"] is None or at < w["t1"] + 1.0):
+                return True
+    return False
 
 
 def _lineage(sc: dict, at: float) -> dict | None:
