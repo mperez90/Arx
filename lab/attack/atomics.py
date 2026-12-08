@@ -8,7 +8,12 @@ el comando con sus argumentos por defecto, espera a que Arx registre algo nuevo,
   · detected       hubo un incidente nuevo con esa técnica (o su técnica padre) en su ATT&CK;
   · other          hubo incidente nuevo, con otra técnica (Arx lo vio, lo nombró distinto);
   · missed         nada nuevo en el registro;
-  · skipped        no aplicable aquí (requisitos que no se cumplen, ficheros de Atomic que no se bajan, Windows…).
+  · skipped        no aplicable aquí (requisitos que no se cumplen, ficheros de Atomic que no se bajan, Windows…);
+  · failed         el comando falló aquí (una prueba de FreeBSD, una ruta de otra distribución): no cuenta.
+
+Contextos (`--context`): «session» (root desde una sesión, como un administrador: Arx no trata al operador como
+atacante) y «service» (cada prueba corre como un servicio transitorio de systemd, como root: lo que haría un servicio
+comprometido, el modelo de amenaza de Arx). La limpieza, siempre desde la sesión.
 
   python3 atomics.py --commit <sha> --techniques T1053.003,T1136.001 --out /tmp/atomics.json
 
@@ -49,13 +54,28 @@ def fill(text: str, args: dict) -> str:
     return text
 
 
-def sh(executor: str, cmd: str, timeout: int = 90) -> tuple[int, str]:
+def sh(executor: str, cmd: str, timeout: int = 90, context: str = "session") -> tuple[int, str]:
+    argv = SHELLS[executor] + [cmd]
+    if context == "service":   # un servicio transitorio de systemd (system.slice), como root
+        argv = ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "-p", "User=root",
+                "-p", f"RuntimeMaxSec={timeout}", "--setenv=HOME=/root", *argv]
     try:
-        r = subprocess.run(SHELLS[executor] + [cmd], capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout + 10, stdin=subprocess.DEVNULL)
         return r.returncode, (r.stdout + r.stderr)[-2000:]
     except subprocess.TimeoutExpired:
         return 124, "timeout"
+
+
+def settle(quiet_s: int = 8, max_s: int = 90) -> None:
+    """Espera a que Arx deje de escribir (lo que provocó la prueba anterior no se atribuye a esta)."""
+    last, t0, n = time.time(), time.time(), lines()
+    while time.time() - t0 < max_s:
+        time.sleep(2)
+        now = lines()
+        if now != n:
+            n, last = now, time.time()
+        elif time.time() - last >= quiet_s:
+            return
 
 
 def lines() -> int:
@@ -96,7 +116,7 @@ def matches(technique: str, mitre: list[str]) -> bool:
     return any(m == technique or m.split(".")[0] == parent for m in mitre)
 
 
-def run_test(tech: str, test: dict, wait: int) -> dict:
+def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict:
     row = {"technique": tech, "name": test.get("name"), "guid": test.get("auto_generated_guid")}
     ex = test.get("executor") or {}
     if "linux" not in (test.get("supported_platforms") or []):
@@ -115,9 +135,10 @@ def run_test(tech: str, test: dict, wait: int) -> dict:
                     sh(test.get("dependency_executor_name", ex["name"]), get, 300)[0] != 0 or \
                     sh(test.get("dependency_executor_name", ex["name"]), pre, 60)[0] != 0:
                 return {**row, "result": "skipped", "why": f"prerequisite: {str(dep.get('description'))[:120]}"}
+    settle()
     since = lines()
     t0 = time.time()
-    rc, out = sh(ex["name"], cmd)
+    rc, out = sh(ex["name"], cmd, context=context)
     got: list[dict] = []
     first = None
     deadline = time.time() + wait
@@ -133,7 +154,7 @@ def run_test(tech: str, test: dict, wait: int) -> dict:
     if clean:
         sh(ex["name"], clean, 120)
     hit = [g for g in got if matches(tech, g["mitre"])]
-    result = "detected" if hit else ("other" if got else "missed")
+    result = "detected" if hit else ("other" if got else ("failed" if rc not in (0, 124) else "missed"))
     return {**row, "result": result, "rc": rc, "seconds": round(first, 1) if first is not None else None,
             "incidents": (hit or got)[:3], "output": out[-400:] if result == "missed" else ""}
 
@@ -145,6 +166,7 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--wait", type=int, default=45)
     ap.add_argument("--only", default="", help="solo las pruebas cuyo nombre contenga esto (depurar)")
+    ap.add_argument("--context", choices=("session", "service"), default="session")
     a = ap.parse_args()
     if os.geteuid() != 0 or not os.path.exists(MARKER):
         print(f"refusing: needs root and the lab marker {MARKER}", file=sys.stderr)
@@ -161,12 +183,12 @@ def main() -> int:
         for test in doc.get("atomic_tests") or []:
             if a.only and a.only not in str(test.get("name")):
                 continue
-            r = run_test(tech, test, a.wait)
+            r = run_test(tech, test, a.wait, a.context)
             print(f"  {tech:10} {r['result']:9} {str(r.get('seconds') or ''):>5}  {r.get('name')}", flush=True)
             rows.append(r)
             time.sleep(3)
     with open(a.out, "w") as f:
-        json.dump({"commit": a.commit, "at": time.time(), "rows": rows}, f, indent=1)
+        json.dump({"commit": a.commit, "context": a.context, "at": time.time(), "rows": rows}, f, indent=1)
     return 0
 
 

@@ -10,6 +10,7 @@ VM=${ARX_LIMA_VM:-arx-deb13}
 COMMIT=${ARX_ATOMIC_COMMIT:-a0e3f9bc69fed2fd711bd1f1aa87a40c33482fe6}   # redcanaryco/atomic-red-team, 2026-11-06
 TECHS=${ARX_ATTACK_TECHNIQUES:-T1053.003,T1098.004,T1136.001,T1543.002,T1546.004,T1548.001,T1574.006,T1070.002,T1562.001,T1562.004,T1105,T1059.004,T1486,T1547.006,T1037.004,T1003.008,T1110.001,T1496,T1505.003,T1556.003,T1548.003}
 WAIT=${ARX_ATTACK_WAIT:-45}
+CONTEXT=${ARX_ATTACK_CONTEXT:-service}     # service (un servicio comprometido) o session (un administrador)
 OUT=lab/attack/results
 mkdir -p "$OUT"
 on() { limactl shell "$VM" sudo env ARX_LANG=en bash -c "$1"; }
@@ -51,18 +52,18 @@ json.dump([u['id'] for u in response.undoable()], open('/var/tmp/arxlab-attack-u
 limactl shell "$VM" sudo tee /tmp/atomics.py < lab/attack/atomics.py >/dev/null
 
 echo "▸ las pruebas (cada una: requisitos, comando, hasta ${WAIT} s de espera, limpieza)"
-on "python3 /tmp/atomics.py --commit $COMMIT --techniques $TECHS --wait $WAIT --out /tmp/atomics.json"
-limactl shell "$VM" sudo cat /tmp/atomics.json > "$OUT/$VM.json"
-python3 - "$OUT/$VM.json" "$VM" "$MODE" <<'PY'
+on "python3 /tmp/atomics.py --commit $COMMIT --techniques $TECHS --wait $WAIT --context $CONTEXT --out /tmp/atomics.json"
+limactl shell "$VM" sudo cat /tmp/atomics.json > "$OUT/$VM.$CONTEXT.json"
+python3 - "$OUT/$VM.$CONTEXT.json" "$VM" "$MODE · $CONTEXT" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
 rows = d["rows"]
-n = {k: sum(1 for r in rows if r["result"] == k) for k in ("detected", "other", "missed", "skipped")}
+n = {k: sum(1 for r in rows if r["result"] == k) for k in ("detected", "other", "missed", "skipped", "failed")}
 ran = n["detected"] + n["other"] + n["missed"]
 print(f"\n{sys.argv[2]} ({sys.argv[3]}): {ran} pruebas ejecutadas · detectadas con su técnica {n['detected']} · "
-      f"vistas con otra {n['other']} · sin nada {n['missed']} · no aplicables {n['skipped']}")
+      f"vistas con otra {n['other']} · sin nada {n['missed']} · no aplicables {n['skipped'] + n['failed']}")
 for r in rows:
-    if r["result"] != "skipped":
+    if r["result"] not in ("skipped", "failed"):
         inc = (r.get("incidents") or [{}])[0]
         print(f"  {r['technique']:10} {r['result']:8} {str(r.get('seconds') or ''):>5}  {str(r.get('name'))[:60]:60} "
               f"{inc.get('sev') or ''} {','.join(inc.get('mitre') or [])}")
