@@ -36,6 +36,8 @@ cleanup() {
     systemctl kill -s CONT "$GATE_UNIT" 2>/dev/null
     systemctl stop "$GATE_UNIT" 2>/dev/null
     systemctl reset-failed "$GATE_UNIT" 2>/dev/null
+    systemctl stop arxlab-ne 2>/dev/null; rm -f /etc/systemd/system/arxlab-ne.service
+    rm -rf /etc/systemd/system/arxlab-ne.service.d; systemctl daemon-reload 2>/dev/null
     rm -rf "$W" /tmp/arxlab-dir "$SCRIPT_SHM" /dev/shm/arxlab-*
 }
 trap cleanup EXIT
@@ -194,6 +196,25 @@ T_N=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
 echo "    sin gate y con el guardián congelado: ${T_N}s"
 check "sin gate, tampoco (notificación)" python3 -c "import sys; sys.exit(0 if $T_N < 3 else 1)"
 kill -CONT "$GUARD"; kill "$GUARD" 2>/dev/null; wait "$GUARD" 2>/dev/null
+
+step "NoExecPaths (la propuesta de arx proposals): el kernel lo para, sin Arx en medio"
+cat > /etc/systemd/system/arxlab-ne.service <<UNIT
+[Service]
+ExecStart=/bin/sh -c '$SCRIPT_TMP; echo rc=\$?; sleep 600'
+UNIT
+systemctl daemon-reload; systemctl restart arxlab-ne; sleep 2
+check "sin la propuesta, el servicio ejecuta desde /tmp" bash -c "journalctl -u arxlab-ne --no-pager -o cat | grep -q '^ran'"
+py "
+from arx.modules import noexec
+print('    ', noexec.apply('noexec:arxlab-ne.service'))"
+systemctl restart arxlab-ne; sleep 2
+check "con ella (tras reiniciarlo), el kernel lo deniega" bash -c "journalctl -u arxlab-ne --no-pager -o cat | tail -n 3 | grep -qiE 'permission denied|rc=126'"
+py "
+from arx.modules import noexec
+print('    ', noexec.revert('noexec:arxlab-ne.service'))"
+systemctl restart arxlab-ne; sleep 2
+check "y al deshacerla vuelve a poder" bash -c "journalctl -u arxlab-ne --no-pager -o cat | tail -n 3 | grep -q '^ran'"
+systemctl stop arxlab-ne; rm -f /etc/systemd/system/arxlab-ne.service; systemctl daemon-reload
 
 step "el guardián convierte lo decidido en hallazgos"
 # el guardián del paso anterior ya los leyó (por cursor) y los registró como incidentes

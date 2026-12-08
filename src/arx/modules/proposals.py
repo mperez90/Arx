@@ -124,7 +124,12 @@ def _repeat_proposals(now: datetime | None = None) -> list[dict]:
 
 
 def all_proposals(now: datetime | None = None) -> list[dict]:
-    return _ssh_proposals() + _repeat_proposals(now)
+    from arx.modules import noexec
+    try:
+        execs = noexec.proposals()   # W5: el bloqueo nativo del kernel para los servicios expuestos
+    except Exception:  # una propuesta que no se puede calcular no esconde las demás
+        execs = []
+    return _ssh_proposals() + execs + _repeat_proposals(now)
 
 
 def _reload_sshd() -> bool:
@@ -222,8 +227,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
     import getpass
 
     if action == "list":
+        from arx.modules import noexec
         props = all_proposals()
-        applied = _applied()
+        applied = _applied() + noexec.applied()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
             return 0
@@ -247,7 +253,10 @@ def run(action: str = "list", pid: str | None = None) -> int:
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. Nothing was changed."))
         return 1
-    if action == "revert":
+    from arx.modules import noexec
+    if str(pid).startswith("noexec:"):
+        msg = noexec.revert(str(pid)) if action == "revert" else noexec.apply(str(pid))
+    elif action == "revert":
         msg = revert_ssh(str(pid))
     elif pid in _SSH_FIXES:
         msg = apply_ssh(str(pid))

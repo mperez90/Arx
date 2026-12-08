@@ -3657,4 +3657,18 @@ ES = {
         'arx-gate no está en marcha: las lecturas de ficheros sensibles solo se notan (no se retienen) y el bloqueo previo está apagado',
     "stopping Arx's permission process is a way to blind it before acting":
         'parar el proceso de permisos de Arx es una manera de cegarlo antes de actuar',
+    'done: {unit} can no longer run files from /tmp, /var/tmp or /dev/shm. It takes effect the next time it restarts (systemctl restart {unit} when it suits you). Undo with:  arx proposals revert {pid}':
+        'hecho: {unit} ya no puede ejecutar ficheros de /tmp, /var/tmp ni /dev/shm. Tiene efecto la próxima vez que se reinicie (systemctl restart {unit} cuando te venga bien). Deshazlo con:  arx proposals revert {pid}',
+    'undone: NoExecPaths for {unit} (from its next restart)':
+        'deshecho: NoExecPaths para {unit} (desde su próximo reinicio)',
+    'not applied: {unit} has run files from those places; it would break':
+        'no se aplicó: {unit} ha ejecutado ficheros de esos sitios; se rompería',
+    'not applied: systemd did not take it. It was left as it was':
+        'no se aplicó: systemd no lo aceptó. Se dejó como estaba',
+    'NoExecPaths for {unit}':
+        'NoExecPaths para {unit}',
+    '{unit} can no longer run files from /tmp, /var/tmp or /dev/shm (NoExecPaths)':
+        '{unit} ya no puede ejecutar ficheros de /tmp, /var/tmp ni /dev/shm (NoExecPaths)',
+    'it listens on the network (port {ports}) and never ran anything from there while Arx observed it: a web shell that drops a binary in /tmp could no longer run it':
+        'escucha en la red (puerto {ports}) y nunca ejecutó nada de ahí mientras Arx lo observaba: un webshell que suelte un binario en /tmp ya no podría ejecutarlo',
 }
