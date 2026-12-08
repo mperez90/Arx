@@ -71,11 +71,14 @@ def hostname() -> str:
     return _host[0]
 
 
-def event_of(obj: dict, evidence: bool = False) -> dict | None:
-    """El evento de una línea del registro. None si no es un incidente (un dict sin tipo)."""
+def event_of(obj: dict, evidence: bool = False, chain_id: str | None = None) -> dict | None:
+    """El evento de una línea del registro. None si no es un incidente (un dict sin tipo). `chain_id`: el id de la
+    cadena a la que pertenece la línea (solo la primera de cada cadena lo lleva escrito; quien lee lo sigue)."""
     if not isinstance(obj, dict) or not isinstance(obj.get("kind"), str):
         return None
     chain = obj.get(logchain.FIELD) if isinstance(obj.get(logchain.FIELD), dict) else {}
+    chain_id = chain.get("id") or chain_id or logchain.head().get("id")
+    chain = {**chain, "id": chain_id}
     record = obj["kind"]
     kind = obj.get("finding_kind") if record == "incident" and obj.get("finding_kind") else record
     sev = sev_of(obj)

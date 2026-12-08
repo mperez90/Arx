@@ -716,7 +716,7 @@ def accept(key: str, item: str) -> bool:
             response.backup_critical({item: integrity_paths().get(item, [])})
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
-                   "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac") and b:
+                   "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "bulk_writers") and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False

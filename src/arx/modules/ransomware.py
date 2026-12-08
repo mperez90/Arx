@@ -1,0 +1,470 @@
+"""Arx · ransomware — cifrado masivo de tus datos, parado en segundos (W6, 0.1.0).
+
+Qué se mira: un mismo proceso (o una misma sesión que lanza un proceso por fichero) que reescribe muchos ficheros
+en poco tiempo, en varios directorios de las raíces de datos, y cuyo contenido, muestreado, parece cifrado: entropía
+alta y ninguna cabecera de formato comprimido conocido. Un `gzip -r`, una copia o un `tar` no lo son: o su contenido
+es legible o lleva la cabecera de su formato.
+
+Captura: un grupo fanotify de NOTIFICACIÓN (`FAN_CLOSE_WRITE`) sobre los montajes que contienen las raíces de datos.
+Nunca retiene nada: el kernel no espera a Arx. Por evento solo se resuelve la ruta (y si no es de una raíz, se olvida).
+
+Respuesta (con --enforce): el vigía congela al momento el proceso, lo que ya lanzó y su scope (SIGSTOP por
+nacimiento y cgroup congelado: un SIGCONT de un cómplice no lo despierta) y el barrido lo registra como contención
+de nivel 1, que se deshace con `arx undo` o el botón. Sin --enforce, solo el aviso. Lo que confirmaste como normal
+(una copia de seguridad cifrada: restic, borg) por su huella (E6), o lo que la base aprendió como escritor masivo,
+no se toca.
+
+Raíces de datos: /home, /srv, /var/www, /data, /mnt, /media, las carpetas compartidas de Samba (`path =`), las
+exportaciones NFS y las raíces web aprendidas, más `ransomware.roots` en la configuración.
+"""
+from __future__ import annotations
+
+import collections
+import ctypes
+import math
+import os
+import re
+import select
+import struct
+import threading
+import time
+
+from arx.i18n import tr
+from arx.modules import fanfd
+
+FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
+FAN_CLOSE_WRITE = 0x00000008
+FAN_Q_OVERFLOW = 0x00004000
+FAN_MARK_ADD, FAN_MARK_MOUNT = 0x1, 0x10
+AT_FDCWD = -100
+FANOTIFY_METADATA_VERSION = 3
+_EVENT = struct.Struct("=IBBHQii")
+
+DEFAULT_ROOTS = ("/home", "/srv", "/var/www", "/data", "/mnt", "/media", "/var/samba")
+WINDOW_S = 20.0           # la ventana en la que se cuentan las escrituras de un proceso
+MIN_FILES = 40            # ficheros distintos reescritos en la ventana
+MIN_DIRS = 3              # en al menos tantos directorios
+SAMPLE = 8                # cuántos se leen para juzgar el contenido
+SAMPLE_BYTES = 4096
+MIN_SAMPLE_BYTES = 512    # por debajo la entropía no dice nada
+ENTROPY_MIN = 7.2         # bits por byte; lo cifrado ronda 7,95
+ENCRYPTED_SHARE = 0.75    # de lo muestreado legible
+COOLDOWN_S = 120.0        # un proceso ya juzgado no se vuelve a juzgar enseguida
+MAX_TRACKED = 2048        # procesos y sesiones seguidos a la vez (cota de memoria)
+PER_KEY = 512
+MARK_EVERY_S = 300
+POLL_MS = 500
+PENDING_MAX = 50
+
+# Cabeceras de formatos que son densos por naturaleza (su entropía alta no es cifrado).
+MAGIC = (
+    (0, b"\x1f\x8b"), (0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"7z\xbc\xaf\x27\x1c"), (0, b"\xfd7zXZ\x00"),
+    (0, b"\x28\xb5\x2f\xfd"), (0, b"BZh"), (0, b"\x89PNG"), (0, b"\xff\xd8\xff"), (0, b"GIF8"), (0, b"%PDF"),
+    (4, b"ftyp"), (0, b"Rar!"), (0, b"SQLite format 3"), (0, b"OggS"), (0, b"RIFF"), (0, b"\x04\x22\x4d\x18"),
+    (0, b"\x7fELF"), (0, b"fLaC"), (0, b"ID3"), (0, b"\x1a\x45\xdf\xa3"), (0, b"wOFF"), (0, b"wOF2"),
+    (0, b"\x00\x00\x00\x0cjP"), (0, b"II*\x00"), (0, b"MM\x00*"), (0, b"\xd0\xcf\x11\xe0"),
+)
+COMMON_EXT = {"", ".txt", ".log", ".json", ".xml", ".csv", ".html", ".htm", ".php", ".js", ".css", ".md", ".py",
+              ".jpg", ".jpeg", ".png", ".gif", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt",
+              ".ods", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".tar", ".mp3", ".mp4", ".mov", ".sql",
+              ".bak", ".tmp", ".part", ".db", ".sqlite", ".conf", ".ini", ".yml", ".yaml", ".svg", ".webp"}
+_EXT_RE = re.compile(r"(\.[A-Za-z0-9_-]{1,16})$")
+
+_state = {"mode": "off", "fd": -1, "roots": [], "marks": [], "failed": [], "events": 0, "matched": 0,
+          "overflow": 0, "flagged": 0, "frozen": 0, "errors": 0}
+_lock = threading.Lock()
+_pending: list[dict] = []
+_known: set[str] = set()          # escritores masivos que la base ya conoce («unidad|ejecutable»)
+_stop = threading.Event()
+
+
+# ── raíces de datos ──────────────────────────────────────────────────────────
+def _read(path: str, limit: int = 1 << 20) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def samba_paths(text: str | None = None) -> list[str]:
+    text = _read("/etc/samba/smb.conf") if text is None else text
+    return [m.group(1).strip() for m in re.finditer(r"(?im)^\s*path\s*=\s*(/\S[^\n;#]*)", text)]
+
+
+def nfs_exports(text: str | None = None) -> list[str]:
+    text = _read("/etc/exports") if text is None else text
+    return [line.split()[0] for line in text.splitlines() if line.strip().startswith("/")]
+
+
+def data_roots(cfg: dict | None = None) -> list[str]:
+    """Las raíces de datos de este host que existen, sin repetidas ni anidadas (la más corta cubre)."""
+    from arx import config
+    cfg = config.load_config() if cfg is None else cfg
+    extra = ((cfg.get("ransomware") or {}).get("roots") or []) if isinstance(cfg.get("ransomware"), dict) else []
+    web: list[str] = []
+    try:
+        from arx.modules import webroots
+        web = webroots.roots()
+    except Exception:  # noqa: BLE001
+        pass
+    cands = [*DEFAULT_ROOTS, *samba_paths(), *nfs_exports(), *web, *(r for r in extra if isinstance(r, str))]
+    out: list[str] = []
+    for c in sorted({os.path.normpath(c) for c in cands if c.startswith("/") and os.path.isdir(c)}, key=len):
+        if c in ("/", "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp"):
+            continue
+        if not any(c == r or c.startswith(r + "/") for r in out):
+            out.append(c)
+    return out
+
+
+def _mount_of(path: str, mounts: list[str]) -> str:
+    best = "/"
+    for m in mounts:
+        if (path == m or path.startswith(m.rstrip("/") + "/")) and len(m) > len(best):
+            best = m
+    return best
+
+
+def _mount_points() -> list[str]:
+    out = []
+    for line in _read("/proc/self/mountinfo").splitlines():
+        parts = line.split()
+        if len(parts) > 4:
+            out.append(parts[4].replace("\\040", " "))
+    return out
+
+
+# ── el contenido ─────────────────────────────────────────────────────────────
+def entropy(data: bytes) -> float:
+    if not data:
+        return 0.0
+    counts = collections.Counter(data)
+    n = len(data)
+    return -sum(c / n * math.log2(c / n) for c in counts.values())
+
+
+def known_format(data: bytes) -> bool:
+    return any(data[off:off + len(sig)] == sig for off, sig in MAGIC)
+
+
+def looks_encrypted(path: str) -> bool | None:
+    """True si lo que hay al principio parece cifrado; False si no; None si no se puede leer o es pequeño."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOATIME", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        try:   # O_NOATIME solo vale para el dueño o root
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            return None
+    try:
+        data = os.read(fd, SAMPLE_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) < MIN_SAMPLE_BYTES:
+        return None
+    return entropy(data) >= ENTROPY_MIN and not known_format(data)
+
+
+def _ext(path: str) -> str:
+    m = _EXT_RE.search(os.path.basename(path))
+    return m.group(1).lower() if m else ""
+
+
+def judge(paths: list[str], sample: int = SAMPLE) -> dict:
+    """El veredicto sobre las rutas reescritas: muestreo (las últimas primero), extensión común nueva y lo que ya no
+    está donde se escribió (cifrado y renombrado)."""
+    recent = list(dict.fromkeys(reversed(paths)))
+    picked = recent[:sample]
+    verdicts = [looks_encrypted(p) for p in picked]
+    readable = [v for v in verdicts if v is not None]
+    enc = sum(1 for v in readable if v)
+    gone = sum(1 for p in picked if not os.path.lexists(p))
+    exts = collections.Counter(_ext(p) for p in recent)
+    top, n_top = exts.most_common(1)[0] if exts else ("", 0)
+    new_ext = top if top not in COMMON_EXT and n_top >= 0.6 * len(recent) else None
+    return {"sampled": len(readable), "encrypted": enc, "gone": gone, "new_ext": new_ext,
+            "encrypted_share": (enc / len(readable)) if readable else 0.0}
+
+
+def verdict(judged: dict) -> bool:
+    """¿Cifrado? Lo muestreado legible parece cifrado; o casi todo desapareció tras escribirse con una extensión nueva
+    común (cifrar y renombrar)."""
+    if judged["sampled"] >= 3 and judged["encrypted_share"] >= ENCRYPTED_SHARE:
+        return True
+    return judged["sampled"] < 3 and judged["gone"] >= 3 and bool(judged["new_ext"]) and judged["encrypted"] >= 1
+
+
+# ── quién escribe ────────────────────────────────────────────────────────────
+def _proc(pid: int) -> dict:
+    out: dict = {"pid": pid}
+    try:
+        out["exe"] = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        pass
+    raw = _read(f"/proc/{pid}/stat", 4096)
+    try:
+        fields = raw.rsplit(")", 1)[1].split()
+        out["ppid"], out["start"] = int(fields[1]), int(fields[19])
+    except (IndexError, ValueError):
+        pass
+    cg = _read(f"/proc/{pid}/cgroup", 4096).strip().splitlines()
+    path = cg[-1].split(":", 2)[-1] if cg else ""
+    out["cgroup"] = path
+    unit = next((p for p in reversed(path.split("/")) if p.endswith((".service", ".scope"))), None)
+    if unit:
+        out["unit"] = unit
+    try:
+        out["uid"] = os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        pass
+    return out
+
+
+def _session_key(info: dict) -> str | None:
+    """Una sesión o un scope que lanza un proceso por fichero (un script con `openssl enc`): se cuenta junto. Un
+    servicio no: smbd, nginx o php-fpm tienen un proceso por cliente, y cada uno se cuenta por su pid."""
+    unit = info.get("unit") or ""
+    return info.get("cgroup") if unit.endswith(".scope") else None
+
+
+# ── el seguimiento ───────────────────────────────────────────────────────────
+class Tracker:
+    """Ventanas de escrituras por proceso y por sesión. Sin E/S: la usan el vigía y las pruebas."""
+
+    def __init__(self, now=time.monotonic):
+        self.now = now
+        self.by: collections.OrderedDict[str, collections.deque] = collections.OrderedDict()
+        self.flagged: dict[str, float] = {}
+
+    def add(self, key: str, path: str) -> list[str] | None:
+        """Apunta una escritura. Devuelve las rutas de la ventana si esa clave cruzó el umbral (una vez por
+        COOLDOWN_S)."""
+        t = self.now()
+        q = self.by.get(key)
+        if q is None:
+            q = self.by[key] = collections.deque(maxlen=PER_KEY)
+            while len(self.by) > MAX_TRACKED:
+                self.by.popitem(last=False)
+        else:
+            self.by.move_to_end(key)
+        q.append((t, path))
+        while q and t - q[0][0] > WINDOW_S:
+            q.popleft()
+        if len(q) < MIN_FILES:
+            return None
+        paths = [p for _t, p in q]
+        if len(set(paths)) < MIN_FILES or len({os.path.dirname(p) for p in paths}) < MIN_DIRS:
+            return None
+        if t - self.flagged.get(key, -1e18) < COOLDOWN_S:
+            return None
+        self.flagged[key] = t
+        return paths
+
+
+# ── el vigía ─────────────────────────────────────────────────────────────────
+def parse(data: bytes) -> list[tuple[int, int, int]]:
+    out, off = [], 0
+    while off + _EVENT.size <= len(data):
+        length, version, _, metadata_len, mask, fd, pid = _EVENT.unpack_from(data, off)
+        if (version != FANOTIFY_METADATA_VERSION or metadata_len < _EVENT.size or length < metadata_len
+                or off + length > len(data)):
+            break
+        out.append((mask, fd, pid))
+        off += length
+    return out
+
+
+def under(path: str, roots: list[str]) -> bool:
+    return any(path == r or path.startswith(r + "/") for r in roots)
+
+
+def set_known(items) -> None:
+    global _known
+    _known = set(items or ())
+
+
+def take() -> list[dict]:
+    with _lock:
+        out, _pending[:] = list(_pending), []
+    return out
+
+
+def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None = None) -> dict:
+    exe = info.get("exe") or "?"
+    unit = info.get("unit") or ""
+    dirs = len({os.path.dirname(p) for p in paths})
+    n = len(set(paths))
+    detail = tr("mass encryption of data: {exe} (pid {pid}) rewrote {n} files in {d} directories in {s} s; "
+                "{e} of {k} sampled look encrypted", exe=exe, pid=info.get("pid"), n=n, d=dirs, s=int(WINDOW_S),
+                e=judged["encrypted"], k=judged["sampled"])
+    if judged.get("new_ext"):
+        detail += tr(" · new extension {x}", x=judged["new_ext"])
+    target = {k: info[k] for k in ("pid", "start", "exe", "unit", "uid", "cgroup") if k in info}
+    target.update(path=paths[-1], count=n, dirs=dirs, ext=judged.get("new_ext"))
+    for k in ("stopped", "family", "scope", "scope_frozen"):
+        if k in info:
+            target[k] = info[k]
+    return {"kind": "ransomware", "sev": "crit", "set": "bulk_writers", "item": f"{unit or '-'}|{exe}",
+            "fp_key": f"ransomware|{unit}|{exe}", "detail": detail, "harm": True, "target": target,
+            "why": tr("many of your files rewritten at once with content that looks encrypted: this is what ransomware "
+                      "does; every second counts")}
+
+
+class Watch:
+    def __init__(self, roots: list[str], wake=None, enforce=None):
+        self.roots = roots
+        self.wake = wake
+        self.enforce = enforce or (lambda: False)
+        self.tracker = Tracker()
+        self.fd = -1
+
+    def _libc(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+        return libc
+
+    def mark(self, libc) -> None:
+        mounts = _mount_points()
+        wanted = sorted({_mount_of(r, mounts) for r in self.roots})
+        marked, failed = [], []
+        for m in wanted:
+            ctypes.set_errno(0)
+            if libc.fanotify_mark(self.fd, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_CLOSE_WRITE, AT_FDCWD,
+                                  os.fsencode(m)) == 0:
+                marked.append(m)
+            else:
+                failed.append({"path": m, "errno": ctypes.get_errno()})
+        _state.update(marks=marked, failed=failed)
+
+    def handle(self, efd: int, pid: int) -> None:
+        try:
+            path = os.readlink(f"/proc/self/fd/{efd}")
+        except OSError:
+            return
+        finally:
+            os.close(efd)
+        _state["events"] += 1
+        if pid == os.getpid() or not under(path, self.roots):
+            return
+        _state["matched"] += 1
+        hit = self.tracker.add(f"pid:{pid}", path)
+        info = None
+        if hit is None:
+            info = _proc(pid)
+            sess = _session_key(info)
+            if sess:
+                hit = self.tracker.add(f"cg:{sess}", path)
+        if hit is not None:
+            self.analyze(pid, info or _proc(pid), hit)
+
+    def analyze(self, pid: int, info: dict, paths: list[str]) -> None:
+        judged = judge(paths)
+        if not verdict(judged):
+            return
+        _state["flagged"] += 1
+        item = f"{info.get('unit') or '-'}|{info.get('exe') or '?'}"
+        known = item in _known
+        if not known and self.enforce() and isinstance(info.get("start"), int) and info.get("exe"):
+            try:
+                from arx.modules import execwatch, response
+                f = finding_of(info, paths, judged)
+                if not response._learned_exception(f) and not response._is_own_process(pid):
+                    ev = {"pid": pid, "exe": info["exe"], "start": info["start"]}
+                    if execwatch.freeze(ev):
+                        info.update(stopped=True, family=ev.get("family") or [])
+                        for k in ("scope", "scope_frozen"):
+                            if k in ev:
+                                info[k] = ev[k]
+                        _state["frozen"] += 1
+            except Exception:  # noqa: BLE001 - el barrido contiene igual con lo que haya
+                _state["errors"] += 1
+        if known:
+            return
+        with _lock:
+            _pending.append(finding_of(info, paths, judged))
+            del _pending[:-PENDING_MAX]
+        if self.wake:
+            self.wake("ransomware")
+
+    def run(self, libc) -> None:
+        try:
+            self.mark(libc)
+            if not _state["marks"]:
+                _state["mode"] = "unavailable"
+                return
+            poll = select.poll()
+            poll.register(self.fd, select.POLLIN)
+            marked_at = time.monotonic()
+            while not _stop.is_set():
+                try:
+                    ready = poll.poll(POLL_MS)
+                except OSError:
+                    _state["errors"] += 1
+                    time.sleep(0.1)
+                    continue
+                if time.monotonic() - marked_at >= MARK_EVERY_S:
+                    self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
+                    marked_at = time.monotonic()
+                if not ready:
+                    continue
+                try:
+                    data = os.read(self.fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    _state["errors"] += 1
+                    time.sleep(0.1)
+                    continue
+                for mask, efd, pid in parse(data):
+                    if mask & FAN_Q_OVERFLOW:
+                        _state["overflow"] += 1
+                    if efd >= 0:
+                        try:
+                            self.handle(efd, pid)
+                        except Exception:  # noqa: BLE001 - un evento raro no para el vigía
+                            _state["errors"] += 1
+        finally:
+            _state["mode"] = "off" if _stop.is_set() else _state["mode"]
+            fanfd.retire(self.fd)
+            fanfd.release(self.fd)
+
+
+def start(wake=None, enforce=None, cfg: dict | None = None) -> str:
+    """on / unavailable / off (sin raíces de datos)."""
+    if _state["mode"] == "on":
+        return "on"
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        _state["mode"] = "unavailable"
+        return "unavailable"
+    roots = data_roots(cfg)
+    _state["roots"] = roots
+    if not roots:
+        _state["mode"] = "off"
+        return "off"
+    w = Watch(roots, wake, enforce)
+    try:
+        libc = w._libc()
+        flags = os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC
+        w.fd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK, flags)
+    except (OSError, AttributeError):
+        w.fd = -1
+    if w.fd < 0:
+        _state["mode"] = "unavailable"
+        return "unavailable"
+    _stop.clear()
+    _state.update(mode="on", fd=w.fd)
+    threading.Thread(target=w.run, args=(libc,), name="arx-ransomware", daemon=True).start()
+    return "on"
+
+
+def stop() -> None:
+    _stop.set()
+
+
+def status() -> dict:
+    return {k: (list(v) if isinstance(v, list) else v) for k, v in _state.items() if k != "fd"}

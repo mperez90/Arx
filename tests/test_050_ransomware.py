@@ -1,0 +1,215 @@
+"""v0.1.0 · fase 5 · W6: ransomware (escrituras masivas con contenido cifrado) sin confundirlo con gzip, copias o tar.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import gzip  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import attack, ransomware, response  # noqa: E402
+
+TEXT = ("Informe trimestral de ventas. Clientes, importes y notas del equipo comercial. " * 80).encode()
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        self.data = Path(self.tmp) / "srv"
+
+    def files(self, n, dirs, content, ext=""):
+        out = []
+        for i in range(n):
+            d = self.data / f"d{i % dirs}"
+            d.mkdir(parents=True, exist_ok=True)
+            p = d / f"doc{i}.txt{ext}"
+            p.write_bytes(content(i))
+            out.append(str(p))
+        return out
+
+
+class Content(Base):
+    def test_entropy_and_formats(self):
+        self.assertGreater(ransomware.entropy(os.urandom(4096)), 7.9)
+        self.assertLess(ransomware.entropy(TEXT[:4096]), 5.0)
+        self.assertTrue(ransomware.known_format(gzip.compress(os.urandom(2000))))
+        self.assertTrue(ransomware.known_format(b"PK\x03\x04" + os.urandom(100)))
+        self.assertFalse(ransomware.known_format(os.urandom(100) if os.urandom(1) != b"\x1f" else b"x" * 100))
+
+    def test_looks_encrypted(self):
+        enc, gz, txt, small = (Path(self.tmp) / n for n in ("e", "g", "t", "s"))
+        enc.write_bytes(os.urandom(8192))
+        gz.write_bytes(gzip.compress(os.urandom(8192)))   # denso, pero con su cabecera: no es cifrado
+        txt.write_bytes(TEXT)
+        small.write_bytes(os.urandom(100))
+        self.assertTrue(ransomware.looks_encrypted(str(enc)))
+        self.assertFalse(ransomware.looks_encrypted(str(gz)))
+        self.assertFalse(ransomware.looks_encrypted(str(txt)))
+        self.assertIsNone(ransomware.looks_encrypted(str(small)))
+        self.assertIsNone(ransomware.looks_encrypted(str(Path(self.tmp) / "missing")))
+        link = Path(self.tmp) / "l"
+        link.symlink_to(enc)
+        self.assertIsNone(ransomware.looks_encrypted(str(link)))      # un enlace no se sigue
+
+    def test_verdicts(self):
+        enc = self.files(50, 5, lambda i: os.urandom(4096), ext=".lockd")
+        j = ransomware.judge(enc)
+        self.assertTrue(ransomware.verdict(j))
+        self.assertEqual(j["new_ext"], ".lockd")
+        gz = self.files(50, 5, lambda i: gzip.compress(TEXT + bytes([i])), ext=".gz")
+        self.assertFalse(ransomware.verdict(ransomware.judge(gz)))     # gzip -r: denso con cabecera
+        txt = self.files(50, 5, lambda i: TEXT)
+        self.assertFalse(ransomware.verdict(ransomware.judge(txt)))    # una copia de documentos
+
+    def test_encrypt_and_rename_away(self):
+        paths = [str(self.data / f"d{i}" / f"f{i}.wncry") for i in range(10)]   # ya no están: se renombraron
+        enc = Path(self.tmp) / "one.wncry"
+        enc.write_bytes(os.urandom(4096))
+        j = ransomware.judge(paths + [str(enc)])
+        self.assertTrue(ransomware.verdict(j))
+
+
+class TrackerTests(unittest.TestCase):
+    def test_thresholds_window_and_cooldown(self):
+        c = Clock()
+        t = ransomware.Tracker(now=c)
+        hits = [t.add("pid:1", f"/srv/d{i % 3}/f{i}") for i in range(ransomware.MIN_FILES)]
+        self.assertTrue(all(h is None for h in hits[:-1]))
+        self.assertIsNotNone(hits[-1])
+        self.assertIsNone(t.add("pid:1", "/srv/d0/more"))             # ya juzgado: espera su enfriamiento
+        c.t += ransomware.COOLDOWN_S + 1
+        self.assertIsNone(t.add("pid:1", "/srv/d0/late"))             # la ventana se vació mientras tanto
+
+    def test_one_directory_or_the_same_file_is_not_enough(self):
+        t = ransomware.Tracker(now=Clock())
+        self.assertTrue(all(t.add("a", f"/srv/one/f{i}") is None for i in range(100)))   # un solo directorio
+        self.assertTrue(all(t.add("b", f"/srv/d{i % 5}/same") is None for i in range(100)))  # los mismos ficheros
+
+    def test_slow_writers_never_cross(self):
+        c = Clock()
+        t = ransomware.Tracker(now=c)
+        out = []
+        for i in range(200):
+            c.t += 1.0                                                 # uno por segundo: 20 en la ventana
+            out.append(t.add("p", f"/srv/d{i % 7}/f{i}"))
+        self.assertTrue(all(o is None for o in out))
+
+    def test_memory_is_bounded(self):
+        t = ransomware.Tracker(now=Clock())
+        for i in range(ransomware.MAX_TRACKED + 50):
+            t.add(f"pid:{i}", "/srv/x")
+        self.assertEqual(len(t.by), ransomware.MAX_TRACKED)
+
+
+class Roots(Base):
+    def test_roots_config_samba_nfs_and_nesting(self):
+        for d in ("srv", "srv/share", "exports", "custom"):
+            (Path(self.tmp) / d).mkdir(parents=True, exist_ok=True)
+        smb = f"[datos]\n  path = {self.tmp}/srv/share\n  read only = no\n"
+        nfs = f"{self.tmp}/exports  10.0.0.0/24(rw)\n# comentario\n"
+        cfg = {"ransomware": {"roots": [f"{self.tmp}/custom", "relative/ignored"]}}
+        smb_of, nfs_of = ransomware.samba_paths, ransomware.nfs_exports
+        from arx.modules import webroots
+        with mock.patch.object(ransomware, "DEFAULT_ROOTS", (f"{self.tmp}/srv", "/does/not/exist")), \
+                mock.patch.object(ransomware, "samba_paths", lambda: smb_of(smb)), \
+                mock.patch.object(ransomware, "nfs_exports", lambda: nfs_of(nfs)), \
+                mock.patch.object(webroots, "roots", lambda conf_root="": []):
+            roots = ransomware.data_roots(cfg)
+        self.assertEqual(roots, sorted([f"{self.tmp}/srv", f"{self.tmp}/exports", f"{self.tmp}/custom"], key=len))
+
+    def test_parsers(self):
+        self.assertEqual(ransomware.samba_paths("[a]\npath = /srv/a\n[b]\n  Path=/srv/b ; c\n"), ["/srv/a", "/srv/b"])
+        self.assertEqual(ransomware.nfs_exports("/srv/x 10.0.0.1(rw)\n#/no\n"), ["/srv/x"])
+
+
+
+class Finding(Base):
+    def info(self):
+        return {"pid": 4242, "start": 777, "exe": "/tmp/.x/locker", "unit": "session-3.scope", "uid": 1000,
+                "cgroup": "/user.slice/user-1000.slice/session-3.scope"}
+
+    def test_finding_shape_and_mitre(self):
+        paths = self.files(45, 5, lambda i: os.urandom(4096), ext=".lockd")
+        f = ransomware.finding_of(self.info(), paths, ransomware.judge(paths))
+        self.assertEqual((f["kind"], f["sev"], f["set"]), ("ransomware", "crit", "bulk_writers"))
+        self.assertEqual(f["item"], "session-3.scope|/tmp/.x/locker")
+        self.assertTrue(f["harm"])
+        self.assertEqual(f["target"]["count"], 45)
+        self.assertIn(".lockd", f["detail"])
+        self.assertEqual(attack.technique_ids("ransomware"), ["T1486"])
+
+    def test_analyze_queues_and_freezes_only_with_enforce(self):
+        paths = self.files(45, 5, lambda i: os.urandom(4096))
+        frozen = []
+
+        def freeze(ev):
+            frozen.append(ev)
+            ev["family"] = []
+            return True
+        with mock.patch("arx.modules.execwatch.freeze", freeze), \
+                mock.patch.object(response, "_is_own_process", lambda pid: False):
+            ransomware.take()
+            ransomware.Watch([str(self.data)], enforce=lambda: False).analyze(4242, self.info(), paths)
+            self.assertEqual(frozen, [])
+            self.assertEqual(len(ransomware.take()), 1)
+            ransomware.Watch([str(self.data)], enforce=lambda: True).analyze(4242, self.info(), paths)
+            self.assertEqual(len(frozen), 1)
+            got = ransomware.take()
+            self.assertTrue(got[0]["target"]["stopped"])
+
+    def test_known_bulk_writer_is_left_alone(self):
+        paths = self.files(45, 5, lambda i: os.urandom(4096))
+        ransomware.set_known({"session-3.scope|/tmp/.x/locker"})
+        self.addCleanup(ransomware.set_known, ())
+        ransomware.take()
+        ransomware.Watch([str(self.data)], enforce=lambda: True).analyze(4242, self.info(), paths)
+        self.assertEqual(ransomware.take(), [])
+
+    def test_plain_copies_are_not_flagged(self):
+        paths = self.files(45, 5, lambda i: TEXT)
+        ransomware.take()
+        ransomware.Watch([str(self.data)]).analyze(4242, self.info(), paths)
+        self.assertEqual(ransomware.take(), [])
+
+    def test_response_plans_a_containment(self):
+        f = ransomware.finding_of(self.info(), ["/srv/a"] * 1, {"encrypted": 3, "sampled": 3, "new_ext": None})
+        with mock.patch.object(response, "record", lambda e: None), \
+                mock.patch.object(response, "_is_linux_root", lambda: False):
+            o = response.handle(f, enforce=False, cfg={})
+        self.assertEqual(o["tier"], 1)
+        self.assertTrue(o.get("would_act"))
+
+
+class Parse(unittest.TestCase):
+    def test_events(self):
+        ev = ransomware._EVENT.pack(ransomware._EVENT.size, 3, 0, ransomware._EVENT.size,
+                                    ransomware.FAN_CLOSE_WRITE, 9, 4242)
+        self.assertEqual(ransomware.parse(ev * 2), [(8, 9, 4242), (8, 9, 4242)])
+        self.assertEqual(ransomware.parse(b"\x00" * 5), [])
+        bad = ransomware._EVENT.pack(ransomware._EVENT.size, 2, 0, ransomware._EVENT.size, 8, 9, 1)
+        self.assertEqual(ransomware.parse(bad), [])
+        self.assertTrue(ransomware.under("/srv/a/b", ["/srv"]))
+        self.assertFalse(ransomware.under("/srvx/a", ["/srv"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

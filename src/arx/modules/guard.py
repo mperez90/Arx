@@ -35,8 +35,8 @@ from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
-                         recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache, telegram, vaccines,
-                         webroots)
+                         ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
+                         telegram, vaccines, webroots)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -848,6 +848,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: authsvc.scan(), [])                  # W7: fuerza bruta contra web, FTP y Samba
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
+    ransomware.set_known(sets.get("bulk_writers") or ())
+    out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     return out
 
 
@@ -1832,6 +1834,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if _quietly(lambda: profile.egress_watch_start(_wakeup), False) else tr("each sweep")))
         following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
+        rw = _quietly(lambda: ransomware.start(_wakeup, lambda: slow.enforce, cfg), "unavailable")
+        print(tr("  mass encryption (ransomware): {mode}", mode=tr("watched live, {n} data root(s)",
+                                                                     n=len(ransomware.status()["roots"]))
+                 if rw == "on" else tr("no data roots here") if rw == "off" else tr("not available")))
         ev = events.status(_events[0])
         print(tr("  configuration changes: {mode}", mode=tr("at once (inotify, {n} directories)", n=ev["watches"])
                  if ev["healthy"] else tr("each sweep (no event watch here)")))

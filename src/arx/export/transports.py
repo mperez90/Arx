@@ -15,6 +15,7 @@ import hmac
 import http.client
 import ipaddress
 import os
+import select
 import socket
 import ssl
 import stat
@@ -214,9 +215,25 @@ class Syslog:
         except (OSError, ssl.SSLError) as e:
             raise Transient(_short(e)) from e
 
+    def _peer_closed(self) -> bool:
+        """¿Cerró el receptor la conexión? Un receptor syslog nunca escribe: si el socket se puede leer, es su cierre (o
+        una alerta TLS). Escribir en ella «saldría bien» y se perdería: el kernel aún no sabe que está muerta."""
+        try:
+            readable, _w, _x = select.select([self.sock], [], [], 0)
+        except (OSError, ValueError):
+            return True
+        return bool(readable)
+
     def send(self, messages: list[bytes]) -> None:
+        if self.sock is not None and self.transport != "udp" and self._peer_closed():
+            self.close()
         if self.sock is None:
             self.sock = self._connect()
+            if self.transport != "udp":
+                try:
+                    self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                except OSError:
+                    pass
         try:
             if self.transport == "udp":
                 for m in messages:
@@ -231,6 +248,12 @@ class Syslog:
 
     def close(self) -> None:
         if self.sock is not None:
+            if isinstance(self.sock, ssl.SSLSocket):
+                try:   # close_notify: el receptor ve un cierre limpio, no «TLS terminado de mala manera»
+                    self.sock.settimeout(1.0)
+                    self.sock = self.sock.unwrap()
+                except (OSError, ssl.SSLError, ValueError):
+                    pass
             try:
                 self.sock.close()
             except OSError:
