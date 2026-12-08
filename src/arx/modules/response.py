@@ -64,7 +64,7 @@ BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "au
                "credential_guessed": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
                "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "webshell_file": "svc",
-               "container_drift": "proc", "ransomware": "proc",
+               "container_drift": "proc", "ransomware": "proc", "exfiltration": "svc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
@@ -150,6 +150,9 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "gauge": (0, tr("log and watch the trend"), True, tr("weak signal; observe first")),
     "egress_profile": (0, tr("cut in the kernel at its first packet; the service keeps running"), True,
                        tr("outside the behavior Arx observed for it; if it is legitimate, accept it")),
+    "exfiltration": (1, tr("limit its outbound traffic for an hour (it keeps working, slowly) and alert"), True,
+                     tr("data leaving at that rate is what a breach looks like; a limit buys time without breaking "
+                        "the service")),
     "sigma": (0, tr("log and alert"), True,
               tr("a rule you imported: it can only warn, never make Arx act on its own")),
     "ransomware": (1, tr("freeze the process that is encrypting, what it launched and its scope, and cut its network"),
@@ -277,6 +280,10 @@ def classify(finding: dict) -> dict:
     prov = finding.get("provenance")
     if finding.get("sev") == "info":  # informativo por definición (una adopción al actualizar, una imagen nueva)
         return {"tier": 0, "action": tr("log"), "reversible": True, "why": tr("informational: nothing to contain")}
+    if kind == "exfiltration" and not (finding.get("target") or {}).get("exposed"):
+        # W4: un servicio que no atiende la red (una copia de seguridad, un temporizador): aviso, no se le limita
+        return {"tier": 0, "action": tr("log and alert (not a network-facing service)"), "reversible": True,
+                "why": tr("a backup or a scheduled job can send a lot on purpose: you decide")}
     # Un puerto que Docker publica para un contenedor (atribuido por containers.of_pids): bloquearlo rompería el
     # despliegue, y por INPUT ni siquiera lo cortaría (llega por FORWARD). Se avisa con el contenedor y la imagen.
     if kind == "listen_ports" and isinstance(finding.get("container"), dict):
@@ -726,6 +733,10 @@ def _revert_argv(revert) -> list[str] | None:
             return None
         return ["nft", "delete", "element", "inet", "arx", f"tarpit{fam}",
                 f"{{ {revert['ip']} }}"]
+    if isinstance(revert, dict) and revert.get("tool") == "nft_exfil":
+        h = revert.get("handle")
+        return ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", str(h)] \
+            if isinstance(h, int) and h > 0 else None
     if isinstance(revert, str):  # formato antiguo (texto): solo si encaja exactamente
         m = _LEGACY_REVERT.match(revert)
         if m:
@@ -3861,6 +3872,12 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return _contain_process(target, finding)
     if kind == "ransomware":   # W6: congelado y sin red; el vigía ya lo congeló si podía (target.stopped)
         return _contain_process(target, {**finding, "harm": True})
+    if kind == "exfiltration":   # W4: su salida, limitada en el kernel durante una hora
+        from arx.modules import exfil
+        status, revert = exfil.limit(str(target.get("cgroup") or ""))
+        if revert:
+            register_block(finding, revert, ttl_min=exfil.LIMIT_TTL_MIN)
+        return status, revert
     if kind in ("fileless_exec", "cryptominer"):  # copia de /proc/<pid>/exe (sin borrar nada) y suspensión
         return _contain_fileless(target, finding)
     if kind == "webshell_file":

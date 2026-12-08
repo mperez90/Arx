@@ -4339,4 +4339,26 @@ ES = {
         'el segundo modelo no está de acuerdo ({v}, {a}): solo sigue lo que se puede deshacer',
     'the second model does not agree ({v}, {a}): asking you':
         'el segundo modelo no está de acuerdo ({v}, {a}): preguntándote',
+    'outbound traffic of {unit} limited to {lim} for {ttl} min (it keeps working, slowly)':
+        'tráfico de salida de {unit} limitado a {lim} durante {ttl} min (sigue funcionando, despacio)',
+    'invalid service: nothing limited':
+        'servicio no válido: no se limita nada',
+    'nft could not limit {unit}':
+        'nft no pudo limitar {unit}',
+    '{unit} sent {mb} MB in the last {mins} min; at this hour it never sent more than {lmb} MB in 5 min':
+        '{unit} envió {mb} MB en los últimos {mins} min; a esta hora nunca envió más de {lmb} MB en 5 min',
+    'a service suddenly sending far more data than ever: data leaving (a database dump, stolen files) looks like this':
+        'un servicio que de pronto envía muchos más datos que nunca: así se ve una fuga (un volcado de la base de datos, ficheros robados)',
+    '  new outbound connections: {mode}':
+        '  conexiones salientes nuevas: {mode}',
+    'seen as they open (NFLOG)':
+        'vistas al abrirse (NFLOG)',
+    'limit its outbound traffic for an hour (it keeps working, slowly) and alert':
+        'limitar su tráfico de salida durante una hora (sigue funcionando, despacio) y avisar',
+    'data leaving at that rate is what a breach looks like; a limit buys time without breaking the service':
+        'datos saliendo a ese ritmo es lo que parece una brecha; un límite da tiempo sin romper el servicio',
+    'log and alert (not a network-facing service)':
+        'registrar y avisar (no es un servicio expuesto a la red)',
+    'a backup or a scheduled job can send a lot on purpose: you decide':
+        'una copia de seguridad o una tarea programada pueden enviar mucho a propósito: decides tú',
 }

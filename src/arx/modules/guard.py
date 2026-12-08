@@ -35,7 +35,7 @@ from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
-                         intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
+                         exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, webroots)
 
 SYSTEM_PROMPT = (
@@ -850,6 +850,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
+    out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     return out
@@ -1427,13 +1428,18 @@ def _wakeup(reason: str) -> None:
     _wake.set()
 
 
+LIGHT_WAKES = frozenset({"conn"})   # W4: una conexión nueva pide mirar la red y los procesos, no todo
+
+
 def _needs_full(woken: list[str], last_full: float) -> bool:
     """¿Este barrido va entero? Sí si los eventos no están sanos (o algo cambió debajo de una vigilancia), si un
-    evento lo despertó o si toca el respaldo (BACKUP_SWEEP_S). Si no, lo ligero: red, procesos, sensores."""
+    evento lo despertó o si toca el respaldo (BACKUP_SWEEP_S). Si no, lo ligero: red, procesos, sensores. Un
+    despertar por conexión nueva se queda en lo ligero (un servidor con mucho tráfico saliente no barre entero sin
+    parar)."""
     healthy, why = events.check(_events[0])
     # una ventana de cambios de un fichero que venció: su aviso de cierre no espera al barrido de respaldo
-    return (not healthy or bool(why) or bool(woken) or time.monotonic() - last_full >= events.BACKUP_SWEEP_S
-            or burst.due())
+    return (not healthy or bool(why) or any(w not in LIGHT_WAKES for w in woken)
+            or time.monotonic() - last_full >= events.BACKUP_SWEEP_S or burst.due())
 
 
 def _wait(interval: float, last_start: float) -> list[str]:
@@ -1837,6 +1843,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if _quietly(lambda: portwatch.start(_wakeup), False) else tr("each sweep")))
         print(tr("  cut outbound connections: {mode}", mode=tr("alerted within {s} s", s=int(profile.EGRESS_WATCH_S))
                  if _quietly(lambda: profile.egress_watch_start(_wakeup), False) else tr("each sweep")))
+        from arx.modules import netnew   # W4: cada destino nuevo despierta el barrido (reverse shells, C2)
+        print(tr("  new outbound connections: {mode}", mode=tr("seen as they open (NFLOG)")
+                 if _quietly(lambda: netnew.start(_wakeup), False) else tr("each sweep")))
         following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         from arx.modules import crowdsec

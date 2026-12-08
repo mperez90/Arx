@@ -1,0 +1,122 @@
+"""v0.1.0 · fase 5 · W4: exfiltración por volumen (contadores por servicio en el kernel, lo aprendido por hora).
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import attack, exfil, response  # noqa: E402
+
+WEB, BACKUP = "system.slice/nginx.service", "system.slice/restic.service"
+MB = 1024 * 1024
+
+
+class Steps(unittest.TestCase):
+    def setUp(self):
+        self.st, self.t, self.total = {}, 1000.0, {exfil.counter_name(WEB): 0, exfil.counter_name(BACKUP): 0}
+        # la primera lectura fija la referencia de cada contador y abre la primera ventana
+        exfil.step({WEB: {"status": "observing"}, BACKUP: {"status": "observing"}}, dict(self.total), self.st,
+                   self.t, 14, set())
+
+    def window(self, status, web_mb=0, backup_mb=0, hour=14):
+        """Una ventana de 5 min en lecturas de 1 min; devuelve los hallazgos."""
+        out = []
+        for _ in range(5):
+            self.t += 60
+            self.total[exfil.counter_name(WEB)] += int(web_mb * MB / 5)
+            self.total[exfil.counter_name(BACKUP)] += int(backup_mb * MB / 5)
+            out += exfil.step({WEB: {"status": status}, BACKUP: {"status": status}}, dict(self.total), self.st,
+                              self.t, hour, {"nginx.service"})
+        return out
+
+    def test_learns_then_flags_only_what_is_sustained(self):
+        self.window("observing", web_mb=30)                     # aprende ~30 MB/5 min a las 14 h
+        self.window("observing", web_mb=40)
+        learned = self.st["svc"][WEB]["hours"]["14"]
+        self.assertGreater(learned, 35 * MB)
+        self.assertEqual(self.window("watching", web_mb=500), [])      # una ventana sola: aún no
+        out = self.window("watching", web_mb=600)                      # la segunda seguida: sí
+        self.assertEqual([(f["kind"], f["target"]["unit"], f["target"]["exposed"]) for f in out],
+                         [("exfiltration", "nginx.service", True)])
+        self.assertIn("1100 MB", out[0]["detail"])
+        self.assertEqual(attack.technique_ids("exfiltration"), ["T1041"])
+
+    def test_below_the_absolute_minimum_never(self):
+        self.window("observing", web_mb=1)
+        for _ in range(4):
+            self.assertEqual(self.window("watching", web_mb=150), [])   # 150 MB < 200 MB, aunque sea 150×
+
+    def test_a_single_spike_is_not_learned(self):
+        self.window("observing", web_mb=10)
+        self.window("watching", web_mb=900)                             # una subida brusca: no se aprende
+        self.assertLess(self.st["svc"][WEB]["hours"]["14"], 20 * MB)
+
+    def test_neighbouring_hours_count(self):
+        self.window("observing", web_mb=100, hour=13)
+        for _ in range(3):
+            self.assertEqual(self.window("watching", web_mb=300, hour=14), [])   # 300 < 5 × 100 de la hora de al lado
+
+    def test_counters_reset_with_the_table(self):
+        self.window("observing", web_mb=10)
+        self.total[exfil.counter_name(WEB)] = 0                         # la tabla se recreó
+        self.window("watching", web_mb=5)
+        self.assertGreaterEqual(self.st["svc"][WEB]["hours"]["14"], 0)
+
+
+class Response(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+
+    def finding(self, exposed):
+        return {"kind": "exfiltration", "sev": "high", "detail": "x", "fp_key": f"exfiltration|{exposed}",
+                "target": {"unit": "nginx.service", "cgroup": WEB, "exposed": exposed}}
+
+    def test_only_network_facing_services_are_limited(self):
+        self.assertEqual(response.classify(self.finding(False))["tier"], 0)
+        self.assertEqual(response.classify(self.finding(True))["tier"], 1)
+        with mock.patch.object(response, "record", lambda e: None), \
+                mock.patch.object(response, "_is_linux_root", lambda: False):
+            o = response.handle(self.finding(True), enforce=False, cfg={})
+        self.assertTrue(o.get("would_act"))
+
+    def test_limit_and_its_undo(self):
+        class R:
+            returncode = 0
+        with mock.patch.object(exfil, "_nft", lambda text: R()), \
+                mock.patch.object(exfil.subprocess, "run", lambda *a, **k: mock.Mock(
+                    stdout=f'socket cgroupv2 level 2 "{WEB}" limit rate over 1 mbytes/second drop comment '
+                           f'"arx-exfil-{exfil.counter_name(WEB)[3:]}" # handle 42\n')):
+            status, revert = exfil.limit(WEB)
+        self.assertEqual(revert["handle"], 42)
+        self.assertIn("1 mbytes/second", status)
+        self.assertEqual(response._revert_argv(revert),
+                         ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", "42"])
+        self.assertIsNone(response._revert_argv({"tool": "nft_exfil", "handle": "42; rm"}))
+        self.assertEqual(exfil.limit("evil\"; flush ruleset")[1], None)
+
+
+class Rules(unittest.TestCase):
+    def test_idempotent(self):
+        text = exfil.rules_text([WEB], "table inet arx {\n chain output {\n }\n}\n")
+        name = exfil.counter_name(WEB)
+        self.assertIn("add chain inet arx exfil", text)
+        self.assertIn("add rule inet arx output jump exfil", text)
+        self.assertIn(f"add counter inet arx {name}", text)
+        self.assertIn(f'socket cgroupv2 level 2 "{WEB}" counter name "{name}"', text)
+        present = f'chain exfil {{\njump exfil\ncounter {name} {{\ncounter name "{name}"\n'
+        self.assertEqual(exfil.rules_text([WEB], present), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
