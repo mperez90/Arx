@@ -3716,11 +3716,12 @@ def _isolate_container(pid: int, finding: dict) -> list[str]:
     return ips
 
 
-def _contain_ended_drift(exe: str, box: dict, target: dict, finding: dict) -> tuple[str, dict | None]:
+def _contain_ended_drift(exe: str, box: dict, target: dict, finding: dict,
+                         q: str | None = None) -> tuple[str, dict | None]:
     """Lo vio el hilo de exec y ya terminó (un dropper de un instante): no hay proceso que parar, pero su programa sigue
     en la capa escribible (evidencia, leída sin seguir enlaces) y un crítico congela igual su contenedor."""
     from arx.modules import containers
-    q, fd = None, containers.open_in_layer(target.get("upper"), exe)
+    fd = None if q else containers.open_in_layer(target.get("upper"), exe)
     if fd is not None:
         try:
             q = quarantine_file(exe, source=f"/dev/fd/{fd}", remove=False)
@@ -3762,6 +3763,10 @@ def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | N
     isolated = _isolate_container(pids[0], finding) if finding.get("sev") == "crit" and live else []
     net = tr("container network cut ({ips})", ips=", ".join(isolated)) if isolated else ""
     stopped = [p for p in pids if _signal(p, signal.SIGSTOP, exe=exe)]
+    if not stopped and not live and box.get("cgroup"):
+        # terminó entre el barrido y la respuesta (un dropper de 2 s; lab de contenedores en la CI, intermitente): su
+        # contenedor sigue siendo lo que se contiene, como cuando lo ve el hilo de exec (por su ruta, que lleva su id)
+        return _contain_ended_drift(exe, box, target, finding, q=q)
     if not stopped:
         return " · ".join(x for x in (tr("could not suspend (race or permissions)"), net, evidence) if x), None
     revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True}
