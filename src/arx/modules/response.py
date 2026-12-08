@@ -383,12 +383,16 @@ def _signal(pid, sig: int, **identity) -> bool:
 
 def record(entry: dict) -> None:
     """Al registro de incidentes, nunca un secreto: claves de API, licencia, token del bot (DoD-9)."""
-    import json
+    from arx.modules import logchain
 
     entry = {"at": _iso(_now()), **{k: _without_secrets(v) for k, v in entry.items()}}
-    fd = os.open(_incidents_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    try:  # W8: sellada y encadenada (logchain); si la cadena falla, el incidente se escribe igual y la siguiente lo ata
+        info = logchain.append(_incidents_path(), entry)
+    except Exception as e:
+        logchain.append_unsealed(_incidents_path(), entry, f"{type(e).__name__}: {e}")
+        return
+    if entry.get("sev") in ("high", "crit") or info.get("tamper"):
+        logchain.written.set()  # el latido no espera a su minuto: lo grave sale del host en segundos
 
 
 def _is_linux_root() -> bool:

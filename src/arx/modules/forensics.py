@@ -164,6 +164,22 @@ def print_indicators(since: str | None = None) -> int:
 
 
 # ── informe + sellado ──────────────────────────────────────────────────────────
+def _log_anchor() -> dict:
+    """W8: la cabeza del registro sellado y su comprobación, dentro del informe (y de su sello): quien edite el
+    registro después ya no coincide con lo que el informe ancló."""
+    from arx.modules import logchain
+    head = logchain.head()
+    if not head:
+        return {"sealed": False}
+    try:
+        rep = logchain.verify(response._incidents_path())
+    except OSError:
+        rep = {"ok": False, "problems": [{}], "tampers": []}
+    return {"sealed": True, "chain": head.get("id"), "seq": head.get("seq"), "head": head.get("head"),
+            "epoch": head.get("ep"), "intact": bool(rep.get("ok")), "problems": len(rep.get("problems") or []),
+            "tampering_noted": len(rep.get("tampers") or [])}
+
+
 def build_report(since: str | None = None) -> dict:
     timeline = _incidents(since)
     blocks = [{"detail": b.get("detail"), "expires": response._until(b)}
@@ -180,6 +196,7 @@ def build_report(since: str | None = None) -> dict:
         "pending_tier2": pending,
         "quarantined_evidence": quarantine,
         "summary": _summary(timeline, blocks, quarantine),
+        "incident_log": _log_anchor(),
     }
     report = fleet._scrub_deep(report)  # un informe se comparte: sin secretos conocidos
     timeline = report["timeline"]
@@ -241,6 +258,12 @@ def render(report: dict) -> None:
     if r["window"]["since"]:
         print(tr("Window: {since} → {until}",
                  since=r['window']['since'], until=r['window']['until']))
+    log = report.get("incident_log") or {}
+    if log.get("sealed"):
+        print(tr("Incident log: sealed chain {id} · line {seq} · {state}", id=str(log.get("chain"))[:12],
+                 seq=log.get("seq"), state=tr("intact") if log.get("intact") else
+                 tr("⚠ {p} problem(s), {t} tampering noted (arx log verify)", p=log.get("problems"),
+                    t=log.get("tampering_noted"))))
     print(tr("\n▸ Timeline"))
     for e in report["timeline"]:
         tier = f"T{e['tier']}" if e.get("tier") is not None else "  "
