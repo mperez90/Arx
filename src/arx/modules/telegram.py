@@ -260,16 +260,13 @@ def daily_text() -> str:
 
 def _ask_model(text: str, cfg: dict) -> str:
     from arx import engine
-    from arx.modules import guard
-
-    eng = engine.Engine(cfg)
-    if not eng.providers_in_order():
+    from arx.ai import chat
+    if not engine.Engine(cfg).providers_in_order():
         return tr("No model configured. ") + HELP
-    if guard._budget_left(cfg) <= 0:
-        return tr("The model query budget for today is used up.")
-    guard._spend_budget()
+    # 0.1.0: el chat conoce el estado del servidor (en <telemetry>, como datos) y mira con herramientas de solo
+    # lectura; tu texto va fuera del bloque. Lo pide el dueño: no hay tope diario, cuenta en el gasto (arx ai spend)
     try:
-        return eng.ask([{"role": "user", "content": redact.scrub(text)}], system=guard.SYSTEM_PROMPT)[0]
+        return chat.answer(text, cfg) or tr("No model provider responded.")
     except engine.ProviderError:
         return tr("No model provider responded.")
 

@@ -7129,7 +7129,11 @@ class TelegramTests(unittest.TestCase):
         self.cfg["providers"] = {"anthropic": "m"}
         self.cfg["fallback_order"] = ["anthropic"]
         from arx import engine
-        with mock.patch.object(engine.Engine, "ask", lambda s, m, system=None: ("todo en orden", "anthropic")):
+        # 0.1.0: el chat responde con salida estructurada (con el estado del servidor y herramientas de solo lectura)
+        with mock.patch.object(engine.Engine, "ask_json",
+                               lambda s, m, system, schema, name="r", max_tokens=None: (
+                                   {"next": "answer", "tool": "none", "args": {}, "answer": "todo en orden"},
+                                   "anthropic", "native")):
             self.assertEqual(self._say("autorizar abc 123456"), "todo en orden")  # sin "/", no actúa
 
     def test_unknown_commands_and_empty_text(self):

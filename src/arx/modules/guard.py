@@ -1333,14 +1333,13 @@ def _chat(cfg: dict) -> int:
             continue
         if line.lower() in ("exit", "quit", "salir"):
             break
-        history.append({"role": "user", "content": line})
+        from arx.ai import chat
         try:
-            ans, prov = eng.ask(history, system=SYSTEM_PROMPT)
+            ans = chat.answer(line, cfg, history=history[-8:])
         except engine.ProviderError as e:
             print(tr("arx> (no response from any provider: {e})", e=e))
-            history.pop()
             continue
-        history.append({"role": "assistant", "content": ans})
+        history += [{"role": "user", "content": redact.scrub(line)}, {"role": "assistant", "content": ans}]
         print(f"arx> {ans}")
     return 0
 
