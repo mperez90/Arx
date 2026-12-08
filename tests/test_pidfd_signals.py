@@ -343,7 +343,9 @@ class RealProcessTests(unittest.TestCase):
         self.assertIsNone(procsig.acquire(self.child.pid, uid=os.getuid() + 1))
 
     def test_the_identity_readers_agree_with_the_kernel(self):
-        self.assertEqual(procsig.exe_of(self.child.pid), os.path.realpath("/bin/sleep") if os.path.exists("/bin/sleep") else procsig.exe_of(self.child.pid))
+        # lo que dice el kernel (en EL mínimo, /usr/bin/sleep es un script de coreutils-single: el ejecutable es
+        # /usr/bin/coreutils, no realpath de /bin/sleep)
+        self.assertEqual(procsig.exe_of(self.child.pid), os.readlink(f"/proc/{self.child.pid}/exe"))
         self.assertEqual(procsig.uid_of(self.child.pid), os.getuid())
         self.assertIsInstance(procsig.birth_of(self.child.pid), int)
         self.assertIsNone(procsig.birth_of(2 ** 22 + 12345))

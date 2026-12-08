@@ -10,6 +10,7 @@ from unittest import mock  # noqa: E402
 
 from arx.modules import pkgdb, provenance  # noqa: E402
 import _settled  # noqa: E402
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
 
 
 class AptStateCacheTests(unittest.TestCase):
