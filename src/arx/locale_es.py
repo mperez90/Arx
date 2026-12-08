@@ -3953,4 +3953,148 @@ ES = {
         'coincide con lo que confirmaste como normal el {at} (hasta {until}): registrado, sin acción. Para deshacerlo:  arx ai learned --forget {bfp}',
     'To {what}, send your 6-digit code now (2 minutes).':
         'Para {what}, manda ahora tu código de 6 dígitos (2 minutos).',
+    '{s}/100':
+        '{s}/100',
+    ' · biggest gain: {t} (+{g})':
+        ' · lo que más sube: {t} (+{g})',
+    'nothing to measure on this host':
+        'nada que medir en este host',
+    'the full list:  arx proposals':
+        'la lista entera:  arx proposals',
+    'done: {key} = {v} now and after every reboot. Undo with:  arx proposals revert {pid}':
+        'hecho: {key} = {v} ahora y tras cada reinicio. Deshazlo con:  arx proposals revert {pid}',
+    'undone: {key} back to {v}':
+        'deshecho: {key} vuelve a {v}',
+    'inbound traffic denied by default':
+        'el tráfico de entrada se deniega por defecto',
+    'every service that starts listening is reachable from the internet until someone notices':
+        'cualquier servicio que se ponga a escuchar queda al alcance de internet hasta que alguien se da cuenta',
+    'ufw default deny incoming && ufw allow <your ports> && ufw enable  ·  or firewalld':
+        'ufw default deny incoming && ufw allow <tus puertos> && ufw enable  ·  o firewalld',
+    'security updates applied automatically':
+        'las actualizaciones de seguridad se aplican solas',
+    'most intrusions use a vulnerability that already had a patch':
+        'la mayoría de las intrusiones usan una vulnerabilidad que ya tenía parche',
+    'SELinux enforcing or AppArmor confining':
+        'SELinux en enforcing o AppArmor confinando',
+    'it limits what a compromised service can touch':
+        'limita lo que puede tocar un servicio comprometido',
+    'not applied: this kernel has no {key}':
+        'no se aplicó: este kernel no tiene {key}',
+    'SSH only with keys, no passwords':
+        'SSH solo con llaves, sin contraseñas',
+    'a weak or stolen password is enough to get in, and brute force never stops':
+        'basta una contraseña débil o robada para entrar, y la fuerza bruta no para nunca',
+    'root cannot log in over SSH with a password':
+        'root no puede entrar por SSH con contraseña',
+    'root is the account every attacker tries first':
+        'root es la primera cuenta que prueba cualquier atacante',
+    'no weak SSH algorithms':
+        'sin algoritmos débiles en SSH',
+    'SHA-1 key exchange, CBC ciphers and MD5/SHA-1 MACs can be attacked':
+        'el intercambio de claves con SHA-1, los cifrados CBC y los MAC MD5/SHA-1 se pueden atacar',
+    'remove them from KexAlgorithms, Ciphers and MACs (sshd -T shows what is in use)':
+        'quítalos de KexAlgorithms, Ciphers y MACs (sshd -T enseña lo que está en uso)',
+    'only signed kernel modules load':
+        'solo cargan módulos del kernel firmados',
+    'a rootkit usually arrives as a kernel module':
+        'un rootkit suele llegar como módulo del kernel',
+    'boot with module.sig_enforce=1 (or lockdown=integrity)':
+        'arranca con module.sig_enforce=1 (o lockdown=integrity)',
+    'Arx contains on its own (--enforce)':
+        'Arx contiene por su cuenta (--enforce)',
+    'observing only, an attack is recorded but not stopped':
+        'solo observando, un ataque se registra pero no se para',
+    "Arx's baseline is sealed":
+        'la línea base de Arx está sellada',
+    'without it, Arx cannot tell new from normal':
+        'sin ella, Arx no distingue lo nuevo de lo normal',
+    'someone outside notices if Arx is stopped':
+        'alguien de fuera nota si paran Arx',
+    'an attacker with root stops Arx first':
+        'un atacante con root para Arx lo primero',
+    'the gate stops services running files from writable places':
+        'el gate impide que los servicios ejecuten ficheros desde sitios escribibles',
+    'it stops a payload before it runs, not after':
+        'para la carga antes de que corra, no después',
+    "Arx's alerts reach a person or a SIEM":
+        'los avisos de Arx llegan a una persona o a un SIEM',
+    'an alert nobody reads protects nothing':
+        'un aviso que nadie lee no protege nada',
+    'auditd records who changes what':
+        'auditd registra quién cambia qué',
+    'without it, Arx cannot say which process wrote a file':
+        'sin él, Arx no puede decir qué proceso escribió un fichero',
+    'exposed services cannot run files from /tmp':
+        'los servicios expuestos no pueden ejecutar ficheros de /tmp',
+    'a web exploit usually drops its payload in /tmp and runs it':
+        'un exploit web suele dejar su carga en /tmp y ejecutarla',
+    'not applied: the kernel did not take {key} = {v}. It was left as it was':
+        'no se aplicó: el kernel no aceptó {key} = {v}. Se dejó como estaba',
+    'SSH':
+        'SSH',
+    'nothing runs from {p}':
+        'nada se ejecuta desde {p}',
+    'downloaded malware runs from there':
+        'el malware descargado se ejecuta desde ahí',
+    'mount {p} with noexec (fstab or a systemd override)  ·  or the gate in prevent mode:  arx gate prevent':
+        'monta {p} con noexec (fstab o un override de systemd)  ·  o el gate en prevención:  arx gate prevent',
+    '{why} (now {cur}, proposed {want})':
+        '{why} (ahora {cur}, se propone {want})',
+    'not applied: could not write {f}. It was left as it was':
+        'no se aplicó: no se pudo escribir {f}. Se dejó como estaba',
+    '\n▸ Hardening: {s}/100 ({n} checks). What raises it most:':
+        '\n▸ Endurecimiento: {s}/100 ({n} comprobaciones). Lo que más lo sube:',
+    '  +{g:<3} {title}\n        {fix}':
+        '  +{g:<3} {title}\n        {fix}',
+    'only a parent process can be traced (ptrace)':
+        'solo un proceso padre puede trazar a otro (ptrace)',
+    'stops a compromised process from reading the memory (keys, passwords) of others':
+        'impide que un proceso comprometido lea la memoria (llaves, contraseñas) de otros',
+    'kernel addresses hidden from normal users':
+        'las direcciones del kernel, ocultas a los usuarios normales',
+    'kernel exploits need those addresses':
+        'los exploits del kernel necesitan esas direcciones',
+    'the kernel log only for root':
+        'el registro del kernel, solo para root',
+    'it leaks addresses and hardware details useful to an exploit':
+        'filtra direcciones y detalles del hardware útiles para un exploit',
+    'no eBPF for normal users':
+        'sin eBPF para usuarios normales',
+    'unprivileged eBPF has been a frequent way to root':
+        'el eBPF sin privilegios ha sido un camino frecuente a root',
+    'no core dumps of setuid programs':
+        'sin volcados de memoria de programas setuid',
+    'a dump of a privileged program can contain secrets':
+        'el volcado de un programa privilegiado puede contener secretos',
+    "no following other users' links in shared directories":
+        'no se siguen enlaces de otros usuarios en directorios compartidos',
+    'classic /tmp link attacks':
+        'los clásicos ataques de enlaces en /tmp',
+    'no hard links to files you do not own':
+        'sin enlaces duros a ficheros que no son tuyos',
+    'classic privilege escalation through hard links':
+        'la clásica escalada de privilegios con enlaces duros',
+    'protected FIFOs in shared directories':
+        'FIFOs protegidos en directorios compartidos',
+    'spoofing in /tmp':
+        'suplantaciones en /tmp',
+    'protected files in shared directories':
+        'ficheros protegidos en directorios compartidos',
+    'SYN cookies on':
+        'SYN cookies activadas',
+    'keeps a SYN flood from filling the queue':
+        'evita que una inundación de SYN llene la cola',
+    'ICMP redirects ignored':
+        'se ignoran las redirecciones ICMP',
+    'an attacker on the network could reroute traffic':
+        'un atacante en la red podría desviar el tráfico',
+    'source-routed packets refused':
+        'se rechazan los paquetes con ruta de origen',
+    'lets a sender choose the path of its packets':
+        'deja que quien envía elija el camino de sus paquetes',
+    'In protect mode, today Arx would have contained {c} and the gate denied {g}:':
+        'En modo protección, hoy Arx habría contenido {c} y el gate habría denegado {g}:',
+    '\nTo act instead of only watching:  arx service install --enforce  ·  arx gate prevent':
+        '\nPara actuar en vez de solo mirar:  arx service install --enforce  ·  arx gate prevent',
 }

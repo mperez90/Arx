@@ -4115,6 +4115,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
                         "or accept: arx accept {fp}", pid=pid, fp=fp)
         elif tier == 1 and not enforce:
+            outcome["would_act"] = True   # W6: el informe «esto habría bloqueado hoy» lo cuenta por este campo
             status = tr("automatic proposal: enable --enforce to apply")
         elif tier == 1 and (budget := OWN_BUDGET.get(finding.get("kind"))) and \
                 len(recent_actions(now, budget)) >= MAX_THROTTLES_PER_HOUR:

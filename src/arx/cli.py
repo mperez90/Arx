@@ -228,6 +228,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     props = proposals.all_proposals()
     if props:
         print(tr("  proposals      {n}   ·  review them: arx proposals", n=len(props)))
+    from arx.modules import guard as _guard, hardening
+    if _guard.mode_seen() is False and (would := hardening.would_have_blocked_text()):
+        print("\n" + would)
     print(tr("  findings       {n} known  ·  accept legitimate changes: arx accept",
              n=len(response.load_findings())))
     pend = response.list_pending()

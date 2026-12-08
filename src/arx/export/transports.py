@@ -146,8 +146,16 @@ class JsonFile:
 
 
 # ── syslog ───────────────────────────────────────────────────────────────────
-def tls_context(ca: str | None = None, cert: str | None = None, key: str | None = None) -> ssl.SSLContext:
-    ctx = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
+def tls_context(ca: str | None = None, cert: str | None = None, key: str | None = None,
+                pin: str | None = None) -> ssl.SSLContext:
+    """Con `pin` y sin `ca`, la confianza es ESE certificado (vale uno autofirmado): sin CA ni nombre, y el pin se
+    comprueba antes de enviar un byte, como el testigo. Con `ca`, la cadena y el nombre; con los dos, las dos cosas."""
+    if pin and not ca:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE   # la confianza es el pin, que _check_pin exige antes de enviar nada
+    else:
+        ctx = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if cert:
         ctx.load_cert_chain(cert, key)
@@ -192,7 +200,8 @@ class Syslog:
             s = socket.create_connection((self.host, self.port), timeout=TIMEOUT_S)
             if self.transport == "tls":
                 try:
-                    s = tls_context(self.ca, self.cert, self.key).wrap_socket(s, server_hostname=self.server_name)
+                    s = tls_context(self.ca, self.cert, self.key, self.pin).wrap_socket(
+                        s, server_hostname=self.server_name)
                     _check_pin(s, self.pin)
                 except ssl.SSLCertVerificationError as e:
                     s.close()
@@ -275,7 +284,7 @@ def post(url: str, body: bytes, headers: dict | None = None, ca: str | None = No
     try:
         if u.scheme == "https":
             conn = http.client.HTTPSConnection(via[0] if via else u.hostname, via[1] if via else port,
-                                               context=tls_context(ca), timeout=timeout)
+                                               context=tls_context(ca, pin=pin), timeout=timeout)
         else:
             conn = http.client.HTTPConnection(via[0] if via else u.hostname, via[1] if via else port,
                                               timeout=timeout)

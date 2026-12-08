@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 IDS = ["version", "service", "exec_watch", "file_watch", "auditd", "maintenance", "baseline", "self", "model",
-       "alerts", "witness", "export", "telemetry", "mac", "host"]
+       "alerts", "witness", "export", "hardening", "telemetry", "mac", "host"]
 
 
 def _isolate():
@@ -41,7 +41,7 @@ class Host(unittest.TestCase):
     def setUp(self):
         self.d = _isolate()
         from arx import config, i18n
-        from arx.modules import baseline, canaries, doctor, guard, mac, response, selinux, sensors, service
+        from arx.modules import baseline, canaries, doctor, guard, hardening, mac, response, selinux, sensors, service
         self.doc, self.config, self.guard, self.service = doctor, config, guard, service
         self.selinux_mode, self.aa = ["disabled"], [None]  # ni el SELinux ni el AppArmor del host que corre las pruebas
         i18n.set_lang("en")  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
@@ -87,6 +87,7 @@ class Host(unittest.TestCase):
         self.root = [True]
         self.which = {"auditctl": "/usr/sbin/auditctl"}
         self.findings: list = []
+        self.hardening = {"score": 91, "max": 100, "todo": [], "checked": 24}
         config.save_config({"providers": {"openai": "gpt-test"}, "fallback_order": ["openai"],
                             "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"},
                             "witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32,
@@ -110,7 +111,8 @@ class Host(unittest.TestCase):
                 (canaries, "_load", lambda: {"canaries": []}), (sensors, "_audit_log_path", lambda: self.log),
                 (selinux, "mode", lambda: self.selinux_mode[0]), (mac, "apparmor_profiles", lambda path=None: self.aa[0]),
                 (mac, "selinux_config", lambda path=None: (None, "targeted")),
-                (mac, "permissive_domains", lambda ptype="targeted": set())]:
+                (mac, "permissive_domains", lambda ptype="targeted": set()),
+                (hardening, "score", lambda items=None: dict(self.hardening))]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -694,6 +696,27 @@ class ImmutableAuditTests(Host):
             c = self.check("auditd")
         self.assertEqual(c["status"], "fail")
         self.assertIn("arx service install", c["fix"])
+
+
+class HardeningTests(Host):
+    def test_a_low_score_warns_with_the_biggest_gain(self):
+        self.hardening = {"score": 48, "max": 100, "checked": 24, "todo": [
+            {"id": "ssh-password", "title": "SSH only with keys, no passwords", "gain": 9,
+             "fix": "arx proposals apply ssh-no-password"}]}
+        c = self.checks()["hardening"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("48/100", c["detail"])
+        self.assertIn("SSH only with keys", c["detail"])
+        self.assertIn("arx proposals apply ssh-no-password", c["fix"])
+        self.assertIn("arx proposals", c["fix"])
+
+    def test_a_good_score_is_ok_and_still_says_what_is_left(self):
+        self.hardening = {"score": 85, "max": 100, "checked": 24, "todo": [
+            {"id": "arx-gate", "title": "the gate stops services running files from writable places", "gain": 3,
+             "fix": "arx gate on  →  arx gate prevent"}]}
+        c = self.checks()["hardening"]
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("+3", c["detail"])
 
 
 class MacTests(Host):
