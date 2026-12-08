@@ -347,6 +347,8 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
         grew, known_suid = _suid_scope_grew(base, known_suid)
         findings += grew
     if include_suid and "suid_set" in sealed:
+        findings += _quietly(lambda: _new_privileged(base.get("sets") or {}), [])  # W6: SGID y capacidades
+    if include_suid and "suid_set" in sealed:
         now_suid = baseline.suid_fingerprint()
         if now_suid and now_suid != sealed["suid_set"]:
             if known_suid is not None:
@@ -385,6 +387,47 @@ def _suid_scope_grew(base: dict, known: dict) -> tuple[list[dict], dict]:
              "why": tr("they were there before Arx looked at that filesystem: review them; any SUID that appears "
                        "there from now on is reported as new"),
              "fp_key": f"suid_scope|{','.join(added)}"}], known
+
+
+def _new_privileged(sets: dict) -> list[dict]:
+    """W6: SGID y capacidades de fichero nuevos desde el sellado. Una base anterior (sin esos conjuntos) adopta lo de
+    ahora una vez, con un aviso: son del sistema que ya había."""
+    out, adopted = [], []
+    recon.suid_scan()  # el mismo recorrido que el SUID (en caché si ya se hizo en este barrido)
+    sgid, caps = recon.last_sgid(), recon.file_caps()
+    now = {"sgid_binaries": sgid, "file_caps": None if caps is None else [f"{p}|{c}" for p, c in caps.items()]}
+    for key, items in now.items():
+        if items is None:
+            continue
+        known = sets.get(key)
+        if known is None:
+            baseline.adopt_items(key, items)
+            adopted.append(f"{key}: {len(items)}")
+            continue
+        for it in items:
+            if it in known:
+                continue
+            if key == "sgid_binaries":
+                out.append({"sev": "high", "kind": "sgid_new", "detail": tr("new SGID binary: {p}", p=it),
+                            "why": tr("whoever runs it gets its group's permissions (shadow, docker, disk…)"),
+                            "target": {"path": it}, "set": key, "item": it, "fp_key": f"sgid_new|{it}"})
+            else:
+                path, _, names = it.partition("|")
+                bad = sorted(set(names.split(",")) & recon.DANGEROUS_CAPS)
+                out.append({"sev": "crit" if bad else "high", "kind": "file_caps_new",
+                            "detail": tr("new file capabilities on {p}: {caps}", p=path, caps=names),
+                            "why": (tr("{caps} on a program gives root powers to whoever runs it, with no SUID bit "
+                                       "to notice", caps=", ".join(bad)) if bad else
+                                    tr("capabilities give part of root's powers to whoever runs it")),
+                            "target": {"path": path, "caps": names}, "set": key, "item": it,
+                            "fp_key": f"file_caps_new|{it}"})
+    if adopted:
+        out.append({"sev": "info", "kind": "privileged_files",
+                    "detail": tr("SGID binaries and file capabilities adopted into the baseline on upgrade ({what})",
+                                 what="; ".join(adopted)),
+                    "why": tr("the baseline predates this check: what is there now is taken as normal once"),
+                    "target": {}, "fp_key": "privileged|adopted"})
+    return out
 
 
 def _new_suid(known) -> list[dict]:

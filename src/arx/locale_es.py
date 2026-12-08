@@ -2943,4 +2943,28 @@ ES = {
         '  salidas cortadas: {mode}',
     'alerted within {s} s':
         'avisadas en {s} s como mucho',
+    'capabilities removed from {path}: it no longer gives privileges. If they were legitimate, put them back with setcap':
+        'capacidades quitadas de {path}: ya no da privilegios. Si eran legítimas, vuelve a ponerlas con setcap',
+    'remove its SGID bit (chmod g-s); the file stays as evidence':
+        'quitar su bit SGID (chmod g-s); el fichero queda como evidencia',
+    'it may come from a package → needs your word':
+        'puede venir de un paquete → necesita tu palabra',
+    'remove its capabilities (setcap -r); the file stays as evidence':
+        'quitar sus capacidades (setcap -r); el fichero queda como evidencia',
+    'it may come from a package (ping, mtr) → needs your word':
+        'puede venir de un paquete (ping, mtr) → necesita tu palabra',
+    'SGID binaries and file capabilities adopted into the baseline on upgrade ({what})':
+        'binarios SGID y capacidades de fichero adoptados en la línea base al actualizar ({what})',
+    'the baseline predates this check: what is there now is taken as normal once':
+        'la línea base es anterior a esta comprobación: lo que hay ahora se toma como normal una vez',
+    'new SGID binary: {p}':
+        'binario SGID nuevo: {p}',
+    "whoever runs it gets its group's permissions (shadow, docker, disk…)":
+        'quien lo ejecuta obtiene los permisos de su grupo (shadow, docker, disk…)',
+    'new file capabilities on {p}: {caps}':
+        'capacidades de fichero nuevas en {p}: {caps}',
+    '{caps} on a program gives root powers to whoever runs it, with no SUID bit to notice':
+        '{caps} en un programa da poderes de root a quien lo ejecute, sin un bit SUID que lo delate',
+    "capabilities give part of root's powers to whoever runs it":
+        'las capacidades dan parte de los poderes de root a quien lo ejecute',
 }

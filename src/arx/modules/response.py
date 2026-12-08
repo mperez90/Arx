@@ -90,6 +90,10 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "suid_new": (2, tr("remove its SUID bit (chmod u-s); the file stays as evidence"), True,
                  tr("a new SUID gives root to whoever runs it, but it may come from a package → "
                     "needs your word")),
+    "sgid_new": (2, tr("remove its SGID bit (chmod g-s); the file stays as evidence"), True,
+                 tr("it may come from a package → needs your word")),
+    "file_caps_new": (2, tr("remove its capabilities (setcap -r); the file stays as evidence"), True,
+                      tr("it may come from a package (ping, mtr) → needs your word")),
     "uid0_account": (2, tr("lock that account (password and SSH key); root is not affected"), True,
                      tr("it may be legitimate → needs your word; if it is, accept it with arx "
                         "accept")),
@@ -1174,6 +1178,25 @@ def _drop_suid(path: str) -> str:
               "chmod u+s", path=printable(path))
 
 
+def _drop_caps(path: str) -> str:
+    """W6: quita las capacidades de un fichero sin borrarlo (sigue ahí como evidencia)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        return tr("could not open {path} ({strerror})", path=printable(path), strerror=e.strerror)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return tr("{path} is no longer a regular file: not touched", path=printable(path))
+        os.removexattr(fd, "security.capability")
+    except (OSError, AttributeError) as e:
+        return tr("could not change {path} ({strerror})", path=printable(path),
+                  strerror=getattr(e, "strerror", None) or type(e).__name__)
+    finally:
+        os.close(fd)
+    return tr("capabilities removed from {path}: it no longer gives privileges. If they were legitimate, put them "
+              "back with setcap", path=printable(path))
+
+
 def vault_copy(path: str) -> bytes | None:
     """La copia buena de un fichero vigilado, si la hay (para el diff de una alerta)."""
     manifest = config.read_json(_vault_manifest_path(), {})
@@ -1917,6 +1940,10 @@ def _execute_tier2(finding: dict) -> str:
         return _kill_and_quarantine(finding)
     if kind == "suid_new" and target.get("path"):
         return _drop_suid(str(target["path"]))
+    if kind == "sgid_new" and target.get("path"):
+        return _drop_suid(str(target["path"]))  # quita SUID y SGID: lo mismo
+    if kind == "file_caps_new" and target.get("path"):
+        return _drop_caps(str(target["path"]))
     if kind == "uid0_account" and target.get("user"):
         locked, msg = _lock_account(str(target["user"]), finding, allow_uid0=True)
         # comparte uid con root: cerrar por uid mataría todo lo de root
@@ -3684,7 +3711,7 @@ def state_scope(f: dict) -> str | None:
         return "uid0"
     if kind == "listen_ports":  # piloto E (d13, observe): el mismo puerto reabierto un día después no volvía a avisar
         return "ports"
-    if kind == "suid_new" or kind == "integrity" and f.get("item") == "suid_set":
+    if kind in ("suid_new", "sgid_new", "file_caps_new") or kind == "integrity" and f.get("item") == "suid_set":
         return "suid"
     return "files" if kind == "integrity" else None
 

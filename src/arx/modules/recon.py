@@ -635,6 +635,7 @@ _SUID_SKIP = ("/proc", "/sys", "/run", "/snap", "/var/snap", "/var/lib/docker", 
 SUID_BUDGET_S = 25
 SUID_CACHE_S = 60
 _suid_cache: list = []
+_sgid_last: list = [None]   # W6: los SGID del último recorrido (el mismo find que el SUID); None si no se supo
 
 
 def suid_scope(text: str | None = None) -> list[str]:
@@ -668,11 +669,31 @@ def suid_scan() -> tuple[list[str], list[str]] | None:
     if _suid_cache and now - _suid_cache[0] < SUID_CACHE_S:
         return _suid_cache[1]
     deadline, scope, found = now + SUID_BUDGET_S, [], []
+    sgid: list | None = []
     for mount in suid_scope():
         left = deadline - time.monotonic()
         if left < 1:
             break  # lo que no cupo queda fuera del alcance esta vez: no se adopta ni se acusa
+        # W6: SUID y SGID en la misma pasada por disco (GNU find, con el modo); sin -printf, solo SUID como siempre
+        out = _run(["find", mount, "-xdev", "-type", "f", "(", "-perm", "-4000", "-o", "-perm", "-2000", ")",
+                    "-printf", "%m\t%p\\0"], timeout=max(1, int(left)))
+        if out is not None:
+            for line in filter(None, out.split("\0")):  # NUL: un nombre con salto de línea no parte la lista
+                mode, _, path = line.partition("\t")
+                try:
+                    bits = int(mode, 8)
+                except ValueError:
+                    sgid = None
+                    break
+                if bits & 0o4000:
+                    found.append(path)
+                if bits & 0o2000 and sgid is not None:
+                    sgid.append(path)
+            else:
+                scope.append(mount)
+                continue
         out = _run(["find", mount, "-xdev", "-perm", "-4000", "-type", "f"], timeout=max(1, int(left)))
+        sgid = None
         if out is None:
             if mount == "/":
                 return None
@@ -680,8 +701,68 @@ def suid_scan() -> tuple[list[str], list[str]] | None:
         scope.append(mount)
         found += out.splitlines() if out else []
     result = (scope, sorted(set(found)))
+    _sgid_last[0] = sorted(set(sgid)) if sgid is not None else None
     _suid_cache[:] = [time.monotonic(), result]
     return result
+
+
+def last_sgid() -> list[str] | None:
+    """Los SGID del último recorrido de suid_scan (None si no se pudieron distinguir)."""
+    return _sgid_last[0]
+
+
+# W6: capacidades de fichero (`setcap cap_setuid+ep /usr/bin/python3` es una puerta trasera de root que no deja bit
+# SUID). Se leen del xattr en los directorios de ejecutables: un recorrido de todo el disco en Python costaría demasiado.
+CAP_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/libexec")
+CAP_NAMES = ("cap_chown", "cap_dac_override", "cap_dac_read_search", "cap_fowner", "cap_fsetid", "cap_kill",
+             "cap_setgid", "cap_setuid", "cap_setpcap", "cap_linux_immutable", "cap_net_bind_service",
+             "cap_net_broadcast", "cap_net_admin", "cap_net_raw", "cap_ipc_lock", "cap_ipc_owner", "cap_sys_module",
+             "cap_sys_rawio", "cap_sys_chroot", "cap_sys_ptrace", "cap_sys_pacct", "cap_sys_admin", "cap_sys_boot",
+             "cap_sys_nice", "cap_sys_resource", "cap_sys_time", "cap_sys_tty_config", "cap_mknod", "cap_lease",
+             "cap_audit_write", "cap_audit_control", "cap_setfcap", "cap_mac_override", "cap_mac_admin", "cap_syslog",
+             "cap_wake_alarm", "cap_block_suspend", "cap_audit_read", "cap_perfmon", "cap_bpf", "cap_checkpoint_restore")
+DANGEROUS_CAPS = {"cap_chown", "cap_dac_override", "cap_dac_read_search", "cap_fowner", "cap_setgid", "cap_setuid",
+                  "cap_setpcap", "cap_sys_module", "cap_sys_rawio", "cap_sys_ptrace", "cap_sys_admin", "cap_setfcap",
+                  "cap_bpf"}
+
+
+def decode_caps(raw: bytes) -> list[str]:
+    """Las capacidades permitidas de un xattr security.capability (vfs_cap_data v1, v2 o v3)."""
+    import struct
+    if len(raw) < 12:
+        return []
+    magic, p0 = struct.unpack_from("<II", raw, 0)
+    p1 = struct.unpack_from("<I", raw, 12)[0] if (magic & 0xFF000000) >= 0x02000000 and len(raw) >= 16 else 0
+    bits = p0 | p1 << 32
+    return [CAP_NAMES[i] if i < len(CAP_NAMES) else f"cap_{i}" for i in range(64) if bits >> i & 1]
+
+
+def file_caps(dirs=CAP_DIRS) -> dict[str, str] | None:
+    """{ruta: «cap_a,cap_b»} de los ejecutables con capacidades; None si este sistema no deja leer xattrs."""
+    if not hasattr(os, "getxattr"):
+        return None
+    out: dict[str, str] = {}
+    seen: set = set()
+    for d in dirs:
+        try:
+            real = os.path.realpath(d)
+            if real in seen:
+                continue  # /bin → /usr/bin
+            seen.add(real)
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                raw = os.getxattr(e.path, "security.capability", follow_symlinks=False)
+            except OSError:
+                continue
+            caps = decode_caps(raw)
+            if caps:
+                out[e.path] = ",".join(caps)
+    return out
 
 
 def collect_users() -> dict:

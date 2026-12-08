@@ -690,7 +690,8 @@ def accept(key: str, item: str) -> bool:
             save(b)
             response.backup_critical({item: integrity_paths().get(item, [])})
             return True
-        if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless") and b:
+        if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
+                   "file_caps") and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False
@@ -966,6 +967,11 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
         if suid is not None:
             baseline["sets"]["suid_binaries"] = {p: 1 for p in suid}
             baseline["meta"]["suid_scope"] = list(users.get("suid_scope") or ["/"])
+        # W6: SGID (del mismo recorrido) y capacidades de fichero, sellados igual
+        if (sgid := recon.last_sgid()) is not None:
+            baseline["sets"]["sgid_binaries"] = {p: 1 for p in sgid}
+        if (caps := recon.file_caps()) is not None:
+            baseline["sets"]["file_caps"] = {f"{p}|{c}": 1 for p, c in caps.items()}
         save(baseline)
         # Respaldo de los ficheros críticos al sellar: sin copia buena no hay restauración.
         from arx.modules import integrity, response
