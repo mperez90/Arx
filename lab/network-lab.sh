@@ -49,6 +49,7 @@ trap cleanup EXIT
 step "1. Arx de este árbol ($VM, $V) y el atacante ($ATT, $A)"
 vm "rm -rf /tmp/arxsrc; mkdir -p /tmp/arxsrc"
 git archive HEAD src packaging | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
+vm "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq auditd >/dev/null 2>&1"
 check "paquete construido e instalado" vm "cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && \
     DEBIAN_FRONTEND=noninteractive dpkg -i dist/arx_all.deb >/dev/null 2>&1 && systemctl is-active -q arx"
 check "guardián en --enforce" vm "systemctl cat arx | grep -q 'guard --enforce'"
