@@ -34,7 +34,7 @@ DPKG = "/usr/bin/dpkg"
 RPM = "/usr/bin/rpm"
 # W9: rpm (o dnf con librpm) escribe cada scriptlet en /var/tmp/rpm-tmp.XXXXXX y lo ejecuta con /bin/sh
 _RPM_SCRIPT = re.compile(r"^/var/tmp/rpm-tmp\.[A-Za-z0-9]{6,}$")
-_RPM_PARENT_COMMS = ("dnf", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd", "rpm")
+_RPM_PARENT_COMMS = ("dnf", "dnf5", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd", "rpm")
 TTL_S = 3600          # cuánto se recuerda un proceso; una transacción larga, o un evento que espera, caben de sobra
 MAX_ENTRIES = 2048
 SLACK_S = 2.0         # solo hacia atrás desde el exec: el instante de Arx y el del kernel no son el mismo reloj
@@ -152,7 +152,8 @@ def observe_exec(pid: int, now: float | None = None) -> None:
             script = next((a for a in argv[1:3] if _RPM_SCRIPT.match(a)), None)
             if script and (_exe(ppid) == RPM or _comm(ppid) in _RPM_PARENT_COMMS):
                 _store({"pid": pid, "start": start, "ppid": ppid, "at": now, "exit": None, "kind": "script",
-                        "parent": None, "pkg": "", "script": script, "exe": _exe(pid), "argv": argv[:3]}, now)
+                        "parent": None, "pkg": "", "script": script, "exe": _exe(pid), "argv": argv[:3],
+                        "manager": ppid}, now)  # rpm no dice de qué paquete es: sí qué proceso hizo la transacción
             return
         argv = _argv(pid)
         script = next((a for a in argv[:3] if _SCRIPT.match(a)), None)
@@ -217,7 +218,7 @@ def ancestry(pid: int, ppid: int, at: float) -> dict | None:
             node, depth = _covering(ppid, at), 0
             while node and depth < MAX_DEPTH:
                 if node["kind"] == "script":
-                    return {"package": node["pkg"], "script": node["script"]}
+                    return {"package": node["pkg"], "script": node["script"], "manager": node.get("manager")}
                 node, depth = _ring.get(node["parent"]), depth + 1
     except Exception:  # noqa: BLE001
         return None

@@ -494,6 +494,12 @@ def _audit_poll(now: float | None = None) -> None:
     if state is None:
         return
     keyed: dict[str, str] = {}
+    if any(text.startswith("type=SOFTWARE_UPDATE") for text in lines):
+        from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
+        try:
+            pkgtx.note_rpm_ops(lines)  # W9: las transacciones de rpm (dnf4, dnf5, rpm), por su plugin de auditoría
+        except Exception:  # noqa: BLE001 - una línea rara no para la lectura del resto
+            pass
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
@@ -911,7 +917,8 @@ def read_auditd_events() -> list[dict]:
         if _nothing_there(ev):
             continue
         state, verdict = pkgtx.judge(ev, checker)
-        if state == "pending" and now - verdict["at"] < pkgtx.DEFER_MAX_S and pkgtx.defer(ev, verdict["at"]):
+        if state == "pending" and now - verdict["at"] < verdict.get("max", pkgtx.DEFER_MAX_S) \
+                and pkgtx.defer(ev, verdict["at"]):
             continue  # el paquete dueño sigue en transacción: se decide cuando cierre, o en 5 min (high)
         if state == "explained":
             update = updates.setdefault(verdict["key"], {**verdict, "files": [], "writers": [], "n": 0})

@@ -312,7 +312,135 @@ class DnfWindows(unittest.TestCase):
             procring.observe_exec(200, now=1000.0)
             procring.observe_exec(300, now=1000.1)
         got = procring.ancestry(300, 200, 1000.2)
-        self.assertEqual(got, {"package": "", "script": "/var/tmp/rpm-tmp.Ab12Cd"})
+        # rpm no dice de qué paquete es el scriptlet; sí qué proceso hizo la transacción (lo liga a su ventana)
+        self.assertEqual(got, {"package": "", "script": "/var/tmp/rpm-tmp.Ab12Cd", "manager": 100})
+
+
+ROCKY_OPS = [  # tal como los dejó rpm-plugin-audit en Rocky 9 (dos paquetes de una transacción: la misma hora, al cerrar)
+    'type=SOFTWARE_UPDATE msg=audit(1796707079.345:384): pid=5036 uid=0 auid=4294967295 ses=4294967295 '
+    'subj=system_u:system_r:rpm_t:s0 msg=\'op=install sw="fuse3-libs-3.10.2-9.el9.aarch64" sw_type=rpm key_enforce=0 '
+    'gpg_res=1 root_dir="/" comm="dnf" exe="/usr/bin/python3.9" hostname=? addr=? terminal=? res=success\''
+    'UID="root" AUID="unset"',
+    'type=SOFTWARE_UPDATE msg=audit(1796707079.345:385): pid=5036 uid=0 auid=1000 ses=3 '
+    'subj=system_u:system_r:rpm_t:s0 msg=\'op=update sw="openssh-server-9.9p1-16.el9_9.rocky.0.1.aarch64" sw_type=rpm '
+    'key_enforce=0 gpg_res=1 root_dir="/" comm="dnf" exe="/usr/bin/python3.9" hostname=? addr=? terminal=? '
+    'res=success\'UID="root" AUID="mpz"',
+    'type=SOFTWARE_UPDATE msg=audit(1796707080.000:390): pid=6000 uid=0 auid=0 ses=1 '
+    'msg=\'op=install sw="imagepkg-1-1.noarch" sw_type=rpm key_enforce=0 gpg_res=0 root_dir="/mnt/image" comm="dnf" '
+    'res=success\'',                                    # otra raíz: no es este host
+    'type=SOFTWARE_UPDATE msg=audit(1796707081.000:391): pid=6001 uid=0 auid=0 ses=1 '
+    'msg=\'op=install sw="broken-1-1.noarch" sw_type=rpm key_enforce=0 gpg_res=1 root_dir="/" comm="rpm" '
+    'res=failed\'',                                     # falló: no instaló nada
+]
+
+
+class RpmAuditOps(unittest.TestCase):
+    """W9: dnf5 (Fedora 41+) no escribe dnf.rpm.log. Las transacciones salen del plugin de auditoría de rpm."""
+
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+        from arx.modules import pkgdb, pkgtx
+        self.t = pkgtx
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
+        pkgtx.clear_cache()
+        self.addCleanup(pkgtx.clear_cache)
+        for obj, name, value in ((pkgdb, "backend", lambda: "rpm"), (pkgtx, "DNF_LOGS", ())):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_operations_of_this_host_that_worked(self):
+        self.assertTrue(self.t.note_rpm_ops(ROCKY_OPS))
+        ops = [(o["name"], o["ver"], o["op"], o["pid"], o["gpg"], o["auid"]) for o in self.t._load_ops()]
+        self.assertEqual(ops, [("fuse3-libs", "3.10.2-9.el9", "install", 5036, "1", "4294967295"),
+                               ("openssh-server", "9.9p1-16.el9_9.rocky.0.1", "update", 5036, "1", "1000")])
+        self.assertFalse(self.t.note_rpm_ops(ROCKY_OPS))  # la misma línea dos veces es una
+        self.t.clear_cache()
+        self.assertEqual(len(self.t._load_ops()), 2)      # sobreviven al reinicio de Arx
+
+    def test_linked_by_pid_the_window_is_half_an_hour_without_it_five_minutes(self):
+        self.t.note_rpm_ops(ROCKY_OPS)
+        end = 1796707079.345
+        self.assertIsNotNone(self.t.transaction("openssh-server", end - 1500, pids={5036}))
+        self.assertIsNone(self.t.transaction("openssh-server", end - 1500, pids={4242}))
+        self.assertIsNone(self.t.transaction("openssh-server", end - 1500))
+        self.assertIsNotNone(self.t.transaction("openssh-server", end - 200))
+        self.assertIsNone(self.t.transaction("openssh-server", end + 5))
+
+    def test_the_audit_reader_hands_them_over(self):
+        from unittest import mock
+        from arx.modules import sensors
+        got = []
+        with mock.patch.object(self.t, "note_rpm_ops", lambda lines: got.extend(lines) or True):
+            log = os.path.join(os.environ["ARX_STATE_DIR"], "audit.log")
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            open(log, "w").close()
+            with mock.patch.object(sensors, "_audit_log_path", lambda: log), \
+                    mock.patch.object(sensors.time, "time", lambda: 1796707999.0):
+                sensors._audit_poll(now=1796707999.0)  # la primera lectura fija el punto de partida
+                with open(log, "a") as f:
+                    f.write("\n".join(ROCKY_OPS[:2]) + "\n")
+                sensors._audit_poll(now=1796707999.0)
+        self.assertEqual(len([g for g in got if g.startswith("type=SOFTWARE_UPDATE")]), 2)
+
+
+class ManagerStillRunning(unittest.TestCase):
+    """Lo que escribe un gestor aún vivo espera a que cierre su transacción (el plugin escribe al cerrar)."""
+
+    def setUp(self):
+        from unittest import mock
+        from arx.modules import pkgdb, pkgtx
+        self.t = pkgtx
+        pkgtx.clear_cache()
+        self.addCleanup(pkgtx.clear_cache)
+        for obj, name, value in ((pkgdb, "backend", lambda: "rpm"), (pkgtx, "DNF_LOGS", ()),
+                                 (pkgtx, "_load_ops", lambda: self.ops)):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.ops = []
+
+    def records(self, pid=5036, comm="dnf5", exe="/usr/bin/dnf5", at=1000.0):
+        return [f'type=SYSCALL msg=audit({at}:7): arch=c00000b7 syscall=56 success=yes exit=3 ppid=1 pid={pid} '
+                f'auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=3 comm="{comm}" '
+                f'exe="{exe}" key="arx_ident"',
+                f'type=CWD msg=audit({at}:7): cwd="/"',
+                f'type=PATH msg=audit({at}:7): item=1 name="/etc/ssh/sshd_config" inode=5 dev=fd:00 mode=0100600 '
+                f'nametype=CREATE']
+
+    def checker(self):
+        from unittest import mock
+        c = mock.Mock()
+        c.dpkg_ok.return_value = True
+        c.tool.return_value = True
+        c.owner.return_value = "openssh-server"
+        return c
+
+    def test_alive_it_waits_up_to_half_an_hour(self):
+        from unittest import mock
+        with mock.patch.object(self.t, "_manager_alive", lambda pid, comm=None: str(pid) == "5036" and comm == "dnf5"):
+            state, v = self.t.judge(self.records(), self.checker())
+        self.assertEqual((state, v["max"]), ("pending", self.t.DEFER_ALIVE_MAX_S))
+
+    def test_gone_without_its_operation_it_is_not_explained(self):
+        from unittest import mock
+        with mock.patch.object(self.t, "_manager_alive", lambda pid, comm=None: False):
+            self.assertEqual(self.t.judge(self.records(), self.checker())[0], "unexplained")
+
+    def test_closed_the_same_process_explains_it(self):
+        self.ops = [{"at": 1100.0, "pid": 5036, "name": "openssh-server", "ver": "9.9p1-16", "op": "update"}]
+        state, v = self.t.judge(self.records(), self.checker())
+        self.assertEqual(state, "explained")
+        self.assertEqual(v["package"], "openssh-server")
+
+    def test_another_process_long_before_does_not(self):
+        self.ops = [{"at": 2000.0, "pid": 5036, "name": "openssh-server", "ver": "9.9p1-16", "op": "update"}]
+        from unittest import mock
+        with mock.patch.object(self.t, "_manager_alive", lambda pid, comm=None: False):
+            self.assertEqual(self.t.judge(self.records(pid=777), self.checker())[0], "unexplained")
 
 
 if __name__ == "__main__":

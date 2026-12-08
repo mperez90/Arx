@@ -56,7 +56,7 @@ DNF_LOGS = ("/var/log/dnf.rpm.log.1", "/var/log/dnf.rpm.log")
 RPM = "/usr/bin/rpm"
 _DNF_START = ("Upgrade", "Install", "Reinstall", "Downgrade", "Erase", "Obsolete")
 _DNF_END = ("Installed", "Upgraded", "Reinstalled", "Downgraded", "Erased", "Obsoleted", "Cleanup")
-MANAGER_COMMS = ("dnf", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd")
+MANAGER_COMMS = ("dnf", "dnf5", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd")
 TAIL_BYTES = 4 << 20       # de cada log, solo el final: una transacción reciente está ahí
 DEFER_MAX_S = 300          # lo que cae en una transacción aún abierta espera su cierre esto, desde el evento; luego, high
 MAX_DEFERRED = 64          # eventos esperando: el exceso es high, no se descarta
@@ -81,6 +81,8 @@ _inodes: collections.OrderedDict = collections.OrderedDict()  # (dev, inodo) →
 
 def clear_cache() -> None:
     _windows_cache.update(sig=None, windows={})
+    _ops.clear()
+    _ops_loaded[0] = False
     _inodes.clear()
     _deferred.clear()
     _deferred_loaded[0] = False
@@ -203,28 +205,128 @@ def _parse(lines: list[str]) -> dict[str, list[dict]]:
     return out
 
 
+# ── transacciones de rpm por su plugin de auditoría (W9) ─────────────────────
+# rpm-plugin-audit (de serie en RHEL, Rocky, Alma, Fedora y Amazon Linux) deja un SOFTWARE_UPDATE por paquete al
+# CERRAR cada transacción, con el pid del proceso que la hizo: dnf4, dnf5, rpm o PackageKit. Es la fuente común (dnf5,
+# el de Fedora 41+, no escribe dnf.rpm.log). El fin es exacto y el principio no se dice: lo que escribió ESE proceso
+# (o un scriptlet que él lanzó) en la media hora anterior es de la transacción; sin pid que lo ligue, solo los 5 min
+# anteriores. Mientras el gestor siga vivo, lo suyo espera (sin fin todavía, nada lo explica aún).
+RPM_OPS_STATE = "rpm-ops.json"
+RPM_OPS_MAX = 4000
+RPM_OPS_TTL_S = 14 * 86400
+TX_LEAD_S = 1800.0
+TX_LEAD_NOPID_S = 300.0
+DEFER_ALIVE_MAX_S = 1800   # lo que escribe un gestor aún vivo espera su transacción hasta esto
+_SW_RE = re.compile(r'\bsw="([^"]{1,300})"')
+_OP_FIELDS = re.compile(r"\b(op|gpg_res|key_enforce|res|auid|pid)=([^\s']+)")
+_ops: list = []
+_ops_loaded = [False]
+
+
+def _ops_path():
+    from arx import config
+    return config.state_dir() / RPM_OPS_STATE
+
+
+def _load_ops() -> list:
+    if not _ops_loaded[0]:
+        _ops_loaded[0] = True
+        from arx import config
+        data = config.read_json(_ops_path(), []) or []
+        _ops[:] = [o for o in data if isinstance(o, dict) and isinstance(o.get("at"), (int, float))
+                   and isinstance(o.get("name"), str) and isinstance(o.get("pid"), int)]
+    return _ops
+
+
+def note_rpm_ops(lines: list[str]) -> bool:
+    """Apunta las operaciones de paquetes que rpm dejó en el log de auditd. True si había alguna nueva."""
+    ops = _load_ops()
+    seen = {o.get("serial") for o in ops[-512:]}
+    new = False
+    for line in lines:
+        if not line.startswith("type=SOFTWARE_UPDATE") or "sw_type=rpm" not in line or 'root_dir="/"' not in line:
+            continue  # otra raíz (la de una imagen que se construye) no es este host
+        e, sw = sensors._AUDIT_EVENT.search(line), _SW_RE.search(line)
+        fields = dict(_OP_FIELDS.findall(line))
+        parsed = _nevra(sw.group(1)) if sw else None
+        if not e or not parsed or fields.get("res") != "success" or e.group(0) in seen:
+            continue
+        try:
+            pid = int(fields.get("pid", "0"))
+        except ValueError:
+            continue
+        seen.add(e.group(0))
+        ops.append({"at": float(e.group(1)), "serial": e.group(0), "pid": pid, "op": fields.get("op", ""),
+                    "name": parsed[0], "ver": parsed[1], "gpg": fields.get("gpg_res"), "auid": fields.get("auid")})
+        new = True
+    if new:
+        horizon = time.time() - RPM_OPS_TTL_S
+        ops[:] = [o for o in ops if o["at"] >= horizon][-RPM_OPS_MAX:]
+        from arx import config
+        try:
+            config.write_json(_ops_path(), ops)
+        except OSError:
+            pass
+    return new
+
+
+def _ops_windows() -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for o in _load_ops():
+        out.setdefault(o["name"], []).append({"t0": o["at"] - TX_LEAD_S, "t1": o["at"], "ver": o.get("ver", ""),
+                                              "kind": o.get("op", ""), "pid": o["pid"]})
+    return out
+
+
 def windows() -> dict[str, list[dict]]:
-    sig = _signature()
+    rpm = pkgdb.backend() == "rpm"
+    ops = _load_ops() if rpm else []
+    sig = (_signature(), len(ops), ops[-1].get("serial") if ops else None)
     if _windows_cache["sig"] != sig:
         lines: list[str] = []
         for path in _logs():
             lines += _tail_lines(path)
-        _windows_cache.update(sig=sig, windows=_parse_dnf(lines) if pkgdb.backend() == "rpm" else _parse(lines))
+        found = _parse_dnf(lines) if rpm else _parse(lines)
+        for name, ws in (_ops_windows() if rpm else {}).items():
+            found.setdefault(name, []).extend(ws)
+        _windows_cache.update(sig=sig, windows=found)
     return _windows_cache["windows"]
 
 
-def transaction(name: str, ts: float) -> dict | None:
+def transaction(name: str, ts: float, pids=None) -> dict | None:
     """La ventana del paquete que cubre el instante `ts` (el segundo entero de su línea final: dpkg.log no tiene más
-    resolución), o None. Una ventana cerrada que cubre gana; si solo hay una abierta (`t1` None: sin línea final), esa."""
+    resolución), o None. Una ventana cerrada que cubre gana; si solo hay una abierta (`t1` None: sin línea final), esa.
+    Las de rpm por auditd (con `pid`) cubren la media hora anterior solo si el pid de quien escribió es el suyo
+    (`pids`); sin pid que lo ligue, los 5 min anteriores."""
     open_one = None
     for w in reversed(windows().get(name.partition(":")[0], ())):
-        if w["t0"] > ts:
+        t0 = w["t0"]
+        if "pid" in w and not (pids and w["pid"] in pids):
+            t0 = w["t1"] - TX_LEAD_NOPID_S
+        if t0 > ts:
             continue
         if w["t1"] is None:
             open_one = open_one or w
         elif ts < w["t1"] + 1.0:
             return w
     return open_one
+
+
+def _manager_alive(pid, comm: str | None = None) -> bool:
+    """¿Sigue vivo ese gestor de paquetes (rpm, dnf, PackageKit)? Su transacción aún no ha cerrado. Con `comm`, el
+    proceso tiene que seguir llamándose igual que cuando escribió (un número que ya lleva otro no cuenta)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            now = f.read().strip()
+    except OSError:
+        return False
+    return now == comm if comm else (now in MANAGER_COMMS or now == "rpm")
 
 
 def in_transaction(name: str, ts: float) -> bool:
@@ -521,7 +623,7 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
         writer = "script"
     owners: dict[str, dict] = {}
     stems = []
-    pending = False
+    pending = alive = False
     for path in files:
         stem = _stem(path)
         pkg = checker.owner(stem)
@@ -538,15 +640,24 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
                 and not sessionless:
             return "unexplained", None  # con sesión solo vale lo del paquete cuyo script lo escribe
         # (un scriptlet de rpm no dice de qué paquete es: vale el dueño del fichero en su ventana de dnf)
-        window = transaction(pkg, f["at"])
+        link = {int(sc["pid"])} if writer == "dpkg" and str(sc.get("pid", "")).isdigit() else set()
+        if lineage is not None and lineage.get("manager"):
+            link.add(int(lineage["manager"]))
+        window = transaction(pkg, f["at"], pids=link)
         if not window:
+            # en rpm el fin de la transacción lo dice el plugin de auditoría al cerrarla: mientras el gestor siga vivo,
+            # espera (en dpkg la ventana abierta ya lo dice)
+            if rpm_host and ((writer == "dpkg" and _manager_alive(sc.get("pid"), sc.get("comm")))
+                             or (lineage is not None and _manager_alive(lineage.get("manager")))):
+                pending, alive = True, True
+                continue
             return "unexplained", None
         pending = pending or window["t1"] is None  # sin línea final: aún no se sabe cuándo acaba
         owners.setdefault(pkg.partition(":")[0], window)
         if stem not in stems:
             stems.append(stem)
     if pending:
-        return "pending", {"at": f["at"]}
+        return "pending", {"at": f["at"], **({"max": DEFER_ALIVE_MAX_S} if alive else {})}
     names = sorted(owners)
     return "explained", {"packages": names, "package": ", ".join(names), "files": stems, "writer": writer,
                          "proof": "ancestry" if lineage is not None else ("dpkg" if writer == "dpkg" else "window"),
