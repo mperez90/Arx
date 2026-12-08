@@ -1635,7 +1635,7 @@ de Wazuh: `arx export wazuh-rules > /var/ossec/etc/rules/arx_rules.xml` y reiní
 adelante) dan a cada evento un nivel por gravedad (crítico 12, alto 10, medio 7, bajo 4, info 3) y la técnica de ATT&CK
 de su tipo, y se generan del mismo mapa que los eventos: nunca se desincronizan.
 
-### 11.13 `arx intel`: reputación de las IP (AbuseIPDB)
+### 11.13 `arx intel`: reputación de las IP (AbuseIPDB) y CrowdSec
 
 ```bash
 sudo arx intel abuseipdb --key        # tu clave de la API de AbuseIPDB (cuenta gratuita; no se muestra, va a secrets.json)
@@ -1660,6 +1660,22 @@ sí solo nunca sube su certeza. Las consultas van en segundo plano (la defensa n
 > otros lo usan para bloquear esa IP: un cliente tuyo que se equivocó muchas veces de contraseña podría acabar en la
 > lista. Cada IP se reporta como mucho una vez al día, y solo direcciones públicas. Encenderlo enseña este aviso y pide
 > tu palabra de autorización; tu clave se rige por las condiciones de AbuseIPDB.
+
+**CrowdSec**, en los dos sentidos:
+
+```bash
+sudo cscli bouncers add arx -o raw | sudo arx intel crowdsec --key-stdin     # en el host de CrowdSec (LAPI :8080)
+sudo arx intel crowdsec --lapi https://crowdsec.example:8080 --key           # o una LAPI remota (https, verificada)
+sudo arx export add crowdsec cs --machine-id arx-web01                       # y lo que detecta Arx, de vuelta a CrowdSec
+sudo arx intel crowdsec --off                                                # parar: sus decisiones salen del cortafuegos
+```
+
+Como **bouncer**, Arx aplica las decisiones `ban` de CrowdSec en conjuntos propios de nftables (`cs_block4`,
+`cs_block6`, con rangos y caducidad), aparte de lo que Arx bloquea por su cuenta. Son datos de fuera: nunca un rango
+más ancho que /16 (IPv4) o /32 (IPv6), nunca una IP que Arx no bloquea nunca (las del host, tu sesión SSH de gestión,
+la lista fuera de límites), como mucho 7 días. Como **watcher** (destino de exportación `crowdsec`, con una máquina de
+`cscli machines add`), la fuerza bruta, los escaneos, las contraseñas adivinadas y las reverse shells que detecta Arx
+llegan a CrowdSec como alertas, y sus perfiles deciden para el resto de tus bouncers.
 
 ## 12. El programa de mejora
 
@@ -1882,7 +1898,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |
-| `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>` | reputación de IP; reportar solo si lo activas (sección 11.13) |
+| `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | reputación de IP; decisiones de CrowdSec; reportar solo si lo activas (sección 11.13) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las

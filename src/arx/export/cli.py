@@ -60,6 +60,8 @@ def register(sub) -> None:
     pa.add_argument("--digest", type=int, default=None, help=tr("email: seconds to gather events (crit: never waits)"))
     pa.add_argument("--evidence", action="store_true", help=tr("include the evidence summary (never file contents)"))
     pa.add_argument("--backfill", action="store_true", help=tr("also send what is already in the log"))
+    pa.add_argument("--lapi", default=None, help=tr("CrowdSec LAPI URL (default http://127.0.0.1:8080)"))
+    pa.add_argument("--machine-id", default=None, help=tr("CrowdSec machine id (cscli machines add)"))
     pa.add_argument("--no-test", action="store_true")
     pt = s.add_parser("test", help=tr("send a test event now"))
     pt.add_argument("name")
@@ -137,7 +139,7 @@ def _add(args) -> int:
            "cert": args.cert, "key": args.key, "pin": args.pin, "server_name": args.server_name, "path": args.path,
            "proxy": args.proxy, "from": args.sender, "to": _split(args.to), "user": args.user,
            "security": args.security, "digest_s": args.digest, "evidence": args.evidence or None,
-           "backfill": args.backfill or None}
+           "backfill": args.backfill or None, "lapi": args.lapi, "machine_id": args.machine_id}
     spec.update({k: v for k, v in opt.items() if v is not None})
     if args.type == "prometheus" and not spec.get("path"):
         from arx.export import prom
@@ -163,6 +165,8 @@ def _add(args) -> int:
         new_secrets["hmac"] = secrets.token_urlsafe(32)
     if args.type == "smtp" and spec.get("user"):
         new_secrets["password"] = _read_secret(tr("SMTP password (not shown): "), args.password_stdin)
+    if args.type == "crowdsec":
+        new_secrets["password"] = _read_secret(tr("CrowdSec machine password (not shown): "), args.password_stdin)
     if new_secrets:
         sec = config.load_secrets()
         for k, v in new_secrets.items():
