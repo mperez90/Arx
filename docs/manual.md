@@ -217,6 +217,7 @@ gh attestation verify arx_all.deb -R mperez90/Arx
 | `/usr/share/man/man1/arx.1.gz` | `man arx` |
 | `/etc/arx/` | configuration and secrets, created by `arx setup` (root only) |
 | `/var/lib/arx/` | state: baseline, incidents, vault, quarantine, reports (root only) |
+| `/etc/audit/rules.d/50-arx.rules` | Arx's audit rules, written by `arx service install` so that they load at boot and when auditd restarts, also where the rules are immutable (`-e 2`, STIG and CIS profiles). It starts with `-c`, so a rule of Arx that stops loading never keeps your own rules from loading. Removed by `arx service uninstall` |
 
 Installing changes nothing else until you run `arx setup` and seal a baseline.
 

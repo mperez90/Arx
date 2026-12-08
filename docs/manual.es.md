@@ -219,6 +219,7 @@ gh attestation verify arx_all.deb -R mperez90/Arx
 | `/usr/share/man/man1/arx.1.gz` | `man arx` |
 | `/etc/arx/` | configuración y secretos, los crea `arx setup` (solo root) |
 | `/var/lib/arx/` | estado: línea base, incidentes, bóveda, cuarentena, informes (solo root) |
+| `/etc/audit/rules.d/50-arx.rules` | las reglas de auditoría de Arx, que escribe `arx service install` para que se carguen al arrancar y cuando auditd se reinicia, también donde las reglas son inmutables (`-e 2`, perfiles STIG y CIS). Empieza con `-c`: una regla de Arx que deje de cargar nunca impide que carguen las tuyas. Lo quita `arx service uninstall` |
 
 Instalar no cambia nada más hasta que ejecutas `arx setup` y sellas una línea base.
 
