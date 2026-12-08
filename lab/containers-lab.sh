@@ -191,7 +191,9 @@ for d in /sys/fs/cgroup/system.slice/docker-*.scope; do [ -w "$d/cgroup.freeze" 
 python3 -m arx.cli guard --enforce --interval 20 > "$W/guard-live.txt" 2>&1 &
 GUARD=$!
 sleep 8   # arrancado y escuchando exec
-rce "$W/trig" 'cp /bin/true /tmp/xmrig3 && /tmp/xmrig3'
+# vive 2 s y termina: el guardián barre cada 20 s, así que solo lo puede ver el hilo de exec (un proceso de
+# microsegundos puede acabar antes de que el hilo lea su cgroup: eso no lo promete)
+rce "$W/trig" 'cp /bin/sleep /tmp/xmrig3 && /tmp/xmrig3 2'
 P=""
 for _ in $(seq 40); do incident container_drift crit /tmp/xmrig3 && break; sleep 1; done
 check "hallazgo crítico de un proceso que ya había terminado" incident container_drift crit /tmp/xmrig3
@@ -205,6 +207,7 @@ check "0 alertas altas o críticas ajenas" high_alerts
 printf '\n%s pasan · %s fallan\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then
     echo "── últimas salidas de guard ──"; tail -n 40 "$W"/sweep.*.txt | cut -c1-220
+    [ -f "$W/guard-live.txt" ] && { echo "── guardián en marcha ──"; tail -n 40 "$W/guard-live.txt" | cut -c1-220; }
     echo "── incidentes ──"; tail -n 20 "$ARX_STATE_DIR/incidents.jsonl" | cut -c1-300
 fi
 [ "$FAIL" -eq 0 ]
