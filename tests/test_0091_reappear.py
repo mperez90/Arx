@@ -127,6 +127,7 @@ class InTheSweep(_State):
                  (guard.baseline, "compare"): lambda b, s: [dict(p) for p in ports or []],
                  (guard.canaries, "check"): lambda: [], (guard.vaccines, "findings"): lambda **k: [],
                  (guard.profile, "sweep"): lambda **k: [],
+                 (guard, "_detectors_010"): lambda base, snap, sets: [],  # los de 0.1.0: no son de esta prueba
                  (guard.pressure, "psi"): lambda: None}  # el PSI del host (un runner cargado) no es de esta prueba
         ps = [mock.patch.object(o, n, v) for (o, n), v in stubs.items()]
         ps.append(mock.patch.object(guard, "_self_checked", [time.monotonic()]))

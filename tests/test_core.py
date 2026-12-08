@@ -3113,7 +3113,8 @@ class Uid0AccountTests(unittest.TestCase):
                                                   "why": "w", "target": {"user": "toor"}}]), \
              mock.patch.object(self.r, "ensure_nft_tracking", lambda: False), \
              mock.patch.object(self.b, "snapshot", lambda: {"sets": {}, "gauges": {}}), \
-             mock.patch.object(self.s, "collect_events", lambda: []):
+             mock.patch.object(self.s, "collect_events", lambda: []), \
+             mock.patch.object(guard, "_detectors_010", lambda base, snap, sets: []):
             findings, outcomes = guard.sweep(base, include_suid=False, cfg={})
         self.assertEqual(findings[0]["kind"], "uid0_account")
         self.assertEqual(outcomes[0]["tier"], 2)
@@ -7967,6 +7968,7 @@ class HostileHostDataTests(unittest.TestCase):
              mock.patch.object(self.g, "_integrity_drift", lambda b, i: []), \
              mock.patch.object(canaries, "check", lambda: []), \
              mock.patch.object(sensors, "collect_events", lambda: []), \
+             mock.patch.object(self.g, "_detectors_010", lambda base, snap, sets: []), \
              mock.patch.object(self.r, "handle", handle):
             findings, outcomes = self.g.sweep({}, cfg={})
         self.assertEqual(len(outcomes), 2)

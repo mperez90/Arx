@@ -815,6 +815,19 @@ def _container_drift(sets: dict) -> list[dict]:
     return out
 
 
+def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
+    """Los detectores que añadió 0.1.0 (fase 1), cada uno por su cuenta: uno roto no deja a los demás sin ver."""
+    out: list[dict] = []
+    out += _quietly(lambda: _fileless(sets), [])                 # W3: memfd y ejecutables borrados
+    out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
+    out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or ()), [])  # W3: criptomineros
+    out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen
+    out += _quietly(lambda: _container_exec(base, snap), [])     # W2: lo que sí traía, aprendido por imagen
+    out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz
+    out += _quietly(lambda: authsvc.scan(), [])                  # W7: fuerza bruta contra web, FTP y Samba
+    return out
+
+
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
           cfg: dict | None = None, full: bool = True) -> tuple[list[dict], list[dict]]:
     """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros y SUID, que ya era
@@ -836,13 +849,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
-    findings += _quietly(lambda: _fileless(sets), [])  # W3: memfd y ejecutables borrados
-    findings += _quietly(lambda: _kernel_modules(sets), [])  # W6: módulos nuevos, fuera de árbol o escondidos
-    findings += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or ()), [])  # W3: criptomineros
-    findings += _quietly(lambda: _container_drift(sets), [])     # W2: ejecutar en un contenedor lo que no traía su imagen
-    findings += _quietly(lambda: _container_exec(base, snap), [])  # W2: lo que sí traía, aprendido por imagen
-    findings += _quietly(lambda: webroots.scan(), [])            # W3: scripts nuevos del servidor web en su raíz
-    findings += _quietly(lambda: authsvc.scan(), [])             # W7: fuerza bruta contra web, FTP y Samba
+    findings += _detectors_010(base, snap, sets)
     # ¿pierde eventos algún sensor (una inundación que lo ciega), o está el host saturado? (laboratorio de saturación)
     findings += _quietly(lambda: pressure.check(_sensor_counters()), [])
     # ¿sigue auditd con las reglas de Arx? Un reinicio de auditd las borra (piloto C: 11 h ciego sin avisar)

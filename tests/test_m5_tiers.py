@@ -46,7 +46,8 @@ class NeedsFull(unittest.TestCase):
 class LightSweep(unittest.TestCase):
     def _sweep(self, full):
         calls = []
-        stubs = {(guard, "_integrity_drift"): lambda *a, **k: calls.append("integrity") or [],
+        stubs = {(guard, "_detectors_010"): lambda base, snap, sets: [],
+                 (guard, "_integrity_drift"): lambda *a, **k: calls.append("integrity") or [],
                  (guard.sensors, "detect_uid0_accounts"): lambda **k: calls.append("uid0") or [],
                  (guard.sensors, "collect_events"): lambda: calls.append("sensors") or [],
                  (guard.response, "restore_kernel_blocks"): lambda: None,
