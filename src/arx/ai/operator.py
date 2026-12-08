@@ -60,6 +60,53 @@ def system_prompt() -> str:
     )
 
 
+DELIBERATE_SEV = ("crit", "high")
+
+
+def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon: priv.Anonymizer,
+                    eng_factory=None) -> dict | None:
+    """E9: el mismo expediente (con lo que ya investigó el primero) a un segundo modelo, de otro proveedor si lo hay.
+    Una sola respuesta, sin herramientas. None si no hay segundo o no contestó como se pide."""
+    from arx import engine
+    order = list(cfg.get("fallback_order") or (cfg.get("providers") or {}))
+    if first_prov in order and len(order) > 1:
+        order = [p for p in order if p != first_prov] + [first_prov]
+    cfg2 = {**cfg, "fallback_order": order}
+    make = eng_factory or (lambda r: engine.Engine(cfg2, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+    eng = make("second")
+    if not eng.providers_in_order():
+        return None
+    messages = [{"role": "user", "content": _request(d, 1, anon)}]
+    try:
+        obj, prov, _how = eng.ask_json(messages, system_prompt(), _STEP_SCHEMA, name="step")
+    except engine.ProviderError:
+        return None
+    v = ver.clean({k: anon.restore(obj.get(k)) if isinstance(obj.get(k), str) else obj.get(k)
+                   for k in ver.VERDICT_SCHEMA["required"]}) if isinstance(obj, dict) else None
+    if v is None:
+        return None
+    v["model"] = f"{prov}/{(eng.last or {}).get('model')}" if prov else None
+    return v
+
+
+def deliberate(dec: dict, first: dict, second: dict | None) -> tuple[dict, dict | None]:
+    """Si los dos no coinciden en veredicto o en acción: solo lo reversible (nivel 1) sigue solo; lo demás te pregunta.
+    Devuelve (decisión, resumen de la deliberación)."""
+    if second is None:
+        return dec, None
+    agree = second["verdict"] == first["verdict"] and second["action"] == first["action"]
+    info = {"agree": agree, "model": second.get("model"), "verdict": second["verdict"], "action": second["action"],
+            "summary": second.get("summary")}
+    if agree or ver.ACTION_TIER.get(dec["action"], 0) <= 1:
+        if not agree:
+            dec = {**dec, "why_not": tr("the second model does not agree ({v}, {a}): only what can be undone goes "
+                                        "ahead", v=second["verdict"], a=second["action"])}
+        return dec, info
+    return {**dec, "action": "escalate", "tier": 0, "would_execute": False, "execute": False,
+            "why_not": tr("the second model does not agree ({v}, {a}): asking you", v=second["verdict"],
+                          a=second["action"])}, info
+
+
 def _request(d: dossier.Dossier, steps_left: int, anon: priv.Anonymizer) -> str:
     tool_list = "; ".join(f"{k}: {v}" for k, v in tools.TOOLS.items())
     data = anon.text(dossier.render(d))
@@ -133,6 +180,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     d = dossier.build(incident, base)
     key = _trusted_key(bfp, d)
     hit, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
+    second = None   # E9: la segunda opinión, solo si se consultó al modelo ahora (no al reutilizar un veredicto)
     v, cert = (hit.get("verdict"), hit.get("cert")) if isinstance(hit, dict) and "cert" in hit else (None, None)
     if v is not None:
         usage.note_reuse()
@@ -174,19 +222,22 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         if v is None:
             return None
         v["model"] = f"{prov}/{model}" if prov else None
+        if (cfg.get("ai") or {}).get("deliberation") and sev in DELIBERATE_SEV:
+            second = _second_opinion(d, cfg, prov, anon, eng_factory)
         # la certeza se calcula con ESTE expediente (sus ids F…) y se guarda con el veredicto: al reutilizarlo no se
         # vuelven a resolver ids de otro expediente (revisión de la fase 2)
         cert = ver.certainty(v, kind, sev, d)
         _remember(bfp, key, {"verdict": v, "cert": cert}, now)
     ctx = _context(lead, outcome, base, cfg)
     dec = autonomy.decide(v, cert, kind, sev, ctx, cfg)
+    dec, deliberation = deliberate(dec, v, second)
     j = {"id": outcome.get("fp"), "bfp": bfp, "kind": kind, "sev": sev, "verdict": v["verdict"],
          "model_confidence": v["confidence"], "certainty": cert["value"], "certainty_parts": cert,
          "proposed": dec["proposed"], "decided": dec["action"], "tier": dec["tier"], "execute": dec["execute"],
          "would_execute": dec["would_execute"], "shadow": dec["shadow"], "why_not": dec["why_not"],
          "impact": autonomy.impact(dec["action"], lead), "summary": v["summary"], "reason": v["reason"],
          "next_step": v["next_step"], "evidence_used": v["evidence_used"], "model": v.get("model"),
-         "steps": steps_used, "reused": reused}
+         "steps": steps_used, "reused": reused, **({"deliberation": deliberation} if deliberation else {})}
     corpus.record({**{k: j[k] for k in ("id", "bfp", "kind", "sev", "verdict", "certainty", "proposed", "decided",
                                         "would_execute", "shadow", "model", "steps", "reused")},
                    "dossier": d.to_dict()})

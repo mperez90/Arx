@@ -860,7 +860,10 @@ Spend: tokens are counted as each provider charges them. Set prices in `ai.price
 soft cap in `ai.soft_budget_usd` or `ai.soft_budget_tokens`: above it, low and medium incidents are not sent to
 the model; high and critical always are. Use a key dedicated to Arx with a spending limit at your provider.
 Optional: `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and
-`ai.anonymize` (account names, host name and internal IPs go out as tokens).
+`ai.anonymize` (account names, host name and internal IPs go out as tokens). With `ai.deliberation: true`, high and
+critical incidents also go to a second model (another provider if you configured one; `ai.models.second` picks its
+model), with the same dossier: if they disagree on the verdict or the action, only what can be undone goes ahead and
+the rest is asked to you.
 
 ## 8. When an alert arrives
 
