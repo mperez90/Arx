@@ -106,11 +106,14 @@ _last_written: dict[str, tuple[bytes, tuple | None]] = {}
 
 
 def _file_sig(path: Path) -> tuple | None:
+    """Lo que dice que el fichero sigue siendo el que este proceso escribió. Con modo, dueño y dispositivo: el kernel
+    reutiliza un número de inodo al momento y fecha con su reloj grueso, así que otro fichero con el mismo texto puesto
+    en su sitio dentro del mismo tic tenía la misma firma, y un 0644 ajeno pasaba por el 0600 propio."""
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid, st.st_gid)
 
 
 def write_json(path: Path, data) -> None:

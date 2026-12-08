@@ -107,6 +107,8 @@ _PATH_RE = re.compile(r"^system\.slice/[A-Za-z0-9@_.:\\-]{1,200}\.service$")
 # Unidades de un solo uso de `systemd-run` (run-u123, run-r9f…): nada que aprender de ellas, nunca son «lo normal»
 _TRANSIENT_RE = re.compile(r"^run-[ur][0-9a-f]+\.service$")
 MAX_WRITABLE_SCRIPTS = 16
+# sshd (y sus unidades por conexión) tiene su propia regla: antes de autenticar, solo lo que declara su configuración
+_SSHD_UNIT_RE = re.compile(r"(?:^|/)system-sshd\.slice/|(?:^|/)sshd?(?:@[^/]*)?\.service$")
 _ELEMENT_RE = re.compile(r'(?:"([^"]+)"|(\d+)) \. (tcp|udp) \. ([0-9a-fA-F.:/]+) \. (\d+)')
 _PORT_ELEMENT_RE = re.compile(r'(?:"([^"]+)"|(\d+)) \. (tcp|udp) \. (\d+)')
 _rng = random.SystemRandom()
@@ -1572,7 +1574,7 @@ def _hot_writable_script(ev: dict) -> bool:
     aprendió. Una unidad sin perfil (nueva, o de un solo uso de systemd-run) no tiene nada aprendido."""
     unit = ev.get("unit") or ""
     name = unit.rsplit("/", 1)[-1]
-    if _EXEC_FREE.match(name) or _OBSERVE_ONLY.match(name):
+    if _EXEC_FREE.match(name) or _OBSERVE_ONLY.match(name) or _SSHD_UNIT_RE.search(unit):
         return False
     interp = os.path.basename(str(ev.get("exe") or ""))
     s = _HOT.get(unit)
@@ -1685,7 +1687,7 @@ def _writable_script_known(s: dict | None, ev: dict, now: datetime, cfg: dict) -
     servicio se observa (un agente de configuración que escribe sus scripts en /tmp: Chef, Salt), por intérprete. Lo de
     mantenimiento no se mira; en cron y atd solo se avisa. Una unidad sin perfil o de un solo uso no sabe nada."""
     name = ev["unit"].rsplit("/", 1)[-1]
-    if _OBSERVE_ONLY.match(name):
+    if _OBSERVE_ONLY.match(name) or _SSHD_UNIT_RE.search(ev["unit"]):
         return True
     if _EXEC_FREE.match(name):
         ev["script_alert_only"] = True

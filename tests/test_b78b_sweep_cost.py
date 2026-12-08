@@ -86,6 +86,18 @@ class WriteOnlyIfChangedTests(unittest.TestCase):
             self.c.write_json(self.path, {"a": 1})
         self.assertEqual(rep.call_count, 1)  # no se fía: lo que hay no es lo que escribimos nosotros
 
+    def test_the_signature_tells_apart_a_file_with_the_same_inode_and_times_but_another_mode_or_owner(self):
+        """En Linux (ext4) el inodo liberado se reutiliza al momento y las fechas van con el reloj grueso: con la firma
+        (inodo, tamaño, mtime, ctime), otro fichero con el mismo texto puesto en su sitio dentro del mismo tic pasaba
+        por el que escribimos (fallaba a veces el test de arriba en una VM). Con modo y dueño, un 0644 ajeno no pasa."""
+        def sig(mode, uid=0):
+            st = os.stat_result((mode, 42, 7, 1, uid, 0, 9, 1, 1, 1))
+            with mock.patch.object(self.c.os, "stat", lambda p: st):
+                return self.c._file_sig(self.path)
+        self.assertNotEqual(sig(0o100600), sig(0o100644))
+        self.assertNotEqual(sig(0o100600, uid=0), sig(0o100600, uid=1000))
+        self.assertEqual(sig(0o100600), sig(0o100600))
+
     def test_each_path_is_remembered_on_its_own(self):
         other = self.path.with_name("y.json")
         with self.replaces() as rep:

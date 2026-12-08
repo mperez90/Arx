@@ -11302,6 +11302,7 @@ class IntegrityFileTests(unittest.TestCase):
         enlaces nuevos high, porque la base vieja leía a través del enlace y la bóveda guarda el contenido."""
         sd = os.path.join(self.d, "systemd")
         real = self._file("systemd", "systemd/rsyslog.service", "[Service]\nExecStart=/usr/sbin/rsyslogd\n")
+        os.chmod(sd, 0o755)  # el vault solo sigue un enlace en un directorio que nadie más escribe: sin depender del umask
         alias = f"{sd}/syslog.service"
         os.symlink(real, alias)
         self.layout["systemd"].append(alias)

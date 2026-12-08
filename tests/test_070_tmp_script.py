@@ -87,6 +87,10 @@ class Learned(unittest.TestCase):
         py = ev(["python3", "/tmp/x.py"], exe="/usr/bin/python3", unit="system.slice/chef-client.service")
         self.assertFalse(profile._writable_script_known(s, py, NOW, {}))     # otro intérprete, no
 
+    def test_sshd_no_se_mira_aqui(self):
+        self.assertTrue(profile._writable_script_known(
+            None, ev(["sh", "-e", "/tmp/akc"], unit="system.slice/system-sshd.slice/sshd@1-2:22-3:4.service"), NOW, {}))
+
     def test_mantenimiento_no_se_mira_y_cron_solo_avisa(self):
         self.assertTrue(profile._writable_script_known(
             None, ev(["sh", "/tmp/x"], unit="system.slice/apt-daily-upgrade.service"), NOW, {}))
@@ -149,8 +153,11 @@ class Hot(unittest.TestCase):
         with mock.patch.object(profile, "_hot_subject_now", lambda unit: None):
             self.assertIsNone(profile.hot_verdict(e))
 
-    def test_cron_y_mantenimiento_nunca_se_congelan(self):
-        for unit in ("system.slice/cron.service", "system.slice/unattended-upgrades.service"):
+    def test_cron_mantenimiento_y_sshd_nunca_se_congelan(self):
+        """sshd tiene su propia regla (lo que declara su configuración, antes de autenticar): un AuthorizedKeysCommand
+        que es un script en /tmp lo decide ella (test_core, sshd-config-lab)."""
+        for unit in ("system.slice/cron.service", "system.slice/unattended-upgrades.service",
+                     "system.slice/system-sshd.slice/sshd@1-2:22-3:4.service", "system.slice/ssh.service"):
             with mock.patch.object(profile, "_hot_subject_now", lambda u: None):
                 self.assertIsNone(profile.hot_verdict(ev(["sh", "/tmp/x"], unit=unit)), unit)
 
