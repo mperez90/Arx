@@ -21,9 +21,10 @@ CASES = [  # (incidente del registro, nivel esperado, técnicas esperadas, regla
       "detail": "mass encryption of data: /tmp/x (pid 9)", "target": {"exe": "/tmp/x"}}, 12, ["T1486"], "kind"),
     ({"kind": "incident", "finding_kind": "reverse_shell", "sev": "crit", "fp": "c3",
       "detail": "shell -> 203.0.113.5:4444 | evil=\"x\" <b>", "target": {"ip": "203.0.113.5"}}, 12, ["T1059.004"], "kind"),
-    # ATT&CK v19+: los de Defense Impairment (antes T1562.x); el manager debe aceptarlos y llevarlos al aviso
+    # ATT&CK v19+: los de Defense Impairment (antes T1562.x). Las reglas llevan el vigente y el antiguo: el aviso tiene
+    # que salir con uno de los dos, según lo que conozca la base de ATT&CK del manager
     ({"kind": "incident", "finding_kind": "firewall_reset", "sev": "high", "fp": "e5",
-      "detail": "the firewall was flushed", "target": {}}, 10, ["T1686"], "kind"),
+      "detail": "the firewall was flushed", "target": {}}, 10, [("T1686", "T1562.004")], "kind"),
     ({"kind": "incident", "finding_kind": "listen_ports", "sev": "med", "fp": "d4",
       "detail": "new in listen_ports: tcp 8099", "target": {"port": 8099}}, 7, [], "sev"),
     ({"kind": "block_lifted", "detail": "203.0.113.5", "by": "operator"}, 3, [], "sev"),
@@ -49,7 +50,7 @@ def main() -> int:
         mitre = re.findall(r"T\d{4}(?:\.\d{3})?", out.split("Phase 3", 1)[-1])
         want_id = (kind_ids[ev["kind"]] + sev_idx[ev["sev"]]) if by == "kind" else wazuh.BASE_ID + 1 + sev_idx[ev["sev"]]
         ok = rid and int(rid.group(1)) == want_id and lvl and int(lvl.group(1)) == level and \
-            all(t in mitre for t in techs)
+            all(any(x in mitre for x in (t if isinstance(t, tuple) else (t,))) for t in techs)
         print(f"{'✓' if ok else '✗'} {ev['kind']:<16} {ev['sev']:<5} rule {rid.group(1) if rid else '?'} "
               f"(want {want_id}) level {lvl.group(1) if lvl else '?'} (want {level}) mitre {sorted(set(mitre))}")
         if not ok:

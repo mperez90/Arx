@@ -375,6 +375,18 @@ class Contain(unittest.TestCase):
         self.assertIsNone(revert)
         self.assertEqual(self.calls, {"freeze": [], "stop": [], "quarantine": []})
 
+    def test_a_process_that_ends_between_the_sweep_and_the_response_still_freezes_its_container(self):
+        """CI, lab de contenedores (intermitente): el barrido vio vivo el dropper de 2 s, pero cuando la respuesta fue a
+        pararlo ya había terminado: «no se pudo suspender» y el contenedor seguía libre."""
+        box = containers.identify(DOCKER_CG)
+        with mock.patch.object(containers, "of_process", lambda pid: None), \
+                mock.patch.object(response, "_signal", lambda *a, **k: False):
+            status, revert = response._contain_container_drift(
+                {"exe": "/tmp/xmrig", "pids": [101], "container": box},
+                {"kind": "container_drift", "sev": "crit", "fp_key": "z"})
+        self.assertEqual(revert["tool"], "ctr_freeze")
+        self.assertEqual(self.calls["freeze"], [(box["cgroup"], True)])
+
     def test_a_container_that_moved_is_not_frozen_by_its_old_path(self):
         box = containers.identify(DOCKER_CG)
         with mock.patch.object(containers, "of_process", lambda pid: None):

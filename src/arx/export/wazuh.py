@@ -49,8 +49,9 @@ def rules_xml() -> str:
         for i, (sev, level) in enumerate(SEV, 1):
             rid = KIND_BASE + k * len(SEV) + (i - 1)
             body = [f"<if_sid>{BASE_ID + i}</if_sid>", f'<field name="kind">^{escape(kind)}$</field>']
-            if techs:
-                body += ["<mitre>", *[f"  <id>{t}</id>" for t in techs], "</mitre>"]
+            if techs:   # el vigente y, para un manager con una base de ATT&CK anterior a v19, el que reemplazó
+                ids = list(dict.fromkeys(x for t in techs for x in (t, attack.LEGACY.get(t)) if x))
+                body += ["<mitre>", *[f"  <id>{t}</id>" for t in ids], "</mitre>"]
             lines += _rule(rid, level, body, f"Arx [{sev}] {escape(kind)}: $(detail)", f"arx_{sev},arx_{kind},")
     lines.append("</group>")
     return "\n".join(lines) + "\n"

@@ -875,3 +875,17 @@ class LogcursorTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WazuhLegacyIds(unittest.TestCase):
+    def test_rules_carry_the_current_id_and_the_one_it_replaced(self):
+        """CI con un Wazuh de verdad: su base de ATT&CK es anterior a v19 y descartaba T1686: el aviso de un
+        cortafuegos vaciado se quedaba sin técnica. Las reglas llevan las dos."""
+        from arx.export import wazuh
+        x = wazuh.rules_xml()
+        block = x[x.index("^firewall_reset$"):]
+        block = block[:block.index("</rule>")]
+        self.assertIn("<id>T1686</id>", block)
+        self.assertIn("<id>T1562.004</id>", block)
+        for new in attack.LEGACY:
+            self.assertIn(new, attack.NAMES)

@@ -22,6 +22,10 @@ REVOKED = {
     "T1562.003": "T1690",      # Impair Command History Logging → Prevent Command History Logging
     "T1070.002": "T1685.006",  # Clear Linux or Mac System Logs
 }
+# Y al revés, el más concreto de los antiguos: para un SIEM cuya base de ATT&CK es anterior a v19 (el Wazuh de la CI
+# descartaba T1686 y el aviso se quedaba sin técnica). Solo se añade donde el destino lo necesita (reglas de Wazuh).
+LEGACY = {"T1685": "T1562.001", "T1686": "T1562.004", "T1685.004": "T1562.012", "T1685.006": "T1070.002",
+          "T1690": "T1562.003"}
 
 NAMES = {
     "T1003.008": "OS Credential Dumping: /etc/passwd and /etc/shadow",
