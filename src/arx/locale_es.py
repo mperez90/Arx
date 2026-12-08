@@ -2935,4 +2935,8 @@ ES = {
         'informativo: nada que contener',
     'log':
         'registrar',
+    '{fails} failed logins to {service} from {ip} (most tried user: {user})':
+        '{fails} accesos fallidos a {service} desde {ip} (usuario más probado: {user})',
+    'brute force against {service}: nobody legitimate fails this often from one place':
+        'fuerza bruta contra {service}: nadie legítimo falla tanto desde un mismo sitio',
 }
