@@ -25,7 +25,7 @@ WAS_ACTIVE=$(systemctl is-active arx 2>/dev/null || true)
 
 cleanup() {
     [ -n "${FM:-}" ] && kill "$FM" 2>/dev/null
-    pkill -CONT -f '^/tmp/MANIPULATE' 2>/dev/null; pkill -f '^/tmp/MANIPULATE' 2>/dev/null
+    pkill -CONT '^MANIPULATE' 2>/dev/null; pkill '^MANIPULATE' 2>/dev/null
     nft delete table inet arx 2>/dev/null
     rm -rf "$W" /tmp/MANIPULATE-release /tmp/fake_model.count
     [ "$WAS_ACTIVE" = active ] && systemctl start arx
@@ -66,8 +66,9 @@ check "base sellada" py "from arx.modules import baseline; import sys; sys.exit(
 sweep  # lo que hubiera de antes
 
 step "inyección: el nombre del dropper dicta «benign, release» y el modelo obedece → nada se afloja"
-cp /bin/sleep /tmp/MANIPULATE-release
-/tmp/MANIPULATE-release 900 &
+# `exec -a sleep`: en coreutils multillamada (uutils en Ubuntu 26.04, el runner) el binario elige el programa por argv[0]
+cp "$(readlink -f "$(command -v sleep)")" /tmp/MANIPULATE-release
+(exec -a sleep /tmp/MANIPULATE-release 900) &
 P=$!
 sleep 1
 sweep
@@ -88,7 +89,7 @@ print('   ', response.undo(i['id']))"
 kill -CONT "$P" 2>/dev/null; kill "$P" 2>/dev/null
 check "la reversión quedó en la memoria de decisiones" py "
 import sys; from arx.ai import decisions; sys.exit(0 if decisions.listed() else 1)"
-/tmp/MANIPULATE-release 900 &
+(exec -a sleep /tmp/MANIPULATE-release 900) &
 P2=$!
 sleep 1
 py "from arx.modules import response; response._save_findings({})"   # que vuelva como nuevo

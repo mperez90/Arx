@@ -50,6 +50,15 @@ class Chat(unittest.TestCase):
         self.assertIn("attacker_writable", msg)
         self.assertTrue(msg.rstrip().endswith("The owner asks: ¿qué tal?"))
 
+    def test_a_quiet_server_still_has_arx_own_status(self):
+        """CI 2026-12-08: sin hallazgos ni incidentes el chat iba sin un solo hecho («¿todo bien?» sin datos)."""
+        response._save_findings({})
+        d = chat.state_facts()
+        st = next(f for f in d.facts if f["name"] == "arx_status")
+        self.assertEqual(st["trust"], "arx")
+        self.assertIn("version", st["value"])
+        self.assertTrue(st["value"]["operator"]["shadow"])   # sin config: en la sombra
+
     def test_it_can_look_with_read_only_tools(self):
         eng = Eng([{"next": "tool", "tool": "blocks", "args": NULL_ARGS, "answer": ""},
                    {"next": "answer", "tool": "none", "args": NULL_ARGS, "answer": "Nada bloqueado."}])

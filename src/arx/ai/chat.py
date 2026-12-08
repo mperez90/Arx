@@ -35,10 +35,36 @@ def system_prompt() -> str:
     )
 
 
+def arx_status() -> dict:
+    """Cómo está Arx aquí, de su propio estado: también en un servidor tranquilo el chat sabe de qué habla («¿todo
+    bien?» → base sellada hace N días, modo, vigilancias, operador en sombra o no)."""
+    from arx import __version__, config
+    from arx.ai import autonomy
+    from arx.modules import baseline, guard
+    base = baseline.load() or {}
+    meta = base.get("meta") or {}
+    watch = guard.watch_status()
+    cfg = config.load_config()
+    ai = autonomy.settings(cfg)
+    out = {"version": __version__, "enforce": guard.mode_seen(),
+           "baseline": {"sealed": bool(meta.get("sealed")), "sealed_at": meta.get("sealed_at"),
+                        "updated": meta.get("updated")},
+           "watch": {"process": (watch.get("process") or {}).get("mode"),
+                     "sensitive_files": (watch.get("sensitive_files") or {}).get("mode"),
+                     "config_events_healthy": (watch.get("config_events") or {}).get("healthy")},
+           "watch_at": watch.get("at"),
+           "operator": {"shadow": ai.get("shadow"), "levels": ai.get("levels")}}
+    return {k: v for k, v in out.items() if v not in (None, {}, [])}
+
+
 def state_facts() -> dossier.Dossier:
     from arx.ai import corpus
     from arx.modules import guard, response
     d = dossier.Dossier()
+    try:
+        d.add("arx_status", arx_status(), "arx")
+    except Exception:  # el chat contesta aunque una pieza del estado no se pueda leer
+        pass
     st = response.load_findings()
     d.add("open_findings", [f"{e.get('sev')} {e.get('detail')}" for e in list(st.values())[-15:]], dossier.ATTACKER)
     d.add("in_force", [f"{i.get('kind')}: {i.get('detail')}" for i in response.undoable()[:15]], dossier.ATTACKER)
