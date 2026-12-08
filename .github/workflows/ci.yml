@@ -215,6 +215,29 @@ jobs:
         if: failure()
         run: docker exec wazuh tail -50 /var/ossec/logs/ossec.log || true
 
+  crowdsec:
+    # W11: Arx contra un CrowdSec de verdad: bouncer (decisiones aplicadas, rangos enormes rechazados, bajas) y watcher
+    # (una alerta de Arx que CrowdSec convierte en decisión).
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: CrowdSec LAPI
+        run: |
+          docker run -d --name cs -p 127.0.0.1:8080:8080 -e DISABLE_ONLINE_API=true crowdsecurity/crowdsec:v1.8.3 >/dev/null
+          for _ in $(seq 90); do docker exec cs cscli lapi status >/dev/null 2>&1 && break; sleep 2; done
+          docker exec cs cscli bouncers add arx-ci -o raw > "$RUNNER_TEMP/bouncer.key"
+          docker exec cs cscli machines add arx-ci --password ci-machine-password-123 -f /tmp/arx-ci.yaml --force >/dev/null
+          docker exec cs cscli decisions add --ip 185.220.101.5 --duration 2h >/dev/null
+          docker exec cs cscli decisions add --range 203.0.113.0/24 --duration 1h >/dev/null
+          docker exec cs cscli decisions add --range 10.0.0.0/8 --duration 1h >/dev/null
+      - name: Arx against it
+        run: python3 lab/crowdsec/check.py cs "$(cat "$RUNNER_TEMP/bouncer.key")" arx-ci ci-machine-password-123
+      - name: CrowdSec log on failure
+        if: failure()
+        run: docker logs --tail 80 cs || true
+
   repos:
     # W12: los repositorios APT y dnf, firmados con la llave que guarda la CI (secreto ARX_REPO_SIGNING_KEY, sin
     # contraseña; su huella pública está en packaging/arx-archive-keyring.asc y se comprueba aquí, para que nadie la

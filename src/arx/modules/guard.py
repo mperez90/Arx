@@ -1839,6 +1839,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if _quietly(lambda: profile.egress_watch_start(_wakeup), False) else tr("each sweep")))
         following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
+        from arx.modules import crowdsec
+        if _quietly(crowdsec.start, False):
+            print(tr("  CrowdSec: applying its decisions from {lapi}", lapi=crowdsec.settings()["lapi"]))
         rw = _quietly(lambda: ransomware.start(_wakeup, lambda: slow.enforce, cfg), "unavailable")
         print(tr("  mass encryption (ransomware): {mode}", mode=tr("watched live, {n} data root(s)",
                                                                      n=len(ransomware.status()["roots"]))
@@ -1897,6 +1900,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         last_start = time.monotonic()
         try:
             findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full)
+            if not once:   # CrowdSec activado después de arrancar (arx intel crowdsec --key): sin reiniciar Arx
+                from arx.modules import crowdsec
+                _quietly(crowdsec.start, False)
         except Exception as e:  # con Restart=always, morir aquí sería un bucle de ceguera
             if once:
                 raise

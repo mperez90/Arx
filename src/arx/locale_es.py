@@ -4191,4 +4191,46 @@ ES = {
         'imprimir las reglas de Wazuh para los eventos de Arx (para el manager de Wazuh)',
     "print the agent's localfile block instead":
         'imprimir en su lugar el bloque localfile del agente',
+    'CrowdSec LAPI URL (default http://127.0.0.1:8080)':
+        'URL de la LAPI de CrowdSec (por defecto http://127.0.0.1:8080)',
+    'CrowdSec machine id (cscli machines add)':
+        'id de máquina de CrowdSec (cscli machines add)',
+    'CrowdSec machine password (not shown): ':
+        'Contraseña de la máquina de CrowdSec (no se muestra): ',
+    'CrowdSec: {mode} · {n} decisions in force · {r} refused':
+        'CrowdSec: {mode} · {n} decisiones vigentes · {r} rechazadas',
+    'CrowdSec: off':
+        'CrowdSec: apagado',
+    '  CrowdSec: applying its decisions from {lapi}':
+        '  CrowdSec: aplicando sus decisiones desde {lapi}',
+    'apply your CrowdSec decisions (bouncer)':
+        'aplicar las decisiones de tu CrowdSec (bouncer)',
+    'read the bouncer key from standard input':
+        'leer la clave de bouncer de la entrada estándar',
+    'ask for the bouncer key (not shown)':
+        'pedir la clave de bouncer (no se muestra)',
+    'CA file to verify an https LAPI':
+        'fichero de CA para verificar una LAPI por https',
+    'stop applying CrowdSec decisions and remove them':
+        'dejar de aplicar las decisiones de CrowdSec y quitarlas',
+    'CrowdSec: {mode} · {lapi} · {n} decisions in force · {r} refused{err}':
+        'CrowdSec: {mode} · {lapi} · {n} decisiones vigentes · {r} rechazadas{err}',
+    'CrowdSec: off (arx intel crowdsec --key)':
+        'CrowdSec: apagado (arx intel crowdsec --key)',
+    "✓ CrowdSec off: its decisions were removed from Arx's firewall (Arx's own blocks stay).":
+        '✓ CrowdSec apagado: sus decisiones se quitaron del cortafuegos de Arx (los bloqueos propios de Arx siguen).',
+    '✓ CrowdSec connected ({lapi}). The guard applies its decisions within seconds; already {n} new.':
+        '✓ CrowdSec conectado ({lapi}). El guardián aplica sus decisiones en segundos; ya hay {n} nuevas.',
+    'CrowdSec decisions no longer applied':
+        'las decisiones de CrowdSec ya no se aplican',
+    'That does not look like a bouncer key (cscli bouncers add arx).':
+        'Eso no parece una clave de bouncer (cscli bouncers add arx).',
+    'CrowdSec decisions applied from {lapi}':
+        'decisiones de CrowdSec aplicadas desde {lapi}',
+    '✗ the LAPI did not answer ({e}). Saved anyway: the guard keeps trying.':
+        '✗ la LAPI no contestó ({e}). Se guarda igual: el guardián lo sigue intentando.',
+    'not started yet':
+        'aún sin arrancar',
+    'CrowdSec bouncer key (not shown): ':
+        'Clave de bouncer de CrowdSec (no se muestra): ',
 }

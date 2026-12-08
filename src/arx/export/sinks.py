@@ -22,13 +22,13 @@ from arx import config
 from arx.export import formats, schema
 from arx.export.transports import JsonFile, Permanent, Syslog, post, send_mail, signature
 
-TYPES = ("json", "syslog", "cef", "webhook", "slack", "discord", "teams", "smtp", "prometheus")
+TYPES = ("json", "syslog", "cef", "webhook", "slack", "discord", "teams", "smtp", "prometheus", "crowdsec")
 CHAT_TYPES = ("slack", "discord", "teams")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 DEFAULT_MIN_SEV = {"json": "info", "syslog": "info", "cef": "info", "webhook": "med", "slack": "high",
-                   "discord": "high", "teams": "high", "smtp": "high", "prometheus": "info"}
+                   "discord": "high", "teams": "high", "smtp": "high", "prometheus": "info", "crowdsec": "high"}
 SECRET_FIELDS = {"webhook": ("url", "hmac"), "slack": ("url",), "discord": ("url",), "teams": ("url",),
-                 "smtp": ("password",)}
+                 "smtp": ("password",), "crowdsec": ("password",)}
 MIN_INTERVAL_S = {"slack": 2.0, "discord": 2.0, "teams": 2.0, "webhook": 0.0, "smtp": 0.0}
 DIGEST_S = 300.0               # correo: lo alto espera hasta 5 min a juntarse con lo que venga; lo crítico, nada
 
@@ -75,6 +75,8 @@ def validate(spec: dict) -> list[str]:
             errs.append("to: a list of addresses")
         if spec.get("security", "starttls") not in ("starttls", "tls", "none"):
             errs.append("security: starttls, tls or none")
+    if typ == "crowdsec" and not spec.get("machine_id"):
+        errs.append("machine_id: required (cscli machines add <id> --password …)")
     for k in ("kinds", "exclude_kinds"):
         if spec.get(k) is not None and not (isinstance(spec[k], list) and all(isinstance(x, str) for x in spec[k])):
             errs.append(f"{k}: a list of kinds")
@@ -247,6 +249,65 @@ class SmtpSink(Sink):
         self.first_seen = None
 
 
+class CrowdsecSink(Sink):
+    """Lo que Arx detecta, a tu CrowdSec como alertas (como un «watcher»): sus perfiles deciden y sus bouncers
+    bloquean en el resto de tu red. Solo lo que tiene una IP de origen de un ataque."""
+    batch_whole = False
+    KINDS = ("auth_bruteforce", "port_scan", "credential_guessed", "reverse_shell", "intel_ip")
+
+    def __init__(self, spec):
+        super().__init__(spec)
+        self.lapi = str(spec.get("lapi") or "http://127.0.0.1:8080").rstrip("/")
+        self.token: str | None = None
+        self.token_until = 0.0
+
+    def _login(self) -> str:
+        import time as _t
+        if self.token and _t.time() < self.token_until:
+            return self.token
+        body = json.dumps({"machine_id": self.spec["machine_id"], "password": secret(self.name, "password") or "",
+                           "scenarios": [f"arx/{k}" for k in self.KINDS]}).encode()
+        _status, data = post(f"{self.lapi}/v1/watchers/login", body, None, self.spec.get("ca"), self.spec.get("pin"),
+                             self.spec.get("proxy"), want_body=True)
+        try:
+            self.token = json.loads(data or b"{}")["token"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise Permanent("CrowdSec login: no token in the answer") from e
+        self.token_until = _t.time() + 30 * 60
+        return self.token
+
+    @staticmethod
+    def alert(e: dict) -> dict | None:
+        import hashlib
+        t = e.get("target") or {}
+        ip = t.get("ip") or t.get("src")
+        if e.get("kind") not in CrowdsecSink.KINDS or not ip:
+            return None
+        at = str(e.get("at") or "")
+        scenario = f"arx/{e['kind']}"
+        return {"scenario": scenario, "scenario_hash": hashlib.sha256(scenario.encode()).hexdigest(),
+                "scenario_version": "1", "message": str(e.get("detail") or scenario)[:512], "events_count": 1,
+                "start_at": at, "stop_at": at, "capacity": 0, "leakspeed": "0", "simulated": False,
+                "source": {"scope": "Ip", "value": str(ip)},
+                "events": [{"timestamp": at, "meta": [{"key": "source_ip", "value": str(ip)},
+                                                      {"key": "arx_kind", "value": str(e.get("kind"))},
+                                                      {"key": "arx_id", "value": str(e.get("id") or "")}]}]}
+
+    def deliver(self, events):
+        alerts = [a for a in (self.alert(e) for e in events) if a]
+        if not alerts:
+            if any(e.get("kind") == "export_test" for e in events):
+                self._login()   # la prueba comprueba lo que se puede: que la LAPI acepta esa máquina
+            return
+        token = self._login()
+        try:
+            post(f"{self.lapi}/v1/alerts", json.dumps(alerts).encode(), {"Authorization": f"Bearer {token}"},
+                 self.spec.get("ca"), self.spec.get("pin"), self.spec.get("proxy"))
+        except Permanent:
+            self.token = None   # un 401 por token caducado: el siguiente intento entra de nuevo
+            raise
+
+
 def build(spec: dict) -> Sink:
     typ = spec["type"]
     if typ == "json":
@@ -262,6 +323,8 @@ def build(spec: dict) -> Sink:
     if typ == "prometheus":
         from arx.export.prom import PromSink
         return PromSink(spec)
+    if typ == "crowdsec":
+        return CrowdsecSink(spec)
     raise Permanent(f"unknown type {typ}")
 
 

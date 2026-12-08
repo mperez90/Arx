@@ -42,15 +42,29 @@ def register(sub) -> None:
     a.add_argument("--off", action="store_true", help=tr("stop checking and forget the key"))
     c = s.add_parser("check", help=tr("check an IP now"))
     c.add_argument("ip")
+    cs = s.add_parser("crowdsec", help=tr("apply your CrowdSec decisions (bouncer)"))
+    cs.add_argument("--lapi", default=None, help="http://127.0.0.1:8080")
+    cs.add_argument("--key-stdin", action="store_true", help=tr("read the bouncer key from standard input"))
+    cs.add_argument("--key", action="store_true", help=tr("ask for the bouncer key (not shown)"))
+    cs.add_argument("--ca", default=None, help=tr("CA file to verify an https LAPI"))
+    cs.add_argument("--off", action="store_true", help=tr("stop applying CrowdSec decisions and remove them"))
 
 
 def run(args: argparse.Namespace) -> int:
     cmd = getattr(args, "intel_cmd", None) or "status"
-    return {"status": _status, "abuseipdb": _abuseipdb, "check": _check}[cmd](args)
+    return {"status": _status, "abuseipdb": _abuseipdb, "check": _check, "crowdsec": _crowdsec}[cmd](args)
 
 
 def _status(_args=None) -> int:
-    from arx.modules import intel
+    from arx.modules import crowdsec, intel
+    if crowdsec.key():
+        st = crowdsec.saved_status()
+        print(tr("CrowdSec: {mode} · {lapi} · {n} decisions in force · {r} refused{err}",
+                 mode=st.get("mode", tr("not started yet")), lapi=crowdsec.settings()["lapi"],
+                 n=st.get("active", 0), r=st.get("refused", 0),
+                 err=f" · {printable(st['error'])}" if st.get("error") else ""))
+    else:
+        print(tr("CrowdSec: off (arx intel crowdsec --key)"))
     s = intel.settings()
     st = intel._load()
     today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -123,6 +137,52 @@ def _abuseipdb(args) -> int:
     if not (args.key or args.key_stdin or args.report or args.off):
         return _status()
     return 0
+
+
+def _crowdsec(args) -> int:
+    from arx.modules import crowdsec, response
+    cfg = config.load_config()
+    c = cfg.setdefault("crowdsec", {})
+    if args.off:
+        sec = config.load_secrets()
+        if sec.pop(crowdsec.SECRET, None) is not None:
+            config.save_secrets(sec)
+        cfg.pop("crowdsec", None)
+        config.save_config(cfg)
+        crowdsec.flush()
+        response.record({"kind": "crowdsec_off", "sev": "info", "detail": tr("CrowdSec decisions no longer applied")})
+        print(tr("✓ CrowdSec off: its decisions were removed from Arx's firewall (Arx's own blocks stay)."))
+        return 0
+    if args.lapi:
+        from arx.export.transports import Permanent, check_url
+        try:
+            check_url(args.lapi)
+        except Permanent as e:
+            print(tr("Not valid: {e}", e=str(e)))
+            return 1
+        c["lapi"] = args.lapi.rstrip("/")
+    if args.ca:
+        c["ca"] = args.ca
+    config.save_config(cfg)
+    if args.key or args.key_stdin:
+        key = sys.stdin.readline().strip() if args.key_stdin or not sys.stdin.isatty() \
+            else getpass.getpass(tr("CrowdSec bouncer key (not shown): ")).strip()
+        if not key or len(key) < 16:
+            print(tr("That does not look like a bouncer key (cscli bouncers add arx)."))
+            return 1
+        sec = config.load_secrets()
+        sec[crowdsec.SECRET] = key
+        config.save_secrets(sec)
+        try:
+            got = crowdsec.fetch(False)
+        except Exception as e:  # noqa: BLE001
+            print(tr("✗ the LAPI did not answer ({e}). Saved anyway: the guard keeps trying.", e=printable(str(e))))
+            return 1
+        print(tr("✓ CrowdSec connected ({lapi}). The guard applies its decisions within seconds; already {n} new.",
+                 lapi=crowdsec.settings()["lapi"], n=len(got.get("new") or [])))
+        response.record({"kind": "crowdsec_on", "sev": "info",
+                         "detail": tr("CrowdSec decisions applied from {lapi}", lapi=crowdsec.settings()["lapi"])})
+    return _status() if not (args.key or args.key_stdin) else 0
 
 
 def _check(args) -> int:

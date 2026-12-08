@@ -298,8 +298,9 @@ def _proxy_for(u: urllib.parse.SplitResult, proxy: str | None):
 
 
 def post(url: str, body: bytes, headers: dict | None = None, ca: str | None = None, pin: str | None = None,
-         proxy: str | None = None, timeout: float = TIMEOUT_S) -> int:
-    """POST sin seguir redirecciones. Devuelve el estado 2xx; lanza Transient o Permanent en lo demás."""
+         proxy: str | None = None, timeout: float = TIMEOUT_S, want_body: bool = False):
+    """POST sin seguir redirecciones. Devuelve el estado 2xx (o, con `want_body`, (estado, cuerpo)); lanza Transient o
+    Permanent en lo demás."""
     u = check_url(url)
     port = u.port or (443 if u.scheme == "https" else 80)
     path = (u.path or "/") + (f"?{u.query}" if u.query else "")
@@ -323,13 +324,13 @@ def post(url: str, body: bytes, headers: dict | None = None, ca: str | None = No
             conn.request("POST", path, body=body, headers={"Content-Type": "application/json",
                                                            "User-Agent": f"arx/{__version__}", **(headers or {})})
             r = conn.getresponse()
-            r.read(MAX_RESPONSE)
+            data = r.read(MAX_RESPONSE)
         except ssl.SSLCertVerificationError as e:
             raise Permanent(_short(e)) from e
         except (OSError, ssl.SSLError, http.client.HTTPException) as e:
             raise Transient(_short(e)) from e
         if 200 <= r.status < 300:
-            return r.status
+            return (r.status, data) if want_body else r.status
         if r.status in (408, 425, 429) or r.status >= 500:
             raise Transient(f"HTTP {r.status}", _retry_after(r.getheader("Retry-After")))
         if 300 <= r.status < 400:

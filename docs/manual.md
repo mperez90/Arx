@@ -1618,7 +1618,7 @@ manager: `arx export wazuh-rules > /var/ossec/etc/rules/arx_rules.xml` and resta
 each event a level by severity (critical 12, high 10, medium 7, low 4, info 3) and the ATT&CK technique of its kind,
 and they are generated from the same mapping as the events, so they never fall out of step.
 
-### 11.13 `arx intel`: IP reputation (AbuseIPDB)
+### 11.13 `arx intel`: IP reputation (AbuseIPDB) and CrowdSec
 
 ```bash
 sudo arx intel abuseipdb --key        # your AbuseIPDB API key (free account; not shown, kept in secrets.json)
@@ -1643,6 +1643,22 @@ AbuseIPDB's free plan allows 1,000).
 > others use it to block that IP: a customer of yours who mistyped a password many times could end up listed. Each IP
 > is reported at most once a day, and only public addresses. Turning it on shows this warning and asks for your
 > authorization word; AbuseIPDB's terms apply to your key.
+
+**CrowdSec**, in both directions:
+
+```bash
+sudo cscli bouncers add arx -o raw | sudo arx intel crowdsec --key-stdin     # on the CrowdSec host (LAPI :8080)
+sudo arx intel crowdsec --lapi https://crowdsec.example:8080 --key           # or a remote LAPI (https, verified)
+sudo arx export add crowdsec cs --machine-id arx-web01                       # and Arx's detections back to CrowdSec
+sudo arx intel crowdsec --off                                                # stop: its decisions leave the firewall
+```
+
+As a **bouncer**, Arx applies CrowdSec's `ban` decisions in its own nftables sets (`cs_block4`, `cs_block6`, with
+ranges and expiry), apart from what Arx blocks itself. They are outside data: never a range wider than /16 (IPv4) or
+/32 (IPv6), never an IP Arx never blocks (the host's own, your management SSH session, the out-of-bounds list), at
+most 7 days. As a **watcher** (export destination `crowdsec`, with a machine from `cscli machines add`), brute force,
+port scans, guessed passwords and reverse shells detected by Arx reach CrowdSec as alerts, and its profiles decide
+for the rest of your bouncers.
 
 ## 12. The improvement program
 
@@ -1864,7 +1880,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
-| `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>` | IP reputation; reporting only if you turn it on (section 11.13) |
+| `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
 | `arx shell` | | interactive console |
 
 **Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the
