@@ -24,7 +24,11 @@ class PollTests(unittest.TestCase):
         portwatch.take()
         portwatch.set_known(["tcp 22 all"])
         self.now = {("0.0.0.0", 22, 100): 0}
+        self.udp = {}
         p = mock.patch.object(portwatch, "listening", lambda: dict(self.now))
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(portwatch, "listening_udp", lambda: dict(self.udp))
         p.start()
         self.addCleanup(p.stop)
         p = mock.patch.object(portwatch, "_owner",
@@ -144,6 +148,31 @@ class StartTests(unittest.TestCase):
                 import time
                 time.sleep(0.01)
         self.assertEqual(portwatch.status()["mode"], "off")
+
+
+class UdpTests(PollTests):
+    """W4 (0.1.0): también los oyentes UDP, sin el ruido de los clientes."""
+
+    def test_a_new_udp_listener_is_noted(self):
+        prev = portwatch.poll(None)
+        self.udp = {("udp", "0.0.0.0", 4444, 300): 33}
+        portwatch.poll(prev)
+        self.assertEqual([r["item"] for r in portwatch.take()], ["udp 4444 all"])
+
+    def test_clients_are_not_listeners(self):
+        prev = portwatch.poll(None)
+        self.udp = {("udp", "0.0.0.0", 68, 301): 0, ("udp", "0.0.0.0", 546, 302): 0,
+                    ("udp", "0.0.0.0", 45123, 303): 1000}  # DHCP y un puerto efímero de un cliente DNS
+        with mock.patch("arx.modules.baseline._ephemeral_range", lambda: (32768, 60999)):
+            portwatch.poll(prev)
+        self.assertEqual(portwatch.take(), [])
+
+    def test_a_known_udp_service_is_not_noted(self):
+        portwatch.set_known(["tcp 22 all", portwatch.udp_item("127.0.0.53", 53)])  # lo que la base aprendió
+        prev = portwatch.poll(None)
+        self.udp = {("udp", "127.0.0.53", 53, 304): 101}
+        portwatch.poll(prev)
+        self.assertEqual(portwatch.take(), [])
 
 
 @unittest.skipUnless(hasattr(socket, "AF_NETLINK"), "sock_diag es de Linux")

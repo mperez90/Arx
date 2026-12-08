@@ -987,7 +987,7 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
              "detail": tr("new in {key}: {item}", key="listen_ports", item=item) + " · " +
              tr("it listened and closed before the sweep, {who}", who=who),
              "why": tr("a listener that opens and closes between sweeps is how a bind shell hides"),
-             "target": {"proto": "tcp", "port": int(r.get("port", 0)), "exposed": item.rsplit(" ", 1)[-1],
+             "target": {"proto": item.split(" ", 1)[0], "port": int(r.get("port", 0)), "exposed": item.rsplit(" ", 1)[-1],
                         "gone": True, "pid": r.get("pid"), "exe": r.get("exe")}}
         box = r.get("container")
         unit = str(r.get("cgroup") or "")

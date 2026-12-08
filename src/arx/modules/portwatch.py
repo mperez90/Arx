@@ -7,7 +7,8 @@ mismo mecanismo que `ss`, filtrado en el núcleo: el coste no crece con las cone
 base se apunta con su dueño en ese momento (pid, ejecutable, usuario, unit o contenedor) y despierta al guardián. Si
 en el barrido el puerto sigue abierto, lo trata el camino de siempre; si ya cerró, el guardián lo avisa con lo apuntado.
 
-UDP queda en el barrido: los sockets UDP sin conectar de clientes (DNS, DHCP) vistos cada 2 s serían ruido.
+W4 (0.1.0): también UDP (sockets sin conectar, el «escuchar» de UDP). Los de clientes (DNS, NTP) usan puertos
+efímeros y quedan fuera con la misma regla que la línea base; el cliente DHCP (68, 546) también.
 Sin sock_diag (núcleo sin el módulo), el vigía no arranca y todo sigue como antes; `status()` lo dice.
 """
 from __future__ import annotations
@@ -27,6 +28,8 @@ SOCK_DIAG_BY_FAMILY = 20
 NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
 NLMSG_ERROR, NLMSG_DONE = 2, 3
 TCP_LISTEN = 10
+UDP_UNCONNECTED = 7         # TCP_CLOSE: un socket UDP sin conectar es el que «escucha»
+UDP_CLIENT_PORTS = {68, 546}  # el cliente DHCP abre y cierra en sus renovaciones: no es un servicio
 
 _state: dict = {"mode": "off", "error": None}
 _stop = threading.Event()  # espera propia, no time.sleep: se puede parar, y no comparte reloj con nadie
@@ -35,12 +38,12 @@ _pending: list[dict] = []
 _lock = threading.Lock()
 
 
-def _query(family: int) -> list[tuple[str, int, int, int]]:
-    """(host local, puerto, uid, inodo) de los sockets TCP en LISTEN de una familia."""
+def _query(family: int, proto: int = socket.IPPROTO_TCP, state: int = TCP_LISTEN) -> list[tuple[str, int, int, int]]:
+    """(host local, puerto, uid, inodo) de los sockets de una familia en ese estado (TCP en LISTEN por defecto)."""
     s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_SOCK_DIAG)
     try:
         s.settimeout(2)
-        req = struct.pack("=BBBxI", family, socket.IPPROTO_TCP, 0, 1 << TCP_LISTEN) + b"\0" * 48
+        req = struct.pack("=BBBxI", family, proto, 0, 1 << state) + b"\0" * 48
         s.send(struct.pack("=LHHLL", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0) + req)
         out = []
         while True:
@@ -68,6 +71,24 @@ def _query(family: int) -> list[tuple[str, int, int, int]]:
 def listening() -> dict[tuple, int]:
     """{(host, puerto, inodo): uid} de todo lo TCP en escucha, IPv4 e IPv6."""
     return {(h, p, i): u for fam in (socket.AF_INET, socket.AF_INET6) for h, p, u, i in _query(fam)}
+
+
+def listening_udp() -> dict[tuple, int]:
+    """{("udp", host, puerto, inodo): uid} de los sockets UDP sin conectar; {} si el núcleo no responde."""
+    try:
+        return {("udp", h, p, i): u for fam in (socket.AF_INET, socket.AF_INET6)
+                for h, p, u, i in _query(fam, socket.IPPROTO_UDP, UDP_UNCONNECTED)}
+    except (OSError, AttributeError):  # sin sock_diag para UDP (o fuera de Linux): TCP sigue
+        return {}
+
+
+def udp_item(host: str, port: int) -> str | None:
+    """'udp 53 all', o None si es de un cliente (puerto efímero, DHCP)."""
+    from arx.modules import baseline, recon
+    if port in UDP_CLIENT_PORTS:
+        return None
+    local = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return baseline.port_item("udp", local, recon._classify_exposure(local))
 
 
 def item(host: str, port: int) -> str:
@@ -125,13 +146,17 @@ def take() -> list[dict]:
 
 def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
     """Una pasada: apunta lo nuevo y desconocido respecto a `prev`. Devuelve lo de ahora (el `prev` de la siguiente)."""
-    cur = listening()
+    cur = {**listening(), **listening_udp()}
     if prev is None:
         return cur
     for key in cur.keys() - prev.keys():
-        host, port, inode = key
-        it = item(host, port)
-        if it in _known:
+        if len(key) == 4:  # UDP
+            _proto, host, port, inode = key
+            it = udp_item(host, port)
+        else:
+            host, port, inode = key
+            it = item(host, port)
+        if it is None or it in _known:
             continue
         rec = {"at": time.time() if now is None else now, "item": it, "host": host, "port": port,
                "uid": cur[key], **_owner(inode)}
