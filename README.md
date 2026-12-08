@@ -8,7 +8,7 @@ actions it can undo. Anything irreversible waits for you.
 
 <sub>Real output of [`lab/demo.sh`](lab/demo.sh), with long waits shortened.</sub>
 
-> **Status:** v0.0.9.2 (Core) is the stable release; v0.1.0rc2 is a release candidate under test (`install.sh`
+> **Status:** v0.0.9.2 (Core) is the stable release; v0.1.0rc3 is a release candidate under test (`install.sh`
 > keeps installing the stable one). **Arx Core is free and available now.** The paid
 > tiers open after Core completes its public testing phase, **Pro first, Business last**.
 > Founding pricing (half price, first 500 purchases of each plan) is reserved for that
