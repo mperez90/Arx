@@ -762,6 +762,10 @@ def _container_exec(base: dict, snap: dict) -> list[dict]:
         return []
     first = (base.get("meta") or {}).get("container_images") or {}
     images = set(first) | {i.partition("|")[0] for i in known}
+    # contenedores sin root (los arranca cualquier usuario con su propia imagen) y los que no tienen una capa
+    # escribible legible (sin drift que decida): lo nuevo se dice un grado más alto (revisión de seguridad, fase 1)
+    flags = sensors.image_flags()
+    louder = flags.get("rootless", set()) | flags.get("undecided", set())
     grace = (datetime.now(timezone.utc) - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
     learn, out, fresh = [], [], {}
     for item in new:
@@ -769,17 +773,18 @@ def _container_exec(base: dict, snap: dict) -> list[dict]:
         if image not in images:
             fresh.setdefault(image, []).append(exe)
             learn.append(item)
-        elif first.get(image, "") >= grace:
+        elif first.get(image, "") >= grace and image not in louder:  # sin gracia para lo que no se puede decidir
             learn.append(item)
         else:
-            out.append({"sev": "low", "kind": "container_exec", "set": "container_exec", "item": item,
+            out.append({"sev": "med" if image in louder else "low", "kind": "container_exec",
+                        "set": "container_exec", "item": item,
                         "detail": tr("container image {image} ran a program of its own not seen before: {exe}",
                                      image=image, exe=exe),
                         "why": tr("it came in the image (it is not drift), but this image had never run it"),
                         "target": {"image": image, "exe": exe}, "fp_key": f"container_exec|{item}"})
     baseline.learn_container_exec(learn)
     for image, exes in sorted(fresh.items()):
-        out.append({"sev": "info", "kind": "container_image",
+        out.append({"sev": "low" if image in louder else "info", "kind": "container_image",
                     "detail": tr("new container image started: {image} ({n} program(s) learned)",
                                  image=image, n=len(exes)),
                     "why": tr("a deployment: what an image runs in its first {m} minutes is learned; anything that "

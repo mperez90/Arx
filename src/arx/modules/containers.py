@@ -228,9 +228,101 @@ def addresses(pid: int) -> list[str]:
     return out[:8]
 
 
+# ── ¿de verdad es un contenedor? (revisión de seguridad de la fase 1) ───────
+# Las rutas que crea root (system.slice, machine.slice, kubepods, /docker/<id>) se creen por su nombre. En el subárbol
+# DELEGADO de un usuario (user@UID.service, o un cgroup que no es de root) cualquiera crea un scope llamado
+# «docker-<64 hex>.scope» con `systemd-run --user --scope` y sin root: su implante pasaba por contenedor, salía de la
+# comparación del host y Arx se negaba a contenerlo. Ahí un contenedor se cree solo con pruebas que no da un nombre:
+# su propio espacio de nombres de usuario y de montaje, y otra raíz (Podman sin root siempre los crea).
+CGROUP_FS = "/sys/fs/cgroup"
+_DELEGATED_RE = re.compile(r"(?:^|/)user@\d+\.service(?:/|$)")
+
+
+def delegated(box: dict) -> bool:
+    cg = str(box.get("cgroup") or "")
+    if _DELEGATED_RE.search(cg):
+        return True
+    try:
+        return os.stat(f"{CGROUP_FS}/{cg}").st_uid != 0
+    except OSError:
+        return False
+
+
+def _ns(proc_root: str, who: str, name: str) -> str | None:
+    try:
+        return os.readlink(f"{proc_root}/{who}/ns/{name}")
+    except OSError:
+        return None
+
+
+def verify(pid: int, box: dict | None, proc_root: str | None = None) -> dict | None:
+    """`box` si es un contenedor de verdad, marcado `rootless` si vive en un subárbol delegado; None si no."""
+    if not box:
+        return None
+    if not delegated(box):
+        return box
+    root = proc_root or PROC_ROOT
+    for name in ("user", "mnt"):
+        mine, theirs = _ns(root, "self", name), _ns(root, str(pid), name)
+        if not mine or not theirs or mine == theirs:
+            return None
+    try:
+        a, b = os.stat(f"{root}/{pid}/root/"), os.stat(f"{root}/self/root/")
+    except OSError:
+        return None
+    if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+        return None  # `unshare -Urm` sin otra raíz: un proceso del host con disfraz
+    return {**box, "rootless": True}
+
+
+# ── ejecutar desde un montaje escribible (volumen, bind mount, emptyDir, tmpfs) ─
+# El drift por capa escribible no ve lo que vive en un volumen: `curl -o /data/x; /data/x` tras un RCE no estaba en la
+# capa y se perdía. Lo que se ejecuta desde un montaje escribible que no es la raíz del contenedor tampoco venía en la
+# imagen. Los montajes de un contenedor no cambian mientras vive: se leen una vez por contenedor.
+_PSEUDO_FS = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "securityfs", "debugfs", "tracefs", "bpf",
+              "fusectl", "configfs", "pstore", "binfmt_misc", "autofs", "hugetlbfs", "nsfs", "devtmpfs"}
+_mounts_cache: dict[str, list[tuple[str, bool]]] = {}
+
+
+def _unescape(s: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def _mounts(pid: int, box: dict) -> list[tuple[str, bool]]:
+    hit = _mounts_cache.get(box["id"])
+    if hit is not None:
+        return hit
+    out = []
+    for line in (_read(f"{PROC_ROOT}/{pid}/mountinfo", 1 << 20) or "").splitlines():
+        head, _, tail = line.partition(" - ")
+        f, t = head.split(), tail.split()
+        if len(f) < 6 or not t or t[0] in _PSEUDO_FS:
+            continue
+        mp, opts = _unescape(f[4]), f[5].split(",")
+        if mp == "/":
+            continue
+        out.append((mp, "rw" in opts and "noexec" not in opts))
+    if len(_mounts_cache) >= CONTAINERS_MAX:
+        _mounts_cache.pop(next(iter(_mounts_cache)))
+    _mounts_cache[box["id"]] = out
+    return out
+
+
+def volume_of(pid: int, box: dict, path: str) -> str | None:
+    """El montaje escribible (que no es la raíz del contenedor) donde vive `path` (ruta de dentro), o None."""
+    if not path.startswith("/"):
+        return None
+    best = None
+    for mp, writable in _mounts(pid, box):
+        if path == mp or path.startswith(mp.rstrip("/") + "/"):
+            if best is None or len(mp) > len(best[0]):
+                best = (mp, writable)
+    return best[0] if best and best[1] else None
+
+
 def of_process(pid: int) -> dict | None:
     """El contenedor de un proceso cualquiera (no solo de uno que escucha), o None si corre en el host."""
-    return identify(_cgroup(pid))
+    return verify(pid, identify(_cgroup(pid)))
 
 
 def _read(path: str, limit: int = 65536) -> str | None:

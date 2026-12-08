@@ -407,13 +407,13 @@ class ReverseShellOwner(SiteCase):
         self.assertEqual(self.w.opened, [(4242, {"birth": 777}), (5151, {"exe": "/bin/bash"})])
         self.assertEqual(self.w.sent, [(4242, signal.SIGSTOP), (5151, signal.SIGSTOP)])
         sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
-        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242, 5151], "births": {"4242": 777}}])
+        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242, 5151], "pid_only": True, "births": {"4242": 777}}])
 
     def test_an_owner_that_is_no_longer_the_one_is_not_in_the_revert(self):
         self.w.alive = {5151}
         self.r.handle(self.finding({"4242": 777}), enforce=True, cfg={})
         sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
-        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [5151]}])
+        self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [5151], "pid_only": True}])
         self.assertEqual(self.w.sent, [(5151, signal.SIGSTOP)])
 
 

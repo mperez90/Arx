@@ -2989,4 +2989,14 @@ ES = {
         'registrar y avisar (solo CPU sostenida)',
     'CPU alone does not prove mining: a heavy program of yours looks the same. If it is yours: arx accept':
         'la CPU sola no prueba que mine: un programa tuyo pesado se ve igual. Si es tuyo: arx accept',
+    'log and alert (it ran from a volume)':
+        'registrar y avisar (se ejecutó desde un volumen)',
+    "code mounted from a volume (development, a CI runner) does this too; from /tmp or with a miner's name it is contained. If it is yours: arx accept":
+        'el código montado desde un volumen (desarrollo, un runner de CI) también lo hace; desde /tmp o con nombre de minero se contiene. Si es tuyo: arx accept',
+    'it ran from a writable volume mounted into the container ({mount}): what is written there did not come with the image':
+        'se ejecutó desde un volumen escribible montado en el contenedor ({mount}): lo que se escribe ahí no venía con la imagen',
+    'the path goes through a link someone else controls: not restored':
+        'la ruta pasa por un enlace que controla otro: no se restauró',
+    'the path goes through a link someone else controls':
+        'la ruta pasa por un enlace que controla otro',
 }

@@ -126,13 +126,19 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     box = containers.identify(_read(f"{proc_root}/{pid}/cgroup"))
     if not box or box.get("runtime") in containers.SYSTEM_CONTAINERS:
         return None
+    box = containers.verify(pid, box, proc_root)  # un nombre en un subárbol delegado no basta
+    if not box:
+        return None
     try:
         exe = os.readlink(f"{proc_root}/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return None
     upper, image = containers.layers(pid, box)
+    volume = None
     if not containers.drifted(exe, upper):
-        return None
+        volume = containers.volume_of(pid, box, exe)  # desde un volumen o montaje escribible
+        if not volume:
+            return None
     st = _stat(pid)
     parent = st[0] if st else None
     nspid = next((ln.split()[-1] for ln in _read(f"{proc_root}/{pid}/status").splitlines()
@@ -140,7 +146,7 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
     admin = (parent is not None and nspid != "1"
              and containers.identify(_read(f"{proc_root}/{parent}/cgroup")) is None)
     ev = {"pid": pid, "start": st[1] if st else None, "exe": exe, "box": box, "image": image, "upper": upper,
-          "admin": admin, "seen": time.time()}
+          "admin": admin, "seen": time.time(), "volume": volume}
     _ctr_events.append(ev)
     return ev
 

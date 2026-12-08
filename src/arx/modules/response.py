@@ -193,7 +193,7 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
             evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
             return tr("the process that attached was ended so that {victim} resumes (it had it stopped)",
                       victim=str(target.get("victim_exe") or victim)) + f" · {evidence}", None
-    revert = {"tool": "sigstop", "exe": exe, "pids": [pid]}
+    revert = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True}
     register_block(finding, revert)
     return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=1, m=DEFAULT_TTL_MIN), revert
 
@@ -224,7 +224,7 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
     evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
     if not stopped:
         return tr("could not suspend (race or permissions)") + f" · {evidence}", None
-    revert = {"tool": "sigstop", "exe": exe, "pids": stopped,
+    revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
               **({"births": {k: v for k, v in births.items() if int(k) in stopped}} if births else {})}
     register_block(finding, revert)
     return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=len(stopped),
@@ -293,6 +293,10 @@ def classify(finding: dict) -> dict:
         return {"tier": 0, "action": tr("log and alert (new script from the web server)"), "reversible": True,
                 "why": tr("installing a plugin from the panel looks the same: no signature and not in an upload "
                           "directory")}
+    if kind == "container_drift" and finding.get("sev") == "med":
+        return {"tier": 0, "action": tr("log and alert (it ran from a volume)"), "reversible": True,
+                "why": tr("code mounted from a volume (development, a CI runner) does this too; from /tmp or with a "
+                          "miner's name it is contained. If it is yours: arx accept")}
     if kind == "container_drift" and finding.get("sev") in ("info", "low"):
         return {"tier": 0, "action": tr("log and alert (started from outside the container)"), "reversible": True,
                 "why": tr("docker exec / kubectl exec from the host: an administrator, not the application")}
@@ -1116,11 +1120,9 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
                         # ruta puede ser la de dentro de un contenedor: «restaurarla» crearía el binario en el host
                         **({} if (remove if restorable is None else restorable) else {"copy": True})}
     config.write_json(_vault_manifest_path(), manifest)
-    try:
-        if remove:  # W3: la evidencia de lo que corre sin fichero solo se copia (la ruta del host puede ser otra cosa)
-            os.unlink(path)  # el fichero hostil sale de su sitio
-    except OSError:
-        pass
+    if remove:  # W3: la evidencia de lo que corre sin fichero solo se copia (la ruta del host puede ser otra cosa)
+        from arx.modules import safepath
+        safepath.unlink(path)  # el fichero hostil sale de su sitio, sin seguir enlaces por el camino
     return str(q)
 
 
@@ -1149,12 +1151,14 @@ def restore_quarantined(qid: str) -> str | None:
         if os.path.lexists(dest):
             return tr("{dest} already exists: not overwritten. Move it first if you want this one "
                       "back", dest=printable(dest))
+        from arx.modules import safepath
         try:
             with open(q, "rb") as src:
-                out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(out, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-            os.chmod(dest, int(meta.get("mode", 0o600)))
+                # sin seguir enlaces y con el modo sobre el propio descriptor: el directorio puede ser de www-data
+                ok = safepath.write_file(dest, src, int(meta.get("mode", 0o600)), exclusive=True)
+            if not ok:
+                return tr("could not restore {dest} ({strerror})", dest=printable(dest),
+                          strerror=tr("the path goes through a link someone else controls"))
             os.unlink(q)
         except OSError as e:
             return tr("could not restore {dest} ({strerror})",
@@ -1302,10 +1306,13 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
             q = quarantine_file(path)  # la versión hostil no se pierde: es evidencia
             if q:
                 quarantined.append(q)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(good)
-        os.chmod(path, int(meta.get("mode", 0o600)))
+        # revisión de seguridad de la fase 1: los grupos nuevos vigilan rutas de usuarios (~/.bashrc, sus unidades de
+        # systemd). Escribir siguiendo enlaces dejaba al usuario redirigir la escritura de root a /etc/passwd.
+        from arx.modules import safepath
+        if not safepath.write_file(path, good, int(meta.get("mode", 0o600))):
+            record({"kind": "restore_refused", "detail": path,
+                    "result": tr("the path goes through a link someone else controls: not restored")})
+            continue
         restored.append(path)
     for path in sorted(set(current_files) - set(known)):
         q = quarantine_file(path)  # intruso: sin copia buena porque no existía al sellar
@@ -3175,15 +3182,31 @@ def _release_confinement(revert: dict) -> str:
     return tr("network restored to: {what}", what=", ".join(done) or "—")
 
 
+# Revisión de seguridad de la fase 1: un programa compartido (una shell, un intérprete, un demonio del sistema) nunca
+# se contiene «entero». Un usuario sin privilegios lanzaba `bash -c '…' xmrig` y la contención se extendía a todas las
+# bash del host (las de root también); un contenedor llamaba /usr/sbin/sshd a su binario y se paraba el sshd del host.
+_SHARED_EXE_RE = re.compile(r"^(?:(?:ba|da|z|k|c|tc|fi|a|mk|yash|r)?sh|busybox|toybox|python[\d.]*|pypy[\d.]*|"
+                            r"perl[\d.]*|ruby[\d.]*|php[\w.-]*|node(?:js)?|deno|bun|java|lua[\d.]*|tclsh[\d.]*|"
+                            r"awk|gawk|mawk|sudo|su|env|nohup|setsid|timeout|xargs|sleep|stdbuf|nice|ionice|"
+                            r"systemd[\w-]*|containerd[\w-]*|runc|crun|conmon|dockerd|docker[\w-]*|kubelet|"
+                            r"sshd(?:-session|-auth)?|auditd|rsyslogd|cron|crond|dbus-[\w-]+)$")
+
+
+def shared_exe(exe: str) -> bool:
+    base = os.path.basename(str(exe or ""))
+    return base in _PROTECTED_EXES or bool(_SHARED_EXE_RE.match(base))
+
+
 def _extend_containment(blk: dict) -> int:
-    """Un proceso nuevo del mismo programa (cron, un reinicio) no se escapa de lo ya decidido."""
+    """Un proceso nuevo del mismo programa (cron, un reinicio) no se escapa de lo ya decidido. Nunca un programa
+    compartido ni nada del propio Arx: lo que se decidió fue sobre UN programa soltado, no sobre /bin/bash."""
     revert = blk.get("revert") if isinstance(blk.get("revert"), dict) else {}
     exe, tool = revert.get("exe"), revert.get("tool")
     if tool not in ("sigstop", "confine") or not isinstance(exe, str) or revert.get("pid_only") \
-            or not _is_linux_root():
+            or not _is_linux_root() or shared_exe(exe):
         return 0
     births: dict = {}
-    pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid()]
+    pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not _is_own_process(p)]
     new = []
     if tool == "sigstop":
         for pid in pids:
@@ -3460,7 +3483,7 @@ def _contain_container_drift(target: dict, finding: dict) -> tuple[str, dict | N
     stopped = [p for p in pids if _signal(p, signal.SIGSTOP, exe=exe)]
     if not stopped:
         return " · ".join(x for x in (tr("could not suspend (race or permissions)"), net, evidence) if x), None
-    revert = {"tool": "sigstop", "exe": exe, "pids": stopped}
+    revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True}
     register_block(finding, revert)
     return " · ".join(x for x in (tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)",
                                      n=len(stopped), m=DEFAULT_TTL_MIN), net, evidence) if x), revert
@@ -3740,7 +3763,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
                     if isinstance(start, int):
                         kept[str(pid)] = start
         if stopped:
-            reverts.append({"tool": "sigstop", "exe": exe, "pids": stopped, **({"births": kept} if kept else {})})
+            reverts.append({"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
+                            **({"births": kept} if kept else {})})
             actions.append(tr("owning process suspended ({n} pid)", n=len(stopped)))
         else:
             actions.append(tr("no live process to suspend"))

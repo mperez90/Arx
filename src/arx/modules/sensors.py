@@ -672,9 +672,11 @@ def read_denied_opens(lines: list[str] | None = None) -> list[dict]:
 _TAINT_BAD = set("OEF")   # fuera de árbol, sin firmar, cargado a la fuerza
 
 
-def _in_a_container(cg: str) -> bool:
+def _in_a_container(cg: str, pid: int | None = None) -> bool:
+    """¿Contenedor de verdad? Con el pid, un nombre de cgroup en un subárbol delegado no basta (containers.verify)."""
     from arx.modules import containers
-    return containers.identify(cg) is not None
+    box = containers.identify(cg)
+    return (containers.verify(pid, box) if box and isinstance(pid, int) else box) is not None
 
 
 def kernel_modules(proc_root: str = "/proc") -> dict[str, str] | None:
@@ -770,7 +772,8 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
         if _PTRACE_SENSITIVE.match(vname):
             sev = "crit"
-        elif _in_a_container(cg) or (cg.startswith("system.slice/") and cg.endswith(".service")):
+        elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
+                (cg.startswith("system.slice/") and cg.endswith(".service")):
             sev = "high"
         elif login and _PTRACE_DEBUGGERS.match(tname):
             sev = "info"
@@ -861,7 +864,13 @@ def collect_events() -> list[dict]:
 # que una imagen hace de forma legítima al arrancar (instalar algo, compilar) se aprende por imagen, mientras Arx aprende
 # o con `arx accept`, y no vuelve a avisar. Cada proceso se evalúa una vez en su vida.
 _DRIFT_TMP = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/")
-_drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva, capa) o None (host)
+_drift_seen: dict[tuple, tuple | None] = {}   # (pid, arranque, exe) → (box, imagen, deriva, capa, volumen) o None
+_image_flags: dict[str, set] = {"rootless": set(), "undecided": set()}  # del último recorrido
+
+
+def image_flags() -> dict[str, set]:
+    """Imágenes de contenedores sin root y aquellas cuyo drift no se puede decidir (sin capa escribible legible)."""
+    return _image_flags
 
 
 def _stat_of(proc_root: str, name: str) -> tuple[int | None, int | None]:
@@ -909,6 +918,7 @@ def _container_scan_now(proc_root: str) -> list[dict]:
     except OSError:
         return []
     alive, out = set(), []
+    flags: dict[str, set] = {"rootless": set(), "undecided": set()}
     for name in entries:
         if not name.isdigit():
             continue
@@ -920,23 +930,33 @@ def _container_scan_now(proc_root: str) -> list[dict]:
         key = (int(name), start, exe)
         alive.add(key)
         if key not in _drift_seen:
-            box = containers.identify(_read_text(f"{proc_root}/{name}/cgroup"))
+            box = containers.verify(int(name), containers.identify(_read_text(f"{proc_root}/{name}/cgroup")),
+                                    proc_root)
             if box is None or box.get("runtime") in containers.SYSTEM_CONTAINERS:
                 _drift_seen[key] = None
             else:
                 upper, image = containers.layers(int(name), box)
-                _drift_seen[key] = (box, image, containers.drifted(exe, upper), upper)
+                drift, volume = containers.drifted(exe, upper), None
+                if not drift:  # no está en la capa: ¿vive en un volumen o montaje escribible?
+                    volume = containers.volume_of(int(name), box, exe)
+                    drift = True if volume else drift
+                _drift_seen[key] = (box, image, drift, upper, volume)
         hit = _drift_seen.get(key)
         if hit:
-            box, image, drift, upper = hit
+            box, image, drift, upper, volume = hit
+            if box.get("rootless"):
+                flags["rootless"].add(image)
+            if drift is None:
+                flags["undecided"].add(image)
             # docker/kubectl exec: el padre está fuera del contenedor. El init del contenedor también tiene el padre
             # fuera (el shim), pero si el init pasa a ejecutar algo soltado después no lo lanzó ningún administrador.
             admin = bool(drift) and (parent is not None and _ns_pid(proc_root, name) != 1
                                      and containers.identify(_read_text(f"{proc_root}/{parent}/cgroup")) is None)
             out.append({"pid": int(name), "exe": exe, "box": box, "image": image, "drift": bool(drift),
-                        "admin": admin, "upper": upper, "start": start})
+                        "admin": admin, "upper": upper, "start": start, "volume": volume})
     for key in set(_drift_seen) - alive:
         _drift_seen.pop(key, None)
+    _image_flags.update(flags)
     return out
 
 
@@ -972,13 +992,17 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
         if item in known:
             continue
         g = groups.setdefault((d["box"]["id"], d["exe"]), {**d, "pids": [], "ended": [], "item": item})
+        g["volume"] = g.get("volume") or d.get("volume")
         (g["pids"] if (d["pid"], d.get("start")) in alive else g["ended"]).append(d["pid"])
         g["admin"] = g["admin"] and d["admin"]
         g["upper"] = g.get("upper") or d.get("upper")
     out = []
     for (_cid, exe), g in sorted(groups.items()):
+        # desde un volumen sin más señales: med (un volumen de código en desarrollo, un runner de CI); desde /tmp (un
+        # emptyDir, un tmpfs) o con nombre de minero: crit, venga de la capa o de un volumen
         sev = ("info" if g["admin"] else
-               "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else "high")
+               "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else
+               "med" if g.get("volume") else "high")
         box = g["box"]
         who = ", ".join(map(str, sorted(g["pids"]))) or tr("{v}, already ended", v=", ".join(map(str, g["ended"])))
         out.append({
@@ -987,10 +1011,13 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
                          runtime=box["runtime"], cid=box["id"][:12], exe=exe, v=who),
             "why": (tr("an administrator started it from outside the container (docker exec / kubectl exec)")
                     if g["admin"] else
+                    tr("it ran from a writable volume mounted into the container ({mount}): what is written there did "
+                       "not come with the image", mount=g["volume"]) if g.get("volume") else
                     tr("an image does not change: an executable that appears in the container's writable layer was "
                        "put there afterwards (a dropper, a miner, an attacker's tool)")),
             "target": {"exe": exe, "pids": sorted(g["pids"]), "container": box, "image": g["image"],
                        "cgroup": box.get("cgroup"), **({"upper": g["upper"]} if g.get("upper") else {}),
+                       **({"volume": g["volume"]} if g.get("volume") else {}),
                        **({"ended": sorted(g["ended"])} if g["ended"] else {})},
             "set": "container_drift", "item": g["item"],
             "fp_key": f"container_drift|{box['id'][:12]}|{exe}"})
@@ -1792,7 +1819,7 @@ def _revshell_context(pid: int) -> tuple[str, str]:
     vive en un contenedor; high en una sesión interactiva (alguien que ya entró) o si no se sabe."""
     from arx.modules import containers
     cg = _proc_cgroup(pid)
-    if containers.identify(cg):  # W2: el mismo clasificador para todo, relativo al contenedor del propio Arx
+    if containers.verify(pid, containers.identify(cg)):  # W2: el mismo clasificador, con pruebas si es delegado
         return tr("inside a container"), "crit"
     cur, seen = pid, set()
     for _ in range(10):
@@ -1882,9 +1909,12 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
 #   · CPU sostenida (≥ MINER_CPU de un núcleo en MINER_SWEEPS barridos seguidos) de un programa que no es de ningún
 #     paquete → high. En un contenedor solo cuentan las dos primeras: allí la CPU alta es normal y el paquete del
 #     host no dice nada (W2 traerá la base por imagen).
-_MINER_ARGS = re.compile(r"stratum\+(?:tcp|ssl|tls)://|--donate-level|--randomx|--cpu-max-threads-hint|"
-                         r"\b(?:xmrig|cryptonight|nicehash|minexmr|supportxmr|moneroocean|c3pool|hashvault|nanopool|"
-                         r"2miners|f2pool|herominers)\b", re.I)
+# Señales fuertes (el protocolo y las opciones de un minero) y débiles (un nombre de minero o de pool en cualquier
+# argumento). Las débiles no cuentan para un programa compartido o de un paquete: `grep xmrig /var/log/syslog` del
+# administrador, o un backend de PostgreSQL con «xmrig» como usuario en su título (revisión de seguridad de la fase 1).
+_MINER_ARGS = re.compile(r"stratum\+(?:tcp|ssl|tls)://|--donate-level|--randomx|--cpu-max-threads-hint", re.I)
+_MINER_WORDS = re.compile(r"\b(?:xmrig|cryptonight|nicehash|minexmr|supportxmr|moneroocean|c3pool|hashvault|nanopool|"
+                          r"2miners|f2pool|herominers)\b", re.I)
 _MINER_NAMES = re.compile(r"^(?:xmrig.*|xmr-stak.*|cpuminer.*|minerd|ccminer|t-rex|nbminer|lolminer|phoenixminer|"
                           r"kdevtmpfsi|kinsing|dbused)$", re.I)
 MINER_CPU = 0.75
@@ -1941,7 +1971,8 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=()) 
             except OSError:
                 continue
             seen["exe"] = exe
-            if _MINER_ARGS.search(cmd):
+            if _MINER_ARGS.search(cmd) or (_MINER_WORDS.search(cmd) and not response.shared_exe(exe)
+                                           and not _verified_exe(exe, now)):
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
@@ -1956,7 +1987,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=()) 
             continue
         if seen["marked"]:
             hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
-        elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid)) \
+        elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid), pid) \
                 and not _verified_exe(exe, now):
             hits.setdefault(exe, {"pids": [], "sev": "med", "why": tr("sustained CPU from a program that is not "
                                                                       "from any package"),

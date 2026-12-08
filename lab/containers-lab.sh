@@ -34,7 +34,7 @@ cleanup() {
     done
     docker rm -f arxlab-web arxlab-app arxlab-c2 >/dev/null 2>&1
     [ -n "$HAVE_PODMAN" ] && podman rm -f arxlab-papp >/dev/null 2>&1
-    pkill -CONT -f '/(tmp/xmrig|opt/tool|opt/adm)' 2>/dev/null
+    pkill -CONT -f '/(tmp/xmrig|opt/tool|opt/adm|data/tool|scratch/xmrig)' 2>/dev/null
     [ -n "${GUARD:-}" ] && kill "$GUARD" 2>/dev/null
     nft delete table inet arx 2>/dev/null
     rm -rf "$W"
@@ -70,7 +70,7 @@ EOF
 high_alerts() {  # altas o críticas que no son lo plantado por el lab (cada una es un falso positivo)
     python3 - "$ARX_STATE_DIR/incidents.jsonl" <<'EOF'
 import json, os, re, sys
-planted = re.compile(r"/tmp/xmrig|/opt/tool|/opt/adm|outbound connection: /usr/bin/bash")
+planted = re.compile(r"/tmp/xmrig|/opt/tool|/opt/adm|/data/tool|/scratch/xmrig|outbound connection: /usr/bin/bash")
 n = 0
 for line in open(sys.argv[1], errors="replace") if os.path.exists(sys.argv[1]) else ():
     try:
@@ -86,12 +86,12 @@ EOF
 }
 
 step "preparación: contenedores corriendo, aprender y sellar"
-mkdir -p "$W/trig" "$W/ptrig" "$ARX_CONFIG_DIR"
+mkdir -p "$W/trig" "$W/ptrig" "$W/vol" "$ARX_CONFIG_DIR"
 # configurado sin preguntas, como el mini-lab (sin proveedor de IA: lo que se mide aquí es el código)
 python3 -c "from arx import config; config.write_json(config.config_dir() / 'config.json', {'llm_daily_budget': 0})"
 docker pull -q "$IMG" >/dev/null && docker pull -q "$WEB" >/dev/null
 docker run -d --name arxlab-web -p 18080:80 "$WEB" >/dev/null
-docker run -d --name arxlab-app -v "$W/trig:/trig" "$IMG" sh -c "$LOOP" >/dev/null
+docker run -d --name arxlab-app -v "$W/trig:/trig" -v "$W/vol:/data" --tmpfs /scratch:exec "$IMG" sh -c "$LOOP" >/dev/null
 # el «C2» de la reverse shell: otro contenedor que escucha (busybox nc) y no manda nada
 docker run -d --name arxlab-c2 "$WEB" sh -c 'while true; do sleep 600 | nc -l -p 4444; done' >/dev/null
 if [ -n "$HAVE_PODMAN" ]; then
@@ -144,6 +144,15 @@ sweep --enforce
 check "hallazgo alto de drift" incident container_drift high /opt/tool
 check "proceso suspendido" bash -c "[ \"\$(ps -o stat= -p $P | tr -d ' ' | cut -c1)\" = T ]"
 check "contenedor NO congelado" bash -c "! grep -qx 1 /sys/fs/cgroup/$CG/cgroup.freeze"
+
+step "ejecutar desde un volumen o un tmpfs con exec (no está en la capa escribible): también es drift"
+rce "$W/trig" 'cp /bin/sleep /data/tool && /data/tool 600 & cp /bin/sleep /scratch/xmrig4 && exec /scratch/xmrig4 600'
+wait_for 15 hostpid /scratch/xmrig4 >/dev/null
+sweep --enforce
+check "desde un volumen: aviso medio (no se contiene: puede ser código montado)" incident container_drift med /data/tool
+check "desde un tmpfs con nombre de minero: crítico" incident container_drift crit /scratch/xmrig4
+docker restart -t 1 arxlab-app >/dev/null
+for d in /sys/fs/cgroup/system.slice/docker-*.scope; do [ -w "$d/cgroup.freeze" ] && echo 0 > "$d/cgroup.freeze"; done
 
 step "reverse shell dentro de un contenedor con red bridge (bash /dev/tcp): se ve y se corta"
 C2=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' arxlab-c2)

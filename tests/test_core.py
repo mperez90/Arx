@@ -1773,7 +1773,7 @@ class RevShellActuatorTests(unittest.TestCase):
         self.assertIn("suspendido", o["status"])
         self.assertEqual([b["revert"] for b in self.r._load_blocks()],
                          [{"tool": "nft_c2", "ip": "10.0.0.2", "port": 4444},
-                          {"tool": "sigstop", "exe": "/bin/bash", "pids": [4242]}])
+                          {"tool": "sigstop", "exe": "/bin/bash", "pids": [4242], "pid_only": True}])
 
     def test_a_shell_that_became_another_program_is_still_suspended_by_its_birth(self):
         """B52: `exec python3 …` conservando el socket. Con su nacimiento, el dueño del canal se sigue aunque
@@ -1790,7 +1790,7 @@ class RevShellActuatorTests(unittest.TestCase):
             self.assertEqual(self.kills, [(4242, signal.SIGSTOP)])
             self.assertIn("suspendido", o["status"])
             sig = [b["revert"] for b in self.r._load_blocks() if b["revert"].get("tool") == "sigstop"]
-            self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242], "births": {"4242": 777}}])
+            self.assertEqual(sig, [{"tool": "sigstop", "exe": "/bin/bash", "pids": [4242], "pid_only": True, "births": {"4242": 777}}])
             self.kills.clear()
             self.r._apply_revert(sig[0])
             self.assertEqual(self.kills, [(4242, signal.SIGCONT)])  # mismo nacimiento, aunque sea otro programa
