@@ -93,6 +93,13 @@ class ReplaceFile(unittest.TestCase):
         self.assertEqual(open(victim).read(), "intacto\n")
         self.assertFalse(os.path.islink(self.p))
 
+    def test_a_name_that_fills_the_255_bytes_is_replaced_too(self):
+        long = os.path.join(self.d, "á" * 127)  # 254 bytes en UTF-8
+        with open(long, "w") as f:
+            f.write("evil")
+        self.assertEqual(safepath.replace_file(long, b"good", 0o600), "ok")
+        self.assertEqual(open(long).read(), "good")
+
     def test_special_bits_never_come_back(self):
         safepath.replace_file(self.p, b"x", 0o4755)
         self.assertEqual(stat.S_IMODE(os.stat(self.p).st_mode), 0o755)

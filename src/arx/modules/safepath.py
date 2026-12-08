@@ -147,7 +147,7 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
     if hit is None:
         return "unsafe"
     dfd, name = hit
-    tmp = f".{name[:200]}.arx-{secrets.token_hex(6)}"
+    tmp = f".arx-restore-{secrets.token_hex(8)}"  # corto: el nombre original puede llenar los 255 bytes
     try:
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK | NOFOLLOW, 0o600, dir_fd=dfd)
