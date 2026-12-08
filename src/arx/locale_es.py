@@ -3767,4 +3767,6 @@ ES = {
         'se cargan en el próximo arranque desde {path}',
     'write them for the next boot:  sudo arx service install  (then reboot)':
         'escríbelas para el próximo arranque:  sudo arx service install  (y reinicia)',
+    'not a package name and version dnf can be asked about':
+        'no es un nombre y una versión de paquete por los que se pueda preguntar a dnf',
 }

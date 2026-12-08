@@ -339,6 +339,12 @@ def check_repository_copy(f: dict) -> dict:
 COMPARE_BUDGET_S = 240
 
 
+# lo que va a la línea de órdenes de dnf (como root): empieza por letra o número, nunca por «-» (sería una opción)
+_RPM_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,199}")
+_RPM_EVR_RE = re.compile(r"(?:[0-9]{1,10}:)?[A-Za-z0-9][A-Za-z0-9._+~^-]{0,99}")
+_RPM_ARCH_RE = re.compile(r"[A-Za-z0-9_]{1,20}")
+
+
 def _rpm_installed_arch(pkg: str, version: str) -> str | None:
     """La arquitectura de esa versión instalada, de la cabecera en rpmdb (una sola, o ninguna si es ambigua)."""
     from arx.modules import rpmdb
@@ -357,7 +363,12 @@ def _rpm_repository_copy(f: dict) -> dict:
     from arx.modules import rpmdb, rpmtrust
     if not shutil.which("dnf"):
         return _check("matches_repository", "unknown", tr("dnf is not available"))
+    name, version = str(f.get("package") or "").partition(":")[0], str(f.get("version") or "")
+    if not (_RPM_NAME_RE.fullmatch(name) and _RPM_EVR_RE.fullmatch(version)):
+        return _check("matches_repository", "unknown", tr("not a package name and version dnf can be asked about"))
     arch = f.get("arch") or _rpm_installed_arch(f["package"], f["version"])
+    if arch and not _RPM_ARCH_RE.fullmatch(str(arch)):
+        arch = None
     if not arch:  # sin arquitectura, dnf podría bajar la de otra (multilib): no se adivina
         return _check("matches_repository", "unknown", tr("could not tell which architecture is installed"))
     with tempfile.TemporaryDirectory(prefix="arx-trust-") as tmp:

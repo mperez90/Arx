@@ -209,6 +209,15 @@ class Multilib(Base):
         self.assertIsNone(self.trust._rpm_installed_arch("glibc", "2.34-1.el9"))   # dos: no se adivina
         self.assertIsNone(self.trust._rpm_installed_arch("bash", "9.9-1.el9"))     # esa versión no está
 
+    def test_what_would_be_an_option_to_dnf_is_never_asked(self):
+        from unittest import mock
+        with mock.patch.object(self.trust.shutil, "which", lambda name: "/usr/bin/dnf"), \
+                mock.patch.object(self.trust, "_run_in", side_effect=AssertionError("no debe bajar nada")):
+            for f in ({"package": "--installroot=/tmp/x", "version": "1-1", "arch": "x86_64"},
+                      {"package": "bash", "version": "--setopt=x=1", "arch": "x86_64"},
+                      {"package": "bash", "version": "5.1.8-1.el9", "arch": "x86_64 --nogpgcheck"}):
+                self.assertEqual(self.trust._rpm_repository_copy(f)["result"], "unknown", f)
+
     def test_without_an_architecture_nothing_is_downloaded(self):
         from unittest import mock
         with mock.patch.object(self.trust.shutil, "which", lambda name: "/usr/bin/dnf"), \
