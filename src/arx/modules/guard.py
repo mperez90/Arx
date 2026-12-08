@@ -1433,7 +1433,9 @@ def _wakeup(reason: str) -> None:
     _wake.set()
 
 
-LIGHT_WAKES = frozenset({"conn"})   # W4: una conexión nueva pide mirar la red y los procesos, no todo
+# W4: una conexión nueva pide mirar la red y los procesos, no todo; W12: un evento urgente de auditd (SUID, ptrace),
+# solo los sensores, que van en el ligero
+LIGHT_WAKES = frozenset({"conn", "audit"})
 
 
 def _needs_full(woken: list[str], last_full: float) -> bool:
@@ -1467,11 +1469,16 @@ def watch_status() -> dict:
     return config.read_json(_watch_path(), {})
 
 
+def _auditwake_status() -> dict:
+    from arx.modules import auditwake
+    return auditwake.status()
+
+
 def persist_watch_status() -> dict:
     """Solo desde el bucle del guardián: jamás escribir disco antes de un FAN_ALLOW."""
     _quietly(filewatch.refresh, None)  # arx-gate retiene las aperturas sensibles; si no está, notificación
     state = {"process": execwatch.status(), "sensitive_files": filewatch.status(),
-             "config_events": events.status(_events[0]),
+             "config_events": events.status(_events[0]), "audit_events": _quietly(_auditwake_status, {}),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     config.write_json(_watch_path(), state)
     return state
@@ -1852,6 +1859,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import netnew   # W4: cada destino nuevo despierta el barrido (reverse shells, C2)
         print(tr("  new outbound connections: {mode}", mode=tr("seen as they open (NFLOG)")
                  if _quietly(lambda: netnew.start(_wakeup), False) else tr("each sweep")))
+        from arx.modules import auditwake   # W12: SUID/SGID, ptrace y lecturas negadas, cuando auditd las escribe
+        print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
+                 if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))
         following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         from arx.modules import crowdsec

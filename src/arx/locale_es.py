@@ -4385,6 +4385,10 @@ ES = {
         '  conexiones salientes nuevas: {mode}',
     'seen as they open (NFLOG)':
         'vistas al abrirse (NFLOG)',
+    '  auditd (SUID/SGID, ptrace, denied reads): {mode}':
+        '  auditd (SUID/SGID, ptrace, lecturas negadas): {mode}',
+    'seen as auditd writes them':
+        'vistos en cuanto auditd los escribe',
     'limit its outbound traffic for an hour (it keeps working, slowly) and alert':
         'limitar su tráfico de salida durante una hora (sigue funcionando, despacio) y avisar',
     'data leaving at that rate is what a breach looks like; a limit buys time without breaking the service':
