@@ -75,7 +75,34 @@ def default_locations() -> list[str]:
 def _stat_record(p: Path) -> dict:
     st = p.stat()
     return {"inode": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
-            "atime_ns": st.st_atime_ns}
+            "atime_ns": st.st_atime_ns, "ctime_ns": st.st_ctime_ns}
+
+
+def _same_content(p: Path, c: dict) -> bool:
+    """¿Sigue el contenido plantado? Lo lee Arx, y su lectura no puede contar como la de un intruso: con O_NOATIME
+    (root puede, y el señuelo es suyo) el atime no se mueve; donde no lo hay, se absorbe el de su propia lectura."""
+    noatime = getattr(os, "O_NOATIME", 0)
+    fd = None
+    for flags in ((os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | noatime),) + (
+            ((os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),) if noatime else ()):
+        try:
+            fd = os.open(p, flags)
+            break
+        except OSError:
+            continue
+    if fd is None:
+        return False
+    try:
+        h = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 16):
+            h.update(chunk)
+        if not (flags & noatime):
+            c["atime_ns"] = max(int(c.get("atime_ns") or 0), os.fstat(fd).st_atime_ns)
+        return h.hexdigest() == c["sha256"]
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def plant(locations: list[str]) -> list[dict]:
@@ -147,10 +174,21 @@ def check() -> list[dict]:
             findings.append(_finding("med", tr("canary RECREATED: {path}", path=c['path']),
                                      tr("the bait file was replaced (different inode)"), c["path"],
                                      f"señuelo RECREADO: {c['path']}"))
-        elif cur["size"] != c["size"] or cur["mtime_ns"] != c["mtime_ns"]:
+        elif cur["size"] != c["size"] or cur["mtime_ns"] != c["mtime_ns"] or (
+                "ctime_ns" in c and cur["ctime_ns"] != c["ctime_ns"] and not _same_content(p, c)):
+            # el ctime no se devuelve: quien reescribe con el mismo tamaño y `touch -d` el mtime también se ve
             findings.append(_finding("high", tr("canary MODIFIED: {path}", path=c['path']),
                                      tr("nobody legitimate edits a honeytoken → attacker access"), c["path"],
                                      f"señuelo MODIFICADO: {c['path']}"))
+        elif "ctime_ns" in c and cur["ctime_ns"] != c["ctime_ns"]:
+            # mismo contenido, otros metadatos: permisos o fechas tocados (un `touch -a` que borra la huella de una
+            # lectura también cambia el ctime). Un respaldo que conserva las fechas hace lo mismo
+            findings.append(_finding("med", tr("canary TOUCHED: {path}", path=c['path']),
+                                     tr("its permissions or times were changed (resetting the access time hides a "
+                                        "read). A backup that preserves times does this too."), c["path"],
+                                     f"señuelo TOCADO: {c['path']}"))
+            c["ctime_ns"], c["atime_ns"] = cur["ctime_ns"], max(c["atime_ns"], cur["atime_ns"])
+            dirty = True
         elif cur["atime_ns"] > c["atime_ns"]:
             when = datetime.fromtimestamp(cur["atime_ns"] / 1e9, timezone.utc).strftime("%Y-%m-%d %H:%M")
             findings.append(_finding("high", tr("canary READ: {path} ({when} UTC)",
@@ -160,6 +198,9 @@ def check() -> list[dict]:
                                         "triggers it too."),
                                      c["path"], f"señuelo LEÍDO: {c['path']} ({when} UTC)"))
             c["atime_ns"] = cur["atime_ns"]  # la próxima lectura será un hallazgo distinto
+            dirty = True
+        if "ctime_ns" not in c and cur["inode"] == c["inode"] and _same_content(p, c):
+            c["ctime_ns"] = cur["ctime_ns"]  # plantado por una versión sin ctime: se adopta, con el contenido probado
             dirty = True
     if dirty:
         _save(st)

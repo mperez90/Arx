@@ -47,7 +47,7 @@ import os
 import re
 import time
 
-from arx.modules import integrity, pkgdb, procring, provenance, sensors
+from arx.modules import integrity, pkgdb, procring, provenance, sensors, statsig
 
 DPKG_LOGS = ("/var/log/dpkg.log.1", "/var/log/dpkg.log")
 # W9: en un host rpm, el registro de dnf (dnf4: EL9/EL10, Amazon Linux 2023). Cada ejecución de dnf empieza con
@@ -156,8 +156,7 @@ def _signature() -> tuple:
     out = []
     for path in _logs():
         try:
-            st = os.stat(path)
-            out.append((path, st.st_ino, st.st_size, st.st_mtime_ns))
+            out.append((path, statsig.sig(os.stat(path))))
         except OSError:
             out.append((path, None))
     return tuple(out)

@@ -24,6 +24,8 @@ import threading
 from collections import OrderedDict
 from typing import NamedTuple
 
+from arx.modules import statsig
+
 DB_DIRS = ("/var/lib/rpm", "/usr/lib/sysimage/rpm")
 DB_NAME = "rpmdb.sqlite"
 
@@ -261,12 +263,15 @@ def generation(path: str | None = None) -> str | None:
     parts = []
     for p in (path, path + "-wal"):
         try:
-            st = os.stat(p)
-            parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
+            s = statsig.stamp(os.stat(p))  # sqlite reescribe páginas en su sitio: mismo tamaño, otro contenido
         except FileNotFoundError:
             parts.append("-")
+            continue
         except OSError:
             return None
+        if s is None:  # rpm acaba de escribir: hasta que se asiente no hay generación (nada se guarda)
+            return None
+        parts.append(s)
     return "|".join(parts)
 
 
@@ -356,14 +361,21 @@ class Db:
         return self._query(run)
 
     def header_of(self, name: str) -> Header | None:
+        found = self.headers_of(name, limit=1)
+        return found[0] if found else None
+
+    def headers_of(self, name: str, limit: int = 8) -> list[Header]:
+        """Las cabeceras instaladas con ese nombre: más de una con multilib (x86_64 e i686) o un kernel por versión."""
         def run(con):
-            rows = con.execute("SELECT hnum FROM Name WHERE key = ?", (name,)).fetchall()
-            for (hnum,) in rows:
+            out = []
+            for (hnum,) in con.execute("SELECT hnum FROM Name WHERE key = ?", (name,)).fetchall():
                 h = self._header(con, hnum)
                 if h is not None:
-                    return h
-            return None
-        return self._query(run)
+                    out.append(h)
+                    if len(out) >= limit:
+                        break
+            return out
+        return self._query(run) or []
 
 
 _db: list = [None]

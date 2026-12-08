@@ -21,6 +21,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import i18n  # noqa: E402
+import _settled  # noqa: E402
 
 
 def _isolate():
@@ -130,6 +131,7 @@ class CaFilesFromSshd(_Sshd):
 class CaFilesCache(_Sshd):
 
     def test_sshd_is_asked_once_while_the_configuration_does_not_change(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.write(self.conf, "Port 22\n")
         self.effective = "trustedusercakeys /etc/ssh/ca.pub\nauthorizedprincipalsfile none\n"
         for _ in range(5):
@@ -163,6 +165,7 @@ class CaFilesCache(_Sshd):
         self.assertEqual(self.i.ssh_ca_files(), ["/etc/ssh/new.pub"])
 
     def test_the_account_expansion_is_not_cached(self):  # una cuenta nueva trae su fichero de principales
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.write(self.conf, "")
         self.effective = "trustedusercakeys none\nauthorizedprincipalsfile /etc/ssh/principals/%u\n"
         self.assertEqual(len(self.i.ssh_ca_files()), 2)
@@ -531,6 +534,7 @@ class SshdExecutables(unittest.TestCase):
         self.assertIsNone(self.s.sshd_exes_filter())
 
     def test_the_result_is_cached_until_the_files_change(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self._list(self.sshd)
         with mock.patch.object(self.s, "_discover_sshd_exes", wraps=self.s._discover_sshd_exes) as disc:
             for _ in range(4):

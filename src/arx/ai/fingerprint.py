@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+
+from arx.modules import statsig
 import re
 import stat
 
@@ -34,8 +36,8 @@ def _hash_fd(fd: int) -> str | None:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         return None
-    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    hit = _hash_cache.get(key)
+    key = statsig.sig(st)  # con ctime y sin fiarse de lo recién cambiado: si no, reescribir con el mismo tamaño y
+    hit = None if statsig.racy(key) else _hash_cache.get(key)  # devolver el mtime heredaba un veredicto ajeno
     if hit:
         return hit
     if st.st_size > HASH_MAX_BYTES:
@@ -45,9 +47,10 @@ def _hash_fd(fd: int) -> str | None:
         while chunk := os.read(fd, 1 << 20):
             h.update(chunk)
         digest = h.hexdigest()
-    if len(_hash_cache) >= _CACHE_MAX:
-        _hash_cache.pop(next(iter(_hash_cache)))
-    _hash_cache[key] = digest
+    if not statsig.racy(key):
+        if len(_hash_cache) >= _CACHE_MAX:
+            _hash_cache.pop(next(iter(_hash_cache)))
+        _hash_cache[key] = digest
     return digest
 
 

@@ -27,14 +27,19 @@ from arx.modules import sensors as _sensors  # noqa: E402
 _REAL_JOURNAL = _sensors._journal_sshd_lines
 _no_journal = mock.patch.object(_sensors, "_journal_sshd_lines", lambda: None)
 
+import _debian_host  # noqa: E402
+import _settled  # noqa: E402
+
 
 def setUpModule():
     # el journal del host que corre los tests no es parte de ninguna prueba
     _no_journal.start()
+    _debian_host.setUpModule()  # ni su base de rpm (W9: la suite corre también en runners RHEL)
 
 
 def tearDownModule():
     _no_journal.stop()
+    _debian_host.tearDownModule()
 
 
 def _isolate():
@@ -462,14 +467,51 @@ class CanaryRealismTests(unittest.TestCase):
                 self.assertNotIn(tell, body, f"{name} delata '{tell}'")
 
     def test_read_is_detected_via_atime(self):
-        planted = self.c.plant([self.lab])
+        self.c.plant([self.lab])
         self.assertEqual(self.c.check(), [])
-        p = planted[-1]["path"]
-        st = os.stat(p)
-        os.utime(p, ns=(st.st_atime_ns + 5_000_000_000, st.st_mtime_ns))  # simula una lectura
-        f = self.c.check()
+        real = self.c._stat_record
+
+        def read_later(path):  # una lectura avanza el atime y nada más (un utime cambiaría también el ctime)
+            r = real(path)
+            r["atime_ns"] += 5_000_000_000
+            return r
+        with mock.patch.object(self.c, "_stat_record", read_later):
+            f = self.c.check()
         self.assertTrue(any("LEÍDO" in x["detail"] for x in f))
         self.assertEqual(self.c.check(), [])  # la misma lectura no se re-reporta
+
+    def test_a_rewrite_that_puts_back_size_and_mtime_is_still_modified(self):
+        """statsig: el ctime no se devuelve; quien reescribe con el mismo tamaño y `touch -d` el mtime se ve igual."""
+        planted = self.c.plant([self.lab])
+        p = planted[-1]["path"]
+        st = os.stat(p)
+        time.sleep(0.05)  # un señuelo lleva tiempo plantado: el cambio cae en otro tic del reloj (HZ=100 en EL9 arm)
+        data = open(p, "rb").read()
+        with open(p, "r+b") as f:
+            f.write(bytes([data[0] ^ 1]) + data[1:])
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        f = self.c.check()
+        self.assertTrue(any("MODIFICADO" in x["detail"] and x["sev"] == "high" for x in f), f)
+
+    def test_resetting_the_times_is_a_touch_not_an_edit(self):
+        """Mismo contenido y otro ctime: alguien tocó permisos o fechas (un `touch -a` borra la huella de una lectura)."""
+        planted = self.c.plant([self.lab])
+        p = planted[-1]["path"]
+        st = os.stat(p)
+        time.sleep(0.05)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        f = self.c.check()
+        self.assertEqual([(x["sev"], "TOCADO" in x["detail"]) for x in f], [("med", True)])
+        self.assertEqual(self.c.check(), [])  # una vez
+
+    def test_a_canary_planted_without_ctime_adopts_it_once_its_content_is_proved(self):
+        planted = self.c.plant([self.lab])
+        st = self.c._load()
+        for c in st["canaries"]:
+            c.pop("ctime_ns", None)
+        self.c._save(st)
+        self.assertEqual(self.c.check(), [])
+        self.assertTrue(all("ctime_ns" in c for c in self.c._load()["canaries"]), planted)
 
 
 class AlertWindowTests(unittest.TestCase):
@@ -503,6 +545,7 @@ class SlowLayerTests(unittest.TestCase):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
+            self._mine = getattr(self, "_mine", []) + [p]
         self.base = {"meta": {"samples": 5}, "sets": {}}
 
     def _pair(self, new, sev="high"):
@@ -542,7 +585,10 @@ class SlowLayerTests(unittest.TestCase):
     def test_dossier_marks_untrusted_and_redacts(self):
         from arx import config
         from arx.modules import guard
-        mock.patch.stopall()  # este test usa el _assess_with_engine real
+        # este test usa el _assess_with_engine real. Solo se paran los parches de esta clase: stopall paraba también los
+        # del módulo (el journal y la base de rpm del host se colaban en las pruebas siguientes)
+        for p in self._mine:
+            p.stop()
         config.save_secrets({"openai": "sk-SECRET1234567890"})
         cap = {}
 
@@ -5779,6 +5825,7 @@ class ExecWatchTests(unittest.TestCase):
 
     def test_hot_profile_cache_uses_file_identity_and_fails_closed_on_missing_or_bad_json(self):
         """B58: una copia sin cambios se reutiliza; rename a igual mtime, borrado o JSON malo no dan confianza."""
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         from arx import config
         config.write_json(self.p._state_path(), {"subjects": self._subjects()})
         self.p._HOT.clear()
@@ -6223,6 +6270,7 @@ class NoAnswerIsNeverAVerdictTests(unittest.TestCase):
         self.busy = busy
 
     def test_provenance_raises_and_caches_nothing(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         with self.busy:
             with self.assertRaises(self.v.NoAnswer):
                 self.v.package_of("/usr/sbin/nginx")
@@ -6329,6 +6377,11 @@ class SelfProtectionTests(unittest.TestCase):
             p = mock.patch.object(service, name, value)
             p.start()
             self.addCleanup(p.stop)
+        # ni la unidad del gate del host que corre las pruebas (en una VM con Arx instalado existe)
+        from arx.modules import gate
+        p = mock.patch.object(gate, "UNIT_PATH", os.path.join(self.d, "arx-gate.service"))
+        p.start()
+        self.addCleanup(p.stop)
         open(self.unit, "w").write(service.unit_text("/usr/bin/arx", enforce=True))
         open(self.early, "w").write(service.early_unit_text("/usr/bin/arx"))
         open(service.MAINTENANCE_SLICE_PATH, "w").write(service.maintenance_slice_text())
@@ -6477,6 +6530,8 @@ class SelfProtectionTests(unittest.TestCase):
         self.s.config.write_json(path, sealed)
         with open(self.s.MAINTENANCE_SLICE_PATH, "w") as fh:
             fh.write("MemoryMax=64G\n")
+        from arx.modules import gate
+        open(gate.UNIT_PATH, "w").write(gate.unit_text("/usr/bin/arx gate run"))  # 0.1.0 → 0.1.0: ya tiene el gate
         with mock.patch.object(self.s, "_systemd_available", lambda: True), \
                 mock.patch.object(self.s, "_is_root", lambda: True), \
                 mock.patch.object(self.s.subprocess, "run") as systemctl:
@@ -6485,7 +6540,22 @@ class SelfProtectionTests(unittest.TestCase):
         self.assertEqual(sealed[self.unit], "preserve-the-existing-unit-seal")
         self.assertEqual(sealed[self.s.MAINTENANCE_SLICE_PATH], self.s._sha(self.s.MAINTENANCE_SLICE_PATH))
         self.assertIn("MemoryMax=512M", open(self.s.MAINTENANCE_SLICE_PATH).read())
-        systemctl.assert_called_once_with(["systemctl", "daemon-reload"], check=False, timeout=20)
+        # el guardián no se rearranca (lo hace el postinst si el preinst lo paró); el gate sí: el preinst lo paró
+        self.assertEqual([c.args[0] for c in systemctl.call_args_list],
+                         [["systemctl", "daemon-reload"], ["systemctl", "restart", "arx-gate"],
+                          ["systemctl", "daemon-reload"]])
+
+    def test_an_upgrade_from_before_the_gate_installs_it_and_starts_only_it(self):
+        """≤ 0.0.9.x → 0.1.0: el proceso de permisos llega con la actualización (sin tocar el guardián)."""
+        from arx.modules import gate
+        with mock.patch.object(self.s, "_systemd_available", lambda: True), \
+                mock.patch.object(self.s, "_is_root", lambda: True), \
+                mock.patch.object(gate, "install_unit", lambda exe: True) as _inst, \
+                mock.patch.object(self.s.subprocess, "run") as systemctl:
+            self.assertEqual(self.s.refresh_maintenance(), 0)
+        calls = [c.args[0] for c in systemctl.call_args_list]
+        self.assertIn(["systemctl", "enable", "--now", "arx-gate"], calls)
+        self.assertFalse([c for c in calls if "arx" in c or "arx.service" in c], calls)  # el guardián, intacto
 
     def test_reinstalling_the_service_keeps_what_learn_auto_sealed(self):
         """`arx service install --enforce` después de `learn --auto`: el temporizador sigue siendo de Arx."""
@@ -7569,6 +7639,7 @@ class SandboxTests(unittest.TestCase):
         self.assertIs(self.s.enrich_finding(f), f)
 
     def test_unchanged_file_is_not_analyzed_on_every_sweep(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         path = self._file("#!/bin/sh\necho ok\n", "cached")
         f = {"kind": "executables", "sev": "low", "detail": "d", "target": {"exe": path}}
         self.s._CACHE.clear()
@@ -11126,6 +11197,7 @@ class IntegrityFileTests(unittest.TestCase):
 
     def test_the_periodic_sweep_rereads_only_what_changed(self):
         """B78 (lab de I): releer ~100 ficheros cada 30 s costaba un 2-3 % de CPU en reposo."""
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         a = self._file("cron", "cron.d/a", "0 1 * * * root /bin/a\n")
         self._file("cron", "cron.d/b", "0 2 * * * root /bin/b\n")
         self.i.clear_cache()
@@ -11137,6 +11209,7 @@ class IntegrityFileTests(unittest.TestCase):
             self.i.snapshot(cached=True)
             self.assertEqual(len(reads), 2)  # nada cambió: nada se relee
             st = os.stat(a)
+            time.sleep(0.05)  # el cambio llega después (otro tic del reloj del kernel, también con HZ=100)
             self._file("cron", "cron.d/a", "* * * * * root /tmp/x\n")
             os.utime(a, ns=(st.st_atime_ns, st.st_mtime_ns))  # touch -r: la fecha vuelve, ctime no
             now, _ = self.i.snapshot(cached=True)
@@ -11144,6 +11217,7 @@ class IntegrityFileTests(unittest.TestCase):
             self.assertIn("/tmp/x", str(now[a]["canon"]))
 
     def test_an_audit_write_or_the_hourly_recheck_forces_a_reread(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         a = self._file("cron", "cron.d/a", "0 1 * * * root /bin/a\n")
         self.i.clear_cache()
         self.i.cached_state(a, "cron", now=100.0)
@@ -11439,6 +11513,7 @@ class WhoCacheTests(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_same_sessions_same_answer_without_running_who_again(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.assertEqual(self.b._login_users(), ["ana@1.2.3.4"])
         self.assertEqual(self.b._login_users(), ["ana@1.2.3.4"])
         self.assertEqual(len(self.calls), 1)

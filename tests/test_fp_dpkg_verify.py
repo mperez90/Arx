@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import trust  # noqa: E402
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
 
 F = {"package": "nginx", "version": "1.24.0-2ubuntu7.21", "arch": "amd64", "source": "nginx"}
 REAL_CONFFILE = "??5?????? c /etc/nginx/nginx.conf\n"          # dpkg 1.22.6, byte a byte

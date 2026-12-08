@@ -20,7 +20,9 @@ STUBS = {
     # dpkg-query -W -f='${Status}' NAME → «install ok installed» solo para lo de FAKE_INSTALLED
     "dpkg-query": '#!/bin/sh\nfor a; do last="$a"; done\n'
                   'case " $FAKE_INSTALLED " in *" $last "*) printf "install ok installed";; *) exit 1;; esac\n',
-    "sha256sum": '#!/bin/sh\nexec shasum -a 256 "$@"\n',
+    # el real si lo hay (Linux; en Rocky no viene shasum), shasum en macOS
+    "sha256sum": '#!/bin/sh\nfor t in /usr/bin/sha256sum /bin/sha256sum; do [ -x "$t" ] && exec "$t" "$@"; done\n'
+                 'exec shasum -a 256 "$@"\n',
     "arx": '#!/bin/sh\necho "arx $*" >> "$FAKE_LOG"\nexit 0\n',
     "systemctl": "#!/bin/sh\nexit 0\n",
     "apt-get": r"""#!/bin/sh

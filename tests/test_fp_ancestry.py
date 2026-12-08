@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
 
 import test_fp_pkg_audit as base  # noqa: E402
 

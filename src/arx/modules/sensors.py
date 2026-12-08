@@ -25,7 +25,7 @@ from pathlib import Path
 
 from arx import config, redact
 from arx.i18n import tr
-from arx.modules import nftnl, recon
+from arx.modules import nftnl, recon, statsig
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -1290,7 +1290,7 @@ def _file_key(path: str | None) -> tuple | None:
         st = os.stat(path) if path else None
     except OSError:
         return None
-    return (st.st_ino, st.st_size, st.st_mtime_ns) if st else None
+    return statsig.sig(st) if st else None
 
 
 def _discover_sshd_exes() -> tuple[list[str], list[str]]:

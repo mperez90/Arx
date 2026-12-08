@@ -30,7 +30,7 @@ from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
 
-from arx.modules import maintenance
+from arx.modules import maintenance, statsig
 
 STATUS = "/var/lib/dpkg/status"
 UPDATES = "/var/lib/dpkg/updates"
@@ -150,17 +150,21 @@ def _dpkg_generation() -> str | None:
     el diario de una transacción en curso o interrumpida, con tamaño y fecha de cada entrada. `diversions`:
     `dpkg-divert` cambia quién es dueño de una ruta sin tocar `status`."""
     try:
-        st = os.stat(STATUS)
+        st = statsig.stamp(os.stat(STATUS))
     except OSError:
         return None
-    parts = [f"s{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"]
+    if st is None:  # dpkg acaba de escribir: hasta que se asiente no hay generación (nada se guarda)
+        return None
+    parts = [f"s{st}"]
     try:
         with os.scandir(UPDATES) as entries:
             journal = []
             for entry in entries:
                 try:
-                    es = entry.stat(follow_symlinks=False)
-                    journal.append(f"{entry.name}:{es.st_size}:{es.st_mtime_ns}")
+                    es = statsig.stamp(entry.stat(follow_symlinks=False))
+                    if es is None:
+                        return None
+                    journal.append(f"{entry.name}:{es}")
                 except OSError:  # desapareció entre listar y mirar: la transacción acaba de terminar
                     journal.append(entry.name)
     except FileNotFoundError:
@@ -169,10 +173,12 @@ def _dpkg_generation() -> str | None:
         return None
     parts.append("u" + ",".join(sorted(journal)))
     try:
-        ds = os.stat(DIVERSIONS)
-        parts.append(f"d{ds.st_ino}:{ds.st_size}:{ds.st_mtime_ns}")
+        ds = statsig.stamp(os.stat(DIVERSIONS))
     except OSError:
-        parts.append("d-")
+        ds = "-"
+    if ds is None:
+        return None
+    parts.append(f"d{ds}")
     return "|".join(parts)
 
 

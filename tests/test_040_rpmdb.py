@@ -57,11 +57,11 @@ def pgp_v4_sig(keyid: bytes) -> bytes:
     return bytes([0xC2, len(body)]) + body
 
 
-def package(name, version, files, *, epoch=None, config=(), keyid=None, scripts=None):
+def package(name, version, files, *, epoch=None, config=(), keyid=None, scripts=None, arch="x86_64"):
     dirs = sorted({os.path.dirname(f) + "/" for f, _ in files})
     tags = {
         T["NAME"]: (rpmdb.STRING, name), T["VERSION"]: (rpmdb.STRING, version), T["RELEASE"]: (rpmdb.STRING, "1.el9"),
-        T["ARCH"]: (rpmdb.STRING, "x86_64"), T["SOURCERPM"]: (rpmdb.STRING, f"{name}-{version}-1.el9.src.rpm"),
+        T["ARCH"]: (rpmdb.STRING, arch), T["SOURCERPM"]: (rpmdb.STRING, f"{name}-{version}-1.el9.src.rpm"),
         T["BASENAMES"]: (rpmdb.STRING_ARRAY, [os.path.basename(f) for f, _ in files]),
         T["DIRNAMES"]: (rpmdb.STRING_ARRAY, dirs),
         T["DIRINDEXES"]: (rpmdb.INT32, [dirs.index(os.path.dirname(f) + "/") for f, _ in files]),
@@ -181,8 +181,40 @@ class Database(Base):
             rpmdb.Db(os.path.join(self.root, "missing.sqlite")).packages()
 
 
-if __name__ == "__main__":
-    unittest.main()
+class Multilib(Base):
+    """El mismo nombre instalado dos veces (x86_64 e i686): la comparación con el repositorio baja la arquitectura que
+    está instalada, nunca la primera que dnf encuentre."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+
+        from arx.modules import trust
+        self.trust = trust
+        self.install("glibc", "2.34", [("/usr/lib64/libc.so.6", b"64")])
+        self.install("glibc", "2.34", [("/usr/lib/libc.so.6", b"32")], arch="i686")
+        self.install("bash", "5.1.8", [("/usr/bin/bash", b"b")])
+        db = rpmdb.Db(self.dbfile)
+        p = mock.patch.object(rpmdb, "db", lambda: db)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_every_header_of_a_name(self):
+        self.assertEqual(sorted(h.str("ARCH") for h in rpmdb.db().headers_of("glibc")), ["i686", "x86_64"])
+        self.assertEqual(rpmdb.db().header_of("bash").str("ARCH"), "x86_64")
+        self.assertEqual(rpmdb.db().headers_of("nadie"), [])
+
+    def test_the_installed_architecture_or_none_when_it_is_ambiguous(self):
+        self.assertEqual(self.trust._rpm_installed_arch("bash", "5.1.8-1.el9"), "x86_64")
+        self.assertIsNone(self.trust._rpm_installed_arch("glibc", "2.34-1.el9"))   # dos: no se adivina
+        self.assertIsNone(self.trust._rpm_installed_arch("bash", "9.9-1.el9"))     # esa versión no está
+
+    def test_without_an_architecture_nothing_is_downloaded(self):
+        from unittest import mock
+        with mock.patch.object(self.trust.shutil, "which", lambda name: "/usr/bin/dnf"), \
+                mock.patch.object(self.trust, "_run_in", side_effect=AssertionError("no debe bajar nada")):
+            c = self.trust._rpm_repository_copy({"package": "glibc", "version": "2.34-1.el9"})
+        self.assertEqual(c["result"], "unknown")
 
 
 class PkgdbOnRpm(Base):
@@ -281,3 +313,7 @@ class DnfWindows(unittest.TestCase):
             procring.observe_exec(300, now=1000.1)
         got = procring.ancestry(300, 200, 1000.2)
         self.assertEqual(got, {"package": "", "script": "/var/tmp/rpm-tmp.Ab12Cd"})
+
+
+if __name__ == "__main__":
+    unittest.main()

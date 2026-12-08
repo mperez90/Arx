@@ -339,12 +339,29 @@ def check_repository_copy(f: dict) -> dict:
 COMPARE_BUDGET_S = 240
 
 
+def _rpm_installed_arch(pkg: str, version: str) -> str | None:
+    """La arquitectura de esa versión instalada, de la cabecera en rpmdb (una sola, o ninguna si es ambigua)."""
+    from arx.modules import rpmdb
+    d = rpmdb.db()
+    if d is None:
+        return None
+    try:
+        arches = {h.str("ARCH") for h in d.headers_of(pkg.partition(":")[0]) if h.evr() == version}
+    except Exception:  # noqa: BLE001 - una cabecera ilegible no decide nada
+        return None
+    arches.discard(None)
+    return arches.pop() if len(arches) == 1 else None
+
+
 def _rpm_repository_copy(f: dict) -> dict:
     from arx.modules import rpmdb, rpmtrust
     if not shutil.which("dnf"):
         return _check("matches_repository", "unknown", tr("dnf is not available"))
+    arch = f.get("arch") or _rpm_installed_arch(f["package"], f["version"])
+    if not arch:  # sin arquitectura, dnf podría bajar la de otra (multilib): no se adivina
+        return _check("matches_repository", "unknown", tr("could not tell which architecture is installed"))
     with tempfile.TemporaryDirectory(prefix="arx-trust-") as tmp:
-        path = rpmtrust.official_copy(f["package"], f["version"], f["arch"], tmp, _run_in)
+        path = rpmtrust.official_copy(f["package"], f["version"], arch, tmp, _run_in)
         if not path:
             return _check("matches_repository", "unknown", tr("could not download the official package"))
         try:

@@ -26,6 +26,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import baseline, integrity, pkgdb  # noqa: E402
+import _settled  # noqa: E402
 
 # Umbrales (todos por debajo de lo medido en Lima por I: ~100 ficheros leídos y ~1000 líneas/h → objetivo 0 en reposo)
 IDLE_FILE_READS = 0      # tras calentar, un barrido sin cambios no relee NINGÚN fichero (si no, la caché no sirve)
@@ -58,6 +59,7 @@ class IntegrityReadBudget(unittest.TestCase):
         return reads
 
     def test_idle_sweep_rereads_no_files(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         warm = self._count_reads(lambda: integrity.snapshot(cached=True, writers=_no_writers))
         self.assertEqual(len(warm), len(self.files))  # el primero sí lee todo (ancla)
         idle = self._count_reads(lambda: integrity.snapshot(cached=True, writers=_no_writers))
@@ -65,6 +67,7 @@ class IntegrityReadBudget(unittest.TestCase):
                              f"un barrido en reposo releyó {len(idle)} ficheros (presupuesto {IDLE_FILE_READS})")
 
     def test_a_single_changed_file_costs_exactly_one_read(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self._count_reads(lambda: integrity.snapshot(cached=True, writers=_no_writers))  # calentar
         import time as _t
         _t.sleep(0.01)

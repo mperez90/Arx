@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from dpkgfake import FakeDpkg, fake_world  # noqa: E402
+import _settled  # noqa: E402
 
 
 class HostIdleBudgetTests(unittest.TestCase):
@@ -62,6 +63,7 @@ class HostIdleBudgetTests(unittest.TestCase):
         return found
 
     def test_thirty_minutes_of_idle_sweeps_cost_at_most_one_inventory(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         for tick in range(60):  # 30 min, un barrido cada 30 s
             self._sweep(tick * 30)
         self.assertEqual(self.fake.count("inventory"), 1)
@@ -89,6 +91,7 @@ class HostIdleBudgetTests(unittest.TestCase):
         self.assertEqual(self.subjects["system.slice/parked0.service"]["libs"], {"libssl3": "3.0.13-1"})
 
     def test_a_dpkg_change_costs_one_inventory_and_still_detects_the_update(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         updates = []
         with mock.patch.object(self.p, "_investigate_later", lambda pkg, why, cfg, version=None: updates.append(pkg)):
             for tick in range(10):
@@ -103,6 +106,7 @@ class HostIdleBudgetTests(unittest.TestCase):
         self.assertEqual(self.subjects["system.slice/nginx.service"]["version"], "1.24.0-2")
 
     def test_a_dpkg_change_costs_one_renewal_of_owners_not_one_per_service(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         for tick in range(4):
             self._sweep(tick * 30)
         before = self.fake.count("search")
@@ -172,6 +176,7 @@ class LibraryProbeBudgetTests(HostIdleBudgetTests):
         self.assertTrue(self.subjects["system.slice/nginx.service"]["libs"])
 
     def test_the_first_sweep_of_many_new_services_asks_dpkg_once_for_their_unit_files(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.fake.calls.clear()
         self.p._warm_unit_owners([f"parked{i}.service" for i in range(4)])
         self.assertEqual(self.fake.count("search"), 1)
@@ -239,6 +244,7 @@ class LibraryLearningTests(unittest.TestCase):
             self.assertTrue(self.p._libs_due(self.s, self.path, self.NOW))
 
     def test_dpkg_changed_follows_the_generation_and_forgets_the_old_key(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         from arx.modules import pkgdb
         fake = FakeDpkg()
         with mock.patch.object(pkgdb, "STATUS", fake.status), mock.patch.object(pkgdb, "UPDATES", fake.updates), \

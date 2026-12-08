@@ -21,6 +21,7 @@ import os
 import re
 
 from arx import redact
+from arx.modules import statsig
 
 PROC_ROOT = "/proc"
 DOCKER_ROOT = "/var/lib/docker/containers"
@@ -359,7 +360,7 @@ def _summary(cid: str) -> dict | None:
         st = os.stat(path)
     except OSError:
         return None
-    sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+    sig = statsig.sig(st)
     hit = _cache.get(cid)
     if hit and hit[0] == sig:
         return hit[1]

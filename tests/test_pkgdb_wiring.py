@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import maintenance  # noqa: E402
 from dpkgfake import fake_world  # noqa: E402
+import _settled  # noqa: E402
 
 
 class WiringTests(unittest.TestCase):
@@ -31,6 +32,7 @@ class WiringTests(unittest.TestCase):
         self.fake.install("libc6", "2.39-0ubuntu8", arch="i386", source="glibc", source_version="2.39-0ubuntu8")
 
     def test_trust_facts_come_from_the_inventory_and_keep_their_shape(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         from arx.modules import trust
         self.assertEqual(trust.package_facts("libc6:i386"), {
             "package": "libc6:i386", "version": "2.39-0ubuntu8", "arch": "i386", "source": "glibc",
@@ -81,6 +83,7 @@ class WiringTests(unittest.TestCase):
         self.assertIsNone(self.db._inventory)
 
     def test_package_of_is_the_batch_owner_with_no_answer_as_an_error(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.assertEqual(self.v.package_of("/usr/bin/ls"), "coreutils")
         self.assertEqual(self.v.package_of("/usr/bin/ls"), "coreutils")
         self.assertEqual(self.fake.count("search"), 1)

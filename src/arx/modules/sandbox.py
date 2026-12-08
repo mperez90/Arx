@@ -29,6 +29,7 @@ import threading
 import time
 
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.redact import printable
 
 MAX_READ = 5 * 1024 * 1024   # primeros 5 MiB: tipo, entropía, strings y reglas
@@ -291,8 +292,9 @@ _CACHE: dict[tuple, dict] = {}  # el hallazgo se repite cada barrido: no re-anal
 
 
 def _analyze_cached(exe: str) -> dict:
-    st = os.stat(exe)
-    key = (exe, st.st_ino, st.st_size, st.st_mtime_ns, RULES_VERSION)
+    key = (exe, statsig.sig(os.stat(exe)), RULES_VERSION)  # con ctime: el mtime devuelto no hereda el análisis
+    if statsig.racy(key):
+        return analyze(exe, budget=ENRICH_BUDGET_S)
     if key not in _CACHE:
         if len(_CACHE) >= 256:
             _CACHE.clear()

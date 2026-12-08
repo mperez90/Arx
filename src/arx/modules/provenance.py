@@ -25,7 +25,7 @@ import subprocess
 import time
 
 from arx.i18n import tr
-from arx.modules import maintenance, pkgdb, sweepcache
+from arx.modules import maintenance, pkgdb, statsig, sweepcache
 
 DPKG_INFO = "/var/lib/dpkg/info"
 # Lo que depende de apt (origen firmado) se guarda mientras no cambie el estado de apt (`_apt_generation`): con solo
@@ -84,12 +84,15 @@ def _apt_generation_now() -> str | None:
                 return None
         for path in entries:
             try:
-                st = os.stat(path)
-                parts.append(f"{path}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
+                s = statsig.stamp(os.stat(path))
             except FileNotFoundError:
                 parts.append(f"{path}:-")
+                continue
             except OSError:
                 return None
+            if s is None:  # apt acaba de escribir: hasta que se asiente no hay generación (nada se guarda)
+                return None
+            parts.append(f"{path}:{s}")
     return "|".join(parts)
 
 
@@ -222,8 +225,7 @@ _intact_cache: dict[tuple, tuple[float, tuple, bool]] = {}
 def _file_signature(path: str) -> tuple | None:
     """Identidad del fichero: inodo, tamaño, mtime y ctime (un `touch -r` devuelve el mtime, no el ctime) y a dónde apunta."""
     try:
-        st = os.stat(path)
-        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, os.path.realpath(path))
+        return (statsig.sig(os.stat(path)), os.path.realpath(path))
     except OSError:
         return None
 
@@ -244,7 +246,7 @@ def intact(path: str, pkg: str) -> bool | None:
     if hit and hit[1] == signature and signature[0] is not None and 0 <= time.monotonic() - hit[0] < INTACT_TTL_S:
         return hit[2]
     value = _intact_uncached(path, pkg)
-    if value is not None and signature[0] is not None:
+    if value is not None and signature[0] is not None and not statsig.racy(signature):
         _intact_remember(key, signature, value)
     else:
         _intact_cache.pop(key, None)

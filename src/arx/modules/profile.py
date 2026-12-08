@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import nftnl, pkgdb, sweepcache
+from arx.modules import nftnl, pkgdb, statsig, sweepcache
 from arx.modules.maintenance import NoAnswer
 
 OBSERVE_DAYS = 40
@@ -1554,7 +1554,7 @@ def _hot_subject_now(path: str) -> dict | None:
         st = os.stat(state)
         # write_json reemplaza el archivo: mtime solo pierde un rename que conserve tiempos. La identidad
         # completa evita congelar de nuevo un exec aceptado desde otro proceso en esa carrera.
-        stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        stamp = statsig.sig(st)
     except OSError:
         return None
     if _HOT_DISK.get("path") != str(state) or _HOT_DISK.get("stamp") != stamp:

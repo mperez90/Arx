@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 
-from arx.modules import procring, procsig
+from arx.modules import procring, procsig, statsig
 
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = CN_VAL_PROC = 1
@@ -585,7 +585,7 @@ def _accepted_now() -> set[str]:
     from arx import config
     path = config.state_dir() / "sshd_accepted.json"
     try:
-        mtime = os.stat(path).st_mtime_ns
+        mtime = statsig.sig(os.stat(path))
     except OSError:
         return set()
     if mtime != _allow.get("accepted_at"):
@@ -599,7 +599,7 @@ def _stamps(files) -> dict:
     out = {}
     for f in files:
         try:
-            out[f] = os.stat(f).st_mtime_ns
+            out[f] = statsig.sig(os.stat(f))
         except OSError:
             out[f] = None
     return out

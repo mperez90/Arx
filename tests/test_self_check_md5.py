@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
 
 FILES = {"usr/lib/arx/arx.pyz": b"PK\x03\x04 el zipapp", "usr/bin/arx": b"#!/bin/sh\nexec python3 arx.pyz\n",
          "usr/share/man/man1/arx.1.gz": b"\x1f\x8b man"}

@@ -16,6 +16,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
+import _settled  # noqa: E402
 
 
 def _isolate():
@@ -170,6 +172,9 @@ class SshdAllowedRefreshTests(unittest.TestCase):
         self.assertEqual(self.x.ALLOW_REFRESH_S, 900)
 
     def test_nothing_changed_nothing_is_read_for_fifteen_minutes(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
+        self.x.sshd_allowed(refresh=True)  # el sello de setUp era de ficheros recién escritos: se toma ya asentado
+        self.runs.clear()
         for minute in range(1, 15):
             self.now[0] = 5000.0 + 60 * minute
             self.x.sshd_allowed()
@@ -195,6 +200,9 @@ class SshdAllowedRefreshTests(unittest.TestCase):
         self.assertIn("/usr/local/bin/new", self.x.sshd_allowed(hot=True))
 
     def test_the_hot_path_of_an_exec_never_waits_for_sshd_dash_T(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
+        self.x.sshd_allowed(refresh=True)  # el sello de setUp era de ficheros recién escritos: se toma ya asentado
+        self.runs.clear()
         self.now[0] += 3600
         self.x.sshd_allowed(hot=True)
         self.assertEqual(self.runs, [])  # el camino caliente solo relee si cambió algo, nunca por edad
@@ -433,6 +441,7 @@ class IntactCacheTests(unittest.TestCase):
             f.write(f"{digest}  {self.exe.lstrip('/')}\n")
 
     def test_the_same_unchanged_file_is_hashed_once(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         for _ in range(5):
             self.assertIs(self.v.intact(self.exe, "tool"), True)
         self.assertEqual(len(self.hashed), 1)
@@ -556,6 +565,7 @@ class SystemdPathsCacheTests(unittest.TestCase):
         return path
 
     def test_the_same_tree_is_listed_once(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.touch("a.service")
         first = self.i._systemd_paths()
         listed = len(self.globs)

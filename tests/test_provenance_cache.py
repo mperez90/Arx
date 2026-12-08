@@ -9,6 +9,7 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from arx.modules import pkgdb, provenance  # noqa: E402
+import _settled  # noqa: E402
 
 
 class AptStateCacheTests(unittest.TestCase):
@@ -42,6 +43,7 @@ class AptStateCacheTests(unittest.TestCase):
         return provenance._cached(("origin", "polkitd", False), look)
 
     def test_nothing_changed_apt_is_asked_once_an_hour_not_every_five_minutes(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         for _ in range(12):  # una hora de barridos que vuelven a mirar el mismo hallazgo
             self.ask()
             self.clock += 299

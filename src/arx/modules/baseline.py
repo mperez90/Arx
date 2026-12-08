@@ -29,7 +29,7 @@ from pathlib import Path
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import recon
+from arx.modules import recon, statsig
 
 # Severidad del desvío según qué conjunto introduce algo nuevo.
 KIND_SEV = {
@@ -125,8 +125,7 @@ def _who_signature() -> tuple:
     sig = []
     for p in WHO_SOURCES:
         try:
-            st = os.stat(p)
-            sig.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
+            sig.append((p, statsig.sig(os.stat(p))))
         except OSError:
             sig.append((p, None))
     return tuple(sig)

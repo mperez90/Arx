@@ -21,6 +21,7 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
+import _settled  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -254,6 +255,7 @@ class PreparedFindingsAreRemembered(unittest.TestCase):
                 "target": {"exe": self.exe}, "set": "executables", "item": self.exe, **k}
 
     def test_a_verified_executable_is_enriched_once(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         a = self.g._prepare(self.exe_finding())
         for _ in range(20):
             b = self.g._prepare(self.exe_finding())

@@ -26,6 +26,7 @@ import time
 from arx import config, redact
 from arx.i18n import tr
 from arx.modules import cfgsem
+from arx.modules import statsig
 
 MAX_FILES_PER_GROUP = 2_000
 MAX_HASH = 64 << 20   # se hashea entero hasta aquí: añadir detrás del primer MB no puede pasar inadvertido
@@ -49,8 +50,7 @@ def _dirs_signature(dirs) -> tuple:
     out = []
     for d in dirs:
         try:
-            st = os.stat(d)
-            out.append((d, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+            out.append((d, statsig.sig(os.stat(d))))  # lo recién cambiado no acierta: se vuelve a listar
         except OSError:
             out.append((d, None))
     return tuple(out)
@@ -198,8 +198,7 @@ def _generation() -> tuple:
     out = []
     for p in _sshd_conf_files():
         try:
-            st = os.lstat(p)
-            out.append((p, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            out.append((p, statsig.sig(os.lstat(p))))
         except OSError:
             out.append((p, None))
     return tuple(out)
@@ -432,7 +431,7 @@ def _stat_key(path: str) -> tuple | None:
         st = os.lstat(path)
     except OSError:
         return None
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid, st.st_gid)
+    return (statsig.sig(st), st.st_mode, st.st_uid, st.st_gid)
 
 
 def clear_cache() -> None:

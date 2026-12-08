@@ -35,7 +35,7 @@ from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
-                         recon, response, sandbox, selfprofile, sensors, service, sweepcache, telegram, vaccines,
+                         recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache, telegram, vaccines,
                          webroots)
 
 SYSTEM_PROMPT = (
@@ -1099,7 +1099,7 @@ def _prepare_signature(finding: dict) -> tuple | None:
             st = os.stat(exe)
         except OSError:
             return None
-        return ("file", (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns), provenance._apt_generation())
+        return ("file", statsig.sig(st), provenance._apt_generation())
     if kind == "listen_ports" and target.get("port"):
         return ("ports", recon._listen_signature(), provenance._apt_generation())
     return None

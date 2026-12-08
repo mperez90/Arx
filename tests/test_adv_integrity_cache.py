@@ -30,6 +30,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import integrity as I  # noqa: E402
+import _settled  # noqa: E402
 
 
 def _writers_of(events):
@@ -48,6 +49,7 @@ class CacheGoodBehavior(unittest.TestCase):
         open(self.p, "w").write("nobody ALL=(ALL) ALL\n")
 
     def test_unchanged_file_is_served_from_cache(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         s1 = I.cached_state(self.p, "sudoers_d", _writers_of([]), now=1000.0)
         s2 = I.cached_state(self.p, "sudoers_d", _writers_of([]), now=1001.0)
         self.assertIs(s1, s2)

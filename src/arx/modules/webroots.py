@@ -24,6 +24,7 @@ import stat
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import statsig
 
 ROOTS_MAX = 16
 DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
@@ -123,8 +124,10 @@ def signature(path: str) -> bool:
 
 
 def _walk(root: str, dirs: dict, budget: list) -> list[str]:
-    """Recorre `root` sin seguir enlaces. `dirs`: ruta → mtime (se actualiza). Solo se LISTA un directorio cuyo mtime
+    """Recorre `root` sin seguir enlaces. `dirs`: ruta → firma (se actualiza). Solo se LISTA un directorio cuya firma
     cambió (o nuevo); de los demás bastan sus subdirectorios ya conocidos: un lstat por directorio y barrido.
+    La firma lleva el ctime (statsig): www-data es dueño de estos directorios y con `touch -d` devolvería el mtime tras
+    dejar un script; y lo recién cambiado no se da por visto (dos cambios en el mismo tic del reloj del kernel).
     Devuelve los directorios que cambiaron."""
     children: dict[str, list[str]] = {}
     for d in dirs:
@@ -140,10 +143,11 @@ def _walk(root: str, dirs: dict, budget: list) -> list[str]:
         if not stat.S_ISDIR(st.st_mode):
             continue
         seen.add(d)
-        if dirs.get(d) == st.st_mtime_ns:
+        cur = statsig.stamp(st)
+        if cur is not None and dirs.get(d) == cur:
             stack.extend(children.get(d, ()))
             continue
-        dirs[d] = st.st_mtime_ns
+        dirs[d] = cur  # None mientras sea reciente: el barrido siguiente lo vuelve a listar
         changed.append(d)
         try:
             with os.scandir(d) as it:

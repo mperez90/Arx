@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import __version__, config, consensus
 from arx.i18n import tr
-from arx.modules import recon, response, sandbox, sensors
+from arx.modules import recon, response, sandbox, sensors, statsig
 from arx.redact import printable
 
 FEED_URL = "https://raw.githubusercontent.com/mperez90/Arx/vaccines/feed.signed.json"
@@ -504,7 +504,7 @@ def _reset_index() -> None:
 def _active() -> dict:
     """Vacunas vigentes, con sus indicadores listos para buscar. Se reconstruye si cambió el fichero."""
     try:
-        mtime = os.stat(_path()).st_mtime_ns
+        mtime = statsig.sig(os.stat(_path()))
     except OSError:
         return {"ips": {}, "nets": [], "sha": {}, "rules": []}
     if _index["mtime"] == mtime:

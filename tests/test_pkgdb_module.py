@@ -17,7 +17,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import maintenance  # noqa: E402
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
 from dpkgfake import fake_world  # noqa: E402
+import _settled  # noqa: E402
 
 
 class _PkgdbCase(unittest.TestCase):
@@ -34,6 +36,7 @@ class _PkgdbCase(unittest.TestCase):
 
 class GenerationTests(_PkgdbCase):
     def test_it_is_stable_until_dpkg_changes(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         a = self.db.generation()
         self.assertIsNotNone(a)
         self.assertEqual(self.db.generation(), a)
@@ -41,12 +44,14 @@ class GenerationTests(_PkgdbCase):
         self.assertNotEqual(self.db.generation(), a)
 
     def test_a_status_rewritten_in_place_with_the_same_size_is_noticed(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         a = self.db.generation()
         st = os.stat(self.fake.status)
         os.utime(self.fake.status, ns=(st.st_atime_ns, st.st_mtime_ns + 1))  # solo mtime_ns
         self.assertNotEqual(self.db.generation(), a)
 
     def test_a_running_transaction_changes_it_and_its_end_changes_it_again(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         idle = self.db.generation()
         journal = os.path.join(self.fake.updates, "0000")
         with open(journal, "w") as f:
@@ -60,6 +65,7 @@ class GenerationTests(_PkgdbCase):
         self.assertEqual(self.db.generation(), idle)  # sin diario, la misma base de antes
 
     def test_a_journal_entry_that_vanishes_while_listing_is_not_an_error(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         with mock.patch.object(self.db.os, "scandir") as scandir:
             entry = mock.Mock()
             entry.name = "0001"
@@ -68,6 +74,7 @@ class GenerationTests(_PkgdbCase):
             self.assertIn("0001", self.db.generation())
 
     def test_diversions_change_it_without_touching_status(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         a = self.db.generation()
         with open(self.fake.diversions, "w") as f:
             f.write("/usr/bin/x\n/usr/bin/x.distrib\ndash\n")
@@ -80,12 +87,14 @@ class GenerationTests(_PkgdbCase):
             self.assertIsNone(self.db.generation())
 
     def test_a_missing_journal_directory_is_an_empty_journal(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         with mock.patch.object(self.db, "UPDATES", os.path.join(self.fake.dir, "no-such-dir")):
             self.assertIsNotNone(self.db.generation())
 
 
 class InventoryTests(_PkgdbCase):
     def test_one_inventory_per_generation_shared_by_every_reader(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         for _ in range(20):
             self.db.versions()
             self.db.installed_versions()
@@ -126,6 +135,7 @@ class InventoryTests(_PkgdbCase):
         self.assertEqual(self.db.installed_versions()["nginx"], "1.24.0-1")
 
     def test_no_answer_is_an_error_and_is_never_kept(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         for failure in ("busy", "timeout", "exit2", "oserror"):
             self.fake.fail = failure
             with self.assertRaises(self.db.NoAnswer, msg=failure):
@@ -148,6 +158,7 @@ class InventoryTests(_PkgdbCase):
         self.assertEqual(self.fake.count("inventory"), 2)
 
     def test_concurrent_readers_share_one_query(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         gate = threading.Event()
         self.fake.hook = lambda argv: gate.wait(2)  # la consulta tarda: los demás esperan su resultado
         results = []
@@ -171,6 +182,7 @@ class InventoryTests(_PkgdbCase):
 
 class OwnersTests(_PkgdbCase):
     def test_every_path_is_resolved_in_one_call_and_then_kept(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         paths = ["/usr/bin/ls", "/usr/sbin/nginx", "/opt/loose/server"]
         got = self.db.owners(paths)
         self.assertEqual(got, {"/usr/bin/ls": "coreutils", "/usr/sbin/nginx": "nginx", "/opt/loose/server": None})
@@ -180,6 +192,7 @@ class OwnersTests(_PkgdbCase):
         self.assertEqual(self.fake.count("search"), 1)
 
     def test_a_dpkg_change_renews_what_was_asked_before_in_the_same_call(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         paths = [f"/usr/bin/tool{i}" for i in range(30)]
         for i, path in enumerate(paths):
             self.fake.files[path] = f"tool{i}"
@@ -192,6 +205,7 @@ class OwnersTests(_PkgdbCase):
         self.assertEqual(self.fake.count("search"), 2)
 
     def test_a_renewed_answer_reflects_what_dpkg_now_says(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.assertEqual(self.db.owner("/usr/sbin/nginx"), "nginx")
         del self.fake.files["/usr/sbin/nginx"]  # se desinstaló
         self.assertEqual(self.db.owner("/usr/sbin/nginx"), "nginx")  # la generación no cambió: sigue valiendo
@@ -244,6 +258,7 @@ class OwnersTests(_PkgdbCase):
                 self.assertLessEqual(sum(len(x) + 1 for x in a[2:]), self.db.BATCH_BYTES + 3100)
 
     def test_no_answer_is_never_taken_for_no_package_and_is_never_kept(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         for failure in ("busy", "timeout", "exit2", "oserror"):
             self.fake.fail = failure
             with self.assertRaises(self.db.NoAnswer, msg=failure):
@@ -280,6 +295,7 @@ class OwnersTests(_PkgdbCase):
         self.assertEqual(self.fake.count("search"), searches + 1)  # cambió a mitad: se vuelve a preguntar
 
     def test_a_slow_answer_cannot_overwrite_a_newer_generation_that_another_thread_already_filled(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         def dpkg_changes_while_this_call_waits(argv):
             self.fake.after = None
             self.fake.files["/usr/sbin/nginx"] = "nginx-new"  # lo que dirá dpkg desde ahora
@@ -292,6 +308,7 @@ class OwnersTests(_PkgdbCase):
         self.assertEqual(self.fake.count("search"), searches)
 
     def test_the_cache_is_bounded(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         with mock.patch.object(self.db, "CACHE_MAX", 10):
             self.db.owners([f"/usr/bin/t{i}" for i in range(25)])
         self.assertEqual(len(self.db._owner_cache), 10)

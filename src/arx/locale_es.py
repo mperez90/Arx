@@ -3709,4 +3709,10 @@ ES = {
         'rpm no tiene registro de sus ficheros',
     "package update {package} ({version}): the package manager and the package's scripts wrote {files}":
         'actualización del paquete {package} ({version}): el gestor de paquetes y los scripts del paquete escribieron {files}',
+    'canary TOUCHED: {path}':
+        'señuelo TOCADO: {path}',
+    'its permissions or times were changed (resetting the access time hides a read). A backup that preserves times does this too.':
+        'le cambiaron los permisos o las fechas (devolver la fecha de acceso oculta una lectura). Un respaldo que conserva las fechas también lo hace.',
+    'could not tell which architecture is installed':
+        'no se pudo saber qué arquitectura está instalada',
 }

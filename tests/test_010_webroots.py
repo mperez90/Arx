@@ -18,6 +18,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import response, webroots  # noqa: E402
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
+import _settled  # noqa: E402
 
 ME = os.getuid()
 SHELL = b"<?php @eval(base64_decode($_POST['x'])); ?>"
@@ -118,6 +120,7 @@ class Scan(_Root):
         self.assertEqual(self.scan(), [])
 
     def test_unchanged_directories_are_not_listed_again(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         self.scan()
         calls = []
         real = os.scandir

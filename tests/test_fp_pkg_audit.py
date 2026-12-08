@@ -21,6 +21,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
+import _settled  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 AUDIT = os.path.join(DATA, "d13-sudo-audit.log")
@@ -409,6 +411,7 @@ class TransactionWindowsTests(Base):
             self.assertTrue(self.covers("sudo", t + 0.3))
 
     def test_the_log_is_read_again_only_when_it_changes(self):
+        _settled.start(self)  # coste en reposo: lo que la prueba escribió lleva tiempo quieto (statsig)
         path = self.use_log(SUDO_TX)
         opened = []
         real = open

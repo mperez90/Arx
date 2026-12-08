@@ -52,6 +52,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import statsig
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
 FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
@@ -220,13 +221,14 @@ class Policy:
 
     def sha256(self, fd: int) -> str | None:
         """Hash del fichero que se va a ejecutar, leyendo del fd del evento (el mismo fichero, sin carreras de ruta).
-        Con caché por (dispositivo, inodo, tamaño, mtime); los muy grandes no se leen."""
+        Con caché por la firma completa (statsig: con ctime, que nadie devuelve, y sin fiarse de lo recién cambiado);
+        los muy grandes no se leen."""
         try:
             st = os.fstat(fd)
         except OSError:
             return None
-        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        if key in self._hashes:
+        key = statsig.sig(st)
+        if not statsig.racy(key) and key in self._hashes:
             self._hashes.move_to_end(key)
             return self._hashes[key]
         if st.st_size > HASH_MAX_BYTES:
@@ -243,9 +245,10 @@ class Policy:
         except OSError:
             return None
         out = h.hexdigest()
-        self._hashes[key] = out
-        if len(self._hashes) > 4096:
-            self._hashes.popitem(last=False)
+        if not statsig.racy(key):
+            self._hashes[key] = out
+            if len(self._hashes) > 4096:
+                self._hashes.popitem(last=False)
         return out
 
 
@@ -692,8 +695,7 @@ def _cfg_sig() -> tuple:
     out = []
     for p in (config.config_path(), _state_path(), config.state_dir() / "guard_mode.json"):
         try:
-            st = os.stat(p)
-            out.append((st.st_ino, st.st_size, st.st_mtime_ns))
+            out.append(statsig.sig(os.stat(p)))
         except OSError:
             out.append(None)
     return tuple(out)
