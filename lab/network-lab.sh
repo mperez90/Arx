@@ -175,7 +175,7 @@ while True:
 '"
 sleep 2
 N1=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
-vm "cat > /srv/arxlab-net/rs.py <<'PY'
+vm "mkdir -p /srv/arxlab-net; cat > /srv/arxlab-net/rs.py <<'PY'
 import os, socket, sys, time
 time.sleep(20)                       # corre ya: nada se ejecuta después (el barrido de procesos no ve nada nuevo)
 t = time.time()
