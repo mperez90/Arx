@@ -2967,4 +2967,20 @@ ES = {
         '{caps} en un programa da poderes de root a quien lo ejecute, sin un bit SUID que lo delate',
     "capabilities give part of root's powers to whoever runs it":
         'las capacidades dan parte de los poderes de root a quien lo ejecute',
+    'new kernel module {name}, out of tree or unsigned (taint {flags})':
+        'módulo del kernel nuevo {name}, fuera de árbol o sin firmar (taint {flags})',
+    'new kernel module loaded: {name}':
+        'módulo del kernel nuevo cargado: {name}',
+    'a kernel rootkit is exactly this: a module that is not from your distribution':
+        'un rootkit de kernel es justo esto: un módulo que no es de tu distribución',
+    'the kernel loads modules of your distribution on demand: usually a new feature in use':
+        'el kernel carga módulos de tu distribución bajo demanda: suele ser una función nueva en uso',
+    'kernel module {name} is loaded but hidden from the module list':
+        'el módulo del kernel {name} está cargado pero escondido de la lista de módulos',
+    'hiding a module from /proc/modules is what kernel rootkits do: treat the server as compromised and reinstall it':
+        'esconder un módulo de /proc/modules es lo que hacen los rootkits de kernel: trata el servidor como comprometido y reinstálalo',
+    'a module inside the kernel cannot be contained from user space; an unsigned one means reinstalling the server':
+        'un módulo dentro del kernel no se puede contener desde fuera; uno sin firmar significa reinstalar el servidor',
+    'a hidden kernel module means the kernel is compromised: reinstall the server':
+        'un módulo del kernel escondido significa que el kernel está comprometido: reinstala el servidor',
 }

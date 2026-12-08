@@ -90,6 +90,11 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "suid_new": (2, tr("remove its SUID bit (chmod u-s); the file stays as evidence"), True,
                  tr("a new SUID gives root to whoever runs it, but it may come from a package → "
                     "needs your word")),
+    "kernel_module_new": (0, tr("log and alert"), True,
+                          tr("a module inside the kernel cannot be contained from user space; an unsigned one means "
+                             "reinstalling the server")),
+    "kernel_module_hidden": (0, tr("log and alert"), True,
+                             tr("a hidden kernel module means the kernel is compromised: reinstall the server")),
     "sgid_new": (2, tr("remove its SGID bit (chmod g-s); the file stays as evidence"), True,
                  tr("it may come from a package → needs your word")),
     "file_caps_new": (2, tr("remove its capabilities (setcap -r); the file stays as evidence"), True,

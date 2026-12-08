@@ -708,6 +708,25 @@ def _only_arx_runs_it(finding: dict) -> bool:
     return bool(pids) and all(response._is_own_process(p) for p in pids)
 
 
+HIDDEN_MODULES_EVERY_S = 300
+_hidden_checked = [-HIDDEN_MODULES_EVERY_S]
+
+
+def _kernel_modules(sets: dict) -> list[dict]:
+    """W6. Una base anterior (sin el conjunto) adopta los módulos de ahora una vez, sin aviso: son los del arranque. Lo
+    escondido se mira cada HIDDEN_MODULES_EVERY_S (lee /sys/module)."""
+    known = sets.get("kernel_modules")
+    hidden = time.monotonic() - _hidden_checked[0] >= HIDDEN_MODULES_EVERY_S
+    if hidden:
+        _hidden_checked[0] = time.monotonic()
+    if known is None:
+        loaded = sensors.kernel_modules()
+        if loaded is not None:
+            baseline.adopt_items("kernel_modules", sorted(loaded))
+        known = loaded or {}
+    return sensors.detect_kernel_modules(known=known, check_hidden=hidden)
+
+
 def _fileless(sets: dict) -> list[dict]:
     """W3. Con una base anterior a 0.1.0 (sin el conjunto), lo borrado que ya corría (un agente que se actualiza así)
     se adopta una vez con un aviso: no se suspende por actualizar Arx. Lo que corre desde memoria nunca se adopta."""
@@ -812,6 +831,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
     findings += _quietly(lambda: _fileless(sets), [])  # W3: memfd y ejecutables borrados
+    findings += _quietly(lambda: _kernel_modules(sets), [])  # W6: módulos nuevos, fuera de árbol o escondidos
     findings += _quietly(lambda: sensors.detect_miners(), [])    # W3: criptomineros
     findings += _quietly(lambda: _container_drift(sets), [])     # W2: ejecutar en un contenedor lo que no traía su imagen
     findings += _quietly(lambda: _container_exec(base, snap), [])  # W2: lo que sí traía, aprendido por imagen

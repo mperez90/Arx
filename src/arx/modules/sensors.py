@@ -665,6 +665,78 @@ def read_denied_opens(lines: list[str] | None = None) -> list[dict]:
     return out[-MAX_EVENTS:]
 
 
+# ── módulos del kernel (W6, 0.1.0) ───────────────────────────────────────────
+# El núcleo carga módulos de la distribución bajo demanda (el propio nftables de Arx lo hace): uno nuevo y firmado es
+# leve. Un rootkit de kernel es un módulo fuera de árbol o sin firmar (taint O/E/F), y suele esconderse de
+# /proc/modules dejando rastro en /sys/module: eso es crítico. Un módulo en el kernel no se contiene desde fuera.
+_TAINT_BAD = set("OEF")   # fuera de árbol, sin firmar, cargado a la fuerza
+
+
+def _in_a_container(cg: str) -> bool:
+    from arx.modules import containers
+    return containers.identify(cg) is not None
+
+
+def kernel_modules(proc_root: str = "/proc") -> dict[str, str] | None:
+    """{módulo: marcas de taint} de /proc/modules; None si no se puede leer."""
+    text = _read_text(f"{proc_root}/modules")
+    if not text:
+        return None
+    out = {}
+    for line in text.splitlines():
+        f = line.split()
+        if not f:
+            continue
+        flags = f[-1][1:-1] if f[-1].startswith("(") and f[-1].endswith(")") else ""
+        out[f[0]] = flags
+    return out
+
+
+def hidden_modules(loaded: dict, sys_root: str = "/sys") -> list[str]:
+    """Módulos cargables vivos en /sys/module que no están en /proc/modules: se están escondiendo."""
+    try:
+        names = os.listdir(f"{sys_root}/module")
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if name in loaded:
+            continue
+        if _read_text(f"{sys_root}/module/{name}/initstate").strip() == "live":
+            out.append(name)
+    return sorted(out)
+
+
+def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/sys",
+                          check_hidden: bool = True) -> list[dict]:
+    loaded = kernel_modules(proc_root)
+    if loaded is None:
+        return []
+    known = set(known or ())
+    out = []
+    for name, flags in sorted(loaded.items()):
+        if name in known:
+            continue
+        bad = sorted(set(flags) & _TAINT_BAD)
+        out.append({
+            "sev": "crit" if bad else "low", "kind": "kernel_module_new",
+            "detail": (tr("new kernel module {name}, out of tree or unsigned (taint {flags})", name=name, flags=flags)
+                       if bad else tr("new kernel module loaded: {name}", name=name)),
+            "why": (tr("a kernel rootkit is exactly this: a module that is not from your distribution") if bad else
+                    tr("the kernel loads modules of your distribution on demand: usually a new feature in use")),
+            "target": {"module": name, "taint": flags}, "set": "kernel_modules", "item": name,
+            "fp_key": f"kernel_module_new|{name}"})
+    if check_hidden:
+        for name in hidden_modules(loaded, sys_root):
+            out.append({
+                "sev": "crit", "kind": "kernel_module_hidden",
+                "detail": tr("kernel module {name} is loaded but hidden from the module list", name=name),
+                "why": tr("hiding a module from /proc/modules is what kernel rootkits do: treat the server as "
+                          "compromised and reinstall it"),
+                "target": {"module": name}, "fp_key": f"kernel_module_hidden|{name}"})
+    return out
+
+
 def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
     """W3: quién se enganchó a qué proceso. Gravedad por la víctima y el contexto:
     · víctima sshd, sudo, su, un agente de claves, logind, polkit o el propio Arx → crit (robo de credenciales);
@@ -694,8 +766,7 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
         if _PTRACE_SENSITIVE.match(vname):
             sev = "crit"
-        elif re.search(r"(?:docker|libpod|cri-containerd|crio)-[0-9a-f]{12,}|/kubepods", cg) or \
-                (cg.startswith("system.slice/") and cg.endswith(".service")):
+        elif _in_a_container(cg) or (cg.startswith("system.slice/") and cg.endswith(".service")):
             sev = "high"
         elif login and _PTRACE_DEBUGGERS.match(tname):
             sev = "info"

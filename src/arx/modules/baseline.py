@@ -218,6 +218,7 @@ def snapshot() -> dict:
             "container_exec": _container_exec(),
             "container_drift": _container_drift(),
             "fileless": _fileless(),
+            "kernel_modules": _kernel_modules(),
         },
         "gauges": _gauges(),
     }
@@ -235,6 +236,14 @@ def _container_exec() -> list[str]:
     try:
         from arx.modules import sensors
         return sensors.container_exec_items()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _kernel_modules() -> list[str]:
+    try:
+        from arx.modules import sensors
+        return sorted(sensors.kernel_modules() or {})
     except Exception:  # noqa: BLE001
         return []
 
@@ -487,7 +496,7 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
     anomalies: list[dict] = []
     sets = baseline.get("sets", {})
     for key, observed in snap["sets"].items():
-        if key not in sets or key in ("container_exec", "container_drift", "fileless"):
+        if key not in sets or key in ("container_exec", "container_drift", "fileless", "kernel_modules"):
             continue  # base antigua sin ese conjunto: no inundar de "nuevos". Los contenedores los juzga guard (W2)
         known = set(sets[key])
         if key == "services":
@@ -691,7 +700,7 @@ def accept(key: str, item: str) -> bool:
             response.backup_critical({item: integrity_paths().get(item, [])})
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
-                   "file_caps") and b:
+                   "file_caps", "kernel_modules") and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False
