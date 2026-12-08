@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Cobertura ATT&CK de Arx, medida con Atomic Red Team (W12, 0.1.0). SOLO en una VM de laboratorio.
+
+Corre DENTRO de la VM, como root, con Arx instalado y en marcha. Por cada prueba Linux (sh/bash) de las técnicas
+pedidas, del commit fijado de redcanaryco/atomic-red-team: comprueba sus requisitos (y los consigue si sabe), ejecuta
+el comando con sus argumentos por defecto, espera a que Arx registre algo nuevo, ejecuta su limpieza y anota:
+
+  · detected       hubo un incidente nuevo con esa técnica (o su técnica padre) en su ATT&CK;
+  · other          hubo incidente nuevo, con otra técnica (Arx lo vio, lo nombró distinto);
+  · missed         nada nuevo en el registro;
+  · skipped        no aplicable aquí (requisitos que no se cumplen, ficheros de Atomic que no se bajan, Windows…).
+
+  python3 atomics.py --commit <sha> --techniques T1053.003,T1136.001 --out /tmp/atomics.json
+
+Seguridad: se niega a correr sin el marcador /etc/arxlab-attack (lo crea el lab en la VM): esto ejecuta técnicas de
+ataque de verdad (crea cuentas, toca cron, carga módulos…). La limpieza de cada prueba se ejecuta siempre.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+import yaml
+
+MARKER = "/etc/arxlab-attack"
+RAW = "https://raw.githubusercontent.com/redcanaryco/atomic-red-team/{commit}/atomics/{t}/{t}.yaml"
+LOG = "/var/lib/arx/incidents.jsonl"
+SHELLS = {"sh": ["/bin/sh", "-c"], "bash": ["/bin/bash", "-c"]}
+
+
+def fetch(commit: str, technique: str) -> dict | None:
+    try:
+        with urllib.request.urlopen(RAW.format(commit=commit, t=technique), timeout=30) as r:
+            return yaml.safe_load(r.read())
+    except Exception as e:  # noqa: BLE001
+        print(f"  {technique}: no se pudo bajar ({e})", file=sys.stderr)
+        return None
+
+
+def fill(text: str, args: dict) -> str:
+    for k, v in (args or {}).items():
+        text = text.replace("#{" + k + "}", str(v.get("default", "")))
+    return text
+
+
+def sh(executor: str, cmd: str, timeout: int = 90) -> tuple[int, str]:
+    try:
+        r = subprocess.run(SHELLS[executor] + [cmd], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stdout + r.stderr)[-2000:]
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+
+
+def lines() -> int:
+    try:
+        with open(LOG, "rb") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return 0
+
+
+def new_incidents(since: int) -> list[dict]:
+    sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+    from arx.export import schema
+    out = []
+    try:
+        with open(LOG, encoding="utf-8", errors="replace") as f:
+            for i, raw in enumerate(f):
+                if i < since:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                ev = schema.event_of(obj)
+                if not ev or ev.get("kind") in ("chain_genesis", "chain_seal", "operator_action"):
+                    continue
+                out.append({"at": ev.get("at"), "sev": ev.get("sev"), "kind": ev.get("kind"),
+                            "detail": str(ev.get("detail") or "")[:240],
+                            "mitre": [m.get("id") for m in ev.get("mitre") or []],
+                            "action": (ev.get("action") or {}).get("status")})
+    except OSError:
+        pass
+    return out
+
+
+def matches(technique: str, mitre: list[str]) -> bool:
+    parent = technique.split(".")[0]
+    return any(m == technique or m.split(".")[0] == parent for m in mitre)
+
+
+def run_test(tech: str, test: dict, wait: int) -> dict:
+    row = {"technique": tech, "name": test.get("name"), "guid": test.get("auto_generated_guid")}
+    ex = test.get("executor") or {}
+    if "linux" not in (test.get("supported_platforms") or []):
+        return {**row, "result": "skipped", "why": "not for Linux"}
+    if ex.get("name") not in SHELLS:
+        return {**row, "result": "skipped", "why": f"executor {ex.get('name')}"}
+    args = test.get("input_arguments") or {}
+    cmd = fill(ex.get("command") or "", args)
+    if "PathToAtomicsFolder" in cmd or "$PathToAtomicsFolder" in json.dumps(args):
+        return {**row, "result": "skipped", "why": "needs Atomic's own files"}
+    for dep in test.get("dependencies") or []:
+        pre = fill(dep.get("prereq_command") or "", args)
+        if pre and sh(test.get("dependency_executor_name", ex["name"]), pre, 60)[0] != 0:
+            get = fill(dep.get("get_prereq_command") or "", args)
+            if "PathToAtomicsFolder" in get or not get or \
+                    sh(test.get("dependency_executor_name", ex["name"]), get, 300)[0] != 0 or \
+                    sh(test.get("dependency_executor_name", ex["name"]), pre, 60)[0] != 0:
+                return {**row, "result": "skipped", "why": f"prerequisite: {str(dep.get('description'))[:120]}"}
+    since = lines()
+    t0 = time.time()
+    rc, out = sh(ex["name"], cmd)
+    got: list[dict] = []
+    first = None
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        got = new_incidents(since)
+        hit = [g for g in got if matches(tech, g["mitre"])]
+        if hit and first is None:
+            first = time.time() - t0
+            break
+        time.sleep(2)
+    got = new_incidents(since)
+    clean = fill(ex.get("cleanup_command") or "", args)
+    if clean:
+        sh(ex["name"], clean, 120)
+    hit = [g for g in got if matches(tech, g["mitre"])]
+    result = "detected" if hit else ("other" if got else "missed")
+    return {**row, "result": result, "rc": rc, "seconds": round(first, 1) if first is not None else None,
+            "incidents": (hit or got)[:3], "output": out[-400:] if result == "missed" else ""}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--commit", required=True)
+    ap.add_argument("--techniques", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--wait", type=int, default=45)
+    ap.add_argument("--only", default="", help="solo las pruebas cuyo nombre contenga esto (depurar)")
+    a = ap.parse_args()
+    if os.geteuid() != 0 or not os.path.exists(MARKER):
+        print(f"refusing: needs root and the lab marker {MARKER}", file=sys.stderr)
+        return 2
+    if not re.fullmatch(r"[0-9a-f]{40}", a.commit):
+        print("the commit is a 40-character sha", file=sys.stderr)
+        return 2
+    rows = []
+    for tech in [t.strip() for t in a.techniques.split(",") if t.strip()]:
+        doc = fetch(a.commit, tech)
+        if not doc:
+            rows.append({"technique": tech, "result": "skipped", "why": "could not fetch"})
+            continue
+        for test in doc.get("atomic_tests") or []:
+            if a.only and a.only not in str(test.get("name")):
+                continue
+            r = run_test(tech, test, a.wait)
+            print(f"  {tech:10} {r['result']:9} {str(r.get('seconds') or ''):>5}  {r.get('name')}", flush=True)
+            rows.append(r)
+            time.sleep(3)
+    with open(a.out, "w") as f:
+        json.dump({"commit": a.commit, "at": time.time(), "rows": rows}, f, indent=1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

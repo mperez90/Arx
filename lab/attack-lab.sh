@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Cobertura ATT&CK medida con Atomic Red Team (W12) en una VM Lima con el paquete de este árbol y el servicio real.
+# Ejecuta técnicas de ataque DE VERDAD en la VM (cuentas, cron, módulos, cifrado…): solo en VMs de laboratorio.
+#   bash lab/attack-lab.sh                       ARX_LIMA_VM=arx-rocky9 bash lab/attack-lab.sh
+#   ARX_ATTACK_TECHNIQUES=T1053.003 bash lab/attack-lab.sh      (una sola técnica)
+# El resultado queda en lab/attack/results/<vm>.json (fuera de git) y se imprime una tabla.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+VM=${ARX_LIMA_VM:-arx-deb13}
+COMMIT=${ARX_ATOMIC_COMMIT:-a0e3f9bc69fed2fd711bd1f1aa87a40c33482fe6}   # redcanaryco/atomic-red-team, 2026-11-06
+TECHS=${ARX_ATTACK_TECHNIQUES:-T1053.003,T1098.004,T1136.001,T1543.002,T1546.004,T1548.001,T1574.006,T1070.002,T1562.001,T1562.004,T1105,T1059.004,T1486,T1547.006,T1037.004,T1003.008,T1110.001,T1496,T1505.003,T1556.003,T1548.003}
+WAIT=${ARX_ATTACK_WAIT:-45}
+OUT=lab/attack/results
+mkdir -p "$OUT"
+on() { limactl shell "$VM" sudo env ARX_LANG=en bash -c "$1"; }
+
+cleanup() {
+    on "$VM" "rm -f /etc/arxlab-attack /tmp/atomics.py
+        python3 - <<'PY'
+import json, sys
+sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import response
+try:
+    before = set(json.load(open('/var/tmp/arxlab-attack-undo.json')))
+except (OSError, ValueError):
+    raise SystemExit
+for u in response.undoable():
+    if u['id'] and u['id'] not in before:
+        print('undo', u['id'], response.undo(u['id'])[0])
+PY
+        rm -f /var/tmp/arxlab-attack-undo.json" 2>/dev/null | tail -20
+}
+trap cleanup EXIT
+
+echo "▸ $VM: paquete de este árbol, auditd y PyYAML"
+on "$VM" "rm -rf /tmp/arxsrc; mkdir -p /tmp/arxsrc"
+git archive HEAD src packaging | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
+if on "$VM" "command -v dpkg >/dev/null"; then
+    on "$VM" "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq auditd python3-yaml >/dev/null 2>&1
+        cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive dpkg -i dist/arx_all.deb >/dev/null 2>&1"
+else
+    on "$VM" "dnf -y -q install audit python3-pyyaml rpm-build >/dev/null 2>&1; cd /tmp/arxsrc && packaging/build-rpm.sh >/dev/null 2>&1 \
+        && rpm -Uvh --force dist/arx.noarch.rpm >/dev/null 2>&1"
+fi
+on "$VM" "systemctl is-active -q arx" || { echo "arx no está activo en $VM"; exit 1; }
+MODE=$(on "$VM" "systemctl cat arx | grep -q 'guard --enforce' && echo enforce || echo observe")
+echo "  modo: $MODE · Atomic Red Team $COMMIT"
+on "$VM" "touch /etc/arxlab-attack; python3 -c \"
+import json, sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); from arx.modules import response
+json.dump([u['id'] for u in response.undoable()], open('/var/tmp/arxlab-attack-undo.json', 'w'))\""
+limactl shell "$VM" sudo tee /tmp/atomics.py < lab/attack/atomics.py >/dev/null
+
+echo "▸ las pruebas (cada una: requisitos, comando, hasta ${WAIT} s de espera, limpieza)"
+on "$VM" "python3 /tmp/atomics.py --commit $COMMIT --techniques $TECHS --wait $WAIT --out /tmp/atomics.json"
+limactl shell "$VM" sudo cat /tmp/atomics.json > "$OUT/$VM.json"
+python3 - "$OUT/$VM.json" "$VM" "$MODE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+rows = d["rows"]
+n = {k: sum(1 for r in rows if r["result"] == k) for k in ("detected", "other", "missed", "skipped")}
+ran = n["detected"] + n["other"] + n["missed"]
+print(f"\n{sys.argv[2]} ({sys.argv[3]}): {ran} pruebas ejecutadas · detectadas con su técnica {n['detected']} · "
+      f"vistas con otra {n['other']} · sin nada {n['missed']} · no aplicables {n['skipped']}")
+for r in rows:
+    if r["result"] != "skipped":
+        inc = (r.get("incidents") or [{}])[0]
+        print(f"  {r['technique']:10} {r['result']:8} {str(r.get('seconds') or ''):>5}  {str(r.get('name'))[:60]:60} "
+              f"{inc.get('sev') or ''} {','.join(inc.get('mitre') or [])}")
+PY

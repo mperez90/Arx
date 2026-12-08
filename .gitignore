@@ -15,6 +15,8 @@ config.local.*
 arx.db
 state/
 secrets/
+# resultados de los labs (se publican resumidos, no en crudo)
+lab/attack/results/
 
 # docs/: solo los de PRODUCTO van en el Core. Coordinación/negocio (Polar, hallazgos,
 # respuestas entre sesiones) queda FUERA — allowlist explícita.
