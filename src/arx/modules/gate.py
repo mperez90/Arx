@@ -69,7 +69,8 @@ _RESPONSE = struct.Struct("=iI")
 
 DECIDE_BUDGET_S = 0.1          # una decisión que tarda más, permite
 STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
-POLL_MS = 200
+POLL_MS = 1000                 # los eventos despiertan al instante; esto solo marca el paso del vigía
+WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 REMARK_EVERY_S = 15            # zonas nuevas (tmpfs montados, contenedores de imágenes inmutables)
 MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno
 AVALANCHE = 20                 # denegaciones en AVALANCHE_S: software legítimo, no un ataque; vuelve a observar
@@ -710,11 +711,13 @@ def run_service(cfg: dict | None = None) -> int:
 
     threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
     threading.Thread(target=writer, name="arx-gate-writer", daemon=True).start()
-    last_mark = time.monotonic()
+    last_mark = last_ping = time.monotonic()
     try:
         while True:
             g.loop_once()
-            _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
+            if time.monotonic() - last_ping >= WATCHDOG_PING_S:
+                last_ping = time.monotonic()
+                _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
                 g.cfg = config.load_config() or g.cfg
