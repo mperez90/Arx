@@ -1,0 +1,62 @@
+:root {
+  --bg: #f7f7f5; --fg: #1d1d1b; --muted: #6b6b66; --card: #ffffff; --line: #e3e3de; --accent: #1f5fbf;
+  --crit: #b3261e; --high: #c4520c; --med: #a37f00; --low: #4c6b8a; --info: #7b7b75; --ok: #2e7d32;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 15px;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #151514; --fg: #ecece8; --muted: #9b9b94; --card: #1e1e1c; --line: #33332f; --accent: #7aa7f0;
+          --crit: #f28b82; --high: #f6ae6b; --med: #e2c35c; --low: #9db9d6; --info: #9b9b94; --ok: #81c995; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+.top { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px;
+       border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; }
+.brand { font-weight: 700; letter-spacing: .02em; }
+.brand .sub { font-weight: 400; color: var(--muted); }
+nav button, .btn { font: inherit; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px;
+                   background: var(--card); color: var(--fg); cursor: pointer; margin-left: 6px; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.small { padding: 3px 8px; font-size: 13px; }
+.btn:disabled { opacity: .5; cursor: default; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px; }
+h1 { font-size: 20px; margin: 0 0 14px; }
+h2 { font-size: 16px; margin: 22px 0 10px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 14px; }
+.login { max-width: 360px; margin: 10vh auto; }
+.login input { width: 100%; font: inherit; font-size: 22px; letter-spacing: .3em; text-align: center; padding: 10px;
+               border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+.muted { color: var(--muted); }
+.error { color: var(--crit); min-height: 1.3em; }
+.ok { color: var(--ok); }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); font-size: 13px; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); }
+.sev-crit { color: var(--crit); border-color: var(--crit); }
+.sev-high { color: var(--high); border-color: var(--high); }
+.sev-med { color: var(--med); border-color: var(--med); }
+.sev-low { color: var(--low); border-color: var(--low); }
+.sev-info { color: var(--info); }
+.state-ok { color: var(--ok); }
+.state-bad { color: var(--crit); font-weight: 600; }
+.counts span { margin-right: 6px; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 14px 0; }
+.tabs button { font: inherit; border: none; background: none; padding: 8px 12px; color: var(--muted); cursor: pointer;
+               border-bottom: 2px solid transparent; }
+.tabs button.on { color: var(--fg); border-bottom-color: var(--accent); }
+.detail { white-space: pre-wrap; word-break: break-word; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; }
+.kv div:nth-child(odd) { color: var(--muted); }
+.mitre { font-size: 12px; color: var(--muted); }
+.dialog { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center;
+          justify-content: center; }
+.dialog.hidden { display: none; }
+.dialog .card { width: min(460px, 92vw); }
+.dialog input { width: 100%; font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px;
+                background: var(--bg); color: var(--fg); margin: 8px 0; }
+.row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+.filters { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.filters select, .filters input { font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px;
+                                  background: var(--card); color: var(--fg); }

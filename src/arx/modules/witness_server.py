@@ -59,6 +59,12 @@ REALERT_S = 3600
 SKEW_S = 300
 MAX_BODY = 2 * 1024 * 1024
 MAX_ENTRIES = 400
+# W10: la consola ligera es este mismo testigo con pantalla (console.json en su directorio)
+CONSOLE_LITE_MAX = 5            # hosts sin licencia Business
+CONSOLE_SUMMARY_MAX = 64 * 1024
+CONSOLE_QUEUE_MAX = 10
+CONSOLE_RESULTS_MAX = 50
+CONSOLE_ACTION_TTL_S = 600      # lo que un host no recogió en 10 min caduca (el código ya no valdría)
 PAIR_TTL_S = 900
 PAIR_FAILS = 10                 # códigos equivocados por IP en 10 minutos
 MAX_CONCURRENT = 32
@@ -147,6 +153,8 @@ class Witness:
         self.quiet = quiet
         self.agents = self._load()
         self._fails: dict[str, list[float]] = {}
+        c = config.read_json(self.base / "console.json", {})
+        self.console = c if isinstance(c, dict) and c.get("enabled") else None
 
     # estado
     def _load(self) -> dict:
@@ -221,6 +229,11 @@ class Witness:
             self._fails[ip] = fails + [now]
             return 403, {"ok": False, "error": tr("unknown or expired pairing code")}
         aid = hashlib.sha256(bytes.fromhex(pub)).hexdigest()[:32]
+        if self.console is not None and (self.agents.get(aid) or {}).get("status") in (None, "removed", "uninstalled"):
+            live = [x for x, v in self.agents.items() if x != aid and v.get("status") not in ("removed", "uninstalled")]
+            if len(live) >= CONSOLE_LITE_MAX and not _fleet_licensed():
+                return 403, {"ok": False, "error": tr("this console already watches {n} servers: more need an Arx "
+                                                      "Business license on the console host", n=len(live))}
         chain = {}
         if (_hex(anchor.get("id"), 32) and isinstance(anchor.get("ep"), int) and anchor["ep"] >= 0
                 and _hex(anchor.get("key"), 64) and isinstance(anchor.get("seq"), int) and _hex(anchor.get("head"), 64)):
@@ -237,11 +250,14 @@ class Witness:
                  "last": {"boot_id": body.get("boot_id")}, "status": "ok", "alerted": {}, "copy_lines": 0}
             if old:
                 a["copy_lines"] = old.get("copy_lines", 0)
+            if self.console is not None:
+                a["console"] = True
             self.agents[aid] = a
             self._save()
             self.alert(a, "med", None, tr("now under this witness (paired{again})",
                                           again=tr(" again") if old else ""))
-        return 200, {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness"}
+        return 200, {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness",
+                     **({"console": True} if self.console is not None else {})}
 
     # latido
     def beat(self, body: dict) -> tuple[int, dict]:
@@ -286,9 +302,53 @@ class Witness:
                                                "unsealed_waiting")}
             if isinstance(p.get("interval"), int):
                 a["interval"] = max(15, min(600, p["interval"]))
+            if self.console is not None and a.get("console") and status == 200:
+                self._console_in(a, p, now)
+                acts = self._console_out(a, now)
+                if acts:
+                    out["actions"] = acts
             self._save()
             out["notes"] = notes
             return status, out
+
+    # consola (W10)
+    def _console_in(self, a: dict, p: dict, now: float) -> None:
+        """El resumen y los resultados que trae el latido (ya verificado). Son datos del host: acotados aquí y
+        pintados como texto en la pantalla."""
+        summ = p.get("console")
+        if isinstance(summ, dict) and len(json.dumps(summ)) <= CONSOLE_SUMMARY_MAX:
+            a["console_state"] = {**summ, "rx": now}
+        res = p.get("console_results")
+        if isinstance(res, list):
+            box = a.setdefault("console_results", [])
+            for r in res[:20]:
+                if isinstance(r, dict) and _hex(r.get("id"), 16):
+                    box.append({"id": r["id"], "ok": bool(r.get("ok")), "msg": printable(str(r.get("msg") or ""))[:400],
+                                "at": _iso(now)})
+            del box[:-CONSOLE_RESULTS_MAX]
+
+    def _console_out(self, a: dict, now: float) -> list[dict]:
+        """Lo que la persona pidió para ese host y aún no recogió (se entrega una vez; caduca a los 10 min)."""
+        queue = [q for q in a.get("console_queue") or [] if now - float(q.get("t") or 0) < CONSOLE_ACTION_TTL_S]
+        a["console_queue"] = []
+        return [{k: q[k] for k in ("id", "action", "ref", "code")} for q in queue]
+
+    def queue_action(self, aid: str, action: str, ref: str, code: str) -> tuple[bool, str]:
+        """Desde la pantalla: una acción para un host. La consola no la valida más que en forma: quien decide es el
+        host, con su propio código TOTP."""
+        with self.lock:
+            a = self.agents.get(aid) if _hex(aid, 32) else None
+            if a is None or not a.get("console"):
+                return False, "unknown server"
+            if not (a.get("console_state") or {}).get("actions"):
+                return False, "actions are off on that server"
+            q = a.setdefault("console_queue", [])
+            if len(q) >= CONSOLE_QUEUE_MAX:
+                return False, "too many queued actions"
+            qid = secrets.token_hex(8)
+            q.append({"id": qid, "action": action, "ref": ref, "code": code, "t": self.now()})
+            self._save()
+            return True, qid
 
     def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
         last = a.get("last") or {}
@@ -511,6 +571,14 @@ class Witness:
         return {**v.report(), "host": a.get("host"), "agent": a["id"]}
 
 
+def _fleet_licensed() -> bool:
+    try:
+        from arx import license
+        return license.tier_allows("console_fleet")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _pause_until(pause: dict, now: float) -> float:
     """Hasta cuándo vale una pausa, para el testigo: número finito y nunca más de 24 h (revisión de seguridad: un root
     con la llave del latido callaba el aviso de silencio para siempre)."""
@@ -725,13 +793,16 @@ USER = "arx-witness"
 STATE = "/var/lib/arx-witness"
 
 
-def unit_text(exec_start: str, listen: str, with_creds: bool) -> str:
+def unit_text(exec_start: str, listen: str, with_creds: bool, console_ui: str | None = None) -> str:
     # solo los canales de aviso de este host (nunca llaves de API ni el hash de la palabra), privados al servicio
     creds = ("# the alert channels of this host only (Telegram/webhook), read-only and private to the service\n"
              f"LoadCredential=config.json:{CREDS_DIR}/config.json\nLoadCredential=secrets.json:{CREDS_DIR}/secrets.json\n"
              "Environment=ARX_CONFIG_DIR=%d\n") if with_creds else ""
+    command = f"console serve --listen {listen} --ui {console_ui}" if console_ui else f"witness serve --listen {listen}"
+    what = ("Arx console - your servers on one screen, and their witness" if console_ui else
+            "Arx witness - notices when a protected server goes silent or its log is tampered with")
     return f"""[Unit]
-Description=Arx witness - notices when a protected server goes silent or its log is tampered with
+Description={what}
 After=network-online.target
 Wants=network-online.target
 
@@ -739,7 +810,7 @@ Wants=network-online.target
 Type=simple
 User={USER}
 Group={USER}
-ExecStart={exec_start} witness serve --listen {listen}
+ExecStart={exec_start} {command}
 Environment=ARX_WITNESS_DIR={STATE} ARX_STATE_DIR={STATE}/state
 {creds}StateDirectory=arx-witness arx-witness/state
 StateDirectoryMode=0700
@@ -794,7 +865,7 @@ def _write_creds() -> bool:
     return True
 
 
-def install(listen: str | None = None, exec_start: str | None = None) -> int:
+def install(listen: str | None = None, exec_start: str | None = None, console_ui: str | None = None) -> int:
     """Como root solo lo que exige root (el usuario, la unidad, las credenciales de aviso). El directorio del testigo
     lo crea systemd (StateDirectory) a nombre del usuario y el certificado lo genera el propio servicio sin root: root
     nunca escribe ni cambia el dueño de nada dentro de un directorio que controla otro usuario (revisión de seguridad
@@ -812,9 +883,10 @@ def install(listen: str | None = None, exec_start: str | None = None) -> int:
             print(tr("could not create the {u} user: {e}", u=USER, e=r.stderr.strip()[:200]))
             return 1
     with_creds = _write_creds()
-    Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds))
+    Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds, console_ui))
     os.chmod(UNIT, 0o644)
-    for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", "arx-witness.service"]):
+    for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "arx-witness.service"],
+                ["systemctl", "restart", "arx-witness.service"]):   # restart: de testigo a consola, sin parar a mano
         subprocess.run(cmd, capture_output=True, timeout=60)
     _accept_own_port(port)
     cert, _key = tls_paths(Path(STATE))

@@ -4393,4 +4393,90 @@ ES = {
         'registrar y avisar (no es un servicio expuesto a la red)',
     'a backup or a scheduled job can send a lot on purpose: you decide':
         'una copia de seguridad o una tarea programada pueden enviar mucho a propósito: decides tú',
+    'this host has no TOTP code configured (arx console actions on creates it)':
+        'este host no tiene código TOTP (lo crea arx console actions on)',
+    'alerts muted for {h} h (critical ones still go out)':
+        'avisos silenciados {h} h (los críticos siguen saliendo)',
+    'from the console: {a} {r}':
+        'desde la consola: {a} {r}',
+    'say for how many hours (1-{n})':
+        'di cuántas horas (1-{n})',
+    'not an IP address: {ip}':
+        'no es una dirección IP: {ip}',
+    'actions from the console are off on this host (arx console actions on, there)':
+        'las acciones desde la consola están apagadas en este host (arx console actions on, allí)',
+    'the console asked to {a} {r} with a wrong or reused code':
+        'la consola pidió {a} {r} con un código equivocado o ya usado',
+    "🖥 Arx console: 5 wrong codes, login locked for 15 min. If it wasn't you, someone is trying to get into the console.":
+        '🖥 Consola de Arx: 5 códigos equivocados, acceso bloqueado 15 min. Si no fuiste tú, alguien intenta entrar en la consola.',
+    'Add this to your authenticator app (it is the ONLY way into the screen; shown once):':
+        'Añade esto a tu app de autenticación (es la ÚNICA forma de entrar en la pantalla; se muestra una vez):',
+    '  secret: {s}':
+        '  secreto: {s}',
+    '  screen: http://{ui}  (only on this host: ssh -L 8446:127.0.0.1:8446 <this host>)':
+        '  pantalla: http://{ui}  (solo en este host: ssh -L 8446:127.0.0.1:8446 <este host>)',
+    '  next: arx console pair  (here) → arx witness add … (on each server)':
+        '  después: arx console pair  (aquí) → arx witness add … (en cada servidor)',
+    'the light web console: your servers on one screen (self-hosted)':
+        'la consola web ligera: tus servidores en una pantalla (en tu propio host)',
+    'install the console here as a service (no root, its own user)':
+        'instalar aquí la consola como servicio (sin root, con su propio usuario)',
+    'where servers send their beats (0.0.0.0:8445)':
+        'dónde mandan sus latidos los servidores (0.0.0.0:8445)',
+    'the screen, only on 127.0.0.1 (127.0.0.1:8446)':
+        'la pantalla, solo en 127.0.0.1 (127.0.0.1:8446)',
+    'another Host name the screen answers to (behind a reverse proxy)':
+        'otro nombre de Host al que responde la pantalla (detrás de un proxy inverso)',
+    'the screen is behind a TLS reverse proxy':
+        'la pantalla está detrás de un proxy inverso con TLS',
+    'run the console in the foreground':
+        'correr la consola en primer plano',
+    'a one-time code to pair a server with this console':
+        'un código de un solo uso para emparejar un servidor con esta consola',
+    'who is logged into the screen; revoke':
+        'quién ha entrado en la pantalla; revocar',
+    'a new code to log into the screen':
+        'un código nuevo para entrar en la pantalla',
+    'on a protected server: accept actions from a console (with your word)':
+        'en un servidor protegido: aceptar acciones de una consola (con tu palabra)',
+    'which console (if this server has more than one)':
+        'qué consola (si este servidor tiene más de una)',
+    'on a protected server: its consoles and whether they may act':
+        'en un servidor protegido: sus consolas y si pueden actuar',
+    '▸ Arx console screen on http://{h}:{p}  (from your computer: ssh -L {p}:127.0.0.1:{p} <this host>)':
+        '▸ Pantalla de la consola de Arx en http://{h}:{p}  (desde tu ordenador: ssh -L {p}:127.0.0.1:{p} <este host>)',
+    'The login code was already shown. A new one:  arx console code --reset':
+        'El código de acceso ya se mostró. Uno nuevo:  arx console code --reset',
+    '  restart to apply the screen settings:  systemctl restart arx-witness':
+        '  reinicia para aplicar los ajustes de la pantalla:  systemctl restart arx-witness',
+    '✓ {n} session(s) closed.':
+        '✓ {n} sesión(es) cerrada(s).',
+    'Nobody is logged into the screen.':
+        'Nadie ha entrado en la pantalla.',
+    'The code is only shown when it is created. A new one (closes every session):  arx console code --reset':
+        'El código solo se muestra al crearlo. Uno nuevo (cierra todas las sesiones):  arx console code --reset',
+    'There is no console here: arx console init':
+        'Aquí no hay consola: arx console init',
+    'This server is not paired with any console (arx witness add …, with the code from the console).':
+        'Este servidor no está emparejado con ninguna consola (arx witness add …, con el código de la consola).',
+    'Say which console:  --url {u}':
+        'Di qué consola:  --url {u}',
+    'actions from the console {u}: {s}':
+        'acciones desde la consola {u}: {s}',
+    "✓ actions from {u}: {s}. Undo, authorize and mute need this server's code; blocking an IP does not.":
+        '✓ acciones desde {u}: {s}. Deshacer, autorizar y silenciar piden el código de este servidor; bloquear una IP, no.',
+    '✓ actions from {u}: off.':
+        '✓ acciones desde {u}: apagadas.',
+    'No console. On the console host: arx console init, then arx console pair; here: arx witness add …':
+        'Sin consola. En el host de la consola: arx console init y luego arx console pair; aquí: arx witness add …',
+    'since {a} · last seen {b} · {ua}':
+        'desde {a} · último uso {b} · {ua}',
+    'This server had no TOTP code: add it to your authenticator (it is also the Telegram one):':
+        'Este servidor no tenía código TOTP: añádelo a tu autenticador (es también el de Telegram):',
+    'actions: {a} · last beat delivered: {w}':
+        'acciones: {a} · último latido entregado: {w}',
+    'this console already watches {n} servers: more need an Arx Business license on the console host':
+        'esta consola ya vigila {n} servidores: más necesitan una licencia Arx Business en el host de la consola',
+    '▸ console created: see its login code with  arx console init  (or a new one: arx console code --reset)':
+        '▸ consola creada: su código de acceso lo muestra  arx console init  (o uno nuevo: arx console code --reset)',
 }

@@ -1,0 +1,289 @@
+// Arx console · the screen. Everything that comes from a server is painted as TEXT (textContent): a process name with
+// HTML in it stays text. No inline code, no HTML strings, no eval (a test checks this file).
+"use strict";
+
+const ES = (navigator.language || "").toLowerCase().startsWith("es");
+const TX = {
+  login: ["Enter the console code", "Escribe el código de la consola"],
+  loginHint: ["The 6 digits of the console's authenticator entry.", "Los 6 dígitos de la entrada de la consola en tu autenticador."],
+  enter: ["Enter", "Entrar"], logout: ["Log out", "Salir"], fleet: ["Servers", "Servidores"],
+  witness: ["Witness alerts", "Alertas del testigo"], badCode: ["Wrong or already used code.", "Código incorrecto o ya usado."],
+  locked: ["Too many wrong codes: wait {s} min.", "Demasiados códigos malos: espera {s} min."],
+  host: ["Server", "Servidor"], status: ["Status", "Estado"], seen: ["Last beat", "Último latido"],
+  mode: ["Mode", "Modo"], protect: ["protect", "proteger"], observe: ["observe", "observar"],
+  inc24: ["Incidents 24 h", "Incidentes 24 h"], pending: ["Waiting on you", "Esperan tu decisión"],
+  undoable: ["Containments", "Contenciones"], hardening: ["Hardening", "Endurecimiento"],
+  version: ["Version", "Versión"], none: ["Nothing.", "Nada."], ago: ["{s} ago", "hace {s}"],
+  incidents: ["Incidents", "Incidentes"], results: ["Console actions", "Acciones de la consola"],
+  undo: ["Undo", "Deshacer"], authorize: ["Authorize", "Autorizar"], mute: ["Mute alerts", "Silenciar avisos"],
+  block: ["Block an IP", "Bloquear una IP"], code: ["6-digit code of THIS server (the one you use in Telegram)",
+    "Código de 6 dígitos de ESTE servidor (el que usas en Telegram)"],
+  send: ["Send", "Enviar"], cancel: ["Cancel", "Cancelar"],
+  queued: ["Queued: the server picks it up on its next beat and checks the code itself.",
+    "En cola: el servidor la recoge en su próximo latido y comprueba el código él mismo."],
+  actionsOff: ["Actions are off on this server (arx console actions on, there).",
+    "Las acciones están apagadas en este servidor (arx console actions on, allí)."],
+  more: ["Older", "Anteriores"], minSev: ["Minimum severity", "Gravedad mínima"], kind: ["Kind", "Tipo"],
+  why: ["Why", "Por qué"], action: ["Response", "Respuesta"], sensors: ["Sensors", "Sensores"],
+  chain: ["Log copy", "Copia del registro"], lines: ["{n} lines", "{n} líneas"], muted: ["alerts muted", "avisos silenciados"],
+  brake: ["SAFETY BRAKE", "FRENO DE SEGURIDAD"], paused: ["paused", "en pausa"], stalled: ["guard stalled", "guardián parado"],
+  ip: ["IP address", "Dirección IP"], hours: ["Hours (1-24)", "Horas (1-24)"], limit: ["{n} of {max} servers (Core)", "{n} de {max} servidores (Core)"],
+};
+function t(key, vars) {
+  const pair = TX[key] || [key, key];
+  let s = ES ? pair[1] : pair[0];
+  for (const [k, v] of Object.entries(vars || {})) s = s.split("{" + k + "}").join(String(v));
+  return s;
+}
+
+// ── DOM sin HTML ─────────────────────────────────────────────────────────────
+const SAFE_ATTRS = new Set(["class", "type", "placeholder", "inputmode", "autocomplete", "maxlength", "title",
+                            "aria-label", "value", "min", "max"]);
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "on") { for (const [ev, fn] of Object.entries(v)) n.addEventListener(ev, fn); continue; }
+    if (k === "disabled") { n.disabled = !!v; continue; }
+    if (!SAFE_ATTRS.has(k)) throw new Error("attribute not allowed: " + k);
+    n.setAttribute(k, String(v));
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+}
+function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); return n; }
+const main = () => document.getElementById("main");
+
+// ── API ──────────────────────────────────────────────────────────────────────
+let CSRF = null;
+async function api(method, path, body) {
+  const opt = { method, credentials: "same-origin", cache: "no-store", headers: {} };
+  if (body !== undefined) {
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  if (method !== "GET" && CSRF) opt.headers["X-Arx-CSRF"] = CSRF;
+  const r = await fetch(path, opt);
+  let data = {};
+  try { data = await r.json(); } catch (e) { data = {}; }
+  if (r.status === 401) { CSRF = null; showLogin(); throw new Error("login"); }
+  return { status: r.status, data };
+}
+
+// ── vistas ───────────────────────────────────────────────────────────────────
+function nav(logged) {
+  const n = clear(document.getElementById("nav"));
+  if (!logged) return;
+  n.append(el("button", { on: { click: () => go("#/") } }, t("fleet")),
+           el("button", { on: { click: () => go("#/witness") } }, t("witness")),
+           el("button", { on: { click: logout } }, t("logout")));
+}
+
+function showLogin(msg) {
+  nav(false);
+  const err = el("div", { class: "error" }, msg || "");
+  const input = el("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6,
+                              "aria-label": t("login") });
+  const submit = async () => {
+    const code = input.value.trim();
+    if (!/^\d{6}$/.test(code)) { err.textContent = t("badCode"); return; }
+    const r = await api("POST", "/api/login", { code }).catch(() => null);
+    if (r && r.status === 200 && r.data.csrf) { CSRF = r.data.csrf; route(); return; }
+    const left = r && r.data.locked_s ? Math.ceil(r.data.locked_s / 60) : 0;
+    err.textContent = left ? t("locked", { s: left }) : t("badCode");
+    input.value = "";
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+  clear(main()).append(el("div", { class: "card login" }, el("h1", {}, t("login")),
+    el("p", { class: "muted" }, t("loginHint")), input, err,
+    el("div", { class: "row" }, el("button", { class: "btn primary", on: { click: submit } }, t("enter")))));
+  input.focus();
+}
+
+async function logout() {
+  await api("POST", "/api/logout", {}).catch(() => null);
+  CSRF = null;
+  showLogin();
+}
+
+function sevPill(sev) { return el("span", { class: "pill sev-" + (sev || "info") }, sev || "info"); }
+function agoText(s) {
+  if (s === null || s === undefined) return "—";
+  const v = s < 120 ? s + " s" : s < 7200 ? Math.round(s / 60) + " min" : Math.round(s / 3600) + " h";
+  return t("ago", { s: v });
+}
+function stateCell(h) {
+  const bad = h.status !== "ok" || h.stalled;
+  const bits = [h.status];
+  if (h.paused) bits.push(t("paused"));
+  if (h.stalled) bits.push(t("stalled"));
+  if (h.brake) bits.push(t("brake"));
+  if (h.muted) bits.push(t("muted"));
+  return el("span", { class: bad ? "state-bad" : "state-ok" }, bits.join(" · "));
+}
+
+async function fleet() {
+  const { data } = await api("GET", "/api/fleet");
+  const hosts = data.hosts || [];
+  const rows = hosts.map((h) => {
+    const c = h.incidents_24h || {};
+    const counts = el("span", { class: "counts" }, ["crit", "high", "med", "low"].filter((s) => c[s]).map(
+      (s) => el("span", { class: "pill sev-" + s }, s + " " + c[s])));
+    return el("tr", { class: "click", on: { click: () => go("#/host/" + h.id) } },
+      el("td", {}, el("strong", {}, h.host)), el("td", {}, stateCell(h)), el("td", {}, agoText(h.seen_s)),
+      el("td", {}, h.enforce ? t("protect") : t("observe")), el("td", {}, counts.childNodes.length ? counts : "—"),
+      el("td", {}, String(h.pending)), el("td", {}, String(h.undoable)),
+      el("td", {}, h.hardening === null || h.hardening === undefined ? "—" : h.hardening + "/100"),
+      el("td", { class: "muted" }, h.version));
+  });
+  const limit = data.limit && data.limit.max ? el("p", { class: "muted" }, t("limit", { n: hosts.length, max: data.limit.max })) : null;
+  clear(main()).append(el("h1", {}, t("fleet")), el("div", { class: "card" }, hosts.length ? el("table", {},
+    el("thead", {}, el("tr", {}, [t("host"), t("status"), t("seen"), t("mode"), t("inc24"), t("pending"), t("undoable"),
+      t("hardening"), t("version")].map((x) => el("th", {}, x)))), el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))), limit);
+}
+
+let hostTab = "incidents";
+async function host(aid) {
+  const { status, data: h } = await api("GET", "/api/host?id=" + encodeURIComponent(aid));
+  if (status !== 200) { clear(main()).append(el("p", { class: "error" }, t("none"))); return; }
+  const head = el("div", { class: "card" }, el("h1", {}, h.host), el("div", { class: "kv" },
+    el("div", {}, t("status")), el("div", {}, stateCell(h)),
+    el("div", {}, t("seen")), el("div", {}, agoText(h.seen_s)),
+    el("div", {}, t("mode")), el("div", {}, h.enforce ? t("protect") : t("observe")),
+    el("div", {}, t("version")), el("div", {}, h.version),
+    el("div", {}, t("hardening")), el("div", {}, h.hardening === null ? "—" : h.hardening + "/100"),
+    el("div", {}, t("sensors")), el("div", {}, Object.entries(h.sensors || {}).map(([k, v]) => k + ": " + v).join(" · ") || "—"),
+    el("div", {}, t("chain")), el("div", {}, t("lines", { n: (h.chain || {}).lines || 0 }))));
+  const tabs = el("div", { class: "tabs" });
+  const body = el("div", {});
+  const tab = (key, label, fn) => {
+    const b = el("button", { class: hostTab === key ? "on" : "", on: { click: () => { hostTab = key; host(aid); } } }, label);
+    tabs.append(b);
+    if (hostTab === key) fn(body);
+  };
+  tab("incidents", t("incidents"), (b) => incidents(b, aid, null));
+  tab("pending", t("pending") + " (" + (h.pending || []).length + ")", (b) => pendingView(b, h));
+  tab("undoable", t("undoable") + " (" + (h.undoable || []).length + ")", (b) => undoView(b, h));
+  tab("results", t("results"), (b) => resultsView(b, h));
+  const tools = el("div", { class: "row" },
+    el("button", { class: "btn", disabled: !h.actions, on: { click: () => askAction(h, "mute", null) } }, t("mute")),
+    el("button", { class: "btn", disabled: !h.actions, on: { click: () => askAction(h, "block", null) } }, t("block")));
+  clear(main()).append(head, h.actions ? tools : el("p", { class: "muted" }, t("actionsOff")), tabs, body);
+}
+
+async function incidents(box, aid, before, filters) {
+  const f = filters || { sev: "low", kind: "" };
+  const q = "/api/incidents?id=" + encodeURIComponent(aid) + "&sev=" + encodeURIComponent(f.sev) +
+            (f.kind ? "&kind=" + encodeURIComponent(f.kind) : "") + (before ? "&before=" + before : "");
+  const { data } = await api("GET", q);
+  if (!before) {
+    clear(box);
+    const sev = el("select", { "aria-label": t("minSev") }, ["info", "low", "med", "high", "crit"].map((s) => {
+      const o = el("option", { value: s }, s);
+      if (s === f.sev) o.selected = true;
+      return o;
+    }));
+    const kind = el("input", { type: "text", placeholder: t("kind"), value: f.kind });
+    const apply = () => incidents(box, aid, null, { sev: sev.value, kind: kind.value.trim() });
+    sev.addEventListener("change", apply);
+    kind.addEventListener("keydown", (e) => { if (e.key === "Enter") apply(); });
+    box.append(el("div", { class: "filters" }, t("minSev"), sev, kind));
+    box.append(el("div", { class: "card" }, el("table", {}, el("tbody", { class: "incidents" }))));
+  }
+  const tbody = box.querySelector("tbody.incidents");
+  for (const r of data.rows || []) {
+    const mitre = (r.mitre || []).map((m) => m.id + " " + m.name).join(" · ");
+    const act = r.action && (r.action.status || r.action.remediation);
+    tbody.append(el("tr", {}, el("td", {}, sevPill(r.sev)),
+      el("td", {}, el("div", {}, el("strong", {}, r.kind), " ", el("span", { class: "muted" }, r.at)),
+        el("div", { class: "detail" }, r.detail),
+        r.why ? el("div", { class: "muted" }, t("why") + ": " + r.why) : null,
+        act ? el("div", { class: "muted" }, t("action") + ": " + act) : null,
+        mitre ? el("div", { class: "mitre" }, mitre) : null)));
+  }
+  const old = box.querySelector("button.more");
+  if (old) old.remove();
+  if (data.before) {
+    box.append(el("button", { class: "btn more", on: { click: () => incidents(box, aid, data.before, f) } }, t("more")));
+  }
+  if (!tbody.childNodes.length) tbody.append(el("tr", {}, el("td", { class: "muted" }, t("none"))));
+}
+
+function pendingView(box, h) {
+  const rows = (h.pending || []).map((p) => el("tr", {}, el("td", {}, sevPill(p.sev)),
+    el("td", {}, el("div", { class: "detail" }, p.detail), el("div", { class: "muted" }, p.action + " · " + p.id)),
+    el("td", {}, el("button", { class: "btn small", disabled: !h.actions, on: { click: () => askAction(h, "authorize", p.id) } },
+      t("authorize")))));
+  box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
+}
+
+function undoView(box, h) {
+  const rows = (h.undoable || []).map((u) => el("tr", {}, el("td", {}, u.kind),
+    el("td", {}, el("div", { class: "detail" }, u.detail), el("div", { class: "muted" }, u.id + (u.until ? " · " + u.until : ""))),
+    el("td", {}, el("button", { class: "btn small", disabled: !h.actions, on: { click: () => askAction(h, "undo", u.id) } },
+      t("undo")))));
+  box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
+}
+
+function resultsView(box, h) {
+  const rows = (h.results || []).slice().reverse().map((r) => el("tr", {},
+    el("td", { class: r.ok ? "ok" : "error" }, r.ok ? "✓" : "✗"), el("td", { class: "detail" }, r.msg),
+    el("td", { class: "muted" }, r.at)));
+  box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
+}
+
+function askAction(h, action, ref) {
+  const d = clear(document.getElementById("dialog"));
+  const needsCode = action !== "block";
+  const refInput = ref === null ? el("input", { type: "text", placeholder: action === "mute" ? t("hours") : t("ip") }) : null;
+  const code = needsCode ? el("input", { type: "text", inputmode: "numeric", maxlength: 6, autocomplete: "one-time-code",
+                                         placeholder: t("code") }) : null;
+  const err = el("div", { class: "error" });
+  const close = () => d.classList.add("hidden");
+  const send = async () => {
+    const r = ref !== null ? ref : refInput.value.trim();
+    const c = code ? code.value.trim() : "";
+    if (needsCode && !/^\d{6}$/.test(c)) { err.textContent = t("badCode"); return; }
+    const out = await api("POST", "/api/action", { id: h.id, action, ref: r, code: c }).catch(() => null);
+    if (out && out.status === 200) { err.className = "ok"; err.textContent = t("queued"); setTimeout(close, 2500); }
+    else err.textContent = (out && out.data.error) || "error";
+  };
+  d.append(el("div", { class: "card" }, el("h2", {}, t(action) + (ref ? " · " + ref : "")),
+    el("p", { class: "muted" }, h.host), refInput, code, err,
+    el("div", { class: "row" }, el("button", { class: "btn", on: { click: close } }, t("cancel")),
+      el("button", { class: "btn primary", on: { click: send } }, t("send")))));
+  d.classList.remove("hidden");
+  (refInput || code).focus();
+}
+
+async function witnessView() {
+  const { data } = await api("GET", "/api/witness");
+  const rows = (data.rows || []).map((r) => el("tr", {}, el("td", {}, sevPill(r.sev)), el("td", {}, el("strong", {}, r.host)),
+    el("td", { class: "detail" }, r.text), el("td", { class: "muted" }, r.at)));
+  clear(main()).append(el("h1", {}, t("witness")), el("div", { class: "card" }, rows.length ?
+    el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
+}
+
+// ── rutas ────────────────────────────────────────────────────────────────────
+function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+let timer = null;
+async function route() {
+  if (timer) { clearInterval(timer); timer = null; }
+  if (!CSRF) {
+    const s = await api("GET", "/api/session").catch(() => null);
+    if (!s || !s.data.logged) { showLogin(); return; }
+    CSRF = s.data.csrf;
+  }
+  nav(true);
+  const h = location.hash || "#/";
+  const m = /^#\/host\/([0-9a-f]{32})$/.exec(h);
+  try {
+    if (m) { await host(m[1]); timer = setInterval(() => { if (hostTab !== "incidents") host(m[1]); }, 15000); }
+    else if (h === "#/witness") await witnessView();
+    else { await fleet(); timer = setInterval(fleet, 15000); }
+  } catch (e) { /* 401: ya muestra el acceso */ }
+}
+window.addEventListener("hashchange", route);
+document.addEventListener("DOMContentLoaded", route);

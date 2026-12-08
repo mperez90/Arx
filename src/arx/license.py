@@ -56,6 +56,7 @@ POLAR = {
 
 # feature → tier mínimo que la habilita
 _FEATURE_TIER = {
+    "console_fleet": "business",   # la consola ligera con más de 5 servidores (W10)
     "managed_intel": "pro",
     "advanced_detections": "pro",
     "self_pentest": "pro",

@@ -1,0 +1,266 @@
+"""Arx · console.cli — `arx console …` (W10, 0.1.0).
+
+En el host de la consola (uno aparte, o el menos expuesto):
+  arx console init [--listen IP:PUERTO] [--ui 127.0.0.1:8446] [--host NOMBRE …] [--behind-tls]
+                                       la instala como servicio (es un testigo con pantalla), sin root
+  arx console serve [--listen …] [--ui …]       en primer plano
+  arx console pair [--url URL]                   un código de un solo uso para emparejar un servidor
+  arx console sessions [--revoke ID | --revoke-all]
+  arx console code --reset                       un código nuevo para entrar (cierra todas las sesiones)
+En cada servidor protegido:
+  arx witness add URL --pin … --code …          emparejar (la consola se reconoce sola)
+  arx console actions on|off [--url URL]         aceptar acciones de esa consola (con tu palabra)
+  arx console status                             consolas, si aceptan acciones, último latido
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+from arx import config, totp
+from arx.i18n import tr
+from arx.redact import printable
+
+
+def register(sub) -> None:
+    p = sub.add_parser("console", help=tr("the light web console: your servers on one screen (self-hosted)"))
+    s = p.add_subparsers(dest="console_cmd")
+    pi = s.add_parser("init", help=tr("install the console here as a service (no root, its own user)"))
+    pi.add_argument("--listen", default=None, help=tr("where servers send their beats (0.0.0.0:8445)"))
+    pi.add_argument("--ui", default=None, help=tr("the screen, only on 127.0.0.1 (127.0.0.1:8446)"))
+    pi.add_argument("--host", action="append", default=[], help=tr("another Host name the screen answers to "
+                                                                   "(behind a reverse proxy)"))
+    pi.add_argument("--behind-tls", action="store_true", help=tr("the screen is behind a TLS reverse proxy"))
+    ps = s.add_parser("serve", help=tr("run the console in the foreground"))
+    ps.add_argument("--listen", default=None)
+    ps.add_argument("--ui", default=None)
+    pq = s.add_parser("pair", help=tr("a one-time code to pair a server with this console"))
+    pq.add_argument("--url", default=None)
+    pse = s.add_parser("sessions", help=tr("who is logged into the screen; revoke"))
+    pse.add_argument("--revoke", default=None, metavar="ID")
+    pse.add_argument("--revoke-all", action="store_true")
+    pc = s.add_parser("code", help=tr("a new code to log into the screen"))
+    pc.add_argument("--reset", action="store_true")
+    pa = s.add_parser("actions", help=tr("on a protected server: accept actions from a console (with your word)"))
+    pa.add_argument("state", choices=("on", "off"))
+    pa.add_argument("--url", default=None, help=tr("which console (if this server has more than one)"))
+    s.add_parser("status", help=tr("on a protected server: its consoles and whether they may act"))
+
+
+def run(args: argparse.Namespace) -> int:
+    cmd = getattr(args, "console_cmd", None) or "status"
+    return {"init": _init, "serve": _serve, "pair": _pair, "sessions": _sessions, "code": _code,
+            "actions": _actions, "status": _status}[cmd](args)
+
+
+# ── el host de la consola ────────────────────────────────────────────────────
+def ensure(base: Path, hosts: list[str] | None = None, behind_tls: bool | None = None) -> tuple[dict, bool]:
+    """console.json en el directorio del testigo (0600). Lo crea con un secreto TOTP nuevo si no está. Devuelve
+    (config, si se acaba de crear)."""
+    path = base / "console.json"
+    c = config.read_json(path, {}) or {}
+    created = not c.get("totp")
+    if created:
+        c = {"enabled": True, "totp": totp.new_secret(), "created": time.time(), "hosts": [], "behind_tls": False}
+    if hosts:
+        c["hosts"] = sorted({*c.get("hosts", []), *[h.strip() for h in hosts if h.strip()]})
+    if behind_tls is not None and behind_tls:
+        c["behind_tls"] = True
+    c["enabled"] = True
+    base.mkdir(parents=True, exist_ok=True)
+    config.write_json(path, c)
+    os.chmod(path, 0o600)
+    return c, created
+
+
+def show_code(c: dict) -> None:
+    import socket
+    uri = totp.uri(c["totp"], f"arx-console@{socket.gethostname()}")
+    print(tr("Add this to your authenticator app (it is the ONLY way into the screen; shown once):"))
+    print(f"  {uri}")
+    print(tr("  secret: {s}", s=c["totp"]))
+
+
+def serve(listen: str | None = None, ui: str | None = None, base: Path | None = None, ready=None) -> int:
+    from arx.console import web
+    from arx.modules import witness_server as ws
+    base = base or ws.base_dir()
+    c, created = ensure(base)
+    if created and sys.stdout.isatty():   # bajo systemd, nunca: el secreto acabaría en el journal
+        show_code(c)
+        c["shown"] = time.time()
+        config.write_json(base / "console.json", c)
+    elif created:
+        print(tr("▸ console created: see its login code with  arx console init  (or a new one: arx console code "
+                 "--reset)"), flush=True)
+
+    def started(srv):
+        ui_srv = web.start(srv.witness, base, ui)
+        h, port = ui_srv.server_address[:2]
+        print(tr("▸ Arx console screen on http://{h}:{p}  (from your computer: ssh -L {p}:127.0.0.1:{p} <this host>)",
+                 h=h, p=port), flush=True)
+        if ready is not None:
+            ready(srv, ui_srv)
+    return ws.serve(listen, base, ready=started)
+
+
+def _serve(args) -> int:
+    try:
+        return serve(args.listen, args.ui)
+    except ValueError as e:
+        print(str(e))
+        return 1
+
+
+def _init(args) -> int:
+    from arx.console import web
+    from arx.modules import witness_server as ws
+    try:
+        web.parse_ui(args.ui)
+    except ValueError as e:
+        print(str(e))
+        return 1
+    rc = ws.install(args.listen, console_ui=args.ui or web.DEFAULT_UI)
+    if rc != 0:
+        return rc
+    base = Path(ws.STATE)
+    ws.drop_privileges(base)        # a partir de aquí, como el usuario de la consola: nada de root dentro
+    for _ in range(60):             # el servicio crea console.json al arrancar
+        if (base / "console.json").exists():
+            break
+        time.sleep(0.5)
+    c, _created = ensure(base, args.host, args.behind_tls)
+    if not c.get("shown"):
+        show_code(c)
+        c["shown"] = time.time()
+        config.write_json(base / "console.json", c)
+    else:
+        print(tr("The login code was already shown. A new one:  arx console code --reset"))
+    print(tr("  screen: http://{ui}  (only on this host: ssh -L 8446:127.0.0.1:8446 <this host>)",
+             ui=args.ui or web.DEFAULT_UI))
+    if args.host or args.behind_tls:
+        print(tr("  restart to apply the screen settings:  systemctl restart arx-witness"))
+    print(tr("  next: arx console pair  (here) → arx witness add … (on each server)"))
+    return 0
+
+
+def _pair(args) -> int:
+    from arx.modules import witness_server as ws
+    ws.drop_privileges()
+    return ws.print_pair(url_hint=args.url)
+
+
+def _auth():
+    from arx.console.auth import Auth
+    from arx.modules import witness_server as ws
+    ws.drop_privileges()
+    return Auth(ws.base_dir())
+
+
+def _sessions(args) -> int:
+    a = _auth()
+    if args.revoke_all or args.revoke:
+        n = a.revoke(None if args.revoke_all else args.revoke)
+        print(tr("✓ {n} session(s) closed.", n=n))
+        return 0
+    rows = a.list_sessions()
+    if not rows:
+        print(tr("Nobody is logged into the screen."))
+        return 0
+    for r in rows:
+        print(f"  {r['sid']}  " + tr("since {a} · last seen {b} · {ua}",
+                                      a=time.strftime("%Y-%m-%d %H:%M", time.localtime(r["created"])),
+                                      b=time.strftime("%Y-%m-%d %H:%M", time.localtime(r["last"])),
+                                      ua=printable(r.get("agent") or "")[:60]))
+    return 0
+
+
+def _code(args) -> int:
+    from arx.modules import witness_server as ws
+    if not args.reset:
+        print(tr("The code is only shown when it is created. A new one (closes every session):  arx console code "
+                 "--reset"))
+        return 0
+    ws.drop_privileges()
+    base = ws.base_dir()
+    c = config.read_json(base / "console.json", {}) or {}
+    if not c.get("enabled"):
+        print(tr("There is no console here: arx console init"))
+        return 1
+    c["totp"], c["shown"] = totp.new_secret(), time.time()
+    config.write_json(base / "console.json", c)
+    _auth().revoke(None)
+    show_code(c)
+    return 0
+
+
+# ── el servidor protegido ────────────────────────────────────────────────────
+def _consoles(cfg: dict) -> list[dict]:
+    return [t for t in ((cfg.get("witness") or {}).get("targets") or []) if t.get("console")]
+
+
+def _actions(args) -> int:
+    from arx.modules import response
+    cfg = config.load_config() or {}
+    cons = _consoles(cfg)
+    if not cons:
+        print(tr("This server is not paired with any console (arx witness add …, with the code from the console)."))
+        return 1
+    if args.url:
+        cons = [t for t in cons if t["url"] == args.url.rstrip("/")]
+    if len(cons) != 1:
+        print(tr("Say which console:  --url {u}", u=" | ".join(t["url"] for t in _consoles(cfg))))
+        return 1
+    url = cons[0]["url"]
+    c = cfg.setdefault("console", {})
+    allowed = [u for u in c.get("actions_from") or [] if u != url]
+    if args.state == "on":
+        if not _word(cfg):
+            return 1
+        sec = config.load_secrets()
+        if not sec.get("telegram_totp"):          # el mismo código que en Telegram; si no hay, se crea
+            sec["telegram_totp"] = totp.new_secret()
+            config.save_secrets(sec)
+            import socket
+            print(tr("This server had no TOTP code: add it to your authenticator (it is also the Telegram one):"))
+            print("  " + totp.uri(sec["telegram_totp"], f"arx@{socket.gethostname()}"))
+        allowed.append(url)
+    c["actions_from"] = allowed
+    config.save_config(cfg)
+    response.record({"kind": "console_actions", "sev": "info" if args.state == "off" else "med",
+                     "detail": tr("actions from the console {u}: {s}", u=url, s=args.state)})
+    print(tr("✓ actions from {u}: {s}. Undo, authorize and mute need this server's code; blocking an IP does not.",
+             u=url, s=args.state) if args.state == "on" else tr("✓ actions from {u}: off.", u=url))
+    return 0
+
+
+def _status(_args=None) -> int:
+    from arx.modules import witness
+    cfg = config.load_config() or {}
+    cons = _consoles(cfg)
+    if not cons:
+        print(tr("No console. On the console host: arx console init, then arx console pair; here: arx witness add …"))
+        return 0
+    by_url = {t.get("url"): t for t in witness.status().get("targets") or []}
+    allowed = set(((cfg.get("console") or {}).get("actions_from") or []))
+    for t in cons:
+        ok = (by_url.get(t["url"]) or {}).get("last_ok")
+        print(f"  {t['url']}  " + tr("actions: {a} · last beat delivered: {w}",
+                                     a=tr("on") if t["url"] in allowed else tr("off"),
+                                     w=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ok)) if ok else "—"))
+    return 0
+
+
+def _word(cfg: dict) -> bool:
+    import getpass
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return False
+    word = getpass.getpass(tr("Authorization word: ")).strip() if sys.stdin.isatty() else sys.stdin.readline().strip()
+    if not config.verify_word(word, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing changed."))
+        return False
+    return True

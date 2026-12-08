@@ -380,6 +380,13 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
     path = _log_path()
     sent_lines = 0
     want_retries = 0
+    console = None
+    if target.get("console"):   # W10: el resumen y los resultados de sus acciones, en el primer lote
+        from arx.console import relay
+        try:
+            console = {"console": relay.summary(url), "console_results": relay.take_results(url)}
+        except Exception:  # noqa: BLE001 - la consola nunca tumba el latido del testigo
+            console = None
     for _ in range(MAX_BATCHES):
         with config.locked("logchain"):   # lote y cabeza a la vez: una línea escrita entre medias no parece un salto
             cur = _cursor(url, path)
@@ -390,14 +397,24 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
             extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
-        beat = build(state, why, lines, {**extra, "chain": head})
+        beat = build(state, why, lines, {**extra, "chain": head, **(console or {})})
         try:
             resp = post(url, pin, "/v1/beat", _sealed(beat, sec), timeout=timeout)
         except PinError as e:
+            _console_back(url, console)
             return _update_target(url, last_error=str(e), last_try=time.time())
         except (OSError, ValueError, http.client.HTTPException) as e:
+            _console_back(url, console)
             return _update_target(url, last_error=f"{type(e).__name__}: {e}"[:200], last_try=time.time())
         now = time.time()
+        if console is not None and resp.get("ok"):
+            console = None   # entregado; las acciones de la respuesta, ahora (TLS fijado: es esa consola)
+            if resp.get("actions"):
+                from arx.console import relay
+                try:
+                    relay.handle(url, resp.get("actions"))
+                except Exception:  # noqa: BLE001
+                    pass
         if resp.get("ok"):
             ack = resp.get("ack") or {}
             values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}
@@ -419,9 +436,17 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             _update_target(url, offset=off, seq=int(resp["want_from"]) - 1, id=ack.get("id") or cur.get("id"),
                            gap_ok=not exact, tail=None)
             continue
+        _console_back(url, console)
         return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],
                               last_try=now)
     return _update_target(url, shipped=int(_target_state(url).get("shipped") or 0) + sent_lines)
+
+
+def _console_back(url: str, console: dict | None) -> None:
+    """El latido no llegó: los resultados vuelven a la cola para el siguiente."""
+    if console and console.get("console_results"):
+        from arx.console import relay
+        relay.give_back(url, console["console_results"])
 
 
 def _ping(url: str, timeout: float) -> bool:
@@ -593,7 +618,8 @@ def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
         w = cfg.setdefault("witness", {})
         targets = [t for t in w.get("targets") or [] if t.get("url") != url]
         targets.append({"url": url, "pin": pin, "name": str(name or resp.get("witness") or "")[:60],
-                        "agent": agent_id(pub), "paired": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                        "agent": agent_id(pub), "paired": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        **({"console": True} if resp.get("console") is True else {})})
         w["targets"] = targets
         config.save_config(cfg)
     a = body["anchor"]

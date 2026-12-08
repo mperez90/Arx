@@ -1,0 +1,453 @@
+"""Arx · console.web — la pantalla de la consola ligera (W10, 0.1.0).
+
+Solo en 127.0.0.1 (8446 por defecto): desde fuera, por un túnel SSH (`ssh -L 8446:127.0.0.1:8446 consola`) o por un
+proxy inverso con TLS (`--behind-tls`). Lo que se ve son los datos que el testigo ya guarda de cada servidor (su
+último latido, la copia encadenada de su registro, el resumen de la consola, las alertas del testigo).
+
+Defensas, todas a la vez:
+  · `Host` tiene que ser uno de los permitidos (contra DNS rebinding); `Origin`, si viene, también.
+  · Entrar pide el código TOTP de la consola; luego una cookie HttpOnly y SameSite=Strict (en disco, su sha256).
+  · Todo POST: JSON (`Content-Type: application/json`, que un formulario de otro sitio no puede mandar), la sesión y
+    el token CSRF en `X-Arx-CSRF`.
+  · CSP sin nada en línea, `nosniff`, sin referrer, sin marcos; la API sin caché.
+  · La pantalla pinta todo con textContent (una prueba lo comprueba): un nombre de proceso con HTML es texto.
+  · Cuerpos de 16 KB como mucho, conexiones limitadas y con plazo.
+"""
+from __future__ import annotations
+
+import contextlib
+import http.server
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+from importlib import resources
+from pathlib import Path
+
+from arx.console.auth import COOKIE, IDLE_S, Auth
+from arx.redact import printable
+
+DEFAULT_UI = "127.0.0.1:8446"
+MAX_BODY = 16 * 1024
+MAX_CONCURRENT = 16
+CONN_TIMEOUT_S = 20
+PAGE = 100
+TAIL_BYTES = 4 * 1024 * 1024
+SEVS = ("info", "low", "med", "high", "crit")
+ACTIONS = ("undo", "authorize", "mute", "block")
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/static/app.css": ("app.css", "text/css; charset=utf-8")}
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+_AID_RE = re.compile(r"^[0-9a-f]{32}$")
+_REF_RE = re.compile(r"^[0-9A-Za-z@._:/-]{1,64}$")
+
+
+def _static(name: str) -> bytes:
+    return resources.files("arx.console").joinpath("static", name).read_bytes()
+
+
+def _txt(v, n: int = 300) -> str:
+    return printable(str(v if v is not None else ""))[:n]
+
+
+def _tail_lines(path: Path, before: int | None, want: int, keep) -> tuple[list[dict], int | None]:
+    """Hasta `want` líneas JSON que `keep` acepta, de la más nueva hacia atrás, empezando antes del byte `before`.
+    Devuelve (filas, cursor para la página anterior o None)."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return [], None
+    end = size if before is None else max(0, min(int(before), size))
+    out: list[dict] = []
+    read = 0
+    with open(path, "rb") as f:
+        buf = b""
+        pos = end
+        while pos > 0 and len(out) < want and read < TAIL_BYTES:
+            step = min(65536, pos)
+            pos -= step
+            f.seek(pos)
+            chunk = f.read(step)
+            read += step
+            buf = chunk + buf
+            parts = buf.split(b"\n")
+            buf = parts[0]               # la primera puede estar cortada: espera al bloque anterior
+            offs = pos + len(parts[0]) + 1
+            rows = []
+            for raw in parts[1:]:
+                rows.append((offs, raw))
+                offs += len(raw) + 1
+            for off, raw in reversed(rows):
+                if not raw.strip():
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and (row := keep(obj)) is not None:
+                    row["_off"] = off
+                    out.append(row)
+                    if len(out) >= want:
+                        return out, off
+        if pos > 0:
+            # tope de lectura por petición: lo que queda antes empieza en la primera línea entera leída
+            return out, pos + len(buf) + 1
+        if buf.strip() and len(out) < want:
+            try:
+                obj = json.loads(buf)
+                if isinstance(obj, dict) and (row := keep(obj)) is not None:
+                    row["_off"] = 0
+                    out.append(row)
+            except ValueError:
+                pass
+    return out, None
+
+
+class Console:
+    """Lo que la pantalla pregunta al testigo."""
+
+    def __init__(self, witness, auth: Auth, hosts: list[str], port: int, behind_tls: bool = False):
+        self.w, self.auth, self.behind_tls = witness, auth, behind_tls
+        self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"} | {h for h in hosts if h}
+        self.origins = {f"http://{h}" for h in self.hosts} | {f"https://{h}" for h in self.hosts}
+        self._counts: dict[str, tuple[int, float, dict]] = {}   # aid → (líneas, cuándo, recuento de 24 h)
+
+    def _counts_24h(self, a: dict, now: float) -> dict:
+        """Incidentes de las últimas 24 h por gravedad; se recalcula si llegaron líneas o pasó un minuto."""
+        hit = self._counts.get(a["id"])
+        if hit and hit[0] == a.get("copy_lines", 0) and now - hit[1] < 60:
+            return hit[2]
+        counts = dict.fromkeys(SEVS, 0)
+        rows, _ = _tail_lines(self.w._copy_path(a["id"]), None, 2000, lambda o: self._sev_since(o, now - 86400))
+        for r in rows:
+            counts[r["sev"]] = counts.get(r["sev"], 0) + 1
+        self._counts[a["id"]] = (a.get("copy_lines", 0), now, counts)
+        return counts
+
+    # flota
+    def fleet(self) -> list[dict]:
+        now = time.time()
+        out = []
+        with self.w.lock:
+            agents = list(self.w.agents.values())
+        for a in sorted(agents, key=lambda x: str(x.get("host"))):
+            if a.get("status") == "removed":
+                continue
+            last = a.get("last") or {}
+            cs = a.get("console_state") or {}
+            counts = self._counts_24h(a, now)
+            out.append({
+                "id": a["id"], "host": _txt(a.get("host"), 80), "status": _txt(a.get("status"), 20),
+                "seen_s": int(now - float(a.get("last_rx") or now)), "interval": a.get("interval"),
+                "version": _txt(last.get("version") or a.get("version"), 30), "enforce": bool(last.get("enforce")),
+                "state": _txt(last.get("state"), 20), "paused": bool(last.get("pause")),
+                "stalled": bool((last.get("guard") or {}).get("stalled")),
+                "incidents_24h": counts, "pending": len(cs.get("pending") or []),
+                "undoable": len(cs.get("undoable") or []), "hardening": cs.get("hardening")
+                if isinstance(cs.get("hardening"), int) else None,
+                "actions": bool(cs.get("actions")), "muted": bool(cs.get("muted")), "brake": bool(cs.get("brake")),
+                "console": bool(a.get("console"))})
+        return out
+
+    @staticmethod
+    def _sev_since(o: dict, since: float):
+        try:
+            from datetime import datetime
+            t = datetime.fromisoformat(str(o.get("at"))).timestamp()
+        except ValueError:
+            return None
+        if t < since or o.get("kind") != "incident":
+            return None
+        sev = o.get("sev") if o.get("sev") in SEVS else "info"
+        return {"sev": sev}
+
+    def host(self, aid: str) -> dict | None:
+        with self.w.lock:
+            a = self.w.agents.get(aid)
+            if a is None:
+                return None
+            a = json.loads(json.dumps(a))
+        last, cs = a.get("last") or {}, a.get("console_state") or {}
+        sensors = {**{k: bool(v) for k, v in (last.get("sensors") or {}).items() if isinstance(k, str)},
+                   **{k: _txt(v, 32) for k, v in (cs.get("sensors") or {}).items() if isinstance(k, str)}}
+        return {
+            "id": aid, "host": _txt(a.get("host"), 80), "status": _txt(a.get("status"), 20),
+            "paired": _txt(a.get("paired"), 40), "seen_s": int(time.time() - float(a.get("last_rx") or time.time())),
+            "version": _txt(last.get("version") or a.get("version"), 30), "enforce": bool(last.get("enforce")),
+            "boot_id": _txt(last.get("boot_id"), 40), "uptime_s": last.get("uptime_s"),
+            "sensors": {_txt(k, 30): v for k, v in list(sensors.items())[:30]},
+            "watch": {_txt(k, 30): _txt(v, 30) for k, v in (last.get("watch") or {}).items()} if isinstance(
+                last.get("watch"), dict) else {},
+            "chain": {"seq": (a.get("chain") or {}).get("seq"), "lines": a.get("copy_lines", 0)},
+            "pending": [{k: _txt(p.get(k), 300) for k in ("id", "kind", "sev", "detail", "action", "at")}
+                        for p in (cs.get("pending") or [])[:50] if isinstance(p, dict)],
+            "undoable": [{k: _txt(u.get(k), 300) for k in ("id", "kind", "detail", "since", "until")}
+                         for u in (cs.get("undoable") or [])[:50] if isinstance(u, dict)],
+            "hardening": cs.get("hardening") if isinstance(cs.get("hardening"), int) else None,
+            "actions": bool(cs.get("actions")), "muted": bool(cs.get("muted")), "brake": bool(cs.get("brake")),
+            "results": [{k: _txt(r.get(k), 400) for k in ("id", "msg", "at")} | {"ok": bool(r.get("ok"))}
+                        for r in (a.get("console_results") or [])[-20:]],
+            "queued": len(a.get("console_queue") or []),
+        }
+
+    def incidents(self, aid: str, before: int | None, sev: str | None, kind: str | None) -> dict | None:
+        with self.w.lock:
+            if aid not in self.w.agents:
+                return None
+        from arx.export import schema
+        floor = SEVS.index(sev) if sev in SEVS else 0
+
+        def keep(o):
+            if o.get("kind") in ("chain_genesis", "chain_seal"):
+                return None
+            ev = schema.event_of(o)
+            if not ev or SEVS.index(ev.get("sev") if ev.get("sev") in SEVS else "info") < floor:
+                return None
+            if kind and ev.get("kind") != kind:
+                return None
+            return {"at": _txt(ev.get("at"), 40), "sev": _txt(ev.get("sev"), 8), "kind": _txt(ev.get("kind"), 60),
+                    "detail": _txt(ev.get("detail"), 1000), "why": _txt(ev.get("why"), 600),
+                    "fp": _txt(ev.get("fp"), 64), "seq": ev.get("seq"),
+                    "action": {k: _txt(v, 300) for k, v in (ev.get("action") or {}).items()},
+                    "mitre": [{"id": _txt(m.get("id"), 20), "name": _txt(m.get("name"), 120)}
+                              for m in ev.get("mitre") or [] if isinstance(m, dict)][:6],
+                    "target": {_txt(k, 40): _txt(v, 300) for k, v in list((ev.get("target") or {}).items())[:20]}}
+        rows, cursor = _tail_lines(self.w._copy_path(aid), before, PAGE, keep)
+        for r in rows:
+            r.pop("_off", None)
+        return {"rows": rows, "before": cursor}
+
+    def witness_events(self, before: int | None) -> dict:
+        def keep(o):
+            return {k: _txt(o.get(k), 400) for k in ("at", "host", "sev", "text")}
+        rows, cursor = _tail_lines(self.w.base / "events.jsonl", before, PAGE, keep)
+        for r in rows:
+            r.pop("_off", None)
+        return {"rows": rows, "before": cursor}
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "arx-console"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    # respuesta
+    def _headers(self, status: int, ctype: str, length: int, extra: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.close_connection = True
+
+    def _json(self, status: int, obj, extra: dict | None = None) -> None:
+        # <, > y & escapados también: aunque algo tratara la respuesta como HTML, no habría etiquetas
+        data = json.dumps(obj, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e") \
+            .replace("&", "\\u0026").encode()
+        self._headers(status, "application/json", len(data), extra)
+        self.wfile.write(data)
+
+    # comprobaciones
+    def _host_ok(self) -> bool:
+        return (self.headers.get("Host") or "") in self.server.console.hosts
+
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        return origin is None or origin in self.server.console.origins
+
+    def _token(self) -> str | None:
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == COOKIE:
+                return v
+        return None
+
+    def _session(self) -> dict | None:
+        return self.server.console.auth.session(self._token())
+
+    def _cookie(self, value: str, max_age: int) -> str:
+        secure = "; Secure" if self.server.console.behind_tls else ""
+        return f"{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+
+    def _body(self) -> dict | None:
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return None
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            return None
+        if length < 0 or length > MAX_BODY:
+            return None
+        try:
+            obj = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    # métodos
+    def do_GET(self):  # noqa: N802
+        if not self._host_ok():
+            return self._json(421, {"error": "host"})
+        u = urllib.parse.urlsplit(self.path)
+        if u.path in STATIC:
+            name, ctype = STATIC[u.path]
+            data = _static(name)
+            return self._headers(200, ctype, len(data)) or self.wfile.write(data)
+        if u.path == "/api/session":
+            s = self._session()
+            locked = self.server.console.auth.locked_for()
+            return self._json(200, {"logged": bool(s), "csrf": s.get("csrf") if s else None, "locked_s": locked})
+        if not u.path.startswith("/api/"):
+            return self._json(404, {"error": "not found"})
+        if self._session() is None:
+            return self._json(401, {"error": "login"})
+        q = urllib.parse.parse_qs(u.query)
+        c = self.server.console
+        aid = (q.get("id") or [""])[0]
+        before = (q.get("before") or [None])[0]
+        before = int(before) if before and before.isdigit() else None
+        if u.path == "/api/fleet":
+            return self._json(200, {"hosts": c.fleet(), "limit": _limit()})
+        if u.path == "/api/host":
+            h = c.host(aid) if _AID_RE.match(aid) else None
+            return self._json(200, h) if h else self._json(404, {"error": "unknown server"})
+        if u.path == "/api/incidents":
+            sev, kind = (q.get("sev") or [None])[0], (q.get("kind") or [None])[0]
+            r = c.incidents(aid, before, sev, kind[:60] if kind else None) if _AID_RE.match(aid) else None
+            return self._json(200, r) if r is not None else self._json(404, {"error": "unknown server"})
+        if u.path == "/api/witness":
+            return self._json(200, c.witness_events(before))
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):  # noqa: N802
+        if not self._host_ok():
+            return self._json(421, {"error": "host"})
+        if not self._origin_ok():
+            return self._json(403, {"error": "origin"})
+        body = self._body()
+        if body is None:
+            return self._json(400, {"error": "json"})
+        c = self.server.console
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/login":
+            r = c.auth.login(str(body.get("code") or ""), self.headers.get("User-Agent") or "")
+            if isinstance(r, str):
+                if r == "locked":
+                    _notify_lockout(c)
+                return self._json(403, {"error": r, "locked_s": c.auth.locked_for()})
+            token, csrf = r
+            return self._json(200, {"ok": True, "csrf": csrf}, {"Set-Cookie": self._cookie(token, IDLE_S)})
+        s = self._session()
+        if s is None:
+            return self._json(401, {"error": "login"})
+        if not c.auth.csrf_ok(s, self.headers.get("X-Arx-CSRF")):
+            return self._json(403, {"error": "csrf"})
+        if path == "/api/logout":
+            c.auth.logout(self._token())
+            return self._json(200, {"ok": True}, {"Set-Cookie": self._cookie("", 0)})
+        if path == "/api/action":
+            aid, action = str(body.get("id") or ""), str(body.get("action") or "")
+            ref, code = str(body.get("ref") or ""), str(body.get("code") or "")
+            if not _AID_RE.match(aid) or action not in ACTIONS or not _REF_RE.match(ref) or \
+                    (code and not re.fullmatch(r"\d{6}", code)):
+                return self._json(400, {"error": "bad action"})
+            ok, out = c.w.queue_action(aid, action, ref, code)
+            return self._json(200 if ok else 409, {"ok": ok, "queued": out} if ok else {"ok": False, "error": out})
+        return self._json(404, {"error": "not found"})
+
+
+def _limit() -> dict:
+    from arx.modules import witness_server
+    return {"max": None if witness_server._fleet_licensed() else witness_server.CONSOLE_LITE_MAX}
+
+
+def _notify_lockout(c: Console) -> None:
+    """5 códigos malos: alguien prueba a entrar. Se avisa por los canales de este host (si los hay)."""
+    try:
+        from arx import notify
+        from arx.i18n import tr
+        if notify.channels():
+            notify.send(tr("🖥 Arx console: 5 wrong codes, login locked for 15 min. If it wasn't you, someone is "
+                           "trying to get into the console."), budget_s=10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, addr, console: Console):
+        self.console = console
+        self.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+        super().__init__(addr, _Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def finish_request(self, request, client_address):
+        request.settimeout(CONN_TIMEOUT_S)
+        with contextlib.suppress(OSError):
+            self.RequestHandlerClass(request, client_address, self)
+
+    def handle_error(self, request, client_address):
+        return
+
+
+def parse_ui(text: str | None) -> tuple[str, int]:
+    text = (text or DEFAULT_UI).strip()
+    host, _, port = text.rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError("the console screen only listens on 127.0.0.1 (use an SSH tunnel or a reverse proxy)")
+    return ("127.0.0.1" if host == "localhost" else host), int(port or 8446)
+
+
+def start(witness, base: Path, ui: str | None = None) -> Server:
+    """Arranca la pantalla en un hilo (desde `arx console serve`). Devuelve el servidor."""
+    from arx import config
+    host, port = parse_ui(ui)
+    c = config.read_json(base / "console.json", {}) or {}
+    console = Console(witness, Auth(base), list(c.get("hosts") or []), port, bool(c.get("behind_tls")))
+    cls = Server
+    if ":" in host:
+        import socket
+
+        class cls(Server):  # noqa: N801
+            address_family = socket.AF_INET6
+    srv = cls((host, port), console)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 1.0}, name="arx-console-ui",
+                     daemon=True).start()
+    os.environ.setdefault("ARX_CONSOLE_UI", f"{host}:{srv.server_address[1]}")
+    return srv

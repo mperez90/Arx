@@ -460,6 +460,11 @@ def cmd_export(args: argparse.Namespace) -> int:
     return export_cli.run(args)
 
 
+def cmd_console(args: argparse.Namespace) -> int:
+    from arx.console import cli as console_cli
+    return console_cli.run(args)
+
+
 def cmd_witness(args: argparse.Namespace) -> int:
     from arx.modules import witness_cli
     return witness_cli.run(args)
@@ -694,6 +699,8 @@ def build_parser() -> argparse.ArgumentParser:
     sigma_cli.register(sub)
     from arx.modules import yara_cli  # 0.1.0 (fase 5): reglas YARA para arx scan
     yara_cli.register(sub)
+    from arx.console import cli as console_cli  # 0.1.0 (fase 6): la consola ligera
+    console_cli.register(sub)
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
@@ -820,7 +827,8 @@ def main(argv: list[str] | None = None) -> int:
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
-                "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara}
+                "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
+                "console": cmd_console}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.
