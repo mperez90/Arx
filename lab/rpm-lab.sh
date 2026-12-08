@@ -174,6 +174,7 @@ vb 'systemctl disable --now fapolicyd >/dev/null 2>&1; dnf -y -q remove fapolicy
 step "9. CPU en reposo"
 CPU_S=${ARX_RPM_CPU_S:-300}
 cpu() { vb "systemctl show -p CPUUsageNSec --value $1"; }
+sleep "${ARX_RPM_WARM_S:-180}"  # el paso anterior reinició los servicios: en reposo, no su arranque
 A0=$(cpu arx); G0=$(cpu arx-gate); sleep "$CPU_S"; A1=$(cpu arx); G1=$(cpu arx-gate)
 ARX_PCT=$(python3 -c "print(round(($A1 - $A0) / 1e9 / $CPU_S * 100, 3))")
 GATE_PCT=$(python3 -c "print(round(($G1 - $G0) / 1e9 / $CPU_S * 100, 3))")
