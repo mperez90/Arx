@@ -25,7 +25,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.export import formats, runner, schema, sinks, transports  # noqa: E402
-from arx.export import cli as ecli  # noqa: E402
 from arx.export import prom  # noqa: E402
 from arx.modules import attack, logchain, logcursor, response  # noqa: E402
 
@@ -339,7 +338,7 @@ class SyslogTests(unittest.TestCase):
         got = []
 
         def serve():
-            for _ in range(3):
+            for _ in range(4):
                 try:
                     c, _a = lsock.accept()
                 except OSError:
@@ -362,11 +361,15 @@ class SyslogTests(unittest.TestCase):
                               server_name="localhost")
         s.send([b"hi"])
         s.close()
+        s = transports.Syslog("127.0.0.1", port, "tls", pin=hashlib.sha256(der).hexdigest())   # solo el pin
+        s.send([b"yo"])
+        s.close()
         for _ in range(100):
-            if b"2 hi" in [g for g in got if g]:
+            if b"2 yo" in [g for g in got if g]:
                 break
             time.sleep(0.02)
         self.assertIn(b"2 hi", got)
+        self.assertIn(b"2 yo", got)
 
 
 class _Smtp(socketserver.StreamRequestHandler):

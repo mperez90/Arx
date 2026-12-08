@@ -124,12 +124,31 @@ def _repeat_proposals(now: datetime | None = None) -> list[dict]:
 
 
 def all_proposals(now: datetime | None = None) -> list[dict]:
-    from arx.modules import noexec
+    from arx.modules import hardening, noexec
     try:
         execs = noexec.proposals()   # W5: el bloqueo nativo del kernel para los servicios expuestos
     except Exception:  # una propuesta que no se puede calcular no esconde las demás
         execs = []
-    return _ssh_proposals() + execs + _repeat_proposals(now)
+    try:
+        kernel = hardening.sysctl_proposals()   # W6: parámetros del kernel, aplicables y reversibles
+    except Exception:
+        kernel = []
+    return _ssh_proposals() + execs + kernel + _repeat_proposals(now)
+
+
+def _print_score() -> None:
+    """W6: la puntuación de endurecimiento y lo que más la sube (lo que Arx no puede aplicar, con su comando)."""
+    from arx.modules import hardening
+    try:
+        sc = hardening.score()
+    except Exception:  # noqa: BLE001
+        return
+    if sc["score"] is None:
+        return
+    print(tr("\n▸ Hardening: {s}/100 ({n} checks). What raises it most:", s=sc["score"], n=sc["checked"]))
+    for i in sc["todo"][:8]:
+        print(tr("  +{g:<3} {title}\n        {fix}", g=i["gain"], title=i["title"],
+                 fix=i["fix"] or "—"))
 
 
 def _reload_sshd() -> bool:
@@ -227,9 +246,10 @@ def run(action: str = "list", pid: str | None = None) -> int:
     import getpass
 
     if action == "list":
-        from arx.modules import noexec
+        from arx.modules import hardening, noexec
         props = all_proposals()
-        applied = _applied() + noexec.applied()
+        applied = _applied() + noexec.applied() + hardening.sysctl_applied()
+        _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
             return 0
@@ -253,9 +273,11 @@ def run(action: str = "list", pid: str | None = None) -> int:
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. Nothing was changed."))
         return 1
-    from arx.modules import noexec
+    from arx.modules import hardening, noexec
     if str(pid).startswith("noexec:"):
         msg = noexec.revert(str(pid)) if action == "revert" else noexec.apply(str(pid))
+    elif str(pid).startswith("sysctl:"):
+        msg = hardening.revert_sysctl(str(pid)) if action == "revert" else hardening.apply_sysctl(str(pid))
     elif action == "revert":
         msg = revert_ssh(str(pid))
     elif pid in _SSH_FIXES:

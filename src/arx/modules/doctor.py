@@ -715,6 +715,24 @@ def check_mac(c: dict) -> dict:
     return _check("mac", OK, detail)
 
 
+def check_hardening(c: dict) -> dict:
+    """W6: la puntuación de endurecimiento, con lo que más la sube."""
+    from arx.modules import hardening
+    sc = hardening.score()
+    if sc["score"] is None:
+        return _check("hardening", OK, tr("nothing to measure on this host"))
+    status = OK if sc["score"] >= 70 else WARN
+    detail = tr("{s}/100", s=sc["score"])
+    fix = ""
+    if sc["todo"]:
+        top = sc["todo"][0]
+        detail += tr(" · biggest gain: {t} (+{g})", t=top["title"], g=top["gain"])
+        fix = top["fix"] or ""
+        if status == WARN:
+            fix = (fix + "  ·  " if fix else "") + tr("the full list:  arx proposals")
+    return _check("hardening", status, detail, fix)
+
+
 EXPORT_STALE_S = 15 * 60
 
 
@@ -758,7 +776,8 @@ def check_export(c: dict) -> dict:
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
-          ("witness", check_witness), ("export", check_export), ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
+          ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
+          ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

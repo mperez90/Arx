@@ -252,6 +252,9 @@ def _arx_rss_mb():
 def daily_text() -> str:
     # HZ#M7-2: lo que pide una decisión (pendientes) va primero, para que no se lo lleve el recorte del final.
     head = tr("Daily summary\n") + _pendientes() + "\n\n" + _m7_day()
+    from arx.modules import guard, hardening
+    if guard.mode_seen() is False and (would := hardening.would_have_blocked_text()):
+        head += "\n\n" + would   # W6: en observación, lo que habría parado
     text = head + "\n\n" + _informe()  # las estadísticas, al final: son lo primero que se recorta
     if len(text) <= 4096:
         return text

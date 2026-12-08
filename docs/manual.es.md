@@ -1586,8 +1586,9 @@ Cómo viaja:
 Seguridad:
 - Las URL de webhook, la contraseña SMTP y la clave de firma viven en `secrets.json` (`export_<nombre>_url`, …), nunca
   en `config.json`, y se tapan en todo lo que Arx escribe o envía.
-- HTTPS y TLS verifican el certificado (las CA del sistema o `--ca`) y, con `--pin`, también su sha256. Las
-  redirecciones de un webhook no se siguen. `http://` en claro y SMTP sin cifrar, solo hacia este mismo host (un relé
+- HTTPS y TLS verifican el certificado (las CA del sistema o `--ca`); con `--pin` además, también su sha256; con
+  `--pin` solo, Arx confía exactamente en ese certificado (vale uno autofirmado) y lo comprueba antes de enviar un
+  byte. Las redirecciones de un webhook no se siguen. `http://` en claro y SMTP sin cifrar, solo hacia este mismo host (un relé
   local). Syslog por TLS admite certificado de cliente (`--cert`, `--key`).
 - El texto que escribe un atacante (rutas, títulos de proceso, nombres de usuario) se escapa para cada formato:
   cabeceras de CEF y syslog, `<!channel>` y enlaces de Slack, Markdown de Discord y Teams (y en Discord ninguna
