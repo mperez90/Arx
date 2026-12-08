@@ -1,0 +1,168 @@
+"""Arx · mac: que SELinux y AppArmor sigan defendiendo (W9, 0.1.0)
+
+Desactivar el control de acceso obligatorio es lo primero que hace quien quiere que la política no le estorbe, y casi
+nunca hace ruido:
+  · SELinux: `setenforce 0` (todo pasa a permissive al instante), SELINUX=permissive o disabled en /etc/selinux/config
+    (al siguiente arranque) o, lo más sigiloso, `semanage permissive -a httpd_t`: el modo global sigue en enforcing y
+    solo ese servicio queda sin política.
+  · AppArmor: un perfil que pasa de enforce a complain (`aa-complain`) o que se descarga (`aa-disable`).
+
+El estado se expresa en ítems del conjunto `mac` de la base: «selinux:<modo>», «selinux-config:<modo>»,
+«selinux-permissive:<tipo>», «apparmor:<modo>:<perfil>». Un debilitamiento es lo que no estaba al sellar (ni se
+aceptó después): un modo que deja de ser enforcing, un dominio nuevo en permissive, un perfil que estaba en enforce y
+ya no. Lo legítimo que desaparece no avisa: el perfil de un programa que ya no existe (se desinstaló) o el de un snap
+(van y vienen con cada snap).
+"""
+from __future__ import annotations
+
+import glob
+import os
+
+from arx.i18n import tr
+from arx.modules import selinux
+
+SELINUX_CONFIG = "/etc/selinux/config"
+SELINUX_STORES = ("/var/lib/selinux/{t}/active/modules", "/etc/selinux/{t}/active/modules")
+APPARMOR_PROFILES = "/sys/kernel/security/apparmor/profiles"
+_STRONG = ("enforce", "kill")             # lo que defiende
+_WEAK = ("complain", "unconfined", "prompt")
+MAX_PROFILES = 5000
+MAX_DOMAINS = 2000
+
+
+def selinux_config(path: str | None = None) -> tuple[str | None, str]:
+    """(SELINUX=, SELINUXTYPE=) del fichero que manda en el arranque siguiente."""
+    mode, ptype = None, "targeted"
+    try:
+        with open(path or SELINUX_CONFIG, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                v = v.strip().strip('"').lower()
+                if not sep or not v:
+                    continue
+                if k.strip() == "SELINUX" and v in ("enforcing", "permissive", "disabled"):
+                    mode = v
+                elif k.strip() == "SELINUXTYPE" and v.replace("_", "").replace("-", "").isalnum():
+                    ptype = v
+    except OSError:
+        pass
+    return mode, ptype
+
+
+def permissive_domains(ptype: str = "targeted") -> set[str]:
+    """Los dominios puestos en permissive con semanage (módulos «permissive_<tipo>» de la política activa)."""
+    out: set[str] = set()
+    for store in SELINUX_STORES:
+        for p in glob.glob(os.path.join(store.format(t=ptype), "*", "permissive_*"))[:MAX_DOMAINS]:
+            name = os.path.basename(p)[len("permissive_"):]
+            if name and name.replace("_", "").isalnum():
+                out.add(name)
+    return out
+
+
+def apparmor_profiles(path: str | None = None) -> dict[str, str] | None:
+    """{perfil: modo} de los perfiles cargados, o None si AppArmor no está (o no se puede leer)."""
+    try:
+        with open(path or APPARMOR_PROFILES, encoding="utf-8", errors="replace") as f:
+            lines = f.read(4 << 20).splitlines()
+    except OSError:
+        return None
+    out: dict[str, str] = {}
+    for line in lines[:MAX_PROFILES]:
+        name, sep, mode = line.rstrip().rpartition(" (")
+        if sep and mode.endswith(")") and name:
+            out[name] = mode[:-1]
+    return out
+
+
+def state() -> list[str]:
+    """Los ítems del estado de ahora (lo que se sella y se compara)."""
+    items: set[str] = set()
+    mode = selinux.mode()
+    cfg, ptype = selinux_config()
+    if mode != "disabled" or cfg:
+        items.add(f"selinux:{mode}")
+    if cfg:
+        items.add(f"selinux-config:{cfg}")
+    if mode != "disabled":
+        items |= {f"selinux-permissive:{d}" for d in permissive_domains(ptype)}
+    for name, m in (apparmor_profiles() or {}).items():
+        items.add(f"apparmor:{m}:{name}")
+    return sorted(items)
+
+
+def _snap(name: str) -> bool:
+    return name.startswith(("snap.", "snap-update-ns.")) or "/snap/" in name
+
+
+def _gone_program(name: str) -> bool:
+    """¿Es el perfil de un programa que ya no está? (desinstalado: su perfil se va con él)"""
+    return name.startswith("/") and not os.path.exists(name)
+
+
+def detect(known, now: list[str] | None = None) -> list[dict]:
+    known = set(known or ())
+    now_items = set(state() if now is None else now)
+    out: list[dict] = []
+    was_enforcing = "selinux:enforcing" in known or "selinux-config:enforcing" in known
+    for mode in ("permissive", "disabled"):
+        item = f"selinux:{mode}"
+        if item in now_items and item not in known and was_enforcing:
+            out.append(_finding("crit", item, tr("SELinux is no longer enforcing: it is {mode} now", mode=mode),
+                                tr("with SELinux in permissive the policy only logs: nothing it would deny is "
+                                   "denied. setenforce 0 is the first thing an intruder tries; it lasts until reboot")))
+        item = f"selinux-config:{mode}"
+        if item in now_items and item not in known and "selinux-config:enforcing" in known:
+            out.append(_finding("high", item,
+                                tr("/etc/selinux/config now says SELINUX={mode}: from the next boot", mode=mode),
+                                tr("the next reboot starts without SELinux enforcing; nobody legitimate changes it "
+                                   "without saying so")))
+    for item in sorted(i for i in now_items - known if i.startswith("selinux-permissive:")):
+        dom = item.split(":", 1)[1]
+        out.append(_finding("high", item, tr("SELinux domain {domain} was made permissive", domain=dom),
+                            tr("semanage permissive leaves one service without policy while the rest keeps "
+                               "enforcing: it does not show in getenforce")))
+    profiles = {i.split(":", 2)[2]: i.split(":", 2)[1] for i in now_items if i.startswith("apparmor:")}
+    have_aa = any(i.startswith("apparmor:") for i in now_items)
+    for item in sorted(i for i in known if i.startswith("apparmor:")):
+        _, was, name = item.split(":", 2)
+        if was not in _STRONG:
+            continue
+        cur = profiles.get(name)
+        if cur in _STRONG:
+            continue
+        if cur in _WEAK:
+            new = f"apparmor:{cur}:{name}"
+            if new not in known:
+                out.append(_finding("high", new, tr("AppArmor profile {name} went from {was} to {mode}", name=name,
+                                                    was=was, mode=cur),
+                                    tr("in complain mode the profile only logs: the program it confines can do "
+                                       "anything its user can")))
+        elif cur is None and have_aa and not _snap(name) and not _gone_program(name):
+            gone = f"apparmor-unloaded:{name}"
+            if gone not in known:
+                out.append(_finding("med", gone, tr("AppArmor profile {name} was unloaded", name=name),
+                                    tr("its program is still there and now runs unconfined (aa-disable, or "
+                                       "apparmor_parser -R)")))
+    return out
+
+
+def _finding(sev: str, item: str, detail: str, why: str) -> dict:
+    return {"sev": sev, "kind": "mac_weakened", "detail": detail, "why": why,
+            "target": {"item": item}, "set": "mac", "item": item, "fp_key": f"mac_weakened|{item}"}
+
+
+def summary() -> str:
+    """Una línea para `arx doctor` y `arx status`."""
+    mode = selinux.mode()
+    cfg, ptype = selinux_config()
+    parts = []
+    if mode != "disabled":
+        doms = permissive_domains(ptype)
+        parts.append(tr("SELinux {mode} ({ptype})", mode=mode, ptype=ptype)
+                     + (tr(" · {n} permissive domain(s)", n=len(doms)) if doms else ""))
+    aa = apparmor_profiles()
+    if aa:
+        enf = sum(1 for m in aa.values() if m in _STRONG)
+        parts.append(tr("AppArmor: {enf} profile(s) enforcing, {other} not", enf=enf, other=len(aa) - enf))
+    return " · ".join(parts) if parts else tr("neither SELinux nor AppArmor is active")

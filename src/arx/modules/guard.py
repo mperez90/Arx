@@ -829,7 +829,21 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz
     out += _quietly(lambda: authsvc.scan(), [])                  # W7: fuerza bruta contra web, FTP y Samba
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
+    out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     return out
+
+
+def _mac(sets: dict, snap: dict) -> list[dict]:
+    """W9. Una base anterior (sin el conjunto) adopta el estado de ahora una vez, sin aviso."""
+    from arx.modules import mac
+    now = (snap.get("sets") or {}).get("mac")
+    if now is None:
+        now = mac.state()
+    known = sets.get("mac")
+    if known is None:
+        baseline.adopt_items("mac", now)
+        return []
+    return mac.detect(known, now)
 
 
 def _gate_findings() -> list[dict]:

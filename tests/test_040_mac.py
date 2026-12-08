@@ -1,0 +1,158 @@
+"""W9 · mac: SELinux y AppArmor que dejan de defender (setenforce 0, semanage permissive, aa-complain, aa-disable)."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import mac, selinux  # noqa: E402
+
+
+class Fs(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.cfg = os.path.join(self.d, "config")
+        self.store = os.path.join(self.d, "var", "{t}", "active", "modules")
+        self.aa = os.path.join(self.d, "profiles")
+        self.mode = ["enforcing"]
+        for obj, name, value in ((mac, "SELINUX_CONFIG", self.cfg), (mac, "SELINUX_STORES", (self.store,)),
+                                 (mac, "APPARMOR_PROFILES", self.aa), (selinux, "mode", lambda: self.mode[0])):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def config(self, mode, ptype="targeted"):
+        with open(self.cfg, "w") as f:
+            f.write(f"# comment\nSELINUX={mode}\nSELINUXTYPE={ptype}\n")
+
+    def permissive(self, *domains):
+        for d in domains:
+            os.makedirs(os.path.join(self.store.format(t="targeted"), "400", f"permissive_{d}"), exist_ok=True)
+
+    def profiles(self, **modes):
+        with open(self.aa, "w") as f:
+            for name, m in modes.items():
+                f.write(f"{name.replace('_SLASH_', '/')} ({m})\n")
+
+
+class State(Fs):
+    def test_the_items_of_selinux(self):
+        self.config("enforcing")
+        self.permissive("httpd_t")
+        self.assertEqual(mac.state(), ["selinux-config:enforcing", "selinux-permissive:httpd_t", "selinux:enforcing"])
+
+    def test_the_items_of_apparmor(self):
+        self.mode[0] = "disabled"
+        with open(self.aa, "w") as f:
+            f.write("/usr/sbin/cupsd (enforce)\n/usr/sbin/cupsd//third_party (enforce)\nsnap.lxd.lxc (complain)\n"
+                    "unix-chkpwd (kill)\nbroken line\n")
+        self.assertEqual(mac.state(), ["apparmor:complain:snap.lxd.lxc", "apparmor:enforce:/usr/sbin/cupsd",
+                                       "apparmor:enforce:/usr/sbin/cupsd//third_party", "apparmor:kill:unix-chkpwd"])
+
+    def test_a_host_without_either_has_no_items(self):
+        self.mode[0] = "disabled"
+        self.assertEqual(mac.state(), [])
+
+
+class Detect(Fs):
+    def sealed(self):
+        return mac.state()
+
+    def test_setenforce_0_is_critical(self):
+        self.config("enforcing")
+        known = self.sealed()
+        self.assertEqual(mac.detect(known), [])
+        self.mode[0] = "permissive"
+        out = mac.detect(known)
+        self.assertEqual([(f["sev"], f["item"]) for f in out], [("crit", "selinux:permissive")])
+        self.assertEqual(out[0]["set"], "mac")  # aceptarlo lo añade a la base
+
+    def test_the_boot_configuration_is_high(self):
+        self.config("enforcing")
+        known = self.sealed()
+        self.config("disabled")
+        self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known)], [("high", "selinux-config:disabled")])
+
+    def test_one_permissive_domain_is_high_and_getenforce_does_not_show_it(self):
+        self.config("enforcing")
+        self.permissive("unconfined_t")  # ya estaba al sellar
+        known = self.sealed()
+        self.permissive("httpd_t")
+        self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known)], [("high", "selinux-permissive:httpd_t")])
+
+    def test_a_host_that_was_permissive_when_sealed_is_not_alarmed(self):
+        self.config("permissive")
+        self.mode[0] = "permissive"
+        self.assertEqual(mac.detect(self.sealed()), [])
+
+    def test_what_you_accepted_is_not_said_again(self):
+        self.config("enforcing")
+        known = self.sealed()
+        self.mode[0] = "permissive"
+        self.assertEqual(mac.detect(known + ["selinux:permissive"]), [])
+
+    def test_apparmor_enforce_to_complain_is_high(self):
+        self.mode[0] = "disabled"
+        self.profiles(**{"_SLASH_usr_SLASH_sbin_SLASH_cupsd": "enforce", "unix-chkpwd": "enforce"})
+        known = self.sealed()
+        self.profiles(**{"_SLASH_usr_SLASH_sbin_SLASH_cupsd": "complain", "unix-chkpwd": "enforce"})
+        self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known)],
+                         [("high", "apparmor:complain:/usr/sbin/cupsd")])
+
+    def test_an_unloaded_profile_whose_program_is_there_is_medium(self):
+        self.mode[0] = "disabled"
+        prog = os.path.join(self.d, "daemon")
+        open(prog, "w").close()
+        gone = os.path.join(self.d, "removed")
+        with open(self.aa, "w") as f:
+            f.write(f"{prog} (enforce)\n{gone} (enforce)\nsnap.x.y (enforce)\nunix-chkpwd (enforce)\n")
+        known = self.sealed()
+        with open(self.aa, "w") as f:
+            f.write("unix-chkpwd (enforce)\n")
+        # el de un programa desinstalado y el de un snap se van con ellos: solo avisa el del programa que sigue
+        self.assertEqual([(f["sev"], f["item"]) for f in mac.detect(known)], [("med", f"apparmor-unloaded:{prog}")])
+
+    def test_apparmor_gone_entirely_is_not_every_profile_unloaded(self):
+        self.mode[0] = "disabled"
+        self.profiles(**{"unix-chkpwd": "enforce"})
+        known = self.sealed()
+        os.unlink(self.aa)  # securityfs sin montar o AppArmor apagado: no hay lista que comparar
+        self.assertEqual(mac.detect(known), [])
+
+    def test_new_profiles_in_complain_are_not_a_weakening(self):
+        self.mode[0] = "disabled"
+        self.profiles(**{"unix-chkpwd": "enforce"})
+        known = self.sealed()
+        self.profiles(**{"unix-chkpwd": "enforce", "my-new-profile": "complain"})  # aa-genprof de un admin
+        self.assertEqual(mac.detect(known), [])
+
+
+class Wiring(unittest.TestCase):
+    def test_an_older_baseline_adopts_the_current_state_once_without_alerts(self):
+        from arx.modules import baseline, guard
+        adopted = []
+        with mock.patch.object(baseline, "adopt_items", lambda key, items: adopted.append((key, list(items)))):
+            out = guard._mac({}, {"sets": {"mac": ["selinux:permissive"]}})
+        self.assertEqual(out, [])
+        self.assertEqual(adopted, [("mac", ["selinux:permissive"])])
+
+    def test_compare_leaves_it_to_guard(self):
+        from arx.modules import baseline
+        base = {"sets": {"mac": {"selinux:enforcing": 1}}}
+        snap = {"sets": {"mac": ["selinux:permissive"]}, "gauges": {}}
+        self.assertEqual([a for a in baseline.compare(base, snap) if "mac" in str(a)], [])
+
+    def test_it_has_a_plan(self):
+        from arx.modules import response
+        self.assertEqual(response._PLAN["mac_weakened"][0], 0)  # avisar: volver a enforcing lo decides tú
+
+
+if __name__ == "__main__":
+    unittest.main()

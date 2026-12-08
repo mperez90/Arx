@@ -219,9 +219,19 @@ def snapshot() -> dict:
             "container_drift": _container_drift(),
             "fileless": _fileless(),
             "kernel_modules": _kernel_modules(),
+            "mac": _mac_state(),
         },
         "gauges": _gauges(),
     }
+
+
+def _mac_state() -> list[str]:
+    """W9: SELinux y AppArmor (modo, configuración del arranque, dominios permissive, perfiles); lo juzga guard."""
+    try:
+        from arx.modules import mac
+        return mac.state()
+    except Exception:  # noqa: BLE001 - sin poder leerlo, el conjunto queda vacío y guard no adopta nada nuevo
+        return []
 
 
 def _container_pids() -> set[int]:
@@ -500,7 +510,7 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
     anomalies: list[dict] = []
     sets = baseline.get("sets", {})
     for key, observed in snap["sets"].items():
-        if key not in sets or key in ("container_exec", "container_drift", "fileless", "kernel_modules"):
+        if key not in sets or key in ("container_exec", "container_drift", "fileless", "kernel_modules", "mac"):
             continue  # base antigua sin ese conjunto: no inundar de "nuevos". Los contenedores los juzga guard (W2)
         known = set(sets[key])
         if key == "services":
@@ -706,7 +716,7 @@ def accept(key: str, item: str) -> bool:
             response.backup_critical({item: integrity_paths().get(item, [])})
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
-                   "file_caps", "kernel_modules", "cpu_heavy", "remote_agents") and b:
+                   "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac") and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False

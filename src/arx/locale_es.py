@@ -3719,4 +3719,46 @@ ES = {
         'no se pudo escribir: no se restauró',
     'restored, but its SELinux label could not be set: run  restorecon -v {path}':
         'restaurado, pero no se le pudo poner su etiqueta SELinux: ejecuta  restorecon -v {path}',
+    'put it back:  setenforce 1  ·  semanage permissive -d <domain>  ·  aa-enforce <profile>; if it was you, accept it:  arx accept':
+        'para devolverlo:  setenforce 1  ·  semanage permissive -d <dominio>  ·  aa-enforce <perfil>; si fuiste tú, acéptalo:  arx accept',
+    'if nobody set it on purpose:  sudo setenforce 1  (and SELINUX=enforcing in /etc/selinux/config)':
+        'si nadie lo puso a propósito:  sudo setenforce 1  (y SELINUX=enforcing en /etc/selinux/config)',
+    ' · the policy only logs':
+        ' · la política solo registra',
+    'see what it was denied:  sudo ausearch -m AVC -ts today | grep {t}':
+        'mira qué se le denegó:  sudo ausearch -m AVC -ts today | grep {t}',
+    ' · no SELinux denial for Arx ({t})':
+        ' · ninguna denegación de SELinux para Arx ({t})',
+    ' · Arx runs as {ctx}':
+        ' · Arx corre como {ctx}',
+    ' · {n} SELinux denial(s) for Arx itself':
+        ' · {n} denegación(es) de SELinux para el propio Arx',
+    'neither SELinux nor AppArmor is active':
+        'ni SELinux ni AppArmor están activos',
+    'AppArmor: {enf} profile(s) enforcing, {other} not':
+        'AppArmor: {enf} perfil(es) en enforce, {other} no',
+    'SELinux domain {domain} was made permissive':
+        'el dominio de SELinux {domain} pasó a permissive',
+    'semanage permissive leaves one service without policy while the rest keeps enforcing: it does not show in getenforce':
+        'semanage permissive deja un servicio sin política mientras el resto sigue en enforcing: getenforce no lo muestra',
+    'SELinux {mode} ({ptype})':
+        'SELinux {mode} ({ptype})',
+    'SELinux is no longer enforcing: it is {mode} now':
+        'SELinux ya no está en enforcing: ahora está en {mode}',
+    'with SELinux in permissive the policy only logs: nothing it would deny is denied. setenforce 0 is the first thing an intruder tries; it lasts until reboot':
+        'con SELinux en permissive la política solo registra: nada de lo que negaría se niega. setenforce 0 es lo primero que prueba un intruso; dura hasta reiniciar',
+    '/etc/selinux/config now says SELINUX={mode}: from the next boot':
+        '/etc/selinux/config dice ahora SELINUX={mode}: desde el próximo arranque',
+    'the next reboot starts without SELinux enforcing; nobody legitimate changes it without saying so':
+        'el próximo reinicio arranca sin SELinux en enforcing; nadie legítimo lo cambia sin decirlo',
+    ' · {n} permissive domain(s)':
+        ' · {n} dominio(s) en permissive',
+    'AppArmor profile {name} went from {was} to {mode}':
+        'el perfil de AppArmor {name} pasó de {was} a {mode}',
+    'in complain mode the profile only logs: the program it confines can do anything its user can':
+        'en modo complain el perfil solo registra: el programa que confina puede hacer todo lo que pueda su usuario',
+    'AppArmor profile {name} was unloaded':
+        'se descargó el perfil de AppArmor {name}',
+    'its program is still there and now runs unconfined (aa-disable, or apparmor_parser -R)':
+        'su programa sigue ahí y ahora corre sin confinar (aa-disable, o apparmor_parser -R)',
 }

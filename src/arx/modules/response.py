@@ -97,6 +97,10 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "suid_new": (2, tr("remove its SUID bit (chmod u-s); the file stays as evidence"), True,
                  tr("a new SUID gives root to whoever runs it, but it may come from a package → "
                     "needs your word")),
+    # W9: SELinux o AppArmor dejaron de defender. Volver a enforcing lo decides tú (pudo ser quien depura una denegación)
+    "mac_weakened": (0, tr("log and alert"), True,
+                     tr("put it back:  setenforce 1  ·  semanage permissive -d <domain>  ·  aa-enforce <profile>; "
+                        "if it was you, accept it:  arx accept")),
     "kernel_module_new": (0, tr("log and alert"), True,
                           tr("a module inside the kernel cannot be contained from user space; an unsigned one means "
                              "reinstalling the server")),

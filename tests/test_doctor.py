@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 IDS = ["version", "service", "exec_watch", "file_watch", "auditd", "maintenance", "baseline", "self", "model",
-       "alerts", "witness", "telemetry", "host"]
+       "alerts", "witness", "telemetry", "mac", "host"]
 
 
 def _isolate():
@@ -41,8 +41,9 @@ class Host(unittest.TestCase):
     def setUp(self):
         self.d = _isolate()
         from arx import config, i18n
-        from arx.modules import baseline, canaries, doctor, guard, response, sensors, service
+        from arx.modules import baseline, canaries, doctor, guard, mac, response, selinux, sensors, service
         self.doc, self.config, self.guard, self.service = doctor, config, guard, service
+        self.selinux_mode, self.aa = ["disabled"], [None]  # ni el SELinux ni el AppArmor del host que corre las pruebas
         i18n.set_lang("en")  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
         self.addCleanup(i18n.set_lang, "es")
         self.cmds: list = []
@@ -106,7 +107,10 @@ class Host(unittest.TestCase):
                 (guard, "watch_status", lambda: self.watch), (guard, "mode_seen", lambda: True),
                 (service, "_runs_from_package", lambda: True), (service, "self_check", lambda: list(self.findings)),
                 (baseline, "load", lambda: self.base), (response, "load_findings", lambda: {}),
-                (canaries, "_load", lambda: {"canaries": []}), (sensors, "_audit_log_path", lambda: self.log)]:
+                (canaries, "_load", lambda: {"canaries": []}), (sensors, "_audit_log_path", lambda: self.log),
+                (selinux, "mode", lambda: self.selinux_mode[0]), (mac, "apparmor_profiles", lambda path=None: self.aa[0]),
+                (mac, "selinux_config", lambda path=None: (None, "targeted")),
+                (mac, "permissive_domains", lambda ptype="targeted": set())]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -135,7 +139,7 @@ class HealthyHostTests(Host):
         self.assertEqual(list(data), ["checks", "summary"])
         self.assertEqual([c["id"] for c in data["checks"]], IDS)
         self.assertTrue(all(sorted(c) == ["detail", "fix", "id", "status"] for c in data["checks"]))
-        self.assertEqual(data["summary"], {"ok": 13, "warn": 0, "fail": 0, "exit": 0})
+        self.assertEqual(data["summary"], {"ok": 14, "warn": 0, "fail": 0, "exit": 0})
         buf2 = io.StringIO()
         with redirect_stdout(buf2):
             self.doc.run(as_json=True)
@@ -143,7 +147,7 @@ class HealthyHostTests(Host):
 
     def test_the_text_output_has_one_line_per_check_and_the_fix_only_when_it_is_not_ok(self):
         text = self.doc.render(self.doc.run_checks())
-        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("  ✓ ")), 13)
+        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("  ✓ ")), 14)
         self.assertNotIn("fix:", text)
         self.service.self_check = lambda: [{"kind": "self_tamper", "detail": "files differ: /usr/lib/arx/arx.pyz"}]
         broken = self.doc.render(self.doc.run_checks())
@@ -663,6 +667,41 @@ class TelemetryTests(Host):
         self.assertIn("works without the collector", c["fix"])
 
 
+class MacTests(Host):
+    """W9: SELinux y AppArmor siguen defendiendo, y la política no le niega nada a Arx."""
+
+    def test_without_selinux_or_apparmor_it_is_fine(self):
+        c = self.check("mac")
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("neither SELinux nor AppArmor", c["detail"])
+
+    def test_permissive_is_a_warning_with_the_command(self):
+        self.selinux_mode[0] = "permissive"
+        c = self.check("mac")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("setenforce 1", c["fix"])
+
+    def test_enforcing_counts_the_denials_of_arx_itself(self):
+        self.selinux_mode[0] = "enforcing"
+        ctx = "system_u:system_r:unconfined_service_t:s0"
+        other = "system_u:system_r:httpd_t:s0"
+        with open(self.log, "a") as f:
+            f.write("\ntype=AVC msg=audit(1.0:1): avc:  denied  { read } for pid=1 comm=\"python3.11\" "
+                    f"scontext={ctx} tcontext=system_u:object_r:shadow_t:s0 tclass=file permissive=0\n"
+                    "type=AVC msg=audit(1.0:2): avc:  denied  { execute } for pid=2 comm=\"sh\" "
+                    f"scontext={other} tcontext=system_u:object_r:tmp_t:s0 tclass=file permissive=0\n")
+        with mock.patch.object(self.doc, "_service_context", lambda: ctx):
+            c = self.check("mac")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("1 SELinux denial(s) for Arx itself", c["detail"])
+        with mock.patch.object(self.doc, "_service_context", lambda: other.replace("httpd_t", "init_t")):
+            self.assertIn("no SELinux denial for Arx", self.check("mac")["detail"])
+
+    def test_apparmor_profiles_are_counted(self):
+        self.aa[0] = {"/usr/sbin/cupsd": "enforce", "snap.x.y": "complain", "unix-chkpwd": "enforce"}
+        self.assertIn("AppArmor: 2 profile(s) enforcing, 1 not", self.check("mac")["detail"])
+
+
 class HostTests(Host):
     def test_a_nearly_full_disk_is_a_failure(self):
         self.free[0] = 10 * 1024 * 1024
@@ -707,7 +746,7 @@ class RobustnessTests(Host):
         self.assertIn("RuntimeError", result["auditd"]["detail"])
         self.assertNotIn("boom", result["auditd"]["detail"])
         self.assertEqual(result["host"]["status"], "ok")
-        self.assertEqual(len(result), 13)
+        self.assertEqual(len(result), 14)
 
     def test_every_broken_thing_at_once_still_gives_twelve_lines_and_exit_two(self):
         self.answers.clear()
@@ -872,7 +911,7 @@ class DeadlineTests(Host):
             started = time.monotonic()
             result = self.doc.run_checks()
         self.assertLess(time.monotonic() - started, 2.0)
-        self.assertEqual(len(result), 13)
+        self.assertEqual(len(result), 14)
         self.assertEqual(self.doc.exit_code(result) >= 1, True)
         self.assertIs(self.doc._run, real_run)
 

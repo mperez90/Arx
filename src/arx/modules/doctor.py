@@ -652,10 +652,65 @@ def check_host(c: dict) -> dict:
     return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
 
 
+# ── 14. mac ──────────────────────────────────────────────────────────────────
+AVC_TAIL_BYTES = 8 << 20
+
+
+def _service_context() -> str | None:
+    """La etiqueta SELinux con la que corre arx.service (la de su proceso principal)."""
+    state = _show("arx", "MainPID")
+    pid = (state or {}).get("MainPID", "0")
+    if not pid.isdigit() or pid == "0":
+        return None
+    try:
+        with open(f"/proc/{pid}/attr/current", "rb") as f:
+            ctx = f.read(256).rstrip(b"\0\n").decode("ascii", "replace")
+    except OSError:
+        return None
+    from arx.modules import selinux
+    return ctx if selinux.valid(ctx) else None
+
+
+def _avc_denials(ctx: str) -> int | None:
+    """Cuántas denegaciones de SELinux sufrió ese contexto en lo último del log de auditd (None si no se lee)."""
+    from arx.modules import sensors
+    try:
+        with open(sensors._audit_log_path(), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - AVC_TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return None
+    needle = f"scontext={ctx} ".encode()
+    return sum(1 for line in data.splitlines() if line.startswith(b"type=AVC ") and b" denied " in line
+               and needle in line + b" ")
+
+
+def check_mac(c: dict) -> dict:
+    """W9: SELinux y AppArmor siguen defendiendo, y la política no le niega nada a Arx (sin AVC suyos)."""
+    from arx.modules import mac, selinux
+    detail = mac.summary()
+    if selinux.mode() == "permissive":
+        return _check("mac", WARN, detail + tr(" · the policy only logs"),
+                      tr("if nobody set it on purpose:  sudo setenforce 1  (and SELINUX=enforcing in /etc/selinux/config)"))
+    if selinux.mode() == "enforcing":
+        ctx = _service_context()
+        if ctx:
+            n = _avc_denials(ctx)
+            if n is None:
+                return _check("mac", OK, detail + tr(" · Arx runs as {ctx}", ctx=ctx.split(":")[2]))
+            if n:
+                return _check("mac", WARN, detail + tr(" · {n} SELinux denial(s) for Arx itself", n=n),
+                              tr("see what it was denied:  sudo ausearch -m AVC -ts today | grep {t}",
+                                 t=ctx.split(":")[2]))
+            return _check("mac", OK, detail + tr(" · no SELinux denial for Arx ({t})", t=ctx.split(":")[2]))
+    return _check("mac", OK, detail)
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
-          ("witness", check_witness), ("telemetry", check_telemetry), ("host", check_host))
+          ("witness", check_witness), ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────
