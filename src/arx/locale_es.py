@@ -3715,4 +3715,8 @@ ES = {
         'le cambiaron los permisos o las fechas (devolver la fecha de acceso oculta una lectura). Un respaldo que conserva las fechas también lo hace.',
     'could not tell which architecture is installed':
         'no se pudo saber qué arquitectura está instalada',
+    'could not be written: not restored':
+        'no se pudo escribir: no se restauró',
+    'restored, but its SELinux label could not be set: run  restorecon -v {path}':
+        'restaurado, pero no se le pudo poner su etiqueta SELinux: ejecuta  restorecon -v {path}',
 }

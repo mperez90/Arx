@@ -1115,8 +1115,12 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
     """Copia los ficheros cubiertos por integridad al vault (0600, solo root).
 
     Sin copia buena conocida no hay restauración posible: se hace al sellar la base.
+    Con el contenido van su modo, su dueño y su etiqueta SELinux (W9): lo que vuelve del vault vuelve como era (un
+    /etc/shadow de root:shadow con shadow_t; el ~/.bashrc de su usuario). Lo que cambió solo de metadatos se
+    actualiza sin reescribir la copia: respaldar es un momento de confianza (sellar, aceptar).
     Devuelve cuántos ficheros quedaron respaldados (nuevos o cambiados).
     """
+    from arx.modules import selinux
     manifest = config.read_json(_vault_manifest_path(), {})
     n = 0
     for key, files in paths.items():
@@ -1127,18 +1131,66 @@ def backup_critical(paths: dict[str, list[str]]) -> int:
             except OSError:
                 continue
             h = hashlib.sha256(data).hexdigest()
+            meta = {"mode": st.st_mode & 0o777, "uid": st.st_uid, "gid": st.st_gid}
+            label = selinux.label_of(path, follow=True)
+            if label:
+                meta["selinux"] = label
             entry = manifest.get(path)
             if entry and entry.get("sha256") == h:
+                if any(entry.get(k) != v for k, v in meta.items()) or ("selinux" in entry) != ("selinux" in meta):
+                    entry.pop("selinux", None)
+                    entry.update(meta)
                 continue
             q = _vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
             fd = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
-            manifest[path] = {"key": key, "sha256": h, "mode": st.st_mode & 0o777,
-                              "backed_at": _iso(_now())}
+            manifest[path] = {"key": key, "sha256": h, **meta, "backed_at": _iso(_now())}
             n += 1
     config.write_json(_vault_manifest_path(), manifest)
     return n
+
+
+def _sealed_files() -> set[str] | None:
+    """Los ficheros de la base sellada (por fichero, B77), o None si no se puede saber."""
+    from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
+    try:
+        files = (baseline.load() or {}).get("integrity_files")
+    except Exception:  # noqa: BLE001 - sin base legible no se decide nada con ella
+        return None
+    return set(files) if isinstance(files, dict) else None
+
+
+def _restore_owner(path: str, meta: dict) -> tuple[int, int] | None:
+    """El dueño con el que vuelve: el respaldado; en un respaldo de antes de 0.1.0, el del fichero que hay (si sigue
+    siendo un fichero normal) o, si ya no está, el del directorio cuando es de un usuario (su ~/.bashrc). Sin nada
+    de eso, root (None)."""
+    if isinstance(meta.get("uid"), int) and isinstance(meta.get("gid"), int):
+        return meta["uid"], meta["gid"]
+    try:
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode):
+            return st.st_uid, st.st_gid
+    except OSError:
+        pass
+    try:
+        parent = os.lstat(os.path.dirname(path) or "/")
+        if stat.S_ISDIR(parent.st_mode) and parent.st_uid != 0:
+            return parent.st_uid, parent.st_gid
+    except OSError:
+        pass
+    return None
+
+
+def _restore_label(path: str, meta: dict, mode: int) -> str | None:
+    """La etiqueta SELinux con la que vuelve: la respaldada; si el respaldo no la guardó, la que da la política a esa
+    ruta. Sin SELinux, ninguna."""
+    from arx.modules import selinux
+    if not selinux.enabled():
+        return None
+    if selinux.valid(meta.get("selinux")):
+        return meta["selinux"]
+    return selinux.default_label(path, stat.S_IFREG | (mode & 0o777))
 
 
 def quarantine_file(path: str, source: str | None = None, remove: bool = True,
@@ -1156,10 +1208,12 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
     digest = hashlib.sha256()
     q = _vault_dir() / (f"q-{_now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}-"
                         f"{os.path.basename(path)[:100]}")
+    from arx.modules import selinux
     with os.fdopen(fd, "rb") as src:
         st = os.fstat(src.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_QUARANTINE_BYTES:
             return None
+        label = selinux.label_of(src.fileno())  # la del fichero que se leyó, para devolverlo como era
         out = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(out, "wb") as dst:
             while chunk := src.read(1024 * 1024):
@@ -1167,7 +1221,8 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
                 dst.write(chunk)
     manifest = config.read_json(_vault_manifest_path(), {})
     manifest[str(q)] = {"quarantined_from": path, "sha256": digest.hexdigest(),
-                        "mode": st.st_mode & 0o777, "at": _iso(_now()),
+                        "mode": st.st_mode & 0o777, "uid": st.st_uid, "gid": st.st_gid,
+                        **({"selinux": label} if label else {}), "at": _iso(_now()),
                         # solo una copia (memfd, contenedor, minero): nada salió de su sitio y nada vuelve a él. La
                         # ruta puede ser la de dentro de un contenedor: «restaurarla» crearía el binario en el host
                         **({} if (remove if restorable is None else restorable) else {"copy": True}),
@@ -1205,10 +1260,13 @@ def restore_quarantined(qid: str) -> str | None:
             return tr("{dest} already exists: not overwritten. Move it first if you want this one "
                       "back", dest=printable(dest))
         from arx.modules import safepath
+        mode = int(meta.get("mode", 0o600))
         try:
             with open(q, "rb") as src:
-                # sin seguir enlaces y con el modo sobre el propio descriptor: el directorio puede ser de www-data
-                ok = safepath.write_file(dest, src, int(meta.get("mode", 0o600)), exclusive=True)
+                # sin seguir enlaces y con el modo sobre el propio descriptor: el directorio puede ser de www-data. Vuelve
+                # con su dueño y su etiqueta de entonces (W9)
+                ok = safepath.write_file(dest, src, mode, exclusive=True, owner=_restore_owner(dest, meta),
+                                         label=_restore_label(dest, meta, mode))
             if not ok:
                 return tr("could not restore {dest} ({strerror})", dest=printable(dest),
                           strerror=tr("the path goes through a link someone else controls"))
@@ -1359,19 +1417,41 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
         if now == good:
             continue  # intacto: no tocar
         if now is not None:
-            q = quarantine_file(path)  # la versión hostil no se pierde: es evidencia
+            # la versión hostil no se pierde: es evidencia. Se copia y la buena la sustituye de golpe (W9): antes se
+            # quitaba primero y había un instante sin /etc/shadow
+            q = quarantine_file(path, remove=False, restorable=True)
             if q:
                 quarantined.append(q)
         # revisión de seguridad de la fase 1: los grupos nuevos vigilan rutas de usuarios (~/.bashrc, sus unidades de
-        # systemd). Escribir siguiendo enlaces dejaba al usuario redirigir la escritura de root a /etc/passwd.
+        # systemd). Escribir siguiendo enlaces dejaba al usuario redirigir la escritura de root a /etc/passwd: se
+        # sustituye el nombre (también un enlace que alguien puso), nunca se escribe a través de él.
         from arx.modules import safepath
-        if not safepath.write_file(path, good, int(meta.get("mode", 0o600))):
+        mode = int(meta.get("mode", 0o600))
+        done = safepath.replace_file(path, good, mode, owner=_restore_owner(path, meta),
+                                     label=_restore_label(path, meta, mode))
+        if done == "unsafe":
             record({"kind": "restore_refused", "detail": path,
                     "result": tr("the path goes through a link someone else controls: not restored")})
             continue
+        if done == "error":
+            record({"kind": "restore_refused", "detail": path, "result": tr("could not be written: not restored")})
+            continue
+        if done == "label":
+            record({"kind": "restore_label", "sev": "high", "detail": path,
+                    "result": tr("restored, but its SELinux label could not be set: run  restorecon -v {path}",
+                                 path=printable(path))})
         restored.append(path)
+    sealed = _sealed_files()
     for path in sorted(set(current_files) - set(known)):
-        q = quarantine_file(path)  # intruso: sin copia buena porque no existía al sellar
+        # Intruso: lo que no estaba al sellar. Lo dice la base sellada (fichero a fichero); lo que estaba y no se pudo
+        # respaldar no es intruso. Sin base por fichero, solo si el vault conoce esta clave: sin ninguna copia suya,
+        # «sin copia» no distingue lo plantado de lo legítimo (se ponían en cuarentena TODOS los sudoers del host)
+        if sealed is not None:
+            if path in sealed:
+                continue
+        elif not known and only is None:
+            continue
+        q = quarantine_file(path)
         if q:
             quarantined.append(q)
     if not restored and not quarantined:

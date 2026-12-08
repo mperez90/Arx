@@ -1408,10 +1408,18 @@ class Tier2ExecutorTests(unittest.TestCase):
         self.assertEqual(len(quars), 1)  # la versión hostil se preserva como evidencia
 
     def test_restore_without_backup_is_honest(self):
+        """Sin copia de esa clave no se restaura ni se quita nada (W9: como root, con los sudoers del host, los ponía
+        TODOS en cuarentena). Los ficheros son de la prueba: nunca los del host."""
+        from arx.modules import baseline
+        sudoers = os.path.join(self.tmp, "sudoers")
+        with open(sudoers, "w") as f:
+            f.write("root ALL=(ALL) ALL\n")
         finding = {"kind": "integrity", "sev": "crit", "detail": "x",
                    "target": {"file": "sudoers"}}
-        item = self.r.authorize_pending(self.r._add_pending(finding, {"action": "a"}))
+        with mock.patch.object(baseline, "integrity_paths", lambda: {"sudoers": [sudoers]}):
+            item = self.r.authorize_pending(self.r._add_pending(finding, {"action": "a"}))
         self.assertIn("sin respaldo", item["executed"])
+        self.assertTrue(os.path.exists(sudoers))
 
     def test_unknown_kind_registers_plan(self):
         # un tipo sin ejecutor Tier 2 propio queda registrado como plan, sin fingir acción
@@ -11190,7 +11198,7 @@ class IntegrityFileTests(unittest.TestCase):
         self._seal()
         self._file("cron", "cron.d/a", "* * * * * root /tmp/evil\n")
         self._file("cron", "cron.d/b", "0 2 * * * root /bin/b2\n")
-        with mock.patch.object(self.r, "quarantine_file", lambda p, source=None: "q"):
+        with mock.patch.object(self.r, "quarantine_file", lambda p, source=None, **kw: "q"):
             self.r._restore_from_vault("cron", only=a)
         self.assertEqual(open(a).read(), "0 1 * * * root /bin/a\n")
         self.assertEqual(open(b).read(), "0 2 * * * root /bin/b2\n")  # lo demás no se toca
@@ -11316,15 +11324,43 @@ class IntegrityFileTests(unittest.TestCase):
     def test_a_restore_never_quarantines_arx_itself(self):
         """Autorizar el pendiente de grupo de rc2 («cambió systemd_units») habría puesto en cuarentena las unidades de
         Arx: instaladas después de sellar, no estaban en la bóveda y parecían intrusas."""
+        web = self._file("systemd", "systemd/web.service", "[Service]\nExecStart=/usr/bin/web\n")
+        self.b.save({**self._seal(), "sets": {}})  # la base sellada dice qué había
         unit = self._file("systemd", "systemd/arx.service", "[Service]\nExecStart=/usr/bin/arx guard\n")
         intruder = self._file("systemd", "systemd/evil.service", "[Service]\nExecStart=/tmp/x\n")
         self.r.config.write_json(self.r.config.state_dir() / "self.json", {unit: "x"})
         quarantined = []
         with mock.patch.object(self.r, "quarantine_file", lambda p, source=None: quarantined.append(p) or "q"):
-            self.r._restore_from_vault("systemd_units", current_files=[unit, intruder])
+            self.r._restore_from_vault("systemd_units", current_files=[web, unit, intruder])
             self.assertEqual(quarantined, [intruder])
             self.assertIn("Arx", self.r._restore_from_vault("systemd", only=unit))
         self.assertEqual(quarantined, [intruder])
+
+    def test_without_a_sealed_list_or_a_copy_of_the_key_nothing_is_taken_for_an_intruder(self):
+        """W9 (Rocky): «restaurar sudoers» sin ninguna copia de esa clave ponía en cuarentena TODOS los sudoers del
+        host: sin copia, nada distingue lo plantado de lo legítimo. Lo que no se sabe, no se toca."""
+        sudoers = self._file("sudoers", "sudoers", "root ALL=(ALL) ALL\n")
+        quarantined = []
+        with mock.patch.object(self.r, "quarantine_file", lambda p, source=None, **k: quarantined.append(p) or "q"):
+            out = self.r._restore_from_vault("sudoers", current_files=[sudoers])
+        self.assertEqual(quarantined, [])
+        self.assertIn("sudoers", out)
+        self.assertTrue(os.path.exists(sudoers))
+
+    def test_a_sealed_file_without_a_copy_is_not_an_intruder(self):
+        """Lo que estaba al sellar y no se pudo respaldar (ilegible entonces) no es intruso: no hay con qué restaurarlo,
+        y quitarlo no es restaurar."""
+        a = self._file("cron", "cron.d/a", "0 1 * * * root /bin/a\n")
+        b = self._file("cron", "cron.d/b", "0 2 * * * root /bin/b\n")
+        self.b.save({**self._seal(), "sets": {}})
+        m = self.r.config.read_json(self.r._vault_manifest_path(), {})
+        m.pop(b)  # b no llegó al vault
+        self.r.config.write_json(self.r._vault_manifest_path(), m)
+        evil = self._file("cron", "cron.d/evil", "* * * * * root /tmp/x\n")
+        quarantined = []
+        with mock.patch.object(self.r, "quarantine_file", lambda p, source=None, **k: quarantined.append(p) or "q"):
+            self.r._restore_from_vault("cron", current_files=[a, b, evil])
+        self.assertEqual(quarantined, [evil])
 
     def test_migrating_drops_stale_group_pendings_and_ignores_arx_own_files(self):
         self._file("passwd", "passwd", "root:x:0:0::/root:/bin/bash\n")
