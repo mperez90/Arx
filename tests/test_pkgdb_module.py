@@ -222,8 +222,10 @@ class OwnersTests(_PkgdbCase):
     def test_diversion_lines_name_no_owner_and_the_exact_path_is_required(self):
         self.fake.diverted.add("/usr/sbin/nginx")
         self.assertEqual(self.db.owner("/usr/sbin/nginx"), "nginx")
-        self.fake.files["/usr/bin/socat1"] = "socat"
-        self.assertIsNone(self.db.owner("/usr/bin/socat"))  # otro fichero que empieza igual
+        # nombres que no existen en ningún host: las variantes de una ruta siguen sus enlaces reales (en Debian 13
+        # /usr/bin/socat → socat1 y la prueba dependía de si el host tenía socat)
+        self.fake.files["/usr/bin/arx-test-tool1"] = "arx-test-tool"
+        self.assertIsNone(self.db.owner("/usr/bin/arx-test-tool"))  # otro fichero que empieza igual
 
     def test_the_usr_merge_aliases_are_the_same_file(self):
         self.assertEqual(self.db.owner("/usr/bin/cat"), "coreutils")  # dpkg lo conoce como /bin/cat

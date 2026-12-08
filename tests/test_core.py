@@ -8452,12 +8452,12 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_package_owner_ignores_diversions_and_needs_the_exact_path(self):
         out = {"/usr/sbin/nginx": "diversion by x from: /usr/sbin/nginx\nnginx-core: /usr/sbin/nginx\n",
-               "/usr/bin/socat": "socat: /usr/bin/socat1\n"}
+               "/usr/bin/arx-test-tool": "arx-test-tool: /usr/bin/arx-test-tool1\n"}  # no existe en ningún host
         # dpkg-query -S recibe todas las rutas de una vez: contesta por cada una que conozca
         self._patch(self.p, "_q", lambda argv, timeout=10, **kw: "".join(
             out[a] for a in argv[2:] if a in out) if argv[:2] == ["dpkg-query", "-S"] else None)
         self.assertEqual(self.p.package_of("/usr/sbin/nginx"), "nginx-core")
-        self.assertIsNone(self.p.package_of("/usr/bin/socat"))  # otro fichero que empieza igual
+        self.assertIsNone(self.p.package_of("/usr/bin/arx-test-tool"))  # otro fichero que empieza igual
 
     def test_usr_merge_paths_are_the_same_file(self):
         self.assertIn("/bin/ls", self.p._variants("/usr/bin/ls"))
