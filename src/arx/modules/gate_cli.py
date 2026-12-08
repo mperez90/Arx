@@ -47,6 +47,9 @@ def register(sub) -> None:
     pi.add_argument("--remove", action="store_true")
     pd = s.add_parser("deny-hash", help=tr("always deny this file in the marked places"))
     pd.add_argument("sha256")
+    pb = s.add_parser("backend", help=tr("who denies: fanotify (default) or bpf-lsm, in the kernel (experimental; asks "
+                                         "for your word)"))
+    pb.add_argument("name", choices=("fanotify", "bpf-lsm"))
     pl = s.add_parser("log", help=tr("what it decided last"))
     pl.add_argument("--n", type=int, default=30)
     s.add_parser("run", help=tr("the service (systemd runs it)"))
@@ -228,6 +231,28 @@ def run(args: argparse.Namespace) -> int:
         _set(deny_sha256=sorted(set(s["deny_sha256"]) | {h}))
         print(tr("✓ That file is denied in every marked place (applies within 15 s)."))
         return 0
+    if cmd == "backend":
+        if args.name == s["backend"]:
+            print(tr("Nothing to change (the backend is {b}).", b=s["backend"]))
+            return 0
+        if args.name == "bpf-lsm":
+            from arx.modules import bpflsm
+            ok, why = bpflsm.available()
+            if not ok:
+                print(tr("bpf-lsm is not possible on this host: {why}", why=why))
+                return 1
+            if any(not a.get("unit") for a in s["allow"]):
+                print(tr("There are allows without a service (by path or hash): the kernel cannot match them. Scope "
+                         "them with --unit first."))
+                return 1
+        if not _word(cfg):
+            return 1
+        _set(backend=args.name)
+        _restart_gate()
+        print(tr("✓ Backend {b}. In prevent mode, a service that runs a file from a tmpfs is denied {how}.", b=args.name,
+                 how=tr("by the kernel itself (bpf-lsm, experimental): arx gate status says if it loaded")
+                 if args.name == "bpf-lsm" else tr("by the gate process (fanotify)")))
+        return 0
     if cmd == "log":
         evs = _events(max(1, args.n))
         if not evs:
@@ -248,6 +273,11 @@ def run(args: argparse.Namespace) -> int:
     if st.get("zones"):
         print(tr("  zones          {z}", z=", ".join(printable(z) for z in st["zones"])))
         print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))
+    b = st.get("backend") or {}
+    if b.get("name") == "bpf-lsm" or s["backend"] == "bpf-lsm":
+        print(tr("  backend        bpf-lsm (experimental): {v}", v=tr("in the kernel, {n} service cgroups, {d} denied",
+                                                                       n=b.get("protected", 0), d=b.get("denied", 0))
+                 if b.get("kernel") else tr("not active: {why}", why=printable(b.get("why") or "—"))))
     c = st.get("counts") or {}
     print(tr("  decided        {d} · denied {x} · would deny {w}", d=c.get("decided", 0), x=c.get("denied", 0),
              w=c.get("would_deny", 0)))

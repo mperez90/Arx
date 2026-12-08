@@ -4479,4 +4479,44 @@ ES = {
         'esta consola ya vigila {n} servidores: más necesitan una licencia Arx Business en el host de la consola',
     '▸ console created: see its login code with  arx console init  (or a new one: arx console code --reset)':
         '▸ consola creada: su código de acceso lo muestra  arx console init  (o uno nuevo: arx console code --reset)',
+    'this kernel has no BTF ({p})':
+        'este núcleo no tiene BTF ({p})',
+    'the bpf LSM is not active (now: {l}); add it at boot: lsm={l},bpf':
+        'el LSM bpf no está activo (ahora: {l}); añádelo al arranque: lsm={l},bpf',
+    'unsupported architecture: {a}':
+        'arquitectura no soportada: {a}',
+    'needs root':
+        'necesita root',
+    "this kernel's BTF lacks what the program needs":
+        'al BTF de este núcleo le falta lo que el programa necesita',
+    'only in prevent mode':
+        'solo en modo «prevent»',
+    'there are allows without a service (by path or hash): the kernel cannot match them; scope them with --unit, or stay on fanotify':
+        'hay permisos sin servicio (por ruta o hash): el núcleo no puede casarlos; acótalos con --unit o sigue con fanotify',
+    '▸ gate: exec from tmpfs by services decided in the kernel (bpf-lsm, experimental)':
+        '▸ gate: lo que los servicios ejecutan desde un tmpfs lo decide el núcleo (bpf-lsm, experimental)',
+    '⚠ gate: bpf-lsm could not load ({e}); fanotify decides':
+        '⚠ gate: bpf-lsm no se pudo cargar ({e}); decide fanotify',
+    ' · denied in the kernel (bpf-lsm)':
+        ' · denegado en el núcleo (bpf-lsm)',
+    'who denies: fanotify (default) or bpf-lsm, in the kernel (experimental; asks for your word)':
+        'quién deniega: fanotify (por defecto) o bpf-lsm, en el núcleo (experimental; pide tu palabra)',
+    '✓ Backend {b}. In prevent mode, a service that runs a file from a tmpfs is denied {how}.':
+        '✓ Backend {b}. En modo «prevent», un servicio que ejecuta un fichero de un tmpfs lo deniega {how}.',
+    '  backend        bpf-lsm (experimental): {v}':
+        '  backend        bpf-lsm (experimental): {v}',
+    'Nothing to change (the backend is {b}).':
+        'Nada que cambiar (el backend es {b}).',
+    'bpf-lsm is not possible on this host: {why}':
+        'bpf-lsm no es posible en este host: {why}',
+    'There are allows without a service (by path or hash): the kernel cannot match them. Scope them with --unit first.':
+        'Hay permisos sin servicio (por ruta o hash): el núcleo no puede casarlos. Acótalos antes con --unit.',
+    'by the kernel itself (bpf-lsm, experimental): arx gate status says if it loaded':
+        'el propio núcleo (bpf-lsm, experimental): arx gate status dice si se cargó',
+    'by the gate process (fanotify)':
+        'el proceso del gate (fanotify)',
+    'in the kernel, {n} service cgroups, {d} denied':
+        'en el núcleo, {n} cgroups de servicios, {d} denegados',
+    'not active: {why}':
+        'no activo: {why}',
 }

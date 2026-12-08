@@ -1,0 +1,267 @@
+"""v0.1.0 · fase 6 · W5: el backend eBPF-LSM del gate (experimental): BTF, ensamblador, el programa (en un intérprete
+propio del subconjunto, sin núcleo), el mapa de servicios protegidos y su encaje con fanotify.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import bpflsm, gate  # noqa: E402
+
+
+# ── un BTF de juguete ────────────────────────────────────────────────────────
+class BTFBuilder:
+    def __init__(self):
+        self.strs = b"\0"
+        self.types = b""
+        self.n = 0
+
+    def s(self, name: str) -> int:
+        if not name:
+            return 0
+        off = len(self.strs)
+        self.strs += name.encode() + b"\0"
+        return off
+
+    def add(self, name, kind, vlen, size_type, extra=b"", kflag=0) -> int:
+        self.types += struct.pack("<III", self.s(name), (kflag << 31) | (kind << 24) | vlen, size_type) + extra
+        self.n += 1
+        return self.n
+
+    def struct_(self, name, size, members, kind=4):
+        extra = b"".join(struct.pack("<III", self.s(m), t, off_bits) for m, t, off_bits in members)
+        return self.add(name, kind, len(members), size, extra)
+
+    def blob(self) -> bytes:
+        hdr = struct.pack("<HBBIIIII", 0xEB9F, 1, 0, 24, 0, len(self.types), len(self.types), len(self.strs))
+        return hdr + self.types + self.strs
+
+
+def toy_btf() -> bytes:
+    b = BTFBuilder()
+    u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))           # 1
+    ptr = b.add("", 2, 0, u64)                                             # 2: un puntero cualquiera
+    b.struct_("super_block", 128, [("s_dev", u64, 0), ("s_magic", u64, 96 * 8)])
+    b.struct_("inode", 256, [("i_mode", u64, 0), ("i_sb", ptr, 40 * 8), ("i_ino", u64, 64 * 8)])
+    anon = b.struct_("", 16, [("f_llist", u64, 0), ("f_inode", ptr, 8 * 8)], kind=5)   # union anónima
+    b.struct_("file", 200, [("f_lock", u64, 0), ("", anon, 32 * 8)])     # f_inode = 32 + 8 = 40
+    tdef = b.add("file_t", 8, 0, 0)                                        # typedef sin destino (ruido)
+    b.struct_("linux_binprm", 300, [("vma", ptr, 0), ("file", ptr, 64 * 8)])
+    proto = b.add("", 13, 0, 0)
+    b.add("bpf_lsm_bprm_check_security", 12, 0, proto)
+    assert tdef
+    return b.blob()
+
+
+class BTFParse(unittest.TestCase):
+    def test_offsets_from_a_toy_kernel(self):
+        off = bpflsm.offsets(bpflsm.BTF(toy_btf()))
+        self.assertEqual({k: v for k, v in off.items() if k != "hook"},
+                         {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96})
+        self.assertGreater(off["hook"], 0)
+
+    def test_not_btf(self):
+        with self.assertRaises(ValueError):
+            bpflsm.BTF(b"\0" * 64)
+
+    def test_missing_field_means_no_program(self):
+        b = BTFBuilder()
+        u64 = b.add("unsigned long", 1, 0, 8, struct.pack("<I", 64))
+        b.struct_("inode", 8, [("i_mode", u64, 0)])
+        self.assertIsNone(bpflsm.offsets(bpflsm.BTF(b.blob())))
+
+
+# ── un intérprete del subconjunto ────────────────────────────────────────────
+class VM:
+    """Memoria por direcciones (u64), mapas hash de Python y los tres helpers que usa el programa."""
+
+    def __init__(self, maps, cgroup):
+        self.mem: dict[int, int] = {}
+        self.maps = maps                # fd → {"vs": tamaño del valor, "d": {clave: dirección}}
+        self.cgroup = cgroup
+        self.heap = 0x900000
+
+    def alloc(self, size):
+        a, self.heap = self.heap, self.heap + max(16, size)
+        return a
+
+    def run(self, prog: bytes, ctx: int) -> int:
+        r = [0] * 11
+        r[1], r[10] = ctx, 0x7FFF0000
+        pc, insns = 0, [struct.unpack_from("<BBhi", prog, i) for i in range(0, len(prog), 8)]
+        for _ in range(10000):
+            code, regs, off, imm = insns[pc]
+            dst, src = regs & 0xF, regs >> 4
+            pc += 1
+            if code == 0xBF:
+                r[dst] = r[src]
+            elif code == 0xB7:
+                r[dst] = imm & 0xFFFFFFFFFFFFFFFF
+            elif code == 0x07:
+                r[dst] = (r[dst] + imm) & 0xFFFFFFFFFFFFFFFF
+            elif code == 0x79:
+                r[dst] = self.mem.get(r[src] + off, 0)
+            elif code == 0x7B:
+                self.mem[r[dst] + off] = r[src]
+            elif code == 0x7A:
+                self.mem[r[dst] + off] = imm
+            elif code == 0xDB:
+                self.mem[r[dst] + off] = self.mem.get(r[dst] + off, 0) + r[src]
+            elif code == 0x18:
+                r[dst] = ("map", imm)
+                pc += 1
+            elif code in (0x55, 0x15):
+                if (r[dst] != (imm & 0xFFFFFFFFFFFFFFFF)) == (code == 0x55):
+                    pc += off
+            elif code == 0x05:
+                pc += off
+            elif code == 0x85:
+                r[0] = self.helper(imm, r)
+            elif code == 0x95:
+                v = r[0]
+                return v - (1 << 64) if v >= 1 << 63 else v
+            else:
+                raise AssertionError(f"opcode {code:#x}")
+        raise AssertionError("no exit")
+
+    def helper(self, n, r):
+        if n == bpflsm.HELPER_CGROUP_ID:
+            return self.cgroup
+        m = self.maps[r[1][1]]
+        key = self.mem[r[2]]
+        if n == bpflsm.HELPER_MAP_LOOKUP:
+            return m["d"].get(key, 0)
+        if n == bpflsm.HELPER_MAP_UPDATE:
+            a = self.alloc(m["vs"])
+            for i in range(0, m["vs"], 8):
+                self.mem[a + i] = self.mem.get(r[3] + i, 0)
+            m["d"][key] = a
+            return 0
+        raise AssertionError(n)
+
+
+OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "hook": 1}
+
+
+class Program(unittest.TestCase):
+    def kernel(self, magic, cgroup, protected):
+        vm = VM({3: {"vs": 4, "d": {}}, 4: {"vs": 16, "d": {}}}, cgroup)
+        for cg in protected:
+            vm.maps[3]["d"][cg] = vm.alloc(4)
+        ctx, bprm, f, ino, sb = 0x1000, 0x2000, 0x3000, 0x4000, 0x5000
+        vm.mem.update({ctx: bprm, bprm + 64: f, f + 40: ino, ino + 64: 4242, ino + 40: sb, sb + 96: magic})
+        return vm, ctx
+
+    def test_a_protected_service_running_from_tmpfs_is_denied_and_counted(self):
+        prog = bpflsm.program(OFF, 3, 4)
+        vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 77, {77})
+        self.assertEqual(vm.run(prog, ctx), -bpflsm.EPERM)
+        a = vm.maps[4]["d"][77]
+        self.assertEqual((vm.mem[a], vm.mem[a + 8]), (1, 4242))
+        self.assertEqual(vm.run(prog, ctx), -bpflsm.EPERM)
+        self.assertEqual(vm.mem[a], 2)                                     # la segunda vez, suma
+
+    def test_everything_else_is_allowed(self):
+        prog = bpflsm.program(OFF, 3, 4)
+        vm, ctx = self.kernel(0xEF53, 77, {77})                            # ext4: /usr/bin
+        self.assertEqual(vm.run(prog, ctx), 0)
+        vm, ctx = self.kernel(bpflsm.TMPFS_MAGIC, 78, {77})                # otro cgroup (tu sesión)
+        self.assertEqual(vm.run(prog, ctx), 0)
+        self.assertEqual(vm.maps[4]["d"], {})
+
+    def test_encoding(self):
+        self.assertEqual(bpflsm.mov_imm(0, -1), bytes([0xB7, 0x00, 0, 0]) + struct.pack("<i", -1))
+        self.assertEqual(bpflsm.ld_map_fd(1, 9)[:2], bytes([0x18, 0x11]))
+        prog = bpflsm.assemble([("ja", "end"), bpflsm.mov_imm(0, 1), "end", bpflsm.exit_()])
+        self.assertEqual(struct.unpack_from("<BBhi", prog, 0)[2], 1)        # salta la instrucción siguiente
+        self.assertEqual(len(bpflsm.program(OFF, 3, 4)) % 8, 0)
+
+
+# ── el mapa de servicios y el encaje con fanotify ────────────────────────────
+class Wiring(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        self.d = Path(d)
+
+    def test_service_cgroups_skip_arx_and_units_with_their_own_allows(self):
+        for unit in ("nginx.service", "arx.service", "arx-gate.service", "app.service", "user@1000.service"):
+            (self.d / "system.slice" / unit / "sub").mkdir(parents=True)
+        (self.d / "system.slice" / "foo.slice").mkdir()
+        got = gate.service_cgroups(skip={"app.service"}, root=str(self.d))
+        self.assertEqual(set(got.values()), {"nginx.service", "user@1000.service"})
+        self.assertEqual(len(got), 4)                                     # la unidad y su subgrupo
+
+    def test_fanotify_lets_the_kernel_decide_for_protected_services(self):
+        pol = gate.Policy({"gate": {"mode": "prevent"}})
+        svc = {"kind": "service", "unit": "nginx.service", "cgroup": "system.slice/nginx.service"}
+        with mock.patch.object(gate, "who", lambda pid: dict(svc)):
+            deny, _why, _w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol)
+            self.assertTrue(deny)
+            deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs", "name": "/dev/shm"}, pol,
+                                        kernel_units={"nginx.service"})
+            self.assertFalse(deny)
+            self.assertTrue(w["kernel"])
+            deny, _why, _w = gate.decide("/var/tmp/x", 1, {"kind": "dir", "name": "/var/tmp"}, pol,
+                                         kernel_units={"nginx.service"})
+            self.assertTrue(deny)                                         # fuera de un tmpfs, sigue fanotify
+
+    def test_known_bad_hashes_stay_with_fanotify(self):
+        pol = gate.Policy({"gate": {"mode": "prevent", "deny_sha256": ["ab" * 32]}})
+        with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "unit": "nginx.service"}), \
+                mock.patch.object(pol, "sha256", lambda fd: "ab" * 32):
+            deny, _why, w = gate.decide("/dev/shm/x", 1, {"kind": "tmpfs"}, pol, fd=5, kernel_units={"nginx.service"})
+        self.assertTrue(deny)
+        self.assertEqual(w["rule"], "hash")
+
+    def test_the_backend_refuses_global_allows_and_reports_why(self):
+        g = gate.Gate.__new__(gate.Gate)
+        g.cfg = {"gate": {"mode": "prevent", "backend": "bpf-lsm", "allow": [{"path": "/dev/shm/build-*"}]}}
+        g.policy, g.mode, g.root, g.bpf, g.bpf_why = gate.Policy(g.cfg), "prevent", "", None, None
+        with mock.patch.object(bpflsm, "available", lambda: (True, "bpf")):
+            g.bpf_sync()
+        self.assertIsNone(g.bpf)
+        self.assertIn("--unit", g.bpf_why)
+        g.mode = "observe"
+        g.bpf_sync()
+        self.assertIn("prevent", g.bpf_why)
+
+    def test_available_explains_the_boot_parameter(self):
+        p = self.d / "lsm"
+        p.write_text("lockdown,capability,yama,apparmor")
+        with mock.patch.object(bpflsm, "LSM_LIST", str(p)), mock.patch.object(bpflsm, "BTF_PATH", str(p)):
+            ok, why = bpflsm.available()
+        self.assertFalse(ok)
+        self.assertIn("lsm=lockdown,capability,yama,apparmor,bpf", why)
+
+    def test_protect_keeps_the_kernel_map_in_step(self):
+        calls = []
+        e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
+        e.protect_fd, e.protected = 7, {}
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: calls.append(("+", struct.unpack("<Q", k)[0]))), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: calls.append(("-", struct.unpack("<Q", k)[0]))):
+            e.protect({1: "a.service", 2: "b.service"})
+            e.protect({2: "b.service", 3: "c.service"})
+        self.assertEqual(calls, [("+", 1), ("+", 2), ("-", 1), ("+", 3)])
+        self.assertEqual(e.protected, {2: "b.service", 3: "c.service"})
+
+    def test_path_of_an_inode(self):
+        f = self.d / "shm" / "deep" / "x"
+        f.parent.mkdir(parents=True)
+        f.write_text("x")
+        self.assertEqual(gate._path_of_inode(f.stat().st_ino, [str(self.d / "shm")]), str(f))
+        self.assertIsNone(gate._path_of_inode(1, [str(self.d / "shm")]))
+
+
+if __name__ == "__main__":
+    unittest.main()

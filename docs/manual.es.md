@@ -2,9 +2,10 @@
 
 Versión 0.0.9.2 · [English version](manual.md) · `man arx` una vez instalado
 
-Arx se usa desde la terminal. No tiene interfaz web, a propósito: un agente que defiende un servidor
+Arx se usa desde la terminal. El agente no tiene interfaz web, a propósito: un agente que defiende un servidor
 no debería añadirle otra página de inicio de sesión. Desde el móvil lo sigues y le respondes a través
-de un bot de Telegram que es solo tuyo (sección 9).
+de un bot de Telegram que es solo tuyo (sección 9). Para ver varios servidores en una pantalla hay una consola
+opcional que corre en otro host y solo escucha en 127.0.0.1 (sección 11.15).
 
 Este manual recorre todo en el orden en que te lo vas a encontrar: instalar, configurar, aprender lo
 normal, vigilar, responder a las alertas y gobernar Arx desde Telegram. Termina con la solución de
@@ -1536,6 +1537,7 @@ sudo arx gate prevent                        # denegar de verdad (palabra; guard
 sudo arx gate immutable <imagen>             # contenedores de esa imagen: solo corre lo que traía la imagen
 sudo arx gate deny-hash <sha256>             # denegar siempre ese fichero en los sitios marcados
 sudo arx gate observe | off                  # volver a observar, o apagarlo (palabra)
+sudo arx gate backend bpf-lsm | fanotify     # quién deniega en modo prevenir (palabra; bpf-lsm es experimental)
 ```
 
 Arx ve y contiene en milisegundos, pero para entonces el fichero ya corrió. El gate decide **antes**: un proceso
@@ -1562,6 +1564,15 @@ la nube), reteniendo la apertura lo justo para leer su identidad, y permitiéndo
 nunca retiene una apertura: antes, un guardián congelado dejaba esperando a `sudo`, los inicios de sesión y las
 conexiones SSH. `arx-gate` se instala y arranca con el servicio (`arx service install`, y al actualizar); el bloqueo
 previo de exec sigue apagado hasta `arx gate on`.
+
+**En el núcleo (experimental): `arx gate backend bpf-lsm`.** En modo prevenir, la regla principal (un servicio que
+ejecuta un fichero de un tmpfs) la decide el propio núcleo, en su gancho LSM, con un programa eBPF pequeño que Arx
+ensambla para ese núcleo (a partir de su BTF): nada espera al proceso del gate, y si `arx-gate` muere el núcleo deja
+pasar todo (abierto por construcción). Necesita el LSM `bpf` activo: Debian 13 y RHEL 9 (Rocky, Alma) lo traen; en
+Ubuntu hay que añadirlo al arranque (`lsm=…,bpf`; `arx gate backend bpf-lsm` imprime la lista exacta). Cubre solo los
+tmpfs (`/tmp` y `/var/tmp` en el disco, los contenedores y los hashes siguen con fanotify), y un servicio con permisos
+propios (`--unit`) se deja a fanotify; con permisos sin servicio, no arranca. `arx gate` dice si se cargó, cuántos
+cgroups de servicios protege y qué denegó; una denegación es el mismo hallazgo alto, marcado «denegado en el núcleo».
 
 Límites honestos: un intérprete que **lee** un script (`sh /tmp/x.sh`) no es un exec del script, y una librería
 cargada con `LD_PRELOAD` tampoco (de eso se ocupan los otros sensores). Un directorio nuevo en `/tmp` de la raíz se

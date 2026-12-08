@@ -2,9 +2,10 @@
 
 Version 0.0.9.2 · [Versión en español](manual.es.md) · `man arx` once installed
 
-Arx is used from the terminal. It has no web interface, on purpose: an agent that defends a server
+Arx is used from the terminal. The agent has no web interface, on purpose: an agent that defends a server
 should not add another login page to it. From your phone, you follow it and answer it through a
-Telegram bot of your own (section 9).
+Telegram bot of your own (section 9). To see several servers on one screen there is an optional console that runs on
+another host and only listens on 127.0.0.1 (section 11.15).
 
 This manual walks through everything in the order you will meet it: installing, configuring,
 learning what is normal, guarding, answering alerts, and controlling Arx from Telegram. It ends with
@@ -1523,6 +1524,7 @@ sudo arx gate prevent                        # deny for real (word; guard with -
 sudo arx gate immutable <image>              # containers of that image: only what the image brought may run
 sudo arx gate deny-hash <sha256>             # always deny that file in the marked places
 sudo arx gate observe | off                  # back to observing, or off (word)
+sudo arx gate backend bpf-lsm | fanotify     # who denies in prevent mode (word; bpf-lsm is experimental)
 ```
 
 Arx sees and contains in milliseconds, but by then the file already ran. The gate decides **before**: a separate
@@ -1548,6 +1550,15 @@ The same process also records **who opens the sensitive files** (`/etc/shadow`, 
 holding the open just long enough to read its identity, and always allowing it. Since 0.1.0 the guard itself never
 holds an open: before, a frozen guard left `sudo`, logins and SSH connections waiting. `arx-gate` is installed and
 started with the service (`arx service install`, and on upgrade); exec prevention stays off until `arx gate on`.
+
+**In the kernel (experimental): `arx gate backend bpf-lsm`.** In prevent mode, the main rule (a service running a
+file from a tmpfs) is decided by the kernel itself, in its LSM hook, with a small eBPF program Arx assembles for that
+kernel (from its BTF): nothing waits for the gate process, and if `arx-gate` dies the kernel lets everything through
+(fail-open by construction). It needs the `bpf` LSM active: Debian 13 and RHEL 9 (Rocky, Alma) have it; on Ubuntu add
+it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers tmpfs only (`/tmp` and
+`/var/tmp` on disk, containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
+to fanotify; with allows that have no service, it does not start. `arx gate` says whether it loaded, how many service
+cgroups it protects and what it denied; a denial is the same high finding, marked "denied in the kernel".
 
 Honest limits: an interpreter that **reads** a script (`sh /tmp/x.sh`) is not an exec of the script, and a library
 loaded with `LD_PRELOAD` is not either (the other sensors watch those). A new directory in `/tmp` on the root

@@ -127,11 +127,14 @@ declares a maintenance stop (word, at most 24 h);
 sets a URL called on every healthy beat. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
 .TP
-.BR "gate " [ status | on | prevent | observe | off | allow | immutable | deny-hash | log ]
+.BR "gate " [ status | on | prevent | observe | off | allow | immutable | deny-hash | backend | log ]
 Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable
 places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images marked immutable. In prevent mode
 (word; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
 marked; it fails open. It also records who opens the sensitive files.
+.B "backend bpf-lsm"
+(experimental) has the kernel itself deny, with an eBPF LSM program, a service running a file from a tmpfs; it needs
+the bpf LSM active (lsm=…,bpf on Ubuntu).
 .TP
 .BR "export " [ list | add | test | rm | wazuh-rules ]
 Send every event of the sealed incident log out, as a stable JSON event (arx.event/1): syslog (RFC 5424 or 3164,
