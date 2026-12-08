@@ -133,7 +133,7 @@ places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images mar
 (word; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
 marked; it fails open. It also records who opens the sensitive files.
 .TP
-.BR "export " [ list | add | test | rm ]
+.BR "export " [ list | add | test | rm | wazuh-rules ]
 Send every event of the sealed incident log out, as a stable JSON event (arx.event/1): syslog (RFC 5424 or 3164,
 UDP, TCP or TLS; JSON or CEF), a JSON Lines file, Slack, Discord, Teams, signed webhooks, email (SMTP with STARTTLS)
 and a Prometheus textfile. Each destination keeps its own cursor in the log, so nothing is lost while it is down.
