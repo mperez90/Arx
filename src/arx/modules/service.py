@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
@@ -66,6 +67,10 @@ OnFailure=arx-down.service
 [Service]
 Type=simple
 ExecStart={exec_start} guard{' --enforce' if enforce else ''}
+# A guard that stops sweeping (hung, or frozen with SIGSTOP) stops telling systemd; after 15 min systemd restarts it
+# (OnFailure records it). The external witness (arx witness) notices within 3 minutes.
+WatchdogSec=15min
+NotifyAccess=main
 # Whoever stops Arx gets reported outside the host (unless it is Arx's own uninstall, or a shutdown).
 ExecStopPost=-{exec_start} service stopped
 # Alerts have a 45 s total budget; the rest is margin to persist every channel result.
@@ -693,6 +698,16 @@ def _restart_job() -> bool:
     return False
 
 
+def _final_beat(why: str) -> None:
+    """W8: el último latido a los testigos, con el motivo (y lo que quede del registro). Nunca impide lo demás."""
+    try:
+        from arx.modules import witness
+        if witness.enabled():
+            witness.final(why)
+    except Exception:
+        pass
+
+
 def stopped(env=None, notify_send=None) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
@@ -703,8 +718,25 @@ def stopped(env=None, notify_send=None) -> int:
     except OSError:
         planned = False
     if planned:  # una marca vieja no se traga una parada de verdad
+        # la deja la desinstalación o una actualización del paquete (que además deja su marca y vuelve a arrancarlo)
+        _final_beat("upgrade" if os.path.exists(UPGRADE_MARK) else "uninstall")
         return 0
-    from arx.modules import response
+    from arx.modules import response, witness
+    pause = witness.pause_info()
+    if pause:
+        # La pausa que declaraste (`arx witness pause`, con tu palabra): el testigo ya te la anunció. El aviso de aquí
+        # baja de tono pero NO se calla: un fichero de pausa lo puede escribir cualquiera que ya sea root.
+        import socket
+        until = datetime.fromtimestamp(pause["until"], timezone.utc).isoformat(timespec="minutes")
+        response.record({"kind": "self_stopped", "sev": "med",
+                         "detail": tr("Arx stopped during the declared pause ({why}) until {until} UTC",
+                                      why=pause["reason"] or "—", until=until)})
+        _final_beat("pause")
+        _notify_and_record("self_stopped", tr("⏸ Arx stopped on {host} during the declared pause ({why}) until "
+                                              "{until} UTC. If you didn't declare it, someone with root may be "
+                                              "blinding it.", host=socket.gethostname(), why=pause["reason"] or "—",
+                                              until=until), notify_send)
+        return 0
     if _restart_job():
         # systemctl restart (needrestart tras actualizar Python o una librería, o un administrador): Arx vuelve en
         # segundos. u24, 2026-12-03: unattended-upgrades subió python3.12 y needrestart reinició Arx dos veces; cada
@@ -712,6 +744,7 @@ def stopped(env=None, notify_send=None) -> int:
         response.record({"kind": "self_restarted", "sev": "med",
                          "detail": tr("Arx was restarted by systemd (systemctl restart, e.g. needrestart after an "
                                       "update): it is coming back")})
+        _final_beat("restart")
         return 0
     try:
         state = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=5).stdout.strip()
@@ -719,8 +752,10 @@ def stopped(env=None, notify_send=None) -> int:
         state = ""
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
     response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
-    if state == "stopping":  # un apagado: sin red y sin prisa por avisar
+    if state == "stopping":  # un apagado: sin prisa por avisar, pero el testigo sabe que es un apagado
+        _final_beat("shutdown")
         return 0
+    _final_beat(why)  # antes del aviso: el testigo avisa por su lado aunque aquí falle la red hacia tus canales
     _notify_and_record("self_stopped",
                        tr("⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying "
                           "to blind it.", host=socket.gethostname(), why=why), notify_send)

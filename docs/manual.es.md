@@ -1317,7 +1317,8 @@ El informe reúne la cronología de incidentes, la contención activa, las accio
 evidencia en cuarentena y el contexto del host, y se guarda en `/var/lib/arx/forensics/`. Se sella con
 una cadena de hashes y un HMAC con una clave local del host, así que se detectan las ediciones
 posteriores. `--indicators` no contiene nada de tu host y se puede compartir. El sello no cubre
-ediciones hechas al registro antes del informe, y root en el mismo host puede volver a firmar uno.
+ediciones hechas al registro antes del informe, y root en el mismo host puede volver a firmar uno. Desde 0.1.0 el
+registro mismo va sellado (sección 11.10) y el informe ancla su cabeza.
 
 ### 11.4 `arx vaccines`
 
@@ -1390,6 +1391,73 @@ aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-main
 opciones de red): una que no contesta a tiempo sale como aviso, nunca como bien.
 
 ---
+
+### 11.9 `arx witness`: que alguien de fuera lo note
+
+Un atacante que consigue root primero ciega al guardián: lo para, lo congela, le corta la red o edita lo que
+anotó. Desde dentro del servidor nada de eso se puede impedir del todo. Lo que sí se puede es que **otro host** lo
+note en minutos y que lo que Arx vio antes ya esté fuera. Eso es el testigo.
+
+En el host testigo (cualquier Linux que tengas; para funcionar no necesita root):
+
+```bash
+sudo arx witness install                     # servicio arx-witness en el puerto 8445, usuario propio, sin root
+sudo arx witness pair                        # un código de un solo uso (15 min) y la orden exacta para el servidor
+sudo arx witness agents                      # los servidores que vigila y su último latido
+sudo arx witness verify <servidor>           # comprobar su copia del registro de ese servidor, desde el ancla
+```
+
+En cada servidor a proteger:
+
+```bash
+sudo arx witness add https://testigo:8445 --pin <sha256> --code <código>   # emparejar (lo imprime `pair`)
+sudo arx witness status                      # testigos, último latido aceptado, cuánto registro se envió
+sudo arx witness test                        # un latido ahora
+sudo arx witness pause 30m --reason "actualizar el kernel"   # vas a parar Arx (palabra; como mucho 24 h)
+sudo arx witness pause --end
+sudo arx witness deadman https://hc-ping.com/<uuid>          # opcional: una URL dead-man en cada latido sano
+sudo arx witness remove <url|nombre>         # palabra: es aflojar (el testigo lo sabe)
+```
+
+Cada minuto el servicio envía a cada testigo un **latido firmado** (Ed25519; la llave no sale del servidor): un
+número que solo crece (nada se puede reenviar), el id de arranque, cuándo barrió el guardián por última vez, sus
+sensores y su modo, y la cabeza del registro de incidentes sellado. **Las líneas nuevas del registro viajan con
+él**, y lo alto o crítico sale en segundos, no al minuto siguiente. Cuando Arx se para, su último latido dice por
+qué: un reinicio, un apagado, la pausa que declaraste, su desinstalación o una parada que nadie anunció.
+
+El testigo avisa por sus propios canales de Arx (Telegram o webhook de ese host; siempre en su journal) cuando un
+servidor **se calla** 3 minutos (parado, congelado, sin red, caído), cuando **Arx se para** sin ser un reinicio, un
+apagado ni tu pausa, cuando el **guardián deja de barrer** aunque el proceso responda, cuando la **cadena del
+registro se rompe, vuelve atrás o empieza de nuevo**, cuando se pierde un sensor o Arx pasa a solo observar, cuando
+el host se reinicia sin aviso, cuando alguien **declara una pausa** (si no fuiste tú, alguien con root se prepara
+para parar Arx) y cuando llega un latido con otra firma o repetido. Un servidor que vuelve también se avisa.
+
+La conexión es HTTPS con el certificado del testigo **fijado** por su sha256 al emparejar: sin autoridad de
+certificación, nada en medio pasa. El testigo nunca actúa sobre tus servidores; solo escucha y te avisa. Sin
+testigo, una parada solo la cuenta el aviso del propio Arx (`ExecStopPost`), que un atacante que corta antes la red
+puede silenciar. La URL dead-man (healthchecks.io, Uptime Kuma push…) es la alternativa más ligera: el servicio la
+llama en cada latido sano y ese servicio te avisa cuando las llamadas dejan de llegar.
+
+Límite honesto: quien ya es root en un servidor puede leer su llave de latido y, con esfuerzo, imitar sus latidos
+después. Lo que no puede es borrar del testigo lo que ya llegó, ni tomar el control sin una señal: un latido que
+falta, un guardián parado, una cadena que no sigue.
+
+### 11.10 `arx log`: el registro de incidentes sellado
+
+```bash
+sudo arx log verify                          # la cadena y los sellos de incidents.jsonl
+sudo arx log anchor                          # la llave de ahora: apúntala FUERA del servidor
+sudo arx log verify --anchor <id:época:llave>  # con ella se comprueba cada sello desde entonces
+```
+
+Cada línea de `/var/lib/arx/incidents.jsonl` va **encadenada** (lleva el hash de la anterior) y **sellada** con un
+HMAC cuya llave avanza cada hora; la anterior se sobrescribe. Quien llegue a ser root en algún momento solo tiene la
+llave de esa hora: no puede reescribir nada sellado antes sin que se note, siempre que una llave anterior esté
+guardada en otro sitio (el testigo recibe una al emparejar; `arx log anchor` te imprime la de ahora). Arx comprueba
+además, cada minuto y en cada escritura, que el fichero sigue como lo dejó: un recorte, un fichero sustituido, un
+final editado o líneas añadidas por otro quedan como incidente crítico `log_tamper`, que llega al testigo en
+segundos. Las líneas de versiones anteriores a 0.1.0 quedan ancladas por su hash en la primera línea sellada. No
+rotes ni edites `incidents.jsonl` con otras herramientas: Arx lo contaría como manipulación.
 
 ## 12. El programa de mejora
 
@@ -1608,6 +1676,8 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |
 | `arx license` | `activate <CLAVE>`, `status`, `deactivate` | licencia |
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | consola de flota (Business) |
+| `arx witness` | `add <URL> --pin <sha256> --code <código>`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
+| `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las

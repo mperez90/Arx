@@ -1307,7 +1307,8 @@ The report gathers the timeline of incidents, active containment, pending action
 evidence and host context, and is saved in `/var/lib/arx/forensics/`. It is sealed with a hash chain
 and an HMAC with a key local to the host, so later edits are detected. `--indicators` contains
 nothing about your host and is safe to share. The seal does not cover edits made to the log before
-the report, and root on the same host can re-sign one.
+the report, and root on the same host can re-sign one. Since 0.1.0 the log itself is sealed (section 11.10) and
+the report anchors its head.
 
 ### 11.4 `arx vaccines`
 
@@ -1379,6 +1380,73 @@ isolation of Arx's helpers it creates a short-lived systemd scope in `arx-mainte
 network options): one that does not answer in time is reported as a warning, never as ok.
 
 ---
+
+### 11.9 `arx witness`: someone outside notices
+
+An attacker who gets root first blinds the guard: stops it, freezes it, cuts its network or edits what it wrote.
+From inside the server none of that can be fully prevented. What can be done is that **another host** notices
+within minutes, and that what Arx saw before is already out. That is the witness.
+
+On the witness host (any Linux machine you have; it does not need root to run):
+
+```bash
+sudo arx witness install                     # service arx-witness on port 8445, its own user, no root
+sudo arx witness pair                        # a one-time code (15 min) and the exact command for the server
+sudo arx witness agents                      # the servers it watches and their last beat
+sudo arx witness verify <server>             # check its copy of that server's log, from the anchor
+```
+
+On each server to protect:
+
+```bash
+sudo arx witness add https://witness:8445 --pin <sha256> --code <code>   # pair (printed by `pair`)
+sudo arx witness status                      # witnesses, last beat accepted, how much log was sent
+sudo arx witness test                        # a beat now
+sudo arx witness pause 30m --reason "kernel upgrade"   # you are going to stop Arx (word; at most 24 h)
+sudo arx witness pause --end
+sudo arx witness deadman https://hc-ping.com/<uuid>     # optional: a dead-man URL called on each healthy beat
+sudo arx witness remove <url|name>           # word: it is loosening (the witness is told)
+```
+
+Every minute the service sends each witness a **signed beat** (Ed25519, the key never leaves the server): a
+number that only grows (nothing can be replayed), the boot id, when the guard last swept, its sensors and mode,
+and the head of the sealed incident log. The **new lines of the log travel with it**, and anything high or
+critical leaves in seconds, not at the next minute. When Arx stops, its last beat says why: a restart, a
+shutdown, your declared pause, its uninstall, or a stop nobody announced.
+
+The witness alerts through its own Arx channels (Telegram or webhook of that host; always in its journal) when a
+server **goes silent** for 3 minutes (stopped, frozen, cut off, down), when **Arx stops** without being a
+restart, a shutdown or your pause, when the **guard stops sweeping** although the process answers, when the
+**log chain breaks, goes back or starts over**, when a sensor is lost or Arx goes to observe-only, when the host
+reboots without notice, when someone **declares a pause** (if it was not you, someone with root is preparing to
+stop Arx) and when a beat arrives with another signature or repeated. A server that comes back is told too.
+
+The connection is HTTPS with the witness certificate **pinned** by its sha256 at pairing: no certificate
+authority, nothing in between passes. The witness never acts on your servers; it only listens and tells you.
+Without a witness, a stop is reported only by Arx's own alert (`ExecStopPost`), which an attacker who cuts the
+network first can silence. The dead-man URL (healthchecks.io, Uptime Kuma push…) is the lightest alternative:
+the service calls it on every healthy beat, and that service tells you when the calls stop.
+
+Honest limit: whoever is already root on a server can read its beat key and, with effort, imitate its beats
+afterwards. What they cannot do is erase from the witness what already arrived, or take over without a signal:
+a missing beat, a stopped guard, a chain that does not follow.
+
+### 11.10 `arx log`: the sealed incident log
+
+```bash
+sudo arx log verify                          # the chain and the seals of incidents.jsonl
+sudo arx log anchor                          # the current key: write it down OFF the server
+sudo arx log verify --anchor <id:epoch:key>  # with it, every seal from then on is checked
+```
+
+Every line of `/var/lib/arx/incidents.jsonl` is **chained** (each one carries the hash of the previous one) and
+**sealed** with an HMAC whose key moves on every hour; the previous key is overwritten. Whoever becomes root at
+some point only has the key of that hour: they cannot rewrite anything sealed before without it showing, as long
+as an earlier key is kept elsewhere (the witness receives one when pairing; `arx log anchor` prints the current
+one for you). Arx also checks, every minute and on every write, that the file is as it left it: a cut, a
+replaced file, an edited end or lines added by something else are recorded as a critical `log_tamper` incident,
+which reaches the witness in seconds. Lines from versions before 0.1.0 are anchored by their hash in the first
+sealed line. Do not rotate or edit `incidents.jsonl` with other tools: Arx would report it as tampering.
 
 ## 12. The improvement program
 
@@ -1596,6 +1664,8 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
 | `arx license` | `activate <KEY>`, `status`, `deactivate` | license |
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
+| `arx witness` | `add <URL> --pin <sha256> --code <code>`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
+| `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx shell` | | interactive console |
 
 **Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the

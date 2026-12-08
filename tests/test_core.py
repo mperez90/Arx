@@ -3735,7 +3735,13 @@ class VaccineChannelTests(unittest.TestCase):
             out = self._update(json.dumps(outer).encode())
         self.assertIn("firma no válida", out["reason"])
         self.assertEqual(self.v._load().get("applied"), None)
-        self.assertEqual(loads.call_count, 1)  # solo el sobre: el contenido ni se interpretó
+        # solo el sobre: el contenido ni se interpretó (otras lecturas de JSON, como el estado del registro sellado al
+        # anotar el rechazo, no cuentan)
+        parsed = [c.args[0] for c in loads.call_args_list if c.args]
+        self.assertFalse(any(evil in (p if isinstance(p, bytes) else str(p).encode("utf-8", "replace"))
+                             for p in parsed))
+        self.assertEqual(sum(1 for p in parsed if b"payload" in (p if isinstance(p, bytes) else
+                                                                  str(p).encode("utf-8", "replace"))), 1)
 
     def test_signed_by_someone_else_is_discarded(self):
         out = self._update(self._feed(self._vaccine(), secret=bytes(range(1, 33))))

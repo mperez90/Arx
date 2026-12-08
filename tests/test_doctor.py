@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 IDS = ["version", "service", "exec_watch", "file_watch", "auditd", "maintenance", "baseline", "self", "model",
-       "alerts", "telemetry", "host"]
+       "alerts", "witness", "telemetry", "host"]
 
 
 def _isolate():
@@ -87,7 +87,11 @@ class Host(unittest.TestCase):
         self.which = {"auditctl": "/usr/sbin/auditctl"}
         self.findings: list = []
         config.save_config({"providers": {"openai": "gpt-test"}, "fallback_order": ["openai"],
-                            "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"}})
+                            "notify": {"webhook_url": "https://hooks.example/x"}, "telemetry": {"consent": "no"},
+                            "witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32,
+                                                     "name": "casa"}]}})
+        (self.state / "witness_state.json").write_text(json.dumps(
+            {"targets": {"https://w.example:8445": {"last_ok": NOW.timestamp() - 30}}}))
         config.save_secrets({"openai": "sk-test-0123456789abcdef"})
         (self.state / "notify_status.json").write_text(json.dumps(
             {"webhook": {"at": (NOW - timedelta(hours=3)).isoformat(timespec="seconds"), "ok": True}}))
@@ -131,7 +135,7 @@ class HealthyHostTests(Host):
         self.assertEqual(list(data), ["checks", "summary"])
         self.assertEqual([c["id"] for c in data["checks"]], IDS)
         self.assertTrue(all(sorted(c) == ["detail", "fix", "id", "status"] for c in data["checks"]))
-        self.assertEqual(data["summary"], {"ok": 12, "warn": 0, "fail": 0, "exit": 0})
+        self.assertEqual(data["summary"], {"ok": 13, "warn": 0, "fail": 0, "exit": 0})
         buf2 = io.StringIO()
         with redirect_stdout(buf2):
             self.doc.run(as_json=True)
@@ -139,7 +143,7 @@ class HealthyHostTests(Host):
 
     def test_the_text_output_has_one_line_per_check_and_the_fix_only_when_it_is_not_ok(self):
         text = self.doc.render(self.doc.run_checks())
-        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("  ✓ ")), 12)
+        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("  ✓ ")), 13)
         self.assertNotIn("fix:", text)
         self.service.self_check = lambda: [{"kind": "self_tamper", "detail": "files differ: /usr/lib/arx/arx.pyz"}]
         broken = self.doc.render(self.doc.run_checks())
@@ -159,6 +163,35 @@ class HealthyHostTests(Host):
         warn = {**ok, "status": "warn"}
         fail = {**ok, "status": "fail"}
         self.assertEqual([self.doc.exit_code(x) for x in ([ok], [ok, warn], [warn, fail], [fail, ok])], [0, 1, 2, 2])
+
+
+class WitnessTests(Host):
+    """W8 (0.1.0): ¿alguien de fuera notaría que Arx se para? ¿El registro sigue intacto?"""
+
+    def test_no_witness_is_a_warning_with_the_way_to_get_one(self):
+        cfg = self.config.load_config()
+        cfg.pop("witness")
+        self.config.save_config(cfg)
+        c = self.check("witness")
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("witness install", c["fix"])
+
+    def test_a_witness_that_stopped_accepting_beats_is_a_failure(self):
+        (self.state / "witness_state.json").write_text(json.dumps(
+            {"targets": {"https://w.example:8445": {"last_ok": NOW.timestamp() - 900, "last_error": "timed out"}}}))
+        c = self.check("witness")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("timed out", c["detail"])
+
+    def test_a_tampered_incident_log_is_a_failure(self):
+        from arx.modules import response
+        for i in range(3):
+            response.record({"kind": "incident", "sev": "low", "detail": f"x{i}"})
+        path = response._incidents_path()
+        path.write_text(path.read_text().replace("x1", "y1"))
+        c = self.check("witness")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("log verify", c["fix"])
 
 
 class VersionTests(Host):
@@ -661,7 +694,7 @@ class RobustnessTests(Host):
         self.assertIn("RuntimeError", result["auditd"]["detail"])
         self.assertNotIn("boom", result["auditd"]["detail"])
         self.assertEqual(result["host"]["status"], "ok")
-        self.assertEqual(len(result), 12)
+        self.assertEqual(len(result), 13)
 
     def test_every_broken_thing_at_once_still_gives_twelve_lines_and_exit_two(self):
         self.answers.clear()
@@ -826,7 +859,7 @@ class DeadlineTests(Host):
             started = time.monotonic()
             result = self.doc.run_checks()
         self.assertLess(time.monotonic() - started, 2.0)
-        self.assertEqual(len(result), 12)
+        self.assertEqual(len(result), 13)
         self.assertEqual(self.doc.exit_code(result) >= 1, True)
         self.assertIs(self.doc._run, real_run)
 

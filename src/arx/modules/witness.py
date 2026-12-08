@@ -1,0 +1,679 @@
+"""Arx · witness: que alguien de fuera note si Arx deja de vigilar (W8, 0.1.0)
+
+Un atacante con root que quiere trabajar a gusto primero ciega al guardián: lo para, lo congela (SIGSTOP), le corta la
+salida o borra lo que anotó. Desde dentro del host nada de eso se puede impedir del todo; lo que sí se puede es que
+alguien de FUERA lo note en minutos y que lo visto antes ya esté fuera. Eso hace este módulo, en el lado del servidor
+protegido:
+
+  · un latido firmado (Ed25519, llave propia `witness.key`) cada minuto a cada testigo: número de latido (sin
+    repeticiones), boot_id, pid y arranque, último barrido del guardián (un guardián colgado o congelado se nota aunque
+    el proceso siga vivo), sensores, modo, la cabeza del registro encadenado (logchain) y, si la hay, la pausa que
+    declaraste con tu palabra;
+  · con el latido viajan las líneas nuevas del registro de incidentes (por cursor): lo grave sale en segundos, no al
+    minuto (logchain.written lo despierta);
+  · al parar (ExecStopPost) un último latido dice por qué: reinicio, apagado, desinstalación, tu pausa o una parada que
+    nadie anunció;
+  · opcional, una URL «dead-man» (healthchecks.io, Uptime Kuma…) a la que se llama en cada latido sano.
+
+El testigo (`arx witness serve`, witness_server.py) corre en OTRO host: verifica firma, orden y cadena, guarda su copia
+del registro y avisa por sus canales si el latido falta, si la cadena se rompe o si algo cambia sin aviso.
+
+Transporte: HTTPS con el certificado del testigo FIJADO (su sha256 se da al emparejar), sin depender de una CA. La llave
+de la cadena (logchain.anchor) solo viaja al emparejar, por ese canal fijado.
+
+Límite honesto: quien ya es root aquí puede leer `witness.key` y, con esfuerzo, imitar latidos después. Lo que no puede
+es borrar del testigo lo que ya llegó, ni hacer que el instante en que tomó el control pase sin una señal: un latido que
+falta, un guardián parado, una cadena que no sigue.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import socket
+import ssl
+import threading
+import time
+import urllib.parse
+import urllib.request
+from collections import deque
+from datetime import datetime, timezone
+
+from arx import __version__, config, consensus, ed25519
+from arx.i18n import tr
+from arx.modules import logchain
+
+DEFAULT_INTERVAL_S = 60
+MIN_INTERVAL_S, MAX_INTERVAL_S = 15, 600
+TIMEOUT_S = 10
+FINAL_TIMEOUT_S = 5           # el último latido (ExecStopPost) no retrasa la parada
+MAX_BATCH_LINES = 200
+MAX_BATCH_BYTES = 256 * 1024
+MAX_BATCHES = 8               # por testigo y latido; lo que quede, en el siguiente (que llega en segundos)
+MAX_RESPONSE = 1024 * 1024
+MAX_PAUSE_S = 24 * 3600
+STALL_S = 300                 # sin barrido en este tiempo, el latido dice «guardián parado»
+WATCHDOG_STALE_S = 600        # sin barrido en este tiempo, deja de avisar a systemd (WatchdogSec lo reinicia)
+WAKE_GAP_S = 2.0              # entre dos latidos despertados por algo grave: agrupa una ráfaga
+
+
+# ── la llave del latido ──────────────────────────────────────────────────────
+def _key_path():
+    return config.state_dir() / "witness.key"
+
+
+def secret() -> bytes:
+    """La llave del latido: se crea una vez (0600) y nunca sale del host (al testigo solo va la pública)."""
+    path = _key_path()
+    try:
+        with open(path, encoding="ascii") as f:
+            raw = bytes.fromhex(f.read().strip())
+        if len(raw) == 32:
+            return raw
+    except (FileNotFoundError, ValueError):
+        pass
+    raw = os.urandom(32)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(raw.hex() + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.link(tmp, path)      # si otro proceso la creó a la vez, vale la suya
+    except FileExistsError:
+        os.unlink(tmp)
+        return secret()
+    os.unlink(tmp)
+    return raw
+
+
+def public_hex(sec: bytes | None = None) -> str:
+    return ed25519.public_key(sec or secret()).hex()
+
+
+def agent_id(pub_hex: str) -> str:
+    """El nombre de este servidor ante el testigo: lo deriva cada uno de la llave pública (nadie elige el de otro)."""
+    return hashlib.sha256(bytes.fromhex(pub_hex)).hexdigest()[:32]
+
+
+# ── ajustes y estado ─────────────────────────────────────────────────────────
+def settings(cfg: dict | None = None) -> dict:
+    w = ((cfg if cfg is not None else config.load_config()) or {}).get("witness") or {}
+    try:
+        interval = int(w.get("interval_s") or DEFAULT_INTERVAL_S)
+    except (TypeError, ValueError):
+        interval = DEFAULT_INTERVAL_S
+    targets = [t for t in w.get("targets") or [] if isinstance(t, dict) and t.get("url") and t.get("pin")]
+    return {"targets": targets, "interval_s": max(MIN_INTERVAL_S, min(MAX_INTERVAL_S, interval)),
+            "deadman_url": w.get("deadman_url") or "", "deadman_fail_url": w.get("deadman_fail_url") or ""}
+
+
+def enabled(cfg: dict | None = None) -> bool:
+    s = settings(cfg)
+    return bool(s["targets"] or s["deadman_url"])
+
+
+def _state_path():
+    return config.state_dir() / "witness_state.json"
+
+
+def _load() -> dict:
+    st = config.read_json(_state_path(), {})
+    return st if isinstance(st, dict) else {}
+
+
+def _next_hseq() -> int:
+    """Cada mensaje firmado lleva un número mayor que el anterior (el testigo rechaza repeticiones), también entre el
+    servicio y la CLI."""
+    with config.locked("witness"):
+        st = _load()
+        n = int(st.get("hseq") or 0) + 1
+        st["hseq"] = n
+        config.write_json(_state_path(), st)
+    return n
+
+
+def _update_target(url: str, **values) -> dict:
+    with config.locked("witness"):
+        st = _load()
+        t = dict((st.get("targets") or {}).get(url) or {})
+        t.update(values)
+        st.setdefault("targets", {})[url] = t
+        config.write_json(_state_path(), st)
+    return t
+
+
+def _target_state(url: str) -> dict:
+    return dict((_load().get("targets") or {}).get(url) or {})
+
+
+# ── lo que el guardián cuenta al latido ──────────────────────────────────────
+_guard = {"started": time.time(), "last_sweep": None, "sweeps": 0, "interval": None, "enforce": None}
+
+
+def note_sweep(enforce: bool, interval: float) -> None:
+    """El guardián, al terminar cada barrido."""
+    _guard.update(last_sweep=time.time(), sweeps=_guard["sweeps"] + 1, interval=interval, enforce=enforce)
+
+
+def guard_fresh(now: float | None = None, stale: float = WATCHDOG_STALE_S) -> bool:
+    now = time.time() if now is None else now
+    return now - (_guard["last_sweep"] or _guard["started"]) < stale
+
+
+def _boot_id() -> str | None:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _uptime() -> float | None:
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _started() -> float:
+    """Cuándo arrancó este proceso (de /proc, no del reloj de Python): pid + arranque identifican la instancia."""
+    try:
+        with open(f"/proc/{os.getpid()}/stat") as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        up = _uptime()
+        if up is not None:
+            return round(time.time() - up + ticks / os.sysconf("SC_CLK_TCK"), 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return round(_guard["started"], 1)
+
+
+# ── la pausa que declaras ────────────────────────────────────────────────────
+def _pause_path():
+    return config.state_dir() / "witness_pause.json"
+
+
+def pause_info(now: float | None = None) -> dict | None:
+    now = time.time() if now is None else now
+    p = config.read_json(_pause_path(), {})
+    if not isinstance(p, dict):
+        return None
+    try:
+        until = float(p.get("until") or 0)
+    except (TypeError, ValueError):
+        return None
+    if until <= now:
+        return None
+    return {"until": min(until, float(p.get("since") or now) + MAX_PAUSE_S), "since": p.get("since"),
+            "reason": str(p.get("reason") or "")[:200]}
+
+
+def set_pause(seconds: float, reason: str, now: float | None = None) -> dict:
+    """Vas a parar Arx (mantenimiento): el testigo lo sabe y no te avisa de su silencio hasta `until`. Nunca más de 24 h,
+    y el propio testigo te avisa al recibirla: una pausa que no pusiste tú no pasa callada."""
+    now = time.time() if now is None else now
+    seconds = max(60.0, min(float(seconds), MAX_PAUSE_S))
+    p = {"since": now, "until": now + seconds, "reason": str(reason or "")[:200]}
+    config.write_json(_pause_path(), p)
+    return p
+
+
+def end_pause() -> None:
+    try:
+        os.unlink(_pause_path())
+    except FileNotFoundError:
+        pass
+
+
+# ── el latido ────────────────────────────────────────────────────────────────
+def build(state: str = "running", why: str | None = None, entries: list[str] | None = None,
+          extra: dict | None = None, now: float | None = None) -> dict:
+    from arx.modules import guard, sensors
+    now = time.time() if now is None else now
+    last = _guard["last_sweep"]
+    watch = guard.watch_status() or {}
+    beat = {
+        "v": 1, "type": "beat", "host": socket.gethostname()[:128], "at": datetime.fromtimestamp(now, timezone.utc)
+        .isoformat(timespec="seconds"), "t": round(now, 3), "state": state, "why": why,
+        "boot_id": _boot_id(), "uptime_s": _uptime(), "pid": os.getpid(), "started": _started(),
+        "version": __version__, "enforce": _guard["enforce"] if _guard["enforce"] is not None else guard.mode_seen(),
+        "guard": {"last_sweep": last, "sweeps": _guard["sweeps"], "interval": _guard["interval"],
+                  "stalled": state == "running" and not guard_fresh(now, STALL_S)},
+        "sensors": {k: bool(v) for k, v in sensors.available().items()},
+        "watch": {"process": (watch.get("process") or {}).get("mode"),
+                  "sensitive_files": (watch.get("sensitive_files") or {}).get("mode"),
+                  "config_events": (watch.get("config_events") or {}).get("healthy")},
+        "chain": logchain.head(), "pause": pause_info(now), "interval": settings()["interval_s"],
+        "entries": entries or [],
+    }
+    beat.update(extra or {})
+    return beat
+
+
+def _sealed(beat: dict, sec: bytes) -> dict:
+    pub = public_hex(sec)
+    beat = {**beat, "agent": agent_id(pub), "hseq": _next_hseq()}
+    return {"agent": beat["agent"], "sealed": consensus.seal(beat, sec)}
+
+
+# ── transporte: HTTPS con el certificado fijado ──────────────────────────────
+class PinError(Exception):
+    pass
+
+
+def cert_pin(der: bytes) -> str:
+    return hashlib.sha256(der).hexdigest()
+
+
+def _norm_pin(pin: str) -> str:
+    return str(pin or "").replace(":", "").strip().lower()
+
+
+def post(url: str, pin: str, path: str, obj: dict, timeout: float = TIMEOUT_S) -> dict:
+    """POST JSON a un testigo. Antes de enviar un byte se comprueba que el certificado es el fijado (sha256 del DER):
+    sin CA, sin nombres; un intermediario no pasa."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError("witness url must be https://host:port")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE   # la confianza es el pin, comprobado abajo antes de enviar nada
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 8445, context=ctx, timeout=timeout)
+    try:
+        conn.connect()
+        der = conn.sock.getpeercert(binary_form=True) or b""
+        if not hmac.compare_digest(cert_pin(der), _norm_pin(pin)):
+            raise PinError(tr("the witness certificate is not the pinned one (someone in between, or the witness "
+                              "changed its certificate)"))
+        body = json.dumps(obj, ensure_ascii=True).encode()
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json",
+                                                       "User-Agent": f"arx/{__version__}"})
+        r = conn.getresponse()
+        data = r.read(MAX_RESPONSE + 1)
+        if len(data) > MAX_RESPONSE:
+            raise ValueError("witness response too large")
+        try:
+            out = json.loads(data or b"{}")
+        except ValueError:
+            out = {}
+        if not isinstance(out, dict):
+            out = {}
+        out.setdefault("ok", r.status == 200)
+        out["_status"] = r.status
+        return out
+    finally:
+        conn.close()
+
+
+# ── el registro por cursor ───────────────────────────────────────────────────
+def _log_path():
+    from arx.modules import response
+    return response._incidents_path()
+
+
+def _seq_of(raw: bytes) -> tuple[str | None, int | None]:
+    obj = logchain.parse(raw)
+    c = (obj or {}).get(logchain.FIELD)
+    if isinstance(c, dict) and isinstance(c.get("seq"), int):
+        return c.get("id"), c["seq"]
+    return None, None
+
+
+def find_offset(path, chain_id: str | None, after_seq: int | None) -> int:
+    return locate(path, chain_id, after_seq)[0]
+
+
+def locate(path, chain_id: str | None, after_seq: int | None) -> tuple[int, bool]:
+    """Dónde empieza lo que el testigo aún no tiene: justo tras la línea `after_seq` de esta cadena; si ya no está
+    (recortado, sustituido), en la primera línea de esta cadena con un número mayor, o en el principio de la cadena
+    actual si empezó de nuevo. Devuelve (offset, si encontró exactamente esa línea)."""
+    off, after, first_newer, current_start = 0, None, None, None
+    cur_id, next_seq = None, None
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                line = raw.rstrip(b"\n")
+                obj = logchain.parse(line)
+                c = (obj or {}).get(logchain.FIELD)
+                if isinstance(c, dict) and "id" in c:
+                    cur_id, current_start = c["id"], off
+                if isinstance(c, dict) and isinstance(c.get("seq"), int) and cur_id == chain_id:
+                    if c["seq"] == after_seq:
+                        after, next_seq = off + len(raw), None
+                    elif after is not None and next_seq is None:
+                        next_seq = c["seq"]   # lo que sigue a esa línea: si no es la siguiente, faltan líneas
+                    elif after_seq is not None and c["seq"] > after_seq and first_newer is None and after is None:
+                        first_newer = off
+                off += len(raw)
+    except FileNotFoundError:
+        return 0, False
+    if cur_id == chain_id and after is not None:
+        return after, next_seq in (None, after_seq + 1)
+    if cur_id == chain_id and first_newer is not None:
+        return first_newer, False
+    return (current_start if current_start is not None else off), False
+
+
+def read_batch(path, offset: int) -> tuple[list[str], int, int | None, int]:
+    """Líneas completas desde `offset`, hasta la última sellada (lo sin sellar viaja con la sellada que lo ata).
+    Devuelve (líneas, offset nuevo, último seq, líneas sin sellar que quedan esperando)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read(MAX_BATCH_BYTES + logchain.MAX_LINE)
+    except FileNotFoundError:
+        return [], offset, None, 0
+    lines, pos, cut, last_seq, waiting = [], 0, 0, None, 0
+    pending: list[str] = []
+    while len(lines) + len(pending) < MAX_BATCH_LINES:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        raw = data[pos:nl]
+        pos = nl + 1
+        text = raw.decode("utf-8", "surrogateescape").encode("utf-8", "backslashreplace").decode("utf-8")
+        _cid, seq = _seq_of(raw)
+        pending.append(text)
+        if seq is not None:
+            lines += pending
+            pending = []
+            cut, last_seq = pos, seq
+            if cut >= MAX_BATCH_BYTES:
+                break
+    waiting = len(pending)
+    return lines, offset + cut, last_seq, waiting
+
+
+def _line_before(path, off: int) -> bytes | None:
+    """La línea completa que acaba justo en `off` (sin su salto), o None si en `off` no acaba ninguna."""
+    if off <= 0:
+        return b""
+    with open(path, "rb") as f:
+        start = max(0, off - logchain.MAX_LINE)
+        f.seek(start)
+        data = f.read(off - start)
+    if not data.endswith(b"\n"):
+        return None
+    body = data[:-1]
+    cut = body.rfind(b"\n")
+    return body[cut + 1:] if cut >= 0 or start == 0 else None
+
+
+def _tail_hash(raw: bytes | None) -> str | None:
+    return hashlib.sha256(raw).hexdigest()[:32] if raw is not None else None
+
+
+def _cursor(url: str, path) -> dict:
+    """El cursor de un testigo, revisado contra el fichero: si se recortó, se sustituyó o lo que hay antes del cursor
+    ya no es la última línea enviada (recortado y vuelto a crecer), se busca de nuevo por número de línea."""
+    t = _target_state(url)
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return {"offset": 0, "seq": t.get("seq"), "id": t.get("id")}
+    off = int(t.get("offset") or 0)
+    if off > st.st_size or t.get("ino") not in (None, st.st_ino) or (
+            t.get("tail") and _tail_hash(_line_before(path, off)) != t["tail"]):
+        off = find_offset(path, t.get("id"), t.get("seq"))
+    return {"offset": off, "seq": t.get("seq"), "id": t.get("id"), "ino": st.st_ino}
+
+
+def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float) -> dict:
+    """Un latido (con sus lotes) a un testigo. Devuelve lo que pasó, también para `arx witness status`."""
+    url, pin = target["url"], target["pin"]
+    path = _log_path()
+    sent_lines = 0
+    want_retries = 0
+    for _ in range(MAX_BATCHES):
+        cur = _cursor(url, path)
+        lines, new_off, last_seq, waiting = read_batch(path, cur["offset"])
+        extra = {"unsealed_waiting": waiting} if waiting else {}
+        if _target_state(url).get("gap_ok"):
+            extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
+        head = logchain.head()
+        if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
+            extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
+        beat = build(state, why, lines, extra)
+        try:
+            resp = post(url, pin, "/v1/beat", _sealed(beat, sec), timeout=timeout)
+        except PinError as e:
+            return _update_target(url, last_error=str(e), last_try=time.time())
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            return _update_target(url, last_error=f"{type(e).__name__}: {e}"[:200], last_try=time.time())
+        now = time.time()
+        if resp.get("ok"):
+            ack = resp.get("ack") or {}
+            values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}
+            if lines:
+                values.update(offset=new_off, seq=last_seq, id=head.get("id"), ino=cur.get("ino"),
+                              tail=_tail_hash(lines[-1].encode("utf-8", "surrogateescape")), gap_ok=False)
+                sent_lines += len(lines)
+            if ack.get("id") and not lines and cur.get("id") is None:
+                values.update(id=ack.get("id"), seq=ack.get("seq"))
+            _update_target(url, **values)
+            if not lines or new_off == cur["offset"]:
+                break
+            continue
+        if resp.get("want_from") is not None and want_retries < 2:
+            # el testigo va por otro sitio (le falta algo o ya lo tiene): el cursor se recoloca donde dice
+            want_retries += 1
+            ack = resp.get("ack") or {}
+            off, exact = locate(path, ack.get("id") or cur.get("id"), int(resp["want_from"]) - 1)
+            _update_target(url, offset=off, seq=int(resp["want_from"]) - 1, id=ack.get("id") or cur.get("id"),
+                           gap_ok=not exact, tail=None)
+            continue
+        return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],
+                              last_try=now)
+    return _update_target(url, shipped=int(_target_state(url).get("shipped") or 0) + sent_lines)
+
+
+def _ping(url: str, timeout: float) -> bool:
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("https", "http") or not u.hostname:
+        return False
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": f"arx/{__version__}"}),
+                                    timeout=timeout) as r:  # noqa: S310 (solo http/https, comprobado arriba)
+            r.read(1024)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def beat_once(cfg: dict | None = None, state: str = "running", why: str | None = None,
+              timeout: float = TIMEOUT_S) -> dict:
+    """Un latido a cada testigo y la llamada dead-man. Nunca lanza: lo que falle queda en el estado."""
+    s = settings(cfg)
+    out = {}
+    if s["targets"]:
+        sec = secret()
+        for t in s["targets"]:
+            try:
+                out[t["url"]] = _send(t, sec, state, why, timeout)
+            except Exception as e:  # un testigo roto nunca tumba el latido de los demás
+                out[t["url"]] = {"last_error": f"{type(e).__name__}: {e}"[:200]}
+    if s["deadman_url"] and state == "running":
+        healthy = guard_fresh(time.time(), STALL_S)
+        url = s["deadman_url"] if healthy else (s["deadman_fail_url"] or "")
+        if url:
+            ok = _ping(url, timeout)
+            with config.locked("witness"):
+                st = _load()
+                st["deadman"] = {"at": time.time(), "ok": ok, "healthy": healthy}
+                config.write_json(_state_path(), st)
+            out["deadman"] = {"ok": ok}
+    return out
+
+
+# ── el hilo del latido (en el servicio) ──────────────────────────────────────
+_fleet_queue: deque = deque(maxlen=500)
+
+
+def fleet_findings(findings: list[dict]) -> None:
+    """El guardián deja aquí lo nuevo para la consola de flota; la red va en el hilo del latido, nunca en el barrido."""
+    _fleet_queue.extend(findings)
+
+
+def _sd_notify(msg: str) -> bool:
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return False
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+        return True
+    except OSError:
+        return False
+
+
+class Heartbeater(threading.Thread):
+    """Cada `interval` (o en segundos si se escribió algo grave): la llave del registro avanza, el latido sale a cada
+    testigo, la consola de flota recibe lo suyo y systemd sabe que el guardián sigue barriendo (WatchdogSec)."""
+
+    def __init__(self, cfg: dict):
+        super().__init__(name="arx-heartbeat", daemon=True)
+        self.cfg = cfg
+        self.stop = threading.Event()
+        self.beats = 0
+
+    def _fleet(self) -> None:
+        from arx.modules import fleet
+        if not fleet.enabled():
+            _fleet_queue.clear()
+            return
+        fleet.heartbeat(fleet.status_summary())
+        fresh = []
+        while _fleet_queue and len(fresh) < 200:
+            fresh.append(_fleet_queue.popleft())
+        if fresh:
+            fleet.report(fresh)
+
+    def tick(self, state: str = "running") -> None:
+        for step in (logchain.tick, lambda: beat_once(config.load_config() or self.cfg, state), self._fleet):
+            try:
+                step()
+            except Exception:  # el latido nunca tumba nada; lo que falle se ve en `arx witness status`
+                pass
+        if os.environ.get("WATCHDOG_USEC") and guard_fresh():
+            _sd_notify("WATCHDOG=1")
+        self.beats += 1
+
+    def run(self) -> None:
+        self.tick("starting")
+        last = time.monotonic()
+        while not self.stop.is_set():
+            interval = settings(config.load_config() or self.cfg)["interval_s"]
+            logchain.written.wait(max(0.0, interval - (time.monotonic() - last)))
+            if self.stop.is_set():
+                break
+            if logchain.written.is_set():
+                gap = WAKE_GAP_S - (time.monotonic() - last)
+                if gap > 0:
+                    self.stop.wait(gap)    # una ráfaga de incidentes viaja en un lote
+                logchain.written.clear()
+            last = time.monotonic()
+            self.tick()
+
+
+_started_thread: list = [None]
+
+
+def start(cfg: dict) -> Heartbeater:
+    """Desde el guardián (una vez). Con o sin testigos: la llave del registro avanza igual y systemd recibe su aviso."""
+    if _started_thread[0] is None or not _started_thread[0].is_alive():
+        _started_thread[0] = Heartbeater(cfg)
+        _started_thread[0].start()
+    return _started_thread[0]
+
+
+def final(why: str) -> dict:
+    """ExecStopPost: el último latido, con el motivo. Breve: no retrasa la parada."""
+    try:
+        return beat_once(None, state="stopped", why=why, timeout=FINAL_TIMEOUT_S)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+# ── emparejar y quitar ───────────────────────────────────────────────────────
+def pair(url: str, pin: str, code: str, name: str | None = None) -> dict:
+    """Presenta este servidor a un testigo con el código de un solo uso que te dio `arx witness pair` allí. Le da la
+    llave pública del latido y el ancla del registro (la llave de ahora: con ella verifica todo lo que venga)."""
+    from arx.modules import response
+    pin = _norm_pin(pin)
+    if len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
+        return {"ok": False, "error": tr("the pin is the witness certificate sha256 (64 hex characters)")}
+    url = url.rstrip("/")
+    if not logchain.head():
+        response.record({"kind": "witness_pair", "sev": "info", "detail": tr("pairing with a witness: {url}",
+                                                                              url=url)})
+    sec = secret()
+    pub = public_hex(sec)
+    body = {"code": str(code).strip(), "pub": pub, "host": socket.gethostname()[:128], "version": __version__,
+            "anchor": logchain.anchor(), "interval": settings()["interval_s"], "boot_id": _boot_id()}
+    try:
+        resp = post(url, pin, "/v1/pair", body)
+    except (PinError, OSError, ValueError, http.client.HTTPException) as e:
+        return {"ok": False, "error": str(e)[:300]}
+    if not resp.get("ok") or resp.get("agent") != agent_id(pub):
+        return {"ok": False, "error": str(resp.get("error") or tr("the witness rejected the pairing"))[:300]}
+    with config.locked():
+        cfg = config.load_config() or {}
+        w = cfg.setdefault("witness", {})
+        targets = [t for t in w.get("targets") or [] if t.get("url") != url]
+        targets.append({"url": url, "pin": pin, "name": str(name or resp.get("witness") or "")[:60],
+                        "agent": agent_id(pub), "paired": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        w["targets"] = targets
+        config.save_config(cfg)
+    a = body["anchor"]
+    try:
+        size = os.stat(_log_path()).st_size
+        ino = os.stat(_log_path()).st_ino
+    except OSError:
+        size, ino = 0, None
+    _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None)
+    response.record({"kind": "witness_paired", "sev": "info",
+                     "detail": tr("an external witness now watches this server: {url}", url=url)})
+    return {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}
+
+
+def remove(which: str) -> bool:
+    """Quita un testigo (por URL o nombre). Antes le dice adiós: que lo sepa por ti y no por el silencio."""
+    from arx.modules import response
+    with config.locked():
+        cfg = config.load_config() or {}
+        targets = (cfg.get("witness") or {}).get("targets") or []
+        keep = [t for t in targets if which not in (t.get("url"), t.get("name"))]
+        gone = [t for t in targets if t not in keep]
+        if not gone:
+            return False
+        cfg.setdefault("witness", {})["targets"] = keep
+        config.save_config(cfg)
+    sec = secret()
+    for t in gone:
+        try:
+            post(t["url"], t["pin"], "/v1/beat", _sealed(build("stopped", "witness_removed"), sec),
+                 timeout=FINAL_TIMEOUT_S)
+        except Exception:
+            pass
+    response.record({"kind": "witness_removed", "sev": "med",
+                     "detail": tr("an external witness no longer watches this server: {url}",
+                                  url=", ".join(t["url"] for t in gone))})
+    return True
+
+
+def status() -> dict:
+    s = settings()
+    st = _load()
+    return {"targets": [{**t, **((st.get("targets") or {}).get(t["url"]) or {})} for t in s["targets"]],
+            "deadman": {"url": bool(s["deadman_url"]), **(st.get("deadman") or {})},
+            "interval_s": s["interval_s"], "pause": pause_info(), "chain": logchain.head(),
+            "public_key": public_hex() if _key_path().exists() else None}

@@ -208,6 +208,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print(tr("  watch status   not reported by the guard"))
     print(tr("  alerts         {v}", v=', '.join(notify.channels(cfg)) or tr("none  (arx setup)")))
+    from arx.modules import witness
+    wst = witness.status()
+    if wst["targets"]:
+        import time as _t
+        oks = [t.get("last_ok") for t in wst["targets"] if isinstance(t.get("last_ok"), (int, float))]
+        age = int(_t.time() - max(oks)) if oks else None
+        print(tr("  witness        {n} · last beat accepted {v}", n=len(wst["targets"]),
+                 v=tr("{s} s ago", s=age) if age is not None else tr("never")))
+    else:
+        print(tr("  witness        none  (arx witness add: someone outside notices if Arx is stopped)"))
     print(tr("  vaccines       {n} applied", n=len(vaccines._load().get('applied') or {})))
     from arx import telemetry
     print(tr("  improvement    {v}", v=tr("joined (arx telemetry show)") if telemetry.enabled(cfg)
@@ -236,7 +246,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         for line in lines:
             try:
                 e = json.loads(line)
-                print(f"    {e.get('at', '')[:19]}  {e.get('detail') or e.get('kind')}")
+                print(f"    {e.get('at', '')[:19]}  {printable(e.get('detail') or e.get('kind'))}")
             except ValueError:
                 pass
     print()
@@ -425,6 +435,16 @@ def cmd_undo(args: argparse.Namespace) -> int:
 def cmd_ai(args: argparse.Namespace) -> int:
     from arx.ai import cli as ai_cli
     return ai_cli.run(args)
+
+
+def cmd_witness(args: argparse.Namespace) -> int:
+    from arx.modules import witness_cli
+    return witness_cli.run(args)
+
+
+def cmd_log(args: argparse.Namespace) -> int:
+    from arx.modules import witness_cli
+    return witness_cli.run_log(args)
 
 
 def cmd_explain(args: argparse.Namespace) -> int:
@@ -634,6 +654,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
     from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
     ai_cli.register(sub)
+    from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
+    witness_cli.register(sub)
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
@@ -759,7 +781,8 @@ def main(argv: list[str] | None = None) -> int:
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
-                "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai}
+                "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
+                "witness": cmd_witness, "log": cmd_log}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.

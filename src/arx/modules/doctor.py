@@ -491,6 +491,53 @@ def check_alerts(c: dict) -> dict:
     return _check("alerts", status, " · ".join(parts), fixes[0] if fixes else "")
 
 
+# ── 10b. testigo externo y registro sellado (W8, 0.1.0) ───────────────────────
+WITNESS_STALE_S = 300
+
+
+def check_witness(c: dict) -> dict:
+    """¿Alguien de fuera notaría que Arx se para? Y ¿el registro de incidentes sigue intacto?"""
+    from arx.modules import logchain, response, witness
+    st = witness.status()
+    parts, fixes, status = [], [], OK
+    head = logchain.head()
+    if head:
+        rep = logchain.verify(response._incidents_path())
+        if rep.get("ok"):
+            parts.append(tr("incident log sealed and intact ({n} lines)", n=rep.get("sealed", 0)))
+        else:
+            status = FAIL
+            parts.append(tr("the incident log does not add up: {p} problem(s), {t} tampering noted",
+                            p=len(rep.get("problems") or []), t=len(rep.get("tampers") or [])))
+            fixes.append(tr("sudo arx log verify  (and compare with your witness:  arx witness verify)"))
+    if not st["targets"] and not st["deadman"].get("url"):
+        status = _worst(status, WARN)
+        parts.append(tr("no external witness: if someone stops or freezes Arx, only its own alert reports it"))
+        fixes.append(tr("another host:  sudo arx witness install  ·  here:  sudo arx witness add …  "
+                        "(or a dead-man URL:  sudo arx witness deadman <url>)"))
+    now = c["now"].timestamp()
+    for t in st["targets"]:
+        name = t.get("name") or t["url"]
+        ok_at = t.get("last_ok")
+        if t.get("last_error") or not isinstance(ok_at, (int, float)) or now - ok_at > WITNESS_STALE_S:
+            status = _worst(status, FAIL)
+            parts.append(tr("witness {w}: no beat accepted for {age} ({why})", w=name,
+                            age=_human_age(now - ok_at) if isinstance(ok_at, (int, float)) else tr("ever"),
+                            why=t.get("last_error") or tr("no error recorded")))
+            fixes.append(tr("sudo arx witness test  ·  is the guard running? is the witness reachable?"))
+        else:
+            parts.append(tr("witness {w}: beat accepted {age} ago", w=name, age=_human_age(now - ok_at)))
+    dm = st["deadman"]
+    if dm.get("url"):
+        if dm.get("ok") is False:
+            status = _worst(status, WARN)
+            parts.append(tr("dead-man URL: last call failed"))
+            fixes.append(tr("check the dead-man URL:  arx witness deadman"))
+        else:
+            parts.append(tr("dead-man URL: on"))
+    return _check("witness", status, " · ".join(parts), fixes[0] if fixes else "")
+
+
 # ── 11. telemetry ────────────────────────────────────────────────────────────
 def check_telemetry(c: dict) -> dict:
     from arx import telemetry
@@ -607,7 +654,7 @@ def check_host(c: dict) -> dict:
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
-          ("telemetry", check_telemetry), ("host", check_host))
+          ("witness", check_witness), ("telemetry", check_telemetry), ("host", check_host))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

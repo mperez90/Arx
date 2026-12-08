@@ -1,0 +1,826 @@
+"""Arx · witness_server: el testigo externo (W8, 0.1.0)
+
+Corre en OTRO host (`arx witness serve`, o como servicio con `arx witness install`), sin root y sin subprocesos. Los
+servidores protegidos le envían su latido firmado con las líneas nuevas de su registro de incidentes. El testigo:
+
+  · verifica la firma (Ed25519, la llave pública que recibió al emparejar), que el número de latido crece (nada se
+    repite) y que el registro sigue la cadena desde su ancla: orden, cabezas y sellos con la llave que avanza;
+  · guarda su copia del registro (lo que llegó ya no se puede borrar desde el servidor protegido);
+  · te avisa por sus canales (los de Arx en este host, si los tiene; siempre en el journal y en events.jsonl) cuando:
+      - un servidor se calla (sin latido en 3 intervalos): parado, congelado, sin red o caído;
+      - Arx se para sin ser un reinicio, un apagado o tu pausa; o se desinstala;
+      - el guardián deja de barrer aunque el proceso siga (colgado, SIGSTOP);
+      - la cadena del registro se rompe, se recorta, vuelve atrás o empieza de nuevo; o el propio Arx anota que
+        alguien tocó su registro;
+      - se pierde un sensor, se pasa a solo observar, o el host se reinicia sin aviso;
+      - alguien declara una pausa (si no fuiste tú, alguien con root lo está preparando);
+      - llega un latido con otra firma o repetido.
+  · con un servidor que vuelve, te dice cuánto estuvo callado.
+
+HTTPS con un certificado propio (lo genera `openssl` al instalar); los servidores lo fijan por su sha256 al emparejar,
+sin CA. El emparejamiento usa un código de un solo uso, 15 minutos (`arx witness pair`).
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from arx import config, consensus
+from arx.i18n import tr
+from arx.modules import logchain
+from arx.redact import printable
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
+DEFAULT_PORT = 8445
+SILENT_FACTOR = 3
+MIN_SILENT_S = 150
+RESTART_GRACE_S = 180
+UPGRADE_GRACE_S = 600           # una actualización del paquete: parar, sustituir, volver a arrancar
+REBOOT_GRACE_S = 1200
+PAUSE_GRACE_S = 120
+REALERT_S = 3600
+SKEW_S = 300
+MAX_BODY = 2 * 1024 * 1024
+MAX_ENTRIES = 400
+PAIR_TTL_S = 900
+PAIR_FAILS = 10                 # códigos equivocados por IP en 10 minutos
+MAX_CONCURRENT = 32
+CONN_TIMEOUT_S = 15
+MONITOR_EVERY_S = 10
+_HEX = re.compile(r"^[0-9a-f]+$")
+
+
+def base_dir() -> Path:
+    """El estado del testigo: el del servicio instalado (`arx witness install`) si existe; si no, junto al de Arx."""
+    env = os.environ.get("ARX_WITNESS_DIR")
+    if env:
+        return Path(env)
+    if Path(STATE, "tls").is_dir():
+        return Path(STATE)
+    return config.state_dir() / "witness"
+
+
+def _json_write(path: Path, data) -> None:
+    """Escritura atómica y, si la escribe root (la CLI) en el directorio del servicio, del usuario del servicio."""
+    config.write_json(path, data)
+    _own(path)
+
+
+def _own(path: Path) -> None:
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    try:
+        st = os.stat(path.parent)
+        if st.st_uid != 0:
+            os.chown(path, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _flock(base: Path, name: str):
+    if fcntl is None:
+        yield
+        return
+    base.mkdir(parents=True, exist_ok=True)
+    fd = os.open(base / f".{name}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _own(base / f".{name}.lock")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _hex(v, n: int) -> bool:
+    return isinstance(v, str) and len(v) == n and bool(_HEX.match(v))
+
+
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+
+
+def _mins(s: float) -> str:
+    return f"{max(0, int(s // 60))} min"
+
+
+# ── emparejar: códigos de un solo uso ────────────────────────────────────────
+def new_code(base: Path | None = None, now: float | None = None) -> str:
+    """Un código de 80 bits, 15 minutos, un uso. Solo se guarda su hash."""
+    base = base or base_dir()
+    now = time.time() if now is None else now
+    raw = base64.b32encode(secrets.token_bytes(10)).decode()
+    code = "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+    with _flock(base, "pair"):
+        path = base / "pairing.json"
+        codes = {k: v for k, v in (config.read_json(path, {}) or {}).items()
+                 if isinstance(v, (int, float)) and v > now}
+        codes[hashlib.sha256(code.encode()).hexdigest()] = now + PAIR_TTL_S
+        _json_write(path, codes)
+    return code
+
+
+def _take_code(base: Path, code: str, now: float) -> bool:
+    h = hashlib.sha256(str(code).strip().upper().encode()).hexdigest()
+    with _flock(base, "pair"):
+        path = base / "pairing.json"
+        codes = config.read_json(path, {}) or {}
+        exp = codes.pop(h, None)
+        _json_write(path, {k: v for k, v in codes.items() if isinstance(v, (int, float)) and v > now})
+    return isinstance(exp, (int, float)) and exp > now
+
+
+# ── el testigo ───────────────────────────────────────────────────────────────
+class Witness:
+    def __init__(self, base: Path | None = None, notify_fn=None, now_fn=None, quiet: bool = False):
+        self.base = base or base_dir()
+        (self.base / "agents").mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.now = now_fn or time.time
+        self.notify_fn = notify_fn
+        self.quiet = quiet
+        self.agents = self._load()
+        self._fails: dict[str, list[float]] = {}
+
+    # estado
+    def _load(self) -> dict:
+        a = config.read_json(self.base / "agents.json", {})
+        return a if isinstance(a, dict) else {}
+
+    def _save(self) -> None:
+        _json_write(self.base / "agents.json", self.agents)
+
+    def _copy_path(self, aid: str) -> Path:
+        return self.base / "agents" / f"{aid}.jsonl"
+
+    # avisos
+    def alert(self, a: dict, sev: str, key: str | None, text: str, throttle: float = REALERT_S) -> bool:
+        """Un aviso: al journal, a events.jsonl y a tus canales. La misma clave no se repite antes de `throttle`."""
+        now = self.now()
+        sent = a.setdefault("alerted", {})
+        if key and now - float(sent.get(key) or 0) < throttle:
+            return False
+        if key:
+            sent[key] = now
+        host = printable(a.get("host") or a.get("id", "?")[:12])
+        line = tr("🔭 Witness · {host}: {msg}", host=host, msg=text)
+        rec = {"at": _iso(now), "agent": a.get("id"), "host": a.get("host"), "sev": sev, "key": key, "text": text}
+        try:
+            fd = os.open(self.base / "events.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        if not self.quiet:
+            print(f"[{sev}] {line}", flush=True)
+        if sev in ("med", "high", "crit"):
+            try:
+                if self.notify_fn is not None:
+                    self.notify_fn(line)
+                else:
+                    from arx import notify
+                    if notify.channels():
+                        notify.send(line, budget_s=20)
+            except Exception:  # avisar nunca tumba al testigo
+                pass
+        return True
+
+    def event(self, a: dict, text: str) -> None:
+        self.alert(a, "info", None, text)
+
+    # emparejar
+    def pair(self, body: dict, ip: str = "?") -> tuple[int, dict]:
+        now = self.now()
+        fails = [t for t in self._fails.get(ip, []) if now - t < 600]
+        if len(fails) >= PAIR_FAILS:
+            return 429, {"ok": False, "error": "too many attempts"}
+        pub, host, anchor = body.get("pub"), body.get("host"), body.get("anchor") or {}
+        if not _hex(pub, 64) or not isinstance(host, str) or not isinstance(anchor, dict):
+            return 400, {"ok": False, "error": "bad request"}
+        if not _take_code(self.base, str(body.get("code") or ""), now):
+            self._fails[ip] = fails + [now]
+            return 403, {"ok": False, "error": tr("unknown or expired pairing code")}
+        aid = hashlib.sha256(bytes.fromhex(pub)).hexdigest()[:32]
+        chain = {}
+        if (_hex(anchor.get("id"), 32) and isinstance(anchor.get("ep"), int) and anchor["ep"] >= 0
+                and _hex(anchor.get("key"), 64) and isinstance(anchor.get("seq"), int) and _hex(anchor.get("head"), 64)):
+            chain = {"id": anchor["id"], "seq": anchor["seq"], "head": anchor["head"], "ep": anchor["ep"],
+                     "key": anchor["key"], "anchor": dict(anchor)}
+        try:
+            interval = max(15, min(600, int(body.get("interval") or 60)))
+        except (TypeError, ValueError):
+            interval = 60
+        with self.lock:
+            old = self.agents.get(aid)
+            a = {"id": aid, "pub": pub, "host": host[:128], "paired": _iso(now), "interval": interval,
+                 "version": str(body.get("version") or "")[:40], "chain": chain, "hseq": 0, "last_rx": now,
+                 "last": {"boot_id": body.get("boot_id")}, "status": "ok", "alerted": {}, "copy_lines": 0}
+            if old:
+                a["copy_lines"] = old.get("copy_lines", 0)
+            self.agents[aid] = a
+            self._save()
+            self.alert(a, "med", None, tr("now under this witness (paired{again})",
+                                          again=tr(" again") if old else ""))
+        return 200, {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness"}
+
+    # latido
+    def beat(self, body: dict) -> tuple[int, dict]:
+        aid = body.get("agent")
+        with self.lock:
+            a = self.agents.get(aid) if _hex(aid, 32) else None
+            if a is None:
+                return 404, {"ok": False, "error": "unknown agent"}
+            p = consensus.unseal(body.get("sealed"), a["pub"])
+            if p is None:
+                self.alert(a, "high", "bad_signature", tr("a beat arrived with a signature that is not this "
+                                                          "server's: someone is impersonating it"))
+                self._save()
+                return 403, {"ok": False, "error": "bad signature"}
+            if p.get("agent") != aid or p.get("v") != 1 or p.get("type") != "beat":
+                return 400, {"ok": False, "error": "bad beat"}
+            hseq = p.get("hseq")
+            if not isinstance(hseq, int) or hseq <= int(a.get("hseq") or 0):
+                self.alert(a, "med", "replay", tr("a repeated or old beat arrived (replayed?)"))
+                self._save()
+                return 409, {"ok": False, "error": "old beat"}
+            now = self.now()
+            a["hseq"] = hseq
+            was_silent = a.get("status") == "silent"
+            gone_for = now - float(a.get("last_rx") or now)
+            a["last_rx"] = now
+            notes = self._transitions(a, p, now, was_silent, gone_for)
+            status, out = self._entries(a, p, now)
+            a["last"] = {k: p.get(k) for k in ("boot_id", "pid", "started", "state", "why", "version", "enforce",
+                                               "sensors", "watch", "guard", "pause", "at", "chain", "uptime_s",
+                                               "unsealed_waiting")}
+            if isinstance(p.get("interval"), int):
+                a["interval"] = max(15, min(600, p["interval"]))
+            self._save()
+            out["notes"] = notes
+            return status, out
+
+    def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
+        last = a.get("last") or {}
+        state, why = p.get("state"), str(p.get("why") or "")
+        expect = a.get("expect") or {}
+        notes = []
+        t = p.get("t")
+        if isinstance(t, (int, float)) and abs(t - now) > SKEW_S:
+            self.alert(a, "low", "skew", tr("its clock is off by {s} s", s=int(t - now)), throttle=86400)
+        if was_silent:
+            self.alert(a, "med", None, tr("back after {m} without beats", m=_mins(gone_for)))
+            a["alerted"].pop("silent", None)
+        if p.get("boot_id") and last.get("boot_id") and p["boot_id"] != last["boot_id"]:
+            if expect.get("why") == "shutdown":
+                self.event(a, tr("the host rebooted and Arx is back"))
+            else:
+                self.alert(a, "med", None, tr("the host rebooted without notice (a crash, power loss or a "
+                                              "forced reboot)"))
+        elif (p.get("pid"), p.get("started")) != (last.get("pid"), last.get("started")) and last.get("pid") \
+                and state in ("starting", "running") and last.get("state") != "stopped" \
+                and expect.get("why") not in ("restart", "pause"):
+            self.alert(a, "med", None, tr("Arx restarted without reporting a stop (killed?)"))
+        if state == "stopped" and last.get("state") == "stopped" \
+                and (last.get("pid"), last.get("started"), str(last.get("why") or "")) == (p.get("pid"), p.get("started"), why):
+            return notes  # la misma parada en otro lote (el último latido envía lo que quede del registro)
+        if state == "stopped":
+            a["status"] = "stopped"
+            if why == "restart":
+                a["expect"] = {"why": "restart", "until": now + RESTART_GRACE_S}
+                self.event(a, tr("Arx is restarting"))
+            elif why == "upgrade":
+                a["expect"] = {"why": "restart", "until": now + UPGRADE_GRACE_S}
+                self.event(a, tr("Arx is being upgraded"))
+            elif why == "shutdown":
+                a["expect"] = {"why": "shutdown", "until": now + REBOOT_GRACE_S}
+                self.event(a, tr("the host is shutting down or rebooting"))
+            elif why == "pause" and isinstance(p.get("pause"), dict):
+                a["expect"] = {"why": "pause", "until": float(p["pause"].get("until") or now) + PAUSE_GRACE_S}
+                self.event(a, tr("Arx stopped during the declared pause"))
+            elif why == "uninstall":
+                a["status"] = "uninstalled"
+                self.alert(a, "med", None, tr("Arx was uninstalled. If it wasn't you, someone with root on that "
+                                              "server is removing its defense."))
+            elif why == "witness_removed":
+                a["status"] = "removed"
+                self.alert(a, "med", None, tr("it stopped using this witness (arx witness remove)"))
+            else:
+                a["expect"] = {"why": "unplanned", "until": now + RESTART_GRACE_S}
+                a["alerted"]["silent"] = now  # ya avisado: el silencio que sigue no se repite enseguida
+                self.alert(a, "crit", None, tr("Arx STOPPED and it was not a restart, a shutdown or your pause "
+                                               "({why}). If it wasn't you, someone may be blinding it.",
+                                               why=printable(why or "?")[:120]))
+            return notes
+        a["status"] = "ok"
+        # vuelve a latir: el próximo silencio se avisa aunque haga menos de una hora del anterior aviso de parada
+        a.setdefault("alerted", {}).pop("silent", None)
+        if expect and state in ("starting", "running"):
+            if expect.get("why") == "unplanned":
+                self.alert(a, "med", None, tr("Arx is running again after the stop"))
+            a.pop("expect", None)
+        g = p.get("guard") or {}
+        if g.get("stalled"):
+            ls = g.get("last_sweep")
+            ago = _mins(now - ls) if isinstance(ls, (int, float)) else "?"
+            self.alert(a, "crit", "stalled", tr("Arx's guard has not swept for {ago}: hung or frozen, although "
+                                                "the process answers", ago=ago))
+        elif a["alerted"].pop("stalled", None):
+            self.alert(a, "med", None, tr("the guard is sweeping again"))
+        old_s, new_s = last.get("sensors") or {}, p.get("sensors") or {}
+        for name, on in (old_s.items() if isinstance(old_s, dict) and isinstance(new_s, dict) else []):
+            if on and new_s.get(name) is False:
+                self.alert(a, "high", f"sensor:{name}", tr("it lost its {s} sensor", s=printable(name)[:40]))
+        if last.get("enforce") is True and p.get("enforce") is False:
+            self.alert(a, "med", None, tr("Arx went to observe-only (it no longer acts on its own)"))
+        old_w, new_w = (last.get("watch") or {}).get("process"), (p.get("watch") or {}).get("process")
+        if old_w == "netlink" and new_w not in ("netlink", None):
+            self.alert(a, "high", "watch:process", tr("the real-time process watch is gone ({m})",
+                                                      m=printable(new_w)[:40]))
+        if last.get("version") and p.get("version") and p["version"] != last["version"]:
+            self.event(a, tr("Arx updated: {a} → {b}", a=printable(last["version"])[:30], b=printable(p["version"])[:30]))
+        pause, old_pause = p.get("pause"), last.get("pause")
+        if isinstance(pause, dict) and (not isinstance(old_pause, dict) or pause.get("since") != old_pause.get("since")):
+            until = float(pause.get("until") or now)
+            self.alert(a, "med", None, tr("pause declared until {until} ({reason}). If it wasn't you, someone with "
+                                          "root on that server may be preparing to stop Arx.",
+                                          until=_iso(until)[:16].replace("T", " "),
+                                          reason=printable(pause.get("reason") or "—")[:120]))
+        return notes
+
+    def _entries(self, a: dict, p: dict, now: float) -> tuple[int, dict]:
+        """Las líneas nuevas del registro: se verifican desde el ancla y se guardan."""
+        chain = a.setdefault("chain", {})
+        lines = p.get("entries") or []
+        if not isinstance(lines, list) or len(lines) > MAX_ENTRIES or not all(isinstance(x, str) for x in lines):
+            return 400, {"ok": False, "error": "bad entries"}
+        anc = p.get("anchor")
+        if isinstance(anc, dict) and _hex(anc.get("id"), 32) and anc.get("id") != chain.get("id") \
+                and isinstance(anc.get("ep"), int) and _hex(anc.get("key"), 64):
+            if chain.get("id"):
+                self.alert(a, "crit", f"restart:{anc['id']}", tr("its incident log chain STARTED OVER (state or key "
+                                                                  "deleted): what came before can no longer be "
+                                                                  "continued. The witness keeps its copy."))
+            chain = a["chain"] = {"id": anc["id"], "seq": -1, "head": logchain.genesis_prev(anc["id"]),
+                                  "ep": None, "key": anc["key"], "key_ep": anc["ep"],
+                                  "anchor": dict(anc), "restarted": _iso(now)}
+        if not chain.get("id"):
+            return 200, {"ok": True, "ack": {}}
+        keys = {}
+        if _hex(chain.get("key"), 64):
+            keys[int(chain.get("key_ep", chain.get("ep") or 0) or 0)] = bytes.fromhex(chain["key"])
+        v = logchain.Verifier(keys, keys_for=chain["id"], chain_id=chain["id"], seq=chain.get("seq"),
+                              head=chain.get("head"))
+        v.ep = chain.get("ep")
+        accepted: list[str] = []
+        group: list[str] = []
+        gap = None
+        for text in lines:
+            raw = text.encode("utf-8", "surrogatepass")
+            cid, seq = _seq(raw)
+            group.append(text)
+            if seq is None:
+                continue
+            if cid not in (None, chain["id"]) and not _is_genesis(raw):
+                group = []
+                continue
+            if seq <= int(chain.get("seq") if chain.get("seq") is not None else -1) and not _is_genesis(raw):
+                group = []          # ya lo tiene (un reenvío)
+                continue
+            if v.seq is not None and seq > v.seq + 1 and not p.get("gap_ok") and not _is_genesis(raw):
+                gap = v.seq + 1
+                break
+            for g in group:
+                v.feed(g.encode("utf-8", "surrogatepass"), a.get("copy_lines", 0) + len(accepted) + 1)
+                accepted.append(g)
+            group = []
+        if gap is not None and not accepted:
+            return 409, {"ok": False, "want_from": gap, "ack": {"id": chain["id"], "seq": chain.get("seq")}}
+        if accepted:
+            path = self._copy_path(a["id"])
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, ("\n".join(accepted) + "\n").encode("utf-8", "surrogatepass"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            a["copy_lines"] = a.get("copy_lines", 0) + len(accepted)
+            chain["seq"], chain["head"], chain["ep"] = v.seq, v.head, v.ep
+            if v.ep is not None and keys:
+                k = v._key(v.ep)
+                if k is not None:     # la llave avanza también aquí: el testigo guarda la de la época actual
+                    chain["key"], chain["key_ep"] = k.hex(), v.ep
+            for prob in v.problems[:3]:
+                self.alert(a, "crit", f"chain:{prob.get('seq')}", tr("its incident log does not add up at line "
+                                                                     "{seq}: {what}", seq=prob.get("seq"),
+                                                                     what=prob["what"]))
+            for t in v.tampers[:3]:
+                self.alert(a, "crit", f"tamper:{t.get('seq')}", tr("Arx noted on that server: {what}",
+                                                                   what=printable(t.get("detail") or "?")[:200]))
+        head = p.get("chain") or {}
+        if head.get("id") == chain.get("id") and isinstance(head.get("seq"), int) \
+                and chain.get("seq") is not None and head["seq"] < chain["seq"]:
+            self.alert(a, "crit", f"rollback:{head['seq']}", tr("its incident log went BACK: it says {a} lines, the "
+                                                               "witness already has {b}", a=head["seq"] + 1,
+                                                               b=chain["seq"] + 1))
+        ack = {"id": chain["id"], "seq": chain.get("seq")}
+        if gap is not None:
+            return 409, {"ok": False, "want_from": gap, "ack": ack}
+        return 200, {"ok": True, "ack": ack}
+
+    # silencio
+    def check_silence(self) -> int:
+        now = self.now()
+        n = 0
+        with self.lock:
+            for a in self.agents.values():
+                if a.get("status") in ("removed", "uninstalled"):
+                    continue
+                interval = int(a.get("interval") or 60)
+                deadline = float(a.get("last_rx") or now) + max(SILENT_FACTOR * interval, MIN_SILENT_S)
+                exp = a.get("expect") or {}
+                if exp.get("until"):
+                    deadline = max(deadline, float(exp["until"]))
+                if now <= deadline:
+                    continue
+                since = _iso(float(a.get("last_rx") or now))[:16].replace("T", " ")
+                why = {"restart": tr("it was restarting and did not come back"),
+                       "shutdown": tr("the host was rebooting and did not come back"),
+                       "pause": tr("the declared pause ended and it did not come back")}.get(exp.get("why"), "")
+                if self.alert(a, "crit", "silent", tr("SILENT since {since} UTC ({m} without beats){why}: Arx stopped, "
+                                                      "frozen, cut off from the network, or the host is down.",
+                                                      since=since, m=_mins(now - float(a.get("last_rx") or now)),
+                                                      why=(": " + why) if why else "")):
+                    n += 1
+                a["status"] = "silent"
+            if n:
+                self._save()
+        return n
+
+    def verify_copy(self, aid: str) -> dict:
+        """La copia del testigo, entera, desde el ancla del emparejamiento (para un informe o un juicio)."""
+        a = self.agents.get(aid) or next((x for x in self.agents.values() if x.get("host") == aid), None)
+        if a is None:
+            return {"ok": False, "problems": [{"what": tr("unknown server")}]}
+        anc = (a.get("chain") or {}).get("anchor") or {}
+        keys = {int(anc["ep"]): bytes.fromhex(anc["key"])} if _hex(anc.get("key"), 64) else {}
+        v = logchain.Verifier(keys, keys_for=anc.get("id"), chain_id=anc.get("id"), seq=anc.get("seq"),
+                              head=anc.get("head"))
+        try:
+            for n, raw in logchain.lines_of(self._copy_path(a["id"])):
+                _cid, seq = _seq(raw)
+                if _is_genesis(raw) and v.id != _cid:
+                    v.keys, v.keys_for = {}, None  # una cadena nueva: su ancla llegó en un latido
+                v.feed(raw, n)
+        except FileNotFoundError:
+            pass
+        v.finish()
+        return {**v.report(), "host": a.get("host"), "agent": a["id"]}
+
+
+def _seq(raw: bytes) -> tuple[str | None, int | None]:
+    obj = logchain.parse(raw)
+    c = (obj or {}).get(logchain.FIELD)
+    if isinstance(c, dict) and isinstance(c.get("seq"), int):
+        return c.get("id"), c["seq"]
+    return None, None
+
+
+def _is_genesis(raw: bytes) -> bool:
+    obj = logchain.parse(raw)
+    c = (obj or {}).get(logchain.FIELD)
+    return isinstance(c, dict) and "id" in c
+
+
+# ── HTTPS ────────────────────────────────────────────────────────────────────
+def tls_paths(base: Path | None = None) -> tuple[Path, Path]:
+    d = (base or base_dir()) / "tls"
+    return d / "cert.pem", d / "key.pem"
+
+
+def ensure_cert(base: Path | None = None) -> str:
+    """El certificado del testigo (EC P-256, 10 años, autofirmado: se fija por su sha256). Devuelve el pin."""
+    cert, key = tls_paths(base)
+    if not cert.exists() or not key.exists():
+        cert.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(cert.parent, 0o700)
+        r = subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                            "-nodes", "-days", "3650", "-subj", "/CN=arx-witness", "-keyout", str(key),
+                            "-out", str(cert)], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0 or not cert.exists():
+            raise RuntimeError(tr("could not create the witness certificate with openssl: {e}",
+                                  e=(r.stderr or "").strip()[:200]))
+        os.chmod(key, 0o600)
+        _own(cert.parent)
+        _own(cert)
+        _own(key)
+    return pin_of(cert)
+
+
+def pin_of(cert: Path) -> str:
+    der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+    return hashlib.sha256(der).hexdigest()
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "arx-witness"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # el journal no se llena con cada latido
+        return
+
+    def _send(self, status: int, obj: dict) -> None:
+        data = json.dumps(obj, ensure_ascii=True).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        self.close_connection = True
+
+    def do_GET(self):
+        if self.path == "/v1/health":
+            return self._send(200, {"ok": True})
+        return self._send(404, {"ok": False})
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY:
+            return self._send(413, {"ok": False, "error": "body"})
+        try:
+            obj = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            return self._send(400, {"ok": False, "error": "json"})
+        if not isinstance(obj, dict):
+            return self._send(400, {"ok": False, "error": "json"})
+        w = self.server.witness
+        try:
+            if self.path == "/v1/pair":
+                status, out = w.pair(obj, self.client_address[0])
+            elif self.path == "/v1/beat":
+                status, out = w.beat(obj)
+            else:
+                status, out = 404, {"ok": False}
+        except Exception as e:  # una petición rara nunca tumba al testigo
+            print(f"witness: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
+            status, out = 500, {"ok": False, "error": "internal"}
+        return self._send(status, out)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    """El TLS se negocia en el hilo de cada conexión (con su plazo), no en el que acepta: una conexión lenta no
+    para a las demás. Como mucho MAX_CONCURRENT a la vez."""
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, addr, ctx: ssl.SSLContext, witness: Witness):
+        self.ctx, self.witness = ctx, witness
+        self.slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+        super().__init__(addr, _Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def finish_request(self, request, client_address):
+        request.settimeout(CONN_TIMEOUT_S)
+        try:
+            tls = self.ctx.wrap_socket(request, server_side=True)
+        except (OSError, ssl.SSLError):
+            return
+        try:
+            self.RequestHandlerClass(tls, client_address, self)
+        finally:
+            with contextlib.suppress(OSError):
+                tls.close()
+
+    def handle_error(self, request, client_address):
+        return  # una conexión que se corta a medias no es un error del testigo
+
+
+def make_context(base: Path | None = None) -> ssl.SSLContext:
+    cert, key = tls_paths(base)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(str(cert), str(key))
+    return ctx
+
+
+def parse_listen(text: str | None) -> tuple[str, int]:
+    text = (text or f"0.0.0.0:{DEFAULT_PORT}").strip()
+    host, _, port = text.rpartition(":")
+    host = host.strip("[]") or "0.0.0.0"
+    return host, int(port or DEFAULT_PORT)
+
+
+def _lab_overrides() -> None:
+    """Solo para labs (minutos en vez de horas): los plazos por variable de entorno, nunca por debajo de 5 s."""
+    for name, var in (("MIN_SILENT_S", "ARX_WITNESS_MIN_SILENT_S"), ("MONITOR_EVERY_S", "ARX_WITNESS_MONITOR_S")):
+        raw = os.environ.get(var)
+        if raw and raw.isdigit():
+            globals()[name] = max(5 if name == "MIN_SILENT_S" else 1, int(raw))
+
+
+def serve(listen: str | None = None, base: Path | None = None, ready=None) -> int:
+    _lab_overrides()
+    base = base or base_dir()
+    pin = ensure_cert(base)
+    w = Witness(base)
+    host, port = parse_listen(listen)
+    cls = Server
+    if ":" in host:
+        import socket
+
+        class cls(Server):  # noqa: N801
+            address_family = socket.AF_INET6
+    srv = cls((host, port), make_context(base), w)
+    print(tr("▸ Arx witness listening on {h}:{p}  ·  certificate pin {pin}", h=host, p=srv.server_address[1],
+             pin=pin), flush=True)
+    print(tr("  {n} server(s) under watch · pair a new one with:  arx witness pair", n=len(w.agents)), flush=True)
+    stop = threading.Event()
+
+    def monitor():
+        while not stop.wait(MONITOR_EVERY_S):
+            try:
+                w.check_silence()
+            except Exception as e:
+                print(f"witness monitor: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=monitor, name="arx-witness-monitor", daemon=True).start()
+    if ready is not None:
+        ready(srv)
+    try:
+        srv.serve_forever(poll_interval=1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        srv.server_close()
+    return 0
+
+
+# ── instalar como servicio (en el host testigo) ──────────────────────────────
+UNIT = "/etc/systemd/system/arx-witness.service"
+USER = "arx-witness"
+STATE = "/var/lib/arx-witness"
+
+
+def unit_text(exec_start: str, listen: str, with_creds: bool) -> str:
+    creds = ("# the Arx alert channels of this host (Telegram/webhook), read-only and private to the service\n"
+             "LoadCredential=config.json:/etc/arx/config.json\nLoadCredential=secrets.json:/etc/arx/secrets.json\n"
+             "Environment=ARX_CONFIG_DIR=%d\n") if with_creds else ""
+    return f"""[Unit]
+Description=Arx witness - notices when a protected server goes silent or its log is tampered with
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={USER}
+Group={USER}
+ExecStart={exec_start} witness serve --listen {listen}
+Environment=ARX_WITNESS_DIR={STATE} ARX_STATE_DIR={STATE}/state
+{creds}StateDirectory=arx-witness arx-witness/state
+StateDirectoryMode=0700
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install(listen: str | None = None, exec_start: str | None = None) -> int:
+    from arx.modules import service
+    if not (sys.platform.startswith("linux") and os.geteuid() == 0):
+        print(tr("Requires Linux + root with systemd."))
+        return 1
+    host, port = parse_listen(listen)
+    listen = f"{host}:{port}"
+    if subprocess.run(["id", "-u", USER], capture_output=True).returncode != 0:
+        r = subprocess.run(["useradd", "--system", "--no-create-home", "--home-dir", STATE, "--shell",
+                            "/usr/sbin/nologin", USER], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(tr("could not create the {u} user: {e}", u=USER, e=r.stderr.strip()[:200]))
+            return 1
+    import pwd
+    pw = pwd.getpwnam(USER)
+    base = Path(STATE)
+    for d in (base, base / "state", base / "agents", base / "tls"):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        os.chown(d, pw.pw_uid, pw.pw_gid)
+    os.environ["ARX_WITNESS_DIR"] = str(base)
+    pin = ensure_cert(base)
+    with_creds = os.path.exists("/etc/arx/config.json") and os.path.exists("/etc/arx/secrets.json")
+    Path(UNIT).write_text(unit_text(exec_start or service._default_exec(), listen, with_creds))
+    os.chmod(UNIT, 0o644)
+    for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", "arx-witness.service"]):
+        subprocess.run(cmd, capture_output=True, timeout=60)
+    _accept_own_port(port)
+    print(tr("✓ Arx witness installed and running on port {p} (user {u}, no root).", p=port, u=USER))
+    print(tr("  certificate pin: {pin}", pin=pin))
+    print(tr("  alerts: {v}", v=tr("this host's Arx channels") if with_creds else
+             tr("journal only (configure Arx alerts on this host with arx setup, then run install again)")))
+    print(tr("  next: arx witness pair  (here) → arx witness add … (on each server to protect)"))
+    return 0
+
+
+def _accept_own_port(port: int) -> None:
+    """Si este host también corre Arx, su propio puerto del testigo no es un oyente nuevo sospechoso."""
+    try:
+        from arx.modules import baseline
+        b = baseline.load()
+        if b and b["meta"].get("sealed"):
+            baseline.accept("listen_ports", f"tcp:{port}")
+    except Exception:
+        pass
+
+
+def print_pair(base: Path | None = None, url_hint: str | None = None) -> int:
+    base = base or base_dir()
+    cert, _key = tls_paths(base)
+    if not cert.exists():
+        print(tr("There is no witness here yet: arx witness install (or arx witness serve)."))
+        return 1
+    code = new_code(base)
+    pin = pin_of(cert)
+    host = url_hint or f"https://{os.uname().nodename}:{DEFAULT_PORT}"
+    print(tr("One-time pairing code (15 minutes): {code}", code=code))
+    print(tr("On the server to protect, run:"))
+    print(f"  arx witness add {host} --pin {pin} --code {code}")
+    print(tr("  (use the address at which that server reaches this one)"))
+    return 0
+
+
+def print_agents(base: Path | None = None) -> int:
+    w = Witness(base, quiet=True)
+    if not w.agents:
+        print(tr("No servers under this witness yet (arx witness pair)."))
+        return 0
+    now = time.time()
+    for a in sorted(w.agents.values(), key=lambda x: str(x.get("host"))):
+        ago = int(now - float(a.get("last_rx") or now))
+        ch = a.get("chain") or {}
+        print(f"  {printable(a.get('host'))[:40]:40} {a.get('status', '?'):11} "
+              + tr("last beat {s} s ago · log {n} lines (seq {seq}) · {v}", s=ago, n=a.get("copy_lines", 0),
+                   seq=ch.get("seq"), v=printable((a.get("last") or {}).get("version") or a.get("version"))[:20]))
+    return 0

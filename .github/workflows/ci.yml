@@ -40,6 +40,8 @@ jobs:
         run: sudo bash lab/containers-lab.sh
       - name: Lab del operador IA (inyección, reversión, chat, gasto; modelo falso local)
         run: sudo bash lab/ai-lab.sh
+      - name: Lab del testigo (latido firmado, registro sellado, SIGSTOP, parada sin anunciar; testigo HTTPS local)
+        run: sudo bash lab/witness-lab.sh
 
   build-package:
     needs: test

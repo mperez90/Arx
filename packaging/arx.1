@@ -116,6 +116,24 @@ Sealed incident report, saved in /var/lib/arx/forensics/.
 .B \-\-indicators
 prints only public IPs, hashes and attack types.
 .TP
+.BR "witness " [ add | remove | status | test | deadman | pause | install | serve | pair | agents | verify ]
+External witness. On the server: pair with a witness host
+.RB ( "add \fIurl\fP \-\-pin \fIsha256\fP \-\-code \fIcode\fP" ),
+which then receives a signed beat every minute and the incident log as it is written, and alerts when the
+server goes silent, Arx stops without notice, the guard stops sweeping or the log chain breaks.
+.B pause
+declares a maintenance stop (word, at most 24 h);
+.B deadman
+sets a URL called on every healthy beat. On the witness host:
+.BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
+.TP
+.BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
+The incident log is chained and sealed with a key that moves on every hour.
+.B verify
+checks the chain and the seals;
+.B anchor
+prints the current key, to keep off the server.
+.TP
 .BR "vaccines " [ list " | " update " | " "remove \fIid\fP" ]
 Signed vaccines learned by other Arx hosts, validated locally before they apply.
 .TP

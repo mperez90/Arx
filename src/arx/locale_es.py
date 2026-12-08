@@ -3205,4 +3205,322 @@ ES = {
         'el operador IA propone: {a} ({impact})',
     'not executed: {why}':
         'no se ejecutó: {why}',
+    "⏸ Arx stopped on {host} during the declared pause ({why}) until {until} UTC. If you didn't declare it, someone with root may be blinding it.":
+        '⏸ Arx se paró en {host} durante la pausa declarada ({why}) hasta las {until} UTC. Si no la declaraste tú, alguien con root puede estar cegándolo.',
+    'Arx stopped during the declared pause ({why}) until {until} UTC':
+        'Arx se paró durante la pausa declarada ({why}) hasta las {until} UTC',
+    'the pin is the witness certificate sha256 (64 hex characters)':
+        'el pin es el sha256 del certificado del testigo (64 caracteres hexadecimales)',
+    'an external witness now watches this server: {url}':
+        'un testigo externo vigila ahora este servidor: {url}',
+    'an external witness no longer watches this server: {url}':
+        'un testigo externo ya no vigila este servidor: {url}',
+    'the witness certificate is not the pinned one (someone in between, or the witness changed its certificate)':
+        'el certificado del testigo no es el fijado (alguien en medio, o el testigo cambió de certificado)',
+    'pairing with a witness: {url}':
+        'emparejando con un testigo: {url}',
+    'the witness rejected the pairing':
+        'el testigo rechazó el emparejamiento',
+    '{s} s ago':
+        'hace {s} s',
+    '\n▸ Arx: external witness':
+        '\n▸ Arx: testigo externo',
+    '  dead-man       {v}':
+        '  dead-man       {v}',
+    '\n▸ Arx: incident log check':
+        '\n▸ Arx: comprobación del registro de incidentes',
+    '  lines {n} · sealed {s} · from before the chain {l} · unsealed {u}':
+        '  líneas {n} · selladas {s} · de antes de la cadena {l} · sin sellar {u}',
+    '  seals checked {ok} · not checkable without an earlier key {un}':
+        '  sellos comprobados {ok} · sin comprobar por falta de una llave anterior {un}',
+    'external witness: someone outside notices if Arx is stopped, frozen or its log is touched':
+        'testigo externo: alguien de fuera nota si paran o congelan Arx o tocan su registro',
+    'pair this server with a witness (code from `arx witness pair` there)':
+        'emparejar este servidor con un testigo (el código lo da `arx witness pair` allí)',
+    'sha256 of the witness certificate':
+        'sha256 del certificado del testigo',
+    'one-time pairing code':
+        'código de emparejamiento de un solo uso',
+    'stop sending to a witness (asks for your word)':
+        'dejar de enviar a un testigo (pide tu palabra)',
+    'URL or name':
+        'URL o nombre',
+    'witnesses, last beat, log cursor, dead-man':
+        'testigos, último latido, cursor del registro, dead-man',
+    'send a beat now':
+        'enviar un latido ahora',
+    'a URL called on every healthy beat (healthchecks.io, Uptime Kuma…)':
+        'una URL a la que se llama en cada latido sano (healthchecks.io, Uptime Kuma…)',
+    'URL called instead when the guard is stuck':
+        'URL a la que se llama en su lugar cuando el guardián está atascado',
+    'you are going to stop Arx: the witness does not alert on its silence (asks for your word; at most 24 h)':
+        'vas a parar Arx: el testigo no avisa de su silencio (pide tu palabra; como mucho 24 h)',
+    'install the witness here as a service (no root, its own user)':
+        'instalar aquí el testigo como servicio (sin root, con su propio usuario)',
+    'run the witness in the foreground':
+        'ejecutar el testigo en primer plano',
+    'a one-time code to pair a server with this witness':
+        'un código de un solo uso para emparejar un servidor con este testigo',
+    'the address servers use to reach this witness':
+        'la dirección con la que los servidores llegan a este testigo',
+    'the servers this witness watches':
+        'los servidores que vigila este testigo',
+    "verify this witness's copy of a server's log, from its anchor":
+        'verificar la copia que guarda este testigo del registro de un servidor, desde su ancla',
+    'host name or agent id':
+        'nombre del host o id del agente',
+    'the sealed incident log: verify it, or keep its anchor off the server':
+        'el registro de incidentes sellado: verificarlo o guardar su ancla fuera del servidor',
+    'check the chain and the seals of incidents.jsonl':
+        'comprobar la cadena y los sellos de incidents.jsonl',
+    'the current key with its epoch: write it down off this server':
+        'la llave de ahora con su época: apúntala fuera de este servidor',
+    'Could not pair: {e}':
+        'No se pudo emparejar: {e}',
+    "✓ Paused until {until} UTC. Every witness has been told (and tells you, in case it wasn't you).":
+        '✓ En pausa hasta las {until} UTC. Todos los testigos lo saben (y te lo avisan, por si no fuiste tú).',
+    '  witnesses      none: if someone stops Arx, only its own alert reports it (arx witness add)':
+        '  testigos       ninguno: si alguien para Arx, solo lo cuenta su propio aviso (arx witness add)',
+    '✓ ok':
+        '✓ bien',
+    '      last beat accepted {ago} · log sent up to seq {seq} · {n} lines in total':
+        '      último latido aceptado {ago} · registro enviado hasta seq {seq} · {n} líneas en total',
+    '  pause          until {u} UTC ({r})':
+        '  pausa          hasta las {u} UTC ({r})',
+    '  incident log   sealed chain {id} · {n} lines · epoch {ep}':
+        '  registro       cadena sellada {id} · {n} líneas · época {ep}',
+    '  incident log   not sealed yet':
+        '  registro       aún sin sellar',
+    '  ⚠ line {line}: Arx noted: {d}':
+        '  ⚠ línea {line}: Arx anotó: {d}',
+    '  ✗ line {line}: {what}':
+        '  ✗ línea {line}: {what}',
+    'Anchor of the incident log (epoch {ep}, line {seq}):':
+        'Ancla del registro de incidentes (época {ep}, línea {seq}):',
+    "Keep it OFF this server (a password manager, paper). With it, arx log verify --anchor checks every seal written from now on; whoever takes this server later cannot forge them. Anyone who reads it can forge the current hour's lines: do not paste it in a chat.":
+        'Guárdala FUERA de este servidor (un gestor de contraseñas, papel). Con ella, arx log verify --anchor comprueba cada sello escrito desde ahora; quien tome este servidor después no puede falsificarlos. Quien la lea puede falsificar las líneas de la hora actual: no la pegues en un chat.',
+    "✓ Paired. The witness now receives this server's beat every minute and its incident log as it is written.":
+        '✓ Emparejado. El testigo recibe ahora el latido de este servidor cada minuto y su registro de incidentes según se escribe.',
+    '  agent id: {a}':
+        '  id del agente: {a}',
+    '✓ Witness removed (it was told).':
+        '✓ Testigo quitado (se le avisó).',
+    'No witness with that URL or name.':
+        'No hay ningún testigo con esa URL o nombre.',
+    '✓ Dead-man URL off.':
+        '✓ URL dead-man desactivada.',
+    '✓ Dead-man URL set: it is called on every healthy beat.':
+        '✓ URL dead-man puesta: se la llama en cada latido sano.',
+    '✓ Pause ended.':
+        '✓ Pausa terminada.',
+    'Say how long: arx witness pause 30m (s, m, h, d; at most 24 h).':
+        'Di cuánto tiempo: arx witness pause 30m (s, m, h, d; como mucho 24 h).',
+    'No witness and no dead-man URL configured (arx witness add …).':
+        'No hay testigos ni URL dead-man configurados (arx witness add …).',
+    '  ✓ the chain is intact':
+        '  ✓ la cadena está intacta',
+    'The incident log is not sealed yet (it starts with the next incident).':
+        'El registro de incidentes aún no está sellado (empieza con el próximo incidente).',
+    'The anchor is ID:EPOCH:KEY (as printed by arx log anchor).':
+        'El ancla es ID:ÉPOCA:LLAVE (como la imprime arx log anchor).',
+    'on · last call {ago} ({ok})':
+        'activa · última llamada {ago} ({ok})',
+    ' (with an anchor from off the server, the seals of every epoch are checked too: arx log verify --anchor …)':
+        ' (con un ancla guardada fuera del servidor se comprueban también los sellos de todas las épocas: arx log verify --anchor …)',
+    'dead-man: {v}':
+        'dead-man: {v}',
+    'The dead-man URL must be http(s).':
+        'La URL dead-man debe ser http(s).',
+    'failed':
+        'falló',
+    'incident log sealed from here on (chain {id})':
+        'registro de incidentes sellado desde aquí (cadena {id})',
+    "someone touched Arx's incident log between two writes: it may be an attempt to cover tracks":
+        'alguien tocó el registro de incidentes de Arx entre dos escrituras: puede ser un intento de borrar huellas',
+    "the incident log chain started over: Arx's chain state or its key disappeared (someone may be covering their tracks)":
+        'la cadena del registro de incidentes empezó de nuevo: desapareció el estado de la cadena o su llave (alguien puede estar borrando huellas)',
+    "a line that is not Arx's (not JSON or not sealed)":
+        'una línea que no es de Arx (no es JSON o no está sellada)',
+    'a sealed line without its number or epoch':
+        'una línea sellada sin su número o su época',
+    'lines missing or reordered: expected {a}, found {b}':
+        'faltan líneas o están desordenadas: se esperaba {a} y aparece {b}',
+    'the chain breaks here: this line does not follow the one before it':
+        'la cadena se rompe aquí: esta línea no sigue a la anterior',
+    'an epoch going backwards':
+        'una época que va hacia atrás',
+    '{c} unsealed line(s) at the end (Arx could not seal them yet)':
+        '{c} línea(s) sin sellar al final (Arx aún no pudo sellarlas)',
+    'there is no incident log':
+        'no hay registro de incidentes',
+    '{n} bytes were added to the incident log by something other than Arx':
+        'algo que no es Arx añadió {n} bytes al registro de incidentes',
+    'lines were added to the incident log by something other than Arx':
+        'algo que no es Arx añadió líneas al registro de incidentes',
+    'a sealed line before the start of the chain':
+        'una línea sellada antes del principio de la cadena',
+    'the chain started over here (a new chain {id})':
+        'la cadena empezó de nuevo aquí (una cadena nueva {id})',
+    'the lines before this chain began were edited after it started':
+        'las líneas de antes de esta cadena se editaron después de que empezara',
+    '{c} unsealed line(s) before this one were added, removed or changed':
+        '{c} línea(s) sin sellar antes de esta se añadieron, quitaron o cambiaron',
+    'the seal does not match: this line was forged or changed':
+        'el sello no coincide: esta línea se falsificó o se cambió',
+    'the log does not end where Arx left it (seq {a}): lines were removed or replaced at the end':
+        'el registro no acaba donde lo dejó Arx (seq {a}): se quitaron o sustituyeron líneas al final',
+    'the log file is not the one Arx left (size or inode)':
+        'el fichero del registro no es el que dejó Arx (tamaño o inodo)',
+    'the incident log was replaced or deleted (another file at its path)':
+        'el registro de incidentes se sustituyó o se borró (otro fichero en su ruta)',
+    'the incident log was cut: it is {a} bytes shorter than Arx left it':
+        'el registro de incidentes fue recortado: tiene {a} bytes menos de los que dejó Arx',
+    'the end of the incident log was edited':
+        'se editó el final del registro de incidentes',
+    '🔭 Witness · {host}: {msg}':
+        '🔭 Testigo · {host}: {msg}',
+    '▸ Arx witness listening on {h}:{p}  ·  certificate pin {pin}':
+        '▸ Testigo de Arx escuchando en {h}:{p}  ·  pin del certificado {pin}',
+    '  {n} server(s) under watch · pair a new one with:  arx witness pair':
+        '  {n} servidor(es) vigilados · empareja otro con:  arx witness pair',
+    '✓ Arx witness installed and running on port {p} (user {u}, no root).':
+        '✓ Testigo de Arx instalado y en marcha en el puerto {p} (usuario {u}, sin root).',
+    '  certificate pin: {pin}':
+        '  pin del certificado: {pin}',
+    '  alerts: {v}':
+        '  avisos: {v}',
+    '  next: arx witness pair  (here) → arx witness add … (on each server to protect)':
+        '  siguiente: arx witness pair  (aquí) → arx witness add … (en cada servidor a proteger)',
+    'One-time pairing code (15 minutes): {code}':
+        'Código de emparejamiento de un solo uso (15 minutos): {code}',
+    'On the server to protect, run:':
+        'En el servidor a proteger, ejecuta:',
+    '  (use the address at which that server reaches this one)':
+        '  (usa la dirección con la que ese servidor llega a este)',
+    'Requires Linux + root with systemd.':
+        'Requiere Linux + root con systemd.',
+    'There is no witness here yet: arx witness install (or arx witness serve).':
+        'Aquí aún no hay testigo: arx witness install (o arx witness serve).',
+    'No servers under this witness yet (arx witness pair).':
+        'Este testigo aún no vigila ningún servidor (arx witness pair).',
+    'now under this witness (paired{again})':
+        'ahora bajo este testigo (emparejado{again})',
+    'its clock is off by {s} s':
+        'su reloj va desviado {s} s',
+    'back after {m} without beats':
+        'ha vuelto tras {m} sin latidos',
+    "Arx's guard has not swept for {ago}: hung or frozen, although the process answers":
+        'el guardián de Arx no barre desde hace {ago}: colgado o congelado, aunque el proceso responda',
+    'Arx went to observe-only (it no longer acts on its own)':
+        'Arx pasó a solo observar (ya no actúa por su cuenta)',
+    'the real-time process watch is gone ({m})':
+        'desapareció la vigilancia de procesos en tiempo real ({m})',
+    'Arx updated: {a} → {b}':
+        'Arx se actualizó: {a} → {b}',
+    "pause declared until {until} ({reason}). If it wasn't you, someone with root on that server may be preparing to stop Arx.":
+        'pausa declarada hasta las {until} ({reason}). Si no fuiste tú, alguien con root en ese servidor puede estar preparándose para parar Arx.',
+    'its incident log went BACK: it says {a} lines, the witness already has {b}':
+        'su registro de incidentes fue hacia ATRÁS: dice {a} líneas y el testigo ya tiene {b}',
+    'could not create the witness certificate with openssl: {e}':
+        'no se pudo crear el certificado del testigo con openssl: {e}',
+    'could not create the {u} user: {e}':
+        'no se pudo crear el usuario {u}: {e}',
+    'last beat {s} s ago · log {n} lines (seq {seq}) · {v}':
+        'último latido hace {s} s · registro {n} líneas (seq {seq}) · {v}',
+    'unknown or expired pairing code':
+        'código de emparejamiento desconocido o caducado',
+    "a beat arrived with a signature that is not this server's: someone is impersonating it":
+        'llegó un latido con una firma que no es la de este servidor: alguien lo suplanta',
+    'a repeated or old beat arrived (replayed?)':
+        'llegó un latido repetido o antiguo (¿reenviado?)',
+    'the host rebooted and Arx is back':
+        'el host se reinició y Arx ha vuelto',
+    'the host rebooted without notice (a crash, power loss or a forced reboot)':
+        'el host se reinició sin aviso (un fallo, un corte de luz o un reinicio forzado)',
+    'Arx restarted without reporting a stop (killed?)':
+        'Arx se reinició sin avisar de una parada (¿lo mataron?)',
+    'Arx is restarting':
+        'Arx se está reiniciando',
+    'Arx is running again after the stop':
+        'Arx vuelve a funcionar tras la parada',
+    'the guard is sweeping again':
+        'el guardián vuelve a barrer',
+    'it lost its {s} sensor':
+        'perdió su sensor {s}',
+    'its incident log chain STARTED OVER (state or key deleted): what came before can no longer be continued. The witness keeps its copy.':
+        'la cadena de su registro de incidentes EMPEZÓ DE NUEVO (estado o llave borrados): lo anterior ya no se puede continuar. El testigo conserva su copia.',
+    'its incident log does not add up at line {seq}: {what}':
+        'su registro de incidentes no cuadra en la línea {seq}: {what}',
+    'Arx noted on that server: {what}':
+        'Arx anotó en ese servidor: {what}',
+    'SILENT since {since} UTC ({m} without beats){why}: Arx stopped, frozen, cut off from the network, or the host is down.':
+        'CALLADO desde las {since} UTC ({m} sin latidos){why}: Arx parado, congelado, sin red, o el host caído.',
+    "this host's Arx channels":
+        'los canales de Arx de este host',
+    'journal only (configure Arx alerts on this host with arx setup, then run install again)':
+        'solo el journal (configura los avisos de Arx en este host con arx setup y vuelve a instalar)',
+    'the host is shutting down or rebooting':
+        'el host se está apagando o reiniciando',
+    'unknown server':
+        'servidor desconocido',
+    ' again':
+        ' de nuevo',
+    'Arx stopped during the declared pause':
+        'Arx se paró durante la pausa declarada',
+    'it was restarting and did not come back':
+        'se estaba reiniciando y no volvió',
+    'the host was rebooting and did not come back':
+        'el host se estaba reiniciando y no volvió',
+    'the declared pause ended and it did not come back':
+        'la pausa declarada terminó y no volvió',
+    "Arx was uninstalled. If it wasn't you, someone with root on that server is removing its defense.":
+        'Arx se desinstaló. Si no fuiste tú, alguien con root en ese servidor está quitando su defensa.',
+    'it stopped using this witness (arx witness remove)':
+        'dejó de usar este testigo (arx witness remove)',
+    "Arx STOPPED and it was not a restart, a shutdown or your pause ({why}). If it wasn't you, someone may be blinding it.":
+        'Arx SE PARÓ y no era un reinicio, un apagado ni tu pausa ({why}). Si no fuiste tú, alguien puede estar cegándolo.',
+    '  external witness: {v}':
+        '  testigo externo: {v}',
+    '{n} witness(es), a signed beat every {s} s':
+        '{n} testigo(s), un latido firmado cada {s} s',
+    'none (arx witness add): if someone stops Arx, only its own alert reports it':
+        'ninguno (arx witness add): si alguien para Arx, solo lo cuenta su propio aviso',
+    'Incident log: sealed chain {id} · line {seq} · {state}':
+        'Registro de incidentes: cadena sellada {id} · línea {seq} · {state}',
+    'intact':
+        'intacto',
+    '⚠ {p} problem(s), {t} tampering noted (arx log verify)':
+        '⚠ {p} problema(s), {t} manipulación(es) anotadas (arx log verify)',
+    'Arx is being upgraded':
+        'Arx se está actualizando',
+    'no external witness: if someone stops or freezes Arx, only its own alert reports it':
+        'sin testigo externo: si alguien para o congela Arx, solo lo cuenta su propio aviso',
+    'another host:  sudo arx witness install  ·  here:  sudo arx witness add …  (or a dead-man URL:  sudo arx witness deadman <url>)':
+        'en otro host:  sudo arx witness install  ·  aquí:  sudo arx witness add …  (o una URL dead-man:  sudo arx witness deadman <url>)',
+    'incident log sealed and intact ({n} lines)':
+        'registro de incidentes sellado e intacto ({n} líneas)',
+    'the incident log does not add up: {p} problem(s), {t} tampering noted':
+        'el registro de incidentes no cuadra: {p} problema(s), {t} manipulación(es) anotadas',
+    'sudo arx log verify  (and compare with your witness:  arx witness verify)':
+        'sudo arx log verify  (y compáralo con tu testigo:  arx witness verify)',
+    'witness {w}: no beat accepted for {age} ({why})':
+        'testigo {w}: ningún latido aceptado desde hace {age} ({why})',
+    'sudo arx witness test  ·  is the guard running? is the witness reachable?':
+        'sudo arx witness test  ·  ¿corre el guardián? ¿se llega al testigo?',
+    'witness {w}: beat accepted {age} ago':
+        'testigo {w}: latido aceptado hace {age}',
+    'dead-man URL: last call failed':
+        'URL dead-man: la última llamada falló',
+    'check the dead-man URL:  arx witness deadman':
+        'revisa la URL dead-man:  arx witness deadman',
+    'dead-man URL: on':
+        'URL dead-man: activa',
+    'ever':
+        'nunca',
+    'no error recorded':
+        'sin error anotado',
+    '  witness        {n} · last beat accepted {v}':
+        '  testigo        {n} · último latido aceptado {v}',
+    '  witness        none  (arx witness add: someone outside notices if Arx is stopped)':
+        '  testigo        ninguno  (arx witness add: alguien de fuera nota si paran Arx)',
 }

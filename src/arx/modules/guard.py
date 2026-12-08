@@ -1793,6 +1793,13 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(persist_watch_status, None)
     if not once and telegram.enabled(cfg):  # en un hilo: el chat nunca retrasa la defensa
         threading.Thread(target=telegram.loop, args=(cfg,), daemon=True).start()
+    if not once and response._is_linux_root():  # W8: latido a los testigos, la llave del registro avanza, flota y
+        from arx.modules import witness           # watchdog de systemd, en su hilo (el servicio: root en Linux)
+        witness.start(cfg)
+        ws = witness.settings(cfg)
+        print(tr("  external witness: {v}", v=tr("{n} witness(es), a signed beat every {s} s",
+                                                  n=len(ws["targets"]), s=ws["interval_s"]) if ws["targets"]
+                 else tr("none (arx witness add): if someone stops Arx, only its own alert reports it")))
     started_with = enforce
     config.write_json(_mode_seen_path(), {"enforce": enforce})
     reported: set = set()  # dedup de eventos ya enviados a la consola en esta sesión
@@ -1856,7 +1863,15 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             print(tr("\n▸ Engine (LLM):\n  ") + assessment.replace("\n", "\n  "))
         for rep in slow.reports:
             print("\n" + rep["summary"])
-        if fleet.enabled():  # flota (Business): heartbeat + hallazgos nuevos, best-effort
+        if not once and response._is_linux_root():
+            from arx.modules import witness
+            witness.note_sweep(enforce, interval)  # el latido dice cuándo barrió el guardián por última vez
+            if fleet.enabled():  # flota (Business): lo nuevo, a la cola del hilo del latido (la red nunca aquí)
+                fresh = [f for f in findings if (f.get("kind"), f.get("detail")) not in reported]
+                if fresh:
+                    witness.fleet_findings(fresh)
+                    reported.update((f.get("kind"), f.get("detail")) for f in fresh)
+        elif fleet.enabled():  # sin hilo de latido (--once, o fuera del servicio): como antes
             try:
                 fleet.heartbeat(fleet.status_summary())
                 fresh = [f for f in findings if (f.get("kind"), f.get("detail")) not in reported]
