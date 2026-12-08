@@ -46,6 +46,16 @@ fi
 on "systemctl is-active -q arx" || { echo "arx no está activo en $VM"; exit 1; }
 MODE=$(on "systemctl cat arx | grep -q 'guard --enforce' && echo enforce || echo observe")
 echo "  modo: $MODE · Atomic Red Team $COMMIT"
+# lo que dejaron labs anteriores en esta VM (cuentas de prueba, paquetes) se acepta antes de medir: si no, la próxima
+# vez que cambie /etc/passwd sale entero en la ventana de otra prueba (medido: «other» por cuentas de hace horas)
+on "python3 - <<'PY'
+import sys
+sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import response
+n = sum(1 for fp, e in list(response.load_findings().items())
+        if isinstance(e, dict) and e.get('kind') == 'integrity' and not e.get('gone_at') and response.accept(fp))
+print(f'  deriva de integridad anterior aceptada: {n}')
+PY"
 on "touch /etc/arxlab-attack; python3 -c \"
 import json, sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); from arx.modules import response
 json.dump([u['id'] for u in response.undoable()], open('/var/tmp/arxlab-attack-undo.json', 'w'))\""
