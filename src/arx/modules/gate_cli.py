@@ -1,0 +1,270 @@
+"""Arx · gate_cli: `arx gate …` (W5, 0.1.0)
+
+  arx gate                          estado: modo pedido y efectivo, zonas, cuentas, lo último decidido
+  arx gate on                       empezar a observar (anota lo que habría denegado; no deniega nada)
+  arx gate prevent [--force]        denegar de verdad (palabra; guardián con --enforce y días de observación)
+  arx gate observe                  volver a observar (palabra: es aflojar)
+  arx gate off                      apagarlo (palabra)
+  arx gate allow PATRÓN [--unit U] [--sha256 H]   permitir una costumbre legítima (palabra)
+  arx gate allow --learned          permitir todo lo observado hasta ahora (palabra)
+  arx gate immutable IMAGEN [--remove]   contenedores de esa imagen: solo lo que traía la imagen
+  arx gate deny-hash SHA256         denegar siempre ese fichero en las zonas marcadas
+  arx gate log [--n N]              lo último que decidió
+  arx gate run                      el servicio (lo lanza systemd)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import time
+from datetime import datetime, timezone
+
+from arx import config
+from arx.i18n import tr
+from arx.redact import printable
+
+
+def register(sub) -> None:
+    p = sub.add_parser("gate", help=tr("prevention: stop what services and containers try to run from writable "
+                                       "places, before it runs"))
+    s = p.add_subparsers(dest="gate_cmd")
+    s.add_parser("status", help=tr("requested and effective mode, zones, counts, latest decisions"))
+    s.add_parser("on", help=tr("start observing (records what it would deny; denies nothing)"))
+    pp = s.add_parser("prevent", help=tr("deny for real (asks for your word; needs guard --enforce and days of "
+                                         "observation)"))
+    pp.add_argument("--force", action="store_true", help=tr("without the days of observation or with pending "
+                                                            "would-denies"))
+    s.add_parser("observe", help=tr("go back to observing (asks for your word)"))
+    s.add_parser("off", help=tr("turn it off (asks for your word)"))
+    pa = s.add_parser("allow", help=tr("allow a legitimate habit (asks for your word)"))
+    pa.add_argument("pattern", nargs="?", help=tr("path or glob (/tmp/*/build-helper)"))
+    pa.add_argument("--unit", default=None, help=tr("only for this service"))
+    pa.add_argument("--sha256", default=None, help=tr("only this exact file"))
+    pa.add_argument("--learned", action="store_true", help=tr("allow everything observed so far"))
+    pi = s.add_parser("immutable", help=tr("containers of this image: only what the image brought may run"))
+    pi.add_argument("image")
+    pi.add_argument("--remove", action="store_true")
+    pd = s.add_parser("deny-hash", help=tr("always deny this file in the marked places"))
+    pd.add_argument("sha256")
+    pl = s.add_parser("log", help=tr("what it decided last"))
+    pl.add_argument("--n", type=int, default=30)
+    s.add_parser("run", help=tr("the service (systemd runs it)"))
+
+
+def _word(cfg: dict) -> bool:
+    import getpass
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return False
+    word = getpass.getpass(tr("Authorization word: ")).strip()
+    if not config.verify_word(word, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing changed."))
+        return False
+    return True
+
+
+def _set(**values) -> dict:
+    with config.locked():
+        cfg = config.load_config() or {}
+        g = cfg.setdefault("gate", {})
+        for k, v in values.items():
+            if v is None:
+                g.pop(k, None)
+            else:
+                g[k] = v
+        config.save_config(cfg)
+    return cfg
+
+
+def _events(n: int = 2000) -> list[dict]:
+    from arx.modules import gate
+    try:
+        lines = gate.events_path().read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def _observed_habits(days: int = 30) -> dict[tuple, int]:
+    """(unidad o contenedor, forma de la ruta) → veces que se habría denegado en los últimos días."""
+    from arx.modules import gate
+    cut = time.time() - days * 86400
+    out: dict[tuple, int] = {}
+    for e in _events(20000):
+        if e.get("action") not in ("would_deny", "denied") or float(e.get("at") or 0) < cut:
+            continue
+        w = e.get("who") or {}
+        key = (w.get("unit"), gate.shape(str(e.get("path") or "")))
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def _restart_gate() -> None:
+    from arx.modules import gate
+    if gate.install_unit():
+        gate.systemctl("daemon-reload")
+        gate.systemctl("enable", "arx-gate.service")
+        gate.systemctl("restart", "arx-gate.service")
+
+
+def run(args: argparse.Namespace) -> int:
+    from arx.modules import gate, guard
+    cmd = getattr(args, "gate_cmd", None) or "status"
+    if cmd == "run":
+        return gate.run_service()
+    cfg = config.load_config() or {}
+    s = gate.settings(cfg)
+    if cmd == "on":
+        if s["mode"] != "off":
+            print(tr("The gate is already on ({mode}).", mode=s["mode"]))
+            return 0
+        _set(mode="observe", since=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        _restart_gate()
+        print(tr("✓ Gate observing: it records what it WOULD deny and denies nothing. After {d} days, review "
+                 "arx gate log and, if all is in order, arx gate prevent.", d=gate.OBSERVE_DAYS))
+        return 0
+    if cmd == "prevent":
+        if guard.mode_seen() is not True:
+            print(tr("The guard runs in observe-only mode: the gate only denies when Arx acts (arx service install "
+                     "--enforce)."))
+            return 1
+        since = s.get("since")
+        try:
+            days = (datetime.now(timezone.utc) - datetime.fromisoformat(since)).days if since else 0
+        except ValueError:
+            days = 0
+        habits = {k: n for k, n in _observed_habits(gate.OBSERVE_DAYS).items() if not _covered(k, s)}
+        if not args.force and (s["mode"] == "off" or days < gate.OBSERVE_DAYS):
+            print(tr("Only {d} day(s) observing (it takes {n}): arx gate on, wait, and review arx gate log. "
+                     "--force to skip it.", d=days, n=gate.OBSERVE_DAYS))
+            return 1
+        if habits and not args.force:
+            print(tr("In prevent mode these would be denied (allow what is legitimate first, or --force):"))
+            for (unit, sh), n in sorted(habits.items(), key=lambda kv: -kv[1])[:20]:
+                print(f"  {n:5}×  {printable(unit or '—')}  {printable(sh)}")
+            return 1
+        if not _word(cfg):
+            return 1
+        _set(mode="prevent")
+        st = config.read_json(gate._state_path(), {}) or {}
+        st.pop("avalanche", None)
+        st["avalanche_cleared"] = time.time()
+        config.write_json(gate._state_path(), st)
+        _restart_gate()
+        print(tr("✓ Gate in prevent mode: services and containers can no longer run files from writable places "
+                 "(what you allowed still runs). A storm of denials puts it back to observing and tells you."))
+        return 0
+    if cmd in ("observe", "off"):
+        if s["mode"] == "off" or (cmd == "observe" and s["mode"] == "observe"):
+            print(tr("Nothing to change (the gate is {mode}).", mode=s["mode"]))
+            return 0
+        if not _word(cfg):
+            return 1
+        if cmd == "off":
+            _set(mode="off")
+            gate.systemctl("stop", "arx-gate.service")
+            gate.systemctl("disable", "arx-gate.service")
+            print(tr("✓ Gate off."))
+        else:
+            _set(mode="observe")
+            print(tr("✓ Gate observing again (it applies within 15 s)."))
+        return 0
+    if cmd == "allow":
+        rules = list(s["allow"])
+        if args.learned:
+            new = [{"unit": unit, "path": sh} for (unit, sh) in _observed_habits(365) if not _covered((unit, sh), s)]
+        elif args.pattern or args.sha256:
+            if args.sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
+                print(tr("The sha256 is 64 hexadecimal characters."))
+                return 1
+            if args.pattern and not args.pattern.startswith("/"):
+                print(tr("The pattern is an absolute path (globs allowed: /tmp/*/helper)."))
+                return 1
+            new = [{k: v for k, v in {"path": args.pattern, "unit": args.unit,
+                                      "sha256": (args.sha256 or "").lower() or None}.items() if v}]
+        else:
+            print(tr("Say what: arx gate allow /tmp/*/helper [--unit x.service], or --learned."))
+            return 1
+        if not new:
+            print(tr("Nothing new to allow."))
+            return 0
+        for r in new:
+            print(f"  + {printable(r.get('unit') or '*')}  {printable(r.get('path') or '')}  "
+                  f"{(r.get('sha256') or '')[:16]}")
+        if not _word(cfg):
+            return 1
+        _set(allow=rules + new)
+        print(tr("✓ Allowed ({n}). The gate applies it within 15 s.", n=len(new)))
+        return 0
+    if cmd == "immutable":
+        imgs = [i for i in s["immutable"] if i != args.image]
+        if args.remove:
+            if not _word(cfg):
+                return 1
+            _set(immutable=imgs)
+            print(tr("✓ {i} is no longer immutable.", i=printable(args.image)))
+        else:
+            _set(immutable=imgs + [args.image])
+            print(tr("✓ Containers of {i}: only what the image brought may run (in prevent mode).",
+                     i=printable(args.image)))
+        return 0
+    if cmd == "deny-hash":
+        h = args.sha256.lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", h):
+            print(tr("The sha256 is 64 hexadecimal characters."))
+            return 1
+        _set(deny_sha256=sorted(set(s["deny_sha256"]) | {h}))
+        print(tr("✓ That file is denied in every marked place (applies within 15 s)."))
+        return 0
+    if cmd == "log":
+        evs = _events(max(1, args.n))
+        if not evs:
+            print(tr("Nothing decided yet."))
+            return 0
+        for e in evs:
+            at = datetime.fromtimestamp(float(e.get("at") or 0), timezone.utc).isoformat(timespec="seconds")[:19]
+            w = e.get("who") or {}
+            actor = w.get("unit") or w.get("container") or w.get("kind") or "?"
+            print(f"  {at}  {e.get('action', '?'):10}  {printable(actor)[:30]:30}  {printable(e.get('path') or '')}")
+        return 0
+    st = gate.status()
+    print(tr("\n▸ Arx: gate (prevention)"))
+    print(tr("  mode           {req} (effective: {eff})", req=st["configured"], eff=st["effective"]))
+    if st.get("avalanche"):
+        print(tr("  ⚠ it went back to observing by itself after {n} denials in a minute (arx gate log; arx gate "
+                 "prevent to deny again)", n=st["avalanche"].get("count")))
+    if st.get("zones"):
+        print(tr("  zones          {z}", z=", ".join(printable(z) for z in st["zones"])))
+        print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))
+    c = st.get("counts") or {}
+    print(tr("  decided        {d} · denied {x} · would deny {w}", d=c.get("decided", 0), x=c.get("denied", 0),
+             w=c.get("would_deny", 0)))
+    if st.get("failed"):
+        print(tr("  not marked     {f}", f="; ".join(printable(f) for f in st["failed"][:5])))
+    habits = {k: n for k, n in _observed_habits(gate.OBSERVE_DAYS).items() if not _covered(k, s)}
+    if habits:
+        print(tr("  would deny     {n} habit(s) in the last {d} days (arx gate log; arx gate allow …)", n=len(habits),
+                 d=gate.OBSERVE_DAYS))
+    print()
+    return 0
+
+
+def _covered(habit: tuple, s: dict) -> bool:
+    """¿Una regla permitida ya cubre esta costumbre (unidad, forma)?"""
+    import fnmatch
+    unit, sh = habit
+    for a in s["allow"]:
+        if a.get("unit") and a["unit"] != unit:
+            continue
+        if a.get("path") and (a["path"] == sh or fnmatch.fnmatchcase(sh, a["path"])):
+            return True
+    return False

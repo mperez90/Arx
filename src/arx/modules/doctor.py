@@ -195,7 +195,7 @@ def _parse_iso(text) -> datetime | None:
 
 
 # ── 3 y 4. exec_watch, file_watch ────────────────────────────────────────────
-_MODE_STATUS = {"full": OK, "netlink": OK, "partial": WARN, "degraded": WARN, "scan": WARN,
+_MODE_STATUS = {"full": OK, "netlink": OK, "gate": OK, "partial": WARN, "degraded": WARN, "scan": WARN,
                 "unavailable": FAIL, "off": FAIL}
 
 

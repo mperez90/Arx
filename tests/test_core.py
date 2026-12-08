@@ -6886,12 +6886,37 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
                 mock.patch.object(self.f, "_listen", side_effect=listener), \
                 mock.patch.object(self.f, "_watchdog"), \
                 mock.patch.object(self.prov, "system_root", return_value=""), \
+                mock.patch.object(self.f, "gate_active", return_value=False), \
                 mock.patch.object(self.f.threading, "Thread", InlineThread):
             self.assertTrue(self.f.start())
+        # 0.1.0: el guardián nunca retiene aperturas (un guardián congelado colgaba sudo y SSH): notificación
         libc.fanotify_init.assert_called_once_with(
-            self.f.FAN_CLASS_CONTENT | self.f.FAN_CLOEXEC | self.f.FAN_NONBLOCK,
+            self.f.FAN_CLASS_NOTIF | self.f.FAN_CLOEXEC | self.f.FAN_NONBLOCK,
             os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC)
         mark.assert_not_called()
+
+    def test_with_arx_gate_capturing_the_guard_opens_no_group_at_all(self):
+        old_state = dict(self.f._state)
+        self.addCleanup(self.f._state.update, old_state)
+        libc = mock.Mock()
+        with mock.patch.object(self.f, "_libc", return_value=libc), \
+                mock.patch.object(self.f, "gate_active", return_value=True):
+            self.assertTrue(self.f.start())
+            self.assertEqual(self.f.refresh(), "gate")
+        libc.fanotify_init.assert_not_called()
+        self.assertEqual(self.f._state["mode"], "gate")
+
+    def test_what_arx_gate_captured_reaches_the_read_profile(self):
+        from arx import config
+        rec = {"pid": 4242, "start": 7, "exe": "/usr/bin/cat", "unit": "system.slice/app.service", "uid": 33,
+               "file": "/etc/shadow", "at": 1.0}
+        with open(config.state_dir() / "gate_files.jsonl", "w") as f:
+            f.write(__import__("json").dumps(rec) + "\n")
+        self.f._events.clear()
+        self.addCleanup(self.f._events.clear)
+        got = self.f.drain()
+        self.assertEqual([(e["unit"], e["file"]) for e in got], [("system.slice/app.service", "/etc/shadow")])
+        self.assertEqual(self.f.drain(), [])                    # por cursor: una vez
 
     def test_file_close_invalidates_the_fd_without_holding_the_lock_in_the_kernel(self):
         old_state = dict(self.f._state)
@@ -6915,7 +6940,7 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
             self.assertFalse(self.f._respond(10, 7))
         close.assert_called_once_with(10)
 
-    def test_sensitive_marks_use_permission_events_and_check_every_result(self):
+    def test_sensitive_marks_use_notification_events_and_check_every_result(self):
         self.f._state.update(fd=10, running=True)
         self.addCleanup(self.f._state.update, running=False, fd=-1)
         libc = mock.Mock()
@@ -6924,7 +6949,7 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
             self.f._mark(libc, 10)
         self.assertEqual(self.f._state["marks"], ["/etc/shadow"])
         self.assertEqual(self.f._state["failed"][0]["path"], "/etc/sudoers")
-        self.assertEqual(libc.fanotify_mark.call_args.args[2], self.f.FAN_OPEN_PERM)
+        self.assertEqual(libc.fanotify_mark.call_args.args[2], self.f.FAN_OPEN)   # nunca un permiso en el guardián
 
     def _subjects(self, status):
         return {"system.slice/app.service": {"unit": "app.service", "status": status, "dest": {}, "extensions": [],

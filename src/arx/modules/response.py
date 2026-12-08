@@ -71,6 +71,13 @@ MAX_LLM_LOCKS_PER_HOUR = 2     # freno propio: el modelo puede estar siendo mani
 
 # kind → (tier, acción de remediación, reversible, por qué ese nivel)
 _PLAN: dict[str, tuple[int, str, bool, str]] = {
+    # W5 (0.1.0): el gate ya lo paró antes de que corriera; lo que queda es avisarte y mirar quién lo intentó
+    "gate_denied": (0, tr("already stopped before it ran: alert"), True,
+                    tr("the gate denied the exec; the service that tried deserves a look (arx explain)")),
+    "gate_would_deny": (0, tr("log (the gate is observing)"), True,
+                        tr("in prevent mode this would have been denied; if it is legitimate: arx gate allow")),
+    "gate_avalanche": (0, tr("log and alert"), True,
+                       tr("too many denials in a minute: the gate went back to observing so it breaks nothing")),
     "integrity": (2, tr("revert the critical file to a known good copy"), True,
                   tr("altering credentials or system files is sensitive → needs your word")),
     "listen_ports": (1, tr("block the port in the firewall (temporary, auto-expires)"), True,

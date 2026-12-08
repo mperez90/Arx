@@ -1459,6 +1459,50 @@ final editado o líneas añadidas por otro quedan como incidente crítico `log_t
 segundos. Las líneas de versiones anteriores a 0.1.0 quedan ancladas por su hash en la primera línea sellada. No
 rotes ni edites `incidents.jsonl` con otras herramientas: Arx lo contaría como manipulación.
 
+### 11.11 `arx gate`: pararlo antes de que corra
+
+```bash
+sudo arx gate                                # modo pedido y efectivo, zonas, cuentas, últimas decisiones
+sudo arx gate on                             # observar: anota lo que DENEGARÍA y no deniega nada
+sudo arx gate log                            # lo último que decidió
+sudo arx gate allow '/tmp/*/build-helper' --unit ci.service   # una costumbre legítima (palabra)
+sudo arx gate allow --learned                # todo lo observado hasta ahora (palabra)
+sudo arx gate prevent                        # denegar de verdad (palabra; guardián con --enforce, tras 7 días observando)
+sudo arx gate immutable <imagen>             # contenedores de esa imagen: solo corre lo que traía la imagen
+sudo arx gate deny-hash <sha256>             # denegar siempre ese fichero en los sitios marcados
+sudo arx gate observe | off                  # volver a observar, o apagarlo (palabra)
+```
+
+Arx ve y contiene en milisegundos, pero para entonces el fichero ya corrió. El gate decide **antes**: un proceso
+aparte (`arx-gate.service`) al que el kernel pregunta antes de cada exec en los sitios marcados (eventos de permiso de
+fanotify) y que contesta permitir o denegar.
+
+Qué deniega (solo en modo prevenir): que un **servicio o un contenedor ejecute un fichero desde un sitio escribible**
+(los tmpfs de escritura para todos: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` cuando es tmpfs; y `/tmp` y
+`/var/tmp` en la raíz, marcados directorio a directorio), salvo que lo permitieras; en un contenedor cuya imagen
+marcaste como inmutable, **lo que no traía la imagen**; y un **hash malicioso conocido** en cualquier sitio vigilado. Tus
+sesiones (SSH, consola) nunca estorban. Una denegación es un hallazgo alto («bloqueado antes de correr»), con el
+servicio que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»).
+
+Por qué no puede colgar tu servidor: **nunca marca binarios del sistema** (un exec de `/usr/bin` nunca espera a Arx,
+pase lo que pase con el gate); corre **sin tope de CPU** y con el peso más alto; y falla **abierto** de tres maneras:
+cualquier error o una decisión de más de 100 ms permite, un vigía interno lo suelta todo si una respuesta tarda más de
+2 s, y systemd (`WatchdogSec=10s`) mata un gate congelado, tras lo cual el kernel deja pasar todo lo pendiente. Una
+tormenta de denegaciones (software legítimo que no permitiste) lo devuelve solo a observar y te avisa. Medido en el
+lab: 2.000 exec de `/bin/true` tardan lo mismo con el gate y sin él; con el gate congelado, `/usr/bin` contesta al
+instante y un exec marcado espera solo hasta que systemd lo mata.
+
+El mismo proceso anota además **quién abre los ficheros sensibles** (`/etc/shadow`, `/etc/sudoers`, llaves de SSH y de
+la nube), reteniendo la apertura lo justo para leer su identidad, y permitiéndola siempre. Desde 0.1.0 el guardián
+nunca retiene una apertura: antes, un guardián congelado dejaba esperando a `sudo`, los inicios de sesión y las
+conexiones SSH. `arx-gate` se instala y arranca con el servicio (`arx service install`, y al actualizar); el bloqueo
+previo de exec sigue apagado hasta `arx gate on`.
+
+Límites honestos: un intérprete que **lee** un script (`sh /tmp/x.sh`) no es un exec del script, y una librería
+cargada con `LD_PRELOAD` tampoco (de eso se ocupan los otros sensores). Un directorio nuevo en `/tmp` de la raíz se
+marca al aparecer: un exec en el mismo milisegundo puede adelantarse (lo siguen viendo la vigilancia de exec y el
+barrido).
+
 ## 12. El programa de mejora
 
 Arx puede enviar un informe de uso anónimo cada pocos días, **solo si dices que sí**. Por defecto no
@@ -1678,6 +1722,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | consola de flota (Business) |
 | `arx witness` | `add <URL> --pin <sha256> --code <código>`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
+| `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx shell` | | consola interactiva |
 
 **Internos:** `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las

@@ -442,6 +442,11 @@ def cmd_witness(args: argparse.Namespace) -> int:
     return witness_cli.run(args)
 
 
+def cmd_gate(args: argparse.Namespace) -> int:
+    from arx.modules import gate_cli
+    return gate_cli.run(args)
+
+
 def cmd_log(args: argparse.Namespace) -> int:
     from arx.modules import witness_cli
     return witness_cli.run_log(args)
@@ -656,6 +661,8 @@ def build_parser() -> argparse.ArgumentParser:
     ai_cli.register(sub)
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
+    from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
+    gate_cli.register(sub)
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
@@ -782,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
-                "witness": cmd_witness, "log": cmd_log}
+                "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.

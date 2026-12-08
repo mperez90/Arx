@@ -42,6 +42,8 @@ jobs:
         run: sudo bash lab/ai-lab.sh
       - name: Lab del testigo (latido firmado, registro sellado, SIGSTOP, parada sin anunciar; testigo HTTPS local)
         run: sudo bash lab/witness-lab.sh
+      - name: Lab del gate (fanotify de permiso solo en zonas escribibles; fallo abierto; 20 arranques sin cuelgue)
+        run: sudo bash lab/gate-lab.sh
 
   build-package:
     needs: test

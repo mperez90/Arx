@@ -3523,4 +3523,138 @@ ES = {
         '  testigo        {n} · último latido aceptado {v}',
     '  witness        none  (arx witness add: someone outside notices if Arx is stopped)':
         '  testigo        ninguno  (arx witness add: alguien de fuera nota si paran Arx)',
+    '\n▸ Arx: gate (prevention)':
+        '\n▸ Arx: gate (bloqueo previo)',
+    '  mode           {req} (effective: {eff})':
+        '  modo           {req} (efectivo: {eff})',
+    '  decided        {d} · denied {x} · would deny {w}':
+        '  decididos      {d} · denegados {x} · habría denegado {w}',
+    'prevention: stop what services and containers try to run from writable places, before it runs':
+        'bloqueo previo: parar lo que servicios y contenedores intentan ejecutar desde sitios escribibles, antes de que corra',
+    'requested and effective mode, zones, counts, latest decisions':
+        'modo pedido y efectivo, zonas, cuentas, últimas decisiones',
+    'start observing (records what it would deny; denies nothing)':
+        'empezar a observar (anota lo que denegaría; no deniega nada)',
+    'deny for real (asks for your word; needs guard --enforce and days of observation)':
+        'denegar de verdad (pide tu palabra; necesita el guardián con --enforce y días de observación)',
+    'without the days of observation or with pending would-denies':
+        'sin los días de observación o con «habría denegado» pendientes',
+    'go back to observing (asks for your word)':
+        'volver a observar (pide tu palabra)',
+    'turn it off (asks for your word)':
+        'apagarlo (pide tu palabra)',
+    'allow a legitimate habit (asks for your word)':
+        'permitir una costumbre legítima (pide tu palabra)',
+    'path or glob (/tmp/*/build-helper)':
+        'ruta o patrón (/tmp/*/build-helper)',
+    'only for this service':
+        'solo para este servicio',
+    'only this exact file':
+        'solo este fichero exacto',
+    'allow everything observed so far':
+        'permitir todo lo observado hasta ahora',
+    'containers of this image: only what the image brought may run':
+        'contenedores de esta imagen: solo puede correr lo que traía la imagen',
+    'always deny this file in the marked places':
+        'denegar siempre este fichero en los sitios marcados',
+    'what it decided last':
+        'lo último que decidió',
+    'the service (systemd runs it)':
+        'el servicio (lo lanza systemd)',
+    '✓ Gate observing: it records what it WOULD deny and denies nothing. After {d} days, review arx gate log and, if all is in order, arx gate prevent.':
+        '✓ Gate observando: anota lo que DENEGARÍA y no deniega nada. Pasados {d} días, revisa arx gate log y, si todo está en orden, arx gate prevent.',
+    '✓ Gate in prevent mode: services and containers can no longer run files from writable places (what you allowed still runs). A storm of denials puts it back to observing and tells you.':
+        '✓ Gate en modo prevenir: servicios y contenedores ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo). Una tormenta de denegaciones lo devuelve a observar y te avisa.',
+    '✓ Allowed ({n}). The gate applies it within 15 s.':
+        '✓ Permitido ({n}). El gate lo aplica en 15 s.',
+    '✓ That file is denied in every marked place (applies within 15 s).':
+        '✓ Ese fichero queda denegado en todos los sitios marcados (se aplica en 15 s).',
+    '  ⚠ it went back to observing by itself after {n} denials in a minute (arx gate log; arx gate prevent to deny again)':
+        '  ⚠ volvió a observar solo tras {n} denegaciones en un minuto (arx gate log; arx gate prevent para volver a denegar)',
+    '  zones          {z}':
+        '  zonas          {z}',
+    '  directories    {n} marked one by one':
+        '  directorios    {n} marcados uno a uno',
+    '  not marked     {f}':
+        '  sin marcar     {f}',
+    '  would deny     {n} habit(s) in the last {d} days (arx gate log; arx gate allow …)':
+        '  denegaría      {n} costumbre(s) en los últimos {d} días (arx gate log; arx gate allow …)',
+    'The gate is already on ({mode}).':
+        'El gate ya está activo ({mode}).',
+    'The guard runs in observe-only mode: the gate only denies when Arx acts (arx service install --enforce).':
+        'El guardián corre en modo solo observar: el gate solo deniega cuando Arx actúa (arx service install --enforce).',
+    'Only {d} day(s) observing (it takes {n}): arx gate on, wait, and review arx gate log. --force to skip it.':
+        'Solo {d} día(s) observando (hacen falta {n}): arx gate on, espera y revisa arx gate log. --force para saltártelo.',
+    'In prevent mode these would be denied (allow what is legitimate first, or --force):':
+        'En modo prevenir se denegaría esto (permite antes lo legítimo, o --force):',
+    'Nothing to change (the gate is {mode}).':
+        'Nada que cambiar (el gate está en {mode}).',
+    '✓ Gate off.':
+        '✓ Gate apagado.',
+    '✓ Gate observing again (it applies within 15 s).':
+        '✓ Gate observando de nuevo (se aplica en 15 s).',
+    'Nothing new to allow.':
+        'Nada nuevo que permitir.',
+    '✓ {i} is no longer immutable.':
+        '✓ {i} ya no es inmutable.',
+    '✓ Containers of {i}: only what the image brought may run (in prevent mode).':
+        '✓ Contenedores de {i}: solo puede correr lo que traía la imagen (en modo prevenir).',
+    'The sha256 is 64 hexadecimal characters.':
+        'El sha256 son 64 caracteres hexadecimales.',
+    'Nothing decided yet.':
+        'Aún no ha decidido nada.',
+    'Say what: arx gate allow /tmp/*/helper [--unit x.service], or --learned.':
+        'Di qué: arx gate allow /tmp/*/helper [--unit x.service], o --learned.',
+    'The pattern is an absolute path (globs allowed: /tmp/*/helper).':
+        'El patrón es una ruta absoluta (se admiten comodines: /tmp/*/helper).',
+    'already stopped before it ran: alert':
+        'ya parado antes de correr: aviso',
+    'the gate denied the exec; the service that tried deserves a look (arx explain)':
+        'el gate denegó el exec; el servicio que lo intentó merece una mirada (arx explain)',
+    'log (the gate is observing)':
+        'registrar (el gate está observando)',
+    'in prevent mode this would have been denied; if it is legitimate: arx gate allow':
+        'en modo prevenir se habría denegado; si es legítimo: arx gate allow',
+    'too many denials in a minute: the gate went back to observing so it breaks nothing':
+        'demasiadas denegaciones en un minuto: el gate volvió a observar para no romper nada',
+    'a container ({c})':
+        'un contenedor ({c})',
+    '{who} tried to run a file from a writable place ({zone})':
+        '{who} intentó ejecutar un fichero desde un sitio escribible ({zone})',
+    '▸ Arx gate · {mode} · {n} zone(s): {zones}':
+        '▸ Arx gate · {mode} · {n} zona(s): {zones}',
+    'a known malicious file':
+        'un fichero malicioso conocido',
+    'The gate needs Linux (fanotify).':
+        'El gate necesita Linux (fanotify).',
+    'The gate is off (arx gate on to start observing).':
+        'El gate está apagado (arx gate on para empezar a observar).',
+    'blocked before it ran: {who} tried to run {path}':
+        'bloqueado antes de correr: {who} intentó ejecutar {path}',
+    'the gate would have blocked: {who} running {path} (observe mode)':
+        'el gate habría bloqueado: {who} ejecutando {path} (modo observar)',
+    'The gate cannot start here: {e}':
+        'El gate no puede arrancar aquí: {e}',
+    'the gate went back to observing: {n} denials in a minute (probably legitimate software not learned yet: arx gate log)':
+        'el gate volvió a observar: {n} denegaciones en un minuto (probablemente software legítimo aún sin aprender: arx gate log)',
+    'so as not to break a legitimate service, the gate does not keep denying in a storm':
+        'para no romper un servicio legítimo, el gate no sigue denegando en una tormenta',
+    'container {c}':
+        'contenedor {c}',
+    'not part of the image of an immutable container ({image})':
+        'no venía en la imagen de un contenedor inmutable ({image})',
+    '⚠ gate: a decision got stuck; releasing every pending exec and restarting':
+        '⚠ gate: una decisión se atascó; se sueltan todos los exec pendientes y se reinicia',
+    ' (decided too late: allowed)':
+        ' (decidido tarde: permitido)',
+    '▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}':
+        '▸ Arx gate · ficheros sensibles: {f} · bloqueo previo: {mode} · {n} zona(s): {zones}',
+    'arx-gate (a separate process holds the open; the guard never does)':
+        'arx-gate (un proceso aparte retiene la apertura; el guardián nunca)',
+    'gate':
+        'arx-gate',
+    'arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention is off':
+        'arx-gate no está en marcha: las lecturas de ficheros sensibles solo se notan (no se retienen) y el bloqueo previo está apagado',
+    "stopping Arx's permission process is a way to blind it before acting":
+        'parar el proceso de permisos de Arx es una manera de cegarlo antes de actuar',
 }

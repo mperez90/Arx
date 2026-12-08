@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Lab del gate (0.1.0, fase 3, W5) con el kernel de verdad (fanotify de permiso) y systemd:
+#   1. observar: un servicio que ejecuta desde /dev/shm y /tmp corre, y queda anotado lo que se habría denegado;
+#   2. prevenir: el mismo servicio ya no puede (EACCES antes de correr); tu sesión sí; lo permitido sí;
+#   3. lo del sistema nunca espera: 2000 exec de /bin/true con el gate y sin él tardan lo mismo;
+#   4. fallo abierto: con el gate congelado (SIGSTOP), /usr/bin sigue al instante; lo marcado espera solo hasta que
+#      systemd (WatchdogSec) lo mata; con el gate muerto (SIGKILL), lo pendiente pasa al momento;
+#   5. avalancha: muchas denegaciones en un minuto → vuelve a observar solo y lo anota;
+#   6. 20 arranques y paradas con exec a la vez: ninguno se cuelga (lo que dejó sin red hosts en 0.0.9.1);
+#   7. el guardián convierte lo decidido en hallazgos;
+#   8. ficheros sensibles: el gate captura quién abre /etc/shadow (siempre permite); con el guardián CONGELADO, sudo y
+#      los inicios de sesión no esperan (el guardián ya no retiene aperturas: 2026-12-08, sudo colgado 15 min).
+# Como root en un host Linux con systemd (VM de Lima o el runner de la CI).
+#   sudo bash lab/gate-lab.sh
+set -uo pipefail
+cd "$(dirname "$0")/.."
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
+W=$(mktemp -d /var/tmp/arx-gate-lab.XXXXXX)
+export PYTHONPATH="$PWD/src" ARX_STATE_DIR="$W/state" ARX_CONFIG_DIR="$W/cfg" ARX_LANG=en
+PASS=0; FAIL=0
+pass() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
+fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
+check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
+step() { printf '\n▸ %s\n' "$1"; }
+py() { python3 -c "$1"; }
+GATE_UNIT=arxlab-gate
+SCRIPT_SHM=/dev/shm/arxlab-run.sh
+SCRIPT_TMP=/tmp/arxlab-dir/run.sh
+mkdir -p "$ARX_STATE_DIR" "$ARX_CONFIG_DIR" /tmp/arxlab-dir
+printf '#!/bin/sh\necho ran\n' > "$SCRIPT_SHM"; chmod 755 "$SCRIPT_SHM"
+printf '#!/bin/sh\necho ran\n' > "$SCRIPT_TMP"; chmod 755 "$SCRIPT_TMP"
+
+cleanup() {
+    [ -n "${GUARD:-}" ] && { kill -CONT "$GUARD"; kill "$GUARD"; } 2>/dev/null
+    nft delete table inet arx 2>/dev/null
+    systemctl kill -s CONT "$GATE_UNIT" 2>/dev/null
+    systemctl stop "$GATE_UNIT" 2>/dev/null
+    systemctl reset-failed "$GATE_UNIT" 2>/dev/null
+    rm -rf "$W" /tmp/arxlab-dir "$SCRIPT_SHM" /dev/shm/arxlab-*
+}
+trap cleanup EXIT
+
+gate_cfg() {  # gate_cfg MODO [ALLOW_JSON]
+    py "
+import json; from arx import config
+config.write_json(config.config_dir() / 'config.json', {'gate': {'mode': '$1', 'since': '2000-01-01T00:00:00+00:00',
+                  'allow': json.loads('''${2:-[]}''')}})
+config.write_json(config.state_dir() / 'guard_mode.json', {'enforce': True})
+config.write_json(config.state_dir() / 'gate_state.json', {})"
+}
+start_gate() {
+    systemctl stop "$GATE_UNIT" 2>/dev/null; systemctl reset-failed "$GATE_UNIT" 2>/dev/null
+    systemd-run --unit="$GATE_UNIT" -p Type=notify -p NotifyAccess=main -p WatchdogSec=5s -p Restart=no \
+        -p Environment="PYTHONPATH=$PYTHONPATH ARX_STATE_DIR=$ARX_STATE_DIR ARX_CONFIG_DIR=$ARX_CONFIG_DIR ARX_LANG=en" \
+        python3 -m arx.cli gate run >/dev/null 2>&1
+}
+gate_pid() { systemctl show -p MainPID --value "$GATE_UNIT"; }
+as_service() {  # as_service NOMBRE ORDEN… → la ejecuta un servicio (system.slice) y devuelve su salida
+    local name=$1; shift
+    timeout 20 systemd-run --unit="arxlab-$name-$RANDOM" --wait --pipe --quiet -p Environment=LANG=C "$@" 2>&1
+}
+as_session() { timeout 20 systemd-run --scope --slice=user.slice --quiet "$@" 2>&1; }
+has() { grep -qi -- "$1" <<<"$2"; }
+# el kernel contesta a un FAN_DENY con EPERM («Operation not permitted»)
+denied_not_ran() { grep -qiE "not permitted|permission denied" <<<"$1" && ! grep -q '^ran' <<<"$1"; }
+
+step "observar: lo que un servicio ejecuta desde zonas escribibles corre y queda anotado"
+gate_cfg observe
+start_gate
+check "el gate arranca (Type=notify: marcó sus zonas)" bash -c "systemctl is-active -q $GATE_UNIT"
+journalctl -u "$GATE_UNIT" --no-pager -o cat | grep "Arx gate" | sed 's/^/    /'
+OUT=$(as_service shm "$SCRIPT_SHM"); echo "    servicio → $OUT"
+check "corrió" has ran "$OUT"
+OUT=$(as_service tmp "$SCRIPT_TMP"); echo "    servicio (/tmp) → $OUT"
+check "y desde /tmp también corrió" has ran "$OUT"
+sleep 6
+check "anotado como «habría denegado»" bash -c "grep -q would_deny '$ARX_STATE_DIR/gate_events.jsonl'"
+
+step "prevenir: el servicio ya no puede; tu sesión sí; lo permitido sí"
+gate_cfg prevent '[{"unit": null, "path": "/dev/shm/arxlab-allowed*"}]'
+start_gate
+# lanzado por una shell del sistema (que sí corre): el script es lo que el kernel deniega, y la shell lo cuenta
+OUT=$(as_service shm2 /bin/sh -c "$SCRIPT_SHM; echo rc=\$?"); echo "    servicio → $OUT"
+check "denegado antes de correr (EPERM)" denied_not_ran "$OUT"
+OUT=$(as_service tmp2 /bin/sh -c "$SCRIPT_TMP; echo rc=\$?"); echo "    servicio (/tmp) → $OUT"
+check "también desde /tmp" denied_not_ran "$OUT"
+OUT=$(as_session "$SCRIPT_SHM"); echo "    sesión → $OUT"
+check "tu sesión sí lo ejecuta" has ran "$OUT"
+cp "$SCRIPT_SHM" /dev/shm/arxlab-allowed.sh
+OUT=$(as_service allowed /dev/shm/arxlab-allowed.sh); echo "    permitido → $OUT"
+check "lo permitido corre" has ran "$OUT"
+OUT=$(as_service sys /bin/echo ran-system); echo "    /bin/echo → $OUT"
+check "lo del sistema corre" has ran-system "$OUT"
+
+step "lo del sistema nunca espera: 2000 exec de /bin/true con el gate y sin él"
+T_ON=$(python3 - <<'EOF'
+import subprocess, time
+t = time.monotonic()
+for _ in range(2000):
+    subprocess.run(["/bin/true"])
+print(round(time.monotonic() - t, 2))
+EOF
+)
+systemctl stop "$GATE_UNIT"
+T_OFF=$(python3 - <<'EOF'
+import subprocess, time
+t = time.monotonic()
+for _ in range(2000):
+    subprocess.run(["/bin/true"])
+print(round(time.monotonic() - t, 2))
+EOF
+)
+echo "    con gate ${T_ON}s · sin gate ${T_OFF}s"
+check "misma velocidad (±50 % y +1 s)" python3 -c "import sys; sys.exit(0 if $T_ON <= $T_OFF * 1.5 + 1 else 1)"
+
+step "fallo abierto: gate congelado y gate muerto"
+start_gate
+sleep 1
+kill -STOP "$(gate_pid)"
+T0=$(date +%s.%N)
+as_service frozen-sys /bin/echo ok >/dev/null
+T_SYS=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
+echo "    /bin/echo con el gate congelado: ${T_SYS}s"
+check "lo del sistema no espera al gate congelado" python3 -c "import sys; sys.exit(0 if $T_SYS < 3 else 1)"
+T0=$(date +%s.%N)
+OUT=$(as_service frozen-shm "$SCRIPT_SHM")
+T_SHM=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
+echo "    /dev/shm con el gate congelado: ${T_SHM}s → $OUT"
+check "lo marcado espera solo hasta que systemd lo mata (WatchdogSec=5s)" python3 -c "import sys; sys.exit(0 if $T_SHM < 12 else 1)"
+check "y systemd lo mató por el watchdog" bash -c "journalctl -u $GATE_UNIT --no-pager | grep -qi watchdog"
+start_gate
+sleep 1
+( sleep 1; kill -9 "$(gate_pid)" ) &
+T0=$(date +%s.%N)
+kill -STOP "$(gate_pid)"
+OUT=$(as_service killed "$SCRIPT_SHM")
+T_K=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
+echo "    gate muerto con un exec esperando: ${T_K}s → $OUT"
+check "lo pendiente pasa en cuanto muere" python3 -c "import sys; sys.exit(0 if $T_K < 5 else 1)"
+
+step "avalancha: muchas denegaciones en un minuto → vuelve a observar"
+gate_cfg prevent
+start_gate
+sleep 1
+for i in $(seq 25); do as_service av$i "$SCRIPT_SHM" >/dev/null; done
+OUT=$(as_service after "$SCRIPT_SHM"); echo "    tras 25 denegaciones → $OUT"
+check "vuelve a dejar correr" has ran "$OUT"
+sleep 6
+check "y lo anota" bash -c "grep -q avalanche '$ARX_STATE_DIR/gate_events.jsonl'"
+check "se queda observando (estado)" py "
+import sys; from arx.modules import gate; sys.exit(0 if gate.effective_mode() == 'observe' else 1)"
+
+step "20 arranques y paradas con exec a la vez: ninguno se cuelga"
+gate_cfg prevent
+BAD=0
+for i in $(seq 20); do
+    start_gate
+    T0=$(date +%s.%N)
+    for j in $(seq 20); do /bin/true; done
+    as_service loop$i "$SCRIPT_SHM" >/dev/null
+    systemctl stop "$GATE_UNIT"
+    D=$(python3 -c "import time; print(time.time() - $T0)")
+    python3 -c "import sys; sys.exit(0 if $D < 10 else 1)" || { BAD=$((BAD + 1)); echo "    vuelta $i: ${D}s"; }
+done
+check "20/20 sin cuelgue" test "$BAD" -eq 0
+check "y en modo prevent de verdad" bash -c "journalctl -u $GATE_UNIT --no-pager -o cat | grep 'Arx gate ·' | tail -n 1 | grep -q 'exec prevention: prevent'"
+
+step "ficheros sensibles: el gate captura quién abre /etc/shadow; un guardián congelado no retiene nada"
+gate_cfg off
+start_gate
+sleep 1
+as_service shadow /bin/cat /etc/shadow >/dev/null
+check "el gate anotó la lectura con su servicio" bash -c "sleep 6; grep -q 'arxlab-shadow' '$ARX_STATE_DIR/gate_files.jsonl' && grep -q '/etc/shadow' '$ARX_STATE_DIR/gate_files.jsonl'"
+python3 -m arx.cli learn >/dev/null 2>&1; python3 -m arx.cli learn >/dev/null 2>&1
+python3 -m arx.cli learn --seal >/dev/null 2>&1
+python3 -m arx.cli guard --interval 10 > "$W/guard.txt" 2>&1 &
+GUARD=$!
+for _ in $(seq 30); do grep -q "sensitive files" "$W/guard.txt" && break; sleep 1; done
+echo "    guardián: $(grep 'sensitive files' "$W/guard.txt" | sed 's/^ *//')"
+check "con arx-gate, el guardián no abre grupo propio" grep -q "sensitive files: arx-gate" "$W/guard.txt"
+kill -STOP "$GUARD"
+T0=$(date +%s.%N)
+as_service shadow2 /bin/cat /etc/shadow >/dev/null
+T_F=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
+echo "    leer /etc/shadow con el guardián congelado: ${T_F}s"
+check "nada espera al guardián congelado" python3 -c "import sys; sys.exit(0 if $T_F < 3 else 1)"
+kill -CONT "$GUARD"
+systemctl stop "$GATE_UNIT"
+sleep 12   # un barrido: el guardián ve que el gate no está y abre su grupo de NOTIFICACIÓN
+kill -STOP "$GUARD"
+T0=$(date +%s.%N)
+as_service shadow3 /bin/cat /etc/shadow >/dev/null
+T_N=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
+echo "    sin gate y con el guardián congelado: ${T_N}s"
+check "sin gate, tampoco (notificación)" python3 -c "import sys; sys.exit(0 if $T_N < 3 else 1)"
+kill -CONT "$GUARD"; kill "$GUARD" 2>/dev/null; wait "$GUARD" 2>/dev/null
+
+step "el guardián convierte lo decidido en hallazgos"
+# el guardián del paso anterior ya los leyó (por cursor) y los registró como incidentes
+check "incidentes del gate (denegado, habría denegado, avalancha)" py "
+import sys
+text = open('$ARX_STATE_DIR/incidents.jsonl').read()
+kinds = {k for k in ('gate_denied', 'gate_would_deny', 'gate_avalanche') if k in text}
+print('    ', sorted(kinds))
+sys.exit(0 if len(kinds) == 3 else 1)"
+
+printf '\n%s pasan · %s fallan\n' "$PASS" "$FAIL"
+if [ "$FAIL" -gt 0 ]; then
+    echo "── gate ──"; journalctl -u "$GATE_UNIT" --no-pager -n 40 -o cat | cut -c1-220
+    echo "── eventos ──"; tail -n 20 "$ARX_STATE_DIR/gate_events.jsonl" 2>/dev/null | cut -c1-240
+fi
+[ "$FAIL" -eq 0 ]

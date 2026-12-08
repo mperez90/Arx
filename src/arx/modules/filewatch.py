@@ -1,8 +1,15 @@
 """Arx · filewatch — quién abre los ficheros que valen oro (F18.4/B59).
 
-`FAN_OPEN_PERM` retiene una apertura sensible solo mientras capturamos `(pid, nacimiento)`; después
-respondemos `FAN_ALLOW` en `finally`. Esa identidad fuerte evita atribuir una llave a un proceso que
-reutilizó el pid. No hay análisis, hashes ni respuesta defensiva en el camino del permiso.
+Desde 0.1.0 el guardián NUNCA retiene una apertura. Con `FAN_OPEN_PERM` en este proceso, un guardián congelado
+(SIGSTOP, o ahogado por su tope de CPU) dejaba esperando cada `sudo`, cada inicio de sesión y cada conexión SSH (leen
+/etc/shadow, /etc/sudoers y las llaves de host): VM locales, 2026-12-08, sudo colgado hasta que systemd lo mató.
+
+Ahora la identidad fuerte `(pid, nacimiento)` la captura `arx-gate` (gate.py), un proceso aparte, sin tope de CPU,
+con un vigía de 2 s y WatchdogSec=10 s: lo peor que puede pasar es que una apertura sensible espere 10 s. El guardián
+lee lo capturado de gate_files.jsonl. Si el gate no está, el guardián usa NOTIFICACIÓN (`FAN_OPEN`): nada espera
+nunca a Arx; de un lector que termina antes de leer su aviso solo queda lo que aún diga /proc.
+
+`PERMISSION = True` (solo pruebas) recupera el modo de permiso dentro del guardián.
 """
 from __future__ import annotations
 
@@ -18,7 +25,10 @@ import time
 from arx.modules import fanfd
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x4, 0x1, 0x2
+FAN_CLASS_NOTIF = 0x0
 FAN_OPEN_PERM = 0x00010000
+FAN_OPEN = 0x00000020
+PERMISSION = False  # ver el docstring: el guardián no retiene aperturas; la identidad fuerte la captura arx-gate
 FAN_Q_OVERFLOW = 0x00004000
 FAN_ALLOW = 0x01
 FANOTIFY_METADATA_VERSION = 3
@@ -74,7 +84,8 @@ def _mark(libc, fd: int) -> None:
     marked, failed = [], []
     for path in sensitive_files():  # un fichero reescrito (passwd) es otro inodo: se vuelve a marcar
         ctypes.set_errno(0)
-        rc = libc.fanotify_mark(fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, path.encode())
+        rc = libc.fanotify_mark(fd, FAN_MARK_ADD, FAN_OPEN_PERM if PERMISSION else FAN_OPEN, AT_FDCWD,
+                                path.encode())
         if rc == 0:
             marked.append(path)
         else:
@@ -145,6 +156,24 @@ def _event(fd: int, efd: int, pid: int, root: str) -> None:
     _permission(fd, efd, pid, path, start, root)
 
 
+def _notified(efd: int, pid: int, root: str) -> None:
+    """Notificación: nada espera. La identidad se lee ya; si el proceso terminó, la atribución lo dirá (o no)."""
+    try:
+        path = os.readlink(f"/proc/self/fd/{efd}")
+    except OSError:
+        path = ""
+    finally:
+        try:
+            os.close(efd)
+        except OSError:
+            pass
+    from arx.modules import execwatch
+    st = execwatch._stat(pid)
+    if st and path:
+        _pending.append((pid, st[1], path, root))
+    _state["responses"] += 1
+
+
 def _close(fd: int) -> None:
     with _lock:
         if _state["fd"] != fd:
@@ -213,6 +242,8 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                     continue
                 if mask & FAN_OPEN_PERM:
                     _event(fd, efd, pid, root)
+                elif mask & FAN_OPEN:
+                    _notified(efd, pid, root)
                 else:
                     try:
                         os.close(efd)
@@ -224,7 +255,43 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
         fanfd.release(fd)  # solo el lector libera el número, cuando ya no va a leerlo
 
 
-def start() -> bool:
+GATE_FRESH_S = 90
+
+
+def gate_active() -> bool:
+    """¿Captura arx-gate las aperturas sensibles (con permiso, fuera de este proceso)?"""
+    from arx import config
+    st = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
+    files = st.get("files") or {}
+    pid = st.get("pid")
+    if files.get("mode") not in ("full", "partial") or not isinstance(st.get("at"), (int, float)):
+        return False
+    if time.time() - st["at"] > GATE_FRESH_S or not isinstance(pid, int):
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def refresh() -> str:
+    """Cada barrido: si arx-gate se encarga, este proceso no abre su grupo; si el gate desaparece, se abre el de
+    notificación; si vuelve, se cierra. Devuelve el modo."""
+    if gate_active():
+        if _state["running"]:
+            stop()
+        _state["mode"] = "gate"
+        return "gate"
+    if _state["mode"] in ("gate", "off", "degraded", "unavailable") and not _state["running"]:
+        start(delegate=False)
+    return _state["mode"]
+
+
+def start(delegate: bool = True) -> bool:
+    if delegate and gate_active():
+        _state["mode"] = "gate"
+        return True
     if _state["running"]:
         return True
     for key in ("marks", "failed"):
@@ -233,7 +300,7 @@ def start() -> bool:
         _state[key] = 0
     try:
         libc = _libc()
-        fd = libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK,
+        fd = libc.fanotify_init((FAN_CLASS_CONTENT if PERMISSION else FAN_CLASS_NOTIF) | FAN_CLOEXEC | FAN_NONBLOCK,
                                 os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC)
     except (OSError, AttributeError):
         _state["mode"] = "unavailable"
@@ -282,7 +349,50 @@ def status() -> dict:
                 if key != "fd"}
 
 
+def _gate_cursor_path():
+    from arx import config
+    return config.state_dir() / "gate_files_cursor.json"
+
+
+def _gate_events(limit_bytes: int = 1 << 20) -> list[dict]:
+    """Lo que arx-gate capturó (identidad tomada con el lector retenido) desde el último cursor."""
+    import json
+
+    from arx import config
+    path = config.state_dir() / "gate_files.jsonl"
+    cur = config.read_json(_gate_cursor_path(), {}) or {}
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    off = int(cur.get("off") or 0)
+    if cur.get("ino") != st.st_ino or off > st.st_size:
+        off = 0
+    if off == st.st_size:
+        return []
+    with open(path, "rb") as f:
+        f.seek(off)
+        data = f.read(limit_bytes)
+    end = data.rfind(b"\n")
+    if end < 0:
+        return []
+    out = []
+    for raw in data[:end].split(b"\n"):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("file") and e.get("unit") and e.get("pid") != os.getpid():
+            out.append(e)
+    config.write_json(_gate_cursor_path(), {"ino": st.st_ino, "off": off + end + 1})
+    return out
+
+
 def drain() -> list[dict]:
+    try:
+        _events.extend(_gate_events())
+    except OSError:
+        _state["errors"] += 1
     while _pending:
         pid, start, path, root = _pending.popleft()
         try:

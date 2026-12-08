@@ -825,7 +825,13 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _container_exec(base, snap), [])     # W2: lo que sí traía, aprendido por imagen
     out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz
     out += _quietly(lambda: authsvc.scan(), [])                  # W7: fuerza bruta contra web, FTP y Samba
+    out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     return out
+
+
+def _gate_findings() -> list[dict]:
+    from arx.modules import gate
+    return gate.findings() + gate.health_findings()
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
@@ -1412,6 +1418,7 @@ def watch_status() -> dict:
 
 def persist_watch_status() -> dict:
     """Solo desde el bucle del guardián: jamás escribir disco antes de un FAN_ALLOW."""
+    _quietly(filewatch.refresh, None)  # arx-gate retiene las aperturas sensibles; si no está, notificación
     state = {"process": execwatch.status(), "sensitive_files": filewatch.status(),
              "config_events": events.status(_events[0]),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -1777,7 +1784,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  else tr("each sweep (no kernel connector here)")))
         print(tr("  exec identity capture: {mode}", mode=tr(execwatch.status()["capture"]["mode"])))
         print(tr("  DNS watch: {mode}", mode=tr("on") if dnswatch.start() else tr("not available here")))
-        print(tr("  sensitive files: {mode}", mode=tr(filewatch.status()["mode"])))
+        fmode = filewatch.status()["mode"]
+        print(tr("  sensitive files: {mode}", mode=tr("arx-gate (a separate process holds the open; the guard never "
+                                                       "does)") if fmode == "gate" else tr(fmode)))
         _events[0] = _quietly(lambda: events.start(_wakeup), None)
         print(tr("  new listeners (TCP and UDP): {mode}", mode=tr("every {s} s, from the kernel",
                                                                    s=int(portwatch.PORTWATCH_S))

@@ -127,6 +127,12 @@ declares a maintenance stop (word, at most 24 h);
 sets a URL called on every healthy beat. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
 .TP
+.BR "gate " [ status | on | prevent | observe | off | allow | immutable | deny-hash | log ]
+Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable
+places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images marked immutable. In prevent mode
+(word; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
+marked; it fails open. It also records who opens the sensitive files.
+.TP
 .BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
 The incident log is chained and sealed with a key that moves on every hour.
 .B verify

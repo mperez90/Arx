@@ -1,0 +1,926 @@
+"""Arx · gate: lo que un servicio o un contenedor intenta ejecutar desde un sitio escribible se para ANTES de correr
+(W5, 0.1.0)
+
+Hasta aquí Arx ve y contiene en milisegundos, pero el binario ya arrancó. El gate decide antes: un proceso aparte
+(`arx-gate.service`) con un grupo fanotify de PERMISO (`FAN_OPEN_EXEC_PERM`) que el kernel consulta antes de cada
+exec en las zonas marcadas, y contesta permitir o denegar.
+
+Lo aprendido en 0.0.9.1 manda (ver execfanwatch): un grupo de permiso sobre todo el sistema dejó hosts sin
+comunicación. Por eso:
+  · solo se marcan ZONAS ESCRIBIBLES, nunca lo del sistema: los tmpfs escribibles por todos (/tmp en Debian,
+    /dev/shm, /run/user/*, /run/lock), /tmp y /var/tmp cuando viven en la raíz (marcas por inodo, también en sus
+    subdirectorios, y las nuevas según aparecen) y, solo si los marcas como inmutables, las raíces de esos
+    contenedores. Un exec de /usr/bin jamás espera a Arx: aunque el gate se cuelgue, el host sigue;
+  · proceso y unidad propios, sin tope de CPU (un permiso pendiente espera a este proceso), sin subprocesos (un
+    posix_spawn con el GIL retenido esperando a su propio permiso fue el ciclo de 0.0.9.1);
+  · tres maneras de quedar ABIERTO ante un fallo: cada decisión tiene un plazo y cualquier error permite; un vigía
+    interno suelta el grupo si una respuesta tarda más de 2 s (el kernel contesta «permitir» por nosotros); y systemd
+    (WatchdogSec=10s) mata un gate congelado: al morir, el kernel libera todo lo pendiente.
+
+Qué se deniega (solo en modo «prevent»):
+  · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (system.slice) o un CONTENEDOR, salvo lo que
+    permitiste (`arx gate allow`) o lo aprendido en observación;
+  · en un contenedor de una imagen marcada como inmutable, lo que no venía en la imagen (drift);
+  · un hash maligno conocido, en cualquier zona marcada.
+Lo de tus sesiones (SSH, consola) se permite siempre: el gate no se interpone en la administración.
+
+Modos: «observe» (por defecto al activarlo: anota lo que HABRÍA denegado) y «prevent» (con tu palabra, solo si el
+guardián corre con --enforce y tras días de observación). Una avalancha de denegaciones (software legítimo que no
+se aprendió) lo devuelve solo a «observe» y te avisa. Lo que decide va a `gate_events.jsonl`: el guardián lo
+convierte en hallazgos (avisos, operador IA, contención del servicio que lo intentó).
+
+Límites honestos: un intérprete que LEE un script (`sh /tmp/x.sh`) no es un exec del script; una librería cargada con
+LD_PRELOAD tampoco (para eso están los otros sensores). Un directorio nuevo en /tmp de la raíz se marca al aparecer:
+un exec en el mismo milisegundo puede adelantarse (lo verán el hilo de exec y el barrido).
+"""
+from __future__ import annotations
+
+import collections
+import ctypes
+import errno
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import select
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+from arx import config
+from arx.i18n import tr
+
+FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
+FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
+FAN_REPORT_DFID_NAME = 0x00000C00
+FAN_OPEN_EXEC_PERM = 0x00040000
+FAN_OPEN_PERM = 0x00010000
+FAN_CREATE, FAN_ONDIR, FAN_EVENT_ON_CHILD = 0x00000100, 0x40000000, 0x08000000
+FAN_ALLOW, FAN_DENY = 0x01, 0x02
+FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_FILESYSTEM = 0x1, 0x2, 0x100
+FAN_Q_OVERFLOW = 0x00004000
+FANOTIFY_METADATA_VERSION = 3
+AT_FDCWD = -100
+_EVENT = struct.Struct("=IBBHQii")
+_RESPONSE = struct.Struct("=iI")
+
+DECIDE_BUDGET_S = 0.1          # una decisión que tarda más, permite
+STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
+POLL_MS = 200
+REMARK_EVERY_S = 15            # zonas nuevas (tmpfs montados, contenedores de imágenes inmutables)
+MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno
+AVALANCHE = 20                 # denegaciones en AVALANCHE_S: software legítimo, no un ataque; vuelve a observar
+AVALANCHE_S = 60
+HASH_MAX_BYTES = 32 * 1024 * 1024
+OBSERVE_DAYS = 7
+EVENTS_MAX_BYTES = 8 * 1024 * 1024
+ROOT_DIRS = ("/tmp", "/var/tmp")
+TMPFS_POINTS = ("/tmp", "/var/tmp", "/dev/shm", "/run/lock")
+_SERVICE_RE = re.compile(r"^((?:.+/)?system\.slice/(?:[A-Za-z0-9_.:\\-]{1,200}\.slice/)?"
+                         r"([A-Za-z0-9@_.:\\-]{1,200}\.service))(?:/.*)?$")
+_RANDOM_SEG = re.compile(r"^(?=.*\d)[A-Za-z0-9._-]{8,}$")
+
+
+# ── ajustes ──────────────────────────────────────────────────────────────────
+def settings(cfg: dict | None = None) -> dict:
+    g = ((cfg if cfg is not None else config.load_config()) or {}).get("gate") or {}
+    allow = [a for a in g.get("allow") or [] if isinstance(a, dict) and (a.get("path") or a.get("sha256"))]
+    return {"mode": g.get("mode") if g.get("mode") in ("off", "observe", "prevent") else "off",
+            "files": g.get("files", True) is not False,
+            "since": g.get("since"), "allow": allow,
+            "immutable": [str(i) for i in g.get("immutable") or []],
+            "deny_sha256": {str(h).lower() for h in g.get("deny_sha256") or [] if re.fullmatch(r"[0-9a-fA-F]{64}",
+                                                                                               str(h))},
+            "dirs": [d for d in g.get("dirs") or [] if isinstance(d, str) and d.startswith("/")]}
+
+
+def _state_path():
+    return config.state_dir() / "gate_state.json"
+
+
+def events_path():
+    return config.state_dir() / "gate_events.jsonl"
+
+
+def files_path():
+    return config.state_dir() / "gate_files.jsonl"
+
+
+def file_identity(pid: int, root: str = "") -> dict | None:
+    """Quién abre un fichero sensible, leído con su apertura retenida (vivo seguro): solo procesos de un servicio, como
+    en filewatch. Sin buscar nombres de usuario (NSS puede ir a la red): eso lo hace el guardián después."""
+    raw = _read(f"/proc/{pid}/cgroup")
+    cg = next((line[3:].strip().strip("/") for line in raw.splitlines() if line.startswith("0::")), "")
+    if root:
+        if not cg.startswith(root + "/"):
+            return None
+        cg = cg[len(root) + 1:]
+    m = _SERVICE_RE.match(cg)
+    if not m:
+        return None
+    try:
+        fields = _read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()
+        ppid, start = int(fields[1]), int(fields[19])
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        uid = os.stat(f"/proc/{pid}").st_uid
+    except (OSError, IndexError, ValueError):
+        return None
+    try:
+        parent_exe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        parent_exe = ""
+    return {"pid": pid, "start": start, "ppid": ppid, "exe": exe, "unit": m.group(1), "uid": uid,
+            "parent_exe": parent_exe}
+
+
+def effective_mode(cfg: dict | None = None) -> str:
+    """Lo que el gate hace de verdad: «prevent» solo si lo pediste, el guardián corre con --enforce y no se apagó
+    solo por una avalancha."""
+    from arx.modules import guard
+    s = settings(cfg)
+    if s["mode"] != "prevent":
+        return s["mode"]
+    st = config.read_json(_state_path(), {}) or {}
+    if st.get("avalanche"):
+        return "observe"
+    return "prevent" if guard.mode_seen() is True else "observe"
+
+
+# ── quién ejecuta ────────────────────────────────────────────────────────────
+def _read(path: str, limit: int = 8192) -> str:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return ""
+    try:
+        return os.read(fd, limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
+def who(pid: int) -> dict:
+    """{kind: service|container|session|other, unit?, container?} de quien hace el exec (antes de que ocurra, su
+    cgroup sigue siendo el del que lanza)."""
+    from arx.modules import containers
+    raw = _read(f"/proc/{pid}/cgroup")
+    cg = next((line[3:].strip().strip("/") for line in raw.splitlines() if line.startswith("0::")), "")
+    box = containers.identify(raw) if raw else None
+    if box:
+        return {"kind": "container", "container": box["id"][:12], "runtime": box.get("runtime"), "cgroup": cg}
+    m = _SERVICE_RE.match(cg)
+    if m:
+        return {"kind": "service", "unit": m.group(2), "cgroup": cg}
+    if "/user.slice/" in f"/{cg}/" or cg.startswith("user.slice"):
+        return {"kind": "session", "cgroup": cg}
+    return {"kind": "other", "cgroup": cg}
+
+
+def shape(path: str) -> str:
+    """La forma de una ruta: los nombres aleatorios (systemd-private-<hex>, mktemp) como «*», para permitir una
+    costumbre y no un fichero suelto."""
+    return "/".join("*" if _RANDOM_SEG.match(seg) else seg for seg in path.split("/"))
+
+
+# ── decidir ──────────────────────────────────────────────────────────────────
+class Policy:
+    """Lo que el gate sabe para decidir, recargado cuando cambian la configuración o la base."""
+
+    def __init__(self, cfg: dict | None = None):
+        s = settings(cfg)
+        self.allow = s["allow"]
+        self.deny_sha256 = s["deny_sha256"]
+        self.immutable = set(s["immutable"])
+        self._hashes: collections.OrderedDict = collections.OrderedDict()
+
+    def allowed(self, path: str, unit: str | None, digest) -> bool:
+        for a in self.allow:
+            if a.get("unit") and a["unit"] != unit:
+                continue
+            if a.get("sha256") and digest() != str(a["sha256"]).lower():
+                continue
+            if a.get("path") and not fnmatch.fnmatchcase(path, a["path"]):
+                continue
+            return True
+        return False
+
+    def sha256(self, fd: int) -> str | None:
+        """Hash del fichero que se va a ejecutar, leyendo del fd del evento (el mismo fichero, sin carreras de ruta).
+        Con caché por (dispositivo, inodo, tamaño, mtime); los muy grandes no se leen."""
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return None
+        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if key in self._hashes:
+            self._hashes.move_to_end(key)
+            return self._hashes[key]
+        if st.st_size > HASH_MAX_BYTES:
+            return None
+        h = hashlib.sha256()
+        off = 0
+        try:
+            while off < st.st_size:
+                chunk = os.pread(fd, 1 << 20, off)
+                if not chunk:
+                    break
+                h.update(chunk)
+                off += len(chunk)
+        except OSError:
+            return None
+        out = h.hexdigest()
+        self._hashes[key] = out
+        if len(self._hashes) > 4096:
+            self._hashes.popitem(last=False)
+        return out
+
+
+def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1) -> tuple[bool, str, dict]:
+    """(¿se denegaría?, por qué, quién). Nunca lanza: lo que no se puede saber, se permite."""
+    w = who(pid)
+    digest_cache: list = []
+
+    def digest():
+        if not digest_cache:
+            digest_cache.append(policy.sha256(fd) if fd >= 0 else None)
+        return digest_cache[0]
+
+    if policy.deny_sha256 and digest() in policy.deny_sha256:
+        return True, tr("a known malicious file"), w
+    if zone.get("kind") == "container":
+        if zone.get("upper") and w.get("kind") == "container":
+            rel = path[len(zone["merged"]):] if path.startswith(zone["merged"]) else None
+            if rel and _in_upper(zone["upper"], rel) and not policy.allowed(rel, None, digest):
+                return True, tr("not part of the image of an immutable container ({image})",
+                                image=zone.get("image") or "?"), w
+        return False, "", w
+    if w["kind"] not in ("service", "container"):
+        return False, "", w
+    if policy.allowed(path, w.get("unit"), digest):
+        return False, "", w
+    who_text = w.get("unit") or tr("a container ({c})", c=w.get("container"))
+    return True, tr("{who} tried to run a file from a writable place ({zone})", who=who_text,
+                    zone=zone.get("name") or "?"), w
+
+
+def _in_upper(upper: str, rel: str) -> bool:
+    from arx.modules import containers
+    try:
+        return bool(containers.drifted(rel, upper))
+    except Exception:
+        return False
+
+
+# ── zonas ────────────────────────────────────────────────────────────────────
+def _unescape(s: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def tmpfs_zones(mountinfo: str | None = None) -> list[dict]:
+    """Los tmpfs donde cualquiera puede escribir: los de siempre (/tmp, /var/tmp, /dev/shm, /run/lock), los de cada
+    usuario (/run/user/<uid>) y cualquier otro cuya raíz sea de escritura para todos. Nunca /run ni /dev enteros."""
+    text = mountinfo if mountinfo is not None else _read("/proc/self/mountinfo", 1 << 20)
+    out, seen = [], set()
+    for line in text.splitlines():
+        head, _, tail = line.partition(" - ")
+        f, t = head.split(), tail.split()
+        if len(f) < 5 or not t or t[0] not in ("tmpfs", "ramfs"):
+            continue
+        mp = _unescape(f[4])
+        if f[2] in seen:        # el mismo superbloque por otro montaje: una marca de sistema de ficheros basta
+            continue
+        wanted = mp in TMPFS_POINTS or re.fullmatch(r"/run/user/\d+", mp) is not None
+        if not wanted and mountinfo is None:
+            try:
+                wanted = bool(os.stat(mp).st_mode & 0o002) and mp not in ("/run", "/dev")
+            except OSError:
+                wanted = False
+        if wanted:
+            seen.add(f[2])
+            out.append({"kind": "tmpfs", "name": mp, "path": mp, "devno": f[2]})
+    return out
+
+
+def root_dirs(tmpfs: list[dict]) -> list[str]:
+    """/tmp y /var/tmp cuando NO son un tmpfs propio (Ubuntu: viven en la raíz): marcas por inodo."""
+    covered = {z["path"] for z in tmpfs}
+    return [d for d in ROOT_DIRS if d not in covered and os.path.isdir(d)]
+
+
+def _subdirs(top: str, limit: int) -> list[str]:
+    out = []
+    for dirpath, dirnames, _files in os.walk(top, followlinks=False):
+        out.append(dirpath)
+        if len(out) >= limit:
+            break
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+    return out
+
+
+def container_zones(immutable: set[str]) -> list[dict]:
+    """Contenedores corriendo cuya imagen marcaste como inmutable: se marca su raíz (por /proc/<pid>/root)."""
+    if not immutable:
+        return []
+    from arx.modules import containers
+    out, seen = [], set()
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return []
+    for pid in pids:
+        raw = _read(f"/proc/{pid}/cgroup")
+        box = containers.identify(raw) if raw else None
+        if not box or box["id"] in seen:
+            continue
+        seen.add(box["id"])
+        try:
+            upper, image = containers.layers(pid, box)
+        except Exception:
+            continue
+        if image not in immutable and box["id"][:12] not in immutable:
+            continue
+        out.append({"kind": "container", "name": f"{box.get('runtime')}:{box['id'][:12]}", "image": image,
+                    "path": f"/proc/{pid}/root", "merged": os.path.realpath(f"/proc/{pid}/root"),
+                    "upper": upper, "container": box["id"]})
+    return out
+
+
+# ── el grupo fanotify ────────────────────────────────────────────────────────
+def _libc():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+    return libc
+
+
+def parse(data: bytes) -> list[tuple[int, int, int]]:
+    out, off = [], 0
+    while off + _EVENT.size <= len(data):
+        length, version, _, metadata_len, mask, fd, pid = _EVENT.unpack_from(data, off)
+        if (version != FANOTIFY_METADATA_VERSION or metadata_len < _EVENT.size or length < metadata_len
+                or off + length > len(data)):
+            break
+        out.append((mask, fd, pid))
+        off += length
+    return out
+
+
+class Gate:
+    """El bucle del gate. Todo lo que no sea contestar al kernel va fuera de su camino (anotar, recargar, marcar)."""
+
+    def __init__(self, cfg: dict | None = None, mode: str | None = None):
+        self.libc = _libc()
+        self.cfg = cfg
+        self.mode = mode or effective_mode(cfg)
+        self.policy = Policy(cfg)
+        self.fd = -1
+        self.zones: dict[int, dict] = {}          # st_dev → zona
+        self.marked: set = set()                  # lo marcado: ("fs", devno) / ("ino", dev, ino)
+        self.dir_marks = 0
+        self.failed: list[str] = []
+        self.pending_since = 0.0                  # monotonic de la decisión en curso (0 si no hay)
+        self.denies: collections.deque = collections.deque()
+        self.queue: collections.deque = collections.deque(maxlen=4096)
+        self.counts = collections.Counter()
+        self.stop = threading.Event()
+        self.written = threading.Event()
+        self.dirwatch_fd = -1
+        self.files: collections.deque = collections.deque(maxlen=4096)
+        self.file_marks: list[str] = []
+        self.file_failed: list[str] = []
+        self.root = ""
+        self.avalanched = 0.0          # cuándo se volvió a observar por una avalancha (0: no)
+        self.rewalk_due = False
+        self.last_walk = 0.0
+        self.tops: list[str] = []
+
+    # marcas
+    def _mark(self, flags: int, mask: int, path: str) -> bool:
+        if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD | flags, mask, AT_FDCWD, path.encode()) == 0:
+            return True
+        err = ctypes.get_errno()
+        if len(self.failed) < 50:
+            self.failed.append(f"{path}: {os.strerror(err)}")
+        return False
+
+    def mark_files(self) -> int:
+        """Los ficheros sensibles (shadow, sudoers, llaves): quién los abre, con la apertura retenida lo justo para
+        leer su identidad. Un fichero reescrito (passwd) es otro inodo: se vuelve a marcar en cada repaso."""
+        from arx.modules import filewatch
+        marked, failed = [], []
+        for path in filewatch.sensitive_files():
+            if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, path.encode()) == 0:
+                marked.append(path)
+            else:
+                failed.append(f"{path}: {os.strerror(ctypes.get_errno())}")
+        self.file_marks, self.file_failed = marked, failed
+        return len(marked)
+
+    def handle_file(self, efd: int, pid: int) -> None:
+        """Una apertura sensible: identidad y permitir, siempre. Nunca se deniega una lectura."""
+        self.pending_since = time.monotonic()
+        rec = None
+        try:
+            path = _fd_path(efd)
+            if pid != os.getpid():
+                rec = file_identity(pid, self.root)
+            if rec is not None:
+                rec.update(file=path, at=time.time())
+        except Exception:
+            rec = None
+        finally:
+            self._respond(efd, True)
+            self.pending_since = 0.0
+        self.counts["files"] += 1
+        if rec is not None:
+            self.files.append(rec)
+            self.written.set()
+
+    def mark_zones(self) -> int:
+        """Marca lo que falte. Nada de esto toca a lo del sistema. Sin el bloqueo previo activado, ninguna zona."""
+        if self.mode == "off":
+            return 0
+        n = 0
+        tmpfs = tmpfs_zones()
+        for z in tmpfs:
+            key = ("fs", z["devno"])
+            if key in self.marked:
+                continue
+            try:
+                dev = os.stat(z["path"]).st_dev
+            except OSError:
+                continue
+            if self._mark(FAN_MARK_FILESYSTEM, FAN_OPEN_EXEC_PERM, z["path"]):
+                self.marked.add(key)
+                self.zones[dev] = z
+                n += 1
+        self.tops = root_dirs(tmpfs) + settings(self.cfg)["dirs"]
+        n += self._walk_dirs()
+        for z in container_zones(self.policy.immutable):
+            try:
+                dev = os.stat(z["path"]).st_dev
+            except OSError:
+                continue
+            key = ("fs", f"ctr:{z['container']}")
+            if key in self.marked:
+                continue
+            if self._mark(FAN_MARK_FILESYSTEM, FAN_OPEN_EXEC_PERM, z["path"]):
+                self.marked.add(key)
+                self.zones[dev] = z
+                n += 1
+        return n
+
+    def _walk_dirs(self) -> int:
+        """Marca cada directorio de /tmp y /var/tmp (de la raíz) y de los que añadiste. Volver a marcar es idempotente
+        en el kernel, y una marca de un directorio borrado la quita el kernel: se repasa entero cada vez (un inodo
+        reutilizado nunca queda sin marca por creerlo ya marcado)."""
+        n = 0
+        for top in self.tops:
+            for d in _subdirs(top, MAX_DIR_MARKS - n):
+                try:
+                    st = os.stat(d)
+                except OSError:
+                    continue
+                if self._mark(0, FAN_OPEN_EXEC_PERM | FAN_EVENT_ON_CHILD, d):
+                    self.zones.setdefault(st.st_dev, {"kind": "dir", "name": top, "path": top})
+                    if self.dirwatch_fd >= 0:   # sus subdirectorios nuevos, en cuanto aparezcan
+                        self.libc.fanotify_mark(self.dirwatch_fd, FAN_MARK_ADD, FAN_CREATE | FAN_ONDIR, AT_FDCWD,
+                                                d.encode())
+                    n += 1
+                if n >= MAX_DIR_MARKS:
+                    break
+        self.dir_marks = n
+        self.last_walk = time.monotonic()
+        self.rewalk_due = False
+        return n
+
+    def open(self) -> None:
+        _no_gil_holding_spawn()
+        fd = self.libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC, os.O_RDONLY | getattr(os, "O_LARGEFILE", 0)
+                                     | getattr(os, "O_CLOEXEC", 0))
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "fanotify_init: " + os.strerror(ctypes.get_errno()))
+        self.fd = fd
+        dfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME,
+                                      os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        self.dirwatch_fd = dfd if dfd >= 0 else -1  # sin FID (kernel < 5.9): los directorios nuevos, en cada repaso
+
+    # decidir y contestar
+    def _respond(self, efd: int, allow: bool) -> None:
+        try:
+            os.write(self.fd, _RESPONSE.pack(efd, FAN_ALLOW if allow else FAN_DENY))
+        except OSError:
+            pass
+
+    def handle(self, efd: int, pid: int) -> None:
+        start = time.monotonic()
+        self.pending_since = start
+        deny, why, w, path = False, "", {}, ""
+        try:
+            path = _fd_path(efd)
+            dev = os.fstat(efd).st_dev
+            zone = self.zones.get(dev) or {"kind": "dir", "name": "?"}
+            if zone.get("kind") == "dir":
+                zone = {**zone, "name": next((t for t in self.tops if path.startswith(t.rstrip("/") + "/")), "?")}
+            deny, why, w = decide(path, pid, zone, self.policy, efd)
+            if time.monotonic() - start > DECIDE_BUDGET_S:
+                deny, why = False, why + tr(" (decided too late: allowed)")
+        except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
+            deny, why = False, f"error: {type(e).__name__}"
+        block = deny and self.mode == "prevent"
+        if block and self._avalanche(start):
+            block = False
+        self._respond(efd, not block)
+        self.pending_since = 0.0
+        self.counts["decided"] += 1
+        if deny:
+            self.counts["denied" if block else "would_deny"] += 1
+            self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
+                               "action": "denied" if block else "would_deny", "mode": self.mode})
+            self.written.set()
+
+    def _avalanche(self, now: float) -> bool:
+        """Demasiadas denegaciones seguidas: lo más probable es software legítimo que no se aprendió. El gate vuelve a
+        observar (no deja un servidor roto por su culpa) y lo anota para avisarte."""
+        self.denies.append(now)
+        while self.denies and now - self.denies[0] > AVALANCHE_S:
+            self.denies.popleft()
+        if len(self.denies) <= AVALANCHE:
+            return False
+        self.mode = "observe"
+        self.avalanched = time.time()
+        self.queue.append({"at": time.time(), "action": "avalanche", "count": len(self.denies)})
+        self.written.set()
+        return True
+
+    def loop_once(self) -> None:
+        r, _, _ = select.select([self.fd] + ([self.dirwatch_fd] if self.dirwatch_fd >= 0 else []), [], [],
+                                POLL_MS / 1000)
+        if self.fd in r:
+            try:
+                data = os.read(self.fd, 64 * 1024)
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EINTR):
+                    return
+                raise
+            for mask, efd, pid in parse(data):
+                if efd < 0:
+                    if mask & FAN_Q_OVERFLOW:
+                        self.counts["overflow"] += 1
+                    continue
+                try:
+                    if mask & FAN_OPEN_EXEC_PERM:
+                        self.handle(efd, pid)
+                    elif mask & FAN_OPEN_PERM:
+                        self.handle_file(efd, pid)
+                    else:
+                        self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
+                finally:
+                    os.close(efd)
+        if self.dirwatch_fd >= 0 and self.dirwatch_fd in r:
+            try:
+                while os.read(self.dirwatch_fd, 64 * 1024):  # qué directorio da igual: se repasa el árbol
+                    pass
+            except OSError:
+                pass
+            self.rewalk_due = True
+        if self.rewalk_due and time.monotonic() - self.last_walk > 0.5:  # una ráfaga de mkdir, un repaso
+            self._walk_dirs()
+
+
+def _fd_path(efd: int) -> str:
+    """La ruta del fichero del evento, vista desde este proceso (el fd es el fichero exacto que se va a ejecutar)."""
+    return os.readlink(f"/proc/self/fd/{efd}")
+
+
+def _no_gil_holding_spawn() -> None:
+    """Ver execfanwatch._disable_gil_holding_spawn: este proceso no lanza nada, pero por si una librería lo hiciera."""
+    subprocess._USE_POSIX_SPAWN = False
+    if sys.version_info < (3, 12):
+        subprocess._USE_VFORK = False
+
+
+# ── el servicio ──────────────────────────────────────────────────────────────
+def _sd_notify(msg: str) -> None:
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    import socket
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+    except OSError:
+        pass
+
+
+def _append_events(items: list[dict], path=None) -> None:
+    """Lo decidido, a gate_events.jsonl (el guardián lo lee por cursor y lo convierte en hallazgos), o las aperturas
+    sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota."""
+    if not items:
+        return
+    path = path or events_path()
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > EVENTS_MAX_BYTES:
+            os.replace(path, str(path) + ".1")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:
+            for e in items:
+                f.write(json.dumps(e, ensure_ascii=False, default=str) + "\n")
+    except OSError:
+        pass
+
+
+def _save_status(g: Gate) -> None:
+    st = config.read_json(_state_path(), {}) or {}
+    st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
+                         "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
+    st.update({"at": time.time(), "pid": os.getpid(), "mode": g.mode, "zones": sorted(
+        {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
+        "failed": g.failed[:20], "counts": dict(g.counts)})
+    config.write_json(_state_path(), st)
+
+
+RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)
+
+
+def run_service(cfg: dict | None = None) -> int:
+    """`arx gate run` (lo lanza arx-gate.service): siempre la identidad de quien abre ficheros sensibles; el bloqueo
+    previo de exec, solo si lo activaste."""
+    if not sys.platform.startswith("linux"):
+        print(tr("The gate needs Linux (fanotify)."))
+        return 1
+    from arx.modules import provenance
+    mode = effective_mode(cfg)
+    if mode == "off" and not settings(cfg)["files"]:
+        print(tr("The gate is off (arx gate on to start observing)."), flush=True)
+        _sd_notify("READY=1")
+        return 0
+    g = Gate(cfg, mode)
+    try:
+        g.open()
+    except OSError as e:
+        print(tr("The gate cannot start here: {e}", e=e), flush=True)
+        return 1
+    g.root = provenance.system_root()
+    files = g.mark_files() if settings(cfg)["files"] else 0
+    marked = g.mark_zones()
+    print(tr("▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}", f=files,
+             mode=g.mode, n=marked, zones=", ".join(sorted({z.get("name") for z in g.zones.values()})) or "—"),
+          flush=True)
+    _save_status(g)
+    _sd_notify("READY=1")
+
+    def watchdog():
+        """Fallo abierto nº 2: una respuesta que tarda más de STALL_S suelta el grupo; el kernel permite por nosotros."""
+        from arx.modules import fanfd
+        while not g.stop.wait(0.5):
+            since = g.pending_since
+            if since and time.monotonic() - since > STALL_S:
+                print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
+                fanfd.retire(g.fd)
+                os._exit(3)
+
+    def writer():
+        last_status = 0.0
+        while not g.stop.is_set():
+            g.written.wait(5)
+            g.written.clear()
+            items = []
+            while g.queue:
+                items.append(g.queue.popleft())
+            _append_events(items)
+            reads = []
+            while g.files:
+                reads.append(g.files.popleft())
+            _append_events(reads, files_path())
+            if any(e.get("action") == "avalanche" for e in items):
+                st = config.read_json(_state_path(), {}) or {}
+                st["avalanche"] = {"at": time.time(), "count": max(e.get("count", 0) for e in items)}
+                config.write_json(_state_path(), st)
+            if time.time() - last_status > 30:
+                _save_status(g)
+                last_status = time.time()
+
+    threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
+    threading.Thread(target=writer, name="arx-gate-writer", daemon=True).start()
+    last_mark = time.monotonic()
+    try:
+        while True:
+            g.loop_once()
+            _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
+            if time.monotonic() - last_mark > REMARK_EVERY_S:
+                last_mark = time.monotonic()
+                g.cfg = config.load_config() or g.cfg
+                g.policy = Policy(g.cfg)
+                new_mode = effective_mode(g.cfg)
+                if new_mode == "off" and g.mode != "off":
+                    # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
+                    _append_events(list(g.queue))
+                    _save_status(g)
+                    os._exit(RESTART_EXIT)
+                if settings(g.cfg)["files"]:
+                    g.mark_files()
+                cleared = float((config.read_json(_state_path(), {}) or {}).get("avalanche_cleared") or 0)
+                if g.avalanched and cleared > g.avalanched:
+                    g.avalanched = 0.0     # volviste a «prevent» después de la avalancha (arx gate prevent)
+                g.mode = "observe" if g.avalanched else new_mode
+                g.mark_zones()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        g.stop.set()
+        _append_events(list(g.queue))
+        _save_status(g)
+    return 0
+
+
+# ── la unidad ────────────────────────────────────────────────────────────────
+UNIT_PATH = "/etc/systemd/system/arx-gate.service"
+
+
+def unit_text(exec_start: str) -> str:
+    return f"""[Unit]
+Description=Arx gate - stops what services and containers try to run from writable places, before it runs
+After=local-fs.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart={exec_start} gate run
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=60
+# Frozen or hung, systemd kills it within 10 s and the kernel lets every pending exec through (fail open).
+WatchdogSec=10s
+# A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
+CPUWeight=10000
+Nice=-10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+OOMScoreAdjust=-1000
+MemoryMin=32M
+MemoryMax=256M
+TasksMax=16
+# It reads /proc and the marked places and writes its state; nothing else.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/arx
+ProtectHome=read-only
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install_unit(exec_start: str | None = None) -> bool:
+    """Escribe (y sella) la unidad del gate si falta o cambió de versión. Solo root con systemd."""
+    from pathlib import Path
+
+    from arx.modules import service
+    if not (service._systemd_available() and service._is_root()):
+        return False
+    text = unit_text(exec_start or _main_exec() or service._default_exec())
+    try:
+        current = Path(UNIT_PATH).read_text()
+    except OSError:
+        current = None
+    if current != text:
+        Path(UNIT_PATH).write_text(text)
+        os.chmod(UNIT_PATH, 0o644)
+        service._seal_extra([UNIT_PATH], add=True)
+    return True
+
+
+def _main_exec() -> str | None:
+    """El mismo ejecutable que el servicio principal (paquete: /usr/bin/env python3 /usr/lib/arx/arx.pyz)."""
+    from arx.modules import service
+    try:
+        with open(service.UNIT_PATH) as f:
+            m = service._EXEC_RE.search(f.read())
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def systemctl(*args: str) -> bool:
+    try:
+        return subprocess.run(["systemctl", *args], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# ── en el guardián: lo que el gate decidió, como hallazgos ────────────────────
+def _cursor_path():
+    return config.state_dir() / "gate_cursor.json"
+
+
+def read_events(limit_bytes: int = 1 << 20) -> list[dict]:
+    """Lo nuevo de gate_events.jsonl desde el último cursor (solo líneas completas; una rotación vuelve a empezar)."""
+    path = events_path()
+    cur = config.read_json(_cursor_path(), {}) or {}
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    off = int(cur.get("off") or 0)
+    if cur.get("ino") != st.st_ino or off > st.st_size:
+        off = 0
+    if off == st.st_size:
+        return []
+    with open(path, "rb") as f:
+        f.seek(off)
+        data = f.read(limit_bytes)
+    end = data.rfind(b"\n")
+    if end < 0:
+        return []
+    out = []
+    for raw in data[:end].split(b"\n"):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    config.write_json(_cursor_path(), {"ino": st.st_ino, "off": off + end + 1})
+    return out
+
+
+def findings(events: list[dict] | None = None) -> list[dict]:
+    """Un hallazgo por costumbre (acción, quién, forma de la ruta), con cuántas veces. Lo denegado es alto; lo que se
+    habría denegado en observación, bajo (aprendizaje); una avalancha, alta."""
+    from arx.redact import printable
+    events = read_events() if events is None else events
+    groups: dict[tuple, dict] = {}
+    for e in events:
+        action = e.get("action")
+        if action == "avalanche":
+            groups[("avalanche",)] = {
+                "kind": "gate_avalanche", "sev": "high", "fp_key": "gate|avalanche",
+                "detail": tr("the gate went back to observing: {n} denials in a minute (probably legitimate software "
+                             "not learned yet: arx gate log)", n=e.get("count")),
+                "why": tr("so as not to break a legitimate service, the gate does not keep denying in a storm")}
+            continue
+        if action not in ("denied", "would_deny"):
+            continue
+        w = e.get("who") or {}
+        actor = w.get("unit") or (tr("container {c}", c=w.get("container")) if w.get("container") else "?")
+        path = str(e.get("path") or "?")
+        key = (action, actor, shape(path))
+        g = groups.get(key)
+        if g:
+            g["target"]["count"] += 1
+            continue
+        if action == "denied":
+            detail = tr("blocked before it ran: {who} tried to run {path}", who=actor, path=printable(path))
+            kind, sev = "gate_denied", "high"
+        else:
+            detail = tr("the gate would have blocked: {who} running {path} (observe mode)", who=actor,
+                        path=printable(path))
+            kind, sev = "gate_would_deny", "low"
+        groups[key] = {"kind": kind, "sev": sev, "detail": detail, "why": str(e.get("why") or ""),
+                       "fp_key": f"gate|{action}|{actor}|{shape(path)}",
+                       "target": {"path": path, "pid": e.get("pid"), "unit": w.get("unit"),
+                                  "container": w.get("container"), "count": 1, "shape": shape(path)}}
+    return list(groups.values())
+
+
+def health_findings() -> list[dict]:
+    """Con arx-gate instalado (su unidad sellada) y sin latir: se pierde la retención de aperturas sensibles y, si estaba
+    activo, el bloqueo previo. Alguien que quiere trabajar a gusto lo para primero."""
+    from arx.modules import filewatch
+    sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
+    if UNIT_PATH not in sealed or filewatch.gate_active():
+        return []
+    st = config.read_json(_state_path(), {}) or {}
+    at = st.get("at")
+    if isinstance(at, (int, float)) and time.time() - at < 150:
+        return []   # recién reiniciado (actualización, avalancha apagada): un barrido de margen
+    return [{"kind": "sensor_loss", "sev": "high", "fp_key": "sensor_loss|arx-gate",
+             "detail": tr("arx-gate is not running: sensitive-file reads are only noticed (not held) and exec prevention "
+                          "is off"),
+             "why": tr("stopping Arx's permission process is a way to blind it before acting")}]
+
+
+def status() -> dict:
+    return {**(config.read_json(_state_path(), {}) or {}), "configured": settings()["mode"],
+            "effective": effective_mode()}

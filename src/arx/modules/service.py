@@ -384,9 +384,13 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
     was_active = subprocess.run(["systemctl", "is-active", "--quiet", "arx"], check=False).returncode == 0
     _seal_units()
+    _install_gate(exec_start or _default_exec(), start=False)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     subprocess.run(["systemctl", "enable", "arx-firewall"], check=False)
     subprocess.run(["systemctl", "enable", "--now", "arx-revive.timer"], check=False)
+    # W5/W8: el proceso de permisos (identidad de quien abre shadow/sudoers/llaves; bloqueo previo si lo activas).
+    # Va antes que el guardián: así el guardián nunca abre un grupo de permiso propio.
+    subprocess.run(["systemctl", "enable", "--now", "arx-gate"], check=False)
     if pending and not was_active:
         # Sin línea base sellada, guard sale con error: arrancarlo sería un bucle de reinicios con un aviso de
         # caída en cada uno durante días de aprendizaje. Queda instalado y sin habilitar; lo arranca el sellado.
@@ -414,6 +418,21 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     return 1
 
 
+def _install_gate(exec_start: str, start: bool = True) -> bool:
+    """Escribe (y sella) arx-gate.service; con `start`, lo habilita y arranca. Un fallo aquí nunca impide lo demás:
+    sin el gate, el guardián vigila los ficheros sensibles por notificación."""
+    try:
+        from arx.modules import gate
+        if not gate.install_unit(exec_start):
+            return False
+        if start:
+            subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
+            subprocess.run(["systemctl", "enable", "--now", "arx-gate"], check=False, timeout=60)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def refresh_maintenance() -> int:
     """Una actualización instala el slice sin rearrancar ni resellar units que no escribió."""
     if not (_systemd_available() and _is_root()):
@@ -426,6 +445,11 @@ def refresh_maintenance() -> int:
     sealed[MAINTENANCE_SLICE_PATH] = _sha(MAINTENANCE_SLICE_PATH)
     _refresh_own_units(sealed)
     config.write_json(config.state_dir() / "self.json", sealed)
+    from arx.modules import gate
+    if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
+        m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
+        if m:
+            _install_gate(m.group(1))
     try:
         subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
     except subprocess.TimeoutExpired:
@@ -453,9 +477,10 @@ def _refresh_own_units(sealed: dict) -> list[str]:
                  path=UNIT_PATH))
         return []
     exec_start, enforce = m.group(1), bool(m.group(2))
+    from arx.modules import gate
     wanted = {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
               DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(),
-              REVIVE_TIMER_PATH: revive_timer_text()}
+              REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start)}
     done = []
     for path, text in wanted.items():
         now = _sha(path)
@@ -531,7 +556,8 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         now = _sha(path)
         if sha and now != sha:
             findings.append(_tamper(tr("Arx's unit {path} was changed or removed", path=path), f"unit|{path}|{now}"))
-    for d in dropin_dirs:
+    # W5: el gate solo si se activó (su unidad sellada): un drop-in suyo podría apagar el bloqueo previo
+    for d in tuple(dropin_dirs) + tuple(f"{p}.d" for p in sealed if p.endswith("/arx-gate.service")):
         try:
             extra = sorted(n for n in os.listdir(d) if n.endswith(".conf"))
         except OSError:

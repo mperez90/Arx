@@ -254,7 +254,7 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
         "version": __version__, "enforce": _guard["enforce"] if _guard["enforce"] is not None else guard.mode_seen(),
         "guard": {"last_sweep": last, "sweeps": _guard["sweeps"], "interval": _guard["interval"],
                   "stalled": state == "running" and not guard_fresh(now, STALL_S)},
-        "sensors": {k: bool(v) for k, v in sensors.available().items()},
+        "sensors": {**{k: bool(v) for k, v in sensors.available().items()}, "arx-gate": _gate_on()},
         "watch": {"process": (watch.get("process") or {}).get("mode"),
                   "sensitive_files": (watch.get("sensitive_files") or {}).get("mode"),
                   "config_events": (watch.get("config_events") or {}).get("healthy")},
@@ -263,6 +263,14 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
     }
     beat.update(extra or {})
     return beat
+
+
+def _gate_on() -> bool:
+    from arx.modules import filewatch
+    try:
+        return filewatch.gate_active()
+    except Exception:
+        return False
 
 
 def _sealed(beat: dict, sec: bytes) -> dict:

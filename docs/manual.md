@@ -1448,6 +1448,49 @@ replaced file, an edited end or lines added by something else are recorded as a 
 which reaches the witness in seconds. Lines from versions before 0.1.0 are anchored by their hash in the first
 sealed line. Do not rotate or edit `incidents.jsonl` with other tools: Arx would report it as tampering.
 
+### 11.11 `arx gate`: stop it before it runs
+
+```bash
+sudo arx gate                                # requested and effective mode, zones, counts, latest decisions
+sudo arx gate on                             # observe: it records what it WOULD deny and denies nothing
+sudo arx gate log                            # what it decided last
+sudo arx gate allow '/tmp/*/build-helper' --unit ci.service   # a legitimate habit (word)
+sudo arx gate allow --learned                # everything observed so far (word)
+sudo arx gate prevent                        # deny for real (word; guard with --enforce, after 7 days observing)
+sudo arx gate immutable <image>              # containers of that image: only what the image brought may run
+sudo arx gate deny-hash <sha256>             # always deny that file in the marked places
+sudo arx gate observe | off                  # back to observing, or off (word)
+```
+
+Arx sees and contains in milliseconds, but by then the file already ran. The gate decides **before**: a separate
+process (`arx-gate.service`) that the kernel asks before each exec in the marked places (fanotify permission
+events), and that answers allow or deny.
+
+What it denies (prevent mode only): a **service or a container running a file from a writable place** (the world-
+writable tmpfs: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` when it is a tmpfs; and `/tmp` and `/var/tmp` on the
+root filesystem, marked directory by directory), unless you allowed it; in a container whose image you marked as
+immutable, **anything the image did not bring**; and a **known malicious hash** anywhere it watches. Your sessions
+(SSH, console) are never in the way. A denial is a high finding ("blocked before it ran"), with the service that
+tried; in observe mode, a low one ("the gate would have blocked").
+
+Why it cannot hang your server: it **never marks system binaries** (an exec from `/usr/bin` never waits for Arx,
+whatever happens to the gate); it runs **without a CPU cap** and with the highest weight; and it fails **open** in
+three ways: any error or a decision over 100 ms allows, an internal watchdog releases everything if an answer takes
+more than 2 s, and systemd (`WatchdogSec=10s`) kills a frozen gate, after which the kernel lets every pending exec
+through. A storm of denials (legitimate software you did not allow) puts it back to observing by itself and tells
+you. Measured in the lab: 2,000 execs of `/bin/true` take the same with and without the gate; with the gate frozen,
+`/usr/bin` answers at once and a marked exec waits only until systemd kills it.
+
+The same process also records **who opens the sensitive files** (`/etc/shadow`, `/etc/sudoers`, SSH and cloud keys),
+holding the open just long enough to read its identity, and always allowing it. Since 0.1.0 the guard itself never
+holds an open: before, a frozen guard left `sudo`, logins and SSH connections waiting. `arx-gate` is installed and
+started with the service (`arx service install`, and on upgrade); exec prevention stays off until `arx gate on`.
+
+Honest limits: an interpreter that **reads** a script (`sh /tmp/x.sh`) is not an exec of the script, and a library
+loaded with `LD_PRELOAD` is not either (the other sensors watch those). A new directory in `/tmp` on the root
+filesystem is marked as it appears: an exec in the same millisecond can be ahead of it (the exec watch and the sweep
+still see it).
+
 ## 12. The improvement program
 
 Arx can send an anonymous usage report every few days, **only if you say yes**. Nothing is sent by
@@ -1666,6 +1709,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
 | `arx witness` | `add <URL> --pin <sha256> --code <code>`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
+| `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx shell` | | interactive console |
 
 **Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the
