@@ -706,6 +706,33 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
                 pass
 
 
+# Señuelo HTV-FS01 (8 de diciembre, ataque real): un bot entró por SSH con una contraseña débil, dejó su programa en
+# /var/tmp/.update-logs y persistencia en cron. Arx lo suspendió a los 38 s; a los 60 min la suspensión caducó, Arx
+# escaló a «decide tú» y, sin nadie que decidiera, el bot volvió a correr 19 h. Lo que se suspende con señales claras
+# de daño no se reanuda solo: queda retenido hasta que una persona decida (`arx undo` lo suelta; `arx authorize`, lo
+# termina y guarda su programa). Un proceso parado no gasta nada, y mientras exista, el `pgrep` de su persistencia lo
+# da por vivo y no lanza otro.
+_HOLD_KINDS = {"fileless_exec", "cryptominer", "ptrace_attach", "reverse_shell"}
+_STRONG_HARM = ("static analysis flagged it", "its file was deleted while it runs",
+                "started by a network service (webshell pattern)", "comes from a session the baseline does not know")
+
+
+def _hold_worthy(finding: dict, revert: dict) -> bool:
+    """¿Esta suspensión se retiene al caducar? Solo un SIGSTOP de procesos concretos, y solo con señales fuertes."""
+    if not isinstance(revert, dict) or revert.get("tool") != "sigstop":
+        return False
+    kind = finding.get("kind")
+    if kind in _HOLD_KINDS:
+        return not (finding.get("target") or {}).get("heuristic") and finding.get("sev") in ("high", "crit")
+    if kind in ("executables", "processes"):
+        harm = [str(h) for h in finding.get("harm") or []]
+        strong = {tr(x) for x in _STRONG_HARM} | set(_STRONG_HARM)
+        place = {tr("runs from a temporary directory"), tr("hidden path"), "runs from a temporary directory",
+                 "hidden path"}
+        return any(h in strong for h in harm) and (any(h in place for h in harm) or len(harm) >= 2)
+    return False
+
+
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None) -> None:
     now = now or _now()
     blocks = _load_blocks()
@@ -717,6 +744,7 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
             **({"sev": finding["sev"]} if finding.get("sev") else {}),
             "detail": finding.get("detail"),
             "revert": revert,
+            **({"hold": True, "fp_key": finding.get("fp_key")} if _hold_worthy(finding, revert) else {}),
             **({"origin_of": finding["origin_of"]} if finding.get("origin_of") else {}),
             # la causa viaja con el bloqueo: levantarlo no depende de que su hallazgo siga en findings.json (piloto B)
             **({"cause": {"set": finding["set"], "item": str(finding["item"])}}
@@ -923,7 +951,7 @@ def _holds_until_human(block: dict) -> bool:
 
 
 def _until(block: dict) -> str:
-    if _holds_until_human(block):
+    if _holds_until_human(block) or (block.get("held_at") and not block.get("expires_at")):
         return tr("until you decide")
     return tr("until {v} UTC", v=str(block.get('expires_at'))[11:16])
 
@@ -931,24 +959,62 @@ def _until(block: dict) -> str:
 def expire_blocks(now=None) -> list[dict]:
     """Revierte los bloqueos Tier 1 vencidos. En Linux+root ejecuta el revert real."""
     now = now or _now()
+    held: list[dict] = []
     with config.locked():
         keep, expired = [], []
         for b in _load_blocks():
             exp = _parse_dt(b.get("expires_at"))
+            if exp and exp <= now and not _holds_until_human(b) and b.get("hold") and _still_held(b):
+                b["expires_at"], b["held_at"] = None, _iso(now)   # retenido: ya no caduca, decide una persona
+                keep.append(b)
+                held.append(b)
+                continue
             if exp and exp <= now and not _holds_until_human(b):
                 done = _apply_revert(b.get("revert")) if _is_linux_root() else None
                 record({"kind": "block_expired", "detail": b.get("detail"), "reverted": done})
                 expired.append(b)
             else:
                 keep.append(b)
-        if expired:
+        if expired or held:
             _save_blocks(keep)
+        if expired:
             st = load_findings()
             for b in expired:  # si reaparece, ya no se re-bloquea: escala al humano
                 if b.get("fp") in st:
                     st[b["fp"]]["blocked_before"] = True
             _save_findings(st)
+    for b in held:
+        _hold_pending(b)
     return expired
+
+
+def _still_held(block: dict) -> bool:
+    """¿Sigue ahí, parado, alguno de los procesos de esta suspensión (el mismo: por su nacimiento)?"""
+    from arx.modules import execwatch
+    revert = block.get("revert") or {}
+    births = revert.get("births") or {}
+    for pid in revert.get("pids") or []:
+        if not isinstance(pid, int):
+            continue
+        st = execwatch._stat(pid)
+        if not st or (str(pid) in births and st[1] != births[str(pid)]):
+            continue
+        if _proc_state(pid) in ("T", "t"):
+            return True
+    return False
+
+
+def _hold_pending(block: dict) -> None:
+    """Lo retenido se dice y queda pendiente la decisión de terminarlo (con su programa como evidencia)."""
+    revert = block.get("revert") or {}
+    finding = {"kind": "processes", "sev": block.get("sev") or "high", "detail": block.get("detail"),
+               "fp_key": block.get("fp_key") or f"held|{block.get('fp')}",
+               "target": {"exe": revert.get("exe"), "pids": revert.get("pids") or []}}
+    pid = _add_pending(finding, {"action": tr("it is still there and still suspended: end it and keep its "
+                                              "program as evidence")})
+    record({"kind": "block_held", "sev": block.get("sev"), "detail": block.get("detail"), "pending_id": pid,
+            "result": tr("kept suspended: it does not resume on its own. Release it with  arx undo  or end it "
+                         "with  arx authorize {pid}", pid=pid)})
 
 
 def _lock_of(finding: dict) -> dict | None:

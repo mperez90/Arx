@@ -31,7 +31,7 @@ if you let it, acts within the limits in section 2. Containing never waits for i
 | Tier | Examples | Authority |
 |------|----------|-----------|
 | **0** | log evidence and alert | automatic, always |
-| **1** | block an IP, a port or a reverse shell channel; suspend a process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | automatic with `--enforce`; undoes itself after 60 min (confinement waits for you) |
+| **1** | block an IP, a port or a reverse shell channel; suspend a process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | automatic with `--enforce`; undoes itself after 60 min (confinement, and a suspended program with clear signs of harm, wait for you) |
 | **2** | restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back, remove a SUID bit | **you**, with your word or a one-time code |
 
 Everything Arx does on its own is in one undo register: `arx undo` lists it and undoes an incident with all its

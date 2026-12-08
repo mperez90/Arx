@@ -72,7 +72,7 @@ shown above. Both only need Docker.
 | Reverse shell in any language (bash, Python, Perl, PHP, `nc`, `socat`…), on the host or inside a container | Cuts the channel and suspends only that process, in about a second | Lab, VM |
 | Program running only from memory (`memfd`) or from a deleted file; `ptrace` on another process | Critical; keeps a copy and suspends it | Lab, VM |
 | Webshell: a new script the web server writes into its own document root | Moves it to quarantine; with a webshell signature it is critical | Lab |
-| Cryptominer by name or command line | Suspends it | Lab |
+| Cryptominer by name or command line | Suspends it; CPU alone from a packaged program is never treated as one | Lab, VM |
 | Ransomware: one process rewriting many of your data files with encrypted content | Freezes it within about 2 seconds of the first burst (lab: 249 of 300 files intact) | VM |
 | A service sending out five times more than it learned, for 10 minutes | Limits that service's outbound rate for an hour (it keeps working, slowly) and tells you | VM |
 | A container running a program that wasn't in its image (drift) | Reported; from a temporary directory or a known miner it is critical and the container is frozen, like `docker pause` | Lab |
@@ -151,7 +151,7 @@ Reports hold numbers only, never host names, IPs, paths, users or secrets:
 | Tier | What happens | Authority |
 |------|---------|-----------|
 | **0** | Record evidence and alert | Automatic, always |
-| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic with `--enforce`; each action undoes itself after 60 minutes, except confinement, which waits for you. `arx undo` undoes any of them now |
+| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic with `--enforce`; each action undoes itself after 60 minutes, except confinement and the suspension of a program with clear signs of harm, which wait for you. `arx undo` undoes any of them now |
 | **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | **You**, with your authorization word or a one-time code; or the AI operator at level 3, within the limits below |
 
 **Your AI, your key, and it starts in the shadow.** A model is optional: everything above works without one. With
@@ -208,9 +208,12 @@ Read these before you rely on it.
   a notice, and what it runs in its first 15 minutes is learned. If the storage driver doesn't expose a readable
   writable layer (btrfs, zfs, fuse-overlayfs), new programs are reported one level higher instead. Tested with
   Docker and Podman; k3s, CRI-O and LXD are classified but not field-tested yet.
-- **Containment expires by design, except accounts and confinement.** After 60 minutes a suspended process resumes
-  and its channel reopens. If the threat is still there, it is escalated to you, not re-blocked. A locked account
-  stays locked until you run `arx unlock`, and a confined program stays without network until you run `arx accept`.
+- **Containment expires by design, except accounts, confinement and clear harm.** After 60 minutes a block lifts and
+  its channel reopens; if the threat is still there, it is escalated to you, not re-blocked. A locked account stays
+  locked until you run `arx unlock`, and a confined program stays without network until you run `arx accept`. A
+  program suspended with clear signs of harm (running from memory, a miner, `ptrace`, a reverse shell, or a dropper in
+  a temporary or hidden place that static analysis flagged or that an unknown login started) stays suspended until you
+  decide: on a real decoy, a bot left free after 60 minutes ran for 19 hours because nobody was there to decide.
 - **Software that can't prove its origin is contained under `--enforce`.** A package from a signed repository only
   raises an alert. Your own app in `/opt` keeps running, but without network, and a port it exposes is blocked, until
   you run `arx accept`. That's deliberate: a planted program looks exactly the same.
