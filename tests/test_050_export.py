@@ -626,6 +626,7 @@ class RunnerTests(Base):
     def test_manager_threads_follow_config(self):
         url_spec = {"name": "j", "type": "json", "path": str(self.d / "out" / "e.json"), "min_sev": "info"}
         config.save_config({"export": {"sinks": [url_spec, {"name": "BAD NAME", "type": "json"}]}})
+        runner.init_cursor("j")                                   # como hace arx export add
         m = runner.Manager()
         self.addCleanup(m.stop_all)
         m.sync()
@@ -703,6 +704,16 @@ class CliTests(Base):
         self.assertEqual(rc, 1)
         rc, _ = self.run_cli("export", "add", "json", "Bad Name", "--no-test")
         self.assertEqual(rc, 1)
+
+    def test_what_happens_before_the_guard_picks_it_up_is_not_lost(self):
+        path = self.d / "o" / "e.json"
+        rc, out = self.run_cli("export", "add", "json", "file", "--path", str(path), "--no-test")
+        self.assertEqual(rc, 0, out)
+        self.incident(detail="right after adding")                # antes de que el guardián lo recoja
+        w = runner.Worker(config.load_config()["export"]["sinks"][0], (str(config.config_dir()),
+                                                                       str(config.state_dir())))
+        w.step(now=100.0)
+        self.assertIn("right after adding", path.read_text())
 
     def test_add_test_and_list(self):
         path = self.d / "o" / "e.json"

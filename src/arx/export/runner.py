@@ -57,6 +57,15 @@ def forget(name: str) -> None:
             config.write_json(_state_path(), st)
 
 
+def init_cursor(name: str, backfill: bool = False) -> None:
+    """El cursor de un destino nuevo, fijado AL AÑADIRLO (arx export add): lo que pase hasta que el guardián lo recoja
+    (hasta un minuto) también sale. Con `backfill`, desde el principio."""
+    from arx.modules import response
+    start = {"offset": 0, "seq": None, "id": None, "ino": None, "tail": None} if backfill \
+        else logcursor.end_position(response._incidents_path())
+    update_state(name, **start, since=time.time())
+
+
 def _log_path():
     from arx.modules import response
     return response._incidents_path()
