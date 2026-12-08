@@ -3001,4 +3001,80 @@ ES = {
         'la ruta pasa por un enlace que controla otro',
     'you reverted this same behavior on {at}: watching it, not acting again on my own. To have Arx act again:  arx ai decisions --forget {bfp}':
         'revertiste este mismo comportamiento el {at}: lo vigilo y no vuelvo a actuar por mi cuenta. Para que Arx vuelva a actuar:  arx ai decisions --forget {bfp}',
+    '{what} is suspended or loses its network; {unit} keeps running':
+        '{what} queda suspendido o sin red; {unit} sigue funcionando',
+    '{ip} cannot reach this server for an hour':
+        '{ip} no puede llegar a este servidor durante una hora',
+    '{what} is moved to quarantine (arx restore puts it back)':
+        '{what} pasa a la cuarentena (arx restore lo devuelve)',
+    '{what} goes back to its sealed version; the current one is kept in quarantine':
+        '{what} vuelve a su versión sellada; la actual queda en la cuarentena',
+    'account {user} cannot log in and its sessions are closed (arx unlock reverts it)':
+        'la cuenta {user} no puede entrar y se cierran sus sesiones (arx unlock lo revierte)',
+    '{what} ends: this cannot be undone':
+        '{what} termina: esto no se puede deshacer',
+    'Arx lifts what it did on {what}':
+        'Arx levanta lo que hizo sobre {what}',
+    'that action does not exist for this kind of finding':
+        'esa acción no existe para este tipo de hallazgo',
+    'the verdict and the action contradict each other':
+        'el veredicto y la acción se contradicen',
+    'certainty {v} below the {n} this action needs':
+        'certeza {v}, por debajo de los {n} que pide esta acción',
+    'irreversible actions only for critical findings at level 3':
+        'lo irreversible, solo en hallazgos críticos con nivel 3',
+    'the rest of the server':
+        'el resto del servidor',
+    'loosening needs trustworthy evidence and certainty ≥ {n}':
+        'aflojar exige evidencia de fiar y certeza ≥ {n}',
+    'level {lv} for {sev} does not allow this action on its own':
+        'el nivel {lv} para {sev} no permite esta acción por su cuenta',
+    'protected: {why}':
+        'protegido: {why}',
+    'a service the baseline learned: Tier 2 needs your word':
+        'un servicio que aprendió la base: el Tier 2 necesita tu palabra',
+    'the account has a verified live session: locking it needs your word':
+        'la cuenta tiene una sesión viva verificada: bloquearla necesita tu palabra',
+    'already {n} automatic actions in the last hour':
+        'ya hubo {n} acciones automáticas en la última hora',
+    '{what}\n→ {did}\n→ {need} · certainty {c}%':
+        '{what}\n→ {did}\n→ {need} · certeza {c} %',
+    'origin {ip}, blocked by the AI operator':
+        'origen {ip}, bloqueado por el operador IA',
+    'nothing to end (protected or already gone)':
+        'nada que terminar (protegido o ya terminado)',
+    '{n} process(es) ended':
+        '{n} proceso(s) terminado(s)',
+    'nothing':
+        'nada',
+    'it was already contained':
+        'ya estaba contenido',
+    'no valid origin IP to block':
+        'no hay una IP de origen válida que bloquear',
+    'shadow mode: I would have done «{a}» ({impact}). Arx applied its usual response: {s}':
+        'modo sombra: habría hecho «{a}» ({impact}). Arx aplicó su respuesta de siempre: {s}',
+    'I did not act on my own: {why}':
+        'no actué por mi cuenta: {why}',
+    "nothing more than Arx's usual response":
+        'nada más que la respuesta de siempre de Arx',
+    'the AI operator':
+        'el operador IA',
+    'keep':
+        'mantener',
+    'contain':
+        'contener',
+    'block_origin':
+        'bloquear el origen',
+    'restore':
+        'restaurar',
+    'lock_account':
+        'bloquear la cuenta',
+    'release':
+        'soltar',
+    'end_process':
+        'terminar el proceso',
+    'escalate':
+        'preguntarte',
+    'the AI operator could not act ({name})':
+        'el operador IA no pudo actuar ({name})',
 }

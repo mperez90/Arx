@@ -574,7 +574,7 @@ class Severity(Chain):
         """Con modelo y su ventana sin cumplir, lo nuevo que no es crit espera; el cierre de una ráfaga (o su subida) no."""
         self.slow.last_llm = self.g.time.monotonic()
         with mock.patch.object(self.g.engine.Engine.return_value, "providers_in_order", return_value=["p"]), \
-                mock.patch.object(self.slow, "_ask_model", lambda batch: (None, [])):
+                mock.patch.object(self.slow, "_ask_model", lambda batch: (None, [], [])):
             self.step(0, "a", "high")
             self.assertEqual(len(self.sent), 0)                            # lo nuevo (high) espera su ventana
             self.slow.feed([], [], flush=True)

@@ -1445,6 +1445,7 @@ class SlowLayer:
         self._open_groups: dict = {}  # M2: (causa, clave) → {sev, at} abiertos 5 min (no re-avisar si no sube)
         self._jobs: queue.Queue = queue.Queue(maxsize=self.MAX_PENDING)
         self._done: queue.Queue = queue.Queue()
+        self._urgent = threading.Event()
         self._thread: threading.Thread | None = None
 
     def _chan(self) -> str:
@@ -1460,26 +1461,58 @@ class SlowLayer:
             notify.send(explain.quiet_digest(pend, channel=self._chan()), self.cfg)
 
     # ── el hilo del modelo ───────────────────────────────────────────────────
-    def _ask_model(self, batch: list[tuple[dict, dict]]) -> tuple[str | None, list[dict]]:
-        """Lo que se le pregunta al modelo por un lote: (análisis, veredictos). Es lo único que tarda."""
-        assessment = _assess_with_engine(batch, self.base, self.cfg)
-        if not assessment:
-            return None, []
-        # lo que el modelo escriba para la persona nunca es un canal de órdenes: una última línea
-        # «VERDICTS:» en el análisis (la colaría un modelo manipulado) se quita y no se obedece
-        assessment, _ = parse_verdicts(assessment)
-        return assessment, _verdicts_with_engine(batch, self.base, self.cfg)
+    LOW_INCIDENTS_PER_BATCH = 5   # lo leve que se juzga por lote; el resto se queda con la capa determinista
+    LOW_BUDGET_S = 90             # y como mucho este tiempo: uno crítico nunca espera detrás de mil leves (E10)
+
+    def _ask_model(self, batch: list[tuple[dict, dict]]) -> tuple[str | None, list[dict], list[tuple]]:
+        """Lo que se le pregunta al modelo por un lote: (análisis, veredictos de cuentas, juicios del operador). Es lo
+        único que tarda. 0.1.0 (fase 2): el operador juzga cada incidente (grupo) por orden de gravedad; si no da
+        ningún juicio (sin salida estructurada, sin clave), se cae al análisis de texto de siempre."""
+        from arx.ai import operator
+        judgements: list[tuple] = []
+        groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
+        started, low = time.monotonic(), 0
+        for g in groups:
+            serious = g["sev"] in ("crit", "high")
+            if not serious:
+                if low >= self.LOW_INCIDENTS_PER_BATCH or time.monotonic() - started > self.LOW_BUDGET_S \
+                        or self._urgent.is_set():
+                    continue
+                low += 1
+            lead = min(g["members"], key=lambda m: explain._SEV_ORDER.get(m[0].get("sev"), 9))
+            try:
+                j = operator.judge({"lead": lead, "members": g["members"], "title": g.get("title"),
+                                    "sev": g["sev"]}, self.base, self.cfg)
+            except Exception:  # noqa: BLE001 - un incidente que falla no tumba los demás
+                j = None
+            if j:
+                judgements.append((j, lead))
+        if not judgements:
+            assessment = _assess_with_engine(batch, self.base, self.cfg)
+            if not assessment:
+                return None, [], []
+            # lo que el modelo escriba para la persona nunca es un canal de órdenes: una última línea
+            # «VERDICTS:» en el análisis (la colaría un modelo manipulado) se quita y no se obedece
+            assessment, _ = parse_verdicts(assessment)
+            return assessment, _verdicts_with_engine(batch, self.base, self.cfg), []
+        # el camino estrecho de 0.0.9.2 (el modelo puede cerrar una cuenta con --enforce), alimentado por el mismo
+        # juicio y con la certeza del código: solo mientras el operador está en sombra (fuera de ella, lo hace él)
+        verdicts = [{"id": j["id"], "verdict": j["verdict"], "confidence": j["certainty"], "reason": j["reason"]}
+                    for j, (f, _o) in judgements if j["shadow"] and f.get("kind") == "login_users" and j.get("id")]
+        return "", verdicts, judgements
 
     def _work(self) -> None:
         while True:
             batch = self._jobs.get()
             if batch is None:
                 return
+            if any(f.get("sev") in ("crit", "high") for f, _o in batch):
+                self._urgent.clear()  # lo urgente ya se está atendiendo
             try:
-                assessment, verdicts = self._ask_model(batch)
+                assessment, verdicts, judgements = self._ask_model(batch)
             except Exception:  # noqa: BLE001 - el lote vuelve igual, sin análisis: el aviso no depende del modelo
-                assessment, verdicts = None, []
-            self._done.put((batch, assessment, verdicts))
+                assessment, verdicts, judgements = None, [], []
+            self._done.put((batch, assessment, verdicts, judgements))
 
     def _ensure_worker(self) -> None:
         if self._thread is None or not self._thread.is_alive():
@@ -1497,9 +1530,11 @@ class SlowLayer:
         self._ensure_worker()
         try:
             self._jobs.put_nowait(batch)
-            return True
         except queue.Full:
             return False
+        if any(f.get("sev") in ("crit", "high") for f, _o in batch):
+            self._urgent.set()  # lo leve que esté juzgando el hilo se corta: esto pasa delante
+        return True
 
     # ── lo que se hace en el hilo del barrido ────────────────────────────────
     def feed(self, findings: list[dict], outcomes: list[dict], flush: bool = False) -> str | None:
@@ -1511,12 +1546,12 @@ class SlowLayer:
         assessment, fresh, errors = None, [], []
         while True:  # lo que el hilo del modelo terminó desde el barrido anterior, cada lote una vez y en su orden
             try:
-                batch, answer, verdicts = self._done.get_nowait()
+                batch, answer, verdicts, judgements = self._done.get_nowait()
             except queue.Empty:
                 break
             self.last_llm = time.monotonic()  # la ventana cuenta desde que el modelo contestó
             try:
-                assessment = self._deliver(batch, answer, verdicts, fresh) or assessment
+                assessment = self._deliver(batch, answer, verdicts, fresh, judgements) or assessment
             except Exception as e:  # noqa: BLE001 - los demás lotes ya salidos de la cola no se pierden por éste
                 errors.append(e)
         if self.queue:
@@ -1555,14 +1590,32 @@ class SlowLayer:
                 return None
             over, self.queue = self.queue[:-self.MAX_QUEUED], self.queue[-self.MAX_QUEUED:]
             return self._deliver(over, None, [], fresh)
-        assessment, verdicts = self._ask_model(batch)
+        assessment, verdicts, judgements = self._ask_model(batch)
         self.last_llm = time.monotonic()
-        return self._deliver(batch, assessment, verdicts, fresh)
+        return self._deliver(batch, assessment, verdicts, fresh, judgements)
 
     def _deliver(self, batch: list[tuple[dict, dict]], assessment: str | None, verdicts: list[dict],
-                 fresh: list[dict]) -> str | None:
-        """Lo que sigue a la respuesta del modelo (o a su ausencia): aplicar los veredictos y avisar."""
-        if assessment:
+                 fresh: list[dict], judgements: list[tuple] | None = None) -> str | None:
+        """Lo que sigue a la respuesta del modelo (o a su ausencia): ejecutar lo que decidió el operador (fuera de la
+        sombra), aplicar los veredictos de cuentas y avisar."""
+        if judgements:
+            from arx.ai import operator
+            lines = []
+            for j, (f, o) in judgements:
+                done = ""
+                try:
+                    done = operator.execute(j, f, o, self.cfg) if self.enforce else ""
+                except Exception as e:  # noqa: BLE001 - una ejecución que falla se dice, no tumba el aviso
+                    done = tr("the AI operator could not act ({name})", name=type(e).__name__)
+                lines.append(operator.lines(j, done, o.get("status")))
+                response.record({"kind": "ai_verdict", "sev": f.get("sev"), "detail": f.get("detail"),
+                                 "fp": o.get("fp"), "model": {"provider": j.get("model"), "verdict": j["verdict"],
+                                                              "confidence": j["certainty"],
+                                                              "analysis": j.get("summary", "")[:explain.MAX_ANALYSIS],
+                                                              "action": j["decided"], "shadow": j["shadow"],
+                                                              "executed": bool(done)}})
+            assessment = "\n\n".join(lines)
+        if assessment is not None and (assessment or verdicts):
             reports = response.apply_verdicts(batch, verdicts, self.enforce, self.cfg)
             self.reports += reports
             fresh += reports
@@ -1615,9 +1668,11 @@ class SlowLayer:
                            "members": explain.group_fps(g), "cause": g.get("cause"),
                            **({"late": True} if g in late else {})}
                     if g in fresh and g is fresh[0] and assessment:  # M1: model{} del grupo más grave
+                        # el proveedor que contestó de verdad, no el primero de la lista (plan 0.1.0)
+                        who = next((j.get("model") for j, _p in judgements or [] if j.get("model")), None)
                         rec["model"] = {"analysis": assessment.strip()[:explain.MAX_ANALYSIS],
-                                        "provider": self.cfg.get("fallback_order", ["?"])[0]
-                                        if self.cfg.get("fallback_order") else "?"}
+                                        "provider": who or (self.cfg.get("fallback_order", ["?"])[0]
+                                                            if self.cfg.get("fallback_order") else "?")}
                     response.record(rec)
         return assessment
 

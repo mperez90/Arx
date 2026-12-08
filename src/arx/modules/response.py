@@ -591,8 +591,11 @@ def _bfp(finding: dict) -> str | None:
 
 
 def _note_reverted(blocks: list[dict], by: str) -> None:
-    """E5: lo levantado por una persona queda en la memoria de decisiones, por su huella de comportamiento."""
+    """E5: lo levantado por una persona queda en la memoria de decisiones, por su huella de comportamiento. Lo que
+    suelta el propio operador IA no es una decisión tuya: no se anota."""
     from arx.ai import decisions
+    if by == "ai":
+        return
     seen = set()
     for b in blocks:
         h = b.get("bfp")

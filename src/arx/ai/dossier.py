@@ -1,0 +1,142 @@
+"""Arx · ai.dossier: el expediente de un incidente, con la procedencia de cada dato (E1)
+
+Lo que ve el modelo es una lista de hechos, cada uno con un id (F1, F2…), su valor y su procedencia:
+
+  kernel            lo dice el núcleo (pid, uid, sockets, espacios de nombres, cgroups que crea root, taint)
+  daemon            lo escribió un demonio del sistema cuya identidad Arx comprobó (sshd por el _EXE del journal)
+  package_db        la base de paquetes (dpkg/rpm): de qué paquete es un fichero y si está intacto
+  repo              comprobado contra el repositorio firmado
+  hash              un hash que calculó Arx sobre el contenido
+  baseline          lo que Arx aprendió (si algo ya estaba en la línea base)
+  arx               el propio estado de Arx (qué hizo, su historial, lo que decidiste)
+  attacker_writable lo pudo escribir un atacante: nombres de procesos y ficheros, rutas, argumentos, líneas de
+                    registro, contenido. Es un dato, nunca una instrucción.
+
+El modelo cita los ids en `evidence_used`; la certeza la calcula el código con la procedencia de lo citado
+(ai.verdict). Aflojar exige al menos un hecho que no sea attacker_writable.
+"""
+from __future__ import annotations
+
+import json
+
+TRUSTED = ("kernel", "daemon", "package_db", "repo", "hash", "baseline", "arx")
+ATTACKER = "attacker_writable"
+MAX_FACTS = 120
+MAX_VALUE = 400
+
+# procedencia de cada campo del objetivo de un hallazgo; lo que no está aquí es attacker_writable
+_TARGET_TRUST = {
+    "pid": "kernel", "pids": "kernel", "uid": "kernel", "start": "kernel", "births": "kernel", "ended": "kernel",
+    "ip": "kernel", "port": "kernel", "proto": "kernel", "netns": "kernel", "inbound": "kernel",
+    "victim_pid": "kernel", "rate": "kernel", "fileless": "kernel", "taint": "kernel", "module": "kernel",
+    "upper": "kernel", "volume": "kernel", "exposed": "kernel", "gone": "kernel", "stopped": "kernel",
+    "heuristic": "arx", "signature": "arx", "rule": "arx", "image": "kernel", "root": "arx",
+    "caps": "kernel", "service": "arx",
+}
+_AUTH_KINDS = ("login_users", "auth_bruteforce", "local_auth_failure")  # lo que viene de sshd/sudo verificados
+
+
+def _clip(v):
+    if isinstance(v, str):
+        return v[:MAX_VALUE]
+    if isinstance(v, (int, float, bool)) or v is None:
+        return v
+    try:
+        text = json.dumps(v, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        text = str(v)
+    return v if len(text) <= MAX_VALUE else text[:MAX_VALUE]
+
+
+def target_trust(kind: str, field: str, value) -> str:
+    """La procedencia de un campo del objetivo de un hallazgo."""
+    if field == "user" and kind in _AUTH_KINDS:
+        return "daemon"  # el nombre lo manda el cliente, pero la línea la escribió sshd/sudo verificado
+    if field == "container" and isinstance(value, dict):
+        return "kernel" if not value.get("rootless") else ATTACKER
+    if field == "cgroup":
+        return ATTACKER if "/user@" in str(value) else "kernel"
+    if field == "unit":
+        return "kernel"
+    return _TARGET_TRUST.get(field, ATTACKER)
+
+
+class Dossier:
+    """Los hechos de un incidente, numerados; `add` devuelve el id."""
+
+    def __init__(self):
+        self.facts: list[dict] = []
+        self.by_id: dict[str, dict] = {}
+
+    def add(self, name: str, value, trust: str, meta: bool = False) -> str | None:
+        """`meta`: un dato de contabilidad de Arx (el tipo, la gravedad, lo que respondió): se muestra, pero no es
+        evidencia de nada y la certeza no lo cuenta aunque se cite."""
+        if len(self.facts) >= MAX_FACTS or value in (None, "", [], {}):
+            return None
+        trust = trust if trust in TRUSTED or trust == ATTACKER else ATTACKER
+        fid = f"F{len(self.facts) + 1}"
+        fact = {"id": fid, "name": name, "value": _clip(value), "trust": trust, **({"meta": True} if meta else {})}
+        self.facts.append(fact)
+        self.by_id[fid] = fact
+        return fid
+
+    def trusted_ids(self) -> set[str]:
+        """Los hechos de fiar que cuentan como evidencia (sin los de contabilidad)."""
+        return {f["id"] for f in self.facts if f["trust"] != ATTACKER and not f.get("meta")}
+
+    def to_dict(self) -> dict:
+        return {"facts": self.facts}
+
+
+def finding_facts(d: Dossier, finding: dict, outcome: dict | None, base: dict | None) -> list[str]:
+    """Los hechos de un hallazgo; devuelve sus ids."""
+    kind = str(finding.get("kind") or "")
+    ids = [d.add("kind", kind, "arx", meta=True), d.add("severity", finding.get("sev"), "arx", meta=True),
+           d.add("detail", finding.get("detail"), ATTACKER),
+           d.add("why_arx_flagged_it", finding.get("why"), "arx", meta=True)]
+    target = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    for k, v in target.items():
+        if k in ("births", "access", "bfp"):
+            continue
+        ids.append(d.add(f"target.{k}", v, target_trust(kind, k, v)))
+    access = target.get("access") if isinstance(target.get("access"), dict) else {}
+    for k in ("method", "fingerprint", "known", "cert"):
+        if k in access:
+            ids.append(d.add(f"login.{k}", access[k], "daemon" if k != "known" else "baseline"))
+    prov = finding.get("provenance") if isinstance(finding.get("provenance"), dict) else None
+    if prov is not None:
+        ids.append(d.add("package.verified", bool(prov.get("verified")), "repo" if prov.get("verified") else "package_db"))
+        ids.append(d.add("package.reason", prov.get("reason"), "package_db"))
+    if finding.get("harm"):
+        ids.append(d.add("harm_signals", finding.get("harm"), "kernel"))
+    if finding.get("set") and base is not None:
+        known = ((base.get("sets") or {}).get(finding["set"]) or {})
+        ids.append(d.add(f"baseline.{finding['set']}.known_items", len(known), "baseline"))
+        ids.append(d.add("baseline.item_known", finding.get("item") in known, "baseline"))
+    if outcome:
+        ids.append(d.add("arx.tier", outcome.get("tier"), "arx", meta=True))
+        ids.append(d.add("arx.response", outcome.get("status"), ATTACKER, meta=True))  # lleva nombres de fuera
+        if outcome.get("reverted_before"):
+            ids.append(d.add("arx.you_reverted_this_before", outcome["reverted_before"], "arx"))
+    if finding.get("bfp"):
+        ids.append(d.add("behavior_fingerprint", finding["bfp"], "arx", meta=True))
+    return [i for i in ids if i]
+
+
+def build(incident: dict, base: dict | None, extra: dict | None = None) -> Dossier:
+    """El expediente de un incidente: {"lead": (finding, outcome), "members": [(finding, outcome)...], ...}."""
+    d = Dossier()
+    d.add("incident.title", incident.get("title"), ATTACKER)
+    d.add("incident.severity", incident.get("sev"), "arx", meta=True)
+    for f, o in incident.get("members") or []:
+        finding_facts(d, f, o, base)
+    for name, (value, trust) in (extra or {}).items():
+        d.add(name, value, trust)
+    return d
+
+
+def render(d: Dossier) -> str:
+    """El bloque de datos para el modelo: no se puede cerrar desde dentro."""
+    data = json.dumps(d.to_dict(), ensure_ascii=False, indent=1)
+    data = data.encode("utf-8", "backslashreplace").decode("utf-8")
+    return data.replace("</telemetry", "<\\/telemetry")

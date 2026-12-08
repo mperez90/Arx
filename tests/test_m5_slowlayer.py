@@ -73,7 +73,9 @@ class Fixture(unittest.TestCase):
             def providers_in_order(s):
                 return ["anthropic"]
         g = guard
-        for obj, name, value in ((g, "_assess_with_engine", assess), (g, "_verdicts_with_engine", verdicts),
+        from arx.ai import operator  # la mecánica de la capa lenta con el análisis de siempre: el operador, aparte
+        for obj, name, value in ((operator, "judge", lambda *a, **k: None),
+                                 (g, "_assess_with_engine", assess), (g, "_verdicts_with_engine", verdicts),
                                  (g.response, "apply_verdicts", apply_verdicts), (g.engine, "Engine", Eng),
                                  (g.notify, "channels", lambda cfg=None: ["telegram"]),
                                  (g.notify, "send", lambda text, cfg=None, **k: self.sent.append(text)),
