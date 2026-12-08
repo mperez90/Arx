@@ -4115,4 +4115,18 @@ ES = {
         'congelar el proceso que cifra, lo que lanzó y su scope, y cortarle la red',
     'every second it runs is more data lost; freezing keeps it intact for you to decide':
         'cada segundo que corre son más datos perdidos; congelarlo lo deja intacto para que decidas',
+    '{user} logged into {service} from a new place: {ip} ({net})':
+        '{user} entró en {service} desde un sitio nuevo: {ip} ({net})',
+    'this account never logged into this service from that network before':
+        'esta cuenta nunca había entrado en este servicio desde esa red',
+    '{user} logged into {service} from {ip} right after {n} failed attempts from there':
+        '{user} entró en {service} desde {ip} justo después de {n} intentos fallidos desde allí',
+    'a password that was guessed: whoever tried it is now inside with that account':
+        'una contraseña adivinada: quien la probaba ya está dentro con esa cuenta',
+    'block the source IP in the firewall (temporary, auto-expires) and tell you':
+        'bloquear la IP de origen en el cortafuegos (temporal, caduca sola) y avisarte',
+    'the password worked after a burst of failures: change it; the block buys time':
+        'la contraseña funcionó tras una ráfaga de fallos: cámbiala; el bloqueo da tiempo',
+    'a new place for a known account can be travel or a stolen password: you know which':
+        'un sitio nuevo para una cuenta conocida puede ser un viaje o una contraseña robada: tú sabes cuál',
 }

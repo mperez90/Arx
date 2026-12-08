@@ -56,6 +56,8 @@ NAMES = {
 # Por tipo de hallazgo (finding_kind, o el kind del registro si no es un incidente).
 BY_KIND: dict[str, tuple[str, ...]] = {
     "auth_bruteforce": ("T1110",),
+    "credential_guessed": ("T1110", "T1078"),
+    "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
     "login_known": ("T1078",),
     "login_users": ("T1078",),

@@ -7321,7 +7321,9 @@ class ProposalTests(unittest.TestCase):
         self.effective = {"passwordauthentication": "yes", "permitrootlogin": "no"}
         self.dropin = os.path.join(self.d, "00-arx.conf")
         test = self
+        from arx.modules import hardening
         for obj, name, value in ((proposals, "_sshd_effective", lambda: dict(test.effective)),
+                                 (hardening, "sysctl_proposals", lambda: []),   # no el kernel de quien prueba
                                  (proposals, "_includes_dropins", lambda: True),
                                  (proposals, "_reload_sshd", lambda: True),
                                  (proposals, "_admin_with_key", lambda: "ana"),

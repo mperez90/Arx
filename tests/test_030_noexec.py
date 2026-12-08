@@ -28,7 +28,9 @@ class NoExec(unittest.TestCase):
         self.units = os.path.join(d, "units")
         os.makedirs(self.units)
         self.shown = {}
-        for p in (mock.patch.object(noexec, "UNITS_DIR", self.units),
+        from arx.modules import hardening
+        for p in (mock.patch.object(hardening, "sysctl_proposals", lambda: []),   # no el kernel de quien prueba
+                  mock.patch.object(noexec, "UNITS_DIR", self.units),
                   mock.patch.object(noexec, "exposed_units", lambda: {"nginx.service": [80, 443],
                                                                       "app.service": [8080]}),
                   mock.patch.object(noexec, "_systemctl", self.systemctl),

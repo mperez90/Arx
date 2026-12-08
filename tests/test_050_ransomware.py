@@ -199,6 +199,36 @@ class Finding(Base):
         self.assertTrue(o.get("would_act"))
 
 
+class Dedupe(unittest.TestCase):
+    def test_one_process_in_a_session_is_judged_once(self):
+        w = ransomware.Watch(["/srv"])
+        judged = []
+        w.analyze = lambda pid, info, paths: judged.append((pid, len(paths)))
+        info = {"pid": 7, "unit": "session-3.scope", "cgroup": "/user.slice/session-3.scope", "exe": "/usr/bin/x"}
+        for i in range(200):
+            w.note(7, f"/srv/d{i % 6}/f{i}", proc=lambda pid: info)
+        self.assertEqual(len(judged), 1)
+
+    def test_a_script_with_a_process_per_file_is_caught_by_its_session(self):
+        w = ransomware.Watch(["/srv"])
+        judged = []
+        w.analyze = lambda pid, info, paths: judged.append(pid)
+        for i in range(60):
+            pid = 1000 + i                                      # openssl enc, uno por fichero
+            w.note(pid, f"/srv/d{i % 6}/f{i}", proc=lambda p: {"pid": p, "unit": "session-9.scope",
+                                                               "cgroup": "/user.slice/session-9.scope"})
+        self.assertEqual(len(judged), 1)
+
+    def test_a_service_is_never_pooled(self):
+        w = ransomware.Watch(["/srv"])
+        judged = []
+        w.analyze = lambda pid, info, paths: judged.append(pid)
+        for i in range(60):                                     # smbd: un proceso por cliente, cada uno a lo suyo
+            w.note(2000 + i, f"/srv/d{i % 6}/f{i}", proc=lambda p: {"pid": p, "unit": "smbd.service",
+                                                                    "cgroup": "/system.slice/smbd.service"})
+        self.assertEqual(judged, [])
+
+
 class Parse(unittest.TestCase):
     def test_events(self):
         ev = ransomware._EVENT.pack(ransomware._EVENT.size, 3, 0, ransomware._EVENT.size,
