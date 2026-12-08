@@ -49,6 +49,13 @@ import time
 from arx.modules import integrity, pkgdb, procring, provenance, sensors
 
 DPKG_LOGS = ("/var/log/dpkg.log.1", "/var/log/dpkg.log")
+# W9: en un host rpm, el registro de dnf (dnf4: EL9/EL10, Amazon Linux 2023). Cada ejecución de dnf empieza con
+# «--- logging initialized ---»; cada paquete deja su línea de fin («Installed», «Upgraded», «Reinstalled»…).
+DNF_LOGS = ("/var/log/dnf.rpm.log.1", "/var/log/dnf.rpm.log")
+RPM = "/usr/bin/rpm"
+_DNF_START = ("Upgrade", "Install", "Reinstall", "Downgrade", "Erase", "Obsolete")
+_DNF_END = ("Installed", "Upgraded", "Reinstalled", "Downgraded", "Erased", "Obsoleted", "Cleanup")
+MANAGER_COMMS = ("dnf", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd")
 TAIL_BYTES = 4 << 20       # de cada log, solo el final: una transacción reciente está ahí
 DEFER_MAX_S = 300          # lo que cae en una transacción aún abierta espera su cierre esto, desde el evento; luego, high
 MAX_DEFERRED = 64          # eventos esperando: el exceso es high, no se descarta
@@ -87,9 +94,66 @@ def _to_epoch(text: str) -> float | None:
         return None
 
 
+def _logs() -> tuple:
+    return DNF_LOGS if pkgdb.backend() == "rpm" else DPKG_LOGS
+
+
+def _nevra(text: str) -> tuple[str, str] | None:
+    """«openssh-server-9.9p1-16.el9_9.rocky.0.1.aarch64» → («openssh-server», «9.9p1-16.el9_9.rocky.0.1»)."""
+    base, dot, _arch = text.rpartition(".")
+    parts = (base if dot else text).rsplit("-", 2)
+    if len(parts) != 3 or not parts[0]:
+        return None
+    return parts[0], f"{parts[1].split(':')[-1]}-{parts[2]}"
+
+
+def _parse_dnf(lines: list[str]) -> dict[str, list[dict]]:
+    """{paquete: [{t0, t1, ver, kind}]}: la ventana va del inicio de esa ejecución de dnf (o de su línea de inicio)
+    hasta la línea de fin del paquete."""
+    out: dict[str, list[dict]] = {}
+    run_start = None
+    for line in lines:
+        parts = line.split(None, 3)
+        if len(parts) < 3:
+            continue
+        t = _to_epoch_iso(parts[0])
+        if t is None:
+            continue
+        if "logging initialized" in line:
+            run_start = t
+            continue
+        if len(parts) < 4 or not parts[2].endswith(":"):
+            continue
+        action, nevra = parts[2][:-1], parts[3].strip()
+        parsed = _nevra(nevra)
+        if not parsed:
+            continue
+        name, ver = parsed
+        if action in _DNF_START:
+            out.setdefault(name, []).append({"t0": run_start if run_start is not None else t, "t1": None,
+                                             "ver": ver, "kind": action.lower()})
+        elif action in _DNF_END:
+            for w in reversed(out.get(name, ())):
+                if w["t1"] is None:
+                    w["t1"] = t
+                    break
+            else:  # un «Installed» sin línea de inicio (dnf4 no la escribe en una instalación nueva)
+                out.setdefault(name, []).append({"t0": run_start if run_start is not None else t, "t1": t,
+                                                 "ver": ver, "kind": action.lower()})
+    return out
+
+
+def _to_epoch_iso(text: str) -> float | None:
+    from datetime import datetime
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except ValueError:
+        return None
+
+
 def _signature() -> tuple:
     out = []
-    for path in DPKG_LOGS:
+    for path in _logs():
         try:
             st = os.stat(path)
             out.append((path, st.st_ino, st.st_size, st.st_mtime_ns))
@@ -143,9 +207,9 @@ def windows() -> dict[str, list[dict]]:
     sig = _signature()
     if _windows_cache["sig"] != sig:
         lines: list[str] = []
-        for path in DPKG_LOGS:
+        for path in _logs():
             lines += _tail_lines(path)
-        _windows_cache.update(sig=sig, windows=_parse(lines))
+        _windows_cache.update(sig=sig, windows=_parse_dnf(lines) if pkgdb.backend() == "rpm" else _parse(lines))
     return _windows_cache["windows"]
 
 
@@ -298,12 +362,18 @@ def verified_owner(path: str) -> str | None:
     """El paquete dueño de `path` si dpkg es el auténtico y el paquete y dpkg vienen de un repositorio firmado
     (la versión INSTALADA de ambos: un .deb local con nombre de repositorio no basta, HZ#7); si no, None."""
     pkg = pkgdb.owner(path)
-    if not pkg or provenance.intact(integrity.DPKG, "dpkg") is not True:
+    tool, tool_pkg = _manager()
+    if not pkg or provenance.intact(tool, tool_pkg) is not True:
         return None
-    if provenance.signed_origin("dpkg", installed_only=True)[0] and \
+    if provenance.signed_origin(tool_pkg, installed_only=True)[0] and \
             provenance.signed_origin(pkg, installed_only=True)[0]:
         return pkg
     return None
+
+
+def _manager() -> tuple[str, str]:
+    """El gestor de paquetes de este host, que tiene que ser el auténtico: dpkg, o rpm (dnf escribe con librpm)."""
+    return (RPM, "rpm") if pkgdb.backend() == "rpm" else (integrity.DPKG, "dpkg")
 
 
 class Checker:
@@ -317,8 +387,9 @@ class Checker:
     def dpkg_ok(self) -> bool:
         if self._dpkg is None:
             try:
-                self._dpkg = (provenance.intact(integrity.DPKG, "dpkg") is True
-                              and bool(provenance.signed_origin("dpkg", installed_only=True)[0]))
+                tool, tool_pkg = _manager()
+                self._dpkg = (provenance.intact(tool, tool_pkg) is True
+                              and bool(provenance.signed_origin(tool_pkg, installed_only=True)[0]))
             except Exception:  # noqa: BLE001 - sin respuesta de dpkg no se rebaja nada
                 self._dpkg = False
         return self._dpkg
@@ -370,7 +441,13 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
     sc = f["sc"]
     exe = sc.get("exe", "")
     lineage, sessionless = None, True
-    if exe == integrity.DPKG:
+    rpm_host = pkgdb.backend() == "rpm"
+    if exe == integrity.DPKG and not rpm_host:
+        writer = "dpkg"
+    elif rpm_host and (exe == RPM or (sc.get("comm") in MANAGER_COMMS and checker.tool(exe)
+                                      and sc.get("uid") == "0")):
+        # rpm, o dnf (python con librpm): el gestor mismo, tenga o no sesión, como dpkg. Que el «comm» sea dnf lo
+        # puede imitar un root; la ventana de ese paquete y que el fichero quede intacto siguen mandando
         writer = "dpkg"
     else:
         if sc.get("uid") != "0" or sc.get("euid", sc.get("uid")) != "0" or not checker.tool(exe):
@@ -390,8 +467,10 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
         pkg = checker.owner(stem)
         if not pkg:
             return "unexplained", None
-        if lineage is not None and pkg.partition(":")[0] != lineage["package"] and not sessionless:
+        if lineage is not None and lineage["package"] and pkg.partition(":")[0] != lineage["package"] \
+                and not sessionless:
             return "unexplained", None  # con sesión solo vale lo del paquete cuyo script lo escribe
+        # (un scriptlet de rpm no dice de qué paquete es: vale el dueño del fichero en su ventana de dnf)
         window = transaction(pkg, f["at"])
         if not window:
             return "unexplained", None

@@ -31,6 +31,10 @@ import threading
 import time
 
 DPKG = "/usr/bin/dpkg"
+RPM = "/usr/bin/rpm"
+# W9: rpm (o dnf con librpm) escribe cada scriptlet en /var/tmp/rpm-tmp.XXXXXX y lo ejecuta con /bin/sh
+_RPM_SCRIPT = re.compile(r"^/var/tmp/rpm-tmp\.[A-Za-z0-9]{6,}$")
+_RPM_PARENT_COMMS = ("dnf", "yum", "dnf-automatic", "dnf-3", "microdnf", "packagekitd", "rpm")
 TTL_S = 3600          # cuánto se recuerda un proceso; una transacción larga, o un evento que espera, caben de sobra
 MAX_ENTRIES = 2048
 SLACK_S = 2.0         # solo hacia atrás desde el exec: el instante de Arx y el del kernel no son el mismo reloj
@@ -123,6 +127,10 @@ def _alive_entry(pid: int) -> dict | None:
     return None
 
 
+def _comm(pid: int) -> str:
+    return _read(f"/proc/{pid}/comm", 64).decode("utf-8", "replace").strip()
+
+
 def observe_exec(pid: int, now: float | None = None) -> None:
     """Un `exec` del kernel: se guarda si es el script de mantenimiento de un paquete (hijo de dpkg) o si cuelga de uno."""
     try:
@@ -139,6 +147,12 @@ def observe_exec(pid: int, now: float | None = None) -> None:
                     "exe": _exe(pid), "argv": _argv(pid)[:3]}, now)
             return
         if _exe(ppid) != DPKG:
+            # rpm: el padre es rpm o dnf (python con librpm) y el hijo, la shell con el scriptlet temporal
+            argv = _argv(pid)
+            script = next((a for a in argv[1:3] if _RPM_SCRIPT.match(a)), None)
+            if script and (_exe(ppid) == RPM or _comm(ppid) in _RPM_PARENT_COMMS):
+                _store({"pid": pid, "start": start, "ppid": ppid, "at": now, "exit": None, "kind": "script",
+                        "parent": None, "pkg": "", "script": script, "exe": _exe(pid), "argv": argv[:3]}, now)
             return
         argv = _argv(pid)
         script = next((a for a in argv[:3] if _SCRIPT.match(a)), None)

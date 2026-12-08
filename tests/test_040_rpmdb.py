@@ -232,3 +232,52 @@ class Keys(unittest.TestCase):
         armored = ("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n" + base64.b64encode(pkt).decode()
                    + "\n=abcd\n-----END PGP PUBLIC KEY BLOCK-----\n")
         self.assertEqual(rpmtrust.keyids(rpmtrust._dearmor(armored)), {expect})
+
+
+class DnfWindows(unittest.TestCase):
+    """pkgtx en un host rpm: las ventanas de transacción salen de dnf.rpm.log (formato real de Rocky 9)."""
+
+    LOG = """2026-12-08T00:34:01-0500 INFO --- logging initialized ---
+2026-12-08T00:34:15-0500 SUBDEBUG Reinstall: sudo-1.9.17p2-4.el9_9.3.aarch64
+2026-12-08T00:34:15-0500 SUBDEBUG Reinstall: openssh-server-9.9p1-16.el9_9.rocky.0.1.aarch64
+2026-12-08T00:34:16-0500 SUBDEBUG Reinstalled: sudo-1.9.17p2-4.el9_9.3.aarch64
+2026-12-08T00:34:17-0500 SUBDEBUG Reinstalled: openssh-server-9.9p1-16.el9_9.rocky.0.1.aarch64
+2026-12-08T00:34:30-0500 INFO --- logging initialized ---
+2026-12-08T00:34:33-0500 SUBDEBUG Installed: tree-1.8.0-10.el9.aarch64
+2026-12-08T00:35:00-0500 SUBDEBUG Upgrade: nftables-1:1.0.9-10.el9_8.aarch64
+"""
+
+    def test_windows_from_the_dnf_log(self):
+        from arx.modules import pkgtx
+        w = pkgtx._parse_dnf(self.LOG.splitlines())
+        sudo = w["sudo"][0]
+        self.assertEqual((sudo["ver"], sudo["t1"] - sudo["t0"]), ("1.9.17p2-4.el9_9.3", 15.0))
+        self.assertEqual(w["openssh-server"][0]["ver"], "9.9p1-16.el9_9.rocky.0.1")
+        tree = w["tree"][0]
+        self.assertEqual(tree["t1"] - tree["t0"], 3.0)       # sin línea de inicio: desde el arranque de ese dnf
+        self.assertIsNone(w["nftables"][0]["t1"])             # aún abierta: el evento espera a que cierre
+        self.assertEqual(w["nftables"][0]["ver"], "1.0.9-10.el9_8")
+
+    def test_nevra(self):
+        from arx.modules import pkgtx
+        self.assertEqual(pkgtx._nevra("python3.11-libs-3.11.13-10.el9_8.aarch64"),
+                         ("python3.11-libs", "3.11.13-10.el9_8"))
+        self.assertIsNone(pkgtx._nevra("basura"))
+
+    def test_an_rpm_scriptlet_is_proven_ancestry(self):
+        from unittest import mock
+
+        from arx.modules import procring
+        procring.clear()
+        self.addCleanup(procring.clear)
+        procs = {200: (100, 7, "/usr/bin/sh", ["/bin/sh", "/var/tmp/rpm-tmp.Ab12Cd", "2"], "sh"),
+                 100: (1, 5, "/usr/bin/python3.9", ["/usr/bin/python3", "/usr/bin/dnf"], "dnf"),
+                 300: (200, 9, "/usr/bin/chmod", ["chmod", "0440", "/etc/sudoers"], "chmod")}
+        with mock.patch.object(procring, "_stat", lambda pid: procs[pid][:2] if pid in procs else None), \
+                mock.patch.object(procring, "_exe", lambda pid: procs.get(pid, (0, 0, ""))[2]), \
+                mock.patch.object(procring, "_argv", lambda pid: procs.get(pid, (0, 0, "", []))[3]), \
+                mock.patch.object(procring, "_comm", lambda pid: procs.get(pid, (0, 0, "", [], ""))[4]):
+            procring.observe_exec(200, now=1000.0)
+            procring.observe_exec(300, now=1000.1)
+        got = procring.ancestry(300, 200, 1000.2)
+        self.assertEqual(got, {"package": "", "script": "/var/tmp/rpm-tmp.Ab12Cd"})
