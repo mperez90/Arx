@@ -57,6 +57,8 @@ PER_KEY = 512
 MARK_EVERY_S = 300
 POLL_MS = 500
 PENDING_MAX = 50
+PROC_TTL_S = 5.0          # quién es un pid, sin releer /proc en cada escritura (un servidor de ficheros escribe miles)
+PROC_CACHE_MAX = 1024
 
 # Cabeceras de formatos que son densos por naturaleza (su entropía alta no es cifrado).
 MAGIC = (
@@ -323,6 +325,22 @@ class Watch:
         self.enforce = enforce or (lambda: False)
         self.tracker = Tracker()
         self.fd = -1
+        self._who: dict[int, tuple[float, dict]] = {}
+
+    def _who_is(self, pid: int, proc) -> dict:
+        """Para contar por sesión basta saber quién es el pid hace unos segundos. Para juzgar y congelar, `note`
+        lee /proc de nuevo: congelar va por pid, nacimiento y ejecutable, nunca por algo de caché."""
+        now = self.tracker.now()
+        hit = self._who.get(pid)
+        if hit and 0 <= now - hit[0] < PROC_TTL_S:
+            return hit[1]
+        info = proc(pid)
+        if len(self._who) >= PROC_CACHE_MAX:
+            old = [k for k, (t, _i) in self._who.items() if now - t >= PROC_TTL_S] or list(self._who)[:PROC_CACHE_MAX // 4]
+            for k in old:
+                self._who.pop(k, None)
+        self._who[pid] = (now, info)
+        return info
 
     def _libc(self):
         libc = ctypes.CDLL(None, use_errno=True)
@@ -371,14 +389,13 @@ class Watch:
         proc = proc or _proc
         _state["matched"] += 1
         hit = self.tracker.add(f"pid:{pid}", path)
-        info = None
         if hit is None and f"pid:{pid}" not in self.tracker.flagged:
-            info = proc(pid)
-            sess = _session_key(info)
+            sess = _session_key(self._who_is(pid, proc))
             if sess:
                 hit = self.tracker.add(f"cg:{sess}", path)
         if hit is not None:
-            info = info or proc(pid)
+            info = proc(pid)              # fresco: lo que se juzga y se congela
+            self._who[pid] = (self.tracker.now(), info)
             sess = _session_key(info)
             if sess:   # juzgado por su pid: su sesión no lo vuelve a juzgar (ni al revés), un aviso
                 self.tracker.flagged[f"cg:{sess}"] = self.tracker.flagged.get(f"pid:{pid}", self.tracker.now())

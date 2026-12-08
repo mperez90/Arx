@@ -4202,6 +4202,12 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     if outcome["new"] or changed or revised:  # registrar solo lo nuevo o lo que cambia, no cada barrido
         from arx.modules import explain  # M1: evidencia y acciones del incidente (campos opcionales)
         inc = {"kind": "incident", **outcome}
+        try:  # E6: la huella del comportamiento tal como se vio, para `arx ai learned add` (no la rehace después)
+            from arx.ai import fingerprint as bfp
+            beh = bfp.behavior_of(finding)
+            inc["bfp"], inc["bfp_parts"] = beh["fp"], beh["parts"]
+        except Exception:  # noqa: BLE001
+            pass
         if (ev := explain.evidence_of(finding)):
             inc["evidence"] = ev
         if (acts := explain.actions_for(inc)):

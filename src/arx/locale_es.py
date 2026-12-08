@@ -4167,6 +4167,14 @@ ES = {
         'Primero la clave:  arx intel abuseipdb --key',
     "No answer from AbuseIPDB (network, key or today's budget).":
         'Sin respuesta de AbuseIPDB (red, clave o el presupuesto de hoy).',
+    'AbuseIPDB rejected the key (HTTP {code}): checks paused. Save a valid one with  arx intel abuseipdb --key':
+        'AbuseIPDB rechazó la clave (HTTP {code}): consultas en pausa. Guarda una válida con  arx intel abuseipdb --key',
+    'AbuseIPDB rejected the key': 'AbuseIPDB rechazó la clave',
+    'AbuseIPDB rate limit': 'límite de consultas de AbuseIPDB',
+    'AbuseIPDB unreachable': 'AbuseIPDB no responde',
+    '  paused until {t} UTC: {why}': '  en pausa hasta las {t} UTC: {why}',
+    'AbuseIPDB rejected the key. Save a valid one:  arx intel abuseipdb --key':
+        'AbuseIPDB rechazó la clave. Guarda una válida:  arx intel abuseipdb --key',
     'AbuseIPDB turned off':
         'AbuseIPDB apagado',
     'That does not look like an AbuseIPDB key (letters and digits, about 80 characters).':

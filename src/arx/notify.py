@@ -138,6 +138,12 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     failed_with: dict = {}
     pending = channels(cfg)
     deadline = time.monotonic() + max(0.0, budget_s) if budget_s is not None else None
+    kb = None
+    if actions and "telegram" in pending:
+        try:  # E7: los botones son un extra; si no se pueden preparar, el aviso sale igual, sin ellos
+            kb = keyboard(actions, cfg)
+        except Exception:  # noqa: BLE001
+            kb = None
     for index, ch in enumerate(pending):
         channel_deadline = None
         if deadline is not None:
@@ -149,13 +155,13 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
                 url = f"{n.get('telegram_api') or 'https://api.telegram.org'}/bot{token}/sendMessage"
                 body = {"chat_id": n["telegram_chat_id"], "text": f"🛡 Arx · {host}\n{text}",
                         "disable_web_page_preview": True}
-                if (kb := keyboard(actions, cfg)):
+                if kb:
                     body["reply_markup"] = kb
             else:
                 url = n["webhook_url"]
                 body = {"source": "arx", "host": host, "text": text}
 
-            def attempt():
+            def attempt(body=body, url=url):
                 if post is _post:
                     timeout = 15
                     if channel_deadline is not None:
@@ -163,9 +169,19 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
                     return post(url, body, timeout=timeout)
                 return post(url, body)  # transportes inyectados en pruebas conservan su firma
 
-            _deliver(attempt, channel_deadline)
+            try:
+                _deliver(attempt, channel_deadline)
+            except urllib.error.HTTPError as e:
+                # Telegram rechaza los botones (400: callback_data, teclado mal formado): el aviso sale sin ellos
+                if not (400 <= e.code < 500 and e.code != 429 and "reply_markup" in body):
+                    raise
+                e.close()
+                bare = {k: v for k, v in body.items() if k != "reply_markup"}
+                _deliver(lambda: attempt(bare), channel_deadline)
             results[ch] = "ok"
         except (urllib.error.URLError, TimeoutError, OSError, KeyError, ValueError) as e:
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
             # el error puede contener la URL con el token del bot → redactar también
             results[ch] = redact.scrub(f"error: {e}")
             failed_with[ch] = type(e).__name__

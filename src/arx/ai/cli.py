@@ -191,8 +191,13 @@ def _finding_of(fp: str) -> dict | None:
         except ValueError:
             continue
         if e.get("kind") == "incident" and str(e.get("fp") or "").startswith(fp):
-            return {"kind": e.get("finding_kind"), "sev": e.get("sev"), "detail": e.get("detail"),
-                    "target": e.get("target") if isinstance(e.get("target"), dict) else {}}
+            f = {"kind": e.get("finding_kind"), "sev": e.get("sev"), "detail": e.get("detail"),
+                 "target": e.get("target") if isinstance(e.get("target"), dict) else {}}
+            parts = e.get("bfp_parts")
+            if isinstance(parts, dict) and parts.get("kind") == f["kind"]:
+                from arx.ai import fingerprint as bfp
+                f["bfp"], f["bfp_parts"] = bfp.fp_of(parts), parts   # la que se vio entonces, coherente consigo
+            return f
     return None
 
 
@@ -212,7 +217,7 @@ def learned_cmd(cfg: dict, add: str | None, fp: str | None, forget: str | None) 
         if f is None:
             print(tr("No incident with fp {fp}.", fp=fp))
             return 1
-        beh = bfp.behavior(f)
+        beh = bfp.behavior_of(f)
         why = decisions.learnable(beh["parts"])
         if why:
             print(tr("Not learned: {why}", why=why))

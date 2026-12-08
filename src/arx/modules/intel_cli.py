@@ -74,6 +74,12 @@ def _status(_args=None) -> int:
         return 0
     print(tr("AbuseIPDB: {state} · {n} of {max} checks today · {c} IPs in cache", state=tr("on") if s["enabled"]
              else tr("off"), n=int(st["day"].get(today, 0)), max=s["daily_checks"], c=len(st["cache"])))
+    p = intel.pause()
+    if p:
+        why = {"key": tr("AbuseIPDB rejected the key"), "rate": tr("AbuseIPDB rate limit"),
+               "net": tr("AbuseIPDB unreachable")}.get(p["why"], p["why"])
+        print(tr("  paused until {t} UTC: {why}", t=time.strftime("%Y-%m-%d %H:%M", time.gmtime(p["until"])),
+                 why=why))
     print(tr("  reporting: {v}", v=tr("ON ({n} IPs reported)", n=len(st["reported"])) if s["report"]
              else tr("off (arx intel abuseipdb --report on)")))
     return 0
@@ -111,6 +117,7 @@ def _abuseipdb(args) -> int:
         sec[intel.SECRET] = key
         config.save_secrets(sec)
         _set(off=None)
+        intel.clear_pause()           # una clave nueva: se vuelve a intentar ya
         print(tr("✓ key saved. The IPs in your alerts now carry their AbuseIPDB reputation. Reporting stays off."))
     if args.report == "on":
         if not intel.key():
@@ -195,6 +202,10 @@ def _check(args) -> int:
         return 1
     rep = intel.check(args.ip)
     if not rep:
+        p = intel.pause()
+        if p and p["why"] == "key":
+            print(tr("AbuseIPDB rejected the key. Save a valid one:  arx intel abuseipdb --key"))
+            return 1
         print(tr("No answer from AbuseIPDB (network, key or today's budget)."))
         return 1
     print(f"{args.ip}: {intel.line(rep)}")

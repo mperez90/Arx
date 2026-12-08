@@ -661,6 +661,39 @@ class PromTests(Base):
         s2.deliver([_ev()])
         self.assertIn('arx_events_total{sev="high",kind="auth_bruteforce"} 3', path.read_text())
 
+    def test_failed_write_counts_nothing_so_the_retry_counts_once(self):
+        """Hallazgo 2 de la revisión: si el fichero no se escribe, el runner reintenta la tanda; contarla antes
+        la contaría dos veces."""
+        path = self.d / "tf" / "arx.prom"
+        path.parent.mkdir()
+        spec = {"name": "p", "type": "prometheus", "path": str(path)}
+        s = prom.PromSink(spec)
+        with mock.patch.object(prom.safepath, "replace_file", return_value="error"):
+            with self.assertRaises(transports.Transient):
+                s.deliver([_ev()])
+        self.assertEqual(s.counters["events"], {})
+        self.assertNotIn("p", config.read_json(prom._state_path(), {}) or {})
+        s.deliver([_ev()])                                     # el reintento
+        self.assertIn('arx_events_total{sev="high",kind="auth_bruteforce"} 1', path.read_text())
+        self.assertIn('arx_incident_actions_total{tier="1"} 1', path.read_text())
+
+    def test_close_and_service_stop_say_down(self):
+        """Hallazgo 9: node_exporter sirve el último fichero; parado, arx_up no puede seguir en 1."""
+        path = self.d / "tf" / "arx.prom"
+        path.parent.mkdir()
+        spec = {"name": "p", "type": "prometheus", "path": str(path)}
+        s = prom.PromSink(spec)
+        s.deliver([_ev()])
+        self.assertIn("arx_up 1", path.read_text())
+        s.close()
+        self.assertIn("arx_up 0", path.read_text())
+        self.assertIn('arx_events_total{sev="high",kind="auth_bruteforce"} 1', path.read_text())
+        s.deliver([_ev()])
+        self.assertIn("arx_up 1", path.read_text())
+        prom.mark_down({"export": {"sinks": [spec]}})          # lo que hace ExecStopPost (otro proceso)
+        self.assertIn("arx_up 0", path.read_text())
+        self.assertIn('arx_events_total{sev="high",kind="auth_bruteforce"} 2', path.read_text())
+
     def test_unsafe_path_refused(self):
         (self.d / "real").mkdir()
         os.symlink(self.d / "real", self.d / "link")

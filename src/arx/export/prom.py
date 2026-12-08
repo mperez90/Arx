@@ -58,6 +58,11 @@ class PromSink(Sink):
 
     # ── contadores ──
     def deliver(self, events):
+        """Se cuenta sobre una copia y solo se guarda si el fichero se escribió: un reintento (el destino falló) no
+        cuenta dos veces lo mismo."""
+        import copy
+        before = self.counters
+        self.counters = copy.deepcopy(before)
         ev_c, act_c = self.counters["events"], self.counters["actions"]
         for e in events:
             kind = e.get("kind") or "other"
@@ -69,19 +74,31 @@ class PromSink(Sink):
             if e.get("event") == "incident" and isinstance(tier, int):
                 act_c[str(tier)] = int(act_c.get(str(tier), 0)) + 1
             self.counters["last_event"] = e.get("at") or self.counters["last_event"]
+        try:
+            self._write(time.monotonic(), force=True)
+        except Exception:
+            self.counters = before    # nada contado: el reintento cuenta una sola vez
+            raise
         with config.locked("export_prom"):
             st = config.read_json(_state_path(), {}) or {}
             st[self.name] = self.counters
             config.write_json(_state_path(), st)
         self.dirty = True
-        self._write(time.monotonic(), force=True)
 
     def tick(self, now):
         if now - self.last_write >= self.interval:
             self._write(now)
 
     # ── el fichero ──
-    def render(self) -> str:
+    def close(self) -> None:
+        """Al parar (o quitar el destino): arx_up 0. node_exporter sigue sirviendo el último fichero; sin esto diría
+        que Arx sigue en marcha."""
+        try:
+            self._write(time.monotonic(), force=True, up=0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def render(self, up: int = 1) -> str:
         out: list[str] = []
 
         def metric(name, typ, help_, samples):
@@ -91,7 +108,8 @@ class PromSink(Sink):
                 lab = ",".join(f'{k}="{_label(v)}"' for k, v in labels.items())
                 out.append(f"{name}{{{lab}}} {value}" if lab else f"{name} {value}")
 
-        metric("arx_up", "gauge", "1 while the Arx guard is running.", [({}, 1)])
+        metric("arx_up", "gauge", "1 while the Arx guard is running (0 once it stops; alert also on "
+                                  "node_textfile_mtime_seconds getting old).", [({}, up)])
         metric("arx_build_info", "gauge", "Arx version.", [({"version": __version__}, 1)])
         ev = sorted(self.counters["events"].items())
         metric("arx_events_total", "counter", "Events written to the incident log, by severity and kind.",
@@ -127,8 +145,8 @@ class PromSink(Sink):
             metric("arx_process_resident_memory_bytes", "gauge", "Resident memory of the Arx guard.", [({}, rss)])
         return "\n".join(out) + "\n"
 
-    def _write(self, now: float, force: bool = False) -> None:
-        text = self.render()
+    def _write(self, now: float, force: bool = False, up: int = 1) -> None:
+        text = self.render(up)
         self.last_write = now
         if text == self.written and not force:
             return
@@ -187,3 +205,14 @@ def _rss():
     with open("/proc/self/statm") as f:
         pages = int(f.read().split()[1])
     return pages * os.sysconf("SC_PAGE_SIZE")
+
+
+def mark_down(cfg: dict | None = None) -> None:
+    """Desde la parada del servicio (ExecStopPost, otro proceso): arx_up 0 en cada fichero de Prometheus."""
+    from arx.export import sinks
+    for spec in sinks.specs(cfg):
+        if spec.get("type") == "prometheus":
+            try:
+                PromSink(spec).close()
+            except Exception:  # noqa: BLE001 - parar nunca falla por esto
+                pass

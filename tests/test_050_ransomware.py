@@ -229,6 +229,46 @@ class Dedupe(unittest.TestCase):
         self.assertEqual(judged, [])
 
 
+class ProcCache(unittest.TestCase):
+    def test_proc_is_read_once_per_pid_not_per_write(self):
+        """Hallazgo 10 de la revisión: cada escritura leía /proc del pid (exe, stat, cgroup): en un servidor de
+        ficheros, miles por segundo."""
+        clock = [100.0]
+        w = ransomware.Watch(["/srv"])
+        w.tracker = ransomware.Tracker(now=lambda: clock[0])
+        w.analyze = lambda pid, info, paths: None
+        reads = []
+
+        def proc(p):
+            reads.append(p)
+            return {"pid": p, "unit": "smbd.service", "cgroup": "/system.slice/smbd.service"}
+        for i in range(30):
+            w.note(3000, f"/srv/d{i % 2}/f{i}", proc=proc)       # sin cruzar el umbral (pocos directorios)
+        self.assertEqual(reads, [3000])
+        clock[0] += ransomware.PROC_TTL_S + 0.1                   # el pid pudo cambiar de dueño: se relee
+        w.note(3000, "/srv/d0/late", proc=proc)
+        self.assertEqual(reads, [3000, 3000])
+
+    def test_judging_always_reads_fresh(self):
+        w = ransomware.Watch(["/srv"])
+        seen = []
+        w.analyze = lambda pid, info, paths: seen.append(info["exe"])
+        exe = ["/usr/bin/old"]
+        for i in range(ransomware.MIN_FILES + 5):
+            if i == 10:
+                exe[0] = "/tmp/new"                                # el mismo pid ejecuta otra cosa
+            w.note(4000, f"/srv/d{i % 6}/f{i}", proc=lambda p: {"pid": p, "exe": exe[0], "unit": "x.service",
+                                                                "cgroup": "/system.slice/x.service"})
+        self.assertEqual(seen, ["/tmp/new"])
+
+    def test_cache_is_bounded(self):
+        w = ransomware.Watch(["/srv"])
+        w.analyze = lambda pid, info, paths: None
+        for pid in range(ransomware.PROC_CACHE_MAX + 50):
+            w.note(pid + 10, "/srv/a/f", proc=lambda p: {"pid": p, "unit": "x.service", "cgroup": "/x.service"})
+        self.assertLessEqual(len(w._who), ransomware.PROC_CACHE_MAX)
+
+
 class Parse(unittest.TestCase):
     def test_events(self):
         ev = ransomware._EVENT.pack(ransomware._EVENT.size, 3, 0, ransomware._EVENT.size,

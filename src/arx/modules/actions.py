@@ -79,7 +79,7 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
         out.append({"action": "normal", "ref": fp, "set": finding.get("set"), **ctx})
     else:
         try:
-            beh = bfp.behavior(finding)
+            beh = bfp.behavior_of(finding)
         except Exception:  # noqa: BLE001
             beh = None
         if beh and not decisions.learnable(beh["parts"]):

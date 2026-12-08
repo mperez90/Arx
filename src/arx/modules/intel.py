@@ -30,6 +30,11 @@ API = "https://api.abuseipdb.com/api/v2"
 TIMEOUT_S = 4.0
 CACHE_TTL_S = 24 * 3600
 REPORT_EVERY_S = 24 * 3600
+MISS_TTL_S = 15 * 60           # una IP que no se pudo consultar no se vuelve a pedir en cada barrido
+KEY_PAUSE_S = 6 * 3600         # 401/403: la clave no vale; reintentar cada pocos segundos solo quema la cuota
+RATE_PAUSE_S = 3600            # 429 sin Retry-After
+NET_PAUSES = (60, 300, 900, 3600)   # 3 fallos seguidos de red o del servidor: espera creciente
+KEY_WARN_EVERY_S = 24 * 3600
 DAILY_CHECKS = 500
 WAIT_S = 1.5
 SECRET = "abuseipdb_key"
@@ -80,7 +85,87 @@ def _load() -> dict:
     st.setdefault("cache", {})
     st.setdefault("reported", {})
     st.setdefault("day", {})
+    st.setdefault("miss", {})
     return st
+
+
+def pause(now: float | None = None) -> dict | None:
+    """La pausa en vigor tras un rechazo (clave, límite de AbuseIPDB o red): {until, why} o None."""
+    now = time.time() if now is None else now
+    st = _load()
+    until = st.get("pause_until")
+    if isinstance(until, (int, float)) and until > now:
+        return {"until": until, "why": st.get("pause_why") or "net"}
+    return None
+
+
+def clear_pause() -> None:
+    """Al guardar una clave nueva: se vuelve a intentar ya."""
+    with _lock:
+        st = _load()
+        for k in ("pause_until", "pause_why", "fails"):
+            st.pop(k, None)
+        st["miss"] = {}
+        config.write_json(_state_path(), st)
+
+
+def _wait_s(value) -> float | None:
+    """Retry-After en segundos (lo que usa AbuseIPDB); acotado a un día."""
+    try:
+        return max(60.0, min(86400.0, float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _failed(ip: str | None, now: float, code: int | None, retry_after=None) -> None:
+    """Un fallo de AbuseIPDB. La IP queda un rato sin volver a pedirse; un 401/403 (la clave no vale) o un 429
+    (límite) pausan todo; la red o el servidor, tras tres fallos seguidos, con espera creciente."""
+    warn = False
+    with _lock:
+        st = _load()
+        if ip:
+            st["miss"][ip] = now
+            if len(st["miss"]) > 2000:
+                for old in sorted(st["miss"], key=st["miss"].get)[:500]:
+                    st["miss"].pop(old, None)
+        if code in (401, 403):
+            st["pause_until"], st["pause_why"] = now + KEY_PAUSE_S, "key"
+            last = st.get("key_warned")
+            warn = not isinstance(last, (int, float)) or now - last >= KEY_WARN_EVERY_S
+            if warn:
+                st["key_warned"] = now
+        elif code == 429:
+            st["pause_until"], st["pause_why"] = now + (_wait_s(retry_after) or RATE_PAUSE_S), "rate"
+        else:
+            n = int(st.get("fails") or 0) + 1
+            st["fails"] = n
+            if n >= 3:
+                st["pause_until"] = now + NET_PAUSES[min(n - 3, len(NET_PAUSES) - 1)]
+                st["pause_why"] = "net"
+        config.write_json(_state_path(), st)
+    if warn:  # una vez al día: sin esto la reputación se apaga en silencio
+        from arx.modules import response
+        response.record({"kind": "intel_key_rejected", "sev": "med",
+                         "detail": tr("AbuseIPDB rejected the key (HTTP {code}): checks paused. Save a valid one "
+                                      "with  arx intel abuseipdb --key", code=code)})
+
+
+def _ok() -> None:
+    with _lock:
+        st = _load()
+        if st.get("fails") or st.get("pause_until"):
+            for k in ("pause_until", "pause_why", "fails"):
+                st.pop(k, None)
+            config.write_json(_state_path(), st)
+
+
+def _skip(st: dict, ip: str, now: float) -> bool:
+    """No merece la pena pedirla: en pausa o fallida hace poco."""
+    until = st.get("pause_until")
+    if isinstance(until, (int, float)) and until > now:
+        return True
+    m = st["miss"].get(ip)
+    return isinstance(m, (int, float)) and 0 <= now - m < MISS_TTL_S
 
 
 def cached(ip: str, now: float | None = None) -> dict | None:
@@ -114,6 +199,8 @@ def check(ip: str, now: float | None = None, http=None) -> dict | None:
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
     with _lock:
         st = _load()
+        if _skip(st, ip, now):
+            return None
         used = int(st["day"].get(day, 0))
         if used >= settings()["daily_checks"]:
             return None   # presupuesto del día gastado: sin reputación, la defensa sigue igual
@@ -121,13 +208,20 @@ def check(ip: str, now: float | None = None, http=None) -> dict | None:
         config.write_json(_state_path(), st)
     try:
         data = (http or _http)("GET", "check", {"ipAddress": ip, "maxAgeInDays": 90}).get("data") or {}
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+    except urllib.error.HTTPError as e:
+        e.close()
+        _failed(ip, now, e.code, e.headers.get("Retry-After") if e.headers else None)
         return None
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        _failed(ip, now, None)
+        return None
+    _ok()
     rep = {"at": now, "score": int(data.get("abuseConfidenceScore") or 0), "reports": int(data.get("totalReports") or 0),
            "country": str(data.get("countryCode") or "")[:2], "usage": str(data.get("usageType") or "")[:40],
            "tor": bool(data.get("isTor"))}
     with _lock:
         st = _load()
+        st["miss"].pop(ip, None)
         st["cache"][ip] = rep
         if len(st["cache"]) > 5000:
             for old in sorted(st["cache"], key=lambda k: st["cache"][k].get("at", 0))[:1000]:
@@ -176,8 +270,10 @@ def prefetch(findings: list[dict]) -> None:
     except Exception:  # noqa: BLE001
         return
     seen = set()
+    st, now = _load(), time.time()
     for f in findings:
-        if f.get("kind") in IP_KINDS and (ip := _ip_of(f)) and ip not in seen and not cached(ip):
+        if f.get("kind") in IP_KINDS and (ip := _ip_of(f)) and ip not in seen and not cached(ip) \
+                and not _skip(st, ip, now):
             seen.add(ip)
             _enqueue(("check", ip))
 
@@ -195,7 +291,8 @@ def annotate(findings: list[dict], wait_s: float = WAIT_S) -> None:
         if not ip:
             continue
         rep = cached(ip)
-        while rep is None and time.monotonic() < deadline:
+        # fallida hace poco o en pausa: no llegará; el aviso no espera por nada
+        while rep is None and time.monotonic() < deadline and not _skip(_load(), ip, time.time()):
             with _done:
                 _done.wait(max(0.01, deadline - time.monotonic()))
             rep = cached(ip)
@@ -237,6 +334,14 @@ def queue_report(finding: dict) -> bool:
     return True
 
 
+def _unmark(ip: str, at: float) -> None:
+    with _lock:
+        st = _load()
+        if st["reported"].get(ip) == at:
+            st["reported"].pop(ip, None)
+            config.write_json(_state_path(), st)
+
+
 def report(finding: dict, now: float | None = None, http=None) -> bool:
     now = time.time() if now is None else now
     ip, cats = _ip_of(finding), categories_of(finding)
@@ -247,6 +352,9 @@ def report(finding: dict, now: float | None = None, http=None) -> bool:
         last = st["reported"].get(ip)
         if isinstance(last, (int, float)) and now - last < REPORT_EVERY_S:
             return False
+        until = st.get("pause_until")
+        if isinstance(until, (int, float)) and until > now:
+            return False
         st["reported"][ip] = now
         if len(st["reported"]) > 5000:
             for old in sorted(st["reported"], key=st["reported"].get)[:1000]:
@@ -255,8 +363,17 @@ def report(finding: dict, now: float | None = None, http=None) -> bool:
     try:
         (http or _http)("POST", "report", {"ip": ip, "categories": ",".join(str(c) for c in cats),
                                            "comment": comment_of(finding)})
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code in (401, 403, 429) or e.code >= 500:   # no llegó: que el siguiente bloqueo pueda reportarla
+            _unmark(ip, now)
+            _failed(None, now, e.code, e.headers.get("Retry-After") if e.headers else None)
+        return False                                      # 422 (ya reportada hace poco, dato no válido): queda
     except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        _unmark(ip, now)
+        _failed(None, now, None)
         return False
+    _ok()
     from arx.modules import response
     response.record({"kind": "intel_reported", "sev": "info", "detail": tr("reported to AbuseIPDB: {ip}", ip=ip),
                      "target": {"ip": ip, "categories": list(cats)}})

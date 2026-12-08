@@ -85,6 +85,82 @@ class Check(Base):
         self.assertNotIn("reputation", f["target"])
 
 
+def _http_error(code, retry_after=None):
+    import email.message
+    import urllib.error
+    h = email.message.Message()
+    if retry_after is not None:
+        h["Retry-After"] = str(retry_after)
+
+    def fail(method, path, params):
+        raise urllib.error.HTTPError(f"https://api.abuseipdb.com/api/v2/{path}", code, "x", h, None)
+    return fail
+
+
+class Failures(Base):
+    """Hallazgo 4 de la revisión: sin caché de fallos ni pausa, una clave mala o el 429 gastaban la cuota del día en
+    minutos (cada barrido volvía a pedir las mismas IP) y cada aviso esperaba en balde."""
+
+    def test_bad_key_pauses_everything_and_warns_once(self):
+        self.with_key()
+        self.assertIsNone(intel.check(IP, now=1000.0, http=_http_error(401)))
+        self.assertEqual(intel.pause(1000.0)["why"], "key")
+        calls = []
+        self.assertIsNone(intel.check("185.220.101.9", now=1060.0,
+                                      http=lambda *a: calls.append(a) or {"data": {}}))
+        self.assertEqual(calls, [])                                   # en pausa: ni se pide ni gasta cuota
+        self.assertEqual(intel._load()["day"].get(time.strftime("%Y-%m-%d", time.gmtime(1000.0))), 1)
+        intel.check(IP, now=1000.0 + intel.KEY_PAUSE_S + 1, http=_http_error(403))
+        kinds = [k for k in (response._incidents_path().read_text().splitlines()) if "intel_key_rejected" in k]
+        self.assertEqual(len(kinds), 1)                               # un aviso al día, no uno por consulta
+        intel.clear_pause()                                           # clave nueva
+        self.assertIsNone(intel.pause())
+        self.assertEqual(intel.check(IP, now=1000.0 + intel.KEY_PAUSE_S + 2, http=self.http)["score"], 87)
+
+    def test_rate_limit_honours_retry_after(self):
+        self.with_key()
+        intel.check(IP, now=1000.0, http=_http_error(429, retry_after=7200))
+        p = intel.pause(1000.0)
+        self.assertEqual((p["why"], p["until"]), ("rate", 8200.0))
+        self.assertIsNone(intel.pause(8201.0))
+
+    def test_network_failure_is_cached_per_ip_then_backs_off(self):
+        self.with_key()
+
+        def down(*a):
+            raise OSError("unreachable")
+        intel.check(IP, now=1000.0, http=down)
+        self.assertIsNone(intel.pause(1000.0))                        # un fallo suelto no pausa todo
+        self.assertIsNone(intel.check(IP, now=1010.0, http=self.http))  # pero esa IP no se repite enseguida
+        self.assertEqual(self.calls, [])
+        self.assertEqual(intel.check(IP, now=1000.0 + intel.MISS_TTL_S + 1, http=self.http)["score"], 87)
+        for i in range(3):
+            intel.check(f"185.220.102.{i}", now=2000.0 + i, http=down)
+        self.assertEqual(intel.pause(2003.0)["why"], "net")
+        intel.check("185.220.103.1", now=2000.0 + 3600, http=self.http)
+        self.assertIsNone(intel.pause(2000.0 + 3600))                 # una respuesta buena levanta la pausa
+
+    def test_annotate_does_not_wait_for_a_failed_ip(self):
+        self.with_key()
+        intel._failed(IP, time.time(), None)
+        f = {"kind": "auth_bruteforce", "target": {"ip": IP}}
+        t = time.monotonic()
+        intel.annotate([f], wait_s=5)
+        self.assertLess(time.monotonic() - t, 0.5)
+        with mock.patch.object(intel, "_enqueue") as enq:
+            intel.prefetch([f])
+        enq.assert_not_called()
+
+    def test_report_not_lost_when_rate_limited(self):
+        self.with_key(report=True)
+        f = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": IP, "service": "ssh"}}
+        self.assertFalse(intel.report(f, now=1000.0, http=_http_error(429, retry_after=120)))
+        self.assertNotIn(IP, intel._load()["reported"])
+        self.assertFalse(intel.report(f, now=1060.0, http=self.http))   # aún en pausa
+        self.assertTrue(intel.report(f, now=1200.0, http=self.http))
+        self.assertFalse(intel.report(f, now=1300.0, http=_http_error(422)))  # ya reportada hoy: ni se pide
+
+
 class Report(Base):
     def finding(self, svc="ssh"):
         return {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": IP, "service": svc, "user": "admin"},

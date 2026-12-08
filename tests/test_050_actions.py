@@ -78,6 +78,33 @@ class Learnable(_State):
             o2 = response.handle(other, enforce=True, cfg={})
         self.assertNotIn("learned", o2)
 
+    def test_learned_add_uses_the_fingerprint_seen_live(self):
+        """Hallazgo 6 de la revisión: `arx ai learned add <fp>` rehacía la huella desde el registro, ya sin el hash
+        del proceso vivo; la excepción aprendida no casaba nunca con el siguiente aviso."""
+        import io
+        from arx.ai import cli as ai_cli
+        lines = []
+        with mock.patch.object(response, "record", lines.append):
+            o = response.handle(exec_finding(), enforce=False, cfg={})
+        inc = lines[-1]
+        self.assertEqual(inc["bfp_parts"]["exe_sha256"], "h1")
+        path = response._incidents_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        import json
+        path.write_text(json.dumps(inc) + "\n")
+        out = io.StringIO()
+        with mock.patch.object(fingerprint, "content_hash", lambda path=None, pids=(): None), \
+                mock.patch.object(ai_cli, "_word", lambda cfg: True), mock.patch("sys.stdout", out):
+            rc = ai_cli.learned_cmd({}, "add", o["fp"], None)          # el proceso ya no vive: sin hash ahora
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIsNotNone(decisions.learned(inc["bfp"], "med"))
+        with mock.patch.object(response, "record", lambda e: None):
+            o2 = response.handle(exec_finding(), enforce=True, cfg={})   # vuelve, con el mismo binario
+        self.assertTrue(o2.get("learned"))
+        tampered = dict(inc, bfp_parts={**inc["bfp_parts"], "kind": "reverse_shell"})
+        path.write_text(json.dumps(tampered) + "\n")                  # partes que no son de ese incidente: se rehacen
+        self.assertNotEqual(ai_cli._finding_of(o["fp"]).get("bfp_parts", {}).get("kind"), "reverse_shell")
+
     def test_never_learn_kinds_are_not_suppressed_even_if_written_by_hand(self):
         f = {"kind": "reverse_shell", "sev": "crit", "detail": "shell", "fp_key": "rs|x",
              "target": {"exe": "/usr/bin/python3", "ip": "203.0.113.5", "port": 4444}}
@@ -203,6 +230,34 @@ class TelegramButtons(_State):
         bodies = []
         notify.send("aviso", self.cfg, post=lambda url, body: bodies.append(body) or {}, actions=offers)
         self.assertIn("reply_markup", bodies[0])
+
+    def test_the_alert_never_depends_on_the_buttons(self):
+        """Hallazgo 7 de la revisión: un fallo al preparar los botones o un 400 de Telegram por el teclado perdía
+        el aviso entero."""
+        import urllib.error
+        offers = [{"action": "keep", "ref": "fp1", "fp": "fp1", "detail": "d"}]
+        bodies = []
+        with mock.patch.object(actions, "issue", side_effect=RuntimeError("estado ilegible")):
+            r = notify.send("aviso", self.cfg, post=lambda url, body: bodies.append(body) or {}, actions=offers)
+        self.assertEqual(r["telegram"], "ok")
+        self.assertNotIn("reply_markup", bodies[0])
+
+        bodies.clear()
+
+        def picky(url, body):
+            bodies.append(body)
+            if "reply_markup" in body:
+                raise urllib.error.HTTPError(url, 400, "Bad Request: BUTTON_DATA_INVALID", None, None)
+            return {}
+        r = notify.send("aviso", self.cfg, post=picky, actions=offers)
+        self.assertEqual(r["telegram"], "ok")
+        self.assertEqual(["reply_markup" in b for b in bodies], [True, False])
+        self.assertIn("aviso", bodies[-1]["text"])
+
+        def bad_chat(url, body):
+            raise urllib.error.HTTPError(url, 400, "Bad Request: chat not found", None, None)
+        r = notify.send("aviso", self.cfg, post=bad_chat)                # sin botones: un 400 es un 400
+        self.assertTrue(r["telegram"].startswith("error"))
 
     def test_hardening_button_runs_at_once_and_removes_the_buttons(self):
         t = actions.issue({"action": "keep", "ref": "fp1", "detail": "d"}, now=self.now)

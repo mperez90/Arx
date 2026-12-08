@@ -43,7 +43,7 @@ _DUR = re.compile(r"(\d+(?:\.\d+)?)(ms|us|µs|ns|h|m|s)")   # las largas primero
 
 _state = {"mode": "off", "error": None, "active": 0, "applied": 0, "removed": 0, "refused": 0, "last_ok": None}
 _stop = threading.Event()
-_active: dict[str, float] = {}       # valor (IP o red) → cuándo caduca (time.time)
+_active: dict[str, tuple] = {}       # lo vigente según CrowdSec: valor (IP o red) → (red, cuándo caduca)
 
 
 def settings(cfg: dict | None = None) -> dict:
@@ -116,9 +116,19 @@ def fetch(startup: bool, cfg: dict | None = None, http=None) -> dict:
     if http:
         return http(url)
     req = urllib.request.Request(url, headers={"X-Api-Key": key() or "", "User-Agent": f"arx/{__version__}"})
-    ctx = tls_context(s.get("ca")) if u.scheme == "https" else None
-    with urllib.request.urlopen(req, timeout=TIMEOUT_S, context=ctx) as r:  # noqa: S310 (URL comprobada)
+    handlers = [_NoRedirect()]
+    if u.scheme == "https":
+        handlers.append(urllib.request.HTTPSHandler(context=tls_context(s.get("ca"))))
+    with urllib.request.build_opener(*handlers).open(req, timeout=TIMEOUT_S) as r:  # noqa: S310 (URL comprobada)
         return json.loads(r.read(64 * 1024 * 1024) or b"{}") or {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Una LAPI que redirige no se sigue: urllib copiaría la clave del bouncer (X-Api-Key) al destino nuevo."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirects are not followed (use the final LAPI URL)",
+                                     headers, fp)
 
 
 # ── nftables ─────────────────────────────────────────────────────────────────
@@ -156,23 +166,51 @@ def ensure_sets() -> bool:
     return _nft("\n".join(script) + "\n") if script else True
 
 
-def apply(new: list[tuple[str, int, float]], deleted: list[tuple[str, int]], runner=_nft) -> bool:
-    """Altas y bajas en lotes. Una baja de algo que ya caducó solo en el kernel no tumba el lote: se repite una a una."""
+def _apply_ops(dels: list[tuple[str, int]], adds: list[tuple[str, int, float]], runner, flush: bool = False) -> bool:
+    """Una transacción: (vaciar), bajas y altas. Si falla (una baja de algo que ya caducó solo en el kernel), las
+    operaciones se repiten de una en una, y lo que falle se dice."""
+    lines = [f"flush set inet arx {name}" for name in SETS.values()] if flush else []
+    lines += [f"delete element inet arx {SETS[fam]} {{ {value} }}" for value, fam in dels]
+    by = {4: [], 6: []}
+    for value, fam, ttl in adds:
+        by[fam].append(f"{value} timeout {max(1, int(ttl))}s")
+    for fam, vals in by.items():
+        for i in range(0, len(vals), 5000):
+            lines.append(f"add element inet arx {SETS[fam]} {{ {', '.join(vals[i:i + 5000])} }}")
+    if not lines:
+        return True
+    if runner("\n".join(lines) + "\n"):
+        return True
     ok = True
-    if new:
-        for i in range(0, len(new), 5000):
-            chunk = new[i:i + 5000]
-            by = {4: [], 6: []}
-            for value, fam, ttl in chunk:
-                by[fam].append(f"{value} timeout {int(ttl)}s")
-            script = "".join(f"add element inet arx {SETS[f]} {{ {', '.join(v)} }}\n" for f, v in by.items() if v)
-            ok = runner(script) and ok
-    if deleted:
-        script = "".join(f"delete element inet arx {SETS[fam]} {{ {value} }}\n" for value, fam in deleted)
-        if not runner(script):
-            for value, fam in deleted:
-                runner(f"delete element inet arx {SETS[fam]} {{ {value} }}\n")
+    for line in lines:
+        if not runner(line + "\n") and not line.startswith("delete "):
+            ok = False
     return ok
+
+
+def _net(value: str):
+    return ipaddress.ip_network(value, strict=False)
+
+
+def _covered(net, kernel: dict) -> bool:
+    """¿Lo cubre ya un rango que está en el kernel?"""
+    return any(other != net and net.version == other.version and net.subnet_of(other)
+               for other in (k[0] for k in kernel.values()))
+
+
+def plan(active: dict, kernel: dict, now: float) -> tuple[list, list]:
+    """Lo que hay que quitar y poner en el kernel para que tenga exactamente los elementos de NIVEL SUPERIOR de lo
+    vigente: un rango y una IP de dentro, o dos rangos anidados, no caben juntos en un conjunto de intervalos (nft
+    rechaza el lote entero), así que lo cubierto se recuerda y se instala cuando lo que lo cubría se va."""
+    live = {v: (n, exp) for v, (n, exp) in active.items() if exp > now}
+    top: dict = {}
+    for v, (n, exp) in sorted(live.items(), key=lambda kv: kv[1][0].prefixlen):
+        if not _covered(n, top):
+            top[v] = (n, exp)
+    dels = [(v, k[0].version) for v, k in kernel.items() if v not in top and k[1] > now]
+    adds = [(v, n.version, exp - now) for v, (n, exp) in top.items()
+            if v not in kernel or kernel[v][1] <= now or abs(kernel[v][1] - exp) > 1]
+    return dels, adds
 
 
 def _never() -> set[str]:
@@ -182,34 +220,53 @@ def _never() -> set[str]:
     return out
 
 
-def handle(stream: dict, now: float | None = None, runner=_nft, never: set[str] | None = None) -> dict:
-    """Aplica una respuesta del flujo de decisiones. Devuelve lo que hizo."""
+_kernel: dict[str, tuple] = {}       # lo que Arx puso en el kernel: valor → (red, cuándo caduca)
+
+
+def handle(stream: dict, now: float | None = None, runner=_nft, never: set[str] | None = None,
+           startup: bool = False) -> dict:
+    """Aplica una respuesta del flujo de decisiones. Con `startup` (al arrancar o al volver la conexión) la respuesta
+    es el estado entero: lo que CrowdSec levantó mientras tanto sale del kernel."""
     now = time.time() if now is None else now
     never = _never() if never is None else never
-    adds, dels, refused = [], [], 0
+    if startup:
+        _active.clear()
+    added, refused, deleted = 0, 0, 0
     for d in (stream.get("new") or [])[:MAX_DECISIONS]:
         got = accept(d, never)
         if got is None:
             refused += 1
             continue
-        value, fam, ttl = got
-        adds.append(got)
-        _active[value] = now + ttl
+        value, _fam, ttl = got
+        prev = _active.get(value)
+        _active[value] = (_net(value), max(now + ttl, prev[1] if prev else 0))
+        added += 1
     for d in (stream.get("deleted") or [])[:MAX_DECISIONS]:
-        raw = str((d or {}).get("value") or "")
         try:
-            net = ipaddress.ip_network(raw, strict=False)
+            net = _net(str((d or {}).get("value") or ""))
         except ValueError:
             continue
         value = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
-        if _active.pop(value, None) is not None:
-            dels.append((value, net.version))
-    for v in [v for v, exp in _active.items() if exp <= now]:
+        deleted += _active.pop(value, None) is not None
+    for v in [v for v, (_n, exp) in _active.items() if exp <= now]:
         _active.pop(v, None)
-    ok = apply(adds, dels, runner)
-    _state.update(active=len(_active), applied=_state["applied"] + len(adds), removed=_state["removed"] + len(dels),
-                  refused=_state["refused"] + refused)
-    return {"added": len(adds), "deleted": len(dels), "refused": refused, "ok": ok}
+    if startup:   # el kernel, desde cero y en la misma transacción: nunca un instante sin los bloqueos vigentes
+        _kernel.clear()
+        dels, adds = plan(_active, {}, now)
+        ok = _apply_ops([], adds, runner, flush=True)
+    else:
+        dels, adds = plan(_active, _kernel, now)
+        ok = _apply_ops(dels, adds, runner)
+    if ok:
+        for v, _fam in dels:
+            _kernel.pop(v, None)
+        for v, _fam, _ttl in adds:
+            _kernel[v] = _active[v]
+        for v in [v for v, k in _kernel.items() if k[1] <= now]:
+            _kernel.pop(v, None)
+    _state.update(active=len(_active), applied=_state["applied"] + added, removed=_state["removed"] + deleted,
+                  refused=_state["refused"] + refused, kernel=len(_kernel))
+    return {"added": added, "deleted": deleted, "refused": refused, "ok": ok, "kernel": len(_kernel)}
 
 
 def _state_path():
@@ -239,7 +296,9 @@ def _loop() -> None:
             else:
                 if startup and not ensure_sets():
                     raise OSError("nftables: could not prepare the CrowdSec sets")
-                handle(fetch(startup))
+                out = handle(fetch(startup), startup=startup)
+                if not out["ok"]:
+                    raise OSError("nftables did not take every decision (see arx intel)")
                 startup = False
                 _state.update(mode="on", error=None, last_ok=time.time())
         except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
@@ -254,20 +313,26 @@ def _loop() -> None:
         _stop.wait(s["poll_s"])
 
 
+_thread: list = [None]
+
+
 def start() -> bool:
+    """Una sola vez: mientras el hilo viva (también fallando o apagado) no se arranca otro."""
     if not settings()["enabled"]:
         return False
-    if _state["mode"] in ("on", "starting"):
+    if _thread[0] is not None and _thread[0].is_alive():
         return True
     _state["mode"] = "starting"
     _stop.clear()
-    threading.Thread(target=_loop, name="arx-crowdsec", daemon=True).start()
+    _thread[0] = threading.Thread(target=_loop, name="arx-crowdsec", daemon=True)
+    _thread[0].start()
     return True
 
 
 def flush() -> None:
     """Quitar CrowdSec: sus conjuntos se vacían (los bloqueos de Arx no se tocan)."""
     _active.clear()
+    _kernel.clear()
     _nft("".join(f"flush set inet arx {name}\n" for name in SETS.values()))
 
 

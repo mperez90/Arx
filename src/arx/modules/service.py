@@ -763,6 +763,11 @@ def stopped(env=None, notify_send=None) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
     env = os.environ if env is None else env
+    try:  # Prometheus: el último fichero diría arx_up 1 mientras Arx está parado
+        from arx.export import prom
+        prom.mark_down()
+    except Exception:  # noqa: BLE001 - la parada sigue aunque esto falle
+        pass
     try:
         planned = time.time() - os.stat(PLANNED_STOP).st_mtime < PLANNED_STOP_S
         os.unlink(PLANNED_STOP)

@@ -151,15 +151,28 @@ def parts_of(finding: dict) -> dict:
     return {k: v for k, v in parts.items() if v not in (None, "")}
 
 
+def fp_of(parts: dict) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
 def behavior(finding: dict) -> dict:
     """{"fp": 16 hex, "parts": {...}}."""
     parts = parts_of(finding)
-    fp = hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
-    return {"fp": fp, "parts": parts}
+    return {"fp": fp_of(parts), "parts": parts}
+
+
+def behavior_of(finding: dict) -> dict:
+    """La de `behavior`, calculada una vez por hallazgo y guardada en él (`bfp` y `bfp_parts`): el aviso, sus botones
+    y el incidente del registro llevan la MISMA huella, la que se vio con el proceso vivo. Rehecha más tarde desde el
+    registro saldría otra (sin el hash del ejecutable que ya no corre) y la excepción aprendida no casaría nunca."""
+    parts = finding.get("bfp_parts")
+    if finding.get("bfp") and isinstance(parts, dict):
+        return {"fp": finding["bfp"], "parts": parts}
+    beh = behavior(finding)
+    finding["bfp"], finding["bfp_parts"] = beh["fp"], beh["parts"]
+    return beh
 
 
 def of(finding: dict) -> str:
     """La huella, calculada una vez por hallazgo (se guarda en `finding["bfp"]`)."""
-    if not finding.get("bfp"):
-        finding["bfp"] = behavior(finding)["fp"]
-    return finding["bfp"]
+    return behavior_of(finding)["fp"]

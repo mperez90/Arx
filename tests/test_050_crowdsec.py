@@ -27,7 +27,9 @@ def ban(value, scope="Ip", duration="3h59m40.5s", type_="ban"):
 class Decisions(unittest.TestCase):
     def setUp(self):
         crowdsec._active.clear()
+        crowdsec._kernel.clear()
         self.addCleanup(crowdsec._active.clear)
+        self.addCleanup(crowdsec._kernel.clear)
         self.scripts = []
 
     def runner(self, script):
@@ -73,7 +75,36 @@ class Decisions(unittest.TestCase):
         self.assertEqual(out["deleted"], 1)                        # lo que nunca aplicó no se «borra»
         self.assertEqual(self.scripts, ["delete element inet arx cs_block4 { 185.220.101.5 }\n"])
 
-    def test_a_failed_delete_batch_retries_one_by_one(self):
+    def test_an_ip_inside_a_range_waits_behind_it(self):
+        crowdsec.handle({"new": [ban("185.220.101.5", duration="10h"), ban("185.220.101.0/24", "Range", duration="1h")]},
+                        now=1000.0, runner=self.runner, never=set())
+        self.assertEqual(len(self.scripts), 1)                     # una transacción, sin conflicto de intervalos
+        self.assertIn("185.220.101.0/24 timeout 3600s", self.scripts[0])
+        self.assertNotIn("185.220.101.5 ", self.scripts[0])
+        self.scripts.clear()
+        crowdsec.handle({"deleted": [ban("185.220.101.0/24", "Range")]}, now=2000.0, runner=self.runner, never=set())
+        self.assertIn("delete element inet arx cs_block4 { 185.220.101.0/24 }", self.scripts[0])
+        self.assertIn("185.220.101.5 timeout 35000s", self.scripts[0])   # sale de detrás, con lo que le queda
+
+    def test_when_the_covering_range_expires_the_ip_takes_over(self):
+        crowdsec.handle({"new": [ban("185.220.101.5", duration="10h"), ban("185.220.101.0/24", "Range", duration="1h")]},
+                        now=1000.0, runner=self.runner, never=set())
+        self.scripts.clear()
+        crowdsec.handle({}, now=1000.0 + 3601, runner=self.runner, never=set())   # el rango caducó en el kernel
+        self.assertEqual(self.scripts, ["add element inet arx cs_block4 { 185.220.101.5 timeout 32399s }\n"])
+
+    def test_startup_is_the_whole_state(self):
+        crowdsec.handle({"new": [ban("185.220.101.5"), ban("185.220.101.6")]}, now=1000.0, runner=self.runner,
+                        never=set())
+        self.scripts.clear()
+        out = crowdsec.handle({"new": [ban("185.220.101.6")]}, now=2000.0, runner=self.runner, never=set(),
+                              startup=True)                         # .5 se levantó mientras Arx no estaba
+        self.assertTrue(self.scripts[0].startswith("flush set inet arx cs_block4\nflush set inet arx cs_block6\n"))
+        self.assertIn("185.220.101.6", self.scripts[0])
+        self.assertNotIn("185.220.101.5", self.scripts[0])
+        self.assertEqual(out["kernel"], 1)
+
+    def test_a_failed_batch_retries_one_by_one_and_says_so(self):
         crowdsec.handle({"new": [ban("185.220.101.5"), ban("185.220.101.6")]}, now=1000.0, runner=self.runner,
                         never=set())
         calls = []
@@ -81,9 +112,28 @@ class Decisions(unittest.TestCase):
         def runner(script):
             calls.append(script)
             return len(calls) > 1                                  # el lote falla (una ya caducó en el kernel)
-        crowdsec.handle({"deleted": [ban("185.220.101.5"), ban("185.220.101.6")]}, now=1001.0, runner=runner,
-                        never=set())
+        out = crowdsec.handle({"deleted": [ban("185.220.101.5"), ban("185.220.101.6")]}, now=1001.0, runner=runner,
+                              never=set())
         self.assertEqual(len(calls), 3)
+        self.assertTrue(out["ok"])                                  # las bajas que fallan no cuentan como fallo
+        out = crowdsec.handle({"new": [ban("198.51.100.1")]}, now=1002.0, runner=lambda s: False, never=set())
+        self.assertFalse(out["ok"])                                 # un alta que no entra, sí
+
+    def test_one_poller_whatever_its_mode(self):
+        alive = mock.Mock(is_alive=lambda: True)
+        with mock.patch.object(crowdsec, "_thread", [alive]), \
+                mock.patch.object(crowdsec, "settings", lambda cfg=None: {"enabled": True}), \
+                mock.patch.object(crowdsec.threading, "Thread") as T:
+            crowdsec._state["mode"] = "failing"
+            self.assertTrue(crowdsec.start())
+            T.assert_not_called()
+
+    def test_redirects_are_not_followed(self):
+        h = crowdsec._NoRedirect()
+        req = crowdsec.urllib.request.Request("http://127.0.0.1:8080/v1/decisions/stream",
+                                              headers={"X-Api-Key": "secret"})
+        with self.assertRaises(crowdsec.urllib.error.HTTPError):
+            h.redirect_request(req, None, 302, "Found", {}, "http://evil.example/steal")
 
 
 class Watcher(unittest.TestCase):
