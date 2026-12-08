@@ -30,15 +30,34 @@ def nflog(prefix: bytes) -> bytes:
 class Rules(unittest.TestCase):
     def test_everything_once_and_then_nothing(self):
         text = netnew.rules_text("table inet arx {\n chain output {\n }\n}\n")
-        self.assertIn("add set inet arx seen_out4 { type ipv4_addr . inet_service; flags timeout, dynamic;", text)
-        self.assertIn("add set inet arx seen_out6", text)
-        rule4 = next(line for line in text.splitlines() if "seen_out4 limit" in line)
+        self.assertIn("add set inet arx seen_new4 { typeof meta skuid . ip daddr . tcp dport; flags timeout, dynamic;",
+                      text)
+        self.assertIn("add set inet arx seen_new6 { typeof meta skuid . ip6 daddr", text)
+        rule4 = next(line for line in text.splitlines() if "@seen_new4 limit" in line)
         # el límite antes de anotar: lo que no se registra no queda como visto
-        self.assertLess(rule4.index("limit rate"), rule4.index("update @seen_out4"))
+        self.assertLess(rule4.index("limit rate"), rule4.index("update @seen_new4"))
+        self.assertIn("meta skuid . ip daddr . tcp dport", rule4)            # el usuario en la clave
         self.assertIn('log prefix "arxnew:" group 8', rule4)
         self.assertIn("ct state new", rule4)
-        present = "set seen_out4 {\n set seen_out6 {\n" + 'log prefix "arxnew:" group 8\n'
+        present = ("set seen_new4 {\n set seen_new6 {\n"
+                   'meta skuid . ip daddr . tcp dport != @seen_new4 limit rate 20/second log prefix "arxnew:" group 8\n'
+                   'meta skuid . ip6 daddr . tcp dport != @seen_new6 limit rate 20/second log prefix "arxnew:" group 8\n')
         self.assertEqual(netnew.rules_text(present), "")
+
+    def test_the_old_destination_only_rules_are_retired(self):
+        """Lab de red: con solo el destino en la clave y una hora, una segunda reverse shell al mismo C2 (de otro
+        proceso u otro usuario) no despertaba a Arx: esperaba al barrido (23 s)."""
+        old = ("set seen_out4 { # handle 30\n set seen_out6 { # handle 31\n"
+               'ip daddr . tcp dport != @seen_out4 limit rate 20/second update @seen_out4 { ip daddr . tcp dport } '
+               'log prefix "arxnew:" group 8 # handle 40\n'
+               'ip6 daddr . tcp dport != @seen_out6 limit rate 20/second update @seen_out6 { ip6 daddr . tcp dport } '
+               'log prefix "arxnew:" group 8 # handle 41\n')
+        text = netnew.rules_text(old)
+        lines = text.splitlines()
+        self.assertEqual(lines[:4], ["delete rule inet arx output handle 40", "delete rule inet arx output handle 41",
+                                     "delete set inet arx seen_out4", "delete set inet arx seen_out6"])
+        self.assertTrue(any("@seen_new4" in x for x in lines))
+        self.assertEqual(netnew.SEEN_TTL, "10m")
 
 
 class Reader(unittest.TestCase):

@@ -5,9 +5,11 @@ barrido siguiente, hasta 30 s después. Los servicios ya tienen su perfil de sal
 avisa en 2 s); esto cubre todo lo demás (sesiones, contenedores, procesos sueltos):
 
   · una regla en la cadena de salida de Arx registra por NFLOG (grupo 8, prefijo `arxnew:`) la PRIMERA conexión
-    nueva a cada destino (dirección . puerto) en una hora: el kernel deduplica con el conjunto `seen_out` (con
-    caducidad) y limita la tasa (como mucho 20 por segundo, ráfaga de 50), así que una tormenta de conexiones a sitios
-    conocidos no cuesta nada;
+    nueva de cada USUARIO a cada destino (usuario . dirección . puerto) en 10 minutos: el kernel deduplica con el
+    conjunto `seen_new` (con caducidad) y limita la tasa (como mucho 20 por segundo, ráfaga de 50), así que una
+    tormenta de conexiones a sitios conocidos no cuesta nada. Con el usuario en la clave (lab de red: con solo el
+    destino y una hora, una segunda reverse shell al mismo C2 esperaba al barrido), un webshell de www-data hacia un
+    destino que root ya había contactado despierta igual;
   · un hilo lee esos avisos y despierta el barrido (`wake("conn")`), que mira entonces las conexiones con su dueño
     (reverse shells, mineros, C2) en vez de esperar a su turno;
   · lo que llega se cuenta (destinos nuevos por minuto) para `arx doctor`; no se guarda nada del contenido.
@@ -27,7 +29,8 @@ from arx.modules import dnswatch
 GROUP = 8
 PREFIX = "arxnew:"
 RATE = "20/second burst 50 packets"
-SEEN_TTL = "1h"
+SEEN_TTL = "10m"
+OLD_SETS = ("seen_out4", "seen_out6")    # los de 0.1.0rc2 (solo destino, una hora): se retiran al instalar
 WAKE_GAP_S = 5.0          # como mucho un despertar cada 5 s (y solo del barrido ligero: guard.LIGHT_WAKES)
 
 _state = {"mode": "off", "events": 0, "error": None, "last": None}
@@ -35,21 +38,28 @@ _stop = threading.Event()
 
 
 def rules_text(present: str) -> str:
-    """Lo que falta en la tabla de Arx para el registro de conexiones nuevas (idempotente)."""
+    """Lo que falta en la tabla de Arx para el registro de conexiones nuevas (idempotente). `present`: la tabla con
+    handles (`nft -a list table inet arx`): las reglas y conjuntos de antes (solo destino) se retiran."""
+    import re
     lines = []
-    if "set seen_out4 " not in present:
-        lines.append("add set inet arx seen_out4 { type ipv4_addr . inet_service; flags timeout, dynamic; "
-                     f"timeout {SEEN_TTL}; size 65536; }}")
-    if "set seen_out6 " not in present:
-        lines.append("add set inet arx seen_out6 { type ipv6_addr . inet_service; flags timeout, dynamic; "
-                     f"timeout {SEEN_TTL}; size 65536; }}")
-    if f'prefix "{PREFIX}"' not in present:
-        for fam, sset in (("ip", "seen_out4"), ("ip6", "seen_out6")):
+    for line in present.splitlines():
+        if f'prefix "{PREFIX}"' in line and any(f"@{o}" in line for o in OLD_SETS):
+            m = re.search(r"# handle (\d+)", line)
+            if m:
+                lines.append(f"delete rule inet arx output handle {m.group(1)}")
+    for old in OLD_SETS:
+        if f"set {old} " in present:
+            lines.append(f"delete set inet arx {old}")
+    for fam, sset in (("ip", "seen_new4"), ("ip6", "seen_new6")):
+        if f"set {sset} " not in present:
+            lines.append(f"add set inet arx {sset} {{ typeof meta skuid . {fam} daddr . tcp dport; "
+                         f"flags timeout, dynamic; timeout {SEEN_TTL}; size 65536; }}")
+        if f"@{sset} " not in present:
+            # el límite ANTES de anotar el destino: lo que llega en plena tormenta no queda como «visto» sin
+            # haberse registrado (se registrará cuando baje)
             lines.append(
-                # el límite ANTES de anotar el destino: lo que llega en plena tormenta no queda como «visto» sin
-                # haberse registrado (se registrará cuando baje)
-                f"add rule inet arx output ct state new meta l4proto tcp {fam} daddr . tcp dport != @{sset} "
-                f"limit rate {RATE} update @{sset} {{ {fam} daddr . tcp dport }} "
+                f"add rule inet arx output ct state new meta l4proto tcp meta skuid . {fam} daddr . tcp dport "
+                f"!= @{sset} limit rate {RATE} update @{sset} {{ meta skuid . {fam} daddr . tcp dport }} "
                 f'log prefix "{PREFIX}" group {GROUP}')
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -98,7 +108,7 @@ def install() -> bool:
     if not response._nft_setup():
         return False
     try:
-        present = subprocess.run(["nft", "list", "table", "inet", "arx"], capture_output=True, text=True,
+        present = subprocess.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
                                  timeout=15).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False

@@ -36,7 +36,7 @@ PORT=8097
 
 cleanup() {
     att "systemctl stop arxlab-dl arxlab-listen 2>/dev/null; true" >/dev/null 2>&1
-    vm "systemctl stop arxlab-exfil arxlab-rs 2>/dev/null; rm -f /etc/systemd/system/$SVC; systemctl daemon-reload
+    vm "systemctl stop arxlab-exfil arxlab-rs arxlab-rs2 2>/dev/null; rm -f /etc/systemd/system/$SVC; systemctl daemon-reload
         python3 -c \"$(undo_py "arxlab|$A")\" >/dev/null 2>&1
         python3 - <<'PY'
 import json
@@ -201,6 +201,25 @@ echo "    detectada a los ${lat} s de abrirse la conexión"
 check "en segundos, no al barrido siguiente (≤ 12 s)" python3 -c "import sys; sys.exit(0 if 0 <= float('$lat') <= 12 else 1)"
 check "contenida: el destino cortado o el intérprete parado" waitfor 30 vm "nft list table inet arx | grep -q '$A' || \
     ! systemctl is-active -q arxlab-rs || grep -q '^State:.*T' /proc/\$(systemctl show -p MainPID --value arxlab-rs)/status"
+
+step "4. otra reverse shell al MISMO destino, de otro usuario (nobody), en la ventana de deduplicado"
+# el bloqueo del destino de la primera se levanta: así la segunda conecta (y se ve si Arx la detecta por sí misma)
+vm "python3 -c \"$(undo_py "$A")\" >/dev/null 2>&1; rm -f /run/arxlab-rs.t; mkdir -p /run/arxlab; chmod 777 /run/arxlab
+    sed -i 's|/run/arxlab-rs.t|/run/arxlab/rs2.t|' /srv/arxlab-net/rs.py
+    systemctl stop arxlab-rs2 2>/dev/null; systemd-run -q --unit=arxlab-rs2 --collect -p User=nobody python3 /srv/arxlab-net/rs.py $A"
+N2=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
+check "la segunda conecta" waitfor 40 vm "test -s /run/arxlab/rs2.t"
+check "incidente de la segunda" waitfor 40 vm "tail -n +$((N2 + 1)) /var/lib/arx/incidents.jsonl | \
+    grep '\"finding_kind\": \"reverse_shell\"' | grep -q '$A'"
+lat2=$(vm "python3 - <<'PY'
+import json, datetime
+t = float(open('/run/arxlab/rs2.t').read())
+rows = [json.loads(l) for l in open('/var/lib/arx/incidents.jsonl') if '\"reverse_shell\"' in l and '$A' in l]
+print(round(datetime.datetime.fromisoformat(rows[-1]['at']).timestamp() - t, 1))
+PY")
+echo "    detectada a los ${lat2} s (otro usuario, mismo destino)"
+check "también en segundos" python3 -c "import sys; sys.exit(0 if 0 <= float('$lat2') <= 12 else 1)"
+vm "systemctl stop arxlab-rs2 2>/dev/null; rm -rf /run/arxlab"
 
 echo
 echo "network-lab: $PASS ok, $FAIL fallos"
