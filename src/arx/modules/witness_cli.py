@@ -95,6 +95,7 @@ def _ago(t) -> str:
 
 def run(args: argparse.Namespace) -> int:
     from arx.modules import witness
+    witness.set_source("cli")   # los latidos de la CLI llevan su cuenta y el testigo no los toma por el servicio
     cmd = getattr(args, "witness_cmd", None) or "status"
     if cmd in ("install", "serve", "pair", "agents", "verify"):
         from arx.modules import witness_server as ws

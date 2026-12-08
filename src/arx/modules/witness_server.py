@@ -256,16 +256,27 @@ class Witness:
                 return 403, {"ok": False, "error": "bad signature"}
             if p.get("agent") != aid or p.get("v") != 1 or p.get("type") != "beat":
                 return 400, {"ok": False, "error": "bad beat"}
+            # cada fuente su cuenta: el servicio, la CLI (arx witness test|pause) y el último latido de la parada
+            source = p.get("source") if p.get("source") in ("service", "cli", "stop") else "service"
+            key = "hseq" if source == "service" else f"hseq_{source}"
             hseq = p.get("hseq")
-            if not isinstance(hseq, int) or hseq <= int(a.get("hseq") or 0):
+            if not isinstance(hseq, int) or hseq <= int(a.get(key) or 0):
                 self.alert(a, "med", "replay", tr("a repeated or old beat arrived (replayed?)"))
                 self._save()
                 return 409, {"ok": False, "error": "old beat"}
             now = self.now()
-            a["hseq"] = hseq
+            a[key] = hseq
             was_silent = a.get("status") == "silent"
             gone_for = now - float(a.get("last_rx") or now)
             a["last_rx"] = now
+            if source == "cli":
+                # otro proceso (otro pid y otro arranque): de él solo cuentan la pausa y el registro que trae
+                notes = self._pause(a, p, now)
+                status, out = self._entries(a, p, now)
+                a.setdefault("last", {})["pause"] = p.get("pause")
+                self._save()
+                out["notes"] = notes
+                return status, out
             notes = self._transitions(a, p, now, was_silent, gone_for)
             status, out = self._entries(a, p, now)
             a["last"] = {k: p.get(k) for k in ("boot_id", "pid", "started", "state", "why", "version", "enforce",
@@ -356,18 +367,22 @@ class Witness:
                                                       m=printable(new_w)[:40]))
         if last.get("version") and p.get("version") and p["version"] != last["version"]:
             self.event(a, tr("Arx updated: {a} → {b}", a=printable(last["version"])[:30], b=printable(p["version"])[:30]))
-        pause, old_pause = p.get("pause"), last.get("pause")
+        return notes + self._pause(a, p, now)
+
+    def _pause(self, a: dict, p: dict, now: float) -> list[str]:
+        pause, old_pause = p.get("pause"), (a.get("last") or {}).get("pause")
         if isinstance(pause, dict) and (not isinstance(old_pause, dict) or pause.get("since") != old_pause.get("since")):
             until = float(pause.get("until") or now)
-            self.alert(a, "med", None, tr("pause declared until {until} ({reason}). If it wasn't you, someone with "
-                                          "root on that server may be preparing to stop Arx.",
-                                          until=_iso(until)[:16].replace("T", " "),
-                                          reason=printable(pause.get("reason") or "—")[:120]))
-        return notes
+            self.alert(a, "med", f"pause:{pause.get('since')}",
+                       tr("pause declared until {until} ({reason}). If it wasn't you, someone with root on that server "
+                          "may be preparing to stop Arx.", until=_iso(until)[:16].replace("T", " "),
+                          reason=printable(pause.get("reason") or "—")[:120]), throttle=86400)
+        return []
 
     def _entries(self, a: dict, p: dict, now: float) -> tuple[int, dict]:
         """Las líneas nuevas del registro: se verifican desde el ancla y se guardan."""
         chain = a.setdefault("chain", {})
+        prior = (chain.get("id"), chain.get("seq"))
         lines = p.get("entries") or []
         if not isinstance(lines, list) or len(lines) > MAX_ENTRIES or not all(isinstance(x, str) for x in lines):
             return 400, {"ok": False, "error": "bad entries"}
@@ -435,11 +450,12 @@ class Witness:
                 self.alert(a, "crit", f"tamper:{t.get('seq')}", tr("Arx noted on that server: {what}",
                                                                    what=printable(t.get("detail") or "?")[:200]))
         head = p.get("chain") or {}
-        if head.get("id") == chain.get("id") and isinstance(head.get("seq"), int) \
-                and chain.get("seq") is not None and head["seq"] < chain["seq"]:
+        # atrás respecto a lo que el testigo ya tenía ANTES de este latido (lo que llega en él siempre va por delante)
+        if head.get("id") == prior[0] and isinstance(head.get("seq"), int) \
+                and isinstance(prior[1], int) and head["seq"] < prior[1]:
             self.alert(a, "crit", f"rollback:{head['seq']}", tr("its incident log went BACK: it says {a} lines, the "
                                                                "witness already has {b}", a=head["seq"] + 1,
-                                                               b=chain["seq"] + 1))
+                                                               b=prior[1] + 1))
         ack = {"id": chain["id"], "seq": chain.get("seq")}
         if gap is not None:
             return 409, {"ok": False, "want_from": gap, "ack": ack}

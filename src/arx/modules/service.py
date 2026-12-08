@@ -450,6 +450,12 @@ def refresh_maintenance() -> int:
         m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
         if m:
             _install_gate(m.group(1))
+    else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
+        try:
+            subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
+            subprocess.run(["systemctl", "restart", "arx-gate"], check=False, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     try:
         subprocess.run(["systemctl", "daemon-reload"], check=False, timeout=20)
     except subprocess.TimeoutExpired:
@@ -791,8 +797,8 @@ def stopped(env=None, notify_send=None) -> int:
 def uninstall() -> int:
     if not (_systemd_available() and _is_root()):
         print(tr("Requires Linux + root with systemd. On the server:"))
-        print(f"  sudo systemctl disable --now arx arx-firewall arx-revive.timer && sudo rm -f "
-              f"{' '.join(_units())} && sudo systemctl daemon-reload")
+        print(f"  sudo systemctl disable --now arx arx-gate arx-firewall arx-revive.timer && sudo rm -f "
+              f"{' '.join(_units())} /etc/systemd/system/arx-gate.service && sudo systemctl daemon-reload")
         return 0
     try:  # la parada que viene es la de su propia desinstalación: no es un ataque
         os.makedirs(os.path.dirname(PLANNED_STOP), exist_ok=True)
@@ -800,6 +806,8 @@ def uninstall() -> int:
     except OSError:
         pass
     subprocess.run(["systemctl", "disable", "--now", "arx-revive.timer", "arx", "arx-firewall"], check=False)
+    # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta
+    subprocess.run(["systemctl", "disable", "--now", "arx-gate"], check=False)
     maintenance.stop_all()
     try:  # la marca vale solo para esta parada: si Arx ya estaba parado, no puede tragarse la siguiente
         os.unlink(PLANNED_STOP)
@@ -812,11 +820,13 @@ def uninstall() -> int:
         print(tr("  {n} confined service(s) or program(s) got their network back.", n=released))
     if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         subprocess.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False)
-    for unit in _units():
+    from arx.modules import gate
+    for unit in (*_units(), gate.UNIT_PATH):
         try:
             Path(unit).unlink()
         except OSError:
             pass
+    _seal_extra([gate.UNIT_PATH], add=False)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     print(tr("✓ Arx service removed."))
     return 0

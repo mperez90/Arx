@@ -7746,6 +7746,8 @@ class MaintainerScriptTests(unittest.TestCase):
 
     SYSTEMCTL = """#!/bin/sh
 echo "$*" >> "$FAKE/calls"
+# el estado simulado es el de arx.service; otra unidad (arx-gate, 0.1.0) solo queda anotada en las llamadas
+case "$*" in *arx-gate*) exit 0 ;; esac
 case "$1" in
   show) [ -f "$FAKE/show_fails" ] && exit 1; cat "$FAKE/state" ;;
   stop)
@@ -7833,6 +7835,14 @@ exit 0
         self.assertIn("stop arx.service", self.calls())
         self.assertTrue(os.path.exists(self.mark))
         self.assertFalse(os.path.exists(self.planned))
+
+    def test_an_upgrade_never_replaces_the_archive_under_a_running_gate(self):
+        """Revisión de la fase 3: arx-gate seguía con el código viejo (y un archive cambiado debajo) tras actualizar."""
+        r = self.run_script("preinst", "upgrade", "0.1.0~rc1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stop arx-gate.service", self.calls())
+        self.assertLess(self.calls().index("stop arx-gate.service"),
+                        self.calls().index("show -p ActiveState --value arx.service"))
 
     def test_a_stopped_guard_stays_stopped(self):
         for state in ("inactive", "failed"):

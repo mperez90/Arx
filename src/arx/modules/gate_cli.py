@@ -170,10 +170,10 @@ def run(args: argparse.Namespace) -> int:
         if not _word(cfg):
             return 1
         if cmd == "off":
+            # el bloqueo previo se apaga; el proceso sigue (quién abre los ficheros sensibles): al reiniciar, sin zonas
             _set(mode="off")
-            gate.systemctl("stop", "arx-gate.service")
-            gate.systemctl("disable", "arx-gate.service")
-            print(tr("✓ Gate off."))
+            gate.systemctl("restart", "arx-gate.service")
+            print(tr("✓ Exec prevention off (arx-gate keeps watching who opens the sensitive files)."))
         else:
             _set(mode="observe")
             print(tr("✓ Gate observing again (it applies within 15 s)."))
@@ -181,7 +181,10 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "allow":
         rules = list(s["allow"])
         if args.learned:
-            new = [{"unit": unit, "path": sh} for (unit, sh) in _observed_habits(365) if not _covered((unit, sh), s)]
+            # solo costumbres de un servicio con nombre: una de un contenedor (sin unidad) valdría para todos los
+            # servicios; esas, a mano y con su ruta exacta
+            new = [{"unit": unit, "path": sh} for (unit, sh) in _observed_habits(365)
+                   if unit and not _covered((unit, sh), s)]
         elif args.pattern or args.sha256:
             if args.sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
                 print(tr("The sha256 is 64 hexadecimal characters."))
@@ -260,11 +263,11 @@ def run(args: argparse.Namespace) -> int:
 
 def _covered(habit: tuple, s: dict) -> bool:
     """¿Una regla permitida ya cubre esta costumbre (unidad, forma)?"""
-    import fnmatch
+    from arx.modules import gate
     unit, sh = habit
     for a in s["allow"]:
         if a.get("unit") and a["unit"] != unit:
             continue
-        if a.get("path") and (a["path"] == sh or fnmatch.fnmatchcase(sh, a["path"])):
+        if a.get("path") and (a["path"] == sh or gate.path_matches(sh, a["path"])):
             return True
     return False

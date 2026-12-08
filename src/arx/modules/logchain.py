@@ -336,6 +336,12 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 if extra is None and (size != int(st.get("size") or 0) or (st.get("seq"), st.get("ep_at")) != before):
                     st.update(size=size, ino=fst.st_ino, dev=fst.st_dev)
                     _save_state(st)
+                elif extra is not None and st.get("ep_at") != before[1]:
+                    # la llave avanzó: su hora se anota aunque haya líneas sin sellar esperando (si no, cada repaso
+                    # la volvería a avanzar); el tamaño no se mueve, para que la próxima sellada las ate
+                    saved = _load_state()
+                    saved["ep_at"] = st["ep_at"]
+                    _save_state(saved)
                 return info
             os.write(fd, b"".join(out))
             os.fsync(fd)
@@ -507,10 +513,14 @@ class Verifier:
                 "ep": self.ep, "problems": self.problems, "tampers": self.tampers}
 
 
-def lines_of(path: Path):
-    """(número, bytes) de cada línea, sin cargar el fichero entero."""
+def lines_of(path: Path, limit: int | None = None):
+    """(número, bytes) de cada línea, sin cargar el fichero entero; con `limit`, solo las de los primeros bytes."""
+    seen = 0
     with open(path, "rb") as f:
         for n, raw in enumerate(f, 1):
+            if limit is not None and seen >= limit:
+                return
+            seen += len(raw)
             yield n, raw.rstrip(b"\n")
 
 
@@ -518,8 +528,15 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True) -> d
     """El fichero entero. Con `anchor_key` (id o None, época, llave) se comprueban los sellos desde esa época; en local,
     además, los de la época de ahora con la llave del disco. Compara el final con lo que Arx anotó (recortes,
     sustituciones)."""
-    st = _load_state() if local else {}
-    k = _read_key() if local else None
+    st, k, limit, ino = {}, None, None, None
+    if local:  # estado, llave y tamaño a la vez: una línea escrita mientras se lee no parece un recorte
+        with config.locked("logchain"):
+            st, k = _load_state(), _read_key()
+            try:
+                pst = os.stat(path)
+                limit, ino = pst.st_size, pst.st_ino
+            except OSError:
+                pass
     keys: dict[int, bytes] = {}
     keys_for = None
     if anchor_key:
@@ -530,22 +547,18 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True) -> d
         keys.setdefault(k[0], k[1])
     v = Verifier(keys, keys_for=keys_for)
     try:
-        for n, raw in lines_of(path):
+        for n, raw in lines_of(path, limit):
             v.feed(raw, n)
     except FileNotFoundError:
         v._problem(0, None, tr("there is no incident log"))
     v.finish()
     rep = v.report()
     if st:
-        try:
-            pst = os.stat(path)
-        except OSError:
-            pst = None
         if st.get("id") != rep["id"] or st.get("seq") != rep["seq"] or st.get("head") != rep["head"]:
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log does not end where Arx left it (seq {a}): lines were "
                                                "removed or replaced at the end", a=st.get("seq"))})
-        elif pst is not None and (pst.st_ino != st.get("ino") or pst.st_size != st.get("size")):
+        elif limit is not None and (ino != st.get("ino") or limit != st.get("size")):
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log file is not the one Arx left (size or inode)")})
         rep["ok"] = not rep["problems"] and not rep["tampers"]

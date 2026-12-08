@@ -183,6 +183,15 @@ class WitnessTests(Host):
         self.assertEqual(c["status"], "fail")
         self.assertIn("timed out", c["detail"])
 
+    def test_a_long_interval_is_not_a_dead_witness(self):
+        """Revisión de la fase 3: con interval_s = 600, entre latidos doctor daba FAIL a un testigo sano."""
+        cfg = self.config.load_config()
+        cfg["witness"]["interval_s"] = 600
+        self.config.save_config(cfg)
+        (self.state / "witness_state.json").write_text(json.dumps(
+            {"targets": {"https://w.example:8445": {"last_ok": NOW.timestamp() - 500}}}))
+        self.assertEqual(self.check("witness")["status"], "ok")
+
     def test_a_tampered_incident_log_is_a_failure(self):
         from arx.modules import response
         for i in range(3):

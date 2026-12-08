@@ -182,9 +182,16 @@ def who(pid: int) -> dict:
 
 
 def shape(path: str) -> str:
-    """La forma de una ruta: los nombres aleatorios (systemd-private-<hex>, mktemp) como «*», para permitir una
-    costumbre y no un fichero suelto."""
-    return "/".join("*" if _RANDOM_SEG.match(seg) else seg for seg in path.split("/"))
+    """La forma de una ruta: los DIRECTORIOS con nombre aleatorio (systemd-private-<hex>, mktemp -d) como «*», para
+    permitir una costumbre y no un directorio suelto. El nombre del fichero nunca: «/tmp/*» permitiría cualquier cosa."""
+    segs = path.split("/")
+    return "/".join(["*" if _RANDOM_SEG.match(seg) else seg for seg in segs[:-1]] + segs[-1:])
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    """Segmento a segmento: un «*» nunca cruza una «/» (con fnmatch, «/tmp/*» casaba también /tmp/x/malo)."""
+    ps, qs = path.split("/"), pattern.split("/")
+    return len(ps) == len(qs) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(ps, qs))
 
 
 # ── decidir ──────────────────────────────────────────────────────────────────
@@ -204,7 +211,7 @@ class Policy:
                 continue
             if a.get("sha256") and digest() != str(a["sha256"]).lower():
                 continue
-            if a.get("path") and not fnmatch.fnmatchcase(path, a["path"]):
+            if a.get("path") and not path_matches(path, a["path"]):
                 continue
             return True
         return False
@@ -642,6 +649,8 @@ def _save_status(g: Gate) -> None:
     st = config.read_json(_state_path(), {}) or {}
     st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
                          "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
+    st.pop("unavailable", None)
+    st["ran"] = True
     st.update({"at": time.time(), "pid": os.getpid(), "mode": g.mode, "zones": sorted(
         {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
         "failed": g.failed[:20], "counts": dict(g.counts)})
@@ -667,8 +676,15 @@ def run_service(cfg: dict | None = None) -> int:
     try:
         g.open()
     except OSError as e:
+        # sin fanotify de permiso (un LXC sin privilegios, un kernel sin FANOTIFY_ACCESS_PERMISSIONS): se anota y se
+        # sale sin error (no un bucle de reinicios); el guardián vigila los ficheros por notificación y no lo da
+        # por caído
         print(tr("The gate cannot start here: {e}", e=e), flush=True)
-        return 1
+        st = config.read_json(_state_path(), {}) or {}
+        st.update(unavailable={"at": time.time(), "why": str(e)[:200]}, files={"mode": "unavailable"})
+        config.write_json(_state_path(), st)
+        _sd_notify("READY=1")
+        return 0
     g.root = provenance.system_root()
     files = g.mark_files() if settings(cfg)["files"] else 0
     marked = g.mark_zones()
@@ -915,6 +931,8 @@ def health_findings() -> list[dict]:
     if UNIT_PATH not in sealed or filewatch.gate_active():
         return []
     st = config.read_json(_state_path(), {}) or {}
+    if st.get("unavailable") or not st.get("ran"):
+        return []   # este host no lo admite, o aún no arrancó nunca: no se da por caído lo que nunca pudo correr
     at = st.get("at")
     if isinstance(at, (int, float)) and time.time() - at < 150:
         return []   # recién reiniciado (actualización, avalancha apagada): un barrido de margen

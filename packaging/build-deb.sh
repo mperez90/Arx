@@ -62,6 +62,9 @@ set -e
 # actualización se aborta (un prerm fallido lo rescata «new-prerm failed-upgrade» y dpkg seguiría).
 MARK=/run/arx/package-upgrade-active
 if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
+  # El proceso de permisos (arx-gate, 0.1.0) tampoco corre sobre un archive que cambia: el postinst lo vuelve a
+  # arrancar con el código nuevo (service refresh-maintenance); un unpack fallido, el postrm abort-upgrade.
+  systemctl stop arx-gate.service 2>/dev/null || true
   state=$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "$state" in
     inactive|failed)
@@ -135,12 +138,13 @@ set -e
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   if [ -d /run/systemd/system ]; then
     if ! arx service uninstall >/dev/null 2>&1; then
-      systemctl disable --now arx arx-firewall 2>/dev/null || true
+      systemctl disable --now arx arx-gate arx-firewall 2>/dev/null || true
       systemctl list-units --type=scope --all --plain --no-legend 2>/dev/null \
         | awk '$1 ~ /^arx-maint-.*\.scope$/ {print $1}' | xargs -r systemctl stop 2>/dev/null || true
       rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \
         /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \
-        /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice
+        /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \
+        /etc/systemd/system/arx-gate.service
       systemctl daemon-reload 2>/dev/null || true
     fi
   fi
@@ -159,6 +163,7 @@ if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d 
   if systemctl start arx.service; then
     rm -f /run/arx/package-upgrade-active
   fi
+  [ -f /etc/systemd/system/arx-gate.service ] && systemctl start arx-gate.service 2>/dev/null || true
 fi
 # purge: también la configuración (claves de API, la palabra) y el estado
 if [ "$1" = "purge" ]; then

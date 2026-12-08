@@ -516,10 +516,11 @@ def check_witness(c: dict) -> dict:
         fixes.append(tr("another host:  sudo arx witness install  ·  here:  sudo arx witness add …  "
                         "(or a dead-man URL:  sudo arx witness deadman <url>)"))
     now = c["now"].timestamp()
+    stale = max(WITNESS_STALE_S, 3 * int(st.get("interval_s") or 60))   # un intervalo de 600 s no es un testigo caído
     for t in st["targets"]:
         name = t.get("name") or t["url"]
         ok_at = t.get("last_ok")
-        if t.get("last_error") or not isinstance(ok_at, (int, float)) or now - ok_at > WITNESS_STALE_S:
+        if t.get("last_error") or not isinstance(ok_at, (int, float)) or now - ok_at > stale:
             status = _worst(status, FAIL)
             parts.append(tr("witness {w}: no beat accepted for {age} ({why})", w=name,
                             age=_human_age(now - ok_at) if isinstance(ok_at, (int, float)) else tr("ever"),

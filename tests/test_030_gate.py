@@ -136,11 +136,18 @@ class Zones(unittest.TestCase):
             self.assertEqual(gate.root_dirs(zones), ["/var/tmp"])
             self.assertEqual(gate.root_dirs([]), ["/tmp", "/var/tmp"])
 
-    def test_shapes_hide_random_names(self):
+    def test_shapes_hide_random_directories_never_the_file(self):
         self.assertEqual(gate.shape("/tmp/systemd-private-3f9a1c2b7e-apache2.service-Ab3dE1/tmp/x"),
                          "/tmp/*/tmp/x")
         self.assertEqual(gate.shape("/tmp/tmpk2j3h4g5/helper"), "/tmp/*/helper")
         self.assertEqual(gate.shape("/dev/shm/kworker"), "/dev/shm/kworker")
+        # revisión de la fase 3: un mktemp de fichero quedaba en «/tmp/*», que lo permitía todo
+        self.assertEqual(gate.shape("/tmp/tmp.aB3dE5fG7h"), "/tmp/tmp.aB3dE5fG7h")
+
+    def test_a_star_never_crosses_a_slash(self):
+        self.assertTrue(gate.path_matches("/tmp/abc/helper", "/tmp/*/helper"))
+        self.assertFalse(gate.path_matches("/tmp/x/evil", "/tmp/*"))
+        self.assertFalse(gate.path_matches("/tmp/a/b/helper", "/tmp/*/helper"))
 
 
 class Loop(unittest.TestCase):
@@ -267,6 +274,18 @@ class Findings(Base):
         self.assertEqual(len(gate.findings()), 1)
 
 
+class Health(Base):
+    def test_a_host_where_the_gate_cannot_run_gets_no_alarm(self):
+        """Revisión de la fase 3: un LXC sin privilegios recibía un «arx-gate no está en marcha» alto para siempre."""
+        config.write_json(config.state_dir() / "self.json", {gate.UNIT_PATH: "x"})
+        config.write_json(gate._state_path(), {"unavailable": {"at": 1, "why": "EPERM"}})
+        self.assertEqual(gate.health_findings(), [])
+        config.write_json(gate._state_path(), {})                    # nunca arrancó: tampoco
+        self.assertEqual(gate.health_findings(), [])
+        config.write_json(gate._state_path(), {"ran": True, "at": time.time() - 3600, "pid": 999999})
+        self.assertEqual(gate.health_findings()[0]["kind"], "sensor_loss")
+
+
 class Modes(Base):
     def test_prevent_only_with_the_guard_acting_and_not_after_an_avalanche(self):
         config.save_config({"gate": {"mode": "prevent"}})
@@ -318,9 +337,21 @@ class Cli(Base):
 
     def test_learned_habits_can_be_allowed_at_once(self):
         gate._append_events([{"at": time.time(), "action": "would_deny", "path": "/tmp/tmpab12cd34/build",
-                              "who": {"kind": "service", "unit": "ci.service"}}])
+                              "who": {"kind": "service", "unit": "ci.service"}},
+                             {"at": time.time(), "action": "would_deny", "path": "/tmp/x",     # de un contenedor
+                              "who": {"kind": "container", "container": "abc"}}])
         self.assertEqual(self.run_cli("allow", "--learned"), 0)
+        # la del contenedor no: sin unidad, valdría para todos los servicios
         self.assertEqual(gate.settings()["allow"], [{"unit": "ci.service", "path": "/tmp/*/build"}])
+
+    def test_off_keeps_the_process_for_the_sensitive_files(self):
+        self.run_cli("on")
+        calls = []
+        from arx import cli
+        with mock.patch("getpass.getpass", lambda prompt="": "palabra"), \
+                mock.patch.object(gate, "systemctl", lambda *a: calls.append(a) or True), mock.patch("sys.stdout"):
+            cli.main(["gate", "off"])
+        self.assertEqual(calls, [("restart", "arx-gate.service")])     # nunca stop ni disable
 
     def test_immutable_and_deny_hash(self):
         self.assertEqual(self.run_cli("immutable", "sha256:img"), 0)
@@ -338,6 +369,24 @@ class Unit(unittest.TestCase):
         self.assertIn("Restart=on-failure", u)
         self.assertIn("OOMScoreAdjust=-1000", u)
         self.assertIn("ExecStart=/usr/bin/arx gate run", u)
+
+    def test_uninstalling_arx_takes_the_gate_with_it(self):
+        """Revisión de la fase 3: arx service uninstall dejaba arx-gate corriendo y habilitado."""
+        calls = []
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.environ["ARX_STATE_DIR"] = d
+        from arx.modules import maintenance, profile
+        with mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(d, "planned")), \
+                mock.patch.object(service.subprocess, "run", lambda argv, **k: calls.append(argv)), \
+                mock.patch.object(maintenance, "stop_all", lambda: None), \
+                mock.patch.object(profile, "release_all", lambda: None), \
+                mock.patch.object(response, "release_all_confinements", lambda: 0), \
+                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch("sys.stdout"):
+            service.uninstall()
+        self.assertIn(["systemctl", "disable", "--now", "arx-gate"], calls)
 
     def test_the_upgrade_refreshes_the_gate_unit_too(self):
         self.assertIn("gate.UNIT_PATH: gate.unit_text(exec_start)", Path(service.__file__).read_text())

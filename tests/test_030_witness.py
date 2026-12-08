@@ -225,6 +225,32 @@ class Silence(Base):
         self.assertIn("solo observar", self.texts())
 
 
+class Sources(Base):
+    """Revisión de la fase 3: un latido de la CLI (otro pid) no es «Arx se reinició sin avisar»."""
+
+    def test_a_cli_beat_is_not_a_restart(self):
+        self.pair()
+        witness.beat_once()
+        witness.set_source("cli")
+        self.addCleanup(witness.set_source, "service")
+        with mock.patch.object(witness, "_started", lambda: 1.0), mock.patch.object(witness.os, "getpid", lambda: 4):
+            witness.beat_once()
+        witness.set_source("service")
+        witness.beat_once()
+        self.assertNotIn("sin avisar", self.texts())
+
+    def test_each_source_keeps_its_own_sequence(self):
+        aid = self.pair()
+        a = witness._sealed(witness.build(), witness.secret())                  # servicio, n
+        witness.set_source("cli")
+        self.addCleanup(witness.set_source, "service")
+        b = witness._sealed(witness.build(), witness.secret())                  # CLI, firmado después
+        self.assertEqual(self.w.beat(b)[0], 200)                                # llega antes
+        self.assertEqual(self.w.beat(a)[0], 200)                                # y el del servicio no es «viejo»
+        self.assertNotIn("repetido", self.texts())
+        self.assertTrue(aid)
+
+
 class Pause(Base):
     def test_a_pause_is_announced_and_its_stop_is_not_critical(self):
         self.pair()

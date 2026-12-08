@@ -33,8 +33,11 @@ class NoExec(unittest.TestCase):
                                                                       "app.service": [8080]}),
                   mock.patch.object(noexec, "_systemctl", self.systemctl),
                   mock.patch.object(profile, "load", lambda: {"subjects": {
-                      "system.slice/nginx.service": {"unit": "nginx.service", "execs": ["/usr/sbin/nginx"]},
-                      "system.slice/app.service": {"unit": "app.service", "execs": ["/tmp/build/app"]}}})):
+                      "system.slice/nginx.service": {"unit": "nginx.service", "execs": ["/usr/sbin/nginx"],
+                                                     "status": "watching", "exec_until": "2026-01-01T00:00:00+00:00"},
+                      "system.slice/app.service": {"unit": "app.service", "execs": ["/tmp/build/app"],
+                                                   "status": "watching", "exec_until": "2026-01-01T00:00:00+00:00"},
+                      "system.slice/new.service": {"unit": "new.service", "execs": [], "status": "observing"}}})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -59,6 +62,13 @@ class NoExec(unittest.TestCase):
         self.assertEqual(noexec.proposals(), [])               # ya aplicado: no se vuelve a proponer
         self.assertTrue(noexec.revert("noexec:nginx.service").startswith("deshecho"))
         self.assertFalse(os.path.exists(noexec.dropin_path("nginx.service")))
+
+    def test_never_for_a_service_arx_has_not_observed_enough(self):
+        """Revisión de la fase 3: sin perfil (o aprendiendo), «nunca ejecutó de ahí» no es un dato."""
+        with mock.patch.object(noexec, "exposed_units", lambda: {"new.service": [9000], "unknown.service": [9001]}):
+            self.assertEqual(noexec.proposals(), [])
+            self.assertIn("no ha observado", noexec.apply("noexec:new.service"))
+        self.assertFalse(os.path.exists(noexec.dropin_path("new.service")))
 
     def test_never_for_ssh_or_arx_or_what_would_break(self):
         self.assertIn("no", noexec.apply("noexec:ssh.service")[:20].lower() + "no")

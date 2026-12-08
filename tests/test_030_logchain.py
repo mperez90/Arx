@@ -10,6 +10,7 @@ import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -230,6 +231,35 @@ class ForwardSecure(Base):
         self.assertIsNone(logchain.parse_anchor("x:y"))
         self.assertIsNone(logchain.parse_anchor("1:abcd"))
         self.assertEqual(logchain.parse_anchor("5:" + "00" * 32), (None, 5, bytes(32)))
+
+
+class ReviewPhase3(Base):
+    def test_waiting_unsealed_lines_do_not_make_the_key_run_away(self):
+        t = 6_000_000.0
+        logchain.append(self.log, {"kind": "incident", "detail": "a"}, now=t)
+        logchain.append_unsealed(self.log, {"kind": "incident", "detail": "sin sello"}, "OSError")
+        for i in range(1, 6):   # cinco minutos de repasos dentro de la misma hora
+            logchain.tick(now=t + logchain.EPOCH_S + 1 + i * 60, path=self.log)
+        self.assertEqual(logchain._read_key()[0], 1)            # una época por hora, no una por repaso
+        logchain.append(self.log, {"kind": "incident", "detail": "b"}, now=t + logchain.EPOCH_S + 400)
+        self.assertTrue(logchain.verify(self.log)["ok"])
+
+    def test_a_line_written_while_verifying_is_not_a_cut(self):
+        self.write(2)
+        real = logchain.lines_of
+
+        def growing(path, limit=None):
+            first = True
+            for n, raw in real(path, limit):
+                yield n, raw
+                if first:   # otra línea se escribe a mitad de la lectura
+                    first = False
+                    with open(self.log, "ab") as f:
+                        f.write(b"")
+            logchain.append(self.log, {"kind": "incident", "detail": "nueva"}, now=1_000_000.0)
+        with mock.patch.object(logchain, "lines_of", growing):
+            rep = logchain.verify(self.log)
+        self.assertTrue(rep["ok"], rep["problems"])
 
 
 class Odd(Base):

@@ -125,13 +125,22 @@ def _load() -> dict:
     return st if isinstance(st, dict) else {}
 
 
-def _next_hseq() -> int:
-    """Cada mensaje firmado lleva un número mayor que el anterior (el testigo rechaza repeticiones), también entre el
-    servicio y la CLI."""
+_SOURCE = ["service"]   # quién firma en este proceso: el servicio, o la CLI (arx witness test|pause) y la parada
+
+
+def set_source(name: str) -> None:
+    _SOURCE[0] = name
+
+
+def _next_hseq(source: str | None = None) -> int:
+    """Cada mensaje firmado lleva un número mayor que el anterior de su misma fuente (el testigo rechaza repeticiones).
+    El servicio y la CLI llevan cuentas separadas: un latido de la CLI firmado a la vez que uno del servicio no hace
+    que el otro llegue «viejo»."""
+    key = "hseq" if (source or _SOURCE[0]) == "service" else "hseq_cli"
     with config.locked("witness"):
         st = _load()
-        n = int(st.get("hseq") or 0) + 1
-        st["hseq"] = n
+        n = int(st.get(key) or 0) + 1
+        st[key] = n
         config.write_json(_state_path(), st)
     return n
 
@@ -259,7 +268,7 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
                   "sensitive_files": (watch.get("sensitive_files") or {}).get("mode"),
                   "config_events": (watch.get("config_events") or {}).get("healthy")},
         "chain": logchain.head(), "pause": pause_info(now), "interval": settings()["interval_s"],
-        "entries": entries or [],
+        "entries": entries or [], "source": _SOURCE[0],
     }
     beat.update(extra or {})
     return beat
@@ -275,7 +284,8 @@ def _gate_on() -> bool:
 
 def _sealed(beat: dict, sec: bytes) -> dict:
     pub = public_hex(sec)
-    beat = {**beat, "agent": agent_id(pub), "hseq": _next_hseq()}
+    source = beat.get("source") or _SOURCE[0]
+    beat = {**beat, "agent": agent_id(pub), "source": source, "hseq": _next_hseq(source)}
     return {"agent": beat["agent"], "sealed": consensus.seal(beat, sec)}
 
 
@@ -449,15 +459,16 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
     sent_lines = 0
     want_retries = 0
     for _ in range(MAX_BATCHES):
-        cur = _cursor(url, path)
-        lines, new_off, last_seq, waiting = read_batch(path, cur["offset"])
+        with config.locked("logchain"):   # lote y cabeza a la vez: una línea escrita entre medias no parece un salto
+            cur = _cursor(url, path)
+            lines, new_off, last_seq, waiting = read_batch(path, cur["offset"])
+            head = logchain.head()
         extra = {"unsealed_waiting": waiting} if waiting else {}
         if _target_state(url).get("gap_ok"):
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
-        head = logchain.head()
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
             extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
-        beat = build(state, why, lines, extra)
+        beat = build(state, why, lines, {**extra, "chain": head})
         try:
             resp = post(url, pin, "/v1/beat", _sealed(beat, sec), timeout=timeout)
         except PinError as e:
@@ -614,7 +625,9 @@ def start(cfg: dict) -> Heartbeater:
 
 
 def final(why: str) -> dict:
-    """ExecStopPost: el último latido, con el motivo. Breve: no retrasa la parada."""
+    """ExecStopPost: el último latido, con el motivo. Breve: no retrasa la parada. Lo firma otro proceso (el de
+    ExecStopPost), con su propia cuenta de latidos."""
+    set_source("stop")
     try:
         return beat_once(None, state="stopped", why=why, timeout=FINAL_TIMEOUT_S)
     except Exception as e:

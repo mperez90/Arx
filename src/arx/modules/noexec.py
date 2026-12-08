@@ -69,13 +69,28 @@ def exposed_units() -> dict[str, list[int]]:
     return out
 
 
-def _execs_of(unit: str) -> list[str]:
+def _execs_of(unit: str) -> list[str] | None:
+    """Lo que el servicio ejecutó mientras Arx lo observaba (todas sus entradas), o None si Arx no lo ha observado
+    lo bastante (sin perfil, o aún aprendiendo qué ejecuta): de lo que no se sabe, no se propone nada."""
+    from datetime import datetime, timezone
+
     from arx.modules import profile
     subjects = (profile.load() or {}).get("subjects") or {}
-    for path, s in subjects.items():
-        if isinstance(s, dict) and (s.get("unit") == unit or str(path).endswith("/" + unit)):
-            return [str(e) for e in s.get("execs") or []]
-    return []
+    mine = [s for path, s in subjects.items()
+            if isinstance(s, dict) and (s.get("unit") == unit or str(path).endswith("/" + unit))]
+    now = datetime.now(timezone.utc)
+    learned = []
+    for s in mine:
+        until = s.get("exec_until")
+        try:
+            done = until is not None and datetime.fromisoformat(str(until)) <= now and s.get("status") != "observing"
+        except ValueError:
+            done = False
+        if done:
+            learned.append(s)
+    if not learned:
+        return None
+    return sorted({str(e) for s in mine for e in s.get("execs") or []})
 
 
 def _gate_habits(unit: str) -> int:
@@ -99,7 +114,10 @@ def proposals() -> list[dict]:
     for unit, ports in sorted(exposed_units().items()):
         if already(unit):
             continue
-        risky = [e for e in _execs_of(unit) if _in_zone(e)]
+        execs = _execs_of(unit)
+        if execs is None:
+            continue  # aún no se sabe qué ejecuta: no se propone a ciegas
+        risky = [e for e in execs if _in_zone(e)]
         if risky or _gate_habits(unit):
             continue  # alguna vez ejecutó de ahí: no se propone lo que lo rompería
         out.append({"id": f"noexec:{unit}", "kind": "posture",
@@ -124,7 +142,10 @@ def apply(pid: str) -> str:
     unit = pid.removeprefix("noexec:")
     if not _UNIT_RE.match(unit) or SKIP_UNITS.match(unit):
         return tr("unknown proposal {pid}", pid=pid)
-    if any(_in_zone(e) for e in _execs_of(unit)):
+    execs = _execs_of(unit)
+    if execs is None:
+        return tr("not applied: Arx has not observed {unit} long enough to know what it runs", unit=unit)
+    if any(_in_zone(e) for e in execs):
         return tr("not applied: {unit} has run files from those places; it would break", unit=unit)
     path = dropin_path(unit)
     text = dropin_text(unit)

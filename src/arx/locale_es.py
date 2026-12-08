@@ -3671,4 +3671,8 @@ ES = {
         '{unit} ya no puede ejecutar ficheros de /tmp, /var/tmp ni /dev/shm (NoExecPaths)',
     'it listens on the network (port {ports}) and never ran anything from there while Arx observed it: a web shell that drops a binary in /tmp could no longer run it':
         'escucha en la red (puerto {ports}) y nunca ejecutó nada de ahí mientras Arx lo observaba: un webshell que suelte un binario en /tmp ya no podría ejecutarlo',
+    '✓ Exec prevention off (arx-gate keeps watching who opens the sensitive files).':
+        '✓ Bloqueo previo apagado (arx-gate sigue vigilando quién abre los ficheros sensibles).',
+    'not applied: Arx has not observed {unit} long enough to know what it runs':
+        'no se aplicó: Arx aún no ha observado {unit} lo bastante para saber qué ejecuta',
 }
