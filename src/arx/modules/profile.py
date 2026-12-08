@@ -1651,7 +1651,13 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
     findings = []
     akc = (st if st is not None else {}).setdefault("sshd_akc", {"unit": "sshd-keys-command", "status": "watching"})
     akc_phase = _phase(akc, "akc", now, cfg)  # su propia ventana, desde el primer barrido
-    for ev in execwatch.drain():
+    drained = execwatch.drain()
+    try:   # W11: las reglas Sigma importadas, sobre lo mismo que ve el perfil (solo avisan)
+        from arx.modules import sigma
+        findings += sigma.evaluate("process_creation", drained)
+    except Exception:  # noqa: BLE001 - una regla rota no deja sin perfil a los servicios
+        pass
+    for ev in drained:
         if ev.get("handled_hot"):  # el vigilante ya lo registró en caliente (B45): no contarlo dos veces
             continue
         if ev.get("akc_unknown") and akc_phase == "learn" and st is not None:  # lo del comando de claves, aprendido

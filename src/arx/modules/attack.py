@@ -7,6 +7,8 @@ SIEM correlaciona por este campo.
 """
 from __future__ import annotations
 
+import re
+
 ATTACK_VERSION = "16"
 
 NAMES = {
@@ -138,6 +140,9 @@ def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
     if kind == "integrity":
         group = (target or {}).get("file") if isinstance(target, dict) else None
         return list(BY_GROUP.get(group or "", ()))
+    if kind == "sigma":   # las técnicas que declara la regla importada (sus etiquetas attack.tNNNN)
+        techs = (target or {}).get("techniques") if isinstance(target, dict) else None
+        return [t for t in (techs or []) if isinstance(t, str) and re.fullmatch(r"T\d{4}(?:\.\d{3})?", t)]
     return list(BY_KIND.get(kind or "", ()))
 
 

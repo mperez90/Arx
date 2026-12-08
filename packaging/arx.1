@@ -148,6 +148,12 @@ in alerts and in the AI operator's dossier.
 reports what Arx blocked (brute force, scans, guessed passwords); it is off by default, and turning it on shows
 what is sent and asks for the word.
 .TP
+.BR "sigma " [ import | list | test | rm ]
+Imported Sigma rules (process_creation), evaluated on what services and containers run. A rule only warns, never
+makes Arx act, and its level is kept up to high.
+.B rm
+asks for the word.
+.TP
 .BR "log " [ "verify " [ "\-\-anchor \fIid:epoch:key\fP" ] " | " anchor ]
 The incident log is chained and sealed with a key that moves on every hour.
 .B verify

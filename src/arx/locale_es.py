@@ -4233,4 +4233,44 @@ ES = {
         'aún sin arrancar',
     'CrowdSec bouncer key (not shown): ':
         'Clave de bouncer de CrowdSec (no se muestra): ',
+    'a rule you imported: it can only warn, never make Arx act on its own':
+        'una regla que importaste: solo puede avisar, nunca hacer que Arx actúe solo',
+    'Sigma «{title}»: {what}':
+        'Sigma «{title}»: {what}',
+    'a rule you imported matched (it only warns; Arx never acts on it alone)':
+        'casó una regla que importaste (solo avisa; Arx nunca actúa solo por ella)',
+    '{ok} imported, {bad} rejected. The guard uses them from its next sweep.':
+        '{ok} importadas, {bad} rechazadas. El guardián las usa desde su próximo barrido.',
+    'import Sigma rules (process_creation): they warn, they never act':
+        'importar reglas Sigma (process_creation): avisan, nunca actúan',
+    'validate and add Sigma rules (a file or a folder)':
+        'validar y añadir reglas Sigma (un fichero o una carpeta)',
+    'the imported rules':
+        'las reglas importadas',
+    'remove a rule (asks for your word)':
+        'quitar una regla (pide tu palabra)',
+    'does a rule match an event? (JSON with Image, CommandLine…)':
+        '¿casa una regla con un evento? (JSON con Image, CommandLine…)',
+    'No .yml rules found in {p}.':
+        'No hay reglas .yml en {p}.',
+    'No Sigma rules. Import some with:  arx sigma import <file|folder>':
+        'No hay reglas Sigma. Importa alguna con:  arx sigma import <fichero|carpeta>',
+    'No rule with id {id}.':
+        'No hay ninguna regla con id {id}.',
+    'Could not remove it.':
+        'No se pudo quitar.',
+    '✓ it matches: {title}':
+        '✓ casa: {title}',
+    '✗ it does not match':
+        '✗ no casa',
+    '  ✓ {f}':
+        '  ✓ {f}',
+    '  ✗ {f}: {why}':
+        '  ✗ {f}: {why}',
+    '{n} Sigma rule(s) imported':
+        '{n} regla(s) Sigma importadas',
+    'Sigma rule {id} removed':
+        'regla Sigma {id} quitada',
+    '✗ {e}':
+        '✗ {e}',
 }
