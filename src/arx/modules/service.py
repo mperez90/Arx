@@ -50,7 +50,8 @@ def _default_exec() -> str:
     """ExecStart según cómo se invoca Arx ahora (binario en PATH, .pyz, o módulo)."""
     argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
     if argv0.endswith(".pyz"):
-        return f"/usr/bin/env python3 {argv0}"
+        # el mismo intérprete con el que corre ahora: en EL9 `python3` es 3.9 y Arx corre con python3.11 (W9)
+        return f"{sys.executable or '/usr/bin/env python3'} {argv0}"
     return shutil.which("arx") or f"{sys.executable} -m arx.cli"
 
 

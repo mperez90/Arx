@@ -988,7 +988,17 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
         n += response.backup_critical(integrity.existing())  # B77: también lo que antes no se vigilaba
         # La pista de escaneo (nft scan4/6) nace con el sellado: debe estar activa
         # ANTES del primer ataque, no en la primera respuesta.
+        from arx.modules import sensors
+        before = set(sensors.kernel_modules() or {})
         tracked = response.ensure_nft_tracking()
+        # Lo que cargó el kernel para las reglas de Arx en este instante (nft_ct, nft_limit… en Rocky 9) es de Arx: no
+        # es un «módulo nuevo» en el primer barrido. Solo los de nftables, y solo los que aparecieron ahora.
+        own = {m for m in set(sensors.kernel_modules() or {}) - before if m.startswith(("nft_", "nf_", "nfnetlink"))}
+        if own:
+            known = baseline["sets"].setdefault("kernel_modules", {})
+            for m in own:
+                known[m] = 1
+            save(baseline)
         print(tr("✓ Baseline SEALED with {samples} samples. Ready for `arx guard`.",
                  samples=baseline['meta']['samples']))
         print(tr("✓ Backup of {n} critical file(s) in the vault (enables Tier 2 restore).", n=n))
