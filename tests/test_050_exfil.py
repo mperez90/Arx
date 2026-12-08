@@ -155,3 +155,48 @@ class Rules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdleCost(unittest.TestCase):
+    """rc3 en Rocky 9: 0,70 % de CPU en reposo. El barrido de exfiltración lanzaba dos `nft` por minuto (listar la
+    tabla para repasar reglas y leer contadores); las reglas solo cambian si cambia un cgroup o falta un contador."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_sweeps(self, inos_seq):
+        from arx.modules import noexec, profile
+        calls, ino = [], {"v": inos_seq[0]}
+        counters = {exfil.counter_name(WEB): 10}
+
+        def run(argv, **kw):
+            calls.append(argv[:3])
+            return mock.Mock(returncode=0, stdout="table inet arx {}", stderr="")
+        with mock.patch.object(response, "_is_linux_root", lambda: True), \
+                mock.patch.object(response, "_nft_available", lambda: True), \
+                mock.patch.object(response, "_nft_setup", lambda: True), \
+                mock.patch.object(profile, "load", lambda: {"subjects": {WEB: {"status": "watching"}}}), \
+                mock.patch.object(exfil, "cgroup_ino", lambda p: ino["v"]), \
+                mock.patch.object(exfil, "read_counters", lambda: calls.append(["read"]) or dict(counters)), \
+                mock.patch.object(exfil, "apply_rules", lambda paths, present, ino_of=None: 0), \
+                mock.patch.object(exfil.subprocess, "run", run), \
+                mock.patch.object(noexec, "exposed_units", lambda: []):
+            t = 1000.0
+            for i in inos_seq:
+                ino["v"] = i
+                exfil.sweep(now=t)
+                t += exfil.READ_EVERY_S
+        return calls
+
+    def test_at_rest_one_nft_per_minute(self):
+        calls = self.run_sweeps([7, 7, 7, 7])
+        self.assertEqual(sum(1 for c in calls if c[:2] == ["nft", "-a"]), 1)     # solo la primera vez
+        self.assertEqual(sum(1 for c in calls if c == ["read"]), 4)
+
+    def test_a_restarted_service_gets_its_rules_checked_at_once(self):
+        calls = self.run_sweeps([7, 7, 9])
+        self.assertEqual(sum(1 for c in calls if c[:2] == ["nft", "-a"]), 2)

@@ -207,6 +207,45 @@ class FirstTimeRulesTests(unittest.TestCase):
         self.assertGreater(self.install(homes=("/home/art/.ssh",)), 0)
 
 
+class UnloadableRulesTests(unittest.TestCase):
+    """rc3 en Rocky 9 (aarch64): `-S chmod` de 64 bits no existe ahí y el auditctl de Rocky 9 no conoce fchmodat2.
+    Se reintentaban en cada comprobación (6 auditctl por minuto, 0,70 % de CPU en reposo)."""
+
+    def setUp(self):
+        sensors._audit_watch.pop("unloadable", None)
+        sensors._audit_watch["loaded"] = set()
+        self.addCleanup(sensors._audit_watch.pop, "unloadable", None)
+        self.addCleanup(sensors._audit_watch.pop, "loaded", None)
+        self.calls = []
+
+    def install(self, now=0.0):
+        def run(argv, **kw):
+            self.calls.append(argv)
+            unknown = "fchmodat2" in argv
+            return mock.Mock(returncode=255 if unknown else 0, stderr="Syscall name unknown: fchmodat2" if unknown else "")
+        persisted = {}
+        with mock.patch.object(sensors.recon, "_run", lambda argv, **k: ""), \
+                mock.patch.object(sensors, "_rule_present", lambda rule, cur: "fchmodat2" not in rule
+                                  and len(self.calls) > 0), \
+                mock.patch.object(sensors.subprocess, "run", run), \
+                mock.patch.object(sensors.time, "monotonic", lambda: now), \
+                mock.patch.object(sensors, "persist_audit_rules",
+                                  lambda *a, **k: persisted.update(k) or True), \
+                mock.patch("arx.modules.filewatch.sensitive_files", lambda: []):
+            sensors._install_audit_rules([])
+        return persisted
+
+    def test_what_cannot_load_here_is_not_retried_every_check_nor_persisted(self):
+        self.install(0)
+        first = len(self.calls)
+        self.assertTrue(any("fchmodat2" in c for c in self.calls))
+        persisted = self.install(60)
+        self.assertEqual(len(self.calls), first)                       # al minuto siguiente: ni un auditctl más
+        self.assertFalse(any("fchmodat2" in r for r in persisted["wanted"]))
+        self.install(60 + sensors.UNLOADABLE_RETRY_S)
+        self.assertGreater(len(self.calls), first)                     # a la hora, otra vez
+
+
 class AuditdIdentityTests(unittest.TestCase):
     def test_the_pidfile_and_proc_identify_the_daemon_without_a_process(self):
         d = tempfile.mkdtemp()

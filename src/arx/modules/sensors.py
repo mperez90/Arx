@@ -235,20 +235,34 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     vez (una ruta vigilada que acaba de aparecer: el ~/.ssh de una cuenta nueva) no faltaba: no cuenta. Si el fichero
     persistente de Arx existe, queda al día con lo que se cargó."""
     current = recon._run(["auditctl", "-l"]) or ""
-    readded = tried = 0
+    readded = loaded_now = 0
     wanted = _wanted_rules(canary_paths)
     loaded: set = _audit_watch.setdefault("loaded", set())
+    # Lo que este sistema no puede cargar (en aarch64 no hay `chmod` de 64 bits; el auditctl de Rocky 9 no conoce
+    # fchmodat2) no se reintenta en cada comprobación: eran tres procesos más por minuto, más otro `auditctl -l` y un
+    # `auditctl -s` (rc3 en Rocky 9: 0,70 % de CPU en reposo). Otra vez al cabo de una hora o si auditd se reinicia.
+    bad: dict = _audit_watch.setdefault("unloadable", {})
+    mono = time.monotonic()
     for rule in wanted:
         ident = " ".join(rule)
         if _rule_present(rule, current):
             loaded.add(ident)
+            bad.pop(ident, None)
             continue
-        tried += 1
+        if ident in bad and mono - bad[ident][0] < UNLOADABLE_RETRY_S:
+            continue
         r = subprocess.run(["auditctl", *rule], capture_output=True, text=True, timeout=10)
         if r.returncode == 0:
             readded += ident in loaded
+            loaded_now += 1
             loaded.add(ident)
+            bad.pop(ident, None)
+        else:   # desconocida aquí; o ya estaba con otro formato de `auditctl -l`; o reglas inmutables (-e 2)
+            bad[ident] = (mono, "unknown" in str(getattr(r, "stderr", "") or "").lower())
     added = readded
+    # al fichero persistente no va lo que este sistema no conoce; con reglas inmutables sí va lo demás: entra al arrancar
+    wanted = [r for r in wanted if not bad.get(" ".join(r), (0, False))[1]]
+    tried = loaded_now
     try:  # sin nada nuevo, lo cargado es lo de antes: no hace falta otro `auditctl -l`
         persist_audit_rules(canary_paths, current=None if tried else current, wanted=wanted)
     except Exception:  # noqa: BLE001 - el fichero persistente es un extra: nunca tumba la carga en caliente
@@ -340,6 +354,7 @@ def remove_audit_rules_file() -> None:
 # marcha y las reglas desaparecieron, alto si auditd sigue parado dos comprobaciones seguidas.
 AUDITD_PIDFILE = "/run/auditd.pid"
 AUDIT_RULES_CHECK_S = 60
+UNLOADABLE_RETRY_S = 3600
 AUDITD_DOWN_CHECKS = 2
 # `disabled`: el guardián vio al arrancar que auditd no llega al núcleo (un LXC sin privilegios): no aplica.
 # `seen`: solo se avisa de que auditd está parado si este guardián lo vio en marcha (en un LXC nunca lo estuvo).
@@ -407,6 +422,8 @@ def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]
     if not (first or restarted or was_down or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
         return []
     w["checked"] = mono
+    if restarted or was_down:   # otro auditd: lo que no cargaba puede cargar ahora
+        w.pop("unloadable", None)
     added = _install_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
     if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
         return []
