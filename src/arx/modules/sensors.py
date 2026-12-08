@@ -709,6 +709,9 @@ def hidden_modules(loaded: dict, sys_root: str = "/sys") -> list[str]:
     return sorted(out)
 
 
+_NETFILTER = ("nft_", "nf_", "nfnetlink", "nf_tables")
+
+
 def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/sys",
                           check_hidden: bool = True) -> list[dict]:
     loaded = kernel_modules(proc_root)
@@ -718,6 +721,10 @@ def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/
     out = []
     for name, flags in sorted(loaded.items()):
         if name in known:
+            continue
+        if name.startswith(_NETFILTER) and not set(flags) & _TAINT_BAD:
+            # netfilter del propio árbol, firmado: lo carga cualquier regla de nftables a demanda (las de Arx, las de
+            # firewalld). Uno fuera de árbol o sin firmar con ese nombre sigue siendo crítico (Rocky 9)
             continue
         bad = sorted(set(flags) & _TAINT_BAD)
         out.append({

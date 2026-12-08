@@ -6450,9 +6450,16 @@ class SelfProtectionTests(unittest.TestCase):
                     mock.patch.object(self.s.maintenance, "run") as run:
                 self.assertEqual(self.s.self_check(dropin_dirs=()), [], argv)
             run.assert_not_called()
+        from arx.modules import provenance
         with mock.patch.object(self.s.sys, "argv", ["/usr/lib/arx/arx.pyz", "guard"]), \
-                mock.patch.object(self.s.os.path, "realpath", side_effect=lambda p: p):
+                mock.patch.object(self.s.os.path, "realpath", side_effect=lambda p: p), \
+                mock.patch.object(provenance, "package_of", lambda p: "arx"):
             self.assertTrue(self.s._runs_from_package())
+        # W9 (Rocky 9): copiado a mano en esa ruta, sin paquete, no se verifica contra una base que no lo conoce
+        with mock.patch.object(self.s.sys, "argv", ["/usr/lib/arx/arx.pyz", "guard"]), \
+                mock.patch.object(self.s.os.path, "realpath", side_effect=lambda p: p), \
+                mock.patch.object(provenance, "package_of", lambda p: None):
+            self.assertFalse(self.s._runs_from_package())
 
     def test_the_maintenance_slice_is_sealed_and_bounded_separately(self):
         text = self.s.maintenance_slice_text()

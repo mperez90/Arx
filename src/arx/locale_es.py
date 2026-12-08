@@ -3701,4 +3701,10 @@ ES = {
         'opciones de un repositorio de dnf cambiadas: {repos}',
     'dnf stops checking signatures: {opts}':
         'dnf deja de comprobar firmas: {opts}',
+    'every file matches what rpm installed':
+        'cada fichero coincide con lo que instaló rpm',
+    'dnf is not available':
+        'dnf no está disponible',
+    'rpm has no record of its files':
+        'rpm no tiene registro de sus ficheros',
 }

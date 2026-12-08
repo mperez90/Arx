@@ -621,7 +621,14 @@ def _runs_from_package() -> bool:
     """¿Corre la copia que instaló dpkg? Solo entonces `dpkg --verify arx` dice algo de este proceso: un snap,
     el código fuente o un host donde dpkg no conoce `arx` darían un «no se pudo verificar» falso en cada vuelta."""
     argv0 = sys.argv[0] if sys.argv and sys.argv[0] else ""
-    return bool(argv0) and os.path.realpath(argv0) == PACKAGED_PYZ
+    if not (argv0 and os.path.realpath(argv0) == PACKAGED_PYZ):
+        return False
+    # W9: y que la base de paquetes (dpkg o rpm) diga que es de `arx` (copiado a mano no lo es: Rocky 9)
+    from arx.modules import provenance
+    try:
+        return provenance.package_of(PACKAGED_PYZ) == "arx"
+    except Exception:  # noqa: BLE001 - sin respuesta de la base, se intenta como siempre
+        return True
 
 
 def _tamper(detail: str, key: str) -> dict:

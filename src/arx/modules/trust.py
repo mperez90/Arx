@@ -53,7 +53,7 @@ REPRO_URL = "https://reproduce.debian.net/{arch}/api/v0/pkgs/list?name={name}"
 MAX_DEB_BYTES = 200 * 1024 * 1024
 INFO_DIR = "/var/lib/dpkg/info"
 PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,99}(?::[a-z0-9]{1,16})?$")
-VERSION_RE = re.compile(r"^[A-Za-z0-9.+~:-]{1,100}$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9.+~:_^-]{1,100}$")   # rpm: «3.9.25-16.el9_9» (W9)
 # Lo que un script de instalación legítimo no hace y uno malicioso sí: suspende la prueba. Barrido sobre
 # los 722 paquetes de un Ubuntu 24.04: ninguno legítimo lo hace.
 _SCRIPT_RULES = [
@@ -131,6 +131,11 @@ def ecosystem() -> str | None:
         return f"Debian:{rel['VERSION_ID']}"
     if rel.get("ID") == "ubuntu" and rel.get("VERSION_ID"):
         return f"Ubuntu:{rel['VERSION_ID']}" + (":LTS" if "LTS" in rel.get("VERSION", "") else "")
+    major = rel.get("VERSION_ID", "").split(".")[0]
+    if rel.get("ID") == "rocky" and major:
+        return f"Rocky Linux:{major}"
+    if rel.get("ID") == "almalinux" and major:
+        return f"AlmaLinux:{major}"
     return None
 
 
@@ -178,6 +183,17 @@ def _absent_on_purpose(path: str, rules: list[tuple[bool, str]]) -> bool:
 
 def check_files(f: dict) -> dict:
     """El paquete entero, no solo el binario: una librería alterada pasa por el mismo sitio."""
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        res = rpmtrust.verify_package(f["package"])
+        if res is None:
+            return _check("files_intact", "unknown", tr("rpm has no record of its files"), required=True)
+        changed, missing = res
+        bad = changed + missing
+        if bad:
+            return _check("files_intact", "fail", tr("changed since installed: {files}", files=", ".join(bad[:3])),
+                          required=True)
+        return _check("files_intact", "pass", tr("every file matches what rpm installed"), required=True)
     rc, out = _run(["dpkg", "--verify", f["package"]], timeout=120)
     if rc != 0 and not out.strip():
         return _check("files_intact", "unknown", tr("dpkg --verify did not answer"), required=True)
@@ -246,7 +262,10 @@ def _conffiles(pkg: str) -> set[str]:
 
 def check_repository_copy(f: dict) -> dict:
     """Bajar otra vez el `.deb` oficial (apt comprueba su firma) y comparar fichero a fichero lo instalado.
-    No se fía de la base de dpkg, que un root puede rehacer."""
+    No se fía de la base de dpkg, que un root puede rehacer. En un host rpm: el .rpm oficial (dnf download) con su
+    firma comprobada (rpmkeys), contra los digests de su cabecera firmada."""
+    if pkgdb.backend() == "rpm":
+        return _rpm_repository_copy(f)
     if not shutil.which("apt-get"):
         return _check("matches_repository", "unknown", tr("apt is not available"))
     with tempfile.TemporaryDirectory(prefix="arx-trust-") as tmp:
@@ -318,6 +337,26 @@ def check_repository_copy(f: dict) -> dict:
 
 
 COMPARE_BUDGET_S = 240
+
+
+def _rpm_repository_copy(f: dict) -> dict:
+    from arx.modules import rpmdb, rpmtrust
+    if not shutil.which("dnf"):
+        return _check("matches_repository", "unknown", tr("dnf is not available"))
+    with tempfile.TemporaryDirectory(prefix="arx-trust-") as tmp:
+        path = rpmtrust.official_copy(f["package"], f["version"], f["arch"], tmp, _run_in)
+        if not path:
+            return _check("matches_repository", "unknown", tr("could not download the official package"))
+        try:
+            differ, compared, complete = rpmtrust.compare_with_official(path, COMPARE_BUDGET_S)
+        except (rpmdb.HeaderError, OSError):
+            return _check("matches_repository", "unknown", tr("could not open the official package"))
+    if differ:
+        return _check("matches_repository", "fail",
+                      tr("differs from the official package: {files}", files=", ".join(differ[:3])))
+    if not complete:
+        return _check("matches_repository", "unknown", tr("the official package could not be read to the end"))
+    return _check("matches_repository", "pass", tr("{n} files identical to the official package", n=compared))
 
 
 def _sha256_of(fh) -> str:
@@ -398,7 +437,20 @@ def check_install_scripts(f: dict) -> dict:
     """Lo que el paquete ejecuta como root al instalarse o actualizarse."""
     from arx.modules import sandbox
     found, context = [], []
-    for name in {f["package"], f["package"].partition(":")[0], f"{f['package'].partition(':')[0]}:{f['arch']}"}:
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        with tempfile.TemporaryDirectory(prefix="arx-scripts-") as tmp:
+            for kind, text in rpmtrust.scripts(f["package"]).items():
+                path = os.path.join(tmp, kind)
+                with open(path, "w", encoding="utf-8", errors="replace") as fh:
+                    fh.write(text[:512 * 1024])
+                rep = sandbox.analyze(path)
+                if rep.get("verdict") in ("malicious", "suspicious"):
+                    found.append(f"{kind}: {', '.join(h['rule'] for h in rep.get('hits', [])[:2])}")
+                found += [f"{kind}: {why}" for rx, why in _SCRIPT_RULES if rx.search(text)]
+                context += [f"{kind}: {why}" for rx, why in _SCRIPT_CONTEXT if rx.search(text)]
+    for name in ({f["package"], f["package"].partition(":")[0], f"{f['package'].partition(':')[0]}:{f['arch']}"}
+                 if pkgdb.backend() != "rpm" else ()):
         for kind in ("preinst", "postinst", "prerm", "postrm", "config"):
             path = f"{INFO_DIR}/{name}.{kind}"
             if not os.path.isfile(path):
@@ -438,7 +490,11 @@ def check_reproducible(f: dict, fetch=_http_json) -> dict:
 
 
 def _installed_at(pkg: str, version: str) -> datetime | None | bool:
-    """Cuándo se instaló esa versión según dpkg.log; None si no consta (hace mucho); False sin registro."""
+    """Cuándo se instaló esa versión según dpkg.log; None si no consta (hace mucho); False sin registro. En un host
+    rpm, el INSTALLTIME de su cabecera."""
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        return rpmtrust.installed_at(pkg) or False
     last = None
     try:
         for line in open("/var/log/dpkg.log", encoding="utf-8", errors="replace"):

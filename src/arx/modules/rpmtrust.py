@@ -195,3 +195,65 @@ def intact(path: str, pkg: str, variants=None) -> bool | None:
             current = rpmdb._digest(path, algo)
             return None if current is None else current == f.digest
     return None
+
+
+# ── pruebas de confianza de una versión instalada (trust.assess en un host rpm) ─
+def installed_at(pkg: str):
+    """Cuándo se instaló (INSTALLTIME de la cabecera), o None."""
+    from datetime import datetime, timezone
+    db = rpmdb.db()
+    h = db.header_of(pkg.partition(":")[0]) if db else None
+    t = h.int("INSTALLTIME") if h else None
+    return datetime.fromtimestamp(t, timezone.utc) if t else None
+
+
+def scripts(pkg: str) -> dict[str, str]:
+    db = rpmdb.db()
+    h = db.header_of(pkg.partition(":")[0]) if db else None
+    return h.scripts() if h else {}
+
+
+def official_copy(pkg: str, version: str, arch: str, workdir: str, run) -> str | None:
+    """Baja el .rpm oficial de esa versión con dnf (que no confía en nada que no venga de un repositorio) y comprueba
+    su firma con rpmkeys. Devuelve la ruta, o None si no se pudo."""
+    name = pkg.partition(":")[0]
+    nevra = f"{name}-{version.split(':')[-1]}.{arch}"
+    rc, _ = run(workdir, ["dnf", "-q", "download", "--destdir", workdir, nevra])
+    files = [n for n in os.listdir(workdir) if n.endswith(".rpm")]
+    if rc != 0 or not files:
+        return None
+    path = os.path.join(workdir, files[0])
+    rc, out = run(workdir, ["rpmkeys", "--checksig", path])
+    if rc != 0 or not re.search(r"\b(digests\s+)?signatures\s+OK\b", out):
+        return None
+    return path
+
+
+def compare_with_official(rpm_path: str, budget_s: float = 240.0) -> tuple[list[str], int, bool]:
+    """(lo que difiere, cuántos comparados, completo) entre lo instalado y los digests de la cabecera FIRMADA del
+    paquete oficial (no la base local, que un root puede rehacer)."""
+    import stat as _stat
+    import time as _time
+    h = rpmdb.rpm_file_header(rpm_path)
+    algo = h.digest_algo()
+    deadline = _time.monotonic() + budget_s
+    differ, compared = [], 0
+    for f in h.files():
+        if _time.monotonic() > deadline:
+            return differ, compared, False
+        if f.flags & (rpmdb.FILE_CONFIG | rpmdb.FILE_GHOST | rpmdb.FILE_DOC) or not _stat.S_ISREG(f.mode):
+            continue
+        try:
+            st = os.lstat(f.path)
+        except FileNotFoundError:
+            continue   # puede no instalarse (--nodocs, otro idioma): lo dice la integridad local con su estado
+        except OSError:
+            differ.append(f.path)
+            continue
+        if not _stat.S_ISREG(st.st_mode):
+            differ.append(f.path)
+            continue
+        compared += 1
+        if rpmdb._digest(f.path, algo) != f.digest:
+            differ.append(f.path)
+    return differ, compared, True

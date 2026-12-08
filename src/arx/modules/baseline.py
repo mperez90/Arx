@@ -474,7 +474,8 @@ def _own_services() -> set[str]:
     (crit); un servicio con el mismo nombre que Arx no selló no se salta."""
     from arx.modules import service
     sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
-    return {os.path.basename(p) for p in service._units() if p in sealed and p.endswith(".service")}
+    return {os.path.basename(p) for p in (*service._units(), *sealed)
+            if p in sealed and p.endswith(".service") and os.path.basename(p).startswith("arx")}
 
 
 # M03 (señuelo HTV-FS01): 24 h de un servidor tranquilo aprenden rangos estrechísimos (load1 [0,0-0,1], memoria

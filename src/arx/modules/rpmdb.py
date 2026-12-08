@@ -33,7 +33,7 @@ TAG = {"NAME": 1000, "VERSION": 1001, "RELEASE": 1002, "EPOCH": 1003, "INSTALLTI
        "FILEDIGESTS": 1035, "FILELINKTOS": 1036, "FILEFLAGS": 1037, "SOURCERPM": 1044, "PREINPROG": 1085,
        "POSTINPROG": 1086, "PREUNPROG": 1087, "POSTUNPROG": 1088, "DIRINDEXES": 1116, "BASENAMES": 1117,
        "DIRNAMES": 1118, "FILEDIGESTALGO": 5011, "RSAHEADER": 268, "DSAHEADER": 267, "SHA256HEADER": 273,
-       "PRETRANS": 1151, "POSTTRANS": 1152, "VENDOR": 1011, "PACKAGER": 1015}
+       "PRETRANS": 1151, "POSTTRANS": 1152, "VENDOR": 1011, "PACKAGER": 1015, "FILESTATES": 1029}
 NULL, CHAR, INT8, INT16, INT32, INT64, STRING, BIN, STRING_ARRAY, I18NSTRING = range(10)
 FILE_CONFIG, FILE_DOC, FILE_GHOST = 1, 2, 64
 DIGEST_ALGOS = {1: "md5", 2: "sha1", 8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
@@ -56,6 +56,7 @@ class FileEntry(NamedTuple):
     flags: int
     digest: str
     link: str
+    state: int = 0     # FILESTATES: 0 normal, 1 sustituido, 2 no instalado (--nodocs, otro idioma), 3 compartido, 4 color
 
 
 # ── la cabecera ──────────────────────────────────────────────────────────────
@@ -154,13 +155,17 @@ class Header:
         flags = self.ints("FILEFLAGS") or [0] * n
         digests = self.strs("FILEDIGESTS") or [""] * n
         links = self.strs("FILELINKTOS") or [""] * n
+        states = self.ints("FILESTATES") or [0] * n
         if not (len(idx) == len(modes) == len(sizes) == len(flags) == len(digests) == len(links) == n):
             raise HeaderError("file arrays of different lengths")
+        if len(states) != n:
+            states = [0] * n
         out = []
         for i in range(n):
             if not 0 <= idx[i] < len(dirs):
                 raise HeaderError("dir index out of range")
-            out.append(FileEntry(dirs[idx[i]] + names[i], modes[i], sizes[i], flags[i], digests[i], links[i]))
+            out.append(FileEntry(dirs[idx[i]] + names[i], modes[i], sizes[i], flags[i], digests[i], links[i],
+                                 states[i]))
         return out
 
     def digest_algo(self) -> str:
@@ -374,6 +379,35 @@ def db() -> Db | None:
     return _db[0]
 
 
+# ── un fichero .rpm: su cabecera principal (la que firma el distribuidor) ─────
+def rpm_file_header(path: str, max_bytes: int = HEADER_MAX) -> Header:
+    """La cabecera principal de un .rpm: tras la «lead» (96 bytes) va la cabecera de firma, rellenada a 8 bytes, y
+    luego la principal. Con sus digests se compara lo instalado sin fiarse de la base local."""
+    with open(path, "rb") as f:
+        lead = f.read(96)
+        if len(lead) != 96 or lead[:4] != b"\xed\xab\xee\xdb":
+            raise HeaderError("not an rpm file")
+        sig = f.read(16)
+        if sig[:3] != b"\x8e\xad\xe8":
+            raise HeaderError("bad signature header")
+        il, dl = struct.unpack(">ii", sig[8:16])
+        size = il * 16 + dl
+        if size < 0 or size > max_bytes:
+            raise HeaderError("bad signature header size")
+        f.seek(size + (-(16 + size) % 8), os.SEEK_CUR)
+        head = f.read(16)
+        if head[:3] != b"\x8e\xad\xe8":
+            raise HeaderError("bad main header")
+        il, dl = struct.unpack(">ii", head[8:16])
+        size = il * 16 + dl
+        if size < 0 or size > max_bytes:
+            raise HeaderError("bad main header size")
+        body = f.read(size)
+        if len(body) != size:
+            raise HeaderError("short main header")
+    return Header(head[8:16] + body)
+
+
 # ── verificar ficheros contra la cabecera (lo que hace `rpm -V`, en proceso) ─
 def _digest(path: str, algo: str) -> str | None:
     try:
@@ -399,8 +433,8 @@ def verify(h: Header, root: str = "") -> tuple[list[str], list[str]]:
     algo = h.digest_algo()
     changed, missing = [], []
     for f in h.files():
-        if f.flags & (FILE_CONFIG | FILE_GHOST):
-            continue
+        if f.flags & (FILE_CONFIG | FILE_GHOST) or f.state != 0:
+            continue   # %config y %ghost son de su dueño; lo no instalado (--nodocs) o sustituido no se espera aquí
         p = root + f.path
         try:
             st = os.lstat(p)
