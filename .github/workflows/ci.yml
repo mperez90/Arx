@@ -5,6 +5,7 @@ on:
     branches: ["**"]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:   # a mano: construye y verifica los repositorios firmados sin publicar nada (job repos)
 
 jobs:
   test:
@@ -192,3 +193,66 @@ jobs:
           [ -f "docs/release-$GITHUB_REF_NAME.md" ] && notes="--notes-file docs/release-$GITHUB_REF_NAME.md"
           gh release create "$GITHUB_REF_NAME" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz dist/SHA256SUMS \
             --title "Arx $GITHUB_REF_NAME" $notes $channel
+
+  repos:
+    # W12: los repositorios APT y dnf, firmados con la llave que guarda la CI (secreto ARX_REPO_SIGNING_KEY, sin
+    # contraseña; su huella pública está en packaging/arx-archive-keyring.asc y se comprueba aquí, para que nadie la
+    # cambie en silencio). Con una versión ESTABLE (vX.Y.Z, sin rc/a/b) se publican en GitHub Pages; lanzado a mano
+    # (workflow_dispatch) solo se construyen, se firman y se verifican: un artefacto, nada público.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: build-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: ${{ (startsWith(github.ref, 'refs/tags/v') && 'github-pages') || 'repo-check' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: arx-packages
+          path: dist
+      - name: Stable release or check only
+        id: kind
+        run: |
+          if [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then echo "publish=true" >> "$GITHUB_OUTPUT"
+          else echo "publish=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Tools
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y apt-utils createrepo-c rpm gnupg >/dev/null
+      - name: Signing key from the CI secret, checked against the committed public key
+        env:
+          ARX_REPO_SIGNING_KEY: ${{ secrets.ARX_REPO_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${ARX_REPO_SIGNING_KEY:-}" ] || { echo "::error::secret ARX_REPO_SIGNING_KEY is not set"; exit 1; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          printf '%s\n' "$ARX_REPO_SIGNING_KEY" | gpg --batch --import 2>/dev/null
+          have=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ {print $10; exit}')
+          want=$(gpg --batch --with-colons --import-options show-only --import packaging/arx-archive-keyring.asc \
+                 | awk -F: '/^fpr/ {print $10; exit}')
+          [ -n "$have" ] && [ "$have" = "$want" ] || { echo "::error::the secret key is not the committed one"; exit 1; }
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "ARX_REPO_KEY=$have" >> "$GITHUB_ENV"
+      - name: Build, sign and verify (packaging/build-repos.sh checks its own signatures)
+        run: |
+          ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+            packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm site
+          printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>' \
+            '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.</p>' > site/index.html
+          gpg --batch --fingerprint "$ARX_REPO_KEY" | tee site/FINGERPRINT.txt
+      - name: Keep the result (check only)
+        if: steps.kind.outputs.publish != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arx-repos
+          path: site
+      - name: Pages artifact
+        if: steps.kind.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+      - name: Publish to GitHub Pages
+        if: steps.kind.outputs.publish == 'true'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
