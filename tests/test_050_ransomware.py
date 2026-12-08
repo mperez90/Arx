@@ -144,8 +144,59 @@ class Roots(Base):
 
 class Finding(Base):
     def info(self):
-        return {"pid": 4242, "start": 777, "exe": "/tmp/.x/locker", "unit": "session-3.scope", "uid": 1000,
-                "cgroup": "/user.slice/user-1000.slice/session-3.scope"}
+        return {"pid": 4242, "start": 777, "exe": "/tmp/.x/locker", "unit": "session-3.scope", "uid": os.getuid(),
+                "cgroup": "/user.slice/user-1000.slice/session-3.scope"}   # quien cifra es dueño de lo que escribe
+
+    def journald(self):
+        return {"pid": 311, "start": 55, "exe": "/usr/lib/systemd/systemd-journald", "unit": "systemd-journald.service",
+                "uid": 0, "uids": [0], "cgroup": "/system.slice/systemd-journald.service"}
+
+    def daemon(self, uid=os.getuid() + 1):
+        return {"pid": 4300, "start": 66, "exe": "/usr/sbin/somed", "unit": "somed.service", "uid": uid,
+                "uids": [uid], "cgroup": "/system.slice/somed.service"}
+
+    def test_a_passed_descriptor_never_freezes_someone_else(self):
+        """Revisión de seguridad de la fase 5: FAN_CLOSE_WRITE lleva el pid de quien suelta la última referencia.
+        Un usuario sin privilegios pasaba sus descriptores por SCM_RIGHTS al socket del journal y Arx congelaba
+        journald."""
+        paths = self.files(45, 5, lambda i: os.urandom(4096))
+        frozen = []
+        with mock.patch("arx.modules.execwatch.freeze", lambda ev: frozen.append(ev) or True), \
+                mock.patch.object(response, "_is_own_process", lambda pid: False), \
+                mock.patch.object(ransomware, "_holds_under", lambda pid, dirs: False):
+            ransomware.take()
+            ransomware.Watch([str(self.data)], enforce=lambda: True).analyze(311, self.journald(), paths)
+            ransomware.Watch([str(self.data)], enforce=lambda: True).analyze(4300, self.daemon(), paths)
+        self.assertEqual(frozen, [])
+        got = ransomware.take()
+        self.assertEqual(len(got), 2)                                   # se avisa igual: algo cifra
+        self.assertIn("crítico", got[0]["target"]["attribution"])
+        self.assertIn("no es su dueño", got[1]["target"]["attribution"])
+        self.assertIn("⚠", got[1]["detail"])
+        with mock.patch.object(response, "record", lambda e: None), \
+                mock.patch.object(response, "_is_linux_root", lambda: False):
+            o1 = response.handle(got[0], enforce=True, cfg={})
+            o2 = response.handle(got[1], enforce=True, cfg={})
+        self.assertEqual(o1["tier"], 0)                                 # journald: nunca, ni preguntando
+        self.assertEqual(o2["tier"], 2)                                 # otro demonio: lo decides tú
+        self.assertTrue(o2.get("pending_id"))
+        calls = []
+        with mock.patch.object(response, "_is_linux_root", lambda: True), \
+                mock.patch.object(response, "_contain_process", lambda t, f: calls.append(t["pid"]) or ("congelado", {})):
+            self.assertIn("systemd-journald", response._execute_tier2(got[0]))   # ni autorizado se toca
+            self.assertEqual(response._execute_tier2(got[1]), "congelado")
+        self.assertEqual(calls, [4300])
+
+    def test_the_writer_is_believed(self):
+        paths = self.files(45, 5, lambda i: os.urandom(4096))
+        self.assertIsNone(ransomware.attribution(self.info(), paths))             # dueño de lo escrito
+        root_session = dict(self.info(), uid=0, uids=[0])
+        self.assertIsNone(ransomware.attribution(root_session, paths))            # root desde una sesión
+        with mock.patch.object(ransomware, "_holds_under", lambda pid, dirs: True):
+            self.assertIsNone(ransomware.attribution(self.daemon(), paths))      # con uno abierto ahora mismo
+        smbd = dict(self.daemon(uid=0), uids=[0, os.getuid()])                    # efectivo: el usuario
+        self.assertIsNone(ransomware.attribution(smbd, paths))
+        self.assertIsNone(ransomware.attribution(self.daemon(), [str(self.data / "gone")]))   # nada que comparar
 
     def test_finding_shape_and_mitre(self):
         paths = self.files(45, 5, lambda i: os.urandom(4096), ext=".lockd")

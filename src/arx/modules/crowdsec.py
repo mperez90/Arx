@@ -81,6 +81,8 @@ def accept(decision: dict, never: set[str]) -> tuple[str, int, float] | None:
         return None
     scope = str(decision.get("scope", "")).lower()
     raw = str(decision.get("value") or "")
+    if not raw or len(raw) > 64 or not all(c in "0123456789abcdefABCDEF.:/" for c in raw):
+        return None   # solo cifras y separadores: una zona IPv6 («%eth0») o cualquier otra cosa rompería la tanda de nft
     try:
         if scope == "ip":
             net = ipaddress.ip_network(ipaddress.ip_address(raw))

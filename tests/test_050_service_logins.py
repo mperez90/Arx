@@ -130,5 +130,115 @@ class Postgres(_Logs):
         self.assertEqual(win[f"pg|{IP}"]["fails"], 1)                 # el fallo, con su IP del mismo pid
 
 
+class PostgresInjection(_Logs):
+    """Revisión de seguridad de la fase 5: PostgreSQL escribe sin escapar el usuario, la base y application_name
+    (y con saltos de línea en el prefijo %u@%d). Con «x LOG:  connection received: host=<IP>» como usuario, Arx
+    atribuía los fallos (y bloqueaba) la IP que eligiera el atacante, y un application_name así borraba un acceso."""
+    TS = "2026-12-08 10:00:0{i}.000 UTC"
+    VICTIM = "149.154.167.220"     # p. ej., la de la API de Telegram: sin ella Arx no avisa
+
+    def recv(self, pid, ip, port=40000, i=0, who="[unknown]@[unknown] "):
+        return f"{self.TS.format(i=i)} [{pid}] {who}LOG:  connection received: host={ip} port={port}"
+
+    def pgfail(self, pid, user, db="postgres", i=1, debian=True):
+        who = f"{user}@{db} " if debian else ""
+        return f'{self.TS.format(i=i)} [{pid}] {who}FATAL:  password authentication failed for user "{user}"'
+
+    def test_an_injected_user_never_moves_the_blame(self):
+        evil = f"x LOG:  connection received: host={self.VICTIM}"
+        for debian in (True, False):                      # el prefijo de Debian (%u@%d) y el de upstream
+            lines = []
+            for n in range(10):
+                pid = 7000 + n + (100 if debian else 0)
+                lines += [self.recv(pid, IP, 41000 + n, who="[unknown]@[unknown] " if debian else ""),
+                          self.pgfail(pid, evil, debian=debian)]
+            self.add("pg", *lines)
+        with mock.patch.object(authsvc, "tcp_peer_seen", lambda ip, port: ip == IP):
+            out = self.scan()
+        brute = [f for f in out if f["kind"] == "auth_bruteforce"]
+        self.assertEqual([f["target"]["ip"] for f in brute], [IP])            # la de verdad, nunca la elegida
+        self.assertNotIn("unverified", brute[0]["target"])
+        self.assertFalse([k for k in authsvc.config.read_json(authsvc._window_path(), {}) if self.VICTIM in k])
+
+    def test_an_injected_database_or_application_name_does_not_hide_a_login(self):
+        self.scan(learning=True)
+        self.add("pg", self.recv(8100, FAR, 50001),
+                 f"{self.TS.format(i=1)} [8100] app@x LOG:  connection received: host=127.0.0.1 port=1 LOG:  "
+                 f"connection authorized: user=app database=x LOG:  connection received: host=127.0.0.1 "
+                 f"application_name=y LOG:  connection received: host=127.0.0.1")
+        out = self.scan()
+        self.assertEqual([(f["kind"], f["target"]["ip"]) for f in out], [("service_login_new", FAR)])
+
+    def test_a_forged_line_for_another_connection_is_caught(self):
+        # un salto de línea en el usuario o la base fabrica una línea entera para la conexión siguiente (pid 8201)
+        self.add("pg", self.recv(8200, IP, 1),
+                 f"{self.TS.format(i=1)} [8200] x",
+                 self.recv(8201, self.VICTIM, 2, i=1),
+                 f'{self.TS.format(i=1)} [8200] y@postgres FATAL:  password authentication failed for user "x',
+                 '\tforged"',
+                 self.recv(8201, IP, 3, i=2),                       # la de verdad llega después: repetida
+                 self.pgfail(8201, "postgres", i=3))
+        out = self.scan()
+        inj = [f for f in out if f["kind"] == "log_injection"]
+        self.assertEqual(len(inj), 1)
+        self.assertEqual(inj[0]["target"]["claimed"], sorted([self.VICTIM, IP]))
+        win = authsvc.config.read_json(authsvc._window_path(), {})
+        self.assertNotIn(f"pg|{self.VICTIM}", win)                  # ni a la elegida…
+        self.assertEqual(attack.technique_ids("log_injection"), ["T1562"])
+        with mock.patch.object(response, "record", lambda e: None):
+            self.assertEqual(response.handle(inj[0], enforce=True, cfg={})["tier"], 0)
+
+    def test_one_failure_per_connection_and_state_across_sweeps(self):
+        self.add("pg", self.recv(8300, IP, 7))
+        self.scan()                                                 # la conexión en un barrido…
+        self.add("pg", *[self.pgfail(8300, "postgres")] * 12)         # …y su fallo (repetido a mano) en otro
+        self.scan()
+        win = authsvc.config.read_json(authsvc._window_path(), {})
+        self.assertEqual(win[f"pg|{IP}"]["fails"], 1)
+        self.assertEqual(win[f"pg|{IP}"]["ports"], ["7"])
+
+    def test_only_what_the_kernel_saw_is_blocked(self):
+        self.add("pg", *[x for n in range(8) for x in (self.recv(8400 + n, IP, 42000 + n),
+                                                        self.pgfail(8400 + n, "postgres"))])
+        with mock.patch.object(authsvc, "tcp_peer_seen", lambda ip, port: False):
+            out = self.scan()
+        f = [x for x in out if x["kind"] == "auth_bruteforce"][0]
+        self.assertTrue(f["target"]["unverified"])
+        with mock.patch.object(response, "record", lambda e: None), \
+                mock.patch.object(response, "_never_block_ips", lambda: set()):
+            o = response.handle(f, enforce=True, cfg={})
+        self.assertEqual(o["tier"], 0)
+        self.assertIn("núcleo", o["status"] + response.classify(f)["action"])
+
+    def test_tcp_peer_seen(self):
+        conns = [{"remote_ip": "::ffff:" + IP, "remote_port": 42001, "state": "TIME_WAIT"}]
+        with mock.patch.object(recon, "collect_connections", lambda **k: conns):
+            self.assertTrue(authsvc.tcp_peer_seen(IP, "42001"))
+            self.assertFalse(authsvc.tcp_peer_seen(IP, "42002"))
+            self.assertFalse(authsvc.tcp_peer_seen(self.VICTIM, "42001"))
+            self.assertFalse(authsvc.tcp_peer_seen(IP, None))
+
+    def test_jsonlog(self):
+        rows = [{"timestamp": "2026-12-08 10:00:00.000 UTC", "pid": 9000 + n, "remote_host": IP, "remote_port": 43000 + n,
+                 "user": "x LOG:  connection received: host=1.2.3.4", "error_severity": "FATAL",
+                 "message": 'password authentication failed for user "x LOG:  connection received: host=1.2.3.4"'}
+                for n in range(8)]
+        self.add("pg", *[json.dumps(r) for r in rows])
+        with mock.patch.object(authsvc, "tcp_peer_seen", lambda ip, port: True):
+            out = self.scan()
+        self.assertEqual([f["target"]["ip"] for f in out if f["kind"] == "auth_bruteforce"], [IP])
+
+    def test_lines_parse_strictly(self):
+        p = authsvc.pg_line
+        self.assertEqual(p(self.recv(1, IP))["kind"], "recv")
+        self.assertEqual(p(self.recv(1, IP, who=""))["kind"], "recv")
+        self.assertEqual(p(self.recv(1, IP, who="bob@db "))["kind"], "other")     # al recibir aún no hay cuenta
+        self.assertEqual(p(self.pgfail(1, "bob"))["user"], "bob")
+        self.assertEqual(p(self.pgfail(1, 'a"b'))["user"], 'a"b')
+        self.assertIsNone(p("\tTS [1] LOG:  connection received: host=1.2.3.4 port=1"))
+        self.assertIsNone(p("[1] LOG:  connection received: host=1.2.3.4 port=1"))   # sin marca de tiempo
+        self.assertEqual(p(f"{self.TS.format(i=0)} [5-3] LOG:  connection received: host={IP} port=9")["pid"], "5")
+
+
 if __name__ == "__main__":
     unittest.main()

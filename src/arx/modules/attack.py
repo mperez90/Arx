@@ -45,6 +45,7 @@ NAMES = {
     "T1552": "Unsecured Credentials",
     "T1556": "Modify Authentication Process",
     "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
+    "T1562": "Impair Defenses",
     "T1562.001": "Impair Defenses: Disable or Modify Tools",
     "T1562.004": "Impair Defenses: Disable or Modify System Firewall",
     "T1562.012": "Impair Defenses: Disable or Modify Linux Audit System",
@@ -60,6 +61,7 @@ NAMES = {
 BY_KIND: dict[str, tuple[str, ...]] = {
     "auth_bruteforce": ("T1110",),
     "credential_guessed": ("T1110", "T1078"),
+    "log_injection": ("T1562",),
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),
     "login_known": ("T1078",),

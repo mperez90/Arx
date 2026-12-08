@@ -11,7 +11,20 @@ fichero, que solo se reescribe si algo cambió):
 
 Una ráfaga desde una IP es `auth_bruteforce` (como SSH): Tier 1 bloquea esa IP, de forma temporal. Nunca una IP propia
 ni interna: detrás de un proxy inverso todas las peticiones llegan desde él, y bloquearlo tiraría la web entera.
-Límite: PostgreSQL y MySQL no escriben la IP en la línea del fallo con su configuración por defecto: fuera.
+
+PostgreSQL es el caso difícil: su log de texto escribe TAL CUAL el usuario, la base y application_name, que elige quien
+se conecta, también con saltos de línea en el prefijo `%u@%d` (revisión de seguridad de la fase 5: con un usuario
+«x LOG:  connection received: host=<IP>» Arx bloqueaba la IP que el atacante quisiera). Por eso:
+  · cada línea se parte por su estructura (marca de tiempo, [pid], quién, gravedad) y el mensaje entero tiene que ser
+    el esperado y cuadrar con el prefijo; lo que aparezca dentro de un campo del cliente no cuenta;
+  · la IP de un pid sale solo de su «connection received» (antes de que el cliente mande nada), una vez: uno repetido
+    en la misma autenticación es una línea fabricada, se anula esa IP y se avisa (`log_injection`);
+  · como mucho un fallo y un éxito por conexión (un backend que falla, termina);
+  · antes de BLOQUEAR, el núcleo tiene que confirmar que esa IP y su puerto hablaron de verdad con este servidor
+    (/proc/net/tcp, TIME_WAIT incluido); si no, se avisa sin actuar;
+  · con `jsonlog` (PostgreSQL 15+) no hace falta nada de esto: cada línea trae su `remote_host` y los campos van
+    escapados.
+MySQL no escribe la IP en la línea del fallo con su configuración por defecto: fuera.
 
 Y los accesos con ÉXITO (W7, segunda parte): quién entra en cada servicio y desde dónde. El origen (la red /24 en IPv4,
 /48 en IPv6) de cada cuenta y servicio se aprende mientras la base madura; después, uno nuevo es un aviso medio
@@ -39,7 +52,11 @@ SOURCES = {
     "http": ("/var/log/nginx/*access*.log", "/var/log/apache2/*access*.log", "/var/log/httpd/*access_log"),
     "ftp": ("/var/log/vsftpd.log",),
     "smb": ("/var/log/samba/log.smbd", "/var/log/samba/log.samba"),
-    "pg": ("/var/log/postgresql/postgresql-*.log",),
+    # Debian/Ubuntu (pg_ctlcluster); RHEL y derivados (logging_collector en el directorio de datos); jsonlog
+    "pg": ("/var/log/postgresql/postgresql-*.log", "/var/log/postgresql/*.json",
+           "/var/lib/pgsql/data/log/postgresql-*.log", "/var/lib/pgsql/*/data/log/postgresql-*.log",
+           "/var/lib/pgsql/data/log/*.json", "/var/lib/pgsql/*/data/log/*.json",
+           "/var/lib/postgresql/*/main/log/*.json"),
 }
 GUESSED_AFTER = 5          # fallos de esa IP en la ventana antes del éxito: credencial adivinada…
 GUESSED_USERS = 3          # …o menos fallos pero probando varias cuentas (nadie legítimo se equivoca de cuenta tanto)
@@ -47,9 +64,15 @@ ORIGINS_MAX = 64           # orígenes recordados por cuenta y servicio
 ACCOUNTS_MAX = 2000
 _HTTP_OK_RE = re.compile(r"^([0-9a-fA-F.:]+) \S+ (\S{1,64}) \[[^\]]{1,64}\] \"[^\"]{0,8192}\" [23]\d\d ")
 _FTP_OK_RE = re.compile(r"\[pid \d+\] \[(.{0,64})\] OK LOGIN: Client \"(?:::ffff:)?([0-9a-fA-F.:]+)\"\s*$")
-_PG_RECV_RE = re.compile(r"\[(\d+)\][^\n]*LOG:\s+connection received: host=([0-9a-fA-F.:]+)")
-_PG_AUTH_RE = re.compile(r"\[(\d+)\][^\n]*LOG:\s+connection authorized: user=(\S{1,64})")
-_PG_FAIL_RE = re.compile(r"\[(\d+)\][^\n]*FATAL:\s+password authentication failed for user \"(.{1,64})\"")
+# PostgreSQL (texto): «<%m o %t> [<%p>(-<%l>)] <lo demás del prefijo> <GRAVEDAD>:  <mensaje>»
+_PG_HEAD_RE = re.compile(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d{1,6})?(?: [A-Za-z0-9+:_/-]{1,32})? "
+                         r"\[(\d{1,10})(?:-\d{1,12})?\] ")
+_PG_SEV_RE = re.compile(r"(?:^| )(LOG|FATAL):  ")
+_PG_RECV_MSG = re.compile(r"connection received: host=([0-9a-fA-F.:]{2,45})(?: port=(\d{1,5}))?")
+_PG_FAIL_MSG = re.compile(r'password authentication failed for user "(.{1,64})"')
+_PG_AUTH_MSG = re.compile(r"connection authorized: user=(.{1,64}?) database=.*")
+PG_BIND_TTL_S = 90         # authentication_timeout (60 s por defecto) y margen: lo que tarda una autenticación
+PG_STATE_MAX = 4096
 _HTTP_RE = re.compile(r"^([0-9a-fA-F.:]+) \S+ (\S{1,64}) \[[^\]]{1,64}\] \"[^\"]{0,8192}\" 401 ")
 _FTP_RE = re.compile(r"\[pid \d+\] \[(.{0,64})\] FAIL LOGIN: Client \"(?:::ffff:)?([0-9a-fA-F.:]+)\"\s*$")
 _SMB_FAIL = {"NT_STATUS_WRONG_PASSWORD", "NT_STATUS_NO_SUCH_USER", "NT_STATUS_LOGON_FAILURE",
@@ -93,12 +116,105 @@ def _new_lines(paths: list[str], cursors: dict) -> tuple[list[tuple[str, str]], 
     return out, changed
 
 
-def _parse(service: str, line: str, pg_hosts: dict | None = None) -> tuple[str, str] | None:
-    """(ip, usuario) de un fallo de autenticación, o None."""
+def pg_line(line: str) -> dict | None:
+    """Una línea del log de PostgreSQL: {"kind": recv|fail|auth|other, "pid", …} o None (continuación, otra cosa).
+
+    Texto: se prueban los cortes posibles entre el prefijo y la gravedad, en orden, y vale el primero cuyo mensaje es
+    ENTERO el esperado y cuadra con el prefijo (en un fallo y en un acceso, el prefijo `%u@…` empieza por la cuenta del
+    mensaje; al recibir la conexión aún no hay cuenta). Lo que el cliente escribe en su usuario, su base o su
+    application_name no puede pasar por otra línea: el mensaje de verdad va detrás y rompe el encaje, y la cuenta del
+    prefijo no la elige quien se conecta con otra.
+    jsonlog: los campos van aparte y escapados."""
+    if line.startswith("{"):
+        try:
+            j = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(j, dict) or not isinstance(j.get("pid"), int):
+            return None
+        msg, sev, host = str(j.get("message") or ""), j.get("error_severity"), str(j.get("remote_host") or "")
+        port = j.get("remote_port")
+        base = {"pid": str(j["pid"]), "ip": host or None, "port": str(port) if isinstance(port, int) else None,
+                "json": True}
+        if sev == "FATAL" and (m := _PG_FAIL_MSG.fullmatch(msg)):
+            return {**base, "kind": "fail", "user": str(j.get("user") or m.group(1))[:64]}
+        if sev == "LOG" and msg.startswith("connection authorized: ") and j.get("user"):
+            return {**base, "kind": "auth", "user": str(j["user"])[:64]}
+        return {**base, "kind": "other"}
+    m = _PG_HEAD_RE.match(line)
+    if not m:
+        return None
+    pid, rest = m.group(1), line[m.end():]
+    for sm in _PG_SEV_RE.finditer(rest):
+        who, sev, msg = rest[:sm.start()].strip(" "), sm.group(1), rest[sm.end():]
+        if sev == "LOG":
+            if (r := _PG_RECV_MSG.fullmatch(msg)) and who in ("", "[unknown]@[unknown]", "@"):
+                return {"pid": pid, "kind": "recv", "ip": r.group(1), "port": r.group(2)}
+            if (a := _PG_AUTH_MSG.fullmatch(msg)) and (who == "" or who.startswith(a.group(1) + "@")):
+                return {"pid": pid, "kind": "auth", "user": a.group(1)}
+        elif (f := _PG_FAIL_MSG.fullmatch(msg)) and (who == "" or who.startswith(f.group(1) + "@")):
+            return {"pid": pid, "kind": "fail", "user": f.group(1)}
+    return {"pid": pid, "kind": "other"}
+
+
+def _pg_state_path():
+    return config.state_dir() / "authsvc-pg.json"
+
+
+def _pg_event(pg: dict, line: str, now: float, injected: list) -> tuple[str, str, str, str | None] | None:
+    """("fail"|"ok", ip, usuario, puerto) de una línea de PostgreSQL, uniendo cada pid con su «connection received».
+    `pg` es el estado (persistente: la conexión y su fallo pueden caer en barridos distintos). Una conexión recibida
+    dos veces en la misma autenticación es una línea fabricada: esa IP se anula y se anota en `injected`."""
+    e = pg_line(line)
+    if not e or e["kind"] == "other":
+        return None
+    binds = pg.setdefault("pids", {})
+    for k in [k for k, v in binds.items() if now - v.get("t", 0) > PG_BIND_TTL_S]:
+        binds.pop(k, None)
+    pid = e["pid"]
+    if e.get("json"):
+        if e["kind"] in ("fail", "auth") and e.get("ip"):
+            return ("fail" if e["kind"] == "fail" else "ok"), e["ip"], e["user"], e.get("port")
+        return None
+    b = binds.get(pid)
+    if e["kind"] == "recv":
+        if b is not None:   # el de verdad sale una vez, antes de que el cliente mande nada
+            if not b.get("void"):
+                injected.append({"pid": pid, "ips": sorted({str(b.get("ip")), e["ip"]})})
+            binds[pid] = {"t": b.get("t", now), "void": True}
+            return None
+        if len(binds) >= PG_STATE_MAX:
+            binds.pop(next(iter(binds)))
+        binds[pid] = {"ip": e["ip"], "port": e.get("port"), "t": now}
+        return None
+    if b is None or b.get("void") or b.get("used"):
+        return None          # sin su conexión, anulada, o ya tuvo su fallo o su acceso: un backend termina
+    b["used"] = True
+    return ("fail" if e["kind"] == "fail" else "ok"), b["ip"], e["user"], b.get("port")
+
+
+def tcp_peer_seen(ip: str, port: str | None) -> bool:
+    """¿Ve el núcleo (ahora, o en TIME_WAIT: ~60 s tras cerrar) una conexión con esa IP y ese puerto remoto?"""
+    from arx.modules import recon
+    if not port:
+        return False
+    try:
+        rport = int(port)
+    except ValueError:
+        return False
+    want = ip.removeprefix("::ffff:")
+    try:
+        conns = recon.collect_connections()
+    except Exception:  # noqa: BLE001
+        return False
+    return any(c.get("remote_port") == rport and str(c.get("remote_ip") or "").removeprefix("::ffff:") == want
+               for c in conns)
+
+
+def _parse(service: str, line: str) -> tuple[str, str] | None:
+    """(ip, usuario) de un fallo de autenticación, o None. PostgreSQL va por `_pg_event`."""
     if service == "pg":
-        m = _PG_FAIL_RE.search(line)
-        ip = (pg_hosts or {}).get(m.group(1)) if m else None
-        return (ip, m.group(2)) if ip else None
+        return None
     if service == "http":
         m = _HTTP_RE.match(line)
         # sin credenciales («-») es el reto de siempre (Basic, Digest, un cliente WebDAV antes de cada petición):
@@ -120,9 +236,9 @@ def _parse(service: str, line: str, pg_hosts: dict | None = None) -> tuple[str, 
     return m.group(1).strip("[]"), str(a.get("clientAccount") or "?")[:64]
 
 
-def _parse_ok(service: str, line: str, pg_hosts: dict) -> tuple[str, str] | None:
-    """(ip, usuario) de un acceso con éxito, o None. PostgreSQL: la IP llega en «connection received» y la cuenta en
-    «connection authorized» del mismo pid; `pg_hosts` las une."""
+def _parse_ok(service: str, line: str) -> tuple[str, str] | None:
+    """(ip, usuario) de un acceso con éxito, o None. PostgreSQL va por `_pg_event` (la IP llega en «connection
+    received» y la cuenta en «connection authorized» del mismo pid)."""
     if service == "http":
         m = _HTTP_OK_RE.match(line)
         return (m.group(1), m.group(2)) if m and m.group(2) != "-" else None
@@ -130,15 +246,7 @@ def _parse_ok(service: str, line: str, pg_hosts: dict) -> tuple[str, str] | None
         m = _FTP_OK_RE.search(line)
         return (m.group(2), m.group(1)) if m else None
     if service == "pg":
-        m = _PG_RECV_RE.search(line)
-        if m:
-            pg_hosts[m.group(1)] = m.group(2)
-            if len(pg_hosts) > 4096:
-                pg_hosts.pop(next(iter(pg_hosts)))
-            return None
-        m = _PG_AUTH_RE.search(line)
-        ip = pg_hosts.get(m.group(1)) if m else None
-        return (ip, m.group(2)) if ip else None
+        return None          # va por `_pg_event`
     brace = line.find("{")
     if brace < 0 or '"Authentication"' not in line:
         return None
@@ -191,7 +299,8 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
     cursors = config.read_json(_cursor_path(), {}) or {}
     origins = config.read_json(_origins_path(), {}) or {}
     origins_changed = False
-    pg_hosts: dict = {}
+    pg = config.read_json(_pg_state_path(), {}) or {}
+    pg_changed, injected = False, []
     # ventana de inicio fijo: renovarla con cada fallo la hacía eterna (20 fallos en horas acababan bloqueando)
     win = {k: v for k, v in (config.read_json(_window_path(), {}) or {}).items()
            if now - v.get("start", v.get("t", 0)) <= WINDOW_S}
@@ -202,7 +311,18 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
         lines, changed = _new_lines(paths, cursors)
         touched = touched or changed
         for _path, line in lines:
-            ok = _parse_ok(service, line, pg_hosts)
+            port = None
+            if service == "pg":
+                ev = _pg_event(pg, line, now, injected)
+                pg_changed = True
+                if ev is None:
+                    continue
+                what, ip, user, port = ev
+                ok = (ip, user) if what == "ok" else None
+                got = (ip, user) if what == "fail" else None
+            else:
+                ok = _parse_ok(service, line)
+                got = None if ok else _parse(service, line)
             if ok:
                 ip, user = ok
                 if own is None:
@@ -212,10 +332,11 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 f, origins_changed = _success(service, ip, user, origins, win, now, learning, known,
                                               origins_changed)
                 if f:
+                    if service == "pg" and not tcp_peer_seen(ip, port):
+                        f["target"]["unverified"] = True
                     fired.append(f)
                     touched = True
                 continue
-            got = _parse(service, line, pg_hosts)
             if not got:
                 continue
             ip, user = got
@@ -228,18 +349,34 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
             e["t"], e["fails"] = now, e["fails"] + 1
             if len(e["users"]) < 50 or user in e["users"]:
                 e["users"][user] = e["users"].get(user, 0) + 1
+            if port:
+                e["ports"] = (e.get("ports") or [])[-15:] + [port]
             touched = True
             if e["fails"] >= THRESHOLD[service] and not e.get("fired"):
                 e["fired"] = True
                 top = max(e["users"], key=e["users"].get)
+                # PostgreSQL: lo que se bloquea lo confirma el núcleo (una conexión de esa IP y ese puerto), no el log
+                unverified = service == "pg" and not any(tcp_peer_seen(ip, p) for p in reversed(e.get("ports") or []))
                 fired.append({
                     "sev": "high", "kind": "auth_bruteforce",
                     "detail": tr("{fails} failed logins to {service} from {ip} (most tried user: {user})",
                                  fails=e["fails"], service=service.upper(), ip=ip, user=top),
                     "why": tr("brute force against {service}: nobody legitimate fails this often from one place",
                               service=service.upper()),
-                    "target": {"ip": ip, "user": top, "service": service},
+                    "target": {"ip": ip, "user": top, "service": service,
+                               **({"unverified": True} if unverified else {})},
                     "fp_key": f"auth_bruteforce|{service}|{ip}"})
+    for inj in injected:
+        fired.append({
+            "sev": "high", "kind": "log_injection",
+            "detail": tr("fake line in the PostgreSQL log: connection {pid} appeared twice, from {ips}; that address "
+                         "is ignored", pid=inj["pid"], ips=" and ".join(inj["ips"])),
+            "why": tr("someone wrote lines into the log (a user, database or application name with line breaks) to "
+                      "make Arx blame or block an address of their choice: nothing from them is acted upon"),
+            "target": {"service": "pg", "pid": inj["pid"], "claimed": inj["ips"]},
+            "fp_key": f"log_injection|pg|{inj['pid']}|{'|'.join(inj['ips'])}"})
+    if pg_changed:
+        config.write_json(_pg_state_path(), pg)
     if touched:
         config.write_json(_cursor_path(), cursors)
         config.write_json(_window_path(), win)

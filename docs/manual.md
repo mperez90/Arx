@@ -887,7 +887,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | A service "started …, which it never ran" | Isolated that process without network | Expected: `sudo arx accept <id>` |
 | sshd "before authenticating anyone, ran …" | Froze and isolated that process | Treat it as a compromise. Only if you configured that command: `sudo arx accept <id>` |
 | A web server or database "started a shell" | Froze that process | Look for a webshell, then `sudo arx accept <id>` |
-| "Mass encryption of data" (critical): one process rewrote dozens of files in several data folders and what it wrote looks encrypted (data folders: /home, /srv, /var/www, /data, /mnt, /media, Samba shares, NFS exports and web roots; add yours in `ransomware.roots`) | With `--enforce`, froze it at once (and what it launched, its scope frozen and without network): the files it had not reached are intact | Not yours: treat the server as compromised and restore what it encrypted from your backup. Your backup tool encrypting its repository (restic, borg): `sudo arx undo <id>` lets it continue, and the «It is normal» button (or `arx accept <id>`) teaches Arx that tool |
+| "Mass encryption of data" (critical): one process rewrote dozens of files in several data folders and what it wrote looks encrypted (data folders: /home, /srv, /var/www, /data, /mnt, /media, Samba shares, NFS exports and web roots; add yours in `ransomware.roots`) | With `--enforce`, froze it at once (and what it launched, its scope frozen and without network): the files it had not reached are intact. Exception: if the process that closed the files does not own them and has none open (a daemon that received descriptors another process passed to it, so the kernel reports it as the writer), Arx does not freeze it on its own and asks for your authorization; journald, D-Bus, sshd and the other critical daemons are never frozen | Not yours: treat the server as compromised and restore what it encrypted from your backup. Your backup tool encrypting its repository (restic, borg): `sudo arx undo <id>` lets it continue, and the «It is normal» button (or `arx accept <id>`) teaches Arx that tool |
 | "… sent N MB in the last 10 min; at this hour it never sent more than …" (high) | A network-facing service: limited its outbound traffic to 1 MB/s for an hour (it keeps working, slowly). Others (a backup, a timer): alert only | A dump of your database or files leaving: find what it sent and where. A legitimate big transfer: `sudo arx undo <id>` and «It is normal» |
 | "… logged into HTTP/FTP/SMB/PG from a new place" (medium): a known account, from a network it never used for that service | Logged and alerted (the networks are learned while the baseline matures) | Travel or a new office: «It is normal» or `arx accept <id>`. Otherwise change that password |
 | "… logged in right after N failed attempts from there" (critical): a guessed password | Blocked that IP (temporary) and alerted | Change that password now and check what the account did; PostgreSQL needs `log_connections = on` to be watched |
@@ -1086,9 +1086,12 @@ Secrets (tokens, keys, passwords) are redacted from every message.
 - **↩ Undo** what Arx did on its own (block, confinement, account, quarantine) · **✓ It is normal**: into the
   baseline, or a narrow exception for 90 days (section 7.9). Both **loosen**, so Arx asks for your 6-digit code
   (you have 2 minutes to send it).
-- **▶ Authorize** the pending Tier 2 action (with your code only if it cannot be undone) · **⛔ Block the source**
-  IP (with expiry, never your management IP) · **👍 Well done** (it was right to act: it counts for the precision of
-  the AI operator). These **harden**: they run at once.
+- **▶ Authorize** the pending Tier 2 action. It asks for your code too, except when all it does is block an IP or a
+  new port, or remove SUID/SGID/capabilities from a new file: restoring a file from the vault, locking an account,
+  killing or freezing a process can undo a change you just made (a key you removed, a sudo rule you tightened) or
+  lock you out, so whoever steals your chat cannot do it with one tap.
+- **⛔ Block the source** IP (with expiry, never your management IP) · **👍 Well done** (it was right to act: it
+  counts for the precision of the AI operator). These **harden**: they run at once.
 
 Each button works once, only from your chat, and expires after 15 minutes; once used, the alert's buttons are
 removed. Everything a button does is recorded with who decided it, and is the same as its terminal command
@@ -1670,8 +1673,11 @@ As a **bouncer**, Arx applies CrowdSec's `ban` decisions in its own nftables set
 ranges and expiry), apart from what Arx blocks itself. They are outside data: never a range wider than /16 (IPv4) or
 /32 (IPv6), never an IP Arx never blocks (the host's own, your management SSH session, the out-of-bounds list), at
 most 7 days. As a **watcher** (export destination `crowdsec`, with a machine from `cscli machines add`), brute force,
-port scans, guessed passwords and reverse shells detected by Arx reach CrowdSec as alerts, and its profiles decide
-for the rest of your bouncers.
+port scans, guessed passwords and reverse shells detected by Arx reach CrowdSec as alerts. The LAPI stores alerts
+as they come (CrowdSec's profiles run in its agent, before sending), so when Arx **blocked** a public IP here, the
+alert carries a `ban` decision for your other bouncers (4 h, `--ban-duration 12h` to change it); what Arx only
+reported, and any address of your local network, goes as a signal without a decision. `--signals-only`: never a
+decision.
 
 ### 11.14 `arx sigma`: your Sigma rules
 

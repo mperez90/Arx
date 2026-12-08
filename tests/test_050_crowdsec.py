@@ -56,6 +56,8 @@ class Decisions(unittest.TestCase):
                   ban("185.220.101.5", type_="captcha"),         # solo «ban»
                   ban("FR", scope="Country"), ban("AS1234", scope="AS"),
                   ban("not-an-ip"), ban("185.220.101.5", duration="-5s"), ban("185.220.101.5", duration="x"),
+                  ban("2a01:4f8::1%eth0"), ban("2a01:4f8::/48%x", "Range"),   # zona IPv6: rompía la tanda de nft
+                  ban(" 185.220.101.5"), ban("185.220.101.5 }"),
                   "garbage", {}):
             self.assertIsNone(crowdsec.accept(d, never), d)
 
@@ -175,6 +177,26 @@ class Watcher(unittest.TestCase):
         self.assertEqual(a[0]["scenario"], "arx/auth_bruteforce")
         self.assertEqual(a[0]["source"], {"scope": "Ip", "value": "185.220.101.5"})
         self.assertEqual(alerts[0][2], {"Authorization": "Bearer tok"})
+
+    def test_a_ban_goes_only_with_what_arx_blocked_here(self):
+        """CI, 2026-12-08: la LAPI guarda las alertas tal cual (los perfiles los aplica el agente antes de enviar):
+        sin decisión, ningún otro bouncer bloqueaba nada. Con decisión solo si Arx bloqueó la IP y es pública."""
+        def ev(ip, applied):
+            return {"kind": "auth_bruteforce", "sev": "high", "at": "2026-12-08T10:00:00+00:00", "target": {"ip": ip},
+                    "action": {"tier": 1, **({"applied": True} if applied else {})}}
+        s = sinks.build(self.spec)
+        d = s.alert(ev("185.220.101.5", True))["decisions"]
+        self.assertEqual(d, [{"duration": "4h", "origin": "crowdsec", "scenario": "arx/auth_bruteforce",
+                              "scope": "Ip", "value": "185.220.101.5", "type": "ban", "simulated": False}])
+        self.assertEqual(s.alert(ev("185.220.101.5", False))["decisions"], [])    # solo avisó: señal, sin bloqueo
+        self.assertEqual(s.alert(ev("192.168.1.20", True))["decisions"], [])      # la red local nunca va a la flota
+        s2 = sinks.build({**self.spec, "ban_duration": "90m"})
+        self.assertEqual(s2.alert(ev("185.220.101.5", True))["decisions"][0]["duration"], "90m")
+        s3 = sinks.build({**self.spec, "decisions": False})
+        self.assertEqual(s3.alert(ev("185.220.101.5", True))["decisions"], [])
+        self.assertTrue(sinks.validate({**self.spec, "ban_duration": "forever"}))
+        self.assertTrue(sinks.validate({**self.spec, "ban_duration": "4h; drop"}))
+        self.assertEqual(sinks.validate({**self.spec, "ban_duration": "12h"}), [])
 
     def test_the_test_event_checks_the_login(self):
         with mock.patch.object(sinks, "post", self.post):

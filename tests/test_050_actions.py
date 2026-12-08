@@ -137,8 +137,13 @@ class Offers(_State):
     def test_code_rules(self):
         self.assertTrue(actions.needs_code({"action": "undo"}))
         self.assertTrue(actions.needs_code({"action": "normal"}))
-        self.assertTrue(actions.needs_code({"action": "authorize", "reversible": False}))
-        self.assertFalse(actions.needs_code({"action": "authorize", "reversible": True}))
+        self.assertTrue(actions.needs_code({"action": "authorize", "reversible": False, "kind": "listen_ports"}))
+        self.assertFalse(actions.needs_code({"action": "authorize", "reversible": True, "kind": "listen_ports"}))
+        self.assertFalse(actions.needs_code({"action": "authorize", "reversible": True, "kind": "suid_new"}))
+        # revisión de seguridad de la fase 5: restaurar desde el vault devolvía a authorized_keys la llave retirada
+        # con un toque; bloquear una cuenta o congelar también pueden dejarte fuera. Con código.
+        for kind in ("integrity", "login_users", "uid0_account", "executables", "ransomware", None):
+            self.assertTrue(actions.needs_code({"action": "authorize", "reversible": True, "kind": kind}), kind)
         self.assertFalse(actions.needs_code({"action": "block"}))
         self.assertFalse(actions.needs_code({"action": "keep"}))
 
@@ -172,8 +177,9 @@ class Offers(_State):
                                   lambda pid: {"detail": "cron", "executed": "restaurado"}):
             t = actions.issue({"action": "block", "ref": "203.0.113.9"})
             self.assertEqual(actions.execute(t, "telegram"), (True, "bloqueada 203.0.113.9 por telegram"))
-            t = actions.issue({"action": "authorize", "ref": "abc", "reversible": True})
-            ok, msg = actions.execute(t, "telegram")
+            t = actions.issue({"action": "authorize", "ref": "abc", "reversible": True, "kind": "integrity"})
+            self.assertEqual(actions.execute(t, "telegram")[0], False)             # sin código, nada
+            ok, msg = actions.execute(t, "telegram", code_ok=True)
             self.assertTrue(ok)
             self.assertIn("restaurado", msg)
             f = exec_finding()

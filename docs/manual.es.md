@@ -888,7 +888,7 @@ resumen:
 | Un servicio «lanzó …, que nunca lanzó mientras Arx lo observaba» | Aisló ese proceso sin red | Esperado: `sudo arx accept <id>` |
 | sshd «antes de autenticar a nadie, ejecutó …» | Congeló y aisló ese proceso | Trátalo como un compromiso. Solo si configuraste ese comando: `sudo arx accept <id>` |
 | Un servidor web o una base de datos «lanzó una shell» | Congeló ese proceso | Busca una webshell, y después `sudo arx accept <id>` |
-| «Cifrado masivo de datos» (crítico): un proceso reescribió decenas de ficheros en varias carpetas de datos y lo que escribió parece cifrado (carpetas de datos: /home, /srv, /var/www, /data, /mnt, /media, las compartidas de Samba, las exportaciones NFS y las raíces web; añade las tuyas en `ransomware.roots`) | Con `--enforce`, lo congeló al momento (y lo que lanzó; su scope, congelado y sin red): lo que no alcanzó sigue intacto | No es tuyo: trata el servidor como comprometido y recupera de tu copia lo cifrado. Tu copia de seguridad cifrando su repositorio (restic, borg): `sudo arx undo <id>` la deja seguir, y el botón «Es normal» (o `arx accept <id>`) le enseña a Arx esa herramienta |
+| «Cifrado masivo de datos» (crítico): un proceso reescribió decenas de ficheros en varias carpetas de datos y lo que escribió parece cifrado (carpetas de datos: /home, /srv, /var/www, /data, /mnt, /media, las compartidas de Samba, las exportaciones NFS y las raíces web; añade las tuyas en `ransomware.roots`) | Con `--enforce`, lo congeló al momento (y lo que lanzó; su scope, congelado y sin red): lo que no alcanzó sigue intacto. Excepción: si el proceso que cerró los ficheros no es su dueño ni tiene ninguno abierto (un demonio que recibió descriptores que le pasó otro proceso, y el núcleo lo da por quien escribió), Arx no lo congela solo y pide tu autorización; journald, D-Bus, sshd y los demás demonios críticos nunca se congelan | No es tuyo: trata el servidor como comprometido y recupera de tu copia lo cifrado. Tu copia de seguridad cifrando su repositorio (restic, borg): `sudo arx undo <id>` la deja seguir, y el botón «Es normal» (o `arx accept <id>`) le enseña a Arx esa herramienta |
 | «… envió N MB en los últimos 10 min; a esta hora nunca envió más de …» (alto) | Un servicio que atiende la red: limitó su salida a 1 MB/s durante una hora (sigue funcionando, despacio). Los demás (una copia, un temporizador): solo el aviso | Un volcado de tu base de datos o de ficheros saliendo: averigua qué envió y adónde. Una transferencia grande legítima: `sudo arx undo <id>` y «Es normal» |
 | «… entró en HTTP/FTP/SMB/PG desde un sitio nuevo» (medio): una cuenta conocida, desde una red que nunca usó para ese servicio | Lo registró y avisó (las redes se aprenden mientras madura la base) | Un viaje o una oficina nueva: «Es normal» o `arx accept <id>`. Si no, cambia esa contraseña |
 | «… entró justo después de N intentos fallidos desde allí» (crítico): una contraseña adivinada | Bloqueó esa IP (temporal) y avisó | Cambia esa contraseña ya y revisa qué hizo la cuenta; PostgreSQL necesita `log_connections = on` para vigilarse |
@@ -1090,9 +1090,12 @@ Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes.
 - **↩ Deshacer** lo que Arx hizo solo (bloqueo, confinamiento, cuenta, cuarentena) · **✓ Es normal**: a la base, o
   una excepción estrecha durante 90 días (sección 7.9). Los dos **aflojan**, así que Arx pide tu código de 6
   dígitos (tienes 2 minutos para mandarlo).
-- **▶ Autorizar** la acción pendiente de nivel 2 (con código solo si no se puede deshacer) · **⛔ Bloquear el origen**
-  (con caducidad, nunca tu IP de gestión) · **👍 Bien hecho** (actuar fue lo correcto: cuenta para la precisión del
-  operador IA). Estos **endurecen**: se ejecutan al momento.
+- **▶ Autorizar** la acción pendiente de nivel 2. También pide tu código, salvo cuando solo bloquea una IP o un
+  puerto nuevo, o quita SUID/SGID/capacidades a un fichero nuevo: restaurar un fichero desde el vault, bloquear una
+  cuenta, matar o congelar un proceso pueden deshacer un cambio tuyo (una llave que retiraste, una regla de sudo que
+  endureciste) o dejarte fuera, así que quien te robe el chat no lo hace de un toque.
+- **⛔ Bloquear el origen** (con caducidad, nunca tu IP de gestión) · **👍 Bien hecho** (actuar fue lo correcto: cuenta
+  para la precisión del operador IA). Estos **endurecen**: se ejecutan al momento.
 
 Cada botón vale una vez, solo desde tu chat, y caduca a los 15 minutos; usado uno, los botones de esa alerta
 desaparecen. Todo lo que hace un botón queda registrado con quién lo decidió, y es lo mismo que su comando en la
@@ -1688,7 +1691,10 @@ Como **bouncer**, Arx aplica las decisiones `ban` de CrowdSec en conjuntos propi
 más ancho que /16 (IPv4) o /32 (IPv6), nunca una IP que Arx no bloquea nunca (las del host, tu sesión SSH de gestión,
 la lista fuera de límites), como mucho 7 días. Como **watcher** (destino de exportación `crowdsec`, con una máquina de
 `cscli machines add`), la fuerza bruta, los escaneos, las contraseñas adivinadas y las reverse shells que detecta Arx
-llegan a CrowdSec como alertas, y sus perfiles deciden para el resto de tus bouncers.
+llegan a CrowdSec como alertas. La LAPI guarda las alertas tal cual llegan (los perfiles de CrowdSec se aplican en su
+agente, antes de enviar), así que cuando Arx **bloqueó** aquí una IP pública, la alerta lleva una decisión `ban` para
+el resto de tus bouncers (4 h; `--ban-duration 12h` para cambiarlo); lo que Arx solo avisó, y cualquier dirección de
+tu red local, va como señal sin decisión. `--signals-only`: nunca una decisión.
 
 ### 11.14 `arx sigma`: tus reglas Sigma
 

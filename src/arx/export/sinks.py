@@ -77,6 +77,11 @@ def validate(spec: dict) -> list[str]:
             errs.append("security: starttls, tls or none")
     if typ == "crowdsec" and not spec.get("machine_id"):
         errs.append("machine_id: required (cscli machines add <id> --password …)")
+    if typ == "crowdsec" and spec.get("ban_duration") is not None and \
+            not re.fullmatch(r"[1-9]\d{0,3}[hm]", str(spec["ban_duration"])):
+        errs.append("ban_duration: like 4h or 90m")
+    if typ == "crowdsec" and spec.get("decisions") not in (None, True, False):
+        errs.append("decisions: true or false")
     for k in ("kinds", "exclude_kinds"):
         if spec.get(k) is not None and not (isinstance(spec[k], list) and all(isinstance(x, str) for x in spec[k])):
             errs.append(f"{k}: a list of kinds")
@@ -276,16 +281,28 @@ class CrowdsecSink(Sink):
         self.token_until = _t.time() + 30 * 60
         return self.token
 
-    @staticmethod
-    def alert(e: dict) -> dict | None:
+    def alert(self, e: dict) -> dict | None:
+        """La alerta para la LAPI. Con decisión de bloqueo solo si Arx bloqueó esa IP aquí (action.applied) y es
+        pública: la LAPI guarda lo que recibe tal cual (los perfiles los aplica el agente de CrowdSec antes de
+        enviar), así que sin la decisión los demás bouncers no harían nada; y una IP que Arx solo avisó, o de la red
+        local, no se bloquea en toda la flota por una alerta."""
         import hashlib
+        import ipaddress
         t = e.get("target") or {}
         ip = t.get("ip") or t.get("src")
         if e.get("kind") not in CrowdsecSink.KINDS or not ip:
             return None
         at = str(e.get("at") or "")
         scenario = f"arx/{e['kind']}"
-        return {"scenario": scenario, "scenario_hash": hashlib.sha256(scenario.encode()).hexdigest(),
+        decisions = []
+        try:
+            public = ipaddress.ip_address(str(ip).removeprefix("::ffff:")).is_global
+        except ValueError:
+            public = False
+        if self.spec.get("decisions", True) and public and (e.get("action") or {}).get("applied"):
+            decisions = [{"duration": str(self.spec.get("ban_duration") or "4h"), "origin": "crowdsec",
+                          "scenario": scenario, "scope": "Ip", "value": str(ip), "type": "ban", "simulated": False}]
+        return {"decisions": decisions, "scenario": scenario, "scenario_hash": hashlib.sha256(scenario.encode()).hexdigest(),
                 "scenario_version": "1", "message": str(e.get("detail") or scenario)[:512], "events_count": 1,
                 "start_at": at, "stop_at": at, "capacity": 0, "leakspeed": "0", "simulated": False,
                 "source": {"scope": "Ip", "value": str(ip)},

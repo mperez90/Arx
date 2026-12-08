@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Arx contra un CrowdSec de verdad (CI, job crowdsec): sus decisiones aplicadas (y las que no se deben, rechazadas),
-la baja de una decisión, y una alerta de Arx que CrowdSec convierte en decisión.
+la baja de una decisión, y las alertas de Arx: con decisión de bloqueo lo que Arx bloqueó aquí, sin ella lo que solo
+avisó.
   python3 lab/crowdsec/check.py <contenedor> <clave de bouncer> <id de máquina> <contraseña>"""
 import json
 import os
@@ -48,11 +49,21 @@ out = crowdsec.handle(crowdsec.fetch(False), runner=runner, never=set())
 ok("la baja llega y se quita", "delete element inet arx cs_block4 { 185.220.101.5 }" in "".join(scripts), out)
 
 s = sinks.build({"name": "cs", "type": "crowdsec", "machine_id": machine, "lapi": "http://127.0.0.1:8080"})
-s.deliver([{"kind": "auth_bruteforce", "sev": "high", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "id": "ci:1", "detail": "30 failed logins to SSH from 198.51.100.99", "target": {"ip": "198.51.100.99"}}])
+now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+# 185.220.101.99: Arx la bloqueó aquí (action.applied) → decisión para toda la flota; 185.220.101.98: solo un aviso
+s.deliver([{"kind": "auth_bruteforce", "sev": "high", "at": now, "id": "ci:1", "target": {"ip": "185.220.101.99"},
+            "detail": "30 failed logins to SSH from 185.220.101.99", "action": {"tier": 1, "applied": True}},
+           {"kind": "port_scan", "sev": "high", "at": now, "id": "ci:2", "target": {"ip": "185.220.101.98"},
+            "detail": "port scan from 185.220.101.98", "action": {"tier": 0}}])
 alerts = json.loads(cscli("alerts", "list", "-o", "json") or "[]")
-ok("la alerta de Arx está en CrowdSec", any(a.get("scenario") == "arx/auth_bruteforce" for a in alerts or []))
+ok("las alertas de Arx están en CrowdSec", {"arx/auth_bruteforce", "arx/port_scan"} <=
+   {a.get("scenario") for a in alerts or []})
 decs = cscli("decisions", "list", "-o", "json")
-ok("y CrowdSec decidió bloquear esa IP", "198.51.100.99" in decs)
+ok("y CrowdSec bloquea la IP que Arx bloqueó", "185.220.101.99" in decs, decs[:300])
+ok("pero no la que Arx solo avisó", "185.220.101.98" not in decs)
+scripts.clear()
+out = crowdsec.handle(crowdsec.fetch(False), runner=runner, never=set())
+ok("y la decisión vuelve por la LAPI a los bouncers (este mismo Arx incluido)",
+   "185.220.101.99" in "".join(scripts), out)
 print(f"crowdsec: {'fallos ' + str(bad) if bad else 'todo bien'}")
 sys.exit(1 if bad else 0)

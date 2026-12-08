@@ -180,6 +180,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                                   "from calling home without stopping the service")),
     "profile_extended": (0, tr("log and alert"), True, tr("Arx keeps observing while it has doubts")),
     "profile_doc": (0, tr("log and alert"), True, tr("the model compared what it did with its documentation")),
+    "log_injection": (0, tr("log and alert: nothing in those lines is acted upon"), True,
+                      tr("fake log lines are an attempt to steer the defense: you decide")),
     "firewall_reset": (0, tr("log and alert: active containment was already put back"), True,
                        tr("it may be a legitimate reboot: your call")),
 }
@@ -280,6 +282,25 @@ def classify(finding: dict) -> dict:
     prov = finding.get("provenance")
     if finding.get("sev") == "info":  # informativo por definición (una adopción al actualizar, una imagen nueva)
         return {"tier": 0, "action": tr("log"), "reversible": True, "why": tr("informational: nothing to contain")}
+    if kind in ("auth_bruteforce", "credential_guessed") and (finding.get("target") or {}).get("unverified"):
+        # W7: una IP sacada de un log que el cliente puede escribir (PostgreSQL) y que el núcleo no vio hablar con
+        # este servidor: bloquearla sería obedecer a quien escribió la línea
+        return {"tier": 0, "action": tr("log and alert: the kernel did not confirm that address talked to this "
+                                        "server, so it is not blocked"), "reversible": True,
+                "why": tr("the address comes from a log line the client can influence")}
+    if kind == "ransomware" and not (finding.get("target") or {}).get("stopped"):
+        t = finding.get("target") or {}
+        base = str(t.get("exe") or "").rsplit("/", 1)[-1]
+        if base in _PROTECTED_DAEMONS:
+            return {"tier": 0, "action": tr("log and alert: {base} is never frozen automatically (the host would be "
+                                            "left deaf or unreachable)", base=base), "reversible": True,
+                    "why": str(t.get("attribution") or "")}
+        if t.get("attribution"):
+            # fanotify da el pid de quien cerró, no de quien escribió: congelar a otro por un descriptor pasado sería
+            # obedecer al atacante. Lo decide una persona.
+            return {"tier": 2, "action": tr("freeze it, if you confirm: the process that closed the files may not be "
+                                            "the one that wrote them"), "reversible": True,
+                    "why": str(t["attribution"])}
     if kind == "exfiltration" and not (finding.get("target") or {}).get("exposed"):
         # W4: un servicio que no atiende la red (una copia de seguridad, un temporizador): aviso, no se le limita
         return {"tier": 0, "action": tr("log and alert (not a network-facing service)"), "reversible": True,
@@ -2210,6 +2231,11 @@ def _execute_tier2(finding: dict) -> str:
         return tr("protected ({reason}): no action taken", reason=reason) if reason else _execute_tier1(finding, cfg)[0]
     if kind in ("executables", "processes"):
         return _kill_and_quarantine(finding)
+    if kind == "ransomware":   # W6: la atribución era dudosa y lo confirmaste tú; un demonio crítico, nunca
+        base = str(target.get("exe") or "").rsplit("/", 1)[-1]
+        if base in _PROTECTED_DAEMONS:
+            return tr("protected ({reason}): no action taken", reason=tr("critical process ({base})", base=base))
+        return _contain_process(target, {**finding, "harm": True})[0]
     if kind == "suid_new" and target.get("path"):
         return _drop_suid(str(target["path"]))
     if kind == "sgid_new" and target.get("path"):

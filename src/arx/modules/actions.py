@@ -5,15 +5,17 @@ un comando en la terminal. Todas pasan por aquí, con las mismas reglas:
 
   · Una acción es un testigo aleatorio de un solo uso, ligado a ESE aviso y a ESA decisión, que caduca a los
     TOKEN_TTL_S. Pulsar dos veces, reenviar el mensaje o adivinar no hace nada.
-  · Aflojar pide tu código TOTP (deshacer una contención, «es normal», autorizar algo irreversible); endurecer no
-    (bloquear el origen, mantener, autorizar algo reversible): quien te robe el chat puede, como mucho, endurecer.
+  · Aflojar pide tu código TOTP (deshacer una contención, «es normal», autorizar casi cualquier pendiente); endurecer
+    no (bloquear el origen, mantener, autorizar un bloqueo o quitar un permiso nuevo): quien te robe el chat puede,
+    como mucho, endurecer. Autorizar pide código salvo en la lista cerrada AUTHORIZE_HARDENS: restaurar un fichero
+    desde el vault, bloquear una cuenta o congelar un proceso pueden deshacer TU cambio o dejarte fuera.
   · Lo que se ejecuta es lo mismo que en la terminal (`arx undo`, `arx authorize`, `arx accept`, …), con sus
     salvaguardas de siempre, y queda en el registro con quién lo decidió.
 
 Acciones:
   undo       deshacer lo que Arx hizo solo (bloqueo, confinamiento, cuenta, cuarentena)        aflojar · código
   normal     «es normal»: a la base si es un conjunto aprendido; si no, excepción estrecha (E6)  aflojar · código
-  authorize  ejecutar el pendiente de nivel 2                                               según sea reversible
+  authorize  ejecutar el pendiente de nivel 2                                  código, salvo AUTHORIZE_HARDENS
   block      bloquear el origen (IP) con caducidad                                          endurecer
   keep       «bien hecho»: confirma el hallazgo (etiqueta del corpus) y quita los botones   endurecer
 """
@@ -30,6 +32,12 @@ from arx.i18n import tr
 TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
 LOOSEN = {"undo", "normal"}
+# Pendientes cuya ejecución solo endurece: bloquear un origen o un puerto nuevo (el de SSH y las IP intocables los
+# protege response.protected_reason) o quitar SUID/SGID/capacidades a un fichero NUEVO. Todo lo demás pide código:
+# restaurar desde el vault (revisión de seguridad de la fase 5: devolvía a authorized_keys la llave que acababas de
+# retirar), bloquear o confinar una cuenta, matar y poner en cuarentena, congelar.
+AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
+                               "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep")
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
@@ -118,10 +126,12 @@ def peek(token: str, now: float | None = None) -> dict | None:
 
 
 def needs_code(entry: dict) -> bool:
-    """Aflojar pide código; autorizar algo que no se puede deshacer, también."""
+    """Aflojar pide código; autorizar, también, salvo lo que solo endurece y se puede deshacer."""
     if entry.get("action") in LOOSEN:
         return True
-    return entry.get("action") == "authorize" and not entry.get("reversible")
+    if entry.get("action") != "authorize":
+        return False
+    return not (entry.get("reversible") and entry.get("kind") in AUTHORIZE_HARDENS)
 
 
 def describe(entry: dict) -> str:

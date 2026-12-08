@@ -4105,6 +4105,26 @@ ES = {
         'aquí no hay raíces de datos',
     'not available':
         'no disponible',
+    'log and alert: the kernel did not confirm that address talked to this server, so it is not blocked':
+        'registrar y avisar: el núcleo no confirmó que esa dirección hablara con este servidor, así que no se bloquea',
+    'the address comes from a log line the client can influence':
+        'la dirección sale de una línea de log en la que el cliente puede influir',
+    'log and alert: nothing in those lines is acted upon':
+        'registrar y avisar: nada de esas líneas se lleva a la práctica',
+    'fake log lines are an attempt to steer the defense: you decide':
+        'unas líneas de log falsas son un intento de dirigir la defensa: decides tú',
+    'fake line in the PostgreSQL log: connection {pid} appeared twice, from {ips}; that address is ignored':
+        'línea falsa en el log de PostgreSQL: la conexión {pid} apareció dos veces, desde {ips}; esa dirección se ignora',
+    'someone wrote lines into the log (a user, database or application name with line breaks) to make Arx blame or block an address of their choice: nothing from them is acted upon':
+        'alguien escribió líneas en el log (un usuario, una base o un nombre de aplicación con saltos de línea) para que Arx culpe o bloquee la dirección que quiera: nada de eso se lleva a la práctica',
+    '{base} is a critical process: it is never frozen on its own':
+        '{base} es un proceso crítico: nunca se congela solo',
+    'the process that closed these files ({exe}, uid {uid}) does not own them (uid {owner}) and has none of them open: a descriptor passed from another process is reported as its own, so the writer may be someone else':
+        'el proceso que cerró estos ficheros ({exe}, uid {uid}) no es su dueño (uid {owner}) ni tiene ninguno abierto: un descriptor que le pasó otro proceso sale como suyo, así que quien escribió puede ser otro',
+    'log and alert: {base} is never frozen automatically (the host would be left deaf or unreachable)':
+        'registrar y avisar: {base} nunca se congela automáticamente (el host quedaría sordo o inaccesible)',
+    'freeze it, if you confirm: the process that closed the files may not be the one that wrote them':
+        'congelarlo, si lo confirmas: el proceso que cerró los ficheros puede no ser el que los escribió',
     'mass encryption of data: {exe} (pid {pid}) rewrote {n} files in {d} directories in {s} s; {e} of {k} sampled look encrypted':
         'cifrado masivo de datos: {exe} (pid {pid}) reescribió {n} ficheros en {d} directorios en {s} s; {e} de {k} muestreados parecen cifrados',
     ' · new extension {x}':
@@ -4201,6 +4221,10 @@ ES = {
         'imprimir en su lugar el bloque localfile del agente',
     'CrowdSec LAPI URL (default http://127.0.0.1:8080)':
         'URL de la LAPI de CrowdSec (por defecto http://127.0.0.1:8080)',
+    'CrowdSec: how long the other bouncers ban an IP Arx blocked (default 4h)':
+        'CrowdSec: cuánto tiempo bloquean los demás bouncers una IP que Arx bloqueó (4h por defecto)',
+    'CrowdSec: send alerts without ban decisions (nothing is blocked elsewhere)':
+        'CrowdSec: enviar alertas sin decisiones de bloqueo (no se bloquea nada en otro sitio)',
     'CrowdSec machine id (cscli machines add)':
         'id de máquina de CrowdSec (cscli machines add)',
     'CrowdSec machine password (not shown): ':

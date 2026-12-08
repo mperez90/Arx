@@ -104,6 +104,8 @@ def event_of(obj: dict, evidence: bool = False, chain_id: str | None = None) -> 
         ev["action"] = {k: clean(v) for k, v in (
             ("tier", obj.get("tier")), ("remediation", obj.get("remediation")), ("status", obj.get("status")),
             ("reversible", obj.get("reversible")), ("pending_id", obj.get("pending_id"))) if v is not None}
+        if obj.get("revert"):
+            ev["action"]["applied"] = True      # Arx actuó (bloqueó, contuvo); sin esto, solo avisó o espera
         ev["new"] = bool(obj.get("new"))
         if obj.get("reappeared"):
             ev["reappeared"] = clean(obj.get("reappeared"), 64)

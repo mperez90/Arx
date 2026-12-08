@@ -225,7 +225,66 @@ def _proc(pid: int) -> dict:
         out["uid"] = os.stat(f"/proc/{pid}").st_uid
     except OSError:
         pass
+    m = re.search(r"^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", _read(f"/proc/{pid}/status", 8192), re.M)
+    if m:   # real, efectivo, guardado y de ficheros: smbd escribe como el usuario con el efectivo
+        out["uids"] = sorted({int(x) for x in m.groups()})
     return out
+
+
+MAX_FDS = 4096
+
+
+def _holds_under(pid, dirs: set[str]) -> bool:
+    """¿Tiene ahora abierto algo en esos directorios? (un cifrador trabaja fichero a fichero: casi siempre sí)"""
+    if not isinstance(pid, int) or not dirs:
+        return False
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    prefixes = tuple(d.rstrip("/") + "/" for d in dirs)
+    for fd in fds[:MAX_FDS]:
+        try:
+            if os.readlink(f"/proc/{pid}/fd/{fd}").startswith(prefixes):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def attribution(info: dict, paths: list[str]) -> str | None:
+    """¿Puede quien cerró los ficheros ser quien los escribió? None: sí. Si no, por qué dudar.
+
+    fanotify atribuye FAN_CLOSE_WRITE a quien suelta la ÚLTIMA referencia del fichero, no a quien escribió: un
+    descriptor pasado por SCM_RIGHTS (al socket del journal o de D-Bus, abiertos a cualquiera) y cerrado allí sale
+    como de journald o de dbus-daemon. Sin esta comprobación, un usuario sin privilegios hacía que Arx, como root,
+    congelara el registro del sistema (revisión de seguridad de la fase 5). Se cree al proceso si es un demonio que
+    nunca se congela solo (no), si es dueño de lo escrito, si es root desde una sesión (puede escribir lo de
+    cualquiera) o si tiene ahora mismo abierto algo en esos directorios."""
+    from arx.modules import response
+    base = os.path.basename(info.get("exe") or "")
+    if base in response._PROTECTED_DAEMONS:
+        return tr("{base} is a critical process: it is never frozen on its own", base=base)
+    owners: collections.Counter = collections.Counter()
+    for p in list(dict.fromkeys(reversed(paths)))[:64]:
+        try:
+            owners[os.lstat(p).st_uid] += 1
+        except OSError:
+            continue
+    if not owners:
+        return None   # todo renombrado o borrado: nada con qué comparar; queda lo demás de la respuesta
+    owner = owners.most_common(1)[0][0]
+    uids = set(info.get("uids") or ([info["uid"]] if isinstance(info.get("uid"), int) else []))
+    if owner in uids:
+        return None
+    if 0 in uids and str(info.get("unit") or "").endswith(".scope"):
+        return None
+    if _holds_under(info.get("pid"), {os.path.dirname(p) for p in paths}):
+        return None
+    return tr("the process that closed these files ({exe}, uid {uid}) does not own them (uid {owner}) and has none "
+              "of them open: a descriptor passed from another process is reported as its own, so the writer may "
+              "be someone else", exe=info.get("exe") or "?", uid=",".join(str(u) for u in sorted(uids)) or "?",
+              owner=owner)
 
 
 def _session_key(info: dict) -> str | None:
@@ -307,7 +366,9 @@ def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None =
                 e=judged["encrypted"], k=judged["sampled"])
     if judged.get("new_ext"):
         detail += tr(" · new extension {x}", x=judged["new_ext"])
-    target = {k: info[k] for k in ("pid", "start", "exe", "unit", "uid", "cgroup") if k in info}
+    target = {k: info[k] for k in ("pid", "start", "exe", "unit", "uid", "cgroup", "attribution") if k in info}
+    if info.get("attribution"):
+        detail += " · ⚠ " + str(info["attribution"])
     target.update(path=paths[-1], count=n, dirs=dirs, ext=judged.get("new_ext"))
     for k in ("stopped", "family", "scope", "scope_frozen"):
         if k in info:
@@ -409,7 +470,11 @@ class Watch:
         _state["flagged"] += 1
         item = f"{info.get('unit') or '-'}|{info.get('exe') or '?'}"
         known = item in _known
-        if not known and self.enforce() and isinstance(info.get("start"), int) and info.get("exe"):
+        doubt = attribution(info, paths)
+        if doubt:
+            info["attribution"] = doubt   # nada se congela solo: lo decide una persona (Tier 2), o nadie si es crítico
+            _state["doubted"] = _state.get("doubted", 0) + 1
+        if not known and not doubt and self.enforce() and isinstance(info.get("start"), int) and info.get("exe"):
             try:
                 from arx.modules import execwatch, response
                 f = finding_of(info, paths, judged)
