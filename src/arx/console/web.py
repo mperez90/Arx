@@ -53,6 +53,16 @@ def _txt(v, n: int = 300) -> str:
     return printable(str(v if v is not None else ""))[:n]
 
 
+def _d(v) -> dict:
+    """Lo que manda un host es dato hostil: un dict donde se espera, o vacío (un entero en «pending» no tumba la
+    vista de toda la flota)."""
+    return v if isinstance(v, dict) else {}
+
+
+def _l(v) -> list:
+    return v if isinstance(v, list) else []
+
+
 def _tail_lines(path: Path, before: int | None, want: int, keep) -> tuple[list[dict], int | None]:
     """Hasta `want` líneas JSON que `keep` acepta, de la más nueva hacia atrás, empezando antes del byte `before`.
     Devuelve (filas, cursor para la página anterior o None)."""
@@ -111,7 +121,8 @@ class Console:
 
     def __init__(self, witness, auth: Auth, hosts: list[str], port: int, behind_tls: bool = False):
         self.w, self.auth, self.behind_tls = witness, auth, behind_tls
-        self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"} | {h for h in hosts if h}
+        self.loopback = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        self.hosts = self.loopback | {h for h in hosts if h}
         self.origins = {f"http://{h}" for h in self.hosts} | {f"https://{h}" for h in self.hosts}
         self._counts: dict[str, tuple[int, float, dict]] = {}   # aid → (líneas, cuándo, recuento de 24 h)
 
@@ -136,17 +147,16 @@ class Console:
         for a in sorted(agents, key=lambda x: str(x.get("host"))):
             if a.get("status") == "removed":
                 continue
-            last = a.get("last") or {}
-            cs = a.get("console_state") or {}
+            last, cs = _d(a.get("last")), _d(a.get("console_state"))
             counts = self._counts_24h(a, now)
             out.append({
                 "id": a["id"], "host": _txt(a.get("host"), 80), "status": _txt(a.get("status"), 20),
                 "seen_s": int(now - float(a.get("last_rx") or now)), "interval": a.get("interval"),
                 "version": _txt(last.get("version") or a.get("version"), 30), "enforce": bool(last.get("enforce")),
                 "state": _txt(last.get("state"), 20), "paused": bool(last.get("pause")),
-                "stalled": bool((last.get("guard") or {}).get("stalled")),
-                "incidents_24h": counts, "pending": len(cs.get("pending") or []),
-                "undoable": len(cs.get("undoable") or []), "hardening": cs.get("hardening")
+                "stalled": bool(_d(last.get("guard")).get("stalled")),
+                "incidents_24h": counts, "pending": len(_l(cs.get("pending"))),
+                "undoable": len(_l(cs.get("undoable"))), "hardening": cs.get("hardening")
                 if isinstance(cs.get("hardening"), int) else None,
                 "actions": bool(cs.get("actions")), "muted": bool(cs.get("muted")), "brake": bool(cs.get("brake")),
                 "console": bool(a.get("console"))})
@@ -170,9 +180,9 @@ class Console:
             if a is None:
                 return None
             a = json.loads(json.dumps(a))
-        last, cs = a.get("last") or {}, a.get("console_state") or {}
-        sensors = {**{k: bool(v) for k, v in (last.get("sensors") or {}).items() if isinstance(k, str)},
-                   **{k: _txt(v, 32) for k, v in (cs.get("sensors") or {}).items() if isinstance(k, str)}}
+        last, cs = _d(a.get("last")), _d(a.get("console_state"))
+        sensors = {**{k: bool(v) for k, v in _d(last.get("sensors")).items() if isinstance(k, str)},
+                   **{k: _txt(v, 32) for k, v in _d(cs.get("sensors")).items() if isinstance(k, str)}}
         return {
             "id": aid, "host": _txt(a.get("host"), 80), "status": _txt(a.get("status"), 20),
             "paired": _txt(a.get("paired"), 40), "seen_s": int(time.time() - float(a.get("last_rx") or time.time())),
@@ -181,11 +191,11 @@ class Console:
             "sensors": {_txt(k, 30): v for k, v in list(sensors.items())[:30]},
             "watch": {_txt(k, 30): _txt(v, 30) for k, v in (last.get("watch") or {}).items()} if isinstance(
                 last.get("watch"), dict) else {},
-            "chain": {"seq": (a.get("chain") or {}).get("seq"), "lines": a.get("copy_lines", 0)},
+            "chain": {"seq": _d(a.get("chain")).get("seq"), "lines": a.get("copy_lines", 0)},
             "pending": [{k: _txt(p.get(k), 300) for k in ("id", "kind", "sev", "detail", "action", "at")}
-                        for p in (cs.get("pending") or [])[:50] if isinstance(p, dict)],
+                        for p in _l(cs.get("pending"))[:50] if isinstance(p, dict)],
             "undoable": [{k: _txt(u.get(k), 300) for k in ("id", "kind", "detail", "since", "until")}
-                         for u in (cs.get("undoable") or [])[:50] if isinstance(u, dict)],
+                         for u in _l(cs.get("undoable"))[:50] if isinstance(u, dict)],
             "hardening": cs.get("hardening") if isinstance(cs.get("hardening"), int) else None,
             "actions": bool(cs.get("actions")), "muted": bool(cs.get("muted")), "brake": bool(cs.get("brake")),
             "results": [{k: _txt(r.get(k), 400) for k in ("id", "msg", "at")} | {"ok": bool(r.get("ok"))}
@@ -265,7 +275,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     # comprobaciones
     def _host_ok(self) -> bool:
-        return (self.headers.get("Host") or "") in self.server.console.hosts
+        c, host = self.server.console, self.headers.get("Host") or ""
+        if host not in c.hosts:
+            return False
+        # detrás de un proxy con TLS, por un nombre de fuera: solo si el proxy dice que llegó por https
+        if c.behind_tls and host not in c.loopback and self.headers.get("X-Forwarded-Proto") != "https":
+            return False
+        return True
 
     def _origin_ok(self) -> bool:
         origin = self.headers.get("Origin")
@@ -326,11 +342,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if u.path == "/api/fleet":
             return self._json(200, {"hosts": c.fleet(), "limit": _limit()})
         if u.path == "/api/host":
-            h = c.host(aid) if _AID_RE.match(aid) else None
+            h = c.host(aid) if _AID_RE.fullmatch(aid) else None
             return self._json(200, h) if h else self._json(404, {"error": "unknown server"})
         if u.path == "/api/incidents":
             sev, kind = (q.get("sev") or [None])[0], (q.get("kind") or [None])[0]
-            r = c.incidents(aid, before, sev, kind[:60] if kind else None) if _AID_RE.match(aid) else None
+            r = c.incidents(aid, before, sev, kind[:60] if kind else None) if _AID_RE.fullmatch(aid) else None
             return self._json(200, r) if r is not None else self._json(404, {"error": "unknown server"})
         if u.path == "/api/witness":
             return self._json(200, c.witness_events(before))
@@ -366,7 +382,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             aid, action = str(body.get("id") or ""), str(body.get("action") or "")
             ref, code = str(body.get("ref") or ""), str(body.get("code") or "")
             from arx.console import relay
-            if not _AID_RE.match(aid) or action not in ACTIONS or not relay.valid_ref(action, ref) or \
+            if not _AID_RE.fullmatch(aid) or action not in ACTIONS or not relay.valid_ref(action, ref) or \
                     (code and not re.fullmatch(r"\d{6}", code)):
                 return self._json(400, {"error": "bad action"})
             ok, out = c.w.queue_action(aid, action, ref, code)

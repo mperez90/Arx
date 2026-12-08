@@ -4519,4 +4519,8 @@ ES = {
         'en el núcleo, {n} cgroups de servicios, {d} denegados',
     'not active: {why}':
         'no activo: {why}',
+    "🖥 From the console {u}: {a} {r} → {res}. If it wasn't you, turn console actions off on this server: arx console actions off":
+        '🖥 Desde la consola {u}: {a} {r} → {res}. Si no fuiste tú, apaga las acciones de la consola en este servidor: arx console actions off',
+    'refused':
+        'rechazado',
 }

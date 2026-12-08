@@ -44,7 +44,7 @@ _REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compi
 
 def valid_ref(action: str, ref: str) -> bool:
     rx = _REFS.get(action)
-    return bool(rx and isinstance(ref, str) and rx.match(ref))
+    return bool(rx and isinstance(ref, str) and rx.fullmatch(ref))   # fullmatch: «$» dejaba pasar un \n final
 
 _lock = threading.Lock()
 
@@ -198,6 +198,21 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
     return False, tr("Unknown action.")
 
 
+def _tell(url: str, action: str, ref: str, ok: bool) -> None:
+    """Lo que se aflojó desde la consola, por los canales de ESTE host (en otro hilo: el latido no espera). El código
+    TOTP no va atado a una acción: una consola comprometida que recibe tu código para «silenciar» podría pedir otra
+    cosa. Así te enteras por un camino que la consola no controla."""
+    from arx import notify
+    try:
+        if not notify.channels():
+            return
+    except Exception:  # noqa: BLE001
+        return
+    text = tr("🖥 From the console {u}: {a} {r} → {res}. If it wasn't you, turn console actions off on this server: "
+              "arx console actions off", u=url, a=action, r=_txt(ref, 120), res=tr("done") if ok else tr("refused"))
+    threading.Thread(target=lambda: notify.send(text, budget_s=20), name="arx-console-tell", daemon=True).start()
+
+
 def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
     """Ejecuta las acciones que devolvió la consola de `url`. Devuelve los resultados (también quedan guardados
     para el latido siguiente)."""
@@ -208,7 +223,7 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
     seen = set(_load().get("seen") or [])
     on = allowed(url, cfg)
     for a in actions[:MAX_ACTIONS]:
-        if not isinstance(a, dict) or not _ID_RE.match(str(a.get("id") or "")):
+        if not isinstance(a, dict) or not _ID_RE.fullmatch(str(a.get("id") or "")):
             continue
         aid = str(a["id"])
         if aid in seen or aid in done:
@@ -223,7 +238,7 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
             results.append({"id": aid, "ok": False, "msg": tr("Unknown action.")})
             continue
         if action in NEEDS_CODE:
-            why = _check_code(code) if _CODE_RE.match(code) else tr("This needs your 6-digit code.")
+            why = _check_code(code) if _CODE_RE.fullmatch(code) else tr("This needs your 6-digit code.")
             if why:
                 results.append({"id": aid, "ok": False, "msg": why})
                 response.record({"kind": "console_action_refused", "sev": "med", "action": action, "ref": ref,
@@ -237,5 +252,7 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
         except Exception as e:  # noqa: BLE001 - una acción rota no tumba el latido
             ok, msg = False, f"{type(e).__name__}"
         results.append({"id": aid, "ok": bool(ok), "msg": _txt(msg, 400)})
+        if action in NEEDS_CODE:
+            _tell(url, action, ref, ok)
     _remember(url, results, done)
     return results

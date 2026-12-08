@@ -130,7 +130,7 @@ class Access(Base):
 
 
 # ── la pantalla, de verdad (HTTP en 127.0.0.1) ────────────────────────────────
-class Screen(Base):
+class ScreenBase(Base):
     def setUp(self):
         super().setUp()
         self.srv = web.start(self.w, self.d / "w", "127.0.0.1:0")
@@ -138,6 +138,7 @@ class Screen(Base):
         self.addCleanup(self.srv.shutdown)
         self.port = self.srv.server_address[1]
         self.srv.console.hosts.add(f"127.0.0.1:{self.port}")
+        self.srv.console.loopback.add(f"127.0.0.1:{self.port}")
         self.srv.console.origins.add(f"http://127.0.0.1:{self.port}")
         self.cookie = self.csrf = None
 
@@ -165,6 +166,9 @@ class Screen(Base):
         self.cookie = r.getheader("Set-Cookie").split(";")[0]
         self.csrf = json.loads(raw)["csrf"]
         return r
+
+
+class Screen(ScreenBase):
 
     def test_the_page_and_its_headers(self):
         r, raw = self.req("GET", "/")
@@ -213,6 +217,24 @@ class Screen(Base):
         self.assertEqual(self.req("POST", "/api/logout", {})[0].status, 200)
         self.assertEqual(self.req("GET", "/api/fleet")[0].status, 401)                         # salió de verdad
 
+    def test_a_compromised_server_cannot_break_the_fleet_view(self):
+        aid = self.pair()
+        self.w.agents[aid]["console_state"] = {"pending": 7, "undoable": "x", "sensors": [1], "actions": True}
+        self.w.agents[aid]["last"] = {"guard": "nope", "sensors": "x"}
+        self.login()
+        r, raw = self.req("GET", "/api/fleet")
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(raw)["hosts"][0]["pending"], 0)
+        self.assertEqual(self.req("GET", f"/api/host?id={aid}")[0].status, 200)
+
+    def test_behind_tls_needs_the_proxy_to_say_https(self):
+        self.srv.console.behind_tls = True
+        self.srv.console.hosts.add("console.example.com")
+        self.assertEqual(self.req("GET", "/", host="console.example.com")[0].status, 421)
+        self.assertEqual(self.req("GET", "/", host="console.example.com",
+                                  headers={"X-Forwarded-Proto": "https"})[0].status, 200)
+        self.assertEqual(self.req("GET", "/")[0].status, 200)               # por el túnel (loopback), igual
+
     def test_fleet_host_and_hostile_text(self):
         aid = self.pair()
         evil = '<img src=x onerror="alert(1)"><script>alert(2)</script>'
@@ -234,7 +256,7 @@ class Screen(Base):
         self.assertEqual(self.req("GET", "/api/host?id=../../etc")[0].status, 404)
 
 
-class LockoutAlert(Screen):
+class LockoutAlert(ScreenBase):
     def test_one_alert_per_lockout_not_per_attempt(self):
         """Revisión: cada intento durante el bloqueo mandaba otro aviso (y ocupaba un hilo 10 s)."""
         sent = []
@@ -465,12 +487,29 @@ class Relay(Base):
         self.assertTrue(relay.valid_ref("mute", "4"))
         self.assertFalse(relay.valid_ref("mute", "999"))
         self.assertTrue(relay.valid_ref("block", "2001:db8::7"))
+        self.assertFalse(relay.valid_ref("mute", "4\n"))                    # «$» dejaba pasar un \n final
+        self.assertFalse(relay.valid_ref("authorize", "f97f79\n"))
         self.assertFalse(relay.valid_ref("block", "1.2.3.4; rm"))
         undo = [{"id": qid, "kind": "quarantine", "detail": "x"}, {"id": "", "ip": "203.0.113.9", "kind": "block"}]
         with mock.patch.object(response, "list_pending", lambda: []), \
                 mock.patch.object(response, "undoable", lambda: undo), mock.patch.object(relay, "_hardening", lambda: 1):
             s = relay.summary(URL)
         self.assertEqual([u["id"] for u in s["undoable"]], [qid, "203.0.113.9"])
+
+    def test_loosening_from_the_console_is_told_on_this_hosts_channels(self):
+        """Revisión de seguridad (bajo el umbral): el código no va atado a una acción; el host avisa por SUS canales."""
+        config.save_config({"console": {"actions_from": [URL]}})
+        sent = []
+        from arx import notify
+        with mock.patch.object(relay, "_check_code", lambda c: None), \
+                mock.patch.object(response, "undo", lambda ref: (True, "ok")), \
+                mock.patch.object(notify, "channels", lambda cfg=None: ["telegram"]), \
+                mock.patch.object(notify, "send", lambda text, **k: sent.append(text)), \
+                mock.patch.object(relay.threading, "Thread", lambda target, **k: mock.Mock(start=target)):
+            relay.handle(URL, [self.act(id="0a" * 8)])
+            relay.handle(URL, [self.act(id="0b" * 8, action="block", ref="203.0.113.8", code="")])
+        self.assertEqual(len(sent), 1)                                    # bloquear endurece: no hace falta
+        self.assertIn("arx console actions off", sent[0])
 
     def test_bad_shapes_are_ignored(self):
         config.save_config({"console": {"actions_from": [URL]}})
