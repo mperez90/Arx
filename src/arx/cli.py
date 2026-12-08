@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 
 from arx import __version__, term
+from arx.redact import printable
 from arx.i18n import tr
 
 
@@ -254,27 +255,30 @@ def cmd_authorize(args: argparse.Namespace) -> int:
             print(tr("No pending Tier 2 actions."))
             return 0
         print(tr("Pending Tier 2 actions (they need your authorization word):"))
-        for p in pend:
-            print(f"  {p['id']}  [{p['sev']}] {p['detail']}")
-            print(f"          → {p['remediation']}")
+        for p in pend:  # detalle y remedio llevan nombres que pudo escribir un atacante: ni un ESC a la terminal
+            print(f"  {p['id']}  [{p['sev']}] {printable(p['detail'])}")
+            print(f"          → {printable(p['remediation'])}")
         print(tr("\nAuthorize one with:  arx authorize <id>"))
         return 0
     item = next((p for p in pend if p["id"] == args.pending_id), None)
     if item is None:
-        print(tr("No pending action with id '{pending_id}'.", pending_id=args.pending_id))
+        print(tr("No pending action with id '{pending_id}'.", pending_id=printable(args.pending_id)))
         return 1
     cfg = config.load_config()
     if not cfg.get("auth_word"):
         print(tr("No authorization word configured. Run:  arx setup"))
         return 1
+    # lo que vas a autorizar, antes de pedirte la palabra
+    print(f"  [{item['sev']}] {printable(item['detail'])}")
+    print(f"  → {printable(item['remediation'])}")
     word = getpass.getpass(tr("Authorization word: ")).strip()
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. Action NOT authorized."))
         return 1
     item = response.authorize_pending(args.pending_id)
-    print(tr("✓ Authorized: {detail}", detail=item['detail']))
-    print(tr("  Remediation: {remediation}", remediation=item['remediation']))
-    print(tr("  Executed:    {executed}", executed=item.get('executed', '—')))
+    print(tr("✓ Authorized: {detail}", detail=printable(item['detail'])))
+    print(tr("  Remediation: {remediation}", remediation=printable(item['remediation'])))
+    print(tr("  Executed:    {executed}", executed=printable(item.get('executed', '—'))))
     return 0
 
 

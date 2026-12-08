@@ -21,6 +21,7 @@ import json
 
 TRUSTED = ("kernel", "daemon", "package_db", "repo", "hash", "baseline", "arx")
 ATTACKER = "attacker_writable"
+META = "meta"
 MAX_FACTS = 120
 MAX_VALUE = 400
 
@@ -33,7 +34,9 @@ _TARGET_TRUST = {
     "heuristic": "arx", "signature": "arx", "rule": "arx", "image": "kernel", "root": "arx",
     "caps": "kernel", "service": "arx",
 }
-_AUTH_KINDS = ("login_users", "auth_bruteforce", "local_auth_failure")  # lo que viene de sshd/sudo verificados
+# un acceso CON ÉXITO lo escribió sshd/sudo verificado sobre una cuenta que existe; en un fallo el nombre es el que mandó
+# el cliente (cualquiera, también uno que dicte algo)
+_AUTH_KINDS = ("login_users",)
 
 
 def _clip(v):
@@ -48,16 +51,17 @@ def _clip(v):
     return v if len(text) <= MAX_VALUE else text[:MAX_VALUE]
 
 
-def target_trust(kind: str, field: str, value) -> str:
+def target_trust(kind: str, field: str, value, target: dict | None = None) -> str:
     """La procedencia de un campo del objetivo de un hallazgo."""
     if field == "user" and kind in _AUTH_KINDS:
-        return "daemon"  # el nombre lo manda el cliente, pero la línea la escribió sshd/sudo verificado
+        return "daemon"
     if field == "container" and isinstance(value, dict):
         return "kernel" if not value.get("rootless") else ATTACKER
     if field == "cgroup":
         return ATTACKER if "/user@" in str(value) else "kernel"
-    if field == "unit":
-        return "kernel"
+    if field == "unit":  # una unidad de usuario (systemd --user) la nombra quien la crea
+        cg = str((target or {}).get("cgroup") or "")
+        return ATTACKER if "/user@" in cg or "/user.slice" in cg or not cg else "kernel"
     return _TARGET_TRUST.get(field, ATTACKER)
 
 
@@ -73,6 +77,8 @@ class Dossier:
         evidencia de nada y la certeza no lo cuenta aunque se cite."""
         if len(self.facts) >= MAX_FACTS or value in (None, "", [], {}):
             return None
+        if trust == META:  # lo que dice Arx de la propia consulta (un error, algo que no se enseña): no es evidencia
+            trust, meta = "arx", True
         trust = trust if trust in TRUSTED or trust == ATTACKER else ATTACKER
         fid = f"F{len(self.facts) + 1}"
         fact = {"id": fid, "name": name, "value": _clip(value), "trust": trust, **({"meta": True} if meta else {})}
@@ -98,7 +104,7 @@ def finding_facts(d: Dossier, finding: dict, outcome: dict | None, base: dict | 
     for k, v in target.items():
         if k in ("births", "access", "bfp"):
             continue
-        ids.append(d.add(f"target.{k}", v, target_trust(kind, k, v)))
+        ids.append(d.add(f"target.{k}", v, target_trust(kind, k, v, target)))
     access = target.get("access") if isinstance(target.get("access"), dict) else {}
     for k in ("method", "fingerprint", "known", "cert"):
         if k in access:

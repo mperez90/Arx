@@ -80,15 +80,21 @@ def decide(v: dict, cert: dict, kind: str, sev: str | None, ctx: dict, cfg: dict
         nonlocal action, why
         action, why = to, reason
 
+    # Lo que no tiene sentido ni se pregunta: una acción que no existe para este tipo, un veredicto que la contradice o
+    # aflojar sin evidencia de fiar. «Preguntarte» solo ofrece lo que el código daría por bueno con tu palabra.
     if action not in ver.allowed_actions(kind):
-        down(tr("that action does not exist for this kind of finding"))
+        down(tr("that action does not exist for this kind of finding"), to="none")
     elif v["verdict"] in ("benign", "unknown") and action in HARDENING:
-        down(tr("the verdict and the action contradict each other"))
+        down(tr("the verdict and the action contradict each other"), to="none")
     elif v["verdict"] in ("threat", "suspicion") and action == "release":
-        down(tr("the verdict and the action contradict each other"))
+        down(tr("the verdict and the action contradict each other"), to="none")
     elif action == "release" and (v["verdict"] != "benign" or not cert["trusted_cited"]
                                   or value < ver.RELEASE_MIN_CERTAINTY):
-        down(tr("loosening needs trustworthy evidence and certainty ≥ {n}", n=ver.RELEASE_MIN_CERTAINTY))
+        down(tr("loosening needs trustworthy evidence and certainty ≥ {n}", n=ver.RELEASE_MIN_CERTAINTY), to="none")
+    elif action in HARDENING and ctx.get("protected"):
+        # lo protegido (root, la última cuenta de administración, el puerto SSH, PID 1, Arx) no se toca, ni con tu
+        # palabra: va antes que la certeza y el nivel para que nunca acabe en «preguntarte»
+        down(tr("protected: {why}", why=ctx["protected"]), to="keep")
     tier = ver.ACTION_TIER[action]
     if tier >= 1 and why is None:
         if value < ver.MIN_CERTAINTY[tier]:
@@ -99,8 +105,6 @@ def decide(v: dict, cert: dict, kind: str, sev: str | None, ctx: dict, cfg: dict
             down(tr("level {lv} for {sev} does not allow this action on its own", lv=level, sev=sev))
         elif tier == 1 and level < 2:
             down(tr("level {lv} for {sev} does not allow this action on its own", lv=level, sev=sev))
-        elif ctx.get("protected"):
-            down(tr("protected: {why}", why=ctx["protected"]), to="keep")
         elif ctx.get("reverted") and action in HARDENING:
             # E5: lo revertiste tú; el operador tampoco vuelve a actuar solo sobre el mismo comportamiento
             down(tr("you reverted this same behavior on {at}: asking you instead", at=str(ctx["reverted"])[:16]))

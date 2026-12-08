@@ -1347,7 +1347,8 @@ def _chat(cfg: dict) -> int:
             print(tr("arx> (no response from any provider: {e})", e=e))
             continue
         history += [{"role": "user", "content": redact.scrub(line)}, {"role": "assistant", "content": ans}]
-        print(f"arx> {ans}")
+        # lo escribe un modelo que leyó telemetría del atacante: ni un ESC ni un OSC llegan a la terminal de root
+        print("arx> " + "\n".join(redact.printable(line) for line in str(ans).split("\n")))
     return 0
 
 

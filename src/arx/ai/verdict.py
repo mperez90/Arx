@@ -91,7 +91,7 @@ def clean(obj) -> dict | None:
 
 def certainty(v: dict, kind: str, sev: str | None, d: dos.Dossier) -> dict:
     """{value, prior, trusted_cited, ceiling} — la certeza la calcula el código, nunca el modelo."""
-    cited = [e for e in v.get("evidence_used") or [] if e in d.by_id]
+    cited = [e for e in dict.fromkeys(v.get("evidence_used") or []) if e in d.by_id]  # citar dos veces no suma
     good = d.trusted_ids()
     trusted = [e for e in cited if e in good]
     p = prior(kind, sev)

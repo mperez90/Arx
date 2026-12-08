@@ -160,7 +160,7 @@ def file(args: dict, ctx: dict) -> list[tuple]:
     if os.path.normpath(path) != path:  # «/etc//shadow», «/etc/./shadow»: la misma ruta con otra forma
         raise BadArgs("path")
     if _SENSITIVE.search(path) or _SENSITIVE.search(os.path.realpath(path)):
-        return [(f"file[{path}]", "not shown: a sensitive path never leaves the server", "arx")]
+        return [(f"file[{path}]", "not shown: a sensitive path never leaves the server", dos.META)]
     try:
         st = os.lstat(path)
     except OSError:
@@ -200,7 +200,8 @@ def package(args: dict, ctx: dict) -> list[tuple]:
 def sessions(args: dict, ctx: dict) -> list[tuple]:
     from arx.modules import recon
     who = _quiet(lambda: recon._run(["who"]), "") or ""
-    return [("sessions.terminal", who.splitlines()[:20] or "none", "kernel")]
+    # el campo de origen de utmp es un nombre que resuelve el DNS inverso del cliente: lo escribe quien conecta
+    return [("sessions.terminal", who.splitlines()[:20] or "none", dos.ATTACKER)]
 
 
 def logins(args: dict, ctx: dict) -> list[tuple]:
@@ -231,11 +232,11 @@ def history(args: dict, ctx: dict) -> list[tuple]:
     from arx.ai import corpus, decisions
     bfp = ctx.get("bfp")
     if not bfp:
-        return [("history", "no behavior fingerprint", "arx")]
+        return [("history", "no behavior fingerprint", dos.META)]
     rev = decisions.reverted(bfp)
     past = _quiet(lambda: corpus.verdicts_for(bfp), []) or []
     return [("history.you_reverted", {"at": rev.get("at"), "by": rev.get("by")} if rev else "never", "arx"),
-            ("history.earlier_verdicts", past[:5] or "none", "arx")]
+            ("history.earlier_verdicts", past[:5] or "none", dos.META)]  # lo que dijo un modelo no prueba nada
 
 
 def baseline(args: dict, ctx: dict) -> list[tuple]:
@@ -255,7 +256,7 @@ def blocks(args: dict, ctx: dict) -> list[tuple]:
     if ip:
         rows = [b for b in rows if str((b.get("revert") or {}).get("ip") or "") == str(ip)]
     return [("arx.blocks", [f"{b.get('detail')} (until {str(b.get('expires_at'))[:16]})" for b in rows[:15]]
-             or "none", "arx")]
+             or "none", dos.ATTACKER)]  # el detalle de cada bloqueo lleva nombres y rutas del hallazgo
 
 
 _IMPL = {"process": process, "process_tree": process_tree, "connections": connections, "file": file,
@@ -274,10 +275,10 @@ def run(name: str, args: dict | None, ctx: dict) -> list[tuple]:
     """(nombre, valor, procedencia) de una herramienta. Una desconocida o con argumentos inválidos no ejecuta nada."""
     fn = _IMPL.get(name)
     if fn is None:
-        return [("tool_error", f"unknown tool: {str(name)[:40]}", "arx")]
+        return [("tool_error", f"unknown tool: {str(name)[:40]}", dos.META)]
     try:
         return fn(args if isinstance(args, dict) else {}, ctx)
     except BadArgs as e:
-        return [("tool_error", f"invalid argument for {name}: {e}", "arx")]
+        return [("tool_error", f"invalid argument for {name}: {e}", dos.META)]
     except Exception as e:  # noqa: BLE001
-        return [("tool_error", f"{name} failed: {type(e).__name__}", "arx")]
+        return [("tool_error", f"{name} failed: {type(e).__name__}", dos.META)]

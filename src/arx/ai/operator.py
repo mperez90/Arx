@@ -205,11 +205,17 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
     mismos el candado (no es reentrante)."""
     from arx.modules import response
     if j.get("decided") == "escalate":
-        return False, _ask_you(j, finding)
+        return False, _ask_you(j, finding, cfg)
     if not j.get("execute") or not (enforce or authorized):
         return False, ""
     a = j["decided"]
     fp = outcome.get("fp") or response.fingerprint(finding)
+    refused = refusal(a, finding, cfg)
+    if refused:  # también con tu palabra: lo que no existe para este tipo o está protegido no se ejecuta nunca
+        response.record({"kind": "ai_action", "sev": finding.get("sev"), "detail": finding.get("detail"),
+                         "action": a, "executed": False, "result": refused[:400], "fp": fp,
+                         "model": j.get("model")})
+        return False, tr("not executed: {why}", why=refused)
     if a == "release":
         ok, done = response.unblock(fp[:10], by="ai")
         executed = ok
@@ -224,6 +230,27 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
                      "action": a, "executed": executed, "certainty": j.get("certainty"),
                      "result": str(done)[:400], "fp": fp, "model": j.get("model")})
     return executed, done
+
+
+# «restaurar» es devolver un fichero a lo aprendido (integridad, SUID/SGID, capacidades); el ejecutor Tier 2 de otros
+# tipos hace otra cosa (terminar y poner en cuarentena, bloquear una cuenta) y no se llega a él por este nombre
+RESTORE_KINDS = ("integrity", "suid_new", "sgid_new", "file_caps_new")
+
+
+def refusal(action: str, finding: dict, cfg: dict | None) -> str | None:
+    """Por qué el código no ejecuta esta acción sobre este hallazgo, venga de donde venga (el operador solo, o su
+    propuesta autorizada con tu palabra). None: se puede."""
+    from arx.modules import response
+    kind = str(finding.get("kind") or "")
+    if action not in ver.allowed_actions(kind):
+        return tr("that action does not exist for this kind of finding")
+    if action == "restore" and kind not in RESTORE_KINDS:
+        return tr("that action does not exist for this kind of finding")
+    if action in autonomy.HARDENING:
+        reason = response.protected_reason(finding, cfg)
+        if reason:
+            return tr("protected: {why}", why=reason)
+    return None
 
 
 def _act(a: str, j: dict, finding: dict, fp: str, cfg: dict) -> tuple[bool, str]:
@@ -262,16 +289,19 @@ def _lock_account(j: dict, finding: dict, outcome: dict, cfg: dict) -> tuple[boo
     return bool(rep.get("locked")), rep.get("summary") or ""
 
 
-def _ask_you(j: dict, finding: dict) -> str:
+def _ask_you(j: dict, finding: dict, cfg: dict | None = None) -> str:
     """«Preguntarte»: la acción que propuso el operador queda pendiente de tu palabra (`arx authorize`), con su
     veredicto, en un pendiente PROPIO (nunca mezclado con uno de la capa determinista: lo que ves es lo que se
-    ejecuta). Solo si propuso algo que haga algo; en sombra no se pregunta nada."""
+    ejecuta). Solo si propuso algo que haga algo y que el código ejecutaría con tu palabra (existe para este tipo, no
+    toca nada protegido); en sombra no se pregunta nada. El texto dice qué cambia, calculado por el código."""
     from arx.modules import response
     prop = j.get("proposed")
     if j.get("shadow") or prop not in ver.ACTION_TIER or ver.ACTION_TIER[prop] < 1:
         return ""
+    if refusal(prop, finding, cfg):
+        return ""
     pid = "a" + response.fingerprint(finding)[:5]
-    text = tr("the AI operator proposes: {a}", a=tr(prop))
+    text = tr("the AI operator proposes: {a} ({impact})", a=tr(prop), impact=autonomy.impact(prop, finding))
     with config.locked():
         pend = [p for p in response._load_pending() if p["id"] != pid]
         pend.append({"id": pid, "sev": finding.get("sev"), "kind": finding.get("kind"),

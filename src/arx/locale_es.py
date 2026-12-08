@@ -3201,4 +3201,8 @@ ES = {
         'la cuenta no se bloqueó: por debajo del umbral o ya no está pendiente',
     'nothing to end: without the process birth it could be another one now':
         'nada que terminar: sin el nacimiento del proceso, ahora podría ser otro',
+    'the AI operator proposes: {a} ({impact})':
+        'el operador IA propone: {a} ({impact})',
+    'not executed: {why}':
+        'no se ejecutó: {why}',
 }
