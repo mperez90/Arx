@@ -724,7 +724,7 @@ class CliTests(Host):
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = cli.main(["doctor", "--json"])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, buf.getvalue())
         self.assertEqual(json.loads(buf.getvalue())["summary"]["exit"], 0)
         args = cli.build_parser().parse_args(["doctor", "--model", "--send-test", "--network", "--json"])
         self.assertEqual((args.model, args.send_test, args.network, args.json), (True, True, True, True))

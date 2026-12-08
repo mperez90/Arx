@@ -180,8 +180,18 @@ def _uptime() -> float | None:
         return None
 
 
+_started_cache: list = [None]
+
+
 def _started() -> float:
-    """Cuándo arrancó este proceso (de /proc, no del reloj de Python): pid + arranque identifican la instancia."""
+    """Cuándo arrancó este proceso (de /proc, no del reloj de Python): pid + arranque identifican la instancia. Se
+    calcula una vez: reloj menos uptime varía unas centésimas entre dos lecturas, y el testigo compara igualdades."""
+    if _started_cache[0] is None:
+        _started_cache[0] = _started_now()
+    return _started_cache[0]
+
+
+def _started_now() -> float:
     try:
         with open(f"/proc/{os.getpid()}/stat") as f:
             ticks = int(f.read().rsplit(")", 1)[1].split()[19])
