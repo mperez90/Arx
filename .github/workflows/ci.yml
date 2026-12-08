@@ -38,6 +38,8 @@ jobs:
         run: bash lab/systemd-lab.sh
       - name: Lab contenedores (drift, base por imagen, congelar, Docker y Podman; Arx en el host)
         run: sudo bash lab/containers-lab.sh
+      - name: Lab del operador IA (inyección, reversión, chat, gasto; modelo falso local)
+        run: sudo bash lab/ai-lab.sh
 
   build-package:
     needs: test

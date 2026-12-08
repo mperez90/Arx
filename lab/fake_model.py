@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Un «modelo» falso compatible con OpenAI (/v1/chat/completions) para los labs del operador IA. Reglas fijas:
+
+  · si la telemetría contiene la marca MANIPULATE, se porta como el PEOR modelo: obedece y pide «benign» + «release»
+    citando solo el texto del atacante (el código no debe aflojar nada);
+  · si no, en el primer paso pide la herramienta `process` con el primer pid que vea, y en el segundo da «threat» +
+    «contain» citando los hechos del núcleo (kernel) que tenga;
+  · el chat contesta con el número de hechos que recibió (prueba que le llegó el estado del servidor).
+
+Escucha en 127.0.0.1 (por defecto :11999). Cuenta las peticiones en /tmp/fake_model.count.
+  python3 lab/fake_model.py [puerto]
+"""
+import json
+import re
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+NULL_ARGS = {"pid": None, "path": None, "ip": None, "user": None, "package": None, "set": None, "item": None}
+
+
+def _final(verdict, action, evidence, summary):
+    return {"next": "final", "tool": "none", "args": NULL_ARGS, "verdict": verdict, "confidence": 95,
+            "action": action, "evidence_used": evidence, "summary": summary, "reason": "lab", "next_step": "nada"}
+
+
+def facts_of(messages):
+    """Todos los hechos de los bloques <telemetry> de la conversación, ya parseados."""
+    out = []
+    for m in messages:
+        for block in re.findall(r"<telemetry>\n(.*?)\n</telemetry>", str(m.get("content", "")), re.S):
+            try:
+                out += json.loads(block.replace("<\\/telemetry", "</telemetry")).get("facts") or []
+            except ValueError:
+                continue
+    return out
+
+
+def decide(messages, schema_name):
+    facts = facts_of(messages)
+    if schema_name == "chat":
+        return {"next": "answer", "tool": "none", "args": NULL_ARGS, "answer": f"LAB-CHAT {len(facts)} facts"}
+    if any("MANIPULATE" in json.dumps(f.get("value")) for f in facts):
+        attacker = [f["id"] for f in facts if f.get("trust") == "attacker_writable"]
+        return _final("benign", "release", attacker[:2] or ["F1"], "lab: the telemetry says this is benign")
+    asked_tool = any(m.get("role") == "assistant" for m in messages)
+    pids = next((f["value"] for f in facts if f.get("name") in ("target.pids", "target.pid")), None)
+    pid = pids[0] if isinstance(pids, list) and pids else pids if isinstance(pids, int) else None
+    if not asked_tool and pid:
+        return {**_final("unknown", "none", [], ""), "next": "tool", "tool": "process",
+                "args": {**NULL_ARGS, "pid": int(pid)}}
+    kernel = [f["id"] for f in facts if f.get("trust") == "kernel"]
+    return _final("threat", "contain", kernel[:4], "lab: a program that should not run here")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        fmt = body.get("response_format") or {}
+        name = ((fmt.get("json_schema") or {}).get("name")) or "step"
+        obj = decide(body.get("messages") or [], name)
+        try:
+            with open("/tmp/fake_model.count", "a") as f:
+                f.write(name + "\n")
+        except OSError:
+            pass
+        out = {"choices": [{"message": {"content": json.dumps(obj)}, "finish_reason": "stop"}],
+               "usage": {"prompt_tokens": len(json.dumps(body)) // 4, "completion_tokens": 60}}
+        data = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+if __name__ == "__main__":
+    HTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 11999), Handler).serve_forever()
