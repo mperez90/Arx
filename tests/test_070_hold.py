@@ -5,7 +5,6 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import json
 import shutil
 import sys
 import tempfile
