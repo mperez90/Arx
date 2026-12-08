@@ -173,6 +173,9 @@ def _add(args) -> int:
             sec[sinks.secret_key(args.name, k)] = v
         config.save_secrets(sec)
     lst.append(spec)
+    from arx.export import runner
+    runner.forget(args.name)                      # un destino viejo con ese nombre no deja su cursor
+    runner.init_cursor(args.name, bool(args.backfill))
     config.save_config(cfg)
     from arx.modules import response
     response.record({"kind": "export_added", "sev": "info",
