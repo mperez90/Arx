@@ -2784,7 +2784,7 @@ ES = {
         'las reglas de auditoría de Arx desaparecieron con auditd en marcha: {n} repuestas',
     'someone flushed the audit rules (auditctl -D?): an attempt to blind Arx':
         'alguien vació las reglas de auditoría (¿auditctl -D?): un intento de dejar ciego a Arx',
-    '  new TCP listeners: {mode}': '  oyentes TCP nuevos: {mode}',
+    '  new listeners (TCP and UDP): {mode}': '  oyentes nuevos (TCP y UDP): {mode}',
     'every {s} s, from the kernel': 'cada {s} s, desde el núcleo',
     'each sweep': 'en cada barrido',
     'by {exe} (pid {pid}, uid {uid})': 'por {exe} (pid {pid}, uid {uid})',
@@ -2939,4 +2939,8 @@ ES = {
         '{fails} accesos fallidos a {service} desde {ip} (usuario más probado: {user})',
     'brute force against {service}: nobody legitimate fails this often from one place':
         'fuerza bruta contra {service}: nadie legítimo falla tanto desde un mismo sitio',
+    '  cut outbound connections: {mode}':
+        '  salidas cortadas: {mode}',
+    'alerted within {s} s':
+        'avisadas en {s} s como mucho',
 }

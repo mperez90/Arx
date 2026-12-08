@@ -1611,8 +1611,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  DNS watch: {mode}", mode=tr("on") if dnswatch.start() else tr("not available here")))
         print(tr("  sensitive files: {mode}", mode=tr(filewatch.status()["mode"])))
         _events[0] = _quietly(lambda: events.start(_wakeup), None)
-        print(tr("  new TCP listeners: {mode}", mode=tr("every {s} s, from the kernel", s=int(portwatch.PORTWATCH_S))
+        print(tr("  new listeners (TCP and UDP): {mode}", mode=tr("every {s} s, from the kernel",
+                                                                   s=int(portwatch.PORTWATCH_S))
                  if _quietly(lambda: portwatch.start(_wakeup), False) else tr("each sweep")))
+        print(tr("  cut outbound connections: {mode}", mode=tr("alerted within {s} s", s=int(profile.EGRESS_WATCH_S))
+                 if _quietly(lambda: profile.egress_watch_start(_wakeup), False) else tr("each sweep")))
         following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         ev = events.status(_events[0])

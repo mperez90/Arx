@@ -403,6 +403,60 @@ def _live_cgroups(fresh: bool = False) -> dict[int, str]:
     return read() if fresh else sweepcache.memo(("cgroup", "names"), read) or {}
 
 
+# W4 (0.1.0): el núcleo corta desde el primer paquete, pero el aviso esperaba al barrido (hasta 30 s). Un vigía mira cada
+# EGRESS_WATCH_S, por netlink, las claves de los sets pequeños donde el núcleo anota lo cortado (`denied`) y lo nuevo en
+# observación (`novel`); si aparece algo, despierta al guardián. Sin reglas nuevas en el núcleo. Si esos sets crecen
+# mucho (una observación muy ruidosa), mira más despacio.
+EGRESS_WATCH_S = 2.0
+EGRESS_SLOW_S = 10.0
+EGRESS_SLOW_OVER = 2000
+_egress = {"mode": "off", "stop": threading.Event()}
+
+
+def _egress_keys() -> frozenset | None:
+    keys: set = set()
+    for name in ("denied4", "denied6", "novel4", "novel6"):
+        raw = nftnl.set_elements(name)
+        if raw is None:
+            return None
+        if raw is not nftnl.ABSENT:
+            keys.update(bytes(e["key"]) for e in raw)
+    return frozenset(keys)
+
+
+def egress_watch_start(wake) -> bool:
+    """Arranca el vigía de cortes si el núcleo contesta por netlink."""
+    if _egress["mode"] == "on":
+        return True
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0) or _egress_keys() is None:
+        _egress["mode"] = "unavailable"
+        return False
+    _egress["mode"] = "on"
+    _egress["stop"].clear()
+
+    def loop():
+        prev, wait = _egress_keys() or frozenset(), EGRESS_WATCH_S
+        while not _egress["stop"].wait(wait):
+            try:
+                cur = _egress_keys()
+            except Exception:  # noqa: BLE001 - el vigía no tumba al guardián: queda el barrido
+                _egress["mode"] = "failed"
+                return
+            if cur is None:
+                continue
+            if cur - prev:
+                wake("egress")
+            prev, wait = cur, EGRESS_SLOW_S if len(cur) > EGRESS_SLOW_OVER else EGRESS_WATCH_S
+        _egress["mode"] = "off"
+
+    threading.Thread(target=loop, name="arx-egress", daemon=True).start()
+    return True
+
+
+def egress_watch_stop() -> None:
+    _egress["stop"].set()
+
+
 def _nl_elements(set_name: str):
     """Los elementos de un set por netlink: una lista, `nftnl.ABSENT` si no existe, None si el kernel no contesta como se
     espera (quien llama usa `nft`). Una vez por barrido; lo escrito en la tabla (`_nft`) lo invalida."""
