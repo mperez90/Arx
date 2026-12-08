@@ -33,7 +33,7 @@ cleanup() {
     for m in "${AGENTS[@]}"; do
         on "$m" "kill -CONT \$(systemctl show -p MainPID --value arx) 2>/dev/null
             nft delete element inet arx block_ipv4 { $BLOCK_IP } 2>/dev/null
-            rm -f '/etc/cron.d/<img src=x onerror=window.__xss=1>' /var/lib/arx/notify_mute.json
+            systemctl stop arxlab-xss 2>/dev/null; rm -f '/tmp/<img src=x onerror=window.__xss=1>' /var/lib/arx/notify_mute.json
             python3 - <<'PY'
 import json, os
 p = '/etc/arx/config.json'
@@ -143,8 +143,10 @@ import json,sys; h=json.load(sys.stdin)['hosts']; sys.exit(0 if len([x for x in 
 AID=$(api GET /api/fleet | python3 -c "import json,sys; print([h['id'] for h in json.load(sys.stdin)['hosts']
       if 'victim' in h['host']][0])")
 
-step "3. HTML en el nombre de un fichero: la pantalla lo pinta como texto (Chrome de verdad)"
-on "${AGENTS[0]}" "touch '/etc/cron.d/<img src=x onerror=window.__xss=1>'"
+step "3. HTML en el nombre de un programa: la pantalla lo pinta como texto (Chrome de verdad)"
+# un ejecutable nuevo con HTML en su nombre, como servicio: «nuevo en executables» en el barrido siguiente
+on "${AGENTS[0]}" "cp /usr/bin/sleep '/tmp/<img src=x onerror=window.__xss=1>'; systemctl stop arxlab-xss 2>/dev/null
+    systemd-run -q --unit=arxlab-xss --collect '/tmp/<img src=x onerror=window.__xss=1>' 300"
 check "el incidente llega a la consola" waitfor 120 bash -c "api GET '/api/incidents?id=$AID&sev=low' | grep -q 'onerror=window.__xss=1'"
 check "el JSON lo lleva escapado" bash -c "! api GET '/api/incidents?id=$AID&sev=low' | grep -q '<img'"
 check "Chrome: texto, sin <img>, sin script ejecutado, con CSP" node lab/console/dom_check.mjs "$UI" "$(cat "$W/cookie")" \
