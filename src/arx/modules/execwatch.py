@@ -751,8 +751,30 @@ def _inline_letters(interp: str) -> str:
     return ""
 
 
+# Lo descargado o decodificado que entra a un intérprete por una tubería (`curl … | bash`, `echo … | base64 -d | sh`):
+# el instalador de casi todo malware de servidor. Llega casi siempre como `sh -c "…"` de quien lo lanzó: el intérprete
+# no tiene script (lee su entrada) y la línea de su padre lo delata.
+_PIPED_SOURCE = r"(?:\b(?:curl|wget|fetch|tftp|ftp)\b|\bbase64\s+(?:-\w*d\w*|--decode)\b|\bxxd\s+-r\b|\bopenssl\s+[^|]*-d\b)"
+_PIPED_INTO = (r"\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+)?(?:\S*/)?(?:sh|dash|bash|zsh|ksh|mksh|ash|python[0-9.]*|"
+               r"perl[0-9.]*|php[0-9.]*|ruby[0-9.]*|node|nodejs)\b")
+_PIPED_RE = re.compile(_PIPED_SOURCE + r"[^;&]*?" + _PIPED_INTO)
+
+
+def _piped(ev: dict) -> str | None:
+    title = str(ev.get("parent_title") or "")
+    if not _PIPED_RE.search(title):
+        return None
+    try:   # si se puede ver, su entrada tiene que ser una tubería (no un `bash` cualquiera de ese mismo padre)
+        if not os.readlink(f"/proc/{ev['pid']}/fd/0").startswith("pipe:"):
+            return None
+    except (OSError, KeyError, TypeError):
+        pass
+    return "| " + " ".join(title.split())[:200]
+
+
 def writable_script(ev: dict) -> str | None:
-    """La ruta del script que este intérprete lee de un sitio escribible, o None."""
+    """La ruta del script que este intérprete lee de un sitio escribible; «| <orden>» si lo que lee le llega por una
+    tubería desde una descarga o una decodificación; si no, None."""
     interp = os.path.basename(str(ev.get("exe") or ""))
     if not _SCRIPT_INTERPRETER_RE.match(interp):
         return None
@@ -766,7 +788,9 @@ def writable_script(ev: dict) -> str | None:
         script = arg
         break
     if not script:
-        return None
+        piped = _piped(ev)
+        ppid = ev.get("ppid")
+        return None if not piped or (ppid and procring.package_manager(ppid)) else piped
     if not script.startswith("/"):
         try:
             script = os.path.join(os.readlink(f"/proc/{ev['pid']}/cwd"), script)

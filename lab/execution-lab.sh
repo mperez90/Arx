@@ -27,7 +27,7 @@ for u in response.undoable():
     if re.search(r'$1', ' '.join(str(u.get(k) or '') for k in ('id', 'detail', 'ip', 'user', 'kind'))):
         print(response.undo(u['id']))"
 }
-UNITS="arxlab-memfd arxlab-deleted arxlab-tracer arxlab-tracee arxlab-xmrig arxlab-pool arxlab-busy arxlab-tmpscript"
+UNITS="arxlab-memfd arxlab-deleted arxlab-tracer arxlab-tracee arxlab-xmrig arxlab-pool arxlab-busy arxlab-tmpscript arxlab-piped"
 
 cleanup() {
     vm "for u in $UNITS; do systemctl kill -s CONT \$u 2>/dev/null; systemctl stop \$u 2>/dev/null; done
@@ -182,6 +182,12 @@ check "congelado al instante (en caliente, no al barrido)" waitfor 10 stopped ar
 check "con una copia del script como evidencia" test "$(qcount)" -gt "$Q0"
 check "técnica T1059.004" has_technique "$N" arxlab-loop.sh T1059.004
 N=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
+B64=$(printf 'sleep 600\n' | base64 | tr -d '\n')
+vm "systemd-run -q --unit=arxlab-piped --collect sh -c 'echo $B64 | base64 -d | bash'"
+check "lo decodificado por una tubería a bash (ofuscado): alto" waitfor 30 incident "$N" unexpected_exec high "base64 -d"
+check "congelado (el bash, hijo del sh -c de la unidad)" waitfor 10 vm "m=\$(systemctl show -p MainPID --value arxlab-piped); \
+    c=\$(pgrep -P \$m | head -1); [ -n \"\$c\" ] && grep -q '^State:.*[Tt] ' /proc/\$c/status"
+N=$(vm "wc -l < /var/lib/arx/incidents.jsonl")
 vm "timeout 3 bash /var/tmp/arxlab-loop.sh; true"   # desde la sesión: un administrador, no un servicio
 sleep 8
 check "desde una sesión no avisa" vm "! tail -n +$((N + 1)) /var/lib/arx/incidents.jsonl | grep -q arxlab-loop.sh"
@@ -191,7 +197,7 @@ vm "python3 -c \"$(undo_py "arxlab|xmrig|memfd")\" >/dev/null 2>&1"
 check "el minero vuelve a correr" waitfor 30 not_stopped arxlab-xmrig
 check "el programa de memoria vuelve a correr" waitfor 30 not_stopped arxlab-memfd
 check "el que se enganchó vuelve a correr" waitfor 30 not_stopped arxlab-tracer
-vm "python3 -c \"$(undo_py "arxlab-loop")\" >/dev/null 2>&1"
+vm "python3 -c \"$(undo_py "arxlab-loop|base64")\" >/dev/null 2>&1"
 check "el script vuelve a correr" waitfor 30 not_stopped arxlab-tmpscript
 
 echo

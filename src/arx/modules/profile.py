@@ -1576,7 +1576,7 @@ def _hot_writable_script(ev: dict) -> bool:
     name = unit.rsplit("/", 1)[-1]
     if _EXEC_FREE.match(name) or _OBSERVE_ONLY.match(name) or _SSHD_UNIT_RE.search(unit):
         return False
-    interp = os.path.basename(str(ev.get("exe") or ""))
+    interp = _script_key(ev)
     s = _HOT.get(unit)
     if s is not None:
         current = _hot_subject_now(unit) or s
@@ -1593,9 +1593,11 @@ def hot_verdict(ev: dict) -> str | None:
     W12: también un intérprete que lee su script de un sitio escribible (`sh /tmp/x.sh`)."""
     from arx.modules import execwatch
     unit = ev.get("unit") or ""
-    if (script := execwatch.writable_script(ev)) and _hot_writable_script(ev):
+    if script := execwatch.writable_script(ev):
         ev["script"] = script
-        return "tmp_script"
+        if _hot_writable_script(ev):
+            return "tmp_script"
+        ev.pop("script", None)
     s = _HOT.get(unit)
     if not s or not execwatch.webshell(ev):
         return None
@@ -1631,6 +1633,12 @@ def _exec_finding(ev: dict, why: str) -> dict:
     elif why == "webshell":
         sev, harm = "high", [tr("a web or database service started a shell or a downloader")]
         detail = tr("{unit} started {exe} as {user}", unit=unit, exe=exe, user=ev.get("parent_user") or "?")
+    elif why == "tmp_script" and str(ev.get("script") or "").startswith("|"):
+        sev, harm = "high", [tr("a service piped a download or decoded text into an interpreter")]
+        detail = tr("{unit} ran what came through a pipe with {exe}: {cmd}", unit=unit, exe=exe,
+                    cmd=str(ev.get("script"))[2:])
+        if ev.get("script_alert_only"):
+            sev, harm = "med", []
     elif why == "tmp_script":
         sev, harm = "high", [tr("a service ran a script from a place anyone can write")]
         detail = tr("{unit} ran {script} with {exe}, from a place anyone can write", unit=unit,
@@ -1682,6 +1690,17 @@ def _sha256_file(path: str) -> str:
         return "?"
 
 
+def _with_script(ev: dict, script: str) -> dict:
+    ev["script"] = script   # en el propio evento: lo que se marque al juzgar (solo aviso) llega al hallazgo
+    return ev
+
+
+def _script_key(ev: dict) -> str:
+    """Lo que se aprende: el intérprete, y si lo leído llegó por una tubería (`|bash`), aparte."""
+    interp = os.path.basename(str(ev.get("exe") or ""))
+    return ("|" + interp) if str(ev.get("script") or "").startswith("|") else interp
+
+
 def _writable_script_known(s: dict | None, ev: dict, now: datetime, cfg: dict) -> bool:
     """¿Es normal para este servicio leer scripts de un sitio escribible con este intérprete? Se aprende mientras el
     servicio se observa (un agente de configuración que escribe sus scripts en /tmp: Chef, Salt), por intérprete. Lo de
@@ -1693,7 +1712,7 @@ def _writable_script_known(s: dict | None, ev: dict, now: datetime, cfg: dict) -
         ev["script_alert_only"] = True
     if s is None or _TRANSIENT_RE.match(name):
         return False
-    interp = os.path.basename(ev["exe"])
+    interp = _script_key(ev)
     learned = s.setdefault("writable_scripts", [])
     if interp in learned:
         return True
@@ -1732,8 +1751,7 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
             # lo aceptado por una persona no vuelve a sonar: la vía caliente ya lo honraba (B56, F3)
             why = None if s and _exec_known(s, ev, set(s.get("execs") or [])) else "webshell"
         elif (script := ev.get("script") or execwatch.writable_script(ev)) and \
-                not _writable_script_known(s, ev, now, cfg):
-            ev["script"] = script
+                not _writable_script_known(s, _with_script(ev, script), now, cfg):
             why = "tmp_script"
         else:
             why = None

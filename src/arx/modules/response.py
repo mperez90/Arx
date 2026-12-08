@@ -3924,7 +3924,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         return _throttle(str(target.get("cgroup") or ""), finding)
     if kind == "unexpected_exec":
         status, revert = _contain_process(target, finding)
-        if target.get("script"):   # W12: el script de /tmp es la prueba; el intérprete, de todos
+        if target.get("script") and not str(target["script"]).startswith("|"):   # W12: el script es la prueba
             status += " · " + _keep_script(str(target["script"]))
         return status, revert
     if kind == "ransomware":   # W6: congelado y sin red; el vigía ya lo congeló si podía (target.stopped)

@@ -4405,6 +4405,10 @@ ES = {
         'auditd: un cambio que puede dejarlo ciego o que ejecuta un programa con cada evento: {items}',
     '{unit}, a one-off unit (systemd-run), opened {file} with {exe}':
         '{unit}, una unidad de un solo uso (systemd-run), abrió {file} con {exe}',
+    'a service piped a download or decoded text into an interpreter':
+        'un servicio pasó a un intérprete, por una tubería, algo descargado o decodificado',
+    '{unit} ran what came through a pipe with {exe}: {cmd}':
+        '{unit} ejecutó con {exe} lo que le llegó por una tubería: {cmd}',
     'auditd configuration changed: {items}':
         'cambió la configuración de auditd: {items}',
     'auditd rules or settings removed (it sees less): {items}':
