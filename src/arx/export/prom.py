@@ -53,7 +53,7 @@ class PromSink(Sink):
         self.counters.setdefault("actions", {})
         self.counters.setdefault("last_event", None)
         self.written: str | None = None
-        self.last_write = 0.0
+        self.last_write = float("-inf")   # nunca escrito (el reloj monótono empieza en el arranque)
         self.dirty = True
 
     # ── contadores ──

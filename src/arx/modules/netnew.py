@@ -115,7 +115,8 @@ def install() -> bool:
 
 
 def _listen(sock: socket.socket, wake) -> None:
-    last_wake = 0.0
+    last_wake: float | None = None   # no 0.0: el reloj monótono empieza en el arranque y una VM recién encendida
+                                     # (o un runner de CI) se saltaba el primer aviso
     while not _stop.is_set():
         try:
             data = sock.recv(1 << 16)
@@ -131,7 +132,7 @@ def _listen(sock: socket.socket, wake) -> None:
         _state["events"] += n
         _state["last"] = time.time()
         now = time.monotonic()
-        if wake and now - last_wake >= WAKE_GAP_S:
+        if wake and (last_wake is None or now - last_wake >= WAKE_GAP_S):
             last_wake = now
             wake("conn")
     _state["mode"] = "off"

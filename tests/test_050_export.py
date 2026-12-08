@@ -694,6 +694,13 @@ class PromTests(Base):
         self.assertIn("arx_up 0", path.read_text())
         self.assertIn('arx_events_total{sev="high",kind="auth_bruteforce"} 2', path.read_text())
 
+    def test_first_tick_writes_even_right_after_boot(self):
+        path = self.d / "tf" / "arx.prom"
+        path.parent.mkdir()
+        s = prom.PromSink({"name": "p", "type": "prometheus", "path": str(path)})
+        s.tick(12.0)                                       # reloj monótono de un host recién arrancado
+        self.assertIn("arx_up 1", path.read_text())
+
     def test_unsafe_path_refused(self):
         (self.d / "real").mkdir()
         os.symlink(self.d / "real", self.d / "link")

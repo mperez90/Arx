@@ -66,6 +66,24 @@ class Reader(unittest.TestCase):
         self.assertEqual(wakes, ["conn"])
         self.assertGreaterEqual(netnew.status()["events"], 30)
 
+    def test_first_wake_right_after_boot(self):
+        """CI, 2026-12-08: con `last_wake = 0.0`, un host con menos de WAKE_GAP_S de reloj monótono (recién
+        arrancado) no despertaba nunca en el primer aviso."""
+        class Sock:
+            def __init__(self):
+                self.left = [nflog(b"arxnew:")]
+
+            def recv(self, n):
+                if self.left:
+                    return self.left.pop()
+                netnew._stop.set()
+                raise netnew.socket.timeout()
+        wakes = []
+        netnew._stop.clear()
+        with mock.patch.object(netnew, "WAKE_GAP_S", 3600), mock.patch.object(netnew.time, "monotonic", lambda: 12.0):
+            netnew._listen(Sock(), wakes.append)
+        self.assertEqual(wakes, ["conn"])
+
 
 class LightSweep(unittest.TestCase):
     def test_a_connection_wake_is_a_light_sweep(self):

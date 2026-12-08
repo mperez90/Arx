@@ -100,7 +100,7 @@ class Worker(threading.Thread):
         self.sink: sinks.Sink | None = None
         self.failures = 0
         self.next_try = 0.0
-        self.last_send = 0.0
+        self.last_send = float("-inf")    # nunca enviado (el reloj monótono empieza en el arranque)
 
     # ── cursor ──
     def _cursor(self) -> dict:
