@@ -16,6 +16,8 @@ intended, not what you can buy now. Every paid ✅ must exist and be tested befo
 | Debian/Ubuntu and RHEL family (RHEL, Rocky, Alma, Fedora, Amazon Linux), signed APT and dnf repositories | ✅ | ✅ | ✅ |
 | Containers: identified per runtime, judged against their image, drift, frozen without leaving them | ✅ | ✅ | ✅ |
 | Malicious execution: reverse shells in any language, memory-only programs, `ptrace`, webshells, miners | ✅ | ✅ | ✅ |
+| Intruder tools by name and command line: tunnels, scanners, brute forcers, privilege-escalation kits, credential stealers, implants, log wipers | ✅ | ✅ | ✅ |
+| Intrusion confirmed per account by deterministic signals and contained at once, without waiting for anyone | ✅ | ✅ | ✅ |
 | Ransomware: mass encryption of your data stopped in seconds | ✅ | ✅ | ✅ |
 | Network in real time: new listeners, new outbound connections per service, exfiltration by volume | ✅ | ✅ | ✅ |
 | Authentication beyond SSH: sudo/su, web, FTP, Samba, PostgreSQL; guessed credentials | ✅ | ✅ | ✅ |

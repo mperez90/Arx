@@ -1273,6 +1273,32 @@ A package that was **just updated** is held without outbound network for a momen
 the update (medium). If it passes the checks, its network comes back on its own (`trust_confirmed`).
 If it does not, the alert is critical and the hold stays until you decide.
 
+**An intrusion is contained at once, without waiting for you.** After every sweep Arx ties each finding to an account
+(the one that logged in, the owner of the process, the one whose crontab changed, the login account behind a write or
+a session) and to a class: access, execution, persistence, privilege escalation, evasion, impact. A normal or service
+account with two classes in 24 hours, one of them serious, or with one unambiguous signal, is an intrusion:
+
+| Unambiguous on its own | Serious with another class |
+|---|---|
+| A reverse shell, ransomware, a miner or a memory-only program (critical) | A program with clear signs of harm (hidden or temporary place, static-analysis hit, started by a web server or by an unknown login) |
+| A brute forcer, a privilege-escalation kit, a credential stealer, an implant, a log wiper | A tunnel or proxy (chisel, frp, gost, ngrok, ligolo…), a scanner |
+| A planted line that downloads code and runs it (`curl … \| bash` in cron, a unit, a shell or boot file) | Persistence outside the account's own files; an account outside sudoers trying `sudo`; a new setuid bit |
+
+Arx then keeps each program involved as evidence, locks the account and closes its sessions, blocks its source IPs,
+sends its persistence to quarantine or back from the vault, and records one critical incident with the undo commands:
+`sudo arx unlock <account>`, `sudo arx restore`, `sudo arx undo`. A service account (`www-data`) isn't locked, since
+that would stop the service: its processes involved are ended. Root is never the account contained; an administrator's
+account needs three classes including execution, or an unambiguous signal plus another class; at most 3 containments
+an hour. What still waits for your word with strong signals from a normal or service account (ending a held program,
+removing its persistence, a setuid bit it planted) runs on its own after 60 seconds without an answer. To go back to
+waiting for you, set in `/etc/arx/config.json`:
+
+```json
+"autonomy": {"mode": "assisted"}
+```
+
+(`"decide_after_s"` changes the 60 seconds). Without `--enforce`, Arx only says what it would have done.
+
 ### 10.2 The AI operator, and one older exception
 
 What the AI operator may do on its own depends on its level per severity and on shadow mode (section 7.9): by
@@ -1304,7 +1330,8 @@ closes that session. The account itself stays open.
 - Slowing down a flood has its own hourly limit, so an attacker cannot use up the safety brake with
   cheap actions first.
 - An account cannot be locked if that would leave nobody able to administer the server.
-- A threat that returns after its block expires is escalated to you, not re-blocked in a loop.
+- A threat that returns after its block expires is escalated to you, not re-blocked in a loop; one with clear signs of
+  harm is suspended again and held. A held process that someone resumes (`kill -CONT`) is suspended again.
 - Losing contact with our servers never disarms Arx: licensing fails open, at worst to Core.
 
 ### 10.4 Floods and saturation

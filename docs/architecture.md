@@ -37,6 +37,28 @@ if you let it, acts within the limits in section 2. Containing never waits for i
 Everything Arx does on its own is in one undo register: `arx undo` lists it and undoes an incident with all its
 actions.
 
+**The intrusion chain** (`modules/intrusion.py`) runs after every sweep, without a model. Each finding is attributed to
+an account: the one that logged in (`login_users`), the owner of the process, the crontab or `/home/<user>` path, the
+login uid (auid) of the writer auditd saw, the login uid of the session that ran an intruder tool. It adds one class
+of signal: access, execution, persistence, privilege escalation, evasion or impact, with a strength from 1 to 4 (a
+program with weak signs of harm, a user's own crontab or `~/.bashrc` count as the class but not as serious; a planted
+download-and-run is critical). The state is `intrusions.json`, a 24-hour window per account. Confirmed: a normal or
+service account with two classes and one serious non-access signal, or one unambiguous signal (reverse shell,
+ransomware, critical miner or memory-only program, an unambiguous intruder tool, a planted download-and-run); an
+administrator's account with three classes including execution or impact, or an unambiguous signal plus another class;
+never root or an unknown account. Containment: evidence copies from `/proc/<pid>/exe`; the account locked with its
+sessions closed and origin blocked (`contain_identity`), or, for a service account, its processes involved ended;
+persistence and privilege findings through the Tier 2 executor (quarantine, vault restore, setuid bit removed); the
+actor's pending decisions settled; one critical `intrusion` incident with the undo commands. At most 3 an hour
+(`intrusion_brake` after that). Then `decide_pending` executes what has waited more than `autonomy.decide_after_s`
+(60) for a normal or service account's process, persistence or setuid bit at high or critical. `autonomy.mode:
+assisted` turns both off.
+
+**Intruder tools** (`modules/ttp.py`) are classified by program name, script name under an interpreter, `argv[0]` and
+the shape of the command line, in the same once-per-process read the miner detector already does (no extra `/proc`
+walk). Who runs it sets the severity: the login uid of the session, or the service unit; an administrator's session is
+alert only, a unit present at the seal is skipped, a container is left to the container checks.
+
 **The AI operator's autonomy** is set per severity, and starts in shadow mode (it records what it would have done):
 
 | Level | What it may do on its own |

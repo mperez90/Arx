@@ -154,6 +154,24 @@ Reports hold numbers only, never host names, IPs, paths, users or secrets:
 | **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic with `--enforce`; each action undoes itself after 60 minutes, except confinement and the suspension of a program with clear signs of harm, which wait for you. `arx undo` undoes any of them now |
 | **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | **You**, with your authorization word or a one-time code; or the AI operator at level 3, within the limits below |
 
+**When the signals say intrusion, Arx doesn't wait for you.** Each finding is tied to an account: the one that logged
+in, the one that owns the process, the one whose crontab changed, the one that wrote a file according to auditd (its
+login account, which survives `sudo` and an exploit). Each one adds a class of signal: access, execution, persistence,
+privilege escalation, evasion, impact. A normal or service account with two classes in 24 hours, one of them serious,
+or with something unambiguous on its own (a reverse shell, ransomware, a miner, a brute forcer, a privilege-escalation
+kit, a credential stealer, an implant, a log wiper, or a planted command that downloads code and runs it), is an
+intrusion. No legitimate user plants persistence, reaches for root or runs those tools. The rules confirm it, never a
+model, and Arx contains it at once: it keeps each program involved as evidence, locks the account and closes its
+sessions (a service account isn't locked, since that would take the service down: its processes are ended), sends
+its persistence to quarantine or back from the vault, and blocks its source IPs. The critical incident says how to
+undo each step (`arx unlock`, `arx restore`, `arx undo`). What still waits for a word with strong signals from a
+normal or service account (ending a held program, removing its persistence, a setuid bit it planted) runs on its own
+after 60 seconds without an answer. Never root; an administrator's account needs three classes with execution, or
+something unambiguous plus another; at most 3 an hour. `autonomy.mode: assisted` brings back waiting for you, and
+without `--enforce` Arx only says what it would do. This comes from a real decoy: a bot that logged in with a weak
+password ran for 19 hours because each step it took was seen separately and the serious ones waited for a person who
+wasn't there.
+
 **Your AI, your key, and it starts in the shadow.** A model is optional: everything above works without one. With
 one configured (your provider, your key, ideally one with a spending limit), every incident gets a verdict: what it
 is, what to do and why. It investigates first with read-only tools (process tree, connections, package origin,
@@ -191,7 +209,9 @@ Guardrails against self-inflicted damage:
   3 on the same program, unit or account, and 40 in all. Critical findings keep a reserve, so cheap actions can't be
   used to exhaust it before a reverse shell. An attacker's IP is never rationed.
 - An account can't be locked if it would leave nobody able to administer the server.
-- If a threat comes back after its block expires, Arx doesn't re-block in a loop. It asks you.
+- If a threat comes back after its block expires, Arx doesn't re-block in a loop. It asks you; one with clear signs
+  of harm is suspended again and held until you decide, and if someone resumes a held process (`kill -CONT`), it is
+  suspended again.
 
 Losing contact with our servers doesn't disarm Arx. Licensing fails open, degrading at
 worst to the free tier.
@@ -222,6 +242,9 @@ Read these before you rely on it.
   nothing counts as proven. A signature alone isn't enough: after an update, Arx also checks the package against a
   fresh copy from its repository, known-malicious databases and its install scripts, and watches what the service
   does. Still hard: a backdoor that neither starts a program nor talks somewhere new.
+- **Intruder tools are recognized by name and by the shape of their command line.** A renamed chisel with its usual
+  arguments is still chisel; a tool rewritten with arguments of its own isn't recognized as one, and is judged by
+  what it does (its origin, a reverse shell, its connections). An administrator running these is only told about it.
 - **Ransomware is caught by its writing, not prevented.** It takes a burst (40 files in 3 directories in 20 seconds,
   mostly encrypted content) before Arx freezes the process; what it rewrote by then is gone unless you have backups.
   An encrypting backup (restic, borg) is spared once you confirm it, or if the baseline learned it.

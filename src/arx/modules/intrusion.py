@@ -275,7 +275,7 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
     from arx.modules import response
     now = now or _now()
     d = d if d is not None else load()
-    seen = {s.get("fp") for a in d["actors"].values() for s in a.get("signals") or []}
+    seen = {s.get("fp"): s for a in d["actors"].values() for s in a.get("signals") or []}
     mono = time.monotonic()
     for fp_ in [k for k, t in _unattributed.items() if mono - t > UNATTRIBUTED_TTL_S]:
         _unattributed.pop(fp_, None)
@@ -284,15 +284,22 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
         if not sig:
             continue
         fp = response.fingerprint(f)
-        if fp in seen or fp in _unattributed:   # lo ya anotado (cada barrido repite lo vigente) no se vuelve a atribuir
+        t = f.get("target") if isinstance(f.get("target"), dict) else {}
+        if fp in seen:   # lo ya anotado (cada barrido repite lo vigente) no se vuelve a atribuir; si llega más fuerte
+            old = seen[fp]   # (el acceso nuevo apareció después que el programa: ahora es «de una sesión desconocida»)
+            if sig[1] > int(old.get("sev") or 0):
+                old["sev"] = sig[1]
+                old.setdefault("finding", {})["harm"] = f.get("harm")
+                if f.get("kind") == "attack_tool" and t.get("unambiguous"):
+                    old["u"] = True
+            continue
+        if fp in _unattributed:
             continue
         user, ips = actor_of(f)
         if not user:
             _unattributed[fp] = mono
             continue
-        seen.add(fp)
         a = d["actors"].setdefault(user, {"signals": [], "ips": []})
-        t = f.get("target") if isinstance(f.get("target"), dict) else {}
         a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": now.isoformat(),
                              **({"u": True} if f.get("kind") == "attack_tool" and t.get("unambiguous") else {}),
                              "detail": str(f.get("detail") or "")[:240],
@@ -302,6 +309,7 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
                                          "target": {k: v for k, v in t.items()
                                                     if k in ("exe", "pids", "pid", "path", "file", "user", "uid",
                                                              "ip", "births", "start")}}})
+        seen[fp] = a["signals"][-1]
         for ip in ips:
             if ip and ip not in a["ips"]:
                 a["ips"].append(ip)

@@ -131,6 +131,14 @@ class TheDecoyIntrusion(Base):
         self.assertEqual(self.step([login(), bot(), crontab()], at=3600), [])   # ya contenido: una vez
         self.assertEqual(len(self.locked), 1)
 
+    def test_a_signal_that_arrives_stronger_counts_as_stronger(self):
+        # el programa del bot apareció en el mismo barrido que el acceso: aún no era «de una sesión desconocida»
+        weak = bot(harm=[tr("runs from a temporary directory"), tr("hidden path")])
+        self.assertEqual(self.step([weak]), [])
+        strong = bot(harm=[tr("runs from a temporary directory"), tr("hidden path"),
+                           tr("comes from a session the baseline does not know")])
+        self.assertEqual(len(self.step([login(), strong], at=30)), 1)
+
     def test_what_was_frozen_on_the_hot_path_counts(self):
         intrusion.note_now([bot()])
         self.assertEqual(len(self.step([login()], at=5)), 1)

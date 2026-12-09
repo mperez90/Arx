@@ -1281,6 +1281,32 @@ Un paquete **recién actualizado** se retiene sin red de salida un momento mient
 actualización (medio). Si pasa las comprobaciones, recupera la red solo (`trust_confirmed`). Si no, la
 alerta es crítica y la retención sigue hasta que decidas.
 
+**Una intrusión se contiene en el acto, sin esperarte.** Tras cada barrido, Arx atribuye cada hallazgo a una cuenta
+(la que entró, la dueña del proceso, la del crontab que cambió, la cuenta de acceso detrás de una escritura o de una
+sesión) y a una clase: acceso, ejecución, persistencia, escalada de privilegios, evasión, impacto. Una cuenta normal o
+de servicio con dos clases en 24 horas, una de ellas grave, o con una señal inequívoca, es una intrusión:
+
+| Inequívoco por sí solo | Grave junto a otra clase |
+|---|---|
+| Una reverse shell, ransomware, un minero o un programa solo en memoria (críticos) | Un programa con señales claras de daño (sitio oculto o temporal, positivo del análisis estático, lanzado por un servidor web o por un acceso desconocido) |
+| Fuerza bruta, un kit de escalada, un ladrón de credenciales, un implante, un borrador de registros | Un túnel o proxy (chisel, frp, gost, ngrok, ligolo…), un escáner |
+| Una línea plantada que descarga código y lo ejecuta (`curl … \| bash` en cron, una unidad, un fichero de shell o de arranque) | Persistencia fuera de los ficheros propios de la cuenta; una cuenta fuera de sudoers que intenta `sudo`; un bit setuid nuevo |
+
+Entonces Arx guarda como evidencia cada programa implicado, bloquea la cuenta y cierra sus sesiones, bloquea sus IP de
+origen, manda su persistencia a la cuarentena o la devuelve desde la bóveda, y deja un incidente crítico con cómo
+deshacerlo: `sudo arx unlock <cuenta>`, `sudo arx restore`, `sudo arx undo`. Una cuenta de servicio (`www-data`) no se
+bloquea, porque pararía el servicio: se terminan sus procesos implicados. Nunca se contiene a root; para una cuenta de
+administración hacen falta tres clases con ejecución, o una señal inequívoca más otra clase; como mucho 3 contenciones
+por hora. Lo que aún espera tu palabra con señales fuertes de una cuenta normal o de servicio (terminar un programa
+retenido, quitar su persistencia, un bit setuid que plantó) se ejecuta solo a los 60 segundos sin respuesta. Para
+volver a que todo te espere, pon en `/etc/arx/config.json`:
+
+```json
+"autonomy": {"mode": "assisted"}
+```
+
+(`"decide_after_s"` cambia los 60 segundos). Sin `--enforce`, Arx solo dice lo que habría hecho.
+
 ### 10.2 El operador IA, y una excepción anterior
 
 Lo que el operador IA puede hacer por su cuenta depende de su nivel por gravedad y del modo sombra (sección 7.9):
@@ -1313,7 +1339,9 @@ cierra esa sesión. La cuenta sigue abierta.
 - Frenar una inundación tiene su propio límite por hora, para que un atacante no pueda agotar antes el
   freno de seguridad con acciones baratas.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
-- Una amenaza que vuelve tras caducar su bloqueo se escala a ti, no se vuelve a bloquear en bucle.
+- Una amenaza que vuelve tras caducar su bloqueo se escala a ti, no se vuelve a bloquear en bucle; una con señales
+  claras de daño se suspende otra vez y queda retenida. Un proceso retenido que alguien reanuda (`kill -CONT`) se
+  suspende de nuevo.
 - Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla abierta, como mucho
   a Core.
 
