@@ -1519,7 +1519,20 @@ sudo arx vaccines remove <id>
 ```
 
 Actualizaciones firmadas con lo que aprendieron otros hosts con Arx. Cada una se valida en tu host
-antes de aplicarse, y en Core una vacuna es un dato, nunca código. El canal aún no está abierto.
+antes de aplicarse, y en Core una vacuna es un dato, nunca código. Dos canales, los dos solo de descarga (de tu
+servidor no sale nada), desde `https://telemetry.adsyslabs.com/vaccines/`:
+
+- **Revisado** (una vez al día): firmado por la llave maestra de ASL, que vive fuera de línea. Direcciones, hashes
+  de ficheros y reglas.
+- **De los señuelos de ASL** (cada 15 minutos): lo que un servidor señuelo expuesto a internet acaba de confirmar (la
+  dirección de un intruso, el hash de lo que dejó), para que proteja tu servidor en minutos. Lo firma una llave en la
+  que la maestra delega como mucho 30 días, y tu host pone sus propios límites: solo direcciones sueltas y hashes
+  (ni redes ni reglas), como mucho 50 direcciones, caducan a las 72 horas y **nunca una dirección que tu servidor
+  tiene por legítima** (las suyas, una sesión SSH abierta, un origen desde el que iniciaste sesión). Una dirección
+  solo se toca si se conecta o escanea; bloquearla se puede deshacer.
+
+`"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"vaccines_enabled": false`, los dos. El canal
+se abre con la versión que lleva la clave pública de ASL.
 
 ### 11.5 `arx proposals`
 

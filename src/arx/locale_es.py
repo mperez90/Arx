@@ -5225,4 +5225,22 @@ ES = {
         "se borró el diario del sistema {path} (journald no lo rotó)",
     "{n} of {m} archived journal files in {path} were deleted at once (journald only prunes the oldest)":
         "se borraron de golpe {n} de {m} ficheros archivados del diario en {path} (journald solo poda los más viejos)",
+    "the decoy channel carries addresses and hashes only":
+        "el canal de los señuelos solo trae direcciones y hashes",
+    "more indicators than the decoy channel allows":
+        "más indicadores de los que admite el canal de los señuelos",
+    "decoy key revoked by ASL":
+        "llave de los señuelos retirada por ASL",
+    "the decoy channel carries single addresses, not networks: {net}":
+        "el canal de los señuelos trae direcciones sueltas, no redes: {net}",
+    "the decoy channel is not open yet":
+        "el canal de los señuelos aún no está abierto",
+    "  decoys         package {serial}  ·  last check {v}":
+        "  señuelos       paquete {serial}  ·  última comprobación {v}",
+    "decoy channel package rejected: {why}":
+        "paquete del canal de los señuelos rechazado: {why}",
+    "decoy channel: {n} vaccine(s) applied ({ids})":
+        "canal de los señuelos: {n} vacuna(s) aplicada(s) ({ids})",
+    " (decoys, until {t})":
+        " (señuelos, hasta {t})",
 }

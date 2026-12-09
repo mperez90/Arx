@@ -2162,7 +2162,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             lic.validate()
             _quietly(_publish_console_tier, False)   # W10: el nivel, para la consola de este host (si la hay)
             last_val = time.monotonic()
-        if not once and vaccines.due():  # en un hilo: la capa rápida no espera a la red
+        if not once and (vaccines.due() or vaccines.decoy_due()):  # en un hilo: la capa rápida no espera a la red
             threading.Thread(target=vaccines.update_safely, daemon=True).start()
         if not once and _quietly(lambda: consensus.due(cfg), False):  # Pro/Business con servidor
             threading.Thread(target=consensus.participate_safely, args=(cfg,), daemon=True).start()

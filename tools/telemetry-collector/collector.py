@@ -33,6 +33,7 @@ import ipaddress
 import json
 import math
 import os
+import stat
 import re
 import smtplib
 import sys
@@ -61,6 +62,36 @@ def env(name: str, default: str = "") -> str:
 
 def data_dir() -> Path:
     return Path(env("DATA", "/var/lib/arx-collector"))
+
+
+# D2: los paquetes de vacunas (firmados fuera: la llave maestra en el Mac de ASL, la delegada en el contenedor del NAS
+# que los genera). Aquí solo se sirven, de una carpeta de solo lectura y por un nombre fijo: nada de rutas.
+VACCINE_NAMES = re.compile(r"^/vaccines/([a-z][a-z0-9-]{0,40})\.json$")
+VACCINE_MAX = 2 * 1024 * 1024
+
+
+def vaccines_dir() -> Path | None:
+    d = env("VACCINES", "")
+    return Path(d) if d else None
+
+
+def vaccine_file(path: str) -> bytes | None:
+    """El paquete pedido, o None. Un nombre de [a-z0-9-] en la carpeta configurada, un fichero normal, sin enlaces."""
+    m = VACCINE_NAMES.match(path.split("?", 1)[0])
+    base = vaccines_dir()
+    if not m or base is None:
+        return None
+    try:
+        fd = os.open(base / f"{m.group(1)}.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > VACCINE_MAX:
+            return None
+        return os.read(fd, VACCINE_MAX + 1)[:VACCINE_MAX]
+    finally:
+        os.close(fd)
 
 
 # ── validation ───────────────────────────────────────────────────────────────
@@ -167,8 +198,17 @@ def handler_for(store: Store, interval_days: int):
         def do_GET(self):
             if self.path == "/healthz":
                 self._reply(200, {"ok": True})
-            else:
+                return
+            body = vaccine_file(self.path)
+            if body is None:
                 self._reply(404, {"ok": False})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=60")   # en minutos, no en horas
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_POST(self):
             if self.path != "/v1/report":

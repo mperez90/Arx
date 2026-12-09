@@ -33,7 +33,8 @@ from arx.i18n import tr
 from arx.modules import recon, response, sandbox, sensors, statsig
 from arx.redact import printable
 
-FEED_URL = "https://raw.githubusercontent.com/mperez90/Arx/vaccines/feed.signed.json"
+# D2 (decisión de Mauricio, 2026-12-09): los paquetes se sirven desde el recolector de ASL, por el túnel que ya existe
+FEED_URL = "https://telemetry.adsyslabs.com/vaccines/feed.signed.json"
 # Clave pública de ASL (hex). La privada vive offline. Vacía: el canal aún no está abierto.
 ASL_PUBKEY = ""
 
@@ -56,6 +57,16 @@ AUTO_MAX_DAYS = 7            # caducidad máxima de una vacuna automática
 AUTO_MAX_IPS = 256
 AUTO_MAX_HASHES = 1000
 AUTO_MIN_PREFIX = {4: 24, 6: 48}
+# Canal de los señuelos (D2, «B»): lo que confirma un señuelo de ASL llega a todos en minutos. Lo firma el NAS con una
+# llave que la maestra delega por poco tiempo; cada Arx comprueba las dos firmas y pone sus propios límites: solo IPs
+# sueltas y hashes (nada de reglas ni redes), caducidad corta, pocos por paquete, y NUNCA una IP que este host tiene
+# por legítima (las suyas, una sesión SSH abierta, un origen de inicio de sesión aprendido).
+DECOY_FEED_URL = "https://telemetry.adsyslabs.com/vaccines/decoy.json"
+DECOY_EVERY_S = 900
+DECOY_MAX_DELEGATION_DAYS = 30
+DECOY_MAX_TTL_S = 72 * 3600
+DECOY_MAX_IPS = 50
+DECOY_MAX_HASHES = 200
 HOST_SWEEP_BUDGET_S = 5.0
 HOST_SWEEP_FILES = 200
 HOST_SWEEP_READ = 128 * 1024
@@ -259,8 +270,9 @@ def _fetch(url: str, timeout: int = 15) -> bytes:
     return data
 
 
-def update(fetch=_fetch, pubkey: str | None = None, cfg: dict | None = None, now: datetime | None = None) -> dict:
+def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: datetime | None = None) -> dict:
     """Descarga, verifica y aplica lo que valide este host. Nunca lanza: fail-open."""
+    fetch = fetch or _fetch   # al llamar, no al definir: se puede sustituir (y probar sin red)
     cfg = cfg if cfg is not None else config.load_config()
     now = now or _now()
     key = ASL_PUBKEY if pubkey is None else pubkey
@@ -303,6 +315,12 @@ def update(fetch=_fetch, pubkey: str | None = None, cfg: dict | None = None, now
                 out["revoked"].append(vid)
                 response.record({"kind": "vaccine_revoked", "detail": tr("vaccine {vid} withdrawn by ASL",
                                                                          vid=printable(vid))})
+        decoy_revoked = [k for k in feed.get("decoy_revoked") or [] if isinstance(k, str)]
+        if decoy_revoked:   # una llave del NAS en malas manos: la maestra la retira, y con ella lo que trajo
+            st["decoy_revoked"] = sorted(set(st.get("decoy_revoked") or []) | set(decoy_revoked))
+            for vid in [vid for vid, a in applied.items() if a.get("channel") == "decoy" and a.get("key") in decoy_revoked]:
+                del applied[vid]
+                out["revoked"].append(vid)
         revoked_keys = [k for k in feed.get("auto_revoked") or [] if isinstance(k, str)]
         if revoked_keys:
             st["auto_revoked"] = sorted(set(st.get("auto_revoked") or []) | set(revoked_keys))
@@ -394,9 +412,10 @@ def _delegation(outer: dict, master: str, st: dict, now: datetime) -> tuple[dict
     return d, ""
 
 
-def update_auto(fetch=_fetch, pubkey: str | None = None, cfg: dict | None = None,
+def update_auto(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
                 now: datetime | None = None) -> dict:
     """El canal automático: lo que el consenso aprobó, con los límites de este host. Nunca lanza."""
+    fetch = fetch or _fetch   # al llamar, no al definir: se puede sustituir (y probar sin red)
     cfg = cfg if cfg is not None else config.load_config()
     now = now or _now()
     master = ASL_PUBKEY if pubkey is None else pubkey
@@ -478,9 +497,168 @@ def update_auto(fetch=_fetch, pubkey: str | None = None, cfg: dict | None = None
     return out
 
 
+# ── el canal de los señuelos ─────────────────────────────────────────────────
+def _decoy_delegation(outer: dict, master: str, st: dict, now: datetime) -> tuple[dict | None, str]:
+    """La llave del NAS vigente, si la maestra la firmó para ESTO (kind propio), por poco tiempo y sin retirar."""
+    d = consensus.unseal(outer.get("delegation") or {}, master)
+    if d is None or d.get("kind") != "decoy-delegation":   # nunca otro paquete leído como este
+        return None, tr("invalid delegation signature")
+    key, serial = d.get("decoy_key"), d.get("serial")
+    start, end = consensus._parse(d.get("not_before")), consensus._parse(d.get("not_after"))
+    if not (isinstance(key, str) and _SHA_RE.fullmatch(key) and type(serial) is int and start and end):
+        return None, tr("malformed delegation")
+    if end - start > timedelta(days=DECOY_MAX_DELEGATION_DAYS):
+        return None, tr("delegation longer than {days} days", days=DECOY_MAX_DELEGATION_DAYS)
+    if not start <= now <= end:
+        return None, tr("delegation not in force")
+    if key in (st.get("decoy_revoked") or []):
+        return None, tr("decoy key revoked by ASL")
+    if serial < st.get("decoy_delegation_serial", 0):
+        return None, tr("delegation older than the one in force: possible replay")
+    return d, ""
+
+
+def _legit_sources() -> tuple[set[str], list]:
+    """Lo que este host tiene por legítimo: sus IP, las sesiones SSH abiertas, quien inició sesión (lo aprendido)."""
+    from arx.modules import baseline, response
+    ips: set[str] = set(recon.local_ips())
+    try:
+        ips |= response.ssh_session_peers()
+    except Exception:  # noqa: BLE001
+        pass
+    nets = []
+    sets = (baseline.load() or {}).get("sets") or {}
+    for item in sets.get("login_users") or {}:
+        ips.add(str(item).rsplit("@", 1)[-1])
+    for item in sets.get("service_logins") or {}:
+        try:
+            nets.append(ipaddress.ip_network(str(item).rsplit("@", 1)[-1], strict=False))
+        except ValueError:
+            continue
+    return ips, nets
+
+
+def _decoy_problem(v: dict) -> str | None:
+    if not isinstance(v, dict) or not str(v.get("id", "")).startswith("decoy."):
+        return tr("unexpected structure")
+    if v.get("rules"):
+        return tr("the decoy channel carries addresses and hashes only")
+    iocs = v.get("iocs") if isinstance(v.get("iocs"), dict) else {}
+    ips, hashes = iocs.get("ips") or [], iocs.get("sha256") or []
+    if not isinstance(ips, list) or not isinstance(hashes, list):
+        return tr("unexpected structure")
+    if len(ips) > DECOY_MAX_IPS or len(hashes) > DECOY_MAX_HASHES:
+        return tr("more indicators than the decoy channel allows")
+    for ip in ips:
+        try:
+            net = ipaddress.ip_network(str(ip), strict=False)
+        except ValueError:
+            return tr("invalid IP: {ip}", ip=printable(ip))
+        if net.num_addresses != 1:
+            return tr("the decoy channel carries single addresses, not networks: {net}", net=net)
+    return None
+
+
+def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
+                 now: datetime | None = None) -> dict:
+    """El canal de los señuelos, con los límites de este host. Nunca lanza."""
+    fetch = fetch or _fetch   # al llamar, no al definir: se puede sustituir (y probar sin red)
+    cfg = cfg if cfg is not None else config.load_config()
+    now = now or _now()
+    master = ASL_PUBKEY if pubkey is None else pubkey
+    url = cfg.get("vaccine_decoy_url") or DECOY_FEED_URL
+    if cfg.get("vaccines_enabled") is False or cfg.get("vaccines_decoy") is False:
+        return {"ok": False, "reason": tr("disabled in the configuration (vaccines_enabled)")}
+    if not master or not url:
+        return {"ok": False, "unavailable": True, "reason": tr("the decoy channel is not open yet")}
+    with config.locked("vaccines"):
+        st = _load()
+        st["decoy_last_check"] = _iso(now)
+        _save(st)
+    try:
+        outer = json.loads(fetch(url))
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
+        return {"ok": False, "unavailable": True, "reason": tr("no channel right now ({name}); defense carries on the "
+                                                               "same", name=type(e).__name__)}
+    with config.locked("vaccines"):
+        st = _load()
+        d, why = _decoy_delegation(outer if isinstance(outer, dict) else {}, master, st, now)
+        feed = consensus.unseal(outer.get("feed") or {}, d["decoy_key"]) if d else None
+        if d and (feed is None or feed.get("kind") != "decoy-feed"):
+            why = tr("invalid signature: discarded unopened")
+        if not d or feed is None or feed.get("kind") != "decoy-feed":
+            response.record({"kind": "vaccine_rejected", "sev": "high",
+                             "detail": tr("decoy channel package rejected: {why}", why=why)})
+            return {"ok": False, "reason": why}
+        serial, issued = feed.get("serial"), consensus._parse(feed.get("issued"))
+        if type(serial) is not int or serial < st.get("decoy_serial", 0) or issued is None:
+            response.record({"kind": "vaccine_rejected", "sev": "high",
+                             "detail": tr("old package (serial {serial} < {serial2}): possible "
+                                          "replay", serial=serial, serial2=st.get("decoy_serial"))})
+            return {"ok": False, "reason": tr("package older than the one applied: possible replay attack")}
+        out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "skipped_ips": []}
+        if serial == st.get("decoy_serial") or (now - issued).total_seconds() > DECOY_MAX_TTL_S:
+            return out   # el mismo de antes, o uno viejo que nadie renovó: nada nuevo
+        applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
+        legit_ips, legit_nets = _legit_sources()
+        limit = issued + timedelta(seconds=DECOY_MAX_TTL_S)
+        samples = None
+        for v in (feed.get("vaccines") if isinstance(feed.get("vaccines"), list) else [])[:MAX_NEW_PER_UPDATE]:
+            problem = _decoy_problem(v)
+            vid = printable(str((v or {}).get("id", "?")))[:64] if isinstance(v, dict) else "?"
+            if not problem and vid in disabled:
+                continue
+            if not problem:
+                iocs = dict(v.get("iocs") or {})
+                keep = []
+                for ip in iocs.get("ips") or []:
+                    addr = ipaddress.ip_address(str(ipaddress.ip_network(str(ip), strict=False).network_address))
+                    if str(addr) in legit_ips or any(addr.version == n.version and addr in n for n in legit_nets):
+                        out["skipped_ips"].append(str(addr))   # legítima AQUÍ: un señuelo no la bloquea en este host
+                        continue
+                    keep.append(str(addr))
+                v = {**v, "iocs": {**iocs, "ips": keep}}
+                if samples is None:
+                    samples = _host_samples()
+                status, reason = validate(v, samples)
+            else:
+                status, reason = "hostile", problem
+            if status != "valid":
+                out["rejected"].append({"id": vid, "status": status, "reason": reason})
+                if status == "hostile":
+                    response.record({"kind": "vaccine_rejected", "sev": "high",
+                                     "detail": tr("vaccine {vid} {status} on this host", vid=vid, status=status),
+                                     "result": reason})
+                continue
+            exp = consensus._parse(v.get("expires"))
+            applied[vid] = {"version": v.get("version") if type(v.get("version")) is int else 0,
+                            "description": str(v.get("description") or "")[:500], "attack": v.get("attack") or [],
+                            "iocs": v["iocs"], "rules": [], "expires": _iso(min(exp, limit) if exp else limit),
+                            "applied_at": _iso(now), "channel": "decoy", "key": d["decoy_key"]}
+            out["applied"].append(vid)
+        if out["applied"]:
+            response.record({"kind": "vaccine_applied", "detail": tr("decoy channel: {n} vaccine(s) applied ({ids})",
+                                                                     n=len(out["applied"]),
+                                                                     ids=", ".join(out["applied"])[:200])})
+        st["decoy_serial"], st["decoy_delegation_serial"] = serial, d["serial"]
+        _save(st)
+    _reset_index()
+    return out
+
+
+def decoy_due(now: datetime | None = None) -> bool:
+    if not ASL_PUBKEY:   # canal cerrado: ni un hilo por barrido para nada
+        return False
+    last = _parse(_load().get("decoy_last_check"))
+    return last is None or ((now or _now()) - last).total_seconds() >= DECOY_EVERY_S
+
+
 def update_safely() -> None:
     """Para el hilo de guardia: nada de esto puede tumbar la defensa local."""
-    for step in (update, update_auto):
+    steps = [update, update_auto] if due() else []
+    if decoy_due():
+        steps.append(update_decoy)
+    for step in steps:
         try:
             step()
         except Exception as e:
@@ -489,6 +667,8 @@ def update_safely() -> None:
 
 
 def due(now: datetime | None = None) -> bool:
+    if not ASL_PUBKEY:   # canal cerrado: ni un hilo por barrido para nada
+        return False
     last = _parse(_load().get("last_check"))
     return last is None or ((now or _now()) - last).total_seconds() >= UPDATE_EVERY_S
 
@@ -643,11 +823,15 @@ def run(action: str = "list", vid: str | None = None) -> int:
     print(tr("  package        {serial}  ·  issued {v}  ·  last check {v2}",
              serial=st.get('serial', '—'), v=str(st.get('issued') or '—')[:16],
              v2=str(st.get('last_check') or '—')[:16]))
+    if st.get("decoy_serial") or st.get("decoy_last_check"):
+        print(tr("  decoys         package {serial}  ·  last check {v}", serial=st.get("decoy_serial", "—"),
+                 v=str(st.get("decoy_last_check") or "—")[:16]))
     print(tr("  applied        {n}", n=len(applied)))
     for k, v in applied.items():
         iocs = v.get("iocs") or {}
         print(tr("    {k} v{version}: {n} IPs · {n2} hashes · {n3} rules · {v}",
-                 k=k, version=v.get('version'), n=len(iocs.get('ips') or []),
+                 k=k + (tr(" (decoys, until {t})", t=str(v.get("expires") or "")[:16]) if v.get("channel") == "decoy"
+                        else ""), version=v.get('version'), n=len(iocs.get('ips') or []),
                  n2=len(iocs.get('sha256') or []), n3=len(v.get('rules') or []),
                  v=printable(v.get('description', ''))[:60]))
     for k, v in (st.get("rejected") or {}).items():

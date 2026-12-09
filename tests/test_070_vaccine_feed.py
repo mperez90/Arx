@@ -13,7 +13,7 @@ import stat  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
-from datetime import datetime, timezone  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -145,6 +145,88 @@ class EndToEnd(Base):
         with mock.patch.object(sys, "stdin", __import__("io").StringIO("no-es-una-llave\n")):
             with self.assertRaises(SystemExit):
                 feed.main(["build", "--vaccines", cands, "--out", out])
+
+
+class DecoyChannel(Base):
+    """D2 «B» (decisión de Mauricio, 2026-12-09): lo que confirma un señuelo llega a todos en minutos. La maestra
+    delega en la llave del NAS; cada host comprueba las dos firmas y pone sus límites."""
+
+    def setUp(self):
+        super().setUp()
+        self.nas = os.urandom(32)
+        self.nas_pub = feed.ed25519.public_key(self.nas).hex()
+        self.deleg = feed.delegate(self.secret, self.nas_pub, 30, 1, now=NOW)
+        self.legit = (set(), [])
+        p = mock.patch.object(vaccines, "_legit_sources", lambda: self.legit)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def pkg(self, serial=1, now=NOW, inds=None, deleg=None, secret=None):
+        return feed.decoy_feed([inds or INDICATORS], "htv-fs01", secret or self.nas, deleg or self.deleg, serial, now=now)
+
+    def receive_decoy(self, outer, now=NOW):
+        raw = json.dumps(outer).encode()
+        return vaccines.update_decoy(fetch=lambda url: raw, pubkey=self.pub, cfg={}, now=now)
+
+    def test_a_decoy_finding_reaches_a_host(self):
+        out = self.receive_decoy(self.pkg())
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["applied"], ["decoy.htv-fs01.20261209"])
+        a = vaccines._active()
+        self.assertIn("185.220.101.4", a["ips"])
+        self.assertIn("ab" * 32, a["sha"])
+        st = vaccines._load()["applied"]["decoy.htv-fs01.20261209"]
+        self.assertEqual(st["channel"], "decoy")
+        self.assertLessEqual(vaccines._parse(st["expires"]), NOW + timedelta(hours=72))
+
+    def test_an_address_legitimate_here_is_never_blocked_by_a_decoy(self):
+        self.legit = ({"8.8.4.4"}, [ipaddress.ip_network("185.220.101.0/24")])
+        out = self.receive_decoy(self.pkg())
+        self.assertEqual(sorted(out["skipped_ips"]), ["185.220.101.4", "8.8.4.4"])
+        self.assertEqual(vaccines._active()["ips"], {})
+        self.assertIn("ab" * 32, vaccines._active()["sha"])                  # el hash sí
+
+    def test_networks_rules_and_foreign_ids_are_refused(self):
+        for bad in ({"iocs": {"ips": ["185.220.101.0/24"]}}, {"rules": [{"id": "r"}]}, {"id": "x.otra"}):
+            v = {"id": "decoy.htv-fs01.1", "version": 1, "description": "d", "iocs": {"ips": ["8.8.4.4"]}, **bad}
+            self.assertIsNotNone(vaccines._decoy_problem(v), bad)
+
+    def test_delegation_rules(self):
+        late = NOW + timedelta(days=31)
+        self.assertFalse(self.receive_decoy(self.pkg(now=late), now=late)["ok"])     # caducada
+        other = feed.delegate(os.urandom(32), self.nas_pub, 30, 1, now=NOW)          # de otra maestra
+        self.assertFalse(self.receive_decoy(self.pkg(deleg=other))["ok"])
+        auto = feed.consensus.seal({"kind": "auto-delegation", "auto_key": self.nas_pub, "serial": 1,
+                                    "not_before": NOW.isoformat(), "not_after": (NOW + timedelta(days=5)).isoformat(),
+                                    "roster": {}}, self.secret)
+        self.assertFalse(self.receive_decoy(self.pkg(deleg=auto))["ok"])            # otro tipo de delegación
+        self.assertFalse(self.receive_decoy(self.pkg(secret=os.urandom(32)))["ok"])  # firmado por otra llave
+        with self.assertRaises(ValueError):
+            feed.delegate(self.secret, self.nas_pub, 31, 1, now=NOW)
+
+    def test_replay_and_stale_packages(self):
+        self.assertTrue(self.receive_decoy(self.pkg(serial=5))["ok"])
+        self.assertFalse(self.receive_decoy(self.pkg(serial=4))["ok"])               # anterior: repetición
+        self.assertEqual(self.receive_decoy(self.pkg(serial=5))["applied"], [])      # el mismo: nada nuevo
+        old = self.pkg(serial=6, now=NOW - timedelta(hours=80))
+        self.assertEqual(self.receive_decoy(old)["applied"], [])                      # nadie lo renovó: viejo
+
+    def test_the_master_can_revoke_the_nas_key(self):
+        self.receive_decoy(self.pkg())
+        self.assertTrue(vaccines._active()["ips"])
+        manual = feed.build([], self.secret, now=NOW, decoy_revoked=[self.nas_pub])
+        out = self.receive(manual)
+        self.assertIn("decoy.htv-fs01.20261209", out["revoked"])
+        self.assertEqual(vaccines._active()["ips"], {})
+        self.assertFalse(self.receive_decoy(self.pkg(serial=2))["ok"])               # y ya no vale
+
+    def test_closed_channel_means_no_polling(self):
+        with mock.patch.object(vaccines, "ASL_PUBKEY", ""):
+            self.assertFalse(vaccines.decoy_due())
+        with mock.patch.object(vaccines, "ASL_PUBKEY", self.pub):
+            self.assertTrue(vaccines.decoy_due())
+            self.receive_decoy(self.pkg(), now=datetime.now(timezone.utc))
+            self.assertFalse(vaccines.decoy_due())
 
 
 if __name__ == "__main__":

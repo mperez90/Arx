@@ -3995,6 +3995,11 @@ class VaccineChannelTests(unittest.TestCase):
         self.assertEqual(self.v._active()["ips"], {})
 
     def test_update_is_due_once_a_day(self):
+        with mock.patch.object(self.v, "ASL_PUBKEY", ""):
+            self.assertFalse(self.v.due())   # canal cerrado: ni un hilo por barrido
+        p = mock.patch.object(self.v, "ASL_PUBKEY", "ab" * 32)
+        p.start()
+        self.addCleanup(p.stop)
         self.assertTrue(self.v.due())
         now = datetime.now(timezone.utc)
         self.v._save({"last_check": now.isoformat()})
@@ -4002,8 +4007,11 @@ class VaccineChannelTests(unittest.TestCase):
         self.assertTrue(self.v.due(now + timedelta(hours=25)))
 
     def test_a_failed_update_never_reaches_the_guard(self):
-        with mock.patch.object(self.v, "update", side_effect=RuntimeError("boom")):
+        with mock.patch.object(self.v, "ASL_PUBKEY", "ab" * 32), \
+                mock.patch.object(self.v, "update", side_effect=RuntimeError("boom")) as up, \
+                mock.patch.object(self.v, "update_decoy", side_effect=RuntimeError("boom")) as dec:
             self.v.update_safely()
+        self.assertTrue(up.called and dec.called)
 
     def test_what_can_be_shared_says_nothing_of_this_host(self):
         from arx.modules import forensics, recon
@@ -10702,6 +10710,22 @@ class TelemetryCollectorTests(unittest.TestCase):
         self.assertRegex(stored[0]["received"], r"^\d{4}-\d\d-\d\dT\d\d:00Z$")
         self.assertEqual(stored[0]["report"], self.report)
         self.assertNotIn("127.0.0.1", json.dumps(stored))
+
+    def test_it_serves_the_vaccine_packages_and_nothing_else(self):
+        """D2: telemetry.adsyslabs.com/vaccines/<nombre>.json, de una carpeta de solo lectura; ni rutas ni enlaces."""
+        vdir = os.path.join(self.d, "vaccines")
+        os.makedirs(vdir)
+        with open(os.path.join(vdir, "decoy.json"), "w") as f:
+            f.write('{"feed": 1}')
+        os.symlink("/etc/passwd", os.path.join(vdir, "passwd.json"))
+        with mock.patch.dict(os.environ, {"ARX_COLLECTOR_VACCINES": vdir}):
+            self.assertEqual(self.c.vaccine_file("/vaccines/decoy.json"), b'{"feed": 1}')
+            self.assertEqual(self.c.vaccine_file("/vaccines/decoy.json?x=1"), b'{"feed": 1}')
+            for bad in ("/vaccines/../etc/passwd.json", "/vaccines/passwd.json", "/vaccines/Decoy.json",
+                        "/vaccines/decoy.txt", "/vaccines/", "/vaccines/a/b.json", "/etc/passwd"):
+                self.assertIsNone(self.c.vaccine_file(bad), bad)
+        with mock.patch.dict(os.environ, {"ARX_COLLECTOR_VACCINES": ""}):
+            self.assertIsNone(self.c.vaccine_file("/vaccines/decoy.json"))   # sin carpeta, nada
 
     def test_the_daily_digest_summarizes_and_attaches_the_raw_day(self):
         store = self.c.Store(pathlib_path(self.d), min_gap_s=0, max_per_min=100)

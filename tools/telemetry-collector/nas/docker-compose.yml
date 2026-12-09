@@ -29,7 +29,12 @@ services:
       ARX_COLLECTOR_BIND: 0.0.0.0
       ARX_COLLECTOR_PORT: "8787"
       ARX_COLLECTOR_DATA: /data
+      ARX_COLLECTOR_VACCINES: /vaccines      # D2: los paquetes firmados, solo para servir (de solo lectura)
       TZ: UTC
+    volumes:
+      - ./collector.py:/app/collector.py:ro
+      - ${ARX_COLLECTOR_DATA_DIR:-/volume2/docker/volumes/arx-collector}:/data
+      - ${ARX_VACCINES_DIR:-/volume2/docker/volumes/arx-vaccines}:/vaccines:ro
     networks: [tunnel]
     mem_limit: 256m
     cpus: 0.5

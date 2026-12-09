@@ -1501,7 +1501,19 @@ sudo arx vaccines remove <id>
 ```
 
 Signed updates with what other Arx hosts learned. Each one is validated on your host before it
-applies, and in Core a vaccine is data, never code. The channel is not open yet.
+applies, and in Core a vaccine is data, never code. Two channels, both downloads only (nothing about your
+server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
+
+- **Reviewed** (once a day): signed by ASL's master key, which lives offline. Addresses, file hashes and rules.
+- **From ASL's decoys** (every 15 minutes): what a decoy server exposed to the internet just confirmed (the address
+  of an intruder, the hash of what it dropped), so it protects your server within minutes. It is signed by a key the
+  master key delegates for at most 30 days, and your host sets its own limits: single addresses and hashes only (no
+  networks, no rules), at most 50 addresses, gone after 72 hours, and **never an address your server knows as
+  legitimate** (its own, an open SSH session, an origin you logged in from). An address is only acted on if it
+  connects or scans; blocking it is reversible.
+
+`"vaccines_decoy": false` in `/etc/arx/config.json` turns off the second; `"vaccines_enabled": false`, both. The
+channel opens with the version that carries ASL's public key.
 
 ### 11.5 `arx proposals`
 

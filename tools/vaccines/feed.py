@@ -4,7 +4,10 @@
 Cada Arx ya sabe recibir: paquete firmado con Ed25519, serial creciente (repetir uno antiguo no deshace una
 retirada), validación local que no ejecuta nada y despliegue escalonado (`arx vaccines`). Esto es lo que faltaba:
 
-  keygen      la llave maestra (privada, 0600, para guardarla offline) y su pública para ASL_PUBKEY
+  keygen      la llave maestra (privada, 0600, para guardarla offline; o --keychain: directa al Llavero de macOS, sin
+              mostrarla) y su pública para ASL_PUBKEY
+  delegate    la maestra autoriza la llave del NAS a firmar el canal de los señuelos, por ≤ 30 días
+  decoy-keygen / decoy-feed   en el NAS: su llave, y de los indicadores del señuelo al paquete firmado del canal
   candidates  de los indicadores de un señuelo (`arx forensics --indicators`) a vacunas candidatas: IPs públicas
               de atacantes confirmados y hashes de lo que quedó en cuarentena, con caducidad corta
   build       valida cada vacuna con la MISMA función que usará cada host (`vaccines.validate`, sin muestras del
@@ -21,6 +24,7 @@ import ipaddress
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -30,6 +34,9 @@ from arx import consensus, ed25519  # noqa: E402
 
 MAX_TTL_DAYS = 30
 DEFAULT_TTL_DAYS = 7
+DECOY_TTL_HOURS = 48           # el canal de los señuelos: los hosts no aceptan más de 72 h
+MAX_DELEGATION_DAYS = 30
+KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "arx-vaccines", "master"
 _SOURCE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 
 
@@ -50,14 +57,63 @@ def keygen(out_dir: str) -> str:
     return ed25519.public_key(secret).hex()
 
 
+def keygen_keychain(service: str = KEYCHAIN_SERVICE, account: str = KEYCHAIN_ACCOUNT) -> str:
+    """macOS: la llave maestra, directa al Llavero (sin mostrarla ni escribirla en disco) y sin ninguna app autorizada:
+    cada uso pide permiso. Nunca pisa una que ya exista. Devuelve la pública."""
+    if sys.platform != "darwin":
+        raise SystemExit("--keychain is for macOS")
+    if subprocess.run(["security", "find-generic-password", "-s", service, "-a", account],
+                      capture_output=True).returncode == 0:
+        raise SystemExit(f"there is already a key {service}/{account} in the keychain: nothing changed")
+    secret = os.urandom(32)
+    subprocess.run(["security", "add-generic-password", "-s", service, "-a", account,
+                    "-l", "Arx · llave maestra de vacunas", "-j", "Firma las vacunas de Arx. Copia fuera del Mac.",
+                    "-T", "", "-w", secret.hex()], check=True, capture_output=True)
+    return ed25519.public_key(secret).hex()
+
+
+def keychain_secret(service: str = KEYCHAIN_SERVICE, account: str = KEYCHAIN_ACCOUNT) -> bytes:
+    r = subprocess.run(["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+                       capture_output=True, text=True)
+    raw = r.stdout.strip()
+    if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}", raw):
+        raise SystemExit("the master key could not be read from the keychain (denied, or not there)")
+    return bytes.fromhex(raw)
+
+
+def delegate(master: bytes, decoy_pub: str, days: int, serial: int, now: datetime | None = None) -> dict:
+    """La maestra autoriza la llave del NAS a firmar el canal de los señuelos, por ≤ 30 días."""
+    if not re.fullmatch(r"[0-9a-f]{64}", decoy_pub) or not 1 <= days <= MAX_DELEGATION_DAYS or serial < 1:
+        raise ValueError("delegation")
+    now = now or _now()
+    return consensus.seal({"kind": "decoy-delegation", "decoy_key": decoy_pub, "serial": serial,
+                           "not_before": _iso(now), "not_after": _iso(now + timedelta(days=days))}, master)
+
+
+def decoy_feed(indicators: list[dict], source: str, secret: bytes, delegation: dict, serial: int,
+               ttl_hours: int = DECOY_TTL_HOURS, now: datetime | None = None) -> dict:
+    """Lo que publica el NAS cada pocos minutos: la delegación (de la maestra) y el paquete (de su llave)."""
+    from arx.modules import vaccines as vac
+    now = now or _now()
+    vs = candidates(indicators, source, now=now, ttl_hours=min(int(ttl_hours), 72))
+    for v in vs:
+        problem = vac._decoy_problem(v)
+        status, why = vac.validate(v, samples=[])
+        if problem or status != "valid":
+            raise ValueError(f"{v.get('id')}: {problem or why}")
+    feed = {"kind": "decoy-feed", "serial": int(serial), "issued": _iso(now), "vaccines": vs}
+    return {"delegation": delegation, "feed": consensus.seal(feed, secret)}
+
+
 def candidates(indicators: list[dict], source: str, ttl_days: int = DEFAULT_TTL_DAYS,
-               now: datetime | None = None) -> list[dict]:
+               now: datetime | None = None, ttl_hours: int | None = None) -> list[dict]:
     """Una vacuna por señuelo y día con lo que su Arx confirmó. Solo IPs globales únicas (/32, /128) y sha256."""
     from arx.modules import attack
     if not _SOURCE.match(source):
         raise ValueError("source")
     now = now or _now()
-    ttl = max(1, min(int(ttl_days), MAX_TTL_DAYS))
+    ttl = timedelta(hours=max(1, int(ttl_hours))) if ttl_hours else timedelta(days=max(1, min(int(ttl_days),
+                                                                                           MAX_TTL_DAYS)))
     ips, hashes, kinds = set(), set(), set()
     for ind in indicators:
         if not isinstance(ind, dict) or ind.get("arx_indicators") != 1:
@@ -79,11 +135,12 @@ def candidates(indicators: list[dict], source: str, ttl_days: int = DEFAULT_TTL_
              "description": f"Confirmed on the ASL decoy {source} on {now:%Y-%m-%d}: "
                             f"{len(ips)} attacking address(es), {len(hashes)} malicious file(s).",
              "attack": techniques, "iocs": {"ips": sorted(ips), "sha256": sorted(hashes)},
-             "expires": _iso(now + timedelta(days=ttl)), "rollout": 100}]
+             "expires": _iso(now + ttl), "rollout": 100}]
 
 
 def build(vaccines: list[dict], secret: bytes, previous: dict | None = None, pubkey: str | None = None,
-          revoked: list[str] | None = None, now: datetime | None = None) -> dict:
+          revoked: list[str] | None = None, now: datetime | None = None,
+          decoy_revoked: list[str] | None = None) -> dict:
     """El paquete firmado. ValueError si algo no valida o el anterior no es de esta llave."""
     from arx.modules import vaccines as vac
     now = now or _now()
@@ -103,11 +160,22 @@ def build(vaccines: list[dict], secret: bytes, previous: dict | None = None, pub
         ids.add(v["id"])
     feed = {"kind": "feed", "serial": serial, "issued": _iso(now), "vaccines": vaccines,
             "revoked": sorted(set(revoked or []))}
+    if decoy_revoked:
+        if not all(re.fullmatch(r"[0-9a-f]{64}", k) for k in decoy_revoked):
+            raise ValueError("decoy key to revoke")
+        feed["decoy_revoked"] = sorted(set(decoy_revoked))
     return consensus.seal(feed, secret)
 
 
 def verify(sealed: dict, pubkey: str) -> dict | None:
     return consensus.unseal(sealed, pubkey)
+
+
+def _write_json(path: str, obj) -> None:
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
 
 
 def _read_secret() -> bytes:
@@ -121,7 +189,26 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="feed.py", description="Arx vaccine producer (ASL side)")
     sub = p.add_subparsers(dest="cmd", required=True)
     k = sub.add_parser("keygen")
-    k.add_argument("--out", required=True)
+    k.add_argument("--out", help="a directory for the key file (0600); or --keychain on macOS")
+    k.add_argument("--keychain", action="store_true", help="straight into the macOS keychain, never shown")
+    pk = sub.add_parser("pubkey")
+    pk.add_argument("--keychain", action="store_true", required=True)
+    dg = sub.add_parser("delegate", help="the master key authorizes the NAS key for the decoy channel")
+    dg.add_argument("--decoy-pub", required=True)
+    dg.add_argument("--days", type=int, default=MAX_DELEGATION_DAYS)
+    dg.add_argument("--serial", type=int, required=True)
+    dg.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
+    dg.add_argument("--out", required=True)
+    dk = sub.add_parser("decoy-keygen", help="the NAS key (a file 0600); its public goes to `delegate`")
+    dk.add_argument("--out", required=True)
+    df = sub.add_parser("decoy-feed", help="on the NAS: indicators of a decoy → the signed decoy package")
+    df.add_argument("--from", dest="sources", action="append", required=True)
+    df.add_argument("--source", required=True)
+    df.add_argument("--key", required=True, help="the NAS key file")
+    df.add_argument("--delegation", required=True)
+    df.add_argument("--state", required=True, help="a file that keeps the serial")
+    df.add_argument("--hours", type=int, default=DECOY_TTL_HOURS)
+    df.add_argument("--out", required=True)
     c = sub.add_parser("candidates")
     c.add_argument("--from", dest="sources", action="append", required=True, help="arx forensics --indicators JSON")
     c.add_argument("--source", required=True, help="decoy name, e.g. htv-fs01")
@@ -131,13 +218,53 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--previous")
     b.add_argument("--pubkey")
     b.add_argument("--revoke", action="append", default=[])
+    b.add_argument("--revoke-decoy-key", action="append", default=[])
+    b.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     b.add_argument("--out", required=True)
     v = sub.add_parser("verify")
     v.add_argument("--pubkey", required=True)
     v.add_argument("feed")
     a = p.parse_args(argv)
     if a.cmd == "keygen":
+        if a.keychain:
+            pub = keygen_keychain()
+            print(f"public key (goes into Arx, ASL_PUBKEY): {pub}")
+            print(f"private key: in the keychain as {KEYCHAIN_SERVICE} / {KEYCHAIN_ACCOUNT}; never shown here")
+            return 0
+        if not a.out:
+            raise SystemExit("--out DIR or --keychain")
         print(keygen(a.out))
+        return 0
+    if a.cmd == "pubkey":
+        print(ed25519.public_key(keychain_secret()).hex())
+        return 0
+    if a.cmd == "delegate":
+        master = keychain_secret() if a.keychain else _read_secret()
+        _write_json(a.out, delegate(master, a.decoy_pub, a.days, a.serial))
+        print(f"delegation written: {a.out} ({a.days} days, serial {a.serial})")
+        return 0
+    if a.cmd == "decoy-keygen":
+        print(keygen(a.out))
+        return 0
+    if a.cmd == "decoy-feed":
+        inds = []
+        for path in a.sources:
+            with open(path, encoding="utf-8") as f:
+                inds.append(json.load(f))
+        with open(a.key, encoding="ascii") as f:
+            secret = bytes.fromhex(f.read().strip())
+        with open(a.delegation, encoding="utf-8") as f:
+            deleg = json.load(f)
+        try:
+            with open(a.state, encoding="utf-8") as f:
+                serial = int(json.load(f).get("serial") or 0) + 1
+        except (OSError, ValueError):
+            serial = 1
+        out = decoy_feed(inds, a.source, secret, deleg, serial, a.hours)
+        _write_json(a.out, out)
+        _write_json(a.state, {"serial": serial})
+        print(f"decoy package {serial}: {len(verify(out['feed'], ed25519.public_key(secret).hex())['vaccines'])} "
+              f"vaccine(s) → {a.out}")
         return 0
     if a.cmd == "candidates":
         inds = []
@@ -153,11 +280,10 @@ def main(argv: list[str] | None = None) -> int:
         if a.previous:
             with open(a.previous, encoding="utf-8") as f:
                 prev = json.load(f)
-        sealed = build(vs if isinstance(vs, list) else [vs], _read_secret(), prev, a.pubkey, a.revoke)
-        tmp = a.out + ".part"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(sealed, f)
-        os.replace(tmp, a.out)
+        secret = keychain_secret() if a.keychain else _read_secret()
+        sealed = build(vs if isinstance(vs, list) else [vs], secret, prev, a.pubkey, a.revoke,
+                       decoy_revoked=a.revoke_decoy_key)
+        _write_json(a.out, sealed)
         print(f"signed: {a.out}")
         return 0
     with open(a.feed, encoding="utf-8") as f:
