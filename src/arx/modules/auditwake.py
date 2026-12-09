@@ -17,6 +17,7 @@ adelanto, la lectura completa la hace el barrido.
 from __future__ import annotations
 
 import os
+import re
 import select
 import struct
 import threading
@@ -24,6 +25,9 @@ import time
 from typing import Callable
 
 URGENT = (b'key="arx_privbit"', b'key="arx_ptrace"', b'key="arx_denied"')
+# borrar una regla de auditoría deja «type=CONFIG_CHANGE … op=remove_rule key="arx_…"»: la comprobación de las reglas de
+# Arx se adelanta (si no, esperaría al sondeo de 5 min; antes era un `auditctl -l` cada minuto)
+_RULE_GONE = re.compile(rb'type=CONFIG_CHANGE[^\n]*op="?remove_rule"?[^\n]*key="arx_')
 COALESCE_S = 0.5
 READ_MAX = 1 << 20
 IN_MODIFY, IN_CREATE, IN_MOVED_TO = 0x2, 0x100, 0x80
@@ -32,7 +36,13 @@ IN_ONLYDIR, IN_DONT_FOLLOW = 0x01000000, 0x02000000
 IN_NONBLOCK, IN_CLOEXEC = 0o4000, 0o2000000
 _EVENT = struct.Struct("iIII")
 
-_state: dict = {"mode": "off", "error": None, "wakes": 0, "path": None}
+_state: dict = {"mode": "off", "error": None, "wakes": 0, "path": None, "rules_removed": False}
+
+
+def take_rules_removed() -> bool:
+    """¿Se vieron reglas de Arx borradas desde la última vez? (y lo olvida)"""
+    hit, _state["rules_removed"] = bool(_state.get("rules_removed")), False
+    return hit
 _handle: list = [None]
 
 
@@ -112,6 +122,11 @@ class _Watcher:
             return False
         end = data.rfind(b"\n") + 1   # la línea a medias espera a la próxima vez
         self.off = start + end
+        if end and _RULE_GONE.search(data[:end]):
+            _state["rules_removed"] = True
+            _state["wakes"] += 1
+            self.on_event("audit")
+            return True
         if end and any(k in data[:end] for k in URGENT):
             _state["wakes"] += 1
             self.on_event("audit")

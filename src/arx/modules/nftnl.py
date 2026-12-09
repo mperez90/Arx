@@ -163,6 +163,99 @@ def set_elements(set_name: str, table: str = "arx", family: int = NFPROTO_INET):
     return None
 
 
+# ── contadores con nombre ────────────────────────────────────────────────────
+# exfil lee los suyos (tx_<servicio>) cada ~50 s; con `nft -j list counters` eran 1,2 procesos por minuto (soak de rc4 en
+# Rocky 9: los hijos de Arx, 0,13 % de CPU de un 0,71 % en reposo). Por netlink: NFT_MSG_GETOBJ filtrado por tabla y tipo.
+NFT_MSG_NEWOBJ = 18
+NFT_MSG_GETOBJ = 19
+NFT_OBJECT_COUNTER = 1
+NFTA_OBJ_TABLE = 1
+NFTA_OBJ_NAME = 2
+NFTA_OBJ_TYPE = 3
+NFTA_OBJ_DATA = 4
+NFTA_COUNTER_BYTES = 1
+NFTA_COUNTER_PACKETS = 2
+
+
+def counters_request(table: str = "arx", family: int = NFPROTO_INET, seq: int = 1) -> bytes:
+    body = struct.pack("=BBH", family, 0, 0)
+    body += _attr(NFTA_OBJ_TABLE, table.encode() + b"\0")
+    body += _attr(NFTA_OBJ_TYPE, struct.pack("!I", NFT_OBJECT_COUNTER))
+    return struct.pack("=IHHII", 16 + len(body), (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETOBJ,
+                       NLM_F_REQUEST | NLM_F_DUMP, seq, 0) + body
+
+
+def parse_counters(reply: bytes, table: str = "arx") -> tuple[dict[str, tuple[int, int]], str]:
+    """({nombre: (bytes, paquetes)}, estado) de un datagrama; estados como `parse`."""
+    out: dict[str, tuple[int, int]] = {}
+    off = 0
+    while off + 16 <= len(reply):
+        length, kind, flags, _seq, _pid = struct.unpack_from("=IHHII", reply, off)
+        if length < 16 or off + length > len(reply):
+            return out, "error"
+        body = reply[off + 16:off + length]
+        if flags & NLM_F_DUMP_INTR:
+            return out, "intr"
+        if kind == NLMSG_DONE:
+            return out, "done"
+        if kind == NLMSG_ERROR:
+            code = struct.unpack_from("=i", body, 0)[0] if len(body) >= 4 else -1
+            if code == 0:
+                return out, "done"
+            return out, "absent" if code == -errno.ENOENT else "error"
+        if kind == (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWOBJ:
+            name, tbl, typ, nbytes, npackets = None, None, None, None, None
+            for k, v in _attrs(body[4:]):
+                if k == NFTA_OBJ_TABLE:
+                    tbl = v.rstrip(b"\0").decode("utf-8", "replace")
+                elif k == NFTA_OBJ_NAME:
+                    name = v.rstrip(b"\0").decode("utf-8", "replace")
+                elif k == NFTA_OBJ_TYPE and len(v) == 4:
+                    typ = struct.unpack("!I", v)[0]
+                elif k == NFTA_OBJ_DATA:
+                    for ck, cv in _attrs(v):
+                        if ck == NFTA_COUNTER_BYTES and len(cv) == 8:
+                            nbytes = struct.unpack("!Q", cv)[0]
+                        elif ck == NFTA_COUNTER_PACKETS and len(cv) == 8:
+                            npackets = struct.unpack("!Q", cv)[0]
+            # un kernel que no filtra por tabla o tipo devolvería otros objetos: se descartan aquí
+            if name and tbl == table and typ == NFT_OBJECT_COUNTER and nbytes is not None:
+                out[name] = (nbytes, npackets or 0)
+        off += (length + 3) & ~3
+    return out, "more"
+
+
+def counters(table: str = "arx", family: int = NFPROTO_INET):
+    """{nombre: (bytes, paquetes)} de los contadores con nombre de la tabla; `ABSENT` si la tabla no existe; None si el
+    kernel no contesta como se espera (el llamador usa `nft`)."""
+    for attempt in range(MAX_RETRIES + 1):
+        found: dict[str, tuple[int, int]] = {}
+        try:
+            with socket.socket(_AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER) as sock:
+                sock.settimeout(TIMEOUT_S)
+                sock.bind((0, 0))
+                sock.send(counters_request(table, family, seq=attempt + 1))
+                state = "more"
+                while state == "more":
+                    data = sock.recv(RECV_BYTES)
+                    if not data:
+                        return None
+                    got, state = parse_counters(data, table)
+                    found.update(got)
+                    if len(found) > MAX_ELEMENTS:
+                        return None
+        except (OSError, ValueError, struct.error):
+            return None
+        if state == "done":
+            return found
+        if state == "absent":
+            return ABSENT
+        if state == "intr":
+            continue
+        return None
+    return None
+
+
 # ── borrar elementos ─────────────────────────────────────────────────────────
 # `nft delete element` escribe la clave como texto, y el número de un cgroup que ya no existe no se puede escribir: nft lo
 # toma por una ruta («cgroupv2 path fails: No such file or directory»; medido en nft 1.0.9, kernel 6.8, también en un set

@@ -162,13 +162,14 @@ docker exec "$VIC" python3 /src/lab/driver.py release
 step "F17 vacunas: canal servido desde otra máquina; la firma manda, y cada host valida por su cuenta"
 docker run -d --name "$VIC2" --network "$NET" -v "$PWD":/src:ro ubuntu:22.04 bash -c '
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq >/dev/null 2>&1
-  apt-get install -y -qq python3 >/dev/null 2>&1
+  apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
+  apt-get -o Acquire::Retries=5 install -y -qq python3 >>/tmp/setup.log 2>&1
   mkdir -p /work/labcfg /work/labstate
   # solo este host tiene este binario: una regla que case con él no puede valer aquí
   printf "binario legitimo del host B: lab-minero-legit\n" > /usr/bin/aa-herramienta-b
   touch /ready; sleep infinity' >/dev/null
-docker exec "$VIC2" bash -c 'for i in $(seq 180); do [ -f /ready ] && exit 0; sleep 1; done; exit 1'
+docker exec "$VIC2" bash -c 'for i in $(seq 600); do [ -f /ready ] && exit 0; sleep 1; done; exit 1' \
+  || { echo "[FAIL] el segundo host no quedó listo; su apt:"; docker exec "$VIC2" tail -25 /tmp/setup.log; exit 1; }
 docker exec "$VIC" python3 /src/lab/driver.py vaccine-sign
 # El "canal" es un servidor cualquiera, aquí incluso el del atacante: sin la clave no puede colar nada
 docker exec "$ATT" mkdir -p /srv/canal

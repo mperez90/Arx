@@ -122,6 +122,12 @@ def apply_rules(paths: list[str], present: str, ino_of=cgroup_ino) -> int:
 
 
 def read_counters() -> dict[str, int] | None:
+    from arx.modules import nftnl
+    got = nftnl.counters()
+    if got is nftnl.ABSENT:
+        return {}
+    if got is not None:   # por netlink, sin lanzar nft
+        return {name: b for name, (b, _p) in got.items() if name.startswith("tx_")}
     try:
         r = subprocess.run(["nft", "-j", "list", "counters", "table", "inet", "arx"], capture_output=True, text=True,
                            timeout=15)

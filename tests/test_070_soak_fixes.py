@@ -10,7 +10,9 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import maintenance, trust  # noqa: E402
+import struct  # noqa: E402
+
+from arx.modules import exfil, maintenance, nftnl, trust  # noqa: E402
 
 
 class LauncherEnv(unittest.TestCase):
@@ -73,6 +75,42 @@ class TrustMemo(unittest.TestCase):
         trust.assess_async("nginx")
         trust.assess_async("nginx")
         self.assertEqual(self.calls, 2)
+
+
+def _obj(table: str, name: str, nbytes: int, typ: int = nftnl.NFT_OBJECT_COUNTER) -> bytes:
+    data = nftnl._attr(nftnl.NFTA_COUNTER_BYTES, struct.pack("!Q", nbytes)) + \
+        nftnl._attr(nftnl.NFTA_COUNTER_PACKETS, struct.pack("!Q", 7))
+    body = struct.pack("=BBH", 1, 0, 0) + nftnl._attr(nftnl.NFTA_OBJ_TABLE, table.encode() + b"\0") + \
+        nftnl._attr(nftnl.NFTA_OBJ_NAME, name.encode() + b"\0") + \
+        nftnl._attr(nftnl.NFTA_OBJ_TYPE, struct.pack("!I", typ)) + nftnl._attr(nftnl.NFTA_OBJ_DATA | 0x8000, data)
+    return struct.pack("=IHHII", 16 + len(body), (nftnl.NFNL_SUBSYS_NFTABLES << 8) | nftnl.NFT_MSG_NEWOBJ,
+                       nftnl.NLM_F_MULTI, 1, 0) + body
+
+
+class NetlinkCounters(unittest.TestCase):
+    """exfil leía sus contadores con un `nft -j list counters` cada ~50 s (1,2 procesos por minuto en reposo): ahora por
+    netlink (NFT_MSG_GETOBJ), comprobado contra nft en los núcleos de Ubuntu 24.04, Debian 13 y Rocky 9."""
+
+    def test_named_counters_of_the_table(self):
+        done = struct.pack("=IHHII", 20, nftnl.NLMSG_DONE, nftnl.NLM_F_MULTI, 1, 0) + b"\0" * 4
+        reply = _obj("arx", "tx_nginx", 12345) + _obj("arx", "tx_sshd", 9) + _obj("other", "tx_x", 1) + \
+            _obj("arx", "q1", 5, typ=2) + done
+        got, state = nftnl.parse_counters(reply)
+        self.assertEqual(state, "done")
+        self.assertEqual(got, {"tx_nginx": (12345, 7), "tx_sshd": (9, 7)})
+
+    def test_exfil_uses_netlink_and_falls_back_to_nft(self):
+        with mock.patch.object(nftnl, "counters", lambda: {"tx_a": (10, 1), "other": (3, 1)}), \
+                mock.patch.object(exfil.subprocess, "run", lambda *a, **k: self.fail("nft no hace falta")):
+            self.assertEqual(exfil.read_counters(), {"tx_a": 10})
+        with mock.patch.object(nftnl, "counters", lambda: nftnl.ABSENT):
+            self.assertEqual(exfil.read_counters(), {})
+
+        class R:
+            stdout = '{"nftables": [{"counter": {"name": "tx_b", "bytes": 4}}]}'
+        with mock.patch.object(nftnl, "counters", lambda: None), \
+                mock.patch.object(exfil.subprocess, "run", lambda *a, **k: R()):
+            self.assertEqual(exfil.read_counters(), {"tx_b": 4})
 
 
 if __name__ == "__main__":
