@@ -186,6 +186,23 @@ def hash_word(word: str) -> dict:
     return {"algo": "scrypt", "n": 2**14, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
 
 
+def read_word(prompt: str) -> str:
+    """La palabra de autorización: sin eco en una terminal; sin terminal (un script, `ssh host arx …`), la primera línea
+    de la entrada estándar, sin el aviso de getpass ni una traza si no llega nada (antes: EOFError a la cara)."""
+    import getpass
+    import sys
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            return getpass.getpass(prompt).strip()
+        print(prompt, end="", flush=True)
+        line = sys.stdin.readline() if sys.stdin is not None else ""
+        print()
+        return line.strip()
+    except (EOFError, KeyboardInterrupt, OSError):
+        print()
+        return ""
+
+
 def verify_word(word: str, stored: dict) -> bool:
     if not stored or stored.get("algo") != "scrypt":
         return False

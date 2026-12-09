@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
+from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, webroots)
 
@@ -1001,6 +1001,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
+    findings += _quietly(lambda: flood.sweep(bool(enforce), cfg), [])   # B1: inundaciones, frenadas por origen
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
         _self_checked[0] = time.monotonic()
         findings += _quietly(lambda: service.self_check(), [])

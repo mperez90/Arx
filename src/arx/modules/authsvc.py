@@ -310,6 +310,10 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
         paths = sorted({p for pat in patterns for p in glob.glob(pat)})[:LOGS_MAX]
         lines, changed = _new_lines(paths, cursors)
         touched = touched or changed
+        if service == "http":   # B1: la capa 7 del freno de inundaciones cuenta las mismas líneas, sin releerlas
+            from arx.modules import flood
+            for _path, line in lines:
+                flood.http_line(line, now)
         for _path, line in lines:
             port = None
             if service == "pg":

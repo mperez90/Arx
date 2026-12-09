@@ -257,7 +257,6 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_authorize(args: argparse.Namespace) -> int:
-    import getpass
 
     from arx import config
     from arx.modules import response
@@ -284,7 +283,7 @@ def cmd_authorize(args: argparse.Namespace) -> int:
     # lo que vas a autorizar, antes de pedirte la palabra
     print(f"  [{item['sev']}] {printable(item['detail'])}")
     print(f"  → {printable(item['remediation'])}")
-    word = getpass.getpass(tr("Authorization word: ")).strip()
+    word = config.read_word(tr("Authorization word: "))
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. Action NOT authorized."))
         return 1
@@ -296,7 +295,6 @@ def cmd_authorize(args: argparse.Namespace) -> int:
 
 
 def cmd_unblock(args: argparse.Namespace) -> int:
-    import getpass
 
     from arx import config
     from arx.modules import response
@@ -316,7 +314,7 @@ def cmd_unblock(args: argparse.Namespace) -> int:
     if not cfg.get("auth_word"):
         print(tr("No authorization word configured. Run:  arx setup"))
         return 1
-    word = getpass.getpass(tr("Authorization word: ")).strip()
+    word = config.read_word(tr("Authorization word: "))
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. The block stays in force."))
         return 1
@@ -326,7 +324,6 @@ def cmd_unblock(args: argparse.Namespace) -> int:
 
 
 def cmd_unlock(args: argparse.Namespace) -> int:
-    import getpass
 
     from arx import config
     from arx.modules import response
@@ -349,7 +346,7 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     if not cfg.get("auth_word"):
         print(tr("No authorization word configured. Run:  arx setup"))
         return 1
-    word = getpass.getpass(tr("Authorization word: ")).strip()
+    word = config.read_word(tr("Authorization word: "))
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. The account stays locked."))
         return 1
@@ -363,7 +360,6 @@ def cmd_unlock(args: argparse.Namespace) -> int:
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    import getpass
 
     from arx import config
     from arx.modules import response
@@ -390,7 +386,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
     if not cfg.get("auth_word"):
         print(tr("No authorization word configured. Run:  arx setup"))
         return 1
-    word = getpass.getpass(tr("Authorization word: ")).strip()
+    word = config.read_word(tr("Authorization word: "))
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. It stays in quarantine."))
         return 1
@@ -402,7 +398,6 @@ def cmd_restore(args: argparse.Namespace) -> int:
 def cmd_undo(args: argparse.Namespace) -> int:
     """W0 (0.1.0): un solo comando para deshacer lo que Arx hizo por su cuenta (bloqueos, confinamientos, cuentas,
     cuarentena). Sin argumento lo lista; con uno, lo deshace con tu palabra: deshacer es aflojar."""
-    import getpass
 
     from arx import config
     from arx.modules import response
@@ -426,7 +421,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
     if not cfg.get("auth_word"):
         print(tr("No authorization word configured. Run:  arx setup"))
         return 1
-    word = getpass.getpass(tr("Authorization word: ")).strip()
+    word = config.read_word(tr("Authorization word: "))
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. Nothing was undone."))
         return 1

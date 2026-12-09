@@ -61,7 +61,7 @@ MAX_QUARANTINE_BYTES = 1024 * 1024 * 1024
 MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde venga
 CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
-BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
+BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "net",
                "credential_guessed": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
                "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "attack_tool": "proc",
@@ -121,6 +121,9 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                   "reversible")),
     "intel_ip": (1, tr("block the IP in the firewall (temporary, auto-expires)"), True,
                  tr("it comes from a vaccine validated on this host: blocking it is reversible")),
+    # B1: con --enforce el núcleo ya la frena en el instante; aquí se registra (arx unblock) y se asegura
+    "flood": (1, tr("throttle that source in the kernel (it keeps getting in, slowly; auto-expires)"), True,
+              tr("throttling one source keeps everyone else served and cuts nobody off")),
     "port_scan": (1, tr("block the source IP in the firewall (temporary, auto-expires)"), True,
                   tr("cutting reconnaissance is reversible and touches nothing local")),
     "credential_guessed": (1, tr("block the source IP in the firewall (temporary, auto-expires) and tell you"), True,
@@ -565,6 +568,16 @@ def _out_of_bounds(cfg: dict) -> list[str]:
     return [t.strip() for t in re.split(r"[,\s]+", raw) if t.strip()]
 
 
+def ssh_session_peers() -> set[str]:
+    """Las IP de las sesiones SSH ya autenticadas ahora mismo (un `nc host 22` sin autenticar no cuenta: B29). Sin
+    efectos: lo lee también el freno de inundaciones para no frenar nunca a quien administra."""
+    ssh = ssh_ports()
+    return {c["remote_ip"] for c in recon.connection_owners()
+            if c.get("state") == "ESTABLISHED" and c.get("local_port") in ssh
+            and (c.get("exe") or "").rsplit("/", 1)[-1] in _SSHD_EXES
+            and isinstance(c.get("pid"), int) and _is_ssh_session(c["pid"])}
+
+
 def _never_block_ips() -> set[str]:
     """IPs que JAMÁS reciben un bloqueo automático.
 
@@ -575,11 +588,7 @@ def _never_block_ips() -> set[str]:
       y seguir con la fuerza bruta (B29). Solo cuenta el proceso de una sesión ya abierta.
     """
     out = set(recon.local_ips())
-    ssh = ssh_ports()
-    current = {c["remote_ip"] for c in recon.connection_owners()
-               if c.get("state") == "ESTABLISHED" and c.get("local_port") in ssh
-               and (c.get("exe") or "").rsplit("/", 1)[-1] in _SSHD_EXES
-               and isinstance(c.get("pid"), int) and _is_ssh_session(c["pid"])}
+    current = ssh_session_peers()
     path = config.state_dir() / "ssh-peers.json"
     peers = config.read_json(path, {})
     now = _now().timestamp()
@@ -617,7 +626,7 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("SSH port: blocking it would lock you out of the server")
         if str(port) in oob:
             return tr("port marked out-of-bounds")
-    if kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed") and target.get("ip"):
+    if kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed", "flood") and target.get("ip"):
         ip = str(target["ip"])
         if ip in _never_block_ips():
             return tr("untouchable IP (the host's own or with an active operator session)")
@@ -843,6 +852,12 @@ def _revert_argv(revert) -> list[str] | None:
             return None
         return ["nft", "delete", "element", "inet", "arx", f"tarpit{fam}",
                 f"{{ {revert['ip']} }}"]
+    if isinstance(revert, dict) and revert.get("tool") == "nft_flood" and revert.get("set") in ("flood_r", "flood_c"):
+        try:
+            fam = ipaddress.ip_address(str(revert.get("ip", ""))).version
+        except ValueError:
+            return None
+        return ["nft", "delete", "element", "inet", "arx", f"{revert['set']}{fam}", f"{{ {revert['ip']} }}"]
     if isinstance(revert, dict) and revert.get("tool") == "nft_exfil":
         h = revert.get("handle")
         return ["nft", "delete", "rule", "inet", "arx", "exfil", "handle", str(h)] \
@@ -2411,7 +2426,8 @@ def _execute_tier2(finding: dict) -> str:
         if reason:  # root, de sistema o la última de administración: origen + esa sesión, la cuenta no se toca
             return contain_session(finding, by, reason, config.load_config())["summary"]
         return contain_identity(finding, by)["summary"]
-    if kind in ("listen_ports", "port_scan", "auth_bruteforce", "reverse_shell", "intel_ip", "credential_guessed"):
+    if kind in ("listen_ports", "port_scan", "auth_bruteforce", "reverse_shell", "intel_ip", "credential_guessed",
+                "flood"):
         # reapareció tras expirar y decidiste tú: la misma contención, otra hora
         cfg = config.load_config()
         reason = protected_reason(finding, cfg)
@@ -2744,7 +2760,15 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{r.get('proto')}", str(r.get("port")))
                 "nft_c2": lambda r: (f"c2_out{ipaddress.ip_address(str(r.get('ip'))).version}",
                                      f"{r.get('ip')} . {r.get('port')}"),
                 "nft_tarpit": lambda r: (f"tarpit{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
+                "nft_flood": lambda r: (f"{_flood_set(r)}{ipaddress.ip_address(str(r.get('ip'))).version}",
+                                        str(r.get("ip"))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip")))}
+
+
+def _flood_set(r: dict) -> str:
+    if r.get("set") not in ("flood_r", "flood_c"):
+        raise ValueError("flood set")
+    return str(r["set"])
 
 
 def _nft_has(name: str, element: str) -> bool:
@@ -4045,6 +4069,51 @@ def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
               m=THROTTLE_TTL_MIN), revert
 
 
+def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str, dict | None]:
+    """B1. Una fuente que inunda: el núcleo ya la frena (se asegura y se registra, para `arx unblock`); una inundación
+    HTTP con forma de tal y confirmada por el núcleo, al tarpit; SYN con las cookies apagadas, se encienden."""
+    from arx.modules import flood
+    what, ip = target.get("what"), str(target.get("ip") or "")
+    if what in ("rate", "concurrent") and ip:
+        try:
+            fam = ipaddress.ip_address(ip).version
+        except ValueError:
+            return tr("invalid IP ({ip}): not throttled", ip=ip), None
+        base = "flood_r" if what == "rate" else "flood_c"
+        r = subprocess.run(["nft", "add", "element", "inet", "arx", f"{base}{fam}",
+                            f"{{ {ip} timeout {flood.FLAG_MIN}m }}"], capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
+        revert = {"tool": "nft_flood", "ip": ip, "set": base}
+        register_block(finding, revert)
+        return tr("IP {ip} throttled in the kernel: a few new connections per second, the rest of the server "
+                  "untouched (auto-expires; arx unblock {ip} lifts it now)", ip=ip), revert
+    if what == "http" and ip and target.get("shaped") and not target.get("unverified"):
+        try:
+            fam = ipaddress.ip_address(ip).version
+        except ValueError:
+            return tr("invalid IP ({ip}): not throttled", ip=ip), None
+        if not _nft_setup():
+            return tr("nftables present but the arx table could not be prepared"), None
+        r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
+                            f"{{ {ip} timeout {DEFAULT_TTL_MIN}m }}"], capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
+        revert = {"tool": "nft_tarpit", "ip": ip}
+        register_block(finding, revert)
+        return tr("IP {ip} THROTTLED in nftables (per-IP rate limit ~2 conn/s and ~50 pkt/s; auto-expires in "
+                  "{DEFAULT_TTL_MIN} min)", ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN), revert
+    if what == "syn" and target.get("syncookies") == 0:
+        try:
+            with open("/proc/sys/net/ipv4/tcp_syncookies", "w") as f:
+                f.write("1\n")
+        except OSError as e:
+            return tr("could not turn SYN cookies on ({e})", e=type(e).__name__), None
+        return tr("SYN cookies turned on (net.ipv4.tcp_syncookies=1); to turn them off again:  sysctl -w "
+                  "net.ipv4.tcp_syncookies=0"), None
+    return tr("log and alert"), None
+
+
 def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | None]:
     """Ejecuta una remediación Tier 1 reversible SOLO en Linux+root.
 
@@ -4152,6 +4221,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
                 + fallback), revert
     if kind == "canary":
         return tr("alert level raised and context captured"), None
+    if kind == "flood":
+        return _flood_response(finding, target, cfg)
     if kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed") and target.get("ip"):
         ip = str(target["ip"])
         try:

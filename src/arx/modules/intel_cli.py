@@ -128,7 +128,7 @@ def _abuseipdb(args) -> int:
         if not cfg.get("auth_word"):
             print(tr("No authorization word configured. Run:  arx setup"))
             return 1
-        word = getpass.getpass(tr("To turn reporting on, your authorization word: ")).strip()
+        word = config.read_word(tr("To turn reporting on, your authorization word: "))
         if not config.verify_word(word, cfg.get("auth_word", {})):
             print(tr("Wrong word. Nothing changed."))
             return 1

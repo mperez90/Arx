@@ -95,6 +95,7 @@ shown above. Both only need Docker.
 | The host firewall emptied, a chain switched from drop to accept, or a drop rule removed (`iptables -F`, `nft flush ruleset`) | High or medium alert naming the program that did it, from the kernel's own record | VM |
 | Kernel protections weakened: ASLR off, `ptrace` opened, protected links off, `core_pattern` or `modprobe` pointing at a planted program | High alert with the command that puts it back; critical for a planted program | VM |
 | Auditing switched off in the kernel (`auditctl -e 0`) or its rules flushed; system logs deleted or emptied without rotation | Switches auditing back on, puts its rules back and alerts; alert for the logs | VM |
+| A connection or HTTP flood from one source | The kernel throttles only that source at once (it keeps getting in, slowly); everyone else keeps being served. SYN floods are absorbed with SYN cookies | Hetzner |
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
 | Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
 | Decoy (canary) file read | High-severity alert | Lab |

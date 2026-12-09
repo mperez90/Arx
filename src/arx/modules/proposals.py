@@ -243,7 +243,6 @@ def revert_ssh(pid: str) -> str:
 
 
 def run(action: str = "list", pid: str | None = None) -> int:
-    import getpass
 
     if action == "list":
         from arx.modules import hardening, noexec
@@ -269,7 +268,7 @@ def run(action: str = "list", pid: str | None = None) -> int:
     if not cfg.get("auth_word"):
         print(tr("No authorization word configured. Run:  arx setup"))
         return 1
-    word = getpass.getpass(tr("Authorization word: ")).strip()
+    word = config.read_word(tr("Authorization word: "))
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. Nothing was changed."))
         return 1

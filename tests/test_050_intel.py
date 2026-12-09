@@ -201,7 +201,7 @@ class Cli(Base):
         from arx import cli
         out = io.StringIO()
         with mock.patch("sys.stdout", out), mock.patch("sys.stdin", io.StringIO(stdin)), \
-                mock.patch("getpass.getpass", lambda prompt="": word or ""):
+                mock.patch("arx.config.read_word", lambda prompt="": word or ""):
             try:
                 rc = cli.main(list(argv))
             except SystemExit as e:

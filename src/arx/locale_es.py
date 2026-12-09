@@ -4781,4 +4781,46 @@ ES = {
         'el programa que el núcleo ejecuta, como root, en cada fallo',
     'the program the kernel runs, as root, to load a module':
         'el programa que el núcleo ejecuta, como root, para cargar un módulo',
+    '{ip} opened new connections faster than {n}/s':
+        '{ip} abrió conexiones nuevas a más de {n}/s',
+    '{ip} held more than {n} connections open at once':
+        '{ip} mantuvo más de {n} conexiones abiertas a la vez',
+    ': the kernel throttles it to {t} new connections per second (no more than {c} open) until {m} min after it stops':
+        ': el núcleo la frena a {t} conexiones nuevas por segundo (no más de {c} abiertas) hasta {m} min después de que pare',
+    'one source flooding the server: throttling only that source keeps everyone else served; whoever shares its address still gets in, slowly':
+        'un solo origen inunda el servidor: frenar solo a ese origen deja servidos a todos los demás; quien comparte su dirección sigue entrando, despacio',
+    '{ip} sent {r} web requests per second ({top}: {p} %, errors: {e} %)':
+        '{ip} hizo {r} peticiones web por segundo ({top}: {p} %, errores: {e} %)',
+    'the connection tracking table is almost full ({n} of {m}): the kernel starts dropping new connections':
+        'la tabla de seguimiento de conexiones está casi llena ({n} de {m}): el núcleo empieza a tirar conexiones nuevas',
+    'a flood of connections fills it; if it is real traffic, raise it:  sysctl -w net.netfilter.nf_conntrack_max={m2}':
+        'una inundación de conexiones la llena; si es tráfico real, amplíala:  sysctl -w net.netfilter.nf_conntrack_max={m2}',
+    'an HTTP flood hammers one page or keeps failing; throttling that source keeps the site up for everyone else':
+        'una inundación HTTP machaca una página o no para de fallar; frenar a ese origen mantiene el sitio para todos los demás',
+    'SYN flood with SYN cookies off: the kernel dropped {n} connection attempts since the last sweep, legitimate ones among them':
+        'inundación SYN con las SYN cookies apagadas: el núcleo tiró {n} intentos de conexión desde el último barrido, legítimos entre ellos',
+    'SYN cookies let the kernel answer a SYN flood without filling its queue; with them off, the flood shuts everyone out':
+        'las SYN cookies dejan al núcleo contestar a una inundación SYN sin llenar su cola; apagadas, la inundación deja fuera a todos',
+    'SYN flood: the kernel answered {n} SYN cookies since the last sweep and keeps serving':
+        'inundación SYN: el núcleo contestó {n} SYN cookies desde el último barrido y sigue sirviendo',
+    'spoofed sources cannot be throttled one by one; SYN cookies already absorb it':
+        'los orígenes falsificados no se pueden frenar uno a uno; las SYN cookies ya la absorben',
+    ' — not throttled: ':
+        ' — sin frenar: ',
+    'varied pages without errors look like a crawler or a proxy':
+        'páginas variadas y sin errores parecen un rastreador o un proxy',
+    'the kernel does not see a connection from that address (a forged header?)':
+        'el núcleo no ve ninguna conexión desde esa dirección (¿una cabecera falsa?)',
+    'throttle that source in the kernel (it keeps getting in, slowly; auto-expires)':
+        'frenar ese origen en el núcleo (sigue entrando, despacio; caduca sola)',
+    'throttling one source keeps everyone else served and cuts nobody off':
+        'frenar un origen deja servidos a todos los demás y no corta a nadie',
+    'IP {ip} throttled in the kernel: a few new connections per second, the rest of the server untouched (auto-expires; arx unblock {ip} lifts it now)':
+        'IP {ip} frenada en el núcleo: unas pocas conexiones nuevas por segundo, el resto del servidor intacto (caduca sola; arx unblock {ip} la suelta ya)',
+    'SYN cookies turned on (net.ipv4.tcp_syncookies=1); to turn them off again:  sysctl -w net.ipv4.tcp_syncookies=0':
+        'SYN cookies encendidas (net.ipv4.tcp_syncookies=1); para apagarlas otra vez:  sysctl -w net.ipv4.tcp_syncookies=0',
+    'invalid IP ({ip}): not throttled':
+        'IP no válida ({ip}): sin frenar',
+    'could not turn SYN cookies on ({e})':
+        'no se pudieron encender las SYN cookies ({e})',
 }

@@ -1374,6 +1374,32 @@ the CPU or the disk at 100 %. Arx is built to stay up and say so:
   expires by itself, `arx unblock` lifts it, and a reboot clears it. Arx never slows down a system
   service, root or an administrator (sudo, admin or wheel); those floods are only reported.
 
+**Network floods** are throttled per source, in the kernel, without cutting anyone off:
+
+- **An address that opens new connections faster than 100 per second, or holds more than 300 at once**, is marked
+  by the kernel itself. In observation Arx only tells you. With `--enforce` the kernel throttles it that same instant:
+  5 new connections per second and no more than 300 open. What it already had open keeps working, and anyone who
+  shares that address (an office behind one public IP) still gets in, slowly. Every other address is untouched. The
+  mark lifts 10 minutes after the flood stops; `arx unblock <ip>` lifts it now, and from then on Arx leaves that
+  address alone (`arx ai decisions --forget` undoes that).
+- **Never throttled:** private networks (a load balancer, your containers), the server's own addresses, any address
+  with an authenticated SSH session, and what you list in `flood.allow`.
+- **SYN floods** from spoofed sources can't be throttled one by one: the kernel's SYN cookies absorb them and Arx
+  tells you. If SYN cookies are off and the flood is shutting legitimate clients out, `--enforce` turns them on.
+- **A full connection tracking table** (the kernel starts dropping new connections) is a high alert with the command
+  that enlarges it.
+- **HTTP floods**, from nginx or Apache logs: an address over 20 requests per second that hammers one page or keeps
+  failing, and that the kernel sees connected (a forged `X-Forwarded-For` header is not enough to throttle someone
+  else), goes to the tarpit with `--enforce` (about 2 new connections and 50 packets per second, one hour). A varied
+  crawler without errors is only reported.
+
+Measured on Hetzner (Ubuntu 24.04, nginx, `--enforce`): a connection flood was held to 5 per second from the second
+second; 450 held connections were capped; an HTTP flood at 21,000 requests per second dropped to 22 in about a minute.
+A legitimate client on another address got every answer, at its usual speed, through all three.
+
+Thresholds in `/etc/arx/config.json`: `"flood": {"new_per_s": 100, "burst": 200, "concurrent": 300,
+"throttle_per_s": 5, "http_rps": 20, "allow": ["203.0.113.0/24"]}`; `"enabled": false` turns it off.
+
 ---
 
 ## 11. Tools

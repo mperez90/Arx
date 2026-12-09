@@ -324,7 +324,7 @@ class Modes(Base):
 class Cli(Base):
     def run_cli(self, *argv, word="palabra"):
         from arx import cli
-        with mock.patch("getpass.getpass", lambda prompt="": word), mock.patch.object(gate, "install_unit",
+        with mock.patch("arx.config.read_word", lambda prompt="": word), mock.patch.object(gate, "install_unit",
                                                                                    lambda *a: False), \
                 mock.patch.object(gate, "systemctl", lambda *a: True), mock.patch("sys.stdout"):
             return cli.main(["gate", *argv])
@@ -369,7 +369,7 @@ class Cli(Base):
         self.run_cli("on")
         calls = []
         from arx import cli
-        with mock.patch("getpass.getpass", lambda prompt="": "palabra"), \
+        with mock.patch("arx.config.read_word", lambda prompt="": "palabra"), \
                 mock.patch.object(gate, "systemctl", lambda *a: calls.append(a) or True), mock.patch("sys.stdout"):
             cli.main(["gate", "off"])
         self.assertEqual(calls, [("restart", "arx-gate.service")])     # nunca stop ni disable

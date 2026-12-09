@@ -1387,6 +1387,34 @@ CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
   servicio del sistema, a root ni a un administrador (sudo, admin o wheel); esas inundaciones solo se
   avisan.
 
+**Las inundaciones de red** se frenan por origen, en el núcleo, sin cortar a nadie:
+
+- **Una dirección que abre conexiones nuevas a más de 100 por segundo, o que mantiene más de 300 a la vez**, la marca
+  el propio núcleo. En observación Arx solo te avisa. Con `--enforce` el núcleo la frena en ese mismo instante: 5
+  conexiones nuevas por segundo y no más de 300 abiertas. Lo que ya tenía abierto sigue funcionando, y quien comparte
+  esa dirección (una oficina tras una IP pública) sigue entrando, despacio. Las demás direcciones ni se enteran. La
+  marca se levanta 10 minutos después de que pare; `arx unblock <ip>` la levanta ya, y desde entonces Arx deja en paz
+  esa dirección (`arx ai decisions --forget` lo deshace).
+- **Nunca se frenan:** las redes privadas (un balanceador, tus contenedores), las direcciones del propio servidor,
+  cualquier dirección con una sesión SSH autenticada y lo que pongas en `flood.allow`.
+- **Las inundaciones SYN** desde orígenes falsificados no se pueden frenar una a una: las SYN cookies del núcleo las
+  absorben y Arx te lo dice. Si las SYN cookies están apagadas y la inundación deja fuera a los clientes legítimos,
+  `--enforce` las enciende.
+- **La tabla de seguimiento de conexiones llena** (el núcleo empieza a tirar conexiones nuevas) es un aviso alto con
+  la orden que la amplía.
+- **Las inundaciones HTTP**, desde los registros de nginx o Apache: una dirección de más de 20 peticiones por segundo
+  que machaca una página o no para de fallar, y que el núcleo ve conectada (una cabecera `X-Forwarded-For` falsa no
+  basta para frenar a otro), va al tarpit con `--enforce` (unas 2 conexiones nuevas y 50 paquetes por segundo, una
+  hora). Un rastreador variado y sin errores solo se avisa.
+
+Medido en Hetzner (Ubuntu 24.04, nginx, `--enforce`): una inundación de conexiones quedó en 5 por segundo desde el
+segundo segundo; 450 conexiones sostenidas quedaron topadas; una inundación HTTP de 21.000 peticiones por segundo bajó
+a 22 en un minuto. Un cliente legítimo desde otra dirección tuvo todas sus respuestas, a su velocidad de siempre,
+durante las tres.
+
+Umbrales en `/etc/arx/config.json`: `"flood": {"new_per_s": 100, "burst": 200, "concurrent": 300,
+"throttle_per_s": 5, "http_rps": 20, "allow": ["203.0.113.0/24"]}`; `"enabled": false` lo apaga.
+
 ---
 
 ## 11. Herramientas

@@ -166,7 +166,7 @@ class UndoCommand(unittest.TestCase):
 
     def run_cmd(self, ref, word):
         out = io.StringIO()
-        with mock.patch("getpass.getpass", lambda prompt="": word), redirect_stdout(out):
+        with mock.patch("arx.config.read_word", lambda prompt="": word), redirect_stdout(out):
             rc = cli.cmd_undo(argparse.Namespace(ref=ref))
         return rc, out.getvalue()
 
