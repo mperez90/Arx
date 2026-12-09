@@ -2073,6 +2073,32 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True)
     return status
 
 
+C2_TTL_MIN = 7 * 24 * 60   # el C2 de una intrusión confirmada: una semana (arx undo lo levanta antes)
+
+
+def cut_c2(ip: str, port: int, user: str, ttl_min: int = C2_TTL_MIN) -> str | None:
+    """Corta la salida hacia un C2 de una intrusión confirmada (dirección . puerto, en salida y reenvío), con su
+    reversión registrada. Nunca una dirección no pública ni una de las intocables (las del host, la del operador)."""
+    try:
+        addr = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return None
+    if not addr.is_global or not (isinstance(port, int) and 0 < port < 65536) or str(addr) in _never_block_ips():
+        return None
+    if not (_nft_available() and _nft_setup()):
+        return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
+    r = subprocess.run(["nft", "add", "element", "inet", "arx", f"c2_out{addr.version}",
+                        f"{{ {addr} . {port} timeout {ttl_min}m }}"], capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
+    f = {"kind": "c2_contact", "sev": "crit", "target": {"ip": str(addr), "port": port, "user": user},
+         "detail": tr("C2 of the intrusion on {user}: {ip}:{port}", user=user, ip=addr, port=port),
+         "fp_key": f"c2_contact|{user}|{addr}|{port}"}
+    register_block(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min=ttl_min)
+    return tr("channel to {ip}:{port} cut (it spoke with it; {d} days, arx undo lifts it)", ip=addr, port=port,
+              d=ttl_min // 1440)
+
+
 def block_source(ip: str, by: str, detail: str | None = None, cfg: dict | None = None) -> tuple[bool, str]:
     """E7: «bloquear el origen», decidido por una persona (botón o terminal). Endurecer: sin código, pero con las
     mismas salvaguardas que lo automático (tu IP de gestión, las del host, la lista que nunca se bloquea) y con

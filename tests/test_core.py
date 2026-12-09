@@ -3641,7 +3641,8 @@ class AcceptFlowTests(unittest.TestCase):
                 raise t
         with mock.patch.object(self.g, "sweep", fake_sweep), mock.patch.object(self.g.time, "sleep", fake_sleep), \
              mock.patch.object(self.g.lic, "validate", lambda: None), mock.patch("sys.stdout"), \
-             self.assertRaises(KeyboardInterrupt):
+             mock.patch("arx.modules.vaccines.update_safely", lambda: None), \
+             self.assertRaises(KeyboardInterrupt):   # las vacunas: sin salir a internet desde una prueba
             self.g.run(interval=0)
         self.assertEqual(seen[1], {"ana@1.2.3.4": 1})
 
@@ -3779,7 +3780,9 @@ class VaccineChannelTests(unittest.TestCase):
 
     def test_without_the_asl_key_the_channel_stays_closed_and_nothing_is_fetched(self):
         fetch = mock.Mock()
-        self.assertEqual(self.v.ASL_PUBKEY, "")
+        p = mock.patch.object(self.v, "ASL_PUBKEY", "")
+        p.start()
+        self.addCleanup(p.stop)
         out = self.v.update(fetch=fetch, cfg={})
         fetch.assert_not_called()
         self.assertIn("falta la clave", out["reason"])
@@ -4295,7 +4298,8 @@ class AutoVaccineChannelTests(unittest.TestCase):
         fetch = mock.Mock()
         self.assertEqual(self.v.AUTO_FEED_URL, "")
         self.assertTrue(self.v.update_auto(fetch=fetch, pubkey=self.master_pub, cfg={})["unavailable"])
-        self.assertTrue(self.v.update_auto(fetch=fetch, cfg={"vaccine_auto_url": "https://x"})["unavailable"])
+        with mock.patch.object(self.v, "ASL_PUBKEY", ""):
+            self.assertTrue(self.v.update_auto(fetch=fetch, cfg={"vaccine_auto_url": "https://x"})["unavailable"])
         fetch.assert_not_called()
 
     def test_a_delegated_indicator_vaccine_is_applied_with_short_expiry(self):
@@ -10598,6 +10602,7 @@ class TelemetryTests(unittest.TestCase):
             def ask(p, d=None, key=None, a=answer):
                 return a if a and ("¿Te unes?" in p or "Join?" in p) else (d or "")
             with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), \
+                    mock.patch.object(setup.telegram, "bot_name", lambda token: None), \
                     mock.patch("sys.stdout", new=io.StringIO()):
                 setup.run()
             self.assertEqual(self.t.consent(), expected)

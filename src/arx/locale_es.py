@@ -5243,4 +5243,20 @@ ES = {
         "canal de los señuelos: {n} vacuna(s) aplicada(s) ({ids})",
     " (decoys, until {t})":
         " (señuelos, hasta {t})",
+    "{n} file(s) it left in shared places moved to quarantine: {paths}":
+        "{n} fichero(s) que dejó en sitios compartidos, a la cuarentena: {paths}",
+    "its crontab ({p}) moved to quarantine":
+        "su crontab ({p}), a la cuarentena",
+    "{n} at job(s) moved to quarantine":
+        "{n} trabajo(s) at, a la cuarentena",
+    "its user services no longer run without a session (linger off)":
+        "sus servicios de usuario ya no corren sin sesión (linger apagado)",
+    "channel to {ip}:{port} cut (it spoke with it; {d} days, arx undo lifts it)":
+        "canal a {ip}:{port} cortado (habló con él; {d} días, arx undo lo levanta)",
+    "the channel to {ip}:{port} is STILL OPEN (no usable nftables)":
+        "el canal a {ip}:{port} SIGUE ABIERTO (sin nftables utilizable)",
+    "could not cut {ip}:{port} ({e})":
+        "no se pudo cortar {ip}:{port} ({e})",
+    "C2 of the intrusion on {user}: {ip}:{port}":
+        "C2 de la intrusión en {user}: {ip}:{port}",
 }

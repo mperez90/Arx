@@ -328,9 +328,11 @@ def _run() -> int:
     review_now = False
     if providers:
         # C2: con una clave, lo primero que se ofrece es la revisión. Sin terminal, solo si se pide (gasta y envía).
+        # «sí» por defecto solo ante una persona en un terminal: gasta y envía (sin terminal, solo si se pide)
+        interactive = _ANSWERS is None and sys.stdin is not None and sys.stdin.isatty()
         review_now = _ask(tr("   Security review of this server with your model now? It reads the vulnerabilities, "
                              "what is exposed and what leaks, and proposes fixes; it changes nothing (y/n)"),
-                          "n" if _ANSWERS is not None else tr("y"), key="review_now").lower() in ("y", "s")
+                          tr("y") if interactive else "n", key="review_now").lower() in ("y", "s")
 
     cfg.update(
         {

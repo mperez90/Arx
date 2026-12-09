@@ -12,7 +12,10 @@ avisa en 2 s); esto cubre todo lo demás (sesiones, contenedores, procesos suelt
     destino que root ya había contactado despierta igual;
   · un hilo lee esos avisos y despierta el barrido (`wake("conn")`), que mira entonces las conexiones con su dueño
     (reverse shells, mineros, C2) en vez de esperar a su turno;
-  · lo que llega se cuenta (destinos nuevos por minuto) para `arx doctor`; no se guarda nada del contenido.
+  · lo que llega se cuenta (destinos nuevos por minuto) para `arx doctor`; no se guarda nada del contenido;
+  · y se recuerda, en memoria y 24 h, qué CUENTA habló con qué destino (dirección y puerto, de las cabeceras: el
+    paquete que registra es el SYN, sin datos). Cuando una intrusión se confirma, sus destinos son el C2 que hay que
+    cortar (señuelo, 9-dic: el cron del bot llamaba a su servidor cada 30 min y nada lo cortaba).
 
 Fallo abierto: sin NFLOG (un kernel sin nfnetlink_log, un contenedor sin permisos) todo sigue como antes, por barrido.
 """
@@ -23,6 +26,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 
 from arx.modules import dnswatch
 
@@ -35,6 +39,121 @@ WAKE_GAP_S = 5.0          # como mucho un despertar cada 5 s (y solo del barrido
 
 _state = {"mode": "off", "events": 0, "error": None, "last": None}
 _stop = threading.Event()
+NFULA_UID = 11
+COPY_RANGE = 64          # cabeceras IP y TCP: dirección y puerto, nunca contenido (es el SYN)
+KEEP_S = 24 * 3600
+MAX_UIDS, MAX_PER_UID = 256, 512
+_recent: "OrderedDict[int, OrderedDict[tuple[str, int], float]]" = OrderedDict()
+_recent_lock = threading.Lock()
+
+
+def _dest(payload: bytes | None) -> tuple[str | None, int | None]:
+    """(dirección, puerto TCP) de destino de las cabeceras de un paquete IPv4/IPv6."""
+    if not payload:
+        return None, None
+    v = payload[0] >> 4
+    try:
+        if v == 4 and len(payload) >= 20:
+            ihl = (payload[0] & 0x0F) * 4
+            daddr = socket.inet_ntop(socket.AF_INET, payload[16:20])
+            port = struct.unpack("!H", payload[ihl + 2:ihl + 4])[0] if payload[9] == 6 and len(payload) >= ihl + 4 \
+                else None
+            return daddr, port
+        if v == 6 and len(payload) >= 40:
+            daddr = socket.inet_ntop(socket.AF_INET6, payload[24:40])
+            port = struct.unpack("!H", payload[42:44])[0] if payload[6] == 6 and len(payload) >= 44 else None
+            return daddr, port
+    except (OSError, ValueError, struct.error):
+        pass
+    return None, None
+
+
+def events(data: bytes) -> list[tuple[int | None, str | None, int | None]]:
+    """(uid, destino, puerto) de cada aviso de conexión nueva de Arx en un datagrama de NFLOG."""
+    out, off = [], 0
+    while off + 16 <= len(data):
+        length, mtype = struct.unpack_from("=IH", data, off)
+        if length < 16 or off + length > len(data):
+            break
+        if mtype == (dnswatch.NFNL_SUBSYS_ULOG << 8) | dnswatch.NFULNL_MSG_PACKET:
+            ours, uid, payload = False, None, None
+            a = off + 20
+            while a + 4 <= off + length:
+                alen, atype = struct.unpack_from("=HH", data, a)
+                if alen < 4:
+                    break
+                body, t = data[a + 4:a + alen], atype & 0x7FFF
+                if t == dnswatch.NFULA_PREFIX and body.startswith(PREFIX.encode()):
+                    ours = True
+                elif t == NFULA_UID and len(body) >= 4:
+                    uid = struct.unpack("!I", body[:4])[0]
+                elif t == dnswatch.NFULA_PAYLOAD:
+                    payload = body
+                a += (alen + 3) & ~3
+            if ours:
+                out.append((uid, *_dest(payload)))
+        off += (length + 3) & ~3
+    return out
+
+
+def remember(uid: int | None, daddr: str | None, port: int | None, now: float | None = None) -> None:
+    if uid is None or not daddr or not port:
+        return
+    now = time.time() if now is None else now
+    with _recent_lock:
+        per = _recent.pop(uid, None) or OrderedDict()
+        per.pop((daddr, port), None)
+        per[(daddr, port)] = now
+        while len(per) > MAX_PER_UID:
+            per.popitem(last=False)
+        _recent[uid] = per
+        while len(_recent) > MAX_UIDS:
+            _recent.popitem(last=False)
+
+
+def destinations(uid: int, since: float) -> list[tuple[str, int]]:
+    """Los destinos (dirección, puerto) a los que habló la cuenta `uid` desde `since`."""
+    cut = max(since, time.time() - KEEP_S)
+    with _recent_lock:
+        return [k for k, t in (_recent.get(uid) or {}).items() if t >= cut]
+
+
+def seed_from_kernel(listing: dict | None = None, now: float | None = None) -> int:
+    """Lo que el núcleo aún recuerda (los conjuntos `seen_new`, 10 min) al arrancar: tras una actualización, la memoria
+    de «cuenta → destino» no empieza vacía. Devuelve cuántos."""
+    import json
+    now = time.time() if now is None else now
+    n = 0
+    for sset in ("seen_new4", "seen_new6"):
+        data = listing
+        if data is None:
+            try:
+                r = subprocess.run(["nft", "-j", "list", "set", "inet", "arx", sset], capture_output=True, text=True,
+                                   timeout=10)
+                data = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                data = {}
+        for obj in (data or {}).get("nftables") or []:
+            for e in ((obj.get("set") or {}).get("elem") or []) if isinstance(obj, dict) else []:
+                elem = e.get("elem") if isinstance(e, dict) and "elem" in e else {"val": e}
+                val = elem.get("val") if isinstance(elem, dict) else None
+                parts = (val or {}).get("concat") if isinstance(val, dict) else None
+                if not (isinstance(parts, list) and len(parts) == 3):
+                    continue
+                uid, daddr, port = parts
+                if isinstance(uid, int) and isinstance(daddr, str) and isinstance(port, int):
+                    left = elem.get("expires") if isinstance(elem.get("expires"), (int, float)) else 0
+                    remember(uid, daddr, port, now - max(0, 600 - left))
+                    n += 1
+        if listing is not None:
+            break
+    return n
+
+
+def shared(daddr: str, port: int, uid: int, since: float) -> bool:
+    """¿Habló también OTRA cuenta con ese destino? (infraestructura común: un espejo, un DNS, un servicio de la casa)"""
+    with _recent_lock:
+        return any(u != uid and per.get((daddr, port), 0) >= since for u, per in _recent.items())
 
 
 def rules_text(present: str) -> str:
@@ -65,24 +184,8 @@ def rules_text(present: str) -> str:
 
 
 def parse(data: bytes) -> int:
-    """Cuántos avisos de conexión nueva trae un datagrama de NFLOG (el contenido no interesa)."""
-    out, off = 0, 0
-    while off + 16 <= len(data):
-        length, mtype = struct.unpack_from("=IH", data, off)
-        if length < 16 or off + length > len(data):
-            break
-        if mtype == (dnswatch.NFNL_SUBSYS_ULOG << 8) | dnswatch.NFULNL_MSG_PACKET:
-            a = off + 20
-            while a + 4 <= off + length:
-                alen, atype = struct.unpack_from("=HH", data, a)
-                if alen < 4:
-                    break
-                if atype & 0x7FFF == dnswatch.NFULA_PREFIX and data[a + 4:a + alen].startswith(PREFIX.encode()):
-                    out += 1
-                    break
-                a += (alen + 3) & ~3
-        off += (length + 3) & ~3
-    return out
+    """Cuántos avisos de conexión nueva trae un datagrama de NFLOG."""
+    return len(events(data))
 
 
 def _subscribe() -> socket.socket:
@@ -93,8 +196,9 @@ def _subscribe() -> socket.socket:
     for fam in (socket.AF_INET, socket.AF_INET6):
         dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
     dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)))
-    # solo los metadatos: 0 bytes de paquete (no se copia contenido de nadie)
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", 0, 1, 0)))
+    # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
+    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE, 2,
+                                                                                            0)))
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
     except OSError:
@@ -136,9 +240,12 @@ def _listen(sock: socket.socket, wake) -> None:
             _state.update(error=type(e).__name__)
             time.sleep(0.5)
             continue
-        n = parse(data)
+        evs = events(data)
+        n = len(evs)
         if not n:
             continue
+        for uid, daddr, port in evs:
+            remember(uid, daddr, port)
         _state["events"] += n
         _state["last"] = time.time()
         now = time.monotonic()
@@ -162,6 +269,10 @@ def start(wake) -> bool:
         return False
     _stop.clear()
     _state.update(mode="on", error=None)
+    try:
+        seed_from_kernel()
+    except Exception:  # noqa: BLE001 - sin semilla, la memoria empieza vacía como antes
+        pass
     threading.Thread(target=_listen, args=(sock, wake), name="arx-netnew", daemon=True).start()
     return True
 

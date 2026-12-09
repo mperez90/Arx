@@ -35,8 +35,9 @@ from arx.redact import printable
 
 # D2 (decisión de Mauricio, 2026-12-09): los paquetes se sirven desde el recolector de ASL, por el túnel que ya existe
 FEED_URL = "https://telemetry.adsyslabs.com/vaccines/feed.signed.json"
-# Clave pública de ASL (hex). La privada vive offline. Vacía: el canal aún no está abierto.
-ASL_PUBKEY = ""
+# Clave pública de ASL (hex). La privada vive en el Llavero de Mauricio (arx-vaccines/master), generada el 2026-12-09
+# con `tools/vaccines/feed.py keygen --keychain`; nunca sale del Mac ni se muestra.
+ASL_PUBKEY = "27f571fdc377b08b6291f42997ce42f31c3686cfbff2aa17a44c9a812f1d4e03"
 
 UPDATE_EVERY_S = 86400
 MAX_FEED_BYTES = 2 * 1024 * 1024
