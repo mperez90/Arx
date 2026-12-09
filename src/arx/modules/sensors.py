@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import stat
 import shutil
 import subprocess
 import time
@@ -1100,6 +1101,11 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
         act = next((m.group(1) for line in ev if (m := _AUDIT_ID.search(line))), None)
         for path in names[:2]:
             gone = "" if os.path.lexists(path) else tr(" (already gone)")
+            try:   # en un directorio el SUID no hace nada y el SGID solo hereda el grupo (`chmod g+s /srv/compartido`)
+                if stat.S_ISDIR(os.lstat(path).st_mode):
+                    continue
+            except OSError:
+                pass
             for bit, kind, sev, setname in ((0o4000, "suid_new", "crit", "suid"), (0o2000, "sgid_new", "high", "sgid")):
                 if not mode & bit or path in known[setname] or (kind, path) in seen:
                     continue

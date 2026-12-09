@@ -54,6 +54,16 @@ class PrivBit(unittest.TestCase):
         got = self.read([event(53, "7ffd0000a000", "fed", f)])                        # 06755: los dos
         self.assertEqual(sorted(f["kind"] for f in got), ["sgid_new", "suid_new"])
 
+    def test_a_shared_directory_is_not_a_privilege(self):
+        """Soak de 0.1.0rc5 en Ubuntu 24.04: `chmod 2775 /usr/local/share/fonts` (el postinst de fontconfig-config) salía
+        alto. En un directorio el SUID no hace nada y el SGID solo hereda el grupo: `chmod g+s /srv/compartido`."""
+        d = os.path.join(self.d, "compartido")
+        os.mkdir(d)
+        self.assertEqual(self.read([event(52, "5fd", "0", d)]), [])                   # fchmod, 02775
+        f = os.path.join(self.d, "fichero")
+        open(f, "w").close()
+        self.assertEqual([x["kind"] for x in self.read([event(52, "5fd", "0", f)])], ["sgid_new"])
+
     def test_what_the_baseline_knows_and_package_transactions_are_quiet(self):
         ev = event(53, "7ffd0000a000", "9ed", "/usr/bin/sudo", exe="/usr/bin/dpkg")
         self.assertEqual(self.read([ev], {"suid": {"/usr/bin/sudo"}, "sgid": set()}), [])
