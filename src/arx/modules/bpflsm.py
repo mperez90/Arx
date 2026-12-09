@@ -42,11 +42,13 @@ SYS_BPF = {"x86_64": 321, "aarch64": 280, "arm64": 280, "riscv64": 280, "ppc64le
 BPF_MAP_CREATE, BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM, BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY = 0, 1, 2, 3, 4
 BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN = 5, 17
 BPF_MAP_TYPE_HASH = 1
+BPF_MAP_TYPE_ARRAY = 2
 BPF_PROG_TYPE_LSM = 29
 BPF_LSM_MAC = 27
 BPF_ANY = 0
 BPF_PSEUDO_MAP_FD = 1
 HELPER_MAP_LOOKUP, HELPER_MAP_UPDATE, HELPER_CGROUP_ID, HELPER_ANCESTOR_CGROUP = 1, 2, 80, 123
+HELPER_KTIME, HELPER_PID_TGID, HELPER_UID_GID, HELPER_COMM = 5, 14, 15, 16
 UNIT_LEVELS = (2, 3)      # system.slice/x.service (nivel 2) o system.slice/y.slice/x.service (nivel 3)
 MAX_PROTECT = 4096
 MAX_DENIED = 4096
@@ -182,6 +184,18 @@ def atomic_add_dw(dst, src, off):
     return insn(0xDB, dst, src, off, 0)
 
 
+def rsh_imm(dst, imm):
+    return insn(0x77, dst, 0, 0, imm)
+
+
+def and_imm(dst, imm):
+    return insn(0x57, dst, 0, 0, imm)
+
+
+def st_w(dst, off, imm):
+    return insn(0x62, dst, 0, off, imm)
+
+
 def call(helper):
     return insn(0x85, 0, 0, 0, helper)
 
@@ -208,8 +222,13 @@ def assemble(parts: list) -> bytes:
             continue
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
-            code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15}[part[0]]
-            out += insn(code, 0, 0, rel) if part[0] == "ja" else insn(code, part[1], 0, rel, part[2])
+            code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D}[part[0]]
+            if part[0] == "ja":
+                out += insn(code, 0, 0, rel)
+            elif part[0].endswith("_reg"):
+                out += insn(code, part[1], part[2], rel)
+            else:
+                out += insn(code, part[1], 0, rel, part[2])
             pos += 1
             continue
         out += part
@@ -316,8 +335,8 @@ def _attr(fields: list[tuple[int, str, int]], size: int = 128) -> bytes:
     return bytes(b)
 
 
-def map_create(key_size: int, value_size: int, max_entries: int, name: bytes) -> int:
-    a = bytearray(_attr([(0, "I", BPF_MAP_TYPE_HASH), (4, "I", key_size), (8, "I", value_size),
+def map_create(key_size: int, value_size: int, max_entries: int, name: bytes, kind: int = BPF_MAP_TYPE_HASH) -> int:
+    a = bytearray(_attr([(0, "I", kind), (4, "I", key_size), (8, "I", value_size),
                          (12, "I", max_entries)]))
     a[28:28 + 16] = name[:15].ljust(16, b"\0")
     return _sys(BPF_MAP_CREATE, bytes(a))
@@ -364,7 +383,7 @@ def map_items(fd: int, key_size: int, value_size: int, limit: int = MAX_DENIED) 
     return out
 
 
-def prog_load(insns: bytes, attach_btf_id: int) -> tuple[int, str]:
+def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs") -> tuple[int, str]:
     """(fd, registro del verificador)."""
     ibuf = ctypes.create_string_buffer(insns, len(insns))
     lic = ctypes.create_string_buffer(b"Dual BSD/GPL")
@@ -372,7 +391,7 @@ def prog_load(insns: bytes, attach_btf_id: int) -> tuple[int, str]:
     a = bytearray(_attr([(0, "I", BPF_PROG_TYPE_LSM), (4, "I", len(insns) // 8), (8, "Q", ctypes.addressof(ibuf)),
                          (16, "Q", ctypes.addressof(lic)), (24, "I", 1), (28, "I", LOG_SIZE),
                          (32, "Q", ctypes.addressof(log)), (68, "I", BPF_LSM_MAC), (108, "I", attach_btf_id)]))
-    a[48:48 + 16] = b"arx_gate_tmpfs".ljust(16, b"\0")
+    a[48:48 + 16] = name[:15].ljust(16, b"\0")
     try:
         fd = _sys(BPF_PROG_LOAD, bytes(a))
     except BpfError as e:
@@ -488,3 +507,265 @@ class Enforcer:
                 except OSError:
                     pass
                 setattr(self, name, -1)
+
+
+# ── B4: autoprotección (nadie, ni root, mata ni traza a Arx sin la palabra) ──────────────────────────────────────
+# Dos programas sobre los mismos mapas, en ganchos LSM:
+#   · task_kill: una señal a un proceso de Arx (el guardián, rol 1; el gate, rol 2) desde cualquiera que no sea Arx se
+#     niega, salvo: las inofensivas (0, SIGCHLD, SIGCONT, SIGURG, SIGWINCH), la ventana que abre tu palabra, y systemd
+#     (pid 1) en lo que necesita: su SIGTERM (el guardián decide: apagado, actualización del paquete o tu palabra), todo
+#     al gate (si se cuelga, debe poder matarlo: el gate falla abierto) y todo al guardián cuando el gate lo permite (un
+#     apagado en curso, o un guardián colgado: el vigía de systemd tiene que poder reiniciarlo);
+#   · ptrace_access_check: adjuntarse a Arx (ptrace, /proc/<pid>/mem, process_vm_writev) desde fuera de Arx se niega
+#     siempre, salvo la ventana; leer (ps, ls -l /proc/<pid>/exe) no se toca.
+# Cada negativa cuenta en `tries` (por quién la intentó): el gate lo lee y el guardián lo convierte en un aviso.
+SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_open")
+# Lab B4 en Debian 13: `systemctl kill -s KILL arx` pasaba. systemd intenta el proceso principal (negado) y después
+# escribe en `cgroup.kill` de la unidad: ese SIGKILL lo manda el núcleo y no pasa por task_kill. Lo mismo congelar con
+# `cgroup.freeze`. El tercer programa (file_open) niega abrir para escribir esos dos ficheros de los cgroups de Arx (y de
+# system.slice) a quien no es Arx, con las mismas reglas para systemd. `cgroup.procs` no: systemd escribe en él para
+# arrancar la unidad (negarlo podía dejar a Arx sin volver tras un fallo) y sacar a Arx de su cgroup se escribe en el
+# del destino.
+CGROUP2_MAGIC = 0x63677270
+FMODE_WRITE = 0x2
+CG_FILES = ("cgroup.kill", "cgroup.freeze")
+HARMLESS_SIGNALS = (0, 17, 18, 23, 28)
+SIGTERM = 15
+PTRACE_MODE_ATTACH = 0x02
+PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
+CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
+ROLE_GUARD, ROLE_GATE = 1, 2
+MAX_SELF = 512
+TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
+
+
+def self_offsets(btf: BTF) -> dict | None:
+    out = {"kill": btf.find(BTF.KIND_FUNC, SELF_HOOKS[0]), "ptrace": btf.find(BTF.KIND_FUNC, SELF_HOOKS[1]),
+           "open": btf.find(BTF.KIND_FUNC, SELF_HOOKS[2]), "tgid": btf.member("task_struct", "tgid"),
+           "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
+           "i_sb": btf.member("inode", "i_sb"), "i_ino": btf.member("inode", "i_ino"),
+           "s_magic": btf.member("super_block", "s_magic")}
+    return out if all(v is not None for v in out.values()) else None
+
+
+def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True) -> list:
+    """Lo común tras saber que el destino (r8) es de Arx, con r7 = señal (o PTRACE_MARK) y el rol en [r10-8]."""
+    out = [
+        call(HELPER_PID_TGID),
+        rsh_imm(0, 32),
+        mov_reg(9, 0),                          # r9 = quién lo intenta (tgid)
+        ("jeq_reg", 9, 8, "allow"),             # el propio proceso
+        stx_w(10, 9, -12),
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "allow"),             # otro proceso de Arx
+        call(HELPER_KTIME),
+        stx_dw(10, 0, -24),
+        st_w(10, -28, 0),
+        ld_map_fd(1, state_fd),
+        mov_reg(2, 10), add_imm(2, -28),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "record"),
+        ldx_dw(1, 0, 0),                        # hasta cuándo dura la ventana de tu palabra
+        ldx_dw(2, 10, -24),
+        ("jgt_reg", 1, 2, "allow"),
+        ldx_dw(3, 0, 8),                        # ¿systemd puede con el guardián? (apagado o guardián colgado)
+    ]
+    if pid1_rules:
+        out += [("jne_imm", 9, 1, "record")]
+        if sigterm_ok:
+            out += [("jeq_imm", 7, SIGTERM, "allow")]
+        out += [
+            ldx_w(4, 10, -8),
+            ("jeq_imm", 4, ROLE_GATE, "allow"),
+            ("jne_imm", 3, 0, "allow"),
+        ]
+    # tries[quién] = {veces, señal, destino, uid/gid, comm[16]}: el nombre y la cuenta se toman aquí, en el núcleo (un
+    # `kill` dura milisegundos: cuando el gate lo lee de /proc ya no está)
+    out += [
+        "record",
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "new"),
+        mov_reg(6, 0),                          # r6 (el ctx ya no hace falta) = el valor del mapa
+        mov_imm(1, 1),
+        atomic_add_dw(6, 1, 0),
+        stx_dw(6, 7, 8),
+        stx_dw(6, 8, 16),
+        call(HELPER_UID_GID),
+        stx_dw(6, 0, 24),
+        mov_reg(1, 6), add_imm(1, 32),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ("ja", "deny"),
+        "new",
+        st_dw(10, -88, 1),
+        stx_dw(10, 7, -80),
+        stx_dw(10, 8, -72),
+        call(HELPER_UID_GID),
+        stx_dw(10, 0, -64),
+        mov_reg(1, 10), add_imm(1, -56),
+        mov_imm(2, 16),
+        call(HELPER_COMM),
+        ld_map_fd(1, tries_fd),
+        mov_reg(2, 10), add_imm(2, -12),
+        mov_reg(3, 10), add_imm(3, -88),
+        mov_imm(4, BPF_ANY),
+        call(HELPER_MAP_UPDATE),
+        "deny",
+        mov_imm(0, -EPERM),
+        exit_(),
+        "allow",
+        mov_imm(0, 0),
+        exit_(),
+    ]
+    return out
+
+
+def _target(off: dict, protect_fd: int) -> list:
+    """r8 = tgid del destino (primer argumento: task_struct *); si no es de Arx, permitir. Su rol, en [r10-8]."""
+    return [
+        ldx_dw(1, 6, 0),
+        ldx_w(8, 1, off["tgid"]),
+        stx_w(10, 8, -4),
+        ld_map_fd(1, protect_fd),
+        mov_reg(2, 10), add_imm(2, -4),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),
+    ]
+
+
+def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int) -> bytes:
+    """file_open: abrir PARA ESCRIBIR un fichero de control de un cgroup de Arx (su inodo, en `files`, con el rol de
+    su unidad). r8 = inodo (lo que se anota como «destino»), r7 = CG_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_w(2, 1, off["f_mode"]),
+        and_imm(2, FMODE_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_dw(3, 3, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ld_map_fd(1, files_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol de la unidad dueña del fichero
+        mov_imm(7, CG_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False),
+    ])
+
+
+def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
+    harmless = [("jeq_imm", 7, s, "allow") for s in HARMLESS_SIGNALS]
+    return assemble([mov_reg(6, 1), ldx_dw(7, 6, 16), *harmless, *_target(off, protect_fd),
+                     *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True)])
+
+
+def ptrace_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
+    return assemble([mov_reg(6, 1), ldx_dw(1, 6, 8), and_imm(1, PTRACE_MODE_ATTACH), ("jeq_imm", 1, 0, "allow"),
+                     mov_imm(7, PTRACE_MARK), *_target(off, protect_fd),
+                     *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False)])
+
+
+class SelfGuard:
+    """Carga los dos programas (en arx-gate), mantiene quién es Arx, la ventana de la palabra y el permiso de systemd,
+    y lee los intentos."""
+
+    def __init__(self, btf_path: str = BTF_PATH):
+        with open(btf_path, "rb") as f:
+            self.off = self_offsets(BTF(f.read()))
+        if self.off is None:
+            raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
+        self.fds: list[int] = []
+        try:
+            self.protect_fd = map_create(4, 4, MAX_SELF, b"arx_self")
+            self.fds.append(self.protect_fd)
+            self.state_fd = map_create(4, 16, 1, b"arx_self_state", BPF_MAP_TYPE_ARRAY)
+            self.fds.append(self.state_fd)
+            self.tries_fd = map_create(4, TRIES_VALUE, MAX_DENIED, b"arx_self_tries")
+            self.fds.append(self.tries_fd)
+            self.files_fd = map_create(8, 4, MAX_SELF, b"arx_self_cgf")
+            self.fds.append(self.files_fd)
+            for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
+                                     (ptrace_program, "ptrace", b"arx_self_trace"),
+                                     (cgfile_program, "open", b"arx_self_cgf")):
+                args = (self.off, self.protect_fd, self.state_fd, self.tries_fd) + \
+                    ((self.files_fd,) if prog is cgfile_program else ())
+                fd, _log = prog_load(prog(*args), self.off[hook], name)
+                self.fds.append(fd)
+                self.fds.append(attach(fd))
+        except BaseException:
+            self.close()
+            raise
+        self.procs: dict[int, int] = {}
+        self.cgfiles: dict[int, int] = {}
+        self.seen: dict[int, int] = {}
+        self.unlock_until_ns = 0
+        self.pid1_ok = False
+
+    def protect(self, procs: dict[int, int]) -> None:
+        """Exactamente esos procesos (tgid → rol)."""
+        want = dict(list(procs.items())[:MAX_SELF])
+        for p in [p for p in self.procs if p not in want]:
+            map_delete(self.protect_fd, struct.pack("<I", p))
+            self.procs.pop(p, None)
+        for p, role in want.items():
+            if self.procs.get(p) != role:
+                map_update(self.protect_fd, struct.pack("<I", p), struct.pack("<I", role))
+            self.procs[p] = role
+
+    def protect_files(self, inodes: dict[int, int]) -> None:
+        """Exactamente esos ficheros de control de cgroup (inodo → rol de su unidad)."""
+        want = dict(list(inodes.items())[:MAX_SELF])
+        for i in [i for i in self.cgfiles if i not in want]:
+            map_delete(self.files_fd, struct.pack("<Q", i))
+            self.cgfiles.pop(i, None)
+        for i, role in want.items():
+            if self.cgfiles.get(i) != role:
+                map_update(self.files_fd, struct.pack("<Q", i), struct.pack("<I", role))
+            self.cgfiles[i] = role
+
+    def _state(self) -> None:
+        map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<QQ", self.unlock_until_ns, int(self.pid1_ok)))
+
+    def unlock(self, until_ns: int) -> None:
+        """Hasta `until_ns` (CLOCK_MONOTONIC del núcleo), nada se niega: lo abrió tu palabra."""
+        self.unlock_until_ns = max(0, int(until_ns))
+        self._state()
+
+    def allow_systemd(self, yes: bool) -> None:
+        if bool(yes) != self.pid1_ok:
+            self.pid1_ok = bool(yes)
+            self._state()
+
+    def attempts(self) -> list[dict]:
+        """Los intentos nuevos desde la última vez: [{sender, n, sig, target}] (sig 255: ptrace)."""
+        out = []
+        for k, v in map_items(self.tries_fd, 4, TRIES_VALUE).items():
+            sender = struct.unpack("<I", k)[0]
+            n, sig, target, ugid = struct.unpack_from("<QQQQ", v)
+            comm = v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")
+            new = n - self.seen.get(sender, 0)
+            if new > 0:
+                self.seen[sender] = n
+                out.append({"sender": sender, "n": new, "sig": int(sig), "target": int(target),
+                            "uid": int(ugid & 0xFFFFFFFF), "comm": comm})
+        return out
+
+    def close(self) -> None:
+        for fd in reversed(self.fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = []

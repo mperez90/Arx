@@ -1,0 +1,564 @@
+"""Arx · selfprotect: nadie, ni root, mata, para o traza a Arx sin la palabra (B4, 0.1.0)
+
+Tres paredes, de la más barata a la del núcleo:
+
+  · systemd: `RefuseManualStop=yes` en un drop-in de arx.service: `systemctl stop|restart arx` se niega para todos.
+    Solo lo quita `arx protect off` (con tu palabra), o el paquete al actualizarse (y lo vuelve a poner).
+  · El guardián decide su SIGTERM: solo se va si es un apagado del sistema, una actualización del paquete de Arx en
+    curso o una ventana abierta con tu palabra. Si no, lo anota, avisa y sigue.
+  · El núcleo (eBPF-LSM, donde el LSM `bpf` está activo: Debian 13 y RHEL 9 lo traen; Ubuntu lo añade al arranque):
+    nadie fuera de Arx le manda una señal ni se le adjunta con ptrace. systemd conserva lo que necesita: su SIGTERM
+    (el guardián decide), todo al gate (si se cuelga debe morir: falla abierto) y todo al guardián durante un apagado o
+    si lleva más de 14 min sin barrer (su vigía tiene que poder reiniciarlo). Lo carga y lo mantiene arx-gate.
+
+La palabra: `arx protect unlock|off` la manda al gate por un socket de root (/run/arx/gate.sock); el gate la verifica
+con la huella que cargó al arrancar y abre la ventana en el núcleo. El guardián solo acepta una ventana abierta con la
+MISMA palabra que tenía él al arrancar: quien cambie la palabra en la configuración y reinicie el gate no le abre nada.
+
+Sin el LSM `bpf`, lo dice (`arx protect`, `arx doctor`): quedan las dos primeras paredes y el aviso de cada intento;
+un `kill -9` de root lo para y systemd lo vuelve a arrancar en 10 s, con su aviso. Límites honestos: root puede
+cargar un módulo del núcleo, reemplazar el paquete de Arx por otro o borrar el drop-in y matar el gate; lo primero no
+lo para nadie desde el espacio de usuario, lo demás se ve (integridad de Arx, el testigo, este registro).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+from arx import config
+from arx.i18n import tr
+
+DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
+DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refused. To lift it:  arx protect off\n"
+               "[Unit]\nRefuseManualStop=yes\n")
+SOCK_DIR = "/run/arx"
+SOCK = "/run/arx/gate.sock"
+CGROUP = "/sys/fs/cgroup/system.slice"
+UNLOCK_MAX_MIN = 30
+STALE_GUARD_S = 14 * 60
+SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
+PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
+             "unattended-upgrade", "packagekitd")
+
+
+def settings(cfg: dict | None) -> dict:
+    p = (cfg or {}).get("protect") or {}
+    return {"enabled": p.get("enabled") is True}
+
+
+def word_print(stored: dict | None) -> str | None:
+    """Una huella de la palabra guardada (su hash scrypt), para comparar sin moverla."""
+    if not isinstance(stored, dict) or not stored.get("hash"):
+        return None
+    return hashlib.sha256(json.dumps(stored, sort_keys=True).encode()).hexdigest()[:16]
+
+
+# ── quién es Arx ─────────────────────────────────────────────────────────────
+def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
+    out = []
+    for dirpath, _dirs, files in os.walk(os.path.join(root, unit)):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(dirpath, "cgroup.procs")) as f:
+                    out += [int(x) for x in f.read().split() if x.isdigit()]
+            except OSError:
+                continue
+    return out
+
+
+def arx_cgfiles(root: str = CGROUP) -> dict[int, int]:
+    """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
+    dentro) y de kill/freeze de system.slice, que los contiene a todos."""
+    from arx.modules import bpflsm
+    out: dict[int, int] = {}
+    for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
+        for dirpath, _dirs, files in os.walk(os.path.join(root, unit)):
+            for name in bpflsm.CG_FILES:
+                if name in files:
+                    try:
+                        out[os.stat(os.path.join(dirpath, name)).st_ino] = role
+                    except OSError:
+                        continue
+    for name in ("cgroup.kill", "cgroup.freeze"):
+        try:
+            out.setdefault(os.stat(os.path.join(root, name)).st_ino, bpflsm.ROLE_GUARD)
+        except OSError:
+            continue
+    return out
+
+
+def arx_procs(root: str = CGROUP) -> dict[int, int]:
+    """{tgid: rol} de los procesos de Arx (el guardián y lo que lanza, rol 1; el gate, rol 2)."""
+    from arx.modules import bpflsm
+    out = {p: bpflsm.ROLE_GUARD for p in _procs_of("arx.service", root)}
+    out.update({p: bpflsm.ROLE_GATE for p in _procs_of("arx-gate.service", root)})
+    return out
+
+
+# ── en el gate ───────────────────────────────────────────────────────────────
+class Keeper:
+    """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
+
+    def __init__(self, cfg: dict | None, watch_path=None):
+        self.cfg = cfg or {}
+        self.word = (self.cfg.get("auth_word") or None)   # la de ESTE arranque: cambiarla después no abre nada
+        self.sg = None
+        self.why: str | None = None
+        self.unlocked_until = 0.0              # reloj de pared, para contestar
+        self.last_window = 0.0                 # cuándo se cerró (o se cierra) la última ventana
+        self.shutdown = False
+        self.watch_path = watch_path
+        self.events: list[dict] = []
+        self.lock = threading.Lock()
+        self._server: socket.socket | None = None
+
+    def sync(self, cfg: dict | None = None) -> None:
+        """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
+        from arx.modules import bpflsm
+        if cfg is not None:
+            self.cfg = cfg
+        want = settings(self.cfg)["enabled"]
+        if not want:
+            if self.sg is not None:
+                self.sg.close()
+                self.sg = None
+            self.why = tr("off (arx protect on)")
+            return
+        if self.sg is None:
+            ok, why = bpflsm.available()
+            if not ok:
+                self.why = why
+                return
+            try:
+                self.sg = bpflsm.SelfGuard()
+                self.why = None
+                print(tr("▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it"),
+                      flush=True)
+            except (OSError, ValueError) as e:
+                self.why = f"{type(e).__name__}: {str(e)[:300]}"
+                print(tr("⚠ gate: self-protection could not load ({e})", e=self.why), flush=True)
+                return
+        try:
+            self.sg.protect(arx_procs())
+            self.sg.protect_files(arx_cgfiles())
+            self.sg.allow_systemd(self.shutdown or self._guard_stale())
+        except OSError as e:
+            self.why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _guard_stale(self) -> bool:
+        """¿Lleva el guardián más de 14 min sin barrer? Entonces su vigía de systemd (15 min) tiene que poder con él."""
+        if not self.watch_path:
+            return False
+        try:
+            return time.time() - os.stat(self.watch_path).st_mtime > STALE_GUARD_S
+        except OSError:
+            return False
+
+    def poll(self) -> list[dict]:
+        """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
+        out = []
+        if self.sg is not None:
+            try:
+                got = self.sg.attempts()
+            except OSError:
+                got = []
+            for a in got:
+                out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
+                            "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
+                            "sig": a["sig"], "n": a["n"], "target": a["target"]})
+        with self.lock:
+            out += self.events
+            self.events = []
+        return out
+
+    # el socket
+    def serve(self) -> bool:
+        """Un socket de root en /run/arx (0700): la palabra entra por aquí, nunca por un fichero."""
+        try:
+            os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+            os.chmod(SOCK_DIR, 0o700)
+            try:
+                os.unlink(SOCK)
+            except FileNotFoundError:
+                pass
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(SOCK)
+            os.chmod(SOCK, 0o600)
+            s.listen(4)
+        except OSError as e:
+            self.why = self.why or f"socket: {type(e).__name__}"
+            return False
+        self._server = s
+        threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True).start()
+        return True
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                c, _ = self._server.accept()
+            except OSError:
+                return
+            try:
+                c.settimeout(5)
+                self._handle(c)
+            except Exception:  # noqa: BLE001 - un cliente roto no tumba al gate
+                pass
+            finally:
+                c.close()
+
+    def _handle(self, c: socket.socket) -> None:
+        pid = _peer_pid(c)
+        data = b""
+        while not data.endswith(b"\n") and len(data) < 4096:
+            chunk = c.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        try:
+            req = json.loads(data.decode("utf-8", "replace") or "{}")
+        except ValueError:
+            req = {}
+        op = req.get("op")
+        if op == "unlock":
+            reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
+        elif op == "lock":
+            reply = self._unlock_until(0.0, pid, "lock")
+        elif op == "shutdown" and pid in _procs_of("arx.service"):
+            self.shutdown = True
+            if self.sg is not None:
+                self.sg.allow_systemd(True)
+            reply = {"ok": True}
+        else:
+            reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
+                     "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
+                     "last_window": self.last_window, "word": word_print(self.word)}
+        c.sendall((json.dumps(reply) + "\n").encode())
+
+    def _unlock(self, word: str, minutes, pid) -> dict:
+        if not word or not config.verify_word(word, self.word or {}):
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
+                                    "comm": _comm(pid) if pid else None})
+            return {"ok": False, "why": "word"}
+        try:
+            minutes = max(1, min(UNLOCK_MAX_MIN, int(minutes or 5)))
+        except (TypeError, ValueError):
+            minutes = 5
+        return self._unlock_until(time.time() + 60 * minutes, pid, "unlock")
+
+    def _unlock_until(self, until: float, pid, what: str) -> dict:
+        self.unlocked_until = until
+        self.last_window = until or time.time()
+        if self.sg is not None:
+            self.sg.unlock(time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0)
+        if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
+            try:
+                self.word = (config.load_config() or {}).get("auth_word") or self.word
+            except Exception:  # noqa: BLE001
+                pass
+        with self.lock:
+            self.events.append({"at": time.time(), "action": f"self_{what}", "peer": pid, "until": until})
+        return {"ok": True, "until": until}
+
+    def close(self) -> None:
+        if self.sg is not None:
+            self.sg.close()
+            self.sg = None
+        if self._server is not None:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+
+
+def _peer_pid(c: socket.socket) -> int | None:
+    try:
+        raw = c.getsockopt(socket.SOL_SOCKET, getattr(socket, "SO_PEERCRED", 17), struct.calcsize("3i"))
+        return struct.unpack("3i", raw)[0]
+    except OSError:
+        return None
+
+
+def _comm(pid) -> str | None:
+    try:
+        with open(f"/proc/{int(pid)}/comm") as f:
+            return f.read().strip()[:32]
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _exe(pid) -> str | None:
+    try:
+        return os.readlink(f"/proc/{int(pid)}/exe")[:200]
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+# ── clientes: la CLI y el guardián ───────────────────────────────────────────
+def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK) -> dict | None:
+    """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado)."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(path)
+            peer = _peer_pid(s)
+            if peer is None or peer not in _procs_of("arx-gate.service"):
+                return None
+            s.sendall((json.dumps(req) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n") and len(data) < 8192:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        return json.loads(data.decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+
+
+def window_open() -> bool:
+    st = ask_gate({"op": "status"}) or {}
+    return bool(st.get("unlocked_until")) and float(st["unlocked_until"]) > time.time()
+
+
+PLANNED_STOP = "/run/arx/planned-stop"
+
+
+def shutting_down(run=subprocess.run) -> bool:
+    """¿Hay un apagado o un reinicio en curso? (los trabajos de systemd)"""
+    try:
+        r = run(["systemctl", "list-jobs", "--no-legend", "--no-pager"], capture_output=True, text=True, timeout=5)
+        return bool(SHUTDOWN_TARGETS.search(r.stdout or ""))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def package_transaction(proc: str = "/proc") -> bool:
+    """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
+    argumentos). Quien sea root puede instalar otro paquete llamado arx: eso es una actualización, y se juzga como tal."""
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for p in pids:
+        try:
+            with open(f"{proc}/{p}/cmdline", "rb") as f:
+                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if not argv:
+            continue
+        names = {os.path.basename(a) for a in argv[:2]}
+        if names & set(PKG_TOOLS) and any(re.search(r"(?:^|[/_\s])arx(?:[_.\s-]|$)", a) for a in argv[1:]):
+            return True
+    return False
+
+
+class StopPolicy:
+    """El SIGTERM del guardián: se va solo con un apagado, una actualización de Arx o tu palabra (la misma que tenía él
+    al arrancar). Si no, se anota, se avisa y se sigue."""
+
+    def __init__(self, cfg: dict | None, record=None):
+        self.cfg = cfg or {}
+        self.word = word_print((self.cfg or {}).get("auth_word"))
+        self.record = record
+        self.refused = 0
+
+    def decide(self) -> str | None:
+        """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
+        if not settings(self.cfg)["enabled"]:
+            return "off"
+        if shutting_down():
+            ask_gate({"op": "shutdown"})
+            return "shutdown"
+        if os.path.exists(PLANNED_STOP) and package_transaction():
+            return "package"   # el preinst de una actualización de Arx (deja la marca justo antes de parar)
+        st = ask_gate({"op": "status"})
+        if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time() and st.get("word") == self.word:
+            return "unlocked"
+        return None
+
+    def on_term(self, signum, frame) -> None:
+        why = self.decide()
+        if why:
+            raise SystemExit(0)
+        self.refused += 1
+        if self.record:
+            try:
+                self.record({"kind": "self_tamper", "sev": "high",
+                             "detail": tr("someone tried to stop Arx without the authorization word (SIGTERM from "
+                                          "systemd: systemctl stop or kill): Arx keeps guarding"),
+                             "why": tr("stopping the guard is what an intruder does first; to stop it on purpose: "
+                                       "arx protect unlock (with your word)")})
+            except Exception:  # noqa: BLE001
+                pass
+
+    def install(self) -> None:
+        signal.signal(signal.SIGTERM, self.on_term)
+
+
+# ── el drop-in de systemd ────────────────────────────────────────────────────
+def write_dropin() -> bool:
+    try:
+        os.makedirs(os.path.dirname(DROPIN), mode=0o755, exist_ok=True)
+        from arx.modules import safepath
+        if safepath.replace_file(DROPIN, DROPIN_TEXT.encode(), 0o644) != "ok":
+            return False
+    except OSError:
+        return False
+    return _daemon_reload()
+
+
+def remove_dropin() -> bool:
+    try:
+        os.unlink(DROPIN)
+    except FileNotFoundError:
+        return True   # no estaba: nada que recargar
+    except OSError:
+        return False
+    return _daemon_reload()
+
+
+def _daemon_reload() -> bool:
+    try:
+        return subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def status(cfg: dict | None) -> dict:
+    """Para `arx protect` y `arx doctor`."""
+    from arx.modules import bpflsm
+    st = ask_gate({"op": "status"}) or {}
+    ok, why = bpflsm.available()
+    return {"enabled": settings(cfg)["enabled"], "dropin": os.path.exists(DROPIN), "kernel": bool(st.get("loaded")),
+            "kernel_why": st.get("why") or (None if ok else why), "gate": bool(st),
+            "unlocked_until": st.get("unlocked_until") or 0}
+
+
+def findings(events: list[dict]) -> list[dict]:
+    """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
+    out = []
+    for e in events:
+        a = e.get("action")
+        if a == "self_denied":
+            what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze or kill Arx through its cgroup") \
+                if e.get("sig") == 254 else tr("send signal {s} to Arx", s=e.get("sig"))
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
+                                     "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
+                                     uid=e.get("uid") if e.get("uid") is not None else "?", what=what, n=e.get("n")),
+                        "why": tr("killing or tracing the guard is how an intruder blinds it; nobody legitimate does "
+                                  "it without the word"),
+                        "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
+                        "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+        elif a == "self_unlock_refused":
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("a wrong authorization word to unlock Arx's self-protection (from {comm})",
+                                     comm=e.get("comm") or "?"),
+                        "why": tr("someone is trying to stop Arx"), "target": {"pid": e.get("peer")},
+                        "fp_key": f"self_tamper|word|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_unlock":
+            out.append({"sev": "info", "kind": "self_unlocked",
+                        "detail": tr("Arx's self-protection opened with your word until {t} UTC",
+                                     t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
+                        "fp_key": f"self_unlocked|{int(float(e.get('at') or 0))}"})
+    return out
+
+
+# ── arx protect ──────────────────────────────────────────────────────────────
+def register(sub) -> None:
+    p = sub.add_parser("protect", help=tr("self-protection: nobody, not even root, stops, kills or traces Arx without "
+                                          "the word"))
+    s = p.add_subparsers(dest="protect_cmd")
+    s.add_parser("status", help=tr("what protects Arx now"))
+    s.add_parser("on", help=tr("turn it on (hardening: no word)"))
+    s.add_parser("off", help=tr("turn it off (asks for your word)"))
+    pu = s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
+    pu.add_argument("--minutes", type=int, default=5)
+    s.add_parser("lock", help=tr("close the window now"))
+
+
+def _word_ok(cfg: dict) -> str | None:
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return None
+    w = config.read_word(tr("Authorization word: "))
+    if not config.verify_word(w, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing changed."))
+        return None
+    return w
+
+
+def run(args) -> int:
+    cfg = config.load_config()
+    cmd = getattr(args, "protect_cmd", None) or "status"
+    if cmd == "status":
+        st = status(cfg)
+        print(tr("▸ Arx: self-protection"))
+        print(tr("  state          {v}", v=tr("on") if st["enabled"] else tr("off (arx protect on)")))
+        print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))
+        print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
+                 tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
+        if st["unlocked_until"]:
+            print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))
+        return 0
+    if cmd == "on":
+        cfg.setdefault("protect", {})["enabled"] = True
+        config.save_config(cfg)
+        # el guardián instala su política de SIGTERM al arrancar: se reinicia ANTES de que el drop-in lo impida
+        subprocess.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
+        subprocess.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
+        ok = write_dropin()
+        print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
+                 "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.")
+              if ok else tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+        return 0 if ok else 1
+    if cmd == "lock":
+        r = ask_gate({"op": "lock"})
+        print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
+        return 0 if r else 1
+    word = _word_ok(cfg)
+    if word is None:
+        return 1
+    minutes = max(1, min(UNLOCK_MAX_MIN, getattr(args, "minutes", 5) or 5))
+    r = ask_gate({"op": "unlock", "word": word, "minutes": minutes if cmd == "unlock" else 10})
+    if cmd == "unlock":
+        if not r or not r.get("ok"):
+            print(tr("The gate did not open the window (is arx-gate running?)."))
+            return 1
+        remove_dropin()   # la ventana deja parar con systemctl; al cerrarla, se vuelve a poner
+        print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
+                 "itself; to close it now:  arx protect lock", m=minutes))
+        return 0
+    cfg.setdefault("protect", {})["enabled"] = False
+    config.save_config(cfg)
+    remove_dropin()
+    print(tr("✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it."))
+    return 0
+
+
+def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
+    """En cada barrido del guardián: con la protección puesta (según la configuración con la que ARRANCÓ: cambiarla en
+    disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa."""
+    if not settings(cfg_at_start)["enabled"] or os.path.exists(DROPIN):
+        return []
+    st = ask_gate({"op": "status"}) or {}
+    if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
+        return []   # la ventana de tu palabra: se vuelve a poner al cerrarse
+    ok = write_dropin()
+    if st.get("last_window") and time.time() - float(st["last_window"]) < 3600:
+        return []   # lo quitó tu ventana (arx protect unlock), que ya se cerró: vuelve sin aviso
+    return [{"sev": "high", "kind": "self_tamper",
+             "detail": tr("the systemd drop-in that stops `systemctl stop arx` was removed without the word: {v}",
+                          v=tr("put back") if ok else tr("could not be put back")),
+             "why": tr("removing it is the first step to stop Arx"),
+             "fp_key": f"self_tamper|dropin|{int(time.time()) // 3600}"}]

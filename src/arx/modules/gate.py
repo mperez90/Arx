@@ -1087,9 +1087,9 @@ def run_service(cfg: dict | None = None) -> int:
     if not sys.platform.startswith("linux"):
         print(tr("The gate needs Linux (fanotify)."))
         return 1
-    from arx.modules import provenance
+    from arx.modules import provenance, selfprotect
     mode = effective_mode(cfg)
-    if mode == "off" and not settings(cfg)["files"]:
+    if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"]:
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
         _sd_notify("READY=1")
         return 0
@@ -1113,6 +1113,9 @@ def run_service(cfg: dict | None = None) -> int:
              mode=g.mode, n=marked, zones=", ".join(sorted({z.get("name") for z in g.zones.values()})) or "—"),
           flush=True)
     g.bpf_sync()
+    keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    keeper.serve()
+    keeper.sync()
     _save_status(g)
     _sd_notify("READY=1")
 
@@ -1149,12 +1152,19 @@ def run_service(cfg: dict | None = None) -> int:
 
     threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
     threading.Thread(target=writer, name="arx-gate-writer", daemon=True).start()
-    last_mark = last_ping = last_files = time.monotonic()
+    last_mark = last_ping = last_files = last_self = time.monotonic()
     cfg_sig = _cfg_sig()
     try:
         while True:
             g.loop_once()
             g.bpf_poll()
+            if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
+                last_self = time.monotonic()
+                keeper.sync()
+                got = keeper.poll()
+                if got:
+                    g.queue.extend(got)
+                    g.written.set()
             if time.monotonic() - last_ping >= WATCHDOG_PING_S:
                 last_ping = time.monotonic()
                 _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
@@ -1171,6 +1181,7 @@ def run_service(cfg: dict | None = None) -> int:
                     last_files = time.monotonic()
                 g.cfg = config.load_config() or g.cfg
                 g.policy = Policy(g.cfg)
+                keeper.sync(g.cfg)
                 new_mode = effective_mode(g.cfg)
                 if new_mode == "off" and g.mode != "off":
                     # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
@@ -1191,6 +1202,7 @@ def run_service(cfg: dict | None = None) -> int:
         g.stop.set()
         if g.bpf is not None:
             g.bpf.close()
+        keeper.close()
         _append_events(_kernel_paths(list(g.queue)))
         _save_status(g)
     return 0
@@ -1334,6 +1346,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 "detail": tr("the gate went back to observing: {n} denials in a minute (probably legitimate software "
                              "not learned yet: arx gate log)", n=e.get("count")),
                 "why": tr("so as not to break a legitimate service, the gate does not keep denying in a storm")}
+            continue
+        if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
+            from arx.modules import selfprotect
+            for f in selfprotect.findings([e]):
+                groups[(f["fp_key"],)] = f
             continue
         if action not in ("denied", "would_deny"):
             continue

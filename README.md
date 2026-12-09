@@ -98,6 +98,7 @@ shown above. Both only need Docker.
 | A connection or HTTP flood from one source | The kernel throttles only that source at once (it keeps getting in, slowly); everyone else keeps being served. SYN floods are absorbed with SYN cookies | Hetzner |
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
 | Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
+| Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel where the `bpf` LSM is active), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only your word opens it | Hetzner |
 | Decoy (canary) file read | High-severity alert | Lab |
 
 Measured against [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team): every Linux test we ran, what Arx

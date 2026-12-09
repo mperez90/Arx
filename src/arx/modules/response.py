@@ -172,6 +172,7 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                    True, tr("every second it runs is more data lost; freezing keeps it intact for you to decide")),
     "unexpected_exec": (1, tr("isolate that process: no network, and suspended if there are signs of harm"), True,
                         tr("a program its service never started: the service keeps running")),
+    "self_unlocked": (0, tr("log"), True, tr("you opened Arx's self-protection with your word")),
     "self_tamper": (0, tr("log and alert outside the host"), True,
                     tr("someone changed Arx itself: it may be an attempt to blind it")),
     "sensor_loss": (1, tr("limit the CPU of the flood's source (reversible, expires by itself); never a system "

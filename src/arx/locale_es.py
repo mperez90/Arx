@@ -4891,4 +4891,86 @@ ES = {
         '  {root}  {kind} · {n} versión(es) · la última {last} UTC{err}',
     ' · ⚠ {e}':
         ' · ⚠ {e}',
+    '✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it.':
+        '✓ Autoprotección apagada. Arx se puede parar como cualquier servicio; sigue avisando de quién lo para.',
+    'off (arx protect on)':
+        'apagada (arx protect on)',
+    'self-protection: nobody, not even root, stops, kills or traces Arx without the word':
+        'autoprotección: nadie, ni root, para, mata ni traza a Arx sin la palabra',
+    'what protects Arx now':
+        'qué protege a Arx ahora',
+    'turn it on (hardening: no word)':
+        'encenderla (endurecer: sin palabra)',
+    'open it for a while, to stop or restart Arx (asks for your word)':
+        'abrirla un rato, para parar o reiniciar Arx (pide tu palabra)',
+    'close the window now':
+        'cerrar la ventana ya',
+    '▸ Arx: self-protection':
+        '▸ Arx: autoprotección',
+    '  state          {v}':
+        '  estado         {v}',
+    '  systemctl stop {v}':
+        '  systemctl stop {v}',
+    '  kernel         {v}':
+        '  núcleo         {v}',
+    '✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by itself; to close it now:  arx protect lock':
+        '✓ Abierta {m} min: ya puedes parar o reiniciar Arx (systemctl stop|restart arx). Se cierra sola; para cerrarla ya:  arx protect lock',
+    'the systemd drop-in that stops `systemctl stop arx` was removed without the word: {v}':
+        'alguien quitó sin la palabra el drop-in de systemd que niega `systemctl stop arx`: {v}',
+    'removing it is the first step to stop Arx':
+        'quitarlo es el primer paso para parar Arx',
+    '  window         open until {t} UTC':
+        '  ventana        abierta hasta las {t} UTC',
+    '✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.':
+        '✓ Autoprotección encendida: systemctl stop/restart arx se niega, el guardián solo se va con un apagado, una actualización de Arx o tu palabra, y donde el núcleo lo permite nadie fuera de Arx puede matarlo ni trazarlo.',
+    '⚠ Self-protection on, but the systemd drop-in could not be written.':
+        '⚠ Autoprotección encendida, pero no se pudo escribir el drop-in de systemd.',
+    '✓ Window closed.':
+        '✓ Ventana cerrada.',
+    'The gate did not answer.':
+        'El gate no contestó.',
+    'The gate did not open the window (is arx-gate running?).':
+        'El gate no abrió la ventana (¿está arx-gate en marcha?).',
+    '▸ gate: self-protection in the kernel (bpf-lsm): nobody outside Arx can kill or trace it':
+        '▸ gate: autoprotección en el núcleo (bpf-lsm): nadie fuera de Arx puede matarlo ni trazarlo',
+    'killing or tracing the guard is how an intruder blinds it; nobody legitimate does it without the word':
+        'matar o trazar al guardián es como un intruso lo deja ciego; nadie legítimo lo hace sin la palabra',
+    '⚠ gate: self-protection could not load ({e})':
+        '⚠ gate: la autoprotección no pudo cargarse ({e})',
+    'someone tried to stop Arx without the authorization word (SIGTERM from systemd: systemctl stop or kill): Arx keeps guarding':
+        'alguien intentó parar Arx sin la palabra de autorización (SIGTERM de systemd: systemctl stop o kill): Arx sigue de guardia',
+    'stopping the guard is what an intruder does first; to stop it on purpose: arx protect unlock (with your word)':
+        'parar al guardián es lo primero que hace un intruso; para pararlo a propósito: arx protect unlock (con tu palabra)',
+    "a wrong authorization word to unlock Arx's self-protection (from {comm})":
+        'una palabra de autorización equivocada para abrir la autoprotección de Arx (desde {comm})',
+    'someone is trying to stop Arx':
+        'alguien intenta parar Arx',
+    'refused (drop-in)':
+        'se niega (drop-in)',
+    'allowed':
+        'permitido',
+    'bpf-lsm: nobody outside Arx can kill or trace it':
+        'bpf-lsm: nadie fuera de Arx puede matarlo ni trazarlo',
+    'put back':
+        'repuesto',
+    'could not be put back':
+        'no se pudo reponer',
+    "Arx's self-protection opened with your word until {t} UTC":
+        'autoprotección de Arx abierta con tu palabra hasta las {t} UTC',
+    'the gate is not running':
+        'el gate no está en marcha',
+    "this kernel's BTF lacks what self-protection needs":
+        'al BTF de este núcleo le falta lo que necesita la autoprotección',
+    "Arx's self-protection is on: open it first with your word (arx protect unlock, or arx protect off), then uninstall.":
+        'La autoprotección de Arx está encendida: ábrela primero con tu palabra (arx protect unlock, o arx protect off) y luego desinstala.',
+    "you opened Arx's self-protection with your word":
+        'abriste la autoprotección de Arx con tu palabra',
+    'trace Arx':
+        'trazar a Arx',
+    'send signal {s} to Arx':
+        'mandar la señal {s} a Arx',
+    'freeze or kill Arx through its cgroup':
+        'congelar o matar a Arx por su cgroup',
+    'the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))':
+        'el núcleo frenó a {comm} (pid {pid}, uid {uid}) cuando intentó {what} ({n} vez/veces)',
 }

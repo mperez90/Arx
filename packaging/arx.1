@@ -133,6 +133,10 @@ declares a maintenance stop (word, at most 24 h);
 sets a URL called on every healthy beat. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
 .TP
+.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock ]"
+Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or your word, and
+where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for the word.
+.TP
 .BR "gate " [ status | on | prevent | observe | off | allow | immutable | deny-hash | backend | log ]
 Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable
 places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images marked immutable. In prevent mode

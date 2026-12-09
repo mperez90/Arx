@@ -96,6 +96,10 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
       mkdir -p /run/arx
       : > "\$MARK"
       : > /run/arx/planned-stop
+      if [ -f /etc/systemd/system/arx.service.d/50-arx-protect.conf ]; then
+        rm -f /etc/systemd/system/arx.service.d/50-arx-protect.conf
+        systemctl daemon-reload 2>/dev/null || true
+      fi
       if ! systemctl stop arx.service; then
         rm -f "\$MARK" /run/arx/planned-stop
         echo "arx: arx.service could not be stopped; not replacing Arx under a running daemon" >&2
@@ -136,7 +140,12 @@ exit 0
 # \$1 = 0: se desinstala (no es una actualización). Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus
 # unidades, drop-ins y tabla nft se van (como el prerm del .deb)
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
-  if ! /usr/bin/arx service uninstall >/dev/null 2>&1; then
+  rc=0; /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
+  if [ "\$rc" = 3 ]; then
+    echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
+    exit 1
+  fi
+  if [ "\$rc" != 0 ]; then
     systemctl disable --now arx arx-gate arx-firewall 2>/dev/null || true
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \\
       /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \\

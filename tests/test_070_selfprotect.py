@@ -1,0 +1,192 @@
+"""B4: nadie, ni root, mata, para o traza a Arx sin la palabra. Tres paredes: el drop-in de systemd
+(RefuseManualStop), la política del SIGTERM del guardián (apagado, actualización de Arx o tu palabra, la MISMA que tenía
+al arrancar) y, donde el LSM bpf está activo, el núcleo (task_kill y ptrace). Lo del núcleo se prueba en el lab
+(Debian 13, Rocky 9); aquí, todo lo que lo rodea."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+import socket  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import config  # noqa: E402
+from arx.modules import bpflsm, selfprotect, service  # noqa: E402
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d, "ARX_CONFIG_DIR": self.d})
+        p.start()
+        self.addCleanup(p.stop)
+        self.word = config.hash_word("buena")
+        self.cfg = {"protect": {"enabled": True}, "auth_word": self.word}
+
+
+class Programs(unittest.TestCase):
+    def test_both_programs_assemble_and_resolve_every_jump(self):
+        off = {"kill": 1, "ptrace": 2, "tgid": 2348}
+        for prog in (bpflsm.kill_program, bpflsm.ptrace_program):
+            code = prog(off, 3, 4, 5)
+            self.assertEqual(len(code) % 8, 0)
+            n = len(code) // 8
+            for i in range(n):
+                op = code[8 * i]
+                if op & 0x07 == 0x05 and op not in (0x85, 0x95):        # saltos: dentro del programa
+                    rel = struct.unpack_from("<h", code, 8 * i + 2)[0]
+                    self.assertTrue(0 <= i + 1 + rel < n, (prog.__name__, i, rel))
+            self.assertEqual(code[-8], 0x95)                              # termina en exit
+
+    def test_the_kill_program_lets_harmless_signals_and_systemd_sigterm_through(self):
+        code = bpflsm.kill_program({"kill": 1, "ptrace": 2, "tgid": 100}, 3, 4, 5)
+        imms = {struct.unpack_from("<i", code, i + 4)[0] for i in range(0, len(code), 8) if code[i] == 0x15}
+        self.assertTrue({0, 17, 18, 23, 28, bpflsm.SIGTERM, bpflsm.ROLE_GATE} <= imms)
+
+
+class StopPolicyTests(Base):
+    def test_only_a_shutdown_an_update_or_the_same_word(self):
+        pol = selfprotect.StopPolicy(self.cfg)
+        with mock.patch.object(selfprotect, "shutting_down", lambda: True), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True}):
+            self.assertEqual(pol.decide(), "shutdown")
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                mock.patch.object(selfprotect, "package_transaction", lambda: True), \
+                mock.patch.object(selfprotect.os.path, "exists", lambda p: p == selfprotect.PLANNED_STOP):
+            self.assertEqual(pol.decide(), "package")
+        same = {"ok": True, "unlocked_until": time.time() + 60, "word": selfprotect.word_print(self.word)}
+        other = {**same, "word": selfprotect.word_print(config.hash_word("la del intruso"))}
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                mock.patch.object(selfprotect, "package_transaction", lambda: False):
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: same):
+                self.assertEqual(pol.decide(), "unlocked")
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: other):
+                self.assertIsNone(pol.decide())     # otra palabra en la configuración: no abre nada
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+                self.assertIsNone(pol.decide())
+        self.assertEqual(selfprotect.StopPolicy({}).decide(), "off")
+
+    def test_a_refused_sigterm_is_recorded_and_ignored(self):
+        got = []
+        pol = selfprotect.StopPolicy(self.cfg, record=got.append)
+        with mock.patch.object(pol, "decide", lambda: None):
+            pol.on_term(15, None)
+        self.assertEqual([(g["kind"], g["sev"]) for g in got], [("self_tamper", "high")])
+        with mock.patch.object(pol, "decide", lambda: "shutdown"):
+            with self.assertRaises(SystemExit):
+                pol.on_term(15, None)
+
+    def test_who_is_updating_arx(self):
+        proc = os.path.join(self.d, "proc")
+        for pid, argv in ((10, ["/usr/bin/dpkg", "--unpack", "/var/cache/apt/archives/arx_0.1.0_all.deb"]),
+                          (11, ["vim", "/etc/arx/config.json"])):
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), "cmdline"), "wb") as f:
+                f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+        self.assertTrue(selfprotect.package_transaction(proc))
+        shutil.rmtree(os.path.join(proc, "10"))
+        self.assertFalse(selfprotect.package_transaction(proc))
+
+    def test_shutdown_is_read_from_the_jobs_of_systemd(self):
+        out = mock.Mock(stdout="123 reboot.target start waiting\n")
+        self.assertTrue(selfprotect.shutting_down(lambda *a, **k: out))
+        self.assertFalse(selfprotect.shutting_down(lambda *a, **k: mock.Mock(stdout="45 apt-daily.service start\n")))
+
+
+class DropIn(Base):
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.d, "arx.service.d", "50-arx-protect.conf")
+        for name, value in (("DROPIN", self.path), ("_daemon_reload", lambda: True)):
+            p = mock.patch.object(selfprotect, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_removed_without_the_word_comes_back_and_is_told(self):
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True}):
+            out = selfprotect.keep_dropin(self.cfg)
+        self.assertTrue(os.path.exists(self.path))
+        self.assertIn("RefuseManualStop=yes", open(self.path).read())
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("self_tamper", "high")])
+
+    def test_your_window_removes_it_silently(self):
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"unlocked_until": time.time() + 60}):
+            self.assertEqual(selfprotect.keep_dropin(self.cfg), [])
+            self.assertFalse(os.path.exists(self.path))                  # abierta: no se pone
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"last_window": time.time() - 30}):
+            self.assertEqual(selfprotect.keep_dropin(self.cfg), [])
+            self.assertTrue(os.path.exists(self.path))                   # se cerró: vuelve, sin aviso
+        self.assertEqual(selfprotect.keep_dropin({}), [])                 # sin protección: nada
+
+
+class GateSocket(Base):
+    def handle(self, keeper, req, peer=4242):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.sendall((json.dumps(req) + "\n").encode())
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer):
+            keeper._handle(b)
+        return json.loads(a.recv(4096).decode())
+
+    def test_the_word_opens_a_window_and_a_wrong_one_is_told(self):
+        k = selfprotect.Keeper(self.cfg)
+        self.assertFalse(self.handle(k, {"op": "unlock", "word": "mala"})["ok"])
+        r = self.handle(k, {"op": "unlock", "word": "buena", "minutes": 99})
+        self.assertTrue(r["ok"])
+        self.assertAlmostEqual(r["until"], time.time() + 60 * selfprotect.UNLOCK_MAX_MIN, delta=5)
+        st = self.handle(k, {"op": "status"})
+        self.assertGreater(st["unlocked_until"], time.time())
+        self.assertEqual(st["word"], selfprotect.word_print(self.word))
+        evs = [e["action"] for e in k.poll()]
+        self.assertEqual(evs, ["self_unlock_refused", "self_unlock"])
+        f = selfprotect.findings(k.events or [{"action": "self_unlock_refused", "comm": "bash"}])
+        self.assertEqual(f[0]["kind"], "self_tamper")
+
+    def test_only_the_guard_can_say_shutdown(self):
+        k = selfprotect.Keeper(self.cfg)
+        with mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []):
+            self.handle(k, {"op": "shutdown"}, peer=99)
+            self.assertFalse(k.shutdown)
+            self.handle(k, {"op": "shutdown"}, peer=7)
+            self.assertTrue(k.shutdown)
+
+    def test_a_kernel_denial_becomes_a_critical_finding(self):
+        f = selfprotect.findings([{"action": "self_denied", "sender": 900, "comm": "kill", "exe": "/usr/bin/kill",
+                                   "sig": 9, "n": 2}])
+        self.assertEqual((f[0]["kind"], f[0]["sev"]), ("self_tamper", "crit"))
+        self.assertIn("frenó a kill (pid 900", f[0]["detail"])
+        t = selfprotect.findings([{"action": "self_denied", "sender": 1, "comm": "gdb", "sig": 255, "n": 1}])
+        self.assertIn("trazar a Arx", t[0]["detail"])
+
+
+class Uninstall(Base):
+    def test_removing_arx_also_asks_for_the_word(self):
+        config.save_config(self.cfg)
+        with mock.patch.object(service, "_systemd_available", lambda: True), \
+                mock.patch.object(service, "_is_root", lambda: True), \
+                mock.patch.object(selfprotect, "window_open", lambda: False), \
+                mock.patch.object(service.subprocess, "run", side_effect=AssertionError("no debe parar nada")), \
+                mock.patch("sys.stdout"):
+            self.assertEqual(service.uninstall(), service.UNINSTALL_PROTECTED)
+
+    def test_arx_processes_by_their_units(self):
+        root = os.path.join(self.d, "cg")
+        for unit, pids in (("arx.service", "100\n101\n"), ("arx-gate.service", "200\n")):
+            os.makedirs(os.path.join(root, unit))
+            with open(os.path.join(root, unit, "cgroup.procs"), "w") as f:
+                f.write(pids)
+        self.assertEqual(selfprotect.arx_procs(root), {100: 1, 101: 1, 200: 2})
+
+
+if __name__ == "__main__":
+    unittest.main()

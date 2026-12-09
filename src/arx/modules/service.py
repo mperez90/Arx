@@ -457,6 +457,9 @@ def refresh_maintenance() -> int:
     _refresh_own_units(sealed)
     config.write_json(config.state_dir() / "self.json", sealed)
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
+    from arx.modules import selfprotect
+    if selfprotect.settings(config.load_config())["enabled"]:   # B4: el preinst lo quitó para parar; vuelve
+        selfprotect.write_dropin()
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
         m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
@@ -577,7 +580,7 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     # W5: el gate solo si se activó (su unidad sellada): un drop-in suyo podría apagar el bloqueo previo
     for d in tuple(dropin_dirs) + tuple(f"{p}.d" for p in sealed if p.endswith("/arx-gate.service")):
         try:
-            extra = sorted(n for n in os.listdir(d) if n.endswith(".conf"))
+            extra = sorted(n for n in os.listdir(d) if n.endswith(".conf") and not _own_dropin(os.path.join(d, n)))
         except OSError:
             continue
         if extra:
@@ -818,12 +821,35 @@ def stopped(env=None, notify_send=None) -> int:
     return 0
 
 
+def _own_dropin(path: str) -> bool:
+    """B4: el drop-in de la autoprotección es de Arx si dice exactamente lo que escribe Arx (solo niega la parada
+    manual); con cualquier otra cosa dentro, es de otro."""
+    from arx.modules import selfprotect
+    if path != selfprotect.DROPIN:
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read() == selfprotect.DROPIN_TEXT
+    except OSError:
+        return False
+
+
+UNINSTALL_PROTECTED = 3
+
+
 def uninstall() -> int:
     if not (_systemd_available() and _is_root()):
         print(tr("Requires Linux + root with systemd. On the server:"))
         print(f"  sudo systemctl disable --now arx arx-gate arx-firewall arx-revive.timer && sudo rm -f "
               f"{' '.join(_units())} /etc/systemd/system/arx-gate.service && sudo systemctl daemon-reload")
         return 0
+    from arx.modules import selfprotect
+    if selfprotect.settings(config.load_config())["enabled"] and not selfprotect.window_open():
+        # B4: quitar Arx también pide la palabra (el prerm del paquete aborta la desinstalación con esto)
+        print(tr("Arx's self-protection is on: open it first with your word (arx protect unlock, or arx protect "
+                 "off), then uninstall."))
+        return UNINSTALL_PROTECTED
+    selfprotect.remove_dropin()
     try:  # la parada que viene es la de su propia desinstalación: no es un ataque
         os.makedirs(os.path.dirname(PLANNED_STOP), exist_ok=True)
         Path(PLANNED_STOP).touch()

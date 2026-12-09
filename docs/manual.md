@@ -1886,6 +1886,43 @@ act without a fresh code from each server. Blocking an IP hardens and needs no c
 **Editions.** Core: up to 5 servers per console. More: an Arx Business license on the console host. (`arx fleet`,
 section 13, is something else: the managed central console of the Business edition.)
 
+### 11.16 `arx protect`: nobody stops Arx without your word
+
+```bash
+sudo arx protect                 # what protects Arx now
+sudo arx protect on              # turn it on (hardening: no word)
+sudo arx protect unlock [--minutes N]   # open it for a while to stop or restart Arx (word; 5 min, at most 30)
+sudo arx protect lock            # close the window now
+sudo arx protect off             # turn it off (word)
+```
+
+An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
+
+- **systemd** refuses `systemctl stop arx` and `systemctl restart arx` for everyone (a drop-in with
+  `RefuseManualStop=yes`). If someone removes the drop-in without the word, the next sweep puts it back and tells you.
+- **The guard decides its own SIGTERM.** It leaves only on a shutdown, an update of the Arx package, or a window opened
+  with your word, and only with the word it had when it started: changing the word in the configuration and restarting
+  the gate opens nothing. Otherwise it records the attempt, tells you and keeps guarding.
+- **The kernel**, where the `bpf` LSM is active (Debian 13 and RHEL 9 have it; on Ubuntu add it at boot, `lsm=…,bpf`):
+  nobody outside Arx can send it a signal, attach to it (`ptrace`, `/proc/<pid>/mem`) or freeze or kill it through its
+  cgroup (`cgroup.kill`, `cgroup.freeze`). systemd keeps what it needs: its polite SIGTERM (the guard decides), all of
+  the gate (if the gate hangs it must die: it fails open), and all of the guard during a shutdown or if the guard has not
+  swept for 14 minutes (its watchdog must be able to restart it). `arx-gate` loads and keeps these programs.
+
+Every attempt is a critical alert naming who tried (its name and account, taken by the kernel at that moment).
+Removing the package also asks for the word: without an open window, `apt remove arx` or `dnf remove arx` stops with
+a message and Arx stays. Updates go through: the package lifts the drop-in, the guard sees the update of `arx` and
+stops, and the new version puts the drop-in back.
+
+Measured on Hetzner (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` against the guard and the gate,
+`systemctl stop`, `systemctl kill -s KILL` and `-s TERM`, writing to `cgroup.kill` and `cgroup.freeze`, and opening
+`/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
+
+Without the `bpf` LSM, `arx protect` says so: the first two walls and the alerts remain, and a `kill -9` from root
+stops the guard until systemd starts it again 10 seconds later. Honest limits: root can load a kernel module, install
+another package called arx, or move the guard's processes to a cgroup of its own and kill that one; the last two are
+seen (Arx's integrity, the witness, the incident log), the first can't be stopped from user space.
+
 ## 12. The improvement program
 
 Arx can send an anonymous usage report every few days, **only if you say yes**. Nothing is sent by
@@ -2105,6 +2142,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
 | `arx witness` | `add <URL> --pin <sha256> --code <code>`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
+| `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | self-protection: nobody stops Arx without the word (section 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |

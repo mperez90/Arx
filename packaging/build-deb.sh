@@ -89,6 +89,12 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
       mkdir -p /run/arx
       : > "$MARK"
       : > /run/arx/planned-stop
+      # B4: la autoprotección niega `systemctl stop`; para actualizar se quita (refresh-maintenance la devuelve) y el
+      # guardián acepta la parada al ver la marca y la transacción del paquete arx
+      if [ -f /etc/systemd/system/arx.service.d/50-arx-protect.conf ]; then
+        rm -f /etc/systemd/system/arx.service.d/50-arx-protect.conf
+        systemctl daemon-reload 2>/dev/null || true
+      fi
       if ! systemctl stop arx.service; then
         rm -f "$MARK" /run/arx/planned-stop
         echo "arx: arx.service could not be stopped; not replacing Arx under a running daemon" >&2
@@ -142,7 +148,12 @@ set -e
 # Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus units, drop-ins y tabla nft se van.
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   if [ -d /run/systemd/system ]; then
-    if ! arx service uninstall >/dev/null 2>&1; then
+    rc=0; arx service uninstall >/dev/null 2>&1 || rc=$?
+    if [ "$rc" = 3 ]; then
+      echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
+      exit 1
+    fi
+    if [ "$rc" != 0 ]; then
       systemctl disable --now arx arx-gate arx-firewall 2>/dev/null || true
       systemctl list-units --type=scope --all --plain --no-legend 2>/dev/null \
         | awk '$1 ~ /^arx-maint-.*\.scope$/ {print $1}' | xargs -r systemctl stop 2>/dev/null || true

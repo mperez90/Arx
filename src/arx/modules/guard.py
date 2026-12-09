@@ -933,6 +933,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
+    out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
     return out
 
 
@@ -1041,6 +1042,14 @@ def _gate_admins(cfg: dict | None, now: float | None = None) -> bool:
             st["seen"][uid] = (_is_admin_uid(uid), now)
     admins = st["base"] | {u for u, (yes, _t) in st["seen"].items() if yes}
     return gate.write_admins(admins)
+
+
+_protect_cfg: list = [None]   # la configuración con la que arrancó el guardián (B4: cambiarla en disco no lo desarma)
+
+
+def _selfprotect_keep() -> list[dict]:
+    from arx.modules import selfprotect
+    return selfprotect.keep_dropin(_protect_cfg[0]) if _protect_cfg[0] is not None else []
 
 
 _recovery_found: list[dict] = []
@@ -2106,6 +2115,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  else tr("none (arx export add: SIEM, Slack/Discord/Teams, email, Prometheus)")))
     started_with = enforce
     config.write_json(_mode_seen_path(), {"enforce": enforce})
+    if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
+        from arx.modules import selfprotect
+        _protect_cfg[0] = cfg
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record).install()
+                 if selfprotect.settings(cfg)["enabled"] else None, None)
     reported: set = set()  # dedup de eventos ya enviados a la consola en esta sesión
     while True:
         if time.monotonic() - last_val >= 86400:  # re-validar licencia cada 24 h

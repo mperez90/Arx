@@ -2,10 +2,13 @@
 # endurecimiento, journald, logind). Solo parte de la imagen oficial y de los paquetes de Ubuntu.
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends \
-       systemd systemd-sysv dbus python3 nftables ufw iptables netcat-openbsd procps \
-       openssh-server rsyslog cron sudo tmux logrotate auditd \
+# el espejo de apt falla a veces en la CI (exit 100): tres intentos antes de darlo por roto
+RUN for i in 1 2 3; do \
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 \
+        systemd systemd-sysv dbus python3 nftables ufw iptables netcat-openbsd procps \
+        openssh-server rsyslog cron sudo tmux logrotate auditd && break; \
+      [ $i = 3 ] && exit 100; sleep 15; \
+    done \
     && rm -f /etc/systemd/system/multi-user.target.wants/{e2scrub_reap,systemd-resolved}.service \
     # auditd es dependencia de Arx; en un contenedor el núcleo no lo deja arrancar
     && systemctl mask auditd \
