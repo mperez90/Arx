@@ -570,6 +570,17 @@ def _login_user(pid: int) -> str | None:
         return None
 
 
+# Los accesos nuevos del barrido en curso: un programa que aparece en el mismo barrido que el acceso que lo trajo aún
+# no encuentra ese acceso registrado (señuelo, laboratorio de intrusión: el binario del bot salía «sin sesión
+# desconocida» y no quedaba retenido). guard los fija antes de preparar los hallazgos y los limpia después.
+_batch_logins: frozenset = frozenset()
+
+
+def set_batch_logins(users) -> None:
+    global _batch_logins
+    _batch_logins = frozenset(u for u in users or () if isinstance(u, str) and u)
+
+
 def harm_signals(exe: str, pids: list[int], finding: dict) -> list[str]:
     """Lo que hace pensar en daño local, más allá de la red: con cualquiera de estas, se suspende."""
     from arx.modules import response  # perezoso: response importa este módulo
@@ -592,7 +603,7 @@ def harm_signals(exe: str, pids: list[int], finding: dict) -> list[str]:
             break
     flagged = {str(e.get("item", "")).partition("@")[0]
                for e in response.load_findings().values()
-               if e.get("kind") == "login_users" and not e.get("human_cleared")}
+               if e.get("kind") == "login_users" and not e.get("human_cleared")} | _batch_logins
     if any(_login_user(p) in flagged for p in live):
         signals.append(tr("comes from a session the baseline does not know"))
     return signals

@@ -934,7 +934,12 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings = _new_logins_only(findings, base)
     findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
-    findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
+    provenance.set_batch_logins(str(f.get("item") or "").partition("@")[0] for f in findings
+                                if f.get("kind") == "login_users" and not response._was_cleared(response.fingerprint(f)))
+    try:
+        findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
+    finally:
+        provenance.set_batch_logins(())
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
     _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
