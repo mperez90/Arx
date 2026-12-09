@@ -946,9 +946,11 @@ def _hot_handle(ev: dict, why: str) -> None:
     30 s en verlo, y un stop de Arx en medio lo perdería — congelado, sin incidente y sin forma de
     soltarlo (B45, prueba real F2). handled_hot: el barrido no lo cuenta dos veces."""
     try:
-        from arx.modules import profile, response
-        response.handle(profile._exec_finding(ev, why), enforce=True)
+        from arx.modules import intrusion, profile, response
+        finding = profile._exec_finding(ev, why)
+        response.handle(finding, enforce=True)
         ev["handled_hot"] = True
+        intrusion.note_now([finding])   # la cadena del actor: lo congelado en caliente no sale en el barrido
     except Exception:
         pass  # si esto falla, el barrido de siempre sigue cubriendo el registro
 

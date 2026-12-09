@@ -221,7 +221,7 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
                       victim=str(target.get("victim_exe") or victim)) + f" · {evidence}", None
     revert = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True}
     register_block(finding, revert)
-    return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=1, m=DEFAULT_TTL_MIN), revert
+    return _suspended_text(finding, revert, 1), revert
 
 
 def _keep_script(path: str, pid=None) -> str:
@@ -286,8 +286,7 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
     revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
               **({"births": {k: v for k, v in births.items() if int(k) in stopped}} if births else {})}
     register_block(finding, revert)
-    return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=len(stopped),
-              m=DEFAULT_TTL_MIN) + f" · {evidence}", revert
+    return _suspended_text(finding, revert, len(stopped)) + f" · {evidence}", revert
 
 
 def _is_own_process(pid) -> bool:
@@ -717,6 +716,13 @@ _STRONG_HARM = ("static analysis flagged it", "its file was deleted while it run
                 "started by a network service (webshell pattern)", "comes from a session the baseline does not know")
 
 
+def _suspended_text(finding: dict, revert: dict, n: int) -> str:
+    if _hold_worthy(finding, revert):   # con señales claras de daño no se reanuda solo: no prometer un SIGCONT
+        return tr("process suspended ({n} pid): with clear signs of harm it stays suspended until someone decides "
+                  "(arx undo releases it)", n=n)
+    return tr("process suspended ({n} pid): automatic SIGCONT on expiry ({m} min)", n=n, m=DEFAULT_TTL_MIN)
+
+
 def _hold_worthy(finding: dict, revert: dict) -> bool:
     """¿Esta suspensión se retiene al caducar? Solo un SIGSTOP de procesos concretos, y solo con señales fuertes."""
     if not isinstance(revert, dict) or revert.get("tool") != "sigstop":
@@ -973,6 +979,21 @@ def expire_blocks(now=None) -> list[dict]:
                 done = _apply_revert(b.get("revert")) if _is_linux_root() else None
                 record({"kind": "block_expired", "detail": b.get("detail"), "reverted": done})
                 expired.append(b)
+            elif b.get("held_at") and not exp and not (alive := _held_alive(b)):
+                # lo retenido ya no existe (lo terminó una decisión, la contención de una intrusión o un reinicio):
+                # no queda nada que soltar; si vuelve, nace otra vez y se juzga de nuevo
+                record({"kind": "hold_ended", "detail": b.get("detail")})
+                expired.append(b)
+            elif b.get("held_at") and not exp and not any(st in ("T", "t") for _p, st in alive):
+                # alguien con la misma cuenta lo reanudó (kill -CONT): retenido es retenido
+                rv = b.get("revert") or {}
+                births = rv.get("births") or {}
+                n = sum(_signal(p, signal.SIGSTOP, **({"birth": births[str(p)]} if str(p) in births
+                                                      else {"exe": str(rv.get("exe") or "")}))
+                        for p, _st in alive)
+                record({"kind": "hold_reapplied", "sev": "high", "detail": b.get("detail"),
+                        "result": tr("someone resumed a held process: suspended again ({n} pid)", n=n)})
+                keep.append(b)
             else:
                 keep.append(b)
         if expired or held:
@@ -986,6 +1007,22 @@ def expire_blocks(now=None) -> list[dict]:
     for b in held:
         _hold_pending(b)
     return expired
+
+
+def _held_alive(block: dict) -> list[tuple[int, str]]:
+    """(pid, estado) de los procesos de esta suspensión que siguen vivos (los mismos: por su nacimiento)."""
+    from arx.modules import execwatch
+    revert = block.get("revert") or {}
+    births = revert.get("births") or {}
+    out = []
+    for pid in revert.get("pids") or []:
+        if not isinstance(pid, int) or pid <= 1:
+            continue
+        st = execwatch._stat(pid)
+        if not st or (str(pid) in births and st[1] != births[str(pid)]):
+            continue
+        out.append((pid, _proc_state(pid)))
+    return out
 
 
 def _still_held(block: dict) -> bool:
@@ -4309,8 +4346,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                         b["expires_at"], b["held_at"] = None, _iso(now)
                 _save_blocks(blocks)
                 outcome["revert"] = revert
-                status = tr("came back after its block expired, with clear signs of harm: {done} · it stays suspended "
-                            "until you decide: arx authorize {pid} ends it · arx undo releases it", done=done, pid=pid)
+                status = tr("came back after its block expired, with clear signs of harm: {done} · arx authorize "
+                            "{pid} ends it", done=done, pid=pid)
             else:
                 outcome["tier"] = 2
                 status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "

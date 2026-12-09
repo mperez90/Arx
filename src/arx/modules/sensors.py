@@ -1862,7 +1862,7 @@ def local_auth_findings(now: float | None = None) -> list[dict]:
         out.append({"sev": sev, "kind": "local_auth_failure",
                     "detail": tr("{user} failed to become {to} with {how} ({n} wrong password(s), {d} denied)",
                                  user=user, to=to, how="su" if how == "su" else "sudo", n=e["fails"], d=e["denied"]),
-                    "why": why, "target": {"user": user, "to": to},
+                    "why": why, "target": {"user": user, "to": to, "denied": e["denied"]},
                     "fp_key": f"local_auth_failure|{user}|{to}"})
     config.write_json(_window_path("local_auth"), win)
     return out

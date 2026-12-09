@@ -20,6 +20,7 @@ con el análisis del motor si lo hubo. Nada se repite cada barrido.
 from __future__ import annotations
 
 import copy
+import functools
 import glob
 import hashlib
 import json
@@ -470,13 +471,19 @@ def _publish_console_tier() -> bool:
     return witness_server.publish_tier()
 
 
+def _intrusions(findings: list[dict], cfg: dict | None, enforce: bool) -> list[dict]:
+    """La cadena por cuenta (intrusion.py): lo que confirma una intrusión se contiene sin esperar a nadie."""
+    from arx.modules import intrusion
+    return intrusion.step(findings, cfg, enforce)
+
+
 def _quietly(fn, default):
     """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia."""
     try:
         return fn()
     except Exception as e:
         print(tr("  ⚠ {fn} failed ({name}); the rest continues.",
-                 fn=getattr(fn, '__name__', 'sensor'), name=type(e).__name__))
+                 fn=getattr(fn, '__name__', None) or getattr(getattr(fn, 'func', None), '__name__', 'sensor'), name=type(e).__name__))
         return default
 
 
@@ -1937,6 +1944,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                      name=type(e).__name__, e=redact.printable(e)))
             woken = _wait(interval, last_start)
             continue
+        if not once or enforce:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
+            for rep in _quietly(functools.partial(_intrusions, findings, cfg, enforce), []) or []:
+                print("\n  ⚠ " + str(rep.get("summary") or "").replace("\n", "\n  "))
         new = [o for o in outcomes if o.get("new")]
         if verbose or new or once:
             print(tr("\n— sweep {v} —", v=baseline._now()))

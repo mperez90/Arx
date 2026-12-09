@@ -4415,8 +4415,8 @@ ES = {
         'sigue ahí y sigue suspendido: terminarlo y guardar su programa como evidencia',
     'kept suspended: it does not resume on its own. Release it with  arx undo  or end it with  arx authorize {pid}':
         'sigue suspendido: no se reanuda solo. Suéltalo con  arx undo  o termínalo con  arx authorize {pid}',
-    'came back after its block expired, with clear signs of harm: {done} · it stays suspended until you decide: arx authorize {pid} ends it · arx undo releases it':
-        'volvió tras caducar su bloqueo, con señales claras de daño: {done} · sigue suspendido hasta que decidas: arx authorize {pid} lo termina · arx undo lo suelta',
+    'came back after its block expired, with clear signs of harm: {done} · arx authorize {pid} ends it':
+        'volvió tras caducar su bloqueo, con señales claras de daño: {done} · arx authorize {pid} lo termina',
     'auditd configuration changed: {items}':
         'cambió la configuración de auditd: {items}',
     'auditd rules or settings removed (it sees less): {items}':
@@ -4563,4 +4563,44 @@ ES = {
         '{label} puesto en {p} por {exe} ({who}){gone}',
     ' (already gone)':
         ' (ya no está)',
+    'observe mode: with --enforce the account would have been locked, its processes ended and its persistence removed':
+        'modo observación: con --enforce se habría bloqueado la cuenta, terminado sus procesos y quitado su persistencia',
+    'programs kept as evidence: {q}':
+        'programas guardados como evidencia: {q}',
+    'intrusion confirmed on account {user}':
+        'intrusión confirmada en la cuenta {user}',
+    'Arx, on its own: intrusion confirmed by deterministic signals':
+        'Arx, por sí mismo: intrusión confirmada por señales deterministas',
+    'intrusion confirmed on account {user}: {classes}':
+        'intrusión confirmada en la cuenta {user}: {classes}',
+    'an account that gets in, runs hidden or obfuscated programs, plants persistence or reaches for privileges is not a user having a bad day':
+        'una cuenta que entra, ejecuta programas ocultos u ofuscados, planta persistencia o busca privilegios no es un usuario con un mal día',
+    'Arx contained an intrusion on account {user} on its own, without waiting: the signals were unambiguous ({classes}).':
+        'Arx contuvo por sí mismo, sin esperar, una intrusión en la cuenta {user}: las señales no dejaban duda ({classes}).',
+    'To undo: arx unlock {user} (the account) · arx restore (quarantined files) · arx undo (blocks).':
+        'Para deshacerlo: arx unlock {user} (la cuenta) · arx restore (ficheros en cuarentena) · arx undo (bloqueos).',
+    'intrusion confirmed on {user}, but Arx already contained {n} in the last hour: waiting for you':
+        'intrusión confirmada en {user}, pero Arx ya contuvo {n} en la última hora: espera tu decisión',
+    'Arx decided on its own after {s} s without an answer: {what} → {done}':
+        'Arx decidió por sí mismo tras {s} s sin respuesta: {what} → {done}',
+    'Intrusion confirmed on account {user} ({classes}). Observe mode: nothing was done.':
+        'Intrusión confirmada en la cuenta {user} ({classes}). Modo observación: no se hizo nada.',
+    'access':
+        'acceso',
+    'execution':
+        'ejecución',
+    'persistence':
+        'persistencia',
+    'privilege escalation':
+        'escalada de privilegios',
+    'evasion':
+        'evasión',
+    'impact':
+        'impacto',
+    'a command that downloads code and runs it (or opens a channel out) was planted: {items}':
+        'se plantó un comando que descarga código y lo ejecuta (o abre un canal hacia fuera): {items}',
+    'process suspended ({n} pid): with clear signs of harm it stays suspended until someone decides (arx undo releases it)':
+        'proceso suspendido ({n} pid): con señales claras de daño sigue suspendido hasta que alguien decida (arx undo lo suelta)',
+    'someone resumed a held process: suspended again ({n} pid)':
+        'alguien reanudó un proceso retenido: suspendido otra vez ({n} pid)',
 }
