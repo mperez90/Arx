@@ -29,8 +29,23 @@ from arx.modules import baseline as baseline_defaults  # un solo valor de días 
 PROVIDERS = [
     ("openai", "gpt-5.4-mini"),
     ("anthropic", "claude-sonnet-5-5"),
-    ("kimi", "kimi-k3"),
+    ("kimi", "kimi-k3.1-pro"),
 ]
+
+
+# Modelo por papel (0.1.0): uno rápido y económico para clasificar lo leve, el más capaz para decidir lo alto y lo
+# crítico (con más razonamiento: engine.REASONING_DEFAULT). Solo donde el proveedor tiene una pareja así y tú no
+# elegiste otra cosa; un modelo que no es de esa familia se queda para todo.
+ROLE_MODELS = {"kimi": {"kimi-k3.1-pro": {"triage": "kimi-k3.1-pro-highspeed", "decision": "kimi-k3.1-pro",
+                                          "critical": "kimi-k3.1-pro"}}}
+
+
+def _role_models(prev: dict | None, providers: dict) -> dict:
+    out = {role: dict(v) for role, v in (prev or {}).items() if isinstance(v, dict)}
+    for prov, model in providers.items():
+        for role, m in ((ROLE_MODELS.get(prov) or {}).get(model) or {}).items():
+            out.setdefault(role, {}).setdefault(prov, m)
+    return out
 
 
 # M02: respuestas desde un fichero (`arx setup --answers`), para instalar sin terminal. Cada pregunta tiene un id
@@ -308,7 +323,8 @@ def _run() -> int:
             "baseline_days": int(days) if days.isdigit() and 1 <= int(days) <= 60 else baseline_defaults.AUTO_DAYS_DEFAULT,
             "llm_daily_budget": int(cfg.get("llm_daily_budget", 48)),
             "ai": {**ai_prev, "soft_budget_tokens": int(soft) if soft.isdigit() else 0,
-                   "shadow": shadow not in ("n", "no")},
+                   "shadow": shadow not in ("n", "no"),
+                   "models": _role_models(ai_prev.get("models"), providers)},
             "notify": {k: v for k, v in notify_cfg.items() if v},
             "license_tier": tier if tier in ("core", "pro", "business") else "core",
         }

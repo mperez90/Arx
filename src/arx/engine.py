@@ -68,8 +68,29 @@ def _local_url(cfg: dict) -> str:
     return url
 
 
+# Cuánto razona el modelo según lo que está en juego (0.1.0): clasificar lo leve no necesita pensar mucho; lo crítico,
+# todo lo que haga falta. Kimi K3 (siempre razona: «low», «high», «max»; por defecto «max», lento y caro para
+# clasificar) y la serie o de OpenAI (gpt-5: «low», «medium», «high»). `ai.reasoning.<papel>` lo cambia; «off» no lo
+# envía. La serie K2 de Kimi no lo admite (y se retira a finales de 2026).
+REASONING_DEFAULT = {"triage": "low", "decision": "high", "critical": "max", "second": "high"}
+_KIMI_REASONING = re.compile(r"^kimi-k3")
+_OPENAI_REASONING = re.compile(r"^(?:gpt-5|o\d)")
+
+
+def reasoning_for(prov: str, model: str, role: str | None, cfg: dict | None) -> str | None:
+    wanted = (((cfg or {}).get("ai") or {}).get("reasoning") or {}).get(role or "") or REASONING_DEFAULT.get(role or "")
+    if not wanted or wanted == "off":
+        return None
+    if prov == "kimi" and _KIMI_REASONING.match(model or ""):
+        return wanted if wanted in ("low", "high", "max") else "high"
+    if prov == "openai" and _OPENAI_REASONING.match(model or ""):
+        return {"max": "high", "low": "low", "high": "high", "medium": "medium"}.get(wanted)
+    return None
+
+
 def _build(prov: str, key: str, model: str, system: str | None,
-           messages: list[dict], max_tokens: int, cfg: dict | None = None) -> tuple[str, dict, dict]:
+           messages: list[dict], max_tokens: int, cfg: dict | None = None,
+           role: str | None = None) -> tuple[str, dict, dict]:
     if prov == "anthropic":
         payload = {"model": model, "max_tokens": max_tokens, "messages": messages}
         if system:
@@ -83,6 +104,9 @@ def _build(prov: str, key: str, model: str, system: str | None,
     # Los modelos de razonamiento gastan tokens pensando: un tope bajo devuelve respuesta vacía.
     # OpenAI (serie gpt-5) usa max_completion_tokens; Kimi (compatible OpenAI) usa max_tokens.
     payload["max_completion_tokens" if prov == "openai" else "max_tokens"] = max_tokens
+    effort = reasoning_for(prov, model, role, cfg)
+    if effort:
+        payload["reasoning_effort"] = effort
     return base, ({"Authorization": f"Bearer {key}"} if key else {}), payload
 
 
@@ -137,25 +161,26 @@ def _with_instruction(messages: list[dict], text: str) -> list[dict]:
 
 
 def _build_json(prov: str, key: str, model: str, system: str | None, messages: list[dict], max_tokens: int,
-                cfg: dict, schema: dict, name: str) -> tuple[str, dict, dict]:
+                cfg: dict, schema: dict, name: str, role: str | None = None) -> tuple[str, dict, dict]:
     """La petición con el formato estructurado NATIVO de cada proveedor."""
     if prov == "anthropic":  # una herramienta obligada: el resultado llega como `input`, ya decodificado
-        url, headers, payload = _build(prov, key, model, system, messages, max_tokens, cfg)
+        url, headers, payload = _build(prov, key, model, system, messages, max_tokens, cfg, role)
         payload["tools"] = [{"name": name, "description": "Report the result.", "input_schema": schema}]
         payload["tool_choice"] = {"type": "tool", "name": name}
         return url, headers, payload
-    if prov == "openai":
-        url, headers, payload = _build(prov, key, model, system, messages, max_tokens, cfg)
+    if prov == "openai" or (prov == "kimi" and _KIMI_REASONING.match(model or "")):
+        # Kimi K3 hace salida estructurada estricta (su documentación la da por fiable; el modo JSON solo la pide)
+        url, headers, payload = _build(prov, key, model, system, messages, max_tokens, cfg, role)
         payload["response_format"] = {"type": "json_schema",
                                       "json_schema": {"name": name, "strict": True, "schema": schema}}
         return url, headers, payload
     if prov == "local":  # Ollama, LM Studio, llama.cpp: el esquema, sin `strict` (no todos lo entienden)
-        url, headers, payload = _build(prov, key, model, system, messages, max_tokens, cfg)
+        url, headers, payload = _build(prov, key, model, system, messages, max_tokens, cfg, role)
         payload["response_format"] = {"type": "json_schema", "json_schema": {"name": name, "schema": schema}}
         return url, headers, payload
     # Kimi (y lo compatible que no hace esquemas): modo JSON, que exige que el texto pida JSON
     hint = "Reply with a single JSON object that follows this JSON schema, and nothing else: " + _schema_hint(schema)
-    url, headers, payload = _build(prov, key, model, system, _with_instruction(messages, hint), max_tokens, cfg)
+    url, headers, payload = _build(prov, key, model, system, _with_instruction(messages, hint), max_tokens, cfg, role)
     payload["response_format"] = {"type": "json_object"}
     return url, headers, payload
 
@@ -208,8 +233,13 @@ class Engine:
         return self.cfg.get("fallback_order") or list(self.cfg.get("providers", {}))
 
     def model_for(self, prov: str) -> str | None:
-        by_role = (((self.cfg.get("ai") or {}).get("models") or {}).get(self.role or "") or {})
-        return by_role.get(prov) or self.cfg.get("providers", {}).get(prov)
+        """El modelo de este papel; «critical» sin modelo propio usa el de «decision», y sin ninguno, el del proveedor."""
+        models = (self.cfg.get("ai") or {}).get("models") or {}
+        for role in ((self.role, "decision") if self.role == "critical" else (self.role,)):
+            hit = (models.get(role or "") or {}).get(prov)
+            if hit:
+                return hit
+        return self.cfg.get("providers", {}).get(prov)
 
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
         resp = self._post(url, headers, payload)
@@ -232,7 +262,7 @@ class Engine:
                 errors.append(tr("{prov}: no key or model", prov=prov))
                 continue
             try:
-                url, headers, payload = _build(prov, key, model, system, messages, self.max_tokens, self.cfg)
+                url, headers, payload = _build(prov, key, model, system, messages, self.max_tokens, self.cfg, self.role)
                 return _parse(prov, self._post_counted(prov, model, url, headers, payload)), prov
             except (urllib.error.URLError, KeyError, IndexError, ProviderError, TimeoutError, OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")  # una URL con credenciales no sale en el error
@@ -269,7 +299,8 @@ class Engine:
         rejected = False
         if time.monotonic() >= _NATIVE_REJECTED.get(prov, 0.0):
             try:
-                url, headers, payload = _build_json(prov, key, model, system, messages, tokens, self.cfg, schema, name)
+                url, headers, payload = _build_json(prov, key, model, system, messages, tokens, self.cfg, schema, name,
+                                                    self.role)
                 return _parse_json(prov, self._post_counted(prov, model, url, headers, payload), name), "native"
             except ModelDeclined:
                 raise  # otro formato no cambia una negativa
@@ -282,7 +313,7 @@ class Engine:
         plain = _with_instruction(
             messages, "Reply with ONLY a JSON object that follows this JSON schema: " + _schema_hint(schema)
             + ". No prose, no explanation, no extra text.")
-        url, headers, payload = _build(prov, key, model, system, plain, tokens, self.cfg)
+        url, headers, payload = _build(prov, key, model, system, plain, tokens, self.cfg, self.role)
         obj = _json_object(_parse(prov, self._post_counted(prov, model, url, headers, payload)))
         if rejected:  # la segunda llamada sí funcionó: el formato nativo era el problema
             _NATIVE_REJECTED[prov] = time.monotonic() + NATIVE_RETRY_S

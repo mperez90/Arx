@@ -207,7 +207,8 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     else:
         if sev in ("low", "med", "info") and usage.over_soft_budget(cfg):
             return None
-        role = "decision" if sev in ("crit", "high") else "triage"
+        # lo crítico, con el modelo y el razonamiento más fuertes; lo alto, para decidir; lo demás, para clasificar
+        role = "critical" if sev == "crit" else "decision" if sev == "high" else "triage"
         make = eng_factory or (lambda r: engine.Engine(cfg, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
         eng = make(role)
         if not eng.providers_in_order():

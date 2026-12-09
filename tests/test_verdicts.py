@@ -113,15 +113,43 @@ class NativeStructuredOutputTests(_Base):
         self.assertFalse(fmt["json_schema"]["schema"]["additionalProperties"])
         self.assertIn("max_completion_tokens", wire.payloads()[0])
 
-    def test_kimi_uses_json_mode_and_the_prompt_says_json(self):
+    def test_kimi_k3_uses_strict_structured_output(self):
+        # Kimi K3 hace salida estructurada estricta (su documentación la da por fiable); el modo JSON solo la pedía
         wire = Wire(self.engine, kimi=[chat_text(json.dumps({"verdicts": [GOOD]}))])
         obj, prov, how = self.ask(wire, "kimi")
         self.assertEqual((obj, prov, how), ({"verdicts": [GOOD]}, "kimi", "native"))
         payload = wire.payloads()[0]
+        self.assertEqual(payload["response_format"]["type"], "json_schema")
+        self.assertTrue(payload["response_format"]["json_schema"]["strict"])
+        self.assertNotIn("temperature", payload)              # K3 la tiene fija: enviarla es un error
+
+    def test_kimi_k2_uses_json_mode_and_the_prompt_says_json(self):
+        wire = Wire(self.engine, kimi=[chat_text(json.dumps({"verdicts": [GOOD]}))])
+        eng = self.engine.Engine({"providers": {"kimi": "kimi-k2.6"}, "fallback_order": ["kimi"]}, post=wire,
+                                 role="triage")
+        obj, prov, how = eng.ask_json([{"role": "user", "content": "dossier"}], system="sistema",
+                                      schema=self.g.VERDICT_SCHEMA, name="verdicts")
+        self.assertEqual((obj, prov, how), ({"verdicts": [GOOD]}, "kimi", "native"))
+        payload = wire.payloads()[0]
         self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertNotIn("reasoning_effort", payload)          # la serie K2 no lo admite
         self.assertIn("JSON", " ".join(m["content"] for m in payload["messages"]))  # el modo JSON lo exige
         self.assertIn("max_tokens", payload)
         self.assertGreaterEqual(payload["max_tokens"], 4000)  # un modelo que razona no se queda sin sitio
+
+    def test_reasoning_effort_follows_what_is_at_stake(self):
+        rf = self.engine.reasoning_for
+        for role, effort in (("triage", "low"), ("decision", "high"), ("critical", "max"), (None, None)):
+            self.assertEqual(rf("kimi", "kimi-k3.1-pro", role, {}), effort, role)
+        self.assertIsNone(rf("kimi", "kimi-k3.1-pro", "triage", {"ai": {"reasoning": {"triage": "off"}}}))
+        self.assertEqual(rf("openai", "gpt-5.4-mini", "critical", {}), "high")
+        self.assertIsNone(rf("anthropic", "claude-sonnet-5-5", "critical", {}))
+        self.assertIsNone(rf("kimi", "kimi-k2.6", "critical", {}))
+        cfg = {"ai": {"models": {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"}}},
+               "providers": {"kimi": "kimi-k3"}}
+        self.assertEqual(self.engine.Engine(cfg, role="triage").model_for("kimi"), "kimi-k3.1-pro-highspeed")
+        self.assertEqual(self.engine.Engine(cfg, role="critical").model_for("kimi"), "kimi-k3.1-pro")   # a decision
+        self.assertEqual(self.engine.Engine(cfg, role="chat").model_for("kimi"), "kimi-k3")
 
     def test_anthropic_forces_a_tool_and_reads_its_input_past_the_thinking_block(self):
         wire = Wire(self.engine, anthropic=[anthropic_tool({"verdicts": [GOOD]})])

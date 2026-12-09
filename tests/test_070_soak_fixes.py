@@ -113,5 +113,19 @@ class NetlinkCounters(unittest.TestCase):
             self.assertEqual(exfil.read_counters(), {"tx_b": 4})
 
 
+class RoleModels(unittest.TestCase):
+    """Kimi (2026-12-09): kimi-k3.1-pro-highspeed clasifica (1,7 s), kimi-k3.1-pro decide (con más razonamiento); la
+    serie K2 se retira a finales de 2026. Lo que elegiste tú se respeta."""
+
+    def test_setup_writes_the_split_only_where_it_knows_one(self):
+        from arx.modules import setup
+        got = setup._role_models(None, {"kimi": "kimi-k3.1-pro", "openai": "gpt-5.4-mini"})
+        self.assertEqual(got, {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"},
+                               "critical": {"kimi": "kimi-k3.1-pro"}})
+        mine = setup._role_models({"triage": {"kimi": "kimi-k3"}}, {"kimi": "kimi-k3.1-pro"})
+        self.assertEqual(mine["triage"], {"kimi": "kimi-k3"})
+        self.assertEqual(setup._role_models(None, {"kimi": "kimi-k2.6"}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

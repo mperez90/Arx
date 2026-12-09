@@ -41,7 +41,7 @@ class Deliberation(_Op):
 
     def test_agreement_keeps_the_decision(self):
         j, eng = self.judge2([final(action="contain")], [final(action="contain")])
-        self.assertEqual(eng.roles, ["decision", "second"])
+        self.assertEqual(eng.roles, ["critical", "second"])   # lo crítico, con el papel más fuerte (0.1.0)
         self.assertTrue(j["deliberation"]["agree"])
         self.assertEqual(j["proposed"], "contain")
 
