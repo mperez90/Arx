@@ -870,7 +870,7 @@ para lo primero y `kimi-k3.1-pro` para lo demás. Se cambian en `/etc/arx/config
 ```json
 "ai": {"models": {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"},
                   "critical": {"kimi": "kimi-k3.1-pro"}},
-       "reasoning": {"triage": "low", "decision": "high", "critical": "max"}}
+       "reasoning": {"triage": "low", "decision": "high", "critical": "max", "review": "high"}}
 ```
 
 **Aprendido como normal.** Cuando confirmas que algo es normal (el botón «Es normal», o
@@ -1997,10 +1997,15 @@ la fuente de verdad y no toca nada:
 - **Lo que puede proponer** sale de un catálogo cerrado, ya filtrado a lo que aplica aquí: actualizar un paquete con
   arreglo instalable, el endurecimiento de SSH y sysctl de `arx proposals`, las actualizaciones automáticas de
   seguridad (unattended-upgrades / dnf-automatic), una clave privada a 0600 y un drop-in de systemd prudente para un
-  servicio expuesto (protecciones de núcleo, cgroups y SUID; nunca SSH ni otros servicios de inicio de sesión,
-  contenedores, VPN o red, cuyas sesiones o cuyo trabajo las necesitan). Una propuesta fuera del catálogo se descarta.
+  servicio expuesto (protecciones de núcleo, cgroups y SUID) cuando es un servidor de aplicaciones conocido o una
+  unidad que escribiste tú; nunca SSH ni otros servicios de inicio de sesión, contenedores, VPN, red, hora o registros,
+  cuyas sesiones o cuyo trabajo las necesitan. Una propuesta fuera del catálogo se descarta.
 - **Aplicar** pide tu palabra (`arx vulns apply <id>`): Arx la aplica, comprueba que el servicio sigue activo y
   escuchando lo que escuchaba y, si no, la deshace. `arx vulns undo <id>` deja lo que había.
+- **Tiempo y coste:** usa tu modelo de `decision` (o `ai.models.review`) razonando en `high` (`ai.reasoning.review`).
+  Medido con Kimi K3.1 Pro en Debian 13 con 40 hechos: unos 3 minutos y 0,08 USD (`low`: 75 s y 0,03 USD). Mientras
+  piensa, Arx lo dice cada 30 s. Si nada cambió desde la última revisión, `arx vulns review` la vuelve a mostrar sin
+  preguntar; `--new` pregunta igualmente.
 
 ## 12. El programa de mejora
 

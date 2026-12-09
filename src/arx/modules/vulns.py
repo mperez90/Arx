@@ -772,15 +772,34 @@ def rollback(revert: dict, run=None) -> str:
         tr("could not go back ({e})", e=(getattr(r, "stderr", "") or "").strip()[:120])
 
 
-def _review_cli(cfg: dict) -> int:
+def _review_cli(cfg: dict, new: bool = False, tick_s: float = 30.0) -> int:
+    import threading
     from arx.modules import review
-    from arx.redact import printable
     if not report():
         print(tr("Checking known vulnerabilities first (public lists; nothing about this server is sent)…"))
         update(cfg)
+    now = review.current()
+    prev = review.last()
+    if not new and prev.get("ok") and prev.get("facts_sha") == review.facts_sha(now[0]):
+        # lo mismo que la última vez: la misma respuesta, sin volver a gastar
+        print(tr("Nothing changed since the last review ({when} UTC); this is it. To ask again:  arx vulns review --new",
+                 when=time.strftime("%Y-%m-%d %H:%M", time.gmtime(prev.get("at") or 0))))
+        return _print_review(prev)
     print(tr("Asking your model for a security review of this server (a summary of verified facts, {anon})…",
              anon=tr("anonymized") if (cfg.get("ai") or {}).get("anonymize") else tr("not anonymized; to anonymize: ai.anonymize")))
-    res = review.run(cfg)
+    box: dict = {}
+    t = threading.Thread(target=lambda: box.update(res=review.run(cfg, now=now)), daemon=True)
+    t.start()
+    began = time.monotonic()
+    while t.is_alive():   # un modelo que razona tarda minutos: se ve que sigue, y la sesión SSH no se queda callada
+        t.join(tick_s)
+        if t.is_alive():
+            print(tr("  … the model is still thinking ({s} s)", s=int(time.monotonic() - began)), flush=True)
+    return _print_review(box.get("res") or {"ok": False, "why": "?"})
+
+
+def _print_review(res: dict) -> int:
+    from arx.redact import printable
     if not res.get("ok"):
         print(tr("⚠ {why}", why=printable(res.get("why") or "?")))
         return 1
@@ -804,7 +823,8 @@ def register(sub) -> None:
     s.add_parser("on", help=tr("check every day (downloads public lists; sends nothing about this server)"))
     s.add_parser("off", help=tr("stop checking (asks for your word)"))
     s.add_parser("update", help=tr("check now"))
-    s.add_parser("review", help=tr("a security review of this server with your AI model"))
+    pr = s.add_parser("review", help=tr("a security review of this server with your AI model"))
+    pr.add_argument("--new", action="store_true", help=tr("ask the model again even if nothing changed"))
     pa = s.add_parser("apply", help=tr("apply a proposal of the review (asks for your word)"))
     pa.add_argument("id")
     pu = s.add_parser("undo", help=tr("undo a proposal Arx applied (asks for your word)"))
@@ -827,7 +847,7 @@ def run_cli(args) -> int:
             return 1
         cmd = "list"
     if cmd == "review":
-        return _review_cli(cfg)
+        return _review_cli(cfg, new=bool(getattr(args, "new", False)))
     if cmd in ("apply", "undo"):
         from arx.modules import review
         if not cfg.get("auth_word"):

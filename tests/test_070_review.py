@@ -13,6 +13,7 @@ import shutil  # noqa: E402
 import stat  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import redirect_stdout  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
@@ -70,6 +71,16 @@ class Validation(unittest.TestCase):
         self.assertEqual(out["risks"][0]["evidence"], ["vuln:DSA-1-1:openssl"])
         self.assertEqual(out["risks"][0]["proposals"], ["upgrade:openssl"])   # fuera lo inventado, sin repetir
 
+    def test_a_citation_without_its_prefix_or_in_brackets_is_the_same_fact(self):
+        """Lab C2 (Kimi K3, Debian 13): citaba «DEBIAN-CVE-2026-60000:openssh» sin «vuln:» y se perdían todos."""
+        ids = {"vuln:DEBIAN-CVE-2026-60000:openssh", "posture:ssh_pw", "vuln:X:a", "posture:X:a"}
+        out = review.validate({"summary": "s", "risks": [
+            {"title": "t", "why": "w", "evidence": ["DEBIAN-CVE-2026-60000:openssh", "[posture:ssh_pw]",
+                                                     " vuln:DEBIAN-CVE-2026-60000:openssh ", "X:a", "CVE-0:nada"],
+             "proposals": ["[upgrade:openssl]"]}]}, ids, {"upgrade:openssl": {}})
+        self.assertEqual(out["risks"][0]["evidence"], ["vuln:DEBIAN-CVE-2026-60000:openssh", "posture:ssh_pw"])
+        self.assertEqual(out["risks"][0]["proposals"], ["upgrade:openssl"])   # «X:a» es ambiguo: fuera
+
     def test_sizes_are_bounded(self):
         r = {"title": "t" * 999, "why": "w" * 9999, "evidence": ["a"] * 50, "proposals": []}
         out = review.validate({"summary": "s" * 9999, "risks": [r] * 20}, {"a"}, {})
@@ -113,10 +124,23 @@ class Catalog(Tmp):
     def test_what_opens_sessions_or_needs_the_kernel_is_never_hardened(self):
         for u in ("ssh.service", "sshd.service", "sshd@1-2.service", "docker.service", "containerd.service",
                   "tailscaled.service", "wg-quick@wg0.service", "systemd-resolved.service", "arx.service",
-                  "arx-gate.service", "../etc.service", "nginx", "cockpit.service"):
+                  "arx-gate.service", "../etc.service", "nginx", "cockpit.service", "networking.service",
+                  "chrony.service", "ntpsec.service", "rsyslog.service", "keepalived.service", "frr.service"):
             self.assertFalse(review.hardenable(u), u)
         for u in ("nginx.service", "apache2.service", "postgresql@16-main.service", "smbd.service"):
             self.assertTrue(review.hardenable(u), u)
+
+    def test_an_unknown_unit_only_if_the_admin_wrote_it(self):
+        """Lab C2: networking.service salía en el catálogo. Lo desconocido, solo si es la aplicación del admin."""
+        unit = os.path.join(self.d, "miapp.service")
+        open(unit, "w").close()
+        frag = {"miapp.service": "/etc/systemd/system/miapp.service", "dhcpd6.service": "/usr/lib/systemd/system/x"}
+        self.patch(review, "_run", lambda argv, timeout=120: SimpleNamespace(stdout=frag.get(argv[-1], "") + "\n"))
+        real_isfile = os.path.isfile
+        self.patch(review.os.path, "isfile", lambda p: p == "/etc/systemd/system/miapp.service" or real_isfile(p))
+        self.assertTrue(review.hardenable("miapp.service"))
+        self.assertFalse(review.hardenable("dhcpd6.service"))     # de un paquete y desconocido: no
+        self.assertFalse(review.hardenable("networking.service"))  # aunque lo hubiera escrito el admin
 
 
 class Leaks(Tmp):
@@ -179,13 +203,32 @@ class KeyPerms(Tmp):
         self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o600)
 
     def test_undo_touches_only_the_same_file(self):
+        """Linux reutiliza el inodo liberado: el número solo no basta (CI, Python 3.12); el ctime tras el cambio sí."""
         self.assertTrue(review.apply(self.pid)[0])
+        time.sleep(0.05)   # más que el grano del reloj de los ctime (un jiffy)
         os.unlink(self.k)
         with open(self.k, "wb") as f:   # otro fichero con el mismo nombre (otro inodo)
             f.write(KEY)
         os.chmod(self.k, 0o600)
         review.undo(self.pid)
         self.assertEqual(stat.S_IMODE(os.stat(self.k).st_mode), 0o600)
+
+    def test_a_hard_link_to_another_file_is_never_touched(self):
+        """Con fs.protected_hardlinks=0, un enlace duro a un fichero ajeno: ese fichero tiene dos nombres."""
+        self.assertTrue(review.apply(self.pid)[0])
+        victim = os.path.join(self.d, "shadow")
+        with open(victim, "w") as f:
+            f.write("root:$6$...\n")
+        os.chmod(victim, 0o600)
+        os.unlink(self.k)
+        os.link(victim, self.k)
+        review.undo(self.pid)
+        self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o600)
+        other = self.key("otra", 0o644)
+        os.link(other, other + ".2")
+        self.patch(review, "catalog", lambda *a, **k: {f"key-perms:{other}": {"kind": "key-perms", "title": "t"}})
+        self.assertFalse(review.apply(f"key-perms:{other}")[0])
+        self.assertEqual(stat.S_IMODE(os.stat(other).st_mode), 0o644)
 
     def test_apply_does_not_follow_a_link(self):
         victim = os.path.join(self.d, "other")
@@ -306,6 +349,75 @@ class Run(Tmp):
         res = review.run({}, eng=eng)
         self.assertFalse(res["ok"])
         self.assertEqual(eng.sent, [])
+
+
+class ReviewCli(Tmp):
+    """Lo mismo no se paga dos veces; un modelo que razona minutos no deja la terminal (ni la sesión SSH) callada."""
+    SAVED = {"ok": True, "at": 1796800000, "summary": "guardada", "risks": [], "catalog": {}, "model": "kimi-k3.1-pro"}
+
+    def setUp(self):
+        super().setUp()
+        self.patch(vulns, "report", lambda: REPORT)
+        self.patch(review, "current", lambda: ("hechos", {"a"}, {}))
+        self.run_mock = mock.Mock(return_value={**self.SAVED, "summary": "nueva"})
+        self.patch(review, "run", self.run_mock)
+
+    def cli(self, **kw):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = vulns._review_cli({"ai": {}}, **kw)
+        return rc, out.getvalue()
+
+    def test_nothing_changed_shows_the_last_review_without_asking(self):
+        self.patch(review, "last", lambda: {**self.SAVED, "facts_sha": review.facts_sha("hechos")})
+        rc, out = self.cli()
+        self.assertEqual(rc, 0)
+        self.run_mock.assert_not_called()
+        self.assertIn("guardada", out)
+        self.assertIn("--new", out)
+
+    def test_new_or_changed_facts_ask_the_model(self):
+        self.patch(review, "last", lambda: {**self.SAVED, "facts_sha": review.facts_sha("hechos")})
+        rc, out = self.cli(new=True)
+        self.assertEqual(self.run_mock.call_count, 1)
+        self.assertIn("nueva", out)
+        self.patch(review, "last", lambda: {**self.SAVED, "facts_sha": "otra"})
+        self.cli()
+        self.assertEqual(self.run_mock.call_count, 2)
+
+    def test_while_the_model_thinks_it_says_so(self):
+        import time as _t
+        self.patch(review, "last", lambda: {})
+        self.run_mock.side_effect = lambda cfg, now=None: _t.sleep(0.12) or {**self.SAVED, "summary": "tarde"}
+        rc, out = self.cli(tick_s=0.03)
+        self.assertEqual(rc, 0)
+        self.assertIn("sigue pensando", out)
+        self.assertIn("tarde", out)
+
+    def test_the_review_uses_the_decision_model_unless_it_has_its_own(self):
+        from arx import engine
+        cfg = {"providers": {"kimi": "kimi-k3.1-pro"}, "ai": {"models": {"decision": {"kimi": "kimi-fuerte"}}}}
+        self.assertEqual(engine.Engine(cfg, role="review").model_for("kimi"), "kimi-fuerte")
+        cfg["ai"]["models"]["review"] = {"kimi": "kimi-revisor"}
+        self.assertEqual(engine.Engine(cfg, role="review").model_for("kimi"), "kimi-revisor")
+
+
+class ReviewEngine(Tmp):
+    def test_its_own_deadline_and_room_to_think(self):
+        """Lab C2 (Debian 13, Kimi K3): con 6000 tokens se los gastó pensando, y el reintento pasó de los 180 s."""
+        from arx import engine
+        made, seen = [], {}
+        self.patch(engine, "Engine", lambda *a, **k: made.append(k) or FakeEngine({}))
+        review.run({"ai": {}}, now=("hechos", {"a"}, {}))
+        self.assertEqual(made[0]["role"], "review")
+        self.assertGreaterEqual(made[0]["max_tokens"], 16000)
+        self.patch(engine, "_http_post", lambda u, h, p, timeout=0: seen.update(t=timeout) or {})
+        made[0]["post"]("u", {}, {})
+        self.assertGreaterEqual(seen["t"], 600)
+        # sin un papel con razonamiento propio, Kimi K3 razonaría en «max»: lo más lento y caro
+        self.assertEqual(engine.reasoning_for("kimi", "kimi-k3.1-pro", "review", {}), "high")
+        self.assertEqual(engine.reasoning_for("kimi", "kimi-k3.1-pro", "review", {"ai": {"reasoning": {"review": "low"}}}),
+                         "low")
 
 
 class SetupOffer(Tmp):

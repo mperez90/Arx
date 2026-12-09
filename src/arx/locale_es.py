@@ -5143,4 +5143,10 @@ ES = {
         "anonimizado",
     "not anonymized; to anonymize: ai.anonymize":
         "sin anonimizar; para anonimizar: ai.anonymize",
+    "Nothing changed since the last review ({when} UTC); this is it. To ask again:  arx vulns review --new":
+        "Nada cambió desde la última revisión ({when} UTC); es esta. Para pedir otra:  arx vulns review --new",
+    "ask the model again even if nothing changed":
+        "preguntar otra vez al modelo aunque nada haya cambiado",
+    "  … the model is still thinking ({s} s)":
+        "  … el modelo sigue pensando ({s} s)",
 }

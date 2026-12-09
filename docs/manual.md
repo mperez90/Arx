@@ -869,7 +869,7 @@ most capable one; critical ones too, reasoning as much as it needs. With Kimi, `
 ```json
 "ai": {"models": {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"},
                   "critical": {"kimi": "kimi-k3.1-pro"}},
-       "reasoning": {"triage": "low", "decision": "high", "critical": "max"}}
+       "reasoning": {"triage": "low", "decision": "high", "critical": "max", "review": "high"}}
 ```
 
 **Learned as normal.** When you confirm that something is normal (the «It is normal» button, or
@@ -1969,10 +1969,14 @@ It is not the source of truth and it touches nothing:
 - **What it can propose** comes from a closed catalog, already filtered to what applies here: update a package whose
   fix is installable, the SSH and sysctl hardening of `arx proposals`, automatic security updates
   (unattended-upgrades / dnf-automatic), a private key to 0600, and a conservative systemd drop-in for an exposed
-  service (kernel, cgroup and SUID protections; never SSH or other login services, containers, VPNs or networking,
-  whose sessions or work need them). A proposal outside the catalog is dropped.
+  service (kernel, cgroup and SUID protections) when it is a known application server or a unit you wrote; never SSH
+  or other login services, containers, VPNs, networking, time or logging daemons, whose sessions or work need them. A proposal outside the catalog is dropped.
 - **Applying** asks for your word (`arx vulns apply <id>`): Arx applies it, checks that the service is active and
   listening on what it listened on before and undoes it if not. `arx vulns undo <id>` puts back what was there.
+- **Time and cost:** it uses your `decision` model (or `ai.models.review`) reasoning `high` (`ai.reasoning.review`).
+  Measured with Kimi K3.1 Pro on Debian 13 with 40 facts: about 3 minutes and 0.08 USD (`low`: 75 s and 0.03 USD).
+  While it thinks, Arx says so every 30 s. If nothing changed since the last review, `arx vulns review` shows it
+  again without asking; `--new` asks anyway.
 
 ## 12. The improvement program
 
