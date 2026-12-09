@@ -395,11 +395,42 @@ def _auditd_identity(ask_kernel: bool = True) -> tuple | None:
     return _proc_start(int(m.group(1))) if m and m.group(1) != "0" else None
 
 
+def auditd_space_findings(statvfs=os.statvfs) -> list[dict]:
+    """B100: auditd ciego por el disco: lo dijo él (journal, con su `_EXE`) o está a punto (espacio libre del registro)."""
+    out = []
+    if _auditd_alarm:
+        msg = _auditd_alarm[-1]
+        _auditd_alarm.clear()
+        out.append({"sev": "high", "kind": "audit_blind",
+                    "fp_key": f"audit_blind|suspended|{time.strftime('%Y-%m-%d', time.gmtime())}",
+                    "detail": tr("auditd stopped writing its log: {msg}", msg=msg),
+                    "why": tr("with the disk of its log full, auditd suspends logging: authorship, canaries and denied "
+                              "reads go blind; filling the disk is a way to blind Arx")})
+    try:
+        st = statvfs(AUDIT_LOG_DIR)
+    except (OSError, AttributeError):
+        return out
+    free = st.f_bavail * st.f_frsize
+    if free < AUDIT_SPACE_MIN_BYTES:
+        out.append({"sev": "high", "kind": "audit_blind", "fp_key": "audit_blind|space",
+                    "detail": tr("only {mb} MB left for the audit log ({path}): auditd is about to stop writing",
+                                 mb=free >> 20, path=AUDIT_LOG_DIR),
+                    "why": tr("auditd suspends logging when its disk fills up: free space, or move its log")})
+    return out
+
+
 def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]:
     """Repone las reglas de Arx si auditd las perdió, y lo avisa. `canary_paths` se pide solo si hace falta."""
     w, mono = _audit_watch, time.monotonic() if now is None else now
     if w["disabled"] or not (_is_root() and shutil.which("auditctl")):
         return []
+    space = auditd_space_findings()
+    if space:
+        return space + audit_rules_check_inner(canary_paths, mono, w)
+    return audit_rules_check_inner(canary_paths, mono, w)
+
+
+def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
     # sin fichero de pid, preguntar al núcleo es un proceso: como mucho cada AUDIT_RULES_CHECK_S (LXC: 0,07 % → ~0)
     ask = w["kernel_at"] is None or mono - w["kernel_at"] >= AUDITD_ASK_S
     ident = _auditd_identity(ask_kernel=ask)
@@ -1564,6 +1595,15 @@ _SSHD_COMM = ["_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"]  # OpenSSH 
 # W7 (0.1.0): sudo y su van por el mismo seguidor (un solo journalctl). `_COMM` se imita: solo cuenta lo que lleva el
 # `_EXE` del binario de verdad; sin journald (auth.log, que escribe cualquiera con `logger`) no se leen.
 _LOCAL_AUTH_COMM = ["_COMM=sudo", "_COMM=su"]
+# B100 (ATT&CK en Hetzner): con el disco lleno, auditd deja de escribir y lo dice una vez («suspending logging»); Arx
+# seguía viendo el proceso y sus reglas, y la autoría quedaba ciega 45 min. Llenar el disco es una forma de cegarlo.
+_AUDITD_COMM = ["_COMM=auditd"]
+_AUDITD_EXES = {"/usr/sbin/auditd", "/sbin/auditd"}
+_AUDITD_SUSPEND_RE = re.compile(r"suspending logging|no space left on logging partition|disk (?:is )?full|"
+                                r"is low on disk space", re.I)
+_auditd_alarm: list[str] = []
+AUDIT_LOG_DIR = "/var/log/audit"
+AUDIT_SPACE_MIN_BYTES = 100 << 20   # por debajo de esto auditd (admin_space_left de serie: 50 MB) está a punto de parar
 _LOCAL_AUTH_EXES = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/su", "/bin/su", "/usr/sbin/su"}
 _LOCAL_AUTH_MAX = 2000
 _local_auth: list[tuple[str, str]] = []   # (comm, mensaje) pendientes para el barrido
@@ -1590,6 +1630,10 @@ def _sshd_entries(out: str) -> list[str]:
         if not isinstance(msg, str):
             continue
         exe = e.get("_EXE")
+        if e.get("_COMM") == "auditd":
+            if exe in _AUDITD_EXES and _AUDITD_SUSPEND_RE.search(msg) and len(_auditd_alarm) < 10:
+                _auditd_alarm.append(msg[:200])
+            continue   # nunca como línea de sshd
         if e.get("_COMM") in ("sudo", "su"):
             if exe in _LOCAL_AUTH_EXES and len(_local_auth) < _LOCAL_AUTH_MAX:
                 _local_auth.append((e["_COMM"], msg))
@@ -1611,7 +1655,7 @@ _follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started"
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
     start = [f"--after-cursor={cursor_text}"] if cursor_text else ["-n", "0"]
-    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_LOCAL_AUTH_COMM, *start, *_SSHD_COMM]
+    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_LOCAL_AUTH_COMM, *_AUDITD_COMM, *start, *_SSHD_COMM]
 
 
 # P0-2 (plan definitivo de 0.1.0): un acceso aceptado o un sudo/su fallido despiertan al guardián en el acto. Antes,

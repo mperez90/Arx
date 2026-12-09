@@ -4707,4 +4707,12 @@ ES = {
         '{path} pasa por un enlace que no es de fiar, o ya no está: no se toca',
     '{path} has other hard links (the same file under another name): not touched':
         '{path} tiene otros enlaces duros (el mismo fichero con otro nombre): no se toca',
+    'auditd stopped writing its log: {msg}':
+        'auditd dejó de escribir su registro: {msg}',
+    'with the disk of its log full, auditd suspends logging: authorship, canaries and denied reads go blind; filling the disk is a way to blind Arx':
+        'con el disco de su registro lleno, auditd suspende el registro: la autoría, los señuelos y las lecturas denegadas quedan ciegos; llenar el disco es una forma de cegar a Arx',
+    'only {mb} MB left for the audit log ({path}): auditd is about to stop writing':
+        'solo quedan {mb} MB para el registro de auditoría ({path}): auditd está a punto de dejar de escribir',
+    'auditd suspends logging when its disk fills up: free space, or move its log':
+        'auditd suspende el registro cuando su disco se llena: libera espacio o lleva su registro a otra parte',
 }

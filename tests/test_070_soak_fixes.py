@@ -127,5 +127,34 @@ class RoleModels(unittest.TestCase):
         self.assertEqual(setup._role_models(None, {"kimi": "kimi-k2.6"}), {})
 
 
+class AuditdBlindByDisk(unittest.TestCase):
+    """B100 (ATT&CK en Hetzner): una prueba llenó el disco y auditd dejó de escribir 45 min sin que Arx lo notara."""
+
+    def tearDown(self):
+        from arx.modules import sensors
+        sensors._auditd_alarm.clear()
+
+    def test_auditd_saying_it_suspends_is_high(self):
+        from arx.modules import sensors
+        line = ('{"_COMM":"auditd","_EXE":"/usr/sbin/auditd","MESSAGE":"Audit daemon is suspending logging due to '
+                'no space left on logging partition."}')
+        forged = line.replace("/usr/sbin/auditd", "/tmp/auditd")
+        with mock.patch.object(sensors, "sshd_exes_filter", lambda: {"/usr/sbin/sshd"}):
+            sensors._sshd_entries(forged)
+            self.assertEqual(sensors._auditd_alarm, [])                  # otro programa que se llama auditd: no
+            sensors._sshd_entries(line)
+        f = sensors.auditd_space_findings(statvfs=lambda p: mock.Mock(f_bavail=10 << 20, f_frsize=4096))
+        self.assertEqual([x["fp_key"].split("|")[1] for x in f], ["suspended"])
+        self.assertEqual(f[0]["sev"], "high")
+
+    def test_low_space_warns_before_it_stops(self):
+        from arx.modules import sensors
+        low = sensors.auditd_space_findings(statvfs=lambda p: mock.Mock(f_bavail=(80 << 20) // 4096, f_frsize=4096))
+        self.assertEqual([x["fp_key"] for x in low], ["audit_blind|space"])
+        ok = sensors.auditd_space_findings(statvfs=lambda p: mock.Mock(f_bavail=(5 << 30) // 4096, f_frsize=4096))
+        self.assertEqual(ok, [])
+        self.assertIn("_COMM=auditd", sensors._follow_cmd(None))
+
+
 if __name__ == "__main__":
     unittest.main()
