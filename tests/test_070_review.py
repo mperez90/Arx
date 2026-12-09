@@ -188,6 +188,9 @@ class KeyPerms(Tmp):
         ok, msg = review.undo(self.pid)
         self.assertTrue(ok)
         self.assertEqual(stat.S_IMODE(os.stat(self.k).st_mode), 0o644)
+        with open(os.path.join(os.environ["ARX_STATE_DIR"], "incidents.jsonl")) as f:   # queda en el registro sellado
+            kinds = [json.loads(ln)["kind"] for ln in f if ln.strip()]
+        self.assertEqual(kinds[-2:], ["review_applied", "review_undone"])
         self.assertFalse(review.undo(self.pid)[0])   # ya deshecho: nada que deshacer
 
     def test_undo_never_follows_a_link_put_in_the_key_place(self):
@@ -270,6 +273,12 @@ class UnitHarden(Tmp):
         for opt in review.UNIT_HARDEN:
             self.assertIn(opt, text)
         self.assertIn(["systemctl", "restart", "nginx.service"], self.calls)
+        # lab C2: el guardián avisaba en alto de este drop-in; es de Arx y lo sabe
+        from arx.modules import integrity
+        self.assertIn(path, integrity.own_artifacts())
+        review._unharden_unit("nginx.service")
+        self.assertNotIn(path, integrity.own_artifacts())
+        self.assertFalse(os.path.exists(os.path.dirname(path)))
 
     def test_not_listening_as_before_is_undone(self):
         seen = itertools.chain([{"80", "443"}], itertools.repeat({"80"}))   # tras reiniciar, ya no escucha en 443
@@ -277,6 +286,8 @@ class UnitHarden(Tmp):
         ok, _ = review._harden_unit("nginx.service", wait_s=0.05)
         self.assertFalse(ok)
         self.assertFalse(os.path.exists(review.UNIT_DROPIN.format(unit="nginx.service")))
+        from arx.modules import integrity
+        self.assertNotIn(review.UNIT_DROPIN.format(unit="nginx.service"), integrity.own_artifacts())
         self.assertEqual(self.calls.count(["systemctl", "restart", "nginx.service"]), 2)
 
     def test_sshd_is_refused_even_if_asked(self):

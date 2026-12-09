@@ -417,16 +417,30 @@ def apply(pid: str) -> tuple[bool, str]:
         return False, tr("unknown proposal")
     if ok:
         config.write_json(_applied_path(), done)
+    _record("review_applied" if ok else "review_apply_failed", pid, status)
     return ok, status
+
+
+def _record(kind: str, pid: str, status: str) -> None:
+    """En el registro sellado de incidentes: qué cambió Arx por una propuesta de la revisión, y qué deshizo."""
+    from arx.modules import response
+    try:
+        response.record({"kind": kind, "detail": pid, "result": str(status)[:300]})
+    except Exception:  # noqa: BLE001 - registrar nunca tumba el cambio ya hecho
+        pass
 
 
 def undo(pid: str) -> tuple[bool, str]:
     from arx.modules import hardening, proposals, vulns
     done = config.read_json(_applied_path(), {}) or {}
     if pid.startswith("ssh-"):
-        return True, proposals.revert_ssh(pid)
+        msg = proposals.revert_ssh(pid)
+        _record("review_undone", pid, msg)
+        return True, msg
     if pid.startswith("sysctl:"):
-        return True, hardening.revert_sysctl(pid)
+        msg = hardening.revert_sysctl(pid)
+        _record("review_undone", pid, msg)
+        return True, msg
     info = done.pop(pid, None)
     if info is None:
         return False, tr("{id} was not applied by Arx", id=pid)
@@ -447,6 +461,7 @@ def undo(pid: str) -> tuple[bool, str]:
     else:
         msg = "?"
     config.write_json(_applied_path(), done)
+    _record("review_undone", pid, msg)
     return True, msg
 
 
@@ -456,8 +471,10 @@ def _auto_updates_on() -> tuple[bool, str, dict]:
             r = _run(["apt-get", "-y", "-q", "install", "unattended-upgrades"], timeout=900)
             if r.returncode != 0:
                 return False, tr("could not install unattended-upgrades"), {}
-        from arx.modules import safepath
+        from arx.modules import integrity, safepath
+        integrity.register_own(AUTO_APT, AUTO_APT_TEXT)   # antes de escribir: el aviso inmediato ya la ve como de Arx
         if safepath.replace_file(AUTO_APT, AUTO_APT_TEXT.encode(), 0o644) != "ok":
+            integrity.forget_own(AUTO_APT)
             return False, tr("could not write {p}", p=AUTO_APT), {}
         return True, tr("security updates now apply every day (unattended-upgrades)"), {"apt": AUTO_APT}
     r = _run(["dnf", "-y", "-q", "install", "dnf-automatic"], timeout=900)
@@ -473,10 +490,12 @@ def _auto_updates_on() -> tuple[bool, str, dict]:
 
 def _auto_updates_off(info: dict) -> str:
     if info.get("apt"):
+        from arx.modules import integrity
         try:
             os.unlink(info["apt"])
         except OSError:
             pass
+        integrity.forget_own(info["apt"])
         return tr("automatic security updates off again (Arx's setting removed)")
     if info.get("timer"):
         _run(["systemctl", "disable", "--now", info["timer"]])
@@ -487,7 +506,7 @@ def _auto_updates_off(info: dict) -> str:
 def _harden_unit(unit: str, wait_s: float = 20.0) -> tuple[bool, str]:
     """Un drop-in con las protecciones prudentes; se reinicia la unidad y, si no vuelve a estar activa y escuchando lo
     que escuchaba, se quita y se reinicia como estaba."""
-    from arx.modules import safepath
+    from arx.modules import integrity, safepath
     if not hardenable(unit):
         return False, tr("not a unit name")
     path = UNIT_DROPIN.format(unit=unit)
@@ -495,7 +514,10 @@ def _harden_unit(unit: str, wait_s: float = 20.0) -> tuple[bool, str]:
     text = "# Arx (arx vulns apply): conservative hardening. To undo:  arx vulns undo unit-harden:{u}\n[Service]\n" \
            .format(u=unit) + "\n".join(UNIT_HARDEN) + "\n"
     os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    # lab C2: sin esto, el guardián avisaba en alto de su propio drop-in («new systemd unit or drop-in»)
+    integrity.register_own(path, text)
     if safepath.replace_file(path, text.encode(), 0o644) != "ok":
+        integrity.forget_own(path)
         return False, tr("could not write {p}", p=path)
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "restart", unit], timeout=120)
@@ -515,10 +537,17 @@ def _harden_unit(unit: str, wait_s: float = 20.0) -> tuple[bool, str]:
 
 
 def _unharden_unit(unit: str) -> str:
+    from arx.modules import integrity
+    path = UNIT_DROPIN.format(unit=unit)
     try:
-        os.unlink(UNIT_DROPIN.format(unit=unit))
+        os.unlink(path)
     except FileNotFoundError:
         pass
+    try:
+        os.rmdir(os.path.dirname(path))   # solo si quedó vacío
+    except OSError:
+        pass
+    integrity.forget_own(path)
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "restart", unit], timeout=120)
     return tr("{unit}: hardening removed and restarted", unit=unit)
