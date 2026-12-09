@@ -4603,4 +4603,44 @@ ES = {
         'proceso suspendido ({n} pid): con señales claras de daño sigue suspendido hasta que alguien decida (arx undo lo suelta)',
     'someone resumed a held process: suspended again ({n} pid)':
         'alguien reanudó un proceso retenido: suspendido otra vez ({n} pid)',
+    'intruder tool: {exe} (pid {v}, {who}): {why}':
+        'herramienta de intruso: {exe} (pid {v}, {who}): {why}',
+    'tunnels, scanners, brute forcers, privilege-escalation kits, credential stealers, implants and log wipers are what an intruder runs after getting in; no service and no normal account runs them on a server':
+        'túneles, escáneres, fuerza bruta, kits de escalada, robo de credenciales, implantes y borrado de huellas es lo que ejecuta un intruso tras entrar; ningún servicio ni ninguna cuenta normal los ejecuta en un servidor',
+    'session of {user}':
+        'sesión de {user}',
+    'service {unit} as {user}':
+        'servicio {unit} como {user}',
+    'run as {user}':
+        'ejecutado como {user}',
+    'an administrator ran it (an audit of their own server?): alert only. If it was not you, that account is compromised':
+        'lo ejecutó una cuenta de administración (¿una auditoría de su propio servidor?): solo aviso. Si no fuiste tú, esa cuenta está comprometida',
+    'suspend the tool and keep a copy of its program as evidence':
+        'suspender la herramienta y guardar una copia de su programa como evidencia',
+    'suspending stops it at once and is reversible; the copy keeps the evidence':
+        'suspender la detiene al instante y es reversible; la copia conserva la evidencia',
+    'log and alert (intruder tool run by an administrator, or with uses of its own)':
+        'registrar y avisar (herramienta de intruso ejecutada por quien administra, o con usos legítimos)',
+    'an administrator auditing their own server, or a program with legitimate uses: it is said, not stopped':
+        'quien administra puede estar auditando su servidor, o es un programa con usos legítimos: se avisa, no se detiene',
+    'alert only':
+        'solo aviso',
+    'it is {what} ({name})':
+        'es {what} ({name})',
+    'its command line is that of {what}':
+        'su línea de órdenes es la de {what}',
+    'a tunnel or proxy: a way in and out that goes around the firewall':
+        'un túnel o proxy: una vía de entrada y salida que esquiva el cortafuegos',
+    'a network scanner: looking for more victims from your server':
+        'un escáner de red: busca más víctimas desde tu servidor',
+    'a password brute forcer':
+        'un programa de fuerza bruta de contraseñas',
+    'a privilege-escalation kit: looking for a way to become root':
+        'un kit de escalada de privilegios: busca cómo hacerse root',
+    'a credential stealer':
+        'un ladrón de credenciales',
+    'a remote-access implant':
+        'un implante de acceso remoto',
+    'a log wiper: erasing the traces':
+        'un borrador de registros: borra las huellas',
 }

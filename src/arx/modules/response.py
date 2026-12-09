@@ -64,7 +64,8 @@ PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más q
 BRAKE_CLASS = {"listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net",
                "credential_guessed": "net",
                "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
-               "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "webshell_file": "svc",
+               "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "attack_tool": "proc",
+               "webshell_file": "svc",
                "container_drift": "proc", "ransomware": "proc", "exfiltration": "svc",
                "injected_library": "svc", "sensitive_read": "svc", "untrusted_update": "svc"}
 CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
@@ -131,6 +132,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                            "Tier 2)")),
     "cryptominer": (1, tr("suspend the miner and keep a copy of its program as evidence (auto-expires)"), True,
                     tr("suspending stops the mining at once and is reversible; the copy keeps the evidence")),
+    "attack_tool": (1, tr("suspend the tool and keep a copy of its program as evidence"), True,
+                    tr("suspending stops it at once and is reversible; the copy keeps the evidence")),
     "webshell_file": (1, tr("move the script to quarantine: the web can no longer run it (arx restore puts it "
                             "back)"), True,
                       tr("moving a file is reversible and stops the webshell from being called at once")),
@@ -366,6 +369,12 @@ def classify(finding: dict) -> dict:
         return {"tier": 0, "action": tr("log and watch (new system binary)"),
                 "reversible": True, "why": tr("low-confidence signal: it does not justify "
                                               "suspending anything")}
+    if kind == "attack_tool" and (finding.get("sev") in ("info", "low", "med")
+                                  or (finding.get("target") or {}).get("alert_only")):
+        return {"tier": 0, "action": tr("log and alert (intruder tool run by an administrator, or with uses of its "
+                                        "own)"), "reversible": True,
+                "why": tr("an administrator auditing their own server, or a program with legitimate uses: it is said, "
+                          "not stopped")}
     if kind == "cryptominer" and (finding.get("target") or {}).get("heuristic"):
         return {"tier": 0, "action": tr("log and alert (sustained CPU only)"), "reversible": True,
                 "why": tr("CPU alone does not prove mining: a heavy program of yours looks the same. If it is yours: "
@@ -620,6 +629,12 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("critical process ({base}): observed only", base=base)
         if any(_is_own_process(p) for p in target.get("pids") or []):
             return tr("Arx itself: observed only")
+    if kind == "attack_tool":
+        if target.get("alert_only"):
+            return str(target.get("alert_reason") or "") or tr("alert only")
+        base = str(target.get("exe") or "").rsplit("/", 1)[-1]
+        if base in _PROTECTED_EXES or any(_is_own_process(p) for p in target.get("pids") or []):
+            return tr("critical process ({base})", base=base)
     if kind == "unexpected_exec" and target.get("alert_only") and not target.get("stopped"):
         return str(target.get("alert_reason") or "") or \
             tr("sshd's configuration could not be read with certainty: alert only, nothing frozen")
@@ -711,7 +726,7 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
 # de daño no se reanuda solo: queda retenido hasta que una persona decida (`arx undo` lo suelta; `arx authorize`, lo
 # termina y guarda su programa). Un proceso parado no gasta nada, y mientras exista, el `pgrep` de su persistencia lo
 # da por vivo y no lanza otro.
-_HOLD_KINDS = {"fileless_exec", "cryptominer", "ptrace_attach", "reverse_shell"}
+_HOLD_KINDS = {"fileless_exec", "cryptominer", "ptrace_attach", "reverse_shell", "attack_tool"}
 _STRONG_HARM = ("static analysis flagged it", "its file was deleted while it runs",
                 "started by a network service (webshell pattern)", "comes from a session the baseline does not know")
 
@@ -4065,7 +4080,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         if revert:
             register_block(finding, revert, ttl_min=exfil.LIMIT_TTL_MIN)
         return status, revert
-    if kind in ("fileless_exec", "cryptominer"):  # copia de /proc/<pid>/exe (sin borrar nada) y suspensión
+    if kind in ("fileless_exec", "cryptominer", "attack_tool"):  # copia de /proc/<pid>/exe (sin borrar) y suspensión
         return _contain_fileless(target, finding)
     if kind == "webshell_file":
         return _quarantine_webshell({**target, "bfp": _bfp(finding)})

@@ -27,7 +27,7 @@ _PROC = ("contain", "end_process")
 KIND_ACTIONS: dict[str, tuple[str, ...]] = {
     "reverse_shell": (*_PROC, "block_origin"),
     "executables": _PROC, "processes": _PROC, "unexpected_exec": _PROC, "fileless_exec": _PROC,
-    "cryptominer": _PROC, "container_drift": _PROC, "ptrace_attach": _PROC, "injected_library": ("contain",),
+    "cryptominer": _PROC, "attack_tool": _PROC, "container_drift": _PROC, "ptrace_attach": _PROC, "injected_library": ("contain",),
     "sensitive_read": ("contain",), "untrusted_update": ("contain",),
     "port_scan": ("block_origin",), "auth_bruteforce": ("block_origin",), "intel_ip": ("block_origin",),
     "listen_ports": ("contain",),
@@ -44,7 +44,7 @@ ALWAYS = ("none", "keep", "escalate", "release")
 
 # lo que la propia detección ya prueba, por tipo, a gravedad «high»; la gravedad lo mueve
 KIND_PRIOR = {
-    "reverse_shell": 85, "fileless_exec": 75, "cryptominer": 80, "container_drift": 75, "webshell_file": 80,
+    "reverse_shell": 85, "fileless_exec": 75, "cryptominer": 80, "attack_tool": 80, "container_drift": 75, "webshell_file": 80,
     "ptrace_attach": 70, "kernel_module_hidden": 85, "kernel_module_new": 60, "suid_new": 75, "sgid_new": 65,
     "file_caps_new": 70, "uid0_account": 85, "integrity": 65, "login_users": 45, "auth_bruteforce": 80,
     "port_scan": 80, "intel_ip": 80, "listen_ports": 55, "executables": 55, "processes": 55,

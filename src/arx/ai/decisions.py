@@ -114,7 +114,7 @@ LEARNED_TTL_DAYS = 90
 # Lo que es malicioso por naturaleza nunca se aprende como normal: se acepta caso a caso o se arregla.
 NEVER_LEARN = frozenset({
     "reverse_shell", "fileless_exec", "ptrace_attach", "injected_library", "log_tamper", "self_tamper",
-    "self_stopped", "kernel_module_hidden", "cryptominer", "webshell_file", "canary", "uid0_account",
+    "self_stopped", "kernel_module_hidden", "cryptominer", "attack_tool", "webshell_file", "canary", "uid0_account",
     "mac_weakened", "firewall_reset", "audit_blind", "sensitive_read",
 })
 # Anclas que el atacante no fabrica: el contenido (hash) de lo que corre o se toca, la imagen, la llave, el origen o

@@ -28,26 +28,32 @@ LEGACY = {"T1685": "T1562.001", "T1686": "T1562.004", "T1685.004": "T1562.012", 
           "T1690": "T1562.003"}
 
 NAMES = {
+    "T1003": "OS Credential Dumping",
     "T1003.008": "OS Credential Dumping: /etc/passwd and /etc/shadow",
     "T1005": "Data from Local System",
     "T1014": "Rootkit",
     "T1037": "Boot or Logon Initialization Scripts",
-    "T1041": "Exfiltration Over C2 Channel",
     "T1037.004": "Boot or Logon Initialization Scripts: RC Scripts",
+    "T1041": "Exfiltration Over C2 Channel",
+    "T1046": "Network Service Discovery",
     "T1053.002": "Scheduled Task/Job: At",
     "T1053.003": "Scheduled Task/Job: Cron",
     "T1055.008": "Process Injection: Ptrace System Calls",
     "T1059": "Command and Scripting Interpreter",
     "T1059.004": "Command and Scripting Interpreter: Unix Shell",
     "T1059.006": "Command and Scripting Interpreter: Python",
+    "T1068": "Exploitation for Privilege Escalation",
     "T1071": "Application Layer Protocol",
     "T1078": "Valid Accounts",
+    "T1082": "System Information Discovery",
+    "T1090": "Proxy",
     "T1098": "Account Manipulation",
     "T1098.004": "Account Manipulation: SSH Authorized Keys",
     "T1105": "Ingress Tool Transfer",
     "T1110": "Brute Force",
     "T1136.001": "Create Account: Local Account",
     "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
+    "T1219": "Remote Access Tools",
     "T1486": "Data Encrypted for Impact",
     "T1496": "Resource Hijacking",
     "T1505.003": "Server Software Component: Web Shell",
@@ -63,6 +69,7 @@ NAMES = {
     "T1556": "Modify Authentication Process",
     "T1556.003": "Modify Authentication Process: Pluggable Authentication Modules",
     "T1565.001": "Data Manipulation: Stored Data Manipulation",
+    "T1572": "Protocol Tunneling",
     "T1574.006": "Hijack Execution Flow: Dynamic Linker Hijacking",
     "T1595": "Active Scanning",
     "T1609": "Container Administration Command",
@@ -195,6 +202,10 @@ def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
     if kind == "integrity":
         group = (target or {}).get("file") if isinstance(target, dict) else None
         return list(BY_GROUP.get(group or "", ()))
+    if kind == "attack_tool":   # por la categoría de la herramienta (ttp.CATEGORIES), nunca por lo que diga el hallazgo
+        from arx.modules import ttp
+        cat = (target or {}).get("category") if isinstance(target, dict) else None
+        return list(ttp.CATEGORIES.get(str(cat or ""), ("", ()))[1])
     if kind == "sigma":   # las técnicas que declara la regla importada (sus etiquetas attack.tNNNN)
         techs = (target or {}).get("techniques") if isinstance(target, dict) else None
         out = []

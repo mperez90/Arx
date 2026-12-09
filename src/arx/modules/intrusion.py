@@ -114,6 +114,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return (user or None), [i for i in ips if i]
     if kind == "local_auth_failure":
         return (str(t.get("user") or "") or None), []
+    if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
+        return str(t["user"]), []
     if kind in ("suid_new", "sgid_new", "sensitive_denied", "ptrace_attach") and t.get("uid") not in (None, ""):
         name = _name_of_uid(t.get("uid"))
         if name:
@@ -222,7 +224,8 @@ def _strong_harm(finding: dict) -> bool:
 
 # Lo que por sí solo ya es un ataque, venga de quien venga (salvo una cuenta de administración: ahí, con otra clase)
 def _unambiguous(sig: dict) -> bool:
-    return (sig["kind"] in ("reverse_shell", "ransomware", "attack_tool") and sig["sev"] >= 3) or \
+    return (sig["kind"] in ("reverse_shell", "ransomware") and sig["sev"] >= 3) or \
+        (sig["kind"] == "attack_tool" and sig["sev"] >= 3 and bool(sig.get("u"))) or \
         (sig["kind"] in ("cryptominer", "fileless_exec") and sig["sev"] >= 4) or \
         (sig["kind"] == "integrity" and sig["cls"] == PERSIST and sig["sev"] >= 4)   # descargar y ejecutar, plantado
 
@@ -291,6 +294,7 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
         a = d["actors"].setdefault(user, {"signals": [], "ips": []})
         t = f.get("target") if isinstance(f.get("target"), dict) else {}
         a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": now.isoformat(),
+                             **({"u": True} if f.get("kind") == "attack_tool" and t.get("unambiguous") else {}),
                              "detail": str(f.get("detail") or "")[:240],
                              "finding": {"kind": f.get("kind"), "sev": f.get("sev"), "fp_key": f.get("fp_key"),
                                          "detail": str(f.get("detail") or "")[:400],
@@ -470,7 +474,7 @@ def _decidable(p: dict) -> bool:
         return False
     user, _ips = actor_of(finding)
     priv = privilege(user) if user else "unknown"
-    if kind in ("processes", "executables"):
+    if kind in ("processes", "executables", "attack_tool", "cryptominer", "fileless_exec"):
         return priv in ("user", "service")     # lo de una cuenta normal o de servicio; lo de quien administra, no
     if kind == "integrity":
         group = str((p.get("target") or {}).get("file") or "")

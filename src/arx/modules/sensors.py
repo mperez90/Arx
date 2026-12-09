@@ -2143,12 +2143,17 @@ def _verified_exe(exe: str, now: float) -> bool:
     return ok
 
 
-def detect_miners(now: float | None = None, proc_root: str = "/proc", known=()) -> list[dict]:
+def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=()) -> list[dict]:
     """`known`: programas que alguien aceptó como CPU alta normal (`cpu_heavy`). Solo la CPU (sin nombre ni línea de
     órdenes de minero) es una sospecha: se avisa (med, Tier 0) y se puede aceptar; nunca se suspende por ella sola
-    (revisión de la fase 1: un servicio en Go o Java de /opt, un ffmpeg estático o una compilación cargada)."""
-    from arx.modules import response
+    (revisión de la fase 1: un servicio en Go o Java de /opt, un ffmpeg estático o una compilación cargada).
+
+    En la misma lectura (una vez en la vida de cada proceso), las herramientas de intruso (ttp.py): túneles, escáneres,
+    fuerza bruta, kits de escalada, robo de credenciales, implantes y borrado de huellas. `services`: las unidades de
+    la base (un túnel que el administrador ya tenía como servicio al sellar es suyo)."""
+    from arx.modules import response, ttp
     known = set(known or ())
+    tools: dict[str, dict] = {}
     now = time.monotonic() if now is None else now
     try:
         hz = os.sysconf("SC_CLK_TCK") or 100
@@ -2174,17 +2179,23 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=()) 
             try:
                 exe = os.readlink(f"{proc_root}/{name}/exe").removesuffix(" (deleted)")
                 with open(f"{proc_root}/{name}/cmdline", "rb") as fh:
-                    cmd = fh.read(4096).replace(b"\0", b" ").decode("utf-8", "replace")
+                    raw = fh.read(4096)
             except OSError:
                 continue
+            argv = [a.decode("utf-8", "replace") for a in raw.rstrip(b"\0").split(b"\0")] if raw else []
+            cmd = " ".join(argv)
             seen["exe"] = exe
             if _MINER_ARGS.search(cmd) or (_MINER_WORDS.search(cmd) and not response.shared_exe(exe)
                                            and not _verified_exe(exe, now)):
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
+            elif (tool := ttp.classify(exe, argv)) and not response._is_own_process(pid):
+                seen["tool"] = _tool_context(pid, tool, services, proc_root)
             if seen["marked"] and not response._is_own_process(pid):  # lo inequívoco, en el mismo barrido
                 hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": 0.0})["pids"].append(pid)
+            if seen.get("tool"):
+                tools.setdefault(exe, {**seen["tool"], "pids": []})["pids"].append(pid)
             continue
         dt = now - seen["at"]
         rate = (ticks - seen["ticks"]) / hz / dt if dt > 0 else 0.0
@@ -2192,6 +2203,8 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=()) 
         exe = seen.get("exe") or ""
         if not exe or response._is_own_process(pid):
             continue
+        if seen.get("tool"):   # mientras viva, cada barrido (como un minero reconocido)
+            tools.setdefault(exe, {**seen["tool"], "pids": []})["pids"].append(pid)
         if seen["marked"]:
             hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": rate})["pids"].append(pid)
         elif seen["streak"] >= MINER_SWEEPS and exe not in known and not _in_a_container(_proc_cgroup(pid), pid) \
@@ -2215,7 +2228,73 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=()) 
                        **({"heuristic": True} if h.get("heuristic") else {})},
             "fp_key": f"cryptominer|{exe}",
             **({"set": "cpu_heavy", "item": exe} if h.get("heuristic") else {})})
+    for exe, t in sorted(tools.items()):
+        if t.get("skip"):
+            continue
+        pids = sorted(t["pids"])
+        births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
+        out.append({
+            "sev": t["sev"], "kind": "attack_tool",
+            "detail": tr("intruder tool: {exe} (pid {v}, {who}): {why}", exe=exe, v=", ".join(map(str, pids)),
+                         who=t["who"], why=t["why"]),
+            "why": tr("tunnels, scanners, brute forcers, privilege-escalation kits, credential stealers, implants and "
+                      "log wipers are what an intruder runs after getting in; no service and no normal account "
+                      "runs them on a server"),
+            "target": {"exe": exe, "pids": pids, "category": t["category"], "user": t.get("user"),
+                       "context": t["context"], "unambiguous": t["unambiguous"],
+                       **({"births": births} if births else {}),
+                       **({"unit": t["unit"]} if t.get("unit") else {}),
+                       **({"alert_only": True, "alert_reason": t["alert_reason"]} if t.get("alert_reason") else {})},
+            "fp_key": f"attack_tool|{t['category']}|{exe}"})
     return out
+
+
+def _tool_context(pid: int, tool: dict, services, proc_root: str = "/proc") -> dict:
+    """Quién ejecuta la herramienta y qué gravedad tiene por eso: la cuenta con la que se ENTRÓ (loginuid: sobrevive a
+    sudo y a un exploit), o el servicio. Quien administra puede estar auditando su servidor: se avisa, no se actúa. Lo
+    de un contenedor lo juzga containers; un servicio que ya estaba al sellar es del administrador."""
+    from arx.modules import intrusion
+    cg = _proc_cgroup(pid)
+    if _in_a_container(cg, pid):
+        return {"skip": True}
+    try:
+        with open(f"{proc_root}/{pid}/loginuid", encoding="ascii") as f:
+            luid = f.read().strip()
+    except OSError:
+        luid = ""
+    unit = _unit_of_pid(str(pid)) if not luid or luid == "4294967295" else None
+    if unit and unit in set(services or ()):
+        return {"skip": True}
+    if luid and luid != "4294967295":
+        ctx, uid = "session", luid
+    else:
+        ctx, uid = ("service" if unit else "other"), _proc_uid_str(pid, proc_root)
+    try:
+        import pwd
+        user = pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, ValueError, TypeError):
+        user = None
+    priv = intrusion.privilege(user) if user else "unknown"
+    who = (tr("session of {user}", user=user) if ctx == "session" else
+           tr("service {unit} as {user}", unit=unit, user=user or "?") if ctx == "service" else
+           tr("run as {user}", user=user or "?"))
+    out = {**tool, "context": ctx, "user": user, "who": who, **({"unit": unit} if unit else {})}
+    if priv in ("root", "admin"):
+        out["sev"], out["unambiguous"] = "med", False
+        out["alert_reason"] = tr("an administrator ran it (an audit of their own server?): alert only. If it was not "
+                                 "you, that account is compromised")
+    return out
+
+
+def _proc_uid_str(pid: int, proc_root: str = "/proc") -> str:
+    try:
+        with open(f"{proc_root}/{pid}/status", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return line.split()[1]
+    except OSError:
+        pass
+    return ""
 
 
 def _stdio_shells(rows: list[dict], scan: dict) -> dict[tuple, dict]:

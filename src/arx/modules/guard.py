@@ -853,7 +853,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out: list[dict] = []
     out += _quietly(lambda: _fileless(sets), [])                 # W3: memfd y ejecutables borrados
     out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
-    out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or ()), [])  # W3: criptomineros
+    out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or (),   # W3: criptomineros, y
+                                                  services=sets.get("services") or ()), [])  # herramientas de intruso
     out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen
     out += _quietly(lambda: _container_exec(base, snap), [])     # W2: lo que sí traía, aprendido por imagen
     out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz
