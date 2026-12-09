@@ -39,6 +39,10 @@ from arx.i18n import tr
 
 WINDOW_S = 24 * 3600
 DECIDE_AFTER_S = 60
+# Tras una contención, la cuenta empieza una historia nueva: si algo suyo vuelve a CORRER (lo desbloqueaste y el
+# atacante volvió; un webshell que se reexplota en una cuenta de servicio, que no se bloquea) pasados estos segundos,
+# se contiene otra vez. Lo que solo «queda» (el acceso ya visto) no basta: nada de bucles.
+RECONTAIN_AFTER_S = 300
 MAX_PER_HOUR = 3
 MAX_SIGNALS = 40
 
@@ -439,6 +443,9 @@ def story_for_fp(fp: str) -> tuple[str, dict] | None:
     for user, actor in d["actors"].items():
         if any(s.get("fp") == fp for s in actor.get("signals") or []):
             return user, actor
+        old = [s for s in actor.get("history") or [] if s.get("fp") == fp]
+        if old:   # la de una historia ya contenida: se enseña esa historia
+            return user, {**actor, "signals": actor.get("history") or []}
     return None
 
 
@@ -480,9 +487,10 @@ def _prune(d: dict, now: datetime) -> None:
     for user in list(d["actors"]):
         a = d["actors"][user]
         a["signals"] = [s for s in a.get("signals") or [] if s.get("at", "") >= cut][-MAX_SIGNALS:]
+        a["history"] = [s for s in a.get("history") or [] if s.get("at", "") >= cut][-MAX_SIGNALS:]
         if a.get("contained_at") and a["contained_at"] < cut:
             a.pop("contained_at")          # pasada la ventana, otra intrusión de la misma cuenta se vuelve a contener
-        if not a["signals"] and not a.get("contained_at"):
+        if not a["signals"] and not a.get("contained_at") and not a["history"]:
             d["actors"].pop(user)
     hour = (now - timedelta(hours=1)).isoformat()
     d["contained"] = [c for c in d["contained"] if c >= hour]
@@ -942,6 +950,11 @@ def note_now(findings: list[dict]) -> None:
         config.write_json(_path(), d)
 
 
+def _run_key(s: dict) -> tuple:
+    t = (s.get("finding") or {}).get("target") or {}
+    return s.get("fp"), tuple(sorted(str(p) for p in (t.get("pids") or [])))
+
+
 def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime | None = None) -> list[dict]:
     from arx.modules import response
     now = now or _now()
@@ -954,7 +967,17 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
     if s["mode"] == "autonomous":
         for user, actor in list(d["actors"].items()):
             if actor.get("contained_at"):
-                continue
+                try:
+                    since = (now - datetime.fromisoformat(actor["contained_at"])).total_seconds()
+                except ValueError:
+                    since = WINDOW_S
+                # que corra DE NUEVO: otro proceso, u otro programa, que no estaba en la historia ya contenida (lo que no
+                # se pudo terminar no hace volver a contener cada 5 min)
+                done = {_run_key(s) for s in actor.get("history") or []}
+                runs_again = any(s.get("cls") in (EXEC, IMPACT) and _run_key(s) not in done
+                                 for s in actor.get("signals") or [])
+                if since < RECONTAIN_AFTER_S or not runs_again:
+                    continue
             if score(actor["signals"])[0] >= STORY_OPEN:   # la historia, como un incidente que crece
                 actor["privilege"] = privilege(user)
                 if actor["privilege"] not in ("root", "unknown"):   # de root nunca hay contención: sus hallazgos ya avisan
@@ -974,6 +997,9 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
             if enforce:
                 actor["contained_at"] = now.isoformat()
                 d["contained"].append(now.isoformat())
+                # lo de esta historia pasa al historial: lo que vuelva a aparecer es una historia nueva
+                actor["history"] = ((actor.get("history") or []) + actor["signals"])[-MAX_SIGNALS:]
+                actor["signals"] = []
         if enforce:
             reports += decide_pending(s["decide_after_s"], now)
     config.write_json(_path(), d)

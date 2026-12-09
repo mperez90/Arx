@@ -172,6 +172,44 @@ class TheDecoyIntrusion(Base):
         self.assertEqual(self.blocked, [DECOY_IP])                             # la primera la bloquea la cuenta
 
 
+class ComesBack(Base):
+    """Revisión del 9-dic: tras contener, la cuenta quedaba marcada 24 h. Si la desbloqueabas y el atacante volvía (o
+    un webshell se reexplotaba en una cuenta de servicio, que no se bloquea), la segunda intrusión no se contenía."""
+
+    def setUp(self):
+        super().setUp()
+        owners = {**OWNERS, 55001: "test", 55002: "test"}
+        for name, value in (("_actor_owns_dropper", lambda path, user: path.startswith("/var/tmp/")),
+                            ("_owner_of_pid", lambda pid: owners.get(pid))):
+            p = mock.patch.object(intrusion, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_it_runs_again_after_the_cooldown_and_is_contained_again(self):
+        self.assertEqual(len(self.step([login(), bot(), crontab()])), 1)
+        st = intrusion.load()["actors"]["test"]
+        self.assertEqual(st["signals"], [])                                   # la historia contenida, al historial
+        self.assertTrue(st["history"])
+        self.assertEqual(self.step([login()], at=60), [])                     # lo que solo queda: nada
+        self.assertEqual(self.step([login(), bot(pid=55001)], at=120), [])    # vuelve a correr, pero aún en la pausa
+        again = self.step([login(), bot(pid=55002), crontab()], at=intrusion.RECONTAIN_AFTER_S + 30)
+        self.assertEqual(len(again), 1)                                       # pasada la pausa: otra vez
+        self.assertEqual(len(self.incidents()), 2)
+
+    def test_leftovers_alone_never_loop(self):
+        self.step([login(), bot(), crontab()])
+        for i in range(1, 6):
+            self.assertEqual(self.step([login(), crontab()], at=intrusion.RECONTAIN_AFTER_S * i), [])
+        self.assertEqual(len(self.incidents()), 1)
+
+    def test_explain_still_finds_the_contained_story(self):
+        self.step([login(), bot(), crontab()])
+        fp = intrusion.load()["actors"]["test"]["history"][0]["fp"]
+        user, actor = intrusion.story_for_fp(fp)
+        self.assertEqual(user, "test")
+        self.assertTrue(actor["signals"])
+
+
 class WhatIsNotAnIntrusion(Base):
     def test_a_login_alone_or_with_weak_signals(self):
         self.assertEqual(self.step([login(), bot(harm=[tr("runs from a temporary directory")])]), [])
