@@ -429,6 +429,11 @@ def identity_story(ip):
     ok = bool(rep.get("locked")) and locked and ip_blocked and not _alive_of("bob")
     print(f"[{'PASS' if ok else 'FAIL'}] identidad por su historia: cuenta bloqueada={locked} · nada de bob vivo · "
           f"IP de origen bloqueada={ip_blocked}")
+    # la llave que el escenario «identidad» le puso a bob tras el sellado es, en esta historia, persistencia del
+    # intruso: la contención la retira (bien hecho). El lab la repone, como haría su dueño, para lo que sigue
+    if os.path.exists("/tmp/bobkey.pub"):
+        sh("mkdir -p /home/bob/.ssh; cp /tmp/bobkey.pub /home/bob/.ssh/authorized_keys; "
+           "chown -R bob: /home/bob/.ssh; chmod 700 /home/bob/.ssh; chmod 600 /home/bob/.ssh/authorized_keys")
     return 0 if ok else 1
 
 
