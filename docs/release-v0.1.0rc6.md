@@ -24,6 +24,12 @@ model on its own), Arx now does all of this in the same step, with no approval:
 If something of the account runs again after that (you unlocked it and the attacker came back, or a web shell is
 exploited again on a service account), it is contained again. Everything is reversible except ending a process.
 
+Measured with `lab/intrusion-lab.sh` between two cloud servers, no model and nobody answering: the decoy's bot (password
+login, hidden program, `curl … | bash` to its server in cron, a dropped file it never ran) is eradicated **0.7 seconds
+after its second step**, 11 seconds after it logs in, with its channel cut and everything it left in quarantine (20 of
+20 checks). With the infection already on the server before Arx starts (our decoy's case after the upgrade), it is
+eradicated 18 seconds after Arx starts.
+
 
 
 ## The story of an attack
