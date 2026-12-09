@@ -135,6 +135,37 @@ def _btrfs_subvolume(path: str, mount: str) -> str | None:
         p = os.path.dirname(p)
 
 
+def _is_lvm(source: str, sys_block: str = "/sys/block") -> bool:
+    """¿Es un volumen lógico de LVM? Por el device-mapper (dm-N con uuid «LVM-…»), sin lanzar `lvs`: en un disco
+    normal, lanzarlo cada ciclo y por raíz era el mayor gasto de CPU en reposo (perfil de campo, 9-dic)."""
+    try:
+        name = os.path.basename(os.path.realpath(source))
+        if not name.startswith("dm-"):
+            return False
+        with open(os.path.join(sys_block, name, "dm", "uuid"), encoding="ascii", errors="replace") as f:
+            return f.read().startswith("LVM-")
+    except OSError:
+        return False
+
+
+_backends: dict = {}
+BACKEND_TTL_S = 6 * 3600
+
+
+def _backend_cached(root: str, cfg: dict | None, now: float) -> dict:
+    """El ciclo de versiones no vuelve a detectar el sistema de ficheros de cada raíz cada 5 min: el mismo montaje da
+    el mismo resultado durante 6 h (un montaje nuevo o cambiado se detecta en el acto)."""
+    table = mounts()
+    m = mount_of(root, table)
+    key = (root, m and m["mount"], m and m["source"], m and m["fstype"], settings(cfg)["copies"])
+    hit = _backends.get(key)
+    if hit and now - hit[0] < BACKEND_TTL_S:
+        return hit[1]
+    b = backend_for(root, cfg, table)
+    _backends[key] = (now, b)
+    return b
+
+
 def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = None, which=shutil.which) -> dict:
     """{root, kind, …}: «btrfs», «zfs», «lvm-thin», «copies» o None (con `why`)."""
     s = settings(cfg)
@@ -148,7 +179,8 @@ def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = N
             return {**out, "kind": "btrfs", "subvol": sub}
     if m["fstype"] == "zfs" and which("zfs"):
         return {**out, "kind": "zfs", "dataset": m["source"]}
-    if m["fstype"] in ("ext4", "xfs", "ext3") and m["source"].startswith("/dev/") and which("lvs"):
+    if m["fstype"] in ("ext4", "xfs", "ext3") and m["source"].startswith("/dev/") and _is_lvm(m["source"]) \
+            and which("lvs"):
         rc, txt = _run(["lvs", "--noheadings", "--separator", "|", "-o", "lv_attr,vg_name,lv_name,pool_lv",
                         m["source"]], timeout=20)
         parts = txt.strip().split("|") if rc == 0 else []
@@ -382,7 +414,7 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
     out = []
     for root in roots:
         r = d["roots"].setdefault(root, {"versions": []})
-        b = backend_for(root, cfg)
+        b = _backend_cached(root, cfg, now)
         ident = fs_id(b)
         if r.get("fs") != ident:   # otro sistema de ficheros (o el primero): lo de antes no es de este
             r.update(versions=[], fs=ident, last_try=0)

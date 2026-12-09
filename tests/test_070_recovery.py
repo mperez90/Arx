@@ -32,11 +32,44 @@ class Backends(unittest.TestCase):
         with mock.patch.object(recovery, "_btrfs_subvolume", lambda p, m: "/srv"):
             self.assertEqual(recovery.backend_for("/srv/share", {}, table, tools)["kind"], "btrfs")
         self.assertEqual(recovery.backend_for("/tank/docs", {}, table, tools)["dataset"], "tank/data")
-        with mock.patch.object(recovery, "_run", lambda argv, timeout=0: (0, "  Vwi-aotz--|vg|data|pool0\n")):
+        with mock.patch.object(recovery, "_run", lambda argv, timeout=0: (0, "  Vwi-aotz--|vg|data|pool0\n")), \
+                mock.patch.object(recovery, "_is_lvm", lambda source: source == "/dev/mapper/vg-data"):
             b = recovery.backend_for("/data/x", {}, table, tools)
         self.assertEqual((b["kind"], b["vg"], b["lv"], b["pool"]), ("lvm-thin", "vg", "data", "pool0"))
         self.assertEqual(recovery.backend_for("/home", {}, table, lambda n: None)["kind"], "copies")
         self.assertIsNone(recovery.backend_for("/home", {"recovery": {"copies": False}}, table, lambda n: None)["kind"])
+
+    def test_lvs_only_for_real_lvm_volumes(self):
+        """Perfil de campo (9-dic): `lvs` por raíz cada 5 min en discos normales era el mayor gasto en reposo."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "dm-3", "dm"))
+        with open(os.path.join(d, "dm-3", "dm", "uuid"), "w") as f:
+            f.write("LVM-abcdef\n")
+        os.makedirs(os.path.join(d, "dm-4", "dm"))
+        with open(os.path.join(d, "dm-4", "dm", "uuid"), "w") as f:
+            f.write("CRYPT-LUKS2-xyz\n")
+        link = os.path.join(d, "vg-data")
+        os.symlink(os.path.join(d, "dm-3"), link)
+        self.assertTrue(recovery._is_lvm(link, sys_block=d))
+        self.assertFalse(recovery._is_lvm(os.path.join(d, "dm-4"), sys_block=d))   # LUKS, no LVM
+        self.assertFalse(recovery._is_lvm("/dev/sda1", sys_block=d))
+        calls = []
+        table = recovery.mounts(MOUNTS)
+        with mock.patch.object(recovery, "_run", lambda argv, timeout=0: calls.append(argv) or (1, "")):
+            recovery.backend_for("/", {}, table, lambda n: f"/usr/sbin/{n}")
+        self.assertEqual(calls, [])
+
+    def test_the_cycle_reuses_the_detection_of_the_same_mount(self):
+        recovery._backends.clear()
+        n, table = [], recovery.mounts(MOUNTS)
+        with mock.patch.object(recovery, "mounts", lambda text=None: table), \
+                mock.patch.object(recovery, "backend_for", lambda root, cfg=None, table=None: n.append(root) or {"kind": None}):
+            recovery._backend_cached("/srv", {}, 1000.0)
+            recovery._backend_cached("/srv", {}, 1000.0 + 3600)
+            self.assertEqual(n, ["/srv"])
+            recovery._backend_cached("/srv", {}, 1000.0 + recovery.BACKEND_TTL_S + 1)
+            self.assertEqual(n, ["/srv", "/srv"])
 
     def test_retention_24_hourly_and_one_a_day_for_a_week(self):
         now = 1_800_000_000.0

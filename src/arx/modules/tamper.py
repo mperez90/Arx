@@ -49,7 +49,11 @@ MANAGERS = ("dockerd", "docker-proxy", "containerd", "kube-proxy", "kubelet", "c
             "crowdsec-firewa", "sshguard", "arx", "arx-gate")
 TOOLS_ADMIN = ("firewalld", "firewall-cmd", "ufw")     # la herramienta del sistema: un admin, casi siempre
 _fw: dict = {"gen": None, "snap": None, "listed_at": -1e9, "cost": 0.0, "sock": None, "sock_err": None,
-             "committers": [], "lost": False}
+             "committers": [], "lost": False, "foreign": False, "announced": None}
+# Mensajes de nf_tables que no cambian nada (consultas, el propio aviso de generación, trazas). Cualquier otro tipo, aunque
+# sea nuevo en un núcleo futuro, cuenta como cambio: ante la duda, se lista.
+_NOOP_TYPES = frozenset({1, 4, 7, 10, 13, 15, 16, 17, 19, 21, 23, 25})
+_NFPROTO_INET = 1
 
 
 def _subscribe():
@@ -63,6 +67,32 @@ def _subscribe():
     except (OSError, AttributeError, ValueError) as e:
         _fw["sock_err"] = type(e).__name__
     return _fw["sock"]
+
+
+def foreign_change(data: bytes) -> bool:
+    """¿Algún cambio del bloque toca algo que no sea la tabla de Arx (inet arx)? El nombre de la tabla es el atributo 1
+    en todos los mensajes de cambio (tabla, cadena, regla, set, elementos, objeto, flowtable)."""
+    off = 0
+    while off + 16 <= len(data):
+        ln, mtype = struct.unpack_from("=IH", data, off)
+        if ln < 16 or off + ln > len(data):
+            return True   # un bloque que no se entiende: ante la duda, cambio
+        if mtype >> 8 == _NFNL_SUBSYS_NFTABLES and (mtype & 0xFF) not in _NOOP_TYPES:
+            family = data[off + 16] if ln >= 20 else -1
+            table = None
+            a = off + 20
+            while a + 4 <= off + ln:
+                alen, atype = struct.unpack_from("=HH", data, a)
+                if alen < 4:
+                    break
+                if atype & 0x3FFF == 1:
+                    table = data[a + 4:a + alen].split(b"\0", 1)[0]
+                    break
+                a += (alen + 3) & ~3
+            if not (family == _NFPROTO_INET and table == b"arx"):
+                return True
+        off += (ln + 3) & ~3
+    return False
 
 
 def parse_newgen(data: bytes) -> list[tuple[int, int, str]]:
@@ -110,8 +140,11 @@ def _drain_committers() -> None:
             continue
         if not data:
             return
+        if foreign_change(data):
+            _fw["foreign"] = True
         for gen, pid, name in parse_newgen(data):
             _fw["committers"].append((gen, pid, name))
+            _fw["announced"] = gen if _fw["announced"] is None else max(_fw["announced"], gen)
         del _fw["committers"][:-COMMITTERS_KEEP]
 
 
@@ -199,12 +232,21 @@ def firewall(now: float | None = None, generation=None, lister=None) -> list[dic
     gen = (generation or response._ruleset_generation)()
     if gen is not None and gen == _fw["gen"] and _fw["snap"] is not None:
         return []
+    # Solo cambió la tabla de Arx (sus bloqueos, su lista blanca, sus sets de conexiones): el cortafuegos del host es el
+    # mismo y no se vuelve a listar (piloto C2: un listado cada pocos minutos en reposo, por cambios propios). Solo si
+    # el aviso de esta generación ya llegó (va el último de cada transacción) y no se perdió ninguno.
+    if (gen is not None and _fw["snap"] is not None and _fw["sock"] is not None and not _fw["foreign"]
+            and not _fw["lost"] and _fw["announced"] is not None and _fw["announced"] >= gen):
+        _fw["gen"] = gen
+        return []
     if now - _fw["listed_at"] < max(LIST_MIN_GAP_S, LIST_COST_FACTOR * _fw["cost"]):
         return []
     t0 = time.monotonic()
+    _fw["foreign"] = _fw["lost"] = False   # lo que cambie desde aquí lo ve el próximo listado
     listing = (lister or _list_ruleset)()
     _fw["cost"], _fw["listed_at"] = time.monotonic() - t0, now
     if listing is None:
+        _fw["foreign"] = True
         return []
     snap, prev, prev_gen = summarize(listing), _fw["snap"], _fw["gen"]
     _fw.update(snap=snap, gen=gen)

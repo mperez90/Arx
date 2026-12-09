@@ -49,6 +49,55 @@ def newgen(gen, pid, name):
     return struct.pack("=IHHII", 16 + len(payload), (10 << 8) | 15, 0, 0, 0) + payload
 
 
+def change(mtype, family, table):
+    """Un aviso de cambio de nf_tables (p. ej. NEWSETELEM=12) en `family`/`table`."""
+    body = table.encode() + b"\0"
+    ln = 4 + len(body)
+    payload = struct.pack("=BBH", family, 0, 0) + struct.pack("=HH", ln, 1) + body + b"\0" * ((4 - ln % 4) % 4)
+    return struct.pack("=IHHII", 16 + len(payload), (10 << 8) | mtype, 0, 0, 0) + payload
+
+
+class OwnChanges(unittest.TestCase):
+    """Perfil de campo (9-dic): la lista blanca del freno de inundaciones y los sets de conexiones de Arx cambian la
+    generación cada pocos minutos; el cortafuegos del host se volvía a listar entero por cambios que eran de Arx."""
+
+    def setUp(self):
+        self.addCleanup(tamper._fw.update, dict(tamper._fw))
+
+    def test_which_changes_are_foreign(self):
+        self.assertFalse(tamper.foreign_change(change(12, 1, "arx") + change(14, 1, "arx") + newgen(7, 1, "nft")))
+        self.assertTrue(tamper.foreign_change(change(8, 2, "filter")))        # una regla quitada de ip filter
+        self.assertTrue(tamper.foreign_change(change(12, 2, "arx")))          # ip arx no es inet arx
+        self.assertTrue(tamper.foreign_change(change(2, 1, "firewalld")))     # una tabla borrada
+        self.assertTrue(tamper.foreign_change(change(99, 1, "x")))            # un tipo desconocido: ante la duda, sí
+        self.assertTrue(tamper.foreign_change(b"\x05\x00\x00\x00" + b"\0" * 12))   # bloque roto: sí
+        self.assertFalse(tamper.foreign_change(newgen(8, 1, "nft")))
+
+    def _run(self, gen, lister):
+        return tamper.firewall(now=time.monotonic(), generation=lambda: gen, lister=lister)
+
+    def test_arx_only_changes_are_not_listed_again(self):
+        listed = []
+        lister = lambda: listed.append(1) or FULL   # noqa: E731
+        tamper._fw.update(gen=None, snap=None, listed_at=-1e9, cost=0.0, sock=object(), sock_err=None,
+                          committers=[], lost=False, foreign=False, announced=None)
+        with mock.patch.object(tamper, "_drain_committers", lambda: None):
+            self._run(10, lister)                      # el primero, siempre
+            tamper._fw.update(listed_at=-1e9, announced=11, foreign=False)
+            self.assertEqual(self._run(11, lister), [])
+            self.assertEqual(len(listed), 1)           # solo cambió inet arx: no se lista
+            self.assertEqual(tamper._fw["gen"], 11)
+            tamper._fw.update(listed_at=-1e9, announced=12, foreign=True)
+            self._run(12, lister)
+            self.assertEqual(len(listed), 2)           # un cambio ajeno: sí
+            tamper._fw.update(listed_at=-1e9, announced=12, foreign=False)
+            self._run(13, lister)                      # el aviso de la 13 aún no ha llegado: se lista
+            self.assertEqual(len(listed), 3)
+            tamper._fw.update(listed_at=-1e9, announced=14, foreign=False, lost=True)
+            self._run(14, lister)                      # se perdieron avisos: se lista
+            self.assertEqual(len(listed), 4)
+
+
 class Firewall(unittest.TestCase):
     def setUp(self):
         self.addCleanup(tamper._fw.update, dict(tamper._fw))
