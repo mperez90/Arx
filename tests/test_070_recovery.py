@@ -202,6 +202,34 @@ class Cycle(unittest.TestCase):
             recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=t + recovery.EVERY_S + 1)
             self.assertEqual(len(calls), 2)
 
+    def test_a_link_inside_a_snapshot_never_leads_out_of_it(self):
+        """Revisión de seguridad: un directorio del usuario cambiado por un enlace antes de la instantánea llevaba la
+        restauración al sistema vivo (p. ej. a un fichero de otra cuenta)."""
+        sub = os.path.join(self.d, "vol")
+        snap = os.path.join(sub, recovery.SNAP_DIR, "arx-1")
+        os.makedirs(os.path.join(snap, "ana"))
+        with open(os.path.join(snap, "ana", "doc.txt"), "w") as f:
+            f.write("mío")
+        secret = os.path.join(self.d, "otra-cuenta")
+        os.makedirs(secret)
+        with open(os.path.join(secret, "nomina.pdf"), "w") as f:
+            f.write("ajeno")
+        os.symlink(secret, os.path.join(snap, "malo"))
+        b = {"kind": "btrfs", "root": sub, "subvol": sub, "mount": sub}
+        v = recovery._View(b, "arx-1")
+        self.assertEqual(v.source(os.path.join(sub, "ana", "doc.txt"))[0],
+                         os.path.realpath(os.path.join(snap, "ana", "doc.txt")))
+        self.assertIsNone(v.source(os.path.join(sub, "malo", "nomina.pdf")))
+
+    def test_a_restore_never_brings_setuid_back(self):
+        src = os.path.join(self.d, "suid")
+        with open(src, "w") as f:
+            f.write("x")
+        os.chmod(src, 0o4755)
+        dest = os.path.join(self.root, "a", "vuelto")
+        self.assertTrue(recovery._restore_one(src, {"mode": 0o4755, "uid": os.getuid(), "gid": os.getgid()}, dest))
+        self.assertEqual(os.stat(dest).st_mode & 0o7777, 0o755)
+
     def test_btrfs_evidence_stays_in_the_files_subvolume(self):
         self.assertEqual(recovery.evidence_base({"kind": "btrfs", "subvol": "/srv/data", "mount": "/"}), "/srv/data")
         self.assertEqual(recovery.evidence_base({"kind": "zfs", "mount": "/tank"}), "/tank")

@@ -400,8 +400,9 @@ def package_transaction(proc: str = "/proc") -> bool:
 
 
 class StopPolicy:
-    """El SIGTERM del guardián: se va solo con un apagado, una actualización de Arx o tu palabra (la misma que tenía él
-    al arrancar). Si no, se anota, se avisa y se sigue."""
+    """El SIGTERM del guardián: se va solo con un apagado, una actualización de Arx o la ventana que abre el gate con tu
+    palabra (el gate la comprueba con la de SU arranque y solo adopta una nueva tras abrir con la anterior). Si no, se
+    anota, se avisa y se sigue."""
 
     def __init__(self, cfg: dict | None, record=None):
         self.cfg = cfg or {}

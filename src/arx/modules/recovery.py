@@ -385,7 +385,11 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
                     continue
                 sfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 try:
-                    if not stat.S_ISREG(os.fstat(sfd).st_mode):
+                    fst = os.fstat(sfd)
+                    # el MISMO fichero que vio lstat: O_NOFOLLOW solo guarda el último tramo, y un directorio del
+                    # camino cambiado entre medias daría otro contenido con el dueño de este (revisión de seguridad)
+                    if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                        skipped += 1
                         continue
                     dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
                     try:
@@ -525,8 +529,14 @@ class _View:
         if rel.startswith(".."):
             return None
         src = os.path.join(base, rel)
+        # un enlace de la instantánea (un directorio del usuario cambiado por un enlace antes de la versión) llevaría
+        # fuera de ella, al sistema vivo: lo que se restaura sale SOLO de la instantánea (revisión de seguridad). Es de
+        # solo lectura: resuelto aquí, no cambia antes de abrirlo
+        real, root = os.path.realpath(src), os.path.realpath(base)
+        if real != src.rstrip("/") and not real.startswith(root.rstrip("/") + "/"):
+            return None
         try:
-            return (src, None) if stat.S_ISREG(os.lstat(src).st_mode) else None
+            return (real, None) if stat.S_ISREG(os.lstat(real).st_mode) else None
         except OSError:
             return None
 
@@ -554,7 +564,7 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
         try:
             _reflink_or_copy(sfd, dfd)
             os.fchown(dfd, int(meta.get("uid", 0)), int(meta.get("gid", 0)))
-            os.fchmod(dfd, int(meta.get("mode", 0o600)) & 0o7777)
+            os.fchmod(dfd, int(meta.get("mode", 0o600)) & 0o1777)   # nunca setuid/setgid de vuelta
             mt = int(meta.get("mtime_ns") or st.st_mtime_ns)
             os.utime(dfd, ns=(mt, mt))
             os.fsync(dfd)
