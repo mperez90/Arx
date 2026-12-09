@@ -1,0 +1,117 @@
+"""/code-review high del trabajo P0 (2026-12-09): diez hallazgos, cada uno con su prueba."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.ai import autonomy, corpus  # noqa: E402
+from arx.modules import actions, guard, intrusion, response, setup  # noqa: E402
+
+NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+
+
+class _State(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d, "ARX_CONFIG_DIR": self.d})
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class ShadowExitCountsCases(_State):
+    def test_one_recurring_behavior_and_one_tap_is_one_case(self):
+        for i in range(30):   # el mismo comportamiento juzgado 30 veces (casi todas, reutilizando el veredicto)
+            corpus.record({"id": f"i{i}", "bfp": "b1", "verdict": "threat", "decided": "contain",
+                           "reused": i > 0}, now=NOW - timedelta(days=1))
+        corpus.label_by_behavior("b1", "tp", by="user")                 # un «hizo bien»
+        self.assertIsNone(autonomy.shadow_exit_due(NOW, {}))
+
+    def test_agreeing_with_a_benign_verdict_is_agreement(self):
+        autonomy.shadow_exit_due(NOW - timedelta(days=15), {})
+        for i in range(5):
+            corpus.record({"id": f"t{i}", "bfp": f"t{i}", "verdict": "threat", "decided": "contain"},
+                          now=NOW - timedelta(days=2))
+        corpus.record({"id": "b", "bfp": "b", "verdict": "benign", "decided": "none"}, now=NOW - timedelta(days=2))
+        corpus.label("b", "fp", by="user")             # tú también lo das por falso positivo: de acuerdo
+        self.assertIsNotNone(autonomy.shadow_exit_due(NOW, {}))
+
+
+S = {"access": {"cls": "access", "sev": 3, "kind": "login_users"},
+     "weak_access": {"cls": "access", "sev": 2, "kind": "service_login_new"},
+     "exec": {"cls": "exec", "sev": 3, "kind": "executables"},
+     "scanner": {"cls": "exec", "sev": 3, "kind": "attack_tool", "category": "scanner"},
+     "tunnel": {"cls": "exec", "sev": 3, "kind": "attack_tool", "category": "tunnel"},
+     "sudo": {"cls": "privesc", "sev": 3, "kind": "local_auth_failure"},
+     "shadow_read": {"cls": "privesc", "sev": 3, "kind": "sensitive_denied"},
+     "revshell": {"cls": "exec", "sev": 4, "kind": "reverse_shell"}}
+
+
+class OneClassIsNotAStory(unittest.TestCase):
+    def test_two_tools_or_two_privilege_probes_alone_do_not_confirm(self):
+        self.assertFalse(intrusion.confirmed([S["scanner"], S["tunnel"]], "user"))
+        self.assertFalse(intrusion.confirmed([S["sudo"], S["shadow_read"]], "service"))
+
+    def test_what_the_class_rule_contained_is_still_contained(self):
+        self.assertTrue(intrusion.confirmed([S["weak_access"], S["exec"]], "service"))
+        self.assertTrue(intrusion.confirmed([S["revshell"], {**S["access"], "sev": 2}], "admin"))
+        self.assertTrue(intrusion.confirmed([S["access"], S["tunnel"]], "user"))
+
+
+class SetupRespectsANewModel(unittest.TestCase):
+    def test_changing_the_kimi_model_rebuilds_what_setup_chose(self):
+        first = setup._role_models(None, {"kimi": "kimi-k3.1-pro"})
+        again = setup._role_models(first, {"kimi": "kimi-k3"}, {"kimi": "kimi-k3.1-pro"})
+        self.assertEqual(again, {})                                     # kimi-k3 manda en todos los papeles
+        mine = {**first, "triage": {"kimi": "mi-modelo"}}
+        again = setup._role_models(mine, {"kimi": "kimi-k3"}, {"kimi": "kimi-k3.1-pro"})
+        self.assertEqual(again, {"triage": {"kimi": "mi-modelo"}})       # lo tuyo se queda
+
+
+class WakesAreRateLimited(unittest.TestCase):
+    def test_a_loop_of_logins_or_execs_wakes_once_per_gap(self):
+        guard._wake_last.clear()
+        guard._woken.clear()
+        self.addCleanup(guard._woken.clear)
+        with mock.patch.object(guard.time, "monotonic", lambda: 1000.0):
+            for _ in range(20):
+                guard._wakeup("login")
+                guard._wakeup("gate")
+        self.assertEqual(sorted(guard._woken), ["gate", "login"])
+        with mock.patch.object(guard.time, "monotonic", lambda: 1011.0):
+            guard._wakeup("login")
+        self.assertEqual(guard._woken.count("login"), 2)
+
+
+class Buttons(_State):
+    def test_a_failed_unlock_is_not_reported_as_done(self):
+        token = actions.issue(actions.intrusion_offers("test", "x")[0])
+        with mock.patch.object(response, "unlock_account", lambda user: "could not unlock test (usermod: lock)"), \
+                mock.patch.object(response, "revert_failed", lambda done: True):
+            self.assertFalse(actions.execute(token, "telegram", code_ok=True)[0])
+
+    def test_well_done_labels_what_the_ai_judged_in_the_story(self):
+        corpus.record({"id": "fp1", "verdict": "threat", "decided": "contain"}, now=NOW)
+        token = actions.issue(actions.intrusion_offers("test", "x", ["fp1", "fp2"])[1])
+        self.assertTrue(actions.execute(token, "telegram")[0])
+        self.assertEqual(corpus.labels()["fp1"]["label"], "tp")
+
+
+class ExplainShowsTheStory(unittest.TestCase):
+    def test_the_story_incident(self):
+        from arx.modules import explain
+        inc = {"fp": "story:test", "finding_kind": "story", "sev": "high", "detail": "historia", "at": "x",
+               "tier": 0, "story": ["Historia del ataque · cuenta test", "  01:02:03 · acceso inicial (25): x"]}
+        self.assertIn("acceso inicial (25)", explain.render(inc, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

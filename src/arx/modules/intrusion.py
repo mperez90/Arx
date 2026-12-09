@@ -292,9 +292,26 @@ def score(signals: list[dict]) -> tuple[int, dict[str, int]]:
     return sum(by.values()) + CHAIN_BONUS * max(0, len(serious) - 1), by
 
 
+def _by_classes(signals: list[dict], priv: str) -> bool:
+    """La regla de las clases (rc5): dos clases con una grave que no sea el acceso, o algo inequívoco; para quien
+    administra, tres clases con ejecución o impacto, o lo inequívoco y otra clase."""
+    classes = {s["cls"] for s in signals}
+    serious = {s["cls"] for s in signals if s["sev"] >= 3 and s["cls"] != ACCESS}
+    if priv == "admin":
+        return (len(classes) >= 3 and bool(serious & {EXEC, IMPACT})) or \
+            (any(_unambiguous(s) for s in signals) and len(classes) >= 2)
+    return any(_unambiguous(s) for s in signals) or (len(classes) >= 2 and bool(serious))
+
+
 def confirmed(signals: list[dict], priv: str) -> bool:
-    """¿Esto es una intrusión? Por la puntuación de su historia (solo señales del propio actor, en la ventana)."""
+    """¿Esto es una intrusión? La regla de las clases, y además la puntuación por tácticas de su historia (solo
+    señales del propio actor, en la ventana). La puntuación nunca confirma con UNA sola clase de actividad (dos
+    escáneres, o un sudo fallido y una lectura denegada, no son una historia): para eso hace falta algo inequívoco."""
     if priv in ("root", "unknown") or not signals:
+        return False
+    if _by_classes(signals, priv):
+        return True
+    if len({s["cls"] for s in signals}) < 2:
         return False
     total, by = score(signals)
     if priv == "admin":
@@ -438,7 +455,7 @@ def _record_story(user: str, actor: dict, priv: str) -> None:
                                                           user=user, tactics=", ".join(
                                                               tr(TACTIC_NAMES.get(t, t)) for t in by), n=total),
                      "status": "\n".join(lines), "target": {"user": user, "ips": actor.get("ips") or []},
-                     "fp": f"story:{user}", "revision": prev is not None, "graph": graph(user, actor),
+                     "fp": f"story:{user}", "revision": prev is not None, "graph": graph(user, actor), "story": lines,
                      "why": tr("each step of an intruder is a finding; together they are one story, judged whole")})
 
 
@@ -581,7 +598,8 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
     priv = privilege(user)
     rep = {"user": user, "privilege": priv, "classes": sorted({s["cls"] for s in actor["signals"]}),
            "signals": [s["detail"] for s in actor["signals"]][:12], "ips": actor.get("ips") or [], "done": [],
-           "enforce": enforce, "story": story_lines(user, actor, priv), "score": score(actor["signals"])[0]}
+           "enforce": enforce, "story": story_lines(user, actor, priv), "score": score(actor["signals"])[0],
+           "fps": [sig.get("fp") for sig in actor["signals"] if sig.get("fp")]}
     if not enforce:
         rep["done"].append(tr("observe mode: with --enforce the account would have been locked, its processes ended "
                               "and its persistence removed"))
@@ -708,7 +726,7 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
             from arx.modules import actions
             if notify.channels(cfg or {}):
                 for r in reports:
-                    buttons = actions.intrusion_offers(r["user"], r.get("summary") or "") \
+                    buttons = actions.intrusion_offers(r["user"], r.get("summary") or "", r.get("fps")) \
                         if r.get("user") and r.get("enforce") and r.get("locked") else None
                     notify.send(r.get("summary") or str(r), cfg, actions=buttons)
         except Exception:  # noqa: BLE001 - el aviso nunca tumba la defensa

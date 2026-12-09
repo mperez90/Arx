@@ -40,12 +40,19 @@ ROLE_MODELS = {"kimi": {"kimi-k3.1-pro": {"triage": "kimi-k3.1-pro-highspeed", "
                                           "critical": "kimi-k3.1-pro"}}}
 
 
-def _role_models(prev: dict | None, providers: dict) -> dict:
+def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None = None) -> dict:
+    """Lo que eligió arx setup para cada papel se rehace si cambias el modelo del proveedor (si no, kimi-k3.1-pro
+    seguiría mandando aunque eligieras otro); lo que pusiste tú a mano se queda."""
     out = {role: dict(v) for role, v in (prev or {}).items() if isinstance(v, dict)}
     for prov, model in providers.items():
+        old = (prev_providers or {}).get(prov)
+        if old and old != model:
+            for role, auto in ((ROLE_MODELS.get(prov) or {}).get(old) or {}).items():
+                if (out.get(role) or {}).get(prov) == auto:
+                    out[role].pop(prov)
         for role, m in ((ROLE_MODELS.get(prov) or {}).get(model) or {}).items():
             out.setdefault(role, {}).setdefault(prov, m)
-    return out
+    return {role: v for role, v in out.items() if v}
 
 
 # M02: respuestas desde un fichero (`arx setup --answers`), para instalar sin terminal. Cada pregunta tiene un id
@@ -211,9 +218,13 @@ def _run() -> int:
     soft = _ask(tr("   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical "
                    "incidents go to the model)"), str(ai_prev.get("soft_budget_tokens") or 0),
                 key="ai_soft_budget_tokens")
+    from arx.ai import autonomy
+    shadow_now = autonomy.settings(cfg)["shadow"]   # la real: la sombra pudo levantarse sola
     shadow = _ask(tr("   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured "
                      "precision earns acting (what is plainly harm it decides from the start) (y/n)"),
-                  "y" if ai_prev.get("shadow", True) is not False else "n", key="ai_shadow").lower()
+                  "y" if shadow_now else "n", key="ai_shadow").lower()
+    if shadow not in ("n", "no") and not shadow_now:
+        autonomy.back_to_shadow("setup")   # lo pediste tú: vuelve, y ya no sale sola
 
     print(tr("\n5) License"))
     tier = _ask("   Tier (core/pro/business)", "core", key="tier").lower()
@@ -324,7 +335,7 @@ def _run() -> int:
             "llm_daily_budget": int(cfg.get("llm_daily_budget", 48)),
             "ai": {**ai_prev, "soft_budget_tokens": int(soft) if soft.isdigit() else 0,
                    "shadow": shadow not in ("n", "no"),
-                   "models": _role_models(ai_prev.get("models"), providers)},
+                   "models": _role_models(ai_prev.get("models"), providers, cfg.get("providers"))},
             "notify": {k: v for k, v in notify_cfg.items() if v},
             "license_tier": tier if tier in ("core", "pro", "business") else "core",
         }

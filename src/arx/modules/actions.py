@@ -75,11 +75,12 @@ def shadow_offer(why: str) -> dict:
             "detail": str(why or "")[:300]}
 
 
-def intrusion_offers(user: str, detail: str) -> list[dict]:
-    """Los botones del aviso de una intrusión contenida: desbloquear la cuenta (pide código) y «hizo bien», que también
-    la etiqueta en el corpus para medir a Arx."""
+def intrusion_offers(user: str, detail: str, fps: list[str] | None = None) -> list[dict]:
+    """Los botones del aviso de una intrusión contenida: desbloquear la cuenta (pide código) y «hizo bien», que da por
+    acertado lo que el operador IA juzgó de esa historia (`fps`: las huellas de sus pasos) para medir su precisión."""
     ctx = {"fp": f"intrusion:{user}", "sev": "crit", "kind": "intrusion", "detail": str(detail or "")[:300]}
-    return [{"action": "unlock", "ref": user, **ctx}, {"action": "keep", "ref": f"intrusion:{user}", **ctx}]
+    return [{"action": "unlock", "ref": user, **ctx},
+            {"action": "keep", "ref": f"intrusion:{user}", "fps": [str(f) for f in (fps or [])][:40], **ctx}]
 
 
 def offers(finding: dict, outcome: dict) -> list[dict]:
@@ -209,8 +210,17 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
                         "what is ambiguous. It will not leave on its own again.")
     if action == "unlock":   # P0-4: el «Revertir» de una intrusión contenida (aflojar: con código)
         msg = response.unlock_account(ref)
-        return (True, msg) if msg else (False, tr("The account {user} was not locked by Arx.", user=ref))
+        if not msg:
+            return False, tr("The account {user} was not locked by Arx.", user=ref)
+        return (False, msg) if response.revert_failed(msg) else (True, msg)
     if action == "keep":
+        if e.get("fps"):   # una intrusión: lo que el operador IA juzgó de esa historia, confirmado (su precisión)
+            from arx.ai import corpus
+            for fp in e["fps"][:40]:
+                try:
+                    corpus.label(str(fp), "tp", by="user")
+                except Exception:  # noqa: BLE001
+                    pass
         if e.get("bfp"):
             from arx.ai import corpus
             try:

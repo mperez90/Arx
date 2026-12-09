@@ -78,13 +78,29 @@ def shadow_exit_due(now: datetime | None = None, cfg: dict | None = None) -> str
         st["since"] = now.isoformat(timespec="seconds")
         config.write_json(_shadow_path(), st)
     labels = corpus.labels()
-    confirmed = refuted = decisions_n = 0
+    # un CASO es un comportamiento (bfp) o un incidente, una vez: un hallazgo que se repite (y sus veredictos
+    # reutilizados) no cuenta treinta veces, ni un «hizo bien», que etiqueta todas sus entradas, vale por treinta
+    cases: dict[str, dict] = {}
     for e in corpus.entries(SHADOW_EXIT_DAYS * 4, now):
-        if e.get("verdict") in ("threat", "suspicion") and e.get("decided") not in (None, "none", "keep", "escalate"):
-            decisions_n += 1
+        if e.get("reused"):
+            continue
+        key = str(e.get("bfp") or e.get("id") or "")
+        if not key:
+            continue
         tag = (labels.get(e.get("id")) or {}).get("label")
-        confirmed += tag == "tp"
-        refuted += tag == "fp" or (tag == "tp" and e.get("verdict") == "benign")
+        c = cases.setdefault(key, {"decided": False, "agree": None})
+        c["decided"] = c["decided"] or (e.get("verdict") in ("threat", "suspicion")
+                                        and e.get("decided") not in (None, "none", "keep", "escalate"))
+        # como corpus.precision: una amenaza confirmada o refutada; un «benigno» que era amenaza, refutado; un
+        # «benigno» que tú también das por falso positivo, de acuerdo
+        verdict = e.get("verdict")
+        if tag in ("tp", "fp") and verdict in ("threat", "suspicion"):
+            c["agree"] = tag == "tp"
+        elif tag in ("tp", "fp") and verdict == "benign":
+            c["agree"] = tag == "fp"
+    confirmed = sum(1 for c in cases.values() if c["agree"] is True)
+    refuted = sum(1 for c in cases.values() if c["agree"] is False)
+    decisions_n = sum(1 for c in cases.values() if c["decided"])
     labeled = confirmed + refuted
     if labeled >= SHADOW_EXIT_CASES and 100 * confirmed >= SHADOW_EXIT_PRECISION * labeled:
         return tr("{p} % right in {n} cases you labeled", p=round(100 * confirmed / labeled), n=labeled)

@@ -1492,8 +1492,21 @@ _woken_lock = threading.Lock()
 _events: list = [None]  # el vigilante de eventos del bucle (para el estado)
 
 
+# P0-2: lo que despierta un barrido COMPLETO por actividad de usuarios (un acceso, un sudo fallido, un exec de sesión
+# desde /tmp) despierta una vez por motivo cada WAKE_GAP_S: el primero adelanta la historia; un bucle de `sudo` o una
+# compilación que ejecuta cientos de binarios en /tmp no encadena barridos (el siguiente llega igual).
+WAKE_GAP_S = {"login": 10.0, "gate": 10.0}
+_wake_last: dict[str, float] = {}
+
+
 def _wakeup(reason: str) -> None:
     """Lo llama `events` desde su hilo: el barrido siguiente no espera al intervalo."""
+    gap = WAKE_GAP_S.get(reason)
+    if gap is not None:
+        now = time.monotonic()
+        if now - _wake_last.get(reason, -gap) < gap:
+            return
+        _wake_last[reason] = now
     with _woken_lock:
         if len(_woken) < 50:
             _woken.append(reason)
