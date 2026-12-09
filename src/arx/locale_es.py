@@ -5055,4 +5055,92 @@ ES = {
         '→ {f} (solo con Ubuntu Pro)',
     "\n{n} security update(s) already waiting in your distribution's repository ({names}): apply them with your usual update (apt upgrade / dnf upgrade --security), or turn on automatic security updates (unattended-upgrades / dnf-automatic).":
         '\n{n} actualización(es) de seguridad ya esperando en el repositorio de tu distribución ({names}): aplícalas con tu actualización de siempre (apt upgrade / dnf upgrade --security), o activa las actualizaciones automáticas de seguridad (unattended-upgrades / dnf-automatic).',
+    "{unit}: hardening removed and restarted":
+        "{unit}: endurecimiento quitado y reiniciado",
+    "updates now apply every day ({t})":
+        "las actualizaciones se aplican ahora cada día ({t})",
+    "automatic security updates off again (Arx's setting removed)":
+        "actualizaciones automáticas de seguridad otra vez apagadas (quitado el ajuste de Arx)",
+    "automatic updates off again ({t})":
+        "actualizaciones automáticas otra vez apagadas ({t})",
+    "{unit} did not come back healthy with the hardening: undone, and restarted as before":
+        "{unit} no volvió sano con el endurecimiento: deshecho y reiniciado como estaba",
+    "no AI provider configured (arx setup)":
+        "no hay ningún proveedor de IA configurado (arx setup)",
+    "{id} is not a proposal that applies here now":
+        "{id} no es una propuesta que se aplique aquí ahora",
+    "{id} was not applied by Arx":
+        "{id} no lo aplicó Arx",
+    "security updates now apply every day (unattended-upgrades)":
+        "las actualizaciones de seguridad se aplican ahora cada día (unattended-upgrades)",
+    "could not install dnf-automatic":
+        "no se pudo instalar dnf-automatic",
+    "not a unit name":
+        "no es un nombre de unidad",
+    "could not write {p}":
+        "no se pudo escribir {p}",
+    "{unit} hardened and healthy (active, still listening on {p})":
+        "{unit} endurecido y sano (activo, sigue escuchando en {p})",
+    "apply security updates automatically":
+        "aplicar las actualizaciones de seguridad automáticamente",
+    "make the private key {p} readable by its owner only":
+        "dejar la clave privada {p} legible solo por su dueño",
+    "harden the systemd unit of {unit} (kernel, cgroups and SUID protections; no file access change)":
+        "endurecer la unidad systemd de {unit} (protecciones de núcleo, cgroups y SUID; sin cambiar el acceso a ficheros)",
+    "the model did not answer ({e})":
+        "el modelo no respondió ({e})",
+    "could not enable the dnf-automatic timer":
+        "no se pudo activar el temporizador de dnf-automatic",
+    "update {pkg} to {f} from your distribution's repository":
+        "actualizar {pkg} a {f} desde el repositorio de tu distribución",
+    "permissions put back":
+        "permisos restaurados",
+    "could not install unattended-upgrades":
+        "no se pudo instalar unattended-upgrades",
+    "a git repository inside the web root: its history and secrets may be downloadable ({p})":
+        "un repositorio git dentro de la raíz web: su historial y sus secretos podrían descargarse ({p})",
+    "a private key readable by others ({mode}): {p}":
+        "una clave privada legible por otros ({mode}): {p}",
+    "could not put the permissions back ({e})":
+        "no se pudieron restaurar los permisos ({e})",
+    "a secret-looking file inside the web root: {p}":
+        "un fichero con pinta de secreto dentro de la raíz web: {p}",
+    "{p} is now 0600":
+        "{p} es ahora 0600",
+    "unknown proposal":
+        "propuesta desconocida",
+    "could not change {p} ({e})":
+        "no se pudo cambiar {p} ({e})",
+    "\n9) Known vulnerabilities  (public lists: OSV for your distribution, CISA KEV, EPSS; nothing about this server is sent to them)":
+        "\n9) Vulnerabilidades conocidas  (listas públicas: OSV de tu distribución, CISA KEV, EPSS; no se les envía nada de este servidor)",
+    "\n▸ Security review of this server":
+        "\n▸ Revisión de seguridad de este servidor",
+    "\nThe first vulnerability check runs with the guard within the hour; or now:  arx vulns update":
+        "\nLa primera comprobación de vulnerabilidades la hace el guardián antes de una hora; o ahora:  arx vulns update",
+    "   Check every day what is installed here? (y/n)":
+        "   ¿Comprobar cada día lo que hay instalado aquí? (s/n)",
+    "   ⚠ The review could not finish ({e}). Repeat it with:  arx vulns review":
+        "   ⚠ La revisión no pudo terminar ({e}). Repítela con:  arx vulns review",
+    "   Security review of this server with your model now? It reads the vulnerabilities, what is exposed and what leaks, and proposes fixes; it changes nothing (y/n)":
+        "   ¿Revisión de seguridad de este servidor con tu modelo ahora? Lee las vulnerabilidades, lo expuesto y lo que se filtra, y propone arreglos; no cambia nada (s/n)",
+    "Asking your model for a security review of this server (a summary of verified facts, {anon})…":
+        "Pidiendo a tu modelo una revisión de seguridad de este servidor (un resumen de hechos comprobados, {anon})…",
+    "\n▸ Security review · {model}":
+        "\n▸ Revisión de seguridad · {model}",
+    "\nNothing was changed. Each proposal is tested, applied and checked, and undone if it fails; it asks for your word.":
+        "\nNo se ha cambiado nada. Cada propuesta se prueba, se aplica y se comprueba, y se deshace si falla; pide tu palabra.",
+    "Checking known vulnerabilities first (public lists; nothing about this server is sent)…":
+        "Primero, las vulnerabilidades conocidas (listas públicas; no se envía nada de este servidor)…",
+    "a security review of this server with your AI model":
+        "una revisión de seguridad de este servidor con tu modelo de IA",
+    "apply a proposal of the review (asks for your word)":
+        "aplicar una propuesta de la revisión (pide tu palabra)",
+    "undo a proposal Arx applied (asks for your word)":
+        "deshacer una propuesta que aplicó Arx (pide tu palabra)",
+    "     → {title}:  arx vulns apply {id}":
+        "     → {title}:  arx vulns apply {id}",
+    "anonymized":
+        "anonimizado",
+    "not anonymized; to anonymize: ai.anonymize":
+        "sin anonimizar; para anonimizar: ai.anonymize",
 }

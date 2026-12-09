@@ -73,11 +73,13 @@ class Anonymizer:
         return s
 
     def restore(self, s):
-        """Lo que contesta el modelo (texto, o un dict de argumentos), con los nombres reales."""
+        """Lo que contesta el modelo (texto, o un JSON de argumentos), con los nombres reales."""
         if not self.enabled or not self.back:
             return s
         if isinstance(s, dict):
             return {k: self.restore(v) for k, v in s.items()}
+        if isinstance(s, list):   # las listas de un JSON (evidencias, propuestas) también llevan nombres
+            return [self.restore(v) for v in s]
         if not isinstance(s, str):
             return s
         for tok in sorted(self.back, key=len, reverse=True):

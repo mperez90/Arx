@@ -133,9 +133,15 @@ declares a maintenance stop (word, at most 24 h);
 sets a URL called on every healthy beat. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
 .TP
-.BR "vulns " [ list | on | off | update ]
-Known vulnerabilities in the installed packages, from OSV for this release, CISA KEV and EPSS, compared locally
-(nothing about the server is sent): exploited, exposed and with a fix installable now. off asks for the word.
+.BR "vulns " [ list | on | off | update | review | apply " ID" | undo " ID" ]
+Known vulnerabilities in the installed packages, from OSV (Debian, Rocky, Alma) or Ubuntu's OVAL, CISA KEV and EPSS,
+compared locally (nothing about the server is sent): exploited, exposed and with a fix installable now.
+.B review
+asks your AI model for a security review of the verified facts, with proposals from a closed catalog;
+.B apply
+and
+.B undo
+change one of them, checking the service and undoing it if it fails. off, apply and undo ask for the word.
 .TP
 .BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock ]"
 Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or your word, and

@@ -97,7 +97,7 @@ shown above. Both only need Docker.
 | Auditing switched off in the kernel (`auditctl -e 0`) or its rules flushed; system logs deleted or emptied without rotation | Switches auditing back on, puts its rules back and alerts; alert for the logs | VM |
 | A connection or HTTP flood from one source | The kernel throttles only that source at once (it keeps getting in, slowly); everyone else keeps being served. SYN floods are absorbed with SYN cookies | Hetzner |
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
-| A known vulnerability in an installed package that is exploited in the wild (CISA KEV) or likely (EPSS) and serves something on the network | `arx vulns`: compared locally with OSV for your release, nothing sent. Critical or high alert, and **Update** (your word) from your distribution's repository when the fix is there, checking the service and going back if it fails | Hetzner |
+| A known vulnerability in an installed package that is exploited in the wild (CISA KEV) or likely (EPSS) and serves something on the network | `arx vulns`: compared locally with OSV (Ubuntu: its OVAL) for your release, nothing sent. Critical or high alert, and **Update** (your word) from your distribution's repository when the fix is there, checking the service and going back if it fails | Hetzner |
 | Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
 | Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel where the `bpf` LSM is active), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only your word opens it | Hetzner |
 | Decoy (canary) file read | High-severity alert | Lab |
@@ -126,6 +126,9 @@ most; `arx --help` lists them all:
 | `arx accept` | "This is normal": it stops flagging it and lifts its block right away |
 | `arx restore` | Files in quarantine, back to where they were |
 | `arx proposals` | What Arx suggests changing, like closing SSH passwords. Nothing applies by itself |
+| `arx vulns` | Known vulnerabilities in what is installed: exploited, exposed, fixable now. `arx vulns review`: a security review of this server with your model |
+| `arx recover` | After ransomware: the files as they were before, from read-only snapshots |
+| `arx protect` | Nobody, not even root, stops, kills or traces Arx without your word |
 | `arx metrics` | How much noise it makes on this host. `--json` has only numbers, safe to share |
 | `arx scan <file>` | Static verdict on a file, without ever running it |
 | `arx forensics` | A sealed report of what happened |

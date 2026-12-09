@@ -1957,6 +1957,9 @@ sudo arx vulns on       # comprobar cada día (descarga listas públicas; no env
 sudo arx vulns          # el informe: explotadas, expuestas, con arreglo instalable ya
 sudo arx vulns update   # comprobar ahora
 sudo arx vulns off      # dejar de comprobar (palabra)
+sudo arx vulns review   # una revisión de seguridad de este servidor con tu modelo de IA (no cambia nada)
+sudo arx vulns apply <id>   # aplicar una de sus propuestas (palabra)
+sudo arx vulns undo <id>    # deshacerla (palabra)
 ```
 
 Qué paquete instalado tiene una vulnerabilidad conocida, cuál de ellas se está explotando de verdad, cuál sirve algo
@@ -1964,8 +1967,8 @@ que escucha en la red y con qué versión se arregla. Determinista y en local: l
 distribución, no un modelo, y nada de este servidor sale de él (Arx descarga las listas; nunca envía un nombre de
 paquete ni una versión).
 
-- **Fuentes:** OSV.dev para tu versión (Debian, Ubuntu, Rocky Linux y AlmaLinux: la versión que arregla cada aviso en
-  TU rama, con sus backports), la lista de CISA de vulnerabilidades explotadas de verdad (KEV; de su espejo oficial en
+- **Fuentes:** OSV.dev para Debian, Rocky Linux y AlmaLinux, y el OVAL de Ubuntu (sus USN) para Ubuntu: la versión que
+  arregla cada aviso en TU versión, con sus backports; la lista de CISA de vulnerabilidades explotadas de verdad (KEV; de su espejo oficial en
   GitHub cuando CISA niega una dirección de centro de datos) y EPSS (la probabilidad de explotación en 30 días). La
   primera vez lee el fichero entero de OSV de tu versión a un índice local; después, solo lo que cambió.
 - **Lo que no cuenta:** lo que tu propia distribución califica de sin importancia (Debian `unimportant`, Ubuntu
@@ -1980,6 +1983,24 @@ paquete ni una versión).
 Corre una vez al día en su propio proceso, en el slice de mantenimiento de Arx (medido: Debian 13 en 10 s y 57 MB,
 Ubuntu 24.04 en 23 s la primera vez y después en torno a un segundo). En otras distribuciones dice que OSV aún no las
 cubre.
+
+**Revisión de seguridad con tu modelo** (`arx vulns review`; `arx setup` la ofrece en cuanto le das una clave). El
+modelo mira este servidor como lo miraría un auditor y te dice, en tu idioma, qué riesgos hay AQUÍ y qué hacer. No es
+la fuente de verdad y no toca nada:
+
+- **Lo que lee** es lo que Arx cotejó: las vulnerabilidades de arriba con su procedencia, las actualizaciones de
+  seguridad que ya esperan, las comprobaciones de postura que fallan (SSH, sysctl, actualizaciones automáticas) y lo
+  que se filtra desde el servidor (ficheros con pinta de secreto o un `.git` dentro de las raíces web, claves privadas
+  que cualquiera puede leer). Todo dentro de `<telemetry>`, anonimizado si activaste `ai.anonymize`.
+- **Lo que dice:** un resumen y hasta 8 riesgos, cada uno atado a hechos que Arx comprobó. Un riesgo sin un hecho
+  comprobado detrás no se enseña.
+- **Lo que puede proponer** sale de un catálogo cerrado, ya filtrado a lo que aplica aquí: actualizar un paquete con
+  arreglo instalable, el endurecimiento de SSH y sysctl de `arx proposals`, las actualizaciones automáticas de
+  seguridad (unattended-upgrades / dnf-automatic), una clave privada a 0600 y un drop-in de systemd prudente para un
+  servicio expuesto (protecciones de núcleo, cgroups y SUID; nunca SSH ni otros servicios de inicio de sesión,
+  contenedores, VPN o red, cuyas sesiones o cuyo trabajo las necesitan). Una propuesta fuera del catálogo se descarta.
+- **Aplicar** pide tu palabra (`arx vulns apply <id>`): Arx la aplica, comprueba que el servicio sigue activo y
+  escuchando lo que escuchaba y, si no, la deshace. `arx vulns undo <id>` deja lo que había.
 
 ## 12. El programa de mejora
 
@@ -2201,7 +2222,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | consola de flota (Business) |
 | `arx witness` | `add <URL> --pin <sha256> --code <código>`, `remove <url\|nombre>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PUERTO]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <servidor>` | testigo externo (sección 11.9) |
 | `arx log` | `verify [--anchor <id:época:llave>] [--file <ruta>]`, `anchor` | el registro de incidentes sellado (sección 11.10) |
-| `arx vulns` | `list`, `on`, `off`, `update` | vulnerabilidades conocidas: explotadas, expuestas, instalables (sección 11.17) |
+| `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | vulnerabilidades conocidas: explotadas, expuestas, instalables; una revisión de seguridad con tu modelo (sección 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | autoprotección: nadie para Arx sin la palabra (sección 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <patrón> [--unit U] [--sha256 H] \| --learned`, `immutable <imagen> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | bloqueo previo del exec (sección 11.11) |
 | `arx export` | `list`, `add <tipo> <nombre> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <nombre>`, `rm <nombre>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, correo, Prometheus, Wazuh (sección 11.12) |

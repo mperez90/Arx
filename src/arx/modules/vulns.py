@@ -772,6 +772,30 @@ def rollback(revert: dict, run=None) -> str:
         tr("could not go back ({e})", e=(getattr(r, "stderr", "") or "").strip()[:120])
 
 
+def _review_cli(cfg: dict) -> int:
+    from arx.modules import review
+    from arx.redact import printable
+    if not report():
+        print(tr("Checking known vulnerabilities first (public lists; nothing about this server is sent)…"))
+        update(cfg)
+    print(tr("Asking your model for a security review of this server (a summary of verified facts, {anon})…",
+             anon=tr("anonymized") if (cfg.get("ai") or {}).get("anonymize") else tr("not anonymized; to anonymize: ai.anonymize")))
+    res = review.run(cfg)
+    if not res.get("ok"):
+        print(tr("⚠ {why}", why=printable(res.get("why") or "?")))
+        return 1
+    print(tr("\n▸ Security review · {model}", model=printable(res.get("model") or "?")))
+    print("  " + printable(res.get("summary") or "").replace("\n", "\n  "))
+    for i, r in enumerate(res.get("risks") or [], 1):
+        print(f"\n  {i}. {printable(r['title'])}")
+        print("     " + printable(r["why"]).replace("\n", "\n     "))
+        for p in r["proposals"]:
+            print(tr("     → {title}:  arx vulns apply {id}", title=printable(res["catalog"][p]["title"]), id=p))
+    print(tr("\nNothing was changed. Each proposal is tested, applied and checked, and undone if it fails; it asks for "
+             "your word."))
+    return 0
+
+
 # ── arx vulns ────────────────────────────────────────────────────────────────
 def register(sub) -> None:
     p = sub.add_parser("vulns", help=tr("known vulnerabilities in what is installed here: exploited, exposed, fixed"))
@@ -780,6 +804,11 @@ def register(sub) -> None:
     s.add_parser("on", help=tr("check every day (downloads public lists; sends nothing about this server)"))
     s.add_parser("off", help=tr("stop checking (asks for your word)"))
     s.add_parser("update", help=tr("check now"))
+    s.add_parser("review", help=tr("a security review of this server with your AI model"))
+    pa = s.add_parser("apply", help=tr("apply a proposal of the review (asks for your word)"))
+    pa.add_argument("id")
+    pu = s.add_parser("undo", help=tr("undo a proposal Arx applied (asks for your word)"))
+    pu.add_argument("id")
 
 
 def run_cli(args) -> int:
@@ -797,6 +826,19 @@ def run_cli(args) -> int:
             print(tr("⚠ {why}", why=printable(res.get("why") or "?")))
             return 1
         cmd = "list"
+    if cmd == "review":
+        return _review_cli(cfg)
+    if cmd in ("apply", "undo"):
+        from arx.modules import review
+        if not cfg.get("auth_word"):
+            print(tr("No authorization word configured. Run:  arx setup"))
+            return 1
+        if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
+            print(tr("Wrong word. Nothing changed."))
+            return 1
+        ok, msg = (review.apply if cmd == "apply" else review.undo)(str(args.id))
+        print(("✓ " if ok else "⚠ ") + printable(msg))
+        return 0 if ok else 1
     if cmd == "off":
         if not cfg.get("auth_word"):
             print(tr("No authorization word configured. Run:  arx setup"))

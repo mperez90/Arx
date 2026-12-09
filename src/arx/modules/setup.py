@@ -320,6 +320,18 @@ def _run() -> int:
     if not join:
         telemetry.forget_state()
 
+    print(tr("\n9) Known vulnerabilities  (public lists: OSV for your distribution, CISA KEV, EPSS; nothing about "
+             "this server is sent to them)"))
+    vul_prev = cfg.get("vulns") or {}
+    vul_on = _ask(tr("   Check every day what is installed here? (y/n)"),
+                  tr("y") if vul_prev.get("enabled", True) else "n", key="vulns").lower() in ("y", "s")
+    review_now = False
+    if providers:
+        # C2: con una clave, lo primero que se ofrece es la revisión. Sin terminal, solo si se pide (gasta y envía).
+        review_now = _ask(tr("   Security review of this server with your model now? It reads the vulnerabilities, "
+                             "what is exposed and what leaks, and proposes fixes; it changes nothing (y/n)"),
+                          "n" if _ANSWERS is not None else tr("y"), key="review_now").lower() in ("y", "s")
+
     cfg.update(
         {
             "telemetry": telemetry.decide(join, cfg.get("telemetry")),
@@ -338,6 +350,7 @@ def _run() -> int:
                    "models": _role_models(ai_prev.get("models"), providers, cfg.get("providers"))},
             "notify": {k: v for k, v in notify_cfg.items() if v},
             "license_tier": tier if tier in ("core", "pro", "business") else "core",
+            "vulns": {**(cfg.get("vulns") or {}), "enabled": vul_on},
         }
     )
     config.save_config(cfg)
@@ -346,5 +359,14 @@ def _run() -> int:
     print(tr("\n✓ Configuration saved:"))
     print(f"    {config.config_path()}  (0600)")
     print(f"    {config.secrets_path()}  (0600)")
+    if review_now:
+        from arx.modules import vulns
+        print(tr("\n▸ Security review of this server"))
+        try:
+            vulns._review_cli(cfg)
+        except Exception as e:   # la configuración ya está guardada: la revisión se repite con  arx vulns review
+            print(tr("   ⚠ The review could not finish ({e}). Repeat it with:  arx vulns review", e=type(e).__name__))
+    elif vul_on and not vul_prev.get("enabled"):
+        print(tr("\nThe first vulnerability check runs with the guard within the hour; or now:  arx vulns update"))
     print(tr("\nNext step:  arx recon\n"))
     return 0
