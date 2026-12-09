@@ -34,7 +34,7 @@ services:
     volumes:
       - ./collector.py:/app/collector.py:ro
       - ${ARX_COLLECTOR_DATA_DIR:-/volume2/docker/volumes/arx-collector}:/data
-      - ${ARX_VACCINES_DIR:-/volume2/docker/volumes/arx-vaccines}:/vaccines:ro
+      - ${ARX_VACCINES_DIR:-/volume2/docker/volumes/arx-vaccines/public}:/vaccines:ro   # solo lo público: la llave del NAS vive en state/
     networks: [tunnel]
     mem_limit: 256m
     cpus: 0.5
