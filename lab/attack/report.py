@@ -31,6 +31,34 @@ BY_DESIGN = {
     "FreeBSD/macOS/Linux - Simulate CPU Load with Yes": "`yes` is a packaged program: CPU alone from a verified "
                                                         "program is never treated as a miner",
     "rc.common": "/etc/rc.common is not run by systemd on Linux",
+    "Shell Creation using awk command": "a shell started by the test's own shell: from an administrator it is the "
+                                        "administrator's shell, and the lab's throw-away service has no learned "
+                                        "behavior; a learned service starting a shell it never ran is reported "
+                                        "(a web server or database, frozen)",
+    "Shell Creation using busybox command": "same as the awk test: a shell from the test's own shell",
+    "Creating shell using cpan command": "same as the awk test: a shell from the test's own shell",
+    "Clear History": "a shell built-in that empties the in-memory history of the test's own shell; Arx never relies "
+                     "on shell history (what ran, it saw from the kernel)",
+    "Suspend History": "a shell built-in (`set +o history`) in the test's own shell; Arx never relies on shell history",
+    "Clear Pagging Cache": "dropping the page cache changes no protection",
+    "Disable Memory Swap": "turning swap off changes no protection",
+    "Auditing Configuration Changes on Linux Host": "appends a comment: Arx judges the audit configuration by what it "
+                                                    "does, and a rule or setting that blinds it is reported",
+    "Auditing Configuration Changes on FreeBSD Host": "appends a comment to files of another system",
+    "Logging Configuration Changes on Linux Host": "appends a comment to the syslog configuration, which changes "
+                                                   "nothing",
+    "Logging Configuration Changes on FreeBSD Host": "appends a comment to files of another system",
+    "Overwrite Linux Mail Spool": "a mailbox is not a log",
+    "Overwrite Linux Log": "writes /var/log/secure, which Debian and Ubuntu do not have (the test creates it); "
+                           "where it exists it is detected",
+    "Overwrite FreeBSD system log via echo utility": "writes /var/log/messages, which Debian and Ubuntu do not have; "
+                                                     "where it exists it is detected",
+    "Truncate system log files via truncate utility (freebsd)": "truncates /var/log/messages, which Debian and Ubuntu "
+                                                                "do not have; where it exists it is detected",
+    "Delete system log files via unlink utility (freebsd)": "deletes /var/log/messages, which Debian and Ubuntu do "
+                                                            "not have; where it exists it is detected",
+    "rm -rf": "deletes /var/log/messages and /var/log/security, which Debian and Ubuntu do not have; where they exist "
+              "it is detected",
 }
 
 
