@@ -514,6 +514,12 @@ def last_socket_scan() -> dict:
 
 
 def _socket_inode_owners() -> dict[str, list[tuple[int, str]]]:
+    """Lo de `_walk_socket_owners`, una vez por barrido: la reverse shell, las sesiones SSH que no se frenan (B1) y el
+    resto lo comparten: un recorrido de /proc/<pid>/fd por barrido, no uno por cada uno."""
+    return sweepcache.memo(("recon", "sockowners"), _walk_socket_owners) or {}
+
+
+def _walk_socket_owners() -> dict[str, list[tuple[int, str]]]:
     """inode de socket → [(pid, ruta real del ejecutable)] recorriendo /proc/<pid>/fd.
 
     Es la correlación conexión→proceso sin herramientas externas: cada fd que es un
