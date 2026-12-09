@@ -63,6 +63,8 @@ class Usage(_State):
         valor por defecto; los tuyos mandan. La entrada de caché, a su precio si se conoce; si no, como entrada."""
         usage.record("kimi", "kimi-k3.1-pro", 71881, 32, "decision", now=T0)
         self.assertAlmostEqual(usage.day(T0)["usd"], (71881 * 2 + 32 * 10) / 1e6)
+        # la misma entrada, servida de la caché (medido: 0,014989 USD con 71680 de caché, 134 sin y 40 de salida)
+        self.assertAlmostEqual(usage.cost("kimi-k3.1-pro", 71814, 40, 71680), 0.014989, places=5)
         self.assertEqual(usage.price_full("kimi-k3", {})[3], "measured")
         self.assertEqual(usage.price_full("kimi-k3", {"ai": {"prices": {"kimi-*": [1, 2, 0.1]}}}),
                          (1.0, 2.0, 0.1, "config"))

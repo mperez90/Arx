@@ -113,8 +113,20 @@ class Findings(Base):
         self.assertEqual(intrusion.actor_of(out[0]), ("bob", []))
         self.assertEqual(intrusion.signal_of(out[0]), (intrusion.EXEC, 3))
 
-    def test_a_would_deny_also_wakes_the_guard(self):
-        self.assertIn(b'"action": "would_deny"', gate.WAKE_ACTIONS)
+    def test_observing_a_non_admin_session_still_wakes_the_guard(self):
+        """P0-2: lo de observar a un servicio no despierta (puede ser frecuente); el exec de una sesión, sí."""
+        self.assertNotIn(b'"action": "would_deny"', gate.WAKE_ACTIONS)
+        self.session(20, 1001)
+        g = gate.Gate.__new__(gate.Gate)
+        g.policy, g.mode, g.zones, g.tops = gate.Policy({}, admins=set()), "observe", {}, []
+        g.queue, g.counts, g.session_seen = [], __import__("collections").Counter(), {}
+        g.written, g.pending_since = mock.Mock(), 0.0
+        g.kernel_cgroups = g.kernel_devs = lambda: set()
+        g._respond = lambda efd, allow: None
+        with mock.patch.object(gate, "_fd_path", lambda efd: "/tmp/.x/kworker"), \
+                mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=77)):
+            g.handle(5, 20)
+        self.assertEqual([e["action"] for e in g.queue], ["would_deny", "session_exec"])
 
 
 class Cli(Base):

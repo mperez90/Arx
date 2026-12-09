@@ -761,6 +761,10 @@ class Gate:
             self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
                                "action": "denied" if block else "would_deny", "mode": self.mode})
             self.written.set()
+            if not block and w.get("kind") == "session" and path:
+                # B2: observando, lo que una cuenta sin administración ejecuta desde /tmp despierta al guardián como
+                # cualquier exec de sesión (P0-2: el dropper del bot); lo que habría negado a un servicio, no
+                self._session_exec(path, pid, w, start)
         elif w.get("kind") == "session" and path:
             self._session_exec(path, pid, w, start)
 
@@ -996,7 +1000,7 @@ SESSION_EXEC_GAP_S = 30.0
 # ── el guardián despierta con lo que anota el gate (P0-2) ─────────────────────
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
-WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "would_deny"')
+WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 

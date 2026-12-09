@@ -36,7 +36,7 @@ def _day(now: float | None = None) -> str:
 
 
 # USD por millón (entrada, salida, entrada de caché o None), medidos contra el saldo de la cuenta de Moonshot
-MEASURED_PRICES = {"kimi-k3.1-pro": (2.0, 10.0, None), "kimi-k3.1-pro-highspeed": (4.0, 20.0, None),
+MEASURED_PRICES = {"kimi-k3.1-pro": (2.0, 10.0, 0.2), "kimi-k3.1-pro-highspeed": (4.0, 20.0, None),
                    "kimi-k3": (3.0, 15.0, None)}
 MEASURED_ON = "2026-12-09"
 
