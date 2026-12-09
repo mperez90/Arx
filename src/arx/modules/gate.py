@@ -434,6 +434,7 @@ class Gate:
         self.bpf_why: str | None = None
         self.bpf_denied = 0
         self.bpf_polled = 0.0
+        self.session_seen: dict[str, float] = {}   # ruta → cuándo se anotó su último exec de sesión
 
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
@@ -655,6 +656,22 @@ class Gate:
             self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
                                "action": "denied" if block else "would_deny", "mode": self.mode})
             self.written.set()
+        elif w.get("kind") == "session" and path:
+            self._session_exec(path, pid, w, start)
+
+    def _session_exec(self, path: str, pid: int, w: dict, now: float) -> None:
+        """P0-2: lo que una sesión ejecuta desde un sitio escribible (el dropper del bot del señuelo en /var/tmp) no se
+        deniega (puede ser un administrador), pero se anota para que el guardián barra en el acto en vez de esperar a
+        su turno: el binario oculto se juzga en segundos. Como mucho una vez cada SESSION_EXEC_GAP_S por ruta."""
+        last = self.session_seen.get(path)
+        if last is not None and now - last < SESSION_EXEC_GAP_S:
+            return
+        if len(self.session_seen) > 1024:
+            self.session_seen.clear()
+        self.session_seen[path] = now
+        self.counts["session_exec"] += 1
+        self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "action": "session_exec"})
+        self.written.set()
 
     def _avalanche(self, now: float, w: dict, path: str) -> bool:
         """Muchas costumbres distintas denegadas a la vez, en varios servicios: lo más probable es algo general (una
@@ -865,6 +882,79 @@ def _save_status(g: Gate) -> None:
                     "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
                     "denied": g.bpf_denied}})
     config.write_json(_state_path(), st)
+
+
+SESSION_EXEC_GAP_S = 30.0
+
+
+# ── el guardián despierta con lo que anota el gate (P0-2) ─────────────────────
+# Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
+# en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
+WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"')
+_wake_state: dict = {"mode": "off", "wakes": 0}
+
+
+def wake_watch_start(wake) -> bool:
+    from arx.modules import events
+    libc = events._libc()
+    path = str(events_path())
+    directory = os.path.dirname(path)
+    if libc is None or not os.path.isdir(directory):
+        return False
+    fd = libc.inotify_init1(0o4000 | 0o2000000)            # IN_NONBLOCK | IN_CLOEXEC
+    if fd < 0:
+        return False
+    if libc.inotify_add_watch(fd, directory.encode(), 0x2 | 0x100 | 0x80 | 0x01000000) < 0:   # MODIFY|CREATE|MOVED_TO
+        os.close(fd)
+        return False
+    name = os.path.basename(path).encode()
+
+    def size_now():
+        try:
+            return os.stat(path).st_size
+        except OSError:
+            return 0
+
+    def loop():
+        off = size_now()
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        while _wake_state["mode"] == "on":
+            if not poller.poll(1000):
+                continue
+            hit = False
+            try:
+                data = os.read(fd, 64 * 1024)
+            except OSError:
+                data = b""
+            pos = 0
+            while pos + 16 <= len(data):
+                _wd, _mask, _cookie, ln = struct.unpack_from("iIII", data, pos)
+                hit = hit or data[pos + 16:pos + 16 + ln].split(b"\0", 1)[0] == name
+                pos += 16 + ln
+            if not hit:
+                continue
+            size = size_now()
+            if size < off:
+                off = 0                      # rotado
+            try:
+                with open(path, "rb") as f:
+                    f.seek(max(off, size - (1 << 20)))
+                    chunk = f.read(1 << 20)
+            except OSError:
+                continue
+            off = size
+            if any(a in chunk for a in WAKE_ACTIONS):
+                _wake_state["wakes"] += 1
+                try:
+                    wake("gate")
+                except Exception:  # noqa: BLE001
+                    pass
+        os.close(fd)
+
+    _wake_state["mode"] = "on"
+    threading.Thread(target=loop, name="arx-gatewake", daemon=True).start()
+    return True
 
 
 RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)

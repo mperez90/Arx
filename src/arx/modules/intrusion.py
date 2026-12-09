@@ -231,19 +231,215 @@ def _unambiguous(sig: dict) -> bool:
         (sig["kind"] == "integrity" and sig["cls"] == PERSIST and sig["sev"] >= 4)   # descargar y ejecutar, plantado
 
 
+# ── P0-2: la puntuación de la historia, por tácticas de ATT&CK, sin modelo ───
+# Cada señal cuenta en UNA táctica, y cada táctica cuenta una vez, con su señal más fuerte. Los pesos son fijos y están
+# documentados (docs/architecture.md): un acceso nuevo, 25; una señal débil (un programa nuevo sin daño claro, el crontab
+# o el ~/.bashrc propios), 10; una grave, 35; una crítica, 45; una inequívoca por sí sola (reverse shell, ransomware,
+# minero o programa en memoria críticos, una herramienta de intruso inequívoca, descargar y ejecutar plantado), 60.
+# Cada táctica grave más allá de la primera suma 10: la historia (entrar, esconderse, quedarse, subir) pesa más que sus
+# pasos sueltos. Umbral: 60 para una cuenta normal o de servicio; 85 para quien administra, y con ejecución, C2 o
+# impacto graves en la historia. Root y lo que no se atribuye, nunca.
+TA_ACCESS, TA_EXEC, TA_PERSIST, TA_PRIVESC, TA_STEALTH, TA_IMPAIR = \
+    "TA0001", "TA0002", "TA0003", "TA0004", "TA0005", "TA0112"
+TA_CRED, TA_DISCOVERY, TA_C2, TA_EXFIL, TA_IMPACT = "TA0006", "TA0007", "TA0011", "TA0010", "TA0040"
+TACTIC_NAMES = {TA_ACCESS: "initial access", TA_EXEC: "execution", TA_PERSIST: "persistence",
+                TA_PRIVESC: "privilege escalation", TA_STEALTH: "stealth", TA_IMPAIR: "defense impairment",
+                TA_CRED: "credential access", TA_DISCOVERY: "discovery", TA_C2: "command and control",
+                TA_EXFIL: "exfiltration", TA_IMPACT: "impact"}
+_TOOL_TACTIC = {"tunnel": TA_C2, "implant": TA_C2, "scanner": TA_DISCOVERY, "privesc_kit": TA_DISCOVERY,
+                "brute": TA_CRED, "cred_theft": TA_CRED, "log_wiper": TA_IMPAIR}
+_CLS_TACTIC = {ACCESS: TA_ACCESS, EXEC: TA_EXEC, PERSIST: TA_PERSIST, PRIVESC: TA_PRIVESC, EVASION: TA_IMPAIR,
+               IMPACT: TA_IMPACT}
+POINTS_ACCESS, POINTS_WEAK, POINTS_SERIOUS, POINTS_CRIT, POINTS_UNAMBIGUOUS = 25, 10, 35, 45, 60
+CHAIN_BONUS = 10
+THRESHOLD = {"user": 60, "service": 60, "admin": 85}
+_ADMIN_NEEDS = {TA_EXEC, TA_C2, TA_IMPACT}
+
+
+def tactic_of(sig: dict) -> str:
+    kind = sig.get("kind")
+    if sig.get("tactic"):
+        return str(sig["tactic"])
+    if kind == "attack_tool":
+        return _TOOL_TACTIC.get(str(sig.get("category") or ""), TA_EXEC)
+    if kind in ("reverse_shell",):
+        return TA_C2
+    if kind in ("sensitive_denied",):
+        return TA_CRED
+    if kind in ("exfiltration",):
+        return TA_EXFIL
+    if kind == "fileless_exec":
+        return TA_STEALTH
+    return _CLS_TACTIC.get(sig.get("cls"), TA_EXEC)
+
+
+def points(sig: dict) -> int:
+    if _unambiguous(sig):
+        return POINTS_UNAMBIGUOUS
+    sev = int(sig.get("sev") or 0)
+    if sig.get("cls") == ACCESS:
+        return POINTS_ACCESS if sev >= 3 else POINTS_WEAK
+    return POINTS_CRIT if sev >= 4 else POINTS_SERIOUS if sev >= 3 else POINTS_WEAK
+
+
+def score(signals: list[dict]) -> tuple[int, dict[str, int]]:
+    """(puntos de la historia, {táctica: puntos}) de las señales de un actor."""
+    by: dict[str, int] = {}
+    for sig in signals:
+        t = tactic_of(sig)
+        by[t] = max(by.get(t, 0), points(sig))
+    serious = [t for t, p in by.items() if p >= POINTS_SERIOUS and t != TA_ACCESS]
+    return sum(by.values()) + CHAIN_BONUS * max(0, len(serious) - 1), by
+
+
 def confirmed(signals: list[dict], priv: str) -> bool:
-    """La regla: ¿esto es una intrusión? Solo con señales del propio actor, en la ventana."""
+    """¿Esto es una intrusión? Por la puntuación de su historia (solo señales del propio actor, en la ventana)."""
     if priv in ("root", "unknown") or not signals:
         return False
-    classes = {s["cls"] for s in signals}
-    serious = {s["cls"] for s in signals if s["sev"] >= 3 and s["cls"] != ACCESS}
+    total, by = score(signals)
     if priv == "admin":
-        # la cuenta de quien administra: hace falta más (tres clases, con ejecución o impacto) o lo inequívoco y otra
-        return (len(classes) >= 3 and bool(serious & {EXEC, IMPACT})) or \
-            (any(_unambiguous(s) for s in signals) and len(classes) >= 2)
-    if any(_unambiguous(s) for s in signals):
-        return True
-    return len(classes) >= 2 and bool(serious)
+        return total >= THRESHOLD["admin"] and any(by.get(t, 0) >= POINTS_SERIOUS for t in _ADMIN_NEEDS)
+    return total >= THRESHOLD.get(priv, THRESHOLD["user"])
+
+
+# ── P0-1: la historia como grafo ─────────────────────────────────────────────
+PROC_DEPTH = 6
+
+
+def _proc_ctx(pid: int) -> dict | None:
+    """Un proceso tal como era al verlo: su programa, su padre, su arranque y su sesión de auditoría (la del acceso que
+    lo trajo: sobrevive a sudo y a un exploit, la pone el núcleo al entrar)."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        ppid, start = int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+    out = {"pid": pid, "ppid": ppid, "start": start}
+    try:
+        out["exe"] = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        pass
+    try:
+        with open(f"/proc/{pid}/sessionid", encoding="ascii") as f:
+            ses = f.read().strip()
+        if ses and ses != "4294967295":
+            out["ses"] = ses
+    except OSError:
+        pass
+    return out
+
+
+def _proc_chain(pids: list[int]) -> list[dict]:
+    """El proceso y sus antepasados (hasta PROC_DEPTH o PID 1): de dónde salió lo que se vio."""
+    if not pids:
+        return []
+    chain, pid, seen = [], pids[0], set()
+    while pid and pid > 1 and pid not in seen and len(chain) < PROC_DEPTH:
+        seen.add(pid)
+        ctx = _proc_ctx(pid)
+        if ctx is None:
+            break
+        chain.append(ctx)
+        pid = ctx["ppid"]
+    return chain
+
+
+def graph(user: str, actor: dict) -> dict:
+    """{nodes, edges} de la historia de una cuenta: cuenta → origen → sesión → procesos (con sus padres) → programa;
+    cuenta → fichero escrito; proceso → conexión. Cada hecho con su procedencia (`trust`): lo que dice el núcleo o un
+    daemon de root vale más que un texto que pudo escribir el atacante."""
+    nodes: dict[str, dict] = {}
+    edges: list[tuple[str, str, str]] = []
+
+    def node(nid, typ, label, trust, **attrs):
+        nodes.setdefault(nid, {"id": nid, "type": typ, "label": label, "trust": trust, **attrs})
+        return nid
+
+    acc = node(f"account:{user}", "account", user, "passwd", privilege=actor.get("privilege"))
+    for ip in actor.get("ips") or []:
+        edges.append((acc, node(f"origin:{ip}", "origin", ip, "utmp"), "logged in from"))
+    for sig in actor.get("signals") or []:
+        fi = sig.get("finding") or {}
+        t = fi.get("target") or {}
+        tac = tactic_of(sig)
+        procs = sig.get("proc") or []
+        prev = None
+        for ctx in reversed(procs):          # del antepasado más lejano al proceso visto
+            pid_node = node(f"proc:{ctx['pid']}:{ctx.get('start')}", "process",
+                            f"{os.path.basename(str(ctx.get('exe') or '?'))} (pid {ctx['pid']})", "kernel",
+                            exe=ctx.get("exe"), session=ctx.get("ses"))
+            if prev is None and ctx.get("ses"):
+                edges.append((node(f"session:{user}:{ctx['ses']}", "session", f"{user} · audit session {ctx['ses']}",
+                                   "kernel"), pid_node, "started"))
+                edges.append((acc, f"session:{user}:{ctx['ses']}", "opened"))
+            if prev is not None:
+                edges.append((prev, pid_node, "started"))
+            prev = pid_node
+        if prev is not None and procs and procs[0].get("exe"):
+            edges.append((prev, node(f"exe:{procs[0]['exe']}", "program", procs[0]["exe"], "kernel"), "runs"))
+            nodes[prev].setdefault("tactics", []).append(tac)
+        path = t.get("path")
+        if path and fi.get("kind") in ("integrity", "suid_new", "sgid_new", "file_caps_new", "sensitive_denied"):
+            rel = "tried to read" if fi.get("kind") == "sensitive_denied" else "changed"
+            edges.append((prev or acc, node(f"file:{path}", "file", str(path), "kernel" if fi.get("kind") != "integrity"
+                                           else "hash", tactics=[tac]), rel))
+        if t.get("ip") and fi.get("kind") in ("reverse_shell", "exfiltration", "attack_tool"):
+            dest = f"{t.get('ip')}:{t.get('port')}" if t.get("port") else str(t.get("ip"))
+            edges.append((prev or acc, node(f"conn:{dest}", "connection", dest, "kernel", tactics=[tac]), "connected to"))
+    return {"nodes": list(nodes.values()), "edges": [{"from": a, "to": b, "rel": r} for a, b, r in edges]}
+
+
+def story_lines(user: str, actor: dict, priv: str | None = None) -> list[str]:
+    """La historia en pocas líneas, por orden: cada paso con su táctica y sus puntos, y la cadena de procesos."""
+    total, by = score(actor.get("signals") or [])
+    priv = priv or actor.get("privilege") or "user"
+    label = {"user": "normal account", "service": "service account", "admin": "administrator account"}.get(priv, priv)
+    lines = [tr("Attack story · account {user} ({priv}) · {n} points (threshold {t})", user=user, priv=tr(label),
+                n=total, t=THRESHOLD.get(priv, "—"))]
+    for sig in sorted(actor.get("signals") or [], key=lambda x: x.get("at", "")):
+        tac = tactic_of(sig)
+        step = f"  {str(sig.get('at', ''))[11:19]} · {tr(TACTIC_NAMES.get(tac, tac))} ({points(sig)}): " \
+               f"{str(sig.get('detail') or '')[:150]}"
+        chain = sig.get("proc") or []
+        if chain:
+            step += "\n      " + " ← ".join(f"{os.path.basename(str(c.get('exe') or '?'))} ({c['pid']})"
+                                           for c in chain[:PROC_DEPTH]) + \
+                (tr(" · audit session {s}", s=chain[-1]["ses"]) if chain[-1].get("ses") else "")
+        lines.append(step)
+    return lines
+
+
+def story_for_fp(fp: str) -> tuple[str, dict] | None:
+    """(cuenta, actor) de la historia a la que pertenece un hallazgo, por su huella; None si no está en ninguna."""
+    if not fp:
+        return None
+    d = load()
+    for user, actor in d["actors"].items():
+        if any(s.get("fp") == fp for s in actor.get("signals") or []):
+            return user, actor
+    return None
+
+
+STORY_OPEN = 35   # desde aquí la historia se registra como UN incidente que crece (sin avisar: avisa la contención)
+
+
+def _record_story(user: str, actor: dict, priv: str) -> None:
+    from arx.modules import response
+    total, by = score(actor.get("signals") or [])
+    stamp = [len(actor.get("signals") or []), total]
+    prev = actor.get("story_recorded")
+    if total < STORY_OPEN or prev == stamp:
+        return
+    actor["story_recorded"] = stamp
+    lines = story_lines(user, {**actor, "privilege": priv}, priv)
+    response.record({"kind": "incident", "finding_kind": "story", "sev": "high" if total >= THRESHOLD.get(priv, 60)
+                     else "med", "tier": 0, "detail": tr("attack story on account {user}: {tactics} ({n} points)",
+                                                          user=user, tactics=", ".join(
+                                                              tr(TACTIC_NAMES.get(t, t)) for t in by), n=total),
+                     "status": "\n".join(lines), "target": {"user": user, "ips": actor.get("ips") or []},
+                     "fp": f"story:{user}", "revision": prev is not None, "graph": graph(user, actor),
+                     "why": tr("each step of an intruder is a finding; together they are one story, judged whole")})
 
 
 # ── estado ───────────────────────────────────────────────────────────────────
@@ -301,15 +497,19 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
             _unattributed[fp] = mono
             continue
         a = d["actors"].setdefault(user, {"signals": [], "ips": []})
+        chain = _proc_chain(_recorded_pids(t)) if sig[0] in (EXEC, IMPACT) or f.get("kind") in (
+            "attack_tool", "reverse_shell", "fileless_exec", "sensitive_denied") else []
         a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": now.isoformat(),
                              **({"u": True} if f.get("kind") == "attack_tool" and t.get("unambiguous") else {}),
+                             **({"category": t.get("category")} if f.get("kind") == "attack_tool" else {}),
+                             **({"proc": chain} if chain else {}),
                              "detail": str(f.get("detail") or "")[:240],
                              "finding": {"kind": f.get("kind"), "sev": f.get("sev"), "fp_key": f.get("fp_key"),
                                          "detail": str(f.get("detail") or "")[:400],
                                          "harm": f.get("harm"),
                                          "target": {k: v for k, v in t.items()
                                                     if k in ("exe", "pids", "pid", "path", "file", "user", "uid",
-                                                             "ip", "births", "start")}}})
+                                                             "ip", "port", "births", "start", "category")}}})
         seen[fp] = a["signals"][-1]
         for ip in ips:
             if ip and ip not in a["ips"]:
@@ -381,7 +581,7 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
     priv = privilege(user)
     rep = {"user": user, "privilege": priv, "classes": sorted({s["cls"] for s in actor["signals"]}),
            "signals": [s["detail"] for s in actor["signals"]][:12], "ips": actor.get("ips") or [], "done": [],
-           "enforce": enforce}
+           "enforce": enforce, "story": story_lines(user, actor, priv), "score": score(actor["signals"])[0]}
     if not enforce:
         rep["done"].append(tr("observe mode: with --enforce the account would have been locked, its processes ended "
                               "and its persistence removed"))
@@ -428,7 +628,8 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
                      "status": rep["summary"], "target": {"user": user, "ips": rep["ips"]},
                      "why": tr("an account that gets in, runs hidden or obfuscated programs, plants persistence or "
                                "reaches for privileges is not a user having a bad day"),
-                     "new": True, "fp": f"intrusion:{user}"})
+                     "new": True, "fp": f"intrusion:{user}", "graph": graph(user, actor),
+                     "story": rep["story"]})
     return rep
 
 
@@ -447,6 +648,7 @@ def _summary(rep: dict) -> str:
             "\n".join(f"  · {x}" for x in rep["done"] if x)
     lines = [tr("Arx contained an intrusion on account {user} on its own, without waiting: the signals were "
                 "unambiguous ({classes}).", user=rep["user"], classes=classes_text(rep["classes"]))]
+    lines += [f"  {x}" for x in (rep.get("story") or [])[1:9]]
     lines += [f"  · {x}" for x in rep["done"] if x]
     lines.append(tr("To undo: arx unlock {user} (the account) · arx restore (quarantined files) · arx undo (blocks).",
                     user=rep["user"]))
@@ -477,7 +679,12 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
     reports = []
     if s["mode"] == "autonomous":
         for user, actor in list(d["actors"].items()):
-            if actor.get("contained_at") or not confirmed(actor["signals"], "user"):
+            if actor.get("contained_at"):
+                continue
+            if score(actor["signals"])[0] >= STORY_OPEN:   # la historia, como un incidente que crece
+                actor["privilege"] = privilege(user)
+                _record_story(user, actor, actor["privilege"])
+            if not confirmed(actor["signals"], "user"):
                 continue    # la regla más permisiva primero: preguntar a sudoers solo si puede hacer falta
             priv = privilege(user)
             if not confirmed(actor["signals"], priv):

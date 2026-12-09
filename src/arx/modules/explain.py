@@ -493,6 +493,18 @@ def render_json(incident: dict, incidents: list[dict]) -> dict:
     }
 
 
+def _story(incident: dict) -> list[str]:
+    """La historia del ataque (intrusion.py) a la que pertenece este hallazgo, o la del propio incidente de historia."""
+    from arx.modules import intrusion
+    if incident.get("finding_kind") in ("story", "intrusion") and incident.get("story"):
+        return list(incident["story"])[1:]
+    try:
+        hit = intrusion.story_for_fp(str(incident.get("fp") or ""))
+    except Exception:  # noqa: BLE001 - explicar nunca falla por la historia
+        return []
+    return intrusion.story_lines(*hit) if hit else []
+
+
 def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
     """Texto de `arx explain`: solo lectura, desinfectado, en orden. `color` pinta rutas/órdenes/usuarios."""
     from arx import term
@@ -507,6 +519,10 @@ def render(incident: dict, incidents: list[dict], color: bool = False) -> str:
     out = [f"[{incident.get('sev', '?')}] {safe_term(incident.get('detail', ''))}",
            tr("  id {fp} · {at} · tier {tier}", fp=incident.get("fp", "?"), at=incident.get("at", "?"),
               tier=incident.get("tier", "?"))]
+    story = _story(incident)
+    if story:
+        out.append(tr("  part of an attack story:"))
+        out += [f"  {safe_term(line)}" for line in story]
     if ev.get("path"):
         out.append(tr("  file: {path}", path=paint("path", ev["path"])))
     if ev.get("diff"):

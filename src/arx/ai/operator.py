@@ -169,6 +169,25 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
     return ctx
 
 
+def _story_extra(lead: dict) -> dict:
+    """P0-1: si el hallazgo es un paso de una historia de ataque, el modelo la recibe entera (con su puntuación por
+    tácticas y la cadena de procesos), no el paso suelto. Lo escribe Arx desde el núcleo y los daemons de root."""
+    from arx.modules import intrusion, response
+    try:
+        hit = intrusion.story_for_fp(response.fingerprint(lead))
+    except Exception:  # noqa: BLE001
+        return {}
+    if not hit:
+        return {}
+    lines = intrusion.story_lines(*hit)
+    # la puntuación y las tácticas las calcula Arx; cada paso lleva texto del hallazgo (rutas, órdenes), que pudo
+    # escribir el atacante: no cuenta como evidencia de confianza
+    out = {"attack_story.score": (lines[0], "arx")}
+    for i, line in enumerate(lines[1:13], 1):
+        out[f"attack_story.step_{i}"] = (line.strip(), dossier.ATTACKER)
+    return out
+
+
 def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: float | None = None) -> dict | None:
     """El juicio de un incidente {"lead": (f, o), "members": [...], "title", "sev"}; None si no hay modelo o no
     contestó como se le pidió. No ejecuta nada."""
@@ -177,7 +196,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     lead, outcome = incident["lead"]
     sev, kind = lead.get("sev"), str(lead.get("kind") or "")
     bfp = fingerprint.of(lead)
-    d = dossier.build(incident, base)
+    d = dossier.build(incident, base, extra=_story_extra(lead))
     key = _trusted_key(bfp, d)
     hit, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
     second = None   # E9: la segunda opinión, solo si se consultó al modelo ahora (no al reutilizar un veredicto)

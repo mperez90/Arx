@@ -1614,6 +1614,29 @@ def _follow_cmd(cursor_text: str | None) -> list[str]:
     return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_LOCAL_AUTH_COMM, *start, *_SSHD_COMM]
 
 
+# P0-2 (plan definitivo de 0.1.0): un acceso aceptado o un sudo/su fallido despiertan al guardián en el acto. Antes,
+# el acceso del bot del señuelo esperaba al barrido siguiente (hasta 30 s) para empezar su historia. Solo adelanta el
+# barrido: lo que vale como prueba lo sigue decidiendo `read_auth_log` con el `_EXE` de cada línea.
+# Un fallo de contraseña de sshd NO despierta: en un servidor expuesto la fuerza bruta no para y cada intento sería un
+# barrido completo (eso lo frena el bloqueo de IP del barrido de siempre). Solo los fallos de sudo y su.
+_LOGIN_WAKE = '"Accepted '
+_SUDO_WAKE = ("NOT in sudoers", "authentication failure", "incorrect password attempt")
+_follow_wake: list = [None]
+
+
+def _wakes(line: str) -> bool:
+    if _LOGIN_WAKE in line:
+        return True
+    return bool(_SUDO_COMM_RE.search(line)) and any(k in line for k in _SUDO_WAKE)
+
+
+_SUDO_COMM_RE = re.compile(r'"_COMM"\s*:\s*"(?:sudo|su)"')   # con o sin espacios: el formato varía con systemd
+
+
+def set_follow_wake(fn) -> None:
+    _follow_wake[0] = fn
+
+
 def _follow_reader(proc) -> None:
     for line in proc.stdout:
         if not line.strip():
@@ -1623,6 +1646,12 @@ def _follow_reader(proc) -> None:
                 _follow["lines"].append(line)
             else:
                 _follow["lost"] += 1
+        wake = _follow_wake[0]
+        if wake is not None and _wakes(line):
+            try:
+                wake("login")
+            except Exception:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
+                pass
 
 
 def follow_start() -> bool:

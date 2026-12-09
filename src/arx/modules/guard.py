@@ -1884,6 +1884,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():  # cada exec, al instante (F18.2)
         mode = execwatch.start(lambda: slow.enforce)
         execwatch.set_wake(_wakeup)   # W12: memoria o un minero no esperan al barrido
+        sensors.set_follow_wake(_wakeup)   # P0-2: un acceso o un sudo fallido empiezan la historia sin esperar
+        from arx.modules import gate as _gate
+        _quietly(lambda: _gate.wake_watch_start(_wakeup), False)   # P0-2: un exec de sesión en /tmp, /var/tmp, ya
         filewatch.start()
         print(tr("  process watch: {mode}", mode=tr("in the kernel, in real time") if mode == "netlink"
                  else tr("each sweep (no kernel connector here)")))

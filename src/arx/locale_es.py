@@ -4647,4 +4647,34 @@ ES = {
         '{n} proceso(s) de {exe} terminado(s)',
     '{exe} moved to quarantine (arx restore {q} puts it back)':
         '{exe} movido a la cuarentena (arx restore {q} lo devuelve)',
+    'Attack story · account {user} ({priv}) · {n} points (threshold {t})':
+        'Historia del ataque · cuenta {user} ({priv}) · {n} puntos (umbral {t})',
+    ' · audit session {s}':
+        ' · sesión de auditoría {s}',
+    'attack story on account {user}: {tactics} ({n} points)':
+        'historia de un ataque en la cuenta {user}: {tactics} ({n} puntos)',
+    'each step of an intruder is a finding; together they are one story, judged whole':
+        'cada paso de un intruso es un hallazgo; juntos son una historia, y se juzga entera',
+    '  part of an attack story:':
+        '  parte de la historia de un ataque:',
+    'initial access':
+        'acceso inicial',
+    'stealth':
+        'ocultación',
+    'defense impairment':
+        'debilitar la defensa',
+    'credential access':
+        'robo de credenciales',
+    'discovery':
+        'reconocimiento',
+    'command and control':
+        'mando y control',
+    'exfiltration':
+        'exfiltración',
+    'normal account':
+        'cuenta normal',
+    'service account':
+        'cuenta de servicio',
+    'administrator account':
+        'cuenta de administración',
 }
