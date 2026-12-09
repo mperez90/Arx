@@ -969,6 +969,7 @@ def _apply_revert(revert) -> str | None:
         if not revert.get("was_locked"):
             argv.insert(1, "-U")
         try:
+            note_own_write(shutil.which("usermod") or "usermod")
             r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return tr("could not restore account '{user}': usermod did not respond", user=user)
@@ -977,6 +978,50 @@ def _apply_revert(revert) -> str | None:
                       user=user, v=r.stderr.strip()[:60])
         return tr("{argv} (previous account state restored)", argv=' '.join(argv))
     return None
+
+
+# Lo que Arx escribe en los ficheros de identidad al contener o al deshacer (usermod, restaurar /etc/shadow del vault)
+# también lo ve auditd: salía como cuatro «auditd · identity» altos tras cada cuenta contenida (lab B2, Hetzner). Cada
+# escritura propia se anota antes (quién: el pid de Arx que lanza la herramienta, o que escribe él mismo) y el lector de
+# auditd la reconoce por su ppid/pid, su programa y su hora. Nadie fuera de Arx puede tener a Arx de padre.
+OWN_WRITES = "own-identity-writes.json"
+OWN_WRITES_TTL_S = 900
+OWN_WRITE_WINDOW_S = 120
+
+
+def note_own_write(tool: str, self_write: bool = False, at: float | None = None) -> None:
+    """Antes de que Arx escriba un fichero de identidad: `tool` lanzado por este proceso (o, con `self_write`, este
+    mismo proceso escribiendo)."""
+    at = time.time() if at is None else at
+    path = config.state_dir() / OWN_WRITES
+    with config.locked("own-writes"):
+        items = config.read_json(path, [])
+        items = [e for e in items if isinstance(e, dict) and at - float(e.get("at") or 0) < OWN_WRITES_TTL_S] \
+            if isinstance(items, list) else []
+        items.append({("pid" if self_write else "ppid"): os.getpid(), "tool": os.path.basename(tool), "at": at})
+        config.write_json(path, items[-64:])
+
+
+def own_write(pid, ppid, exe, at) -> bool:
+    """¿Es este evento de auditd una escritura que Arx anotó como suya?"""
+    try:
+        pid, ppid, at = int(pid), int(ppid), float(at)
+    except (TypeError, ValueError):
+        return False
+    items = config.read_json(config.state_dir() / OWN_WRITES, [])
+    base = os.path.basename(str(exe or ""))
+    for e in items if isinstance(items, list) else []:
+        if not isinstance(e, dict) or e.get("tool") != base:
+            continue
+        try:
+            t = float(e.get("at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not t - 5 <= at <= t + OWN_WRITE_WINDOW_S:
+            continue
+        if ("pid" in e and e["pid"] == pid) or ("ppid" in e and e["ppid"] == ppid):
+            return True
+    return False
 
 
 def _is_account_lock(block: dict) -> bool:
@@ -1682,6 +1727,7 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
     """
     manifest = config.read_json(_vault_manifest_path(), {})
     own = _arx_own_paths()
+    note_own_write(os.path.realpath(sys.executable), self_write=True)   # lo que escribe este proceso no es un intruso
     if only is not None and only in own:
         return tr("'{path}' belongs to Arx itself: it is not restored or quarantined", path=only)
     if only is not None:  # B77: la alerta es de un fichero; se restaura ese y nada más
@@ -1899,6 +1945,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         return False, (tr("'{user}' is the last admin account with access: locking it would lock "
                           "you out of the server. Not locked", user=user))
     was_locked, expire = state
+    note_own_write(shutil.which("usermod") or "usermod")
     r = subprocess.run(["usermod", "-L", "-e", "1", user], capture_output=True, text=True, timeout=15)
     if r.returncode != 0:
         return False, tr("could not lock the account ({v})", v=r.stderr.strip()[:48])

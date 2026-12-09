@@ -1008,6 +1008,16 @@ def _nothing_there(ev: list[str]) -> bool:
     return False
 
 
+def _own_identity_write(ev: list[str]) -> bool:
+    from arx.modules import response
+    sc = next(({k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)} for line in ev
+               if line.startswith("type=SYSCALL")), None)
+    if not sc:
+        return False
+    at = next((float(m.group(1)) for line in ev if (m := _AUDIT_EVENT.search(line))), None)
+    return at is not None and response.own_write(sc.get("pid"), sc.get("ppid"), sc.get("exe"), at)
+
+
 def read_auditd_events() -> list[dict]:
     from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
     events = []
@@ -1021,6 +1031,8 @@ def read_auditd_events() -> list[dict]:
         if state == "pending" and now - verdict["at"] < verdict.get("max", pkgtx.DEFER_MAX_S) \
                 and pkgtx.defer(ev, verdict["at"]):
             continue  # el paquete dueño sigue en transacción: se decide cuando cierre, o en 5 min (high)
+        if _own_identity_write(ev):
+            continue  # Arx conteniendo o deshaciendo (usermod, la copia buena del vault): ya está en su incidente
         if state == "explained":
             update = updates.setdefault(verdict["key"], {**verdict, "files": [], "writers": [], "n": 0})
             update["files"] += [p for p in verdict["files"] if p not in update["files"]]
