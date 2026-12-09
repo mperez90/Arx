@@ -4643,4 +4643,8 @@ ES = {
         'un implante de acceso remoto',
     'a log wiper: erasing the traces':
         'un borrador de registros: borra las huellas',
+    '{n} process(es) of {exe} ended':
+        '{n} proceso(s) de {exe} terminado(s)',
+    '{exe} moved to quarantine (arx restore {q} puts it back)':
+        '{exe} movido a la cuarentena (arx restore {q} lo devuelve)',
 }

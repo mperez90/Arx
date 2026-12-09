@@ -89,8 +89,10 @@ class Base(unittest.TestCase):
             mock.patch.object(response, "_block_origin",
                               lambda ip, user, cfg, locked=True: self.blocked.append(ip) or f"{ip} bloqueada"),
             mock.patch.object(response, "_execute_tier2", lambda f: self.tier2.append(f) or "a la cuarentena"),
-            mock.patch.object(response, "_kill_and_quarantine",
-                              lambda f: self.killed.append(f) or "1 proceso(s) terminado(s)"),
+            mock.patch.object(response, "_kill_and_quarantine", lambda f: self.fail("nunca por programa")),
+            mock.patch.object(response, "_signal", lambda pid, sig, **k: self.killed.append((pid, k)) or True),
+            mock.patch.object(response, "_is_own_process", lambda pid: False),
+            mock.patch.object(intrusion.os.path, "isfile", lambda p: True),
             mock.patch.object(response, "quarantine_file",
                               lambda path, source=None, remove=True, **k: self.kept.append((path, source, remove))
                               or f"/var/lib/arx/vault/quarantine/{os.path.basename(path)}.q"),
@@ -118,7 +120,9 @@ class TheDecoyIntrusion(Base):
         self.assertEqual(rep["classes"], ["access", "exec", "persist"])
         self.assertEqual(self.locked[0][0], f"test@{DECOY_IP}")                 # cuenta, sesiones y su IP
         self.assertEqual([f["target"]["path"] for f in self.tier2], ["/var/spool/cron/crontabs/test"])
-        self.assertEqual(self.kept, [("/var/tmp/.update-logs/Update", "/proc/44232/exe", False)])   # evidencia
+        self.assertEqual(self.kept, [("/var/tmp/.update-logs/Update", "/proc/44232/exe", False),   # evidencia
+                                     ("/var/tmp/.update-logs/Update", None, True)])             # y fuera
+        self.assertEqual(self.killed, [(44232, {"exe": "/var/tmp/.update-logs/Update"})])
         inc = self.incidents()[0]
         self.assertEqual((inc["sev"], inc["tier"]), ("crit", 2))
         self.assertIn("arx unlock test", inc["status"])
@@ -225,7 +229,17 @@ class UnambiguousOnItsOwn(Base):
         reps = self.step([shell, probe])
         self.assertEqual(len(reps), 1)
         self.assertEqual(self.locked, [])
-        self.assertEqual([f["target"]["exe"] for f in self.killed], ["/tmp/.x/kworker"])
+        self.assertEqual(self.killed, [(5150, {"exe": "/tmp/.x/kworker"})])
+
+    def test_a_shared_interpreter_is_never_ended_by_name(self):
+        # un webshell en python3 de www-data: su proceso, no todos los python3 del servidor, y el intérprete se queda
+        py = {"kind": "attack_tool", "sev": "crit", "detail": "www-data: python3 … lazagne.py",
+              "fp_key": "attack_tool|cred_theft|/usr/bin/python3.12",
+              "target": {"exe": "/usr/bin/python3.12", "pids": [5150], "births": {"5150": 4242}, "user": "www-data",
+                         "category": "cred_theft", "unambiguous": True}}
+        self.assertEqual(len(self.step([py])), 1)
+        self.assertEqual(self.killed, [(5150, {"birth": 4242})])
+        self.assertEqual(self.kept, [])                                            # ni copia ni cuarentena
 
 
 class Attribution(unittest.TestCase):
