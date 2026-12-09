@@ -737,8 +737,36 @@ def _only_arx_runs_it(finding: dict) -> bool:
     exe = str((finding.get("target") or {}).get("exe") or finding.get("item") or "")
     if not exe.startswith("/"):
         return False
-    pids = _quietly(lambda: response._pids_for_exe(exe, {}), [])
+    pids = _quietly(lambda: response._pids_for_exe(exe), [])
     return bool(pids) and all(response._is_own_process(p) for p in pids)
+
+
+def _drop_only_arx(findings: list[dict]) -> list[dict]:
+    """`_only_arx_runs_it` para todo el barrido con UN recorrido de /proc. Antes, uno por hallazgo de ejecutable nuevo
+    aún abierto, en cada barrido, leyendo además el nacimiento de cada proceso (soak de rc4: procsig.birth_of y
+    _pids_for_exe entre lo que más gastaba el hilo principal en reposo)."""
+    exes = {str((f.get("target") or {}).get("exe") or f.get("item") or "") for f in findings
+            if f.get("kind") == "executables"}
+    exes = {e for e in exes if e.startswith("/")}
+    if not exes:
+        return findings
+    running: dict[str, list[int]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return findings
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            exe = os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)")
+        except OSError:
+            continue
+        if exe in exes and not response._in_container(int(name)):
+            running.setdefault(exe, []).append(int(name))
+    mine = {e for e, pids in running.items() if pids and all(response._is_own_process(p) for p in pids)}
+    return [f for f in findings if not (f.get("kind") == "executables"
+                                        and str((f.get("target") or {}).get("exe") or f.get("item") or "") in mine)]
 
 
 HIDDEN_MODULES_EVERY_S = 300
@@ -930,7 +958,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     if (snap.get("sets") or {}).get("listen_ports"):  # una lectura vacía (ss falló) no cierra nada
         scopes.add("ports")
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
-    findings = [f for f in findings if not _only_arx_runs_it(f)]  # B82
+    findings = _quietly(lambda: _drop_only_arx(findings), findings)  # B82
     findings = _new_logins_only(findings, base)
     findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S

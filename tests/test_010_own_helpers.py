@@ -37,6 +37,25 @@ class OwnHelpers(unittest.TestCase):
     def test_other_kinds_are_untouched(self):
         self.assertFalse(guard._only_arx_runs_it({**NEW, "kind": "listen_ports"}))
 
+    def test_the_whole_sweep_with_one_walk_of_proc(self):
+        # soak de rc4: un recorrido de /proc (con el nacimiento de cada proceso) por hallazgo y barrido; ahora uno
+        links = {"100": "/usr/bin/journalctl", "200": "/usr/bin/journalctl", "300": "/opt/x/agent",
+                 "400": "/opt/x/agent (deleted)", "self": "/usr/bin/python3"}
+        other = {**NEW, "item": "/opt/x/agent", "target": {"exe": "/opt/x/agent"}, "detail": "nuevo: /opt/x/agent"}
+        port = {"kind": "listen_ports", "sev": "med", "item": "tcp 8080 all"}
+        walks = []
+
+        def listdir(path):
+            walks.append(path)
+            return list(links)
+        with mock.patch.object(guard.os, "listdir", listdir), \
+                mock.patch.object(guard.os, "readlink", lambda p: links[p.split("/")[2]]), \
+                mock.patch.object(response, "_in_container", lambda pid: False), \
+                mock.patch.object(response, "_is_own_process", lambda pid: pid in (100, 200)):
+            kept = guard._drop_only_arx([NEW, other, port])
+        self.assertEqual(kept, [other, port])          # journalctl solo lo corre Arx; el agente corre fuera
+        self.assertEqual(walks, ["/proc"])
+
 
 if __name__ == "__main__":
     unittest.main()

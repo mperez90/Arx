@@ -92,12 +92,27 @@ class AuditRulesCheckTests(unittest.TestCase):
         self.missing = 3  # lo que ensure_audit_rules no pudo poner al arrancar no es una retirada
         self.assertEqual(sensors.audit_rules_check(now=0), [])
 
-    def test_unchanged_auditd_is_checked_only_every_minute(self):
+    def test_unchanged_auditd_is_checked_only_every_five_minutes(self):
+        # soak de rc4 (Rocky 9): un `auditctl -l` por minuto era la mitad de los procesos de Arx en reposo; un borrado de
+        # reglas lo adelanta (test_a_flush_seen_in_the_audit_log_is_checked_at_once)
         sensors.audit_rules_check(now=0)
-        self.assertEqual(sensors.audit_rules_check(now=30), [])
+        self.assertEqual(sensors.audit_rules_check(now=61), [])
         self.assertEqual(self.installs, 1)  # sin auditctl entre medias: el pid y el arranque se leen de /proc
-        sensors.audit_rules_check(now=61)
+        sensors.audit_rules_check(now=301)
         self.assertEqual(self.installs, 2)
+
+    def test_a_flush_seen_in_the_audit_log_is_checked_at_once(self):
+        from arx.modules import auditwake
+        sensors.audit_rules_check(now=0)
+        self.missing = 14  # auditctl -D: auditd escribe un CONFIG_CHANGE por regla
+        line = (b'type=CONFIG_CHANGE msg=audit(1765000000.1:9): auid=0 ses=3 subj=unconfined op=remove_rule '
+                b'key="arx_canary" list=4 res=1\n')
+        self.assertTrue(auditwake._RULE_GONE.search(line))
+        self.assertFalse(auditwake._RULE_GONE.search(line.replace(b'key="arx_canary"', b'key="ossec"')))
+        auditwake._state["rules_removed"] = True
+        f = sensors.audit_rules_check(now=20)
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "high")])
+        self.assertFalse(auditwake.take_rules_removed())
 
     def test_a_restart_that_dropped_the_rules_is_repaired_at_once_and_reported_medium(self):
         sensors.audit_rules_check(now=0)
@@ -108,8 +123,8 @@ class AuditRulesCheckTests(unittest.TestCase):
 
     def test_rules_flushed_with_auditd_running_is_high(self):
         sensors.audit_rules_check(now=0)
-        self.missing = 14  # auditctl -D
-        f = sensors.audit_rules_check(now=61)
+        self.missing = 14  # auditctl -D, sin que el registro lo diga: el sondeo lo encuentra
+        f = sensors.audit_rules_check(now=301)
         self.assertEqual([(x["kind"], x["sev"]) for x in f], [("audit_blind", "high")])
         self.assertIn("auditctl -D", f[0]["why"])
 

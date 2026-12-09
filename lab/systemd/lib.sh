@@ -61,12 +61,13 @@ docker run -d --rm --name "$VIC" --privileged --cgroupns=host --pids-limit 4000 
   -v "$PWD":/src:ro arx-lab-systemd >/dev/null
 docker run -d --rm --name "$ATT" --network "$NET" --network-alias attacker -v "$PWD":/src:ro ubuntu:22.04 bash -c '
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq >/dev/null 2>&1
-  apt-get install -y -qq nmap netcat-openbsd sshpass curl procps python3 >/dev/null 2>&1
+  apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
+  apt-get -o Acquire::Retries=5 install -y -qq nmap netcat-openbsd sshpass curl procps python3 >>/tmp/setup.log 2>&1
   mkfifo /tmp/c2in
   (tail -f /tmp/c2in | nc -lk 4444 >/tmp/c2out 2>&1) &
   touch /ready; sleep infinity' >/dev/null
-wait_for 180 a test -f /ready || { echo "el atacante no arrancó"; exit 1; }
+# el archivo de Ubuntu a veces tarda minutos (CI, 2026-12-09): más margen y, si no, su apt en vez de un fallo mudo
+wait_for 600 a test -f /ready || { echo "el atacante no arrancó; su apt:"; a tail -25 /tmp/setup.log; exit 1; }
 wait_for 60 bash -c "docker exec $VIC systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'"
 ATTACKER_IP=$(v python3 -c "import socket; print(socket.gethostbyname('attacker'))")
 echo "atacante: $ATTACKER_IP · pid 1: $(v cat /proc/1/comm)"

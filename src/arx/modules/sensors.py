@@ -354,7 +354,8 @@ def remove_audit_rules_file() -> None:
 # AUDIT_RULES_CHECK_S, se reponen las reglas que falten y se avisa: medio si auditd se reinició, alto si siguió en
 # marcha y las reglas desaparecieron, alto si auditd sigue parado dos comprobaciones seguidas.
 AUDITD_PIDFILE = "/run/auditd.pid"
-AUDIT_RULES_CHECK_S = 60
+AUDIT_RULES_CHECK_S = 300    # el sondeo de reglas; un borrado (CONFIG_CHANGE op=remove_rule) lo adelanta al instante
+AUDITD_ASK_S = 60            # preguntar al núcleo si auditd sigue (sin fichero de pid)
 UNLOADABLE_RETRY_S = 3600
 AUDITD_DOWN_CHECKS = 2
 # `disabled`: el guardián vio al arrancar que auditd no llega al núcleo (un LXC sin privilegios): no aplica.
@@ -400,7 +401,7 @@ def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]
     if w["disabled"] or not (_is_root() and shutil.which("auditctl")):
         return []
     # sin fichero de pid, preguntar al núcleo es un proceso: como mucho cada AUDIT_RULES_CHECK_S (LXC: 0,07 % → ~0)
-    ask = w["kernel_at"] is None or mono - w["kernel_at"] >= AUDIT_RULES_CHECK_S
+    ask = w["kernel_at"] is None or mono - w["kernel_at"] >= AUDITD_ASK_S
     ident = _auditd_identity(ask_kernel=ask)
     if ident is None and ask:
         w["kernel_at"] = mono
@@ -420,7 +421,9 @@ def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]
     first, was_down = w["checked"] is None, w["down_n"] > 0
     restarted = w["ident"] is not None and ident != w["ident"]
     w.update(ident=ident, down_n=0, down_since=None, seen=True)
-    if not (first or restarted or was_down or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
+    from arx.modules import auditwake
+    removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx: se comprueba ya, no al sondeo
+    if not (first or restarted or was_down or removed or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
         return []
     w["checked"] = mono
     if restarted or was_down:   # otro auditd: lo que no cargaba puede cargar ahora
