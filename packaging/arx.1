@@ -133,6 +133,10 @@ declares a maintenance stop (word, at most 24 h);
 sets a URL called on every healthy beat. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
 .TP
+.BR "vulns " [ list | on | off | update ]
+Known vulnerabilities in the installed packages, from OSV for this release, CISA KEV and EPSS, compared locally
+(nothing about the server is sent): exploited, exposed and with a fix installable now. off asks for the word.
+.TP
 .BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock ]"
 Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or your word, and
 where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for the word.

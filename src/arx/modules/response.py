@@ -173,6 +173,13 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "unexpected_exec": (1, tr("isolate that process: no network, and suspended if there are signs of harm"), True,
                         tr("a program its service never started: the service keeps running")),
     "self_unlocked": (0, tr("log"), True, tr("you opened Arx's self-protection with your word")),
+    # C1: una vulnerabilidad conocida. Con el arreglo ya en tu repositorio, actualizar (con tu palabra: cambia un
+    # paquete del sistema); si no, saberlo
+    "vuln_known": (0, tr("log and alert (no installable fix yet)"), True,
+                   tr("without a fix in your repositories, what helps is knowing it and limiting who reaches it")),
+    "vuln_fixable": (2, tr("update the package from your distribution's repository, check the service and go back "
+                           "if it fails"), True,
+                     tr("updating changes a system package: your word")),
     "self_tamper": (0, tr("log and alert outside the host"), True,
                     tr("someone changed Arx itself: it may be an attempt to blind it")),
     "sensor_loss": (1, tr("limit the CPU of the flood's source (reversible, expires by itself); never a system "
@@ -950,6 +957,9 @@ def _apply_revert(revert) -> str | None:
         cg = str(revert.get("cgroup") or "")
         return (tr("container {cid} thawed", cid=str(revert.get("cid") or "?")[:12])
                 if _freeze_container(cg, False) else None)
+    if isinstance(revert, dict) and revert.get("tool") == "pkg_rollback":   # C1: deshacer una actualización
+        from arx.modules import vulns
+        return vulns.rollback(revert)
     if isinstance(revert, dict) and revert.get("tool") == "usermod":
         import pwd
 
@@ -2482,6 +2492,12 @@ def _execute_tier2(finding: dict) -> str:
         return tr("protected ({reason}): no action taken", reason=reason) if reason else _execute_tier1(finding, cfg)[0]
     if kind in ("executables", "processes"):
         return _kill_and_quarantine(finding)
+    if kind == "vuln_fixable":   # C1: actualizar el paquete vulnerable (lo autorizaste tú)
+        from arx.modules import vulns
+        status, revert = vulns.upgrade(target)
+        if revert:
+            register_block(finding, revert, ttl_min=None)
+        return status
     if kind == "ransomware":   # W6: la atribución era dudosa y lo confirmaste tú; un demonio crítico, nunca
         base = str(target.get("exe") or "").rsplit("/", 1)[-1]
         if base in _PROTECTED_DAEMONS:

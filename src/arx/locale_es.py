@@ -4973,4 +4973,86 @@ ES = {
         'congelar o matar a Arx por su cgroup',
     'the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))':
         'el núcleo frenó a {comm} (pid {pid}, uid {uid}) cuando intentó {what} ({n} vez/veces)',
+    '{cve} in {pkg} {ver}':
+        '{cve} en {pkg} {ver}',
+    '{src} updated but {svc} stopped answering: {back}':
+        '{src} actualizado, pero {svc} dejó de responder: {back}',
+    'no previous version to go back to':
+        'no hay versión anterior a la que volver',
+    'back to the previous version':
+        'de vuelta a la versión anterior',
+    'could not go back ({e})':
+        'no se pudo volver atrás ({e})',
+    '▸ Arx: known vulnerabilities · {eco} · {when} UTC':
+        '▸ Arx: vulnerabilidades conocidas · {eco} · {when} UTC',
+    '  {n} in installed packages · exploited in the wild (KEV): {k} · on something listening: {e} · with a fix installable now: {i}':
+        '  {n} en paquetes instalados · explotadas de verdad (KEV): {k} · en algo que escucha: {e} · con arreglo instalable ya: {i}',
+    'OSV does not cover this system yet ({id} {v})':
+        'OSV aún no cubre este sistema ({id} {v})',
+    'no installable fix in your repositories yet: nothing to do':
+        'todavía no hay un arreglo instalable en tus repositorios: nada que hacer',
+    "a kernel update needs a reboot: Arx never does that on its own; run your distribution's update and reboot when it suits you":
+        'actualizar el kernel pide reiniciar: Arx nunca lo hace solo; lanza la actualización de tu distribución y reinicia cuando te venga bien',
+    'the package manager refused the update ({e}): nothing changed':
+        'el gestor de paquetes rechazó la actualización ({e}): nada cambió',
+    '{src} updated ({a} → {b}); what it served still answers':
+        '{src} actualizado ({a} → {b}); lo que servía sigue respondiendo',
+    'known vulnerabilities in what is installed here: exploited, exposed, fixed':
+        'vulnerabilidades conocidas en lo instalado aquí: explotadas, expuestas, arregladas',
+    'the report (the default)':
+        'el informe (lo que hace sin más)',
+    'check every day (downloads public lists; sends nothing about this server)':
+        'comprobar cada día (descarga listas públicas; no envía nada de este servidor)',
+    'stop checking (asks for your word)':
+        'dejar de comprobar (pide tu palabra)',
+    'check now':
+        'comprobar ahora',
+    '✓ Vulnerability checks off.':
+        '✓ Comprobación de vulnerabilidades apagada.',
+    '⚠ {why}':
+        '⚠ {why}',
+    '→ {f} (installable)':
+        '→ {f} (instalable)',
+    "\nWhat has a fix: your distribution's update (apt upgrade / dnf upgrade); Arx offers it as an action when it is exploited and exposed.":
+        '\nLo que tiene arreglo: la actualización de tu distribución (apt upgrade / dnf upgrade); Arx la ofrece como acción cuando está explotada y expuesta.',
+    ' · fixed in {f}, installable now':
+        ' · arreglada en {f}, instalable ya',
+    'the update could not run ({e})':
+        'la actualización no pudo ejecutarse ({e})',
+    'Downloading the public lists (OSV for your distribution, CISA KEV, EPSS); nothing about this server is sent…':
+        'Descargando las listas públicas (OSV de tu distribución, CISA KEV, EPSS); no se envía nada de este servidor…',
+    'No check yet. To check every day:  arx vulns on':
+        'Aún no hay comprobación. Para comprobar cada día:  arx vulns on',
+    'The first check has not finished yet; or run it now:  arx vulns update':
+        'La primera comprobación aún no terminó; o lánzala ya:  arx vulns update',
+    '→ {f} (not yet in your repositories)':
+        '→ {f} (aún no en tus repositorios)',
+    'no fix yet':
+        'sin arreglo aún',
+    ' · EPSS {p} %':
+        ' · EPSS {p} %',
+    ' · fixed in {f}, not yet in your repositories':
+        ' · arreglada en {f}, aún no está en tus repositorios',
+    ' · no fix published yet':
+        ' · sin arreglo publicado aún',
+    'a vulnerability that is being exploited, on something that listens on the network, is how servers get taken':
+        'una vulnerabilidad que se está explotando, en algo que escucha en la red, es como se toman los servidores',
+    'a likely-to-be-exploited vulnerability on something that listens on the network':
+        'una vulnerabilidad con probabilidad de explotarse en algo que escucha en la red',
+    ' · exposed: {svc}':
+        ' · expuesta: {svc}',
+    ' · exploited in the wild (CISA KEV)':
+        ' · explotada de verdad (CISA KEV)',
+    'log and alert (no installable fix yet)':
+        'registrar y avisar (aún sin arreglo instalable)',
+    'without a fix in your repositories, what helps is knowing it and limiting who reaches it':
+        'sin un arreglo en tus repositorios, lo que ayuda es saberlo y limitar quién llega a ello',
+    "update the package from your distribution's repository, check the service and go back if it fails":
+        'actualizar el paquete desde el repositorio de tu distribución, comprobar el servicio y volver atrás si falla',
+    'updating changes a system package: your word':
+        'actualizar cambia un paquete del sistema: tu palabra',
+    '→ {f} (only with Ubuntu Pro)':
+        '→ {f} (solo con Ubuntu Pro)',
+    "\n{n} security update(s) already waiting in your distribution's repository ({names}): apply them with your usual update (apt upgrade / dnf upgrade --security), or turn on automatic security updates (unattended-upgrades / dnf-automatic).":
+        '\n{n} actualización(es) de seguridad ya esperando en el repositorio de tu distribución ({names}): aplícalas con tu actualización de siempre (apt upgrade / dnf upgrade --security), o activa las actualizaciones automáticas de seguridad (unattended-upgrades / dnf-automatic).',
 }

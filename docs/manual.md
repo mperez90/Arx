@@ -1923,6 +1923,36 @@ stops the guard until systemd starts it again 10 seconds later. Honest limits: r
 another package called arx, or move the guard's processes to a cgroup of its own and kill that one; the last two are
 seen (Arx's integrity, the witness, the incident log), the first can't be stopped from user space.
 
+### 11.17 `arx vulns`: known vulnerabilities in what is installed
+
+```bash
+sudo arx vulns on       # check every day (downloads public lists; sends nothing about this server)
+sudo arx vulns          # the report: exploited, exposed, with a fix installable now
+sudo arx vulns update   # check now
+sudo arx vulns off      # stop checking (word)
+```
+
+Which installed package has a known vulnerability, which of those is being exploited for real, which one serves
+something listening on the network, and with what version it is fixed. Deterministic and local: the source of truth
+is what your distribution publishes, not a model, and nothing about this server leaves it (Arx downloads the lists;
+it never sends a package name or a version).
+
+- **Sources:** OSV.dev for your release (Debian, Ubuntu, Rocky Linux and AlmaLinux: the version that fixes each
+  advisory in YOUR branch, with its backports), CISA's list of vulnerabilities exploited in the wild (KEV; from its
+  official GitHub mirror when CISA refuses a datacenter address) and EPSS (the probability of exploitation in 30
+  days). The first time it reads the whole OSV file for your release into a local index; then only what changed.
+- **What does not count:** what your distribution itself rates as unimportant (Debian `unimportant`, Ubuntu
+  `negligible`).
+- **Fixed vs. installable:** OSV publishes the fix before it reaches your mirrors. `arx vulns` asks your package
+  manager and says "installable" only when the fixed version is in your repositories now.
+- **Alerts:** exploited and exposed is critical; exploited, or likely and exposed, is high. When the fix is
+  installable, the alert offers **Update** (your word): Arx updates that package from your distribution's repository,
+  checks that what it served still answers and goes back to the previous version if not. Never the kernel, never a
+  reboot on its own.
+
+It runs once a day in its own process, in Arx's maintenance slice (measured: Debian 13 in 10 s and 57 MB, Ubuntu 24.04
+in 23 s the first time, then about a second). Other distributions: it says OSV does not cover them yet.
+
 ## 12. The improvement program
 
 Arx can send an anonymous usage report every few days, **only if you say yes**. Nothing is sent by
@@ -2142,6 +2172,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
 | `arx witness` | `add <URL> --pin <sha256> --code <code>`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
+| `arx vulns` | `list`, `on`, `off`, `update` | known vulnerabilities: exploited, exposed, installable (section 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | self-protection: nobody stops Arx without the word (section 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
 | `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |

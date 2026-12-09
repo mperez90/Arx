@@ -934,6 +934,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
+    out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
     return out
 
 
@@ -1050,6 +1051,33 @@ _protect_cfg: list = [None]   # la configuración con la que arrancó el guardi�
 def _selfprotect_keep() -> list[dict]:
     from arx.modules import selfprotect
     return selfprotect.keep_dropin(_protect_cfg[0]) if _protect_cfg[0] is not None else []
+
+
+_vulns_running = threading.Event()
+
+
+def _vulns_tick() -> list[dict]:
+    """C1: una vez al día, `arx vulns update` en su propio proceso, en el slice de mantenimiento (su memoria y su CPU
+    no son las del guardián); los avisos salen del informe cuando cambia."""
+    from arx.modules import maintenance, vulns
+    cfg = config.load_config()
+    if vulns.settings(cfg)["enabled"] and vulns.due() and not _vulns_running.is_set() and sensors._is_root():
+        exe = shutil.which("arx")
+        if exe:
+            _vulns_running.set()
+
+            def go():
+                try:
+                    argv = [exe, "vulns", "update"]
+                    launch, _scope = maintenance._scope_launch(argv, "/", None) if maintenance._in_arx_service() \
+                        else (argv, None)
+                    subprocess.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
+                except Exception:  # noqa: BLE001 - mañana otra vez
+                    pass
+                finally:
+                    _vulns_running.clear()
+            threading.Thread(target=go, name="arx-vulns", daemon=True).start()
+    return vulns.findings()
 
 
 _recovery_found: list[dict] = []

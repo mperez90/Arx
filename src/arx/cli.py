@@ -505,6 +505,11 @@ def cmd_witness(args: argparse.Namespace) -> int:
     return witness_cli.run(args)
 
 
+def cmd_vulns(args: argparse.Namespace) -> int:
+    from arx.modules import vulns
+    return vulns.run_cli(args)
+
+
 def cmd_protect(args: argparse.Namespace) -> int:
     from arx.modules import selfprotect
     return selfprotect.run(args)
@@ -733,6 +738,8 @@ def build_parser() -> argparse.ArgumentParser:
     gate_cli.register(sub)
     from arx.modules import selfprotect  # 0.1.0 (B4): autoprotección
     selfprotect.register(sub)
+    from arx.modules import vulns  # 0.1.0 (C1): vulnerabilidades conocidas
+    vulns.register(sub)
     from arx.export import cli as export_cli  # 0.1.0 (fase 5): SIEM, chats, correo y métricas
     export_cli.register(sub)
     from arx.modules import intel_cli  # 0.1.0 (fase 5): reputación de IP (AbuseIPDB)
@@ -873,7 +880,7 @@ def main(argv: list[str] | None = None) -> int:
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
-                "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
+                "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
