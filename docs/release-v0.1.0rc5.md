@@ -26,7 +26,7 @@ account.
   signal plus another class; at most 3 containments an hour. `"autonomy": {"mode": "assisted"}` makes everything wait
   for you again; without `--enforce` Arx only says what it would have done.
 - **Measured:** `lab/intrusion-lab.sh` replays the decoy's intrusion against a server with Arx in `--enforce` and
-  nobody answering, from a second server: contained on its own in 12 to 13 seconds (account locked, its 8 processes ended including the `curl … | bash` cron had just started, the bot's program kept and moved to quarantine, the crontab quarantined, the source IP blocked). Two intruder tools from another normal account: a renamed tunnel with chisel's arguments and linpeas, contained in 3 to 7 seconds; a quieter bot with only a hidden program and an `@reboot` line, 4 seconds; 16 of 16 checks.
+  nobody answering, from a second server: contained on its own in 11 to 13 seconds (account locked, its 8 processes ended including the `curl … | bash` cron had just started, the bot's program kept and moved to quarantine, the crontab quarantined, the source IP blocked). Two intruder tools from another normal account: a renamed tunnel with chisel's arguments and linpeas, contained in 2 to 7 seconds; a quieter bot with only a hidden program and an `@reboot` line, 4 to 7 seconds; 16 of 16 checks.
 
 ## Intruder tools
 
@@ -47,6 +47,20 @@ another signal. Mapped to ATT&CK by category.
 - An account outside sudoers trying `sudo` counts as privilege escalation.
 - A held process that someone resumes with `kill -CONT` is suspended again; a held one that no longer exists closes
   its block. The alert no longer promises an automatic `SIGCONT` for a program it is going to hold.
+
+## From a 24-hour soak of rc4 on Hetzner servers
+
+- **A critical false positive is gone:** an automatic upgrade of `libc6` on Debian 13 raised "SUID set on ? by
+  /usr/bin/dpkg". dpkg sets the bit with `fchmod` on its `.dpkg-new` file, which auditd reports without a path. The
+  package manager itself, as root, inside an open transaction, is no longer reported for a pathless change; the final
+  file is still judged by the SUID scan. Any other program, or outside a transaction, is still critical.
+- **CPU at rest, measured on 2 vCPU cloud servers (cx23), 30 minutes:** Ubuntu 24.04 0.32 %, Rocky Linux 9 0.43 %,
+  Debian 13 0.51 % of one core (rc4 on the same kind of server: 0.71 % on Rocky). What changed: exfiltration counters
+  are read over netlink instead of running `nft` every minute; Arx's audit rules are checked every 5 minutes, and at
+  once when auditd logs one of them being removed; a trust verdict already decided is not recomputed on every sweep
+  after a library update; programs only Arx runs are found with one walk of `/proc` per sweep.
+- The maintenance helpers no longer flood the journal with "Got notification message … reception only permitted for
+  main PID" during package upgrades.
 
 ## Upgrading
 
