@@ -168,6 +168,7 @@ def apply(pid: str) -> str:
 
 def _remove(path: str) -> None:
     from arx.modules import integrity
+    integrity.retire_own(path)   # antes de borrar: su desaparición no es un aviso
     try:
         os.unlink(path)
     except OSError:
@@ -176,7 +177,6 @@ def _remove(path: str) -> None:
         os.rmdir(os.path.dirname(path))  # solo si quedó vacío
     except OSError:
         pass
-    integrity.forget_own(path)
     _systemctl("daemon-reload")
 
 

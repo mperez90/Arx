@@ -194,11 +194,11 @@ def _hup_sshd() -> bool:
 def _write_dropin(lines: list[str]) -> None:
     from arx.modules import integrity
     if not lines:
+        integrity.retire_own(SSHD_DROPIN)   # antes de borrar: su desaparición no es un aviso
         try:
             os.unlink(SSHD_DROPIN)
         except OSError:
             pass
-        integrity.forget_own(SSHD_DROPIN)
         return
     text = "# Arx: proposal approved by the operator. Undo it with: arx proposals revert <id>\n" + "\n".join(lines) + "\n"
     fd = os.open(SSHD_DROPIN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)

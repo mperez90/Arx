@@ -553,6 +553,18 @@ def forget_own(path: str) -> None:
         config.write_json(_own_path(), data)
 
 
+def retire_own(path: str) -> None:
+    """Arx va a quitar una pieza suya: fuera de la base y de las propias ANTES de borrarla. Si no, cuando el barrido
+    ya la había adoptado, su desaparición se avisa (lab C2: deshacer el endurecimiento de nginx daba «systemd unit
+    removed»); y si siguiera entre las propias, sería «an Arx file was altered or removed» (crítico)."""
+    from arx.modules import baseline
+    try:
+        baseline.adopt_integrity_files({}, drop=(path,))
+    except Exception:  # noqa: BLE001 - sin base sellada no hay nada que quitar
+        pass
+    forget_own(path)
+
+
 # ── comparación ──────────────────────────────────────────────────────────────
 def _parsed(s: dict | None) -> cfgsem.Parsed | None:
     if s is None:

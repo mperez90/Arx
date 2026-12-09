@@ -1299,7 +1299,7 @@ def _pin(path: str, s: dict) -> bool:
 
 def _unpin(unit: str) -> None:
     from arx.modules import integrity
-    integrity.forget_own(os.path.join(SYSTEMD_DIR, f"{unit}.d", DROPIN))
+    integrity.retire_own(os.path.join(SYSTEMD_DIR, f"{unit}.d", DROPIN))   # antes de borrar: no es un aviso
     for p in (os.path.join(SYSTEMD_DIR, f"{unit}.d", DROPIN), str(_files_dir() / f"{unit}.nft")):
         try:
             os.unlink(p)

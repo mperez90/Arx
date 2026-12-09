@@ -491,11 +491,11 @@ def _auto_updates_on() -> tuple[bool, str, dict]:
 def _auto_updates_off(info: dict) -> str:
     if info.get("apt"):
         from arx.modules import integrity
+        integrity.retire_own(info["apt"])
         try:
             os.unlink(info["apt"])
         except OSError:
             pass
-        integrity.forget_own(info["apt"])
         return tr("automatic security updates off again (Arx's setting removed)")
     if info.get("timer"):
         _run(["systemctl", "disable", "--now", info["timer"]])
@@ -517,7 +517,7 @@ def _harden_unit(unit: str, wait_s: float = 20.0) -> tuple[bool, str]:
     # lab C2: sin esto, el guardián avisaba en alto de su propio drop-in («new systemd unit or drop-in»)
     integrity.register_own(path, text)
     if safepath.replace_file(path, text.encode(), 0o644) != "ok":
-        integrity.forget_own(path)
+        integrity.retire_own(path)
         return False, tr("could not write {p}", p=path)
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "restart", unit], timeout=120)
@@ -539,6 +539,7 @@ def _harden_unit(unit: str, wait_s: float = 20.0) -> tuple[bool, str]:
 def _unharden_unit(unit: str) -> str:
     from arx.modules import integrity
     path = UNIT_DROPIN.format(unit=unit)
+    integrity.retire_own(path)
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -547,7 +548,6 @@ def _unharden_unit(unit: str) -> str:
         os.rmdir(os.path.dirname(path))   # solo si quedó vacío
     except OSError:
         pass
-    integrity.forget_own(path)
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "restart", unit], timeout=120)
     return tr("{unit}: hardening removed and restarted", unit=unit)

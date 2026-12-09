@@ -354,11 +354,11 @@ def _save_dropin(applied: dict) -> None:
             raise OSError("could not write " + SYSCTL_DROPIN)
         integrity.register_own(SYSCTL_DROPIN, text)
     else:
+        integrity.retire_own(SYSCTL_DROPIN)   # antes de borrar: su desaparición no es un aviso
         try:
             os.unlink(SYSCTL_DROPIN)
         except FileNotFoundError:
             pass
-        integrity.forget_own(SYSCTL_DROPIN)
 
 
 def apply_sysctl(pid: str) -> str:

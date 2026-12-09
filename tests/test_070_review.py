@@ -296,6 +296,27 @@ class UnitHarden(Tmp):
         self.assertEqual(self.calls, [])
 
 
+class RetireOwn(Tmp):
+    def test_removing_an_adopted_piece_is_not_an_alert(self):
+        """Lab C2: deshacer el endurecimiento de nginx, ya adoptado por el barrido, daba «systemd unit removed»."""
+        from arx.modules import baseline, integrity
+        path = os.path.join(self.d, "nginx.service.d", "60-arx-review.conf")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("[Service]\nProtectClock=yes\n")
+        st = {"g": "systemd", "sha": "x", "mode": 0o644, "uid": 0, "gid": 0, "size": 1}
+        b = {"integrity_files": {path: st}, "meta": {}}
+        self.patch(baseline, "load", lambda: b)
+        self.patch(baseline, "save", lambda new: b.update(new))
+        integrity.register_own(path, "[Service]\nProtectClock=yes\n")
+        integrity.retire_own(path)
+        os.unlink(path)
+        self.assertNotIn(path, b["integrity_files"])
+        self.assertNotIn(path, integrity.own_artifacts())
+        found, _ = integrity.drift(b["integrity_files"], {}, integrity.own_artifacts())
+        self.assertEqual(found, [])
+
+
 class FakeEngine:
     def __init__(self, answer, providers=("kimi",)):
         self.answer, self.providers, self.sent, self.last = answer, list(providers), [], {}

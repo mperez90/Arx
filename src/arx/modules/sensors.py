@@ -337,13 +337,13 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
 
 
 def remove_audit_rules_file() -> None:
-    try:
-        os.unlink(ARX_AUDIT_RULES)
+    from arx.modules import integrity
+    try:   # antes de borrar: su desaparición no es un aviso
+        integrity.retire_own(ARX_AUDIT_RULES)
     except OSError:
         pass
-    from arx.modules import integrity
     try:
-        integrity.forget_own(ARX_AUDIT_RULES)
+        os.unlink(ARX_AUDIT_RULES)
     except OSError:
         pass
 
