@@ -924,6 +924,10 @@ resumen:
 | «Arx está perdiendo eventos» (alto) | Nombró a quién inundaba el servidor; con `--enforce`, frenó ese origen al 20 % de un núcleo durante 30 minutos | Una inundación puede esconder un programa: mira qué estaba haciendo ese origen |
 | «Servidor saturado» (medio) | Nombró a quién usa la CPU, el disco o la memoria | Suele ser un trabajo pesado; comprueba que es esperado |
 | Se repusieron las reglas de auditoría de Arx (medio o alto) | Las repuso | Un reinicio de auditd las borra (medio); que alguien las vacíe es alto |
+| «Se apagó la auditoría del núcleo (auditctl -e 0)» (alto) | La volvió a encender | Si no fuiste tú, alguien con root intenta dejar ciego al servidor |
+| «La cadena del cortafuegos … se vació / pasó de política drop a accept / reglas de drop quitadas» (alto o medio), con el programa que lo hizo | Avisó: volver a poner las reglas lo decides tú | Si no fuiste tú: repón tus reglas (`iptables-restore`, `nft -f`, `ufw enable`, `firewall-cmd --reload`) y busca qué abrió el intruso |
+| «`kernel.randomize_va_space` (u otra protección del núcleo) cambió a …» (alto; crítico si `core_pattern` o `modprobe` ejecutan ahora un programa de ningún paquete) | Avisó, con el `sysctl -w` que lo deja como estaba. Una protección que se endurece después del aprendizaje pasa a ser lo normal | Déjalo como estaba con esa orden; si fuiste tú, `sudo arx accept <id>` |
+| «/var/log/… se borró / se vació (sin rotación)» (alto) | Avisó | Alguien está borrando huellas: guarda la evidencia (`arx forensics`) antes que nada |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
 
 ---

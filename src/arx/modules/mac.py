@@ -168,6 +168,31 @@ def detect(known, now: list[str] | None = None) -> list[dict]:
     return out
 
 
+def strengthened(known, now: list[str]) -> tuple[list[str], list[str]]:
+    """A4 (campo, Rocky 9): sellado con SELinux en permissive y puesto después en enforcing, `setenforce 0` no avisaba:
+    la base seguía diciendo permissive. Lo que defiende más que lo aprendido se adopta, y lo más débil que sustituye
+    sale de la base. (ítems que añadir, ítems que retirar)"""
+    known, now_set = set(known or ()), set(now or ())
+    add, retire = [], []
+
+    def swap(strong: str, weak: list[str]) -> None:
+        if strong in now_set and strong not in known:
+            add.append(strong)
+            retire.extend(w for w in weak if w in known)
+    swap("selinux:enforcing", ["selinux:permissive", "selinux:disabled"])
+    swap("selinux-config:enforcing", ["selinux-config:permissive", "selinux-config:disabled"])
+    swap("apparmor-present", ["apparmor-off", "apparmor-teardown"])
+    for item in sorted(now_set - known):
+        if item.startswith("apparmor:") and item.split(":", 2)[1] in _STRONG:
+            name = item.split(":", 2)[2]
+            add.append(item)
+            retire.extend(k for k in known if k == f"apparmor-unloaded:{name}" or (
+                k.startswith("apparmor:") and k.split(":", 2)[2] == name and k.split(":", 2)[1] in _WEAK))
+    if "selinux:enforcing" in now_set:   # un dominio que dejó de ser permissive: si vuelve a serlo, avisa
+        retire.extend(k for k in known if k.startswith("selinux-permissive:") and k not in now_set)
+    return add, sorted(set(retire))
+
+
 def _finding(sev: str, item: str, detail: str, why: str) -> dict:
     return {"sev": sev, "kind": "mac_weakened", "detail": detail, "why": why,
             "target": {"item": item}, "set": "mac", "item": item, "fp_key": f"mac_weakened|{item}"}

@@ -220,9 +220,19 @@ def snapshot() -> dict:
             "fileless": _fileless(),
             "kernel_modules": _kernel_modules(),
             "mac": _mac_state(),
+            "sysctl": _sysctl_state(),
         },
         "gauges": _gauges(),
     }
+
+
+def _sysctl_state() -> list[str]:
+    """A4: los sysctl que protegen el núcleo («clave=valor»); lo juzga guard (más débil avisa, más fuerte se adopta)."""
+    try:
+        from arx.modules import tamper
+        return tamper.sysctl_items()
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _mac_state() -> list[str]:
@@ -510,7 +520,8 @@ def compare(baseline: dict, snap: dict) -> list[dict]:
     anomalies: list[dict] = []
     sets = baseline.get("sets", {})
     for key, observed in snap["sets"].items():
-        if key not in sets or key in ("container_exec", "container_drift", "fileless", "kernel_modules", "mac"):
+        if key not in sets or key in ("container_exec", "container_drift", "fileless", "kernel_modules", "mac",
+                                      "sysctl"):
             continue  # base antigua sin ese conjunto: no inundar de "nuevos". Los contenedores los juzga guard (W2)
         known = set(sets[key])
         if key == "services":
@@ -665,6 +676,25 @@ def adopt_items(key: str, items) -> None:
         save(b)
 
 
+def update_items(key: str, add=(), remove=()) -> None:
+    """A4: lo que se endureció después del sellado pasa a ser la base (y lo más débil que sustituye sale de ella): si
+    vuelve a debilitarse, avisa. Solo sobre un conjunto que ya existe."""
+    add, remove = [str(i) for i in add], {str(i) for i in remove}
+    if not add and not remove:
+        return
+    with config.locked("baseline"):
+        b = load()
+        if not b or key not in b.get("sets", {}):
+            return
+        items = b["sets"][key]
+        for i in remove:
+            items.pop(i, None)
+        for i in add:
+            items[i] = items.get(i, 0) + 1
+        b["meta"]["updated"] = _now()
+        save(b)
+
+
 IMAGE_GRACE_S = 15 * 60   # lo que una imagen nueva ejecuta en sus primeros minutos se aprende (arranque, cron)
 IMAGES_MAX = 500
 
@@ -716,7 +746,7 @@ def accept(key: str, item: str) -> bool:
             response.backup_critical({item: integrity_paths().get(item, [])})
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
-                   "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "bulk_writers",
+                   "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
                    "service_logins") and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):

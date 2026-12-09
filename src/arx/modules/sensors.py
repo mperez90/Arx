@@ -419,6 +419,25 @@ def auditd_space_findings(statvfs=os.statvfs) -> list[dict]:
     return out
 
 
+def audit_enabled_findings(run=None) -> list[dict]:
+    """A4: la auditoría del núcleo apagada con auditd en marcha (`auditctl -e 0`): se vuelve a encender y se dice. Con
+    `-e 2` (inmutable) no se puede apagar; si se apagó y no se puede encender, también se dice."""
+    run = run or recon._run
+    out = run(["auditctl", "-s"]) or ""
+    m = re.search(r"^enabled (\d)", out, re.M)
+    if not m or m.group(1) != "0":
+        return []
+    back = run(["auditctl", "-e", "1"]) is not None and \
+        bool(re.search(r"^enabled [12]\b", run(["auditctl", "-s"]) or "", re.M))
+    return [{"sev": "high", "kind": "audit_blind",
+             "fp_key": f"audit_blind|disabled|{time.strftime('%Y-%m-%dT%H:%M', time.gmtime())}",
+             "detail": tr("auditing was switched off in the kernel (auditctl -e 0) with auditd running: switched "
+                          "back on") if back else
+             tr("auditing was switched off in the kernel (auditctl -e 0) and could not be switched back on"),
+             "why": tr("with auditing off, nothing reaches auditd: authorship, canaries, SUID bits and denied reads "
+                       "go blind while everything looks normal")}]
+
+
 def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]:
     """Repone las reglas de Arx si auditd las perdió, y lo avisa. `canary_paths` se pide solo si hace falta."""
     w, mono = _audit_watch, time.monotonic() if now is None else now
@@ -454,21 +473,24 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
     w.update(ident=ident, down_n=0, down_since=None, seen=True)
     from arx.modules import auditwake
     removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx: se comprueba ya, no al sondeo
-    if not (first or restarted or was_down or removed or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
+    off = auditwake.take_audit_off()           # o apagó la auditoría del núcleo (auditctl -e 0)
+    if not (first or restarted or was_down or removed or off or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
         return []
     w["checked"] = mono
+    switched = [] if first else audit_enabled_findings()
     if restarted or was_down:   # otro auditd: lo que no cargaba puede cargar ahora
         w.pop("unloadable", None)
     added = _install_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
     if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
-        return []
+        return switched
     if restarted or was_down:
-        return [{"sev": "med", "kind": "audit_blind", "fp_key": f"audit_blind|restored|{ident[0]}:{ident[1]}",
+        return switched + [{"sev": "med", "kind": "audit_blind",
+                            "fp_key": f"audit_blind|restored|{ident[0]}:{ident[1]}",
                  "detail": tr("auditd restarted and dropped Arx's audit rules: {n} put back", n=added),
                  "why": tr("restarting auditd reloads its own rules and drops Arx's: a package upgrade does it, "
                            "and so does someone trying to blind Arx")}]
-    return [{"sev": "high", "kind": "audit_blind",
-             "fp_key": f"audit_blind|removed|{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+    return switched + [{"sev": "high", "kind": "audit_blind",
+                        "fp_key": f"audit_blind|removed|{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
              "detail": tr("Arx's audit rules were removed while auditd kept running: {n} put back", n=added),
              "why": tr("someone flushed the audit rules (auditctl -D?): an attempt to blind Arx")}]
 

@@ -926,6 +926,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
+    out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
@@ -942,7 +943,28 @@ def _mac(sets: dict, snap: dict) -> list[dict]:
     if known is None:
         baseline.adopt_items("mac", now)
         return []
-    return mac.detect(known, now)
+    found = mac.detect(known, now)
+    add, retire = mac.strengthened(known, now)
+    if add or retire:   # A4: endurecido después del sellado: eso es la base ahora
+        baseline.update_items("mac", add, retire)
+    return found
+
+
+def _tamper(sets: dict, snap: dict) -> list[dict]:
+    """A4: el cortafuegos del host, los sysctl que protegen el núcleo y los registros clave."""
+    from arx.modules import tamper
+    out = _quietly(tamper.firewall, []) + _quietly(tamper.logs, [])
+    now = (snap.get("sets") or {}).get("sysctl")
+    if now is None:
+        now = tamper.sysctl_items()
+    known = sets.get("sysctl")
+    if known is None:   # una base anterior: lo de ahora, una vez, sin aviso
+        baseline.adopt_items("sysctl", now)
+        return out
+    found, adopt, retire = tamper.sysctl_check(known, now)
+    if adopt or retire:
+        baseline.update_items("sysctl", adopt, retire)
+    return out + found
 
 
 def _gate_findings() -> list[dict]:

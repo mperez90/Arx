@@ -48,7 +48,7 @@ _PERSIST_GROUPS = {"cron", "cron_spool", "at_jobs", "anacron", "systemd", "syste
                    "rc_local_rhel", "motd", "udev", "kmod_conf", "ld_preload", "pam", "pam_modules"}
 _PRIVESC_GROUPS = {"sudoers", "sudoers_d", "passwd"}
 _EVASION_KINDS = {"log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "self_tamper", "self_stopped",
-                  "log_injection"}
+                  "log_injection", "firewall_weakened", "sysctl_weakened"}
 _SEV = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
 _lock = threading.Lock()                 # el barrido y el vigía de exec escriben el mismo estado
 _priv_cache: dict[str, tuple[float, str]] = {}

@@ -922,6 +922,10 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "Arx is losing events" (high) | Named who was flooding the server; with `--enforce`, slowed that source down to 20 % of a core for 30 minutes | A flood can hide a program: look at what that source was doing |
 | "Host saturated" (medium) | Named who is using the CPU, disk or memory | Usually a heavy job; check that it is expected |
 | Arx's audit rules were put back (medium or high) | Put them back | A restart of auditd drops them (medium); someone flushing them is high |
+| "Auditing was switched off in the kernel (auditctl -e 0)" (high) | Switched it back on | If it was not you, someone with root is trying to blind the server |
+| "Firewall chain … was emptied / went from policy drop to accept / drop rules removed" (high or medium), with the program that did it | Alerted: putting rules back is your call | Not yours: restore your rules (`iptables-restore`, `nft -f`, `ufw enable`, `firewall-cmd --reload`) and look for what the intruder opened |
+| "`kernel.randomize_va_space` (or another kernel protection) changed to …" (high; critical if `core_pattern` or `modprobe` now runs a program from no package) | Alerted, with the `sysctl -w` that puts it back. A protection made stronger after learning becomes the new normal | Put it back with that command; if it was you, `sudo arx accept <id>` |
+| "/var/log/… was deleted / emptied (no rotation)" (high) | Alerted | Someone is wiping traces: keep the evidence (`arx forensics`) before anything else |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it was not you, assume someone with root: work from another machine |
 
 ---

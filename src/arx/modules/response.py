@@ -148,6 +148,12 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                             "(auto-expires)"), True,
                       tr("both actions undo themselves on expiry: no evidence destroyed, no flow "
                          "lost")),
+    # A4: el cortafuegos del host y los sysctl del núcleo. Ponerlos como estaban lo decides tú (pudo ser quien depura)
+    "firewall_weakened": (0, tr("log and alert"), True,
+                          tr("put the rules back (iptables-restore / nft -f / ufw enable / firewall-cmd --reload); "
+                             "if it was you, it stays as a record")),
+    "sysctl_weakened": (0, tr("log and alert"), True,
+                        tr("put it back with the sysctl -w the alert shows; if it was you, accept it:  arx accept")),
     "log_tamper": (0, tr("log and alert: someone is wiping traces"), True,
                    tr("wiping logs is a sign of an intruder INSIDE: observe and escalate, do not "
                       "act blindly")),

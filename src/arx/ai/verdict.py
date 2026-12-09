@@ -38,6 +38,7 @@ KIND_ACTIONS: dict[str, tuple[str, ...]] = {
     # entero sería otra cosa
     "egress_profile": (), "dns_new": (), "sensitive_denied": (), "canary": (),
     "log_tamper": (), "self_tamper": (), "firewall_reset": (), "audit_blind": (), "sensor_loss": (),
+    "firewall_weakened": (), "sysctl_weakened": (),
     "falco": (), "auditd": (),
 }
 ALWAYS = ("none", "keep", "escalate", "release")
@@ -51,7 +52,7 @@ KIND_PRIOR = {
     "unexpected_exec": 70, "sensitive_read": 70, "untrusted_update": 65, "injected_library": 75,
     "local_auth_failure": 55, "container_exec": 30, "container_image": 15, "gauge": 15,
     "egress_profile": 70, "dns_new": 50, "sensitive_denied": 65, "canary": 90, "log_tamper": 80,
-    "self_tamper": 85, "firewall_reset": 60, "audit_blind": 60, "sensor_loss": 55, "falco": 65, "auditd": 55,
+    "self_tamper": 85, "firewall_reset": 60, "firewall_weakened": 60, "sysctl_weakened": 65, "audit_blind": 60, "sensor_loss": 55, "falco": 65, "auditd": 55,
     "suid_scope_added": 30, "posture": 20, "saturation": 25, "privileged_files": 10,
 }
 SEV_ADJ = {"crit": 10, "high": 0, "med": -10, "low": -20, "info": -35}

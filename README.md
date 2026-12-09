@@ -91,7 +91,10 @@ shown above. Both only need Docker.
 | A new, unsigned or hidden kernel module | Critical alert | VM |
 | Unknown or new-origin login, with or without a terminal | On your word, or the model's (see below): closes password and SSH-key access, its open sessions and whatever they started, and blocks its source IP. Only you lift it | Lab |
 | A second root account (uid 0) | Critical alert; on your word, locks it without touching root | Lab |
-| SELinux switched to permissive, a permissive domain, an AppArmor profile put in complain or unloaded | Critical or high alert naming it; putting it back is your call | VM |
+| SELinux switched to permissive, a permissive domain, an AppArmor profile put in complain or unloaded (also when it was made stricter after learning) | Critical or high alert naming it; putting it back is your call | VM |
+| The host firewall emptied, a chain switched from drop to accept, or a drop rule removed (`iptables -F`, `nft flush ruleset`) | High or medium alert naming the program that did it, from the kernel's own record | VM |
+| Kernel protections weakened: ASLR off, `ptrace` opened, protected links off, `core_pattern` or `modprobe` pointing at a planted program | High alert with the command that puts it back; critical for a planted program | VM |
+| Auditing switched off in the kernel (`auditctl -e 0`) or its rules flushed; system logs deleted or emptied without rotation | Switches auditing back on, puts its rules back and alerts; alert for the logs | VM |
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
 | Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
 | Decoy (canary) file read | High-severity alert | Lab |

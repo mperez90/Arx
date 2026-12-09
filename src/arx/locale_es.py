@@ -4723,4 +4723,62 @@ ES = {
         'un servicio ejecutó un script que acababa de escribir o de bajar, de ningún paquete',
     '{unit} ran {script} with {exe}: written {s} s before and installed by no package (downloaded and run?)':
         '{unit} ejecutó {script} con {exe}: escrito {s} s antes y sin paquete que lo instalara (¿bajado y ejecutado?)',
+    '{key} changed to {cur} (it was {was}): {what}':
+        '{key} cambió a {cur} (era {was}): {what}',
+    "weakening the kernel's own protections prepares an exploit or a root backdoor; to put it back:  sysctl -w {key}={was}":
+        'debilitar las protecciones del propio núcleo prepara un exploit o una puerta trasera de root; para dejarlo como estaba:  sysctl -w {key}={was}',
+    "deleting or emptying the system's logs is anti-forensic: someone is wiping traces":
+        'borrar o vaciar los registros del sistema es antiforense: alguien está borrando huellas',
+    ' — by {names} (pid {pids})':
+        ' — lo hizo {names} (pid {pids})',
+    'taking down the host firewall is how an intruder opens a way in or out; an administrator does it too, rarely without saying so':
+        'tumbar el cortafuegos del host es como un intruso se abre camino de entrada o de salida; un administrador también lo hace, rara vez sin decirlo',
+    'firewall chain {chain} is gone (it had {n} drop rule(s), policy {p})':
+        'la cadena del cortafuegos {chain} ya no está (tenía {n} regla(s) de drop, política {p})',
+    'firewall chain {chain} went from policy drop to {p}':
+        'la cadena del cortafuegos {chain} pasó de política drop a {p}',
+    'firewall chain {chain} was emptied ({n} rule(s) before, {d} of them drop)':
+        'la cadena del cortafuegos {chain} se vació ({n} regla(s) antes, {d} de drop)',
+    '{path} was deleted (no rotation left a copy)':
+        '{path} se borró (ninguna rotación dejó copia)',
+    '{n} drop/reject rule(s) removed from firewall chain {chain}':
+        '{n} regla(s) de drop/reject quitadas de la cadena del cortafuegos {chain}',
+    '{path} was emptied ({a} → {b} bytes, no rotation)':
+        '{path} se vació ({a} → {b} bytes, sin rotación)',
+    'with auditing off, nothing reaches auditd: authorship, canaries, SUID bits and denied reads go blind while everything looks normal':
+        'con la auditoría apagada no llega nada a auditd: autoría, canarios, bits SUID y lecturas negadas quedan a ciegas mientras todo parece normal',
+    'auditing was switched off in the kernel (auditctl -e 0) with auditd running: switched back on':
+        'se apagó la auditoría del núcleo (auditctl -e 0) con auditd en marcha: vuelta a encender',
+    'auditing was switched off in the kernel (auditctl -e 0) and could not be switched back on':
+        'se apagó la auditoría del núcleo (auditctl -e 0) y no se pudo volver a encender',
+    'put the rules back (iptables-restore / nft -f / ufw enable / firewall-cmd --reload); if it was you, it stays as a record':
+        'vuelve a poner las reglas (iptables-restore / nft -f / ufw enable / firewall-cmd --reload); si fuiste tú, queda como registro',
+    'put it back with the sysctl -w the alert shows; if it was you, accept it:  arx accept':
+        'déjalo como estaba con el sysctl -w que muestra el aviso; si fuiste tú, acéptalo:  arx accept',
+    'address space randomization (ASLR)':
+        'la aleatorización del espacio de direcciones (ASLR)',
+    'who can trace (read the memory of) other processes':
+        'quién puede trazar (leer la memoria de) otros procesos',
+    "following other users' links in shared directories":
+        'seguir enlaces de otros usuarios en directorios compartidos',
+    'hard links to files you do not own':
+        'enlaces duros a ficheros que no son tuyos',
+    'eBPF for unprivileged users':
+        'eBPF para usuarios sin privilegios',
+    'kernel addresses hidden from users':
+        'direcciones del núcleo ocultas a los usuarios',
+    'files in shared directories':
+        'ficheros en directorios compartidos',
+    'core dumps of setuid programs':
+        'volcados de memoria de programas setuid',
+    'the kernel log, only for root':
+        'el registro del núcleo, solo para root',
+    'performance counters for users':
+        'contadores de rendimiento para usuarios',
+    'FIFOs in shared directories':
+        'FIFOs en directorios compartidos',
+    'the program the kernel runs, as root, on every crash':
+        'el programa que el núcleo ejecuta, como root, en cada fallo',
+    'the program the kernel runs, as root, to load a module':
+        'el programa que el núcleo ejecuta, como root, para cargar un módulo',
 }

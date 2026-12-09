@@ -1,0 +1,249 @@
+"""A4 (ATT&CK en Hetzner): lo que un intruso apaga para que no le estorbe ni le vean. El cortafuegos del host vaciado
+(`iptables -F`), los sysctl del núcleo debilitados (`sysctl -w kernel.randomize_va_space=0`), los registros clave
+borrados (`rm -rf /var/log/messages`), la auditoría del núcleo apagada (`auditctl -e 0`) y SELinux endurecido después
+del sellado (que entonces no avisaba de `setenforce 0`)."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import auditwake, mac, sensors, tamper  # noqa: E402
+
+
+def chain(table, name, policy="accept", family="ip", hook="input"):
+    return {"chain": {"family": family, "table": table, "name": name, "hook": hook, "policy": policy, "type": "filter"}}
+
+
+def rule(table, name, verdict, family="ip"):
+    expr = [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 21}},
+            {"counter": {"packets": 0, "bytes": 0}}, verdict]
+    return {"rule": {"family": family, "table": table, "chain": name, "expr": expr}}
+
+
+def ruleset(*objs):
+    return {"nftables": [{"metainfo": {"version": "1.1"}}, *objs]}
+
+
+FULL = ruleset(chain("filter", "INPUT", "drop"), rule("filter", "INPUT", {"accept": None}),
+               rule("filter", "INPUT", {"drop": None}), chain("filter", "OUTPUT"),
+               rule("filter", "OUTPUT", {"reject": {"type": "tcp reset"}}),
+               chain("arx", "input", "accept", family="inet"), rule("arx", "input", {"drop": None}, family="inet"),
+               chain("filter", "DOCKER", hook=None))   # sin hook: no es una cadena base
+
+
+def newgen(gen, pid, name):
+    def attr(kind, body):
+        ln = 4 + len(body)
+        return struct.pack("=HH", ln, kind) + body + b"\0" * ((4 - ln % 4) % 4)
+    payload = struct.pack("=BBH", 0, 0, 0) + attr(1, struct.pack("!I", gen)) + attr(2, struct.pack("!I", pid)) + \
+        attr(3, name.encode() + b"\0")
+    return struct.pack("=IHHII", 16 + len(payload), (10 << 8) | 15, 0, 0, 0) + payload
+
+
+class Firewall(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(tamper._fw.update, dict(tamper._fw))
+        tamper._fw.update(gen=None, snap=None, listed_at=-1e9, cost=0.0, sock=None, sock_err="test", committers=[])
+
+    def test_summary_is_base_chains_without_arx(self):
+        s = tamper.summarize(FULL)
+        self.assertEqual(set(s), {"ip filter INPUT", "ip filter OUTPUT"})
+        self.assertEqual((s["ip filter INPUT"]["rules"], s["ip filter INPUT"]["drops"]), (2, 1))
+        self.assertEqual(s["ip filter OUTPUT"]["drops"], 1)   # reject también defiende
+
+    def test_flush_policy_and_removed_drops(self):
+        before = tamper.summarize(FULL)
+        flushed = ruleset(chain("filter", "INPUT", "accept"), chain("filter", "OUTPUT"))
+        what = {(w["chain"], w["what"], w["sev"]) for w in tamper.weakenings(before, tamper.summarize(flushed))}
+        self.assertEqual(what, {("ip filter INPUT", "policy", "high"), ("ip filter INPUT", "flushed", "high"),
+                                ("ip filter OUTPUT", "drops", "med")})   # su única regla: quitar una no es vaciar
+        one = ruleset(chain("filter", "INPUT", "drop"), rule("filter", "INPUT", {"accept": None}),
+                      chain("filter", "OUTPUT"), rule("filter", "OUTPUT", {"reject": None}))
+        w = tamper.weakenings(before, tamper.summarize(one))
+        self.assertEqual([(x["what"], x["sev"]) for x in w], [("drops", "med")])
+        gone = tamper.weakenings(before, tamper.summarize(ruleset()))
+        self.assertEqual({x["what"] for x in gone}, {"gone"})
+
+    def test_an_accept_only_chain_losing_rules_is_not_a_weakening(self):
+        a = ruleset(chain("filter", "FORWARD", hook="forward"), rule("filter", "FORWARD", {"accept": None}))
+        self.assertEqual(tamper.weakenings(tamper.summarize(a), tamper.summarize(ruleset())), [])
+
+    def test_the_newgen_notice_says_who(self):
+        data = newgen(41, 1234, "iptables") + newgen(42, 77, "dockerd")
+        self.assertEqual(tamper.parse_newgen(data), [(41, 1234, "iptables"), (42, 77, "dockerd")])
+        self.assertEqual(tamper.parse_newgen(b"\x00" * 10), [])
+
+    def run_fw(self, listing, gen, committers=()):
+        tamper._fw["committers"] = list(committers)
+        return tamper.firewall(now=time.monotonic() + 1000 * gen, generation=lambda: gen, lister=lambda: listing)
+
+    def test_only_on_a_new_generation_and_with_who(self):
+        self.assertEqual(self.run_fw(FULL, 1), [])                      # la primera vez solo mira
+        with mock.patch.object(tamper, "_list_ruleset", side_effect=AssertionError("no debe listar")):
+            self.assertEqual(tamper.firewall(now=time.monotonic() + 5000, generation=lambda: 1), [])
+        flushed = ruleset(chain("filter", "INPUT", "drop"), chain("filter", "OUTPUT"))
+        out = self.run_fw(flushed, 2, [(2, 4321, "iptables")])
+        self.assertTrue(out)
+        self.assertEqual(sorted((f["target"]["chain"], f["sev"]) for f in out),
+                         [("ip filter INPUT", "high"), ("ip filter OUTPUT", "med")])
+        self.assertTrue(all(f["kind"] == "firewall_weakened" for f in out))
+        self.assertIn("lo hizo iptables (pid 4321)", out[0]["detail"])
+
+    def test_managers_do_not_count_and_the_system_tool_is_medium(self):
+        self.run_fw(FULL, 1)
+        self.assertEqual(self.run_fw(ruleset(chain("filter", "INPUT"), chain("filter", "OUTPUT")), 2,
+                                     [(2, 9, "dockerd")]), [])
+        tamper._fw.update(snap=tamper.summarize(FULL), gen=2)
+        out = self.run_fw(ruleset(chain("filter", "INPUT"), chain("filter", "OUTPUT")), 3, [(3, 9, "firewalld")])
+        self.assertTrue(out and all(f["sev"] == "med" for f in out))
+
+    def test_listing_is_throttled_by_its_own_cost(self):
+        tamper._fw.update(listed_at=100.0, cost=5.0, snap={}, gen=1)
+        with mock.patch.object(tamper, "_list_ruleset", side_effect=AssertionError("demasiado pronto")):
+            self.assertEqual(tamper.firewall(now=150.0, generation=lambda: 2), [])   # 20 × 5 s = 100 s
+
+
+class Sysctls(unittest.TestCase):
+    KNOWN = ["kernel.randomize_va_space=2", "kernel.yama.ptrace_scope=1", "fs.suid_dumpable=0",
+             "kernel.core_pattern=|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h",
+             "kernel.modprobe=/sbin/modprobe", "kernel.dmesg_restrict=0"]
+
+    def test_aslr_off_is_high_with_how_to_put_it_back(self):
+        found, adopt, _ = tamper.sysctl_check(self.KNOWN, ["kernel.randomize_va_space=0"])
+        self.assertEqual([(f["kind"], f["sev"]) for f in found], [("sysctl_weakened", "high")])
+        self.assertIn("sysctl -w kernel.randomize_va_space=2", found[0]["why"])
+        self.assertEqual((found[0]["set"], found[0]["item"]), ("sysctl", "kernel.randomize_va_space=0"))
+        self.assertEqual(adopt, [])
+
+    def test_le_keys_and_unchanged_values(self):
+        found, _, _ = tamper.sysctl_check(self.KNOWN, ["fs.suid_dumpable=2", "kernel.yama.ptrace_scope=1"])
+        self.assertEqual([f["target"]["key"] for f in found], ["fs.suid_dumpable"])
+
+    def test_hardening_after_the_seal_is_adopted(self):
+        found, adopt, retire = tamper.sysctl_check(self.KNOWN, ["kernel.dmesg_restrict=1"])
+        self.assertEqual((found, adopt, retire), ([], ["kernel.dmesg_restrict=1"], ["kernel.dmesg_restrict=0"]))
+
+    def test_core_pattern_and_modprobe_by_who_runs(self):
+        from arx.modules import pkgdb
+        with mock.patch.object(pkgdb, "owner", lambda p: "apport" if p.startswith("/usr/") else None):
+            sev = lambda v: tamper.sysctl_check(self.KNOWN, [v])[0][0]["sev"]   # noqa: E731
+            self.assertEqual(sev("kernel.core_pattern=|/tmp/.x %p"), "crit")
+            self.assertEqual(sev("kernel.core_pattern=|/opt/evil/h %p"), "crit")   # de ningún paquete
+            self.assertEqual(sev("kernel.core_pattern=|/usr/share/apport/apport -p%p"), "med")
+            self.assertEqual(sev("kernel.core_pattern=core.%p"), "low")
+            self.assertEqual(sev("kernel.modprobe=/dev/shm/m"), "crit")
+
+    def test_items_read_from_proc_sys(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "kernel"))
+        with open(os.path.join(d, "kernel", "randomize_va_space"), "w") as f:
+            f.write("2\n")
+        self.assertEqual(tamper.sysctl_items(d), ["kernel.randomize_va_space=2"])
+
+
+class Logs(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(tamper._logs.clear)
+        tamper._logs.clear()
+        self.p = os.path.join(self.d, "messages")
+        with open(self.p, "w") as f:
+            f.write("x" * 1000)
+
+    def test_deleted_without_rotation(self):
+        self.assertEqual(tamper.logs([self.p]), [])
+        os.unlink(self.p)
+        out = tamper.logs([self.p], now=time.time() + 3600)
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["what"]) for f in out], [("log_tamper", "high", "gone")])
+        self.assertEqual(tamper.logs([self.p]), [])                     # una vez
+
+    def test_rotation_is_not_deletion(self):
+        tamper.logs([self.p])
+        os.rename(self.p, self.p + ".1")                                # logrotate: el mismo inodo, al lado
+        self.assertEqual(tamper.logs([self.p], now=time.time() + 3600), [])
+
+    def test_emptied_and_copytruncate(self):
+        tamper.logs([self.p])
+        open(self.p, "w").close()
+        out = tamper.logs([self.p], now=time.time() + 3600)
+        self.assertEqual([f["target"]["what"] for f in out], ["emptied"])
+        with open(self.p, "w") as f:
+            f.write("y" * 500)
+        tamper.logs([self.p])
+        shutil.copy(self.p, self.p + "-20261209")                       # copytruncate: la copia, recién hecha
+        open(self.p, "w").close()
+        self.assertEqual(tamper.logs([self.p]), [])
+
+
+class AuditOff(unittest.TestCase):
+    def test_the_kernel_record_wakes_the_check(self):
+        rec = (b'type=CONFIG_CHANGE msg=audit(1765280000.123:456): op=set audit_enabled=0 old=1 auid=0 ses=3 '
+               b'subj=unconfined res=1\n')
+        self.assertTrue(auditwake._AUDIT_OFF.search(rec))
+        self.assertFalse(auditwake._AUDIT_OFF.search(rec.replace(b"enabled=0", b"enabled=1")))
+
+    def test_switched_off_is_switched_back_on_and_said(self):
+        state = {"e": "0"}
+        calls = []
+
+        def run(args):
+            calls.append(args)
+            if args == ["auditctl", "-e", "1"]:
+                state["e"] = "1"
+                return "enabled 1"
+            return f"enabled {state['e']}\nfailure 1\npid 812"
+        out = sensors.audit_enabled_findings(run)
+        self.assertEqual([(f["kind"], f["sev"]) for f in out], [("audit_blind", "high")])
+        self.assertIn("vuelta a encender", out[0]["detail"])
+        self.assertIn(["auditctl", "-e", "1"], calls)
+        self.assertEqual(sensors.audit_enabled_findings(run), [])        # encendida: nada
+
+    def test_it_says_so_when_it_cannot(self):
+        out = sensors.audit_enabled_findings(lambda a: None if a[1] == "-e" else "enabled 0")
+        self.assertIn("no se pudo volver a encender", out[0]["detail"])
+
+
+class MacHardenedAfterTheSeal(unittest.TestCase):
+    def test_enforcing_after_a_permissive_seal_is_adopted_and_then_defended(self):
+        known = ["selinux:permissive", "selinux-config:permissive", "selinux-permissive:httpd_t"]
+        now = ["selinux:enforcing", "selinux-config:enforcing"]
+        add, retire = mac.strengthened(known, now)
+        self.assertEqual(sorted(add), ["selinux-config:enforcing", "selinux:enforcing"])
+        self.assertEqual(retire, ["selinux-config:permissive", "selinux-permissive:httpd_t", "selinux:permissive"])
+        after = sorted(set(known) - set(retire) | set(add))
+        found = mac.detect(after, ["selinux:permissive", "selinux-config:enforcing"])   # setenforce 0
+        self.assertEqual([(f["sev"], f["item"]) for f in found], [("crit", "selinux:permissive")])
+
+    def test_an_apparmor_profile_back_in_enforce(self):
+        add, retire = mac.strengthened(["apparmor-present", "apparmor:complain:/usr/sbin/nginx"],
+                                       ["apparmor-present", "apparmor:enforce:/usr/sbin/nginx"])
+        self.assertEqual((add, retire), (["apparmor:enforce:/usr/sbin/nginx"], ["apparmor:complain:/usr/sbin/nginx"]))
+        self.assertEqual(mac.strengthened(["selinux:enforcing"], ["selinux:enforcing"]), ([], []))
+
+
+class GuardWiring(unittest.TestCase):
+    def test_an_old_baseline_adopts_and_a_new_one_judges(self):
+        from arx.modules import baseline, guard
+        with mock.patch.object(tamper, "firewall", lambda: []), mock.patch.object(tamper, "logs", lambda: []), \
+                mock.patch.object(baseline, "adopt_items") as adopt, mock.patch.object(baseline, "update_items") as up:
+            snap = {"sets": {"sysctl": ["kernel.randomize_va_space=0", "kernel.dmesg_restrict=1"]}}
+            self.assertEqual(guard._tamper({}, snap), [])
+            adopt.assert_called_once()
+            out = guard._tamper({"sysctl": {"kernel.randomize_va_space=2": 1, "kernel.dmesg_restrict=0": 1}}, snap)
+            self.assertEqual([f["kind"] for f in out], ["sysctl_weakened"])
+            up.assert_called_once_with("sysctl", ["kernel.dmesg_restrict=1"], ["kernel.dmesg_restrict=0"])
+
+
+if __name__ == "__main__":
+    unittest.main()

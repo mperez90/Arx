@@ -109,6 +109,8 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "uid0_account": ("T1136.001",),
     "mac_weakened": ("T1685",),
     "firewall_reset": ("T1686",),
+    "firewall_weakened": ("T1686",),
+    "sysctl_weakened": ("T1685",),
     "audit_blind": ("T1685.004",),
     "self_tamper": ("T1685",),
     "self_stopped": ("T1685",),
