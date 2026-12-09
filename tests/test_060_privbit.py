@@ -60,6 +60,22 @@ class PrivBit(unittest.TestCase):
         with mock.patch.object(pkgtx, "judge", lambda e, checker=None: ("explained", {"package": "sudo"})):
             self.assertEqual(self.read([ev]), [])
 
+    def test_dpkg_setting_the_bit_on_its_dpkg_new_without_a_path(self):
+        """Soak de 0.1.0rc4 en Debian 13 (libc6 por unattended-upgrades): dpkg pone el SUID con fchmod sobre el
+        descriptor de su .dpkg-new; auditd no trae ruta y salía «SUID set on ? by /usr/bin/dpkg», crítico."""
+        ev = [line for line in event(91, "9ed", "0", "", exe="/usr/bin/dpkg") if not line.startswith("type=PATH")]
+        ev = [line.replace('comm="chmod"', 'comm="dpkg"').replace("auid=1000", "auid=4294967295") for line in ev]
+        with mock.patch.object(pkgtx.pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(pkgtx, "_any_window", lambda at: True):
+            self.assertEqual(self.read([ev]), [])
+        with mock.patch.object(pkgtx.pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(pkgtx, "_any_window", lambda at: False):       # sin transacción: sí avisa
+            self.assertEqual([f["detail"].split(" ")[3] for f in self.read([ev])], ["?"])
+        other = [line.replace('exe="/usr/bin/dpkg"', 'exe="/tmp/x"') for line in ev]
+        with mock.patch.object(pkgtx.pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(pkgtx, "_any_window", lambda at: True):       # otro programa, aunque haya una
+            self.assertEqual(len(self.read([other])), 1)
+
     def test_planted_again_is_new_again(self):
         """Medido con Atomic Red Team: «Set a SetUID flag on file» y su variante replantan el mismo /tmp/evilBinary
         (borrado entre medias); el segundo no avisaba porque el recorrido de cada hora no había visto que se fue. Cada

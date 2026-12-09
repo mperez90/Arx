@@ -686,6 +686,24 @@ def _judge(records: list[str], checker: Checker) -> tuple[str, dict | None]:
 TMPFILES = "/usr/bin/systemd-tmpfiles"
 
 
+def manager_in_transaction(records: list[str], checker: Checker | None = None) -> bool:
+    """¿Lo hizo el propio gestor de paquetes (dpkg; en rpm, rpm o dnf de verdad) dentro de una transacción abierta?
+    Para lo que no trae ruta: dpkg pone el SUID con fchmod sobre el descriptor de su `.dpkg-new` (soak de 0.1.0rc4 en
+    Debian 13, libc6 por unattended-upgrades: «SUID set on ? by /usr/bin/dpkg»). El fichero final lo juzga después el
+    recorrido de SUID contra la base y los paquetes."""
+    f = facts(records)
+    if not f or f["sc"].get("success") != "yes":
+        return False
+    sc, checker = f["sc"], checker or Checker()
+    exe = sc.get("exe", "")
+    if pkgdb.backend() == "rpm":
+        manager = exe == RPM or (sc.get("comm") in MANAGER_COMMS and sc.get("uid") == "0" and checker.tool(exe)
+                                 and not _impostor(sc))
+    else:
+        manager = exe == integrity.DPKG
+    return manager and sc.get("uid") == "0" and _any_window(f["at"])
+
+
 def _any_window(at: float) -> bool:
     """¿Hay una transacción de paquetes que cubra ese instante (de cualquier paquete)?"""
     for ws in windows().values():

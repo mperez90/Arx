@@ -1034,7 +1034,10 @@ def read_privbit_events(events: list[list[str]] | None = None, known: dict | Non
         state, _verdict = pkgtx.judge(ev, checker)
         if state in ("explained", "pending"):
             continue          # el gestor de paquetes, en su transacción
-        names = [p for p in pkgtx.file_names(ev) if isinstance(p, str)] or ["?"]
+        names = [p for p in pkgtx.file_names(ev) if isinstance(p, str)]
+        if not names and pkgtx.manager_in_transaction(ev, checker):
+            continue          # dpkg con fchmod sobre su .dpkg-new: sin ruta, pero es el gestor dentro de su transacción
+        names = names or ["?"]
         exe, who = sc.get("exe", "?"), f"pid {sc.get('pid', '?')}, uid {sc.get('uid', '?')}"
         # el acto (su número de evento de auditd): otro chmod sobre la misma ruta es OTRA vez, aunque la huella sea la
         # misma (medido con Atomic Red Team: el mismo /tmp/evilBinary replantado dentro de la hora no avisaba)

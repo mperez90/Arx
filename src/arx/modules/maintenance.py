@@ -249,6 +249,16 @@ class MaintenanceProcess:
             self._release()
 
 
+_NOTIFY_KEYS = ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")
+
+
+def _launcher_env() -> dict:
+    """El entorno de systemd-run: el de Arx sin el socket de notificación del servicio. Con él, cada systemd-run --scope
+    le hablaba a systemd en nombre de arx.service y el diario se llenaba de «Got notification message from PID …, but
+    reception only permitted for main PID» (soak de 0.1.0rc4 en Ubuntu: 197 en una hora de actualizaciones)."""
+    return {k: v for k, v in os.environ.items() if k not in _NOTIFY_KEYS}
+
+
 def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
           **kwargs) -> MaintenanceProcess:
     """Popen sin shell; en el daemon, el argv pesado va detrás de systemd-run."""
@@ -262,7 +272,7 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
             raise SlotBusy("another APT/dpkg helper still owns the maintenance slot")
     try:
         raw = subprocess.Popen(launch, cwd=None if isolated else cwd,
-                               env=None if isolated else env, **kwargs)
+                               env=_launcher_env() if isolated else env, **kwargs)
     except BaseException as exc:
         if isolated:
             lock.release()
