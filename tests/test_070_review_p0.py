@@ -40,8 +40,10 @@ class ShadowExitCountsCases(_State):
         for i in range(5):
             corpus.record({"id": f"t{i}", "bfp": f"t{i}", "verdict": "threat", "decided": "contain"},
                           now=NOW - timedelta(days=2))
-        corpus.record({"id": "b", "bfp": "b", "verdict": "benign", "decided": "none"}, now=NOW - timedelta(days=2))
-        corpus.label("b", "fp", by="user")             # tú también lo das por falso positivo: de acuerdo
+        for i in range(10):
+            corpus.record({"id": f"b{i}", "bfp": f"b{i}", "verdict": "benign", "decided": "none"},
+                          now=NOW - timedelta(days=2))
+            corpus.label(f"b{i}", "fp", by="user")     # tú también lo das por falso positivo: de acuerdo
         self.assertIsNotNone(autonomy.shadow_exit_due(NOW, {}))
 
 

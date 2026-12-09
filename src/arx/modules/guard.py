@@ -783,6 +783,15 @@ def _ai_shadow_check(cfg: dict, now_mono: float | None = None) -> str | None:
     _shadow_checked[0] = now_mono
     if not engine.Engine(cfg).providers_in_order():
         return None
+    back = autonomy.shadow_return_due()
+    if back:   # la precisión cayó fuera de la sombra: vuelve sola, y se dice
+        autonomy.return_to_shadow(back)
+        text = tr("The AI operator goes back to the shadow on its own: {why}. It acts again on what is ambiguous only "
+                  "when its precision earns it again.", why=back)
+        response.record({"kind": "ai_shadow_returned", "sev": "med", "detail": text})
+        if notify.channels(cfg):
+            notify.send(text, cfg)
+        return text
     why = autonomy.shadow_exit_due(cfg=cfg)
     if not why:
         return None

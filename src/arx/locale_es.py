@@ -4699,8 +4699,12 @@ ES = {
         'El operador IA sale de la sombra: {why}. Desde ahora actúa dentro de sus niveles también sobre lo ambiguo (lo que es claramente un ataque ya lo contenía). Para devolverlo:  arx ai shadow on',
     '{p} % right in {n} cases you labeled':
         '{p} % de aciertos en {n} casos que etiquetaste',
-    '{d} days without a single disagreement ({n} decisions)':
-        '{d} días sin un solo desacuerdo ({n} decisiones)',
+    '{d} days without a single disagreement ({n} decisions, {a} you confirmed)':
+        '{d} días sin un solo desacuerdo ({n} decisiones, {a} que confirmaste)',
+    '{r} disagreements in {n} cases labeled since it left the shadow':
+        '{r} desacuerdos en {n} casos etiquetados desde que salió de la sombra',
+    'The AI operator goes back to the shadow on its own: {why}. It acts again on what is ambiguous only when its precision earns it again.':
+        'El operador IA vuelve solo a la sombra: {why}. Volverá a actuar sobre lo ambiguo solo cuando su precisión lo gane otra vez.',
     '   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured precision earns acting (what is plainly harm it decides from the start) (y/n)':
         '   Modo sombra para lo ambiguo: el operador IA anota lo que haría hasta que su precisión medida le permita actuar (lo que es claramente daño lo decide desde el principio) (s/n)',
     '{path} passes through a link that is not trusted, or is gone: not touched':
@@ -4715,4 +4719,8 @@ ES = {
         'solo quedan {mb} MB para el registro de auditoría ({path}): auditd está a punto de dejar de escribir',
     'auditd suspends logging when its disk fills up: free space, or move its log':
         'auditd suspende el registro cuando su disco se llena: libera espacio o lleva su registro a otra parte',
+    'a service ran a script it had just written or downloaded, from no package':
+        'un servicio ejecutó un script que acababa de escribir o de bajar, de ningún paquete',
+    '{unit} ran {script} with {exe}: written {s} s before and installed by no package (downloaded and run?)':
+        '{unit} ejecutó {script} con {exe}: escrito {s} s antes y sin paquete que lo instalara (¿bajado y ejecutado?)',
 }

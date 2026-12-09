@@ -856,8 +856,10 @@ de cuenta que pasó su umbral, sección 10.1) el operador lo decide desde el pri
 ambiguo y propio de tu servidor lo decide en modo sombra: anota lo que habría hecho mientras Arx actúa como siempre,
 y `arx ai` enseña su historial y su precisión. La sombra se levanta sola cuando la precisión que mides al etiquetar
 lo justifica: 95 % o más en al menos 30 casos etiquetados (`arx ai label`; los botones Deshacer, Es normal y Bien
-hecho también etiquetan), o 14 días sin un solo desacuerdo y al menos 5 decisiones. Arx te avisa, con un botón
-**Volver a la sombra**. Si lo devuelves (el botón o `arx ai shadow on`), ya no sale solo; `"ai": {"shadow_auto":
+hecho también etiquetan), o 14 días sin un solo desacuerdo, al menos 5 decisiones y al menos 10 casos que
+confirmaste (el silencio no prueba nada). Arx te avisa, con un botón **Volver a la sombra**. Fuera de la sombra se
+sigue midiendo: dos desacuerdos, o menos del 90 % con al menos 5 casos etiquetados, y vuelve sola, te avisa y empieza
+a medir de cero. Si lo devuelves (el botón o `arx ai shadow on`), ya no sale solo; `"ai": {"shadow_auto":
 false}` en `/etc/arx/config.json` lo deja ahí desde el principio. Si deshaces algo, Arx recuerda ese comportamiento
 y no vuelve a actuar sobre él por su cuenta.
 

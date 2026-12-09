@@ -1715,6 +1715,12 @@ def _exec_finding(ev: dict, why: str) -> dict:
                     cmd=str(ev.get("script"))[2:])
         if ev.get("script_alert_only"):
             sev, harm = "med", []
+    elif why == "tmp_script" and ev.get("script_fresh") is not None:
+        sev, harm = "high", [tr("a service ran a script it had just written or downloaded, from no package")]
+        detail = tr("{unit} ran {script} with {exe}: written {s} s before and installed by no package (downloaded "
+                    "and run?)", unit=unit, script=ev.get("script") or "?", exe=exe, s=ev["script_fresh"])
+        if ev.get("script_alert_only"):
+            sev, harm = "med", []
     elif why == "tmp_script":
         sev, harm = "high", [tr("a service ran a script from a place anyone can write")]
         detail = tr("{unit} ran {script} with {exe}, from a place anyone can write", unit=unit,

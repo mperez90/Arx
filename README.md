@@ -192,7 +192,8 @@ to classify what is minor, the most capable one, reasoning more, for high and cr
 signs that hold a process, or an account story past its threshold) it decides on its own from the first minute. What
 is ambiguous and particular to your server it decides in **shadow mode**: it records what it would have done, and
 `arx ai` shows its record. The shadow lifts by itself when its measured precision earns it (95 % or more in at least
-30 cases you labeled, or 14 days without a single disagreement), and Arx tells you, with a button to send it back.
+30 cases you labeled, or 14 days without a single disagreement and at least 10 you confirmed), and Arx tells you,
+with a button to send it back. If its precision then drops, it goes back to the shadow on its own and tells you.
 What it may do on its own, per severity:
 
 | Level | What the operator may do on its own |

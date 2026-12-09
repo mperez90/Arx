@@ -440,7 +440,7 @@ def identity_story(ip):
 def identity_llm(ip):
     """Veredicto del modelo de punta a punta. El modelo se sustituye por su respuesta: lo que se
     prueba es qué hace Arx con ella. El acceso (sin terminal) y la línea falsa son reales."""
-    from arx.modules import baseline, guard, response
+    from arx.modules import baseline, guard
     _slate()
     base = baseline.load()
     cfg = {"lab": True}
@@ -477,7 +477,7 @@ def operator(ip, expected):
 
 def identity_forged():
     """Un usuario sin privilegios escribe en auth.log: el veredicto no debe tocar a la víctima."""
-    from arx.modules import baseline, guard, response
+    from arx.modules import baseline, guard
     _slate()
     base = baseline.load()
     sh("id dana >/dev/null 2>&1 || useradd -m dana; echo dana:x | chpasswd")

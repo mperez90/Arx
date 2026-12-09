@@ -56,11 +56,68 @@ class Autonomy(unittest.TestCase):
         self.label_cases(28, 3)
         self.assertIsNone(autonomy.shadow_exit_due(NOW, {}))
 
-    def test_14_days_without_disagreement_and_enough_decisions(self):
+    def test_14_days_without_disagreement_needs_labeled_agreement(self):
         autonomy.shadow_exit_due(NOW - timedelta(days=15), {})     # empieza a contar
         for i in range(5):
             corpus.record({"id": f"d{i}", "verdict": "threat", "decided": "contain"}, now=NOW - timedelta(days=2))
+        self.assertIsNone(autonomy.shadow_exit_due(NOW, {}))       # 14 días en silencio no prueban nada
+        self.label_cases(9, 0, days_ago=2)
+        self.assertIsNone(autonomy.shadow_exit_due(NOW, {}))       # 9 acuerdos: aún no
+        self.label_cases(1, 0, prefix="j", days_ago=2)
         self.assertIn("14 días", autonomy.shadow_exit_due(NOW, {}))
+
+    def test_it_goes_back_on_its_own_after_two_disagreements(self):
+        autonomy.leave_shadow("prueba", now=NOW - timedelta(days=3))
+        self.label_cases(0, 3, prefix="old", days_ago=5)          # lo de antes de salir no cuenta
+        self.assertIsNone(autonomy.shadow_return_due(NOW))
+        self.label_cases(1, 1, prefix="a", days_ago=1)
+        self.assertIsNone(autonomy.shadow_return_due(NOW))         # un desacuerdo en 2: aún no
+        self.label_cases(0, 1, prefix="b", days_ago=1)
+        why = autonomy.shadow_return_due(NOW)
+        self.assertIn("2 desacuerdos", why)
+        autonomy.return_to_shadow(why, now=NOW)
+        self.assertTrue(autonomy.settings({})["shadow"])
+        self.assertIsNone(autonomy.shadow_return_due(NOW))
+        st = autonomy.shadow_state()
+        self.assertEqual((st["auto_returns"], st.get("returned_at")), (1, None))
+        self.label_cases(40, 0, prefix="c", days_ago=1)            # lo de antes de la vuelta no cuenta
+        self.assertIsNone(autonomy.shadow_exit_due(NOW, {}))
+        self.label_cases(30, 0, prefix="n", days_ago=-1)           # lo de después, sí: puede salir otra vez
+        self.assertIsNotNone(autonomy.shadow_exit_due(NOW + timedelta(days=2), {}))
+
+    def test_a_low_precision_out_of_the_shadow_also_brings_it_back(self):
+        autonomy.leave_shadow("prueba", now=NOW - timedelta(days=3))
+        self.label_cases(4, 1, days_ago=1)
+        self.assertIn("1 desacuerdos en 5", autonomy.shadow_return_due(NOW))   # 80 % con 5 casos: vuelve
+
+    def test_ninety_percent_out_of_the_shadow_stays_out(self):
+        autonomy.leave_shadow("prueba", now=NOW - timedelta(days=3))
+        self.label_cases(9, 1, days_ago=1)
+        self.assertIsNone(autonomy.shadow_return_due(NOW))
+
+    def test_the_guard_brings_it_back_and_says_so(self):
+        from arx.modules import guard
+        autonomy.leave_shadow("prueba", now=datetime.now(timezone.utc) - timedelta(days=3))
+        self.label_cases(0, 2, days_ago=0)
+        for i in range(2):
+            corpus.record({"id": f"x{i}", "verdict": "threat", "decided": "contain"})
+            corpus.label(f"x{i}", "fp", by="user")
+        sent = []
+        with mock.patch.object(guard.engine.Engine, "providers_in_order", return_value=["kimi"]), \
+                mock.patch.object(guard.notify, "channels", return_value=["telegram"]), \
+                mock.patch.object(guard.notify, "send", side_effect=lambda t, c, **k: sent.append(t)), \
+                mock.patch.object(guard.response, "record") as rec:
+            text = guard._ai_shadow_check({}, now_mono=guard._shadow_checked[0] + guard.SHADOW_CHECK_EVERY_S + 1)
+        self.assertIn("vuelve solo a la sombra", text)
+        self.assertEqual(sent, [text])
+        self.assertEqual(rec.call_args[0][0]["kind"], "ai_shadow_returned")
+        self.assertTrue(autonomy.settings({})["shadow"])
+
+    def test_a_shadow_you_came_back_to_never_auto_returns(self):
+        autonomy.leave_shadow("prueba", now=NOW - timedelta(days=3))
+        autonomy.back_to_shadow("cli", now=NOW - timedelta(days=2))
+        self.label_cases(0, 5, days_ago=1)
+        self.assertIsNone(autonomy.shadow_return_due(NOW))         # ya estás en ella: nada que devolver
 
     def test_leaving_and_coming_back(self):
         self.assertTrue(autonomy.settings({})["shadow"])

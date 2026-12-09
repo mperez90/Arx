@@ -848,10 +848,43 @@ def writable_script(ev: dict) -> str | None:
         except (OSError, KeyError, TypeError):
             return None
         if not _in_writable_zone(real):
-            return None
+            if ppid and procring.package_manager(ppid):
+                return None
+            age = fresh_unowned_script(path, f"/proc/{ev.get('pid')}/root")
+            if age is None:
+                return None
+            ev["script_fresh"] = age   # B101: bajado y ejecutado, aunque no sea en /tmp
+            return path
     if ppid and procring.package_manager(ppid):
         return None
     return path
+
+
+# B101 (ATT&CK en Hetzner, «Linux Download File and Run»): `curl -sO …/atomic.sh; bash atomic.sh` desde un servicio, en
+# su directorio de trabajo (no en /tmp), no se veía. Un script que ningún paquete instaló y que se escribió hace unos
+# minutos es lo que deja quien baja y ejecuta. Lo que un servicio hace así a diario (un agente de configuración) lo
+# aprende su perfil como los scripts de /tmp.
+FRESH_SCRIPT_S = 900
+
+
+def fresh_unowned_script(path: str, root: str = "") -> int | None:
+    """Segundos desde que se escribió el script si es reciente (FRESH_SCRIPT_S) y ningún paquete lo instaló; None si
+    no, o si no se puede saber (dpkg/rpm ocupado: no se acusa a ciegas)."""
+    import time as _time
+    try:
+        st = os.stat(f"{root}{path}")
+    except OSError:
+        return None
+    age = _time.time() - max(st.st_mtime, st.st_ctime)
+    if age < 0 or age > FRESH_SCRIPT_S:
+        return None
+    from arx.modules import pkgdb
+    try:
+        if pkgdb.owner(path):
+            return None
+    except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, no se acusa
+        return None
+    return int(age)
 
 
 # ── el hilo y la cola ────────────────────────────────────────────────────────

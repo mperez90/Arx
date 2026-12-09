@@ -855,9 +855,11 @@ story past its threshold, section 10.1) the operator decides from the first minu
 ambiguous and particular to your server it decides in shadow mode: it records what it would have done while Arx acts
 as always, and `arx ai` shows its record and precision. The shadow lifts by itself when the precision you measure by
 labeling earns it: 95 % or more in at least 30 labeled cases (`arx ai label`, and the Undo, It is normal and Well
-done buttons label too), or 14 days without a single disagreement and at least 5 decisions. Arx tells you, with a
-**Back to the shadow** button. If you send it back (the button or `arx ai shadow on`), it does not leave on its own
-again; `"ai": {"shadow_auto": false}` in `/etc/arx/config.json` keeps it there from the start. If you undo
+done buttons label too), or 14 days without a single disagreement, at least 5 decisions and at least 10 cases you
+confirmed (silence proves nothing). Arx tells you, with a **Back to the shadow** button. Out of the shadow it keeps
+being measured: two disagreements, or under 90 % with at least 5 labeled cases, and it goes back on its own, tells
+you, and starts measuring again from zero. If you send it back (the button or `arx ai shadow on`), it does not leave
+on its own again; `"ai": {"shadow_auto": false}` in `/etc/arx/config.json` keeps it there from the start. If you undo
 something, Arx remembers that behavior and does not act on it again on its own.
 
 **The right model for each decision.** Classifying what is minor uses a fast, cheap model; high incidents use the

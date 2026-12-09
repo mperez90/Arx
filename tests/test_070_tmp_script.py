@@ -82,6 +82,59 @@ class WritableScript(unittest.TestCase):
                                                           ppid=7)), "/var/tmp/rpm-tmp.Ab12")
 
 
+class FreshScript(unittest.TestCase):
+    """B101 (ATT&CK en Hetzner, «Linux Download File and Run»): `curl -sO …/atomic.sh; bash atomic.sh` desde un
+    servicio, fuera de /tmp, no se veía. Un script recién escrito que ningún paquete instaló se juzga igual."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        for target, name, value in ((procring, "package_manager", lambda pid: False),
+                                    (execwatch.os.path, "realpath", lambda p: p)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def script(self, age=10):
+        path = os.path.join(self.d, "atomic.sh")
+        with open(path, "w") as f:
+            f.write("echo hi\n")
+        t = __import__("time").time() - age
+        os.utime(path, (t, t))
+        return path
+
+    def test_a_fresh_script_from_no_package(self):
+        path = self.script()
+        from arx.modules import pkgdb
+        with mock.patch.object(pkgdb, "owner", lambda p: None):
+            self.assertIsNotNone(execwatch.fresh_unowned_script(path))
+            e = ev(["bash", path])
+            with mock.patch.object(execwatch, "fresh_unowned_script", lambda p, root="": 12):
+                self.assertEqual(execwatch.writable_script(e), path)
+            self.assertEqual(e["script_fresh"], 12)
+            e["script"] = path
+            f = profile._exec_finding(e, "tmp_script")
+            self.assertEqual(f["sev"], "high")
+            self.assertIn("sin paquete que lo instalara", f["detail"])
+
+    def test_old_or_packaged_scripts_are_not(self):
+        from arx.modules import pkgdb
+        old = self.script(age=3600)
+        # el ctime no se puede retrasar (por eso cuenta: un atacante sí puede retrasar el mtime); se simula uno antiguo
+        t = __import__("time").time() - 3600
+        with mock.patch.object(pkgdb, "owner", lambda p: None), \
+                mock.patch.object(execwatch.os, "stat", lambda p: mock.Mock(st_mtime=t, st_ctime=t)):
+            self.assertIsNone(execwatch.fresh_unowned_script(old))
+        new = self.script()
+        with mock.patch.object(pkgdb, "owner", lambda p: "puppet-agent"):
+            self.assertIsNone(execwatch.fresh_unowned_script(new))
+
+        def busy(p):
+            raise pkgdb.NoAnswer("dpkg ocupado")
+        with mock.patch.object(pkgdb, "owner", busy):
+            self.assertIsNone(execwatch.fresh_unowned_script(new))   # sin respuesta, no se acusa
+
+
 class Learned(unittest.TestCase):
     def subject(self, status="watching", until=NOW - timedelta(days=1), unit="chef-client.service"):
         return {"unit": unit, "status": status, "exec_until": until.isoformat(), "execs": []}

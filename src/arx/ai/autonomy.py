@@ -16,7 +16,10 @@ P0-3 (plan definitivo de 0.1.0): la sombra es solo para lo ambiguo.
     certezas de siempre.
   · La sombra se levanta sola cuando su precisión medida lo justifica (en el corpus, con lo que tú etiquetas al
     deshacer, aceptar o decir «hizo bien»): ≥ 95 % en ≥ 30 casos, o 14 días sin un solo desacuerdo con al menos 5
-    decisiones. Te avisa, con un botón para volver; si vuelves, ya no sale sola.
+    decisiones y 10 acuerdos etiquetados (sin etiquetas no hay prueba). Te avisa, con un botón para volver; si
+    vuelves, ya no sale sola.
+  · Y vuelve sola si, fuera de ella, su precisión cae (2 desacuerdos, o < 90 % con ≥ 5 casos etiquetados): avisa y
+    vuelve a medir desde cero.
 
 Límites de alcance (además de las salvaguardas de siempre de `response`):
   · nada de Tier 2 automático sobre un servicio que la base aprendió, sobre una cuenta con una sesión legítima
@@ -42,6 +45,10 @@ SHADOW_EXIT_PRECISION = 95
 SHADOW_EXIT_CASES = 30
 SHADOW_EXIT_DAYS = 14
 SHADOW_EXIT_MIN_DECISIONS = 5
+SHADOW_EXIT_MIN_AGREED = 10       # el camino de 14 días también pide acuerdos etiquetados: sin etiquetas no hay prueba
+SHADOW_RETURN_REFUTED = 2         # fuera de la sombra: dos desacuerdos…
+SHADOW_RETURN_PRECISION = 90      # …o menos del 90 % con al menos SHADOW_RETURN_MIN casos, y vuelve sola
+SHADOW_RETURN_MIN = 5
 
 
 def _shadow_path():
@@ -49,7 +56,8 @@ def _shadow_path():
 
 
 def shadow_state() -> dict:
-    """{since, left_at, why, returned_at}: cuándo empezó la sombra, si salió sola y si volviste tú."""
+    """{since, left_at, why, returned_at, measure_from, auto_returns}: cuándo empezó la sombra, si salió sola, si
+    volviste tú y, si volvió sola, desde cuándo se mide otra vez."""
     return config.read_json(_shadow_path(), {}) or {}
 
 
@@ -67,8 +75,7 @@ def settings(cfg: dict | None) -> dict:
 
 def shadow_exit_due(now: datetime | None = None, cfg: dict | None = None) -> str | None:
     """Por qué la sombra puede levantarse ya, o None. Nunca si la configuración la quiere fija (`ai.shadow_auto`
-    falso), si ya salió o si volviste tú a ella."""
-    from arx.ai import corpus
+    falso), si ya salió o si volviste tú a ella. Tras una vuelta automática mide desde la vuelta (`measure_from`)."""
     now = now or datetime.now(timezone.utc)
     ai = (cfg or {}).get("ai") or {}
     st = shadow_state()
@@ -77,11 +84,31 @@ def shadow_exit_due(now: datetime | None = None, cfg: dict | None = None) -> str
     if not st.get("since"):
         st["since"] = now.isoformat(timespec="seconds")
         config.write_json(_shadow_path(), st)
+    confirmed, refuted, decisions_n = _cases(now, since=st.get("measure_from"))
+    labeled = confirmed + refuted
+    if labeled >= SHADOW_EXIT_CASES and 100 * confirmed >= SHADOW_EXIT_PRECISION * labeled:
+        return tr("{p} % right in {n} cases you labeled", p=round(100 * confirmed / labeled), n=labeled)
+    try:
+        since = datetime.fromisoformat(st["since"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if now - since >= timedelta(days=SHADOW_EXIT_DAYS) and refuted == 0 and decisions_n >= SHADOW_EXIT_MIN_DECISIONS \
+            and confirmed >= SHADOW_EXIT_MIN_AGREED:
+        return tr("{d} days without a single disagreement ({n} decisions, {a} you confirmed)", d=SHADOW_EXIT_DAYS,
+                  n=decisions_n, a=confirmed)
+    return None
+
+
+def _cases(now: datetime, since: str | None = None) -> tuple[int, int, int]:
+    """(acuerdos, desacuerdos, decisiones) por CASO desde `since` (o los últimos SHADOW_EXIT_DAYS × 4 días)."""
+    from arx.ai import corpus
     labels = corpus.labels()
     # un CASO es un comportamiento (bfp) o un incidente, una vez: un hallazgo que se repite (y sus veredictos
     # reutilizados) no cuenta treinta veces, ni un «hizo bien», que etiqueta todas sus entradas, vale por treinta
     cases: dict[str, dict] = {}
     for e in corpus.entries(SHADOW_EXIT_DAYS * 4, now):
+        if since and str(e.get("at", "")) < since:
+            continue
         if e.get("reused"):
             continue
         key = str(e.get("bfp") or e.get("id") or "")
@@ -101,16 +128,33 @@ def shadow_exit_due(now: datetime | None = None, cfg: dict | None = None) -> str
     confirmed = sum(1 for c in cases.values() if c["agree"] is True)
     refuted = sum(1 for c in cases.values() if c["agree"] is False)
     decisions_n = sum(1 for c in cases.values() if c["decided"])
-    labeled = confirmed + refuted
-    if labeled >= SHADOW_EXIT_CASES and 100 * confirmed >= SHADOW_EXIT_PRECISION * labeled:
-        return tr("{p} % right in {n} cases you labeled", p=round(100 * confirmed / labeled), n=labeled)
-    try:
-        since = datetime.fromisoformat(st["since"])
-    except (KeyError, TypeError, ValueError):
+    return confirmed, refuted, decisions_n
+
+
+def shadow_return_due(now: datetime | None = None) -> str | None:
+    """Fuera de la sombra (porque salió sola): ¿la precisión cayó? Desde que salió: dos desacuerdos, o menos del 90 % con
+    al menos SHADOW_RETURN_MIN casos etiquetados. Entonces vuelve sola (y vuelve a medir desde cero)."""
+    now = now or datetime.now(timezone.utc)
+    st = shadow_state()
+    if not st.get("left_at") or st.get("returned_at"):
         return None
-    if now - since >= timedelta(days=SHADOW_EXIT_DAYS) and refuted == 0 and decisions_n >= SHADOW_EXIT_MIN_DECISIONS:
-        return tr("{d} days without a single disagreement ({n} decisions)", d=SHADOW_EXIT_DAYS, n=decisions_n)
+    confirmed, refuted, _n = _cases(now, since=st["left_at"])
+    labeled = confirmed + refuted
+    if refuted >= SHADOW_RETURN_REFUTED or (labeled >= SHADOW_RETURN_MIN
+                                            and 100 * confirmed < SHADOW_RETURN_PRECISION * labeled):
+        return tr("{r} disagreements in {n} cases labeled since it left the shadow", r=refuted, n=labeled)
     return None
+
+
+def return_to_shadow(why: str, now: datetime | None = None) -> None:
+    """Vuelta automática: a la sombra, y a medir otra vez desde ahora (podrá salir de nuevo si lo vuelve a ganar)."""
+    now = now or datetime.now(timezone.utc)
+    st = shadow_state()
+    st.pop("left_at", None)
+    at = now.isoformat(timespec="seconds")
+    st.update(since=at, measure_from=at, auto_returns=int(st.get("auto_returns") or 0) + 1,
+              last_return_why=why)
+    config.write_json(_shadow_path(), st)
 
 
 def leave_shadow(why: str, now: datetime | None = None) -> None:
