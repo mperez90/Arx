@@ -74,6 +74,14 @@ COMMON_EXT = {"", ".txt", ".log", ".json", ".xml", ".csv", ".html", ".htm", ".ph
               ".bak", ".tmp", ".part", ".db", ".sqlite", ".conf", ".ini", ".yml", ".yaml", ".svg", ".webp"}
 _EXT_RE = re.compile(r"(\.[A-Za-z0-9_-]{1,16})$")
 
+# B3: lo que tocó cada cifrador señalado, desde el principio de su ventana hasta que se le para: la lista que usa
+# `arx recover`. En memoria mientras escribe y, en cada barrido y al señalarlo, en el estado (las últimas TOUCHED_KEEP).
+TOUCHED_MAX = 20000
+TOUCHED_KEEP = 20
+TOUCHED_FOR_S = 3600
+_touched: dict[str, dict] = {}      # ref → {since, paths, at}
+_touched_by: dict[str, str] = {}    # clave del vigía (pid:… o cg:…) → ref
+
 _state = {"mode": "off", "fd": -1, "roots": [], "marks": [], "failed": [], "events": 0, "matched": 0,
           "overflow": 0, "flagged": 0, "frozen": 0, "errors": 0}
 _lock = threading.Lock()
@@ -353,10 +361,67 @@ def set_known(items) -> None:
 def take() -> list[dict]:
     with _lock:
         out, _pending[:] = list(_pending), []
+    flush_touched()
     return out
 
 
-def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None = None) -> dict:
+def _touched_path():
+    from arx import config
+    return config.state_dir() / "ransomware-touched.json"
+
+
+def start_touched(keys, since: float, paths: list[str]) -> str:
+    """Abre la lista de lo tocado por un cifrador recién señalado (sus claves de pid y de sesión la siguen)."""
+    import hashlib
+    ref = hashlib.sha256(f"{sorted(keys)}|{since}".encode()).hexdigest()[:12]
+    with _lock:
+        _touched[ref] = {"since": since, "paths": list(dict.fromkeys(paths))[:TOUCHED_MAX], "at": time.time()}
+        for k in keys:
+            if k:
+                _touched_by[k] = ref
+    return ref
+
+
+def note_touched(key: str, path: str) -> None:
+    ref = _touched_by.get(key)
+    if not ref:
+        return
+    e = _touched.get(ref)
+    if not e or time.time() - e["at"] > TOUCHED_FOR_S:
+        _touched_by.pop(key, None)
+        return
+    if len(e["paths"]) < TOUCHED_MAX and (not e["paths"] or e["paths"][-1] != path):
+        e["paths"].append(path)
+
+
+def flush_touched() -> None:
+    from arx import config
+    with _lock:
+        if not _touched:
+            return
+        saved = config.read_json(_touched_path(), {}) or {}
+        for ref, e in _touched.items():
+            saved[ref] = {"since": e["since"], "paths": list(dict.fromkeys(e["paths"]))[:TOUCHED_MAX], "at": e["at"]}
+        for ref in sorted(saved, key=lambda r: saved[r].get("at") or 0)[:-TOUCHED_KEEP]:
+            saved.pop(ref, None)
+        for ref in [r for r, e in _touched.items() if time.time() - e["at"] > TOUCHED_FOR_S]:
+            _touched.pop(ref, None)
+        config.write_json(_touched_path(), saved)
+
+
+def touched(ref: str) -> dict:
+    """{since, paths} de lo que tocó el cifrador de esa referencia (de memoria o del estado)."""
+    from arx import config
+    if not ref:
+        return {}
+    e = _touched.get(ref)
+    if e:
+        return {"since": e["since"], "paths": list(e["paths"])}
+    return (config.read_json(_touched_path(), {}) or {}).get(ref) or {}
+
+
+def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None = None, touched_ref: str | None = None,
+               since: float | None = None) -> dict:
     exe = info.get("exe") or "?"
     unit = info.get("unit") or ""
     dirs = len({os.path.dirname(p) for p in paths})
@@ -370,6 +435,8 @@ def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None =
     if info.get("attribution"):
         detail += " · ⚠ " + str(info["attribution"])
     target.update(path=paths[-1], count=n, dirs=dirs, ext=judged.get("new_ext"))
+    if touched_ref:
+        target.update(touched=touched_ref, since=since)
     for k in ("stopped", "family", "scope", "scope_frozen"):
         if k in info:
             target[k] = info[k]
@@ -449,18 +516,25 @@ class Watch:
         """Una escritura de una raíz de datos: a su ventana, y a juicio si cruzó el umbral (una vez)."""
         proc = proc or _proc
         _state["matched"] += 1
-        hit = self.tracker.add(f"pid:{pid}", path)
+        note_touched(f"pid:{pid}", path)
+        hit, key = self.tracker.add(f"pid:{pid}", path), f"pid:{pid}"
         if hit is None and f"pid:{pid}" not in self.tracker.flagged:
             sess = _session_key(self._who_is(pid, proc))
             if sess:
-                hit = self.tracker.add(f"cg:{sess}", path)
+                note_touched(f"cg:{sess}", path)
+                hit, key = self.tracker.add(f"cg:{sess}", path), f"cg:{sess}"
         if hit is not None:
+            q = self.tracker.by.get(key)
+            first = q[0][0] if q else self.tracker.now()
+            self._since = time.time() - (self.tracker.now() - first)
+            self._keys = {key}
             info = proc(pid)              # fresco: lo que se juzga y se congela
             self._who[pid] = (self.tracker.now(), info)
             sess = _session_key(info)
             if sess:   # juzgado por su pid: su sesión no lo vuelve a juzgar (ni al revés), un aviso
                 self.tracker.flagged[f"cg:{sess}"] = self.tracker.flagged.get(f"pid:{pid}", self.tracker.now())
             self.tracker.flagged.setdefault(f"pid:{pid}", self.tracker.now())
+            self._keys = {*self._keys, f"pid:{pid}", *([f"cg:{sess}"] if sess else [])}
             self.analyze(pid, info, hit)
 
     def analyze(self, pid: int, info: dict, paths: list[str]) -> None:
@@ -468,6 +542,8 @@ class Watch:
         if not verdict(judged):
             return
         _state["flagged"] += 1
+        since = getattr(self, "_since", None) or time.time() - WINDOW_S
+        ref = start_touched(getattr(self, "_keys", None) or {f"pid:{pid}"}, since, paths)
         item = f"{info.get('unit') or '-'}|{info.get('exe') or '?'}"
         known = item in _known
         doubt = attribution(info, paths)
@@ -491,8 +567,9 @@ class Watch:
         if known:
             return
         with _lock:
-            _pending.append(finding_of(info, paths, judged))
+            _pending.append(finding_of(info, paths, judged, touched_ref=ref, since=since))
             del _pending[:-PENDING_MAX]
+        flush_touched()
         if self.wake:
             self.wake("ransomware")
 

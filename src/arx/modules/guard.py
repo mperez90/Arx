@@ -932,6 +932,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
+    out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     return out
 
 
@@ -1040,6 +1041,25 @@ def _gate_admins(cfg: dict | None, now: float | None = None) -> bool:
             st["seen"][uid] = (_is_admin_uid(uid), now)
     admins = st["base"] | {u for u, (yes, _t) in st["seen"].items() if yes}
     return gate.write_admins(admins)
+
+
+_recovery_found: list[dict] = []
+_recovery_thread: list = [None]
+
+
+def _recovery_start(cfg: dict | None) -> None:
+    """B3: las versiones de las raíces de datos, en su propio hilo (una primera copia puede tardar) y con la prioridad
+    más baja. Lo que tenga que decir lo recoge el barrido."""
+    from arx.modules import ransomware, recovery
+    if _recovery_thread[0] is not None or not recovery.settings(cfg)["enabled"] or not sensors._is_root():
+        return
+    _recovery_thread[0] = recovery.run_tick_thread(lambda: ransomware.data_roots(config.load_config()),
+                                                   config.load_config, _recovery_found.extend)
+
+
+def _recovery_take() -> list[dict]:
+    out, _recovery_found[:] = list(_recovery_found), []
+    return out
 
 
 def _gate_findings() -> list[dict]:
@@ -2063,6 +2083,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  mass encryption (ransomware): {mode}", mode=tr("watched live, {n} data root(s)",
                                                                      n=len(ransomware.status()["roots"]))
                  if rw == "on" else tr("no data roots here") if rw == "off" else tr("not available")))
+        if rw == "on":
+            _quietly(lambda: _recovery_start(cfg), None)   # B3: versiones para recuperar lo cifrado
         ev = events.status(_events[0])
         print(tr("  configuration changes: {mode}", mode=tr("at once (inotify, {n} directories)", n=ev["watches"])
                  if ev["healthy"] else tr("each sweep (no event watch here)")))

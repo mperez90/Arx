@@ -4843,4 +4843,52 @@ ES = {
         'precio medido el {d}',
     ' (at least: a model without a price)':
         ' (como mínimo: un modelo sin precio)',
+    '{n} file(s) brought back from the version {v}':
+        'volvieron {n} fichero(s) desde la versión {v}',
+    'no snapshot filesystem and copies are off':
+        'ni sistema de ficheros con instantáneas ni copias activadas',
+    '; {m} without a version from before the attack (written within the last hour, or out of budget)':
+        '; {m} sin versión de antes del ataque (escritos en la última hora, o fuera del presupuesto)',
+    '; what was encrypted is kept, out of sight, in {d}':
+        '; lo cifrado se guarda, fuera de la vista, en {d}',
+    'no mount found':
+        'no se encontró su montaje',
+    'no backend':
+        'sin manera de guardar versiones',
+    'nothing fits the copies budget ({gb} GB)':
+        'nada cabe en el presupuesto de copias ({gb} GB)',
+    '{n} file(s) left out (budget, size or count)':
+        '{n} fichero(s) fuera (presupuesto, tamaño o número)',
+    'the encryptor is still running: contain it first (arx authorize) or stop it':
+        'el cifrador sigue en marcha: contenlo primero (arx authorize) o páralo',
+    'this incident has no list of files to bring back':
+        'este incidente no tiene lista de ficheros que devolver',
+    'nothing could be brought back ({m} file(s) without a version from before the attack)':
+        'no se pudo devolver nada ({m} fichero(s) sin versión de antes del ataque)',
+    'the thin pool is {p} % full: no snapshot (it would fill it)':
+        'el pool fino está al {p} %: sin instantánea (lo llenaría)',
+    'versions of {root} for ransomware recovery: {err}':
+        'versiones de {root} para recuperar tras un ransomware: {err}',
+    'without a recent version, what an encryptor reaches before it is frozen is lost':
+        'sin una versión reciente, lo que un cifrador alcanza antes de que se le congele se pierde',
+    '♻ Recover the files':
+        '♻ Recuperar los ficheros',
+    'No ransomware incident with id {target}.':
+        'No hay ningún incidente de ransomware con id {target}.',
+    'Versions kept for ransomware recovery (24 hourly, one a day for 7 days):':
+        'Versiones guardadas para recuperar tras un ransomware (24 horarias, una al día durante 7 días):',
+    '\nAfter a ransomware alert:  arx recover <id>':
+        '\nTras un aviso de ransomware:  arx recover <id>',
+    '    not brought back: {p}':
+        '    no volvió: {p}',
+    'bring back what ransomware encrypted, from the last version before it (no id: the versions kept)':
+        'devolver lo que cifró un ransomware, desde la última versión de antes (sin id: las versiones guardadas)',
+    'ransomware incident id':
+        'id del incidente de ransomware',
+    'No data roots on this server.':
+        'No hay raíces de datos en este servidor.',
+    '  {root}  {kind} · {n} version(s) · last {last} UTC{err}':
+        '  {root}  {kind} · {n} versión(es) · la última {last} UTC{err}',
+    ' · ⚠ {e}':
+        ' · ⚠ {e}',
 }

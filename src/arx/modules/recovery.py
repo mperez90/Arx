@@ -1,0 +1,753 @@
+"""Arx · recovery: lo que un cifrador alcanzó a reescribir, de vuelta con un toque (B3, 0.1.0)
+
+El vigía de ransomware congela al cifrador en segundos, pero lo que ya reescribió (decenas de ficheros) se perdía si no
+había copia. Aquí, cada hora, una versión de cada raíz de datos, la más barata que permita su sistema de ficheros:
+
+  · btrfs: una instantánea de solo lectura del subvolumen que la contiene (`btrfs subvolume snapshot -r`), en
+    `<subvolumen>/.arx-snapshots/` (solo root). Coste: metadatos.
+  · ZFS: `zfs snapshot <dataset>@arx-…`; se leen en `<montaje>/.zfs/snapshot/`.
+  · LVM thin: `lvcreate -s` del volumen fino (con su activación omitida); para leerla se activa y se monta en solo
+    lectura un momento. Si el pool pasa del 80 %, no se hace y se avisa.
+  · Copias protegidas, donde no hay nada de eso (ext4, XFS sobre una partición: lo normal en un VPS): un espejo
+    incremental en `/var/lib/arx/recovery/` (solo root), con enlaces duros para lo que no cambió y reflink donde el
+    sistema lo permite. Con presupuesto: como mucho `recovery.copies_max_gb` (20 por defecto) y nunca más del 10 % del
+    disco que las guarda; lo que no cabe, no se copia y se dice. Ficheros de más de 512 MB, tampoco.
+
+Se guardan 24 horarias y una diaria de los últimos 7 días.
+
+`arx recover <id>` (o el botón «Recuperar» del aviso) toma la lista de ficheros que tocó ESE cifrador (la guarda el
+vigía mientras escribe) y devuelve cada uno desde la última versión ANTERIOR al ataque: si renombró (`.docx` →
+`.docx.locked`), el original vuelve a su nombre. Lo cifrado no se borra: se mueve a `<montaje>/.arx-recovery/<id>/`
+(mismo disco, sin copiar), como evidencia. Solo con el cifrador parado (congelado o muerto). Todo como root, sin
+seguir enlaces que haya puesto un usuario (safepath) y solo dentro de la raíz de datos.
+
+Límites honestos: lo escrito después de la última versión (hasta una hora) no se recupera; una raíz demasiado grande
+para el presupuesto de copias tampoco (se dice, con cuánto haría falta). Quien es root puede borrar las versiones:
+contra eso, B4 (autoprotección) y tus copias fuera del servidor.
+"""
+from __future__ import annotations
+
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import time
+
+from arx import config
+from arx.i18n import tr
+
+EVERY_S = 3600
+KEEP_HOURLY = 24
+KEEP_DAILY = 7
+SNAP_DIR = ".arx-snapshots"
+EVIDENCE_DIR = ".arx-recovery"
+PREFIX = "arx-"
+COPIES_MAX_GB = 20
+COPIES_DISK_SHARE = 0.10
+FILE_MAX = 512 << 20
+WALK_MAX = 200_000
+THIN_FULL = 80.0
+CMD_TIMEOUT_S = 120
+SAFETY_S = 2.0                 # una versión hecha en los 2 s antes del primer fichero cifrado no cuenta
+FICLONE = 0x40049409
+_name_re = re.compile(r"^arx-(\d{8}T\d{6})$")
+
+
+def _state_path():
+    return config.state_dir() / "recovery.json"
+
+
+def _copies_root():
+    return config.state_dir() / "recovery"
+
+
+def _load() -> dict:
+    d = config.read_json(_state_path(), {}) or {}
+    d.setdefault("roots", {})
+    return d
+
+
+def _save(d: dict) -> None:
+    config.write_json(_state_path(), d)
+
+
+def _run(argv: list[str], timeout: int = CMD_TIMEOUT_S) -> tuple[int, str]:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, type(e).__name__
+
+
+def settings(cfg: dict | None) -> dict:
+    r = (cfg or {}).get("recovery") or {}
+    gb = r.get("copies_max_gb")
+    return {"enabled": r.get("enabled", True) is not False,
+            "copies": r.get("copies", True) is not False,
+            "copies_max_gb": gb if isinstance(gb, (int, float)) and not isinstance(gb, bool) and gb >= 0
+            else COPIES_MAX_GB}
+
+
+# ── dónde vive cada raíz ─────────────────────────────────────────────────────
+def mounts(text: str | None = None) -> list[dict]:
+    """Los montajes (/proc/self/mountinfo): punto, tipo y origen."""
+    if text is None:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return []
+    out = []
+    for line in text.splitlines():
+        left, sep, right = line.partition(" - ")
+        a, b = left.split(), right.split()
+        if not sep or len(a) < 5 or len(b) < 2:
+            continue
+        out.append({"mount": a[4].replace("\\040", " "), "root": a[3], "fstype": b[0], "source": b[1]})
+    return out
+
+
+def mount_of(path: str, table: list[dict]) -> dict | None:
+    best = None
+    for m in table:
+        mp = m["mount"]
+        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and (best is None or len(mp) > len(best["mount"])):
+            best = m
+    return best
+
+
+def _btrfs_subvolume(path: str, mount: str) -> str | None:
+    """El subvolumen que contiene `path`: el antepasado más cercano con inodo 256 (BTRFS_FIRST_FREE_OBJECTID)."""
+    p = path
+    while True:
+        try:
+            if os.stat(p).st_ino == 256:
+                return p
+        except OSError:
+            return None
+        if p == mount or p == "/":
+            return None
+        p = os.path.dirname(p)
+
+
+def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = None, which=shutil.which) -> dict:
+    """{root, kind, …}: «btrfs», «zfs», «lvm-thin», «copies» o None (con `why`)."""
+    s = settings(cfg)
+    m = mount_of(root, mounts() if table is None else table)
+    if not m:
+        return {"root": root, "kind": None, "why": tr("no mount found")}
+    out = {"root": root, "mount": m["mount"], "fstype": m["fstype"], "source": m["source"]}
+    if m["fstype"] == "btrfs" and which("btrfs"):
+        sub = _btrfs_subvolume(root, m["mount"])
+        if sub:
+            return {**out, "kind": "btrfs", "subvol": sub}
+    if m["fstype"] == "zfs" and which("zfs"):
+        return {**out, "kind": "zfs", "dataset": m["source"]}
+    if m["fstype"] in ("ext4", "xfs", "ext3") and m["source"].startswith("/dev/") and which("lvs"):
+        rc, txt = _run(["lvs", "--noheadings", "--separator", "|", "-o", "lv_attr,vg_name,lv_name,pool_lv",
+                        m["source"]], timeout=20)
+        parts = txt.strip().split("|") if rc == 0 else []
+        if len(parts) == 4 and parts[0].strip().startswith("V") and parts[3].strip():
+            return {**out, "kind": "lvm-thin", "vg": parts[1].strip(), "lv": parts[2].strip(),
+                    "pool": parts[3].strip()}
+    if s["copies"]:
+        return {**out, "kind": "copies"}
+    return {**out, "kind": None, "why": tr("no snapshot filesystem and copies are off")}
+
+
+def _rootkey(root: str) -> str:
+    return hashlib.sha256(root.encode()).hexdigest()[:12]
+
+
+def _stamp(now: float) -> str:
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(now))
+
+
+# ── hacer y borrar versiones ─────────────────────────────────────────────────
+def _snap_dir(b: dict) -> str:
+    return os.path.join(b["subvol"], SNAP_DIR)
+
+
+def take(b: dict, now: float, cfg: dict | None = None) -> tuple[str | None, str | None]:
+    """(nombre de la versión, error)."""
+    name = PREFIX + _stamp(now)
+    kind = b.get("kind")
+    if kind == "btrfs":
+        d = _snap_dir(b)
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+        except OSError as e:
+            return None, type(e).__name__
+        rc, txt = _run(["btrfs", "subvolume", "snapshot", "-r", b["subvol"], os.path.join(d, name)])
+        return (name, None) if rc == 0 else (None, txt.strip()[:200])
+    if kind == "zfs":
+        rc, txt = _run(["zfs", "snapshot", f"{b['dataset']}@{name}"])
+        return (name, None) if rc == 0 else (None, txt.strip()[:200])
+    if kind == "lvm-thin":
+        rc, txt = _run(["lvs", "--noheadings", "-o", "data_percent", f"{b['vg']}/{b['pool']}"], timeout=20)
+        try:
+            if rc == 0 and float(txt.strip() or 0) >= THIN_FULL:
+                return None, tr("the thin pool is {p} % full: no snapshot (it would fill it)", p=txt.strip())
+        except ValueError:
+            pass
+        rc, txt = _run(["lvcreate", "-q", "-s", "-n", name, f"{b['vg']}/{b['lv']}"])
+        return (name, None) if rc == 0 else (None, txt.strip()[:200])
+    if kind == "copies":
+        return copy_version(b, name, cfg)
+    return None, b.get("why") or tr("no backend")
+
+
+def drop(b: dict, name: str) -> bool:
+    kind = b.get("kind")
+    if not _name_re.match(name):
+        return False
+    if kind == "btrfs":
+        return _run(["btrfs", "subvolume", "delete", os.path.join(_snap_dir(b), name)])[0] == 0
+    if kind == "zfs":
+        return _run(["zfs", "destroy", f"{b['dataset']}@{name}"])[0] == 0
+    if kind == "lvm-thin":
+        return _run(["lvremove", "-q", "-y", f"{b['vg']}/{name}"])[0] == 0
+    if kind == "copies":
+        d = _copies_root() / _rootkey(b["root"]) / name
+        shutil.rmtree(d, ignore_errors=True)
+        return not d.exists()
+    return False
+
+
+def existing(b: dict) -> set[str]:
+    """Las versiones que siguen ahí de verdad (alguien pudo borrarlas, o el sistema de ficheros se rehízo: el estado no
+    lo sabe). Una lectura por backend: un directorio, o un `lvs` para todo el grupo."""
+    kind = b.get("kind")
+    try:
+        if kind == "btrfs":
+            return {n for n in os.listdir(_snap_dir(b)) if _name_re.match(n)}
+        if kind == "zfs":
+            return {n for n in os.listdir(os.path.join(b["mount"], ".zfs", "snapshot")) if _name_re.match(n)}
+        if kind == "copies":
+            base = _copies_root() / _rootkey(b["root"])
+            return {n for n in os.listdir(base) if _name_re.match(n) and (base / n / "index.json").is_file()}
+    except OSError:
+        return set()
+    if kind == "lvm-thin":
+        rc, txt = _run(["lvs", "--noheadings", "-o", "lv_name", b["vg"]], timeout=20)
+        return {n.strip() for n in txt.splitlines() if _name_re.match(n.strip())} if rc == 0 else set()
+    return set()
+
+
+def fs_id(b: dict) -> str:
+    """La identidad del sistema de ficheros de la raíz: si cambia (se rehízo, se montó otro), sus versiones no valen."""
+    try:
+        return f"{b.get('kind')}|{b.get('source')}|{os.stat(b['root']).st_dev}"
+    except OSError:
+        return f"{b.get('kind')}|{b.get('source')}|?"
+
+
+def keep(names_at: list[tuple[str, float]], now: float) -> set[str]:
+    """Las que se quedan: las KEEP_HOURLY más recientes y la primera de cada uno de los últimos KEEP_DAILY días."""
+    ordered = sorted(names_at, key=lambda x: x[1], reverse=True)
+    out = {n for n, _t in ordered[:KEEP_HOURLY]}
+    days: dict[str, str] = {}
+    for n, t in sorted(names_at, key=lambda x: x[1]):
+        if now - t <= KEEP_DAILY * 86400:
+            days.setdefault(time.strftime("%Y%m%d", time.gmtime(t)), n)
+    return out | set(days.values())
+
+
+# ── copias protegidas ────────────────────────────────────────────────────────
+def _reflink_or_copy(src_fd: int, dst_fd: int) -> None:
+    try:
+        fcntl.ioctl(dst_fd, FICLONE, src_fd)
+        return
+    except OSError:
+        pass
+    while True:
+        chunk = os.read(src_fd, 1 << 20)
+        if not chunk:
+            return
+        os.write(dst_fd, chunk)
+
+
+def _store_bytes(base) -> int:
+    """Lo que ocupan ya las copias de esa raíz: cada inodo una vez (las versiones comparten por enlaces duros)."""
+    seen, total = set(), 0
+    for dirpath, _dirs, files in os.walk(base):
+        for fn in files:
+            try:
+                st = os.lstat(os.path.join(dirpath, fn))
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_size
+    return total
+
+
+def _disk_budget(root_dir, max_gb: float) -> int:
+    try:
+        st = os.statvfs(root_dir)
+    except OSError:
+        return 0
+    return int(min(max_gb * (1 << 30), st.f_blocks * st.f_frsize * COPIES_DISK_SHARE, st.f_bavail * st.f_frsize * 0.5))
+
+
+def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | None, str | None]:
+    """Una versión incremental de la raíz: lo que no cambió (tamaño y fecha) se enlaza de la anterior; lo nuevo se
+    copia (reflink si se puede), como root y 0600, con sus metadatos en el índice. Dentro del presupuesto."""
+    s = settings(cfg)
+    base = _copies_root() / _rootkey(b["root"])
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    os.chmod(_copies_root(), 0o700)
+    prev_name = sorted(n for n in os.listdir(base) if _name_re.match(n))[-1:] if base.exists() else []
+    prev_index = {}
+    if prev_name:
+        try:
+            with open(base / prev_name[0] / "index.json", encoding="utf-8") as f:
+                prev_index = json.load(f)
+        except (OSError, ValueError):
+            prev_index = {}
+    budget = _disk_budget(base, s["copies_max_gb"])
+    used = _store_bytes(base)
+    tmp = base / (name + ".part")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp / "data", mode=0o700)
+    index: dict[str, dict] = {}
+    new_bytes, seen, skipped = 0, 0, 0
+    root = b["root"]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in (SNAP_DIR, EVIDENCE_DIR, ".zfs")]
+        for fn in filenames:
+            seen += 1
+            if seen > WALK_MAX:
+                skipped += 1
+                continue
+            p = os.path.join(dirpath, fn)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size > FILE_MAX:
+                skipped += stat.S_ISREG(st.st_mode)
+                continue
+            rel = os.path.relpath(p, root)
+            meta = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "mode": st.st_mode & 0o7777, "uid": st.st_uid,
+                    "gid": st.st_gid}
+            dst = tmp / "data" / rel
+            old = prev_index.get(rel)
+            try:
+                os.makedirs(dst.parent, mode=0o700, exist_ok=True)
+                if old and old.get("size") == meta["size"] and old.get("mtime_ns") == meta["mtime_ns"]:
+                    os.link(base / prev_name[0] / "data" / rel, dst)
+                    index[rel] = meta
+                    continue
+                if used + new_bytes + st.st_size > budget:
+                    skipped += 1
+                    continue
+                sfd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    if not stat.S_ISREG(os.fstat(sfd).st_mode):
+                        continue
+                    dfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+                    try:
+                        _reflink_or_copy(sfd, dfd)
+                    finally:
+                        os.close(dfd)
+                finally:
+                    os.close(sfd)
+                new_bytes += st.st_size
+                index[rel] = meta
+            except OSError:
+                skipped += 1
+                continue
+    with open(tmp / "index.json", "w", encoding="utf-8") as f:
+        json.dump(index, f)
+    os.rename(tmp, base / name)
+    if skipped and not index:
+        return None, tr("nothing fits the copies budget ({gb} GB)", gb=s["copies_max_gb"])
+    return name, (tr("{n} file(s) left out (budget, size or count)", n=skipped) if skipped else None)
+
+
+# ── el ciclo ─────────────────────────────────────────────────────────────────
+def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) -> list[dict]:
+    """Una versión por raíz cada EVERY_S y la poda. Devuelve avisos (una vez al día por raíz y causa)."""
+    if not settings(cfg)["enabled"]:
+        return []
+    now = time.time() if now is None else now
+    d = _load()
+    out = []
+    for root in roots:
+        r = d["roots"].setdefault(root, {"versions": []})
+        b = backend_for(root, cfg)
+        ident = fs_id(b)
+        if r.get("fs") != ident:   # otro sistema de ficheros (o el primero): lo de antes no es de este
+            r.update(versions=[], fs=ident, last_try=0)
+        there = existing(b) if r.get("versions") else set()
+        r["versions"] = [v for v in r.get("versions", []) if v["name"] in there]
+        if r["versions"] and now - float(r.get("last_try") or 0) < EVERY_S:
+            continue
+        r["last_try"] = now
+        r["kind"] = b.get("kind")
+        name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
+        if name:
+            r["versions"] = [*r.get("versions", []), {"name": name, "at": now}][-200:]
+            r["last"] = now
+            kept = keep([(v["name"], v["at"]) for v in r["versions"]], now)
+            for v in [v for v in r["versions"] if v["name"] not in kept]:
+                if drop(b, v["name"]):
+                    r["versions"].remove(v)
+        r["error"] = err
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if err and r.get("warned") != f"{day}|{err[:60]}":
+            r["warned"] = f"{day}|{err[:60]}"
+            out.append({"sev": "low" if name else "med", "kind": "recovery",
+                        "detail": tr("versions of {root} for ransomware recovery: {err}", root=root, err=err),
+                        "why": tr("without a recent version, what an encryptor reaches before it is frozen is lost"),
+                        "target": {"root": root, "backend": b.get("kind")}, "fp_key": f"recovery|{root}|{day}"})
+    _save(d)
+    return out
+
+
+def versions(root: str) -> list[dict]:
+    return sorted(((_load()["roots"].get(root) or {}).get("versions") or []), key=lambda v: v["at"])
+
+
+# ── recuperar ────────────────────────────────────────────────────────────────
+def original_name(path: str, new_ext: str | None) -> str:
+    """El nombre de antes de que el cifrador le añadiera su extensión (`x.docx.locked` → `x.docx`)."""
+    if new_ext and path.endswith(new_ext) and len(path) > len(new_ext):
+        return path[: -len(new_ext)]
+    return path
+
+
+class _View:
+    """Una versión abierta para leer: la ruta de cada fichero dentro de ella. LVM thin se monta y se desmonta."""
+
+    def __init__(self, b: dict, name: str):
+        self.b, self.name, self.mnt = b, name, None
+        self.index: dict = {}
+
+    def __enter__(self):
+        kind = self.b["kind"]
+        if kind == "lvm-thin":
+            dev = f"/dev/{self.b['vg']}/{self.name}"
+            if _run(["lvchange", "-q", "-ay", "-K", f"{self.b['vg']}/{self.name}"])[0] != 0:
+                raise OSError(errno.EIO, "lvchange")
+            self.mnt = str(config.state_dir() / "recovery-mnt" / self.name)
+            os.makedirs(self.mnt, mode=0o700, exist_ok=True)
+            opts = "ro,nouuid" if self.b.get("fstype") == "xfs" else "ro,noload"
+            if _run(["mount", "-o", opts, dev, self.mnt])[0] != 0:
+                _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
+                raise OSError(errno.EIO, "mount")
+        if kind == "copies":
+            try:
+                with open(_copies_root() / _rootkey(self.b["root"]) / self.name / "index.json", encoding="utf-8") as f:
+                    self.index = json.load(f)
+            except (OSError, ValueError):
+                self.index = {}
+        return self
+
+    def __exit__(self, *exc):
+        if self.mnt:
+            _run(["umount", self.mnt])
+            _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
+            try:
+                os.rmdir(self.mnt)
+            except OSError:
+                pass
+        return False
+
+    def source(self, path: str) -> tuple[str, dict | None] | None:
+        """(ruta para leer, metadatos o None si se toman de la propia copia) del fichero `path` en esta versión."""
+        kind, root = self.b["kind"], self.b["root"]
+        if kind == "copies":
+            rel = os.path.relpath(path, root)
+            meta = self.index.get(rel)
+            src = _copies_root() / _rootkey(root) / self.name / "data" / rel
+            return (str(src), meta) if meta and src.is_file() else None
+        if kind == "btrfs":
+            base, top = os.path.join(_snap_dir(self.b), self.name), self.b["subvol"]
+        elif kind == "zfs":
+            base, top = os.path.join(self.b["mount"], ".zfs", "snapshot", self.name), self.b["mount"]
+        elif kind == "lvm-thin":
+            base, top = self.mnt, self.b["mount"]
+        else:
+            return None
+        rel = os.path.relpath(path, top)
+        if rel.startswith(".."):
+            return None
+        src = os.path.join(base, rel)
+        try:
+            return (src, None) if stat.S_ISREG(os.lstat(src).st_mode) else None
+        except OSError:
+            return None
+
+
+def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
+    """Copia `src` a `dest` sin seguir enlaces de usuario en el camino (fichero temporal y renombrado), con su dueño,
+    modo y fecha."""
+    from arx.modules import safepath
+    parent = safepath.open_parent(dest)
+    if parent is None:
+        return False
+    dfd_dir, name = parent
+    tmp = f".{name}.arx-restore-{os.getpid()}"
+    try:
+        sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        os.close(dfd_dir)
+        return False
+    try:
+        st = os.fstat(sfd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        meta = meta or {"mode": st.st_mode & 0o7777, "uid": st.st_uid, "gid": st.st_gid, "mtime_ns": st.st_mtime_ns}
+        dfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd_dir)
+        try:
+            _reflink_or_copy(sfd, dfd)
+            os.fchown(dfd, int(meta.get("uid", 0)), int(meta.get("gid", 0)))
+            os.fchmod(dfd, int(meta.get("mode", 0o600)) & 0o7777)
+            mt = int(meta.get("mtime_ns") or st.st_mtime_ns)
+            os.utime(dfd, ns=(mt, mt))
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        os.rename(tmp, name, src_dir_fd=dfd_dir, dst_dir_fd=dfd_dir)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=dfd_dir)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(sfd)
+        os.close(dfd_dir)
+
+
+def _root_dir(path: str) -> bool:
+    """¿Un directorio de verdad (no un enlace), de root y que solo root puede escribir?"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
+
+
+def evidence_dir(mount: str, fp: str) -> str | None:
+    """`<montaje>/.arx-recovery/<id>`, creado por root, 0700, comprobado nivel a nivel: si alguien puso ahí un enlace o
+    un directorio suyo (un montaje escribible por todos), no se usa."""
+    top = os.path.join(mount, EVIDENCE_DIR)
+    one = os.path.join(top, re.sub(r"[^A-Za-z0-9_-]", "", str(fp))[:16] or "x")
+    for d in (top, one):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+        if not _root_dir(d):
+            return None
+    return one
+
+
+def _to_evidence(path: str, evidence: str, mount: str) -> bool:
+    """Lo cifrado, fuera de la vista y sin copiar: renombrado al directorio de evidencia del mismo disco."""
+    from arx.modules import safepath
+    rel = os.path.relpath(path, mount)
+    if rel.startswith(".."):
+        return False
+    dst = os.path.join(evidence, rel)
+    try:   # dentro de un directorio de root 0700: nadie más puede poner enlaces ahí
+        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    except OSError:
+        return False
+    parent = safepath.open_parent(path)
+    if parent is None:
+        return False
+    fd, name = parent
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        os.rename(name, dst, src_dir_fd=fd)
+        return True
+    except (OSError, TypeError, NotImplementedError):
+        return False
+    finally:
+        os.close(fd)
+
+
+def _alive(target: dict) -> bool:
+    """¿Sigue el cifrador corriendo (ni congelado ni muerto)?"""
+    pid = target.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        if isinstance(target.get("start"), int) and int(fields[19]) != target["start"]:
+            return False   # otro proceso con ese pid
+        return fields[0] not in ("T", "t", "Z", "X")
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | None = None) -> dict:
+    """Devuelve lo que tocó el cifrador de la incidencia `fp`. {ok, restored, missing, evidence, version, why}."""
+    from arx.modules import ransomware
+    if _alive(target):
+        return {"ok": False, "why": tr("the encryptor is still running: contain it first (arx authorize) or stop it")}
+    touched = ransomware.touched(target.get("touched") or "")
+    paths = touched.get("paths") or ([target["path"]] if target.get("path") else [])
+    since = float(touched.get("since") or target.get("since") or time.time())
+    if not paths:
+        return {"ok": False, "why": tr("this incident has no list of files to bring back")}
+    roots = roots or ransomware.data_roots(cfg)
+    restored, missing, evidence_dirs, used, checked = [], [], set(), {}, {}
+    table = mounts()
+    for path in dict.fromkeys(paths):
+        root = next((r for r in sorted(roots, key=len, reverse=True) if path == r or path.startswith(r + "/")), None)
+        if not root:
+            missing.append(path)
+            continue
+        b = backend_for(root, cfg, table)
+        if not b.get("kind"):
+            missing.append(path)
+            continue
+        if root not in checked:   # solo las que siguen ahí y son de este sistema de ficheros
+            ok = (_load()["roots"].get(root) or {}).get("fs") == fs_id(b)
+            there = existing(b) if ok else set()
+            checked[root] = [v for v in versions(root) if v["name"] in there]
+        vs = [v for v in checked[root] if v["at"] < since - SAFETY_S]
+        if not vs:
+            missing.append(path)
+            continue
+        v = vs[-1]
+        orig = original_name(path, target.get("ext"))
+        mnt = b.get("mount") or "/"
+        evidence = evidence_dir(mnt, fp)
+        if evidence is None:   # sin un sitio seguro para lo cifrado, no se sobrescribe nada
+            missing.append(path)
+            continue
+        try:
+            with _View(b, v["name"]) as view:
+                got = None
+                for cand in dict.fromkeys([orig, path]):
+                    got = view.source(cand)
+                    if got:
+                        dest = cand
+                        break
+                if not got:
+                    missing.append(path)
+                    continue
+                moved = True
+                for cur in dict.fromkeys([path, dest]):
+                    if os.path.lexists(cur):
+                        if _to_evidence(cur, evidence, mnt):
+                            evidence_dirs.add(evidence)
+                        else:
+                            moved = False
+                if not moved:   # lo de ahora no salió de su sitio: no se pisa
+                    missing.append(path)
+                    continue
+                if _restore_one(got[0], got[1], dest):
+                    restored.append(dest)
+                    used[root] = v
+                else:
+                    missing.append(path)
+        except OSError:
+            missing.append(path)
+    return {"ok": bool(restored), "restored": len(restored), "missing": len(missing), "missing_paths": missing[:20],
+            "evidence": sorted(evidence_dirs), "versions": {r: v["name"] for r, v in used.items()}}
+
+
+def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | None:
+    """(fp, objetivo) del último incidente de ransomware cuyo id empieza por `ref`."""
+    from arx.modules import response
+    if not ref or not re.fullmatch(r"[0-9a-fA-F]{4,64}", ref):
+        return None
+    try:
+        with open(response._incidents_path(), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - tail_bytes))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("finding_kind") == "ransomware" and str(e.get("fp") or "").startswith(ref.lower()):
+            return str(e["fp"]), e.get("target") or {}
+    return None
+
+
+def recoverable(target: dict) -> bool:
+    return bool(target.get("touched"))
+
+
+def summary_text(res: dict) -> str:
+    if not res.get("ok"):
+        return res.get("why") or tr("nothing could be brought back ({m} file(s) without a version from before the "
+                                    "attack)", m=res.get("missing", 0))
+    out = tr("{n} file(s) brought back from the version {v}", n=res["restored"],
+             v=", ".join(sorted(set((res.get("versions") or {}).values()))) or "?")
+    if res.get("missing"):
+        out += tr("; {m} without a version from before the attack (written within the last hour, or out of "
+                  "budget)", m=res["missing"])
+    if res.get("evidence"):
+        out += tr("; what was encrypted is kept, out of sight, in {d}", d=", ".join(res["evidence"]))
+    return out
+
+
+def run_tick_thread(roots_fn, cfg_fn, on_findings, every_s: float = 300.0):
+    """El hilo que hace las versiones: con la prioridad más baja de CPU y de disco (no se nota en el servidor)."""
+    import threading
+
+    def loop():
+        try:
+            tid = threading.get_native_id()
+            os.setpriority(os.PRIO_PROCESS, tid, 19)
+            _idle_io(tid)
+        except (OSError, AttributeError):
+            pass
+        while True:
+            try:
+                found = tick(roots_fn(), cfg_fn())
+                if found:
+                    on_findings(found)
+            except Exception:  # noqa: BLE001 - las versiones son un extra: nunca tumban al guardián
+                pass
+            time.sleep(every_s)
+    t = threading.Thread(target=loop, name="arx-recovery", daemon=True)
+    t.start()
+    return t
+
+
+def _idle_io(tid: int) -> None:
+    """ioprio_set(IOPRIO_WHO_PROCESS, tid, IDLE): el disco solo cuando nadie más lo quiere."""
+    import ctypes
+    import platform
+    nr = {"x86_64": 251, "aarch64": 30, "arm64": 30}.get(platform.machine())
+    if nr is None:
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall(nr, 1, tid, 3 << 13)
+
+
+def status(roots: list[str]) -> list[dict]:
+    d = _load()
+    out = []
+    for root in roots:
+        r = d["roots"].get(root) or {}
+        vs = r.get("versions") or []
+        out.append({"root": root, "kind": r.get("kind"), "versions": len(vs),
+                    "last": max((v["at"] for v in vs), default=None), "error": r.get("error")})
+    return out
+

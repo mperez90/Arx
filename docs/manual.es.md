@@ -893,6 +893,40 @@ internas salen como fichas). Con `ai.deliberation: true`, lo alto y lo crítico 
 otro proveedor si configuraste otro; `ai.models.second` elige su modelo), con el mismo expediente: si no coinciden en
 el veredicto o en la acción, solo sigue lo que se puede deshacer y lo demás se te pregunta.
 
+### 7.10 `arx recover`: lo que cifró un ransomware, de vuelta
+
+```bash
+sudo arx recover              # las versiones guardadas de cada raíz de datos
+sudo arx recover <id>         # devolver lo que cifró ese ransomware (palabra)
+```
+
+Arx congela un cifrador en segundos, pero lo que ya había reescrito (decenas de ficheros) se perdía si no había
+copia. Cada hora Arx guarda una versión de cada raíz de datos (las que vigila contra el ransomware: `/home`, `/srv`,
+`/var/www`, las carpetas de Samba, las exportaciones NFS, las raíces web y `ransomware.roots`), la más barata que
+permita su sistema de ficheros:
+
+- **btrfs**: una instantánea de solo lectura del subvolumen, en `<subvolumen>/.arx-snapshots/` (solo root); cuesta
+  metadatos.
+- **ZFS**: `zfs snapshot <dataset>@arx-…`.
+- **LVM thin**: una instantánea fina (`lvcreate -s`), montada en solo lectura solo mientras se recupera; si el pool
+  pasa del 80 %, no se hace y se avisa.
+- **Copias protegidas** en todo lo demás (ext4 o XFS en una partición normal, lo habitual en un VPS): un espejo
+  incremental en `/var/lib/arx/recovery/` (solo root, 0600), con enlaces duros para lo que no cambió y reflinks donde
+  el sistema los permite. Con presupuesto: como mucho `recovery.copies_max_gb` (20 por defecto) y nunca más del 10 %
+  de ese disco; los ficheros de más de 512 MB se quedan fuera. Lo que no cabe se avisa, con lo que haría falta.
+
+Guarda 24 versiones horarias y una al día durante 7 días, en un hilo con la prioridad de CPU y de disco más baja.
+
+Tras un aviso de ransomware, **«♻ Recuperar los ficheros»** (o `sudo arx recover <id>`) toma la lista de los ficheros
+que tocó ESE cifrador (Arx la guarda mientras escribe) y devuelve cada uno desde la última versión de antes del
+ataque: un fichero que renombró (`informe.docx` → `informe.docx.locked`) vuelve con su nombre, su dueño, su modo y su
+fecha. Lo cifrado no se borra: se mueve, en el mismo disco, a `<montaje>/.arx-recovery/<id>/` (solo root). Solo
+funciona con el cifrador parado (congelado o muerto) y pide tu palabra o tu código: sobrescribe ficheros.
+
+Límites: lo escrito después de la última versión (hasta una hora) no vuelve; una raíz de datos demasiado grande para
+el presupuesto de copias no queda cubierta (se dice); y root puede borrar las versiones: guarda también copias fuera
+del servidor.
+
 ## 8. Cuando llega una alerta
 
 Cada alerta lleva el id de un hallazgo. La guía completa está en [docs/runbook.md](runbook.md). En
@@ -2080,6 +2114,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx unblock` | `[<ip\|id>]` | levantar un bloqueo antes de tiempo (palabra) |
 | `arx unlock` | `[<cuenta>]` | desbloquear una cuenta (palabra) |
 | `arx restore` | `[<id>]` | devolver un fichero de la cuarentena (palabra) |
+| `arx recover` | `[<id>]` | devolver lo que cifró un ransomware (palabra); sin id: las versiones guardadas |
 | `arx explain` | `[<id>] [--json]` | toda la historia de un incidente |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check` | señuelos |
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |

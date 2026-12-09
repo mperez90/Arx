@@ -22,6 +22,7 @@ Ciclo de arranque:  install → setup → recon → learn → guard
 from __future__ import annotations
 
 import argparse
+import time
 
 from arx import __version__, term
 from arx.redact import printable
@@ -357,6 +358,45 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     print(tr("✓ Account '{user}' unlocked: {done}", user=term.user(args.user), done=done))
     print(tr("  If this was legitimate access, to stop further alerts:  arx accept"))
     return 0
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    """B3: lo que cifró un ransomware, de vuelta desde la última versión de antes (palabra: sobrescribe ficheros)."""
+    from arx import config
+    from arx.modules import ransomware, recovery, response
+    from arx.redact import printable
+    cfg = config.load_config()
+    if not args.ref:
+        rows = recovery.status(ransomware.data_roots(cfg))
+        if not rows:
+            print(tr("No data roots on this server."))
+            return 0
+        print(tr("Versions kept for ransomware recovery (24 hourly, one a day for 7 days):"))
+        for r in rows:
+            last = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["last"])) if r.get("last") else "—"
+            print(tr("  {root}  {kind} · {n} version(s) · last {last} UTC{err}", root=printable(r["root"]),
+                     kind=r.get("kind") or tr("none"), n=r["versions"], last=last,
+                     err=tr(" · ⚠ {e}", e=printable(r["error"])) if r.get("error") else ""))
+        print(tr("\nAfter a ransomware alert:  arx recover <id>"))
+        return 0
+    found = recovery.find_incident(args.ref)
+    if not found:
+        print(tr("No ransomware incident with id {target}.", target=printable(args.ref)))
+        return 1
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return 1
+    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing changed."))
+        return 1
+    res = recovery.recover(found[0], found[1], cfg)
+    response.record({"kind": "ransomware_recovered", "sev": "info", "detail": recovery.summary_text(res),
+                     "by": "operator", "ref": found[0],
+                     "result": {k: v for k, v in res.items() if k != "missing_paths"}})
+    print(("✓ " if res.get("ok") else "⚠ ") + recovery.summary_text(res))
+    for p in res.get("missing_paths") or []:
+        print(tr("    not brought back: {p}", p=printable(p)))
+    return 0 if res.get("ok") else 1
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -703,6 +743,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_unl.add_argument("user", nargs="?", help=tr("account to unlock (no account: list locked)"))
     p_unb = sub.add_parser("unblock", help=tr("view/lift a temporary block (IP, port) before it expires"))
     p_unb.add_argument("query", nargs="?", help=tr("exact IP or finding id (empty: list blocks in force)"))
+    p_rec = sub.add_parser("recover", help=tr("bring back what ransomware encrypted, from the last version before "
+                                              "it (no id: the versions kept)"))
+    p_rec.add_argument("ref", nargs="?", help=tr("ransomware incident id"))
     p_res = sub.add_parser("restore", help=tr("view/put back quarantined files"))
     p_res.add_argument("qid", nargs="?", help=tr("file id (no id: list the quarantine)"))
     p_exp = sub.add_parser("explain", help=tr("explain an incident: evidence, model, actions, related, history"))
@@ -816,6 +859,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {"undo": cmd_undo, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,
+                "recover": cmd_recover,
                 "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "vaccines": cmd_vaccines,
                 "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,

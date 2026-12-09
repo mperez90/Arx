@@ -892,6 +892,37 @@ and internal IPs go out as tokens). With `ai.deliberation: true`, high and criti
 model (another provider if you configured one; `ai.models.second` picks its model), with the same dossier: if they
 disagree on the verdict or the action, only what can be undone goes ahead and the rest is asked to you.
 
+### 7.10 `arx recover`: what ransomware encrypted, back
+
+```bash
+sudo arx recover              # the versions kept for each data root
+sudo arx recover <id>         # bring back what that ransomware encrypted (word)
+```
+
+Arx freezes an encryptor within seconds, but what it rewrote by then (dozens of files) used to be lost without a
+backup. Every hour Arx keeps a version of each data root (the ones it watches for ransomware: `/home`, `/srv`,
+`/var/www`, Samba shares, NFS exports, web roots and `ransomware.roots`), the cheapest its filesystem allows:
+
+- **btrfs**: a read-only snapshot of the subvolume, in `<subvolume>/.arx-snapshots/` (root only); it costs metadata.
+- **ZFS**: `zfs snapshot <dataset>@arx-…`.
+- **LVM thin**: a thin snapshot (`lvcreate -s`), mounted read-only only while recovering; skipped, with a notice, if
+  the pool is over 80 % full.
+- **Protected copies** everywhere else (ext4 or XFS on a plain partition, the usual VPS): an incremental mirror in
+  `/var/lib/arx/recovery/` (root only, 0600), hard links for what did not change and reflinks where the filesystem
+  allows them. Within a budget: at most `recovery.copies_max_gb` (20 by default) and never more than 10 % of that
+  disk; files over 512 MB are left out. What does not fit is reported, with what it would need.
+
+It keeps 24 hourly versions and one a day for 7 days, in a thread with the lowest CPU and disk priority.
+
+After a ransomware alert, **«♻ Recover the files»** (or `sudo arx recover <id>`) takes the list of the files THAT
+encryptor touched (Arx keeps it while it writes) and brings each one back from the last version before the attack: a
+file it renamed (`report.docx` → `report.docx.locked`) returns under its own name, with its owner, mode and date. The
+encrypted files are not deleted: they are moved, on the same disk, to `<mount>/.arx-recovery/<id>/` (root only). It
+only runs with the encryptor stopped (frozen or gone) and it needs your word or your code: it overwrites files.
+
+Limits: what was written after the last version (up to an hour) cannot come back; a data root too big for the copies
+budget is not covered (it says so); and root can delete the versions: keep backups off the server too.
+
 ## 8. When an alert arrives
 
 Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md). In short:
@@ -2057,6 +2088,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx unblock` | `[<ip\|id>]` | lift a block early (word) |
 | `arx unlock` | `[<account>]` | unlock an account (word) |
 | `arx restore` | `[<id>]` | put a quarantined file back (word) |
+| `arx recover` | `[<id>]` | bring back what ransomware encrypted (word); no id: the versions kept |
 | `arx explain` | `[<id>] [--json]` | the whole story of an incident |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check` | decoys |
 | `arx scan` | `<path>` | static analysis, never runs the file |

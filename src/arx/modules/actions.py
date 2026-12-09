@@ -18,6 +18,7 @@ Acciones:
   authorize  ejecutar el pendiente de nivel 2                                  código, salvo AUTHORIZE_HARDENS
   block      bloquear el origen (IP) con caducidad                                          endurecer
   keep       «bien hecho»: confirma el hallazgo (etiqueta del corpus) y quita los botones   endurecer
+  recover    devolver lo que cifró un ransomware desde la última versión de antes (B3)       código: sobrescribe
 """
 from __future__ import annotations
 
@@ -31,14 +32,14 @@ from arx.i18n import tr
 
 TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
-LOOSEN = {"undo", "normal", "unlock"}
+LOOSEN = {"undo", "normal", "unlock", "recover"}
 # Pendientes cuya ejecución solo endurece: bloquear un origen o un puerto nuevo (el de SSH y las IP intocables los
 # protege response.protected_reason) o quitar SUID/SGID/capacidades a un fichero NUEVO. Todo lo demás pide código:
 # restaurar desde el vault (revisión de seguridad de la fase 5: devolvía a authorized_keys la llave que acababas de
 # retirar), bloquear o confinar una cuenta, matar y poner en cuarentena, congelar.
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
-ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow")
+ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover")
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
 
@@ -57,7 +58,7 @@ def _load() -> dict:
 def label(action: str) -> str:
     return {"undo": tr("↩ Undo"), "normal": tr("✓ It is normal"), "authorize": tr("▶ Authorize"),
             "block": tr("⛔ Block the source"), "keep": tr("👍 Well done"), "unlock": tr("↩ Unlock the account"),
-            "shadow": tr("🌘 Back to the shadow")}[action]
+            "shadow": tr("🌘 Back to the shadow"), "recover": tr("♻ Recover the files")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -109,6 +110,8 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
     ip = _blockable_ip(t.get("ip") or str(t.get("user") or "").partition("@")[2])
     if ip and finding.get("kind") in BLOCKABLE and not outcome.get("revert"):
         out.append({"action": "block", "ref": ip, **ctx})
+    if fp and finding.get("kind") == "ransomware" and t.get("touched"):
+        out.insert(0, {"action": "recover", "ref": fp, **ctx})   # B3: lo primero que quieres tras un cifrado
     if fp and finding.get("sev") in ("high", "crit"):
         out.append({"action": "keep", "ref": fp, "bfp": finding.get("bfp"), **ctx})
     return out
@@ -213,6 +216,15 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         if not msg:
             return False, tr("The account {user} was not locked by Arx.", user=ref)
         return (False, msg) if response.revert_failed(msg) else (True, msg)
+    if action == "recover":
+        from arx.modules import recovery
+        found = recovery.find_incident(ref)
+        if not found:
+            return False, tr("No ransomware incident with id {target}.", target=ref)
+        res = recovery.recover(found[0], found[1])
+        response.record({"kind": "ransomware_recovered", "sev": "info", "detail": recovery.summary_text(res),
+                         "by": by, "ref": ref, "result": {k: v for k, v in res.items() if k != "missing_paths"}})
+        return bool(res.get("ok")), recovery.summary_text(res)
     if action == "keep":
         if e.get("fps"):   # una intrusión: lo que el operador IA juzgó de esa historia, confirmado (su precisión)
             from arx.ai import corpus

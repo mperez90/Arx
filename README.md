@@ -75,7 +75,7 @@ shown above. Both only need Docker.
 | Program running only from memory (`memfd`) or from a deleted file; `ptrace` on another process | Critical; keeps a copy and suspends it | Lab, VM |
 | Webshell: a new script the web server writes into its own document root | Moves it to quarantine; with a webshell signature it is critical | Lab |
 | Cryptominer by name or command line | Suspends it; CPU alone from a packaged program is never treated as one | Lab, VM |
-| Ransomware: one process rewriting many of your data files with encrypted content | Freezes it within about 2 seconds of the first burst (lab: 249 of 300 files intact) | VM |
+| Ransomware: one process rewriting many of your data files with encrypted content | Freezes it within about 2 seconds of the first burst (lab: 249 of 300 files intact), and **♻ Recover** brings back what it encrypted from the hourly version (btrfs, ZFS or LVM-thin snapshots, or protected copies): 240 of 240 files in the lab | VM, Hetzner |
 | A service sending out five times more than it learned, for 10 minutes | Limits that service's outbound rate for an hour (it keeps working, slowly) and tells you | VM |
 | A container running a program that wasn't in its image (drift) | Reported; from a temporary directory or a known miner it is critical and the container is frozen, like `docker pause` | Lab |
 | A signed update whose install script plants an SSH key | Confines the service: it keeps serving, without network. The key raises its own critical alert | VM |
@@ -262,7 +262,9 @@ Read these before you rely on it.
   arguments is still chisel; a tool rewritten with arguments of its own isn't recognized as one, and is judged by
   what it does (its origin, a reverse shell, its connections). An administrator running these is only told about it.
 - **Ransomware is caught by its writing, not prevented.** It takes a burst (40 files in 3 directories in 20 seconds,
-  mostly encrypted content) before Arx freezes the process; what it rewrote by then is gone unless you have backups.
+  mostly encrypted content) before Arx freezes the process. What it rewrote comes back from the hourly version Arx
+  keeps of each data root, except what was written after that version (up to an hour) or what did not fit the copies
+  budget on a disk without snapshots; and root can delete the versions. Keep backups off the server too.
   An encrypting backup (restic, borg) is spared once you confirm it, or if the baseline learned it.
 - **The gate is not a sandbox.** It stops programs run from writable places (`/tmp`, `/var/tmp`, shared memory) by
   services, containers and accounts without administration; administrators' sessions are never in its way. An

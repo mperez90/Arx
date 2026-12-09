@@ -103,6 +103,10 @@ List accounts Arx locked, or unlock one (word). Locked accounts never unlock on 
 .BR "restore " [ \fIid\fP ]
 List quarantined files, or put one back (word).
 .TP
+.BR "recover " [ \fIid\fP ]
+Bring back what ransomware encrypted, each file from the last version kept before the attack (word); the encrypted
+files are kept as evidence. No id lists the versions kept per data root (snapshots or protected copies).
+.TP
 .BR "explain " [ \fIid\fP "] [" \-\-json ]
 Explain an incident: evidence (diff, author), the model's analysis, the actions you can take, related incidents and its history. Read-only. No id lists recent incidents.
 .SS Tools
