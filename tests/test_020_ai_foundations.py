@@ -49,7 +49,7 @@ class Usage(_State):
             self.assertEqual(e.ask([{"role": "user", "content": "x"}])[0], "hola")
             engine.Engine(cfg, post=post).ask([{"role": "user", "content": "x"}])
         self.assertEqual(seen, ["small", "big"])
-        self.assertEqual(counted, [("openai", "small", 9, 2, "triage")])
+        self.assertEqual(counted, [("openai", "small", 9, 2, "triage", 0)])
 
     def test_money_only_with_a_known_price(self):
         cfg = {"ai": {"prices": {"claude-sonnet-*": [3, 15]}}}
@@ -57,6 +57,24 @@ class Usage(_State):
         self.assertAlmostEqual(usage.day(T0)["usd"], 4.5)
         usage.record("kimi", "k2", 10, 10, cfg=cfg, now=T0)
         self.assertFalse(usage.day(T0)["priced"])  # hoy hay un modelo sin precio: el dinero es un mínimo
+
+    def test_measured_kimi_prices_and_the_cache(self):
+        """A3: Moonshot no publica sus precios donde Arx pueda leerlos: los medidos (saldo real, 2026-12-09) son el
+        valor por defecto; los tuyos mandan. La entrada de caché, a su precio si se conoce; si no, como entrada."""
+        usage.record("kimi", "kimi-k3.1-pro", 71881, 32, "decision", now=T0)
+        self.assertAlmostEqual(usage.day(T0)["usd"], (71881 * 2 + 32 * 10) / 1e6)
+        self.assertEqual(usage.price_full("kimi-k3", {})[3], "measured")
+        self.assertEqual(usage.price_full("kimi-k3", {"ai": {"prices": {"kimi-*": [1, 2, 0.1]}}}),
+                         (1.0, 2.0, 0.1, "config"))
+        self.assertAlmostEqual(usage.cost("x", 1_000_000, 0, 600_000, {"ai": {"prices": {"x": [1, 2, 0.1]}}}), 0.46)
+        self.assertAlmostEqual(usage.cost("x", 1_000_000, 0, 600_000, {"ai": {"prices": {"x": [1, 2]}}}), 1.0)
+        self.assertIsNone(usage.cost("unknown-model", 10, 10))
+
+    def test_the_engine_reads_the_cache_of_each_provider(self):
+        self.assertEqual(engine.cached_of("kimi", {"usage": {"prompt_tokens_details": {"cached_tokens": 70000}}}),
+                         70000)
+        self.assertEqual(engine.cached_of("anthropic", {"usage": {"cache_read_input_tokens": 5}}), 5)
+        self.assertEqual(engine.cached_of("openai", {"usage": {}}), 0)
 
     def test_soft_budget_in_money_or_in_tokens(self):
         usage.record("openai", "m", 600, 500, now=T0)

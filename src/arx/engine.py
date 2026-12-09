@@ -215,10 +215,22 @@ def usage_of(prov: str, resp: dict) -> tuple[int, int]:
     return int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
 
 
+def cached_of(prov: str, resp: dict) -> int:
+    """De la entrada, cuántos tokens salieron de la caché del proveedor (se cobran más baratos); 0 si no lo dice."""
+    u = resp.get("usage") if isinstance(resp, dict) else None
+    if not isinstance(u, dict):
+        return 0
+    if prov == "anthropic":
+        return int(u.get("cache_read_input_tokens") or 0)
+    details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    return int(details.get("cached_tokens") or u.get("cached_tokens") or 0)
+
+
 class Engine:
     """`role` (0.1.0, E8): «triage» (barato, para clasificar) o «decision» (fuerte, para alto/crítico o duda). Cada
     proveedor puede tener un modelo por papel en `ai.models.<papel>.<proveedor>`; si no, el de `providers`.
-    `on_usage(proveedor, modelo, entrada, salida, papel)` recibe lo que cobró cada respuesta (contabilidad real)."""
+    `on_usage(proveedor, modelo, entrada, salida, papel, de_caché)` recibe lo que cobró cada respuesta (contabilidad
+    real)."""
 
     def __init__(self, cfg: dict | None = None, post=_http_post, max_tokens: int = 16000, role: str | None = None,
                  on_usage=None):
@@ -244,10 +256,11 @@ class Engine:
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
         resp = self._post(url, headers, payload)
         inp, out = usage_of(prov, resp)
-        self.last = {"provider": prov, "model": model, "input": inp, "output": out}
+        cached = min(cached_of(prov, resp), inp)
+        self.last = {"provider": prov, "model": model, "input": inp, "output": out, "cached": cached}
         if self.on_usage:
             try:
-                self.on_usage(prov, model, inp, out, self.role)
+                self.on_usage(prov, model, inp, out, self.role, cached)
             except Exception:  # noqa: BLE001 - contar nunca tumba una respuesta
                 pass
         return resp

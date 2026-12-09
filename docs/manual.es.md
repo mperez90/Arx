@@ -881,14 +881,17 @@ nombre, una ruta, una unidad) nunca basta para aprender una excepción, nada que
 escribir se aprende, y lo que es malicioso por naturaleza (una reverse shell, una ejecución sin fichero, un registro
 manipulado…) no se aprende nunca. `arx ai learned` las lista; `--forget` quita una.
 
-Gasto: los tokens se cuentan como los cobra cada proveedor. Pon precios en `ai.prices` para ver dinero, y un tope
-blando diario en `ai.soft_budget_usd` o `ai.soft_budget_tokens`: por encima, lo bajo y lo medio no va al modelo; lo
-alto y crítico, siempre. Usa una clave solo para Arx con límite de gasto en tu proveedor. Opcional:
-`ai.models.triage` y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y
-`ai.anonymize` (las cuentas, el nombre del servidor y las IP internas salen como fichas). Con `ai.deliberation: true`,
-lo alto y lo crítico pasa también por un segundo modelo (de otro proveedor si configuraste otro; `ai.models.second`
-elige su modelo), con el mismo expediente: si no coinciden en el veredicto o en la acción, solo sigue lo que se puede
-deshacer y lo demás se te pregunta.
+Gasto: los tokens se cuentan como los cobra cada proveedor, y `arx ai spend` los pasa a dólares, por día y por modelo.
+Los precios de Kimi vienen medidos contra el saldo de una cuenta real (USD por millón de tokens, entrada/salida:
+`kimi-k3.1-pro` 2/10, `kimi-k3.1-pro-highspeed` 4/20, `kimi-k3` 3/15, medidos el 2026-12-09; `arx ai spend` enseña la
+fecha); los tuyos en `ai.prices` mandan siempre (`{"kimi-*": [2, 10, 0.2]}`: entrada, salida y, si quieres, entrada de
+caché). Para otros modelos, ponlos en `ai.prices` para ver dinero. Un tope blando diario en `ai.soft_budget_usd` o
+`ai.soft_budget_tokens`: por encima, lo bajo y lo medio no va al modelo; lo alto y crítico, siempre. Usa una clave
+solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage` y `ai.models.decision` (un modelo
+barato para clasificar y uno fuerte para decidir) y `ai.anonymize` (las cuentas, el nombre del servidor y las IP
+internas salen como fichas). Con `ai.deliberation: true`, lo alto y lo crítico pasa también por un segundo modelo (de
+otro proveedor si configuraste otro; `ai.models.second` elige su modelo), con el mismo expediente: si no coinciden en
+el veredicto o en la acción, solo sigue lo que se puede deshacer y lo demás se te pregunta.
 
 ## 8. Cuando llega una alerta
 

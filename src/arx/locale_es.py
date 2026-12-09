@@ -4831,4 +4831,16 @@ ES = {
         'solo para esta cuenta (una sin administración)',
     'No account called {u}.':
         'No hay ninguna cuenta llamada {u}.',
+    '  7 days: {usd} USD{plus}':
+        '  7 días: {usd} USD{plus}',
+    'no price: tokens only':
+        'sin precio: solo tokens',
+    '    {name}  {c} queries · {i}/{o} tokens · {usd} USD · {src}':
+        '    {name}  {c} consultas · {i}/{o} tokens · {usd} USD · {src}',
+    'your price (ai.prices)':
+        'tu precio (ai.prices)',
+    'price measured on {d}':
+        'precio medido el {d}',
+    ' (at least: a model without a price)':
+        ' (como mínimo: un modelo sin precio)',
 }

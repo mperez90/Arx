@@ -249,11 +249,29 @@ def spend() -> int:
     if not days:
         print(tr("No queries to the model yet."))
         return 0
+    cfg = config.load_config()
+    models: dict[str, dict] = {}
+    total, priced = 0.0, True
     for day in sorted(days)[-7:]:
         d = days[day]
         money = f" · {d['usd']:.4f} USD" + ("" if d.get("priced", True) else "+") if d.get("usd") else ""
         print(tr("  {day}  {c} queries · {i} in / {o} out tokens · {r} reused{m}", day=day, c=d.get("calls", 0),
                  i=d.get("in", 0), o=d.get("out", 0), r=d.get("reused", 0), m=money))
+        total += float(d.get("usd") or 0)
+        priced = priced and bool(d.get("priced", True))
+        for name, m in (d.get("by_model") or {}).items():
+            agg = models.setdefault(name, {"calls": 0, "in": 0, "out": 0, "usd": 0.0, "role": m.get("role")})
+            for k in ("calls", "in", "out"):
+                agg[k] += int(m.get(k) or 0)
+            agg["usd"] += float(m.get("usd") or 0)
+    print(tr("  7 days: {usd} USD{plus}", usd=f"{total:.4f}", plus="" if priced else tr(" (at least: a model without "
+                                                                                          "a price)")))
+    for name, m in sorted(models.items(), key=lambda kv: -kv[1]["usd"]):
+        p = usage.price_full(name.split("/", 1)[-1], cfg)
+        src = tr("no price: tokens only") if not p else (tr("your price (ai.prices)") if p[3] == "config" else
+                                                          tr("price measured on {d}", d=usage.MEASURED_ON))
+        print(tr("    {name}  {c} queries · {i}/{o} tokens · {usd} USD · {src}", name=name, c=m["calls"], i=m["in"],
+                 o=m["out"], usd=f"{m['usd']:.4f}", src=src))
     return 0
 
 

@@ -880,14 +880,17 @@ enough to learn an exception, nothing that runs from a place others can write is
 nature (a reverse shell, fileless execution, a tampered log…) is never learned. `arx ai learned` lists them;
 `--forget` removes one.
 
-Spend: tokens are counted as each provider charges them. Set prices in `ai.prices` to see money, and a daily
-soft cap in `ai.soft_budget_usd` or `ai.soft_budget_tokens`: above it, low and medium incidents are not sent to
-the model; high and critical always are. Use a key dedicated to Arx with a spending limit at your provider.
-Optional: `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and
-`ai.anonymize` (account names, host name and internal IPs go out as tokens). With `ai.deliberation: true`, high and
-critical incidents also go to a second model (another provider if you configured one; `ai.models.second` picks its
-model), with the same dossier: if they disagree on the verdict or the action, only what can be undone goes ahead and
-the rest is asked to you.
+Spend: tokens are counted as each provider charges them, and `arx ai spend` turns them into dollars, per day and per
+model. Kimi's prices come measured against a real account balance (USD per million tokens, input/output:
+`kimi-k3.1-pro` 2/10, `kimi-k3.1-pro-highspeed` 4/20, `kimi-k3` 3/15, measured 2026-12-09; `arx ai spend` shows the
+date); yours in `ai.prices` always win (`{"kimi-*": [2, 10, 0.2]}`: input, output and, optionally, cached input). For
+other models, set them in `ai.prices` to see money. A daily soft cap in `ai.soft_budget_usd` or
+`ai.soft_budget_tokens`: above it, low and medium incidents are not sent to the model; high and critical always are.
+Use a key dedicated to Arx with a spending limit at your provider. Optional: `ai.models.triage` and
+`ai.models.decision` (a cheap model to classify, a strong one to decide) and `ai.anonymize` (account names, host name
+and internal IPs go out as tokens). With `ai.deliberation: true`, high and critical incidents also go to a second
+model (another provider if you configured one; `ai.models.second` picks its model), with the same dossier: if they
+disagree on the verdict or the action, only what can be undone goes ahead and the rest is asked to you.
 
 ## 8. When an alert arrives
 

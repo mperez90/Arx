@@ -1,8 +1,11 @@
 """Arx · ai.usage: lo que cuesta el modelo, medido y no estimado (E8)
 
 Cada respuesta trae el `usage` que el proveedor cobra: se suma por día y por modelo. El coste en dinero solo si se
-conoce el precio del modelo (`ai.prices`: {modelo: [USD por millón de entrada, de salida]}); Arx no inventa precios,
-que cambian. Sin precio, el tope blando se mide en tokens.
+conoce el precio del modelo: el tuyo (`ai.prices`: {modelo: [USD por millón de entrada, de salida(, de caché)]}) o uno
+MEDIDO (`MEASURED_PRICES`, con su fecha: Moonshot no publica los suyos donde Arx pueda leerlos; se midieron contra el
+saldo real de la cuenta, una llamada con mucha entrada y otra con mucha salida por modelo). Arx no inventa precios, que
+cambian: lo tuyo manda y lo medido lleva su fecha en `arx ai spend`. Sin precio, el tope blando se mide en tokens.
+La entrada que el proveedor sirvió de su caché se cobra a su precio si se conoce; si no, como entrada (por arriba).
 
 Tope blando (`ai.soft_budget_usd` o `ai.soft_budget_tokens` al día): al superarlo, lo bajo y medio deja de ir al
 modelo; lo alto y crítico va siempre. Nunca para la defensa: la capa determinista sigue igual.
@@ -32,22 +35,44 @@ def _day(now: float | None = None) -> str:
     return datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).strftime("%Y-%m-%d")
 
 
+# USD por millón (entrada, salida, entrada de caché o None), medidos contra el saldo de la cuenta de Moonshot
+MEASURED_PRICES = {"kimi-k3.1-pro": (2.0, 10.0, None), "kimi-k3.1-pro-highspeed": (4.0, 20.0, None),
+                   "kimi-k3": (3.0, 15.0, None)}
+MEASURED_ON = "2026-12-09"
+
+
 def price_of(model: str, cfg: dict | None) -> tuple[float, float] | None:
-    """USD por millón de tokens (entrada, salida) de `ai.prices`; admite comodines («claude-sonnet-*»)."""
+    """USD por millón de tokens (entrada, salida): los de `ai.prices` (admite comodines, «claude-sonnet-*») o, si no,
+    los medidos."""
+    full = price_full(model, cfg)
+    return (full[0], full[1]) if full else None
+
+
+def price_full(model: str, cfg: dict | None) -> tuple[float, float, float | None, str] | None:
+    """(entrada, salida, caché o None, de dónde: «config» o «measured»)."""
     prices = ((cfg or {}).get("ai") or {}).get("prices") or {}
     for pattern, p in prices.items():
-        if fnmatch.fnmatch(model or "", pattern) and isinstance(p, (list, tuple)) and len(p) == 2:
+        if fnmatch.fnmatch(model or "", pattern) and isinstance(p, (list, tuple)) and len(p) in (2, 3):
             try:
-                return float(p[0]), float(p[1])
+                return float(p[0]), float(p[1]), (float(p[2]) if len(p) == 3 else None), "config"
             except (TypeError, ValueError):
                 return None
-    return None
+    m = MEASURED_PRICES.get(model or "")
+    return (m[0], m[1], m[2], "measured") if m else None
 
 
-def record(prov: str, model: str, inp: int, out: int, role: str | None = None, cfg: dict | None = None,
-           now: float | None = None) -> None:
-    price = price_of(model, cfg)
-    usd = (inp * price[0] + out * price[1]) / 1e6 if price else None
+def cost(model: str, inp: int, out: int, cached: int = 0, cfg: dict | None = None) -> float | None:
+    """Lo que costó una respuesta, en USD; None sin precio. La entrada de caché a su precio, o como entrada."""
+    p = price_full(model, cfg)
+    if not p:
+        return None
+    cached = max(0, min(int(cached or 0), int(inp)))
+    return ((int(inp) - cached) * p[0] + cached * (p[2] if p[2] is not None else p[0]) + int(out) * p[1]) / 1e6
+
+
+def record(prov: str, model: str, inp: int, out: int, role: str | None = None, cached: int = 0,
+           cfg: dict | None = None, now: float | None = None) -> None:
+    usd = cost(model, inp, out, cached, cfg)
     with _lock:
         data = config.read_json(_path(), {}) or {}
         days = data.setdefault("days", {})
@@ -64,6 +89,10 @@ def record(prov: str, model: str, inp: int, out: int, role: str | None = None, c
         m["calls"] += 1
         m["in"] += int(inp)
         m["out"] += int(out)
+        if cached:
+            m["cached"] = int(m.get("cached") or 0) + int(cached)
+        if usd is not None:
+            m["usd"] = round(float(m.get("usd") or 0) + usd, 6)
         for old in sorted(days)[:-KEEP_DAYS]:
             days.pop(old, None)
         config.write_json(_path(), data)
