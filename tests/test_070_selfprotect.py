@@ -96,6 +96,26 @@ class StopPolicyTests(Base):
         shutil.rmtree(os.path.join(proc, "10"))
         self.assertFalse(selfprotect.package_transaction(proc))
 
+    def test_dnf_upgrade_holds_the_package_open(self):
+        """Revisión de código: `dnf upgrade` (todo) no lleva «arx» en sus argumentos; el .rpm de Arx está abierto en su
+        proceso mientras corre el %pre."""
+        proc = os.path.join(self.d, "proc")
+        pkg = os.path.join(self.d, "cache", "arx-0.1.0-1.noarch.rpm")
+        other = os.path.join(self.d, "cache", "bash-5.2-1.x86_64.rpm")
+        os.makedirs(os.path.dirname(pkg))
+        for path in (pkg, other):
+            open(path, "w").close()
+        for pid, argv, opened in ((20, ["/usr/bin/python3", "/usr/bin/dnf", "upgrade", "-y"], [other]),
+                                  (21, ["python3", "/tmp/fake.py"], [pkg])):          # no es un gestor: no cuenta
+            os.makedirs(os.path.join(proc, str(pid), "fd"))
+            with open(os.path.join(proc, str(pid), "cmdline"), "wb") as f:
+                f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+            for i, path in enumerate(opened):
+                os.symlink(path, os.path.join(proc, str(pid), "fd", str(3 + i)))
+        self.assertFalse(selfprotect.package_transaction(proc))
+        os.symlink(pkg, os.path.join(proc, "20", "fd", "9"))
+        self.assertTrue(selfprotect.package_transaction(proc))
+
     def test_shutdown_is_read_from_the_jobs_of_systemd(self):
         out = mock.Mock(stdout="123 reboot.target start waiting\n")
         self.assertTrue(selfprotect.shutting_down(lambda *a, **k: out))
@@ -151,6 +171,46 @@ class GateSocket(Base):
         self.assertEqual(evs, ["self_unlock_refused", "self_unlock"])
         f = selfprotect.findings(k.events or [{"action": "self_unlock_refused", "comm": "bash"}])
         self.assertEqual(f[0]["kind"], "self_tamper")
+
+    def test_a_changed_word_opens_with_the_previous_one_once(self):
+        """Revisión de código: tras cambiar la palabra (arx setup), `arx protect unlock` ya no abría y daba un aviso de
+        manipulación. La de antes abre una vez y el gate adopta la nueva; la nueva sola avisa bajo, no alto."""
+        k = selfprotect.Keeper(self.cfg)
+        new = config.hash_word("nueva")
+        config.save_config({**self.cfg, "auth_word": new})
+        r = self.handle(k, {"op": "unlock", "word": "nueva"})
+        self.assertEqual((r["ok"], r["why"]), (False, "stale_word"))
+        f = selfprotect.findings(k.poll())
+        self.assertEqual((f[0]["sev"], f[0]["kind"]), ("low", "self_tamper"))
+        self.assertTrue(self.handle(k, {"op": "unlock", "word": "buena"})["ok"])
+        st = self.handle(k, {"op": "status"})
+        self.assertEqual(st["word"], selfprotect.word_print(new))            # ya tiene la nueva
+        pol = selfprotect.StopPolicy(self.cfg)                                # el guardián, con la de su arranque
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st):
+            self.assertEqual(pol.decide(), "unlocked")
+        self.assertFalse(self.handle(k, {"op": "unlock", "word": "mala"})["ok"])
+        self.assertEqual([e["action"] for e in k.poll()][-1], "self_unlock_refused")
+
+    def test_the_configuration_alone_does_not_switch_it_off(self):
+        """Revisión de código: con protect.enabled=false en config.json, el gate soltaba el núcleo a los 2 s y root
+        podía matar al guardián sin la palabra. Solo con la ventana de `arx protect off` (que la pide)."""
+        closed = []
+        k = selfprotect.Keeper(self.cfg)
+        k.sg = type("SG", (), {"close": lambda me: closed.append(1), "protect": lambda me, p: None,
+                               "protect_files": lambda me, f: None, "allow_systemd": lambda me, b: None,
+                               "attempts": lambda me: []})()
+        with mock.patch.object(selfprotect, "arx_procs", lambda root=None: {}), \
+                mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: []):
+            k.sync({"protect": {"enabled": False}, "auth_word": self.word})
+            self.assertEqual(closed, [])
+            self.assertIsNotNone(k.sg)
+            f = selfprotect.findings(k.poll())
+            self.assertEqual((f[0]["sev"], f[0]["kind"]), ("high", "self_tamper"))
+            k.unlocked_until = time.time() + 300                                # arx protect off abre antes la ventana
+            k.sync({"protect": {"enabled": False}, "auth_word": self.word})
+            self.assertEqual(closed, [1])
+            self.assertIsNone(k.sg)
 
     def test_only_the_guard_can_say_shutdown(self):
         k = selfprotect.Keeper(self.cfg)

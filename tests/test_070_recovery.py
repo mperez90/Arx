@@ -181,6 +181,32 @@ class Cycle(unittest.TestCase):
             recovery.tick([self.root], {}, now=t0 + 120)
             self.assertEqual(len(recovery.versions(self.root)), 1)
 
+    def test_a_listing_that_fails_forgets_nothing(self):
+        """Revisión de código: un `lvs` que tardaba vaciaba la lista y esas instantáneas no se podaban nunca."""
+        t0 = time.time() - 600
+        recovery.tick([self.root], {}, now=t0)
+        before = recovery.versions(self.root)
+        with mock.patch.object(recovery, "existing", lambda b: None):
+            recovery.tick([self.root], {}, now=t0 + 60)
+        self.assertEqual(recovery.versions(self.root), before)
+
+    def test_a_failing_version_is_retried_hourly_not_every_cycle(self):
+        """Revisión de código: sin ninguna versión (no cabe), se recorría la raíz entera cada 5 min."""
+        calls = []
+        real = recovery.take
+        with mock.patch.object(recovery, "take", lambda *a, **k: calls.append(1) or real(*a, **k)):
+            t = time.time()
+            recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=t)
+            recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=t + 300)
+            self.assertEqual(len(calls), 1)
+            recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=t + recovery.EVERY_S + 1)
+            self.assertEqual(len(calls), 2)
+
+    def test_btrfs_evidence_stays_in_the_files_subvolume(self):
+        self.assertEqual(recovery.evidence_base({"kind": "btrfs", "subvol": "/srv/data", "mount": "/"}), "/srv/data")
+        self.assertEqual(recovery.evidence_base({"kind": "zfs", "mount": "/tank"}), "/tank")
+        self.assertEqual(recovery.evidence_base({"kind": "copies"}), "/")
+
     def test_over_budget_nothing_is_copied_and_it_says_so(self):
         out = recovery.tick([self.root], {"recovery": {"copies_max_gb": 0}}, now=time.time())
         self.assertEqual([f["kind"] for f in out], ["recovery"])

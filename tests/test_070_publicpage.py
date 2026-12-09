@@ -74,6 +74,17 @@ class Summary(Base):
         for leak in ("203.0.113.7", "198.51.100.9", "contabilidad", "/tmp", "<script>", "root"):
             self.assertNotIn(leak, text)
 
+    def test_the_longest_window_still_validates(self):
+        from datetime import timedelta
+        with open(os.path.join(self.d, "incidents.jsonl"), "a") as f:
+            for i in range(0, 420, 7):
+                t = (NOW - timedelta(days=i)).isoformat()
+                f.write(json.dumps({"at": t, "kind": "incident", "new": True, "sev": "low"}) + "\n")
+        s = publicpage.summary(publicpage.MAX_DAYS, now=NOW)
+        self.assertLessEqual(len(s["per_day"]), publicpage.MAX_DAYS)
+        self.assertLessEqual(s["days"], publicpage.MAX_DAYS)
+        publicpage.validate(s)
+
     def test_techniques_only_when_a_finding_proves_them(self):
         from arx.modules import attack
         s = self.summary()

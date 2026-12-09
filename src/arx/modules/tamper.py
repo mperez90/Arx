@@ -328,7 +328,8 @@ def _known_values(known) -> dict[str, list[str]]:
 def _program_risk(value: str) -> str | None:
     """La gravedad extra de un programa en core_pattern/modprobe: crit si vive donde escribe cualquiera o no es de un
     paquete; None si es de un paquete."""
-    prog = value[1:].split()[0] if value.startswith("|") else value.split()[0] if value else ""
+    words = (value[1:] if value.startswith("|") else value or "").split()   # «|» solo, o espacios: sin programa
+    prog = words[0] if words else ""
     if not prog.startswith("/"):
         return None
     if prog.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/home/", "/root/")):

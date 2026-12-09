@@ -5205,4 +5205,16 @@ ES = {
         "Veces",
     "None yet that a finding proves by itself.":
         "Aún ninguna que un hallazgo demuestre por sí mismo.",
+    "bring back the files the encryptor touched":
+        "devolver los ficheros que tocó el cifrador",
+    "Arx's self-protection still holds the word from when it started: use the previous word once and it takes the new one. Nothing changed.":
+        "La autoprotección de Arx sigue con la palabra de cuando arrancó: usa la anterior una vez y adoptará la nueva. No se ha cambiado nada.",
+    "the new authorization word was used to unlock Arx's self-protection, which still holds the word from when it started":
+        "se usó la palabra nueva para abrir la autoprotección de Arx, que aún tiene la de cuando arrancó",
+    "use the previous word once: Arx then takes the new one":
+        "usa la anterior una vez: Arx adopta entonces la nueva",
+    "Arx's configuration says self-protection off, without the word: it stays on":
+        "la configuración de Arx dice autoprotección apagada, sin la palabra: sigue puesta",
+    "editing the configuration is how an intruder would switch it off; on purpose: arx protect off (with your word)":
+        "editar la configuración es como la apagaría un intruso; a propósito: arx protect off (con tu palabra)",
 }

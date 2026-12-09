@@ -126,6 +126,12 @@ class Keeper:
         if cfg is not None:
             self.cfg = cfg
         want = settings(self.cfg)["enabled"]
+        if not want and self.sg is not None and self.unlocked_until <= time.time():
+            # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
+            # `arx protect off`, que abre antes la ventana con tu palabra; sin ella, la configuración no la quita
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_config_off_refused"})
+            want = True
         if not want:
             if self.sg is not None:
                 self.sg.close()
@@ -244,10 +250,17 @@ class Keeper:
 
     def _unlock(self, word: str, minutes, pid) -> dict:
         if not word or not config.verify_word(word, self.word or {}):
+            # la palabra de config.json, cambiada después del arranque: la de antes la abre una vez y se adopta la
+            # nueva (quien cambia config.json como root no abre nada con eso). Se avisa bajo, no como un intento
+            try:
+                current = (config.load_config() or {}).get("auth_word")
+            except Exception:  # noqa: BLE001
+                current = None
+            stale = bool(word and current and current != self.word and config.verify_word(word, current))
             with self.lock:
-                self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
-                                    "comm": _comm(pid) if pid else None})
-            return {"ok": False, "why": "word"}
+                self.events.append({"at": time.time(), "action": "self_unlock_stale" if stale else "self_unlock_refused",
+                                    "peer": pid, "comm": _comm(pid) if pid else None})
+            return {"ok": False, "why": "stale_word" if stale else "word"}
         try:
             minutes = max(1, min(UNLOCK_MAX_MIN, int(minutes or 5)))
         except (TypeError, ValueError):
@@ -341,9 +354,31 @@ def shutting_down(run=subprocess.run) -> bool:
         return False
 
 
+_PKG_FILE = re.compile(r"^arx[-_][0-9A-Za-z.+~:_-]*\.(?:rpm|deb)$")
+
+
+def _holds_arx_package(proc: str, pid: str) -> bool:
+    """¿Tiene abierto un paquete de Arx (.rpm/.deb)? `dnf upgrade` instala con librpm dentro de su proceso, sin «arx» en
+    sus argumentos, pero el fichero del paquete está abierto mientras corre su %pre (revisión de código: con la
+    protección puesta, `dnf upgrade` no podía actualizar Arx)."""
+    try:
+        fds = os.listdir(f"{proc}/{pid}/fd")
+    except OSError:
+        return False
+    for fd in fds[:4096]:
+        try:
+            target = os.readlink(f"{proc}/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/") and _PKG_FILE.match(os.path.basename(target)):
+            return True
+    return False
+
+
 def package_transaction(proc: str = "/proc") -> bool:
     """¿Se está instalando, actualizando o quitando el paquete de Arx ahora? (un gestor de paquetes con «arx» en sus
-    argumentos). Quien sea root puede instalar otro paquete llamado arx: eso es una actualización, y se juzga como tal."""
+    argumentos, o con un paquete de Arx abierto). Quien sea root puede instalar otro paquete llamado arx: eso es una
+    actualización, y se juzga como tal."""
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -357,7 +392,9 @@ def package_transaction(proc: str = "/proc") -> bool:
         if not argv:
             continue
         names = {os.path.basename(a) for a in argv[:2]}
-        if names & set(PKG_TOOLS) and any(re.search(r"(?:^|[/_\s])arx(?:[_.\s-]|$)", a) for a in argv[1:]):
+        if not names & set(PKG_TOOLS):
+            continue
+        if any(re.search(r"(?:^|[/_\s])arx(?:[_.\s-]|$)", a) for a in argv[1:]) or _holds_arx_package(proc, p):
             return True
     return False
 
@@ -382,9 +419,20 @@ class StopPolicy:
         if os.path.exists(PLANNED_STOP) and package_transaction():
             return "package"   # el preinst de una actualización de Arx (deja la marca justo antes de parar)
         st = ask_gate({"op": "status"})
-        if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time() and st.get("word") == self.word:
+        if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time() \
+                and st.get("word") in self._words():
             return "unlocked"
         return None
+
+    def _words(self) -> set:
+        """La huella de la palabra de su arranque y la de la configuración de ahora: tras cambiarla, el gate abre con
+        la de antes y adopta la nueva (revisión de código: el guardián seguía negando la parada)."""
+        out = {self.word}
+        try:
+            out.add(word_print((config.load_config() or {}).get("auth_word")))
+        except Exception:  # noqa: BLE001
+            pass
+        return out
 
     def on_term(self, signum, frame) -> None:
         why = self.decide()
@@ -466,6 +514,18 @@ def findings(events: list[dict]) -> list[dict]:
                                      comm=e.get("comm") or "?"),
                         "why": tr("someone is trying to stop Arx"), "target": {"pid": e.get("peer")},
                         "fp_key": f"self_tamper|word|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_unlock_stale":
+            out.append({"sev": "low", "kind": "self_tamper",
+                        "detail": tr("the new authorization word was used to unlock Arx's self-protection, which still "
+                                     "holds the word from when it started"),
+                        "why": tr("use the previous word once: Arx then takes the new one"),
+                        "fp_key": f"self_tamper|stale|{int(float(e.get('at') or 0)) // 600}"})
+        elif a == "self_config_off_refused":
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's configuration says self-protection off, without the word: it stays on"),
+                        "why": tr("editing the configuration is how an intruder would switch it off; on purpose: "
+                                  "arx protect off (with your word)"),
+                        "fp_key": f"self_tamper|config_off|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",
                         "detail": tr("Arx's self-protection opened with your word until {t} UTC",
@@ -485,17 +545,6 @@ def register(sub) -> None:
     pu = s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
-
-
-def _word_ok(cfg: dict) -> str | None:
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return None
-    w = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(w, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing changed."))
-        return None
-    return w
 
 
 def run(args) -> int:
@@ -526,11 +575,20 @@ def run(args) -> int:
         r = ask_gate({"op": "lock"})
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
         return 0 if r else 1
-    word = _word_ok(cfg)
-    if word is None:
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
         return 1
+    word = config.read_word(tr("Authorization word: "))
     minutes = max(1, min(UNLOCK_MAX_MIN, getattr(args, "minutes", 5) or 5))
     r = ask_gate({"op": "unlock", "word": word, "minutes": minutes if cmd == "unlock" else 10})
+    if r is not None and not r.get("ok"):   # el gate decide con la palabra de su arranque
+        print(tr("Arx's self-protection still holds the word from when it started: use the previous word once and it "
+                 "takes the new one. Nothing changed.") if r.get("why") == "stale_word"
+              else tr("Wrong word. Nothing changed."))
+        return 1
+    if r is None and not config.verify_word(word, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing changed."))
+        return 1
     if cmd == "unlock":
         if not r or not r.get("ok"):
             print(tr("The gate did not open the window (is arx-gate running?)."))

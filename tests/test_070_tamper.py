@@ -98,6 +98,14 @@ class OwnChanges(unittest.TestCase):
             self.assertEqual(len(listed), 4)
 
 
+class ProgramRisk(unittest.TestCase):
+    def test_an_empty_pipe_is_not_a_crash(self):
+        """Revisión de código: core_pattern «|» (o «|   ») tumbaba la comprobación con IndexError."""
+        for value in ("|", "|   ", "", "   "):
+            self.assertIsNone(tamper._program_risk(value))
+        self.assertEqual(tamper._program_risk("|/tmp/x %p"), "crit")
+
+
 class Firewall(unittest.TestCase):
     def setUp(self):
         self.addCleanup(tamper._fw.update, dict(tamper._fw))

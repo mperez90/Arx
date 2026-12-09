@@ -300,8 +300,27 @@ def kernel_pressure(now: float, netstat: str = NETSTAT, proc_sys: str = "/proc/s
 
 
 # ── capa 7: los registros del servidor web ───────────────────────────────────
-_REQ_RE = re.compile(r'^([0-9a-fA-F.:]{2,45}) \S+ \S{1,64} \[[^\]]{1,64}\] "[A-Z]{3,10} (\S{1,512})[^"]{0,64}" '
+_REQ_RE = re.compile(r'^([0-9a-fA-F.:]{2,45}) \S+ \S{1,64} \[([^\]]{1,64})\] "[A-Z]{3,10} (\S{1,512})[^"]{0,64}" '
                      r'(\d{3}) ')
+_LOG_TIME = re.compile(r"^(\d{2})/([A-Z][a-z]{2})/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$")
+_MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                                       "Dec"), 1)}
+CLOCK_SKEW_S = 300
+
+
+def _log_time(text: str) -> float | None:
+    """La hora de la línea (`09/Dec/2026:17:00:00 +0000`), sin depender del idioma del sistema."""
+    m = _LOG_TIME.match(text)
+    if not m or m.group(2) not in _MONTHS:
+        return None
+    from datetime import datetime, timedelta, timezone
+    try:
+        off = timedelta(hours=int(m.group(8)), minutes=int(m.group(9))) * (1 if m.group(7) == "+" else -1)
+        dt = datetime(int(m.group(3)), _MONTHS[m.group(2)], int(m.group(1)), int(m.group(4)), int(m.group(5)),
+                      int(m.group(6)), tzinfo=timezone(off))
+    except ValueError:
+        return None
+    return dt.timestamp()
 HTTP_WINDOW_S = 60
 HTTP_MIN_SPAN_S = 15
 HTTP_IPS_MAX = 20000
@@ -315,13 +334,20 @@ def http_line(line: str, now: float | None = None) -> None:
     if not m:
         return
     now = time.time() if now is None else now
-    ip, path, status = m.group(1), m.group(2).split("?", 1)[0], m.group(3)
+    ip, path, status = m.group(1), m.group(3).split("?", 1)[0], m.group(4)
+    # la hora de la LÍNEA, no la del barrido (revisión de código: tras reiniciar el guardián, 10 min de registro
+    # llegaban de golpe y un monitor a 1 req/s parecía una inundación). Lo que ya pasó de la ventana no cuenta
+    t = _log_time(m.group(2))
+    if t is None or t > now + CLOCK_SKEW_S:
+        t = now
+    elif now - t > HTTP_WINDOW_S:
+        return
     w = _http.get(ip)
-    if w is None or now - w["t0"] > HTTP_WINDOW_S:
+    if w is None or t - w["t0"] > HTTP_WINDOW_S:
         if w is None and len(_http) >= HTTP_IPS_MAX:
             for k in sorted(_http, key=lambda k: _http[k]["t0"])[:HTTP_IPS_MAX // 2]:
                 _http.pop(k, None)
-        w = _http[ip] = {"t0": now, "n": 0, "err": 0, "paths": Counter()}
+        w = _http[ip] = {"t0": t, "n": 0, "err": 0, "paths": Counter()}
     w["n"] += 1
     w["err"] += status[0] in "45"
     if path in w["paths"] or len(w["paths"]) < PATHS_MAX:

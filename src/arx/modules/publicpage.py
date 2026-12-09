@@ -92,9 +92,12 @@ def summary(days: int = 30, now: datetime | None = None) -> dict:
             if _TECH.match(tid):
                 techniques[tid] = techniques.get(tid, 0) + 1
     totals["blocked_sources"] = len(blocked)
-    # días naturales vigilados dentro de la ventana (con 2 fechas en la tabla, «1 día» confundía)
+    # días naturales vigilados dentro de la ventana (con 2 fechas en la tabla, «1 día» confundía); el primero puede ser
+    # parcial: nunca más de `days` filas ni días (revisión de código: --days 400 daba 401 y su propia validación fallaba)
     start = max(first, since) if first else None
-    covered = ((now.date() - start.date()).days + 1) if start else 0
+    covered = min(days, (now.date() - start.date()).days + 1) if start else 0
+    for old in sorted(per_day)[:-days]:
+        per_day.pop(old)
     return {"schema": SCHEMA_ID, "version": __version__,
             "generated": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00Z"),   # la hora, no el segundo
             "days": round(covered, 1),

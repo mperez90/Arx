@@ -156,7 +156,9 @@ def describe(entry: dict) -> str:
             "authorize": tr("run the pending action {id}", id=entry.get("ref")),
             "block": tr("block {ip}", ip=entry.get("ref")), "keep": tr("confirm the finding"),
             "unlock": tr("unlock the account {user}", user=entry.get("ref")),
-            "shadow": tr("send the AI operator back to the shadow")}[entry["action"]]
+            "shadow": tr("send the AI operator back to the shadow"),
+            "recover": tr("bring back the files the encryptor touched")}.get(entry.get("action"),
+                                                                             str(entry.get("action") or "?"))
     return f"{what}: {entry.get('detail') or ''}".strip(": ")
 
 

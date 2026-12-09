@@ -211,6 +211,19 @@ class Http(unittest.TestCase):
         self.assertEqual((out["45.33.32.7"]["sev"], out["45.33.32.7"]["target"]["shaped"]), ("low", False))
         self.assertEqual((out["45.33.32.9"]["sev"], out["45.33.32.9"]["target"].get("unverified")), ("low", True))
 
+    def test_a_backlog_counts_by_the_time_of_each_line(self):
+        """Revisión de código: con la hora del barrido, 10 min de un monitor a 1 req/s leídos de golpe tras un reinicio
+        eran 40 req/s y se frenaba al monitor."""
+        from datetime import datetime, timezone
+        end = datetime(2026, 12, 9, 17, 10, tzinfo=timezone.utc).timestamp()
+        for i in range(600):
+            ts = datetime.fromtimestamp(end - 600 + i, timezone.utc).strftime("%d/%b/%Y:%H:%M:%S +0000")
+            flood.http_line(f'45.33.32.9 - - [{ts}] "GET /health HTTP/1.1" 200 2 "-" "monitor"', now=end)
+        self.assertEqual(flood.http_findings(ST, now=end, peers={"45.33.32.9"}), [])
+        self.assertLessEqual(flood._http["45.33.32.9"]["n"], 61)
+        self.assertEqual(flood._log_time("09/Dec/2026:12:00:00 -0500"), flood._log_time("09/Dec/2026:17:00:00 +0000"))
+        self.assertIsNone(flood._log_time("x"))
+
     def test_slow_clients_and_allowlisted(self):
         self.feed("45.33.32.9", 100)                                   # 3 req/s
         self.feed("45.33.33.200", 3000, status="404")

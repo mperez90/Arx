@@ -71,6 +71,20 @@ class Producer(Base):
         self.assertEqual(v["expires"], "2026-12-16T18:00:00+00:00")
         self.assertEqual(vaccines.validate(v, samples=[])[0], "valid")
 
+    def test_a_rebuild_the_same_day_reaches_the_hosts(self):
+        """Revisión de código: rehecha a las 18:00 con más IPs, la vacuna del día seguía en la versión 1 y los hosts que
+        ya tenían la de las 09:00 la saltaban."""
+        morning = feed.candidates([INDICATORS], "htv-fs01", now=NOW.replace(hour=9))
+        more = dict(INDICATORS, ips=INDICATORS["ips"] + ["1.1.1.1"])
+        evening = feed.candidates([more], "htv-fs01", now=NOW)
+        self.assertEqual(morning[0]["id"], evening[0]["id"])
+        self.assertGreater(evening[0]["version"], morning[0]["version"])
+        first = feed.build(morning, self.secret, now=NOW)
+        self.assertEqual(self.receive(first)["applied"], [morning[0]["id"]])
+        second = feed.build(evening, self.secret, previous=first, now=NOW)
+        self.assertEqual(self.receive(second)["applied"], [evening[0]["id"]])
+        self.assertIn("1.1.1.1", vaccines._active()["ips"])
+
     def test_bad_input_is_refused(self):
         with self.assertRaises(ValueError):
             feed.candidates([{"ips": ["1.2.3.4"]}], "htv-fs01", now=NOW)

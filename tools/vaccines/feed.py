@@ -73,7 +73,9 @@ def candidates(indicators: list[dict], source: str, ttl_days: int = DEFAULT_TTL_
     if not ips and not hashes:
         return []
     techniques = sorted({t for k in kinds for t in attack.technique_ids(k)})
-    return [{"id": f"decoy.{source}.{now:%Y%m%d}", "version": 1,
+    # la versión, de la hora: rehacerla el mismo día con más indicadores la sube (los hosts saltan una versión que ya
+    # tienen: revisión de código)
+    return [{"id": f"decoy.{source}.{now:%Y%m%d}", "version": int(now.timestamp()),
              "description": f"Confirmed on the ASL decoy {source} on {now:%Y-%m-%d}: "
                             f"{len(ips)} attacking address(es), {len(hashes)} malicious file(s).",
              "attack": techniques, "iocs": {"ips": sorted(ips), "sha256": sorted(hashes)},

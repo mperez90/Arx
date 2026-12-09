@@ -252,9 +252,10 @@ def drop(b: dict, name: str) -> bool:
     return False
 
 
-def existing(b: dict) -> set[str]:
+def existing(b: dict) -> set[str] | None:
     """Las versiones que siguen ahí de verdad (alguien pudo borrarlas, o el sistema de ficheros se rehízo: el estado no
-    lo sabe). Una lectura por backend: un directorio, o un `lvs` para todo el grupo."""
+    lo sabe). Una lectura por backend: un directorio, o un `lvs` para todo el grupo. None si no se pudo saber (un `lvs`
+    que tarda, un error de E/S): eso NO es «no queda ninguna» (revisión de código: se olvidaban y nadie las podaba)."""
     kind = b.get("kind")
     try:
         if kind == "btrfs":
@@ -264,11 +265,13 @@ def existing(b: dict) -> set[str]:
         if kind == "copies":
             base = _copies_root() / _rootkey(b["root"])
             return {n for n in os.listdir(base) if _name_re.match(n) and (base / n / "index.json").is_file()}
+    except FileNotFoundError:
+        return set()   # el directorio de versiones ya no está: de verdad no queda ninguna
     except OSError:
-        return set()
+        return None
     if kind == "lvm-thin":
         rc, txt = _run(["lvs", "--noheadings", "-o", "lv_name", b["vg"]], timeout=20)
-        return {n.strip() for n in txt.splitlines() if _name_re.match(n.strip())} if rc == 0 else set()
+        return {n.strip() for n in txt.splitlines() if _name_re.match(n.strip())} if rc == 0 else None
     return set()
 
 
@@ -418,15 +421,24 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
         ident = fs_id(b)
         if r.get("fs") != ident:   # otro sistema de ficheros (o el primero): lo de antes no es de este
             r.update(versions=[], fs=ident, last_try=0)
-        there = existing(b) if r.get("versions") else set()
-        r["versions"] = [v for v in r.get("versions", []) if v["name"] in there]
-        if r["versions"] and now - float(r.get("last_try") or 0) < EVERY_S:
+        had = bool(r.get("versions"))
+        there = existing(b) if had else set()
+        if there is not None:   # sin poder listar, lo anotado se queda (y se poda cuando se pueda)
+            r["versions"] = [v for v in r.get("versions", []) if v["name"] in there]
+        vanished = had and not r["versions"]   # las borraron o se rehízo el disco: otra en el acto (lab B3)
+        # una vez por hora, haya versiones o no: sin ninguna porque no se pudo (no cabe, el pool lleno) se recorría la
+        # raíz entera cada 5 min (revisión de código)
+        if not vanished and now - float(r.get("last_try") or 0) < EVERY_S:
             continue
         r["last_try"] = now
         r["kind"] = b.get("kind")
+        t0 = time.monotonic()
         name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
         if name:
-            r["versions"] = [*r.get("versions", []), {"name": name, "at": now}][-200:]
+            # una copia se hace fichero a fichero: vale desde que TERMINA (lo que cifraran durante el recorrido no es
+            # «de antes»); una instantánea es atómica, vale desde que empieza
+            at = now + (time.monotonic() - t0 if b.get("kind") == "copies" else 0.0)
+            r["versions"] = [*r.get("versions", []), {"name": name, "at": at}][-200:]
             r["last"] = now
             kept = keep([(v["name"], v["at"]) for v in r["versions"]], now)
             for v in [v for v in r["versions"] if v["name"] not in kept]:
@@ -570,6 +582,14 @@ def _root_dir(path: str) -> bool:
     return stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
 
 
+def evidence_base(b: dict) -> str:
+    """Dónde va lo cifrado: en btrfs, el MISMO subvolumen que el fichero (entre subvolúmenes, rename da EXDEV y no se
+    restauraba nada: revisión de código); en los demás, su montaje."""
+    if b.get("kind") == "btrfs" and b.get("subvol"):
+        return b["subvol"]
+    return b.get("mount") or "/"
+
+
 def evidence_dir(mount: str, fp: str) -> str | None:
     """`<montaje>/.arx-recovery/<id>`, creado por root, 0700, comprobado nivel a nivel: si alguien puso ahí un enlace o
     un directorio suyo (un montaje escribible por todos), no se usa."""
@@ -654,6 +674,8 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
         if root not in checked:   # solo las que siguen ahí y son de este sistema de ficheros
             ok = (_load()["roots"].get(root) or {}).get("fs") == fs_id(b)
             there = existing(b) if ok else set()
+            if there is None:   # sin poder listar: lo anotado (si falta de verdad, la vista fallará y se dirá)
+                there = {v["name"] for v in versions(root)}
             checked[root] = [v for v in versions(root) if v["name"] in there]
         vs = [v for v in checked[root] if v["at"] < since - SAFETY_S]
         if not vs:
@@ -661,7 +683,7 @@ def recover(fp: str, target: dict, cfg: dict | None = None, roots: list[str] | N
             continue
         v = vs[-1]
         orig = original_name(path, target.get("ext"))
-        mnt = b.get("mount") or "/"
+        mnt = evidence_base(b)
         evidence = evidence_dir(mnt, fp)
         if evidence is None:   # sin un sitio seguro para lo cifrado, no se sobrescribe nada
             missing.append(path)
