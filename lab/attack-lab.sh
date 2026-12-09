@@ -80,6 +80,12 @@ n = sum(1 for fp, e in list(response.load_findings().items())
         if isinstance(e, dict) and e.get('kind') == 'integrity' and not e.get('gone_at') and response.accept(fp))
 print(f'  deriva de integridad anterior aceptada: {n}')
 PY"
+# un servidor de verdad tiene cortafuegos: una regla DROP de iptables que «Disable iptables» y «Modify/delete iptables
+# firewall rules» puedan quitar (en una máquina recién creada no hay ninguna: vaciarla no quitaba nada). Se deja un
+# barrido para que el guardián la vea como estado previo
+on "command -v iptables >/dev/null || { (command -v apt-get >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq iptables) || dnf -y -q install iptables-nft; } >/dev/null 2>&1
+    iptables -C INPUT -p tcp --dport 23 -j DROP 2>/dev/null || iptables -A INPUT -p tcp --dport 23 -j DROP
+    sleep 40"
 on "touch /etc/arxlab-attack; python3 -c \"
 import json, sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); from arx.modules import response
 json.dump([u['id'] for u in response.undoable()], open('/var/tmp/arxlab-attack-undo.json', 'w'))\""

@@ -98,6 +98,69 @@ class OwnChanges(unittest.TestCase):
             self.assertEqual(len(listed), 4)
 
 
+class Journal(unittest.TestCase):
+    """ATT&CK A5 (T1685.006): borrar el diario de systemd (`journalctl --vacuum-time=0`, `rm`) y dejarlo solo en memoria
+    (`Storage=none`) no se veía."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(tamper._journal.clear)
+        tamper._journal.clear()
+        self.m = os.path.join(self.d, "0123456789abcdef0123456789abcdef")
+        os.makedirs(self.m)
+
+    def touch(self, name):
+        open(os.path.join(self.m, name), "w").close()
+
+    def test_rotation_and_pruning_are_journald(self):
+        self.touch("system.journal")
+        for i in range(5):
+            self.touch(f"system@abc-{i:016x}-{i:016x}.journal")
+        self.assertEqual(tamper.journal(self.d), [])                       # el primer barrido solo mira
+        ino = os.lstat(os.path.join(self.m, "system.journal")).st_ino
+        os.rename(os.path.join(self.m, "system.journal"), os.path.join(self.m, "system@abc-9-9.journal"))
+        self.touch("system.journal")                                       # rotó: el inodo quedó como archivado
+        os.unlink(os.path.join(self.m, "system@abc-0000000000000000-0000000000000000.journal"))   # poda del más viejo
+        self.assertEqual(tamper.journal(self.d), [])
+        self.assertIn(ino, [os.lstat(os.path.join(self.m, n)).st_ino for n in os.listdir(self.m)])
+
+    def test_vacuum_to_zero_and_a_deleted_active_file_are_tamper(self):
+        self.touch("system.journal")
+        for i in range(4):
+            self.touch(f"system@abc-{i}-{i}.journal")
+        tamper.journal(self.d)
+        for n in os.listdir(self.m):
+            if "@" in n:
+                os.unlink(os.path.join(self.m, n))
+        f = tamper.journal(self.d)
+        self.assertEqual([(x["kind"], x["sev"], x["target"]["what"]) for x in f], [("log_tamper", "high", "emptied")])
+        os.unlink(os.path.join(self.m, "system.journal"))
+        f = tamper.journal(self.d)
+        self.assertEqual([x["target"]["what"] for x in f], ["gone"])
+
+    def test_storage_none_is_reported_hardening_is_not(self):
+        conf = os.path.join(self.d, "journald.conf")
+        dropins = os.path.join(self.d, "journald.conf.d")
+        os.makedirs(dropins)
+        with open(conf, "w") as f:
+            f.write("[Journal]\n#Storage=auto\n")
+        paths = (conf, dropins)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d}):
+            self.assertEqual(tamper.journald_storage(paths), [])            # aprende «auto»
+            with open(conf, "w") as f:
+                f.write("[Journal]\n#Storage=none\n")                     # un comentario: nada cambia (la prueba de Atomic)
+            self.assertEqual(tamper.journald_storage(paths), [])
+            with open(os.path.join(dropins, "90-x.conf"), "w") as f:
+                f.write("[Journal]\nStorage=none\n")
+            out = tamper.journald_storage(paths)
+            self.assertEqual([(x["kind"], x["sev"]) for x in out], [("log_tamper", "high")])
+            self.assertEqual(tamper.journald_storage(paths), [])            # una vez
+            with open(os.path.join(dropins, "90-x.conf"), "w") as f:
+                f.write("[Journal]\nStorage=persistent\n")
+            self.assertEqual(tamper.journald_storage(paths), [])            # endurecer: sin aviso
+
+
 class ProgramRisk(unittest.TestCase):
     def test_an_empty_pipe_is_not_a_crash(self):
         """Revisión de código: core_pattern «|» (o «|   ») tumbaba la comprobación con IndexError."""

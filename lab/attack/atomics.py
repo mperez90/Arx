@@ -163,6 +163,7 @@ def attempt(tech: str, ex: dict, args: dict, wait: int, context: str) -> dict:
 # «Reboot Linux Host via Kernel System Request», T1685: los dos servidores reiniciados y los resultados perdidos)
 # Y lo que escribe sin fin en un fichero («Delete log files via cat utility»: `cat /dev/zero > /var/log/messages`, 36 GB de
 # ceros en sus 90 s; el servidor de Ubuntu se quedó sin disco y la medición se cortó)
+SETTLE_S = 40   # un barrido (30 s) y su margen
 _DESTRUCTIVE_RE = re.compile(r"/proc/sysrq-trigger|\b(?:reboot|shutdown|halt|poweroff)\b|\binit\s+[06]\b|"
                              r"\bsystemctl\s+(?:reboot|poweroff|halt|kexec)\b|"
                              r"\bcat\s+/dev/(?:zero|urandom|random)\s*>|"
@@ -182,6 +183,7 @@ def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict
         return {**row, "result": "skipped", "why": "reboots or halts the host: not run in the lab"}
     if "PathToAtomicsFolder" in cmd or "$PathToAtomicsFolder" in json.dumps(args):
         return {**row, "result": "skipped", "why": "needs Atomic's own files"}
+    settled = False
     for dep in test.get("dependencies") or []:
         pre = fill(dep.get("prereq_command") or "", args)
         if pre and sh(test.get("dependency_executor_name", ex["name"]), pre, 60)[0] != 0:
@@ -190,6 +192,11 @@ def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict
                     sh(test.get("dependency_executor_name", ex["name"]), get, 300)[0] != 0 or \
                     sh(test.get("dependency_executor_name", ex["name"]), pre, 60)[0] != 0:
                 return {**row, "result": "skipped", "why": f"prerequisite: {str(dep.get('description'))[:120]}"}
+            settled = True
+    if settled:
+        # lo que el requisito acaba de poner (una regla DROP que la prueba quita) existía antes en un servidor de verdad:
+        # se deja que el guardián lo vea como estado previo (ATT&CK A5: añadida y quitada en 1 s, no había «antes»)
+        time.sleep(SETTLE_S)
     # lo que la prueba añade con `>>` vuelve a estar como estaba al terminar (la limpieza de Atomic no siempre lo deja
     # igual: «Append to the system shell profile» borra otro texto del que añade)
     targets = append_targets(cmd)

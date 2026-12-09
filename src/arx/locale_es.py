@@ -5217,4 +5217,12 @@ ES = {
         "la configuración de Arx dice autoprotección apagada, sin la palabra: sigue puesta",
     "editing the configuration is how an intruder would switch it off; on purpose: arx protect off (with your word)":
         "editar la configuración es como la apagaría un intruso; a propósito: arx protect off (con tu palabra)",
+    "journald no longer keeps the logs on disk (Storage={v}, it was {b})":
+        "journald ya no guarda los registros en disco (Storage={v}, antes {b})",
+    "with the journal only in memory, a reboot erases the traces: it is how an intruder hides":
+        "con el diario solo en memoria, un reinicio borra las huellas: así se esconde un intruso",
+    "the system journal {path} was deleted (journald did not rotate it)":
+        "se borró el diario del sistema {path} (journald no lo rotó)",
+    "{n} of {m} archived journal files in {path} were deleted at once (journald only prunes the oldest)":
+        "se borraron de golpe {n} de {m} ficheros archivados del diario en {path} (journald solo poda los más viejos)",
 }

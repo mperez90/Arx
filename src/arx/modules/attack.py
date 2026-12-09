@@ -207,6 +207,8 @@ def technique_ids(kind: str | None, target: dict | None = None) -> list[str]:
     if kind == "integrity":
         group = (target or {}).get("file") if isinstance(target, dict) else None
         return list(BY_GROUP.get(group or "", ()))
+    if kind == "log_tamper" and isinstance(target, dict) and target.get("what") == "storage":
+        return ["T1685"]   # el diario solo en memoria: debilitar el registro, no borrarlo
     if kind == "attack_tool":   # por la categoría de la herramienta (ttp.CATEGORIES), nunca por lo que diga el hallazgo
         from arx.modules import ttp
         cat = (target or {}).get("category") if isinstance(target, dict) else None

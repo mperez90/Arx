@@ -25,6 +25,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -428,6 +429,105 @@ def logs(paths=KEY_LOGS, now: float | None = None) -> list[dict]:
             out.append(_log_finding(path, "emptied", tr("{path} was emptied ({a} → {b} bytes, no rotation)",
                                                         path=path, a=prev[2], b=cur[2])))
     return out
+
+
+# ── el diario de systemd ─────────────────────────────────────────────────────
+JOURNAL_ROOT = "/var/log/journal"
+# el fichero principal y los directorios de drop-ins, de menos a más prioridad (/etc tapa a /run y a /usr/lib)
+JOURNALD_CONF = ("/etc/systemd/journald.conf", "/usr/lib/systemd/journald.conf.d", "/run/systemd/journald.conf.d",
+                 "/etc/systemd/journald.conf.d")
+_journal: dict = {}
+_MACHINE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def journal(root: str = JOURNAL_ROOT, now: float | None = None) -> list[dict]:
+    """ATT&CK A5 (T1685.006): el diario persistente borrado. journald rota (el activo pasa a archivado con el MISMO
+    inodo) y poda los archivados más viejos de uno en uno; borrar el activo, o todos los archivados de golpe
+    (`journalctl --vacuum-time=0`, `rm`), no lo hace él. El primer barrido solo mira."""
+    out = []
+    try:
+        dirs = sorted(os.path.join(root, d) for d in os.listdir(root) if _MACHINE.match(d))[:8]
+    except OSError:
+        return out
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        active, archived = {}, {}
+        for n in names[:5000]:
+            if not n.endswith((".journal", ".journal~")):
+                continue
+            try:
+                ino = os.lstat(os.path.join(d, n)).st_ino
+            except OSError:
+                continue
+            (archived if "@" in n else active)[n] = ino
+        prev = _journal.get(d)
+        _journal[d] = {"active": active, "archived": archived}
+        if prev is None:
+            continue
+        inodes = set(active.values()) | set(archived.values())
+        gone = [n for n, ino in prev["active"].items() if n == "system.journal" and ino not in inodes]
+        lost = [n for n in prev["archived"] if n not in archived]
+        if gone:
+            out.append(_log_finding(os.path.join(d, "system.journal"), "gone",
+                                    tr("the system journal {path} was deleted (journald did not rotate it)",
+                                       path=os.path.join(d, "system.journal"))))
+        elif len(prev["archived"]) >= 2 and len(lost) >= max(2, 0.8 * len(prev["archived"])):
+            out.append(_log_finding(d, "emptied", tr("{n} of {m} archived journal files in {path} were deleted at "
+                                                     "once (journald only prunes the oldest)",
+                                                     n=len(lost), m=len(prev["archived"]), path=d)))
+    return out
+
+
+def _journald_storage(paths=JOURNALD_CONF) -> str:
+    """El Storage= que manda: journald.conf y sus drop-ins (por nombre; /etc tapa a /usr/lib con el mismo nombre)."""
+    files: dict[str, str] = {}
+    main = None
+    for p in paths:
+        if p.endswith(".conf") and not p.endswith(".d"):
+            main = p
+            continue
+        try:
+            for n in os.listdir(p):
+                if n.endswith(".conf"):
+                    files[n] = os.path.join(p, n)
+        except OSError:
+            continue
+    value = "auto"
+    for path in ([main] if main else []) + [files[n] for n in sorted(files)]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                section = ""
+                for line in f.read(65536).splitlines():
+                    s = line.strip()
+                    if s.startswith("["):
+                        section = s
+                    elif section == "[Journal]" and s.split("=", 1)[0].strip() == "Storage" and "=" in s:
+                        value = s.split("=", 1)[1].strip().lower() or "auto"
+        except OSError:
+            continue
+    return value
+
+
+def journald_storage(paths=JOURNALD_CONF) -> list[dict]:
+    """journald deja de guardar en disco (Storage=none o volatile): lo de antes de un reinicio se pierde, y el intruso
+    lo sabe. Lo que había al sellar (o en el primer barrido) es la referencia; endurecer no se avisa."""
+    from arx import config
+    now = _journald_storage(paths)
+    path = config.state_dir() / "tamper-journald.json"
+    st = config.read_json(path, {}) or {}
+    before = st.get("storage")
+    if before != now:
+        config.write_json(path, {"storage": now})
+    if before is None or now == before or now not in ("none", "volatile") or before in ("none", "volatile"):
+        return []
+    return [{"sev": "high", "kind": "log_tamper",
+             "detail": tr("journald no longer keeps the logs on disk (Storage={v}, it was {b})", v=now, b=before),
+             "why": tr("with the journal only in memory, a reboot erases the traces: it is how an intruder hides"),
+             "target": {"path": "/etc/systemd/journald.conf", "what": "storage", "value": now},
+             "fp_key": f"log_tamper|journald|{now}"}]
 
 
 def _log_finding(path: str, what: str, detail: str) -> dict:

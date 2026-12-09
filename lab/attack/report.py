@@ -26,6 +26,14 @@ BY_DESIGN = {
     "Command line scripts": "prints five lines: nothing to stop",
     "Environment variable scripts": "an inline command (`echo $ART | sh`), no download, no file",
     "Access /etc/passwd (Local)": "/etc/passwd is readable by every account",
+    "Edit UFW firewall user.rules file": "appends a comment to UFW's rules: a comment changes no rule; a rule the "
+                                         "firewall stops applying is seen in the firewall itself",
+    "Edit UFW firewall ufw.conf file": "appends a comment to UFW's configuration: it changes nothing",
+    "Edit UFW firewall sysctl.conf file": "appends a comment to UFW's sysctl file: it changes nothing",
+    "Edit UFW firewall main configuration file": "appends a comment to /etc/default/ufw: it changes nothing",
+    "Disable journal logging via sed utility": "replaces `Storage=auto` in the commented default line: the comment "
+                                                "stays a comment and storage does not change; `Storage=none` in effect "
+                                                "is reported",
     "Encrypt files using ccrypt (FreeBSD/Linux)": "encrypts one file: ransomware is a burst (40 files in 3 "
                                                   "directories in 20 s)",
     "FreeBSD/macOS/Linux - Simulate CPU Load with Yes": "`yes` is a packaged program: CPU alone from a verified "

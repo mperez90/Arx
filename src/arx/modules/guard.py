@@ -958,7 +958,8 @@ def _mac(sets: dict, snap: dict) -> list[dict]:
 def _tamper(sets: dict, snap: dict) -> list[dict]:
     """A4: el cortafuegos del host, los sysctl que protegen el núcleo y los registros clave."""
     from arx.modules import tamper
-    out = _quietly(tamper.firewall, []) + _quietly(tamper.logs, [])
+    out = _quietly(tamper.firewall, []) + _quietly(tamper.logs, []) + _quietly(tamper.journal, []) + \
+        _quietly(tamper.journald_storage, [])
     now = (snap.get("sets") or {}).get("sysctl")
     if now is None:
         now = tamper.sysctl_items()
