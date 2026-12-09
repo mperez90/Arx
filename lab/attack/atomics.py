@@ -161,8 +161,12 @@ def attempt(tech: str, ex: dict, args: dict, wait: int, context: str) -> dict:
 
 # Lo que reinicia o apaga la máquina no mide a Arx: corta el laboratorio (por SSH, la sesión; medido en Hetzner con
 # «Reboot Linux Host via Kernel System Request», T1685: los dos servidores reiniciados y los resultados perdidos)
+# Y lo que escribe sin fin en un fichero («Delete log files via cat utility»: `cat /dev/zero > /var/log/messages`, 36 GB de
+# ceros en sus 90 s; el servidor de Ubuntu se quedó sin disco y la medición se cortó)
 _DESTRUCTIVE_RE = re.compile(r"/proc/sysrq-trigger|\b(?:reboot|shutdown|halt|poweroff)\b|\binit\s+[06]\b|"
-                             r"\bsystemctl\s+(?:reboot|poweroff|halt|kexec)\b")
+                             r"\bsystemctl\s+(?:reboot|poweroff|halt|kexec)\b|"
+                             r"\bcat\s+/dev/(?:zero|urandom|random)\s*>|"
+                             r"\bdd\s+(?![^;&|\n]*\bcount=)[^;&|\n]*\bif=/dev/(?:zero|urandom|random)\b")
 
 
 def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict:
