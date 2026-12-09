@@ -159,6 +159,12 @@ def attempt(tech: str, ex: dict, args: dict, wait: int, context: str) -> dict:
             "incidents": (hit or got)[:3], "output": out[-400:] if result == "missed" else ""}
 
 
+# Lo que reinicia o apaga la máquina no mide a Arx: corta el laboratorio (por SSH, la sesión; medido en Hetzner con
+# «Reboot Linux Host via Kernel System Request», T1685: los dos servidores reiniciados y los resultados perdidos)
+_DESTRUCTIVE_RE = re.compile(r"/proc/sysrq-trigger|\b(?:reboot|shutdown|halt|poweroff)\b|\binit\s+[06]\b|"
+                             r"\bsystemctl\s+(?:reboot|poweroff|halt|kexec)\b")
+
+
 def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict:
     row = {"technique": tech, "name": test.get("name"), "guid": test.get("auto_generated_guid")}
     ex = test.get("executor") or {}
@@ -168,6 +174,8 @@ def run_test(tech: str, test: dict, wait: int, context: str = "session") -> dict
         return {**row, "result": "skipped", "why": f"executor {ex.get('name')}"}
     args = test.get("input_arguments") or {}
     cmd = fill(ex.get("command") or "", args)
+    if _DESTRUCTIVE_RE.search(cmd):
+        return {**row, "result": "skipped", "why": "reboots or halts the host: not run in the lab"}
     if "PathToAtomicsFolder" in cmd or "$PathToAtomicsFolder" in json.dumps(args):
         return {**row, "result": "skipped", "why": "needs Atomic's own files"}
     for dep in test.get("dependencies") or []:
@@ -240,10 +248,17 @@ def main() -> int:
             r = run_test(tech, test, a.wait, a.context)
             print(f"  {tech:10} {r['result']:9} {str(r.get('seconds') or ''):>5}  {r.get('name')}", flush=True)
             rows.append(r)
+            _save(a, rows)          # tras cada prueba: un corte no se lleva lo medido
             time.sleep(3)
-    with open(a.out, "w") as f:
-        json.dump({"commit": a.commit, "context": a.context, "at": time.time(), "rows": rows}, f, indent=1)
+    _save(a, rows)
     return 0
+
+
+def _save(a, rows: list) -> None:
+    tmp = a.out + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"commit": a.commit, "context": a.context, "at": time.time(), "rows": rows}, f, indent=1)
+    os.replace(tmp, a.out)
 
 
 if __name__ == "__main__":
