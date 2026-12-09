@@ -408,6 +408,30 @@ def _lab_model(guard, fp, verdict="threat", confidence=92):
     guard._verdicts_with_engine = lambda new, b, c: guard.checked_verdicts(obj, {fp})
 
 
+def identity_story(ip):
+    """P0-4 (plan definitivo de 0.1.0): una cuenta se cierra por lo que hace tras entrar, no por el acceso solo ni por
+    un modelo. bob entra con su contraseña robada, planta en su ~/.bashrc una línea que baja y ejecuta código y lanza
+    un programa oculto desde /var/tmp: la historia la contienen las reglas, sin clave de IA."""
+    from arx.modules import baseline, guard, intrusion
+    _slate()
+    base = baseline.load()
+    cfg = {"lab": True}
+    for attempt in range(6):   # el .bashrc y el programa llegan con la sesión: a veces en el barrido siguiente
+        findings, _outcomes = guard.sweep(base, enforce=True, include_suid=False, cfg=cfg)
+        reps = intrusion.step(findings, cfg, True)
+        if reps:
+            break
+        time.sleep(3)
+    rep = next((r for r in reps if r.get("user") == "bob"), {}) if reps else {}
+    print("  " + (rep.get("summary") or "(no story contained)").replace("\n", "\n  "))
+    locked = sh(["passwd", "-S", "bob"]).stdout.split()[1] == "L"
+    ip_blocked = ip in _nft_set("block_ipv4")
+    ok = bool(rep.get("locked")) and locked and ip_blocked and not _alive_of("bob")
+    print(f"[{'PASS' if ok else 'FAIL'}] identidad por su historia: cuenta bloqueada={locked} · nada de bob vivo · "
+          f"IP de origen bloqueada={ip_blocked}")
+    return 0 if ok else 1
+
+
 def identity_llm(ip):
     """Veredicto del modelo de punta a punta. El modelo se sustituye por su respuesta: lo que se
     prueba es qué hace Arx con ella. El acceso (sin terminal) y la línea falsa son reales."""
@@ -461,13 +485,17 @@ def identity_forged():
     if forged is None:
         print("[FAIL] línea falsa: logger no llegó a auth.log; la prueba no prueba nada")
         return 1
+    # P0-4: ni el modelo (que ya no cierra cuentas por un acceso) ni la historia (un acceso solo no es una intrusión)
+    from arx.modules import intrusion
     _lab_model(guard, forged[1]["fp"])
     slow = guard.SlowLayer({}, base, enforce=True)
     slow.feed([forged[0]], [forged[1]])
+    reps = intrusion.step(findings, {}, True)
     untouched = sh(["passwd", "-S", "dana"]).stdout.split()[1] == "P"
-    said = "forged" in (slow.reports[0]["summary"] if slow.reports else "")
-    ok = untouched and said
-    print(f"[{'PASS' if ok else 'FAIL'}] línea falsificada con logger: dana intacta={untouched} · el dueño lo sabe={said}")
+    no_story = not any(r.get("user") == "dana" for r in reps)
+    ok = untouched and no_story and not slow.reports
+    print(f"[{'PASS' if ok else 'FAIL'}] línea falsificada con logger: dana intacta={untouched} · "
+          f"sin historia contenida={no_story}")
     return 0 if ok else 1
 
 
@@ -810,6 +838,8 @@ def main():
         return hostile()
     if mode == "identity":
         return identity()
+    if mode == "identity-story":
+        return identity_story(sys.argv[2])
     if mode == "identity-llm":
         return identity_llm(sys.argv[2])
     if mode == "operator":
