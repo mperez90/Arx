@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import pwd
 import re
+import signal
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -318,13 +319,45 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
 
 
 # ── la contención ────────────────────────────────────────────────────────────
+def _recorded_pids(t: dict) -> list[int]:
+    """Los procesos que vio el hallazgo, nunca «todos los de ese programa»: un intérprete compartido (python3, bash)
+    lo usan también los servicios legítimos."""
+    pids = [p for p in (t.get("pids") or []) if isinstance(p, int) and not isinstance(p, bool) and p > 1]
+    if isinstance(t.get("pid"), int) and t["pid"] > 1 and t["pid"] not in pids:
+        pids.append(t["pid"])
+    return pids
+
+
+def _end(fi: dict) -> str | None:
+    """Termina los procesos concretos de una señal (por su identidad: nacimiento o programa) y, si su programa no es del
+    sistema ni compartido, lo manda a la cuarentena (`arx restore` lo devuelve). Ya se guardó la copia de evidencia."""
+    from arx.modules import baseline, response
+    t = fi.get("target") or {}
+    exe = str(t.get("exe") or "")
+    births = t.get("births") or {}
+    pids = [p for p in _recorded_pids(t) if not response._is_own_process(p)]
+    killed = sum(response._signal(p, signal.SIGKILL, **({"birth": births[str(p)]} if str(p) in births
+                                                        else {"exe": exe}))
+                 for p in pids) if exe.startswith("/") else 0
+    parts = [tr("{n} process(es) of {exe} ended", n=killed, exe=exe)] if killed else []
+    if exe.startswith("/") and not exe.startswith(baseline._SYSTEM_DIRS) and not response.shared_exe(exe) \
+            and os.path.isfile(exe):
+        q = response.quarantine_file(exe)
+        if q:
+            parts.append(tr("{exe} moved to quarantine (arx restore {q} puts it back)", exe=exe,
+                            q=os.path.basename(q)))
+    return " · ".join(parts) or None
+
+
 def _evidence(signals: list[dict]) -> list[str]:
     from arx.modules import response
     kept = []
     for s in signals:
         t = (s.get("finding") or {}).get("target") or {}
         exe = str(t.get("exe") or "")
-        for pid in _pids_of(t)[:4]:
+        if response.shared_exe(exe):   # copiar el intérprete no prueba nada; lo que prueba es su script
+            continue
+        for pid in _recorded_pids(t)[:4]:
             if not exe.startswith("/"):
                 break
             q = response.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
@@ -370,12 +403,13 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
             b = response._block_origin(other, user, cfg)
             if b:
                 rep["done"].append(b)
-    else:  # una cuenta de servicio: sus procesos implicados, no la cuenta (tumbaría el servicio)
-        for s in actor["signals"]:
-            if s["cls"] in (EXEC, IMPACT):
-                fi = s.get("finding") or {}
-                if str((fi.get("target") or {}).get("exe") or "").startswith("/"):
-                    rep["done"].append(response._kill_and_quarantine({**fi, "kind": "processes"}))
+    # sus procesos implicados: los de una cuenta de servicio (bloquearla tumbaría el servicio), y los que aún vivan de
+    # una cuenta ya bloqueada (lo lanzado como root desde su sesión no lo cierra el bloqueo de la cuenta)
+    for s in actor["signals"]:
+        if s["cls"] in (EXEC, IMPACT):
+            done = _end(s.get("finding") or {})
+            if done:
+                rep["done"].append(done)
     # la persistencia: lo plantado a la cuarentena, lo cambiado de vuelta desde la bóveda
     for s in actor["signals"]:
         fi = s.get("finding") or {}
