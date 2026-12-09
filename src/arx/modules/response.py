@@ -1563,16 +1563,41 @@ def _kill_and_quarantine(finding: dict) -> str:
     return " · ".join(parts)
 
 
+def _open_privileged_file(path: str) -> tuple[int | None, str | None]:
+    """(fd, error) de un fichero al que se le va a quitar un privilegio, abierto SIN seguir enlaces de usuario en
+    ningún tramo de la ruta (safepath.open_parent; O_NOFOLLOW solo protegía el último): `~/d/sudo` con `~/d` cambiado
+    por un enlace a /usr/bin quitaba el SUID a sudo (revisión de seguridad de P0). Y nunca uno con varios enlaces
+    duros: el mismo inodo con otro nombre puede ser un binario del sistema."""
+    from arx.modules import safepath
+    opened = safepath.open_parent(path)
+    if opened is None:
+        return None, tr("{path} passes through a link that is not trusted, or is gone: not touched",
+                        path=printable(path))
+    pfd, name = opened
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pfd)
+    except OSError as e:
+        return None, tr("could not open {path} ({strerror})", path=printable(path), strerror=e.strerror)
+    finally:
+        os.close(pfd)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return None, tr("{path} is no longer a regular file: not touched", path=printable(path))
+    if st.st_nlink > 1:
+        os.close(fd)
+        return None, tr("{path} has other hard links (the same file under another name): not touched",
+                        path=printable(path))
+    return fd, None
+
+
 def _drop_suid(path: str) -> str:
     """Quita el bit SUID sin borrar nada: deja de dar root y sigue ahí como evidencia."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        return tr("could not open {path} ({strerror})", path=printable(path), strerror=e.strerror)
+    fd, err = _open_privileged_file(path)
+    if fd is None:
+        return err or ""
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return tr("{path} is no longer a regular file: not touched", path=printable(path))
         os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~0o6000)
     except OSError as e:
         return tr("could not change {path} ({strerror})", path=printable(path), strerror=e.strerror)
@@ -1584,13 +1609,10 @@ def _drop_suid(path: str) -> str:
 
 def _drop_caps(path: str) -> str:
     """W6: quita las capacidades de un fichero sin borrarlo (sigue ahí como evidencia)."""
+    fd, err = _open_privileged_file(path)
+    if fd is None:
+        return err or ""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        return tr("could not open {path} ({strerror})", path=printable(path), strerror=e.strerror)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return tr("{path} is no longer a regular file: not touched", path=printable(path))
         os.removexattr(fd, "security.capability")
     except (OSError, AttributeError) as e:
         return tr("could not change {path} ({strerror})", path=printable(path),

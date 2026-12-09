@@ -4703,4 +4703,8 @@ ES = {
         '{d} días sin un solo desacuerdo ({n} decisiones)',
     '   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured precision earns acting (what is plainly harm it decides from the start) (y/n)':
         '   Modo sombra para lo ambiguo: el operador IA anota lo que haría hasta que su precisión medida le permita actuar (lo que es claramente daño lo decide desde el principio) (s/n)',
+    '{path} passes through a link that is not trusted, or is gone: not touched':
+        '{path} pasa por un enlace que no es de fiar, o ya no está: no se toca',
+    '{path} has other hard links (the same file under another name): not touched':
+        '{path} tiene otros enlaces duros (el mismo fichero con otro nombre): no se toca',
 }

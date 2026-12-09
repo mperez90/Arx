@@ -545,10 +545,44 @@ def _recorded_pids(t: dict) -> list[int]:
     return pids
 
 
-def _end(fi: dict) -> str | None:
-    """Termina los procesos concretos de una señal (por su identidad: nacimiento o programa) y, si su programa no es del
-    sistema ni compartido, lo manda a la cuarentena (`arx restore` lo devuelve). Ya se guardó la copia de evidencia."""
-    from arx.modules import baseline, response
+_WRITABLE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/")
+
+
+def _actor_owns_dropper(path: str, user: str | None) -> bool:
+    """¿Se puede quitar de en medio ese programa? Solo lo que el actor dejó en un sitio que él puede escribir (/tmp,
+    /var/tmp, /dev/shm, su $HOME o su /run/user), suyo y con un solo enlace, visto sin seguir enlaces de usuario. Una
+    lista de exclusión no basta (revisión de seguridad de P0): un falso minero lanzado con el cargador dinámico
+    (/usr/lib64/ld-linux-x86-64.so.2 en RHEL) hacía que Arx lo borrara y el servidor quedaba inservible."""
+    from arx.modules import safepath
+    if not user:
+        return False
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return False
+    places = _WRITABLE_PLACES + (f"/run/user/{pw.pw_uid}/",) + \
+        ((pw.pw_dir.rstrip("/") + "/",) if pw.pw_dir.startswith("/home/") else ())
+    if not path.startswith(places):
+        return False
+    opened = safepath.open_parent(path)
+    if opened is None:
+        return False
+    pfd, name = opened
+    try:
+        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+    except OSError:
+        return False
+    finally:
+        os.close(pfd)
+    import stat as _stat
+    return _stat.S_ISREG(st.st_mode) and st.st_uid == pw.pw_uid and st.st_nlink == 1
+
+
+def _end(fi: dict, user: str | None = None) -> str | None:
+    """Termina los procesos concretos de una señal (por su identidad: nacimiento o programa) y, si su programa es un
+    dropper del propio actor en un sitio que él escribe, lo manda a la cuarentena (`arx restore` lo devuelve). Nada
+    más se borra: lo demás ya quedó copiado como evidencia."""
+    from arx.modules import response
     t = fi.get("target") or {}
     exe = str(t.get("exe") or "")
     births = t.get("births") or {}
@@ -557,8 +591,7 @@ def _end(fi: dict) -> str | None:
                                                         else {"exe": exe}))
                  for p in pids) if exe.startswith("/") else 0
     parts = [tr("{n} process(es) of {exe} ended", n=killed, exe=exe)] if killed else []
-    if exe.startswith("/") and not exe.startswith(baseline._SYSTEM_DIRS) and not response.shared_exe(exe) \
-            and os.path.isfile(exe):
+    if exe.startswith("/") and not response.shared_exe(exe) and _actor_owns_dropper(exe, user):
         q = response.quarantine_file(exe)
         if q:
             parts.append(tr("{exe} moved to quarantine (arx restore {q} puts it back)", exe=exe,
@@ -625,7 +658,7 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
     # una cuenta ya bloqueada (lo lanzado como root desde su sesión no lo cierra el bloqueo de la cuenta)
     for s in actor["signals"]:
         if s["cls"] in (EXEC, IMPACT):
-            done = _end(s.get("finding") or {})
+            done = _end(s.get("finding") or {}, user)
             if done:
                 rep["done"].append(done)
     # la persistencia: lo plantado a la cuarentena, lo cambiado de vuelta desde la bóveda
@@ -756,6 +789,21 @@ def _decidable(p: dict) -> bool:
     return False
 
 
+def _decide_process(p: dict) -> dict | None:
+    """Un pendiente de proceso (lo retenido): sus procesos registrados, por su identidad, nunca «todos los de ese
+    programa» (`_kill_and_quarantine`, que lo decide una persona, mata cualquier nginx o python del servidor y borra
+    el binario: revisión de seguridad de P0). Y solo se quita el programa si es un dropper del actor."""
+    from arx.modules import response
+    with config.locked():
+        pend = response._load_pending()
+        if not any(x.get("id") == p["id"] for x in pend):
+            return None
+        response._save_pending([x for x in pend if x.get("id") != p["id"]])
+    t = p.get("target") or {}
+    user, _ips = actor_of({"kind": p.get("kind"), "target": t})
+    return {**p, "executed": _end({"target": t}, user) or tr("no process left alive")}
+
+
 def decide_pending(after_s: int, now: datetime | None = None) -> list[dict]:
     from arx.modules import response
     now = now or _now()
@@ -765,9 +813,12 @@ def decide_pending(after_s: int, now: datetime | None = None) -> list[dict]:
             at = datetime.fromisoformat(str(p.get("at")))
         except (TypeError, ValueError):
             continue
-        if (now - at).total_seconds() < after_s or not _decidable(p):
-            continue
-        item = response.authorize_pending(p["id"])
+        if (now - at).total_seconds() < after_s or p.get("ai_action") or not _decidable(p):
+            continue   # lo que propuso el operador IA sigue sus niveles: no se decide aquí
+        if p.get("kind") in ("processes", "executables"):
+            item = _decide_process(p)
+        else:
+            item = response.authorize_pending(p["id"])
         if not item:
             continue
         summary = tr("Arx decided on its own after {s} s without an answer: {what} → {done}", s=after_s,

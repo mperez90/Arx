@@ -113,5 +113,47 @@ class ExplainShowsTheStory(unittest.TestCase):
         self.assertIn("acceso inicial (25)", explain.render(inc, []))
 
 
+class SecurityReview(unittest.TestCase):
+    """/security-review del trabajo P0: lo automático nunca actúa sobre una ruta o un programa que elige el atacante."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def me(self):
+        import pwd
+        real = pwd.getpwuid(os.getuid())
+        return pwd.struct_passwd((real.pw_name, "x", real.pw_uid, real.pw_gid, "", "/home/nadie", "/bin/sh"))
+
+    def test_only_the_actors_own_dropper_in_a_writable_place_is_removed(self):
+        drop = os.path.join(self.d, "Update")
+        open(drop, "w").close()
+        with mock.patch.object(intrusion.pwd, "getpwnam", lambda u: self.me()):
+            self.assertTrue(intrusion._actor_owns_dropper(drop, "yo"))
+            self.assertFalse(intrusion._actor_owns_dropper("/usr/lib64/ld-linux-x86-64.so.2", "yo"))
+            self.assertFalse(intrusion._actor_owns_dropper("/opt/app/bin/server", "yo"))
+            os.link(drop, drop + ".2")                                  # con otro enlace duro: no
+            self.assertFalse(intrusion._actor_owns_dropper(drop, "yo"))
+            link_dir = os.path.join(self.d, "d")
+            os.symlink("/usr/bin", link_dir)                            # un directorio cambiado por un enlace: no
+            self.assertFalse(intrusion._actor_owns_dropper(os.path.join(link_dir, "true"), "yo"))
+
+    def test_dropping_a_privilege_never_follows_a_users_link_or_a_hard_link(self):
+        target = os.path.join(self.d, "real")
+        open(target, "w").close()
+        os.chmod(target, 0o4755)
+        os.symlink(self.d, os.path.join(self.d, "via"))                # ~/d → otro sitio
+        out = response._drop_suid(os.path.join(self.d, "via", "real"))
+        self.assertIn("no es de fiar", out)
+        self.assertEqual(os.stat(target).st_mode & 0o4000, 0o4000)     # intacto
+        os.link(target, os.path.join(self.d, "hard"))
+        out = response._drop_suid(target)
+        self.assertIn("enlaces duros", out)
+        self.assertEqual(os.stat(target).st_mode & 0o4000, 0o4000)
+        os.unlink(os.path.join(self.d, "hard"))
+        response._drop_suid(target)
+        self.assertEqual(os.stat(target).st_mode & 0o4000, 0)          # el camino de verdad, sí
+
+
 if __name__ == "__main__":
     unittest.main()

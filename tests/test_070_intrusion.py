@@ -112,6 +112,12 @@ class Base(unittest.TestCase):
 
 
 class TheDecoyIntrusion(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(intrusion, "_actor_owns_dropper", lambda path, user: path.startswith("/var/tmp/"))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_the_real_attack_is_contained_without_anyone(self):
         reps = self.step([login(), bot(), crontab()])
         self.assertEqual(len(reps), 1)
@@ -121,7 +127,7 @@ class TheDecoyIntrusion(Base):
         self.assertEqual(self.locked[0][0], f"test@{DECOY_IP}")                 # cuenta, sesiones y su IP
         self.assertEqual([f["target"]["path"] for f in self.tier2], ["/var/spool/cron/crontabs/test"])
         self.assertEqual(self.kept, [("/var/tmp/.update-logs/Update", "/proc/44232/exe", False),   # evidencia
-                                     ("/var/tmp/.update-logs/Update", None, True)])             # y fuera
+                                     ("/var/tmp/.update-logs/Update", None, True)])   # y fuera: un dropper suyo
         self.assertEqual(self.killed, [(44232, {"exe": "/var/tmp/.update-logs/Update"})])
         inc = self.incidents()[0]
         self.assertEqual((inc["sev"], inc["tier"]), ("crit", 2))
@@ -310,11 +316,28 @@ class DecidedAfterAMinute(Base):
         return done, out
 
     def test_a_strong_pending_of_a_normal_account_is_executed_at_60_s(self):
+        # lo retenido: sus procesos registrados, por su identidad; nunca el ejecutor por programa (revisión de seguridad)
         self.pending()
-        done, out = self.run_decide()
-        self.assertEqual(done, ["abc123"])
+        with mock.patch.object(response, "_kill_and_quarantine", lambda f: self.fail("nunca por programa")):
+            done, out = self.run_decide()
+        self.assertEqual(done, [])                                     # no pasa por authorize_pending
+        self.assertEqual(self.killed, [(44232, {"exe": "/var/tmp/.update-logs/Update"})])
+        self.assertEqual(response._load_pending(), [])
         self.assertTrue(any(r.get("kind") == "decided_alone" for r in self.records))
         self.assertIn("60 s", out[0]["summary"])
+
+    def test_a_persistence_pending_goes_through_its_executor(self):
+        self.pending(kind="integrity", target={"file": "cron", "path": "/var/spool/cron/crontabs/test"})
+        done, _out = self.run_decide()
+        self.assertEqual(done, ["abc123"])
+
+    def test_what_the_ai_proposed_follows_its_levels(self):
+        self.pending()
+        pend = response._load_pending()
+        pend[0]["ai_action"] = "end_process"
+        response._save_pending(pend)
+        done, out = self.run_decide()
+        self.assertEqual((done, out, self.killed), ([], [], []))
 
     def test_not_before_a_minute(self):
         self.pending(age=30)
