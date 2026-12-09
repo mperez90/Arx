@@ -5149,4 +5149,6 @@ ES = {
         "preguntar otra vez al modelo aunque nada haya cambiado",
     "  … the model is still thinking ({s} s)":
         "  … el modelo sigue pensando ({s} s)",
+    "\n  Also applicable here (Arx's own checks):":
+        "\n  También aplicable aquí (comprobaciones de Arx):",
 }

@@ -376,6 +376,16 @@ class ReviewCli(Tmp):
         self.assertIn("guardada", out)
         self.assertIn("--new", out)
 
+    def test_what_applies_and_the_model_did_not_cite_is_shown_too(self):
+        """Lab C2: ocho riesgos de OpenSSH y curl sin una propuesta; «SSH solo con llaves» quedaba sin decir."""
+        saved = {**self.SAVED, "facts_sha": review.facts_sha("hechos"),
+                 "risks": [{"title": "r", "why": "w", "evidence": ["a"], "proposals": ["upgrade:openssl"]}],
+                 "catalog": {"upgrade:openssl": {"title": "actualizar openssl"}, "ssh-no-password": {"title": "llaves"}}}
+        self.patch(review, "last", lambda: saved)
+        _, out = self.cli()
+        self.assertIn("arx vulns apply ssh-no-password", out)
+        self.assertEqual(out.count("arx vulns apply upgrade:openssl"), 1)
+
     def test_new_or_changed_facts_ask_the_model(self):
         self.patch(review, "last", lambda: {**self.SAVED, "facts_sha": review.facts_sha("hechos")})
         rc, out = self.cli(new=True)

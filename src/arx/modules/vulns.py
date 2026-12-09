@@ -810,6 +810,13 @@ def _print_review(res: dict) -> int:
         print("     " + printable(r["why"]).replace("\n", "\n     "))
         for p in r["proposals"]:
             print(tr("     → {title}:  arx vulns apply {id}", title=printable(res["catalog"][p]["title"]), id=p))
+    # lo aplicable que el modelo no citó también se enseña: el catálogo lo calcula Arx, no el modelo
+    cited = {p for r in res.get("risks") or [] for p in r["proposals"]}
+    rest = [(cid, c) for cid, c in (res.get("catalog") or {}).items() if cid not in cited]
+    if rest:
+        print(tr("\n  Also applicable here (Arx's own checks):"))
+        for cid, c in rest:
+            print(tr("     → {title}:  arx vulns apply {id}", title=printable(c["title"]), id=cid))
     print(tr("\nNothing was changed. Each proposal is tested, applied and checked, and undone if it fails; it asks for "
              "your word."))
     return 0
