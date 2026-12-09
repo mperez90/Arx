@@ -966,6 +966,8 @@ resumen:
 | «La cadena del cortafuegos … se vació / pasó de política drop a accept / reglas de drop quitadas» (alto o medio), con el programa que lo hizo | Avisó: volver a poner las reglas lo decides tú | Si no fuiste tú: repón tus reglas (`iptables-restore`, `nft -f`, `ufw enable`, `firewall-cmd --reload`) y busca qué abrió el intruso |
 | «`kernel.randomize_va_space` (u otra protección del núcleo) cambió a …» (alto; crítico si `core_pattern` o `modprobe` ejecutan ahora un programa de ningún paquete) | Avisó, con el `sysctl -w` que lo deja como estaba. Una protección que se endurece después del aprendizaje pasa a ser lo normal | Déjalo como estaba con esa orden; si fuiste tú, `sudo arx accept <id>` |
 | «/var/log/… se borró / se vació (sin rotación)» (alto) | Avisó | Alguien está borrando huellas: guarda la evidencia (`arx forensics`) antes que nada |
+| «Se borró el diario del sistema …» o «se borraron de golpe N de M ficheros archivados del diario …» (alto) | Avisó. La rotación de journald y su poda de los más viejos, no | Lo mismo: primero guarda la evidencia |
+| «journald ya no guarda los registros en disco (Storage=none)» (alto) | Avisó: un reinicio borraría el diario | Vuelve a poner `Storage=` (o quita el drop-in que lo cambió); si fuiste tú, `sudo arx accept <id>` |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
 
 ---

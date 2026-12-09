@@ -76,6 +76,16 @@ class GoneAndBack(_State):
         self.assertIn("reappeared", o)
         self.assertFalse(response.handle(grant())["new"], "y vuelve a ser el mismo mientras siga")
 
+    def test_aslr_turned_off_again_after_it_was_restored_is_new_again(self):
+        """ATT&CK A5: la segunda vez que se apagaba ASLR (tras restaurarlo, sin aceptar nada) no avisaba."""
+        aslr = {"sev": "high", "kind": "sysctl_weakened", "set": "sysctl", "item": "kernel.randomize_va_space=0",
+                "detail": "kernel.randomize_va_space changed to 0 (it was 2)",
+                "fp_key": "sysctl_weakened|kernel.randomize_va_space=0"}
+        self.assertEqual(response.state_scope(aslr), "sysctl")
+        self.assertTrue(response.handle(aslr)["new"])
+        self.assertEqual(response.settle_state(set(), {"sysctl"}), 1)   # restaurado: el barrido de sysctl no lo ve
+        self.assertTrue(response.handle(aslr)["new"])
+
     def test_present_in_the_sweep_is_not_gone(self):
         fp = response.handle(grant())["fp"]
         self.assertEqual(response.settle_state({fp}, {"files"}), 0)

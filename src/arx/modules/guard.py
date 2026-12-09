@@ -970,7 +970,11 @@ def _tamper(sets: dict, snap: dict) -> list[dict]:
     found, adopt, retire = tamper.sysctl_check(known, now)
     if adopt or retire:
         baseline.update_items("sysctl", adopt, retire)
+    _sysctl_checked[0] = True   # este barrido miró los sysctl: lo débil que ya no está, se fue (y si vuelve, avisa)
     return out + found
+
+
+_sysctl_checked = [False]
 
 
 GATE_ADMINS_EVERY_S = 3600
@@ -1149,6 +1153,9 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         scopes.add("uid0")
     if (snap.get("sets") or {}).get("listen_ports"):  # una lectura vacía (ss falló) no cierra nada
         scopes.add("ports")
+    if _sysctl_checked[0]:
+        scopes.add("sysctl")
+        _sysctl_checked[0] = False
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
     findings = _quietly(lambda: _drop_only_arx(findings), findings)  # B82
     findings = _new_logins_only(findings, base)

@@ -961,6 +961,8 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "Firewall chain … was emptied / went from policy drop to accept / drop rules removed" (high or medium), with the program that did it | Alerted: putting rules back is your call | Not yours: restore your rules (`iptables-restore`, `nft -f`, `ufw enable`, `firewall-cmd --reload`) and look for what the intruder opened |
 | "`kernel.randomize_va_space` (or another kernel protection) changed to …" (high; critical if `core_pattern` or `modprobe` now runs a program from no package) | Alerted, with the `sysctl -w` that puts it back. A protection made stronger after learning becomes the new normal | Put it back with that command; if it was you, `sudo arx accept <id>` |
 | "/var/log/… was deleted / emptied (no rotation)" (high) | Alerted | Someone is wiping traces: keep the evidence (`arx forensics`) before anything else |
+| "The system journal … was deleted" or "N of M archived journal files … were deleted at once" (high) | Alerted. journald's own rotation and pruning of the oldest files are not | The same: keep the evidence first |
+| "journald no longer keeps the logs on disk (Storage=none)" (high) | Alerted: a reboot would erase the journal | Put `Storage=` back (or remove the drop-in that set it); if it was you, `sudo arx accept <id>` |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it was not you, assume someone with root: work from another machine |
 
 ---

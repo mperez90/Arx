@@ -4403,6 +4403,8 @@ def state_scope(f: dict) -> str | None:
         return "uid0"
     if kind == "listen_ports":  # piloto E (d13, observe): el mismo puerto reabierto un día después no volvía a avisar
         return "ports"
+    if kind == "sysctl_weakened":  # ATT&CK A5: ASLR apagado otra vez tras restaurarlo no avisaba
+        return "sysctl"
     if kind in ("suid_new", "sgid_new", "file_caps_new") or kind == "integrity" and f.get("item") == "suid_set":
         return "suid"
     return "files" if kind == "integrity" else None

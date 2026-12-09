@@ -519,15 +519,16 @@ def journald_storage(paths=JOURNALD_CONF) -> list[dict]:
     path = config.state_dir() / "tamper-journald.json"
     st = config.read_json(path, {}) or {}
     before = st.get("storage")
+    n = int(st.get("changes") or 0) + (before is not None and before != now)
     if before != now:
-        config.write_json(path, {"storage": now})
+        config.write_json(path, {"storage": now, "changes": n})
     if before is None or now == before or now not in ("none", "volatile") or before in ("none", "volatile"):
         return []
     return [{"sev": "high", "kind": "log_tamper",
              "detail": tr("journald no longer keeps the logs on disk (Storage={v}, it was {b})", v=now, b=before),
              "why": tr("with the journal only in memory, a reboot erases the traces: it is how an intruder hides"),
              "target": {"path": "/etc/systemd/journald.conf", "what": "storage", "value": now},
-             "fp_key": f"log_tamper|journald|{now}"}]
+             "fp_key": f"log_tamper|journald|{now}|{n}"}]   # cada vez que se apaga es otra vez
 
 
 def _log_finding(path: str, what: str, detail: str) -> dict:
