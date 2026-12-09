@@ -633,16 +633,42 @@ def cached(pkg: str, deep: bool = False) -> dict | None:
     return None
 
 
+# Lo ya decidido, en memoria, mientras no cambie nada de lo que lo decide: la base de paquetes (una versión nueva
+# cambia su generación) y el fichero de confianza (veredictos, aceptaciones y reparos del modelo viven ahí). Tras una
+# actualización de libc6, cada servicio queda en revisión y cada barrido releía, por servicio y librería, ese fichero
+# con su cerrojo y volvía a sumar (soak de rc4, Debian 13: 0,72 % de CPU en reposo con un 0,6 % de presupuesto).
+MEMO_TTL_S = 600
+_memo: dict = {}
+
+
+def _memo_state() -> tuple | None:
+    try:
+        gen = pkgdb.generation()
+    except Exception:  # noqa: BLE001 - sin generación no se recuerda nada
+        return None
+    path = _cache_path()
+    return None if gen is None else (gen, str(path), config._file_sig(path))
+
+
 def assess_async(pkg: str, deep: bool = True, urgent: bool = False) -> dict:
     """Como `assess`, sin esperar: {"state": "done", ...} con el veredicto, {"state": "pending"} mientras un
     hilo prueba (una vez por versión), o "timeout"/"full" — sin veredicto a tiempo: no es de fiar."""
+    state = _memo_state()
+    hit = _memo.get((pkg, deep))
+    if state is not None and hit and hit[0] == state and time.monotonic() - hit[1] < MEMO_TTL_S:
+        return dict(hit[2])
     try:
         done = cached(pkg, deep)
         f = (package_facts(pkg) or {}) if done is None else {}
     except maintenance.NoAnswer:  # dpkg/apt no contestaron ahora: ni veredicto ni caché, el barrido repite
         return {"state": "pending"}
     if done is not None:
-        return {"state": "done", **done}
+        out = {"state": "done", **done}
+        if state is not None and state == _memo_state():   # nada cambió mientras se decidía
+            if len(_memo) > 512:
+                _memo.clear()
+            _memo[(pkg, deep)] = (state, time.monotonic(), out)
+        return dict(out)
     key = f"{f.get('package')}={f.get('version')}|{'deep' if deep else 'quick'}"
     with _jobs_lock:
         since = _jobs.get(key)
