@@ -113,6 +113,32 @@ class ExplainShowsTheStory(unittest.TestCase):
         self.assertIn("acceso inicial (25)", explain.render(inc, []))
 
 
+class ContainersAreNotHostAccounts(_State):
+    """Lab de contenedores (CI): cada drift o minero de un contenedor salía como «historia de ataque» de root."""
+
+    def test_container_findings_do_not_start_a_story(self):
+        drift = {"kind": "container_drift", "sev": "crit", "detail": "x", "target": {"exe": "/tmp/xmrig", "pids": [7]}}
+        miner = {"kind": "cryptominer", "sev": "crit", "detail": "y", "fp_key": "cryptominer|/tmp/xmrig",
+                 "target": {"exe": "/tmp/xmrig", "pids": [8]}}
+        from arx.modules import sensors
+        with mock.patch.object(sensors, "_proc_cgroup", lambda pid: "system.slice/docker-abc.scope"), \
+                mock.patch.object(sensors, "_in_a_container", lambda cg, pid=None: True):
+            d = intrusion.note([drift, miner])
+        self.assertEqual(d["actors"], {})
+
+    def test_root_never_gets_a_story_incident(self):
+        recs = []
+        actor = {"signals": [{"cls": "impact", "sev": 4, "kind": "cryptominer", "at": "x", "fp": "f"}], "ips": []}
+        with mock.patch.object(response, "record", recs.append):
+            d = intrusion.load()
+            d["actors"]["root"] = actor
+            intrusion.config.write_json(intrusion._path(), d)
+            with mock.patch.object(intrusion, "privilege", lambda u: "root"), \
+                    mock.patch.object(intrusion, "note", lambda f, now=None, d=None: d):
+                intrusion.step([], {}, True)
+        self.assertFalse([r for r in recs if r.get("finding_kind") == "story"])
+
+
 class SecurityReview(unittest.TestCase):
     """/security-review del trabajo P0: lo automático nunca actúa sobre una ruta o un programa que elige el atacante."""
 

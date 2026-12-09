@@ -484,6 +484,22 @@ def _prune(d: dict, now: datetime) -> None:
     d["contained"] = [c for c in d["contained"] if c >= hour]
 
 
+def _in_container(f: dict) -> bool:
+    """Lo de dentro de un contenedor no es de una cuenta del host (su root es el root del contenedor): lo juzga la
+    vigilancia de contenedores contra su imagen (lab de contenedores: «historias» de root por cada drift)."""
+    t = f.get("target") if isinstance(f.get("target"), dict) else {}
+    if str(f.get("kind") or "").startswith("container") or t.get("container") or t.get("container_id"):
+        return True
+    pids = _recorded_pids(t)   # una reverse shell o un minero no traen la marca: su cgroup lo dice
+    if not pids:
+        return False
+    from arx.modules import sensors
+    try:
+        return sensors._in_a_container(sensors._proc_cgroup(pids[0]), pids[0])
+    except Exception:  # noqa: BLE001 - sin saberlo, del host
+        return False
+
+
 def note(findings: list[dict], now: datetime | None = None, d: dict | None = None) -> dict:
     """Añade al estado las señales atribuibles de estos hallazgos (sin repetir la misma huella)."""
     from arx.modules import response
@@ -495,7 +511,7 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
         _unattributed.pop(fp_, None)
     for f in findings:
         sig = signal_of(f)
-        if not sig:
+        if not sig or _in_container(f):
             continue
         fp = response.fingerprint(f)
         t = f.get("target") if isinstance(f.get("target"), dict) else {}
@@ -734,7 +750,8 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
                 continue
             if score(actor["signals"])[0] >= STORY_OPEN:   # la historia, como un incidente que crece
                 actor["privilege"] = privilege(user)
-                _record_story(user, actor, actor["privilege"])
+                if actor["privilege"] not in ("root", "unknown"):   # de root nunca hay contención: sus hallazgos ya avisan
+                    _record_story(user, actor, actor["privilege"])
             if not confirmed(actor["signals"], "user"):
                 continue    # la regla más permisiva primero: preguntar a sudoers solo si puede hacer falta
             priv = privilege(user)
