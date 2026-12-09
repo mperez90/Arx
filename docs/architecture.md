@@ -59,7 +59,15 @@ the shape of the command line, in the same once-per-process read the miner detec
 walk). Who runs it sets the severity: the login uid of the session, or the service unit; an administrator's session is
 alert only, a unit present at the seal is skipped, a container is left to the container checks.
 
-**The AI operator's autonomy** is set per severity, and starts in shadow mode (it records what it would have done):
+**The AI operator's autonomy** is set per severity. Shadow mode (it records what it would have done) only applies to
+what is ambiguous: `operator._evident` (code, not the model) marks as evident a finding with the signs that hold a
+process or one that belongs to an account story past its threshold, and those are decided outside the shadow. The
+shadow lifts by itself (`autonomy.shadow_exit_due`, checked hourly) at 95 % precision in 30 labeled cases, or after 14
+days without a disagreement and with at least 5 decisions; the owner is told, with a button to send it back, after
+which it never lifts on its own again. Accounts are judged only here and by the story (P0-4): the separate path where
+a model locked an account at 70 % on the login alone is gone. Models are chosen per role (`triage` for low and
+medium, `decision` for high, `critical` for critical, falling back to `decision`), with the reasoning effort of each
+(`engine.REASONING_DEFAULT`: low, high, max).
 
 | Level | What it may do on its own |
 |---|---|

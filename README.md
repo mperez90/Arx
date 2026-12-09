@@ -1,8 +1,8 @@
 <h1>Arx</h1>
 
-**Autonomous defensive security for Linux servers.** Arx learns what *normal* looks like
-on your machine, notices what doesn't belong, and contains it on its own, using only
-actions it can undo. Anything irreversible waits for you.
+**Autonomous defensive security for Linux servers.** Arx sees the whole server, contains what is plainly an attack
+the moment it starts, and lets its AI operator, your model with your key, judge the rest. Every action can be undone
+from your phone.
 
 ![Arx containing a port scan, an SSH brute force and a reverse shell](docs/assets/arx-demo.gif)
 
@@ -19,9 +19,11 @@ actions it can undo. Anything irreversible waits for you.
 
 ## Why
 
-Classic tooling raises an alert and waits for a human, and the breach happens in the gap
-between detection and response. Arx closes that gap on a single server with no SOC behind
-it: it answers first, with reversible actions, and leaves the hard decisions to you.
+Classic tooling raises an alert and waits for a human, and the breach happens in the gap between detection and
+response. Arx closes that gap on a server with no SOC behind it. It ties each step of an intruder into one story
+(the login, the hidden program, the persistence, the reach for root) and contains that story on its own the moment
+the evidence leaves no doubt, with actions it can undo. What only you can judge, it asks you, in three lines and with
+a button.
 
 ## Try it without risk
 
@@ -146,38 +148,52 @@ terminal, user names are blue, commands yellow and paths green; `NO_COLOR=1` tur
 Reports hold numbers only, never host names, IPs, paths, users or secrets:
 [docs/telemetry.md](docs/telemetry.md).
 
-## The doctrine: relentless, but reversible
+## The doctrine: three speeds, everything reversible
+
+| Speed | When | What | Needs a model |
+|---|---|---|---|
+| **Reflex** | milliseconds | What is plainly harm is stopped where it happens: a reverse shell's channel cut, mass encryption frozen, sshd running something before authentication, a program from a writable place stopped by `arx-gate` | No |
+| **Instinct** | seconds | Every step is tied to the account behind it and scored by ATT&CK tactic; past the threshold, the whole story is contained | No |
+| **Judgment** | seconds | The AI operator reads the whole story, investigates with read-only tools, decides what to contain, release or learn, and tells you in three lines | Yes (yours, or a local one) |
 
 | Tier | What happens | Authority |
 |------|---------|-----------|
 | **0** | Record evidence and alert | Automatic, always |
 | **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic with `--enforce`; each action undoes itself after 60 minutes, except confinement and the suspension of a program with clear signs of harm, which wait for you. `arx undo` undoes any of them now |
-| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | **You**, with your authorization word or a one-time code; or the AI operator at level 3, within the limits below |
+| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | Arx itself when the rules confirm an intrusion, or when a strong pending action waited 60 seconds without an answer; the AI operator within its levels; or **you**, with your word or a one-time code |
 
-**When the signals say intrusion, Arx doesn't wait for you.** Each finding is tied to an account: the one that logged
-in, the one that owns the process, the one whose crontab changed, the one that wrote a file according to auditd (its
-login account, which survives `sudo` and an exploit). Each one adds a class of signal: access, execution, persistence,
-privilege escalation, evasion, impact. A normal or service account with two classes in 24 hours, one of them serious,
-or with something unambiguous on its own (a reverse shell, ransomware, a miner, a brute forcer, a privilege-escalation
-kit, a credential stealer, an implant, a log wiper, or a planted command that downloads code and runs it), is an
-intrusion. No legitimate user plants persistence, reaches for root or runs those tools. The rules confirm it, never a
-model, and Arx contains it at once: it keeps each program involved as evidence, locks the account and closes its
-sessions (a service account isn't locked, since that would take the service down: its processes are ended), sends
-its persistence to quarantine or back from the vault, and blocks its source IPs. The critical incident says how to
-undo each step (`arx unlock`, `arx restore`, `arx undo`). What still waits for a word with strong signals from a
-normal or service account (ending a held program, removing its persistence, a setuid bit it planted) runs on its own
-after 60 seconds without an answer. Never root; an administrator's account needs three classes with execution, or
-something unambiguous plus another; at most 3 an hour. `autonomy.mode: assisted` brings back waiting for you, and
-without `--enforce` Arx only says what it would do. This comes from a real decoy: a bot that logged in with a weak
-password ran for 19 hours because each step it took was seen separately and the serious ones waited for a person who
-wasn't there.
+**The story of an attack, contained as one.** Each finding is tied to an account: the one that logged in, the one that
+owns the process, the one whose crontab changed, the login account behind a write auditd saw or behind a session (it
+survives `sudo` and an exploit). Each step is scored by its ATT&CK tactic (initial access, execution, persistence,
+privilege escalation, credential access, discovery, command and control, stealth, defense impairment, exfiltration,
+impact) with fixed weights: a new login 25, a weak sign 10, a serious one 35, a critical one 45, one that is
+unambiguous on its own 60 (a reverse shell, ransomware, a miner, a brute forcer, a privilege-escalation kit, a
+credential stealer, an implant, a log wiper, a planted command that downloads code and runs it), and 10 more for each
+serious tactic beyond the first. At 60 points a normal or service account is an intrusion; an administrator's account
+needs 85, with execution, command and control or impact among them; root never. No legitimate user plants
+persistence, reaches for root or runs those tools. The rules decide, never a model, and Arx contains the whole story
+at once: it keeps each program involved as evidence, locks the account and closes its sessions (a service account
+isn't locked, since that would take the service down: its processes are ended), sends its persistence to quarantine
+or back from the vault, and blocks its source IPs. The alert carries the story (the process tree from the login down,
+with its audit session) and two buttons: Unlock (with your one-time code) and Well done. A login accepted by sshd, a
+failed `sudo` and a session running something from `/tmp` or `/var/tmp` wake Arx at once, so the story is judged in
+seconds, not at the next sweep. What still waits for a word with strong signals from a normal or service account
+runs on its own after 60 seconds. At most 3 containments an hour. `"autonomy": {"mode": "assisted"}` brings back
+waiting for you, and without `--enforce` Arx only says what it would do. This comes from a real decoy: a bot that
+logged in with a weak password ran for 19 hours because each step was seen separately and the serious ones waited for
+a person who wasn't there. Replayed against a server with nobody answering, it is now contained in 11 to 13 seconds.
 
-**Your AI, your key, and it starts in the shadow.** A model is optional: everything above works without one. With
-one configured (your provider, your key, ideally one with a spending limit), every incident gets a verdict: what it
-is, what to do and why. It investigates first with read-only tools (process tree, connections, package origin,
-sessions). Its certainty is computed by code from what the evidence proves; text an attacker could write never raises
-it. A new installation runs it in **shadow mode**: it records what it would have done while Arx acts as always, and
-`arx ai` shows its record. Only you let it act, per severity:
+**Your AI, your key, in the shadow only for what is ambiguous.** A model is optional: everything above works without
+one. With one configured (your provider, your key, ideally one with a spending limit), every incident gets a verdict:
+what it is, what to do and why, from the whole story. It investigates first with read-only tools (process tree,
+connections, package origin, sessions). Its certainty is computed by code from what the evidence proves; text an
+attacker could write never raises it. Each decision uses the model and the reasoning it deserves: a fast, cheap one
+to classify what is minor, the most capable one, reasoning more, for high and critical. What is plainly harm (the
+signs that hold a process, or an account story past its threshold) it decides on its own from the first minute. What
+is ambiguous and particular to your server it decides in **shadow mode**: it records what it would have done, and
+`arx ai` shows its record. The shadow lifts by itself when its measured precision earns it (95 % or more in at least
+30 cases you labeled, or 14 days without a single disagreement), and Arx tells you, with a button to send it back.
+What it may do on its own, per severity:
 
 | Level | What the operator may do on its own |
 |---|---|
@@ -191,11 +207,6 @@ reported, not acted on again. It never touches root, the last account that can a
 PID 1 or Arx itself; it takes no Tier 2 action on its own on a service Arx learned or an account with a verified
 legitimate session; at most 10 actions an hour. It only releases what it contained itself, on a benign verdict backed
 by evidence the attacker can't write; loosening anything else needs your one-time code.
-
-**One older exception, still there.** With `--enforce`, if the model confirms as a threat, or as a serious suspicion
-(70% or more), a login the rules already flagged, Arx closes that account's access without waiting. A closed session
-can't be reopened. The model can't choose who, it never applies to root, system accounts or the last administrator,
-and never more than twice an hour. Turn it off in `arx setup`.
 
 Guardrails against self-inflicted damage:
 

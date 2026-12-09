@@ -16,8 +16,9 @@ arx \- autonomous defensive security agent for Linux servers
 |
 .B arx \-\-version
 .SH DESCRIPTION
-Arx learns what is normal on a server, notices what does not belong and contains it on its own,
-with actions it can undo. Anything irreversible waits for the owner's authorization word.
+Arx sees the whole server, ties each step of an intruder into one story and contains what is plainly an attack the
+moment it starts, with actions it can undo; its AI operator, the owner's model and key, judges the rest. What is not
+plain waits for the owner's authorization word or a one-time code.
 .PP
 Arx starts in observe mode: it reports what it would do and changes nothing outside its own files.
 Automatic responses need
@@ -88,9 +89,10 @@ List everything Arx did on its own that is still in force (blocks, confinements,
 quarantine), or undo one (word). It does not teach the baseline: if it comes back, Arx watches and tells you.
 .TP
 .BR "ai " [ status | level | shadow | history | label | decisions | spend ]
-The AI operator: autonomy level per severity (0 explain, 1 ask, 2 reversible, 3 operator), shadow mode (it
-decides and records what it would do; on by default), what it judged and did, your labels, what you reverted
-and Arx remembers, and the model spend. Raising its autonomy or leaving shadow mode asks for the word.
+The AI operator: autonomy level per severity (0 explain, 1 ask, 2 reversible, 3 operator), shadow mode (only
+for what is ambiguous: it records what it would do, and lifts by itself when its labeled precision earns it), what it
+judged and did, your labels, what you reverted and Arx remembers, and the model spend. Raising its autonomy or
+leaving shadow mode asks for the word; going back to the shadow does not.
 .TP
 .BR "unblock " [ \fIip\fP | \fIid\fP ]
 List temporary blocks, or lift one now (word).

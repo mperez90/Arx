@@ -211,9 +211,9 @@ def _run() -> int:
     soft = _ask(tr("   Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical "
                    "incidents go to the model)"), str(ai_prev.get("soft_budget_tokens") or 0),
                 key="ai_soft_budget_tokens")
-    shadow = _ask(tr("   Start the AI operator in shadow mode: it decides and records what it would do while Arx "
-                     "acts as always (y/n)"), "y" if ai_prev.get("shadow", True) is not False else "n",
-                  key="ai_shadow").lower()
+    shadow = _ask(tr("   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured "
+                     "precision earns acting (what is plainly harm it decides from the start) (y/n)"),
+                  "y" if ai_prev.get("shadow", True) is not False else "n", key="ai_shadow").lower()
 
     print(tr("\n5) License"))
     tier = _ask("   Tier (core/pro/business)", "core", key="tier").lower()

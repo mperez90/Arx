@@ -62,12 +62,15 @@ problemas y una referencia a la que volver. Si solo quieres el camino más corto
    - **Tier 0**: solo registra y avisa.
    - **Tier 1**: con `--enforce`, actúa solo y de forma reversible (bloquea una IP una hora, corta
      la red de un programa, congela una reverse shell). Cada acción se deshace sola o te espera.
-   - **Tier 2**: acciones que no se deshacen solas (restaurar un fichero, bloquear una cuenta). Arx
-     las propone; solo tú las ejecutas, con tu palabra de autorización.
+   - **Tier 2**: acciones que no se deshacen solas (restaurar un fichero, bloquear una cuenta, terminar un
+     proceso). Arx las toma por su cuenta solo cuando las reglas confirman una intrusión (sección 10.1) o una acción
+     pendiente con señales fuertes lleva 60 segundos sin respuesta; si no, esperan tu palabra. Cada una dice cómo se
+     deshace.
 4. **El modelo es opcional.** Con una clave de API (OpenAI, Anthropic o Kimi), el operador IA investiga
-   cada incidente nuevo con comprobaciones de solo lectura y da un veredicto: qué es, qué hacer y por qué.
-   Empieza en modo sombra (anota lo que habría hecho) y solo actúa cuando tú lo dejas, dentro de límites que
-   pone el código (sección 7.9). Sin modelo, Arx defiende exactamente igual.
+   cada incidente nuevo, con la historia entera del ataque, mediante comprobaciones de solo lectura, y da un
+   veredicto: qué es, qué hacer y por qué. Lo que es claramente daño lo decide desde el primer minuto; lo ambiguo,
+   en modo sombra hasta que su precisión medida lo justifique (sección 7.9). Sin modelo, Arx defiende igual: las
+   reglas contienen una intrusión por sí solas.
 
 Lo que Arx **nunca** hace: abrir un puerto, actuar sobre tu puerto SSH o tu sesión autenticada,
 actuar sobre el PID 1 o sobre sí mismo, bloquear a root o a la última cuenta que puede administrar el
@@ -377,8 +380,8 @@ Las claves también pueden venir del entorno en vez del fichero: `ARX_OPENAI_API
    Repite la palabra:
 ```
 
-Una palabra o frase que escribirás para aprobar cada acción irreversible (Tier 2: restaurar un
-fichero, bloquear una cuenta, poner en cuarentena). Elige algo largo que solo sepas tú. Se pide dos
+Una palabra o frase que escribirás para aprobar las acciones Tier 2 que te esperan (restaurar un
+fichero, bloquear una cuenta, poner en cuarentena) y para aflojar cualquier cosa. Elige algo largo que solo sepas tú. Se pide dos
 veces; solo se guarda su hash scrypt, nunca la palabra. Arx nunca la muestra y nunca viaja por un chat.
 Si la pierdes, vuelve a ejecutar `arx setup` y pon otra. El asistente no termina sin ella.
 
@@ -400,7 +403,7 @@ sin necesidad de ponerlo.
 4) Aprendizaje y motor
    Días mínimos de aprendizaje antes de que Arx selle la línea base por sí solo [3]:
    Tope blando diario del operador IA, en tokens (0 = sin tope; por encima solo lo alto y crítico va al modelo) [0]:
-   Empezar el operador IA en modo sombra: decide y anota lo que haría mientras Arx actúa como siempre (s/n) [y]:
+   Modo sombra para lo ambiguo: el operador IA anota lo que haría hasta que su precisión medida le permita actuar (lo que es claramente daño lo decide desde el principio) (s/n) [y]:
 ```
 
 Los días mínimos son cuánto sigue aprendiendo `arx learn --auto` antes de poder sellar solo (además espera a que
@@ -845,10 +848,28 @@ exige evidencia de fiar.
 
 Niveles, por gravedad: **0** explica · **1** consulta (propone y tú autorizas) · **2** reversible (contener,
 bloquear el origen, soltar lo que contuvo) · **3** operador (además cuarentena, restaurar y bloquear una cuenta en
-alto y crítico). Lo irreversible, solo en crítico con certeza ≥ 85. Por defecto: crítico y alto 3, medio 1, bajo 0,
-**en modo sombra**: decide y anota lo que habría hecho mientras Arx actúa como siempre. Pasados unos días, `arx ai`
-enseña su historial y su precisión y te ofrece salir de la sombra; nunca sale solo. Si deshaces algo, Arx recuerda
-ese comportamiento y no vuelve a actuar sobre él por su cuenta.
+alto y crítico). Terminar un proceso, solo en crítico con certeza ≥ 85. Por defecto: crítico y alto 3, medio 1,
+bajo 0.
+
+**Modo sombra, solo para lo ambiguo.** Lo que es claramente daño (las señales que retienen un proceso, o una historia
+de cuenta que pasó su umbral, sección 10.1) el operador lo decide desde el primer minuto, dentro de sus niveles. Lo
+ambiguo y propio de tu servidor lo decide en modo sombra: anota lo que habría hecho mientras Arx actúa como siempre,
+y `arx ai` enseña su historial y su precisión. La sombra se levanta sola cuando la precisión que mides al etiquetar
+lo justifica: 95 % o más en al menos 30 casos etiquetados (`arx ai label`; los botones Deshacer, Es normal y Bien
+hecho también etiquetan), o 14 días sin un solo desacuerdo y al menos 5 decisiones. Arx te avisa, con un botón
+**Volver a la sombra**. Si lo devuelves (el botón o `arx ai shadow on`), ya no sale solo; `"ai": {"shadow_auto":
+false}` en `/etc/arx/config.json` lo deja ahí desde el principio. Si deshaces algo, Arx recuerda ese comportamiento
+y no vuelve a actuar sobre él por su cuenta.
+
+**El modelo adecuado para cada decisión.** Clasificar lo leve usa un modelo rápido y económico; lo alto, el más
+capaz; lo crítico también, razonando todo lo que haga falta. Con Kimi, `arx setup` pone `kimi-k3.1-pro-highspeed`
+para lo primero y `kimi-k3.1-pro` para lo demás. Se cambian en `/etc/arx/config.json`:
+
+```json
+"ai": {"models": {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"},
+                  "critical": {"kimi": "kimi-k3.1-pro"}},
+       "reasoning": {"triage": "low", "decision": "high", "critical": "max"}}
+```
 
 **Aprendido como normal.** Cuando confirmas que algo es normal (el botón «Es normal», o
 `arx ai learned add <fp>` con tu palabra), Arx aprende exactamente ese comportamiento: el mismo contenido del
@@ -894,7 +915,7 @@ resumen:
 | «… envió N MB en los últimos 10 min; a esta hora nunca envió más de …» (alto) | Un servicio que atiende la red: limitó su salida a 1 MB/s durante una hora (sigue funcionando, despacio). Los demás (una copia, un temporizador): solo el aviso | Un volcado de tu base de datos o de ficheros saliendo: averigua qué envió y adónde. Una transferencia grande legítima: `sudo arx undo <id>` y «Es normal» |
 | «… entró en HTTP/FTP/SMB/PG desde un sitio nuevo» (medio): una cuenta conocida, desde una red que nunca usó para ese servicio | Lo registró y avisó (las redes se aprenden mientras madura la base) | Un viaje o una oficina nueva: «Es normal» o `arx accept <id>`. Si no, cambia esa contraseña |
 | «… entró justo después de N intentos fallidos desde allí» (crítico): una contraseña adivinada | Bloqueó esa IP (temporal) y avisó | Cambia esa contraseña ya y revisa qué hizo la cuenta; PostgreSQL necesita `log_connections = on` para vigilarse |
-| Acceso desde un origen desconocido | Cerró esa cuenta (con tu palabra o la del modelo; nunca root ni la última cuenta de administración) | `sudo arx unlock <cuenta>` solo cuando sepas que era legítimo. Para root o la última cuenta de administración: `sudo arx authorize <id>` bloquea ese origen y cierra esa sesión |
+| Acceso desde un origen desconocido | Lo anotó y empezó la historia de esa cuenta; cerró la cuenta si lo que hizo después confirmó una intrusión, o con tu palabra o la del operador (nunca root ni la última cuenta de administración) | `sudo arx unlock <cuenta>` solo cuando sepas que era legítimo. Para root o la última cuenta de administración: `sudo arx authorize <id>` bloquea ese origen y cierra esa sesión |
 | Una tarea de cron plantada, un bit SUID, una segunda cuenta root, un fichero crítico cambiado (un bit SUID o SGID se ve en el momento en que se pone, aunque el fichero se borre enseguida) | Avisó y pidió tu palabra | `sudo arx authorize <id>`, o `sudo arx accept <id>` si fuiste tú |
 | Un intento denegado de abrir un fichero sensible | Avisó (desde auditd), con usuario, programa y proceso | Averigua por qué lo intentó ese servicio |
 | Se leyó, cambió o borró un señuelo | Alerta alta, con el programa si auditd lo vio | Trátalo como un intruso |
@@ -1307,20 +1328,19 @@ volver a que todo te espere, pon en `/etc/arx/config.json`:
 
 (`"decide_after_s"` cambia los 60 segundos). Sin `--enforce`, Arx solo dice lo que habría hecho.
 
-### 10.2 El operador IA, y una excepción anterior
+### 10.2 El operador IA y las cuentas
 
-Lo que el operador IA puede hacer por su cuenta depende de su nivel por gravedad y del modo sombra (sección 7.9):
-por defecto no actúa sobre nada y anota lo que habría hecho.
+Lo que el operador IA puede hacer por su cuenta depende de su nivel por gravedad y del modo sombra, que solo se
+aplica a lo ambiguo (sección 7.9).
 
-Fuera de esos niveles sigue una regla anterior. Con un modelo configurado y `--enforce`, si el modelo confirma como amenaza, o como sospecha seria (70%
-o más), un acceso que las reglas ya marcaron, Arx cierra el acceso de esa cuenta sin esperar y te avisa
-con todo el contexto. El modelo no puede elegir a quién: su veredicto solo cuenta sobre un acceso ya
-marcado en el mismo lote, y el código valida el resto. Nunca se aplica a root, a las cuentas de sistema
-ni a la última cuenta que puede administrar el host, sin una sesión viva que Arx pueda verificar, ni
-más de dos veces por hora. Se desactiva en `arx setup` (paso 7).
+Una cuenta se juzga por lo que hace después de entrar, nunca por el acceso solo. Lo que confirman las reglas lo
+contienen ellas (sección 10.1). Lo ambiguo (un origen nuevo y algún paso raro, por debajo del umbral) va al operador
+con la historia entera; si decide bloquear la cuenta, lo hace dentro de sus niveles y con las mismas salvaguardas:
+nunca root, las cuentas de sistema ni la última cuenta que puede administrar el host, nunca una cuenta con una sesión
+viva verificada propia y nunca lo que tú desbloqueaste antes. Cada bloqueo trae su botón para desbloquear.
 
-Para esas cuentas la única respuesta es con tu palabra: `sudo arx authorize <id>` bloquea el origen y
-cierra esa sesión. La cuenta sigue abierta.
+Para root o la última cuenta de administración la única respuesta es con tu palabra: `sudo arx authorize <id>`
+bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 
 ### 10.3 Salvaguardas
 

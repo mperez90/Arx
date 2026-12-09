@@ -4701,4 +4701,6 @@ ES = {
         '{p} % de aciertos en {n} casos que etiquetaste',
     '{d} days without a single disagreement ({n} decisions)':
         '{d} días sin un solo desacuerdo ({n} decisiones)',
+    '   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured precision earns acting (what is plainly harm it decides from the start) (y/n)':
+        '   Modo sombra para lo ambiguo: el operador IA anota lo que haría hasta que su precisión medida le permita actuar (lo que es claramente daño lo decide desde el principio) (s/n)',
 }

@@ -61,12 +61,14 @@ troubleshooting and a reference you can come back to. If you only want the short
    - **Tier 0**: it only records and alerts.
    - **Tier 1**: with `--enforce`, it acts on its own in a reversible way (blocks an IP for an hour,
      cuts a program's network, freezes a reverse shell). Each action undoes itself or waits for you.
-   - **Tier 2**: actions that cannot simply undo themselves (restore a file, lock an account). Arx
-     proposes them; only you carry them out, with your authorization word.
+   - **Tier 2**: actions that do not undo themselves (restore a file, lock an account, end a process). Arx
+     takes them on its own only when the rules confirm an intrusion (section 10.1) or a strong pending action
+     waited 60 seconds; otherwise they wait for your authorization word. Each one says how to undo it.
 4. **A model is optional.** With an API key (OpenAI, Anthropic or Kimi), the AI operator investigates
-   each new incident with read-only checks and gives a verdict: what it is, what to do and why. It starts
-   in shadow mode (it records what it would have done) and only acts when you let it, within limits set by
-   code (section 7.9). Without a model, Arx defends exactly the same.
+   each new incident, with the whole attack story, using read-only checks, and gives a verdict: what it is, what
+   to do and why. What is plainly harm it decides from the first minute; what is ambiguous it decides in shadow
+   mode until its measured precision earns it (section 7.9). Without a model, Arx defends the same: the rules
+   contain an intrusion on their own.
 
 What Arx **never** does: open a port, act on your SSH port or your authenticated session, act on PID
 1 or on itself, lock root or the last account that can administer the server, or send anything
@@ -371,8 +373,8 @@ Keys can also come from the environment instead of the file: `ARX_OPENAI_API_KEY
    Repeat the word:
 ```
 
-A word or phrase you will type to approve every irreversible action (Tier 2: restore a file, lock
-an account, quarantine). Choose something long that only you know. It is asked twice; only its scrypt
+A word or phrase you will type to approve the Tier 2 actions that wait for you (restore a file, lock
+an account, quarantine) and to loosen anything. Choose something long that only you know. It is asked twice; only its scrypt
 hash is stored, never the word. Arx never shows it, and it never travels through a chat. If you lose
 it, run `arx setup` again and set a new one. Setup cannot finish without it.
 
@@ -394,7 +396,7 @@ listing it.
 4) Learning and engine
    Minimum days of learning before Arx seals the baseline by itself [3]:
    Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model) [0]:
-   Start the AI operator in shadow mode: it decides and records what it would do while Arx acts as always (y/n) [y]:
+   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured precision earns acting (what is plainly harm it decides from the start) (y/n) [y]:
 ```
 
 The minimum days are how long `arx learn --auto` keeps learning before it may seal by itself (it also waits
@@ -845,10 +847,28 @@ needs trustworthy evidence.
 
 Levels, per severity: **0** explain · **1** ask (it proposes, you authorize) · **2** reversible (contain,
 block the origin, release what it contained) · **3** operator (also quarantine, restore and lock an account in
-high and critical). Anything irreversible only in critical with certainty ≥ 85. Default: critical and high 3,
-medium 1, low 0, **in shadow mode**: it decides and records what it would have done while Arx acts as always.
-After some days, `arx ai` shows its record and precision and offers to leave shadow mode; it never leaves on
-its own. If you undo something, Arx remembers that behavior and does not act on it again on its own.
+high and critical). Ending a process only in critical with certainty ≥ 85. Default: critical and high 3,
+medium 1, low 0.
+
+**Shadow mode, only for what is ambiguous.** What is plainly harm (the signs that hold a process, or an account
+story past its threshold, section 10.1) the operator decides from the first minute, within its levels. What is
+ambiguous and particular to your server it decides in shadow mode: it records what it would have done while Arx acts
+as always, and `arx ai` shows its record and precision. The shadow lifts by itself when the precision you measure by
+labeling earns it: 95 % or more in at least 30 labeled cases (`arx ai label`, and the Undo, It is normal and Well
+done buttons label too), or 14 days without a single disagreement and at least 5 decisions. Arx tells you, with a
+**Back to the shadow** button. If you send it back (the button or `arx ai shadow on`), it does not leave on its own
+again; `"ai": {"shadow_auto": false}` in `/etc/arx/config.json` keeps it there from the start. If you undo
+something, Arx remembers that behavior and does not act on it again on its own.
+
+**The right model for each decision.** Classifying what is minor uses a fast, cheap model; high incidents use the
+most capable one; critical ones too, reasoning as much as it needs. With Kimi, `arx setup` writes
+`kimi-k3.1-pro-highspeed` for the first and `kimi-k3.1-pro` for the others. Change them in `/etc/arx/config.json`:
+
+```json
+"ai": {"models": {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"},
+                  "critical": {"kimi": "kimi-k3.1-pro"}},
+       "reasoning": {"triage": "low", "decision": "high", "critical": "max"}}
+```
 
 **Learned as normal.** When you confirm that something is normal (the «It is normal» button, or
 `arx ai learned add <fp>` with your word), Arx learns exactly that behavior: the same executable content (hash), the
@@ -893,7 +913,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… sent N MB in the last 10 min; at this hour it never sent more than …" (high) | A network-facing service: limited its outbound traffic to 1 MB/s for an hour (it keeps working, slowly). Others (a backup, a timer): alert only | A dump of your database or files leaving: find what it sent and where. A legitimate big transfer: `sudo arx undo <id>` and «It is normal» |
 | "… logged into HTTP/FTP/SMB/PG from a new place" (medium): a known account, from a network it never used for that service | Logged and alerted (the networks are learned while the baseline matures) | Travel or a new office: «It is normal» or `arx accept <id>`. Otherwise change that password |
 | "… logged in right after N failed attempts from there" (critical): a guessed password | Blocked that IP (temporary) and alerted | Change that password now and check what the account did; PostgreSQL needs `log_connections = on` to be watched |
-| Login from an unknown origin | Closed that account (on your word or the model's, never for root or the last admin account) | `sudo arx unlock <account>` only once you know it was legitimate. For root or the last admin account: `sudo arx authorize <id>` blocks that origin and closes that session |
+| Login from an unknown origin | Recorded it and started that account's story; closed the account if what it did next confirmed an intrusion, or on your word or the operator's (never root or the last admin account) | `sudo arx unlock <account>` only once you know it was legitimate. For root or the last admin account: `sudo arx authorize <id>` blocks that origin and closes that session |
 | Planted cron job, SUID bit, second root account, changed critical file (a SUID or SGID bit is seen the moment it is set, even if the file is deleted right after) | Alerted and asked for your word | `sudo arx authorize <id>`, or `sudo arx accept <id>` if it was you |
 | A denied attempt to open a sensitive file | Alerted (from auditd), with user, program and process | Find out why that service tried |
 | A canary was read, changed or deleted | High alert, with the program if auditd saw it | Treat it as an intruder |
@@ -1299,20 +1319,19 @@ waiting for you, set in `/etc/arx/config.json`:
 
 (`"decide_after_s"` changes the 60 seconds). Without `--enforce`, Arx only says what it would have done.
 
-### 10.2 The AI operator, and one older exception
+### 10.2 The AI operator and accounts
 
-What the AI operator may do on its own depends on its level per severity and on shadow mode (section 7.9): by
-default it acts on nothing and records what it would have done.
+What the AI operator may do on its own depends on its level per severity and on shadow mode, which only applies to
+what is ambiguous (section 7.9).
 
-One older rule still holds outside those levels. With a model configured and `--enforce`, if the model confirms as a threat, or as a serious
-suspicion (70% or more), a login the rules already flagged, Arx closes that account's access without
-waiting and tells you with the full context. The model cannot choose who: its verdict counts only on
-a login already flagged in the same batch, and code validates the rest. It never applies to root,
-system accounts or the last account that can administer the host, without a live session Arx can
-verify, or more than twice an hour. Turn it off in `arx setup` (step 7).
+An account is judged by what it does after logging in, never by the login alone. What the rules confirm is contained
+by them (section 10.1). What is ambiguous (a new origin and a few odd steps, below the threshold) goes to the
+operator with the whole story; if it decides to lock the account, it does so within its levels and with the same
+guardrails: never root, system accounts or the last account that can administer the host, never an account with a
+verified live session of its own, and never what you unlocked before. Every lock comes with an Unlock button.
 
-For those accounts the only response is on your word: `sudo arx authorize <id>` blocks the origin and
-closes that session. The account itself stays open.
+For root or the last admin account the only response is on your word: `sudo arx authorize <id>` blocks the origin
+and closes that session. The account itself stays open.
 
 ### 10.3 Guardrails
 

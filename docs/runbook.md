@@ -2,8 +2,9 @@
 
 Every alert names a finding id and says three things: what happened, what Arx did and what it needs from you.
 `sudo arx status` lists them; `sudo arx explain <id>` tells the whole story of one, with its evidence and, if a model
-is configured, its verdict. Nothing Arx does on its own is irreversible, `sudo arx undo` lists and undoes all of it,
-and whatever it contained stays contained until you decide.
+is configured, its verdict. Everything Arx does on its own can be undone (`sudo arx undo`, `sudo arx unlock`,
+`sudo arx restore`), except ending an intruder's processes, whose programs it keeps as evidence; whatever it
+contained stays contained until you decide.
 
 ## First, keep the evidence
 
@@ -42,7 +43,7 @@ sudo arx forensics --indicators    # just the indicators (IPs, hashes) to share 
 | "Arx contained an intrusion on account …" | Locked the account and closed its sessions (or, for a service account, ended its processes), kept its programs as evidence, removed its persistence, blocked its source IPs: on its own, because the signals were unambiguous | Treat the account's password and keys as stolen: change them before `sudo arx unlock <account>`. Check what else that account touched (`sudo arx explain <id>`). If it really was you: `sudo arx unlock`, `sudo arx restore`, `sudo arx undo`, and tell us how it happened |
 | "Intruder tool" (a tunnel, scanner, brute forcer, privilege-escalation kit, credential stealer, implant or log wiper) | Suspended it and kept a copy; from an administrator's session, only told you | From a normal account or a service, assume that account is compromised (the intrusion above usually follows). From yours, if it wasn't you: your account is compromised |
 | "Arx decided on its own after 60 s without an answer" | Ran a pending Tier 2 action with strong signals from a normal or service account | `sudo arx undo` or `sudo arx restore` if it was wrong; `"autonomy": {"mode": "assisted"}` makes everything wait for you again |
-| Login from an unknown origin | Closed that account's sessions and access (on your word, or the model's) | `sudo arx unlock` only once you know it was legitimate |
+| Login from an unknown origin | Recorded it and started that account's story; closed its sessions and access if what it did next confirmed an intrusion, or on your word or the operator's | `sudo arx unlock` only once you know it was legitimate |
 | A planted cron job, SUID bit, second root account, changed critical file | Alerted and asked for your word | `sudo arx authorize <id>` to restore or remove; `sudo arx accept <id>` if it was you |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it wasn't you, assume someone with root is trying to blind it: work from another machine |
 | The witness: a server went silent, its guard stopped, or its log chain broke | Alerted from the other host | Silence without a declared pause, or a broken chain, means someone may be hiding: check the server from outside, and `sudo arx log verify` on it |

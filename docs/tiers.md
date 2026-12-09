@@ -27,7 +27,7 @@ intended, not what you can buy now. Every paid ✅ must exist and be tested befo
 | Proof of origin for new software; confinement without network for what can't prove it | ✅ | ✅ | ✅ |
 | Behavior observation: each service's usual behavior, and a cut for what departs from it | ✅ | ✅ (shared across hosts: planned) | ✅ (shared across hosts: planned) |
 | Account lock: closes sessions and access, only a person lifts it | ✅ | ✅ | ✅ |
-| AI operator with your key: investigation, verdict, autonomy levels 0-3, shadow mode, token accounting | ✅ | ✅ | ✅ |
+| AI operator with your key: investigation of the whole attack story, verdict, autonomy levels 0-3, shadow only for what is ambiguous (lifts by measured precision), model per decision, token accounting | ✅ | ✅ | ✅ |
 | Control from Telegram with buttons, a signed webhook or the terminal; loosening with a one-time code | ✅ | ✅ | ✅ |
 | Exports: syslog, CEF, JSON, Slack, Discord, Teams, email, webhook, Prometheus; Wazuh rules | ✅ | ✅ | ✅ |
 | CrowdSec (both directions), AbuseIPDB (your key), your Sigma and YARA rules | ✅ | ✅ | ✅ |
