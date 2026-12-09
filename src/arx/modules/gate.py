@@ -20,9 +20,13 @@ comunicación. Por eso:
 Qué se deniega (solo en modo «prevent»):
   · ejecutar desde una zona escribible un fichero lanzado por un SERVICIO (system.slice) o un CONTENEDOR, salvo lo que
     permitiste (`arx gate allow`) o lo aprendido en observación;
+  · B2: lo mismo desde la sesión de una cuenta SIN ADMINISTRACIÓN (ni uid 0, ni sudo/wheel/admin, ni nada que le dé
+    sudoers): la cuenta de un empleado, la de una aplicación con shell. Quién administra lo calcula el guardián (con
+    NSS y sudoers, fuera de este camino) y lo deja en `gate_admins.json`; sin ese fichero, ninguna sesión se deniega;
   · en un contenedor de una imagen marcada como inmutable, lo que no venía en la imagen (drift);
   · un hash maligno conocido, en cualquier zona marcada.
-Lo de tus sesiones (SSH, consola) se permite siempre: el gate no se interpone en la administración.
+Lo de las sesiones de administración (root, sudo, wheel) se permite siempre: el gate no se interpone en la
+administración.
 
 Modos: «observe» (por defecto al activarlo: anota lo que HABRÍA denegado) y «prevent» (con tu palabra, solo si el
 guardián corre con --enforce y tras días de observación). Una avalancha de denegaciones (software legítimo que no
@@ -91,7 +95,9 @@ _RANDOM_SEG = re.compile(r"^(?=.*\d)[A-Za-z0-9._-]{8,}$")
 # ── ajustes ──────────────────────────────────────────────────────────────────
 def settings(cfg: dict | None = None) -> dict:
     g = ((cfg if cfg is not None else config.load_config()) or {}).get("gate") or {}
-    allow = [a for a in g.get("allow") or [] if isinstance(a, dict) and (a.get("path") or a.get("sha256"))]
+    allow = [a for a in g.get("allow") or [] if isinstance(a, dict) and (a.get("path") or a.get("sha256"))
+             and (a.get("uid") is None or (isinstance(a["uid"], int) and not isinstance(a["uid"], bool)
+                                           and a["uid"] >= 0))]
     return {"mode": g.get("mode") if g.get("mode") in ("off", "observe", "prevent") else "off",
             "backend": g.get("backend") if g.get("backend") in ("fanotify", "bpf-lsm") else "fanotify",
             "files": g.get("files", True) is not False,
@@ -104,6 +110,40 @@ def settings(cfg: dict | None = None) -> dict:
 
 def _state_path():
     return config.state_dir() / "gate_state.json"
+
+
+def admins_path():
+    return config.state_dir() / "gate_admins.json"
+
+
+def read_admins(path=None) -> set[int] | None:
+    """Los uid que administran (los calcula el guardián), o None si no se sabe: entonces ninguna sesión se deniega."""
+    try:
+        with open(path or admins_path(), encoding="utf-8") as f:
+            uids = json.load(f).get("uids")
+        return {int(u) for u in uids} if isinstance(uids, list) else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def write_admins(uids) -> bool:
+    """Lo escribe el guardián, solo si cambió (el gate recarga su política al ver otra firma)."""
+    new = sorted({int(u) for u in uids})
+    if read_admins() == set(new):
+        return False
+    config.write_json(admins_path(), {"uids": new, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    return True
+
+
+def _uid(pid: int) -> int | None:
+    """El uid real de quien ejecuta (su identidad: el efectivo de un SUID no la cambia)."""
+    for line in _read(f"/proc/{pid}/status").splitlines():
+        if line.startswith("Uid:"):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return None
+    return None
 
 
 def events_path():
@@ -202,16 +242,19 @@ def path_matches(path: str, pattern: str) -> bool:
 class Policy:
     """Lo que el gate sabe para decidir, recargado cuando cambian la configuración o la base."""
 
-    def __init__(self, cfg: dict | None = None):
+    def __init__(self, cfg: dict | None = None, admins: set | None = None):
         s = settings(cfg)
         self.allow = s["allow"]
         self.deny_sha256 = s["deny_sha256"]
         self.immutable = set(s["immutable"])
+        self.admins = read_admins() if admins is None else admins
         self._hashes: collections.OrderedDict = collections.OrderedDict()
 
-    def allowed(self, path: str, unit: str | None, digest) -> bool:
+    def allowed(self, path: str, unit: str | None, digest, uid: int | None = None) -> bool:
         for a in self.allow:
             if a.get("unit") and a["unit"] != unit:
+                continue
+            if a.get("uid") is not None and a.get("uid") != uid:
                 continue
             if a.get("sha256") and digest() != str(a["sha256"]).lower():
                 continue
@@ -277,6 +320,8 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
                 return True, tr("not part of the image of an immutable container ({image})",
                                 image=zone.get("image") or "?"), w
         return False, "", w
+    if w["kind"] == "session":
+        return _decide_session(path, pid, zone, policy, w, digest, kernel_cgroups, kernel_devs)
     if w["kind"] not in ("service", "container"):
         return False, "", w
     if kernel_cgroups and kernel_devs and w["kind"] == "service" and zone.get("dev") in kernel_devs and \
@@ -287,6 +332,43 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
     who_text = w.get("unit") or tr("a container ({c})", c=w.get("container"))
     return True, tr("{who} tried to run a file from a writable place ({zone})", who=who_text,
                     zone=zone.get("name") or "?"), w
+
+
+_USER_SLICE_RE = re.compile(r"^(user\.slice/user-(\d+)\.slice)(?:/|$)")
+
+
+def _decide_session(path: str, pid: int, zone: dict, policy: Policy, w: dict, digest, kernel_cgroups,
+                    kernel_devs) -> tuple[bool, str, dict]:
+    """B2: la sesión de una cuenta sin administración no ejecuta desde una zona escribible. root, quien administra y lo
+    que no se puede saber (sin uid, sin la lista de quien administra) pasan."""
+    uid = _uid(pid)
+    if uid is not None:
+        w = {**w, "uid": uid}
+    if uid is None or uid == 0 or policy.admins is None or uid in policy.admins:
+        return False, "", w
+    m = _USER_SLICE_RE.match(w.get("cgroup") or "")
+    if kernel_cgroups and kernel_devs and m and zone.get("dev") in kernel_devs and \
+            _cgroup_id(m.group(1)) in kernel_cgroups:
+        return False, "", {**w, "kernel": True}
+    if policy.allowed(path, None, digest, uid=uid):
+        return False, "", w
+    return True, tr("account {uid} (no administration) tried to run a file from a writable place ({zone})",
+                    uid=uid, zone=zone.get("name") or "?"), w
+
+
+def user_cgroups(uids, root: str | None = None) -> dict[int, str]:
+    """{id del cgroup: «user-UID.slice»} de las cuentas dadas que tienen sesión ahora (el programa del núcleo mira ese
+    ancestro, nivel 2: todas sus sesiones y lo que lancen van con él)."""
+    from arx.modules import bpflsm
+    base = os.path.join(root or bpflsm.CGROUP_ROOT, "user.slice")
+    out: dict[int, str] = {}
+    for uid in sorted(uids):
+        name = f"user-{int(uid)}.slice"
+        try:
+            out[os.stat(os.path.join(base, name)).st_ino] = name
+        except OSError:
+            continue
+    return out
 
 
 def _unit_cgroup(cg: str | None) -> str | None:
@@ -458,7 +540,7 @@ class Gate:
                 self.bpf = None
             self.bpf_why = None if settings(self.cfg)["backend"] != "bpf-lsm" else tr("only in prevent mode")
             return
-        if any(not a.get("unit") for a in self.policy.allow):
+        if any(not a.get("unit") and a.get("uid") is None for a in self.policy.allow):
             # también si aparecen con el backend ya cargado: el núcleo no sabe de rutas, y negaría lo que permitiste
             if self.bpf is not None:
                 self.bpf.close()
@@ -480,13 +562,32 @@ class Gate:
                 print(tr("⚠ gate: bpf-lsm could not load ({e}); fanotify decides", e=self.bpf_why), flush=True)
                 return
         own = {u for a in self.policy.allow if (u := a.get("unit"))}
+        users = self._kernel_users()
         try:
             self.bpf.set_zones(kernel_zone_devs(self.zones))
-            self.bpf.protect(service_cgroups(skip=own))
+            self.bpf.protect({**service_cgroups(skip=own), **user_cgroups(users)})
         except OSError as e:     # el mapa no se pudo poner al día: mejor fanotify que una protección a medias
             self.bpf.close()
             self.bpf = None
             self.bpf_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _kernel_users(self) -> set[int]:
+        """B2: las cuentas sin administración con sesión, cuyo exec desde un tmpfs decide el núcleo. Sin la lista de
+        quien administra, ninguna; las que tienen permisos propios (`arx gate allow --user`), fanotify (sabe de rutas)."""
+        from arx.modules import bpflsm
+        admins = self.policy.admins
+        if admins is None:
+            return set()
+        own = {int(a["uid"]) for a in self.policy.allow if a.get("uid") is not None}
+        out = set()
+        try:
+            for name in os.listdir(os.path.join(bpflsm.CGROUP_ROOT, "user.slice")):
+                m = re.fullmatch(r"user-(\d+)\.slice", name)
+                if m and int(m.group(1)) not in admins | own | {0}:
+                    out.add(int(m.group(1)))
+        except OSError:
+            return set()
+        return out
 
     def bpf_poll(self) -> None:
         """Lo que el núcleo negó desde la última vez (como mucho una lectura por segundo: este es el hilo que contesta
@@ -501,11 +602,15 @@ class Gate:
         for d in got:
             self.bpf_denied += d["n"]
             self.counts["denied"] += d["n"]
-            w = {"kind": "service", "unit": d.get("unit") or "?", "rule": "bpf-lsm"}
+            name = d.get("unit") or "?"
+            um = re.fullmatch(r"user-(\d+)\.slice", name)
+            w = {"kind": "session", "uid": int(um.group(1)), "rule": "bpf-lsm"} if um else \
+                {"kind": "service", "unit": name, "rule": "bpf-lsm"}
             self._avalanche(time.monotonic(), w, f"tmpfs:{d['ino']}")
             self.queue.append({"at": time.time(), "path": None, "ino": d["ino"], "pid": None, "who": w,
                                "why": tr("{who} tried to run a file from a writable place ({zone})",
-                                         who=w["unit"], zone="tmpfs") + tr(" · denied in the kernel (bpf-lsm)"),
+                                         who=w.get("unit") or f"uid {w.get('uid')}", zone="tmpfs")
+                               + tr(" · denied in the kernel (bpf-lsm)"),
                                "action": "denied", "mode": "prevent", "count": d["n"], "backend": "bpf-lsm",
                                "tops": [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"]})
             self.written.set()
@@ -683,7 +788,8 @@ class Gate:
         nunca."""
         if w.get("rule") == "hash":
             return False
-        key = (w.get("unit") or w.get("container") or w.get("kind") or "?", shape(path))
+        key = (w.get("unit") or w.get("container") or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
+               or w.get("kind") or "?", shape(path))
         self.denies.append((now, key))
         while self.denies and now - self.denies[0][0] > AVALANCHE_S:
             self.denies.popleft()
@@ -890,7 +996,7 @@ SESSION_EXEC_GAP_S = 30.0
 # ── el guardián despierta con lo que anota el gate (P0-2) ─────────────────────
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
-WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"')
+WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "would_deny"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -963,7 +1069,7 @@ RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (system
 def _cfg_sig() -> tuple:
     """La firma de lo que cambia el comportamiento del gate: la configuración y su estado (avalancha, modo visto)."""
     out = []
-    for p in (config.config_path(), _state_path(), config.state_dir() / "guard_mode.json"):
+    for p in (config.config_path(), _state_path(), config.state_dir() / "guard_mode.json", admins_path()):
         try:
             out.append(statsig.sig(os.stat(p)))
         except OSError:
@@ -1228,7 +1334,8 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action not in ("denied", "would_deny"):
             continue
         w = e.get("who") or {}
-        actor = w.get("unit") or (tr("container {c}", c=w.get("container")) if w.get("container") else "?")
+        actor = w.get("unit") or (tr("container {c}", c=w.get("container")) if w.get("container") else None) or \
+            (tr("account {name}", name=_account_name(w.get("uid"))) if w.get("uid") is not None else "?")
         path = str(e.get("path") or "?")
         key = (action, actor, shape(path))
         g = groups.get(key)
@@ -1245,8 +1352,19 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         groups[key] = {"kind": kind, "sev": sev, "detail": detail, "why": str(e.get("why") or ""),
                        "fp_key": f"gate|{action}|{actor}|{shape(path)}",
                        "target": {"path": path, "pid": e.get("pid"), "unit": w.get("unit"),
-                                  "container": w.get("container"), "count": 1, "shape": shape(path)}}
+                                  "container": w.get("container"), "count": 1, "shape": shape(path),
+                                  **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
+                                     if w.get("uid") is not None else {})}}
     return list(groups.values())
+
+
+def _account_name(uid) -> str:
+    """El nombre de la cuenta (lo busca el guardián, no el gate: NSS puede ir a la red)."""
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return f"uid {uid}"
 
 
 def health_findings() -> list[dict]:

@@ -3563,8 +3563,8 @@ ES = {
         'el servicio (lo lanza systemd)',
     '✓ Gate observing: it records what it WOULD deny and denies nothing. After {d} days, review arx gate log and, if all is in order, arx gate prevent.':
         '✓ Gate observando: anota lo que DENEGARÍA y no deniega nada. Pasados {d} días, revisa arx gate log y, si todo está en orden, arx gate prevent.',
-    '✓ Gate in prevent mode: services and containers can no longer run files from writable places (what you allowed still runs). A storm of denials puts it back to observing and tells you.':
-        '✓ Gate en modo prevenir: servicios y contenedores ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo). Una tormenta de denegaciones lo devuelve a observar y te avisa.',
+    '✓ Gate in prevent mode: services, containers and accounts without administration can no longer run files from writable places (what you allowed still runs; root and administrators, always). A storm of denials puts it back to observing and tells you.':
+        '✓ Gate en modo prevenir: servicios, contenedores y cuentas sin administración ya no pueden ejecutar ficheros desde sitios escribibles (lo que permitiste sigue corriendo; root y quien administra, siempre). Una tormenta de denegaciones lo devuelve a observar y te avisa.',
     '✓ Allowed ({n}). The gate applies it within 15 s.':
         '✓ Permitido ({n}). El gate lo aplica en 15 s.',
     '✓ That file is denied in every marked place (applies within 15 s).':
@@ -4537,8 +4537,8 @@ ES = {
         ' · denegado en el núcleo (bpf-lsm)',
     'who denies: fanotify (default) or bpf-lsm, in the kernel (experimental; asks for your word)':
         'quién deniega: fanotify (por defecto) o bpf-lsm, en el núcleo (experimental; pide tu palabra)',
-    '✓ Backend {b}. In prevent mode, a service that runs a file from a tmpfs is denied {how}.':
-        '✓ Backend {b}. En modo «prevent», un servicio que ejecuta un fichero de un tmpfs lo deniega {how}.',
+    '✓ Backend {b}. In prevent mode, a service or an account without administration that runs a file from a tmpfs is denied {how}.':
+        '✓ Backend {b}. En modo prevenir, a un servicio o a una cuenta sin administración que ejecuta un fichero de un tmpfs se le deniega {how}.',
     '  backend        bpf-lsm (experimental): {v}':
         '  backend        bpf-lsm (experimental): {v}',
     'Nothing to change (the backend is {b}).':
@@ -4551,8 +4551,8 @@ ES = {
         'el propio núcleo (bpf-lsm, experimental): arx gate status dice si se cargó',
     'by the gate process (fanotify)':
         'el proceso del gate (fanotify)',
-    'in the kernel, {n} service cgroups, {d} denied':
-        'en el núcleo, {n} cgroups de servicios, {d} denegados',
+    'in the kernel, {n} cgroups (services and accounts), {d} denied':
+        'en el núcleo, {n} cgroups (servicios y cuentas), {d} denegados',
     'not active: {why}':
         'no activo: {why}',
     "🖥 From the console {u}: {a} {r} → {res}. If it wasn't you, turn console actions off on this server: arx console actions off":
@@ -4823,4 +4823,12 @@ ES = {
         'IP no válida ({ip}): sin frenar',
     'could not turn SYN cookies on ({e})':
         'no se pudieron encender las SYN cookies ({e})',
+    'account {uid} (no administration) tried to run a file from a writable place ({zone})':
+        'la cuenta {uid} (sin administración) intentó ejecutar un fichero de un sitio escribible ({zone})',
+    'account {name}':
+        'la cuenta {name}',
+    'only for this account (one without administration)':
+        'solo para esta cuenta (una sin administración)',
+    'No account called {u}.':
+        'No hay ninguna cuenta llamada {u}.',
 }

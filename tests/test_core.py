@@ -7411,7 +7411,7 @@ class ProposalTests(unittest.TestCase):
     def test_applying_needs_the_word(self):
         from arx import config
         config.save_config({"auth_word": config.hash_word("buena")})
-        with mock.patch("getpass.getpass", lambda p: "mala"), mock.patch("sys.stdout"):
+        with mock.patch("arx.config.read_word", lambda p: "mala"), mock.patch("sys.stdout"):
             self.assertEqual(self.p.run("apply", "ssh-no-password"), 1)
         self.assertFalse(os.path.exists(self.dropin))
 

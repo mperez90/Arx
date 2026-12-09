@@ -795,11 +795,11 @@ class CliTests(Base):
         config.save_config({"auth_word": config.hash_word("palabra"),
                             "export": {"sinks": [{"name": "x", "type": "json", "path": "/tmp/x.json"}]}})
         config.save_secrets({"export_x_url": "https://h.example/abcdef"})
-        with mock.patch("getpass.getpass", return_value="mal"):
+        with mock.patch("arx.config.read_word", return_value="mal"):
             rc, _ = self.run_cli("export", "rm", "x")
         self.assertEqual(rc, 1)
         self.assertEqual(len(config.load_config()["export"]["sinks"]), 1)
-        with mock.patch("getpass.getpass", return_value="palabra"):
+        with mock.patch("arx.config.read_word", return_value="palabra"):
             rc, _ = self.run_cli("export", "rm", "x")
         self.assertEqual(rc, 0)
         self.assertEqual(config.load_config()["export"]["sinks"], [])

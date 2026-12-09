@@ -45,11 +45,10 @@ def register(sub) -> None:
 
 
 def _word(cfg: dict) -> bool:
-    import getpass
     if not cfg.get("auth_word"):
         print(tr("No authorization word configured. Run:  arx setup"))
         return False
-    word = getpass.getpass(tr("Authorization word: ")).strip()
+    word = config.read_word(tr("Authorization word: "))
     if not config.verify_word(word, cfg.get("auth_word", {})):
         print(tr("Wrong word. Nothing changed."))
         return False

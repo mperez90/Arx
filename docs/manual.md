@@ -1601,6 +1601,7 @@ sudo arx gate                                # requested and effective mode, zon
 sudo arx gate on                             # observe: it records what it WOULD deny and denies nothing
 sudo arx gate log                            # what it decided last
 sudo arx gate allow '/tmp/*/build-helper' --unit ci.service   # a legitimate habit (word)
+sudo arx gate allow '/tmp/*/build' --user ana # one for an account without administration (word)
 sudo arx gate allow --learned                # everything observed so far (word)
 sudo arx gate prevent                        # deny for real (word; guard with --enforce, after 7 days observing)
 sudo arx gate immutable <image>              # containers of that image: only what the image brought may run
@@ -1613,12 +1614,18 @@ Arx sees and contains in milliseconds, but by then the file already ran. The gat
 process (`arx-gate.service`) that the kernel asks before each exec in the marked places (fanotify permission
 events), and that answers allow or deny.
 
-What it denies (prevent mode only): a **service or a container running a file from a writable place** (the world-
-writable tmpfs: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` when it is a tmpfs; and `/tmp` and `/var/tmp` on the
-root filesystem, marked directory by directory), unless you allowed it; in a container whose image you marked as
-immutable, **anything the image did not bring**; and a **known malicious hash** anywhere it watches. Your sessions
-(SSH, console) are never in the way. A denial is a high finding ("blocked before it ran"), with the service that
-tried; in observe mode, a low one ("the gate would have blocked").
+What it denies (prevent mode only): a **service, a container or an account without administration running a file
+from a writable place** (the world-writable tmpfs: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` when it is a tmpfs;
+and `/tmp` and `/var/tmp` on the root filesystem, marked directory by directory), unless you allowed it; in a
+container whose image you marked as immutable, **anything the image did not bring**; and a **known malicious hash**
+anywhere it watches. An account without administration is one that is not root, not in `sudo`, `wheel` or `admin`
+and gets nothing from sudoers: an employee's account, an application's shell account, the account a bot guessed the
+password of. The guard works that out (groups and sudoers, LDAP or SSSD accounts included as soon as they log in)
+and the gate only reads the result: until it exists, no session is denied. **Administrators' sessions (root, sudo,
+wheel) are never in the way.** A denial is a high finding ("blocked before it ran"), with the service or the account
+that tried; in observe mode, a low one ("the gate would have blocked"). For an account it is also a step of its
+story (section 10.1): right after a login from a new place, with a key just added, it confirms an intrusion and the
+account is contained.
 
 Why it cannot hang your server: it **never marks system binaries** (an exec from `/usr/bin` never waits for Arx,
 whatever happens to the gate); it runs **without a CPU cap** and with the highest weight; and it fails **open** in
@@ -1633,14 +1640,19 @@ holding the open just long enough to read its identity, and always allowing it. 
 holds an open: before, a frozen guard left `sudo`, logins and SSH connections waiting. `arx-gate` is installed and
 started with the service (`arx service install`, and on upgrade); exec prevention stays off until `arx gate on`.
 
-**In the kernel (experimental): `arx gate backend bpf-lsm`.** In prevent mode, the main rule (a service running a
-file from a tmpfs) is decided by the kernel itself, in its LSM hook, with a small eBPF program Arx assembles for that
+**In the kernel (experimental): `arx gate backend bpf-lsm`.** In prevent mode, the main rule (a service, or an account
+without administration, running a file from a tmpfs) is decided by the kernel itself, in its LSM hook, with a small eBPF program Arx assembles for that
 kernel (from its BTF): nothing waits for the gate process, and if `arx-gate` dies the kernel lets everything through
 (fail-open by construction). It needs the `bpf` LSM active: Debian 13 and RHEL 9 (Rocky, Alma) have it; on Ubuntu add
 it at boot (`lsm=…,bpf`; `arx gate backend bpf-lsm` prints the exact list). It covers tmpfs only (`/tmp` and
 `/var/tmp` on disk, containers and hashes stay with fanotify), and a service with its own allows (`--unit`) is left
-to fanotify; with allows that have no service, it does not start. `arx gate` says whether it loaded, how many service
-cgroups it protects and what it denied; a denial is the same high finding, marked "denied in the kernel".
+to fanotify (an account with its own allows, `--user`, too); with allows that have neither a service nor an account,
+it does not start. `arx gate` says whether it loaded, how many cgroups it protects and what it denied; a denial is
+the same high finding, marked "denied in the kernel".
+
+Measured on Hetzner with the gate in prevent mode (Ubuntu 24.04, Debian 13, Rocky 9): a service and an account
+without administration that write a script to `/tmp` and run it get "Operation not permitted" and the script never
+runs; root's session runs it as always.
 
 Honest limits: an interpreter that **reads** a script (`sh /tmp/x.sh`) is not an exec of the script, and a library
 loaded with `LD_PRELOAD` is not either (the other sensors watch those). A new directory in `/tmp` on the root

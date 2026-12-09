@@ -169,7 +169,7 @@ class Store(unittest.TestCase):
     def run_cli(self, *argv, word=None):
         from arx import cli
         out = io.StringIO()
-        with mock.patch("sys.stdout", out), mock.patch("getpass.getpass", lambda prompt="": word or ""):
+        with mock.patch("sys.stdout", out), mock.patch("arx.config.read_word", lambda prompt="": word or ""):
             rc = cli.main(list(argv))
         return rc, out.getvalue()
 

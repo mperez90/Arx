@@ -27,6 +27,8 @@ import json
 import queue
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -967,6 +969,79 @@ def _tamper(sets: dict, snap: dict) -> list[dict]:
     return out + found
 
 
+GATE_ADMINS_EVERY_S = 3600
+_gate_admins_state: dict = {"at": -GATE_ADMINS_EVERY_S, "sig": None, "base": set(), "seen": {}}
+_ADMIN_FILES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
+
+
+def _is_admin_uid(uid: int) -> bool:
+    """¿Administra esta cuenta? Sus grupos (sudo, wheel, admin) por NSS, también los de LDAP/SSSD, y si sudoers le da
+    algo. Sin poder saberlo, sí: el gate nunca deniega a quien quizá administra."""
+    import pwd
+    from arx.modules import response
+    try:
+        p = pwd.getpwuid(uid)
+    except KeyError:
+        return True
+    import grp
+    try:
+        names = set()
+        for gid in os.getgrouplist(p.pw_name, p.pw_gid):
+            try:
+                names.add(grp.getgrgid(gid).gr_name)
+            except KeyError:
+                continue
+        if names & {"sudo", "wheel", "admin"}:
+            return True
+        if shutil.which("sudo"):
+            r = subprocess.run(["sudo", "-n", "-l", "-U", p.pw_name], capture_output=True, text=True, timeout=5,
+                               env={**os.environ, "LC_ALL": "C"})
+            return "may run the following" in (r.stdout or "") or r.returncode not in (0, 1)
+        return p.pw_name in response._admin_accounts()
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+
+
+def _gate_admins(cfg: dict | None, now: float | None = None) -> bool:
+    """B2: quién administra, para el gate (que no puede preguntar a NSS ni a sudoers en su camino). Las cuentas con
+    administración del sistema (cada hora o si cambian passwd, group o sudoers) y, además, cada cuenta que abre una
+    sesión (una de LDAP no sale en la lista del sistema), una vez por hora. Solo con el gate encendido."""
+    import pwd
+    from arx.modules import gate
+    if gate.settings(cfg if cfg is not None and "gate" in cfg else None)["mode"] == "off":
+        return False   # sin `gate` en la configuración del guardián (cargada al arrancar), la del disco: `arx gate on`
+    now = time.monotonic() if now is None else now
+    st = _gate_admins_state
+    sig = []
+    for p in _ADMIN_FILES:
+        try:
+            sig.append(os.stat(p).st_mtime_ns)
+        except OSError:
+            sig.append(None)
+    if tuple(sig) != st["sig"] or now - st["at"] >= GATE_ADMINS_EVERY_S:
+        base = set()
+        for name in response._admin_accounts():
+            try:
+                base.add(pwd.getpwnam(name).pw_uid)
+            except KeyError:
+                continue
+        st.update(base=base, at=now, sig=tuple(sig), seen={})
+    active = set()
+    try:
+        for entry in os.listdir("/sys/fs/cgroup/user.slice"):
+            m = re.fullmatch(r"user-(\d+)\.slice", entry)
+            if m:
+                active.add(int(m.group(1)))
+    except OSError:
+        pass
+    for uid in active - st["base"] - {0}:
+        hit = st["seen"].get(uid)
+        if hit is None or now - hit[1] >= GATE_ADMINS_EVERY_S:
+            st["seen"][uid] = (_is_admin_uid(uid), now)
+    admins = st["base"] | {u for u, (yes, _t) in st["seen"].items() if yes}
+    return gate.write_admins(admins)
+
+
 def _gate_findings() -> list[dict]:
     from arx.modules import gate
     return gate.findings() + gate.health_findings()
@@ -1002,6 +1077,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     findings += _quietly(lambda: flood.sweep(bool(enforce), cfg), [])   # B1: inundaciones, frenadas por origen
+    _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
         _self_checked[0] = time.monotonic()
         findings += _quietly(lambda: service.self_check(), [])

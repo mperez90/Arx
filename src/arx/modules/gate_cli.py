@@ -40,6 +40,7 @@ def register(sub) -> None:
     pa = s.add_parser("allow", help=tr("allow a legitimate habit (asks for your word)"))
     pa.add_argument("pattern", nargs="?", help=tr("path or glob (/tmp/*/build-helper)"))
     pa.add_argument("--unit", default=None, help=tr("only for this service"))
+    pa.add_argument("--user", default=None, help=tr("only for this account (one without administration)"))
     pa.add_argument("--sha256", default=None, help=tr("only this exact file"))
     pa.add_argument("--learned", action="store_true", help=tr("allow everything observed so far"))
     pi = s.add_parser("immutable", help=tr("containers of this image: only what the image brought may run"))
@@ -105,7 +106,8 @@ def _observed_habits(days: int = 30) -> dict[tuple, int]:
         if e.get("action") not in ("would_deny", "denied") or float(e.get("at") or 0) < cut:
             continue
         w = e.get("who") or {}
-        key = (w.get("unit"), gate.shape(str(e.get("path") or "")))
+        who = w.get("unit") or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
+        key = (who, gate.shape(str(e.get("path") or "")))
         out[key] = out.get(key, 0) + 1
     return out
 
@@ -162,8 +164,9 @@ def run(args: argparse.Namespace) -> int:
         st["avalanche_cleared"] = time.time()
         config.write_json(gate._state_path(), st)
         _restart_gate()
-        print(tr("✓ Gate in prevent mode: services and containers can no longer run files from writable places "
-                 "(what you allowed still runs). A storm of denials puts it back to observing and tells you."))
+        print(tr("✓ Gate in prevent mode: services, containers and accounts without administration can no longer run "
+                 "files from writable places (what you allowed still runs; root and administrators, always). A storm "
+                 "of denials puts it back to observing and tells you."))
         return 0
     if cmd in ("observe", "off"):
         if s["mode"] == "off" or (cmd == "observe" and s["mode"] == "observe"):
@@ -185,8 +188,8 @@ def run(args: argparse.Namespace) -> int:
         if args.learned:
             # solo costumbres de un servicio con nombre: una de un contenedor (sin unidad) valdría para todos los
             # servicios; esas, a mano y con su ruta exacta
-            new = [{"unit": unit, "path": sh} for (unit, sh) in _observed_habits(365)
-                   if unit and not _covered((unit, sh), s)]
+            new = [_habit_rule(who, sh) for (who, sh) in _observed_habits(365)
+                   if who and not _covered((who, sh), s)]
         elif args.pattern or args.sha256:
             if args.sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
                 print(tr("The sha256 is 64 hexadecimal characters."))
@@ -194,8 +197,17 @@ def run(args: argparse.Namespace) -> int:
             if args.pattern and not args.pattern.startswith("/"):
                 print(tr("The pattern is an absolute path (globs allowed: /tmp/*/helper)."))
                 return 1
-            new = [{k: v for k, v in {"path": args.pattern, "unit": args.unit,
-                                      "sha256": (args.sha256 or "").lower() or None}.items() if v}]
+            uid = None
+            if args.user:
+                import pwd
+                try:
+                    uid = pwd.getpwnam(args.user).pw_uid
+                except KeyError:
+                    print(tr("No account called {u}.", u=args.user))
+                    return 1
+            new = [{k: v for k, v in {"path": args.pattern, "unit": args.unit, "uid": uid,
+                                      "sha256": (args.sha256 or "").lower() or None}.items() if v is not None
+                    and v != ""}]
         else:
             print(tr("Say what: arx gate allow /tmp/*/helper [--unit x.service], or --learned."))
             return 1
@@ -248,7 +260,8 @@ def run(args: argparse.Namespace) -> int:
             return 1
         _set(backend=args.name)
         _restart_gate()
-        print(tr("✓ Backend {b}. In prevent mode, a service that runs a file from a tmpfs is denied {how}.", b=args.name,
+        print(tr("✓ Backend {b}. In prevent mode, a service or an account without administration that runs a file "
+                 "from a tmpfs is denied {how}.", b=args.name,
                  how=tr("by the kernel itself (bpf-lsm, experimental): arx gate status says if it loaded")
                  if args.name == "bpf-lsm" else tr("by the gate process (fanotify)")))
         return 0
@@ -274,7 +287,7 @@ def run(args: argparse.Namespace) -> int:
         print(tr("  directories    {n} marked one by one", n=st.get("dir_marks", 0)))
     b = st.get("backend") or {}
     if b.get("name") == "bpf-lsm" or s["backend"] == "bpf-lsm":
-        print(tr("  backend        bpf-lsm (experimental): {v}", v=tr("in the kernel, {n} service cgroups, {d} denied",
+        print(tr("  backend        bpf-lsm (experimental): {v}", v=tr("in the kernel, {n} cgroups (services and accounts), {d} denied",
                                                                        n=b.get("protected", 0), d=b.get("denied", 0))
                  if b.get("kernel") else tr("not active: {why}", why=printable(b.get("why") or "—"))))
     c = st.get("counts") or {}
@@ -290,12 +303,22 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _habit_rule(who: str, sh: str) -> dict:
+    """La regla que permite una costumbre observada: de su servicio, o de su cuenta («uid:N», B2)."""
+    if who.startswith("uid:"):
+        return {"uid": int(who[4:]), "path": sh}
+    return {"unit": who, "path": sh}
+
+
 def _covered(habit: tuple, s: dict) -> bool:
-    """¿Una regla permitida ya cubre esta costumbre (unidad, forma)?"""
+    """¿Una regla permitida ya cubre esta costumbre (unidad o «uid:N», forma)?"""
     from arx.modules import gate
     unit, sh = habit
+    uid = int(unit[4:]) if isinstance(unit, str) and unit.startswith("uid:") else None
     for a in s["allow"]:
         if a.get("unit") and a["unit"] != unit:
+            continue
+        if a.get("uid") is not None and a.get("uid") != uid:
             continue
         if a.get("path") and (a["path"] == sh or gate.path_matches(sh, a["path"])):
             return True

@@ -117,6 +117,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return (str(t.get("user") or "") or None), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
         return str(t["user"]), []
+    if kind in ("gate_denied", "gate_would_deny") and t.get("user"):   # B2: la sesión de una cuenta sin administración
+        return str(t["user"]), []
     if kind in ("suid_new", "sgid_new", "sensitive_denied", "ptrace_attach") and t.get("uid") not in (None, ""):
         name = _name_of_uid(t.get("uid"))
         if name:
@@ -192,6 +194,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
             return None
         return EXEC, (sev if _strong_harm(finding) else min(sev, 2))
     if kind in ("fileless_exec", "reverse_shell", "unexpected_exec", "webshell_file", "attack_tool"):
+        return EXEC, sev
+    if kind == "gate_denied" and t.get("user"):   # B2: intentó ejecutar desde /tmp y el gate se lo negó: es un intento
         return EXEC, sev
     if kind == "cryptominer":
         return (IMPACT, sev) if not t.get("heuristic") else None

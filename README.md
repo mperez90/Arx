@@ -69,7 +69,7 @@ shown above. Both only need Docker.
 | New service from a signed package (`apt install nginx`, `dnf install nginx`) | Alerts only: it proves it comes from a signed repository, intact, started by its own unit | VM |
 | New listening port, TCP or UDP, from software that can't prove that | Blocks the port within about 2 seconds | VM |
 | New program of unproven origin, with no sign of harm | Confines it: it keeps running, but can't open connections. Survives restarts and reboots | VM |
-| Dropper in `/tmp`, a hidden path, or started by a web server | Suspends the process; with the gate in prevent mode, a service can't even run it | Lab, VM |
+| Dropper in `/tmp`, a hidden path, or started by a web server | Suspends the process; with the gate in prevent mode, a service, a container or an account without administration can't even run it | Lab, VM, Hetzner |
 | A service running a script from `/tmp` through an interpreter (`sh /tmp/x.sh`, `python3 /dev/shm/x.py`), the way around the gate | Freezes it at once, with what it started, and keeps a copy of the script | VM |
 | Reverse shell in any language (bash, Python, Perl, PHP, `nc`, `socat`…), on the host or inside a container | Cuts the channel and suspends only that process, in about a second | Lab, VM |
 | Program running only from memory (`memfd`) or from a deleted file; `ptrace` on another process | Critical; keeps a copy and suspends it | Lab, VM |
@@ -265,7 +265,8 @@ Read these before you rely on it.
   mostly encrypted content) before Arx freezes the process; what it rewrote by then is gone unless you have backups.
   An encrypting backup (restic, borg) is spared once you confirm it, or if the baseline learned it.
 - **The gate is not a sandbox.** It stops programs run from writable places (`/tmp`, `/var/tmp`, shared memory) by
-  services and containers. An interpreter reading a script from there (`sh /tmp/x.sh`) is an exec of the interpreter,
+  services, containers and accounts without administration; administrators' sessions are never in its way. An
+  interpreter reading a script from there (`sh /tmp/x.sh`) is an exec of the interpreter,
   so the gate lets it through; the process watch freezes it instead, unless the service did that while Arx observed
   it (a configuration agent). Code passed inline (`sh -c`, `python3 -c`) is not a script and isn't judged this way.
   The eBPF-LSM backend is experimental and needs the `bpf` LSM, which Ubuntu doesn't enable by default.

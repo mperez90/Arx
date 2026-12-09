@@ -1618,6 +1618,7 @@ sudo arx gate                                # modo pedido y efectivo, zonas, cu
 sudo arx gate on                             # observar: anota lo que DENEGARÍA y no deniega nada
 sudo arx gate log                            # lo último que decidió
 sudo arx gate allow '/tmp/*/build-helper' --unit ci.service   # una costumbre legítima (palabra)
+sudo arx gate allow '/tmp/*/build' --user ana # una de una cuenta sin administración (palabra)
 sudo arx gate allow --learned                # todo lo observado hasta ahora (palabra)
 sudo arx gate prevent                        # denegar de verdad (palabra; guardián con --enforce, tras 7 días observando)
 sudo arx gate immutable <imagen>             # contenedores de esa imagen: solo corre lo que traía la imagen
@@ -1630,12 +1631,18 @@ Arx ve y contiene en milisegundos, pero para entonces el fichero ya corrió. El 
 aparte (`arx-gate.service`) al que el kernel pregunta antes de cada exec en los sitios marcados (eventos de permiso de
 fanotify) y que contesta permitir o denegar.
 
-Qué deniega (solo en modo prevenir): que un **servicio o un contenedor ejecute un fichero desde un sitio escribible**
-(los tmpfs de escritura para todos: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp` cuando es tmpfs; y `/tmp` y
-`/var/tmp` en la raíz, marcados directorio a directorio), salvo que lo permitieras; en un contenedor cuya imagen
-marcaste como inmutable, **lo que no traía la imagen**; y un **hash malicioso conocido** en cualquier sitio vigilado. Tus
-sesiones (SSH, consola) nunca estorban. Una denegación es un hallazgo alto («bloqueado antes de correr»), con el
-servicio que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»).
+Qué deniega (solo en modo prevenir): que un **servicio, un contenedor o una cuenta sin administración ejecute un
+fichero desde un sitio escribible** (los tmpfs de escritura para todos: `/dev/shm`, `/run/lock`, `/run/user/*`, `/tmp`
+cuando es tmpfs; y `/tmp` y `/var/tmp` en la raíz, marcados directorio a directorio), salvo que lo permitieras; en un
+contenedor cuya imagen marcaste como inmutable, **lo que no traía la imagen**; y un **hash malicioso conocido** en
+cualquier sitio vigilado. Una cuenta sin administración es la que no es root, no está en `sudo`, `wheel` ni `admin` y
+no recibe nada de sudoers: la de un empleado, la cuenta con shell de una aplicación, la cuenta cuya contraseña adivinó
+un bot. Lo calcula el guardián (grupos y sudoers, también las cuentas de LDAP o SSSD en cuanto entran) y el gate solo
+lee el resultado: mientras no existe, no se deniega ninguna sesión. **Las sesiones de administración (root, sudo,
+wheel) nunca estorban.** Una denegación es un hallazgo alto («bloqueado antes de correr»), con el servicio o la cuenta
+que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»). En una cuenta es además un paso de su
+historia (sección 10.1): justo después de entrar desde un sitio nuevo, con una llave recién puesta, confirma una
+intrusión y la cuenta queda contenida.
 
 Por qué no puede colgar tu servidor: **nunca marca binarios del sistema** (un exec de `/usr/bin` nunca espera a Arx,
 pase lo que pase con el gate); corre **sin tope de CPU** y con el peso más alto; y falla **abierto** de tres maneras:
@@ -1651,14 +1658,19 @@ nunca retiene una apertura: antes, un guardián congelado dejaba esperando a `su
 conexiones SSH. `arx-gate` se instala y arranca con el servicio (`arx service install`, y al actualizar); el bloqueo
 previo de exec sigue apagado hasta `arx gate on`.
 
-**En el núcleo (experimental): `arx gate backend bpf-lsm`.** En modo prevenir, la regla principal (un servicio que
-ejecuta un fichero de un tmpfs) la decide el propio núcleo, en su gancho LSM, con un programa eBPF pequeño que Arx
+**En el núcleo (experimental): `arx gate backend bpf-lsm`.** En modo prevenir, la regla principal (un servicio, o una
+cuenta sin administración, que ejecuta un fichero de un tmpfs) la decide el propio núcleo, en su gancho LSM, con un programa eBPF pequeño que Arx
 ensambla para ese núcleo (a partir de su BTF): nada espera al proceso del gate, y si `arx-gate` muere el núcleo deja
 pasar todo (abierto por construcción). Necesita el LSM `bpf` activo: Debian 13 y RHEL 9 (Rocky, Alma) lo traen; en
 Ubuntu hay que añadirlo al arranque (`lsm=…,bpf`; `arx gate backend bpf-lsm` imprime la lista exacta). Cubre solo los
 tmpfs (`/tmp` y `/var/tmp` en el disco, los contenedores y los hashes siguen con fanotify), y un servicio con permisos
-propios (`--unit`) se deja a fanotify; con permisos sin servicio, no arranca. `arx gate` dice si se cargó, cuántos
-cgroups de servicios protege y qué denegó; una denegación es el mismo hallazgo alto, marcado «denegado en el núcleo».
+propios (`--unit`) se deja a fanotify (una cuenta con los suyos, `--user`, también); con permisos sin servicio ni
+cuenta, no arranca. `arx gate` dice si se cargó, cuántos cgroups protege y qué denegó; una denegación es el mismo
+hallazgo alto, marcado «denegado en el núcleo».
+
+Medido en Hetzner con el gate en modo prevenir (Ubuntu 24.04, Debian 13, Rocky 9): un servicio y una cuenta sin
+administración que escriben un script en `/tmp` y lo ejecutan reciben «Operation not permitted» y el script no llega a
+correr; la sesión de root lo ejecuta como siempre.
 
 Límites honestos: un intérprete que **lee** un script (`sh /tmp/x.sh`) no es un exec del script, y una librería
 cargada con `LD_PRELOAD` tampoco (de eso se ocupan los otros sensores). Un directorio nuevo en `/tmp` de la raíz se
