@@ -1543,6 +1543,25 @@ El objetivo es menos de 0,1 falsos positivos altos por host y día. Una alerta c
 positivo solo cuando tú la marcas (`arx accept`, `arx unlock`). Lo que nadie revisó aparece como «sin
 revisar».
 
+**Lo que Arx hizo aquí, en público.** Para enseñar la defensa de un servidor en una página web (la página en vivo de
+los señuelos hace exactamente esto):
+
+```bash
+sudo arx metrics --public                         # el resumen en JSON (arx.public/1), últimos 30 días
+sudo arx metrics --public --html /srv/www/arx.html --title "Nuestro servidor web"
+arx metrics --from resumen.json --html index.html # un resumen de otro servidor, comprobado entero antes
+```
+
+- **Solo números y palabras fijas:** ataques vistos por día y gravedad, cuántos orígenes atacantes se bloquearon
+  (nunca cuáles), intrusiones contenidas, acciones tomadas por su cuenta y las técnicas de ATT&CK que un hallazgo
+  demuestra, por su id. Del servidor no sale ninguna dirección, cuenta, ruta, nombre de host ni texto que un atacante
+  pueda escribir.
+- **La página:** estática, sin JavaScript, con una Content-Security-Policy estricta (`default-src 'none'`, el estilo
+  permitido por su hash) y todo escapado. Enlaza a la cobertura de ATT&CK medida.
+- **`--from`:** publica en un host que no sea el atacado. El resumen de un servidor expuesto puede estar en manos de
+  un atacante, así que `--from` comprueba el fichero entero (esquema, tipos, rangos, ids de técnicas) y lo rechaza
+  entero si algo no encaja; nunca publica «lo que se pudo leer».
+
 ### 11.7 `arx profile`: en qué gasta CPU el guardián
 
 ```bash
@@ -2218,7 +2237,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que sugiere Arx (palabra) |
-| `arx metrics` | `--days <n>`, `--json` | el ruido en este host |
+| `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <fichero>`, `--from <fichero>`, `--title <texto>` | el ruido en este host; lo que Arx hizo aquí, en público (sección 11.6) |
 | `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | en qué gasta CPU el guardián en marcha |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |

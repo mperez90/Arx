@@ -579,7 +579,10 @@ def cmd_proposals(args: argparse.Namespace) -> int:
 
 def cmd_metrics(args: argparse.Namespace) -> int:
     from arx.modules import metrics
-    return metrics.run(days=args.days, as_json=args.json)
+    if getattr(args, "public", False) or getattr(args, "html", None) or getattr(args, "from_file", None):
+        from arx.modules import publicpage   # D1: lo que Arx hizo aquí, para enseñarlo en público
+        return publicpage.run_cli(args.days or 30, args.html, args.from_file, args.title or "")
+    return metrics.run(days=args.days or 7, as_json=args.json)
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
@@ -781,9 +784,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("pid", help=tr("proposal id"))
     p_met = sub.add_parser("metrics", help=tr("how much noise Arx makes on this host (false "
                                               "positives)"))
-    p_met.add_argument("--days", type=int, default=7, help=tr("days to count (default 7)"))
+    p_met.add_argument("--days", type=int, default=None, help=tr("days to count (default 7; 30 with --public)"))
     p_met.add_argument("--json", action="store_true", help=tr("numbers only, no paths or names: safe "
                                                               "to share"))
+    p_met.add_argument("--public", action="store_true",
+                       help=tr("what Arx did here, to show in public: numbers and ATT&CK ids only (arx.public/1)"))
+    p_met.add_argument("--html", metavar="FILE",
+                       help=tr("write it as a static page (no JavaScript, strict CSP)"))
+    p_met.add_argument("--from", dest="from_file", metavar="FILE",
+                       help=tr("a summary from another server: checked in full before it is drawn"))
+    p_met.add_argument("--title", help=tr("the page heading (default: Arx on a server exposed to the internet)"))
     p_prof = sub.add_parser("profile", help=tr("where the running guard spends its CPU (measured inside the service, "
                                                "without restarting it)"))
     p_prof.add_argument("--seconds", type=int, default=300, help=tr("how long to measure (default 300)"))

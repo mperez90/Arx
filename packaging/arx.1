@@ -209,10 +209,16 @@ Signed vaccines learned by other Arx hosts, validated locally before they apply.
 .BR "proposals " [ list " | " "apply \fIid\fP" " | " "revert \fIid\fP" ]
 Changes Arx suggests. Nothing applies without the word.
 .TP
-.BR "metrics " [ "\-\-days \fIn\fP" ] " " [ \-\-json ]
+.BR "metrics " [ "\-\-days \fIn\fP" ] " " [ \-\-json ] " " [ \-\-public ] " " [ "\-\-html \fIfile\fP" ] " " [ "\-\-from \fIfile\fP" ] " " [ "\-\-title \fItext\fP" ]
 Noise on this host: high alerts, false positives, unreviewed alerts.
 .B \-\-json
 holds only numbers.
+.B \-\-public
+is what Arx did here, to show in public (numbers and ATT&CK ids only);
+.B \-\-html
+writes it as a static page with a strict CSP and no JavaScript;
+.B \-\-from
+checks a summary from another server in full before drawing it.
 .TP
 .BR "profile " [ "\-\-seconds \fIn\fP" ] " " [ \-\-no\-wait ] " " [ \-\-last ]
 Where the running guard spends its CPU, measured inside the service without restarting it: CPU of each thread and of

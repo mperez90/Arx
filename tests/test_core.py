@@ -10328,7 +10328,8 @@ class ArxConsoleTests(unittest.TestCase):
         self.assertIn("status", c([], "", self.gram))
         self.assertIn("exit", c([], "", self.gram))
         self.assertEqual(c(["license"], "a", self.gram), ["activate"])
-        self.assertEqual(c(["arx", "metrics"], "--", self.gram), ["--days", "--json"])
+        self.assertEqual(c(["arx", "metrics"], "--", self.gram),
+                         ["--days", "--from", "--html", "--json", "--public", "--title"])
         self.assertEqual(c(["telemetry"], "s", self.gram), ["send", "show", "status"])
         self.assertEqual(c(["telemetry"], "a", self.gram), ["ask"])
         d = tempfile.mkdtemp()

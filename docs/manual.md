@@ -1525,6 +1525,24 @@ The target is fewer than 0.1 high false positives per host per day. An alert cou
 positive only when you mark it (`arx accept`, `arx unlock`). What nobody reviewed is shown as
 "unreviewed".
 
+**What Arx did here, in public.** To show a server's defense on a web page (the decoys' live page does exactly
+this):
+
+```bash
+sudo arx metrics --public                         # the summary as JSON (arx.public/1), last 30 days
+sudo arx metrics --public --html /srv/www/arx.html --title "Our web server"
+arx metrics --from summary.json --html index.html # a summary from another server, checked in full first
+```
+
+- **Only numbers and fixed words:** attacks seen per day and severity, how many attacking sources were blocked
+  (never which), intrusions contained, actions taken on its own and the ATT&CK techniques a finding proves, by id.
+  No address, account, path, host name or any text an attacker could write leaves the server.
+- **The page:** static, no JavaScript, a strict Content-Security-Policy (`default-src 'none'`, the style allowed by
+  its hash) and everything escaped. It links to the measured ATT&CK coverage.
+- **`--from`:** publish on a host that is not the one being attacked. The summary of an exposed server may be in an
+  attacker's hands, so `--from` checks the whole file (schema, types, ranges, technique ids) and refuses it whole if
+  anything does not fit; it never publishes "what could be read".
+
 ### 11.7 `arx profile`: where the guard spends its CPU
 
 ```bash
@@ -2188,7 +2206,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx forensics` | `--since <iso>`, `--verify <path>`, `--indicators` | sealed report |
 | `arx vaccines` | `list`, `update`, `remove <id>` | signed vaccines |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (word) |
-| `arx metrics` | `--days <n>`, `--json` | noise on this host |
+| `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <file>`, `--from <file>`, `--title <text>` | noise on this host; what Arx did here, in public (section 11.6) |
 | `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | where the running guard spends its CPU |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |

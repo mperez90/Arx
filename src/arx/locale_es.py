@@ -5151,4 +5151,58 @@ ES = {
         "  … el modelo sigue pensando ({s} s)",
     "\n  Also applicable here (Arx's own checks):":
         "\n  También aplicable aquí (comprobaciones de Arx):",
+    "days to count (default 7; 30 with --public)":
+        "días a contar (por defecto 7; 30 con --public)",
+    "what Arx did here, to show in public: numbers and ATT&CK ids only (arx.public/1)":
+        "lo que Arx hizo aquí, para enseñarlo en público: solo números e ids de ATT&CK (arx.public/1)",
+    "write it as a static page (no JavaScript, strict CSP)":
+        "escribirlo como una página estática (sin JavaScript, CSP estricta)",
+    "a summary from another server: checked in full before it is drawn":
+        "un resumen de otro servidor: se comprueba entero antes de pintarlo",
+    "the page heading (default: Arx on a server exposed to the internet)":
+        "el título de la página (por defecto: Arx en un servidor expuesto a internet)",
+    "✓ Page written: {p} ({n} KB; no JavaScript, strict CSP)":
+        "✓ Página escrita: {p} ({n} KB; sin JavaScript, CSP estricta)",
+    "attacks and anomalies seen":
+        "ataques y anomalías vistos",
+    "high or critical":
+        "altos o críticos",
+    "attacking sources blocked":
+        "orígenes atacantes bloqueados",
+    "intrusions contained":
+        "intrusiones contenidas",
+    "actions taken on its own":
+        "acciones tomadas por su cuenta",
+    "Arx on a server exposed to the internet":
+        "Arx en un servidor expuesto a internet",
+    "{d} day(s) watched · Arx {v} · updated {g}":
+        "{d} día(s) de vigilancia · Arx {v} · actualizado {g}",
+    "Day by day":
+        "Día a día",
+    "Day":
+        "Día",
+    "Seen":
+        "Vistos",
+    "Critical":
+        "Críticos",
+    "High":
+        "Altos",
+    "Blocked":
+        "Bloqueados",
+    "Contained":
+        "Contenidas",
+    "Techniques seen (MITRE ATT&CK)":
+        "Técnicas vistas (MITRE ATT&CK)",
+    "Only numbers: no addresses, accounts, paths or text written by an attacker leave the server.":
+        "Solo números: del servidor no sale ninguna dirección, cuenta, ruta ni texto escrito por un atacante.",
+    "What Arx detects, measured with Atomic Red Team":
+        "Lo que Arx detecta, medido con Atomic Red Team",
+    "⚠ Not published: {path} is not a valid Arx public summary ({why})":
+        "⚠ No publicado: {path} no es un resumen público de Arx válido ({why})",
+    "Technique":
+        "Técnica",
+    "Times":
+        "Veces",
+    "None yet that a finding proves by itself.":
+        "Aún ninguna que un hallazgo demuestre por sí mismo.",
 }
