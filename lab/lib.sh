@@ -21,9 +21,9 @@ lab_up() {
   docker run -d --name "$VIC" --privileged --network "$NET" --network-alias victim \
     -v "$PWD":/src:ro ubuntu:22.04 bash -c '
       export DEBIAN_FRONTEND=noninteractive
-      apt-get update -qq >/dev/null 2>&1
-      apt-get install -y -qq python3 nftables netcat-openbsd procps iproute2 \
-        openssh-server rsyslog >/dev/null 2>&1
+      apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
+      apt-get -o Acquire::Retries=5 install -y -qq python3 nftables netcat-openbsd procps iproute2 \
+        openssh-server rsyslog >>/tmp/setup.log 2>&1
       ssh-keygen -A >/dev/null 2>&1
       mkdir -p /run/sshd /work/labcfg /work/labstate
       echo root:arxlab | chpasswd
@@ -41,8 +41,8 @@ lab_up() {
   docker run -d --name "$ATT" --cap-add NET_ADMIN --network "$NET" --network-alias attacker \
     ubuntu:22.04 bash -c '
       export DEBIAN_FRONTEND=noninteractive
-      apt-get update -qq >/dev/null 2>&1
-      apt-get install -y -qq nmap netcat-openbsd sshpass curl python3 iproute2 >/dev/null 2>&1
+      apt-get -o Acquire::Retries=5 update -qq >>/tmp/setup.log 2>&1
+      apt-get -o Acquire::Retries=5 install -y -qq nmap netcat-openbsd sshpass curl python3 iproute2 >>/tmp/setup.log 2>&1
       mkfifo /tmp/c2in
       (tail -f /tmp/c2in | nc -lk 4444 >/tmp/c2out 2>&1) &
       mkfifo /tmp/c2in2
@@ -50,9 +50,14 @@ lab_up() {
       touch /ready
       sleep infinity' >/dev/null
 
+  # el archivo de Ubuntu a veces tarda minutos (CI, 2026-12-09: tres fallos mudos a los 180 s): más margen y, si aun así
+  # no está listo, el registro de apt de ese contenedor en vez de salir sin decir nada
   local c
   for c in "$VIC" "$ATT"; do
-    docker exec "$c" bash -c 'for i in $(seq 180); do [ -f /ready ] && exit 0; sleep 1; done; exit 1'
+    if ! docker exec "$c" bash -c 'for i in $(seq 600); do [ -f /ready ] && exit 0; sleep 1; done; exit 1'; then
+      echo "[FAIL] $c no quedó listo en 10 min; su apt:"; docker exec "$c" tail -25 /tmp/setup.log || true
+      return 1
+    fi
   done
 
   ATTACKER_IP=$(docker exec "$VIC" python3 -c "import socket; print(socket.gethostbyname('attacker'))")

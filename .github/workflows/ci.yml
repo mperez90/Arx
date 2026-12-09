@@ -73,7 +73,7 @@ jobs:
     needs: test
     if: github.ref_type == 'tag' || github.ref_name == 'f1-core-mvp' || startsWith(github.ref_name, 'feat/') || startsWith(github.ref_name, 'release/')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45   # el apt de los contenedores del lab puede tardar minutos cuando el archivo de Ubuntu va lento
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Mini-lab (L1-L9, identidad, vacunas, propuestas)
