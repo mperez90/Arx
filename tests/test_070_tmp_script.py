@@ -109,7 +109,8 @@ class FreshScript(unittest.TestCase):
         with mock.patch.object(pkgdb, "owner", lambda p: None):
             self.assertIsNotNone(execwatch.fresh_unowned_script(path))
             e = ev(["bash", path])
-            with mock.patch.object(execwatch, "fresh_unowned_script", lambda p, root="": 12):
+            with mock.patch.object(execwatch, "fresh_unowned_script", lambda p, root="": 12), \
+                    mock.patch.object(execwatch, "_in_writable_zone", lambda p: False):   # en Linux, mkdtemp es /tmp
                 self.assertEqual(execwatch.writable_script(e), path)
             self.assertEqual(e["script_fresh"], 12)
             e["script"] = path
