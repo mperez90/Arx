@@ -85,6 +85,19 @@ class Producer(Base):
         self.assertEqual(self.receive(second)["applied"], [evening[0]["id"]])
         self.assertIn("1.1.1.1", vaccines._active()["ips"])
 
+    def test_a_decoy_package_keeps_the_most_valuable_fifty(self):
+        """El señuelo ve cientos de fuerza bruta al día; el paquete lleva como mucho 50 IP (lo que acepta un host),
+        primero el C2 y lo de una intrusión confirmada."""
+        brute = [f"45.{i // 250}.{i % 250}.7" for i in range(300)]
+        ind = {"arx_indicators": 1, "ips": brute + ["91.92.93.94", "77.239.124.217"],
+               "ips_by_kind": {"auth_bruteforce": brute, "c2_contact": ["91.92.93.94"], "intrusion": ["77.239.124.217"]}}
+        v = feed.candidates([ind], "htv-fs01", now=NOW, ttl_hours=48, max_ips=50)[0]
+        self.assertEqual(len(v["iocs"]["ips"]), 50)
+        self.assertIn("91.92.93.94", v["iocs"]["ips"])
+        self.assertIn("77.239.124.217", v["iocs"]["ips"])
+        self.assertEqual(vaccines.validate(v, samples=[])[0], "valid")
+        self.assertIsNone(vaccines._decoy_problem(v))
+
     def test_bad_input_is_refused(self):
         with self.assertRaises(ValueError):
             feed.candidates([{"ips": ["1.2.3.4"]}], "htv-fs01", now=NOW)

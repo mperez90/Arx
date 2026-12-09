@@ -1348,7 +1348,12 @@ account with two classes in 24 hours, one of them serious, or with one unambiguo
 | A planted line that downloads code and runs it (`curl … \| bash` in cron, a unit, a shell or boot file) | Persistence outside the account's own files; an account outside sudoers trying `sudo`; a new setuid bit |
 
 Arx then keeps each program involved as evidence, locks the account and closes its sessions, blocks its source IPs,
-sends its persistence to quarantine or back from the vault, and records one critical incident with the undo commands:
+sends its persistence to quarantine or back from the vault, **cuts its command-and-control channel** (the external
+addresses the account spoke to, and the IP addresses its own scripts name, blocked on the way out for 7 days; never one
+another account also uses, DNS or NTP), sends **everything it left** in `/tmp`, `/var/tmp` and `/dev/shm` to quarantine
+(even what never ran), with its crontab and `at` jobs, and turns off its linger. If something of the account runs again
+afterwards (you unlocked it and the attacker came back, a web shell exploited again), it is contained again. Then it
+records one critical incident with the undo commands:
 `sudo arx unlock <account>`, `sudo arx restore`, `sudo arx undo`. A service account (`www-data`) isn't locked, since
 that would stop the service: its processes involved are ended. Root is never the account contained; an administrator's
 account needs three classes including execution, or an unambiguous signal plus another class; at most 3 containments

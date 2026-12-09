@@ -40,7 +40,7 @@ _TIMELINE_FIELDS = ("at", "kind", "sev", "detail", "tier", "status", "remediatio
                     "finding_kind", "why")
 _SEV_RANK = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
 # solo lo que señala a alguien de fuera; un login dice demasiado sobre este host
-_SHAREABLE_KINDS = ("port_scan", "auth_bruteforce", "reverse_shell", "intel_ip")
+_SHAREABLE_KINDS = ("port_scan", "auth_bruteforce", "reverse_shell", "intel_ip", "intrusion")
 
 
 def _now() -> str:
@@ -141,20 +141,34 @@ def indicators(since: str | None = None) -> dict:
     nombres de host. Nada sale solo: esto se imprime y lo envía una persona, si quiere."""
     timeline = _incidents(since)
     ips, kinds = set(), set()
+    by_kind: dict[str, set] = {}
     ip_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}\b")
     own = recon.local_ips()
+
+    def add(raw: str, kind: str) -> None:
+        try:
+            addr = ipaddress.ip_address(str(raw))
+        except ValueError:
+            return
+        if addr.is_global and str(addr) not in own:
+            ips.add(str(addr))
+            by_kind.setdefault(kind, set()).add(str(addr))
     for e in timeline:
         if e.get("sev") not in ("high", "crit") or e.get("finding_kind") not in _SHAREABLE_KINDS:
             continue
         kinds.add(e["finding_kind"])
         for raw in ip_re.findall(str(e.get("detail") or "")):
-            try:
-                addr = ipaddress.ip_address(raw)
-            except ValueError:
-                continue
-            if addr.is_global and raw not in own:
-                ips.add(raw)
+            add(raw, e["finding_kind"])
+        for raw in ((e.get("target") or {}).get("ips") or []) if e.get("finding_kind") == "intrusion" else []:
+            add(raw, "intrusion")
+    # el C2 que cortó una intrusión confirmada (la red de Arx lo reparte primero: es lo más valioso)
+    for b in response.active_blocks():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if b.get("kind") == "c2_contact" and rv.get("ip"):
+            kinds.add("c2_contact")
+            add(rv["ip"], "c2_contact")
     return {"arx_indicators": 1, "attack_kinds": sorted(kinds), "ips": sorted(ips),
+            "ips_by_kind": {k: sorted(v) for k, v in sorted(by_kind.items())},
             "sha256": sorted({q["sha256"] for q in _quarantined() if q.get("sha256")})}
 
 

@@ -8,7 +8,7 @@ from your phone.
 
 <sub>Real output of [`lab/demo.sh`](lab/demo.sh), with long waits shortened.</sub>
 
-> **Status:** v0.0.9.2 (Core) is the stable release; v0.1.0rc5 is the latest release candidate of 0.1.0, under test
+> **Status:** v0.0.9.2 (Core) is the stable release; v0.1.0rc6 is the latest release candidate of 0.1.0, under test
 > (`install.sh` keeps installing the stable one). **Arx Core is free and available now.** The paid
 > tiers open after Core completes its public testing phase, **Pro first, Business last**.
 > Founding pricing (half price, first 500 purchases of each plan) is reserved for that
@@ -183,7 +183,8 @@ needs 85, with execution, command and control or impact among them; root never. 
 persistence, reaches for root or runs those tools. The rules decide, never a model, and Arx contains the whole story
 at once: it keeps each program involved as evidence, locks the account and closes its sessions (a service account
 isn't locked, since that would take the service down: its processes are ended), sends its persistence to quarantine
-or back from the vault, and blocks its source IPs. The alert carries the story (the process tree from the login down,
+or back from the vault, blocks its source IPs, cuts its command-and-control channel on the way out and sends
+everything it left in `/tmp`, `/var/tmp` and `/dev/shm` to quarantine, even what never ran. The alert carries the story (the process tree from the login down,
 with its audit session) and two buttons: Unlock (with your one-time code) and Well done. A login accepted by sshd, a
 failed `sudo` and a session running something from `/tmp` or `/var/tmp` wake Arx at once, so the story is judged in
 seconds, not at the next sweep. What still waits for a word with strong signals from a normal or service account

@@ -1360,8 +1360,12 @@ de servicio con dos clases en 24 horas, una de ellas grave, o con una señal ine
 | Una línea plantada que descarga código y lo ejecuta (`curl … \| bash` en cron, una unidad, un fichero de shell o de arranque) | Persistencia fuera de los ficheros propios de la cuenta; una cuenta fuera de sudoers que intenta `sudo`; un bit setuid nuevo |
 
 Entonces Arx guarda como evidencia cada programa implicado, bloquea la cuenta y cierra sus sesiones, bloquea sus IP de
-origen, manda su persistencia a la cuarentena o la devuelve desde la bóveda, y deja un incidente crítico con cómo
-deshacerlo: `sudo arx unlock <cuenta>`, `sudo arx restore`, `sudo arx undo`. Una cuenta de servicio (`www-data`) no se
+origen, manda su persistencia a la cuarentena o la devuelve desde la bóveda, **corta su canal de mando y control** (las
+direcciones externas con las que habló la cuenta y las IP que nombran sus propios scripts, bloqueadas en salida 7 días;
+nunca una que también use otra cuenta, ni DNS ni NTP), manda **todo lo que dejó** en `/tmp`, `/var/tmp` y `/dev/shm` a
+la cuarentena (también lo que nunca llegó a correr), con su crontab y sus trabajos `at`, y le apaga el linger. Si algo de
+la cuenta vuelve a correr después (la desbloqueaste y el atacante volvió, un webshell reexplotado), se contiene otra vez.
+Y deja un incidente crítico con cómo deshacerlo: `sudo arx unlock <cuenta>`, `sudo arx restore`, `sudo arx undo`. Una cuenta de servicio (`www-data`) no se
 bloquea, porque pararía el servicio: se terminan sus procesos implicados. Nunca se contiene a root; para una cuenta de
 administración hacen falta tres clases con ejecución, o una señal inequívoca más otra clase; como mucho 3 contenciones
 por hora. Lo que aún espera tu palabra con señales fuertes de una cuenta normal o de servicio (terminar un programa

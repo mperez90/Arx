@@ -95,7 +95,8 @@ def decoy_feed(indicators: list[dict], source: str, secret: bytes, delegation: d
     """Lo que publica el NAS cada pocos minutos: la delegación (de la maestra) y el paquete (de su llave)."""
     from arx.modules import vaccines as vac
     now = now or _now()
-    vs = candidates(indicators, source, now=now, ttl_hours=min(int(ttl_hours), 72))
+    from arx.modules.vaccines import DECOY_MAX_IPS
+    vs = candidates(indicators, source, now=now, ttl_hours=min(int(ttl_hours), 72), max_ips=DECOY_MAX_IPS)
     for v in vs:
         problem = vac._decoy_problem(v)
         status, why = vac.validate(v, samples=[])
@@ -105,8 +106,12 @@ def decoy_feed(indicators: list[dict], source: str, secret: bytes, delegation: d
     return {"delegation": delegation, "feed": consensus.seal(feed, secret)}
 
 
+# primero lo que más vale: lo de una intrusión confirmada y su C2; después, la fuerza bruta y los escaneos (cientos al día)
+PRIORITY = ("c2_contact", "intrusion", "reverse_shell", "intel_ip", "auth_bruteforce", "port_scan")
+
+
 def candidates(indicators: list[dict], source: str, ttl_days: int = DEFAULT_TTL_DAYS,
-               now: datetime | None = None, ttl_hours: int | None = None) -> list[dict]:
+               now: datetime | None = None, ttl_hours: int | None = None, max_ips: int | None = None) -> list[dict]:
     """Una vacuna por señuelo y día con lo que su Arx confirmó. Solo IPs globales únicas (/32, /128) y sha256."""
     from arx.modules import attack
     if not _SOURCE.match(source):
@@ -115,13 +120,26 @@ def candidates(indicators: list[dict], source: str, ttl_days: int = DEFAULT_TTL_
     ttl = timedelta(hours=max(1, int(ttl_hours))) if ttl_hours else timedelta(days=max(1, min(int(ttl_days),
                                                                                            MAX_TTL_DAYS)))
     ips, hashes, kinds = set(), set(), set()
+    ranked: list[str] = []
     for ind in indicators:
         if not isinstance(ind, dict) or ind.get("arx_indicators") != 1:
             raise ValueError("indicators")
+        by_kind = ind.get("ips_by_kind") if isinstance(ind.get("ips_by_kind"), dict) else {}
+        for kind in PRIORITY + tuple(k for k in by_kind if k not in PRIORITY):
+            for raw in by_kind.get(kind) or []:
+                if str(raw) not in ranked:
+                    ranked.append(str(raw))
         for raw in ind.get("ips") or []:
-            addr = ipaddress.ip_address(str(raw))
-            if addr.is_global:
-                ips.add(str(addr))
+            if str(raw) not in ranked:
+                ranked.append(str(raw))
+    for raw in ranked:
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            raise ValueError("indicators: not an address") from None
+        if addr.is_global and (max_ips is None or len(ips) < max_ips):
+            ips.add(str(addr))
+    for ind in indicators:
         for h in ind.get("sha256") or []:
             if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h):
                 hashes.add(h)

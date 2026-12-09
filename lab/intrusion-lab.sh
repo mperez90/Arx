@@ -124,7 +124,7 @@ for line in open('/var/lib/arx/incidents.jsonl'):
         at = e.get('at'); break
 print(at or '')
 PY")
-if [ -n "$STEP2_S" ]; then
+if [ -n "$STEP2_S" ] && [ "$PREEXISTING" != 1 ]; then   # con la infección previa, el segundo paso fue sin Arx
     SECS=$(python3 -c "import datetime,sys; a=datetime.datetime.fromisoformat('$STEP2_S').timestamp(); print(round(a-$T_STEP2, 1))")
     if python3 -c "import sys; sys.exit(0 if $SECS < 5 else 1)"; then ok "desde el segundo paso: ${SECS} s (P0-2: < 5 s)"
     else ko "desde el segundo paso: ${SECS} s (P0-2 pide < 5 s)"; fi
