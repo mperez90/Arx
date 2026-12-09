@@ -31,14 +31,14 @@ from arx.i18n import tr
 
 TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
-LOOSEN = {"undo", "normal"}
+LOOSEN = {"undo", "normal", "unlock"}
 # Pendientes cuya ejecución solo endurece: bloquear un origen o un puerto nuevo (el de SSH y las IP intocables los
 # protege response.protected_reason) o quitar SUID/SGID/capacidades a un fichero NUEVO. Todo lo demás pide código:
 # restaurar desde el vault (revisión de seguridad de la fase 5: devolvía a authorized_keys la llave que acababas de
 # retirar), bloquear o confinar una cuenta, matar y poner en cuarentena, congelar.
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
-ACTIONS = ("undo", "normal", "authorize", "block", "keep")
+ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow")
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
 
@@ -56,7 +56,8 @@ def _load() -> dict:
 
 def label(action: str) -> str:
     return {"undo": tr("↩ Undo"), "normal": tr("✓ It is normal"), "authorize": tr("▶ Authorize"),
-            "block": tr("⛔ Block the source"), "keep": tr("👍 Well done")}[action]
+            "block": tr("⛔ Block the source"), "keep": tr("👍 Well done"), "unlock": tr("↩ Unlock the account"),
+            "shadow": tr("🌘 Back to the shadow")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -67,6 +68,18 @@ def _blockable_ip(ip) -> str | None:
     except ValueError:
         return None
     return None if a.is_loopback or a.is_unspecified or a.is_multicast or a.is_link_local else str(a)
+
+
+def shadow_offer(why: str) -> dict:
+    return {"action": "shadow", "ref": "ai", "fp": "ai_shadow", "sev": "info", "kind": "ai_shadow",
+            "detail": str(why or "")[:300]}
+
+
+def intrusion_offers(user: str, detail: str) -> list[dict]:
+    """Los botones del aviso de una intrusión contenida: desbloquear la cuenta (pide código) y «hizo bien», que también
+    la etiqueta en el corpus para medir a Arx."""
+    ctx = {"fp": f"intrusion:{user}", "sev": "crit", "kind": "intrusion", "detail": str(detail or "")[:300]}
+    return [{"action": "unlock", "ref": user, **ctx}, {"action": "keep", "ref": f"intrusion:{user}", **ctx}]
 
 
 def offers(finding: dict, outcome: dict) -> list[dict]:
@@ -137,7 +150,9 @@ def needs_code(entry: dict) -> bool:
 def describe(entry: dict) -> str:
     what = {"undo": tr("undo what Arx did"), "normal": tr("treat it as normal"),
             "authorize": tr("run the pending action {id}", id=entry.get("ref")),
-            "block": tr("block {ip}", ip=entry.get("ref")), "keep": tr("confirm the finding")}[entry["action"]]
+            "block": tr("block {ip}", ip=entry.get("ref")), "keep": tr("confirm the finding"),
+            "unlock": tr("unlock the account {user}", user=entry.get("ref")),
+            "shadow": tr("send the AI operator back to the shadow")}[entry["action"]]
     return f"{what}: {entry.get('detail') or ''}".strip(": ")
 
 
@@ -187,6 +202,14 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
             return False, tr("Not learned: {why}", why=why)
         return True, tr("Learned as normal for {d} days (only this exact behavior). See or remove it:  "
                         "arx ai learned", d=decisions.LEARNED_TTL_DAYS)
+    if action == "shadow":   # P0-3: volver a la sombra endurece (el operador hace menos): sin código
+        from arx.ai import autonomy
+        autonomy.back_to_shadow(by)
+        return True, tr("The AI operator is back in the shadow: it records what it would do and does not act on "
+                        "what is ambiguous. It will not leave on its own again.")
+    if action == "unlock":   # P0-4: el «Revertir» de una intrusión contenida (aflojar: con código)
+        msg = response.unlock_account(ref)
+        return (True, msg) if msg else (False, tr("The account {user} was not locked by Arx.", user=ref))
     if action == "keep":
         if e.get("bfp"):
             from arx.ai import corpus

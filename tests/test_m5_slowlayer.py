@@ -63,7 +63,9 @@ class Fixture(unittest.TestCase):
                     for f, o in batch if f.get("kind") == "login_users"]
 
         def apply_verdicts(batch, verdicts, enforce, cfg):
-            self.applied.append((threading.get_ident(), [v["id"] for v in verdicts]))
+            # lo entregado tras la respuesta del modelo (P0-4: ya sin veredictos de cuentas por este camino)
+            self.applied.append((threading.get_ident(), [o["fp"] for _, o in batch]))
+            self.verdicts_seen = getattr(self, "verdicts_seen", []) + list(verdicts)
             return [{"summary": f"informe {len(self.applied)}"}] if verdicts else []
 
         class Eng:
@@ -162,18 +164,14 @@ class NothingIsLost(Fixture):
         self.assertEqual({tid for tid, _ in self.applied}, {self.main})
         self.assertEqual(sorted(i for ids in self.asked for i in ids), sorted(fps))
 
-    def test_the_reports_of_the_verdicts_reach_the_console_list(self):
+    def test_an_account_is_no_longer_judged_outside_the_operator(self):
+        # P0-4 (0.1.0): el modelo ya no cierra una cuenta por el acceso solo, por un camino aparte; el aviso sale igual
         layer = self.layer()
         f, o = _pair("b" * 40, kind="login_users")
         layer.feed([f], [o])
-        reports = []
-        end = time.monotonic() + 5
-        while time.monotonic() < end and not reports:
-            layer.reports = []
-            layer.feed([], [])
-            reports += layer.reports
-            time.sleep(0.01)
-        self.assertEqual([r["summary"] for r in reports], ["informe 1"])
+        self.pump(layer, lambda: len(self.sent) == 1)
+        self.assertEqual(getattr(self, "verdicts_seen", []), [])
+        self.assertEqual(layer.reports, [])
 
     def test_an_engine_that_fails_still_delivers_the_alert_without_analysis(self):
         self.boom = True

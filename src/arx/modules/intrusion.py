@@ -705,9 +705,12 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
     if reports:
         try:
             from arx import notify
+            from arx.modules import actions
             if notify.channels(cfg or {}):
                 for r in reports:
-                    notify.send(r.get("summary") or str(r), cfg)
+                    buttons = actions.intrusion_offers(r["user"], r.get("summary") or "") \
+                        if r.get("user") and r.get("enforce") and r.get("locked") else None
+                    notify.send(r.get("summary") or str(r), cfg, actions=buttons)
         except Exception:  # noqa: BLE001 - el aviso nunca tumba la defensa
             pass
     return reports

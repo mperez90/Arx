@@ -84,7 +84,8 @@ class Investigation(_Op):
         with mock.patch.object(tools, "_IMPL", {**tools._IMPL, "process": lambda a, c: [
                 ("process[4242].user", "www-data", "kernel"), ("process[4242].exe", "/usr/bin/python3",
                                                                 dossier.ATTACKER)]}):
-            j, eng = self.judge([tool("process", pid=4242), final_citing_tool])
+            with mock.patch.object(operator, "_evident", lambda lead: False):   # lo ambiguo: en sombra (P0-3)
+                j, eng = self.judge([tool("process", pid=4242), final_citing_tool])
         self.assertEqual(len(eng.calls), 2)
         self.assertEqual(j["steps"], 2)
         self.assertEqual(j["verdict"], "threat")
@@ -254,12 +255,20 @@ class Execute(_Op):
         self.assertEqual(len(done), 1)
         self.assertEqual(rec[-1]["kind"], "ai_action")
 
-    def test_in_shadow_nothing_runs(self):
-        j, _ = self.judge([final(evidence=["F5", "F6", "F7"])])
+    def test_in_shadow_nothing_ambiguous_runs(self):
+        with mock.patch.object(operator, "_evident", lambda lead: False):
+            j, _ = self.judge([final(evidence=["F5", "F6", "F7"])])
         inc = self.incident()
         with mock.patch.object(response, "_execute_tier1", lambda f, cfg: self.fail("no debía actuar")):
             self.assertEqual(operator.execute(j, inc["lead"][0], inc["lead"][1], {}), (False, ""))
         self.assertIn("modo sombra", operator.lines(j, "", "canal cortado"))
+
+    def test_an_evident_harm_does_not_wait_for_the_shadow(self):
+        # P0-3: una reverse shell crítica es daño evidente (retiene el proceso): el operador actúa aunque esté en sombra
+        j, _ = self.judge([final(evidence=["F5", "F6", "F7"])])
+        self.assertTrue(j["evident"])
+        self.assertFalse(j["shadow"])
+        self.assertTrue(j["execute"])
 
     def test_what_the_ai_releases_is_not_your_decision(self):
         from arx.ai import decisions

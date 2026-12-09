@@ -269,6 +269,30 @@ class Attribution(unittest.TestCase):
         self.assertIsNone(intrusion.signal_of({"kind": "port_scan", "sev": "high"}))
 
 
+class UndoFromThePhone(Base):
+    """P0-4: el aviso de una intrusión contenida lleva su «Revertir» (desbloquear la cuenta, con código) y «hizo bien»."""
+
+    def test_the_alert_carries_unlock_and_well_done(self):
+        from arx.modules import actions
+        sent = []
+        with mock.patch.object(notify, "channels", lambda cfg=None: ["telegram"]), \
+                mock.patch.object(notify, "send", lambda text, cfg=None, **k: sent.append(k.get("actions"))):
+            self.step([login(), bot(), crontab()])
+        self.assertEqual([a["action"] for a in sent[0]], ["unlock", "keep"])
+        self.assertEqual(sent[0][0]["ref"], "test")
+        self.assertTrue(actions.needs_code(sent[0][0]))       # aflojar pide tu código
+        self.assertFalse(actions.needs_code(sent[0][1]))
+
+    def test_unlock_runs_the_real_unlock(self):
+        from arx.modules import actions
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d}):
+            token = actions.issue(actions.intrusion_offers("test", "x")[0])
+            with mock.patch.object(response, "unlock_account", lambda user: f"{user} desbloqueada"):
+                self.assertEqual(actions.execute(token, "telegram", code_ok=True), (True, "test desbloqueada"))
+            token = actions.issue(actions.intrusion_offers("test", "x")[0])
+            self.assertFalse(actions.execute(token, "telegram", code_ok=False)[0])   # sin código, nada
+
+
 class DecidedAfterAMinute(Base):
     def pending(self, kind="processes", sev="high", target=None, age=61, pid_="abc123"):
         response._save_pending([{"id": pid_, "kind": kind, "sev": sev, "detail": "retenido: Update",

@@ -7,9 +7,16 @@ Niveles (`ai.level`, por gravedad):
   3 Operador    además Tier 2 reversible por diseño (cuarentena, restaurar, bloquear cuenta) en alto y crítico; lo
                 irreversible (terminar un proceso) solo en crítico con certeza ≥ 85
 
-Por defecto `{crit: 3, high: 3, med: 1, low: 0}` y EN SOMBRA (`ai.shadow`, cierto): el operador decide y anota lo que
-habría hecho, la capa determinista actúa como siempre. Tras la maduración, `arx ai` enseña su historial y su precisión
-y te ofrece salir de la sombra; nunca sale solo.
+Por defecto `{crit: 3, high: 3, med: 1, low: 0}` y EN SOMBRA (`ai.shadow`, cierto) para lo AMBIGUO: el operador
+decide y anota lo que habría hecho, y la capa determinista actúa como siempre.
+
+P0-3 (plan definitivo de 0.1.0): la sombra es solo para lo ambiguo.
+  · Lo evidente no espera: un incidente con señales claras de daño (las que retienen un proceso) o que es parte de una
+    historia de cuenta sobre su umbral (intrusion.py) lo decide el operador fuera de la sombra, con sus niveles y sus
+    certezas de siempre.
+  · La sombra se levanta sola cuando su precisión medida lo justifica (en el corpus, con lo que tú etiquetas al
+    deshacer, aceptar o decir «hizo bien»): ≥ 95 % en ≥ 30 casos, o 14 días sin un solo desacuerdo con al menos 5
+    decisiones. Te avisa, con un botón para volver; si vuelves, ya no sale sola.
 
 Límites de alcance (además de las salvaguardas de siempre de `response`):
   · nada de Tier 2 automático sobre un servicio que la base aprendió, sobre una cuenta con una sesión legítima
@@ -31,14 +38,78 @@ MAX_ACTIONS_PER_HOUR = 10
 HARDENING = ("contain", "block_origin", "quarantine", "restore", "lock_account", "end_process")
 
 
+SHADOW_EXIT_PRECISION = 95
+SHADOW_EXIT_CASES = 30
+SHADOW_EXIT_DAYS = 14
+SHADOW_EXIT_MIN_DECISIONS = 5
+
+
+def _shadow_path():
+    return config.state_dir() / "ai_shadow.json"
+
+
+def shadow_state() -> dict:
+    """{since, left_at, why, returned_at}: cuándo empezó la sombra, si salió sola y si volviste tú."""
+    return config.read_json(_shadow_path(), {}) or {}
+
+
 def settings(cfg: dict | None) -> dict:
     ai = (cfg or {}).get("ai") or {}
     levels = dict(DEFAULT_LEVELS)
     for sev, lv in (ai.get("level") or {}).items():
         if sev in levels and isinstance(lv, int) and 0 <= lv <= 3:
             levels[sev] = lv
-    return {"levels": levels, "shadow": ai.get("shadow", True) is not False,
+    st = shadow_state()
+    shadow = ai.get("shadow", True) is not False and not (st.get("left_at") and not st.get("returned_at"))
+    return {"levels": levels, "shadow": shadow,
             "max_actions_per_hour": int(ai.get("max_actions_per_hour") or MAX_ACTIONS_PER_HOUR)}
+
+
+def shadow_exit_due(now: datetime | None = None, cfg: dict | None = None) -> str | None:
+    """Por qué la sombra puede levantarse ya, o None. Nunca si la configuración la quiere fija (`ai.shadow_auto`
+    falso), si ya salió o si volviste tú a ella."""
+    from arx.ai import corpus
+    now = now or datetime.now(timezone.utc)
+    ai = (cfg or {}).get("ai") or {}
+    st = shadow_state()
+    if ai.get("shadow", True) is False or ai.get("shadow_auto") is False or st.get("left_at") or st.get("returned_at"):
+        return None
+    if not st.get("since"):
+        st["since"] = now.isoformat(timespec="seconds")
+        config.write_json(_shadow_path(), st)
+    labels = corpus.labels()
+    confirmed = refuted = decisions_n = 0
+    for e in corpus.entries(SHADOW_EXIT_DAYS * 4, now):
+        if e.get("verdict") in ("threat", "suspicion") and e.get("decided") not in (None, "none", "keep", "escalate"):
+            decisions_n += 1
+        tag = (labels.get(e.get("id")) or {}).get("label")
+        confirmed += tag == "tp"
+        refuted += tag == "fp" or (tag == "tp" and e.get("verdict") == "benign")
+    labeled = confirmed + refuted
+    if labeled >= SHADOW_EXIT_CASES and 100 * confirmed >= SHADOW_EXIT_PRECISION * labeled:
+        return tr("{p} % right in {n} cases you labeled", p=round(100 * confirmed / labeled), n=labeled)
+    try:
+        since = datetime.fromisoformat(st["since"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if now - since >= timedelta(days=SHADOW_EXIT_DAYS) and refuted == 0 and decisions_n >= SHADOW_EXIT_MIN_DECISIONS:
+        return tr("{d} days without a single disagreement ({n} decisions)", d=SHADOW_EXIT_DAYS, n=decisions_n)
+    return None
+
+
+def leave_shadow(why: str, now: datetime | None = None) -> None:
+    now = now or datetime.now(timezone.utc)
+    st = shadow_state()
+    st.update(left_at=now.isoformat(timespec="seconds"), why=why)
+    config.write_json(_shadow_path(), st)
+
+
+def back_to_shadow(by: str, now: datetime | None = None) -> None:
+    """Tu botón «volver a la sombra»: y ya no sale sola."""
+    now = now or datetime.now(timezone.utc)
+    st = shadow_state()
+    st.update(returned_at=now.isoformat(timespec="seconds"), returned_by=by)
+    config.write_json(_shadow_path(), st)
 
 
 def _actions_path():
@@ -118,8 +189,11 @@ def decide(v: dict, cert: dict, kind: str, sev: str | None, ctx: dict, cfg: dict
         action = "none"  # nivel «explica»: ni pregunta
     tier = ver.ACTION_TIER[action]
     would = tier >= 1
+    # P0-3: lo evidente (señales claras de daño, o una historia de cuenta sobre su umbral) no espera a la sombra
+    evident = bool(ctx.get("evident")) and action in HARDENING
     return {"action": action, "proposed": proposed, "tier": tier, "would_execute": would,
-            "execute": would and not s["shadow"], "shadow": s["shadow"], "why_not": why}
+            "execute": would and (not s["shadow"] or evident), "shadow": s["shadow"] and not evident,
+            "evident": evident, "why_not": why}
 
 
 def impact(action: str, finding: dict) -> str:

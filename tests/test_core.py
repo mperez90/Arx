@@ -3038,9 +3038,10 @@ class VerdictTests(unittest.TestCase):
             slow = self.g.SlowLayer({"notify": {"min_sev": "crit"}}, base, enforce=True)
             out = slow.feed([pair[0]], [pair[1]])
         self.assertEqual(out, "Intruso probable.")
-        self.assertEqual(self._locked(), ["mallory"])
-        self.assertEqual(len(sent), 1)  # aunque su severidad no alcance el mínimo de alertas
-        self.assertIn("arx unlock mallory", sent[0])
+        # P0-4 (0.1.0): un veredicto del modelo sobre el acceso solo ya no cierra la cuenta por fuera del operador; la
+        # cuenta se juzga por su historia (intrusion.py) y dentro del operador, con sus niveles y su sombra
+        self.assertEqual(self._locked(), [])
+        self.assertEqual(sent, [])   # mínimo de alertas «crit»: lo que no llega, no se avisa
 
     def test_a_new_login_does_not_wait_for_the_batch_window(self):
         pair = self._pair()

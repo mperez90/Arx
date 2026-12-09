@@ -4677,4 +4677,28 @@ ES = {
         'cuenta de servicio',
     'administrator account':
         'cuenta de administración',
+    '↩ Unlock the account':
+        '↩ Desbloquear la cuenta',
+    'unlock the account {user}':
+        'desbloquear la cuenta {user}',
+    'The account {user} was not locked by Arx.':
+        'Arx no tenía bloqueada la cuenta {user}.',
+    '  account locks  {v}':
+        '  bloqueo de cuentas  {v}',
+    "yes, with --enforce (by the account's story)":
+        'sí, con --enforce (por la historia de la cuenta)',
+    '   An account is judged by what it does after logging in. An intrusion the rules confirm is contained\n   at once, with or without a model. The AI operator may also lock an account whose session\n   behaves like an intruder, within its autonomy levels. Never root, system accounts or the\n   last admin account; always with an Unlock button.':
+        '   Una cuenta se juzga por lo que hace después de entrar. Una intrusión que confirman las reglas se contiene\n   en el acto, con o sin modelo. El operador IA también puede bloquear una cuenta cuya sesión\n   se comporta como un intruso, dentro de sus niveles de autonomía. Nunca root, las cuentas de sistema ni la\n   última cuenta de administración; siempre con un botón para desbloquear.',
+    '🌘 Back to the shadow':
+        '🌘 Volver a la sombra',
+    'send the AI operator back to the shadow':
+        'devolver el operador IA a la sombra',
+    'The AI operator is back in the shadow: it records what it would do and does not act on what is ambiguous. It will not leave on its own again.':
+        'El operador IA vuelve a la sombra: anota lo que haría y no actúa sobre lo ambiguo. Ya no saldrá solo de ella.',
+    'The AI operator leaves the shadow: {why}. From now on it acts within its levels on what is ambiguous too (what is plainly an attack it already contained). To send it back:  arx ai shadow on':
+        'El operador IA sale de la sombra: {why}. Desde ahora actúa dentro de sus niveles también sobre lo ambiguo (lo que es claramente un ataque ya lo contenía). Para devolverlo:  arx ai shadow on',
+    '{p} % right in {n} cases you labeled':
+        '{p} % de aciertos en {n} casos que etiquetaste',
+    '{d} days without a single disagreement ({n} decisions)':
+        '{d} días sin un solo desacuerdo ({n} decisiones)',
 }

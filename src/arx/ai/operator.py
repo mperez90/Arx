@@ -159,6 +159,7 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
     unit = t.get("unit")
     if unit and base:
         ctx["learned_service"] = unit in ((base.get("sets") or {}).get("services") or {})
+    ctx["evident"] = _evident(lead)
     if lead.get("kind") == "login_users":
         user, _, origin = str(t.get("user") or "").partition("@")
         try:
@@ -167,6 +168,23 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
         except Exception:  # noqa: BLE001
             ctx["live_admin_session"] = False
     return ctx
+
+
+def _evident(lead: dict) -> bool:
+    """P0-3: ¿daño evidente? Lo decide el código, no el modelo: las señales claras que retienen un proceso, o que el
+    hallazgo sea parte de una historia de cuenta que ya pasó su umbral."""
+    from arx.modules import intrusion, response
+    try:
+        if response._hold_worthy(lead, {"tool": "sigstop"}):
+            return True
+        hit = intrusion.story_for_fp(response.fingerprint(lead))
+        if hit:
+            user, actor = hit
+            priv = actor.get("privilege") or intrusion.privilege(user)
+            return intrusion.confirmed(actor.get("signals") or [], priv)
+    except Exception:  # noqa: BLE001 - sin saberlo, lo ambiguo
+        return False
+    return False
 
 
 def _story_extra(lead: dict) -> dict:
@@ -255,11 +273,11 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
          "model_confidence": v["confidence"], "certainty": cert["value"], "certainty_parts": cert,
          "proposed": dec["proposed"], "decided": dec["action"], "tier": dec["tier"], "execute": dec["execute"],
          "would_execute": dec["would_execute"], "shadow": dec["shadow"], "why_not": dec["why_not"],
-         "impact": autonomy.impact(dec["action"], lead), "summary": v["summary"], "reason": v["reason"],
+         "evident": bool(dec.get("evident")), "impact": autonomy.impact(dec["action"], lead), "summary": v["summary"], "reason": v["reason"],
          "next_step": v["next_step"], "evidence_used": v["evidence_used"], "model": v.get("model"),
          "steps": steps_used, "reused": reused, **({"deliberation": deliberation} if deliberation else {})}
     corpus.record({**{k: j[k] for k in ("id", "bfp", "kind", "sev", "verdict", "certainty", "proposed", "decided",
-                                        "would_execute", "shadow", "model", "steps", "reused")},
+                                        "would_execute", "shadow", "evident", "model", "steps", "reused")},
                    "dossier": d.to_dict()})
     return j
 

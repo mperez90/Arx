@@ -144,9 +144,8 @@ def show() -> int:
     print(tr("  chat control   {v}",
              v=tr("yes, with a one-time code") if n.get('telegram_interactive') else 'no'))
     print(tr("  on a scan      {ip_response}", ip_response=cfg.get('ip_response', 'block')))
-    print(tr("  model locks    {v} · from {llm_lock_min_confidence}% confidence",
-             v='no' if cfg.get('llm_identity_actions') is False else tr("yes, with --enforce"),
-             llm_lock_min_confidence=cfg.get('llm_lock_min_confidence', 70)))
+    print(tr("  account locks  {v}",
+             v='no' if cfg.get('llm_identity_actions') is False else tr("yes, with --enforce (by the account's story)")))
     print(tr("  license        {license_tier}", license_tier=cfg.get('license_tier', 'core')))
     print(tr("  improvement    {v}\n", v=tr("joined") if telemetry.consent(cfg) == "yes" else tr("not joined")))
     return 0
@@ -294,9 +293,10 @@ def _run() -> int:
                           "IP may be shared)"), cfg.get("ip_response", "block"), key="ip_response").lower()
     llm_acts = True
     if providers:
-        print(tr("   If the model confirms unknown access as a threat, Arx can lock that account "
-                 "and\n   close its sessions without waiting for you, and alerts you with the full "
-                 "context. It never touches root,\n   system accounts or the last admin account."))
+        print(tr("   An account is judged by what it does after logging in. An intrusion the rules confirm is "
+                 "contained\n   at once, with or without a model. The AI operator may also lock an account "
+                 "whose session\n   behaves like an intruder, within its autonomy levels. Never root, system "
+                 "accounts or the\n   last admin account; always with an Unlock button."))
         llm_acts = _ask(tr("   Allow it? (y/n)"), "n" if cfg.get("llm_identity_actions") is False else tr("y"),
                         key="llm_actions").lower() != "n"
 

@@ -139,6 +139,9 @@ def shadow(cfg: dict, state: str) -> int:
             return 1
     cfg.setdefault("ai", {})["shadow"] = state == "on"
     config.save_config(cfg)
+    if state == "on":   # P0-3: lo decides tú, y manda: ya no sale sola de la sombra
+        from arx.ai import autonomy
+        autonomy.back_to_shadow("cli")
     print(tr("✓ shadow mode {s}", s=tr("on") if state == "on" else tr("off")))
     return 0
 

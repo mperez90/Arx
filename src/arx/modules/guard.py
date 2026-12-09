@@ -769,6 +769,32 @@ def _drop_only_arx(findings: list[dict]) -> list[dict]:
                                         and str((f.get("target") or {}).get("exe") or f.get("item") or "") in mine)]
 
 
+SHADOW_CHECK_EVERY_S = 3600
+_shadow_checked = [-SHADOW_CHECK_EVERY_S]
+
+
+def _ai_shadow_check(cfg: dict, now_mono: float | None = None) -> str | None:
+    """P0-3: una vez por hora, ¿se levanta ya la sombra del operador IA? Si sí, se dice (con el botón para volver)."""
+    from arx.ai import autonomy
+    from arx.modules import actions
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    if now_mono - _shadow_checked[0] < SHADOW_CHECK_EVERY_S:
+        return None
+    _shadow_checked[0] = now_mono
+    if not engine.Engine(cfg).providers_in_order():
+        return None
+    why = autonomy.shadow_exit_due(cfg=cfg)
+    if not why:
+        return None
+    autonomy.leave_shadow(why)
+    text = tr("The AI operator leaves the shadow: {why}. From now on it acts within its levels on what is ambiguous "
+              "too (what is plainly an attack it already contained). To send it back:  arx ai shadow on", why=why)
+    response.record({"kind": "ai_shadow_left", "sev": "info", "detail": text})
+    if notify.channels(cfg):
+        notify.send(text, cfg, actions=[actions.shadow_offer(why)])
+    return text
+
+
 HIDDEN_MODULES_EVERY_S = 300
 _hidden_checked = [-HIDDEN_MODULES_EVERY_S]
 
@@ -1642,12 +1668,12 @@ class SlowLayer:
             # lo que el modelo escriba para la persona nunca es un canal de órdenes: una última línea
             # «VERDICTS:» en el análisis (la colaría un modelo manipulado) se quita y no se obedece
             assessment, _ = parse_verdicts(assessment)
-            return assessment, _verdicts_with_engine(batch, self.base, self.cfg), []
-        # el camino estrecho de 0.0.9.2 (el modelo puede cerrar una cuenta con --enforce), alimentado por el mismo
-        # juicio y con la certeza del código: solo mientras el operador está en sombra (fuera de ella, lo hace él)
-        verdicts = [{"id": j["id"], "verdict": j["verdict"], "confidence": j["certainty"], "reason": j["reason"]}
-                    for j, (f, _o) in judgements if j["shadow"] and f.get("kind") == "login_users" and j.get("id")]
-        return "", verdicts, judgements
+            return assessment, [], []
+        # P0-4 (plan definitivo de 0.1.0): una cuenta se juzga SOLO dentro del operador, por su historia (lo que hizo
+        # tras entrar, intrusion.py) y con sus niveles, su sombra, su memoria y sus botones. El camino aparte de
+        # 0.0.9.2 (el modelo cerraba una cuenta al 70 % por el acceso solo, fuera de niveles y de la sombra) ya no se
+        # alimenta; lo evidente lo contiene antes la historia, sin modelo.
+        return "", [], judgements
 
     def _work(self) -> None:
         while True:
@@ -1981,6 +2007,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                      name=type(e).__name__, e=redact.printable(e)))
             woken = _wait(interval, last_start)
             continue
+        if not once:
+            _quietly(functools.partial(_ai_shadow_check, cfg), None)
         if not once or enforce:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
             for rep in _quietly(functools.partial(_intrusions, findings, cfg, enforce), []) or []:
                 print("\n  ⚠ " + str(rep.get("summary") or "").replace("\n", "\n  "))

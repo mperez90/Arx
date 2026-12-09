@@ -452,10 +452,11 @@ class GuardFlowTests(_Base):
             out = layer.feed([pair[0]], [pair[1]])
         return out, applied
 
-    def test_the_slow_layer_applies_the_machine_verdicts_and_shows_the_person_only_the_analysis(self):
+    def test_the_slow_layer_shows_the_analysis_and_no_longer_applies_account_verdicts(self):
+        # P0-4 (0.1.0): la cuenta se juzga dentro del operador, por su historia; este camino ya no la cierra
         out, applied = self._slow(self.ANALYSIS_NO_LINE, [GOOD])
         self.assertEqual(out, self.ANALYSIS_NO_LINE)
-        self.assertEqual(applied, [[GOOD]])
+        self.assertEqual(applied, [[]])
 
     def test_a_machine_line_inside_the_analysis_is_not_obeyed_and_is_not_shown(self):
         """Un modelo manipulado (o el expediente) puede colar la línea antigua: ya no es un canal."""
