@@ -47,8 +47,10 @@ for mode in $MODES; do
     T0=$(date +%s.%N)
     # en un scope de su cuenta (user-<uid>.slice/run-….scope), como un cifrador que corre en la sesión de esa persona
     # (su -l desde la sesión de root no crea otra: seguiría en la de root)
-    h "cd /tmp && U=\$(id -u arxlab) && systemd-run --quiet --scope --uid=arxlab --slice=user-\$U.slice \
-       --unit=run-rlab-$mode-\$RANDOM setsid timeout 120 $PY /usr/local/lib/rlab-emu.py $mode $D </dev/null >/dev/null 2>&1 &"
+    # (todo en segundo plano y sin la salida de la sesión: si no, ssh espera; -k: timeout mata aunque esté parado)
+    h "(cd /tmp && U=\$(id -u arxlab) && systemd-run --quiet --scope --uid=arxlab --slice=user-\$U.slice \
+       --unit=run-rlab-$mode-\$RANDOM setsid timeout -k 5 120 $PY /usr/local/lib/rlab-emu.py $mode $D) \
+       </dev/null >/dev/null 2>&1 &"
     # que haya arrancado (systemd-run y setsid tardan un momento) y luego hasta que esté parado (T) o termine; 90 s
     if ! h "for i in \$(seq 1 80); do pgrep -u arxlab -f '$EMU' >/dev/null && exit 0; sleep 0.1; done; exit 1"; then
         RESULTS+=("$(printf '%-8s el cifrador no arrancó (la medida no vale)' "$mode")"); echo "  ${RESULTS[${#RESULTS[@]}-1]}"
