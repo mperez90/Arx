@@ -74,6 +74,52 @@ COMMON_EXT = {"", ".txt", ".log", ".json", ".xml", ".csv", ".html", ".htm", ".ph
               ".bak", ".tmp", ".part", ".db", ".sqlite", ".conf", ".ini", ".yml", ".yaml", ".svg", ".webp"}
 _EXT_RE = re.compile(r"(\.[A-Za-z0-9_-]{1,16})$")
 
+# rc8 · el fichero DESTRUIDO, desde el primero: lo que su extensión promete al principio y ya no está. El cifrado
+# intermitente, solo de la cabecera o por porcentaje (BlackCat, Kyber, Qilin, Orova) burla la entropía, pero empieza por
+# el principio del fichero: la firma de su formato desaparece. (offset, firma); vale cualquiera de la lista.
+_OLE = (0, b"\xd0\xcf\x11\xe0")   # Office antiguo, y el OOXML guardado con contraseña (un contenedor OLE cifrado)
+_PK = ((0, b"PK\x03\x04"), (0, b"PK\x05\x06"), (0, b"PK\x07\x08"))
+EXT_MAGIC: dict[str, tuple] = {
+    ".pdf": ("pdf",), ".docx": (*_PK, _OLE), ".xlsx": (*_PK, _OLE), ".pptx": (*_PK, _OLE), ".docm": (*_PK, _OLE),
+    ".xlsm": (*_PK, _OLE), ".odt": _PK, ".ods": _PK, ".odp": _PK, ".odg": _PK, ".zip": _PK, ".jar": _PK,
+    ".epub": _PK, ".doc": (_OLE,), ".xls": (_OLE,), ".ppt": (_OLE,), ".msg": (_OLE,),
+    ".jpg": ((0, b"\xff\xd8\xff"),), ".jpeg": ((0, b"\xff\xd8\xff"),), ".png": ((0, b"\x89PNG"),),
+    ".gif": ((0, b"GIF8"),), ".bmp": ((0, b"BM"),), ".tif": ((0, b"II*\x00"), (0, b"MM\x00*")),
+    ".tiff": ((0, b"II*\x00"), (0, b"MM\x00*")), ".webp": ((0, b"RIFF"),), ".psd": ((0, b"8BPS"),),
+    ".gz": ((0, b"\x1f\x8b"),), ".tgz": ((0, b"\x1f\x8b"),), ".bz2": ((0, b"BZh"),), ".xz": ((0, b"\xfd7zXZ\x00"),),
+    ".zst": ((0, b"\x28\xb5\x2f\xfd"),), ".7z": ((0, b"7z\xbc\xaf\x27\x1c"),), ".rar": ((0, b"Rar!"),),
+    ".mp4": ((4, b"ftyp"),), ".m4a": ((4, b"ftyp"),), ".mov": ((4, b"ftyp"), (4, b"moov"), (4, b"wide"), (4, b"mdat")),
+    ".wav": ((0, b"RIFF"),), ".avi": ((0, b"RIFF"),), ".flac": ((0, b"fLaC"),), ".ogg": ((0, b"OggS"),),
+    ".mkv": ((0, b"\x1a\x45\xdf\xa3"),), ".webm": ((0, b"\x1a\x45\xdf\xa3"),),
+    ".sqlite": ((0, b"SQLite format 3"),), ".sqlite3": ((0, b"SQLite format 3"),),
+}
+DESTROYED_WINDOW_S = 10.0
+DESTROYED_MIN = 2          # dos ficheros destruidos por el mismo proceso en 10 s; o uno y otra señal (un cebo)
+HEAD_BYTES = 1024          # un PDF puede llevar basura antes de «%PDF» (la norma permite 1 KB)
+
+
+def destroyed(path: str) -> bool | None:
+    """True si el fichero ya no empieza como promete su extensión (destruido); False si sí; None si no se sabe (otra
+    extensión, vacío o ilegible)."""
+    sigs = EXT_MAGIC.get(_ext(path))
+    if not sigs:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        head = os.read(fd, HEAD_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(head) < 8:
+        return None   # vacío o a medio escribir: no prueba nada
+    if sigs == ("pdf",):
+        return b"%PDF" not in head
+    return not any(head[off:off + len(sig)] == sig for off, sig in sigs)
+
 # B3: lo que tocó cada cifrador señalado, desde el principio de su ventana hasta que se le para: la lista que usa
 # `arx recover`. En memoria mientras escribe y, en cada barrido y al señalarlo, en el estado (las últimas TOUCHED_KEEP).
 TOUCHED_MAX = 20000
@@ -88,6 +134,21 @@ _lock = threading.Lock()
 _pending: list[dict] = []
 _known: set[str] = set()          # escritores masivos que la base ya conoce («unidad|ejecutable»)
 _stop = threading.Event()
+_baited: dict[int, float] = {}     # pid → cuándo abrió un cebo (ransomcanary); 10 min de memoria
+BAIT_MEMORY_S = 600.0
+
+
+def bait(pid: int, now: float | None = None) -> None:
+    """Ese proceso abrió un cebo (lo dice el vigía de cebos): un solo fichero destruido después ya basta."""
+    t = time.monotonic() if now is None else now
+    _baited[int(pid)] = t
+    for k in [k for k, v in _baited.items() if t - v > BAIT_MEMORY_S]:
+        _baited.pop(k, None)
+
+
+def canary_touched(pid: int, now: float | None = None) -> bool:
+    t = _baited.get(int(pid))
+    return t is not None and ((time.monotonic() if now is None else now) - t) <= BAIT_MEMORY_S
 
 
 # ── raíces de datos ──────────────────────────────────────────────────────────
@@ -426,9 +487,15 @@ def finding_of(info: dict, paths: list[str], judged: dict, frozen: bool | None =
     unit = info.get("unit") or ""
     dirs = len({os.path.dirname(p) for p in paths})
     n = len(set(paths))
-    detail = tr("mass encryption of data: {exe} (pid {pid}) rewrote {n} files in {d} directories in {s} s; "
-                "{e} of {k} sampled look encrypted", exe=exe, pid=info.get("pid"), n=n, d=dirs, s=int(WINDOW_S),
-                e=judged["encrypted"], k=judged["sampled"])
+    if judged.get("destroyed"):
+        detail = tr("ransomware: {exe} (pid {pid}) destroyed {n} file(s) in {s} s: they no longer start like their "
+                    "format (the encryption starts at the beginning of the file){bait}", exe=exe, pid=info.get("pid"),
+                    n=judged["destroyed"], s=int(DESTROYED_WINDOW_S),
+                    bait=tr(", after opening a bait file") if judged.get("canary") else "")
+    else:
+        detail = tr("mass encryption of data: {exe} (pid {pid}) rewrote {n} files in {d} directories in {s} s; "
+                    "{e} of {k} sampled look encrypted", exe=exe, pid=info.get("pid"), n=n, d=dirs, s=int(WINDOW_S),
+                    e=judged["encrypted"], k=judged["sampled"])
     if judged.get("new_ext"):
         detail += tr(" · new extension {x}", x=judged["new_ext"])
     target = {k: info[k] for k in ("pid", "start", "exe", "unit", "uid", "cgroup", "attribution") if k in info}
@@ -452,6 +519,7 @@ class Watch:
         self.wake = wake
         self.enforce = enforce or (lambda: False)
         self.tracker = Tracker()
+        self._destroyed: dict[str, collections.deque] = {}
         self.fd = -1
         self._who: dict[int, tuple[float, dict]] = {}
 
@@ -517,6 +585,8 @@ class Watch:
         proc = proc or _proc
         _state["matched"] += 1
         note_touched(f"pid:{pid}", path)
+        if self._destroyed_hit(pid, path, proc):
+            return
         hit, key = self.tracker.add(f"pid:{pid}", path), f"pid:{pid}"
         if hit is None and f"pid:{pid}" not in self.tracker.flagged:
             sess = _session_key(self._who_is(pid, proc))
@@ -537,9 +607,34 @@ class Watch:
             self._keys = {*self._keys, f"pid:{pid}", *([f"cg:{sess}"] if sess else [])}
             self.analyze(pid, info, hit)
 
-    def analyze(self, pid: int, info: dict, paths: list[str]) -> None:
-        judged = judge(paths)
-        if not verdict(judged):
+    def _destroyed_hit(self, pid: int, path: str, proc) -> bool:
+        """rc8: el formato destruido, desde el primer fichero. Dos del mismo proceso en 10 s (o uno y un cebo que ese
+        proceso tocó) bastan: no se espera a los 40 de la ventana de volumen."""
+        if destroyed(path) is not True:
+            return False
+        key, t = f"pid:{pid}", self.tracker.now()
+        q = self._destroyed.setdefault(key, collections.deque(maxlen=64))
+        q.append((t, path))
+        while q and t - q[0][0] > DESTROYED_WINDOW_S:
+            q.popleft()
+        baited = canary_touched(pid)
+        if len({p for _t, p in q}) < DESTROYED_MIN and not baited:
+            return False
+        if t - self.tracker.flagged.get(key, -1e18) < COOLDOWN_S:
+            return True   # ya juzgado: lo demás lo cuenta la ventana de siempre
+        self.tracker.flagged[key] = t
+        info = proc(pid)
+        self._who[pid] = (t, info)
+        paths = [p for _t, p in q]
+        self._since = time.time() - (t - q[0][0])
+        self._keys = {key}
+        judged = {**judge(paths), "destroyed": len(set(paths)), "canary": bool(baited)}
+        self.analyze(pid, info, paths, judged)
+        return True
+
+    def analyze(self, pid: int, info: dict, paths: list[str], judged: dict | None = None) -> None:
+        judged = judged or judge(paths)
+        if not (judged.get("destroyed") or verdict(judged)):
             return
         _state["flagged"] += 1
         since = getattr(self, "_since", None) or time.time() - WINDOW_S

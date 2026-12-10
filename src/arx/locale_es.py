@@ -5446,4 +5446,9 @@ ES = {
         "binarios",
     "kernel":
         "núcleo",
+    # rc8: ransomware, formato destruido
+    "ransomware: {exe} (pid {pid}) destroyed {n} file(s) in {s} s: they no longer start like their format (the encryption starts at the beginning of the file){bait}":
+        "ransomware: {exe} (pid {pid}) destruyó {n} fichero(s) en {s} s: ya no empiezan como su formato (el cifrado empieza por el principio del fichero){bait}",
+    ", after opening a bait file":
+        ", después de abrir un fichero cebo",
 }

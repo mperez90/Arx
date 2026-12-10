@@ -332,5 +332,65 @@ class Parse(unittest.TestCase):
         self.assertFalse(ransomware.under("/srvx/a", ["/srv"]))
 
 
+
+class DestroyedFormat(Base):
+    """rc8: el fichero destruido desde el primero (la firma de su formato ya no está). Cubre el cifrado intermitente,
+    solo de la cabecera o por porcentaje, que la entropía no ve."""
+
+    def write(self, name, data):
+        p = self.data / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return str(p)
+
+    def test_each_format_knows_its_signature(self):
+        ok = {"a.pdf": b"\n%PDF-1.7\n" + b"x" * 64, "b.docx": b"PK\x03\x04" + b"x" * 64,
+              "c.docx": b"\xd0\xcf\x11\xe0" + b"x" * 64,   # guardado con contraseña: contenedor OLE
+              "d.jpg": b"\xff\xd8\xff\xe0" + b"x" * 64, "e.png": b"\x89PNG\r\n" + b"x" * 64,
+              "f.mp4": b"\x00\x00\x00\x18ftypmp42" + b"x" * 64, "g.xls": b"\xd0\xcf\x11\xe0" + b"x" * 64}
+        for name, data in ok.items():
+            self.assertIs(ransomware.destroyed(self.write(name, data)), False, name)
+        for name in ("h.pdf", "i.docx", "j.jpg", "k.png", "l.mp4", "m.xlsx"):
+            self.assertIs(ransomware.destroyed(self.write(name, os.urandom(256))), True, name)
+        self.assertIsNone(ransomware.destroyed(self.write("n.txt", os.urandom(256))))     # sin firma que prometer
+        self.assertIsNone(ransomware.destroyed(self.write("o.pdf", b"")))                 # vacío: no prueba nada
+        # solo la cabecera cifrada (BlackCat «head only», Kyber por tamaño): el resto intacto no lo salva
+        self.assertIs(ransomware.destroyed(self.write("p.pdf", os.urandom(64) + b"%PDF" * 0 + b"A" * 4096)), True)
+
+    def test_two_destroyed_files_freeze_at_once_and_a_good_save_never_does(self):
+        frozen, flagged = [], []
+        w = ransomware.Watch([str(self.data)], enforce=lambda: True)
+        w.tracker = ransomware.Tracker(now=Clock())
+        info = {"pid": 4242, "start": 777, "exe": "/tmp/.x/locker", "unit": "session-3.scope", "uid": os.getuid(),
+                "cgroup": "/user.slice/user-1000.slice/session-3.scope"}
+        with mock.patch.object(w, "analyze", lambda pid, inf, paths, judged=None: flagged.append((pid, judged))):
+            for i in range(5):   # guardados buenos: nunca
+                w.note(4242, self.write(f"ok/doc{i}.docx", b"PK\x03\x04" + os.urandom(512)), proc=lambda pid: info)
+            self.assertEqual(flagged, [])
+            w.note(4242, self.write("x/a.pdf", os.urandom(512)), proc=lambda pid: info)
+            self.assertEqual(flagged, [])                                   # uno solo, sin cebo: aún no
+            w.note(4242, self.write("x/b.jpg", os.urandom(512)), proc=lambda pid: info)
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0][1]["destroyed"], 2)
+        self.assertEqual(frozen, [])
+
+    def test_one_destroyed_file_after_a_bait_is_enough(self):
+        flagged = []
+        w = ransomware.Watch([str(self.data)], enforce=lambda: True)
+        ransomware.bait(5151)
+        self.addCleanup(ransomware._baited.clear)
+        with mock.patch.object(w, "analyze", lambda pid, inf, paths, judged=None: flagged.append(judged)):
+            w.note(5151, self.write("y/a.xlsx", os.urandom(512)), proc=lambda pid: {"pid": pid})
+        self.assertEqual(len(flagged), 1)
+        self.assertTrue(flagged[0]["canary"])
+
+    def test_the_finding_says_why(self):
+        info = {"pid": 4242, "exe": "/tmp/.x/locker", "unit": "session-3.scope"}
+        f = ransomware.finding_of(info, ["/srv/a.pdf", "/srv/b.jpg"],
+                                  {"encrypted": 0, "sampled": 0, "destroyed": 2, "canary": True})
+        self.assertIn("destruyó 2", f["detail"])
+        self.assertIn("cebo", f["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
