@@ -58,9 +58,32 @@ class Recheck(unittest.TestCase):
         dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
         locks = d / "locks"
         locks.write_text(f"1: POSIX  ADVISORY  WRITE 4242 {dev} 0 EOF\n")
-        self.assertTrue(response._package_manager_running((str(lock),), str(locks)))
+        with mock.patch.object(response, "_real_pkg_manager", side_effect=lambda pid: pid == 4242):
+            self.assertTrue(response._package_manager_running((str(lock),), str(locks)))
+            locks.write_text(f"1: FLOCK  ADVISORY  READ 4242 {dev} 0 EOF\n")     # uno compartido: cualquiera
+            self.assertFalse(response._package_manager_running((str(lock),), str(locks)))
+            locks.write_text(f"1: POSIX  ADVISORY  WRITE 777 {dev} 0 EOF\n")     # no es un gestor de paquetes
+            self.assertFalse(response._package_manager_running((str(lock),), str(locks)))
         locks.write_text("1: POSIX  ADVISORY  WRITE 4242 08:01:99999999 0 EOF\n")   # otro fichero
         self.assertFalse(response._package_manager_running((str(lock),), str(locks)))   # un nombre no basta
+
+    def test_real_package_manager_by_uid_and_exe(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+
+        def proc(pid, uid, exe, argv):
+            (d / str(pid)).mkdir()
+            (d / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+            os.symlink(exe, d / str(pid) / "exe")
+            (d / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        proc(1, 0, "/usr/bin/python3.9", ["/usr/bin/python3", "/usr/bin/dnf", "install", "x"])
+        proc(2, 1000, "/usr/bin/flock", ["flock", "-s", "/var/lib/rpm/.rpm.lock", "sleep"])
+        proc(3, 0, "/usr/bin/dpkg", ["dpkg", "-i", "x.deb"])
+        proc(4, 0, "/usr/bin/sleep", ["apt", "1d"])                    # exec -a apt
+        self.assertTrue(response._real_pkg_manager(1, str(d)))
+        self.assertFalse(response._real_pkg_manager(2, str(d)))
+        self.assertTrue(response._real_pkg_manager(3, str(d)))
+        self.assertFalse(response._real_pkg_manager(4, str(d)))
 
     def test_the_wait_is_capped(self):
         import json

@@ -680,10 +680,36 @@ def _package_manager_running(locks=PKG_LOCKS, proc_locks: str = "/proc/locks") -
     except OSError:
         return False
     for line in lines:
-        m = re.search(r"\s([0-9a-f]+):([0-9a-f]+):(\d+)\s", line)
-        if m and (int(m.group(1), 16), int(m.group(2), 16), int(m.group(3))) in ids:
+        # «N: POSIX|FLOCK ADVISORY WRITE|READ <pid> <maj>:<min>:<inodo> …»: solo un cerrojo EXCLUSIVO de un gestor de
+        # paquetes de verdad que corre como root (revisión de seguridad de rc10: el de rpm es 0644 y cualquier cuenta
+        # podía retener uno compartido y apagar así el confinamiento)
+        m = re.search(r"\b(WRITE|READ)\s+(\d+)\s+([0-9a-f]+):([0-9a-f]+):(\d+)\s", line)
+        if not m or m.group(1) != "WRITE":
+            continue
+        if (int(m.group(3), 16), int(m.group(4), 16), int(m.group(5))) in ids and _real_pkg_manager(int(m.group(2))):
             return True
     return False
+
+
+_PKG_EXES = {"dpkg", "apt", "apt-get", "aptitude", "rpm", "dnf", "dnf5", "dnf-3", "yum", "microdnf", "zypper"}
+_PKG_SCRIPTS = {"unattended-upgrade", "unattended-upgrades", "dnf", "dnf-3", "yum"}
+
+
+def _real_pkg_manager(pid: int, proc: str = "/proc") -> bool:
+    """¿Ese proceso es un gestor de paquetes que corre como root (por su ejecutable o el script de su intérprete)?"""
+    try:
+        with open(f"{proc}/{pid}/status", encoding="ascii", errors="replace") as f:
+            uid = next((ln.split()[1:3] for ln in f if ln.startswith("Uid:")), None)
+        exe = os.path.basename(os.readlink(f"{proc}/{pid}/exe"))
+        with open(f"{proc}/{pid}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read(1024).split(b"\0") if a]
+    except (OSError, StopIteration):
+        return False
+    if not uid or uid[0] != "0" or uid[1] != "0":
+        return False
+    if exe in _PKG_EXES:
+        return True
+    return exe.startswith("python") and any(os.path.basename(a) in _PKG_SCRIPTS for a in argv[1:3])
 
 
 def _proc_title(pid: int) -> str:

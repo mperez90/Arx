@@ -189,10 +189,15 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
     arg = 8 * off["arg"][hook]
     via = 1 if hook == "read" else 2
     lu = off.get("loginuid")
-    session_by_login = [] if lu is None else [
-        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "not_session"),
-        # «sin sesión» es 0xFFFFFFFF; un salto con inmediato compara 64 bits con signo: (x+1) mod 2^32 == 0
-        b.ldx_w(2, 0, lu), b.add_imm(2, 1), kbrake_lsh(2, 32), b.rsh_imm(2, 32), ("jne_imm", 2, 0, "session")]
+
+    def by_login(otherwise: str) -> list:
+        """Nació de un inicio de sesión (loginuid puesto) → «session»; si no, a `otherwise`."""
+        if lu is None:
+            return [("ja", otherwise)]
+        return [b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, otherwise),
+                # «sin sesión» es 0xFFFFFFFF; un salto con inmediato compara 64 bits con signo: (x+1) mod 2^32 == 0
+                b.ldx_w(2, 0, lu), b.add_imm(2, 1), kbrake_lsh(2, 32), b.rsh_imm(2, 32), ("jne_imm", 2, 0, "session"),
+                ("ja", otherwise)]
     head = [b.ldx_dw(2, 1, arg),
             b.mov_imm(9, 1), ("jeq_imm", 2, READING_MODULE, "kind"),
             b.mov_imm(9, 2), ("jeq_imm", 2, READING_KEXEC_IMAGE, "kind"), ("jeq_imm", 2, READING_KEXEC_INITRAMFS, "kind"),
@@ -205,12 +210,14 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             b.mov_reg(7, 0),
             b.mov_imm(6, 0),
             b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP),     # el cgroup de primer nivel
-            ("jeq_imm", 0, 0, "allow"),                          # sin él: lo pidió el kernel (o es el arranque)
+            ("jeq_imm", 0, 0, "rootcg"),
             b.ldx_dw(3, 7, 16),
             ("jeq_reg", 0, 3, "session"),                        # user.slice
-            *session_by_login,
-            "not_session",
-            ("ja", "record"),                                    # un servicio: se permite, y se anota
+            *by_login("record"),                                 # un servicio: se permite, y se anota
+            # en el cgroup raíz: lo que pide el kernel (sin loginuid); una shell movida ahí desde una sesión, no
+            # (revisión de seguridad de rc10: `echo $$ > /sys/fs/cgroup/cgroup.procs` lo esquivaba sin dejar rastro)
+            "rootcg",
+            *by_login("allow"),
             "session",
             b.mov_imm(6, 2),
             b.ldx_dw(2, 7, 8),
