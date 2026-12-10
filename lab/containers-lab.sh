@@ -39,6 +39,7 @@ cleanup() {
     docker rm -f arxlab-web arxlab-app arxlab-c2 >/dev/null 2>&1
     [ -n "$HAVE_PODMAN" ] && podman rm -f arxlab-papp >/dev/null 2>&1
     pkill -CONT -f '/(tmp/xmrig|opt/tool|opt/adm|data/tool|scratch/xmrig)' 2>/dev/null
+    [ "${GITHUB_ACTIONS:-}" = true ] && pkill -CONT -f '/tmp/provjobd' 2>/dev/null   # el agente del runner, también
     for p in $PRE_PIDS; do  # lo del host que Arx dejó suspendido durante el lab sigue su camino
         [ "$(ps -o stat= -p "$p" 2>/dev/null | cut -c1)" = T ] && kill -CONT "$p" 2>/dev/null
     done
@@ -89,6 +90,9 @@ for line in open(sys.argv[1], errors="replace") if os.path.exists(sys.argv[1]) e
     if e.get("kind") == "incident" and e.get("sev") in ("high", "crit") and not planted.search(d):
         if (m := re.search(r"\(pid (\d+)\)", d)) and m.group(1) in host:
             print("    del host, anterior al lab:", d[:140])
+            continue
+        if os.environ.get("GITHUB_ACTIONS") == "true" and re.search(r"/tmp/provjobd\d+", d):
+            print("    del runner de GitHub (nacido durante el lab):", d[:140])   # su agente corre desde /tmp borrado
             continue
         n += 1
         print("    FP:", d[:160])
