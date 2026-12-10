@@ -16,8 +16,8 @@ on every `read()`/`write()` is attached only while something is braked, so it co
 releases a process, the brake lets go first and only then is it resumed.
 
 Measured with the same ten encryptor behaviours, and an accomplice that resumes the stopped encryptor and thaws its
-cgroup: on ext4 (Debian 13) **no document lost** before or after the resume in any mode; on XFS (Rocky 9) 1 to 5 lost
-before the stop (header-only down from 11 to 2) and **none after the resume**. Thousands of writes denied.
+cgroup: on ext4 (Debian 13) **no document lost** before or after the resume in any of the five modes; on XFS (Rocky 9)
+1 to 6 lost before the stop and **none after the resume**. Thousands of writes denied.
 
 ## An account that explores the network from inside
 
