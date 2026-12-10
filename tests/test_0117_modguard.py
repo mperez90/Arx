@@ -106,6 +106,23 @@ class Findings(unittest.TestCase):
         self.assertEqual(got[0]["sev"], "crit")
 
 
+class Story(unittest.TestCase):
+    def test_a_refused_load_adds_to_the_session_owners_story(self):
+        from arx.modules import intrusion
+        f = modguard.findings([{"action": "kernel_code", "pid": 7, "uid": 0, "comm": "insmod", "kind": "module",
+                                "decision": "denied", "user": "ana"}])[0]
+        self.assertEqual(intrusion.actor_of(f)[0], "ana")
+        self.assertEqual(intrusion.signal_of(f), (intrusion.EVASION, 4))
+
+    def test_session_uid_from_the_slice(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "user.slice" / "user-1001.slice").mkdir(parents=True)
+        ino = os.stat(d / "user.slice" / "user-1001.slice").st_ino
+        self.assertEqual(modguard.session_uid(ino, str(d)), 1001)
+        self.assertIsNone(modguard.session_uid(0, str(d)))
+
+
 class Loosening(unittest.TestCase):
     def test_editing_the_configuration_does_not_open_the_kernel(self):
         k = selfprotect.Keeper({"modules": {"guard": "enforce"}})

@@ -47,7 +47,7 @@ BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
 DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window"}
 MAX_LOG = 1024
 MAX_IDS = 512
-LOG_VALUE = 48          # n, kind|via<<8, decision, uid_gid, comm[16]
+LOG_VALUE = 56          # n, kind|via<<8, decision, uid_gid, cgroup de 2º nivel (user-UID.slice), comm[16]
 UNLOCK_MAX_MIN = 60
 
 
@@ -210,13 +210,14 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             ("jeq_imm", 0, 0, "fresh"),
             b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
             "fresh",
-            b.stx_dw(10, 1, -64),
-            b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, -56),
-            b.stx_dw(10, 6, -48),
-            b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, -40),
+            b.stx_dw(10, 1, -72),
+            b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, -64),
+            b.stx_dw(10, 6, -56),
+            b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, -48),
+            b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, -40),   # de quién es la sesión
             b.mov_reg(1, 10), b.add_imm(1, -32), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
             b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
-            b.mov_reg(3, 10), b.add_imm(3, -64), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            b.mov_reg(3, 10), b.add_imm(3, -72), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
             ("jne_imm", 6, 1, "allow"),
             b.mov_imm(0, -b.EPERM),
             b.exit_(),
@@ -355,14 +356,15 @@ class ModGuard:
         out = []
         for k, v in b.map_items(self.log_fd, 4, LOG_VALUE, limit=MAX_LOG).items():
             tgid = struct.unpack("<I", k)[0]
-            n, kv, decision, ugid = struct.unpack_from("<QQQQ", v)
+            n, kv, decision, ugid, slice_id = struct.unpack_from("<QQQQQ", v)
             new = n - self.seen.get(tgid, 0)
             if new <= 0:
                 continue
             self.seen[tgid] = n
             out.append({"pid": tgid, "n": new, "kind": "kexec" if (kv & 0xFF) == 2 else "module",
                         "via": "memory" if (kv >> 8) == 2 else "file", "decision": DECIDED.get(int(decision), "?"),
-                        "uid": int(ugid & 0xFFFFFFFF), "comm": v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")})
+                        "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
+                        "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
         for k, v in b.map_items(self.denied_fd, 4, 8, limit=MAX_LOG).items():
             tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
             new = n - self.seen_denied.get(tgid, 0)
@@ -382,6 +384,20 @@ class ModGuard:
 
 def user_slice_id() -> int | None:
     return b.cgroup_id("user.slice")
+
+
+def session_uid(slice_id: int, root: str = b.CGROUP_ROOT) -> int | None:
+    """De quién es la sesión: el uid de su user-UID.slice (por el id del cgroup, su inodo)."""
+    if not slice_id:
+        return None
+    try:
+        for e in os.scandir(os.path.join(root, "user.slice")):
+            m = re.fullmatch(r"user-(\d+)\.slice", e.name)
+            if m and e.inode() == slice_id:
+                return int(m.group(1))
+    except OSError:
+        return None
+    return None
 
 
 # ── lo que ve el guardián ─────────────────────────────────────────────────────

@@ -120,6 +120,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return (user or None), [i for i in ips if i]
     if kind in ("local_auth_failure", "outbound_sweep", "ai_hunt"):
         return (str(t.get("user") or "") or None), []
+    if kind in ("kernel_code_denied", "kernel_code_load") and t.get("user"):   # rc10: la cuenta de la sesión
+        return str(t["user"]), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
         return str(t["user"]), []
     if kind in ("gate_denied", "gate_would_deny") and t.get("user"):   # B2: la sesión de una cuenta sin administración
@@ -203,6 +205,10 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
     if kind == "ai_hunt":   # rc10: lo que verificó el cazador con IA: su clase, nunca más que grave (35 puntos)
         cls = str(t.get("cls") or DISCOVERY)
         return (cls if cls in (ACCESS, EXEC, PERSIST, PRIVESC, EVASION, IMPACT, DISCOVERY) else DISCOVERY), min(sev, 3)
+    if kind == "kernel_code_denied":   # rc10: meter código en el kernel desde una sesión (negado): un rootkit
+        return EVASION, 4
+    if kind == "kernel_code_load" and sev >= 3:
+        return EVASION, 3
     if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia);
         return DISCOVERY, sev     # grave solo si fue contra la red interna desde una cuenta que no sirve nada
     if kind == "gate_denied" and t.get("user"):   # B2: intentó ejecutar desde /tmp y el gate se lo negó: es un intento

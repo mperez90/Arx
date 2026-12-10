@@ -241,8 +241,9 @@ class Keeper:
             except OSError:
                 got = []
             for a in got:
+                who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
                 out.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
-                            "comm": a.get("comm") or _comm(a["pid"]), "user": _user(a.get("uid"))})
+                            "comm": a.get("comm") or _comm(a["pid"]), "user": _user(who)})
         with self.lock:
             out += self.events
             self.events = []
