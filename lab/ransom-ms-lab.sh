@@ -36,15 +36,22 @@ echo "▸ $(h 'hostname') · $(h 'arx --version') · $D en $FS"
 PY_ARX="import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')"
 RESULTS=()
 for mode in $MODES; do
+    # la contención de la ronda anterior bloquea la cuenta del cifrador (lo correcto): el lab la desbloquea
+    h "$PY -c \"$PY_ARX; from arx.modules import response; response.unlock_account('arxlab')\" >/dev/null 2>&1
+       usermod -U -e '' arxlab 2>/dev/null; true"
     h "pkill -9 -f '[r]lab-emu' 2>/dev/null; rm -rf $D/* $D/.[!.]*; mkdir -p $D; $PY /root/rlab-data.py $D
        chown -R arxlab: $D
        $PY -c \"$PY_ARX; from arx.modules import ransomcanary as r; print(r.place(r.roots()))\" >/dev/null
        systemctl restart arx-gate; sleep 3
        find $D -type f ! -name '.!*' -exec sha256sum {} + | sort -k2 > /root/rlab-before.txt"
     T0=$(date +%s.%N)
-    h "cd /tmp && (setsid sudo -u arxlab timeout 120 $PY /usr/local/lib/rlab-emu.py $mode $D </dev/null >/dev/null 2>&1 &)"
+    # en una sesión propia de su cuenta (su -l: pam_systemd la pone en user-<uid>.slice), como un cifrador de verdad
+    h "cd /tmp && (su -l arxlab -s /bin/bash -c 'setsid timeout 120 $PY /usr/local/lib/rlab-emu.py $mode $D </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1 &)"
     # que haya arrancado (sudo y setsid tardan un momento) y luego hasta que esté parado (T) o termine; como mucho 90 s
-    h "for i in \$(seq 1 50); do pgrep -u arxlab -f '$EMU' >/dev/null && exit 0; sleep 0.1; done; echo '  (no arrancó)'"
+    if ! h "for i in \$(seq 1 80); do pgrep -u arxlab -f '$EMU' >/dev/null && exit 0; sleep 0.1; done; exit 1"; then
+        RESULTS+=("$(printf '%-8s el cifrador no arrancó (la medida no vale)' "$mode")"); echo "  ${RESULTS[${#RESULTS[@]}-1]}"
+        continue
+    fi
     STATE="corre"
     for _ in $(seq 1 90); do
         # los python3 del cifrador (no el timeout que lo lanzó): parado = alguno en T y ninguno en R/D (el padre de

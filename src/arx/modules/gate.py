@@ -902,6 +902,17 @@ class Gate:
                 self._respond(efd, intent != "write" or self.observing())
             self.pending_since = 0.0
         self.counts["bait"] += 1
+        if rec is not None and rec["intent"] == "write" and stopped:
+            # ya contestado: el que lo lanzó (si no es una shell ni sshd) también se para y frena; un cifrador que lanza
+            # un proceso por fichero no lanza el siguiente (lab de ransomware, modo «perfile», con un cómplice)
+            try:
+                uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
+                                                                  errors="replace") if line.startswith("Uid:")), [])
+                parent = self._stop_spawner(pid, uids, (rec.get("who") or {}).get("cgroup") or "", skip_shells=True)
+                if parent:
+                    rec["parent"] = parent
+            except Exception:  # noqa: BLE001
+                self.counts["errors"] += 1
         if rec is not None:
             if rec["intent"] not in ("write", "tampered"):   # ya contestado: vigilar su carpeta no retrasa a nadie
                 try:
@@ -1053,9 +1064,10 @@ class Gate:
         self.queue.append(rec)
         self.written.set()
 
-    def _stop_spawner(self, pid: int, uids: list[str], cg: str) -> dict | None:
+    def _stop_spawner(self, pid: int, uids: list[str], cg: str, skip_shells: bool = False) -> dict | None:
         """Varios procesos de la misma sesión destruyendo un documento cada uno: el que los lanza es el cifrador. Se
-        para si es del mismo usuario, está en el mismo grupo de control y no es Arx, init ni un demonio protegido."""
+        para si es del mismo usuario, está en el mismo grupo de control y no es Arx, init ni un demonio protegido.
+        `skip_shells`: tampoco una shell ni sshd (el lanzador de quien abrió un cebo: la sesión de la persona sigue)."""
         try:
             with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
                 ppid = int(f.read().rsplit(")", 1)[1].split()[1])
@@ -1067,6 +1079,10 @@ class Gate:
         if ppid <= 1 or ppid == os.getpid() or os.path.basename(pexe) in _PROTECTED or puids[:1] != uids[:1] \
                 or (who(ppid).get("cgroup") or "") != cg:
             return None
+        if skip_shells:
+            from arx.modules import kbrake
+            if _comm(ppid) in kbrake.NOT_ANCHORS or os.path.basename(pexe) in kbrake.NOT_ANCHORS:
+                return None
         if not self._halt(ppid):
             return None
         self.stopped_pids.add(ppid)
