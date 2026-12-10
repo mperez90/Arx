@@ -233,6 +233,9 @@ def _strong_harm(finding: dict) -> bool:
 
 # Lo que por sí solo ya es un ataque, venga de quien venga (salvo una cuenta de administración: ahí, con otra clase)
 def _unambiguous(sig: dict) -> bool:
+    # una contraseña adivinada DESDE este mismo servidor: quien la adivinó ya está dentro y ahora tiene otra cuenta
+    if sig.get("kind") == "credential_guessed" and sig.get("internal"):
+        return True
     return (sig["kind"] in ("reverse_shell", "ransomware") and sig["sev"] >= 3) or \
         (sig["kind"] == "attack_tool" and sig["sev"] >= 3 and bool(sig.get("u"))) or \
         (sig["kind"] in ("cryptominer", "fileless_exec") and sig["sev"] >= 4) or \
@@ -546,6 +549,7 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
             "attack_tool", "reverse_shell", "fileless_exec", "sensitive_denied") else []
         a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": now.isoformat(),
                              **({"u": True} if f.get("kind") == "attack_tool" and t.get("unambiguous") else {}),
+                             **({"internal": True} if t.get("internal") else {}),
                              **({"category": t.get("category")} if f.get("kind") == "attack_tool" else {}),
                              **({"proc": chain} if chain else {}),
                              "detail": str(f.get("detail") or "")[:240],
@@ -554,7 +558,8 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
                                          "harm": f.get("harm"),
                                          "target": {k: v for k, v in t.items()
                                                     if k in ("exe", "pids", "pid", "path", "file", "user", "uid",
-                                                             "ip", "port", "births", "start", "category")}}})
+                                                             "ip", "port", "births", "start", "category",
+                                                             "internal")}}})
         seen[fp] = a["signals"][-1]
         for ip in ips:
             if ip and ip not in a["ips"]:
@@ -843,11 +848,16 @@ def _drop_jobs(user: str) -> list[str]:
 
 
 def _can_log_in(user: str) -> bool:
+    """¿Es una puerta? Con shell de entrada y con contraseña o llaves, también una cuenta de sistema (señuelo HTV-FS01:
+    `backup`, uid 34, con /bin/bash y la contraseña que el bot adivinó desde dentro, quedó abierta tras la contención)."""
+    from arx.modules import response
     try:
         p = pwd.getpwnam(user)
     except KeyError:
         return False
-    return p.pw_uid >= 1000 and not p.pw_shell.endswith(("nologin", "false"))
+    if p.pw_uid == 0 or not response._login_shell(user):
+        return False
+    return p.pw_uid >= 1000 or response._can_log_in(user)
 
 
 def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
@@ -913,6 +923,244 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
                      "new": True, "fp": f"intrusion:{user}", "graph": graph(user, actor),
                      "story": rep["story"]})
     return rep
+
+
+def _net24(ip: str) -> str | None:
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return None
+    return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 64}", strict=False)) if a.is_global else None
+
+
+def siblings(user: str, actor: dict, d: dict) -> list[str]:
+    """Las otras cuentas que entraron con contraseña desde el origen de una intrusión ya confirmada (la misma IP, o su
+    red /24 si es pública), en la ventana y sin contener aún. Señuelo HTV-FS01: el bot entró como `test` desde
+    77.239.124.217 y el mismo operador, horas después, como `backup` desde 77.239.124.220: contener solo `test` dejó
+    `backup` abierta con una contraseña que el atacante conoce. Root no: de root nunca hay contención automática."""
+    ips = {str(i) for i in (actor.get("ips") or []) if i}
+    nets = {n for n in (_net24(i) for i in ips) if n}
+    out = []
+    for other, o in d["actors"].items():
+        if other == user or o.get("contained_at") or privilege(other) in ("root", "unknown"):
+            continue
+        hit = False
+        for sig in o.get("signals") or []:
+            if sig.get("cls") != ACCESS or int(sig.get("sev") or 0) < 3:
+                continue
+            ip = str(((sig.get("finding") or {}).get("target") or {}).get("ip") or "")
+            if not ip:
+                ip = str(((sig.get("finding") or {}).get("target") or {}).get("user") or "").partition("@")[2]
+            if ip and (ip in ips or (_net24(ip) or "-") in nets):
+                hit = True
+                break
+        if hit:
+            out.append(other)
+    return out
+
+
+# ── la historia de antes de Arx (o de una versión que no la juzgaba): una vez al instalar o al actualizar ───────
+RETRO_DAYS = 14
+RETRO_LINES_MAX = 400_000
+_SUDO_DENY = re.compile(r"^\s*([a-z_][a-z0-9_.-]{0,31}\$?) : (?:user NOT in sudoers|user NOT authorized on host|"
+                        r"command not allowed) ;.*?\bCOMMAND=(\S+)")
+_SU_FAIL = re.compile(r"^FAILED SU \(to (\S+)\) ([a-z_][a-z0-9_.-]{0,31}\$?) on ")
+_WRITABLE = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/")
+
+
+def _retro_path():
+    return config.state_dir() / "retro.json"
+
+
+def _journal_history(days: int) -> list[tuple[float, str, str]]:
+    """(epoch, identificador, mensaje) de sshd, sudo y su de los últimos `days` días; [] sin journald."""
+    import json as _json
+    import subprocess
+    try:
+        r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--since=-{int(days)}d",
+                            "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_COMM",
+                            "_COMM=sshd", "+", "_COMM=sshd-session", "+", "_COMM=sudo", "+", "_COMM=su"],
+                           capture_output=True, text=True, errors="replace", timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for line in r.stdout.splitlines()[-RETRO_LINES_MAX:]:
+        try:
+            e = _json.loads(line)
+            msg = e.get("MESSAGE")
+            if isinstance(msg, list):   # bytes en el journal
+                msg = bytes(msg).decode("utf-8", "replace")
+            out.append((int(e["__REALTIME_TIMESTAMP"]) / 1e6, str(e.get("_COMM") or e.get("SYSLOG_IDENTIFIER") or ""),
+                        str(msg or "")))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def history_signals(events: list[tuple[float, str, str]], known: set, own: set) -> dict[str, dict]:
+    """Las señales de intrusión que deja el registro de accesos, por cuenta: {cuenta: {"signals": […], "ips": […]}}.
+    · un acceso con contraseña desde un origen que la base no conoce (alto); tras una ráfaga de fallos desde allí,
+      adivinada (crítico; desde una dirección del propio servidor, inequívoca);
+    · un sudo negado (fuera de sudoers): escalada; con un programa de /tmp, /var/tmp o /dev/shm, crítica;
+    · un `su` fallido a root de una cuenta que no administra."""
+    from arx.modules import sensors
+    fails: dict[str, list[float]] = {}
+    actors: dict[str, dict] = {}
+
+    def add(user, cls, sev, kind, at, detail, target, internal=False):
+        a = actors.setdefault(user, {"signals": [], "ips": []})
+        fp = f"retro|{kind}|{user}|{detail}"[:200]
+        if any(x["fp"] == fp for x in a["signals"]):
+            return
+        a["signals"].append({"cls": cls, "sev": sev, "kind": kind, "fp": fp, "retro": True,
+                             "at": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                             **({"internal": True} if internal else {}), "detail": detail[:240],
+                             "finding": {"kind": kind, "sev": {3: "high", 4: "crit"}.get(sev, "med"),
+                                         "detail": detail[:400], "target": target}})
+        if target.get("ip") and target["ip"] not in a["ips"]:
+            a["ips"].append(target["ip"])
+
+    for at, comm, msg in sorted(events):
+        if comm.startswith("sshd"):
+            m = sensors.AUTH_TRY_RE.search(msg) or sensors.AUTH_FAIL_RE.search(msg)
+            if m and msg.startswith("Failed"):
+                ip = m.group(2)
+                fails[ip] = [t for t in fails.get(ip, []) if at - t <= sensors.AUTH_WINDOW_S] + [at]
+                continue
+            acc = sensors.parse_accepted(msg)
+            if not acc or acc.get("method") not in ("password", "keyboard-interactive"):
+                continue
+            user, ip = acc["user"], acc["origin"]
+            if f"{user}@{ip}" in known:
+                continue
+            n = len([t for t in fails.get(ip, []) if at - t <= sensors.AUTH_WINDOW_S])
+            stamp = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M")
+            if n >= sensors.GUESSED_AFTER:
+                fails.pop(ip, None)
+                add(user, ACCESS, 4, "credential_guessed", at,
+                    tr("{stamp} UTC: {user} logged in by password from {ip} right after {n} failed attempts from there",
+                       stamp=stamp, user=user, ip=ip, n=n), {"ip": ip, "user": f"{user}@{ip}"}, internal=ip in own)
+            else:
+                add(user, ACCESS, 3, "login_users", at,
+                    tr("{stamp} UTC: {user} logged in by password from {ip}, an origin this server did not know",
+                       stamp=stamp, user=user, ip=ip), {"ip": ip, "user": f"{user}@{ip}"})
+        elif comm == "sudo" and (m := _SUDO_DENY.match(msg)):
+            user, cmd = m.group(1), m.group(2)
+            stamp = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M")
+            dropped = cmd.startswith(_WRITABLE)
+            # una persona que prueba sudo sin estar en sudoers es un despiste (débil); una cuenta de servicio, o
+            # un programa recién soltado en /tmp, /var/tmp o /dev/shm, es escalada
+            sev = 4 if dropped else 3 if privilege(user) == "service" else 2
+            add(user, PRIVESC, sev, "local_auth_failure", at,
+                tr("{stamp} UTC: {user}, outside sudoers, tried sudo {cmd}", stamp=stamp, user=user, cmd=cmd[:120]),
+                {"user": user, "path": cmd[:200], "denied": True})
+        elif comm == "su" and (m := _SU_FAIL.match(msg)) and m.group(1) == "root":
+            user = m.group(2)
+            if privilege(user) in ("admin", "root"):
+                continue
+            stamp = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M")
+            add(user, PRIVESC, 3 if privilege(user) == "service" else 2, "local_auth_failure", at,
+                tr("{stamp} UTC: {user} tried su to root and failed", stamp=stamp, user=user), {"user": user})
+    return actors
+
+
+def _window_confirmed(signals: list[dict], priv: str) -> list[dict] | None:
+    """Las señales de la primera ventana de 24 h que confirma una intrusión, o None."""
+    sigs = sorted(signals, key=lambda x: x.get("at", ""))
+    for i in range(len(sigs)):
+        start = datetime.fromisoformat(sigs[i]["at"])
+        win = [x for x in sigs[i:] if (datetime.fromisoformat(x["at"]) - start).total_seconds() <= WINDOW_S]
+        if confirmed(win, priv):
+            return win
+    return None
+
+
+def history_intrusions(events=None, days: int = RETRO_DAYS, d: dict | None = None) -> dict[str, dict]:
+    """{cuenta: actor} de las intrusiones confirmadas en el registro de accesos (y sus hermanas), sin contener nada.
+    Lo usan el triaje (`arx triage`) y la contención retroactiva."""
+    from arx.modules import baseline, sensors
+    events = _journal_history(days) if events is None else events
+    base = baseline.load() or {}
+    known = set((base.get("sets") or {}).get("login_users") or [])
+    actors = history_signals(events, known, sensors._own_addresses())
+    d = d if d is not None else load()
+    locked = _locked_accounts()
+    hits: dict[str, dict] = {}
+    for user, a in actors.items():
+        priv = privilege(user)
+        if priv in ("root", "unknown") or user in locked:
+            continue
+        win = _window_confirmed(a["signals"], priv)
+        if win:
+            hits[user] = {"signals": win, "ips": a["ips"], "retro": True}
+    # hermanas de lo confirmado ahora y de lo que ya estaba contenido: su origen según la historia, el estado y
+    # los bloqueos (una versión anterior no guardaba el actor contenido más allá de 24 h)
+    origins = {u: list(h["ips"]) for u, h in hits.items()}
+    by_block = _origins_of_locked()
+    for u in locked | {x for x, a in d["actors"].items() if a.get("contained_at")}:
+        ips = list((actors.get(u) or {}).get("ips") or []) + list((d["actors"].get(u) or {}).get("ips") or []) + \
+            by_block.get(u, [])
+        if ips:
+            origins.setdefault(u, []).extend(ips)
+    view = {"actors": {x: {**actors[x], "signals": [s for s in actors[x]["signals"] if s["cls"] == ACCESS]}
+                       for x in actors if x not in hits and x not in locked}}
+    for u, ips in origins.items():
+        for other in siblings(u, {"ips": list(dict.fromkeys(ips))}, view):
+            if other not in hits:
+                hits[other] = {**actors[other], "retro": True, "sibling_of": u}
+    return hits
+
+
+def retro_hunt(cfg: dict | None = None, enforce: bool = True, days: int = RETRO_DAYS, events=None,
+               force: bool = False) -> list[dict]:
+    """Lo que entró ANTES de que Arx lo juzgara (al instalar, o al actualizar desde una versión que no tenía esta regla)
+    pasa por la misma regla que en vivo. Señuelo HTV-FS01, 10-dic: rc6 erradicó `test` pero no miró `backup`, cuya
+    contraseña el bot adivinó dos días antes desde dentro; seguía abierta. Las cuentas con una intrusión confirmada en su
+    historia, y sus hermanas (mismo origen), se contienen ahora: la cuenta, sus restos, su C2 y su origen.
+    Una vez por versión (salvo `force`). Devuelve los informes de contención."""
+    from arx import __version__
+    st = config.read_json(_retro_path(), {}) or {}
+    if not force and st.get("version") == __version__:
+        return []
+    with _lock:
+        d = load()
+        hits = history_intrusions(events, days, d)
+        reports = []
+        now = _now()
+        for user, actor in hits.items():
+            rep = contain(user, actor, cfg, enforce)
+            rep["retro"] = True
+            if actor.get("sibling_of"):
+                rep["sibling_of"] = actor["sibling_of"]
+            reports.append(rep)
+            if enforce:
+                a = d["actors"].setdefault(user, {"signals": [], "ips": []})
+                a["contained_at"] = now.isoformat()
+                a["history"] = ((a.get("history") or []) + actor["signals"])[-MAX_SIGNALS:]
+                a["ips"] = list(dict.fromkeys((a.get("ips") or []) + actor["ips"]))
+        config.write_json(_path(), d)
+    config.write_json(_retro_path(), {"version": __version__, "at": _now().isoformat(), "days": days,
+                                      "contained": sorted(hits)})
+    announce(reports, cfg)
+    return reports
+
+
+def _locked_accounts() -> set:
+    from arx.modules import response
+    return {b["revert"].get("user") for b in response._load_blocks() if response._is_account_lock(b)}
+
+
+def _origins_of_locked() -> dict[str, list[str]]:
+    """{cuenta bloqueada por una intrusión: [sus orígenes]} según los bloqueos (versiones anteriores no guardaban el
+    actor contenido en intrusions.json más allá de 24 h)."""
+    from arx.modules import response
+    out: dict[str, list[str]] = {}
+    for b in response._load_blocks():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if b.get("origin_of") and rv.get("ip"):
+            out.setdefault(b["origin_of"], []).append(str(rv["ip"]))
+    return {u: ips for u, ips in out.items() if u}
 
 
 _CLASS_LABEL = {ACCESS: "access", EXEC: "execution", PERSIST: "persistence", PRIVESC: "privilege escalation",
@@ -1000,24 +1248,38 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
                 # lo de esta historia pasa al historial: lo que vuelva a aparecer es una historia nueva
                 actor["history"] = ((actor.get("history") or []) + actor["signals"])[-MAX_SIGNALS:]
                 actor["signals"] = []
+                for other in siblings(user, actor, d):
+                    o = d["actors"][other]
+                    rep2 = contain(other, o, cfg, enforce)
+                    rep2["sibling_of"] = user
+                    reports.append(rep2)
+                    o["contained_at"] = now.isoformat()
+                    o["history"] = ((o.get("history") or []) + o["signals"])[-MAX_SIGNALS:]
+                    o["signals"] = []
         if enforce:
             reports += decide_pending(s["decide_after_s"], now)
     config.write_json(_path(), d)
-    if reports:
-        try:
-            from arx import notify
-            from arx.modules import actions
-            if notify.channels(cfg or {}):
-                for r in reports:
-                    buttons = actions.intrusion_offers(r["user"], r.get("summary") or "", r.get("fps")) \
-                        if r.get("user") and r.get("enforce") and r.get("locked") else []
-                    if r.get("user") and r.get("enforce"):   # su C2 y su origen, cortados sin plazo: tú decides
-                        buttons += actions.block_decision_offers(f"intrusion:{r['user']}", r.get("summary") or "")
-                    buttons = buttons or None
-                    notify.send(r.get("summary") or str(r), cfg, actions=buttons)
-        except Exception:  # noqa: BLE001 - el aviso nunca tumba la defensa
-            pass
+    announce(reports, cfg)
     return reports
+
+
+def announce(reports: list[dict], cfg: dict | None) -> None:
+    """Cada contención, por los canales que haya, con sus botones (desbloquear, decidir su C2 y su origen)."""
+    if not reports:
+        return
+    try:
+        from arx import notify
+        from arx.modules import actions
+        if notify.channels(cfg or {}):
+            for r in reports:
+                buttons = actions.intrusion_offers(r["user"], r.get("summary") or "", r.get("fps")) \
+                    if r.get("user") and r.get("enforce") and r.get("locked") else []
+                if r.get("user") and r.get("enforce"):   # su C2 y su origen, cortados sin plazo: tú decides
+                    buttons += actions.block_decision_offers(f"intrusion:{r['user']}", r.get("summary") or "")
+                buttons = buttons or None
+                notify.send(r.get("summary") or str(r), cfg, actions=buttons)
+    except Exception:  # noqa: BLE001 - el aviso nunca tumba la defensa
+        pass
 
 
 # ── lo que espera de más: a los 60 s, si las señales son fuertes ─────────────

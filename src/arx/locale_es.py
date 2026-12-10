@@ -5538,4 +5538,56 @@ ES = {
         "ficheros que ya no empiezan como promete su formato y parecen cifrados, uno tras otro del mismo proceso: el cifrado empieza por el principio de cada fichero (también el intermitente y el de solo la cabecera)",
     "rootkits":
         "rootkits",
+    "  ⚠ in this server's history: {summary}":
+        "  ⚠ en la historia de este servidor: {summary}",
+    "{stamp} UTC: {user} logged in by password from {ip} right after {n} failed attempts from there":
+        "{stamp} UTC: {user} entró con contraseña desde {ip} justo después de {n} intentos fallidos desde allí",
+    "{stamp} UTC: {user} logged in by password from {ip}, an origin this server did not know":
+        "{stamp} UTC: {user} entró con contraseña desde {ip}, un origen que este servidor no conocía",
+    "{stamp} UTC: {user}, outside sudoers, tried sudo {cmd}":
+        "{stamp} UTC: {user}, fuera de sudoers, intentó sudo {cmd}",
+    "{stamp} UTC: {user} tried su to root and failed":
+        "{stamp} UTC: {user} intentó su a root y falló",
+    "its whole network {net} blocked too: {n} addresses in 24 h ({d})":
+        "también su red entera {net} bloqueada: {n} direcciones en 24 h ({d})",
+    "an address of this host or of the operator is in it":
+        "dentro hay una dirección de este servidor o del operador",
+    "it is marked out-of-bounds":
+        "está marcada fuera de límites",
+    "someone this server knows logged in from it":
+        "desde ella entró alguien que este servidor conoce",
+    "its network {net} is not blocked as a whole: {reason}":
+        "su red {net} no se bloquea entera: {reason}",
+    "its network {net} could not be blocked ({v})":
+        "su red {net} no se pudo bloquear ({v})",
+    "network {net}: {n} addresses attacking in 24 h ({ips})":
+        "red {net}: {n} direcciones atacando en 24 h ({ips})",
+    "{n} day(s)":
+        "{n} día(s)",
+    "network origins that come back are now blocked again on their own, for longer each time":
+        "los orígenes de red que vuelven ahora se bloquean otra vez solos, cada vez más tiempo",
+    "system account '{user}' (uid {uid}) was used to log in: its password is locked, its services and scheduled jobs keep running. It does not unlock on its own: your call with  arx unlock {user}":
+        "la cuenta de sistema '{user}' (uid {uid}) se usó para entrar: su contraseña queda bloqueada; sus servicios y sus tareas programadas siguen. No se desbloquea sola: decides tú con  arx unlock {user}",
+    "came back: blocked again, for longer ({d}) · {done}":
+        "volvió: bloqueado otra vez, más tiempo ({d}) · {done}",
+    "{fails} authentication failures from {ip}, an address of this same server (most tried user: {user}): a program here is guessing passwords":
+        "{fails} fallos de autenticación desde {ip}, una dirección de este mismo servidor (usuario más probado: {user}): un programa de aquí está adivinando contraseñas",
+    "no service and no normal account tries passwords against its own server; the program had already closed its connections when Arx looked":
+        "ningún servicio ni ninguna cuenta normal prueba contraseñas contra su propio servidor; el programa ya había cerrado sus conexiones cuando Arx miró",
+    " (and in the same act: {verbs})":
+        " (y en el mismo acto: {verbs})",
+    "it is guessing passwords against this server's own SSH":
+        "está adivinando contraseñas contra el SSH de este mismo servidor",
+    "password guessing against this server's own SSH from inside: {exe} (pid {v}, {who}), {fails} failures from {ip} (most tried user: {user})":
+        "adivinación de contraseñas contra el SSH de este mismo servidor desde dentro: {exe} (pid {v}, {who}), {fails} fallos desde {ip} (usuario más probado: {user})",
+    "no service and no normal account tries passwords against its own server: a program here is attacking (to reach other accounts, or other machines from this one)":
+        "ningún servicio ni ninguna cuenta normal prueba contraseñas contra su propio servidor: un programa de aquí está atacando (para llegar a otras cuentas, o a otras máquinas desde esta)",
+    "account {user}: logged in from the origin of the intrusion on {other} ({steps})":
+        "cuenta {user}: entró desde el origen de la intrusión en {other} ({steps})",
+    "account {user}: intrusion in its history ({steps})":
+        "cuenta {user}: intrusión en su historia ({steps})",
+    "its password is known to whoever got in: the guard locks it and removes what it left":
+        "quien entró conoce su contraseña: el guardián la bloquea y retira lo que dejó",
+    "history":
+        "historia",
 }

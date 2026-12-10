@@ -55,6 +55,20 @@ from arx.modules import procsig, recon
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
+# Reincidencia de un origen de red (señuelo HTV-FS01, 2026-12-10: 176.53.159.197 y .198 volvían cada 2 h y, al caducar
+# su bloqueo, quedaban como Tier 2 pendiente SIN bloqueo; 29 pendientes, inacción). Quien vuelve se bloquea otra vez y
+# más tiempo, sin preguntar: 1 h, 6 h, 24 h, 7 días. Techo de 7 días: una IP cambia de manos. Se cuenta por IP (la
+# huella de un aviso de fuerza bruta cambia con el número de fallos), y se olvida a los 30 días sin volver.
+NET_ORIGIN_KINDS = frozenset({"port_scan", "auth_bruteforce", "intel_ip", "credential_guessed"})
+REPEAT_TTL_MIN = (60, 360, 1440, 10080)
+REPEAT_MEMORY_S = 30 * 24 * 3600
+# Una red que ataca desde varias direcciones a la vez (la del bot de B83: 77.239.124.75, .77, .217, .220; o
+# 176.53.159.197 y .198): con NET_AGG_MIN direcciones distintas bloqueadas en 24 h, se bloquea su /24 (/64 en IPv6),
+# 24 h la primera vez y 7 días después. Nunca una red con una dirección del host, del operador, fuera de límites o desde
+# la que alguien entró con éxito y la base lo conoce; nunca una red privada.
+NET_AGG_MIN = 3
+NET_AGG_WINDOW_S = 24 * 3600
+NET_TTL_MIN = (1440, 10080)
 # lo que una intrusión confirmada deja bloqueado sin plazo espera a una persona: «pending» hasta que decide;
 # «kept» si lo mantiene (sin plazo, sin recordatorios); «permanent» si lo hace permanente (también se repone aunque
 # se pierda el registro de bloqueos). Levantarlo es deshacerlo (`arx blocks lift`, con la palabra o el código).
@@ -840,6 +854,137 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
     _save_blocks(blocks)
 
 
+# ── reincidencia de orígenes de red y redes que atacan desde varias direcciones ──────────────────────────────────
+def _strikes_path():
+    return config.state_dir() / "net_strikes.json"
+
+
+def _net_key(ip: str) -> str | None:
+    """La red de una IP pública (/24 en IPv4, /64 en IPv6); None si no es pública."""
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return None
+    if not a.is_global:
+        return None
+    return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 64}", strict=False))
+
+
+def _fresh(entries: dict, t: float, span: float) -> dict:
+    return {k: v for k, v in (entries or {}).items() if isinstance(v, dict) and t - float(v.get("last") or 0) < span}
+
+
+def repeat_ttl(ip: str, now=None) -> int:
+    """El plazo del próximo bloqueo de esta IP: cuantas más veces la bloqueó Arx en los últimos 30 días, más largo
+    (1 h, 6 h, 24 h, 7 días)."""
+    t = (now or _now()).timestamp()
+    e = _fresh((config.read_json(_strikes_path(), {}) or {}).get("ip"), t, REPEAT_MEMORY_S).get(str(ip)) or {}
+    return REPEAT_TTL_MIN[min(int(e.get("n") or 0), len(REPEAT_TTL_MIN) - 1)]
+
+
+def _strike(ip: str, now) -> dict:
+    """Anota un bloqueo más de esta IP; devuelve el estado podado ({"ip": …, "net": …})."""
+    t = now.timestamp()
+    st = config.read_json(_strikes_path(), {}) or {}
+    ips = _fresh(st.get("ip"), t, REPEAT_MEMORY_S)
+    e = ips.pop(str(ip), None) or {"n": 0}
+    ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t}   # al final: lo más antiguo es lo que se poda
+    st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, REPEAT_MEMORY_S)}
+    config.write_json(_strikes_path(), st)
+    return st
+
+
+def _known_origins() -> set:
+    """IP desde las que alguien entró con éxito y la base lo conoce (`cuenta@IP`): su red nunca se bloquea entera."""
+    out = set()
+    try:
+        from arx.modules import baseline
+        b = baseline.load() or {}
+        for item in (b.get("sets") or {}).get("login_users") or []:
+            out.add(str(item).rpartition("@")[2])
+    except Exception:  # noqa: BLE001
+        pass
+    out.update((config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}).keys())
+    return out
+
+
+def _net_protected(net: str, cfg: dict | None) -> str | None:
+    n = ipaddress.ip_network(net)
+
+    def inside(x) -> bool:
+        try:
+            return ipaddress.ip_address(str(x)) in n
+        except ValueError:
+            try:
+                return ipaddress.ip_network(str(x), strict=False).overlaps(n)
+            except ValueError:
+                return False
+
+    if any(inside(ip) for ip in _never_block_ips()):
+        return tr("an address of this host or of the operator is in it")
+    if any(inside(x) for x in _out_of_bounds(cfg if cfg is not None else config.load_config())):
+        return tr("it is marked out-of-bounds")
+    if any(inside(ip) for ip in _known_origins()):
+        return tr("someone this server knows logged in from it")
+    return None
+
+
+def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
+    """Con NET_AGG_MIN direcciones de la misma red bloqueadas en 24 h, se bloquea la red entera (nftables)."""
+    net = _net_key(ip)
+    if not net or not _nft_available():
+        return None
+    t = now.timestamp()
+    members = sorted(k for k, v in (st.get("ip") or {}).items()
+                     if t - float(v.get("last") or 0) < NET_AGG_WINDOW_S and _net_key(k) == net)
+    if len(members) < NET_AGG_MIN:
+        return None
+    if any(isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "nft_net" and b["revert"].get("net") == net
+           and not ((exp := _parse_dt(b.get("expires_at"))) and exp <= now) for b in _load_blocks()):
+        return None
+    reason = _net_protected(net, cfg)
+    if reason:
+        return tr("its network {net} is not blocked as a whole: {reason}", net=net, reason=reason)
+    e = (st.get("net") or {}).get(net) or {}
+    ttl = NET_TTL_MIN[min(int(e.get("n") or 0), len(NET_TTL_MIN) - 1)]
+    fam = ipaddress.ip_network(net).version
+    if not _nft_setup():
+        return None
+    r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_net{fam}", f"{{ {net} timeout {ttl}m }}"],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        return tr("its network {net} could not be blocked ({v})", net=net, v=r.stderr.strip()[:48])
+    f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": net, "ips": members[:16]},
+         "fp_key": f"net_offender|{net}",
+         "detail": tr("network {net}: {n} addresses attacking in 24 h ({ips})", net=net, n=len(members),
+                      ips=", ".join(members[:6]))}
+    register_block(f, {"tool": "nft_net", "net": net}, ttl_min=ttl, now=now)
+    st.setdefault("net", {})[net] = {"n": int(e.get("n") or 0) + 1, "last": t}
+    config.write_json(_strikes_path(), st)
+    record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
+    return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
+              d=_span_text(ttl))
+
+
+def _span_text(minutes: int) -> str:
+    if minutes >= 1440:
+        return tr("{n} day(s)", n=minutes // 1440)
+    if minutes >= 60:
+        return tr("{n} h", n=minutes // 60)
+    return tr("{n} min", n=minutes)
+
+
+def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tuple[str, dict | None]:
+    """Bloquea un origen de red con el plazo que le toca por reincidencia, y su red si ataca desde varias direcciones."""
+    ip = str((finding.get("target") or {}).get("ip") or "")
+    status, revert = _execute_tier1(finding, cfg, ttl_min=ttl_min)
+    if revert and ip:
+        st = _strike(ip, now)
+        if (net := _net_offender(ip, now, cfg, st)):
+            status += f" · {net}"
+    return status, revert
+
+
 _LEGACY_REVERT = re.compile(r"^ufw delete deny (\d{1,5})/(tcp|udp)$")
 
 
@@ -871,6 +1016,12 @@ def _revert_argv(revert) -> list[str] | None:
             return None
         return ["nft", "delete", "element", "inet", "arx", f"block_ipv{fam}",
                 f"{{ {revert['ip']} }}"]
+    if isinstance(revert, dict) and revert.get("tool") == "nft_net":
+        try:
+            net = _net_of(revert)
+        except ValueError:
+            return None
+        return ["nft", "delete", "element", "inet", "arx", f"block_net{net.version}", f"{{ {net} }}"]
     if isinstance(revert, dict) and revert.get("tool") == "ufw_ip":
         try:
             ipaddress.ip_address(str(revert.get("ip", "")))
@@ -1261,6 +1412,65 @@ def ensure_permanent(now=None) -> int:
         if back:
             _save_blocks(blocks)
     return len(back)
+
+
+_upgraded = [False]
+_C2_USER = re.compile(r"\b(?:on|en) ([a-z_][a-z0-9_.-]{0,31}\$?): [0-9a-fA-F.:\[\]]+:\d+$")
+
+
+def upgrade_blocks(now=None) -> dict:
+    """Lo que una versión anterior dejó registrado con otras reglas, a las de ahora (una vez por arranque):
+    · el C2 de una intrusión confirmada que rc5/rc6 cortaron 7 días pasa a sin plazo, esperando tu decisión (señuelo
+      HTV-FS01: 195.24.237.240 caducaba el 17-dic y el bot volvería a llamar);
+    · el origen de una intrusión cuya cuenta sigue bloqueada, igual;
+    · los Tier 2 pendientes de orígenes de red («reapareció tras caducar el bloqueo») se retiran: ahora quien vuelve se
+      bloquea solo y más tiempo, así que esperar tu palabra ya no tiene sentido.
+    Devuelve {"c2": n, "origins": n, "pending": n}."""
+    out = {"c2": 0, "origins": 0, "pending": 0}
+    if _upgraded[0]:
+        return out
+    _upgraded[0] = True
+    now = now or _now()
+    with config.locked():
+        blocks = _load_blocks()
+        locked = {b["revert"].get("user") for b in blocks if _is_account_lock(b)}
+        changed = []
+        for b in blocks:
+            rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+            exp = _parse_dt(b.get("expires_at"))
+            if b.get("decision") in BLOCK_DECISIONS or not exp or exp <= now:
+                continue
+            if rv.get("tool") == "nft_c2" and b.get("kind") == "c2_contact":
+                m = _C2_USER.search(str(b.get("detail") or ""))   # rc6 no guardaba la cuenta: va en el detalle
+                user = m.group(1) if m else ""
+                b["group"] = b.get("group") or (f"intrusion:{user}" if user else "intrusion")
+                out["c2"] += 1
+            elif rv.get("tool") in ("nft_ip", "ufw_ip") and b.get("origin_of") in locked:
+                b["group"] = b.get("group") or f"intrusion:{b['origin_of']}"
+                out["origins"] += 1
+            else:
+                continue
+            b["decision"], b["expires_at"], b["made_indefinite_at"] = "pending", None, _iso(now)
+            changed.append(b)
+        if changed:
+            _save_blocks(blocks)
+    # en el kernel: el elemento con plazo se cambia por uno sin plazo (nft no cambia el plazo de uno que ya está)
+    if changed and _is_linux_root() and _nft_available() and _nft_setup():
+        for b in changed:
+            try:
+                name, element = _NFT_ELEMENT[b["revert"]["tool"]](b["revert"])
+            except (KeyError, ValueError):
+                continue
+            subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"],
+                           capture_output=True, text=True, timeout=15)
+            subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element} }}"],
+                           capture_output=True, text=True, timeout=15)
+    for b in changed:
+        record({"kind": "block_made_indefinite", "sev": "info", "detail": b.get("detail"), "group": b.get("group")})
+    stale = drop_pending(lambda p: p.get("kind") in NET_ORIGIN_KINDS,
+                         tr("network origins that come back are now blocked again on their own, for longer each time"))
+    out["pending"] = len(stale)
+    return out
 
 
 def _decidable_matches(ref: str, blocks: list[dict]) -> list[dict]:
@@ -2126,8 +2336,9 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     UsePAM yes). Por eso se caduca también la cuenta (-e 1). Se guarda el estado previo para
     restaurarlo tal cual, y el bloqueo no caduca: decide una persona con `arx unlock`.
 
-    Jamás root ni cuentas de sistema (uid < 1000) ni cuentas fuera-de-límites, ni la última
-    con administración: bloquear una de esas dejaría el host sin acceso. `allow_uid0` es para
+    Jamás root, ni cuentas de sistema sin shell de entrada, ni cuentas fuera-de-límites, ni la última
+    con administración: bloquear una de esas dejaría el host sin acceso. De una cuenta de sistema con shell
+    (uid < 1000) se cierra la contraseña (y la cuenta solo si tiene llaves): su servicio y su cron siguen. `allow_uid0` es para
     un alias de root que un humano ha decidido bloquear: `usermod` lo hace por nombre.
     """
     import pwd
@@ -2138,7 +2349,11 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         return False, tr("account '{user}' no longer exists: nothing to lock", user=user)
-    if user == "root" or (uid < 1000 and not (allow_uid0 and uid == 0)):
+    # Una cuenta de sistema sin shell de entrada no se bloquea (nadie entra con ella y bloquearla tumbaría su servicio).
+    # Con shell y contraseña SÍ es una puerta (señuelo HTV-FS01: `backup`, uid 34, /bin/bash, contraseña adivinada
+    # desde dentro): se cierra su contraseña y, si tiene llaves, también la cuenta; sus servicios y su cron siguen.
+    system = 0 < uid < 1000
+    if user == "root" or (uid == 0 and not allow_uid0) or (system and not _login_shell(user)):
         return False, tr("system account ({user}, uid {uid}): never locked automatically",
                          user=user, uid=uid)
     if user in _out_of_bounds(config.load_config()):
@@ -2157,14 +2372,39 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         return False, (tr("'{user}' is the last admin account with access: locking it would lock "
                           "you out of the server. Not locked", user=user))
     was_locked, expire = state
+    keys = system and _has_keys(user)
+    argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
     note_own_write(shutil.which("usermod") or "usermod")
-    r = subprocess.run(["usermod", "-L", "-e", "1", user], capture_output=True, text=True, timeout=15)
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
     if r.returncode != 0:
         return False, tr("could not lock the account ({v})", v=r.stderr.strip()[:48])
     register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
-                             "was_locked": was_locked, "expire": expire}, ttl_min=None)
+                             "was_locked": was_locked, "expire": expire,
+                             **({"system": True} if system else {})}, ttl_min=None)
+    if system and not keys:
+        return True, (tr("system account '{user}' (uid {uid}) was used to log in: its password is locked, its "
+                         "services and scheduled jobs keep running. It does not unlock on its own: your call with  "
+                         "arx unlock {user}", user=user, uid=uid))
     return True, (tr("account '{user}' locked: no entry by password or SSH key. It does not unlock "
                      "on its own: your call with  arx unlock {user}", user=user))
+
+
+def _login_shell(user: str) -> bool:
+    import pwd
+    try:
+        shell = getattr(pwd.getpwnam(user), "pw_shell", "") or ""
+    except KeyError:
+        return False
+    return bool(shell) and not shell.endswith(("nologin", "false", "/sync", "/shutdown", "/halt"))
+
+
+def _has_keys(user: str) -> bool:
+    import pwd
+    try:
+        return os.path.getsize(os.path.join(getattr(pwd.getpwnam(user), "pw_dir", "") or "/nonexistent", ".ssh",
+                                            "authorized_keys")) > 0
+    except (KeyError, OSError):
+        return False
 
 
 def _proc_uid(pid: int) -> int | None:
@@ -3064,7 +3304,16 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{r.get('proto')}", str(r.get("port")))
                 "nft_tarpit": lambda r: (f"tarpit{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
                 "nft_flood": lambda r: (f"{_flood_set(r)}{ipaddress.ip_address(str(r.get('ip'))).version}",
                                         str(r.get("ip"))),
-                "nft_ctr_iso": lambda r: (f"ctr_iso{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip")))}
+                "nft_ctr_iso": lambda r: (f"ctr_iso{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
+                "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r)))}
+
+
+def _net_of(r: dict):
+    """La red de un bloqueo de red, validada (prefijo exacto, /16 a /32 en IPv4, /32 a /128 en IPv6)."""
+    net = ipaddress.ip_network(str(r.get("net") or ""), strict=True)
+    if net.prefixlen < (16 if net.version == 4 else 32):
+        raise ValueError("network too wide")
+    return net
 
 
 def _flood_set(r: dict) -> str:
@@ -3126,6 +3375,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
         return None
     now = now or _now()
     ensure_permanent(now)
+    upgrade_blocks(now)
     blocks = _load_blocks()
     confines = [b for b in blocks if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"]
     # lo que caduca y aún no caducó, y lo que espera una decisión sin plazo (el C2 y el origen de una intrusión): un
@@ -3295,6 +3545,12 @@ def _nft_setup() -> bool:
                   "{", "type", "ipv4_addr;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "block_ipv6",
                   "{", "type", "ipv6_addr;", "flags", "timeout;", "}"]]
+    # Redes enteras que atacan desde varias direcciones (prefijos: hace falta `interval`)
+    if "block_net4" not in ruleset:
+        cmds += [["nft", "add", "set", "inet", "arx", "block_net4",
+                  "{", "type", "ipv4_addr;", "flags", "interval,timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "block_net6",
+                  "{", "type", "ipv6_addr;", "flags", "interval,timeout;", "}"]]
     # Parejas (origen, puerto) de cada SYN entrante: la PISTA de escaneo la guarda el
     # kernel (incluso contra puertos cerrados, donde no nace socket). La lee
     # sensors.detect_port_scan.
@@ -3373,6 +3629,10 @@ def _nft_setup() -> bool:
                   "@block_ipv4", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "forward", "ip6", "saddr",
                   "@block_ipv6", "drop"]]
+    for chain in ("input", "forward"):
+        if "ip saddr @block_net4" not in _nft_chain(ruleset, chain):
+            cmds += [["nft", "add", "rule", "inet", "arx", chain, "ip", "saddr", "@block_net4", "drop"],
+                     ["nft", "add", "rule", "inet", "arx", chain, "ip6", "saddr", "@block_net6", "drop"]]
     if "@scan4" not in ruleset:
         cmds += [["nft", "add", "rule", "inet", "arx", "input", "tcp", "flags", "&",
                   "(", "syn", "|", "ack", ")", "==", "syn", "add", "@scan4",
@@ -4587,10 +4847,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                     register_block(finding, revert, ttl_min=None, decision="pending", group=finding.get("group"))
                     return tr("IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); only new "
                               "connections: those already open stay up", ip=ip), revert
-                register_block(finding, revert)
+                register_block(finding, revert, ttl_min=ttl_min)
                 return (tr("IP {ip} blocked in ufw, for new connections only: those already open "
                            "stay up (install nftables to cut them). Auto-expires in "
-                           "{DEFAULT_TTL_MIN} min", ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
+                           "{DEFAULT_TTL_MIN} min", ip=ip, DEFAULT_TTL_MIN=ttl_min)), revert
             return tr("could not block the IP ({v})", v=r.stderr.strip()[:48]), None
         if shutil.which("ufw"):
             return tr("ufw is INACTIVE: a block would have no effect (enable it or decide yourself)"), None
@@ -4770,6 +5030,20 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("you reverted this same behavior on {at}: watching it, not acting again on my own. To have "
                         "Arx act again:  arx ai decisions --forget {bfp}", at=str(rev.get("at"))[:16],
                         bfp=finding.get("bfp"))
+        elif tier == 1 and enforce and finding.get("kind") in NET_ORIGIN_KINDS \
+                and (finding.get("target") or {}).get("ip") \
+                and (entry.get("blocked_before") or repeat_ttl((finding.get("target") or {})["ip"], now) > DEFAULT_TTL_MIN) \
+                and not breaker_tripped(now, finding.get("sev"), finding):
+            # Quien vuelve (con la misma huella tras caducar su bloqueo, o con otra: la de la fuerza bruta cambia con
+            # el número de fallos) se bloquea otra vez y más tiempo, sin preguntar: es el mismo ataque (señuelo
+            # HTV-FS01, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
+            ttl = repeat_ttl((finding.get("target") or {})["ip"], now)
+            status, revert = _net_block(finding, cfg, now, ttl)
+            if revert:
+                entry.pop("blocked_before", None)
+                outcome["revert"], outcome["repeat_ttl_min"] = revert, ttl
+                _note_action(now, finding=finding)
+                status = tr("came back: blocked again, for longer ({d}) · {done}", d=_span_text(ttl), done=status)
         elif tier == 1 and entry.get("blocked_before") and enforce and _hold_worthy(finding, {"tool": "sigstop"}) \
                 and not breaker_tripped(now, finding.get("sev"), finding):
             # Volvió tras caducar su bloqueo y sigue con señales claras de daño (señuelo HTV-FS01: el bot corrió 19 h
@@ -4813,7 +5087,10 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("SAFETY BRAKE: too many automatic actions in the last hour for {what} → observing only",
                         what=brake_origin(finding) or brake_class(finding))
         elif tier == 1:
-            status, revert = _execute_tier1(finding, cfg)
+            if finding.get("kind") in NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
+                status, revert = _net_block(finding, cfg, now, DEFAULT_TTL_MIN)
+            else:
+                status, revert = _execute_tier1(finding, cfg)
             if revert:
                 outcome["revert"] = revert
                 try:   # W11: a AbuseIPDB, solo si lo activaste (en otro hilo; nunca espera)

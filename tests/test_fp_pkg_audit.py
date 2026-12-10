@@ -122,8 +122,8 @@ class Base(unittest.TestCase):
                 f.write("".join(line + "\n" for line in g))
         return self.s.read_auditd_events()
 
-    def high(self, got):
-        return [e for e in got if e["sev"] in ("high", "crit")]
+    def high(self, got):  # un acto agrupado cuenta por cada llamada que cubre (ninguna se pierde)
+        return [e for e in got if e["sev"] in ("high", "crit") for _ in range(e.get("acts", 1))]
 
     def info(self, got):
         return [e for e in got if e["sev"] == "info"]

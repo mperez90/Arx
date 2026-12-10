@@ -26,6 +26,10 @@ wait_for() { local t=$1; shift; for _ in $(seq "$t"); do "$@" && return 0; sleep
 arx() { python3 -m arx.cli "$@"; }
 sweep() { arx guard --once "$@" > "$W/sweep.$((++SWEEPS)).txt" 2>&1; }
 SWEEPS=0
+# Lo que ya corría antes del lab es del host (en CI, los agentes del runner de GitHub: provjobd corre desde un fichero
+# de /tmp ya borrado y Arx lo marca, con razón). No es lo que se mide aquí: no cuenta como falso positivo del lab.
+PRE_PIDS=" $(ls /proc | grep -E '^[0-9]+$' | tr '\n' ' ') "
+export PRE_PIDS
 HAVE_PODMAN=$(command -v podman >/dev/null && echo 1 || echo "")
 
 cleanup() {
@@ -35,6 +39,9 @@ cleanup() {
     docker rm -f arxlab-web arxlab-app arxlab-c2 >/dev/null 2>&1
     [ -n "$HAVE_PODMAN" ] && podman rm -f arxlab-papp >/dev/null 2>&1
     pkill -CONT -f '/(tmp/xmrig|opt/tool|opt/adm|data/tool|scratch/xmrig)' 2>/dev/null
+    for p in $PRE_PIDS; do  # lo del host que Arx dejó suspendido durante el lab sigue su camino
+        [ "$(ps -o stat= -p "$p" 2>/dev/null | cut -c1)" = T ] && kill -CONT "$p" 2>/dev/null
+    done
     [ -n "${GUARD:-}" ] && kill "$GUARD" 2>/dev/null
     nft delete table inet arx 2>/dev/null
     rm -rf "$W"
@@ -71,6 +78,7 @@ high_alerts() {  # altas o críticas que no son lo plantado por el lab (cada una
     python3 - "$ARX_STATE_DIR/incidents.jsonl" <<'EOF'
 import json, os, re, sys
 planted = re.compile(r"/tmp/xmrig|/opt/tool|/opt/adm|/data/tool|/scratch/xmrig|outbound connection: /usr/bin/bash")
+host = set(os.environ.get("PRE_PIDS", "").split())
 n = 0
 for line in open(sys.argv[1], errors="replace") if os.path.exists(sys.argv[1]) else ():
     try:
@@ -79,6 +87,9 @@ for line in open(sys.argv[1], errors="replace") if os.path.exists(sys.argv[1]) e
         continue
     d = str(e.get("detail") or "")
     if e.get("kind") == "incident" and e.get("sev") in ("high", "crit") and not planted.search(d):
+        if (m := re.search(r"\(pid (\d+)\)", d)) and m.group(1) in host:
+            print("    del host, anterior al lab:", d[:140])
+            continue
         n += 1
         print("    FP:", d[:160])
 sys.exit(1 if n else 0)

@@ -282,8 +282,26 @@ def rootkits() -> list[dict]:
                                                  + rootcheck.check_bpf() + rootcheck.check_ports())]
 
 
+def history() -> list[dict]:
+    """Las intrusiones que ya están en el registro de accesos (14 días): una contraseña adivinada, la escalada que
+    siguió, y las cuentas hermanas que entraron desde el mismo origen (señuelo HTV-FS01: `backup`). El guardián las
+    contiene al arrancar; aquí se enseñan."""
+    from arx.modules import intrusion
+    out = []
+    for user, a in intrusion.history_intrusions().items():
+        steps = "; ".join(str(s.get("detail") or "") for s in a.get("signals") or [])[:600]
+        sib = a.get("sibling_of")
+        detail = (tr("account {user}: logged in from the origin of the intrusion on {other} ({steps})", user=user,
+                     other=sib, steps=steps) if sib else
+                  tr("account {user}: intrusion in its history ({steps})", user=user, steps=steps))
+        out.append(_f("history", "crit", "intrusion", detail,
+                      tr("its password is known to whoever got in: the guard locks it and removes what it left"),
+                      user=user, ips=a.get("ips") or []))
+    return out
+
+
 CHECKS = (("processes", processes), ("network", network), ("persistence", persistence), ("accounts", accounts),
-          ("binaries", binaries), ("kernel", kernel), ("rootkits", rootkits))
+          ("history", history), ("binaries", binaries), ("kernel", kernel), ("rootkits", rootkits))
 
 
 def run_checks() -> list[dict]:
@@ -320,7 +338,7 @@ def flagged() -> tuple[set, set]:
 
 
 NAMES = {"processes": "processes", "network": "network", "persistence": "persistence", "accounts": "accounts",
-         "binaries": "binaries", "kernel": "kernel", "rootkits": "rootkits"}
+         "history": "history", "binaries": "binaries", "kernel": "kernel", "rootkits": "rootkits"}
 
 
 def run_cli(as_json: bool = False) -> int:

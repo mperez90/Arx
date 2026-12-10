@@ -517,6 +517,13 @@ def _intrusions(findings: list[dict], cfg: dict | None, enforce: bool) -> list[d
     return intrusion.step(findings, cfg, enforce)
 
 
+def _retro_hunt(cfg: dict | None, protect: bool) -> None:
+    """Al instalar o actualizar: lo que entró antes de que esta versión lo juzgara (intrusion.retro_hunt)."""
+    from arx.modules import intrusion
+    for rep in _quietly(lambda: intrusion.retro_hunt(cfg, protect), []) or []:
+        print(tr("  ⚠ in this server's history: {summary}", summary=rep.get("summary") or rep.get("user")))
+
+
 def _quietly(fn, default):
     """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia."""
     try:
@@ -2298,6 +2305,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         n_sinks = _quietly(lambda: len(export.start(cfg).workers), 0)
         print(tr("  export: {v}", v=tr("{n} destination(s), from the sealed log", n=n_sinks) if n_sinks
                  else tr("none (arx export add: SIEM, Slack/Discord/Teams, email, Prometheus)")))
+    if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
+        threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
     started_with = enforce
     config.write_json(_mode_seen_path(), {"enforce": enforce})
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre

@@ -997,6 +997,9 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
     return out[-MAX_EVENTS:]
 
 
+_AUDIT_VERB = re.compile(r"\b(?:successfully|unsuccessfully|failed to) ([a-z][a-z-]+)")
+
+
 def _nothing_there(ev: list[str]) -> bool:
     """Una llamada que falló porque no existía lo que tocaba (ENOENT): no cambió nada. Piloto A: `rm -f` de un
     fichero de /etc/sudoers.d que no existía salía high («root intentó borrar sudoers.d sin éxito»). Un fallo por
@@ -1041,16 +1044,31 @@ def read_auditd_events() -> list[dict]:
         else:
             plain.append(ev)
     pkgtx.save_deferred()
+    # Un mismo acto (quien, con qué programa, sobre qué fichero) son varias llamadas: `install` borra, abre, cambia
+    # dueño, permisos y atributos. Eran seis avisos altos por un solo cambio legítimo (señuelo HTV-FS01, despliegue de
+    # D2): ahora es uno, con las acciones en su detalle.
+    acts: dict[tuple, dict] = {}
     for line, ev in zip(_audit_text(plain), plain):
         try:
             paths = [p for p in pkgtx.file_names(ev) if isinstance(p, str)][:4]
         except Exception:  # noqa: BLE001
             paths = []
-        events.append({"sev": "high", "kind": "auditd", "detail": tr("auditd · identity: {line}",
-                                                                     line=line)[:400],
+        sc = next(({k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(x)} for x in ev
+                   if x.startswith("type=SYSCALL")), {})
+        key = (sc.get("auid"), sc.get("ses"), sc.get("exe"), tuple(paths)) if paths else (line,)
+        a = acts.setdefault(key, {"line": line, "paths": paths, "verbs": [], "n": 0})
+        a["n"] += 1
+        if (m := _AUDIT_VERB.search(line)) and m.group(1) not in a["verbs"]:
+            a["verbs"].append(m.group(1))
+    for a in acts.values():
+        line = a["line"]
+        more = a["verbs"][1:]
+        detail = tr("auditd · identity: {line}", line=line) + \
+            (tr(" (and in the same act: {verbs})", verbs=", ".join(more)) if more else "")
+        events.append({"sev": "high", "kind": "auditd", "detail": detail[:400], "acts": a["n"],
                        "fp_key": "auditd|" + f"auditd · identidad: {line}"[:400],
                        # las rutas, para su técnica ATT&CK (authorized_keys → T1098.004, sudoers → T1548.003…)
-                       **({"target": {"paths": paths}} if paths else {}),
+                       **({"target": {"paths": a["paths"]}} if a["paths"] else {}),
                        "why": tr("write/attribute change on an identity or privilege file")})
     for u in updates.values():
         # lo que dpkg y los scripts de mantenimiento del paquete firmado dueño del fichero escribieron dentro de su
@@ -1889,6 +1907,13 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
+            # Una contraseña que entra justo después de una ráfaga de fallos desde el mismo sitio es una contraseña
+            # adivinada (señuelo HTV-FS01: `test` desde 77.239.124.217 tras 6 fallos; `backup` desde la IP del propio
+            # servidor tras ~40). Con llave no: una llave no se adivina.
+            w = win.get(ok.group(2)) or {}
+            if access.get("method") in ("password", "keyboard-interactive") and w.get("fails", 0) >= GUESSED_AFTER:
+                events.append(_ssh_guessed(ok.group(1), ok.group(2), w))
+                win.pop(ok.group(2), None)
             continue
         m = AUTH_TRY_RE.search(line)
         pre = None if m else next((x for rx in AUTH_PREAUTH_RES if (x := rx.match(line))), None)
@@ -1914,10 +1939,15 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         e["t"], e["fails"] = now, e["fails"] + 1
         e["users"][user] = e["users"].get(user, 0) + 1
     fired = []
+    own = None
     for ip, e in win.items():
         if e["fails"] >= AUTH_THRESHOLD and not e.get("fired"):
             e["fired"] = True  # una alerta por IP y ventana; la dedup de response hace el resto
             user = max(e["users"], key=e["users"].get)
+            own = own if own is not None else _own_addresses()
+            if ip in own and (inside := internal_bruteforce(ip, e, user)):
+                fired += inside
+                continue
             fired.append({
                 "sev": "high", "kind": "auth_bruteforce",
                 "detail": tr("{fails} authentication failures from {ip} (most tried user: {user})",
@@ -1929,6 +1959,92 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             })
     config.write_json(_window_path("auth"), win)
     return events + fired + local_auth_findings(now)
+
+
+GUESSED_AFTER = 5   # fallos desde un mismo sitio antes de un acceso con contraseña: a partir de aquí, adivinada
+
+
+def _ssh_guessed(user: str, ip: str, w: dict) -> dict:
+    return {"sev": "crit", "kind": "credential_guessed",
+            "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
+                         user=user, service="SSH", ip=ip, n=w.get("fails", 0)),
+            "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
+            "target": {"ip": ip, "user": user, "service": "ssh", **({"internal": True} if ip in _own_addresses()
+                                                                     else {})},
+            "fp_key": f"credential_guessed|ssh|{user}|{ip}"}
+
+
+def _own_addresses() -> set[str]:
+    from arx.modules import recon
+    return {a.removeprefix("::ffff:") for a in recon.local_ips()} | {"127.0.0.1", "::1"}
+
+
+def self_ssh_clients() -> dict[int, set[int]]:
+    """Procesos de ESTE host conectados al sshd de este mismo host: {pid: {puertos de origen}}. Un cliente de SSH
+    hacia uno mismo es raro; uno que además acumula contraseñas fallidas es quien ataca desde dentro."""
+    from arx.modules import recon, response
+    own, ssh = _own_addresses(), set(response.ssh_ports())
+    inodes: dict[str, int] = {}
+    for c in recon.collect_connections():
+        if c.get("remote_port") in ssh and str(c.get("remote_ip") or "").removeprefix("::ffff:") in own \
+                and str(c.get("inode") or "0") != "0":
+            inodes[str(c["inode"])] = int(c.get("local_port") or 0)
+    if not inodes:
+        return {}
+    out: dict[int, set[int]] = {}
+    for pid in sorted(recon._proc_pids()):
+        found = recon._socket_inodes(pid)
+        if found and (hit := found & inodes.keys()):
+            out[pid] = {inodes[i] for i in hit}
+    return out
+
+
+def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
+    """Fuerza bruta contra el SSH de este servidor DESDE este servidor (señuelo HTV-FS01, 8-dic: el bot, corriendo como
+    `test`, probó ~70 contraseñas contra 10.20.0.15, la IP privada del propio servidor, y entró como `backup`). Bloquear
+    la IP sería bloquearse a sí mismo; lo que hay que parar es el proceso que ataca. Se busca por sus conexiones a
+    nuestro sshd (las de la ráfaga siguen abiertas mientras prueba) y se atribuye a la cuenta con la que se ENTRÓ.
+    Sin el proceso (ya terminó), se avisa crítico igualmente: alguien de dentro está probando contraseñas."""
+    from arx.modules import execwatch, response
+    pids = [p for p in self_ssh_clients() if not response._is_own_process(p)]
+    groups: dict[str, list[int]] = {}
+    for pid in pids:
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        groups.setdefault(exe, []).append(pid)
+    out = []
+    for exe, ps in sorted(groups.items()):
+        ps = sorted(ps)[:16]
+        ctx = _tool_context(ps[0], {"category": "brute", "sev": "crit", "unambiguous": True,
+                                    "why": tr("it is guessing passwords against this server's own SSH")}, ())
+        if ctx.get("skip"):
+            continue
+        births = {str(p): st[1] for p in ps if (st := execwatch._stat(p))}
+        out.append({
+            "sev": ctx["sev"], "kind": "attack_tool",
+            "detail": tr("password guessing against this server's own SSH from inside: {exe} (pid {v}, {who}), "
+                         "{fails} failures from {ip} (most tried user: {user})", exe=exe, v=", ".join(map(str, ps)),
+                         who=ctx["who"], fails=e["fails"], ip=ip, user=user),
+            "why": tr("no service and no normal account tries passwords against its own server: a program here is "
+                      "attacking (to reach other accounts, or other machines from this one)"),
+            "target": {"exe": exe, "pids": ps, "category": "brute", "user": ctx.get("user"),
+                       "context": ctx["context"], "unambiguous": ctx["unambiguous"], "internal": True, "ip": ip,
+                       **({"births": births} if births else {}),
+                       **({"unit": ctx["unit"]} if ctx.get("unit") else {}),
+                       **({"alert_only": True, "alert_reason": ctx["alert_reason"]} if ctx.get("alert_reason")
+                          else {})},
+            "fp_key": f"attack_tool|brute|{exe}"})
+    if out:
+        return out
+    return [{"sev": "crit", "kind": "auth_bruteforce",
+             "detail": tr("{fails} authentication failures from {ip}, an address of this same server (most tried "
+                          "user: {user}): a program here is guessing passwords", fails=e["fails"], ip=ip, user=user),
+             "why": tr("no service and no normal account tries passwords against its own server; the program had "
+                       "already closed its connections when Arx looked"),
+             "target": {"ip": ip, "user": user, "internal": True},
+             "fp_key": f"auth_bruteforce|interna|{ip}|{user}"}]
 
 
 SUDO_FAIL_RE = re.compile(r"^\s*([a-z_][a-z0-9_.-]{0,31}\$?) : (\d+) incorrect password attempts? ;.*?\bUSER=(\S+) ;")
