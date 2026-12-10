@@ -146,9 +146,10 @@ class Buttons(Base):
         self.cut()
         offers = actions.block_decision_offers("intrusion:test", "x")
         self.assertEqual([o["action"] for o in offers], ["hold", "permanent", "share", "lift"])
-        hold, perm, lift = offers
+        hold, perm, share, lift = offers
         self.assertFalse(actions.needs_code(hold))     # endurecer: sin código
         self.assertFalse(actions.needs_code(perm))
+        self.assertFalse(actions.needs_code(share))
         self.assertTrue(actions.needs_code(lift))      # aflojar: con código
         token = actions.issue(lift)
         ok, msg = actions.execute(token, "telegram")
