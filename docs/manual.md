@@ -1545,6 +1545,7 @@ channels that go through different parts of the kernel and looks for where they 
 | Hooks | ftrace and kprobes on the functions that list processes, files or connections (`getdents`, `filldir`, `tcp4_seq_show`, `kill`…); a hook whose owner the kernel cannot name is code from a hidden module | every sweep |
 | Kernel memory | the kernel's own memory (`/proc/kcore`): every entry of the system call table must point into the kernel's code, and 26 functions that list processes, files or connections must not start with a jump (an inline hook, for rootkits that avoid ftrace) | at random, every 2-4 h |
 | BPF programs | each new program's instructions: helpers only a rootkit uses (write another process's memory, change what a kernel function returns, send signals); programs a process holds that the kernel does not list (the `bpf()` call itself hooked) | new ones at once; all every 5 min |
+| Files | each system folder (`/etc`, cron, systemd, `/root`, `.ssh`, `/tmp`, `/usr/bin`…) read straight from the disk's blocks (ext2/3/4, read-only) against what the system lists: a name on the disk that every program is told is not there is hidden from inside the kernel | at random, every 2-4 h |
 | Processes | the control groups' process lists against `/proc`, through the C library and the raw system call: hidden in the kernel, or by a library loaded into every program (`/etc/ld.so.preload`) | every 5 min |
 | Ports | a test bind on every TCP and UDP port against the kernel's socket list: a taken port no list shows is a hidden backdoor or connection | at random, every 2-4 h |
 
@@ -1552,7 +1553,8 @@ Measured with real samples: Diamorphine (kernel module) and bad-bpf (eBPF, `bpf_
 seconds, libprocesshider (`LD_PRELOAD`) in 17; `arx triage` sees each one through at least two channels. On Rocky 9
 the kernel memory check named the three system calls Diamorphine replaces (62 `kill`, 78 `getdents`, 217
 `getdents64`), and found nothing on clean Ubuntu 24.04, Debian 13 and Rocky 9 (0.4-0.9 s of CPU once per boot to
-find the kernel's symbols, under 1 ms after that).
+find the kernel's symbols, under 1 ms after that). With Diamorphine hiding `/etc/diamorphine_secret_cfg` and a file
+in `/root/.ssh`, the disk read found both (36 ms for 26 folders; nothing on the three clean systems).
 
 A kernel that lies cannot be cleaned from inside: the alert says so (critical) and the way out is to isolate the server
 and reinstall it from a trusted image. Arx's alerts leave through its own channels and the witness (section 11.9).

@@ -1567,6 +1567,7 @@ que pasan por partes distintas del núcleo y busca dónde no coinciden:
 | Ganchos | ftrace y kprobes en las funciones que listan procesos, ficheros o conexiones (`getdents`, `filldir`, `tcp4_seq_show`, `kill`…); un gancho cuyo dueño el núcleo no sabe nombrar es código de un módulo escondido | cada barrido |
 | Memoria del núcleo | la memoria del propio núcleo (`/proc/kcore`): cada entrada de la tabla de llamadas al sistema debe apuntar al código del núcleo, y 26 funciones con las que se listan procesos, ficheros o conexiones no deben empezar con un salto (un gancho en línea, el de los rootkits que evitan ftrace) | al azar, cada 2-4 h |
 | Programas BPF | las instrucciones de cada programa nuevo: helpers que solo usa un rootkit (escribir en la memoria de otro proceso, cambiar lo que devuelve una función del núcleo, mandar señales); programas que un proceso tiene abiertos y el núcleo no lista (la propia llamada `bpf()` enganchada) | los nuevos al momento; todos cada 5 min |
+| Ficheros | cada carpeta del sistema (`/etc`, cron, systemd, `/root`, `.ssh`, `/tmp`, `/usr/bin`…) leída directamente de los bloques del disco (ext2/3/4, solo lectura) frente a lo que lista el sistema: un nombre que está en el disco y que a todo programa se le dice que no existe lo esconde algo dentro del núcleo | al azar, cada 2-4 h |
 | Procesos | las listas de procesos de los grupos de control frente a `/proc`, por la librería de C y por la llamada al sistema directa: escondido en el núcleo, o por una librería cargada en todos los programas (`/etc/ld.so.preload`) | cada 5 min |
 | Puertos | un bind de prueba en cada puerto TCP y UDP frente a la lista de sockets del núcleo: un puerto ocupado que ninguna lista enseña es una puerta trasera o una conexión escondida | al azar, cada 2-4 h |
 
@@ -1574,7 +1575,9 @@ Medido con muestras reales: Diamorphine (módulo del núcleo) y bad-bpf (eBPF, `
 segundos, libprocesshider (`LD_PRELOAD`) en 17; `arx triage` ve cada uno por al menos dos canales. En Rocky 9 la
 comprobación de la memoria del núcleo nombró las tres llamadas al sistema que sustituye Diamorphine (62 `kill`, 78
 `getdents`, 217 `getdents64`), y no encontró nada en Ubuntu 24.04, Debian 13 y Rocky 9 limpios (0,4-0,9 s de CPU una
-vez por arranque para encontrar los símbolos del núcleo, menos de 1 ms después).
+vez por arranque para encontrar los símbolos del núcleo, menos de 1 ms después). Con Diamorphine escondiendo
+`/etc/diamorphine_secret_cfg` y un fichero de `/root/.ssh`, la lectura del disco encontró los dos (36 ms para 26
+carpetas; nada en los tres sistemas limpios).
 
 Un núcleo que miente no se limpia desde dentro: el aviso lo dice (crítico) y la salida es aislar el servidor y
 reinstalarlo desde una imagen de confianza. Los avisos de Arx salen por sus propios canales y por el testigo (sección

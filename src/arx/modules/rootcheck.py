@@ -32,6 +32,7 @@ import sys
 import time
 
 from arx.i18n import tr
+from arx.redact import printable
 
 PROC = "/proc"
 SYS = "/sys"
@@ -820,6 +821,78 @@ def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | N
     return out
 
 
+# ── ficheros escondidos: el directorio leído del disco frente a lo que lista el sistema (rc10) ─────────────────
+# Un rootkit de kernel que engancha getdents/filldir hace mentir a ls, a la libc y a la llamada cruda: todas pasan por
+# el mismo kernel. Los bloques del directorio en el dispositivo no mienten (ext4raw). Solo ext2/3/4 locales.
+FILE_DIRS = ("/etc", "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/systemd/system", "/etc/ld.so.conf.d",
+             "/etc/profile.d", "/etc/sudoers.d", "/etc/modules-load.d", "/etc/modprobe.d", "/etc/udev/rules.d",
+             "/etc/pam.d", "/etc/ssh", "/root", "/root/.ssh", "/var/spool/cron", "/var/spool/cron/crontabs", "/tmp",
+             "/var/tmp", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/lib/systemd/system",
+             "/boot")
+MAX_HOMES = 50
+
+
+def _file_dirs() -> list[str]:
+    dirs = list(FILE_DIRS) + [f"/lib/modules/{platform.release()}"]
+    try:
+        homes = sorted(e.path for e in os.scandir("/home") if e.is_dir(follow_symlinks=False))[:MAX_HOMES]
+    except OSError:
+        homes = []
+    for h in homes:
+        dirs += [h, f"{h}/.ssh", f"{h}/.config/systemd/user"]
+    seen, out = set(), []
+    for d in dirs:
+        real = os.path.realpath(d)
+        if real not in seen and os.path.isdir(real) and not os.path.islink(d):
+            seen.add(real)
+            out.append(d)
+    return out
+
+
+def _hidden_in(d: str, raw_fn, list_fn) -> set[str] | None:
+    try:
+        listed = set(list_fn(d))
+    except OSError:
+        return None
+    raw = raw_fn(d)
+    return None if raw is None else raw - listed
+
+
+def check_files(dirs=None, raw_fn=None, list_fn=os.listdir, pause: float = 0.5) -> list[dict]:
+    """Nombres que están en los bloques del directorio y que el sistema no lista. Dos vueltas: lo que se crea o se
+    borra entre una lectura y la otra no cuenta."""
+    from arx.modules import ext4raw
+    raw_fn = raw_fn or ext4raw.raw_listdir
+    dirs = _file_dirs() if dirs is None else dirs
+    first, readable = {}, 0
+    for d in dirs:
+        got = _hidden_in(d, raw_fn, list_fn)
+        if got is None:
+            continue
+        readable += 1
+        if got:
+            first[d] = got
+    _state.setdefault("files", {})["dirs"] = readable
+    if not first:
+        return []
+    time.sleep(pause)
+    out = []
+    for d, names in sorted(first.items()):
+        again = _hidden_in(d, raw_fn, list_fn)
+        hidden = sorted(names & (again or set()))
+        if not hidden:
+            continue
+        shown = ", ".join(printable(n)[:60] for n in hidden[:8]) + ("…" if len(hidden) > 8 else "")
+        out.append(_finding(
+            "rootkit_file", "crit",
+            tr("{n} file(s) in {d} are on the disk but the system does not list them: {names}", n=len(hidden), d=d,
+               names=shown),
+            tr("only something inside the kernel hides a file from every program at once (a rootkit hooking the "
+               "directory listing); Arx read the folder's blocks straight from the disk"),
+            f"hidden_file|{d}|" + "|".join(hidden[:16]), {"dir": d, "names": hidden[:64]}))
+    return out
+
+
 # ── ritmos ───────────────────────────────────────────────────────────────────
 def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
     """Lo que toca en este barrido. `force`: light/medium/deep (arx triage y las pruebas)."""
@@ -841,7 +914,7 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         _state["deep_at"] = now
         _state["deep_next"] = now + random.uniform(DEEP_MIN_S, DEEP_MAX_S)
         _state["runs"]["deep"] += 1
-        out += check_ports() + check_kernel_text()
+        out += check_ports() + check_kernel_text() + check_files()
     return out
 
 
@@ -855,4 +928,5 @@ def _pids() -> list[int]:
 def status() -> dict:
     return {"runs": dict(_state["runs"]), "taint": _state["taint"], "bpf_programs": len(_state["bpf_seen"]),
             "bpf_helpers_visible": not _state.get("bpf_blind"),
-            "kernel_text": (_state.get("kcore") or {}).get("status")}
+            "kernel_text": (_state.get("kcore") or {}).get("status"),
+            "raw_dirs": (_state.get("files") or {}).get("dirs")}

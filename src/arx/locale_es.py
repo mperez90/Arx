@@ -3222,6 +3222,11 @@ ES = {
     'an inline hook is how rootkits that avoid ftrace intercept the kernel (khook, Reptile); the kernel itself only puts a no-op or the ftrace call there':
         'un gancho en línea es como interceptan el kernel los rootkits que evitan ftrace (khook, Reptile); el propio '
         'kernel solo pone ahí una instrucción vacía o la llamada de ftrace',
+    '{n} file(s) in {d} are on the disk but the system does not list them: {names}':
+        '{n} fichero(s) de {d} están en el disco pero el sistema no los lista: {names}',
+    "only something inside the kernel hides a file from every program at once (a rootkit hooking the directory listing); Arx read the folder's blocks straight from the disk":
+        'solo algo dentro del kernel esconde un fichero a todos los programas a la vez (un rootkit que engancha el listado '
+        'de directorios); Arx leyó los bloques de la carpeta directamente del disco',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':
