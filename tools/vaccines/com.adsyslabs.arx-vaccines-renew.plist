@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- D2 · Renueva cada 20 días (los días 1 y 21, a las 10:00) la delegación del canal de los señuelos de Arx. Se instala
+     en ~/Library/LaunchAgents con la ruta de renew-delegation.sh en lugar de @SCRIPT@. Si el Mac duerme a esa hora,
+     launchd lo lanza al despertar. macOS pedirá «Permitir» para leer la llave maestra del Llavero. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.adsyslabs.arx-vaccines-renew</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>@SCRIPT@</string></array>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Day</key><integer>1</integer><key>Hour</key><integer>10</integer><key>Minute</key><integer>7</integer></dict>
+    <dict><key>Day</key><integer>21</integer><key>Hour</key><integer>10</integer><key>Minute</key><integer>7</integer></dict>
+  </array>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>/tmp/arx-vaccines-renew.out</string>
+  <key>StandardErrorPath</key><string>/tmp/arx-vaccines-renew.err</string>
+</dict>
+</plist>
