@@ -639,7 +639,6 @@ class Gate:
             else:
                 failed.append(f"{path}: {os.strerror(ctypes.get_errno())}")
         self.file_marks, self.file_failed = marked, failed
-        self.mark_canaries()
         return len(marked)
 
     def mark_canaries(self) -> int:
@@ -1148,7 +1147,9 @@ def run_service(cfg: dict | None = None) -> int:
         return 1
     from arx.modules import provenance, selfprotect
     mode = effective_mode(cfg)
-    if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"]:
+    from arx.modules import ransomcanary
+    if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
+            and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
         _sd_notify("READY=1")
         return 0
@@ -1167,6 +1168,7 @@ def run_service(cfg: dict | None = None) -> int:
         return 0
     g.root = provenance.system_root()
     files = g.mark_files() if settings(cfg)["files"] else 0
+    g.mark_canaries()   # rc8: los cebos contra ransomware, siempre (no dependen de la vigilancia de ficheros sensibles)
     marked = g.mark_zones()
     print(tr("▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}", f=files,
              mode=g.mode, n=marked, zones=", ".join(sorted({z.get("name") for z in g.zones.values()})) or "—"),
@@ -1249,6 +1251,7 @@ def run_service(cfg: dict | None = None) -> int:
                     os._exit(RESTART_EXIT)
                 if settings(g.cfg)["files"]:
                     g.mark_files()
+                g.mark_canaries()
                 cleared = float((config.read_json(_state_path(), {}) or {}).get("avalanche_cleared") or 0)
                 if g.avalanched and cleared > g.avalanched:
                     g.avalanched = 0.0     # volviste a «prevent» después de la avalancha (arx gate prevent)
