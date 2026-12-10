@@ -610,8 +610,8 @@ class Watch:
     def _destroyed_hit(self, pid: int, path: str, proc) -> bool:
         """rc8: el formato destruido, desde el primer fichero. Dos del mismo proceso en 10 s (o uno y un cebo que ese
         proceso tocó) bastan: no se espera a los 40 de la ventana de volumen."""
-        if destroyed(path) is not True:
-            return False
+        if destroyed(path) is not True and not (canary_touched(pid) and looks_encrypted(path)):
+            return False   # (quien ya abrió un cebo y escribe algo cifrado, aunque sea con otra extensión: también)
         key, t = f"pid:{pid}", self.tracker.now()
         q = self._destroyed.setdefault(key, collections.deque(maxlen=64))
         q.append((t, path))

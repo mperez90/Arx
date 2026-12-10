@@ -858,6 +858,13 @@ def uninstall() -> int:
     # el proceso de permisos (W5): sin Arx nadie lo gestionaría, y retendría aperturas y execs por su cuenta
     subprocess.run(["systemctl", "disable", "--now", "arx-gate"], check=False)
     maintenance.stop_all()
+    try:   # rc8: los cebos contra ransomware son de Arx: sin Arx no quedan ficheros ocultos en tus carpetas
+        from arx.modules import ransomcanary
+        n = ransomcanary.remove_all()
+        if n:
+            print(tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=n))
+    except Exception:  # noqa: BLE001
+        pass
     try:  # la marca vale solo para esta parada: si Arx ya estaba parado, no puede tragarse la siguiente
         os.unlink(PLANNED_STOP)
     except OSError:

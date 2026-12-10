@@ -5451,4 +5451,11 @@ ES = {
         "ransomware: {exe} (pid {pid}) destruyó {n} fichero(s) en {s} s: ya no empiezan como su formato (el cifrado empieza por el principio del fichero){bait}",
     ", after opening a bait file":
         ", después de abrir un fichero cebo",
+    # rc8: cebos contra ransomware
+    "ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for writing ({path})":
+        "ransomware parado antes de tocar un byte: {exe} (pid {pid}) intentó abrir para escribir un fichero cebo ({path})",
+    "nothing legitimate writes into a hidden bait file Arx planted: this is what an encryptor walking your folders does, and it reached the bait first":
+        "nada legítimo escribe en un fichero cebo oculto que puso Arx: es lo que hace un cifrador recorriendo tus carpetas, y llegó primero al cebo",
+    "✓ {n} ransomware bait file(s) removed from your data folders.":
+        "✓ {n} fichero(s) cebo contra ransomware retirados de tus carpetas de datos.",
 }

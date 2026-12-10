@@ -1136,6 +1136,33 @@ def _recovery_start(cfg: dict | None) -> None:
                                                    config.load_config, _recovery_found.extend)
 
 
+CANARY_EVERY_S = 6 * 3600   # rc8: los cebos contra ransomware se reponen y se adaptan a los directorios nuevos
+_canary_thread: list = [None]
+
+
+def _canaries_start(cfg: dict | None) -> None:
+    """Los cebos, en su propio hilo (recorrer los datos y escribir unos cientos de ficheros no retrasa la guardia)."""
+    from arx.modules import ransomcanary
+    if _canary_thread[0] is not None or not ransomcanary.settings(cfg)["enabled"] or not sensors._is_root():
+        return
+
+    def loop():
+        while True:
+            try:
+                c = config.load_config()
+                done = ransomcanary.place(ransomcanary.roots(c), c)
+                _canary_last.update(done)
+            except Exception:  # noqa: BLE001 - un fallo aquí nunca tumba la guardia; se reintenta en la siguiente vuelta
+                pass
+            time.sleep(CANARY_EVERY_S)
+    t = threading.Thread(target=loop, name="arx-canaries", daemon=True)
+    t.start()
+    _canary_thread[0] = t
+
+
+_canary_last: dict = {}
+
+
 def _recovery_take() -> list[dict]:
     out, _recovery_found[:] = list(_recovery_found), []
     return out
@@ -2237,6 +2264,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                  if rw == "on" else tr("no data roots here") if rw == "off" else tr("not available")))
         if rw == "on":
             _quietly(lambda: _recovery_start(cfg), None)   # B3: versiones para recuperar lo cifrado
+            _quietly(lambda: _canaries_start(cfg), None)   # rc8: cebos que el ransomware encuentra primero
         ev = events.status(_events[0])
         print(tr("  configuration changes: {mode}", mode=tr("at once (inotify, {n} directories)", n=ev["watches"])
                  if ev["healthy"] else tr("each sweep (no event watch here)")))

@@ -1,0 +1,289 @@
+"""Arx · ransomcanary — cebos que el ransomware encuentra primero (rc8, punto 3 de Mauricio).
+
+En cada directorio de datos con ficheros, un documento verosímil (docx, xlsx o pdf válidos, de decenas de KB), oculto
+(empieza por «.»: no se ve en `ls` ni en Samba con `hide dot files`) y con un nombre elegido para que ext4 lo devuelva
+el PRIMERO del directorio (ext4hash: el orden de readdir es el del hash del nombre). En otros sistemas de ficheros (XFS,
+btrfs) el orden es otro: el cebo también va primero por orden alfabético, para quien ordena antes de cifrar.
+
+Quien abre un cebo lo decide `arx-gate` (un grupo fanotify de permiso, aparte del guardián): con intención de escribir
+(lo lee de /proc/<pid>/syscall mientras el proceso espera en openat) se deniega y se para antes de tocar un byte; solo
+para leer (un grep, una copia de seguridad, un cliente de Samba) se permite y ese proceso queda señalado: su primer
+fichero destruido o cifrado basta para congelarlo (ransomware.bait).
+
+Los cebos son de Arx: se registran (dispositivo, inodo, huella), nunca se aprenden ni se avisan como ficheros nuevos, y
+`arx service uninstall` (o `arx ransomware canaries remove`) los quita todos.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import random
+import stat
+import time
+import zipfile
+
+from arx import config
+
+MAX_DIRS = 500             # directorios con cebo, como mucho (los que más ficheros tienen primero; ~20 MB)
+MAX_DEPTH = 6
+MIN_FILES = 3              # un directorio con menos ficheros no merece un cebo
+WALK_MAX = 50_000          # entradas recorridas como mucho por pasada
+SKIP_DIRS = {"node_modules", ".git", "__pycache__", "lost+found", ".cache", ".snapshots", ".Trash-0"}
+WORDS = ("Presupuesto", "Facturas", "Nominas", "Contratos", "Clientes", "Balance", "Inventario", "Proyectos",
+         "Accounts", "Invoices", "Payroll", "Budget", "Customers", "Contracts")
+EXTS = (".xlsx", ".docx", ".pdf")
+
+
+def _path():
+    return config.state_dir() / "ransom-canaries.json"
+
+
+def load() -> list[dict]:
+    data = config.read_json(_path(), [])
+    return [c for c in data if isinstance(c, dict) and c.get("path")] if isinstance(data, list) else []
+
+
+def _save(items: list[dict]) -> None:
+    config.write_json(_path(), items)
+
+
+def settings(cfg: dict | None = None) -> dict:
+    cfg = config.load_config() if cfg is None else cfg
+    r = (cfg or {}).get("ransomware") if isinstance((cfg or {}).get("ransomware"), dict) else {}
+    return {"enabled": r.get("canaries", True) is not False, "max_dirs": int(r.get("canary_max_dirs") or MAX_DIRS)}
+
+
+# ── contenido verosímil ──────────────────────────────────────────────────────
+def _filler(rng: random.Random, n: int) -> str:
+    words = ("total", "cliente", "importe", "fecha", "pagado", "pendiente", "proveedor", "concepto", "iva", "neto",
+             "invoice", "amount", "due", "paid", "supplier", "item", "quantity", "price", "tax", "net")
+    return " ".join(rng.choice(words) for _ in range(n))
+
+
+def content(ext: str, seed: int) -> bytes:
+    """Un documento válido de su formato (lo que un ransomware cifra, lo que un humano abriría), 20-60 KB."""
+    rng = random.Random(seed)
+    if ext == ".pdf":
+        text = _filler(rng, 6000)
+        stream = "BT /F1 10 Tf 40 800 Td (" + text.replace("(", "").replace(")", "") + ") Tj ET"
+        objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R "
+                "/Resources << /Font << /F1 5 0 R >> >> >>",
+                f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+        out, offs = io.BytesIO(), []
+        out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        for i, o in enumerate(objs, 1):
+            offs.append(out.tell())
+            out.write(f"{i} 0 obj\n{o}\nendobj\n".encode("latin-1"))
+        xref = out.tell()
+        out.write(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+        for off in offs:
+            out.write(f"{off:010d} 00000 n \n".encode())
+        out.write(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+        return out.getvalue()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml",
+                   '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/'
+                   '2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')
+        if ext == ".xlsx":
+            rows = "".join(f'<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>{_filler(rng, 4)}</t></is></c>'
+                           f'<c r="B{i}"><v>{rng.randint(100, 99999)}</v></c></row>' for i in range(1, 900))
+            z.writestr("xl/worksheets/sheet1.xml",
+                       '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/'
+                       f'spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>')
+        else:
+            paras = "".join(f"<w:p><w:r><w:t>{_filler(rng, 40)}</w:t></w:r></w:p>" for _ in range(700))
+            z.writestr("word/document.xml",
+                       '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/'
+                       f'wordprocessingml/2006/main"><w:body>{paras}</w:body></w:document>')
+    return buf.getvalue()
+
+
+# ── dónde y con qué nombre ───────────────────────────────────────────────────
+def candidate_dirs(roots: list[str], limit: int = MAX_DIRS, skip: list[str] | None = None) -> list[tuple[str, int]]:
+    """(directorio, ficheros) de las raíces de datos, sin seguir enlaces ni salir del sistema de ficheros, sin
+    directorios ocultos ni lo de `skip` (las raíces web); los que más ficheros tienen primero."""
+    skip = list(skip or [])
+    out: list[tuple[str, int]] = []
+    seen = 0
+    for root in roots:
+        try:
+            dev = os.lstat(root).st_dev
+        except OSError:
+            continue
+        stack = [(root, 0)]
+        while stack and seen < WALK_MAX:
+            d, depth = stack.pop()
+            files = 0
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        seen += 1
+                        if e.name.startswith("."):
+                            continue
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            files += 1
+                        elif stat.S_ISDIR(st.st_mode) and st.st_dev == dev and depth < MAX_DEPTH \
+                                and e.name not in SKIP_DIRS and not _under(e.path, skip):
+                            stack.append((e.path, depth + 1))
+            except OSError:
+                continue
+            if files >= MIN_FILES:
+                out.append((d, files))
+    out.sort(key=lambda x: -x[1])
+    return out[:limit]
+
+
+def _name_maker(seed: int):
+    rng = random.Random(seed)
+    word, ext = rng.choice(WORDS), rng.choice(EXTS)
+
+    def make(i: int) -> str:
+        # «!» va antes que las letras y los números: también el primero para quien ordena por nombre
+        return f".!{word}_{2026 - (i % 3)}-{i:05d}{ext}"
+    return make
+
+
+def choose_name(directory: str, existing: list[str], sb: dict | None, seed: int) -> tuple[str, bool]:
+    """(nombre, ¿primero por hash?) para el cebo de ese directorio."""
+    from arx.modules import ext4hash
+    make = _name_maker(seed)
+    if sb and sb.get("dir_index") and sb.get("version") != ext4hash.DX_HASH_SIPHASH:
+        name = ext4hash.first_name([n for n in existing if n not in (".", "..")], sb, make)
+        if name:
+            return name, True
+    return make(0), False
+
+
+def _first_in_listing(directory: str, name: str) -> bool:
+    try:
+        names = [n for n in os.listdir(directory) if n not in (".", "..")]
+    except OSError:
+        return False
+    return bool(names) and names[0] == name
+
+
+# ── colocar y retirar ────────────────────────────────────────────────────────
+def web_roots() -> list[str]:
+    """Lo que sirve un servidor web: ahí nunca va un cebo (se lo serviría a quien lo pida)."""
+    web: list[str] = ["/var/www"]
+    try:
+        from arx.modules import webroots
+        web += webroots.roots()
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted({os.path.normpath(w) for w in web})
+
+
+def _under(path: str, tops: list[str]) -> bool:
+    return any(path == t or path.startswith(t + "/") for t in tops)
+
+
+def roots(cfg: dict | None = None) -> list[str]:
+    """Las raíces de datos donde van cebos: las del vigía de ransomware, sin las raíces web."""
+    from arx.modules import ransomware
+    web = web_roots()
+    return [r for r in ransomware.data_roots(cfg) if not _under(r, web)]
+
+
+def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -> dict:
+    """Pone los cebos que falten (y repone los que alguien tocó o borró). Devuelve el recuento."""
+    from arx.modules import ext4hash, response
+    s = settings(cfg)
+    if not s["enabled"]:
+        return {"placed": 0, "kept": 0, "first": 0}
+    now = time.time() if now is None else now
+    items = {c["path"]: c for c in load()}
+    sbs: dict[int, dict | None] = {}
+    placed = kept = first = 0
+    wanted = set()
+    for d, _n in candidate_dirs(roots, s["max_dirs"], skip=web_roots()):
+        try:
+            dst = os.lstat(d)
+            existing = os.listdir(d)
+        except OSError:
+            continue
+        have = next((c for p, c in items.items() if os.path.dirname(p) == d), None)
+        if have and _intact(have):
+            wanted.add(have["path"])
+            kept += 1
+            first += bool(have.get("first"))
+            continue
+        if dst.st_dev not in sbs:
+            sbs[dst.st_dev] = ext4hash.superblock(d)
+        seed = int(hashlib.sha256(f"{d}|{now}".encode()).hexdigest()[:8], 16)
+        name, by_hash = choose_name(d, existing, sbs[dst.st_dev], seed)
+        path = os.path.join(d, name)
+        data = content(os.path.splitext(name)[1], seed)
+        try:
+            response.note_own_write("ransomcanary", self_write=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chown(path, dst.st_uid, dst.st_gid)   # del dueño del directorio: quien cifra sus ficheros lo abre
+            st = os.lstat(path)
+        except OSError:
+            continue
+        top = _first_in_listing(d, name)
+        items[path] = {"path": path, "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+                       "sha256": hashlib.sha256(data).hexdigest(), "at": now, "first": top,
+                       "by_hash": by_hash}
+        wanted.add(path)
+        placed += 1
+        first += top
+    for p in [p for p in items if p not in wanted]:   # un directorio que ya no lo merece: el cebo se va
+        _remove_one(items.pop(p))
+    _save(list(items.values()))
+    return {"placed": placed, "kept": kept, "first": first, "total": len(items)}
+
+
+def _intact(c: dict) -> bool:
+    try:
+        st = os.lstat(c["path"])
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_ino == c.get("ino") and st.st_size == c.get("size")
+
+
+def _remove_one(c: dict) -> bool:
+    """Solo si sigue siendo el cebo que puso Arx (mismo inodo y contenido): nunca un fichero de otro."""
+    try:
+        fd = os.open(c["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if st.st_ino != c.get("ino") or not stat.S_ISREG(st.st_mode):
+            return False
+        data = os.read(fd, 1 << 21)
+    finally:
+        os.close(fd)
+    if hashlib.sha256(data).hexdigest() != c.get("sha256"):
+        return False
+    try:
+        os.unlink(c["path"])
+        return True
+    except OSError:
+        return False
+
+
+def remove_all() -> int:
+    n = sum(_remove_one(c) for c in load())
+    _save([])
+    return n
+
+
+def identities() -> set[tuple[int, int]]:
+    """(dispositivo, inodo) de cada cebo: lo que el gate marca y reconoce."""
+    return {(int(c["dev"]), int(c["ino"])) for c in load() if "dev" in c and "ino" in c}
+
+
+def is_canary(path: str) -> bool:
+    return any(c["path"] == path for c in load())

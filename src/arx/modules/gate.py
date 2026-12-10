@@ -48,6 +48,7 @@ import json
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -517,6 +518,7 @@ class Gate:
         self.bpf_denied = 0
         self.bpf_polled = 0.0
         self.session_seen: dict[str, float] = {}   # ruta → cuándo se anotó su último exec de sesión
+        self.canaries: set[tuple[int, int]] = set()  # rc8: (dispositivo, inodo) de cada cebo marcado
 
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
@@ -637,7 +639,55 @@ class Gate:
             else:
                 failed.append(f"{path}: {os.strerror(ctypes.get_errno())}")
         self.file_marks, self.file_failed = marked, failed
+        self.mark_canaries()
         return len(marked)
+
+    def mark_canaries(self) -> int:
+        """rc8: los cebos contra ransomware (los pone el guardián y los deja en su registro). Marca por inodo: el resto
+        del disco no espera a nadie."""
+        from arx.modules import ransomcanary
+        marked: set[tuple[int, int]] = set()
+        for c in ransomcanary.load():
+            try:
+                st = os.lstat(c["path"])
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) != (c.get("dev"), c.get("ino")):
+                continue   # ya no es el cebo (reemplazado): el guardián lo repone
+            if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, str(c["path"]).encode()) == 0:
+                marked.add((st.st_dev, st.st_ino))
+        self.canaries = marked
+        return len(marked)
+
+    def handle_canary(self, efd: int, pid: int) -> None:
+        """Una apertura de un cebo: con intención de escribir, se niega y el proceso se para AHORA (antes de que la
+        llamada vuelva); para leer, se permite y se anota. Cualquier error, permite."""
+        self.pending_since = time.monotonic()
+        intent, stopped, rec = "unknown", False, None
+        try:
+            if pid != os.getpid():
+                intent = open_intent(pid)
+                if intent == "write":
+                    try:
+                        os.kill(pid, signal.SIGSTOP)   # está esperando en openat: no se le escapa
+                        stopped = True
+                    except OSError:
+                        pass
+                rec = {"at": time.time(), "action": "bait", "intent": intent, "pid": pid, "path": _fd_path(efd),
+                       "who": who(pid), "stopped": stopped, "start": _start_of(pid)}
+                try:
+                    rec["exe"] = os.readlink(f"/proc/{pid}/exe")
+                except OSError:
+                    pass
+        except Exception:
+            intent = "unknown"
+        finally:
+            self._respond(efd, intent != "write")
+            self.pending_since = 0.0
+        self.counts["bait"] += 1
+        if rec is not None:
+            self.queue.append(rec)
+            self.written.set()
 
     def handle_file(self, efd: int, pid: int) -> None:
         """Una apertura sensible: identidad y permitir, siempre. Nunca se deniega una lectura."""
@@ -658,6 +708,13 @@ class Gate:
         if rec is not None:
             self.files.append(rec)
             self.written.set()
+
+    def _is_canary(self, efd: int) -> bool:
+        try:
+            st = os.fstat(efd)
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) in self.canaries
 
     def mark_zones(self) -> int:
         """Marca lo que falte. Nada de esto toca a lo del sistema. Sin el bloqueo previo activado, ninguna zona."""
@@ -826,6 +883,8 @@ class Gate:
                 try:
                     if mask & FAN_OPEN_EXEC_PERM:
                         self.handle(efd, pid)
+                    elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
+                        self.handle_canary(efd, pid)
                     elif mask & FAN_OPEN_PERM:
                         self.handle_file(efd, pid)
                     else:
@@ -1000,7 +1059,7 @@ SESSION_EXEC_GAP_S = 30.0
 # ── el guardián despierta con lo que anota el gate (P0-2) ─────────────────────
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
-WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"')
+WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "bait"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -1332,6 +1391,45 @@ def read_events(limit_bytes: int = 1 << 20) -> list[dict]:
     return out
 
 
+# ── cebos contra ransomware (rc8) ────────────────────────────────────────────
+# Mientras el kernel espera nuestra respuesta, el proceso está DENTRO de openat: /proc/<pid>/syscall dice con qué
+# flags lo pidió. Nadie legítimo abre para escribir un documento oculto que puso Arx; leerlo, sí (un grep, una copia).
+_OPEN_SYSCALLS = {"x86_64": {2: 1, 257: 2, 85: None}, "aarch64": {56: 2}}   # nr → índice del argumento de flags
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_TRUNC | getattr(os, "O_APPEND", 0)
+
+
+def _start_of(pid: int, proc_root: str = "/proc") -> int | None:
+    """El nacimiento del proceso (ticks desde el arranque): con él, contenerlo después es al MISMO proceso."""
+    try:
+        with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def open_intent(pid: int, proc_root: str = "/proc", machine: str | None = None) -> str:
+    """«write», «read» o «unknown»: lo que pide la apertura que el proceso tiene en curso."""
+    table = _OPEN_SYSCALLS.get(machine or os.uname().machine, {})
+    try:
+        with open(f"{proc_root}/{pid}/syscall", encoding="ascii", errors="replace") as f:
+            parts = f.read().split()
+    except OSError:
+        return "unknown"
+    if not parts or not parts[0].lstrip("-").isdigit():
+        return "unknown"   # «running»: ya no está en la llamada
+    nr = int(parts[0])
+    if nr not in table:
+        return "unknown"
+    idx = table[nr]
+    if idx is None:        # creat(): siempre escribe
+        return "write"
+    try:
+        flags = int(parts[1 + idx], 16)
+    except (IndexError, ValueError):
+        return "unknown"
+    return "write" if flags & _WRITE_FLAGS else "read"
+
+
 def findings(events: list[dict] | None = None) -> list[dict]:
     """Un hallazgo por costumbre (acción, quién, forma de la ruta), con cuántas veces. Lo denegado es alto; lo que se
     habría denegado en observación, bajo (aprendizaje); una avalancha, alta."""
@@ -1346,6 +1444,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 "detail": tr("the gate went back to observing: {n} denials in a minute (probably legitimate software "
                              "not learned yet: arx gate log)", n=e.get("count")),
                 "why": tr("so as not to break a legitimate service, the gate does not keep denying in a storm")}
+            continue
+        if action == "bait":   # rc8: alguien abrió un cebo contra ransomware
+            f = _bait_finding(e)
+            if f:
+                groups[(f["fp_key"],)] = f
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect
@@ -1377,6 +1480,28 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                   **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
                                      if w.get("uid") is not None else {})}}
     return list(groups.values())
+
+
+def _bait_finding(e: dict) -> dict | None:
+    """Abrir un cebo para escribir es ransomware (ya parado por el gate): crítico, a contener. Solo leerlo señala al
+    proceso ante el vigía de ransomware (su primer fichero destruido o cifrado lo congela) y no se avisa."""
+    from arx.redact import printable
+    from arx.modules import ransomware
+    pid = e.get("pid")
+    if isinstance(pid, int):
+        ransomware.bait(pid)
+    if e.get("intent") != "write":
+        return None
+    w = e.get("who") or {}
+    exe = str(e.get("exe") or "?")
+    return {"kind": "ransomware", "sev": "crit", "harm": True, "set": "bulk_writers",
+            "item": f"{w.get('unit') or '-'}|{exe}", "fp_key": f"ransomware|bait|{w.get('unit') or '-'}|{exe}",
+            "detail": tr("ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for "
+                         "writing ({path})", exe=printable(exe), pid=pid, path=printable(str(e.get("path") or "?"))),
+            "why": tr("nothing legitimate writes into a hidden bait file Arx planted: this is what an encryptor walking "
+                      "your folders does, and it reached the bait first"),
+            "target": {"pid": pid, "exe": exe, "start": e.get("start"), "unit": w.get("unit"), "uid": w.get("uid"),
+                       "cgroup": w.get("cgroup"), "path": e.get("path"), "stopped": bool(e.get("stopped"))}}
 
 
 def _account_name(uid) -> str:
