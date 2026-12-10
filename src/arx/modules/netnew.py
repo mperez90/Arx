@@ -146,6 +146,7 @@ SWEEP_WINDOW_S = 120
 SWEEP_HOSTS = 15          # máquinas distintas en la ventana
 SWEEP_PORTS = 20          # puertos distintos de una misma máquina en la ventana
 _swept: dict[int, float] = {}   # uid → cuándo se avisó (uno por cuenta y ventana)
+ADMIN_PORTS = frozenset({22, 23, 139, 445, 3389, 5985, 5986, 3306, 5432, 6379, 1433, 27017})
 
 
 def sweeps(now: float | None = None) -> list[dict]:
@@ -174,8 +175,12 @@ def sweeps(now: float | None = None) -> list[dict]:
             continue
         _swept[uid] = now
         sample = sorted(hosts)[:8]
+        admin = {p for (_d, p), _t in recent if p in ADMIN_PORTS}
         out.append({
-            "sev": "high", "kind": "outbound_sweep",
+            # alto solo contra puertos de administración (SSH, SMB, RDP, WinRM, telnet, bases de datos): es como el bot
+            # del señuelo probando contraseñas en la red; un Ansible o un despliegue de CI, medio y aceptable
+            "sev": "high" if admin else "med", "kind": "outbound_sweep",
+            "set": "outbound_sweepers", "item": pw.pw_name,
             "detail": tr("account {user} opened new connections to {h} machines (and {p} ports of {top}) in {s} s: "
                          "it is looking for where to jump ({sample})", user=pw.pw_name, h=len(hosts),
                          p=len(top_ports), top=top_host, s=SWEEP_WINDOW_S, sample=", ".join(sample)),

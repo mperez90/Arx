@@ -561,7 +561,6 @@ class Gate:
         self.canaries: set[tuple[int, int]] = set()  # rc8: (dispositivo, inodo) de cada cebo marcado
         self.brake = None                         # rc9 (3c): el freno en el núcleo (kbrake.Brake), si se puede
         self.brake_why: str | None = None
-        self.brake_thawed_at = 0.0
         self.brake_denied = 0
 
     # backend bpf-lsm (experimental)
@@ -714,14 +713,15 @@ class Gate:
             self.counts["observed_only"] += 1
             return False
         stopped = _sigstop(pid)
-        if stopped and getattr(self, "brake", None) is not None:
+        brake = getattr(self, "brake", None)
+        if stopped and brake is not None:
             try:
-                self._brake_freeze(pid)
+                self._brake_freeze(brake, pid)
             except Exception:  # noqa: BLE001 - el freno suma; el SIGSTOP ya está
                 self.counts["errors"] += 1
         return stopped
 
-    def _brake_freeze(self, pid: int) -> None:
+    def _brake_freeze(self, brake, pid: int) -> None:
         """El proceso parado, en el freno del núcleo; su cgroup entero solo si es una sesión (o su scope de contención)
         y su lanzador no es una shell ni sshd: lo que el lanzador cree después tampoco escribe, y la sesión de la
         persona sigue escribiendo cuando él ya no existe."""
@@ -733,13 +733,19 @@ class Gate:
             if ppid and ppid > 1 and _comm(ppid) not in kbrake.NOT_ANCHORS \
                     and ((who(ppid) or {}).get("cgroup") or "") == cg:
                 cgid, anchor = bpflsm.cgroup_id(cg), ppid
-        if self.brake.freeze(pid, _start_of(pid), cgid, cg_path=cg if cgid else None, anchor=anchor):
+        if brake.freeze(pid, _start_of(pid), cgid, cg_path=cg if cgid else None, anchor=anchor):
             self.counts["brake_frozen"] += 1
+            self.gate_stopped = getattr(self, "gate_stopped", set()) | {pid}   # el aviso de cómplice mira solo estos
 
     def _unhalt(self, pid: int) -> None:
         """Fuera del freno y SIGCONT, en ese orden (leyó el cebo, no escribió)."""
-        if getattr(self, "brake", None) is not None:
-            self.brake.thaw(pid)
+        brake = getattr(self, "brake", None)
+        if brake is not None:
+            try:
+                brake.thaw(pid)
+            except Exception:  # noqa: BLE001 - se cerró entre medias: ya no frena a nadie
+                self.counts["errors"] += 1
+        getattr(self, "gate_stopped", set()).discard(pid)
         _sigcont(pid)
 
     def brake_sync(self) -> None:
@@ -760,8 +766,9 @@ class Gate:
         def work():
             try:
                 if not want:
-                    old, self.brake = self.brake, None
-                    if old is not None:
+                    old, self.brake = self.brake, None   # nadie más la toma desde aquí; quien la tenía, la usa y falla
+                    if old is not None:                  # con un error que se cuenta (nunca tumba el bucle)
+                        time.sleep(0.2)
                         old.close()
                     self.brake_why = tr("off") if not kbrake.settings(self.cfg)["enabled"] else None
                     return
@@ -796,37 +803,49 @@ class Gate:
 
     def _brake_poll(self) -> None:
         from arx.modules import bpflsm, kbrake
+        brake = self.brake
+        if brake is None:
+            return
         done = getattr(self, "_thaw_done", set())
         self._thaw_done = done
         reqs = kbrake.pending_thaws(done)
         for e in reqs:
             pid = e.get("pid")
-            if isinstance(pid, int):
-                self.brake.thaw(pid)
+            # el mismo proceso de la petición (por su nacimiento): uno nuevo con el mismo pid no se suelta por error
+            if isinstance(pid, int) and (e.get("start") is None or _start_of(pid) == e.get("start")):
+                brake.thaw(pid)
+                getattr(self, "gate_stopped", set()).discard(pid)
             done.add(e["id"])
         if reqs:
             kbrake.ack([e["id"] for e in reqs])
-            if len(done) > 4096:
-                done.clear()
-        self.brake.refresh(lambda pid, start: os.path.exists(f"/proc/{pid}") and
-                           (start is None or _start_of(pid) == start))
-        frozen = set(self.brake.frozen)
-        if frozen:   # los nietos y lo que nazca más abajo (el núcleo ya frena a los hijos directos)
-            for pid in _descendants(frozen):
-                self.brake.freeze(pid, _start_of(pid))
-        for pid in list(self.brake.frozen):   # la contención lo movió a su scope: lo que lance nace ahí
+            live = {e.get("id") for e in kbrake.pending_thaws(set())}
+            done.intersection_update(live)   # lo que ya no está en el fichero no hace falta recordarlo
+        brake.refresh(lambda pid, start: os.path.exists(f"/proc/{pid}") and
+                      (start is None or _start_of(pid) == start))
+        roots = {p for p, r in brake.frozen.items() if not r.get("root")}
+        if roots:   # los nietos y lo que nazca más abajo (el núcleo ya frena a los hijos directos)
+            parents = {}
+            for pid in _descendants(roots):
+                pp = _ppid(pid)
+                root = pp if pp in roots else brake.frozen.get(pp, {}).get("root") or parents.get(pp)
+                parents[pid] = root
+                if pid not in brake.frozen:
+                    brake.freeze(pid, _start_of(pid), root=root)
+        for pid in list(brake.frozen):   # la contención lo movió a su scope: lo que lance nace ahí
             cg = (who(pid) or {}).get("cgroup") or ""
             if _CONFINE_CG.search(cg):
-                self.brake.follow(pid, bpflsm.cgroup_id(cg) or 0, cg)
-        hits = self.brake.denied()
+                brake.follow(pid, bpflsm.cgroup_id(cg) or 0, cg)
+        stopped = getattr(self, "gate_stopped", set())
+        stopped.intersection_update(brake.frozen)
+        hits = brake.denied()
         if not hits:
             return
         n = sum(hits.values())
         self.brake_denied += n
         self.counts["brake_denied"] += n
-        # aviso solo si quien chocó es uno de los frenados y ya no está parado: alguien lo reanudó (no los hilos que
-        # tenían una escritura en vuelo al pararlo, ni otros procesos de un cgroup frenado)
-        resumed = sorted(p for p in hits if p in self.brake.frozen and _proc_state(p) not in ("T", "t"))
+        # aviso solo si quien chocó es un proceso que el gate paró y ya no está parado: alguien lo reanudó (no los
+        # hilos que tenían una escritura en vuelo, ni sus descendientes, ni otros procesos de un cgroup frenado)
+        resumed = sorted(p for p in hits if p in stopped and _proc_state(p) not in ("T", "t"))
         if resumed:
             self.queue.append({"at": time.time(), "action": "brake_denied", "n": sum(hits[p] for p in resumed),
                                "frozen": resumed[:16]})
@@ -1780,6 +1799,9 @@ def run_service(cfg: dict | None = None) -> int:
         g.stop.set()
         if g.bpf is not None:
             g.bpf.close()
+        brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
+        if brake is not None:
+            brake.close()
         keeper.close()
         _append_events(_kernel_paths(list(g.queue)))
         _save_status(g)

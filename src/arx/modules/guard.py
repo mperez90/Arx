@@ -870,9 +870,11 @@ def _kernel_modules(sets: dict) -> list[dict]:
     return sensors.detect_kernel_modules(known=known, check_hidden=hidden)
 
 
-def _outbound_sweeps() -> list[dict]:
+def _outbound_sweeps(sets: dict | None = None) -> list[dict]:
+    """Lo aceptado (`arx accept`: un Ansible, un despliegue de CI) no vuelve."""
     from arx.modules import netnew
-    return netnew.sweeps()
+    known = set((sets or {}).get("outbound_sweepers") or ())
+    return [f for f in netnew.sweeps() if f.get("item") not in known]
 
 
 def _rootcheck(sets: dict) -> list[dict]:
@@ -988,7 +990,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
-    out += _quietly(_outbound_sweeps, [])                         # rc9: una cuenta que explora la red desde dentro
+    out += _quietly(lambda: _outbound_sweeps(sets), [])           # rc9: una cuenta que explora la red desde dentro
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado

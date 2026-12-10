@@ -35,7 +35,7 @@ class Assembly(unittest.TestCase):
                 if code & 0x07 == 0x05 and code not in (0x85, 0x95):   # saltos (no call, no exit)
                     self.assertTrue(0 <= i + 1 + off < n, (hook, i, off))
             self.assertEqual(insns[-1][0], 0x95)                       # termina en exit
-            self.assertLess(n, 80)
+            self.assertLess(n, 100)
 
     def test_reads_and_non_regular_files_do_not_touch_the_maps(self):
         """file_permission sin MAY_WRITE, file_open sin FMODE_WRITE y lo que no es un fichero regular (un pipe, un
@@ -43,7 +43,7 @@ class Assembly(unittest.TestCase):
         for hook in kbrake.HOOKS:
             insns = decode(kbrake.program(hook, OFF, 3, 4, 5, 6))
             first_call = next(i for i, x in enumerate(insns) if x[0] == 0x85)
-            mode = [i for i, x in enumerate(insns) if x[0] == 0x55 and x[3] == kbrake.S_IFREG]   # jne S_IFREG
+            mode = [i for i, x in enumerate(insns) if x[0] == 0x15 and x[3] == kbrake.S_IFREG]   # jeq S_IFREG
             self.assertTrue(mode and mode[0] < first_call, hook)
             self.assertTrue(any(x[0] == 0x69 for x in insns[:first_call]), hook)              # ldx_h i_mode
 
@@ -269,13 +269,14 @@ class GateIntegration(unittest.TestCase):
 
     def test_what_arx_resumes_is_let_go_and_confirmed(self):
         self.g.brake.frozen[4245] = {"start": 1}
-        with mock.patch.object(kbrake, "_gate_brake_on", lambda: True):
-            self.assertFalse(kbrake.request_thaw([4245], wait_s=0))   # sin confirmar aún
+        __import__("arx.config", fromlist=["x"]).write_json(kbrake.frozen_path(), [4245])
+        self.assertFalse(kbrake.request_thaw([4245], wait_s=0))   # frenado: sin confirmar aún
+        self.assertTrue(kbrake.request_thaw([999], wait_s=0))     # no está frenado: no hay que esperar
         with mock.patch.object(self.gate.os.path, "exists", lambda p: True), \
                 mock.patch.object(self.gate, "_descendants", lambda roots: []), \
                 mock.patch.object(self.gate, "_proc_state", lambda pid: "S"):
             self.g.brake_poll()
-        self.assertEqual(self.thawed, [4245])
+        self.assertIn(4245, self.thawed)
         req = kbrake.pending_thaws(set())
         self.assertTrue(req and set(e["id"] for e in req) <= set(__import__("arx.config", fromlist=["x"]).read_json(
             kbrake.acked_path(), [])))
@@ -283,6 +284,7 @@ class GateIntegration(unittest.TestCase):
 
     def test_an_alert_only_for_a_braked_process_someone_resumed(self):
         self.g.brake.frozen[4245] = {"start": 1}
+        self.g.gate_stopped = {4245}
         for state, alerted in (("T", False), ("R", True)):
             self.g.queue.clear()
             with mock.patch.object(self.gate.os.path, "exists", lambda p: True), \

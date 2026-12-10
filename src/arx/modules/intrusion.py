@@ -47,6 +47,7 @@ MAX_PER_HOUR = 3
 MAX_SIGNALS = 40
 
 ACCESS, EXEC, PERSIST, PRIVESC, EVASION, IMPACT = "access", "exec", "persist", "privesc", "evasion", "impact"
+DISCOVERY = "discovery"   # rc9: explorar la red desde dentro (otra clase: con ejecutar algo de /tmp, ya son dos)
 _PERSIST_GROUPS = {"cron", "cron_spool", "at_jobs", "anacron", "systemd", "systemd_user", "user_shell_init",
                    "shell_init", "shell_init_rhel", "authorized_keys_users", "authorized_keys_root", "rc_local",
                    "rc_local_rhel", "motd", "udev", "kmod_conf", "ld_preload", "pam", "pam_modules"}
@@ -200,7 +201,7 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
     if kind in ("fileless_exec", "reverse_shell", "unexpected_exec", "webshell_file", "attack_tool"):
         return EXEC, sev
     if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia)
-        return EXEC, sev
+        return DISCOVERY, sev
     if kind == "gate_denied" and t.get("user"):   # B2: intentó ejecutar desde /tmp y el gate se lo negó: es un intento
         return EXEC, sev
     if kind == "cryptominer":
@@ -262,6 +263,7 @@ TACTIC_NAMES = {TA_ACCESS: "initial access", TA_EXEC: "execution", TA_PERSIST: "
 _TOOL_TACTIC = {"tunnel": TA_C2, "implant": TA_C2, "scanner": TA_DISCOVERY, "privesc_kit": TA_DISCOVERY,
                 "brute": TA_CRED, "cred_theft": TA_CRED, "log_wiper": TA_IMPAIR}
 _CLS_TACTIC = {ACCESS: TA_ACCESS, EXEC: TA_EXEC, PERSIST: TA_PERSIST, PRIVESC: TA_PRIVESC, EVASION: TA_IMPAIR,
+               DISCOVERY: TA_DISCOVERY,
                IMPACT: TA_IMPACT}
 POINTS_ACCESS, POINTS_WEAK, POINTS_SERIOUS, POINTS_CRIT, POINTS_UNAMBIGUOUS = 25, 10, 35, 45, 60
 CHAIN_BONUS = 10
@@ -1192,7 +1194,7 @@ def _origins_of_locked() -> dict[str, list[str]]:
 
 
 _CLASS_LABEL = {ACCESS: "access", EXEC: "execution", PERSIST: "persistence", PRIVESC: "privilege escalation",
-                EVASION: "evasion", IMPACT: "impact"}
+                EVASION: "evasion", IMPACT: "impact", DISCOVERY: "discovery"}
 
 
 def classes_text(classes) -> str:

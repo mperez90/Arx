@@ -47,7 +47,7 @@ IDLE_DETACH_S = 60
 MAY_WRITE = 0x2
 FMODE_WRITE = 0x2
 PROT_WRITE, MAP_SHARED = 0x2, 0x1
-S_IFMT, S_IFREG = 0o170000, 0o100000
+S_IFMT, S_IFREG, S_IFBLK = 0o170000, 0o100000, 0o060000
 MAX_FROZEN = 1024
 HOLD_NS = 15 * 60 * 10**9          # cada renovación da 15 min más; el gate renueva mientras siga vivo y frenado
 NO_CG = (0, 1)                      # el cgroup raíz y «sin cgroup»: nunca se congelan enteros
@@ -105,8 +105,8 @@ def offsets(btf: b.BTF) -> dict | None:
 
 
 def _filter(hook: str, off: dict) -> list:
-    """Lo que decide si esta llamada escribe en un fichero REGULAR (r1 = ctx al entrar; r6 = ctx después); si no, se
-    permite sin mirar mapas."""
+    """Lo que decide si esta llamada escribe en un fichero REGULAR o en un disco (r1 = ctx al entrar; r6 = ctx después);
+    si no (un pipe, un socket, un terminal), se permite sin mirar mapas."""
     arg = 8 * off["arg"][hook]
     out = [b.mov_reg(6, 1)]
     if hook == "permission":
@@ -128,7 +128,9 @@ def _filter(hook: str, off: dict) -> list:
     else:
         out += [b.ldx_dw(2, 2, off["f_inode"])]
     out += [("jeq_imm", 2, 0, "allow"), ldx_h(3, 2, off["i_mode"]), b.and_imm(3, S_IFMT),
-            ("jne_imm", 3, S_IFREG, "allow")]
+            ("jeq_imm", 3, S_IFREG, "regular"),
+            ("jne_imm", 3, S_IFBLK, "allow"),      # un disco entero (un borrador o un cifrador de disco), también
+            "regular"]
     return out
 
 
@@ -271,7 +273,15 @@ class Brake:
                         pass
 
     def _armed(self) -> None:
-        """El contador del núcleo, solo cuando cambia; al quedarse sin nadie empieza la cuenta para soltar."""
+        """El contador del núcleo, solo cuando cambia; al quedarse sin nadie empieza la cuenta para soltar. Y la lista
+        de frenados, para quien va a reanudar uno (request_thaw)."""
+        pids = sorted(self.frozen)
+        if pids != getattr(self, "_published", None):
+            self._published = pids
+            try:
+                config.write_json(frozen_path(), pids)
+            except OSError:
+                pass
         n = len(self.frozen) + len(self.frozen_cg)
         if n == self._count:
             return
@@ -287,7 +297,7 @@ class Brake:
         return all(h in self.links for h in self.hooks)
 
     def freeze(self, pid: int, start=None, cgroup: int | None = None, cg_path: str | None = None,
-               anchor: int | None = None, hold_ns: int = HOLD_NS) -> bool:
+               anchor: int | None = None, hold_ns: int = HOLD_NS, root: int | None = None) -> bool:
         """Desde ya, el núcleo niega a ese proceso (y a sus hijos directos) escribir en ficheros regulares. Con `cgroup`
         y un `anchor` (su lanzador, que no es una shell ni sshd), también a todo ese cgroup mientras el lanzador viva.
         Devuelve si quedó en el mapa."""
@@ -297,7 +307,7 @@ class Brake:
         try:
             b.map_update(self.tgid_fd, struct.pack("<I", pid), struct.pack("<Q", until))
             with self.lock:
-                self.frozen[pid] = {"start": start, "until": until, "cg": None}
+                self.frozen[pid] = {"start": start, "until": until, "cg": None, **({"root": root} if root else {})}
             if cgroup and anchor:
                 self._freeze_cg(pid, cgroup, cg_path, until, anchor)
             self._armed()
@@ -336,14 +346,20 @@ class Brake:
             self.frozen_cg.pop(cgroup, None)
 
     def thaw(self, pid: int, released: bool = True) -> None:
-        """Lo suelta. `released` (Arx lo reanudó, una persona lo aceptó): también los cgroups que se frenaron por él."""
+        """Lo suelta. `released` (Arx lo reanudó, una persona lo aceptó): también los cgroups que se frenaron por él y
+        los descendientes que se frenaron por él."""
         with self.lock:
             self.frozen.pop(pid, None)
+            kids = [p for p, r in self.frozen.items() if r.get("root") == pid] if released else []
         b.map_delete(self.tgid_fd, struct.pack("<I", pid))
+        b.map_delete(self.hits_fd, struct.pack("<I", pid))
+        self.seen_hits.pop(pid, None)
         if released:
             for cg, rec in list(self.frozen_cg.items()):
                 if pid in rec["seen"]:
                     self._drop_cg(cg)
+            for k in kids:
+                self.thaw(k, released=True)
         self._armed()
 
     def refresh(self, alive, cg_alive=None, pid_alive=None) -> list[int]:
@@ -383,6 +399,10 @@ class Brake:
         return out
 
     def close(self) -> None:
+        try:
+            config.write_json(frozen_path(), [])   # sin freno no hay a quién esperar
+        except OSError:
+            pass
         if self.stop is not None:
             self.stop.set()
             self.wake.set()
@@ -417,16 +437,16 @@ def acked_path():
     return config.state_dir() / "kbrake-acked.json"
 
 
-def _gate_brake_on() -> bool:
-    st = config.read_json(config.state_dir() / "gate_state.json", {}) or {}
-    return bool((st.get("brake") or {}).get("on"))
+def frozen_path():
+    """Los tgid frenados ahora (lo escribe el gate cuando cambia): quien va a reanudar uno sabe si debe esperar."""
+    return config.state_dir() / "kbrake-frozen.json"
 
 
 def request_thaw(pids, births: dict | None = None, wait_s: float = THAW_WAIT_S) -> bool:
     """Estos procesos ya no deben quedar frenados. Con el freno activo, espera (hasta `wait_s`) a que el gate confirme
     que los soltó: llámese ANTES de mandarles SIGCONT. Devuelve si quedó confirmado (o si no hacía falta)."""
     pids = [int(p) for p in pids if isinstance(p, int) and p > 1]
-    if not pids or not _gate_brake_on():
+    if not pids:
         return True
     now = time.time()
     ids = []
@@ -441,6 +461,10 @@ def request_thaw(pids, births: dict | None = None, wait_s: float = THAW_WAIT_S) 
             config.write_json(thaw_path(), cur[-THAW_MAX:])
     except OSError:
         return False
+    # se escribe siempre (el estado del gate puede ir por detrás); se espera solo si alguno está frenado de verdad
+    braked = set(config.read_json(frozen_path(), []) or [])
+    if not braked & set(pids):
+        return True
     end = time.monotonic() + max(0.0, wait_s)
     while True:
         done = set(config.read_json(acked_path(), []) or [])
