@@ -8084,13 +8084,22 @@ class UpgradeMarkTests(unittest.TestCase):
         import contextlib
         from arx.modules import baseline, guard
         seen = []
+
+        class Stop(Exception):
+            pass
+
+        def stop(base):   # rc7: sin base el guardián ya no sale, empieza a aprender; aquí se para justo ahí
+            raise Stop
         with mock.patch.object(guard.config, "load_config", lambda: {"lang": "en"}), \
                 mock.patch.object(baseline, "load", lambda: None), \
+                mock.patch.object(guard, "_start_learning", stop), \
                 mock.patch.object(self.s, "clear_upgrade_mark", lambda: seen.append("cleared")), \
                 contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(guard.run(once=True), 1)
+            with self.assertRaises(Stop):
+                guard.run(once=True)
             self.assertEqual(seen, [])  # un barrido suelto no es el servicio
-            self.assertEqual(guard.run(once=False), 1)
+            with self.assertRaises(Stop):
+                guard.run(once=False)
         self.assertEqual(seen, ["cleared"])
 
 

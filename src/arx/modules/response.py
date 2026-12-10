@@ -758,6 +758,31 @@ def _note_reverted(blocks: list[dict], by: str) -> None:
 _HOLD_KINDS = {"fileless_exec", "cryptominer", "ptrace_attach", "reverse_shell", "attack_tool"}
 _STRONG_HARM = ("static analysis flagged it", "its file was deleted while it runs",
                 "started by a network service (webshell pattern)", "comes from a session the baseline does not know")
+# Lo que es daño SIN mirar lo normal de este servidor (rc7, minuto cero): «una sesión que la base no conoce» depende de
+# la base, y mientras se aprende diría eso de cualquier programa del administrador.
+_UNIVERSAL_HARM = _STRONG_HARM[:3]
+# Lo que se contiene solo aunque Arx no tenga `--enforce` (doctrina de rc7, decisión de Mauricio: «en casos de
+# vulneración confirmada debe actuar sin aprobación humana»): no depende de lo aprendido y no deja dudas. Lo anómalo
+# (un puerto, un ejecutable o un destino nuevos sin daño) sigue esperando a `--enforce`.
+UNEQUIVOCAL_KINDS = frozenset({"auth_bruteforce", "port_scan", "credential_guessed", "flood", "intel_ip",
+                               "webshell_file", "ransomware", "c2_contact"})
+
+
+def unequivocal(finding: dict) -> bool:
+    """¿Es esto un ataque sin necesidad de saber qué es normal aquí? Entonces se contiene aunque no haya `--enforce` (y
+    también mientras Arx aprende)."""
+    kind, sev = finding.get("kind"), finding.get("sev")
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    if kind in UNEQUIVOCAL_KINDS:
+        return True
+    if kind in ("reverse_shell", "fileless_exec", "attack_tool"):
+        return sev in ("high", "crit")
+    if kind == "cryptominer":
+        return not t.get("heuristic")   # por su nombre o su línea de órdenes; la CPU sola es una sospecha
+    if kind in ("executables", "processes", "unexpected_exec"):
+        universal = {tr(x) for x in _UNIVERSAL_HARM} | set(_UNIVERSAL_HARM)
+        return sev in ("high", "crit") and any(h in universal for h in finding.get("harm") or [])
+    return False
 
 
 def _suspended_text(finding: dict, revert: dict, n: int) -> str:

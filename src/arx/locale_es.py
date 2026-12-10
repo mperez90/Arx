@@ -5328,4 +5328,29 @@ ES = {
         "IP {ip} bloqueada en nftables sin plazo, hasta que decidas: mantenerla, hacerla permanente o levantarla (arx blocks)",
     "IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); only new connections: those already open stay up":
         "IP {ip} bloqueada en ufw sin plazo, hasta que decidas (arx blocks); solo las conexiones nuevas: las ya abiertas siguen",
+    # rc7: minuto cero, modos de protección
+    "  ⚠ not learned (it looks like an attack, not like normal): {items}":
+        "  ⚠ no aprendido (parece un ataque, no lo normal): {items}",
+    "protect the unequivocal (anomalies: alert only; --enforce for those too)":
+        "protege lo inequívoco (lo anómalo: solo aviso; --enforce para actuar también ahí)",
+    "observe only (observe_only): nothing automatic":
+        "solo observar (observe_only): nada automático",
+    "protect: the unequivocal and the anomalies (--enforce)":
+        "protege: lo inequívoco y lo anómalo (--enforce)",
+    "  sensors: {active}  ·  {v}  ·  {v2}":
+        "  sensores: {active}  ·  {v}  ·  {v2}",
+    "Arx: the baseline is mature and sealed. From now on it also watches what is new on this server, not only the unequivocal.":
+        "Arx: la línea base está madura y sellada. Desde ahora vigila también lo nuevo en este servidor, no solo lo inequívoco.",
+    "  learning: the unequivocal (an intrusion, ransomware, a reverse shell, brute force…) is contained from now on; what depends on this server's normal waits for the baseline, which seals itself when mature":
+        "  aprendiendo: lo inequívoco (una intrusión, un ransomware, una reverse shell, la fuerza bruta…) se contiene desde ya; lo que depende de lo normal de este servidor espera a la línea base, que se sella sola al madurar",
+    "  run  arx setup  first.":
+        "  ejecuta antes  arx setup.",
+    "ℹ Default mode: Arx contains the unequivocal on its own (a confirmed intrusion, ransomware, a reverse shell, brute force, a miner…) and only alerts on what is merely new. Once you trust its findings (arx status), it can act on those too:\n  arx service install --enforce\n":
+        "ℹ Modo por defecto: Arx contiene por su cuenta lo inequívoco (una intrusión confirmada, un ransomware, una reverse shell, la fuerza bruta, un minero…) y de lo que solo es nuevo, avisa. Cuando te fíes de lo que informa (arx status), puede actuar también ahí:\n  arx service install --enforce\n",
+    "protects the unequivocal":
+        "protege lo inequívoco",
+    "observe (the unequivocal is still contained)":
+        "observar (lo inequívoco se sigue conteniendo)",
+    "Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, ransomware, a reverse shell, brute force) is still contained; what is only new is just alerted.":
+        "Modo {target}: se aplica en el próximo barrido. Lo inequívoco (una intrusión confirmada, un ransomware, una reverse shell, la fuerza bruta) se sigue conteniendo; lo que solo es nuevo, solo se avisa.",
 }

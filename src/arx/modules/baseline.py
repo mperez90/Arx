@@ -411,6 +411,87 @@ def new_baseline() -> dict:
     }
 
 
+# ── aprendizaje limpio (rc7) ─────────────────────────────────────────────────
+# Ahora el guardián vigila mientras aprende, y lo que hace un atacante ese tiempo no puede acabar siendo «lo normal»:
+# lo que corre desde un sitio escribible, desde memoria o borrado; los accesos de una cuenta con una historia de
+# intrusión abierta o desde una dirección que Arx tiene bloqueada; y lo que Arx ya puso en cuarentena.
+_NEVER_LEARN_EXEC = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")
+
+
+def _attacker_marks() -> tuple[set, set, set]:
+    """(cuentas con historia de intrusión, IP bloqueadas por Arx, rutas en cuarentena)."""
+    users, ips, paths = set(), set(), set()
+    try:
+        from arx.modules import intrusion
+        for user, actor in (intrusion.load().get("actors") or {}).items():
+            if actor.get("contained_at") or intrusion.score((actor.get("signals") or []) +
+                                                            (actor.get("history") or []))[0] >= intrusion.STORY_OPEN:
+                users.add(str(user))
+    except Exception:  # noqa: BLE001 - sin el estado de intrusiones, se aprende como siempre
+        pass
+    try:
+        from arx.modules import response
+        for b in response._load_blocks():
+            rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+            if rv.get("ip"):
+                ips.add(str(rv["ip"]))
+        for q in response.list_quarantine():
+            if q.get("origin"):
+                paths.add(str(q["origin"]))
+    except Exception:  # noqa: BLE001
+        pass
+    return users, ips, paths
+
+
+def clean_sample(snap: dict) -> tuple[dict, list[str]]:
+    """La muestra sin lo que nunca debe ser normal. Devuelve (muestra, lo que se dejó fuera)."""
+    users, ips, paths = _attacker_marks()
+    sets, out = snap.get("sets") or {}, []
+    keep = []
+    for exe in sets.get("executables") or []:
+        e = str(exe)
+        if e.startswith(_NEVER_LEARN_EXEC) or e.endswith(" (deleted)") or e in paths:
+            out.append(e)
+        else:
+            keep.append(exe)
+    sets["executables"] = keep
+    logins = []
+    for item in sets.get("login_users") or []:
+        user, _, origin = str(item).partition("@")
+        if user in users or (origin and origin in ips):
+            out.append(str(item))
+        else:
+            logins.append(item)
+    sets["login_users"] = logins
+    # un ejecutable borrado que sigue corriendo puede ser legítimo (un agente que se actualiza borrando su binario): se
+    # aprende, salvo si venía de un sitio escribible o Arx ya lo puso en cuarentena
+    gone = []
+    for exe in sets.get("fileless") or []:
+        if str(exe).startswith(_NEVER_LEARN_EXEC) or str(exe) in paths:
+            out.append(str(exe))
+        else:
+            gone.append(exe)
+    sets["fileless"] = gone
+    return snap, out
+
+
+def sample() -> dict:
+    """Una muestra, sin imprimir nada (el guardián mientras aprende), limpia y ya en la base."""
+    from arx.modules import sensors
+    base = load() or new_baseline()
+    if base["meta"].get("sealed"):
+        return base
+    snap = snapshot()
+    snap["sets"]["login_users"] = sorted(set(snap["sets"]["login_users"])
+                                         | sensors.accepted_logins(since=_logins_since(base)))
+    snap, left = clean_sample(snap)
+    if left:
+        base["meta"]["not_learned"] = (base["meta"].get("not_learned") or [])[-180:] + left[:20]
+    fold(base, snap)
+    save(base)
+    return base
+
+
 def fold(baseline: dict, snap: dict, check_integrity: bool = True) -> dict:
     baseline["meta"]["samples"] += 1
     baseline["meta"]["updated"] = _now()
@@ -1069,6 +1150,11 @@ def run(samples: int = 1, interval: int = 0, seal: bool = False, status: bool = 
         # dentro antes de instalar Arx) no se sella como normal sin que alguien lo pida.
         snap["sets"]["login_users"] = sorted(set(snap["sets"]["login_users"])
                                              | sensors.accepted_logins(since=_logins_since(baseline)))
+        snap, left = clean_sample(snap)   # rc7: lo de un ataque no se aprende, tampoco con `arx learn`
+        if left:
+            baseline["meta"]["not_learned"] = (baseline["meta"].get("not_learned") or [])[-180:] + left[:20]
+            print(tr("  ⚠ not learned (it looks like an attack, not like normal): {items}",
+                     items=", ".join(left[:5]) + (" …" if len(left) > 5 else "")))
         fold(baseline, snap)
         if i < samples - 1 and interval > 0:
             time.sleep(interval)

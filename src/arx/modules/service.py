@@ -291,10 +291,9 @@ def remove_auto_timer() -> None:
 
 
 def _prereqs_ok() -> bool:
-    from arx.modules import baseline
-
-    base = baseline.load()
-    return bool(config.load_config()) and bool(base and base.get("meta", {}).get("sealed"))
+    """rc7, minuto cero: basta con estar configurado. Sin base sellada el guardián vigila lo inequívoco y aprende a la
+    vez (se sella sola al madurar): no hay días de espera sin defensa."""
+    return bool(config.load_config())
 
 
 def _manual_instructions(dest: Path) -> None:
@@ -356,12 +355,12 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
     pending = not _prereqs_ok()
     if pending:
         print(tr("⚠ Prerequisites missing to run 24/7:"))
-        print(tr("  run  setup → recon → learn → learn --seal  before starting the service."))
+        print(tr("  run  arx setup  first."))
     text = unit_text(exec_start or _default_exec(), enforce)
     if not enforce:
-        print(tr("ℹ OBSERVE mode: Arx detects, logs and alerts, but does not apply Tier 1 "
-                 "actions.\n  Review its findings for a few days (arx status) and, if they are "
-                 "reliable, reinstall with:\n  arx service install --enforce\n"))
+        print(tr("ℹ Default mode: Arx contains the unequivocal on its own (a confirmed intrusion, ransomware, a "
+                 "reverse shell, brute force, a miner…) and only alerts on what is merely new. Once you trust its "
+                 "findings (arx status), it can act on those too:\n  arx service install --enforce\n"))
     # Lo que se pide aquí, en el servidor, manda: un `/mode` anterior desde Telegram seguía en vigor después de reinstalar
     # y el servicio no hacía caso de --enforce (ni de su ausencia) sin decirlo.
     from arx.modules import telegram
@@ -411,7 +410,7 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         r = subprocess.run(["systemctl", "restart", "arx"], check=False)
         if r.returncode == 0:
             print(tr("✓ Arx was already running: restarted with the new unit ({mode}).").format(
-                mode="enforce" if enforce else tr("observe")))
+                mode="enforce" if enforce else tr("protects the unequivocal")))
             return 0
     elif r.returncode == 0:
         print(tr("✓ Arx installed as a systemd service and started (enable --now)."))

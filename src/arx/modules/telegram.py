@@ -118,7 +118,8 @@ def _estado() -> str:
     base = baseline.load()
     pend, locked = response.list_pending(), response.locked_accounts()
     lines = [tr("Arx on guard") if base and base["meta"].get("sealed") else tr("Arx without a sealed baseline"),
-             tr("Mode: {v}", v=tr("protect") if guard.mode_seen() else tr("observe")),
+             tr("Mode: {v}", v=tr("protect") if guard.mode_seen()
+                else tr("observe (the unequivocal is still contained)")),
              tr("Active blocks: {n}", n=len(response._load_blocks())) + (tr(" · ⚠ BRAKE") if response.breaker_tripped() else ""),
              tr("Waiting on your decision: {n}", n=len(pend))]
     if locked:
@@ -331,6 +332,9 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     if target not in _MODES:
         return tr("Usage: /mode observe|protect <code>")
     set_mode(target)
+    if not _MODES[target]:   # rc7: observar no apaga la defensa de lo inequívoco
+        return tr("Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, ransomware, "
+                  "a reverse shell, brute force) is still contained; what is only new is just alerted.", target=target)
     return tr("Mode {target}: applies on the next sweep.", target=target)
 
 

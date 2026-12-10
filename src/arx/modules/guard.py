@@ -90,6 +90,35 @@ _verdict_stats_path = metrics.verdict_stats_path
 
 _SEV_RANK = notify.SEV_RANK
 SUID_EVERY_S = 3600          # el recorrido SUID es caro: cada hora, no cada barrido
+# ── minuto cero (rc7, punto 4 de Mauricio) ────────────────────────────────────
+# El guardián vigila desde que se instala, también mientras aprende: lo inequívoco se avisa y se contiene ya; lo que
+# depende de «lo normal de este servidor» (ejecutables, servicios, puertos, destinos nuevos…) es aprendizaje hasta que
+# la base se selle sola. Las muestras las toma el propio guardián, una por hora (antes, arx-learn.timer, y sin guardia).
+LEARN_SAMPLE_S = 3600
+LEARNING_KINDS = frozenset({
+    "canary", "log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
+    "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
+    "uid0_account", "ptrace_attach", "gate_denied", "gate_avalanche", "sigma", "log_injection", "block_decisions",
+    "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer"})
+_last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
+
+
+def learning_keeps(finding: dict) -> bool:
+    """¿Se avisa (y se contiene si toca) mientras Arx aprende? Lo que es ataque sin mirar la base."""
+    kind = finding.get("kind")
+    if response.unequivocal(finding) or kind in LEARNING_KINDS:
+        return True
+    if kind == "kernel_module_new":   # fuera de árbol o sin firmar: un rootkit es exactamente esto
+        return finding.get("sev") == "crit"
+    if kind == "local_auth_failure":  # una cuenta fuera de sudoers intentando ser root
+        return bool((finding.get("target") or {}).get("denied"))
+    return False
+
+
+def acts_on(finding: dict, enforce: bool, protect: bool) -> bool:
+    """¿Se ejecuta el nivel 1 de este hallazgo? Lo inequívoco, siempre que Arx proteja (todo salvo `observe_only`);
+    lo anómalo, solo con `--enforce`."""
+    return bool(protect) and (bool(enforce) or response.unequivocal(finding))
 LLM_MIN_INTERVAL_S = 300     # agrupa lo nuevo de 5 min en una sola consulta
 LLM_DAILY_BUDGET = 48        # consultas/día por host como máximo
 ENRICH_SWEEP_BUDGET_S = 10   # análisis estático por barrido: nunca retrasa la respuesta
@@ -1110,7 +1139,8 @@ def _gate_findings() -> list[dict]:
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
-          cfg: dict | None = None, full: bool = True) -> tuple[list[dict], list[dict]]:
+          cfg: dict | None = None, full: bool = True, learning: bool = False,
+          protect: bool = True) -> tuple[list[dict], list[dict]]:
     """Un barrido. `full=False` (M5.3) salta lo que vigilan los eventos (integridad de ficheros y SUID, que ya era
     horario): solo cuando `events` está sano; guard decide."""
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
@@ -1121,10 +1151,10 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
     sensors.set_known_agents((base.get("sets") or {}).get("remote_agents") or ())
     findings = (
-        baseline.compare(base, snap)
+        ([] if learning else baseline.compare(base, snap))   # aprendiendo, «nuevo» no significa nada todavía
         + _quietly(lambda: _closed_listeners(portwatch.take(),
                                              set((snap.get("sets") or {}).get("listen_ports") or ())), [])
-        + (_integrity_drift(base, include_suid) if full else [])
+        + (_integrity_drift(base, include_suid) if full and not learning else [])
         + canaries.check()
         + sensors.collect_events()
     )
@@ -1139,7 +1169,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
-    findings += _quietly(lambda: flood.sweep(bool(enforce), cfg), [])   # B1: inundaciones, frenadas por origen
+    findings += _quietly(lambda: flood.sweep(bool(protect), cfg), [])   # B1: inundaciones (inequívoco: sin --enforce)
     _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
         _self_checked[0] = time.monotonic()
@@ -1171,12 +1201,15 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     finally:
         provenance.set_batch_logins(())
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))
+    _last_signals[0] = findings   # la historia de una intrusión los mira todos (también un acceso mientras se aprende)
+    if learning:
+        findings = [f for f in findings if learning_keeps(f)]
     sweepcache.end_sweep()  # las respuestas (bloquear, cerrar una sesión) preguntan de nuevo, no leen lo del barrido
     _quietly(lambda: intel.prefetch(findings), None)  # W11: la reputación de las IP, ya, en otro hilo
     outcomes = []
     for f in findings:
         try:
-            outcomes.append(response.handle(f, enforce=enforce, cfg=cfg))
+            outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
         except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
             outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
                              "status": tr("error processing the finding ({name})",
@@ -2046,6 +2079,53 @@ class SlowLayer:
         return assessment
 
 
+def _mode_text(protect: bool, enforce: bool) -> str:
+    if not protect:
+        return tr("observe only (observe_only): nothing automatic")
+    if enforce:
+        return tr("protect: the unequivocal and the anomalies (--enforce)")
+    return tr("protect the unequivocal (anomalies: alert only; --enforce for those too)")
+
+
+_learn_state = {"sampled_at": None}
+
+
+def _start_learning(base: dict | None) -> dict:
+    """Sin base sellada: la primera muestra (limpia: nada de lo que ya parezca un ataque) si no hay ninguna, y el
+    estado del aprendizaje automático (desde cuándo, cuántos días), que es lo que decide cuándo se sella sola."""
+    if not base or not base["meta"].get("samples"):
+        _quietly(lambda: baseline.sample(), None)
+        _learn_state["sampled_at"] = time.monotonic()
+        base = baseline.load() or baseline.new_baseline()
+    if not baseline.auto_state():
+        _quietly(lambda: config.write_json(baseline._auto_path(), {"started_at": baseline._now(),
+                                                                   "days": baseline.configured_days()}), None)
+    return base
+
+
+def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
+    """Una muestra por hora mientras se aprende; madura y pasados los días, se sella sola y el guardián sigue ya con
+    todo (sin reiniciarse). Devuelve (¿sigue aprendiendo?, base)."""
+    if base["meta"].get("sealed"):   # la selló alguien (arx learn --seal, el temporizador de antes): ya está
+        return False, base
+    now = time.monotonic()
+    if not once and (_learn_state["sampled_at"] is None or now - _learn_state["sampled_at"] >= LEARN_SAMPLE_S):
+        _learn_state["sampled_at"] = now
+        _quietly(lambda: baseline.sample(), None)
+        base = baseline.load() or base
+    state = baseline.auto_state()
+    if state and base["meta"].get("samples") and baseline.auto_due_to_seal(base, state):
+        if _quietly(lambda: baseline.run(seal=True), 1) == 0:
+            _quietly(lambda: baseline._auto_path().unlink(missing_ok=True), None)
+            msg = tr("Arx: the baseline is mature and sealed. From now on it also watches what is new on this "
+                     "server, not only the unequivocal.")
+            print(msg)
+            if notify.channels(cfg):
+                _quietly(lambda: notify.send(msg, cfg), None)
+            return False, baseline.load() or base
+    return True, base
+
+
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
@@ -2061,9 +2141,12 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(service.clear_upgrade_mark, False)
 
     base = baseline.load()
-    if not base or not base["meta"].get("sealed"):
-        print(tr("No sealed baseline. Run:  arx learn  and then  arx learn --seal"))
-        return 1
+    # rc7, minuto cero: sin base sellada no se espera a nadie. Se vigila ya lo inequívoco y se aprende a la vez; la base
+    # se sella sola cuando madura (los días de `baseline_days`).
+    learning = not base or not base["meta"].get("sealed")
+    if learning:
+        base = _start_learning(base)
+    protect = not cfg.get("observe_only")   # solo para probar: nada automático, ni siquiera lo inequívoco
     if base["meta"].get("migrated_from_v1"):
         print(tr("⚠ Baseline from an earlier version: executables are not watched until you "
                  "re-learn.\n  (arx learn several times and then arx learn --seal)"))
@@ -2083,9 +2166,13 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])])
     chans = notify.channels(cfg)
     print(tr("▸ Arx on guard  ·  tier {tier} ({why})", tier=tier, why=why))
-    print(tr("  sensors: {active}  ·  enforce={v}  ·  {v2}",
-             active=', '.join(active), v='ON' if enforce else 'OFF',
+    print(tr("  sensors: {active}  ·  {v}  ·  {v2}",
+             active=', '.join(active), v=_mode_text(protect, enforce),
              v2=tr("one sweep") if once else tr("every {interval}s", interval=interval)))
+    if learning:
+        print(tr("  learning: the unequivocal (an intrusion, ransomware, a reverse shell, brute force…) is contained "
+                 "from now on; what depends on this server's normal waits for the baseline, which seals itself when "
+                 "mature"))
     if dead_audit:
         print(tr("  ⚠ auditd is installed but cannot reach the kernel's audit (an unprivileged container?): "
                  "see arx doctor"))
@@ -2096,8 +2183,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     last_suid = -SUID_EVERY_S  # primer barrido sí revisa SUID
     last_full, woken = -float(events.BACKUP_SWEEP_S), []  # el primero, entero
     slow = SlowLayer(cfg, base, enforce, threaded=not once)  # --once es síncrono: el barrido espera al modelo
+    slow.protect = protect
     if not once and response._is_linux_root():  # cada exec, al instante (F18.2)
-        mode = execwatch.start(lambda: slow.enforce)
+        # lo que congela la vía caliente es daño (una webshell, sshd antes de autenticar, un script de /tmp de un
+        # servicio): inequívoco, se congela sin --enforce (rc7)
+        mode = execwatch.start(lambda: slow.protect)
         execwatch.set_wake(_wakeup)   # W12: memoria o un minero no esperan al barrido
         sensors.set_follow_wake(_wakeup)   # P0-2: un acceso o un sudo fallido empiezan la historia sin esperar
         from arx.modules import gate as _gate
@@ -2127,7 +2217,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
             print(tr("  CrowdSec: applying its decisions from {lapi}", lapi=crowdsec.settings()["lapi"]))
-        rw = _quietly(lambda: ransomware.start(_wakeup, lambda: slow.enforce, cfg), "unavailable")
+        rw = _quietly(lambda: ransomware.start(_wakeup, lambda: slow.protect, cfg), "unavailable")
         print(tr("  mass encryption (ransomware): {mode}", mode=tr("watched live, {n} data root(s)",
                                                                      n=len(ransomware.status()["roots"]))
                  if rw == "on" else tr("no data roots here") if rw == "off" else tr("not available")))
@@ -2175,6 +2265,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if expired:
             print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
         base = baseline.load() or base  # `arx accept` debe valer sin reiniciar el servicio
+        if learning:
+            learning, base = _learning_step(base, cfg, once)
         slow.base = base
         enforce = slow.enforce = telegram.effective_enforce(started_with)  # /modo desde el chat
         config.write_json(_mode_seen_path(), {"enforce": enforce})
@@ -2192,7 +2284,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo
         last_start = time.monotonic()
         try:
-            findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full)
+            findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full,
+                                       learning=learning, protect=protect)
             if not once:   # CrowdSec activado después de arrancar (arx intel crowdsec --key): sin reiniciar Arx
                 from arx.modules import crowdsec
                 _quietly(crowdsec.start, False)
@@ -2205,8 +2298,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             continue
         if not once:
             _quietly(functools.partial(_ai_shadow_check, cfg), None)
-        if not once or enforce:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
-            for rep in _quietly(functools.partial(_intrusions, findings, cfg, enforce), []) or []:
+        if not once or protect:   # una intrusión confirmada se contiene en el acto (y lo pendiente sin respuesta, al minuto)
+            signals = _last_signals[0] if _last_signals[0] is not None else findings
+            for rep in _quietly(functools.partial(_intrusions, signals, cfg, protect), []) or []:
                 print("\n  ⚠ " + str(rep.get("summary") or "").replace("\n", "\n  "))
         new = [o for o in outcomes if o.get("new")]
         if verbose or new or once:
