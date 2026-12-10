@@ -1582,6 +1582,7 @@ carpetas; nada en los tres sistemas limpios).
 Un núcleo que miente no se limpia desde dentro: el aviso lo dice (crítico) y la salida es aislar el servidor y
 reinstalarlo desde una imagen de confianza. Los avisos de Arx salen por sus propios canales y por el testigo (sección
 11.9). Para aceptar una herramienta legítima que engancha una de estas funciones: `sudo arx accept <id>`.
+Desde un sistema de rescate, `arx verify-disk` enseña qué se cambió en el disco antes de reinstalar (sección 11.18).
 
 Mejor que cazar un rootkit es que no entre. La puntuación de seguridad (`arx proposals`, `arx doctor`) comprueba los
 tres ajustes del núcleo que cierran esa puerta, y dice por qué y cómo; Arx nunca los aplica por su cuenta, porque
@@ -2233,6 +2234,40 @@ la fuente de verdad y no toca nada:
   Medido con Kimi K3.1 Pro en Debian 13 con 40 hechos: unos 3 minutos y 0,08 USD (`low`: 75 s y 0,03 USD). Mientras
   piensa, Arx lo dice cada 30 s. Si nada cambió desde la última revisión, `arx vulns review` la vuelve a mostrar sin
   preguntar; `--new` pregunta igualmente.
+
+### 11.18 `arx verify-disk`: el disco comprobado desde fuera del servidor
+
+Un núcleo que miente no se comprueba desde dentro. `arx verify-disk` lee en frío el disco de un servidor, sin montarlo y
+sin fiarse de nada suyo salvo sus bytes, desde un sistema de rescate o desde otra máquina con una imagen del disco:
+
+```bash
+sudo arx verify-disk --make-manifest /root/arx-manifest.json   # en el servidor sano; después cópialo fuera de él
+sudo arx verify-disk /dev/sda                                  # desde el rescate: el disco entero o una partición
+sudo arx verify-disk /dev/sda --manifest arx-manifest.json     # y compararlo con lo que dijo el servidor sano
+sudo arx verify-disk disco-servidor.img --json                 # una imagen, para máquinas
+```
+
+Encuentra el sistema de ficheros ext2/3/4 del sistema (GPT, MBR o una partición suelta; con LVM, actívalo antes con
+`vgchange -ay` y pásale `/dev/mapper/…`) y comprueba:
+
+- **Paquetes:** cada fichero de cada paquete contra su base (los `md5sums` de dpkg o los digests de `rpmdb.sqlite`),
+  salvo los de configuración, que cambia su dueño, y los que otro paquete desvió.
+- **Persistencia:** `/etc/ld.so.preload`, cron (del sistema y de cada cuenta), unidades de systemd, `authorized_keys`,
+  `rc.local`, perfiles, reglas de udev, módulos del núcleo, módulos PAM y ficheros SUID/SGID que no instaló ningún
+  paquete.
+- **Tu manifiesto:** quien fue root pudo reescribir la base de paquetes para que cuadre con un troyano; el manifiesto que
+  guardaste fuera del servidor, no. Lleva el sha256 de los binarios del sistema, PAM, la configuración de SSH y sudo,
+  las cuentas, las unidades y cron, hecho en el servidor sano y, si su raíz es ext4, leído del disco por debajo del
+  sistema de ficheros.
+
+Código de salida: 0 nada fuera de sitio, 1 algo que mirar, 2 no se pudo leer el disco. Medido en Ubuntu 24.04, Debian 13
+y Rocky 9 limpios: de 30.000 a 65.000 ficheros de paquete comprobados en 8-17 s, nada fuera de sitio; un fichero de
+paquete cambiado, un SUID ajeno, un módulo del núcleo ajeno, un crontab editado y un binario nuevo, todos encontrados.
+
+**Con Hetzner:** en la Cloud Console, *Rescue* → activa el rescate (linux64) con tu llave SSH → *Power* → reset. Entra en
+el sistema de rescate, `apt-get install -y python3` si falta, copia Arx (`arx.pyz` de la versión) y tu manifiesto, y
+ejecuta `python3 arx.pyz verify-disk /dev/sda --manifest arx-manifest.json`. Al terminar, reinicia normal. Otros
+proveedores tienen lo mismo (arrancar en rescate, o conectar el disco a otro servidor).
 
 ## 12. El programa de mejora
 

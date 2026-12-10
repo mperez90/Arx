@@ -685,6 +685,11 @@ def cmd_profile(args: argparse.Namespace) -> int:
     return selfprofile.run_cli(args.seconds, wait=not args.no_wait)
 
 
+def cmd_verify_disk(args: argparse.Namespace) -> int:
+    from arx.modules import verifydisk
+    return verifydisk.run(args.device, args.manifest, args.make_manifest, args.json)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     from arx.modules import doctor
     return doctor.run(as_json=args.json, model=args.model, send_test=args.send_test, network=args.network)
@@ -901,6 +906,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--no-wait", action="store_true", dest="no_wait",
                         help=tr("leave the request and return; read it later with --last"))
     p_prof.add_argument("--last", action="store_true", help=tr("show the last report"))
+    p_vd = sub.add_parser("verify-disk", help=tr("check a server's disk from outside it (a rescue system or "
+                                                 "another machine): packages, persistence and your manifest"))
+    p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (read-only, never mounted)"))
+    p_vd.add_argument("--manifest", metavar="FILE", help=tr("the manifest the healthy server made (arx verify-disk "
+                                                            "--make-manifest)"))
+    p_vd.add_argument("--make-manifest", metavar="FILE", dest="make_manifest",
+                      help=tr("on the healthy server: write the hashes of what a rootkit usually touches, to keep "
+                              "off the server"))
+    p_vd.add_argument("--json", action="store_true")
     p_doc = sub.add_parser("doctor", help=tr("is Arx really protecting this server? what fails and how to fix it (it "
                                                   "creates a short-lived test scope to check the maintenance isolation)"))
     p_doc.add_argument("--json", action="store_true", help=tr("the same for machines (exit code: 0 ok, 1 warnings, "
@@ -987,7 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,
                 "recover": cmd_recover,
-                "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "vaccines": cmd_vaccines,
+                "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "verify-disk": cmd_verify_disk, "vaccines": cmd_vaccines,
                 "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,

@@ -54,6 +54,7 @@ class Ext4:
                 and self.desc_size in (32, 64, 128, 256, 512, 1024)):
             raise NotExt4("implausible superblock")
         self._tables: dict[int, int] = {}
+        self._dirs: dict[int, dict] = {}      # listados por inodo (verify-disk resuelve miles de rutas)
 
     # E/S
     def _pread(self, n: int, off: int) -> bytes:
@@ -155,7 +156,17 @@ class Ext4:
         return bytes(buf)
 
     # directorios
-    def listdir(self, ino: dict) -> dict[str, tuple[int, str]]:
+    def listdir(self, ino: dict, cache: bool = False) -> dict[str, tuple[int, str]]:
+        if cache and ino["ino"] in self._dirs:
+            return self._dirs[ino["ino"]]
+        out = self._listdir(ino)
+        if cache:
+            if len(self._dirs) > 8192:
+                self._dirs.clear()
+            self._dirs[ino["ino"]] = out
+        return out
+
+    def _listdir(self, ino: dict) -> dict[str, tuple[int, str]]:
         if not stat.S_ISDIR(ino["mode"]) or ino["flags"] & ENCRYPT_FL:
             return {}
         out: dict[str, tuple[int, str]] = {}
@@ -221,7 +232,18 @@ def fs_type(path: str, mounts: str = "/proc/self/mounts") -> str | None:
     return found
 
 
-def open_for(path: str):
+def fresh(fd: int) -> None:
+    """Lo que se lea del dispositivo, del disco y no de su caché. La caché de un dispositivo de bloques no se entera de
+    lo que se escribe por el sistema de ficheros (otra caché, y otra más si se lee el disco entero y no la partición):
+    tras sync, lo limpio que tenga se descarta. Lo sucio (metadatos de ext4 aún sin escribir) no se toca."""
+    try:
+        os.sync()
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, AttributeError):
+        pass
+
+
+def open_for(path: str, data: bool = False):
     """(Ext4 del dispositivo que contiene `path`, ruta relativa a su punto de montaje, fd) o None si no es ext4 local."""
     from arx.modules import ext4hash
     if fs_type(path) not in ("ext4", "ext3", "ext2"):
@@ -233,6 +255,8 @@ def open_for(path: str):
         fd = os.open(dev, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return None
+    if data:
+        fresh(fd)              # se van a leer datos de ficheros, no solo directorios
     try:
         fs = Ext4(fd)
     except (NotExt4, OSError, struct.error, ValueError):

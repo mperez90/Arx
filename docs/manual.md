@@ -1558,6 +1558,7 @@ in `/root/.ssh`, the disk read found both (36 ms for 26 folders; nothing on the 
 
 A kernel that lies cannot be cleaned from inside: the alert says so (critical) and the way out is to isolate the server
 and reinstall it from a trusted image. Arx's alerts leave through its own channels and the witness (section 11.9).
+From a rescue system, `arx verify-disk` shows what was changed on the disk before you reinstall (section 11.18).
 To accept a legitimate tool that hooks one of these functions: `sudo arx accept <id>`.
 
 Better than catching a rootkit is not letting it in. The security score (`arx proposals`, `arx doctor`) checks the
@@ -2194,6 +2195,39 @@ It is not the source of truth and it touches nothing:
   Measured with Kimi K3.1 Pro on Debian 13 with 40 facts: about 3 minutes and 0.08 USD (`low`: 75 s and 0.03 USD).
   While it thinks, Arx says so every 30 s. If nothing changed since the last review, `arx vulns review` shows it
   again without asking; `--new` asks anyway.
+
+### 11.18 `arx verify-disk`: check the disk from outside the server
+
+A kernel that lies cannot be checked from inside. `arx verify-disk` reads a server's disk cold, without mounting it
+and without trusting anything on it but its bytes, from a rescue system or from another machine with an image of the
+disk:
+
+```bash
+sudo arx verify-disk --make-manifest /root/arx-manifest.json   # on the healthy server; then copy it off the server
+sudo arx verify-disk /dev/sda                                  # from the rescue system: the whole disk or a partition
+sudo arx verify-disk /dev/sda --manifest arx-manifest.json     # and compare with what the healthy server said
+sudo arx verify-disk server-disk.img --json                    # an image, for machines
+```
+
+It finds the system's ext2/3/4 file system (GPT, MBR or a bare partition; for LVM, activate it first with
+`vgchange -ay` and pass `/dev/mapper/…`) and checks:
+
+- **Packages:** every file of every package against its database (dpkg `md5sums`, or the digests in `rpmdb.sqlite`),
+  except configuration files, which their owner changes, and files another package diverted.
+- **Persistence:** `/etc/ld.so.preload`, cron (system and each account), systemd units, `authorized_keys`, `rc.local`,
+  profiles, udev rules, kernel modules, PAM modules and SUID/SGID files that no package installed.
+- **Your manifest:** whoever was root could rewrite the package database to match a trojan; the manifest you kept off
+  the server, they could not. It holds the sha256 of the system binaries, PAM, SSH and sudo settings, accounts, units
+  and cron, made on the healthy server and, when its root is ext4, read from the disk below the file system.
+
+Exit code: 0 nothing out of place, 1 something to look at, 2 the disk could not be read. Measured on clean Ubuntu 24.04,
+Debian 13 and Rocky 9: 30,000-65,000 package files checked in 8-17 s, nothing out of place; a changed package file, a
+foreign SUID file, a foreign kernel module, an edited crontab and a new binary were all found.
+
+**With Hetzner:** in the Cloud Console, *Rescue* → enable rescue (linux64) with your SSH key → *Power* → reset. Log in
+to the rescue system, `apt-get install -y python3` if missing, copy Arx (`arx.pyz` from the release) and your
+manifest, and run `python3 arx.pyz verify-disk /dev/sda --manifest arx-manifest.json`. Reboot normally when done.
+Other providers have the same (a rescue boot, or attaching the disk to another server).
 
 ## 12. The improvement program
 

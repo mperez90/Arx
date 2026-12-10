@@ -241,6 +241,16 @@ Where the running guard spends its CPU, measured inside the service without rest
 the programs it runs, how many it runs, and sampled stacks of each thread. The report stays in Arx's state, readable
 only by root.
 .TP
+.BR "verify-disk " [ \fIdevice\fR ] " " [ \-\-manifest " " \fIfile\fR ] " " [ \-\-make\-manifest " " \fIfile\fR ] " " [ \-\-json ]
+Checks a server's disk from outside it (a rescue system, or another machine with an image): reads the ext2/3/4 file
+system without mounting it (GPT, MBR or a partition), checks every package file against the dpkg or rpm database,
+lists persistence no package installed (ld.so.preload, cron, systemd units, authorized_keys, kernel and PAM modules,
+SUID/SGID files) and, with
+.BR \-\-manifest ,
+compares with the hashes the healthy server wrote with
+.BR \-\-make\-manifest .
+Read\-only. Exit code 0 nothing out of place, 1 something to look at, 2 the disk could not be read.
+.TP
 .BR "doctor " [ \-\-json ] " " [ \-\-model ] " " [ \-\-send\-test ] " " [ \-\-network ]
 Checks that Arx is really protecting this host and prints what fails and how to fix it, one line per check.
 Read\-only, except that it creates a short\-lived systemd scope to test the maintenance isolation. The checks run together within a time limit (4.5 s without the network options); one that does not answer in time is a warning. Exit code 0 all ok, 1 warnings, 2 failures.

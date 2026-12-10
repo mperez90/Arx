@@ -3227,6 +3227,56 @@ ES = {
     "only something inside the kernel hides a file from every program at once (a rootkit hooking the directory listing); Arx read the folder's blocks straight from the disk":
         'solo algo dentro del kernel esconde un fichero a todos los programas a la vez (un rootkit que engancha el listado '
         'de directorios); Arx leyó los bloques de la carpeta directamente del disco',
+    "check a server's disk from outside it (a rescue system or another machine): packages, persistence and your manifest":
+        'comprueba el disco de un servidor desde fuera de él (un sistema de rescate u otra máquina): paquetes, persistencia y tu manifiesto',
+    'disk, partition or image (read-only, never mounted)':
+        'disco, partición o imagen (solo lectura, nunca se monta)',
+    'the manifest the healthy server made (arx verify-disk --make-manifest)':
+        'el manifiesto que hizo el servidor sano (arx verify-disk --make-manifest)',
+    'on the healthy server: write the hashes of what a rootkit usually touches, to keep off the server':
+        'en el servidor sano: escribe los resúmenes de lo que suele tocar un rootkit, para guardarlos fuera del servidor',
+    '▸ Arx · disk {d}  ({os}, file system at byte {o})':
+        '▸ Arx · disco {d}  ({os}, sistema de ficheros en el byte {o})',
+    '  packages ({m})   {n} files checked against their database · {c} changed':
+        '  paquetes ({m})   {n} ficheros comprobados contra su base · {c} cambiados',
+    '  packages         no dpkg or rpm database found':
+        '  paquetes         no hay base de dpkg ni de rpm',
+    '  ✗ /etc/ld.so.preload loads: {v}':
+        '  ✗ /etc/ld.so.preload carga: {v}',
+    'kernel modules no package installed':
+        'módulos del kernel que no instaló ningún paquete',
+    'SUID/SGID files no package installed':
+        'ficheros SUID/SGID que no instaló ningún paquete',
+    'PAM modules no package installed':
+        'módulos PAM que no instaló ningún paquete',
+    '  persistence no package installed (check each one is yours):':
+        '  persistencia que no instaló ningún paquete (comprueba que cada una es tuya):',
+    '  crontabs of accounts: {v}':
+        '  crontabs de cuentas: {v}',
+    '  {f}: {n} key(s) {c}':
+        '  {f}: {n} llave(s) {c}',
+    '  manifest of {h} ({t}): {c} changed, {x} missing, {n} new':
+        '  manifiesto de {h} ({t}): {c} cambiados, {x} faltan, {n} nuevos',
+    '  other ext file systems on this disk (not checked): at bytes {v}':
+        '  otros sistemas ext en este disco (sin comprobar): en los bytes {v}',
+    '\n  {n} thing(s) to look at.':
+        '\n  {n} cosa(s) que mirar.',
+    '\n  Nothing out of place.':
+        '\n  Nada fuera de sitio.',
+    '✓ manifest with {n} files written to {p} ({how}). Keep it off this server: on your computer or the witness. Check later from a rescue system: arx verify-disk /dev/sdX --manifest {p}':
+        '✓ manifiesto con {n} ficheros en {p} ({how}). Guárdalo fuera de este servidor: en tu ordenador o en el testigo. Compruébalo después desde un sistema de rescate: arx verify-disk /dev/sdX --manifest {p}',
+    'Use: arx verify-disk <disk|partition|image> [--manifest FILE]  ·  arx verify-disk --make-manifest FILE':
+        'Uso: arx verify-disk <disco|partición|imagen> [--manifest FICHERO]  ·  arx verify-disk --make-manifest FICHERO',
+    'no ext2/3/4 file system with /etc and /usr on {p}':
+        'no hay un sistema ext2/3/4 con /etc y /usr en {p}',
+    'Cannot read {d}: {e}':
+        'No se puede leer {d}: {e}',
+    'Cannot read the manifest: {e}':
+        'No se puede leer el manifiesto: {e}',
+    'read from the disk below the file system':
+        'leído del disco por debajo del sistema de ficheros',
+    'read through the file system':
+        'leído a través del sistema de ficheros',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':
