@@ -31,11 +31,11 @@ word() { echo "$WORD" | docker exec -i "$VIC" arx "$@" 2>/dev/null; }
 reaches() { a nc -z -w 3 victim "$1" 2>/dev/null; }
 # Arx corre como root con el .deb: un trozo de Python con su mismo código
 vpy() { docker exec -i "$VIC" python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); $1"; }
-# Libera lo que caduca, como si hubiera pasado la hora (la cuenta no caduca)
+# Libera lo que caduca, como si hubiera pasado el techo de la reincidencia (7 días; la cuenta no caduca)
 release() {
   vpy "from datetime import datetime, timedelta, timezone as t
 from arx.modules import response as r
-r.expire_blocks(now=datetime.now(t.utc) + timedelta(minutes=61))"
+r.expire_blocks(now=datetime.now(t.utc) + timedelta(days=8))"
 }
 # Pizarra limpia entre escenarios: si no, el freno y "reaparece → decide tú" los mezclan
 slate() {

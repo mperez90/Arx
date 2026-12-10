@@ -125,7 +125,8 @@ def release():
     el C2 y el origen de una intrusión esperan a que alguien decida), levantados como lo haría una persona."""
     from datetime import datetime, timedelta, timezone
     from arx.modules import response
-    later = datetime.now(timezone.utc) + timedelta(minutes=61)
+    # más allá del techo de la reincidencia (rc8: quien vuelve se bloquea 6 h, 24 h, 7 días)
+    later = datetime.now(timezone.utc) + timedelta(days=8)
     n = len(response.expire_blocks(now=later))
     for fp in {str(b.get("fp") or "") for b in response._load_blocks() if b.get("decision") in response.BLOCK_DECISIONS}:
         if fp and response.lift_blocks(fp, "lab")[0]:
