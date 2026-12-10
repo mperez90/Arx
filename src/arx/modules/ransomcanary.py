@@ -19,6 +19,7 @@ import hashlib
 import io
 import os
 import random
+import re
 import stat
 import time
 import zipfile
@@ -103,10 +104,50 @@ def content(ext: str, seed: int) -> bytes:
 
 
 # ── dónde y con qué nombre ───────────────────────────────────────────────────
-def candidate_dirs(roots: list[str], limit: int = MAX_DIRS, skip: list[str] | None = None) -> list[tuple[str, int]]:
-    """(directorio, ficheros) de las raíces de datos, sin seguir enlaces ni salir del sistema de ficheros, sin
-    directorios ocultos ni lo de `skip` (las raíces web); los que más ficheros tienen primero."""
+# Sistemas de ficheros locales: los datos de un servidor suelen estar en un disco aparte montado bajo /srv o /home
+# (XFS en RHEL, ext4, btrfs). Ahí también van cebos. Nunca en red (nfs, cifs: el que cifra está en otra máquina y el
+# gate no lo ve), FUSE, overlay de contenedores ni pseudo-sistemas.
+LOCAL_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "jfs", "reiserfs", "bcachefs", "nilfs2",
+                      "tmpfs"})
+SUBVOL_FS = frozenset({"btrfs", "zfs", "bcachefs"})   # subvolúmenes: otro st_dev sin ser un punto de montaje
+
+
+def _unescape(s: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def mount_types(path: str = "/proc/self/mounts") -> dict[str, str]:
+    """{punto de montaje: tipo}. El último montaje sobre un mismo punto es el que se ve."""
+    out: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3:
+                    out[os.path.normpath(_unescape(parts[1]))] = parts[2]
+    except OSError:
+        pass
+    return out
+
+
+def fs_of(path: str, mounts: dict[str, str]) -> str | None:
+    """El tipo del sistema de ficheros que contiene `path` (el montaje más largo que lo contiene)."""
+    p = os.path.normpath(path)
+    while True:
+        if p in mounts:
+            return mounts[p]
+        if p in ("/", ""):
+            return None
+        p = os.path.dirname(p)
+
+
+def candidate_dirs(roots: list[str], limit: int = MAX_DIRS, skip: list[str] | None = None,
+                   mounts: dict[str, str] | None = None) -> list[tuple[str, int]]:
+    """(directorio, ficheros) de las raíces de datos, sin seguir enlaces, sin directorios ocultos ni lo de `skip` (las
+    raíces web); los que más ficheros tienen primero. Entra en otros sistemas de ficheros montados debajo solo si son
+    locales (LOCAL_FS): un disco de datos en /srv/datos sí, un NFS en /mnt/copias no."""
     skip = list(skip or [])
+    mounts = mount_types() if mounts is None else mounts
     out: list[tuple[str, int]] = []
     seen = 0
     for root in roots:
@@ -114,9 +155,12 @@ def candidate_dirs(roots: list[str], limit: int = MAX_DIRS, skip: list[str] | No
             dev = os.lstat(root).st_dev
         except OSError:
             continue
-        stack = [(root, 0)]
+        kind = fs_of(root, mounts)
+        if kind is not None and kind not in LOCAL_FS:
+            continue
+        stack = [(root, 0, dev, kind)]
         while stack and seen < WALK_MAX:
-            d, depth = stack.pop()
+            d, depth, ddev, dkind = stack.pop()
             files = 0
             try:
                 with os.scandir(d) as it:
@@ -129,16 +173,29 @@ def candidate_dirs(roots: list[str], limit: int = MAX_DIRS, skip: list[str] | No
                         except OSError:
                             continue
                         if stat.S_ISREG(st.st_mode):
-                            files += 1
-                        elif stat.S_ISDIR(st.st_mode) and st.st_dev == dev and depth < MAX_DEPTH \
-                                and e.name not in SKIP_DIRS and not _under(e.path, skip):
-                            stack.append((e.path, depth + 1))
+                            if st.st_dev == ddev:
+                                files += 1
+                        elif stat.S_ISDIR(st.st_mode) and depth < MAX_DEPTH and e.name not in SKIP_DIRS \
+                                and not _under(e.path, skip):
+                            nxt = _crossing(e.path, st.st_dev, ddev, dkind, mounts)
+                            if nxt is not False:
+                                stack.append((e.path, depth + 1, st.st_dev, nxt))
             except OSError:
                 continue
             if files >= MIN_FILES:
                 out.append((d, files))
     out.sort(key=lambda x: -x[1])
     return out[:limit]
+
+
+def _crossing(path: str, dev: int, parent_dev: int, parent_kind: str | None, mounts: dict[str, str]):
+    """El tipo del sistema de ficheros de `path` si se puede bajar a él; False si no."""
+    if dev == parent_dev:
+        return parent_kind
+    kind = mounts.get(os.path.normpath(path))
+    if kind is None:   # otro dispositivo sin punto de montaje: un subvolumen del mismo btrfs/zfs
+        return parent_kind if parent_kind in SUBVOL_FS else False
+    return kind if kind in LOCAL_FS else False
 
 
 def _name_maker(seed: int):
@@ -287,3 +344,48 @@ def identities() -> set[tuple[int, int]]:
 
 def is_canary(path: str) -> bool:
     return any(c["path"] == path for c in load())
+
+
+# ── terminal ─────────────────────────────────────────────────────────────────
+def summary() -> dict:
+    items = load()
+    return {"enabled": settings()["enabled"], "baits": len(items), "first": sum(bool(c.get("first")) for c in items),
+            "intact": sum(_intact(c) for c in items)}
+
+
+def set_enabled(on: bool) -> None:
+    cfg = config.load_config() or {}
+    r = cfg.get("ransomware") if isinstance(cfg.get("ransomware"), dict) else {}
+    cfg["ransomware"] = {**r, "canaries": bool(on)}
+    config.save_config(cfg)
+
+
+def run_cli(action: str | None) -> int:
+    """list (por defecto) · place: ponerlos ya (y que sigan) · remove: quitarlos y no volver a ponerlos (la palabra la
+    pide quien llama)."""
+    from arx.i18n import tr
+    from arx.redact import printable
+    if action == "place":
+        set_enabled(True)
+        done = place(roots())
+        print(tr("✓ Ransomware baits: {total} in your data folders ({placed} new), {first} first in their folder.",
+                 total=done.get("total", 0), placed=done["placed"], first=done["first"]))
+        return 0
+    if action == "remove":
+        set_enabled(False)
+        n = remove_all()
+        print(tr("✓ {n} ransomware bait file(s) removed from your data folders.", n=n))
+        print(tr("  They will not be planted again until:  arx canaries baits place"))
+        return 0
+    items = load()
+    s = summary()
+    if not items:
+        print(tr("No ransomware baits.") + ("" if s["enabled"] else "  " + tr("(turned off:  arx canaries baits place)")))
+        return 0
+    print(tr("Ransomware baits: {n} · first in their folder: {first} · intact: {intact}",
+             n=s["baits"], first=s["first"], intact=s["intact"]))
+    for c in sorted(items, key=lambda c: c["path"]):
+        marks = ("1º " if c.get("first") else "   ") + ("" if _intact(c) else tr("(touched: replaced at the next pass)"))
+        print(f"  {marks} {printable(c['path'])}")
+    return 0
+

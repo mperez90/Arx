@@ -6,6 +6,9 @@
 #
 #   ARX_HOST="-F cfg servidor" bash lab/ransom-ms-lab.sh                 # todos los modos
 #   ARX_HOST="-F cfg servidor" bash lab/ransom-ms-lab.sh full newfile    # algunos
+#   RLAB_FS=xfs ARX_HOST=… bash lab/ransom-ms-lab.sh                       # en un XFS (o btrfs) de 1 GB en loop
+#                                                                           # montado en /srv/rlab, como un disco
+#                                                                           # de datos aparte
 #
 # Metas (plan de rc8): en ext4, con un cifrador que recorre en orden, 0 ficheros del usuario; en cualquier orden y
 # sistema de ficheros, ≤ 3 por proceso. Solo en servidores de laboratorio: cifra de verdad lo que crea.
@@ -15,49 +18,40 @@ cd "$(dirname "$0")/.."
 MODES=${*:-full head percent dot newfile rename threads perfile sorted slow}
 D=/srv/rlab
 h() { ssh $ARX_HOST "bash -c $(printf %q "$1")"; }
-ssh $ARX_HOST "cat > /root/rlab-emu.py" < lab/ransom/emulator.py
+ssh $ARX_HOST "cat > /usr/local/lib/rlab-emu.py && chmod 755 /usr/local/lib/rlab-emu.py" < lab/ransom/emulator.py
+ssh $ARX_HOST "cat > /root/rlab-data.py" < lab/ransom/dataset.py
 h "id arxlab >/dev/null 2>&1 || useradd -m -s /bin/bash arxlab"
+h "mountpoint -q $D && umount $D; true"
+if [ -n "${RLAB_FS:-}" ]; then
+    h "set -e; command -v mkfs.$RLAB_FS >/dev/null || { (apt-get install -y -qq xfsprogs btrfs-progs || dnf -y -q install xfsprogs) >/dev/null 2>&1; }
+       truncate -s 1G /var/tmp/rlab-$RLAB_FS.img; mkfs.$RLAB_FS -q -f /var/tmp/rlab-$RLAB_FS.img >/dev/null 2>&1 || mkfs.$RLAB_FS -f /var/tmp/rlab-$RLAB_FS.img >/dev/null
+       mkdir -p $D; mount -o loop /var/tmp/rlab-$RLAB_FS.img $D
+       systemctl restart arx; sleep 8"   # el vigía marca el disco nuevo al arrancar (si no, a los 5 min)
+fi
 FS=$(h "mkdir -p $D && findmnt -no FSTYPE -T $D")
+# el Python de Arx (≥ 3.10: en EL9 el python3 de sistema es 3.9), también para el cifrador y los datos
+PY=$(h 'for p in python3.14 python3.13 python3.12 python3.11 python3.10; do command -v $p && exit; done')
+EMU="^[^ ]*python[0-9.]* /usr/local/lib/[r]lab-emu"   # los procesos del cifrador (no el timeout que lo lanza)
 echo "▸ $(h 'hostname') · $(h 'arx --version') · $D en $FS"
 PY_ARX="import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')"
 RESULTS=()
 for mode in $MODES; do
-    h "pkill -9 -f rlab-emu 2>/dev/null; rm -rf $D; mkdir -p $D
-       python3 - <<'PY'
-import os, random, zipfile, io
-D = '$D'
-rng = random.Random(7)
-def doc(ext):
-    if ext == '.pdf':
-        return b'%PDF-1.4\n' + os.urandom(0) + b'x' * rng.randint(4000, 30000) + b'\n%%EOF\n'
-    if ext == '.docx':
-        b = io.BytesIO()
-        with zipfile.ZipFile(b, 'w') as z:
-            z.writestr('word/document.xml', 'texto ' * rng.randint(500, 4000))
-        return b.getvalue()
-    if ext == '.jpg':
-        return b'\xff\xd8\xff\xe0' + bytes(rng.randrange(256) for _ in range(rng.randint(4000, 20000)))
-    if ext == '.png':
-        return b'\x89PNG\r\n\x1a\n' + bytes(rng.randrange(256) for _ in range(rng.randint(4000, 20000)))
-    return ('linea de texto ' * rng.randint(200, 2000)).encode()
-for i in range(10):
-    os.makedirs(f'{D}/carpeta{i}', exist_ok=True)
-    for j in range(40):
-        ext = rng.choice(['.pdf', '.docx', '.jpg', '.png', '.txt'])
-        with open(f'{D}/carpeta{i}/documento{j}{ext}', 'wb') as f:
-            f.write(doc(ext))
-PY
+    h "pkill -9 -f '[r]lab-emu' 2>/dev/null; rm -rf $D/*; mkdir -p $D; $PY /root/rlab-data.py $D
        chown -R arxlab: $D
-       python3 -c \"$PY_ARX; from arx.modules import ransomcanary as r; print(r.place(r.roots()))\" >/dev/null
+       $PY -c \"$PY_ARX; from arx.modules import ransomcanary as r; print(r.place(r.roots()))\" >/dev/null
        systemctl restart arx-gate; sleep 3
        find $D -type f ! -name '.!*' -exec sha256sum {} + | sort -k2 > /root/rlab-before.txt"
     T0=$(date +%s.%N)
-    h "cd /tmp && (setsid sudo -u arxlab timeout 120 python3 /root/rlab-emu.py $mode $D </dev/null >/dev/null 2>&1 &)"
-    # hasta que el cifrador esté parado (T) o haya terminado; como mucho 90 s
+    h "cd /tmp && (setsid sudo -u arxlab timeout 120 $PY /usr/local/lib/rlab-emu.py $mode $D </dev/null >/dev/null 2>&1 &)"
+    # que haya arrancado (sudo y setsid tardan un momento) y luego hasta que esté parado (T) o termine; como mucho 90 s
+    h "for i in \$(seq 1 50); do pgrep -u arxlab -f '$EMU' >/dev/null && exit 0; sleep 0.1; done; echo '  (no arrancó)'"
     STATE="corre"
     for _ in $(seq 1 90); do
-        S=$(h "pids=\$(pgrep -u arxlab -f rlab-emu); [ -z \"\$pids\" ] && echo fin && exit
-               for p in \$pids; do grep -q '^State:.*[Tt] (' /proc/\$p/status || { echo corre; exit; }; done; echo parado")
+        # los python3 del cifrador (no el timeout que lo lanzó): parado = alguno en T y ninguno en R/D (el padre de
+        # «perfile» espera a su hijo en S)
+        S=$(h "pids=\$(pgrep -u arxlab -f '$EMU'); [ -z \"\$pids\" ] && echo fin && exit
+               st=\$(for p in \$pids; do sed -n 's/^State:\t\(.\).*/\1/p' /proc/\$p/status; done | sort -u | tr -d '\n')
+               case \$st in *R*|*D*) echo corre;; *T*|*t*) echo parado;; *) echo corre;; esac")
         if [ "$S" != "corre" ]; then STATE=$S; break; fi
         sleep 1
     done
@@ -65,12 +59,11 @@ PY
     sleep 3   # lo que un hilo tuviera en vuelo
     LOST=$(h "cd / && sha256sum -c /root/rlab-before.txt 2>/dev/null | grep -vc ': OK\$'")
     TOTAL=$(h "wc -l < /root/rlab-before.txt")
-    CANARY=$(h "grep -c 'bait' /var/lib/arx/gate_events.jsonl 2>/dev/null || echo 0")
     SECS=$(python3 -c "print(round($T1 - $T0, 1))")
     RESULTS+=("$(printf '%-8s perdidos %3s de %s · %s a los %s s' "$mode" "$LOST" "$TOTAL" "$STATE" "$SECS")")
-    echo "  ${RESULTS[-1]}"
+    echo "  ${RESULTS[${#RESULTS[@]}-1]}"
     # dejar el siguiente limpio: lo contenido se suelta y se mata (la API de arx undo, sin palabra: es el lab)
-    h "python3 -c \"$PY_ARX
+    h "$PY -c \"$PY_ARX
 from arx.modules import response
 for u in response.undoable():
     if 'rlab' in str(u.get('detail')) or 'python3' in str(u.get('detail')) or 'emu' in str(u.get('detail')):
@@ -78,3 +71,5 @@ for u in response.undoable():
 done
 echo "▸ resumen ($FS)"
 printf '  %s\n' "${RESULTS[@]}"
+[ -n "${RLAB_FS:-}" ] && h "umount $D; rm -f /var/tmp/rlab-$RLAB_FS.img; systemctl restart arx"
+true

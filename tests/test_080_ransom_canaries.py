@@ -127,6 +127,23 @@ class Placement(Base):
         self.assertEqual(ransomcanary.load(), [])
 
 
+    def test_data_disks_mounted_below_get_baits_but_never_network_or_fuse(self):
+        mounts = {"/": "ext4", "/srv/datos": "xfs", "/srv/nas": "nfs4", "/srv/s3": "fuse.s3fs", "/srv/vol": "btrfs"}
+        cross = ransomcanary._crossing
+        self.assertEqual(cross("/srv/datos", 2, 1, "ext4", mounts), "xfs")      # disco de datos aparte
+        self.assertIs(cross("/srv/nas", 3, 1, "ext4", mounts), False)          # en red: el que cifra está en otra
+        self.assertIs(cross("/srv/s3", 4, 1, "ext4", mounts), False)
+        self.assertEqual(cross("/srv/vol/sub", 9, 5, "btrfs", mounts), "btrfs")  # subvolumen: otro st_dev, sin montaje
+        self.assertIs(cross("/srv/raro", 9, 1, "ext4", mounts), False)         # otro dispositivo sin montaje en ext4
+        self.assertEqual(cross("/srv/x", 1, 1, "ext4", mounts), "ext4")
+        self.dirs({"a": 5})
+        self.assertEqual(ransomcanary.candidate_dirs([self.data], mounts={"/": "nfs"}), [])   # la raíz misma, en red
+        with tempfile.NamedTemporaryFile("w", delete=False) as t:
+            t.write("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /srv/mis\\040datos xfs rw 0 0\n")
+        self.addCleanup(os.unlink, t.name)
+        self.assertEqual(ransomcanary.mount_types(t.name), {"/": "ext4", "/srv/mis datos": "xfs"})
+        self.assertEqual(ransomcanary.fs_of("/srv/mis datos/a/b", ransomcanary.mount_types(t.name)), "xfs")
+
 class TheGateDecides(Base):
     def syscall(self, text):
         root = os.path.join(self.d, "proc")
@@ -169,6 +186,96 @@ class TheGateDecides(Base):
             g.handle_canary(9, 5151)
         self.assertEqual(answers, [True])
         self.assertEqual(g.queue[-1]["intent"], "read")
+
+    def test_the_opener_not_yet_asleep_is_waited_for_a_few_milliseconds(self):
+        # el gate puede leer el evento antes de que quien abre se duerma en la espera del permiso (otro núcleo)
+        seq = iter(["running", "running", "write"])
+        with mock.patch.object(gate, "_open_intent_once", lambda pid, root, machine: next(seq)):
+            self.assertEqual(gate.open_intent(77), "write")
+        with mock.patch.object(gate, "_open_intent_once", lambda pid, root, machine: "running"):
+            self.assertEqual(gate.open_intent(77, settle_s=0.001), "unknown")
+
+    def test_the_descriptor_it_got_says_the_intent_without_races(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        target = os.path.join(root, "cebo.xlsx")
+        with open(target, "wb") as f:
+            f.write(b"PK")
+        st = os.stat(target)
+        os.makedirs(os.path.join(root, "77", "fd"))
+        os.makedirs(os.path.join(root, "77", "fdinfo"))
+        os.symlink(target, os.path.join(root, "77", "fd", "5"))
+        os.symlink("/dev/null", os.path.join(root, "77", "fd", "1"))
+
+        def info(flags):
+            with open(os.path.join(root, "77", "fdinfo", "5"), "w") as f:
+                f.write(f"pos:\t0\nflags:\t{flags:o}\nmnt_id:\t29\n")
+        info(0o100002)                                                   # O_RDWR | O_LARGEFILE
+        self.assertEqual(gate.fd_intent(77, (st.st_dev, st.st_ino), root), "write")
+        info(0o2100000)                                                  # O_RDONLY | O_CLOEXEC
+        self.assertEqual(gate.fd_intent(77, (st.st_dev, st.st_ino), root), "read")
+        self.assertEqual(gate.fd_intent(77, (st.st_dev, st.st_ino + 1), root), "unknown")
+        self.assertEqual(gate.fd_intent(77, None, root), "unknown")
+
+    def test_stopped_means_every_thread_stopped(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+
+        def threads(**states):
+            for tid, st in states.items():
+                d = os.path.join(root, "90", "task", tid[1:])
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "stat"), "w") as f:
+                    f.write(f"{tid[1:]} (python3) {st} 1 0 0")
+        threads(t90="T", t91="R")       # el principal parado; el que abrió el cebo, aún volviendo de openat
+        self.assertFalse(gate.stopped_state(90, root, wait_s=0.002))
+        threads(t90="T", t91="T")
+        self.assertTrue(gate.stopped_state(90, root))
+        self.assertFalse(gate.stopped_state(91, root, wait_s=0))
+
+    def gate(self):
+        g = gate.Gate.__new__(gate.Gate)
+        g.queue, g.counts, g.written = [], __import__("collections").Counter(), __import__("threading").Event()
+        g.pending_since = 0.0
+        self.answers, self.kills = [], []
+        g._respond = lambda efd, allow: self.answers.append(allow)
+        return g
+
+    def test_without_the_intent_it_stops_allows_and_looks_at_what_it_opened(self):
+        g = self.gate()
+        common = (mock.patch.object(gate, "open_intent", lambda pid: "unknown"),
+                  mock.patch.object(gate.os, "kill", lambda pid, sig: self.kills.append((pid, sig))),
+                  mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=2)),
+                  mock.patch.object(gate, "stopped_state", lambda pid: True),
+                  mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!x.docx"),
+                  mock.patch.object(gate, "who", lambda pid: {"kind": "session", "cgroup": "user.slice/u.slice"}),
+                  mock.patch.object(gate, "_start_of", lambda pid: 1))
+        for p in common:
+            p.start()
+        try:
+            with mock.patch.object(gate, "fd_intent", lambda pid, ident: "write"):
+                g.handle_canary(9, 4242)
+            self.assertEqual(self.answers, [True])                       # se permitió, pero está parado
+            self.assertEqual(self.kills, [(4242, gate.signal.SIGSTOP)])  # y sigue parado: no escribió nada
+            self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"], g.queue[-1]["how"]),
+                             ("write", True, "fdinfo"))
+            self.answers.clear()
+            self.kills.clear()
+            with mock.patch.object(gate, "fd_intent", lambda pid, ident: "read"):
+                g.handle_canary(9, 5151)
+            self.assertEqual(self.answers, [True])
+            self.assertEqual(self.kills, [(5151, gate.signal.SIGSTOP), (5151, gate.signal.SIGCONT)])
+            self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"]), ("read", False))
+        finally:
+            for p in common:
+                p.stop()
+
+    def test_arx_itself_reading_a_bait_is_not_an_event(self):
+        g = self.gate()
+        with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "cgroup": "system.slice/arx.service"}), \
+                mock.patch.object(gate, "open_intent", lambda pid: self.fail("no se mira")):
+            g.handle_canary(9, 4242)
+        self.assertEqual((self.answers, g.queue), ([True], []))
 
     def test_any_error_allows(self):
         g = gate.Gate.__new__(gate.Gate)

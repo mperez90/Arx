@@ -61,7 +61,27 @@ def cmd_guard(args: argparse.Namespace) -> int:
 
 def cmd_canaries(args: argparse.Namespace) -> int:
     from arx.modules import canaries
+    if args.caction == "baits":   # rc8: los cebos contra ransomware
+        from arx import config
+        from arx.modules import ransomcanary
+        if args.bait_action in ("place", "remove") and not _is_root():
+            print(tr("This needs root:  sudo arx canaries baits {a}", a=args.bait_action))
+            return 1
+        if args.bait_action == "remove":   # aflojar: con tu palabra
+            cfg = config.load_config()
+            if not cfg.get("auth_word"):
+                print(tr("No authorization word configured. Run:  arx setup"))
+                return 1
+            if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
+                print(tr("Wrong word. Nothing was removed."))
+                return 1
+        return ransomcanary.run_cli(args.bait_action)
     return canaries.run(args.caction, locations=getattr(args, "in_dirs", None))
+
+
+def _is_root() -> bool:
+    import os
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -125,7 +145,8 @@ def _status_data() -> dict:
 
     from arx import config, notify, telemetry
     from arx import license as lic
-    from arx.modules import baseline, canaries, guard, profile, proposals, response, service, vaccines
+    from arx.modules import (baseline, canaries, guard, profile, proposals, ransomcanary, response, service,
+                             vaccines)
 
     cfg = config.load_config()
     base = baseline.load()
@@ -138,6 +159,7 @@ def _status_data() -> dict:
                          "samples": base["meta"].get("samples", 0) if base else 0},
             "service": svc, "alerts": notify.channels(cfg),
             "canaries": {"active": len(canaries._load().get("canaries", [])), "fired": len(canaries.check())},
+            "ransom_baits": ransomcanary.summary(),
             "blocks": len(response._load_blocks()), "breaker_tripped": response.breaker_tripped(),
             "findings": len(response.load_findings()), "enforce": guard.mode_seen(),
             "vaccines": len(vaccines._load().get("applied") or {}), "proposals": len(proposals.all_proposals()),
@@ -188,6 +210,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(tr("  service        (systemd not available here)"))
     cs = canaries._load().get("canaries", [])
     print(tr("  canaries       {n} active, {n2} triggered", n=len(cs), n2=len(canaries.check())))
+    from arx.modules import ransomcanary
+    rb = ransomcanary.summary()
+    if rb["baits"] or not rb["enabled"]:
+        print(tr("  ransom baits   {n} in your data folders · {first} first in their folder", n=rb["baits"],
+                 first=rb["first"]) if rb["enabled"] else tr("  ransom baits   off  (arx canaries baits place)"))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     pend = sum(e["n"] for e in response.pending_decisions())
@@ -878,6 +905,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help=tr("where to plant (repeatable)"))
     csub.add_parser("list", help=tr("list active canaries"))
     csub.add_parser("check", help=tr("check canary integrity"))
+    p_cb = csub.add_parser("baits", help=tr("ransomware baits: list, place now, or remove them (word)"))
+    p_cb.add_argument("bait_action", nargs="?", choices=["list", "place", "remove"], default="list")
     p_svc = sub.add_parser("service", help=tr("install/remove Arx as a systemd service (24/7)"))
     ssub = p_svc.add_subparsers(dest="saction", required=True)
     p_si = ssub.add_parser("install", help=tr("install and start the service"))

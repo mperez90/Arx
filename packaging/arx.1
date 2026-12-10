@@ -125,6 +125,11 @@ Explain an incident: evidence (diff, author), the model's analysis, the actions 
 .BR "canaries plant " [ "\-\-in \fIdir\fP" "]... | " list " | " check
 Plant, list or check decoy files. Default locations: each user's home and /root.
 .TP
+.BR "canaries baits " [ list " | " place " | " remove ]
+The ransomware baits: hidden documents in each data folder, named to be listed first, that the kernel will not let
+anyone open for writing until Arx decides (the process is stopped before it touches a byte). Arx plants them on its
+own; place plants them now, remove takes them all away and stops planting them (asks for the word).
+.TP
 .BI "scan " path
 Static analysis of a file; it is never run. Exit status 0 means no rule matched.
 .TP

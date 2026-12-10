@@ -36,8 +36,9 @@ from arx.modules import fanfd
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
 FAN_CLOSE_WRITE = 0x00000008
+FAN_OPEN = 0x00000020
 FAN_Q_OVERFLOW = 0x00004000
-FAN_MARK_ADD, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM = 0x1, 0x10, 0x100
+FAN_MARK_ADD, FAN_MARK_FLUSH, FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM = 0x1, 0x80, 0x10, 0x100
 AT_FDCWD = -100
 FANOTIFY_METADATA_VERSION = 3
 _EVENT = struct.Struct("=IBBHQii")
@@ -56,6 +57,7 @@ MAX_TRACKED = 2048        # procesos y sesiones seguidos a la vez (cota de memor
 PER_KEY = 512
 MARK_EVERY_S = 300
 POLL_MS = 500
+CANARY_CHECK_S = 2.0       # cada cuánto se mira si los cebos cambiaron (un stat del registro)
 PENDING_MAX = 50
 PROC_TTL_S = 5.0          # quién es un pid, sin releer /proc en cada escritura (un servidor de ficheros escribe miles)
 PROC_CACHE_MAX = 1024
@@ -96,11 +98,17 @@ EXT_MAGIC: dict[str, tuple] = {
 DESTROYED_WINDOW_S = 10.0
 DESTROYED_MIN = 2          # dos ficheros destruidos por el mismo proceso en 10 s; o uno y otra señal (un cebo)
 HEAD_BYTES = 1024          # un PDF puede llevar basura antes de «%PDF» (la norma permite 1 KB)
+# Sin su firma, ¿qué hay en su lugar? En los primeros 64 bytes: lo cifrado (aunque sea solo la cabecera, o a saltos de
+# 16 como BlackCat) es binario y variado: ≤ 0,77 de caracteres de texto y ≥ 5,3 bits por byte (al azar: ≤ 0,64 y
+# ≥ 5,4). Una página de error HTML o un JSON guardados como .pdf, base64, hex: texto (~1,0). Ceros: 0 bits.
+HEAD_PROBE = 64
+HEAD_TEXT_MAX = 0.85
+HEAD_ENTROPY_MIN = 4.5
 
 
 def destroyed(path: str) -> bool | None:
-    """True si el fichero ya no empieza como promete su extensión (destruido); False si sí; None si no se sabe (otra
-    extensión, vacío o ilegible)."""
+    """True si el fichero ya no empieza como promete su extensión y lo que hay parece cifrado (destruido); False si
+    empieza bien; None si no se sabe (otra extensión, vacío, ilegible o sin firma pero sin aspecto de cifrado)."""
     sigs = EXT_MAGIC.get(_ext(path))
     if not sigs:
         return None
@@ -117,8 +125,19 @@ def destroyed(path: str) -> bool | None:
     if len(head) < 8:
         return None   # vacío o a medio escribir: no prueba nada
     if sigs == ("pdf",):
-        return b"%PDF" not in head
-    return not any(head[off:off + len(sig)] == sig for off, sig in sigs)
+        broken = b"%PDF" not in head
+    else:
+        broken = not any(head[off:off + len(sig)] == sig for off, sig in sigs)
+    if not broken:
+        return False
+    if known_format(head) or any(head[sig[0]:sig[0] + len(sig[1])] == sig[1] for sigs_ in EXT_MAGIC.values()
+                                 for sig in sigs_ if isinstance(sig, tuple)):
+        return None   # un fichero de verdad de otro formato (un .jpg que es WebP): extensión equivocada, no cifrado
+    probe = head[:HEAD_PROBE]
+    if len(probe) < HEAD_PROBE // 2:
+        return None
+    text = sum(32 <= b < 127 or b in (9, 10, 13) for b in probe) / len(probe)
+    return True if text < HEAD_TEXT_MAX and entropy(probe) >= HEAD_ENTROPY_MIN else None
 
 # B3: lo que tocó cada cifrador señalado, desde el principio de su ventana hasta que se le para: la lista que usa
 # `arx recover`. En memoria mientras escribe y, en cada barrido y al señalarlo, en el estado (las últimas TOUCHED_KEEP).
@@ -134,21 +153,28 @@ _lock = threading.Lock()
 _pending: list[dict] = []
 _known: set[str] = set()          # escritores masivos que la base ya conoce («unidad|ejecutable»)
 _stop = threading.Event()
-_baited: dict[int, float] = {}     # pid → cuándo abrió un cebo (ransomcanary); 10 min de memoria
+_baited: dict[int, dict] = {}      # pid → {at, dirs}: cuándo y en qué directorios abrió un cebo; 10 min de memoria
 BAIT_MEMORY_S = 600.0
 
 
-def bait(pid: int, now: float | None = None) -> None:
-    """Ese proceso abrió un cebo (lo dice el vigía de cebos): un solo fichero destruido después ya basta."""
+def bait(pid: int, now: float | None = None, path: str | None = None) -> None:
+    """Ese proceso abrió un cebo (lo dice el vigía de cebos): un solo fichero destruido después ya basta, y uno cifrado
+    escrito en el mismo directorio del cebo también."""
     t = time.monotonic() if now is None else now
-    _baited[int(pid)] = t
-    for k in [k for k, v in _baited.items() if t - v > BAIT_MEMORY_S]:
+    rec = _baited.setdefault(int(pid), {"at": t, "dirs": set()})
+    rec["at"] = t
+    if path:
+        rec["dirs"].add(os.path.dirname(os.path.normpath(path)))
+    for k in [k for k, v in _baited.items() if t - v["at"] > BAIT_MEMORY_S]:
         _baited.pop(k, None)
 
 
-def canary_touched(pid: int, now: float | None = None) -> bool:
-    t = _baited.get(int(pid))
-    return t is not None and ((time.monotonic() if now is None else now) - t) <= BAIT_MEMORY_S
+def canary_touched(pid: int, now: float | None = None, directory: str | None = None) -> bool:
+    """¿Abrió un cebo hace poco? Con `directory`: ¿uno de ese directorio?"""
+    rec = _baited.get(int(pid))
+    if rec is None or ((time.monotonic() if now is None else now) - rec["at"]) > BAIT_MEMORY_S:
+        return False
+    return directory is None or os.path.normpath(directory) in rec["dirs"]
 
 
 # ── raíces de datos ──────────────────────────────────────────────────────────
@@ -522,6 +548,39 @@ class Watch:
         self._destroyed: dict[str, collections.deque] = {}
         self.fd = -1
         self._who: dict[int, tuple[float, dict]] = {}
+        self.canary_ids: set[tuple[int, int]] = set()
+        self._canary_sig: tuple | None = None
+
+    def mark_canaries(self, libc) -> int:
+        """rc8: una marca de inodo FAN_OPEN en cada cebo, en ESTE grupo: la apertura de un cebo para leer llega en la
+        misma cola y en orden con las escrituras que la siguen (factura.pdf.locked justo después), sin esperar al
+        barrido del guardián. Las marcas de inodo viejas se vacían antes (las de los cebos borrados ya las quitó el
+        kernel); las del sistema de ficheros no se tocan."""
+        from arx.modules import ransomcanary
+        ctypes.set_errno(0)
+        libc.fanotify_mark(self.fd, FAN_MARK_FLUSH, 0, AT_FDCWD, None)
+        ids = set()
+        for c in ransomcanary.load():
+            try:
+                if libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, os.fsencode(c["path"])) == 0:
+                    ids.add((int(c["dev"]), int(c["ino"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        self.canary_ids = ids
+        _state["canary_marks"] = len(ids)
+        return len(ids)
+
+    def _canaries_moved(self) -> bool:
+        from arx.modules import ransomcanary
+        try:
+            st = os.stat(ransomcanary._path())
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig == self._canary_sig:
+            return False
+        self._canary_sig = sig
+        return True
 
     def _who_is(self, pid: int, proc) -> dict:
         """Para contar por sesión basta saber quién es el pid hace unos segundos. Para juzgar y congelar, `note`
@@ -545,9 +604,15 @@ class Watch:
         return libc
 
     def mark(self, libc) -> None:
+        from arx.modules import ransomcanary
         mounts = _mount_points()
+        types = ransomcanary.mount_types()
+        # el sistema de ficheros de cada raíz y los locales montados debajo (un disco de datos en /srv/datos); en red
+        # o FUSE no: ahí no hay nada que este kernel vea escribir
+        below = {m for m in mounts for r in self.roots
+                 if m.startswith(r.rstrip("/") + "/") and types.get(os.path.normpath(m)) in ransomcanary.LOCAL_FS}
         wanted, devs = [], set()
-        for m in sorted({_mount_of(r, mounts) for r in self.roots}):
+        for m in sorted({_mount_of(r, mounts) for r in self.roots} | below):
             try:
                 dev = os.stat(m).st_dev
             except OSError:
@@ -568,9 +633,15 @@ class Watch:
                 failed.append({"path": m, "errno": ctypes.get_errno()})
         _state.update(marks=marked, failed=failed)
 
-    def handle(self, efd: int, pid: int) -> None:
+    def handle(self, efd: int, pid: int, mask: int = FAN_CLOSE_WRITE) -> None:
         try:
             path = os.readlink(f"/proc/self/fd/{efd}")
+            if mask & FAN_OPEN and not mask & FAN_CLOSE_WRITE:
+                st = os.fstat(efd)
+                if pid != os.getpid() and (st.st_dev, st.st_ino) in self.canary_ids:
+                    bait(pid, path=path)   # leyó un cebo: lo que cifre a su lado ya basta
+                    _state["baited"] = _state.get("baited", 0) + 1
+                return
         except OSError:
             return
         finally:
@@ -610,8 +681,12 @@ class Watch:
     def _destroyed_hit(self, pid: int, path: str, proc) -> bool:
         """rc8: el formato destruido, desde el primer fichero. Dos del mismo proceso en 10 s (o uno y un cebo que ese
         proceso tocó) bastan: no se espera a los 40 de la ventana de volumen."""
-        if destroyed(path) is not True and not (canary_touched(pid) and looks_encrypted(path)):
-            return False   # (quien ya abrió un cebo y escribe algo cifrado, aunque sea con otra extensión: también)
+        # quien ya abrió un cebo y escribe algo cifrado en ESE directorio (factura.pdf.locked junto al cebo), aunque
+        # sea con otra extensión, también. En otro directorio no: una copia de seguridad (restic, Duplicati) lee los
+        # cebos con todo lo demás y escribe su repositorio cifrado en otra parte
+        if destroyed(path) is not True and not (canary_touched(pid, directory=os.path.dirname(path))
+                                                and looks_encrypted(path)):
+            return False
         key, t = f"pid:{pid}", self.tracker.now()
         q = self._destroyed.setdefault(key, collections.deque(maxlen=64))
         q.append((t, path))
@@ -676,7 +751,9 @@ class Watch:
                 return
             poll = select.poll()
             poll.register(self.fd, select.POLLIN)
-            marked_at = time.monotonic()
+            marked_at = canary_at = time.monotonic()
+            if self._canaries_moved():
+                self.mark_canaries(libc)
             while not _stop.is_set():
                 try:
                     ready = poll.poll(POLL_MS)
@@ -684,9 +761,14 @@ class Watch:
                     _state["errors"] += 1
                     time.sleep(0.1)
                     continue
-                if time.monotonic() - marked_at >= MARK_EVERY_S:
+                now = time.monotonic()
+                if now - marked_at >= MARK_EVERY_S:
                     self.mark(libc)   # montajes nuevos (un disco de datos que se monta después)
-                    marked_at = time.monotonic()
+                    marked_at = now
+                if now - canary_at >= CANARY_CHECK_S:
+                    canary_at = now
+                    if self._canaries_moved():
+                        self.mark_canaries(libc)
                 if not ready:
                     continue
                 try:
@@ -702,7 +784,7 @@ class Watch:
                         _state["overflow"] += 1
                     if efd >= 0:
                         try:
-                            self.handle(efd, pid)
+                            self.handle(efd, pid, mask)
                         except Exception:  # noqa: BLE001 - un evento raro no para el vigía
                             _state["errors"] += 1
         finally:

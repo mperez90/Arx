@@ -209,6 +209,26 @@ def _read(path: str, limit: int = 8192) -> str:
         os.close(fd)
 
 
+# El propio Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE, que
+# el gate no importa para no cargar el módulo de respuesta).
+_OWN_CG = re.compile(r"^(?:system\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
+
+
+def _sigstop(pid: int) -> bool:
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        return True
+    except OSError:
+        return False
+
+
+def _sigcont(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except OSError:
+        pass
+
+
 def who(pid: int) -> dict:
     """{kind: service|container|session|other, unit?, container?} de quien hace el exec (antes de que ocurra, su
     cgroup sigue siendo el del que lanza)."""
@@ -660,28 +680,47 @@ class Gate:
 
     def handle_canary(self, efd: int, pid: int) -> None:
         """Una apertura de un cebo: con intención de escribir, se niega y el proceso se para AHORA (antes de que la
-        llamada vuelva); para leer, se permite y se anota. Cualquier error, permite."""
+        llamada vuelva); para leer, se permite y se anota. El propio Arx (el vigía mira la cabecera de lo que se
+        escribió) pasa sin más.
+
+        Si la intención no se puede leer de la llamada en curso, parar y mirar: SIGSTOP, se permite la apertura (el
+        proceso se para al volver de ella, antes de su siguiente instrucción) y se mira el modo del descriptor que
+        obtuvo. Para escribir: sigue parado sin haber escrito un byte. Para leer: SIGCONT. Cualquier error, permite."""
         self.pending_since = time.monotonic()
-        intent, stopped, rec = "unknown", False, None
+        intent, stopped, rec, responded, how = "unknown", False, None, False, "syscall"
         try:
-            if pid != os.getpid():
+            w = who(pid) if pid != os.getpid() else None
+            if w is not None and not _OWN_CG.match(w.get("cgroup") or ""):
                 intent = open_intent(pid)
                 if intent == "write":
+                    stopped = _sigstop(pid)
+                elif intent == "unknown" and _sigstop(pid):
+                    how = "fdinfo"
                     try:
-                        os.kill(pid, signal.SIGSTOP)   # está esperando en openat: no se le escapa
-                        stopped = True
+                        st = os.fstat(efd)
+                        ident = (st.st_dev, st.st_ino)
                     except OSError:
-                        pass
+                        ident = None
+                    self._respond(efd, True)
+                    responded = True
+                    intent = fd_intent(pid, ident) if stopped_state(pid) else "unknown"
+                    if intent == "write":
+                        stopped = True
+                    else:
+                        _sigcont(pid)
                 rec = {"at": time.time(), "action": "bait", "intent": intent, "pid": pid, "path": _fd_path(efd),
-                       "who": who(pid), "stopped": stopped, "start": _start_of(pid)}
+                       "who": w, "stopped": stopped, "start": _start_of(pid), "how": how}
                 try:
                     rec["exe"] = os.readlink(f"/proc/{pid}/exe")
                 except OSError:
                     pass
         except Exception:
-            intent = "unknown"
+            if responded and not stopped:
+                _sigcont(pid)
+            intent = intent if responded else "unknown"
         finally:
-            self._respond(efd, intent != "write")
+            if not responded:
+                self._respond(efd, intent != "write")
             self.pending_since = 0.0
         self.counts["bait"] += 1
         if rec is not None:
@@ -1314,7 +1353,7 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL
 
 [Install]
 WantedBy=multi-user.target
@@ -1410,8 +1449,25 @@ def _start_of(pid: int, proc_root: str = "/proc") -> int | None:
         return None
 
 
-def open_intent(pid: int, proc_root: str = "/proc", machine: str | None = None) -> str:
-    """«write», «read» o «unknown»: lo que pide la apertura que el proceso tiene en curso."""
+INTENT_SETTLE_S = 0.004    # lo que se espera a que quien abre se duerma en la espera del permiso (microsegundos)
+
+
+def open_intent(pid: int, proc_root: str = "/proc", machine: str | None = None,
+                settle_s: float = INTENT_SETTLE_S) -> str:
+    """«write», «read» o «unknown»: lo que pide la apertura que el proceso tiene en curso.
+
+    El kernel solo enseña la llamada de un proceso dormido. Quien abre un cebo espera nuestra respuesta, pero el gate
+    puede leer el evento antes de que se haya dormido (otro núcleo), o mientras un despertar de la cola de permisos lo
+    tiene en marcha un instante: «running». Se reintenta unos milisegundos; él no sigue hasta que respondamos."""
+    deadline = time.monotonic() + settle_s
+    while True:
+        intent = _open_intent_once(pid, proc_root, machine)
+        if intent != "running" or time.monotonic() >= deadline:
+            return "unknown" if intent == "running" else intent
+        time.sleep(0.0002)
+
+
+def _open_intent_once(pid: int, proc_root: str, machine: str | None) -> str:
     table = _OPEN_SYSCALLS.get(machine or os.uname().machine, {})
     try:
         with open(f"{proc_root}/{pid}/syscall", encoding="ascii", errors="replace") as f:
@@ -1419,7 +1475,7 @@ def open_intent(pid: int, proc_root: str = "/proc", machine: str | None = None) 
     except OSError:
         return "unknown"
     if not parts or not parts[0].lstrip("-").isdigit():
-        return "unknown"   # «running»: ya no está en la llamada
+        return "running"   # todavía no duerme en la llamada (o ya salió)
     nr = int(parts[0])
     if nr not in table:
         return "unknown"
@@ -1431,6 +1487,62 @@ def open_intent(pid: int, proc_root: str = "/proc", machine: str | None = None) 
     except (IndexError, ValueError):
         return "unknown"
     return "write" if flags & _WRITE_FLAGS else "read"
+
+
+_ACCMODE = 0o3
+
+
+def stopped_state(pid: int, proc_root: str = "/proc", wait_s: float = 0.1) -> bool:
+    """¿Están parados (T) TODOS sus hilos? Espera hasta `wait_s` a que el SIGSTOP surta efecto. Todos: el hilo que abrió
+    el cebo solo se para al volver de su openat, con el descriptor ya puesto; el principal puede pararse antes."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            tids = os.listdir(f"{proc_root}/{pid}/task")
+        except OSError:
+            return False
+        states = []
+        for tid in tids:
+            try:
+                with open(f"{proc_root}/{pid}/task/{tid}/stat", encoding="ascii", errors="replace") as f:
+                    states.append(f.read().rsplit(")", 1)[1].split()[0])
+            except (OSError, IndexError):
+                continue   # un hilo que acaba de terminar
+        if states and all(st in ("T", "t") for st in states):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.0005)
+
+
+def fd_intent(pid: int, ident: tuple[int, int] | None, proc_root: str = "/proc") -> str:
+    """«write», «read» o «unknown» por los descriptores que el proceso (ya parado) tiene abiertos sobre ese inodo: el
+    modo de acceso de /proc/<pid>/fdinfo/<n> es el de la apertura, sin carreras."""
+    if ident is None:
+        return "unknown"
+    try:
+        fds = os.listdir(f"{proc_root}/{pid}/fd")
+    except OSError:
+        return "unknown"
+    found = None
+    for n in fds:
+        try:
+            st = os.stat(f"{proc_root}/{pid}/fd/{n}")
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) != ident:
+            continue
+        try:
+            with open(f"{proc_root}/{pid}/fdinfo/{n}", encoding="ascii", errors="replace") as f:
+                flags = next((int(line.split()[1], 8) for line in f if line.startswith("flags:")), None)
+        except (OSError, ValueError, IndexError):
+            continue
+        if flags is None:
+            continue
+        if flags & _ACCMODE in (os.O_WRONLY, os.O_RDWR) or flags & (os.O_TRUNC | getattr(os, "O_APPEND", 0)):
+            return "write"
+        found = "read"
+    return found or "unknown"
 
 
 def findings(events: list[dict] | None = None) -> list[dict]:
@@ -1492,7 +1604,7 @@ def _bait_finding(e: dict) -> dict | None:
     from arx.modules import ransomware
     pid = e.get("pid")
     if isinstance(pid, int):
-        ransomware.bait(pid)
+        ransomware.bait(pid, path=str(e.get("path") or "") or None)
     if e.get("intent") != "write":
         return None
     w = e.get("who") or {}

@@ -5,6 +5,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import base64  # noqa: E402
 import gzip  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
@@ -250,6 +251,59 @@ class Finding(Base):
         self.assertTrue(o.get("would_act"))
 
 
+class Marks(unittest.TestCase):
+    def test_a_local_data_disk_mounted_below_a_root_is_watched_too_but_not_a_network_share(self):
+        mounts = ["/", "/srv/datos", "/srv/nas", "/home"]
+        types = {"/": "ext4", "/srv/datos": "xfs", "/srv/nas": "nfs4", "/home": "ext4"}
+        devs = {"/": 1, "/srv/datos": 2, "/srv/nas": 3, "/home": 4}
+        marked = []
+
+        class Libc:
+            def fanotify_mark(self, fd, flags, mask, dirfd, path):
+                marked.append(os.fsdecode(path))
+                return 0
+        w = ransomware.Watch(["/srv"])
+        w.fd = 9
+        with mock.patch.object(ransomware, "_mount_points", lambda: mounts), \
+                mock.patch("arx.modules.ransomcanary.mount_types", lambda: types), \
+                mock.patch.object(ransomware.os, "stat", lambda p: mock.Mock(st_dev=devs[p])):
+            w.mark(Libc())
+        self.assertEqual(sorted(marked), ["/", "/srv/datos"])
+
+class BaitInTheSameQueue(Base):
+    """rc8: la lectura de un cebo llega al vigía en su propia cola, en orden con lo que se escribe después (sin esperar
+    al barrido del guardián: un cifrador que lee y escribe «.locked» pasa de carpeta en milisegundos)."""
+
+    def test_the_watch_marks_each_bait_and_hears_it_opened(self):
+        bait_path = self.data / "docs" / ".!Facturas_2026-00001.xlsx"
+        bait_path.parent.mkdir(parents=True)
+        bait_path.write_bytes(b"PK\x03\x04" + b"x" * 64)
+        st = os.stat(bait_path)
+        calls = []
+
+        class Libc:
+            def fanotify_mark(self, fd, flags, mask, dirfd, path):
+                calls.append((flags, mask, path and os.fsdecode(path)))
+                return 0
+        w = ransomware.Watch([str(self.data)])
+        w.fd = 7
+        items = [{"path": str(bait_path), "dev": st.st_dev, "ino": st.st_ino}]
+        with mock.patch("arx.modules.ransomcanary.load", lambda: items):
+            self.assertEqual(w.mark_canaries(Libc()), 1)
+        self.assertEqual(calls[0][0], ransomware.FAN_MARK_FLUSH)                 # las marcas de inodo viejas, fuera
+        self.assertEqual(calls[1], (ransomware.FAN_MARK_ADD, ransomware.FAN_OPEN, str(bait_path)))
+        self.addCleanup(ransomware._baited.clear)
+        fd = os.open(bait_path, os.O_RDONLY)
+        with mock.patch.object(ransomware.os, "readlink", lambda p: str(bait_path)):
+            w.handle(fd, 4321, ransomware.FAN_OPEN)
+        self.assertTrue(ransomware.canary_touched(4321, directory=str(bait_path.parent)))
+        other = self.data / "docs" / "nota.txt"
+        other.write_bytes(b"hola")
+        fd = os.open(other, os.O_RDONLY)
+        with mock.patch.object(ransomware.os, "readlink", lambda p: str(other)):
+            w.handle(fd, 9876, ransomware.FAN_OPEN)                              # abrir otra cosa no señala
+        self.assertFalse(ransomware.canary_touched(9876))
+
 class Dedupe(unittest.TestCase):
     def test_one_process_in_a_session_is_judged_once(self):
         w = ransomware.Watch(["/srv"])
@@ -356,6 +410,18 @@ class DestroyedFormat(Base):
         self.assertIsNone(ransomware.destroyed(self.write("o.pdf", b"")))                 # vacío: no prueba nada
         # solo la cabecera cifrada (BlackCat «head only», Kyber por tamaño): el resto intacto no lo salva
         self.assertIs(ransomware.destroyed(self.write("p.pdf", os.urandom(64) + b"%PDF" * 0 + b"A" * 4096)), True)
+        dot = bytearray(b"PK\x03\x04\x14\x00\x06\x00word/document.xml texto del contrato " * 40)
+        for i in range(0, len(dot), 32):                   # a saltos de 16 bytes (BlackCat «dot pattern», LockFile)
+            dot[i:i + 16] = os.urandom(16)
+        self.assertIs(ransomware.destroyed(self.write("q.docx", bytes(dot))), True)
+        # sin firma pero sin aspecto de cifrado: no se sabe (nunca congela por sí solo)
+        not_proof = {"r.pdf": b"<!DOCTYPE html><html><head><title>404 Not Found</title></head>" + b"<p>x</p>" * 80,
+                     "s.pdf": b'{"error": "not found", "status": 404}' + b" " * 300,
+                     "t.jpg": b"RIFF\x24\x00\x00\x00WEBPVP8 " + os.urandom(400),     # un WebP con nombre de .jpg
+                     "u.png": b"\x00" * 512,
+                     "v.docx": base64.b64encode(os.urandom(600))}
+        for name, data in not_proof.items():
+            self.assertIsNone(ransomware.destroyed(self.write(name, data)), name)
 
     def test_two_destroyed_files_freeze_at_once_and_a_good_save_never_does(self):
         frozen, flagged = [], []
@@ -373,6 +439,23 @@ class DestroyedFormat(Base):
         self.assertEqual(len(flagged), 1)
         self.assertEqual(flagged[0][1]["destroyed"], 2)
         self.assertEqual(frozen, [])
+
+    def test_after_a_bait_an_encrypted_write_counts_only_next_to_that_bait(self):
+        # restic o Duplicati leen los cebos con todo lo demás y escriben su repositorio cifrado en otra parte: nunca
+        flagged = []
+        w = ransomware.Watch([str(self.data)], enforce=lambda: True)
+        ransomware.bait(6161, path=str(self.data / "docs" / ".!Facturas_2026-00001.xlsx"))
+        self.addCleanup(ransomware._baited.clear)
+        with mock.patch.object(w, "analyze", lambda pid, inf, paths, judged=None: flagged.append(judged)):
+            for i in range(3):
+                w.note(6161, self.write(f"backup/data/{i:02x}/{os.urandom(16).hex()}", os.urandom(4096)),
+                       proc=lambda pid: {"pid": pid})
+            self.assertEqual(flagged, [])
+            w.note(6161, self.write("docs/factura-7.pdf.locked", os.urandom(4096)), proc=lambda pid: {"pid": pid})
+        self.assertEqual(len(flagged), 1)
+        self.assertTrue(flagged[0]["canary"])
+        self.assertTrue(ransomware.canary_touched(6161))
+        self.assertFalse(ransomware.canary_touched(6161, directory=str(self.data / "backup")))
 
     def test_one_destroyed_file_after_a_bait_is_enough(self):
         flagged = []

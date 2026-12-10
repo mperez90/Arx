@@ -999,7 +999,8 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | A service "started …, which it never ran" | Isolated that process without network | Expected: `sudo arx accept <id>` |
 | sshd "before authenticating anyone, ran …" | Froze and isolated that process | Treat it as a compromise. Only if you configured that command: `sudo arx accept <id>` |
 | A web server or database "started a shell" | Froze that process | Look for a webshell, then `sudo arx accept <id>` |
-| "Mass encryption of data" (critical): one process rewrote dozens of files in several data folders and what it wrote looks encrypted (data folders: /home, /srv, /var/www, /data, /mnt, /media, Samba shares, NFS exports and web roots; add yours in `ransomware.roots`) | Froze it at once, also without `--enforce` (and what it launched, its scope frozen and without network): the files it had not reached are intact. Exception: if the process that closed the files does not own them and has none open (a daemon that received descriptors another process passed to it, so the kernel reports it as the writer), Arx does not freeze it on its own and asks for your authorization; journald, D-Bus, sshd and the other critical daemons are never frozen | Not yours: treat the server as compromised and restore what it encrypted from your backup. Your backup tool encrypting its repository (restic, borg): `sudo arx undo <id>` lets it continue, and the «It is normal» button (or `arx accept <id>`) teaches Arx that tool |
+| "Ransomware stopped before it touched a byte: … tried to open a bait file for writing" (critical) | The kernel waited for Arx: it denied the open, stopped the process at once and then froze it and what it launched, also without `--enforce`. Your files were not touched | Not yours: treat the server as compromised and find how it got in (`arx explain <id>`). If it was you writing into a hidden `.!…` file: `sudo arx undo <id>` |
+| "Mass encryption of data" (critical): one process destroyed documents (a file whose name promises a format, `.pdf`, `.docx`, `.jpg`…, that no longer starts as that format and looks encrypted: two in 10 seconds, or one after it opened a bait), or rewrote dozens of files in several data folders and what it wrote looks encrypted (data folders: /home, /srv, /var/www, /data, /mnt, /media, Samba shares, NFS exports and web roots; add yours in `ransomware.roots`) | Froze it at once, also without `--enforce` (and what it launched, its scope frozen and without network): the files it had not reached are intact. Exception: if the process that closed the files does not own them and has none open (a daemon that received descriptors another process passed to it, so the kernel reports it as the writer), Arx does not freeze it on its own and asks for your authorization; journald, D-Bus, sshd and the other critical daemons are never frozen | Not yours: treat the server as compromised and restore what it encrypted from your backup. Your backup tool encrypting its repository (restic, borg): `sudo arx undo <id>` lets it continue, and the «It is normal» button (or `arx accept <id>`) teaches Arx that tool |
 | "… sent N MB in the last 10 min; at this hour it never sent more than …" (high) | A network-facing service: limited its outbound traffic to 1 MB/s for an hour (it keeps working, slowly). Others (a backup, a timer): alert only | A dump of your database or files leaving: find what it sent and where. A legitimate big transfer: `sudo arx undo <id>` and «It is normal» |
 | "… logged into HTTP/FTP/SMB/PG from a new place" (medium): a known account, from a network it never used for that service | Logged and alerted (the networks are learned while the baseline matures) | Travel or a new office: «It is normal» or `arx accept <id>`. Otherwise change that password |
 | "… logged in right after N failed attempts from there" (critical): a guessed password | Blocked that IP (temporary) and alerted | Change that password now and check what the account did; PostgreSQL needs `log_connections = on` to be watched |
@@ -1509,13 +1510,42 @@ sudo arx canaries plant                          # in each user's home and /root
 sudo arx canaries plant --in /srv/data --in /opt/app
 sudo arx canaries list
 sudo arx canaries check                          # check them now
+sudo arx canaries baits                          # the ransomware baits: where they are
+sudo arx canaries baits place                    # plant them now (Arx does it on its own every 6 hours)
+sudo arx canaries baits remove                   # take them all away and stop planting them (asks for your word)
 ```
 
 Decoys are files an intruder would want to open (`.aws_credentials`, `id_rsa_backup`, `db_dump.sql`,
 `.env.prod`, `wallet.dat`), believable and inert, each with a unique token. Nobody legitimate opens
 them, so any access is a strong signal. With auditd, the alert names the program that opened it;
-without it, reads are noticed through access times. A deleted decoy is also a high alert. Decoys are
-also how Arx notices ransomware.
+without it, reads are noticed through access times. A deleted decoy is also a high alert.
+
+**Ransomware baits** are a different kind, and Arx plants them on its own from the first minute. In each data folder
+with files (the data roots: `/home`, `/srv`, `/data`, `/mnt`, `/media`, Samba shares, NFS exports and
+`ransomware.roots`; never what a web server serves; up to 500 folders, the fullest first), one hidden, believable
+document (`.docx`, `.xlsx` or `.pdf`, valid, tens of KB, owned by the folder's owner), named so that the folder
+listing returns it **first**:
+
+- On ext4, the order in which a program walking a folder gets its names is the order of a hash of each name, seeded by
+  the filesystem. Arx reads that seed from the disk (read-only) and picks a name whose hash sorts below every file in
+  the folder, then checks that the listing really returns it first. On other filesystems (XFS, btrfs) the bait is
+  first alphabetically, for encryptors that sort before encrypting.
+- Data disks mounted under the data roots (XFS, ext4, btrfs) get baits too. Network shares and FUSE never: whatever
+  encrypts there runs on another machine.
+
+The kernel waits for Arx before letting anyone open a bait (`arx-gate`, a fanotify permission mark on each bait and
+nothing else, so the rest of the disk pays nothing):
+
+- **To write:** the open is denied and the process is stopped before it touches a byte; the guard then freezes it and
+  what it launched, also without `--enforce`. When the kernel does not show the intent in time, Arx stops the process,
+  lets the open through and looks at what it got: if it can write, it stays stopped without having written anything.
+- **To read** (a backup, `grep -r`, Samba): it is allowed and that process is marked for 10 minutes: one encrypted
+  file it writes in the bait's folder, or one destroyed document anywhere, is enough to freeze it. A backup writing
+  its encrypted repository somewhere else is not affected.
+
+Arx never learns or reports its baits as new files, and puts back one someone touched or deleted. `arx service
+uninstall` removes them all. To turn them off: `sudo arx canaries baits remove` (or `"ransomware": {"canaries":
+false}` in the configuration).
 
 ### 11.2 `arx scan`: is this file malicious?
 
@@ -2275,7 +2305,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx restore` | `[<id>]` | put a quarantined file back (word) |
 | `arx recover` | `[<id>]` | bring back what ransomware encrypted (word); no id: the versions kept |
 | `arx explain` | `[<id>] [--json]` | the whole story of an incident |
-| `arx canaries` | `plant [--in <dir>]…`, `list`, `check` | decoys |
+| `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `baits [place\|remove]` | decoys; ransomware baits |
 | `arx scan` | `<path>` | static analysis, never runs the file |
 | `arx forensics` | `--since <iso>`, `--verify <path>`, `--indicators` | sealed report |
 | `arx vaccines` | `list`, `update`, `remove <id>` | signed vaccines |

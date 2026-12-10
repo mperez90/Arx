@@ -5458,4 +5458,26 @@ ES = {
         "nada legítimo escribe en un fichero cebo oculto que puso Arx: es lo que hace un cifrador recorriendo tus carpetas, y llegó primero al cebo",
     "✓ {n} ransomware bait file(s) removed from your data folders.":
         "✓ {n} fichero(s) cebo contra ransomware retirados de tus carpetas de datos.",
+    "ransomware baits: list, place now, or remove them (word)":
+        "cebos contra ransomware: verlos, ponerlos ya o quitarlos (palabra)",
+    "This needs root:  sudo arx canaries baits {a}":
+        "Hace falta root:  sudo arx canaries baits {a}",
+    "Wrong word. Nothing was removed.":
+        "Palabra incorrecta. No se quitó nada.",
+    "  ransom baits   {n} in your data folders · {first} first in their folder":
+        "  cebos ransom.  {n} en tus carpetas de datos · {first} los primeros de su carpeta",
+    "  ransom baits   off  (arx canaries baits place)":
+        "  cebos ransom.  apagados  (arx canaries baits place)",
+    "✓ Ransomware baits: {total} in your data folders ({placed} new), {first} first in their folder.":
+        "✓ Cebos contra ransomware: {total} en tus carpetas de datos ({placed} nuevos), {first} los primeros de su carpeta.",
+    "  They will not be planted again until:  arx canaries baits place":
+        "  No se vuelven a poner hasta:  arx canaries baits place",
+    "No ransomware baits.":
+        "No hay cebos contra ransomware.",
+    "(turned off:  arx canaries baits place)":
+        "(apagados:  arx canaries baits place)",
+    "Ransomware baits: {n} · first in their folder: {first} · intact: {intact}":
+        "Cebos contra ransomware: {n} · los primeros de su carpeta: {first} · intactos: {intact}",
+    "(touched: replaced at the next pass)":
+        "(tocado: se repone en la siguiente pasada)",
 }

@@ -1009,7 +1009,8 @@ resumen:
 | Un servicio «lanzó …, que nunca lanzó mientras Arx lo observaba» | Aisló ese proceso sin red | Esperado: `sudo arx accept <id>` |
 | sshd «antes de autenticar a nadie, ejecutó …» | Congeló y aisló ese proceso | Trátalo como un compromiso. Solo si configuraste ese comando: `sudo arx accept <id>` |
 | Un servidor web o una base de datos «lanzó una shell» | Congeló ese proceso | Busca una webshell, y después `sudo arx accept <id>` |
-| «Cifrado masivo de datos» (crítico): un proceso reescribió decenas de ficheros en varias carpetas de datos y lo que escribió parece cifrado (carpetas de datos: /home, /srv, /var/www, /data, /mnt, /media, las compartidas de Samba, las exportaciones NFS y las raíces web; añade las tuyas en `ransomware.roots`) | Lo congeló al momento, también sin `--enforce` (y lo que lanzó; su scope, congelado y sin red): lo que no alcanzó sigue intacto. Excepción: si el proceso que cerró los ficheros no es su dueño ni tiene ninguno abierto (un demonio que recibió descriptores que le pasó otro proceso, y el núcleo lo da por quien escribió), Arx no lo congela solo y pide tu autorización; journald, D-Bus, sshd y los demás demonios críticos nunca se congelan | No es tuyo: trata el servidor como comprometido y recupera de tu copia lo cifrado. Tu copia de seguridad cifrando su repositorio (restic, borg): `sudo arx undo <id>` la deja seguir, y el botón «Es normal» (o `arx accept <id>`) le enseña a Arx esa herramienta |
+| «Ransomware parado antes de tocar un byte: … intentó abrir un fichero cebo para escribir» (crítico) | El núcleo esperó a Arx: negó la apertura, paró el proceso al momento y después lo congeló con lo que lanzó, también sin `--enforce`. Tus ficheros no se tocaron | No es tuyo: trata el servidor como comprometido y busca por dónde entró (`arx explain <id>`). Si fuiste tú escribiendo en un fichero oculto `.!…`: `sudo arx undo <id>` |
+| «Cifrado masivo de datos» (crítico): un proceso destruyó documentos (un fichero cuyo nombre promete un formato, `.pdf`, `.docx`, `.jpg`…, que ya no empieza como ese formato y parece cifrado: dos en 10 segundos, o uno después de abrir un cebo), o reescribió decenas de ficheros en varias carpetas de datos y lo que escribió parece cifrado (carpetas de datos: /home, /srv, /var/www, /data, /mnt, /media, las compartidas de Samba, las exportaciones NFS y las raíces web; añade las tuyas en `ransomware.roots`) | Lo congeló al momento, también sin `--enforce` (y lo que lanzó; su scope, congelado y sin red): lo que no alcanzó sigue intacto. Excepción: si el proceso que cerró los ficheros no es su dueño ni tiene ninguno abierto (un demonio que recibió descriptores que le pasó otro proceso, y el núcleo lo da por quien escribió), Arx no lo congela solo y pide tu autorización; journald, D-Bus, sshd y los demás demonios críticos nunca se congelan | No es tuyo: trata el servidor como comprometido y recupera de tu copia lo cifrado. Tu copia de seguridad cifrando su repositorio (restic, borg): `sudo arx undo <id>` la deja seguir, y el botón «Es normal» (o `arx accept <id>`) le enseña a Arx esa herramienta |
 | «… envió N MB en los últimos 10 min; a esta hora nunca envió más de …» (alto) | Un servicio que atiende la red: limitó su salida a 1 MB/s durante una hora (sigue funcionando, despacio). Los demás (una copia, un temporizador): solo el aviso | Un volcado de tu base de datos o de ficheros saliendo: averigua qué envió y adónde. Una transferencia grande legítima: `sudo arx undo <id>` y «Es normal» |
 | «… entró en HTTP/FTP/SMB/PG desde un sitio nuevo» (medio): una cuenta conocida, desde una red que nunca usó para ese servicio | Lo registró y avisó (las redes se aprenden mientras madura la base) | Un viaje o una oficina nueva: «Es normal» o `arx accept <id>`. Si no, cambia esa contraseña |
 | «… entró justo después de N intentos fallidos desde allí» (crítico): una contraseña adivinada | Bloqueó esa IP (temporal) y avisó | Cambia esa contraseña ya y revisa qué hizo la cuenta; PostgreSQL necesita `log_connections = on` para vigilarse |
@@ -1531,13 +1532,43 @@ sudo arx canaries plant                          # en el home de cada usuario y 
 sudo arx canaries plant --in /srv/data --in /opt/app
 sudo arx canaries list
 sudo arx canaries check                          # comprobarlos ahora
+sudo arx canaries baits                          # los cebos contra ransomware: dónde están
+sudo arx canaries baits place                    # ponerlos ya (Arx lo hace solo cada 6 horas)
+sudo arx canaries baits remove                   # quitarlos todos y dejar de ponerlos (pide tu palabra)
 ```
 
 Los señuelos son ficheros que un intruso querría abrir (`.aws_credentials`, `id_rsa_backup`,
 `db_dump.sql`, `.env.prod`, `wallet.dat`), creíbles e inertes, cada uno con un token único. Nadie
 legítimo los abre, así que cualquier acceso es una señal fuerte. Con auditd, la alerta nombra el
 programa que lo abrió; sin él, las lecturas se notan por la hora de acceso. Un señuelo borrado también
-es una alerta alta. Los señuelos son también la forma en que Arx nota un ransomware.
+es una alerta alta.
+
+**Los cebos contra ransomware** son otra cosa, y Arx los pone solo desde el primer minuto. En cada carpeta de datos con
+ficheros (las raíces de datos: `/home`, `/srv`, `/data`, `/mnt`, `/media`, las compartidas de Samba,
+las exportaciones NFS y `ransomware.roots`; nunca lo que sirve un servidor web; hasta 500 carpetas, las más llenas
+primero), un documento oculto y verosímil (`.docx`, `.xlsx` o `.pdf`, válido, de decenas de KB, del dueño de la
+carpeta), con un nombre elegido para que el listado de la carpeta lo devuelva **el primero**:
+
+- En ext4, el orden en que un programa que recorre una carpeta recibe sus nombres es el de un hash de cada nombre, con
+  una semilla del sistema de ficheros. Arx lee esa semilla del disco (solo lectura) y elige un nombre cuyo hash quede
+  por debajo de todos los de la carpeta, y comprueba que el listado de verdad lo da el primero. En otros sistemas de
+  ficheros (XFS, btrfs) el cebo es el primero por orden alfabético, para los cifradores que ordenan antes de cifrar.
+- Los discos de datos montados bajo las raíces de datos (XFS, ext4, btrfs) también llevan cebos. Las carpetas de red y
+  FUSE nunca: lo que cifra ahí corre en otra máquina.
+
+El núcleo espera a Arx antes de dejar que alguien abra un cebo (`arx-gate`, una marca de permiso de fanotify en cada
+cebo y en nada más: el resto del disco no paga nada):
+
+- **Para escribir:** se niega la apertura y el proceso se para antes de tocar un byte; después el guardián lo congela
+  con lo que lanzó, también sin `--enforce`. Cuando el núcleo no deja ver la intención a tiempo, Arx para el proceso,
+  deja pasar la apertura y mira lo que obtuvo: si puede escribir, sigue parado sin haber escrito nada.
+- **Para leer** (una copia de seguridad, `grep -r`, Samba): se permite y ese proceso queda señalado 10 minutos: un
+  fichero cifrado que escriba en la carpeta del cebo, o un documento destruido en cualquier sitio, bastan para
+  congelarlo. Una copia de seguridad que escribe su repositorio cifrado en otra parte no se ve afectada.
+
+Arx nunca aprende ni avisa de sus cebos como ficheros nuevos, y repone el que alguien tocó o borró. `arx service
+uninstall` los quita todos. Para apagarlos: `sudo arx canaries baits remove` (o `"ransomware": {"canaries": false}` en
+la configuración).
 
 ### 11.2 `arx scan`: ¿es malicioso este fichero?
 
@@ -2311,7 +2342,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx restore` | `[<id>]` | devolver un fichero de la cuarentena (palabra) |
 | `arx recover` | `[<id>]` | devolver lo que cifró un ransomware (palabra); sin id: las versiones guardadas |
 | `arx explain` | `[<id>] [--json]` | toda la historia de un incidente |
-| `arx canaries` | `plant [--in <dir>]…`, `list`, `check` | señuelos |
+| `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `baits [place\|remove]` | señuelos; cebos contra ransomware |
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
