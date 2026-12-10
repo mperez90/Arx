@@ -1837,6 +1837,23 @@ address the beat comes from is scanned, and only if the server has it on an inte
 would be scanning the router, so it does not. UDP and a port that opens only after a magic packet are out of reach
 from outside; the cross-view inside (section 10.5) looks for those.
 
+**Isolation from the provider.** A rootkit can undo Arx's nftables; it cannot undo the cloud firewall, which is not
+on its machine. With the provider's token kept on the witness (never on the watched server), when a server reports a
+critical kernel rootkit through its sealed log, the witness can put a cloud firewall on it that only lets your SSH
+in and its beat and DNS out, remove its other firewalls (on Hetzner the rules of several firewalls add up), and take
+a forensic snapshot. By default it asks you, with the exact command; with `--auto` it does it on its own. Hetzner
+Cloud for now:
+
+```bash
+sudo arx witness isolate <server> --token-stdin < hetzner-token        # on the witness: the provider token
+sudo arx witness isolate <server> --hetzner <server-id> --keep <your-network>/24 --witness-ip <witness-ip> [--auto]
+sudo arx witness isolate <server> --now        # isolate it now · --undo puts its firewalls back · --off forgets it
+```
+
+Measured on a Hetzner lab server: isolated in 13 s (SSH from the kept network still worked, nothing else came in,
+nothing went out), undone in 10 s with its own firewall back. Each provider action is waited for before the next,
+so the server is never left without a firewall.
+
 ### 11.10 `arx log`: the sealed incident log
 
 ```bash

@@ -40,7 +40,7 @@ from pathlib import Path
 
 from arx import config, consensus
 from arx.i18n import tr
-from arx.modules import logchain, outscan
+from arx.modules import isolate, logchain, outscan
 from arx.redact import printable
 
 try:
@@ -511,6 +511,9 @@ class Witness:
                 os.close(fd)
             a["copy_lines"] = a.get("copy_lines", 0) + len(accepted)
             chain["seq"], chain["head"], chain["ep"] = v.seq, v.head, v.ep
+            if not v.problems:
+                for g in accepted:
+                    self._maybe_rootkit(a, g)
             if v.kkey is not None:    # la llave avanza también aquí, por la misma cadena: el testigo guarda la de ahora
                 chain["key"], chain["key_ep"] = v.kkey.hex(), v.kep
             for prob in v.problems[:3]:
@@ -560,6 +563,45 @@ class Witness:
             if n:
                 self._save()
         return n
+
+    # aislar desde el proveedor (rc10, 4b): un rootkit no deshace un cortafuegos que no está en su máquina
+    def _maybe_rootkit(self, a: dict, text: str) -> None:
+        try:
+            e = json.loads(text)
+        except ValueError:
+            return
+        if not (isinstance(e, dict) and e.get("kind") == "incident" and e.get("sev") == "crit"
+                and str(e.get("finding_kind") or "").startswith("rootkit_")):
+            return
+        cfg = isolate.load(self.base).get(a.get("id"))
+        if not cfg or cfg.get("isolated"):
+            return
+        host = printable(a.get("host") or a.get("id", "?"))[:40]
+        what = printable(e.get("detail") or "?")[:200]
+        if cfg.get("mode") != "auto":
+            self.alert(a, "crit", "isolate:ask", tr("a kernel rootkit on this server ({what}). Isolate it from the "
+                                                    "provider now (only management in, a forensic snapshot): "
+                                                    "arx witness isolate {host} --now", what=what, host=host),
+                       throttle=6 * 3600)
+            return
+        if a.get("isolating"):
+            return
+        a["isolating"] = True
+
+        def run():
+            try:
+                rec = isolate.isolate(self.base, a["id"], host, what)
+                msg, sev = tr("ISOLATED from the provider after a kernel rootkit ({what}): firewall {fw} (only SSH from "
+                              "your networks), {n} other firewall(s) removed, forensic snapshot {snap}. Undo: arx "
+                              "witness isolate {host} --undo", what=what, fw=rec.get("firewall"),
+                              n=len(rec.get("removed") or []), snap=rec.get("snapshot") or "-", host=host), "crit"
+            except Exception as err:  # noqa: BLE001 — se dice; el aviso del rootkit ya salió por su cadena
+                msg, sev = tr("could not isolate it from the provider: {e}", e=printable(err)[:200]), "crit"
+            with self.lock:
+                a.pop("isolating", None)
+                self.alert(a, sev, None, msg)
+                self._save()
+        threading.Thread(target=run, name="arx-witness-isolate", daemon=True).start()
 
     # la vista desde fuera (rc10, 4b)
     def _scan_jobs(self, now: float) -> list[tuple[str, str, list[int] | None]]:
@@ -666,6 +708,15 @@ def ports_ok(base: Path, aid: str) -> set[int]:
     d = config.read_json(base / "ports_ok.json", {})
     v = d.get(aid) if isinstance(d, dict) else None
     return {int(x) for x in v or [] if isinstance(x, int) and 0 < x <= 65535}
+
+
+def find_agent(which: str, base: Path | None = None) -> dict | None:
+    """El agente con ese id o ese nombre, si hay uno solo."""
+    base = base or base_dir()
+    agents = config.read_json(base / "agents.json", {})
+    agents = agents if isinstance(agents, dict) else {}
+    hits = [a for aid, a in agents.items() if aid == which or a.get("host") == which]
+    return hits[0] if len(hits) == 1 else None
 
 
 def set_port_ok(which: str, port: int, remove: bool = False, base: Path | None = None) -> str | None:

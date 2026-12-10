@@ -14,6 +14,8 @@ En el testigo:
   arx witness agents                               los servidores que vigila
   arx witness verify SERVIDOR                      su copia del registro, desde el ancla
   arx witness port-ok SERVIDOR PUERTO [--remove]   un puerto que contesta desde fuera y es tuyo (un reenvío)
+  arx witness isolate SERVIDOR --hetzner ID --keep RED [--witness-ip IP] [--auto] --token-stdin
+                                                   aislarlo desde el proveedor ante un rootkit (--now, --undo, --off)
 El registro:
   arx log verify [--anchor ID:ÉPOCA:LLAVE] [--file F]
   arx log anchor                                   la llave de ahora, para guardarla fuera del servidor
@@ -21,6 +23,7 @@ El registro:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 
 from arx import config
@@ -64,6 +67,20 @@ def register(sub) -> None:
     po.add_argument("server", help=tr("host name or agent id"))
     po.add_argument("port", type=int)
     po.add_argument("--remove", action="store_true")
+    pz = s.add_parser("isolate", help=tr("isolate a server from its provider when it reports a kernel rootkit (only "
+                                         "management in, forensic snapshot): set up, --now, --undo, --off"))
+    pz.add_argument("server", help=tr("host name or agent id"))
+    pz.add_argument("--hetzner", type=int, metavar="SERVER_ID", help=tr("its Hetzner Cloud server id"))
+    pz.add_argument("--keep", action="append", default=[], metavar="CIDR",
+                    help=tr("networks that keep SSH while isolated (yours); repeat for several"))
+    pz.add_argument("--witness-ip", action="append", default=[], metavar="IP",
+                    help=tr("this witness's address as the server reaches it (its beat keeps going)"))
+    pz.add_argument("--witness-port", type=int, default=8445)
+    pz.add_argument("--auto", action="store_true", help=tr("isolate on its own (default: alert with the command)"))
+    pz.add_argument("--token-stdin", action="store_true", help=tr("read the provider token from standard input"))
+    pz.add_argument("--now", action="store_true")
+    pz.add_argument("--undo", action="store_true")
+    pz.add_argument("--off", action="store_true")
 
     lg = sub.add_parser("log", help=tr("the sealed incident log: verify it, or keep its anchor off the server"))
     ls = lg.add_subparsers(dest="log_cmd")
@@ -71,6 +88,54 @@ def register(sub) -> None:
     lv.add_argument("--anchor", default=None, help="ID:EPOCH:KEY (arx log anchor)")
     lv.add_argument("--file", default=None)
     ls.add_parser("anchor", help=tr("the current key with its epoch: write it down off this server"))
+
+
+def _isolate(ws, args) -> int:
+    import sys
+    from arx.modules import isolate
+    a = ws.find_agent(args.server)
+    if a is None:
+        print(tr("No single server with that name or id (arx witness agents)."))
+        return 1
+    base, aid, host = ws.base_dir(), a["id"], printable(a.get("host") or a["id"])[:40]
+    try:
+        if args.token_stdin:
+            tok = (sys.stdin.readline() or "").strip()
+            if len(tok) < 20:
+                print(tr("That does not look like an API key. Nothing changed."))
+                return 1
+            isolate.set_token(base, tok)
+        if args.hetzner:
+            e = isolate.configure(base, aid, args.hetzner, args.keep, args.witness_ip, args.witness_port, args.auto)
+            print(tr("✓ {host}: isolation from Hetzner ready ({mode}); SSH kept from {keep}", host=host,
+                     mode=tr("automatic") if e["mode"] == "auto" else tr("asks first"), keep=", ".join(e["keep"])))
+            if not isolate.token(base):
+                print(tr("  It still needs the provider token:  arx witness isolate {host} --token-stdin < token",
+                         host=host))
+        if args.now:
+            rec = isolate.isolate(base, aid, host, tr("by hand, from the witness"))
+            print(tr("✓ {host} isolated: firewall {fw}, {n} other(s) removed, snapshot {snap}. Undo: arx witness "
+                     "isolate {host} --undo", host=host, fw=rec.get("firewall"), n=len(rec.get("removed") or []),
+                     snap=rec.get("snapshot") or "-"))
+        if args.undo:
+            rec = isolate.undo(base, aid)
+            print(tr("✓ {host}: its firewalls are back and the isolation firewall {fw} is gone (the snapshot stays)",
+                     host=host, fw=rec.get("firewall")))
+        if args.off:
+            data = isolate.load(base)
+            if (data.get(aid) or {}).get("isolated"):
+                print(tr("It is isolated now: undo it first (--undo)."))
+                return 1
+            data.pop(aid, None)
+            isolate.save(base, data)
+            print(tr("✓ {host}: no isolation from the provider", host=host))
+        if not (args.token_stdin or args.hetzner or args.now or args.undo or args.off):
+            e = isolate.load(base).get(aid)
+            print(json.dumps(e, indent=1) if e else tr("No isolation configured for {host}.", host=host))
+    except (isolate.IsolateError, ValueError) as err:
+        print(tr("Could not: {e}", e=printable(err)[:300]))
+        return 1
+    return 0
 
 
 def _word(cfg: dict) -> bool:
@@ -102,10 +167,12 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import witness
     witness.set_source("cli")   # los latidos de la CLI llevan su cuenta y el testigo no los toma por el servicio
     cmd = getattr(args, "witness_cmd", None) or "status"
-    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok"):
+    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok", "isolate"):
         from arx.modules import witness_server as ws
-        if cmd in ("pair", "agents", "verify", "port-ok"):
+        if cmd in ("pair", "agents", "verify", "port-ok", "isolate"):
             ws.drop_privileges()   # root nunca toca el directorio de otro usuario (revisión de seguridad, fase 3)
+        if cmd == "isolate":
+            return _isolate(ws, args)
         if cmd == "port-ok":
             host = ws.set_port_ok(args.server, args.port, args.remove)
             if host is None:

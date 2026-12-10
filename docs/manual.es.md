@@ -1867,6 +1867,23 @@ una interfaz: detrás de un NAT el testigo estaría escaneando el router, así q
 se abre tras un paquete mágico quedan fuera del alcance desde fuera; esos los busca la vista cruzada de dentro
 (sección 10.5).
 
+**Aislar desde el proveedor.** Un rootkit puede deshacer el nftables de Arx; no puede deshacer el cortafuegos de
+la nube, que no está en su máquina. Con el token del proveedor guardado en el testigo (nunca en el servidor
+vigilado), cuando un servidor avisa por su registro sellado de un rootkit de núcleo crítico, el testigo puede
+ponerle un cortafuegos de nube que solo deja entrar tu SSH y salir su latido y el DNS, quitarle los demás
+cortafuegos (en Hetzner las reglas de varios se suman) y hacer un snapshot forense. Por defecto te pregunta, con la
+orden exacta; con `--auto` lo hace solo. De momento, Hetzner Cloud:
+
+```bash
+sudo arx witness isolate <servidor> --token-stdin < token-hetzner      # en el testigo: el token del proveedor
+sudo arx witness isolate <servidor> --hetzner <id-servidor> --keep <tu-red>/24 --witness-ip <ip-testigo> [--auto]
+sudo arx witness isolate <servidor> --now    # aislarlo ya · --undo devuelve sus cortafuegos · --off lo olvida
+```
+
+Medido en un servidor de laboratorio de Hetzner: aislado en 13 s (el SSH desde la red conservada seguía, nada más
+entraba y nada salía), deshecho en 10 s con su cortafuegos de vuelta. Cada acción del proveedor se espera antes de
+la siguiente: el servidor nunca se queda sin cortafuegos.
+
 ### 11.10 `arx log`: el registro de incidentes sellado
 
 ```bash

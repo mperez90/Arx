@@ -3289,6 +3289,48 @@ ES = {
         '{func} está enganchada por ftrace en el código del kernel, pero la propia lista de ftrace no lo enseña: alguien escondió el gancho',
     "a rootkit that hooks through ftrace and also hides from ftrace's list (Singularity and others on kernels 6.x); the list and the code always agree otherwise":
         'un rootkit que engancha por ftrace y además se esconde de la lista de ftrace (Singularity y otros en kernels 6.x); si no, la lista y el código siempre coinciden',
+    'isolate a server from its provider when it reports a kernel rootkit (only management in, forensic snapshot): set up, --now, --undo, --off':
+        'aislar un servidor desde su proveedor cuando avisa de un rootkit de kernel (solo entra la gestión, snapshot forense): preparar, --now, --undo, --off',
+    'its Hetzner Cloud server id':
+        'su id de servidor en Hetzner Cloud',
+    'networks that keep SSH while isolated (yours); repeat for several':
+        'redes que conservan SSH mientras está aislado (las tuyas); repite para varias',
+    "this witness's address as the server reaches it (its beat keeps going)":
+        'la dirección de este testigo tal como la alcanza el servidor (su latido sigue)',
+    'isolate on its own (default: alert with the command)':
+        'aislar por su cuenta (por defecto: avisar con la orden)',
+    'read the provider token from standard input':
+        'lee el token del proveedor de la entrada estándar',
+    'No single server with that name or id (arx witness agents).':
+        'No hay un único servidor con ese nombre o id (arx witness agents).',
+    '✓ {host}: isolation from Hetzner ready ({mode}); SSH kept from {keep}':
+        '✓ {host}: aislamiento desde Hetzner listo ({mode}); SSH se conserva desde {keep}',
+    'by hand, from the witness':
+        'a mano, desde el testigo',
+    '✓ {host} isolated: firewall {fw}, {n} other(s) removed, snapshot {snap}. Undo: arx witness isolate {host} --undo':
+        '✓ {host} aislado: cortafuegos {fw}, {n} otro(s) quitado(s), snapshot {snap}. Deshacer: arx witness isolate {host} --undo',
+    '✓ {host}: its firewalls are back and the isolation firewall {fw} is gone (the snapshot stays)':
+        '✓ {host}: vuelven sus cortafuegos y el de aislamiento {fw} ya no está (el snapshot se queda)',
+    '✓ {host}: no isolation from the provider':
+        '✓ {host}: sin aislamiento desde el proveedor',
+    'Could not: {e}':
+        'No se pudo: {e}',
+    '  It still needs the provider token:  arx witness isolate {host} --token-stdin < token':
+        '  Falta el token del proveedor:  arx witness isolate {host} --token-stdin < token',
+    'It is isolated now: undo it first (--undo).':
+        'Ahora está aislado: deshazlo antes (--undo).',
+    'No isolation configured for {host}.':
+        'No hay aislamiento configurado para {host}.',
+    'automatic':
+        'automático',
+    'asks first':
+        'pregunta antes',
+    'a kernel rootkit on this server ({what}). Isolate it from the provider now (only management in, a forensic snapshot): arx witness isolate {host} --now':
+        'un rootkit de kernel en este servidor ({what}). Aíslalo ya desde el proveedor (solo entra la gestión, snapshot forense): arx witness isolate {host} --now',
+    'ISOLATED from the provider after a kernel rootkit ({what}): firewall {fw} (only SSH from your networks), {n} other firewall(s) removed, forensic snapshot {snap}. Undo: arx witness isolate {host} --undo':
+        'AISLADO desde el proveedor tras un rootkit de kernel ({what}): cortafuegos {fw} (solo SSH desde tus redes), {n} cortafuegos más quitado(s), snapshot forense {snap}. Deshacer: arx witness isolate {host} --undo',
+    'could not isolate it from the provider: {e}':
+        'no se pudo aislar desde el proveedor: {e}',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

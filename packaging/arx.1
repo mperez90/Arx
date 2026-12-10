@@ -138,7 +138,7 @@ Sealed incident report, saved in /var/lib/arx/forensics/.
 .B \-\-indicators
 prints only public IPs, hashes and attack types.
 .TP
-.BR "witness " [ add | remove | status | test | deadman | pause | install | serve | pair | agents | verify ]
+.BR "witness " [ add | remove | status | test | deadman | pause | install | serve | pair | agents | verify | port-ok | isolate ]
 External witness. On the server: pair with a witness host
 .RB ( "add \fIurl\fP \-\-pin \fIsha256\fP \-\-code \fIcode\fP" ),
 which then receives a signed beat every minute and the incident log as it is written, and alerts when the
@@ -148,6 +148,14 @@ declares a maintenance stop (word, at most 24 h);
 .B deadman
 sets a URL called on every healthy beat. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
+The witness also calls every TCP port of each server from outside and alerts on one that answers without being
+declared in its beats
+.RB ( port\-ok
+for a port that is yours), and with
+.B isolate
+it can put a provider firewall that only lets management in, and take a forensic snapshot, when a server reports a
+kernel rootkit (Hetzner Cloud; it asks first unless
+.BR \-\-auto ).
 .TP
 .BR "vulns " [ list | on | off | update | review | apply " ID" | undo " ID" ]
 Known vulnerabilities in the installed packages, from OSV (Debian, Rocky, Alma) or Ubuntu's OVAL, CISA KEV and EPSS,
