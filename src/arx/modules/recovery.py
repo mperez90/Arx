@@ -436,13 +436,19 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
             continue
         r["last_try"] = now
         r["kind"] = b.get("kind")
+        last = (r.get("versions") or [{}])[-1]
+        if b.get("kind") == "copies" and last.get("started") and not vanished:
+            from arx.modules import ransomware
+            if ransomware.quiet_since(root, float(last["started"])):
+                r["idle_skips"] = int(r.get("idle_skips") or 0) + 1   # nada escrito desde la anterior: la misma vale
+                continue
         t0 = time.monotonic()
         name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
         if name:
             # una copia se hace fichero a fichero: vale desde que TERMINA (lo que cifraran durante el recorrido no es
             # «de antes»); una instantánea es atómica, vale desde que empieza
             at = now + (time.monotonic() - t0 if b.get("kind") == "copies" else 0.0)
-            r["versions"] = [*r.get("versions", []), {"name": name, "at": at}][-200:]
+            r["versions"] = [*r.get("versions", []), {"name": name, "at": at, "started": now}][-200:]
             r["last"] = now
             kept = keep([(v["name"], v["at"]) for v in r["versions"]], now)
             for v in [v for v in r["versions"] if v["name"] not in kept]:

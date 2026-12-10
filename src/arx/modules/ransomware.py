@@ -161,6 +161,32 @@ TOUCHED_FOR_S = 3600
 _touched: dict[str, dict] = {}      # ref → {since, paths, at}
 _touched_by: dict[str, str] = {}    # clave del vigía (pid:… o cg:…) → ref
 
+# La última escritura vista en cada raíz (FAN_CLOSE_WRITE) y desde cuándo se vigila: la copia horaria de recuperación
+# se salta una raíz en la que no se escribió nada desde la versión anterior (señuelo, rc9: rehacer miles de enlaces cada
+# hora en un recurso quieto era la mitad de la CPU media de Arx).
+_writes: dict[str, float] = {}
+_watch: dict = {"since": None, "roots": ()}
+
+
+def watched_since(roots, at: float) -> None:
+    _watch.update(since=at, roots=tuple(roots))
+
+
+def wrote(path: str, roots, at: float | None = None) -> None:
+    at = time.time() if at is None else at
+    for r in roots:
+        if path == r or path.startswith(r.rstrip("/") + "/"):
+            _writes[r] = at
+
+
+def quiet_since(root: str, t: float) -> bool:
+    """¿Se vigila esta raíz desde antes de `t` y no se escribió nada en ella después? Sin vigilancia, nunca."""
+    since = _watch.get("since")
+    if since is None or since >= t or root not in _watch.get("roots", ()) or _state.get("mode") == "off":
+        return False
+    return _writes.get(root, 0.0) < t
+
+
 _state = {"mode": "off", "fd": -1, "roots": [], "marks": [], "failed": [], "events": 0, "matched": 0,
           "overflow": 0, "flagged": 0, "frozen": 0, "errors": 0}
 _lock = threading.Lock()
@@ -665,6 +691,7 @@ class Watch:
     def mark(self, libc) -> None:
         wanted = watch_mounts(self.roots)
         marked, failed = [], []
+        t_mark = time.time()
         for m in wanted:
             ok = False
             for how in (FAN_MARK_FILESYSTEM, FAN_MARK_MOUNT):   # el de montaje, solo en un kernel anterior a 4.20
@@ -676,6 +703,12 @@ class Watch:
             if not ok:
                 failed.append({"path": m, "errno": ctypes.get_errno()})
         _state.update(marks=marked, failed=failed)
+        # desde la PRIMERA marca sin fallos, toda escritura de estas raíces pasa por handle(); re-marcar (montajes
+        # nuevos) no lo mueve. Con un montaje sin marcar, nada se da por quieto
+        if failed:
+            _watch.update(since=None, roots=())
+        elif _watch.get("since") is None or _watch.get("roots") != tuple(self.roots):
+            watched_since(self.roots, t_mark)
 
     def handle(self, efd: int, pid: int, mask: int = FAN_CLOSE_WRITE) -> None:
         try:
@@ -691,7 +724,10 @@ class Watch:
         finally:
             os.close(efd)
         _state["events"] += 1
-        if pid == os.getpid() or not under(path, self.roots):
+        if not under(path, self.roots):
+            return
+        wrote(path, self.roots)
+        if pid == os.getpid():
             return
         self.note(pid, path)
 
