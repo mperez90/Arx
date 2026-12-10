@@ -5628,4 +5628,10 @@ ES = {
         "registrar y avisar; la historia de la cuenta decide la contención",
     "a scan from an account is one step: with a login from an unknown place or anything run from a writable place, it is an intrusion and the account is contained":
         "un escaneo desde una cuenta es un paso: con un acceso desde un sitio desconocido o algo ejecutado desde un sitio escribible, es una intrusión y la cuenta se contiene",
+    "AI hunt: {summary}":
+        "caza con IA: {summary}",
+    "verified ({n} trusted facts): added to the story of {who}":
+        "verificada ({n} hechos de fiar): sumada a la historia de {who}",
+    "not verified ({n} trusted facts cited): kept as something to watch":
+        "sin verificar ({n} hechos de fiar citados): queda para vigilar",
 }

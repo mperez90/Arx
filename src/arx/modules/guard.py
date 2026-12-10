@@ -517,6 +517,26 @@ def _intrusions(findings: list[dict], cfg: dict | None, enforce: bool) -> list[d
     return intrusion.step(findings, cfg, enforce)
 
 
+_hunting = threading.Event()
+
+
+def _hunt_due(cfg: dict | None) -> bool:
+    from arx.ai import hunter
+    return not _hunting.is_set() and hunter.due(config.load_config() or cfg)
+
+
+def _hunt_safely(cfg: dict | None) -> None:
+    """rc10: una caza con el modelo (ai.hunter). Nunca tumba al guardián; nunca dos a la vez."""
+    from arx.ai import hunter
+    _hunting.set()
+    try:
+        hunter.hunt(config.load_config() or cfg)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        _hunting.clear()
+
+
 def _retro_hunt(cfg: dict | None, protect: bool) -> None:
     """Al instalar o actualizar: lo que entró antes de que esta versión lo juzgara (intrusion.retro_hunt)."""
     from arx.modules import intrusion
@@ -2334,6 +2354,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             threading.Thread(target=consensus.participate_safely, args=(cfg,), daemon=True).start()
         if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
             threading.Thread(target=telemetry.send_safely, daemon=True).start()
+        if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
+            threading.Thread(target=_hunt_safely, args=(cfg,), name="arx-hunt", daemon=True).start()
         expired = response.expire_blocks()  # auto-expira bloqueos Tier 1 vencidos
         if expired:
             print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))
