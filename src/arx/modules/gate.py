@@ -844,18 +844,28 @@ class Gate:
         if ransomware.destroyed_head(path, head) is not True:
             return
         now = time.monotonic() if now is None else now
-        q = [(t, p) for t, p in self.destroyed.get(pid, []) if now - t <= DESTROYED_WINDOW_S]
-        if path not in {p for _t, p in q}:
-            q.append((now, path))
-        self.destroyed[pid] = q[-16:]
+        w = who(pid)
+        cg = w.get("cgroup") or ""
+        if _OWN_CG.match(cg):
+            return
+        # por proceso y por grupo de control: un cifrador que lanza un proceso por fichero (cada uno destruye uno)
+        # suma en su sesión o su servicio
+        hit_q: list = []
+        for key in (pid, f"cg:{cg}" if cg else None):
+            if key is None:
+                continue
+            q = [(t, p, k) for t, p, k in self.destroyed.get(key, []) if now - t <= DESTROYED_WINDOW_S]
+            if path not in {p for _t, p, _k in q}:
+                q.append((now, path, pid))
+            self.destroyed[key] = q[-16:]
+            if len(q) >= DESTROYED_MIN and not hit_q:
+                hit_q = q
         if len(self.destroyed) > 1024:
             for k in sorted(self.destroyed, key=lambda k: self.destroyed[k][-1][0])[:256]:
                 self.destroyed.pop(k, None)
-        if len(q) < DESTROYED_MIN:
+        if not hit_q:
             return
-        w = who(pid)
-        if _OWN_CG.match(w.get("cgroup") or ""):
-            return
+        q = hit_q
         try:
             exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
             uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
@@ -867,12 +877,36 @@ class Gate:
         stopped = _sigstop(pid)
         if stopped:
             self.stopped_pids.add(pid)
+        parent = self._stop_spawner(pid, uids, cg) if len({k for _t, _p, k in q}) > 1 else None
         self.destroyed.pop(pid, None)
+        self.destroyed.pop(f"cg:{cg}", None)
         self.counts["destroyed_stop"] += 1
-        self.queue.append({"at": time.time(), "action": "bait", "intent": "destroy", "pid": pid,
-                           "path": path, "paths": [p for _t, p in q], "who": w, "stopped": stopped,
-                           "start": _start_of(pid), "exe": exe})
+        rec = {"at": time.time(), "action": "bait", "intent": "destroy", "pid": pid,
+               "path": path, "paths": [p for _t, p, _k in q], "who": w, "stopped": stopped,
+               "start": _start_of(pid), "exe": exe}
+        if parent:
+            rec["parent"] = parent
+        self.queue.append(rec)
         self.written.set()
+
+    def _stop_spawner(self, pid: int, uids: list[str], cg: str) -> dict | None:
+        """Varios procesos de la misma sesión destruyendo un documento cada uno: el que los lanza es el cifrador. Se
+        para si es del mismo usuario, está en el mismo grupo de control y no es Arx, init ni un demonio protegido."""
+        try:
+            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            pexe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
+            with open(f"/proc/{ppid}/status", encoding="ascii", errors="replace") as f:
+                puids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
+        except (OSError, ValueError, IndexError):
+            return None
+        if ppid <= 1 or ppid == os.getpid() or os.path.basename(pexe) in _PROTECTED or puids[:1] != uids[:1] \
+                or (who(ppid).get("cgroup") or "") != cg:
+            return None
+        if not _sigstop(ppid):
+            return None
+        self.stopped_pids.add(ppid)
+        return {"pid": ppid, "exe": pexe, "start": _start_of(ppid)}
 
     def expire_readers(self, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
@@ -1794,6 +1828,10 @@ def _bait_finding(e: dict) -> dict | None:
     proceso ante el vigía de ransomware (su primer fichero destruido o cifrado lo congela) y no se avisa."""
     from arx.redact import printable
     from arx.modules import ransomware
+    if isinstance(e.get("parent"), dict) and isinstance(e["parent"].get("pid"), int):
+        # un proceso por fichero: el que contener (y soltar con arx undo) es el que los lanza
+        e = {**e, "child": {k: e.get(k) for k in ("pid", "exe", "start")}, **{k: e["parent"].get(k)
+                                                                              for k in ("pid", "exe", "start")}}
     pid = e.get("pid")
     if isinstance(pid, int):
         ransomware.bait(pid, path=str(e.get("path") or "") or None)

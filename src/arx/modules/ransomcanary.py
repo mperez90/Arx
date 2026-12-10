@@ -110,6 +110,13 @@ def content(ext: str, seed: int) -> bytes:
 LOCAL_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "jfs", "reiserfs", "bcachefs", "nilfs2",
                       "tmpfs"})
 SUBVOL_FS = frozenset({"btrfs", "zfs", "bcachefs"})   # subvolúmenes: otro st_dev sin ser un punto de montaje
+REMOTE_FS = frozenset({"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "glusterfs", "afs", "davfs", "sshfs",
+                       "lustre", "gpfs", "beegfs", "ncpfs"})
+
+
+def _remote(kind: str | None) -> bool:
+    """En red o FUSE: lo que se escribe ahí lo escribe otra máquina (o un proceso de usuario), el gate no lo ve."""
+    return bool(kind) and (kind in REMOTE_FS or kind.startswith("fuse"))
 
 
 def _unescape(s: str) -> str:
@@ -156,7 +163,7 @@ def candidate_dirs(roots: list[str], limit: int = MAX_DIRS, skip: list[str] | No
         except OSError:
             continue
         kind = fs_of(root, mounts)
-        if kind is not None and kind not in LOCAL_FS:
+        if _remote(kind):   # la raíz misma: cualquiera local (también overlay, un sistema entero sobre overlay)
             continue
         stack = [(root, 0, dev, kind)]
         while stack and seen < WALK_MAX:

@@ -138,6 +138,8 @@ class Placement(Base):
         self.assertEqual(cross("/srv/x", 1, 1, "ext4", mounts), "ext4")
         self.dirs({"a": 5})
         self.assertEqual(ransomcanary.candidate_dirs([self.data], mounts={"/": "nfs"}), [])   # la raíz misma, en red
+        self.assertEqual(ransomcanary.candidate_dirs([self.data], mounts={"/": "fuse.sshfs"}), [])
+        self.assertTrue(ransomcanary.candidate_dirs([self.data], mounts={"/": "overlay"}))   # un sistema sobre overlay
         with tempfile.NamedTemporaryFile("w", delete=False) as t:
             t.write("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /srv/mis\\040datos xfs rw 0 0\n")
         self.addCleanup(os.unlink, t.name)
@@ -379,6 +381,48 @@ class TheGateDecides(Base):
         ransomware.set_known(set())
         with mock.patch("arx.modules.response._learned_exception", lambda f: None):
             self.assertEqual([f["kind"] for f in gate.findings([ev])], ["ransomware"])   # sin aprender: aviso
+
+    def test_one_process_per_file_adds_up_in_its_session_and_the_spawner_is_stopped(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        g = self.gate()
+        g.destroyed, g.stopped_pids, g.data_marks = {}, set(), ["/srv"]
+        uid = os.getuid()
+        cg = "user.slice/user-1000.slice/session-9.scope"
+        stat = {501: "501 (python3) S 500 1 1", 502: "502 (python3) S 500 1 1"}
+
+        def close_write(name, pid):
+            p = os.path.join(root, name)
+            with open(p, "wb") as f:
+                f.write(os.urandom(600))
+            fd = os.open(p, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            real_open = open
+
+            def fake_open(path, *a, **k):
+                path = str(path)
+                if path.endswith("/status"):
+                    return io.StringIO(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+                if path.endswith("/stat") and path.startswith("/proc/"):
+                    return io.StringIO(stat[int(path.split("/")[2])])
+                return real_open(path, *a, **k)
+            with mock.patch.object(gate, "_fd_path", lambda efd: p), \
+                    mock.patch.object(gate.os, "readlink", lambda q: "/usr/bin/python3.12"), \
+                    mock.patch("builtins.open", fake_open), \
+                    mock.patch.object(gate.os, "kill", lambda p_, sig: self.kills.append((p_, sig))), \
+                    mock.patch.object(gate, "who", lambda p_: {"kind": "session", "cgroup": cg}), \
+                    mock.patch.object(gate, "_start_of", lambda p_: 7):
+                g.data_write(fd, pid, now=50.0)
+        close_write("a.pdf", 501)                           # cada hijo destruye uno
+        self.assertEqual(self.kills, [])
+        close_write("b.docx", 502)
+        self.assertEqual(self.kills, [(502, gate.signal.SIGSTOP), (500, gate.signal.SIGSTOP)])
+        rec = g.queue[-1]
+        self.assertEqual(rec["parent"]["pid"], 500)
+        self.addCleanup(ransomware._baited.clear)
+        with mock.patch.object(gate, "_release_if_known", lambda e: False):
+            f = gate.findings([rec])[0]
+        self.assertEqual(f["target"]["pid"], 500)           # se contiene (y se suelta) al que los lanza
 
     def test_protected_daemons_match_the_response_module(self):
         from arx.modules import response
