@@ -362,11 +362,12 @@ def run_cli(as_json: bool = False) -> int:
         return 2 if any(SEV_RANK.get(str(f.get("sev")), 9) <= 1 for f in found) else 0
     icons = {"crit": "✖", "high": "⚠", "med": "•", "low": "·", "info": "·"}
     for name, _fn in CHECKS:
-        rows = [f for f in found if f.get("check") == name]
+        mine = [f for f in found if f.get("check") == name]
+        rows = [f for f in mine if f.get("sev") != "info"]     # una nota no es algo que revisar
         label = tr(NAMES[name])
         print(tr("  {label:<12} {v}", label=label, v=tr("nothing found ✓") if not rows else
                  tr("{n} to review", n=len(rows))))
-        for f in rows[:20]:
+        for f in (rows + [f for f in mine if f.get("sev") == "info"])[:20]:
             print(f"    {icons.get(str(f.get('sev')), '·')} {printable(str(f.get('detail') or ''))[:220]}")
     serious = [f for f in found if SEV_RANK.get(str(f.get("sev")), 9) <= 1]
     if serious:
