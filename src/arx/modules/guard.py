@@ -1971,6 +1971,9 @@ class SlowLayer:
         judgements: list[tuple] = []
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
         groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
+        groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
+        if not groups:
+            return None, [], []
         started, low = time.monotonic(), 0
         for g in groups:
             serious = g["sev"] in ("crit", "high")

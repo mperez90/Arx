@@ -206,10 +206,26 @@ def _story_extra(lead: dict) -> dict:
     return out
 
 
+# Lo que la capa determinista ya resolvió del todo: una fuerza bruta, un escaneo o una IP de mala reputación con su
+# bloqueo puesto. El modelo no añade nada (en el señuelo, rc9: 37 consultas en hora y media, casi todas «amenaza 93 %,
+# mantener» sobre una IP ya bloqueada). Si el mismo incidente trae otra cosa (un acceso, un programa), sí se juzga.
+SETTLED_KINDS = frozenset({"auth_bruteforce", "port_scan", "intel_ip", "flood"})
+
+
+def settled(incident: dict) -> bool:
+    members = incident.get("members") or ([incident["lead"]] if incident.get("lead") else [])
+    return bool(members) and all(
+        isinstance(m, (list, tuple)) and len(m) == 2 and isinstance(m[0], dict) and isinstance(m[1], dict)
+        and str(m[0].get("kind") or "") in SETTLED_KINDS and m[1].get("revert") and m[1].get("tier") == 1
+        for m in members)
+
+
 def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: float | None = None) -> dict | None:
     """El juicio de un incidente {"lead": (f, o), "members": [...], "title", "sev"}; None si no hay modelo o no
     contestó como se le pidió. No ejecuta nada."""
     from arx import engine
+    if settled(incident):
+        return None
     now = time.time() if now is None else now
     lead, outcome = incident["lead"]
     sev, kind = lead.get("sev"), str(lead.get("kind") or "")
