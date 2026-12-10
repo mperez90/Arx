@@ -567,6 +567,100 @@ def check_ports(proc_root: str = PROC, busy=_busy, ports=range(1, 65536)) -> lis
     return out
 
 
+# ── puertos por otro camino del núcleo (rc10): sock_diag por netlink frente a /proc/net ─────────────────────────────
+# /proc/net/tcp lo genera tcp4_seq_show, lo que engancha un rootkit para esconder un puerto; sock_diag (lo que usa
+# `ss`) recorre las mismas tablas por inet_diag, otro camino. Un oyente que sock_diag ve y /proc/net no, está escondido.
+# Barato (una consulta por familia): va en el ritmo medio; el bind a los 65.535 puertos sigue en el profundo.
+NETLINK_SOCK_DIAG = 4
+SOCK_DIAG_BY_FAMILY = 20
+NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
+NLMSG_DONE, NLMSG_ERROR = 3, 2
+TCP_LISTEN = 10
+
+
+def _diag_listeners(family: int) -> set[int] | None:
+    """Los puertos TCP en escucha de una familia según sock_diag; None si no se puede preguntar."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        sk = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_SOCK_DIAG)
+    except (OSError, AttributeError):
+        return None
+    try:
+        sk.settimeout(2.0)
+        # inet_diag_req_v2: family, protocol, ext, pad, states, inet_diag_sockid (48 bytes, ceros: todos)
+        req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, 1 << TCP_LISTEN) + b"\0" * 48
+        hdr = struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, 1, 0)
+        sk.sendto(hdr + req, (0, 0))
+        ports: set[int] = set()
+        while True:
+            data = sk.recv(1 << 16)
+            off = 0
+            while off + 16 <= len(data):
+                ln, typ, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, off)
+                if ln < 16:
+                    return ports
+                if typ == NLMSG_DONE:
+                    return ports
+                if typ == NLMSG_ERROR:
+                    return None
+                body = off + 16
+                if typ == SOCK_DIAG_BY_FAMILY and body + 8 <= len(data):
+                    # inet_diag_msg: family, state, timer, retrans, then sockid: sport (big endian), dport, ...
+                    state = data[body + 1]
+                    sport = struct.unpack_from(">H", data, body + 4)[0]
+                    if state == TCP_LISTEN:
+                        ports.add(sport)
+                off += (ln + 3) & ~3
+    except OSError:
+        return None
+    finally:
+        sk.close()
+
+
+def _proc_listeners(proc_root: str = PROC) -> set[int] | None:
+    out: set[int] = set()
+    texts = [_read(f"{proc_root}/net/{f}", 64 << 20) for f in ("tcp", "tcp6")]
+    if not texts[0]:
+        return None
+    for text in texts:
+        for line in text.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) > 3 and parts[3] == "0A" and ":" in parts[1]:
+                try:
+                    out.add(int(parts[1].rsplit(":", 1)[1], 16))
+                except ValueError:
+                    continue
+    return out
+
+
+def check_listeners(proc_root: str = PROC, diag=None) -> list[dict]:
+    """Un puerto en escucha que sock_diag ve y /proc/net no lista. Lo que sale se vuelve a mirar: no uno recién abierto."""
+    diag = diag or (lambda: _union(_diag_listeners(socket.AF_INET), _diag_listeners(socket.AF_INET6)))
+    seen, listed = diag(), _proc_listeners(proc_root)
+    if seen is None or listed is None:
+        return []
+    cands = seen - listed
+    if not cands:
+        return []
+    time.sleep(0.5 if proc_root == PROC else 0)
+    seen2, listed2 = diag(), _proc_listeners(proc_root)
+    if seen2 is None or listed2 is None:
+        return []
+    return [_finding(
+        "rootkit_port", "crit",
+        tr("TCP port {port} is listening (the kernel's socket diagnostics say so) but /proc/net hides it", port=p),
+        tr("two paths of the kernel disagree about who listens: something rewrites what /proc shows (a rootkit hiding "
+           "its backdoor)"),
+        f"port|tcp|{p}", {"proto": "tcp", "port": p, "via": "sock_diag"}) for p in sorted(cands & (seen2 - listed2))]
+
+
+def _union(a: set | None, b: set | None) -> set | None:
+    if a is None and b is None:
+        return None
+    return (a or set()) | (b or set())
+
+
 # ── ritmos ───────────────────────────────────────────────────────────────────
 def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
     """Lo que toca en este barrido. `force`: light/medium/deep (arx triage y las pruebas)."""
@@ -579,7 +673,7 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         _state["runs"]["medium"] += 1
         from arx.modules import response
         own = {p for p in _pids() if response._is_own_process(p)}
-        out += check_processes() + check_bpf(own_pids=own)
+        out += check_processes() + check_bpf(own_pids=own) + check_listeners()
     else:
         out += check_bpf(held=False)
     if not _state["deep_next"]:

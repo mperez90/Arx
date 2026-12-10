@@ -250,3 +250,21 @@ class HiddenProcessContainment(unittest.TestCase):
         with mock.patch.object(self.r, "_contain_process", side_effect=AssertionError("no debe contener")):
             status, revert = self.r._execute_tier1(f, {})
         self.assertIsNone(revert)
+
+
+class ListenersByTwoPaths(Base):
+    """rc10: sock_diag frente a /proc/net: un oyente que el núcleo reconoce por un camino y /proc esconde."""
+
+    def test_a_listener_hidden_from_proc_is_found(self):
+        self.write("proc/net/tcp", "  sl  local_address rem_address st\n"
+                   "   0: 00000000:0016 00000000:0000 0A 0 0 0 0 0 1\n")
+        self.write("proc/net/tcp6", "  sl\n")
+        out = rootcheck.check_listeners(self.proc, diag=lambda: {22, 31337})
+        self.assertEqual([f["target"]["port"] for f in out], [31337])
+        self.assertEqual(out[0]["kind"], "rootkit_port")
+
+    def test_same_view_is_quiet_and_unreadable_is_quiet(self):
+        self.write("proc/net/tcp", "  sl\n   0: 00000000:0016 00000000:0000 0A 0 0 0 0 0 1\n")
+        self.write("proc/net/tcp6", "  sl\n")
+        self.assertEqual(rootcheck.check_listeners(self.proc, diag=lambda: {22}), [])
+        self.assertEqual(rootcheck.check_listeners(self.proc, diag=lambda: None), [])

@@ -5656,4 +5656,8 @@ ES = {
         "Esto es exactamente lo que se enviaría a la red de Arx (nada más de tu servidor):",
     "made permanent and reported to the Arx network ({n} report(s) queued)":
         "hecho permanente y avisado a la red de Arx ({n} informe(s) en cola)",
+    "TCP port {port} is listening (the kernel's socket diagnostics say so) but /proc/net hides it":
+        "el puerto TCP {port} está en escucha (lo dicen los diagnósticos de sockets del núcleo) pero /proc/net lo esconde",
+    "two paths of the kernel disagree about who listens: something rewrites what /proc shows (a rootkit hiding its backdoor)":
+        "dos caminos del núcleo no coinciden en quién escucha: algo reescribe lo que enseña /proc (un rootkit que esconde su puerta trasera)",
 }
