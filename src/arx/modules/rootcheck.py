@@ -306,6 +306,11 @@ def check_processes(proc_root: str = PROC, cg_root: str = CGROUP_ROOT, listing=N
         except OSError:
             pass
         kernel = rawset is not None and pid not in rawset   # también escondido al getdents crudo: en el kernel
+        try:   # su nacimiento: la contención señala a ESE proceso (pidfd), nunca a otro que herede el número
+            with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace") as f:
+                start = int(f.read().rsplit(")", 1)[1].split()[19])
+        except (OSError, ValueError, IndexError):
+            start = None
         out.append(_finding(
             "rootkit_process", "crit",
             tr("process {pid} ({comm}) is running but hidden from the process list{where}", pid=pid, comm=comm,
@@ -313,7 +318,8 @@ def check_processes(proc_root: str = PROC, cg_root: str = CGROUP_ROOT, listing=N
                       else tr(" (hidden by a library loaded into programs)"))),
             tr("it is in its control group and answers by number, but listing /proc does not show it: something is "
                "lying to every tool (ps, top) about what runs"),
-            f"proc|{exe or comm}", {"pid": pid, "comm": comm, "exe": exe, "kernel": kernel}))
+            f"proc|{exe or comm}", {"pid": pid, "comm": comm, "exe": exe.removesuffix(" (deleted)"), "kernel": kernel,
+                                    **({"start": start} if start is not None else {})}))
     return out
 
 

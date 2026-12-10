@@ -134,7 +134,13 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     **{k: (0, tr("log and alert"), True,
            tr("the kernel or the system's own tools are lying: nothing inside this server can be trusted to clean it; "
               "isolate it and reinstall it from a trusted image"))
-       for k in ("rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port")},
+       for k in ("rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_port")},
+    # rc10 (4d): el proceso escondido, a un scope propio sin red y congelado por el cgroup (el congelador no pasa por
+    # el kill() que un rootkit engancha); la señal va por pidfd y su nacimiento. El servidor sigue sin ser de fiar.
+    "rootkit_process": (1, tr("move the hidden process to its own scope, cut its network and freeze it (the cgroup "
+                              "freezer does not go through the kill() a rootkit hooks)"), True,
+                        tr("a hidden process is unequivocal; freezing it is reversible, and the kernel still has to be "
+                           "treated as compromised (reinstall from a trusted image)")),
     "sgid_new": (2, tr("remove its SGID bit (chmod g-s); the file stays as evidence"), True,
                  tr("it may come from a package → needs your word")),
     "file_caps_new": (2, tr("remove its capabilities (setcap -r); the file stays as evidence"), True,
@@ -794,7 +800,7 @@ _UNIVERSAL_HARM = _STRONG_HARM[:3]
 # vulneración confirmada debe actuar sin aprobación humana»): no depende de lo aprendido y no deja dudas. Lo anómalo
 # (un puerto, un ejecutable o un destino nuevos sin daño) sigue esperando a `--enforce`.
 UNEQUIVOCAL_KINDS = frozenset({"auth_bruteforce", "port_scan", "credential_guessed", "flood", "intel_ip",
-                               "webshell_file", "ransomware", "c2_contact"})
+                               "webshell_file", "ransomware", "c2_contact", "rootkit_process"})
 
 
 def unequivocal(finding: dict) -> bool:
@@ -4884,6 +4890,11 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                 + tr("process suspended ({stopped} pid): automatic SIGCONT on expiry "
                      "({DEFAULT_TTL_MIN} min)", stopped=stopped, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)
                 + fallback), revert
+    if kind == "rootkit_process" and isinstance(target.get("pid"), int):
+        if not (isinstance(target.get("start"), int) and str(target.get("exe") or "").startswith("/")):
+            return tr("the hidden process could not be identified safely (birth or program unreadable): observed "
+                      "only"), None
+        return _contain_process(target, {**finding, "harm": [tr("hidden process")]})
     if kind == "canary":
         return tr("alert level raised and context captured"), None
     if kind == "flood":

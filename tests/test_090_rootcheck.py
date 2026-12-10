@@ -221,3 +221,32 @@ class Rhythm(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HiddenProcessContainment(unittest.TestCase):
+    """rc10 (4d): el proceso escondido se congela en su scope (el congelador no pasa por el kill() enganchado)."""
+
+    def setUp(self):
+        from arx.modules import response
+        self.r = response
+        for name, val in (("_is_linux_root", lambda: True),):
+            p = mock.patch.object(response, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_it_is_unequivocal_and_contained_by_its_birth(self):
+        f = {"kind": "rootkit_process", "sev": "crit", "detail": "x",
+             "target": {"pid": 4242, "start": 777, "exe": "/tmp/.x/kworkerd", "kernel": True}}
+        self.assertTrue(self.r.unequivocal(f))
+        seen = {}
+        with mock.patch.object(self.r, "_contain_process", lambda t, fi: seen.update(t=t, f=fi) or ("ok", {"tool": "confine"})):
+            status, revert = self.r._execute_tier1(f, {})
+        self.assertEqual(seen["t"]["start"], 777)
+        self.assertTrue(seen["f"]["harm"])
+        self.assertEqual(revert["tool"], "confine")
+
+    def test_without_its_birth_it_is_only_observed(self):
+        f = {"kind": "rootkit_process", "sev": "crit", "detail": "x", "target": {"pid": 4242, "exe": ""}}
+        with mock.patch.object(self.r, "_contain_process", side_effect=AssertionError("no debe contener")):
+            status, revert = self.r._execute_tier1(f, {})
+        self.assertIsNone(revert)

@@ -5634,4 +5634,12 @@ ES = {
         "verificada ({n} hechos de fiar): sumada a la historia de {who}",
     "not verified ({n} trusted facts cited): kept as something to watch":
         "sin verificar ({n} hechos de fiar citados): queda para vigilar",
+    "move the hidden process to its own scope, cut its network and freeze it (the cgroup freezer does not go through the kill() a rootkit hooks)":
+        "mover el proceso escondido a un scope propio, cortarle la red y congelarlo (el congelador del cgroup no pasa por el kill() que engancha un rootkit)",
+    "a hidden process is unequivocal; freezing it is reversible, and the kernel still has to be treated as compromised (reinstall from a trusted image)":
+        "un proceso escondido es inequívoco; congelarlo es reversible, y el núcleo sigue debiendo tratarse como comprometido (reinstalar desde una imagen de confianza)",
+    "the hidden process could not be identified safely (birth or program unreadable): observed only":
+        "el proceso escondido no se pudo identificar con seguridad (nacimiento o programa ilegibles): solo observado",
+    "hidden process":
+        "proceso escondido",
 }
