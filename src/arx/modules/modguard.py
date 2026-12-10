@@ -594,7 +594,8 @@ def status(cfg: dict | None) -> dict:
     from arx.modules import selfprotect
     st = selfprotect.ask_gate({"op": "status"}) or {}
     return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
-            "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0}
+            "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
+            "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why")}
 
 
 def state_path():

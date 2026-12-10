@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import json
 import os
 import platform
 import random
@@ -528,6 +529,60 @@ def _listed_ports(proc_root: str = PROC) -> dict[str, set[int]] | None:
     return out
 
 
+# B93 (señuelo, rc9): un bind de prueba UDP es, para el vigía de puertos (otro hilo, cada 2 s), un «oyente nuevo de
+# root que cerró antes de verle dueño»: alto, y el puerto bloqueado 60 min. Medido en Debian 13: durante la pasada el
+# vigía ve ~1,9 % de sus consultas con un socket de prueba vivo (~10 % por pasada profunda). Cada socket de prueba
+# apunta aquí su inodo (exacto, mismo proceso) y la pasada deja una marca con su pid (para otro proceso: arx triage).
+_probe_inodes: set[int] = set()
+_probe: dict = {"active": False, "until": 0.0}
+PROBE_MARK = "/run/arx/port-probe.json"
+PROBE_GRACE_S = 10.0
+
+
+def own_probe(inode: int, now: float | None = None) -> bool:
+    """¿Es ese socket uno de prueba de este proceso, durante la pasada o su gracia? (los inodos no se reutilizan pronto,
+    pero fuera de la ventana no se cree a nadie)"""
+    now = time.time() if now is None else now
+    return inode in _probe_inodes and (_probe["active"] or now < _probe["until"])
+
+
+def probing(now: float | None = None, mark: str = PROBE_MARK) -> bool:
+    """¿Hay una pasada de bind de prueba en curso (o recién terminada), de este proceso o de otro Arx vivo?"""
+    now = time.time() if now is None else now
+    if _probe["active"] or now < _probe["until"]:
+        return True
+    try:
+        with open(mark, encoding="ascii") as f:
+            m = json.loads(f.read(256) or "{}")
+        pid, until = int(m.get("pid") or 0), float(m.get("until") or 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return pid > 0 and now < until and _alive(pid)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True       # existe, aunque no sea nuestro
+    return True
+
+
+def _probe_mark(active: bool, mark: str = PROBE_MARK) -> None:
+    try:
+        if active:
+            os.makedirs(os.path.dirname(mark), mode=0o700, exist_ok=True)
+            fd = os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps({"pid": os.getpid(), "until": time.time() + 600}))
+        else:
+            os.unlink(mark)
+    except OSError:
+        pass
+
+
 def _busy(proto: str, port: int) -> bool:
     """¿Ocupado? Un bind de prueba en todas las direcciones (v6 con v4), con SO_REUSEADDR: lo que esté en TIME_WAIT
     no cuenta; un oyente o un socket conectado con ese puerto local, sí."""
@@ -536,6 +591,11 @@ def _busy(proto: str, port: int) -> bool:
         s = socket.socket(socket.AF_INET6, kind)
     except OSError:
         s = socket.socket(socket.AF_INET, kind)
+    if proto == "udp":
+        try:
+            _probe_inodes.add(os.fstat(s.fileno()).st_ino)   # el vigía de puertos no lo toma por un oyente (B93)
+        except OSError:
+            pass
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if s.family == socket.AF_INET6:
@@ -556,6 +616,20 @@ def check_ports(proc_root: str = PROC, busy=_busy, ports=range(1, 65536)) -> lis
     listed = _listed_ports(proc_root)
     if listed is None:
         return []
+    live = proc_root == PROC and os.geteuid() == 0
+    _probe_inodes.clear()
+    _probe["active"] = True
+    if live:
+        _probe_mark(True)
+    try:
+        return _check_ports(listed, proc_root, busy, ports)
+    finally:
+        _probe.update(active=False, until=time.time() + PROBE_GRACE_S)
+        if live:
+            _probe_mark(False)
+
+
+def _check_ports(listed: dict, proc_root: str, busy, ports) -> list[dict]:
     cands = [(proto, p) for proto in ("tcp", "udp") for p in ports if p not in listed[proto] and busy(proto, p)]
     if not cands:
         return []
@@ -567,13 +641,34 @@ def check_ports(proc_root: str = PROC, busy=_busy, ports=range(1, 65536)) -> lis
     for proto, p in cands:
         if p in listed[proto] or not busy(proto, p):
             continue
-        out.append(_finding(
+        f = _finding(
             "rootkit_port", "crit",
             tr("{proto} port {port} is in use but no program shows it: a hidden socket", proto=proto.upper(), port=p),
             tr("the port is taken (Arx could not open it) and the kernel's socket list does not include it: a "
                "rootkit hides a backdoor or its connection to its controller like this"),
-            f"port|{proto}|{p}", {"proto": proto, "port": p}))
+            f"port|{proto}|{p}", {"proto": proto, "port": p})
+        bound = _binder(proto, p) if proc_root == PROC else None
+        if bound:
+            # quién hizo el bind, apuntado en el kernel cuando ocurrió: el rootkit esconde el socket, no ese registro
+            f["target"]["bound_by"] = bound
+            f["detail"] += " · " + tr("bound by {comm} (pid {pid}, uid {uid}) {ago} s ago", comm=bound.get("comm"),
+                                      pid=bound.get("pid"), uid=bound.get("uid"), ago=int(bound.get("ago_s") or 0))
+        out.append(f)
     return out
+
+
+def _binder(proto: str, port: int) -> dict | None:
+    """Quién hizo el último bind a ese puerto según el gate (bindtrace), sea cuando sea; None si no lo sabe."""
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "bind_owner", "proto": proto, "port": int(port), "any_age": True},
+                                 timeout=1.0) or {}
+    except Exception:  # noqa: BLE001
+        return None
+    owner = r.get("owner") if r.get("ok") else None
+    if not isinstance(owner, dict) or owner.get("arx"):
+        return None
+    return {k: owner.get(k) for k in ("pid", "comm", "uid", "ago_s", "exe", "unit", "user", "alive") if k in owner}
 
 
 # ── puertos por otro camino del núcleo (rc10): sock_diag por netlink frente a /proc/net ─────────────────────────────

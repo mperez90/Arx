@@ -125,6 +125,47 @@ def _owner(inode: int) -> dict:
     return {}
 
 
+def _own_probe(inode: int, uid: int) -> bool:
+    """¿Es un socket de prueba del bind a todos los puertos de este mismo proceso (rootcheck.check_ports)? (B93)"""
+    if uid != 0:
+        return False
+    try:
+        from arx.modules import rootcheck
+        return rootcheck.own_probe(inode)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _probe_running() -> bool:
+    try:
+        from arx.modules import rootcheck
+        return rootcheck.probing()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _bind_owner(proto: str, port: int) -> dict | None:
+    """Pregunta al gate quién hizo el último bind a ese puerto (hace menos de 30 s); None si no lo sabe."""
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "bind_owner", "proto": proto, "port": int(port)}, timeout=1.0)
+    except Exception:  # noqa: BLE001
+        return None
+    owner = (r or {}).get("owner") if (r or {}).get("ok") else None
+    return owner if isinstance(owner, dict) and isinstance(owner.get("pid"), int) else None
+
+
+def _from_bind(bound: dict) -> dict:
+    """Lo del bind con los nombres de un dueño visto en /proc: el guardián lo trata igual (y sabe de dónde viene)."""
+    info = {"pid": bound["pid"], "exe": str(bound.get("exe") or f"[{bound.get('comm') or '?'}]")[:300],
+            "bind": {k: bound.get(k) for k in ("comm", "ago_s", "alive", "unit", "user", "family") if k in bound}}
+    if bound.get("unit"):
+        info["cgroup"] = f"/system.slice/{bound['unit']}"
+    elif bound.get("session_uid") is not None:
+        info["cgroup"] = f"/user.slice/user-{int(bound['session_uid'])}.slice"
+    return info
+
+
 def _link(path: str) -> str | None:
     try:
         return os.readlink(path)
@@ -158,8 +199,19 @@ def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
             it = item(host, port)
         if it is None or it in _known:
             continue
+        if len(key) == 4 and _own_probe(inode, cur[key]):
+            continue
         rec = {"at": time.time() if now is None else now, "item": it, "host": host, "port": port,
                "uid": cur[key], **_owner(inode)}
+        if "pid" not in rec:
+            # el socket se cerró antes de verle dueño: quién hizo el bind, apuntado en el kernel (bindtrace, B93)
+            bound = _bind_owner("udp" if len(key) == 4 else "tcp", port)
+            if bound and bound.get("arx"):
+                continue  # la sonda de puertos de otro proceso de Arx (arx triage, rootcheck a mano)
+            if bound:
+                rec.update(_from_bind(bound))
+        if len(key) == 4 and "pid" not in rec and rec.get("uid") == 0 and _probe_running():
+            continue      # UDP de root que desapareció antes de verle dueño, durante la sonda de otro Arx (B93)
         with _lock:
             _pending.append(rec)
             del _pending[:-PENDING_MAX]

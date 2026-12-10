@@ -1499,6 +1499,11 @@ def _closed_listeners(records: list[dict], open_now: set) -> list[dict]:
              "why": tr("a listener that opens and closes between sweeps is how a bind shell hides"),
              "target": {"proto": item.split(" ", 1)[0], "port": int(r.get("port", 0)), "exposed": item.rsplit(" ", 1)[-1],
                         "gone": True, "pid": r.get("pid"), "exe": r.get("exe")}}
+        if isinstance(r.get("bind"), dict):
+            # el dueño no estaba en /proc (ya cerró): es el que el kernel apuntó al hacer el bind (bindtrace, B93)
+            f["target"]["bind"] = r["bind"]
+            f["detail"] += " · " + tr("owner from the kernel's bind record ({ago} s before)",
+                                      ago=r["bind"].get("ago_s", "?"))
         box = r.get("container")
         unit = str(r.get("cgroup") or "")
         if isinstance(box, dict):

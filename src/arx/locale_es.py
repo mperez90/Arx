@@ -5970,4 +5970,22 @@ ES = {
         "el puerto TCP {port} está en escucha (lo dicen los diagnósticos de sockets del núcleo) pero /proc/net lo esconde",
     "two paths of the kernel disagree about who listens: something rewrites what /proc shows (a rootkit hiding its backdoor)":
         "dos caminos del núcleo no coinciden en quién escucha: algo reescribe lo que enseña /proc (un rootkit que esconde su puerta trasera)",
+    "this kernel's BTF lacks the socket_bind hook":
+        'el BTF de este kernel no tiene el gancho socket_bind',
+    'off in the configuration (ports.bind_trace)':
+        'apagado en la configuración (ports.bind_trace)',
+    '▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still has an owner':
+        '▸ gate: los bind a puertos se apuntan en el kernel (bpf-lsm): un oyente que cierra al instante sigue teniendo dueño',
+    '⚠ gate: the bind trace could not load ({e})':
+        '⚠ gate: el registro de bind no pudo cargarse ({e})',
+    '  port binds     {v}':
+        '  bind a puertos {v}',
+    'traced: a listener that closes at once still has an owner':
+        'apuntados: un oyente que cierra al instante sigue teniendo dueño',
+    'not traced: {why}':
+        'no se apuntan: {why}',
+    'bound by {comm} (pid {pid}, uid {uid}) {ago} s ago':
+        'bind hecho por {comm} (pid {pid}, uid {uid}) hace {ago} s',
+    "owner from the kernel's bind record ({ago} s before)":
+        'dueño según el registro de bind del kernel ({ago} s antes)',
 }

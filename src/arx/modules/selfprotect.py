@@ -123,12 +123,15 @@ class Keeper:
         self.mg_why: str | None = None
         self.mod_unlocked_until = 0.0
         self.extra_fds = None                   # lo que el gate añade: los descriptores BPF del freno y del backend
+        self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
+        self.bt_why: str | None = None
 
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
         if cfg is not None:
             self.cfg = cfg
+        self._sync_binds()
         self._sync_modules()
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
@@ -163,6 +166,46 @@ class Keeper:
             self.sg.allow_systemd(self.shutdown or self._guard_stale())
         except OSError as e:
             self.why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _sync_binds(self) -> None:
+        """Quién hizo bind a cada puerto (solo apunta, nunca niega): lo pregunta el guardián cuando un oyente nuevo se
+        quedó sin dueño (B93). Sus descriptores los protege el guardián de módulos como los demás de Arx."""
+        from arx.modules import bindtrace, bpflsm
+        if not bindtrace.settings(self.cfg)["enabled"]:
+            if self.bt is not None:
+                self.bt.close()
+                self.bt = None
+            self.bt_why = tr("off in the configuration (ports.bind_trace)")
+            return
+        if self.bt is not None:
+            return
+        ok, why = bpflsm.available()
+        if not ok:
+            self.bt_why = why
+            return
+        try:
+            self.bt = bindtrace.BindTrace()
+            self.bt_why = None
+            print(tr("▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still has an "
+                     "owner"), flush=True)
+        except (OSError, ValueError) as e:
+            self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
+            print(tr("⚠ gate: the bind trace could not load ({e})", e=self.bt_why), flush=True)
+
+    def _bind_owner(self, proto, port, any_age: bool = False) -> dict:
+        from arx.modules import bindtrace
+        if self.bt is None:
+            return {"ok": False, "why": self.bt_why}
+        try:
+            rec = self.bt.owner(str(proto), int(port), fresh_s=float("inf") if any_age else bindtrace.FRESH_S)
+        except (TypeError, ValueError):
+            return {"ok": False, "why": "bad request"}
+        if rec is None:
+            return {"ok": True, "owner": None}
+        rec = bindtrace.describe(rec)
+        rec["arx"] = rec["pid"] in arx_procs()
+        rec["user"] = _user(rec["session_uid"] if rec.get("session_uid") is not None else rec.get("uid"))
+        return {"ok": True, "owner": rec}
 
     def _sync_modules(self) -> None:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
@@ -203,7 +246,8 @@ class Keeper:
             self.mg.set(mode == "enforce", modguard.user_slice_id(),
                         time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
             self.mg.protect(arx_procs())
-            fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else [])
+            fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else []) + \
+                (self.bt.own_fds() if self.bt is not None else [])
             if self.extra_fds is not None:
                 try:
                     fds += list(self.extra_fds() or [])
@@ -303,6 +347,8 @@ class Keeper:
             self.mod_unlocked_until = 0.0
             self._sync_modules()
             reply = {"ok": True}
+        elif op == "bind_owner":
+            reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "lock":
@@ -318,6 +364,7 @@ class Keeper:
                      "last_window": self.last_window, "word": word_print(self.word),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
 
@@ -373,6 +420,9 @@ class Keeper:
         return {"ok": True, "until": until}
 
     def close(self) -> None:
+        if self.bt is not None:
+            self.bt.close()
+            self.bt = None
         if self.mg is not None:
             self.mg.close()
             self.mg = None
@@ -703,6 +753,8 @@ def modules_cmd(cfg: dict, args) -> int:
                                          tr("not active: {why}", why=st["guard_why"] or tr("the gate is not running")))))
         if st["window"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
+        print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
+                 else tr("not traced: {why}", why=st["binds_why"] or tr("the gate is not running"))))
         return 0
     if act == "lock":
         r = ask_gate({"op": "lock", "scope": "modules"})

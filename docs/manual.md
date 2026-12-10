@@ -1013,7 +1013,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | A container "ran a program that was not in its image" (high) | Kept a copy and suspended that process; the container keeps running | Treat the container as compromised: rebuild it from its image. Your image does this on purpose: `sudo arx accept <id>` |
 | The same, critical (from `/tmp`, or a known miner) | Froze the whole container, like `docker pause` (in Kubernetes: suspended the process and cut the container's network) | Rebuild it from its image; `sudo arx undo <id>` thaws it if you need it running first |
 | The same, started from outside with `docker exec` or `kubectl exec` (info) | Logged it: that is an administrator | Nothing to do, if it was you |
-| A listener that "listened and closed before the sweep" | Reported who opened it; with `--enforce`, blocks the port if it was not a packaged service | A bind shell hides like this: find out what opened it |
+| A listener that "listened and closed before the sweep" | Reported who opened it (with the bpf LSM, from the kernel's record of the bind, even if it lived a millisecond); with `--enforce`, blocks the port if it was not a packaged service | A bind shell hides like this: find out what opened it |
 | An update "cannot be trusted" (critical), or a package "was just updated" (medium) | Kept the service running without outbound network while it checks the update | Legitimate: wait for the check, or `sudo arx accept <id>`. Otherwise roll the package back |
 | A service "tried to reach … outside its usual behavior" | Cut that connection | New legitimate destination: `sudo arx accept <id>` |
 | A service "started …, which it never ran" | Isolated that process without network | Expected: `sudo arx accept <id>` |
@@ -2197,7 +2197,25 @@ Measured on Debian 13 and Rocky 9: a session's `modprobe` refused, a service's a
 and observe mode as described, another process asking for Arx's ids refused. With «only signed» on, Docker was
 installed and ran containers with egress, a published port and its own network (12 modules loaded on demand, all
 allowed); Singularity, even started from a service, was refused by the kernel. Ubuntu 24.04 has only the first layer
-until `bpf` is added to `lsm=` at boot.
+until `bpf` is added to `lsm=` at boot:
+
+```bash
+cat /sys/kernel/security/lsm        # e.g. lockdown,capability,landlock,yama,apparmor
+sudo cp /etc/default/grub /etc/default/grub.bak
+# add lsm=<that list>,bpf to GRUB_CMDLINE_LINUX in /etc/default/grub, then:
+sudo update-grub && sudo reboot
+sudo arx protect modules            # guard: enforce · port binds: traced
+```
+
+**Who opened a port, even if it lived a millisecond (bpf LSM).** The port watcher asks the kernel every 2 seconds what
+is listening; the kernel answers with the port, the account and the socket, never the process, so the owner is looked
+up afterwards in `/proc`. A listener that already closed had no owner: a backdoor that listens for a few seconds (a
+"knock" that takes an order and closes) left only "uid 0, no owner". With the bpf LSM, a fourth program records every
+`bind()` to a fixed port (TCP or UDP, IPv4 or IPv6): when, the process, its account, its service or session and its
+name. It never refuses anything, and costs about 3 µs per bind (measured on Debian 13 and Rocky 9). A listener that
+closed before the sweep is reported with that owner; a port hidden by a rootkit is reported with who bound it; Arx's
+own port probe (`check_ports`, the bind to all 65,535 ports) is recognized as Arx's and not reported. To switch it
+off: `"ports": {"bind_trace": "off"}` in the configuration.
 
 ### 11.17 `arx vulns`: known vulnerabilities in what is installed
 

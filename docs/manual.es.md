@@ -1024,7 +1024,7 @@ resumen:
 | Un contenedor «ejecutó un programa que no venía en su imagen» (alto) | Guardó una copia y suspendió ese proceso; el contenedor sigue | Trata el contenedor como comprometido: reconstrúyelo desde su imagen. Si tu imagen lo hace a propósito: `sudo arx accept <id>` |
 | Lo mismo, crítico (desde `/tmp`, o un minero conocido) | Congeló el contenedor entero, como `docker pause` (en Kubernetes: suspendió el proceso y cortó la red del contenedor) | Reconstrúyelo desde su imagen; `sudo arx undo <id>` lo descongela si antes lo necesitas en marcha |
 | Lo mismo, lanzado desde fuera con `docker exec` o `kubectl exec` (info) | Lo registró: es un administrador | Nada que hacer, si fuiste tú |
-| Un oyente que «escuchó y cerró antes del barrido» | Informó de quién lo abrió; con `--enforce` bloquea el puerto si no era un servicio de un paquete | Así se esconde una bind shell: averigua qué lo abrió |
+| Un oyente que «escuchó y cerró antes del barrido» | Informó de quién lo abrió (con el LSM bpf, por el registro del bind en el núcleo, aunque viviera un milisegundo); con `--enforce` bloquea el puerto si no era un servicio de un paquete | Así se esconde una bind shell: averigua qué lo abrió |
 | Una actualización «no es de fiar» (crítico), o un paquete «se acaba de actualizar» (medio) | Mantuvo el servicio en marcha sin red de salida mientras comprueba la actualización | Legítima: espera a la comprobación, o `sudo arx accept <id>`. Si no, vuelve a la versión anterior |
 | Un servicio «intentó llegar a … fuera de su comportamiento habitual» | Cortó esa conexión | Destino nuevo legítimo: `sudo arx accept <id>` |
 | Un servicio «lanzó …, que nunca lanzó mientras Arx lo observaba» | Aisló ese proceso sin red | Esperado: `sudo arx accept <id>` |
@@ -2233,7 +2233,25 @@ Medido en Debian 13 y Rocky 9: el `modprobe` de una sesión, negado; el de un se
 permitidos; la ventana y el modo de solo observar, como se dice; otro proceso pidiendo los ids de Arx, negado. Con «solo
 firmados» puesto se instaló Docker y corrió contenedores con salida a internet, un puerto publicado y su propia red (12
 módulos cargados al vuelo, todos permitidos); Singularity, incluso lanzado desde un servicio, lo rechazó el núcleo.
-Ubuntu 24.04 tiene solo la primera capa hasta que se añada `bpf` a `lsm=` en el arranque.
+Ubuntu 24.04 tiene solo la primera capa hasta que se añada `bpf` a `lsm=` en el arranque:
+
+```bash
+cat /sys/kernel/security/lsm        # p. ej. lockdown,capability,landlock,yama,apparmor
+sudo cp /etc/default/grub /etc/default/grub.bak
+# añade lsm=<esa lista>,bpf a GRUB_CMDLINE_LINUX en /etc/default/grub, y luego:
+sudo update-grub && sudo reboot
+sudo arx protect modules            # guardián: enforce · bind a puertos: apuntados
+```
+
+**Quién abrió un puerto, aunque viviera un milisegundo (LSM bpf).** El vigía de puertos pregunta al núcleo cada 2
+segundos qué escucha; el núcleo contesta con el puerto, la cuenta y el socket, nunca con el proceso, así que el dueño se
+busca después en `/proc`. Un oyente que ya había cerrado se quedaba sin dueño: una puerta trasera que escucha unos
+segundos (un «knock» que recibe una orden y se cierra) dejaba solo «uid 0, sin dueño». Con el LSM bpf, un cuarto
+programa apunta cada `bind()` a un puerto concreto (TCP o UDP, IPv4 o IPv6): cuándo, el proceso, su cuenta, su servicio
+o sesión y su nombre. No niega nada y cuesta unos 3 µs por bind (medido en Debian 13 y Rocky 9). Un oyente que cerró
+antes del barrido se avisa con ese dueño; un puerto escondido por un rootkit, con quién hizo el bind; la sonda de
+puertos del propio Arx (`check_ports`, el bind a los 65.535 puertos) se reconoce como de Arx y no se avisa. Para
+apagarlo: `"ports": {"bind_trace": "off"}` en la configuración.
 
 ### 11.17 `arx vulns`: vulnerabilidades conocidas en lo instalado
 
