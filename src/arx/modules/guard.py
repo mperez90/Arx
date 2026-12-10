@@ -1245,6 +1245,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
     remind = _quietly(response.remind_decisions, None)      # lo bloqueado sin plazo que espera tu decisión (semanal)
+    _quietly(response.retire_stale_pending, [])             # rc10: lo pendiente que ya no tiene objeto
     response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
     snap = baseline.snapshot()
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())

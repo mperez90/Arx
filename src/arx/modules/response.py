@@ -3203,6 +3203,36 @@ def list_pending() -> list[dict]:
     return _load_pending()
 
 
+_stale_at = [0.0]
+STALE_EVERY_S = 600
+
+
+def retire_stale_pending(now: float | None = None, exists=os.path.exists) -> list[str]:
+    """Lo pendiente que ya no tiene objeto (señuelo, rc9: 10 pendientes, 6 sin nada detrás): un programa que ya no
+    está ni en disco ni corriendo, o un acceso de una cuenta que Arx ya contuvo entera. Se retira y queda registrado."""
+    now = time.monotonic() if now is None else now
+    if 0 <= now - _stale_at[0] < STALE_EVERY_S:
+        return []
+    _stale_at[0] = now
+    locked = {b["revert"].get("user") for b in _load_blocks() if _is_account_lock(b)}
+
+    def program_gone(p: dict) -> bool:
+        t = p.get("target") or {}
+        exe = str(t.get("exe") or t.get("path") or "")
+        if p.get("kind") not in ("executables", "processes") or not exe.startswith("/") or exists(exe):
+            return False
+        return not any(isinstance(pid, int) and exists(f"/proc/{pid}") for pid in t.get("pids") or [])
+
+    def account_contained(p: dict) -> bool:
+        t = p.get("target") or {}
+        user = str(t.get("user") or "").partition("@")[0]
+        return p.get("kind") in ("login_users", "credential_guessed") and bool(user) and user in locked
+
+    out = drop_pending(program_gone, tr("the program is gone: neither on disk nor running"))
+    out += drop_pending(account_contained, tr("Arx already contained that account"))
+    return out
+
+
 def drop_pending(pred, reason: str) -> list[str]:
     """Retira los pendientes que ya no tienen sentido (y lo deja registrado). Devuelve sus ids."""
     with config.locked():

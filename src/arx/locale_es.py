@@ -3431,6 +3431,10 @@ ES = {
         'registrar; se vuelve a juzgar cuando termine la transacción de paquetes',
     'a package manager is installing or updating right now: its database is half written':
         'un gestor de paquetes está instalando o actualizando ahora: su base está a medio escribir',
+    'the program is gone: neither on disk nor running':
+        'el programa ya no está: ni en disco ni corriendo',
+    'Arx already contained that account':
+        'Arx ya contuvo esa cuenta',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':
