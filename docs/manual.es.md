@@ -2199,8 +2199,41 @@ Medido en Hetzner (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` cont
 Sin el LSM `bpf`, `arx protect` lo dice: quedan las dos primeras paredes y los avisos, y un `kill -9` de root para al
 guardián hasta que systemd lo vuelve a arrancar 10 segundos después. Límites honestos: root puede cargar un módulo del
 núcleo, instalar otro paquete llamado arx o mover los procesos del guardián a un cgroup suyo y matar ese; lo segundo y
-lo tercero se ven (la integridad de Arx, el testigo, el registro de incidentes), lo primero no se puede impedir desde
-el espacio de usuario.
+lo tercero se ven (la integridad de Arx, el testigo, el registro de incidentes), lo primero lo cierra el guardián
+de módulos de abajo.
+
+**El guardián de módulos: ningún código en el núcleo sin que Arx lo sepa, y ninguno desde una sesión sin tu palabra.**
+Un rootkit de núcleo entra como módulo (Diamorphine, Reptile, Singularity) o cambiando el núcleo entero (kexec).
+`kernel.modules_disabled=1` lo cierra, pero también los módulos que Docker, iptables o un disco nuevo piden solos
+(`br_netfilter`, `overlay`, `nf_*`, `xt_*`). Arx lo cierra en tres capas que no se cruzan con eso:
+
+```bash
+sudo arx protect modules                       # qué hay: solo firmados, el guardián, una ventana abierta
+sudo arx protect modules unlock --minutes 10   # una sesión puede cargar módulos (firmados) un rato (pide tu palabra)
+sudo arx protect modules lock                  # cerrar la ventana ya
+sudo arx protect modules signed on|auto|off    # «solo firmados»: ya, lo decide Arx (por defecto) o nunca (palabra)
+sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (observe y off piden tu palabra)
+```
+
+1. **Solo módulos firmados.** Todo núcleo de distribución comprueba la firma de cada módulo contra sus llaves sin
+   exigirla (uno sin firma carga y deja la marca E). Arx la exige en caliente (`sig_enforce`: solo puede pasar a «sí»
+   hasta el próximo arranque, y Arx la vuelve a poner en cada arranque), cuando nada de lo cargado o instalado para el
+   núcleo en marcha necesita un módulo sin firma o firmado por otra llave (DKMS, NVIDIA, ZFS…); si algo lo necesita, te
+   dice qué y la deja apagada. Los módulos de la distribución están firmados, los de Docker también: siguen cargando.
+   Uno compilado en casa, todo rootkit, se rechaza (`Key was rejected by service`), y la línea del núcleo que lo dice
+   se convierte en un aviso crítico.
+2. **La regla de la sesión (LSM bpf).** Dos programas del núcleo anotan cada carga de un módulo o de un núcleo para
+   kexec: quién, con qué cuenta, desde dónde y qué se decidió. Desde una sesión interactiva (una shell, `sudo` dentro de
+   ella) se niega salvo que abras una ventana con tu palabra; un servicio (dockerd), las cargas que pide el propio
+   núcleo y el arranque no se tocan. Editar la configuración para aflojarlo no cambia nada sin la palabra.
+3. **Los programas de Arx no se pueden tomar.** Un tercer programa niega a todo lo que no es Arx un descriptor de los
+   programas, mapas o enlaces BPF de Arx por su id, el paso que haría falta para soltarlos o vaciar sus mapas.
+
+Medido en Debian 13 y Rocky 9: el `modprobe` de una sesión, negado; el de un servicio y el del propio núcleo,
+permitidos; la ventana y el modo de solo observar, como se dice; otro proceso pidiendo los ids de Arx, negado. Con «solo
+firmados» puesto se instaló Docker y corrió contenedores con salida a internet, un puerto publicado y su propia red (12
+módulos cargados al vuelo, todos permitidos); Singularity, incluso lanzado desde un servicio, lo rechazó el núcleo.
+Ubuntu 24.04 tiene solo la primera capa hasta que se añada `bpf` a `lsm=` en el arranque.
 
 ### 11.17 `arx vulns`: vulnerabilidades conocidas en lo instalado
 

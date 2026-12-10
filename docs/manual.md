@@ -2163,7 +2163,41 @@ Measured on Hetzner (Debian 13, as root): `kill -9`, `kill -STOP` and `pkill` ag
 Without the `bpf` LSM, `arx protect` says so: the first two walls and the alerts remain, and a `kill -9` from root
 stops the guard until systemd starts it again 10 seconds later. Honest limits: root can load a kernel module, install
 another package called arx, or move the guard's processes to a cgroup of its own and kill that one; the last two are
-seen (Arx's integrity, the witness, the incident log), the first can't be stopped from user space.
+seen (Arx's integrity, the witness, the incident log), the first is what the module guard below
+closes.
+
+**The module guard: no kernel code without Arx knowing, and none from a session without your word.** A kernel rootkit
+arrives as a module (Diamorphine, Reptile, Singularity) or by swapping the whole kernel (kexec).
+`kernel.modules_disabled=1` closes that, but also the modules Docker, iptables or a new disk ask for on their own
+(`br_netfilter`, `overlay`, `nf_*`, `xt_*`). Arx closes it in three layers that don't get in their way:
+
+```bash
+sudo arx protect modules                       # what is on: only signed, the guard, an open window
+sudo arx protect modules unlock --minutes 10   # a session may load (signed) modules for a while (asks for your word)
+sudo arx protect modules lock                  # close the window now
+sudo arx protect modules signed on|auto|off    # «only signed»: on now, Arx decides (default), or never (word)
+sudo arx protect modules guard enforce|observe|off   # the session rule (observe and off ask for your word)
+```
+
+1. **Only signed modules.** Every distribution kernel checks each module's signature against its keys without
+   requiring it (an unsigned one loads and leaves the mark E). Arx switches the requirement on at runtime
+   (`sig_enforce`: it can only go to «yes» until the next boot, and Arx sets it again at every boot), when nothing
+   loaded or installed for the running kernel needs an unsigned module or one signed by another key (DKMS, NVIDIA,
+   ZFS…); if something does, it tells you which and leaves it off. The distribution's modules are signed, Docker's too:
+   they keep loading. A module built at home, every rootkit, is refused (`Key was rejected by service`), and the
+   kernel's line about it becomes a critical alert.
+2. **The session rule (bpf LSM).** Two kernel programs record every load of a module or a kexec kernel: who, which
+   account, from where, and what was decided. From an interactive session (a shell, `sudo` inside it) it is refused
+   unless you opened a window with your word; a service (dockerd), the loads the kernel itself asks for and the boot
+   are not touched. Editing the configuration to loosen it changes nothing without the word.
+3. **Arx's own programs can't be taken.** A third program refuses anything that is not Arx a descriptor of Arx's BPF
+   programs, maps or links by their id, the step needed to detach them or empty their maps.
+
+Measured on Debian 13 and Rocky 9: a session's `modprobe` refused, a service's and the kernel's own allowed, the window
+and observe mode as described, another process asking for Arx's ids refused. With «only signed» on, Docker was
+installed and ran containers with egress, a published port and its own network (12 modules loaded on demand, all
+allowed); Singularity, even started from a service, was refused by the kernel. Ubuntu 24.04 has only the first layer
+until `bpf` is added to `lsm=` at boot.
 
 ### 11.17 `arx vulns`: known vulnerabilities in what is installed
 

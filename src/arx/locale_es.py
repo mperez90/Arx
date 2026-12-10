@@ -3337,6 +3337,96 @@ ES = {
         ' · acceso por Samba habilitado de nuevo',
     ' · its Samba access is disabled too':
         ' · su acceso por Samba queda deshabilitado también',
+    '{comm} (pid {pid}, uid {uid})':
+        '{comm} (pid {pid}, uid {uid})',
+    'DKMS builds modules for this kernel (/var/lib/dkms)':
+        'DKMS compila módulos para este kernel (/var/lib/dkms)',
+    'this kernel cannot check module signatures':
+        'este kernel no puede comprobar la firma de los módulos',
+    'off in the configuration (modules.signed_only)':
+        'apagado en la configuración (modules.signed_only)',
+    'a kernel for kexec':
+        'un kernel para kexec',
+    'a kernel module':
+        'un módulo del kernel',
+    'unsigned module for this kernel: {p}':
+        'módulo sin firma para este kernel: {p}',
+    "this kernel's BTF lacks the hooks the module guard needs":
+        'al BTF de este kernel le faltan los ganchos que necesita el guardián de módulos',
+    "only signed kernel modules load from now on (the distribution's: Docker, iptables and disks keep working); a module built at home, every rootkit, is refused":
+        'desde ahora solo cargan módulos del kernel firmados (los de la distribución: Docker, iptables y los discos siguen funcionando); uno compilado en casa, todo rootkit, se rechaza',
+    'Arx did not switch on «only signed kernel modules»: {why}':
+        'Arx no activó «solo módulos del kernel firmados»: {why}',
+    'those would stop loading; sign them with your key (MOK) and Arx switches it on, or set modules.signed_only: on':
+        'esos dejarían de cargar; fírmalos con tu llave (MOK) y Arx lo activa, o pon modules.signed_only: on',
+    'module whose signature could not be checked: {p}':
+        'módulo cuya firma no se pudo comprobar: {p}',
+    "the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps by its id ({n} time(s))":
+        'el kernel paró a {who} cuando pidió por su id uno de los programas o mapas BPF de Arx ({n} vez/veces)',
+    "taking a descriptor of Arx's programs is the step before detaching them or emptying their maps":
+        'conseguir un descriptor de los programas de Arx es el paso previo a soltarlos o vaciar sus mapas',
+    'the kernel refused {who} loading {what} from an interactive session without your word':
+        'el kernel le negó a {who} cargar {what} desde una sesión interactiva sin tu palabra',
+    'loading code into the kernel from a shell is how kernel rootkits are installed; for a legitimate driver: arx protect modules unlock 10m':
+        'cargar código en el kernel desde una shell es como se instalan los rootkits de kernel; para un driver legítimo: arx protect modules unlock 10m',
+    'the kernel refused a kernel module without a valid signature: {line}':
+        'el kernel rechazó un módulo sin firma válida: {line}',
+    "every kernel rootkit is a module built outside the distribution; the module guard's record says who tried":
+        'todo rootkit de kernel es un módulo compilado fuera de la distribución; el registro del guardián de módulos dice quién lo intentó',
+    'loaded without a valid signature: {m}':
+        'cargado sin firma válida: {m}',
+    'module signed by another key ({s}): {p}':
+        'módulo firmado con otra llave ({s}): {p}',
+    '{who} loaded {what} from an interactive session (the module guard only watches here)':
+        '{who} cargó {what} desde una sesión interactiva (aquí el guardián de módulos solo vigila)',
+    'loading code into the kernel from a shell is how kernel rootkits are installed':
+        'cargar código en el kernel desde una shell es como se instalan los rootkits de kernel',
+    '{who} loaded {what} inside the window you opened with your word':
+        '{who} cargó {what} dentro de la ventana que abriste con tu palabra',
+    'off in the configuration (modules.guard)':
+        'apagado en la configuración (modules.guard)',
+    'the module guard: only signed kernel modules, none from a session without your word (status, unlock, lock, signed, guard)':
+        'el guardián de módulos: solo módulos del kernel firmados, ninguno desde una sesión sin tu palabra (status, unlock, lock, signed, guard)',
+    'signed: auto|on|off · guard: enforce|observe|off':
+        'signed: auto|on|off · guard: enforce|observe|off',
+    '▸ Arx: kernel modules':
+        '▸ Arx: módulos del kernel',
+    '  only signed    {v}':
+        '  solo firmados  {v}',
+    '  guard          {v}':
+        '  guardián       {v}',
+    '✓ Module guard: enforce.':
+        '✓ Guardián de módulos: impedir.',
+    'Use: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off':
+        'Uso: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off',
+    '✓ For {m} min a session can load kernel modules (signed ones). It closes by itself; to close it now: arx protect modules lock':
+        '✓ Durante {m} min una sesión puede cargar módulos del kernel (firmados). Se cierra sola; para cerrarla ya: arx protect modules lock',
+    '✓ {k}: {v}.':
+        '✓ {k}: {v}.',
+    ' «Only signed» stays on until the next boot.':
+        ' «Solo firmados» sigue puesto hasta el próximo arranque.',
+    "▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your word, nobody takes Arx's programs":
+        '▸ gate: guardián de módulos en el kernel (bpf-lsm): ningún código en el kernel desde una sesión sin tu palabra, nadie se lleva los programas de Arx',
+    '    would stop loading: {x}':
+        '    dejaría de cargar: {x}',
+    '✓ Only signed kernel modules from now on (until the next boot it cannot be undone; Arx applies it again at every boot).':
+        '✓ Desde ahora solo módulos del kernel firmados (hasta el próximo arranque no se puede deshacer; Arx lo vuelve a aplicar en cada arranque).',
+    '⚠ gate: the module guard could not load ({e})':
+        '⚠ gate: el guardián de módulos no pudo cargarse ({e})',
+    'yes: a module built outside the distribution is refused':
+        'sí: un módulo compilado fuera de la distribución se rechaza',
+    "{m}: no kernel code from a session without your word; Arx's programs cannot be taken":
+        '{m}: ningún código en el kernel desde una sesión sin tu palabra; los programas de Arx no se pueden tomar',
+    'not available on this kernel':
+        'no disponible en este kernel',
+    'no ({m})':
+        'no ({m})',
+    "Arx's configuration says the module guard «{m}», without the word: it stays as it was":
+        'la configuración de Arx dice guardián de módulos «{m}», sin la palabra: sigue como estaba',
+    'editing the configuration is how an intruder would open the kernel; on purpose: arx protect modules guard … (with your word)':
+        'editar la configuración es como un intruso abriría el kernel; a propósito: arx protect modules guard … (con tu palabra)',
+    'kernel modules can be loaded from a session with your word until {t} UTC':
+        'con tu palabra se pueden cargar módulos del kernel desde una sesión hasta las {t} UTC',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

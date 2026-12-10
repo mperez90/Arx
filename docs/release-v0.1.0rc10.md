@@ -28,6 +28,23 @@ through four independent channels in 10 seconds** (the hidden process, its hidde
 taken away), although it clears the taint mark, leaves the module lists and filters `/proc/kcore`,
 `/proc/kallsyms`, `cgroup.procs` and sock_diag.
 
+## The module guard: no kernel code without Arx knowing
+
+Without breaking the modules Docker, iptables or a new disk load on their own:
+
+- **Only signed modules:** the kernel's own signature check, required at runtime (`sig_enforce`, one-way until the next
+  boot; Arx sets it again at every boot) when nothing on this kernel needs unsigned or foreign-signed modules (DKMS,
+  NVIDIA, ZFS…). The distribution's modules, Docker's included, keep loading; every home-built module, every rootkit,
+  is refused, and the kernel's line about it is a critical alert.
+- **No kernel code from a session without your word** (bpf LSM, on `kernel_read_file` and `kernel_load_data`: Ubuntu
+  and Debian load from the file, Rocky from memory): every module or kexec load is recorded with who and from where;
+  from an interactive session it is refused unless you opened a window (`arx protect modules unlock 10m`); services
+  and the kernel's own requests are not touched. Loosening it by editing the configuration does nothing.
+- **Arx's BPF programs can't be taken:** nothing outside Arx gets a descriptor of them by id.
+
+Measured on Debian 13 and Rocky 9; with «only signed» on, Docker installed and ran containers with egress, a published
+port and its own network, and Singularity was refused by the kernel even from a service.
+
 ## The view from outside
 
 Each beat now declares the TCP ports the server listens on (and those it forwards to containers). Every 6 hours or so

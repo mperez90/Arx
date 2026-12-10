@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from arx import config, consensus, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
+from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, webroots)
 
@@ -1017,6 +1017,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _fileless(sets), [])                 # W3: memfd y ejecutables borrados
     out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
     out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
+    out += _quietly(lambda: modguard.sweep(config.load_config()), [])   # rc10: solo módulos firmados, rechazos
     out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or (),   # W3: criptomineros, y
                                                   services=sets.get("services") or ()), [])  # herramientas de intruso
     out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen

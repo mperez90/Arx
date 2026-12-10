@@ -1652,7 +1652,7 @@ SESSION_EXEC_GAP_S = 30.0
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "bait"',
-                b'"action": "brake_denied"')
+                b'"action": "brake_denied"', b'"action": "kernel_code"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -1773,6 +1773,10 @@ def run_service(cfg: dict | None = None) -> int:
     g.bpf_sync()
     g.brake_sync()
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
+    keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + [
+        fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd", "link_fd"))
+        if isinstance(fd, int) and fd >= 0]
     keeper.serve()
     keeper.sync()
     _save_status(g)
@@ -2140,6 +2144,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action == "bait":   # rc8: alguien abrió un cebo contra ransomware
             f = _bait_finding(e)
             if f:
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "kernel_code":   # rc10: el guardián de módulos (quién metió o intentó meter código en el kernel)
+            from arx.modules import modguard
+            for f in modguard.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra

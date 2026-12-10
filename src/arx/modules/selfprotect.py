@@ -119,12 +119,17 @@ class Keeper:
         self.events: list[dict] = []
         self.lock = threading.Lock()
         self._server: socket.socket | None = None
+        self.mg = None                          # rc10: el guardián de módulos (modguard), con su propia ventana
+        self.mg_why: str | None = None
+        self.mod_unlocked_until = 0.0
+        self.extra_fds = None                   # lo que el gate añade: los descriptores BPF del freno y del backend
 
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
         if cfg is not None:
             self.cfg = cfg
+        self._sync_modules()
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -159,6 +164,56 @@ class Keeper:
         except OSError as e:
             self.why = f"{type(e).__name__}: {str(e)[:200]}"
 
+    def _sync_modules(self) -> None:
+        """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
+        pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección)."""
+        from arx.modules import bpflsm, modguard
+        mode = modguard.settings(self.cfg)["guard"]
+        rank = {"off": 0, "observe": 1, "enforce": 2}
+        prev = getattr(self, "mg_mode", None)
+        if prev is not None and rank[mode] < rank[prev] and self.mod_unlocked_until <= time.time():
+            # aflojarlo es `arx protect modules guard …`, que abre antes la ventana con tu palabra; editar
+            # config.json como root no lo quita
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_modules_config_refused", "want": mode})
+            mode = prev
+        self.mg_mode = mode
+        if mode == "off":
+            if self.mg is not None:
+                self.mg.close()
+                self.mg = None
+            self.mg_why = tr("off in the configuration (modules.guard)")
+            return
+        if self.mg is None:
+            ok, why = bpflsm.available()
+            if not ok:
+                self.mg_why = why
+                return
+            try:
+                self.mg = modguard.ModGuard()
+                self.mg_why = None
+                print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
+                         "word, nobody takes Arx's programs"), flush=True)
+            except (OSError, ValueError) as e:
+                self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
+                print(tr("⚠ gate: the module guard could not load ({e})", e=self.mg_why), flush=True)
+                return
+        try:
+            until = self.mod_unlocked_until
+            self.mg.set(mode == "enforce", modguard.user_slice_id(),
+                        time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
+            self.mg.protect(arx_procs())
+            fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else [])
+            if self.extra_fds is not None:
+                try:
+                    fds += list(self.extra_fds() or [])
+                except Exception:  # noqa: BLE001
+                    pass
+            self.mg.protect_ids(fds)
+            _publish_ids(self.mg.ids)
+        except OSError as e:
+            self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
+
     def _guard_stale(self) -> bool:
         """¿Lleva el guardián más de 14 min sin barrer? Entonces su vigía de systemd (15 min) tiene que poder con él."""
         if not self.watch_path:
@@ -180,6 +235,14 @@ class Keeper:
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
+        if self.mg is not None:
+            try:
+                got = self.mg.attempts()
+            except OSError:
+                got = []
+            for a in got:
+                out.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
+                            "comm": a.get("comm") or _comm(a["pid"]), "user": _user(a.get("uid"))})
         with self.lock:
             out += self.events
             self.events = []
@@ -233,7 +296,13 @@ class Keeper:
         except ValueError:
             req = {}
         op = req.get("op")
-        if op == "unlock":
+        if op == "unlock" and req.get("scope") == "modules":
+            reply = self._unlock_modules(str(req.get("word") or ""), req.get("minutes"), pid)
+        elif op == "lock" and req.get("scope") == "modules":
+            self.mod_unlocked_until = 0.0
+            self._sync_modules()
+            reply = {"ok": True}
+        elif op == "unlock":
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "lock":
             reply = self._unlock_until(0.0, pid, "lock")
@@ -245,7 +314,10 @@ class Keeper:
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
-                     "last_window": self.last_window, "word": word_print(self.word)}
+                     "last_window": self.last_window, "word": word_print(self.word),
+                     "modguard": self.mg is not None, "modguard_why": self.mg_why,
+                     "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
 
     def _unlock(self, word: str, minutes, pid) -> dict:
@@ -267,6 +339,24 @@ class Keeper:
             minutes = 5
         return self._unlock_until(time.time() + 60 * minutes, pid, "unlock")
 
+    def _unlock_modules(self, word: str, minutes, pid) -> dict:
+        from arx.modules import modguard
+        if not word or not config.verify_word(word, self.word or {}):
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
+                                    "comm": _comm(pid) if pid else None})
+            return {"ok": False, "why": "word"}
+        try:
+            minutes = max(1, min(modguard.UNLOCK_MAX_MIN, int(minutes or 10)))
+        except (TypeError, ValueError):
+            minutes = 10
+        self.mod_unlocked_until = time.time() + 60 * minutes
+        self._sync_modules()
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
+                                "until": self.mod_unlocked_until})
+        return {"ok": True, "until": self.mod_unlocked_until}
+
     def _unlock_until(self, until: float, pid, what: str) -> dict:
         self.unlocked_until = until
         self.last_window = until or time.time()
@@ -282,6 +372,9 @@ class Keeper:
         return {"ok": True, "until": until}
 
     def close(self) -> None:
+        if self.mg is not None:
+            self.mg.close()
+            self.mg = None
         if self.sg is not None:
             self.sg.close()
             self.sg = None
@@ -290,6 +383,33 @@ class Keeper:
                 self._server.close()
             except OSError:
                 pass
+
+
+def _user(uid) -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name if uid is not None else None
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+IDS_FILE = "arx-bpf-ids.json"
+
+
+def _publish_ids(ids) -> None:
+    """Los ids de los programas y mapas de Arx, para que las comprobaciones de Arx no los pidan (lo negaría el núcleo
+    a la CLI, que no es un proceso del servicio)."""
+    try:
+        config.write_json(config.state_dir() / IDS_FILE, sorted(int(i) for i in ids))
+    except OSError:
+        pass
+
+
+def arx_bpf_ids() -> set[int]:
+    try:
+        return {int(i) for i in config.read_json(config.state_dir() / IDS_FILE, []) or []}
+    except (TypeError, ValueError):
+        return set()
 
 
 def _peer_pid(c: socket.socket) -> int | None:
@@ -527,6 +647,18 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("editing the configuration is how an intruder would switch it off; on purpose: "
                                   "arx protect off (with your word)"),
                         "fp_key": f"self_tamper|config_off|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_modules_config_refused":
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's configuration says the module guard «{m}», without the word: it stays as it "
+                                     "was", m=e.get("want")),
+                        "why": tr("editing the configuration is how an intruder would open the kernel; on purpose: "
+                                  "arx protect modules guard … (with your word)"),
+                        "fp_key": f"self_tamper|modules_config|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_modules_unlock":
+            out.append({"sev": "info", "kind": "self_unlocked",
+                        "detail": tr("kernel modules can be loaded from a session with your word until {t} UTC",
+                                     t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
+                        "fp_key": f"modules_unlocked|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",
                         "detail": tr("Arx's self-protection opened with your word until {t} UTC",
@@ -543,14 +675,84 @@ def register(sub) -> None:
     s.add_parser("status", help=tr("what protects Arx now"))
     s.add_parser("on", help=tr("turn it on (hardening: no word)"))
     s.add_parser("off", help=tr("turn it off (asks for your word)"))
+    pm = s.add_parser("modules", help=tr("the module guard: only signed kernel modules, none from a session without "
+                                         "your word (status, unlock, lock, signed, guard)"))
+    pm.add_argument("action", nargs="?", default="status", choices=["status", "unlock", "lock", "signed", "guard"])
+    pm.add_argument("value", nargs="?", help=tr("signed: auto|on|off · guard: enforce|observe|off"))
+    pm.add_argument("--minutes", type=int, default=10)
     pu = s.add_parser("unlock", help=tr("open it for a while, to stop or restart Arx (asks for your word)"))
     pu.add_argument("--minutes", type=int, default=5)
     s.add_parser("lock", help=tr("close the window now"))
 
 
+def modules_cmd(cfg: dict, args) -> int:
+    from arx.modules import modguard
+    act, val = args.action, (args.value or "").lower()
+    if act == "status":
+        st, s = modguard.status(cfg), modguard.settings(cfg)
+        print(tr("▸ Arx: kernel modules"))
+        signed = st["signed"]
+        print(tr("  only signed    {v}", v=tr("yes: a module built outside the distribution is refused") if signed else
+                 tr("not available on this kernel") if signed is None else tr("no ({m})", m=s["signed_only"])))
+        if signed is False and s["signed_only"] != "off":
+            for x in modguard.blockers()[:6]:
+                print(tr("    would stop loading: {x}", x=x))
+        print(tr("  guard          {v}", v=(tr("{m}: no kernel code from a session without your word; Arx's programs "
+                                              "cannot be taken", m=s["guard"]) if st["guard"] else
+                                         tr("not active: {why}", why=st["guard_why"] or tr("the gate is not running")))))
+        if st["window"]:
+            print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
+        return 0
+    if act == "lock":
+        r = ask_gate({"op": "lock", "scope": "modules"})
+        print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
+        return 0 if r else 1
+    if act == "signed" and val == "on" or act == "guard" and val == "enforce":
+        key = "signed_only" if act == "signed" else "guard"
+        cfg.setdefault("modules", {})[key] = val
+        config.save_config(cfg)
+        if act == "signed":
+            st = modguard.apply_signed(cfg)
+            print(tr("✓ Only signed kernel modules from now on (until the next boot it cannot be undone; Arx applies it "
+                     "again at every boot).") if st["state"] == "on" else tr("Could not: {e}", e=st.get("why")))
+            return 0 if st["state"] == "on" else 1
+        print(tr("✓ Module guard: enforce."))
+        return 0
+    if act in ("signed", "guard") and val not in (("auto", "off") if act == "signed" else ("observe", "off")):
+        print(tr("Use: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off"))
+        return 2
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return 1
+    word = config.read_word(tr("Authorization word: "))
+    minutes = max(1, min(modguard.UNLOCK_MAX_MIN, getattr(args, "minutes", 10) or 10))
+    r = ask_gate({"op": "unlock", "scope": "modules", "word": word, "minutes": minutes if act == "unlock" else 2})
+    if r is None and not config.verify_word(word, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing changed."))
+        return 1
+    if r is not None and not r.get("ok"):
+        print(tr("Wrong word. Nothing changed."))
+        return 1
+    if act == "unlock":
+        if not r:
+            print(tr("The gate did not open the window (is arx-gate running?)."))
+            return 1
+        print(tr("✓ For {m} min a session can load kernel modules (signed ones). It closes by itself; to close it now: "
+                 "arx protect modules lock", m=minutes))
+        return 0
+    key = "signed_only" if act == "signed" else "guard"
+    cfg.setdefault("modules", {})[key] = val
+    config.save_config(cfg)
+    print(tr("✓ {k}: {v}.", k=key, v=val) + (tr(" «Only signed» stays on until the next boot.") if act == "signed" and
+                                          modguard.sig_enforced() else ""))
+    return 0
+
+
 def run(args) -> int:
     cfg = config.load_config()
     cmd = getattr(args, "protect_cmd", None) or "status"
+    if cmd == "modules":
+        return modules_cmd(cfg, args)
     if cmd == "status":
         st = status(cfg)
         print(tr("▸ Arx: self-protection"))

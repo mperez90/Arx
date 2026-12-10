@@ -4372,6 +4372,11 @@ def boot_restore() -> str:
     if not _nft_setup():
         return tr("nftables present but the arx table could not be prepared")
     can_confine = _nft_setup_confine()  # el set debe existir cuando systemd arranque a los confinados
+    try:   # rc10: «solo módulos firmados» antes de que arranquen los servicios (se pierde en cada reinicio)
+        from arx.modules import modguard
+        modguard.apply_signed(config.load_config())
+    except Exception:  # noqa: BLE001 - el arranque nunca se para por esto
+        pass
     reset = restore_kernel_blocks()
     confined = _restore_confinements() if can_confine else 0
     msg = tr("containment back in the kernel: {blocks} · confinements: {confined}",

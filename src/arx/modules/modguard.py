@@ -1,0 +1,525 @@
+"""Arx · modguard: nadie mete código en el kernel sin que Arx lo sepa, y sin tu palabra desde una sesión (rc10)
+
+Un rootkit de kernel entra como módulo (Diamorphine, Reptile, Singularity) o cambiando el kernel entero (kexec).
+`kernel.modules_disabled=1` lo cierra todo, pero también los módulos que Docker, iptables o un disco nuevo piden solos
+(br_netfilter, overlay, nf_*, xt_*). Arx lo cierra en tres capas que no chocan con eso:
+
+  1. **Solo módulos firmados** (`sig_enforce`): todos los núcleos de distribución verifican la firma de cada módulo
+     contra sus llaves, pero sin exigirla (uno sin firma carga y deja la marca E). El parámetro se puede activar en
+     caliente, solo hacia «sí» hasta reiniciar. Los módulos de la distribución están firmados (los de Docker también):
+     siguen cargando. Uno compilado en casa (todos los rootkits) se rechaza. Arx lo activa solo si nada de lo que hay
+     cargado o instalado para este kernel necesita módulos sin firma o firmados por otra llave (DKMS, NVIDIA, ZFS…);
+     si no, lo dice y no lo activa (`modules.signed_only: on` lo fuerza, `off` lo deja). Se repite en cada arranque.
+  2. **El LSM bpf** (Debian 13 y Rocky 9 de serie; Ubuntu con `lsm=…,bpf`): dos programas en `kernel_read_file`
+     (Ubuntu y Debian cargan el módulo desde el fichero) y `kernel_load_data` (Rocky lo carga desde memoria) apuntan
+     cada carga de un módulo o de un kernel para kexec: quién (proceso, cuenta, sesión) y qué se decidió. Desde una
+     SESIÓN interactiva (user.slice: una shell, sudo dentro de ella) se niega salvo que abras una ventana con tu palabra
+     (`arx protect modules unlock 10m`); un servicio (dockerd), las cargas que pide el propio kernel y el arranque, no.
+  3. **Los programas de Arx no se sueltan:** un tercero en el gancho `bpf` niega a todo lo que no es Arx pedir un
+     descriptor de sus programas, mapas o enlaces por su id (lo que haría falta para soltarlos o vaciar sus mapas).
+
+Medido antes de escribirlo: Ubuntu 24.04 (6.8, kmod 31) y Debian 13 (6.12, kmod 34) cargan con
+finit_module(MODULE_INIT_COMPRESSED_FILE); Rocky 9 (5.14, kmod 28) descomprime en espacio de usuario e init_module.
+Los tres: CONFIG_MODULE_SIG=y, sig_enforce=N y escribible, ningún módulo cargado sin firma válida.
+"""
+from __future__ import annotations
+
+import glob
+import lzma
+import os
+import re
+import shutil
+import struct
+import subprocess
+import time
+
+from arx import config
+from arx.i18n import tr
+from arx.modules import bpflsm as b
+
+SIG_PARAM = "/sys/module/module/parameters/sig_enforce"
+SIG_MAGIC = b"~Module signature appended~\n"
+THIRD_PARTY_DIRS = ("updates", "extra", "misc", "dkms", "weak-updates")
+READING_MODULE, READING_KEXEC_IMAGE, READING_KEXEC_INITRAMFS = 2, 3, 4
+KIND = {READING_MODULE: 1, READING_KEXEC_IMAGE: 2, READING_KEXEC_INITRAMFS: 2}   # 1 módulo, 2 kexec
+HOOKS = {"read": "bpf_lsm_kernel_read_file", "load": "bpf_lsm_kernel_load_data", "bpf": "bpf_lsm_bpf"}
+BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
+DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window"}
+MAX_LOG = 1024
+MAX_IDS = 512
+LOG_VALUE = 48          # n, kind|via<<8, decision, uid_gid, comm[16]
+UNLOCK_MAX_MIN = 60
+
+
+# ── la política ───────────────────────────────────────────────────────────────
+def settings(cfg: dict | None) -> dict:
+    m = (cfg or {}).get("modules") or {}
+    signed = m.get("signed_only", "auto")
+    guard = m.get("guard", "enforce")
+    return {"signed_only": signed if signed in ("auto", "on", "off") else "auto",
+            "guard": guard if guard in ("enforce", "observe", "off") else "enforce"}
+
+
+def sig_enforced(path: str = SIG_PARAM) -> bool | None:
+    try:
+        with open(path) as f:
+            return f.read().strip() in ("Y", "1")
+    except OSError:
+        return None
+
+
+def _signed(path: str) -> bool | None:
+    """¿Lleva firma este fichero de módulo? (.ko, .ko.xz; .ko.zst con el programa zstd; .ko.gz). None: no se sabe."""
+    try:
+        if path.endswith(".ko"):
+            with open(path, "rb") as f:
+                f.seek(-len(SIG_MAGIC), os.SEEK_END)
+                return f.read() == SIG_MAGIC
+        if path.endswith(".ko.xz"):
+            with lzma.open(path) as f:
+                data = f.read()
+            return data.endswith(SIG_MAGIC)
+        if path.endswith(".ko.gz"):
+            import gzip
+            with gzip.open(path) as f:
+                return f.read().endswith(SIG_MAGIC)
+        if path.endswith(".ko.zst") and shutil.which("zstd"):
+            r = subprocess.run(["zstd", "-dcq", path], capture_output=True, timeout=30)
+            return r.returncode == 0 and r.stdout.endswith(SIG_MAGIC)
+    except (OSError, lzma.LZMAError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return None
+
+
+def _signer(path: str) -> str | None:
+    if not shutil.which("modinfo"):
+        return None
+    try:
+        r = subprocess.run(["modinfo", "-F", "signer", path], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return (r.stdout or "").strip() or None if r.returncode == 0 else None
+
+
+def blockers(release: str | None = None, root: str = "/") -> list[str]:
+    """Lo que dejaría de cargar con «solo firmados»: módulos cargados sin firma válida (marca E) y módulos de terceros
+    para este kernel sin firma o firmados por otra llave que la de la distribución. Vacío: se puede activar."""
+    out = []
+    for t in glob.glob(os.path.join(root, "sys/module/*/taint")):
+        try:
+            with open(t) as f:
+                if "E" in f.read():
+                    out.append(tr("loaded without a valid signature: {m}", m=t.split("/")[-2]))
+        except OSError:
+            continue
+    release = release or os.uname().release
+    base = os.path.join(root, "lib/modules", release)
+    distro = None
+    for probe in sorted(glob.glob(os.path.join(base, "kernel/drivers/net/dummy.ko*")))[:1] + \
+            sorted(glob.glob(os.path.join(base, "kernel/fs/*/*.ko*")))[:1]:
+        distro = _signer(probe)
+        if distro:
+            break
+    third = []
+    for d in THIRD_PARTY_DIRS:
+        for dirpath, _dirs, names in os.walk(os.path.join(base, d)):
+            third += [os.path.join(dirpath, n) for n in names if re.search(r"\.ko(\.(xz|zst|gz))?$", n)]
+    for p in sorted(third)[:200]:
+        signed = _signed(p)
+        if signed is False:
+            out.append(tr("unsigned module for this kernel: {p}", p=p))
+        elif signed is None:
+            out.append(tr("module whose signature could not be checked: {p}", p=p))
+        elif distro and _signer(p) not in (distro, None):
+            out.append(tr("module signed by another key ({s}): {p}", s=_signer(p), p=p))
+    if os.path.isdir(os.path.join(root, "var/lib/dkms")) and any(
+            os.path.isdir(x) for x in glob.glob(os.path.join(root, "var/lib/dkms/*/*", release))):
+        out.append(tr("DKMS builds modules for this kernel (/var/lib/dkms)"))
+    return out
+
+
+def apply_signed(cfg: dict | None, path: str = SIG_PARAM, check=blockers) -> dict:
+    """Activa «solo firmados» si toca. {state: on|off|unavailable, why, changed}."""
+    mode = settings(cfg)["signed_only"]
+    cur = sig_enforced(path)
+    if cur is None:
+        return {"state": "unavailable", "why": tr("this kernel cannot check module signatures"), "changed": False}
+    if cur:
+        return {"state": "on", "why": None, "changed": False}
+    if mode == "off":
+        return {"state": "off", "why": tr("off in the configuration (modules.signed_only)"), "changed": False}
+    if mode == "auto":
+        found = check()
+        if found:
+            return {"state": "off", "why": "; ".join(found[:3]) + ("…" if len(found) > 3 else ""), "changed": False,
+                    "blockers": found}
+    try:
+        with open(path, "w") as f:
+            f.write("1")
+    except OSError as e:
+        return {"state": "off", "why": f"{type(e).__name__}: {e}", "changed": False}
+    return {"state": "on" if sig_enforced(path) else "off", "why": None, "changed": True}
+
+
+# ── los programas del núcleo ──────────────────────────────────────────────────
+def offsets(btf: b.BTF) -> dict | None:
+    from arx.modules import kbrake
+    out = {"hooks": {}, "arg": {}}
+    for hook, func in HOOKS.items():
+        tid = btf.find(btf.KIND_FUNC, func)
+        params = kbrake.func_params(btf, func) or []
+        want = {"read": "id", "load": "id", "bpf": "cmd"}[hook]
+        if tid is None or want not in params or (hook == "bpf" and "attr" not in params):
+            continue
+        out["hooks"][hook] = tid
+        out["arg"][hook] = params.index(want)
+        if hook == "bpf":
+            out["arg"]["attr"] = params.index("attr")
+    return out if {"read", "load"} <= set(out["hooks"]) else None
+
+
+def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
+    """r6 = decisión, r7 = estado, r8 = cómo (1 fichero, 2 memoria), r9 = qué (1 módulo, 2 kexec)."""
+    arg = 8 * off["arg"][hook]
+    via = 1 if hook == "read" else 2
+    head = [b.ldx_dw(2, 1, arg),
+            b.mov_imm(9, 1), ("jeq_imm", 2, READING_MODULE, "kind"),
+            b.mov_imm(9, 2), ("jeq_imm", 2, READING_KEXEC_IMAGE, "kind"), ("jeq_imm", 2, READING_KEXEC_INITRAMFS, "kind"),
+            ("ja", "allow"),
+            "kind",
+            b.mov_imm(8, via),
+            b.st_w(10, -4, 0),
+            b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "allow"),
+            b.mov_reg(7, 0),
+            b.mov_imm(6, 0),
+            b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP),     # el cgroup de primer nivel: user.slice o no
+            b.ldx_dw(3, 7, 16),
+            ("jne_reg", 0, 3, "record"),                         # un servicio, el kernel o el arranque: se permite
+            b.mov_imm(6, 2),
+            b.ldx_dw(2, 7, 8),
+            ("jeq_imm", 2, 0, "record"),                         # solo observar
+            b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 0),
+            b.mov_imm(6, 3),
+            ("jgt_reg", 3, 0, "record"),                         # dentro de la ventana de tu palabra
+            b.mov_imm(6, 1),                                     # negado
+            "record",
+            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
+            b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
+            b.mov_imm(1, 1),
+            ("jeq_imm", 0, 0, "fresh"),
+            b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
+            "fresh",
+            b.stx_dw(10, 1, -64),
+            b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, -56),
+            b.stx_dw(10, 6, -48),
+            b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, -40),
+            b.mov_reg(1, 10), b.add_imm(1, -32), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
+            b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
+            b.mov_reg(3, 10), b.add_imm(3, -64), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            ("jne_imm", 6, 1, "allow"),
+            b.mov_imm(0, -b.EPERM),
+            b.exit_(),
+            "allow",
+            b.mov_imm(0, 0),
+            b.exit_()]
+    return b.assemble(head)
+
+
+def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int) -> bytes:
+    """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx."""
+    return b.assemble([
+        b.mov_reg(6, 1),
+        b.ldx_dw(2, 6, 8 * off["arg"]["bpf"]),
+        ("jeq_imm", 2, BPF_PROG_GET_FD_BY_ID, "byid"),
+        ("jeq_imm", 2, BPF_MAP_GET_FD_BY_ID, "byid"),
+        ("jeq_imm", 2, BPF_LINK_GET_FD_BY_ID, "byid"),
+        ("ja", "allow"),
+        "byid",
+        b.ldx_dw(3, 6, 8 * off["arg"]["attr"]),
+        ("jeq_imm", 3, 0, "allow"),
+        b.ldx_w(3, 3, 0),                                        # attr->prog_id / map_id / link_id
+        b.stx_w(10, 3, -4),
+        b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
+        b.ld_map_fd(1, procs_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "allow"),                              # Arx
+        b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "first"),
+        b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
+        ("ja", "deny"),
+        "first",
+        b.st_dw(10, -16, 1),
+        b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
+        b.mov_reg(3, 10), b.add_imm(3, -16), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        "deny",
+        b.mov_imm(0, -b.EPERM),
+        b.exit_(),
+        "allow",
+        b.mov_imm(0, 0),
+        b.exit_()])
+
+
+def kbrake_lsh(dst: int, imm: int) -> bytes:
+    return b.insn(0x67, dst, 0, 0, imm)
+
+
+def add_reg(dst: int, src: int) -> bytes:
+    return b.insn(0x0F, dst, src)
+
+
+def obj_id(fd: int) -> int | None:
+    """El id de un programa, mapa o enlace BPF por su descriptor (BPF_OBJ_GET_INFO_BY_FD)."""
+    import ctypes
+    info = ctypes.create_string_buffer(256)
+    try:
+        b._sys(15, b._attr([(0, "I", fd), (4, "I", 256), (8, "Q", ctypes.addressof(info))]))
+    except (b.BpfError, OSError):
+        return None
+    return struct.unpack_from("<I", info.raw, 4)[0] or None
+
+
+class ModGuard:
+    """En arx-gate: los programas y sus mapas. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF)."""
+
+    def __init__(self, btf_path: str = b.BTF_PATH):
+        with open(btf_path, "rb") as f:
+            self.off = offsets(b.BTF(f.read()))
+        if self.off is None:
+            raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the module guard needs"))
+        self.fds: list[int] = []
+        self.links: list[int] = []
+        try:
+            self.state_fd = self._map(4, 32, 1, b"arx_mod_state", b.BPF_MAP_TYPE_ARRAY)
+            self.log_fd = self._map(4, LOG_VALUE, MAX_LOG, b"arx_mod_log")
+            self.ids_fd = self._map(4, 4, MAX_IDS, b"arx_mod_ids")
+            self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs")
+            self.denied_fd = self._map(4, 8, MAX_LOG, b"arx_mod_denied")
+            for hook in ("read", "load"):
+                fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
+                                       self.off["hooks"][hook], f"arx_mod_{hook}".encode())
+                self.fds.append(fd)
+                self.links.append(b.attach(fd))
+            self.bpf_hook = "bpf" in self.off["hooks"]
+            if self.bpf_hook:
+                fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd),
+                                       self.off["hooks"]["bpf"], b"arx_mod_bpf")
+                self.fds.append(fd)
+                self.links.append(b.attach(fd))
+        except BaseException:
+            self.close()
+            raise
+        self.fds += self.links
+        self.seen: dict[int, int] = {}
+        self.seen_denied: dict[int, int] = {}
+        self.enforce, self.user_cg, self.unlock_until_ns = False, 0, 0
+        self.procs: set[int] = set()
+        self.ids: set[int] = set()
+
+    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
+        fd = b.map_create(k, v, n, name, kind)
+        self.fds.append(fd)
+        return fd
+
+    def own_fds(self) -> list[int]:
+        return list(self.fds)
+
+    def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None) -> None:
+        self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
+        if unlock_until_ns is not None:
+            self.unlock_until_ns = max(0, int(unlock_until_ns))
+        # sin user.slice conocido (0) nada casa con una sesión: no se niega nada (falla abierto)
+        b.map_update(self.state_fd, struct.pack("<I", 0),
+                     struct.pack("<QQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
+                                 0))
+
+    def protect(self, procs) -> None:
+        want = set(list(procs)[:MAX_IDS])
+        for p in self.procs - want:
+            b.map_delete(self.procs_fd, struct.pack("<I", p))
+        for p in want - self.procs:
+            b.map_update(self.procs_fd, struct.pack("<I", p), struct.pack("<I", 1))
+        self.procs = want
+
+    def protect_ids(self, fds) -> None:
+        want = {i for i in (obj_id(fd) for fd in fds) if i}
+        want = set(list(want)[:MAX_IDS])
+        for i in self.ids - want:
+            b.map_delete(self.ids_fd, struct.pack("<I", i))
+        for i in want - self.ids:
+            b.map_update(self.ids_fd, struct.pack("<I", i), struct.pack("<I", 1))
+        self.ids = want
+
+    def attempts(self) -> list[dict]:
+        out = []
+        for k, v in b.map_items(self.log_fd, 4, LOG_VALUE, limit=MAX_LOG).items():
+            tgid = struct.unpack("<I", k)[0]
+            n, kv, decision, ugid = struct.unpack_from("<QQQQ", v)
+            new = n - self.seen.get(tgid, 0)
+            if new <= 0:
+                continue
+            self.seen[tgid] = n
+            out.append({"pid": tgid, "n": new, "kind": "kexec" if (kv & 0xFF) == 2 else "module",
+                        "via": "memory" if (kv >> 8) == 2 else "file", "decision": DECIDED.get(int(decision), "?"),
+                        "uid": int(ugid & 0xFFFFFFFF), "comm": v[32:48].split(b"\0", 1)[0].decode("utf-8", "replace")})
+        for k, v in b.map_items(self.denied_fd, 4, 8, limit=MAX_LOG).items():
+            tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
+            new = n - self.seen_denied.get(tgid, 0)
+            if new > 0:
+                self.seen_denied[tgid] = n
+                out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
+        return out
+
+    def close(self) -> None:
+        for fd in reversed(self.fds + [x for x in getattr(self, "links", []) if x not in self.fds]):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds, self.links = [], []
+
+
+def user_slice_id() -> int | None:
+    return b.cgroup_id("user.slice")
+
+
+# ── lo que ve el guardián ─────────────────────────────────────────────────────
+def findings(events: list[dict]) -> list[dict]:
+    out = []
+    for e in events:
+        if e.get("action") != "kernel_code":
+            continue
+        who = tr("{comm} (pid {pid}, uid {uid})", comm=e.get("comm") or e.get("exe") or "?", pid=e.get("pid"),
+                 uid=e.get("uid") if e.get("uid") is not None else "?")
+        what = tr("a kernel for kexec") if e.get("kind") == "kexec" else tr("a kernel module")
+        d = e.get("decision")
+        if e.get("kind") == "arx_bpf":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the kernel stopped {who} when it asked for one of Arx's own BPF programs or maps "
+                                     "by its id ({n} time(s))", who=who, n=e.get("n")),
+                        "why": tr("taking a descriptor of Arx's programs is the step before detaching them or emptying "
+                                  "their maps"),
+                        "target": {"pid": e.get("pid"), "exe": e.get("exe")},
+                        "fp_key": f"self_tamper|bpf|{e.get('exe')}"})
+            continue
+        if d == "denied":
+            out.append({"sev": "crit", "kind": "kernel_code_denied",
+                        "detail": tr("the kernel refused {who} loading {what} from an interactive session without "
+                                     "your word", who=who, what=what),
+                        "why": tr("loading code into the kernel from a shell is how kernel rootkits are installed; "
+                                  "for a legitimate driver: arx protect modules unlock 10m"),
+                        "target": {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"),
+                                   "uid": e.get("uid"), "user": e.get("user")},
+                        "fp_key": f"kernel_code_denied|{e.get('exe')}|{e.get('uid')}"})
+        elif d == "observed":
+            out.append({"sev": "high", "kind": "kernel_code_load",
+                        "detail": tr("{who} loaded {what} from an interactive session (the module guard only "
+                                     "watches here)", who=who, what=what),
+                        "why": tr("loading code into the kernel from a shell is how kernel rootkits are installed"),
+                        "target": {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"),
+                                   "uid": e.get("uid"), "user": e.get("user")},
+                        "fp_key": f"kernel_code_load|{e.get('exe')}|{e.get('uid')}"})
+        elif d == "window":
+            out.append({"sev": "info", "kind": "kernel_code_load",
+                        "detail": tr("{who} loaded {what} inside the window you opened with your word", who=who,
+                                     what=what),
+                        "fp_key": f"kernel_code_window|{e.get('pid')}|{int(float(e.get('at') or 0))}"})
+    return out
+
+
+KERNEL_REJECTED = re.compile(r"Loading of (?:unsigned module|module with unavailable key) is rejected")
+
+
+def signed_findings(cfg: dict | None, state: dict) -> list[dict]:
+    """El estado de «solo firmados», cuando cambia o no se puede (una vez al día)."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    if state.get("changed"):
+        return [{"sev": "info", "kind": "modules_signed",
+                 "detail": tr("only signed kernel modules load from now on (the distribution's: Docker, iptables and "
+                              "disks keep working); a module built at home, every rootkit, is refused"),
+                 "fp_key": f"modules_signed|on|{day}"}]
+    if state.get("state") == "off" and settings(cfg)["signed_only"] == "auto" and state.get("blockers"):
+        return [{"sev": "low", "kind": "modules_signed",
+                 "detail": tr("Arx did not switch on «only signed kernel modules»: {why}", why=state.get("why")),
+                 "why": tr("those would stop loading; sign them with your key (MOK) and Arx switches it on, or set "
+                           "modules.signed_only: on"),
+                 "fp_key": f"modules_signed|blocked|{day}"}]
+    return []
+
+
+def kernel_rejections(lines) -> list[dict]:
+    """Las líneas del kernel que dicen que rechazó un módulo (sin firma o con una llave que no conoce)."""
+    out = []
+    for line in lines:
+        if KERNEL_REJECTED.search(line):
+            out.append({"sev": "crit", "kind": "kernel_code_denied",
+                        "detail": tr("the kernel refused a kernel module without a valid signature: {line}",
+                                     line=line.strip()[:160]),
+                        "why": tr("every kernel rootkit is a module built outside the distribution; the module "
+                                  "guard's record says who tried"),
+                        "fp_key": f"kernel_code_denied|kmsg|{int(time.time()) // 600}"})
+    return out
+
+
+class KmsgTail:
+    """Lo nuevo del registro del kernel (/dev/kmsg, con su propio cursor: no le quita nada a nadie)."""
+
+    def __init__(self, path: str = "/dev/kmsg"):
+        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        os.lseek(self.fd, 0, os.SEEK_END)
+
+    def read(self, limit: int = 2000) -> list[str]:
+        import errno
+        out = []
+        while len(out) < limit:
+            try:
+                rec = os.read(self.fd, 8192)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno == errno.EPIPE:      # el anillo dio la vuelta: se sigue por lo que queda
+                    continue
+                break
+            if not rec:
+                break
+            out.append(rec.decode("utf-8", "replace").partition(";")[2].strip())
+        return out
+
+
+_tick: dict = {"at": None, "state": None, "kmsg": None}
+SIGNED_EVERY_S = 3600
+
+
+def sweep(cfg: dict | None, now: float | None = None) -> list[dict]:
+    """En cada barrido del guardián: «solo firmados» (cada hora, o en cuanto se ve apagado si debía estar puesto) y los
+    rechazos que anotó el kernel."""
+    now = time.monotonic() if now is None else now
+    out = []
+    st = _tick["state"] or {}
+    due = _tick["at"] is None or now - _tick["at"] >= SIGNED_EVERY_S or (st.get("state") == "on" and
+                                                                         not sig_enforced())
+    if due:
+        _tick["at"] = now
+        st = apply_signed(cfg)
+        _tick["state"] = st
+        out += signed_findings(cfg, st)
+    if _tick["kmsg"] is None:
+        try:
+            _tick["kmsg"] = KmsgTail()
+        except OSError:
+            _tick["kmsg"] = False
+    if _tick["kmsg"]:
+        out += kernel_rejections(_tick["kmsg"].read())
+    return out
+
+
+def status(cfg: dict | None) -> dict:
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
+            "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0}
+
+
+def state_path():
+    return config.state_dir() / "modguard.json"

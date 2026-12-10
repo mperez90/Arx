@@ -467,7 +467,12 @@ def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]
     out = []
     seen = _state["bpf_seen"]
     current = set(ids)
-    new = [i for i in ids if i not in seen]
+    try:   # los de Arx: el núcleo niega pedirlos a quien no es el servicio (modguard) y no hay nada que mirar
+        from arx.modules import selfprotect
+        mine = selfprotect.arx_bpf_ids()
+    except Exception:  # noqa: BLE001
+        mine = set()
+    new = [i for i in ids if i not in seen and i not in mine]
     syms = kallsyms(("__bpf_call_base", *DANGEROUS_HELPERS)) if new else {}
     if new and not syms:
         _state["bpf_blind"] = True   # sin /proc/kallsyms no se pueden nombrar los helpers (status lo dice)
