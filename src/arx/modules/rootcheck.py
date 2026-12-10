@@ -403,9 +403,12 @@ def kallsyms(names, proc_root: str = PROC) -> dict[str, int]:
     """Direcciones de unos símbolos (una vez por arranque: con KASLR no cambian hasta reiniciar)."""
     cache = _state["kallsyms"]
     boot = _read(f"{proc_root}/sys/kernel/random/boot_id", 64).strip()
-    if cache and cache.get("boot") == boot and (cache.get("failed") or all(n in cache["syms"] for n in names)):
+    if cache and cache.get("boot") == boot and (cache.get("failed") or set(names) <= cache.get("asked", set())):
         return cache["syms"]
-    want, syms = set(names), {}
+    # lo que ya se preguntó se vuelve a buscar con lo nuevo: dos llamantes con nombres distintos (o un símbolo que este
+    # kernel no tiene) no releen 10 MB en cada barrido
+    want = set(names) | (cache.get("asked", set()) if cache and cache.get("boot") == boot else set())
+    syms = {}
     try:
         with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace") as f:
             for line in f:
@@ -417,7 +420,7 @@ def kallsyms(names, proc_root: str = PROC) -> dict[str, int]:
     if syms and all(v == 0 for v in syms.values()):
         syms = {}   # kptr_restrict: sin direcciones no se puede casar nada
     # una vez por arranque, también si no se pudo (no releer 10 MB en cada barrido)
-    _state["kallsyms"] = {"boot": boot, "syms": syms, "failed": not syms}
+    _state["kallsyms"] = {"boot": boot, "syms": syms, "failed": not syms, "asked": want}
     return syms
 
 
@@ -661,6 +664,162 @@ def _union(a: set | None, b: set | None) -> set | None:
     return (a or set()) | (b or set())
 
 
+# ── el código del kernel, leído de /proc/kcore (rc10) ────────────────────────
+# Un rootkit de módulo que no usa ftrace reescribe la tabla de llamadas al sistema (Diamorphine en kernels < 6.9) o el
+# principio de una función (un salto a su código: khook, Reptile). Ninguna de las dos cosas se ve en una lista: hay que
+# leer el código. /proc/kcore es la memoria del kernel con su mapa (un ELF); /proc/kallsyms da dónde está cada cosa.
+# En x86 desde 6.9 la tabla ya no se usa para despachar (un switch), pero un rootkit viejo la seguiría tocando.
+KCORE = "/proc/kcore"
+PT_LOAD = 1
+TEXT_FUNCS = ("__x64_sys_getdents64", "__x64_sys_getdents", "__x64_sys_kill", "__x64_sys_bpf", "__x64_sys_openat",
+              "__x64_sys_init_module", "__x64_sys_finit_module", "__x64_sys_delete_module", "__x64_sys_newfstatat",
+              "__x64_sys_statx", "filldir64", "filldir", "proc_pid_readdir", "proc_pid_lookup", "proc_root_readdir",
+              "tcp4_seq_show", "tcp6_seq_show", "udp4_seq_show", "udp6_seq_show", "packet_rcv", "tpacket_rcv",
+              "inet_diag_dump_icsk", "kill_pid_info", "audit_log_start", "vfs_statx", "do_sys_openat2")
+ENDBR64 = b"\xf3\x0f\x1e\xfa"
+
+
+def kcore_segments(fd: int) -> list[tuple[int, int, int]] | None:
+    """(dirección virtual, desplazamiento en el fichero, tamaño) de cada PT_LOAD del ELF de /proc/kcore."""
+    try:
+        head = os.pread(fd, 64, 0)
+    except OSError:
+        return None
+    if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2 or head[5] != 1:
+        return None
+    phoff, = struct.unpack_from("<Q", head, 32)
+    phentsize, phnum = struct.unpack_from("<HH", head, 54)
+    if phentsize < 56 or not 0 < phnum < 4096:
+        return None
+    try:
+        table = os.pread(fd, phentsize * phnum, phoff)
+    except OSError:
+        return None
+    out = []
+    for i in range(phnum):
+        if len(table) < (i + 1) * phentsize:
+            break
+        ptype, _flags, off, vaddr, _paddr, filesz = struct.unpack_from("<IIQQQQ", table, i * phentsize)
+        if ptype == PT_LOAD and filesz:
+            out.append((vaddr, off, filesz))
+    return out
+
+
+def kcore_read(fd: int, segs: list[tuple[int, int, int]], addr: int, n: int) -> bytes | None:
+    for vaddr, off, size in segs:
+        if vaddr <= addr and addr + n <= vaddr + size:
+            try:
+                data = os.pread(fd, n, off + addr - vaddr)
+            except OSError:
+                return None
+            return data if len(data) == n else None
+    return None
+
+
+def inline_hook(code: bytes) -> str | None:
+    """Qué salto hay al principio de una función x86-64 (después de endbr64), o None. La llamada de ftrace (e8) y el
+    nop de 5 bytes son lo normal; lo de ftrace se mira en enabled_functions."""
+    c = code[4:] if code[:4] == ENDBR64 else code
+    if c[:1] == b"\xe9":
+        return "jmp rel32"
+    if c[:2] == b"\xff\x25":
+        return "jmp [rip]"
+    if c[:1] == b"\x68" and c[5:6] == b"\xc3":
+        return "push+ret"
+    if c[:2] in (b"\x48\xb8", b"\x48\xb9", b"\x49\xbb", b"\x49\xba") and c[10:12] in (b"\xff\xe0", b"\xff\xe1") \
+            or c[:2] in (b"\x49\xbb", b"\x49\xba") and c[10:13] in (b"\x41\xff\xe3", b"\x41\xff\xe2"):
+        return "movabs+jmp"
+    return None
+
+
+def _table_size(table: int, proc_root: str = PROC) -> int | None:
+    """Bytes de sys_call_table: hasta el símbolo siguiente del núcleo (una vez por arranque)."""
+    cache = _state.setdefault("kcore", {})
+    boot = _read(f"{proc_root}/sys/kernel/random/boot_id", 64).strip()
+    if cache.get("boot") == boot and "table_size" in cache:
+        return cache["table_size"]
+    nxt = None
+    try:
+        with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3 or len(parts) > 3:      # los de módulos llevan [módulo]: fuera
+                    continue
+                try:
+                    a = int(parts[0], 16)
+                except ValueError:
+                    continue
+                if table < a and (nxt is None or a < nxt):
+                    nxt = a
+    except OSError:
+        nxt = None
+    size = (nxt - table) if nxt and 8 <= nxt - table <= 8 * 2048 else None
+    cache.update(boot=boot, table_size=size)
+    return size
+
+
+def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | None = None,
+                      machine: str | None = None) -> list[dict]:
+    """La tabla de llamadas al sistema y el principio de las funciones con las que se esconde algo, leídos del kernel."""
+    syms = kallsyms(("sys_call_table", "_stext", "_etext", *TEXT_FUNCS), proc_root)
+    lo, hi = syms.get("_stext"), syms.get("_etext")
+    st = _state.setdefault("kcore", {})
+    if not lo or not hi:
+        st["status"] = "no-kallsyms"
+        return []
+    try:
+        fd = os.open(kcore, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        st["status"] = "unavailable"    # sin CAP_SYS_RAWIO, o lockdown=confidentiality
+        return []
+    out = []
+    try:
+        segs = kcore_segments(fd)
+        if not segs:
+            st["status"] = "unavailable"
+            return []
+        st["status"] = "ok"
+        table = syms.get("sys_call_table")
+        size = _table_size(table, proc_root) if table else None
+        raw = kcore_read(fd, segs, table, size) if table and size else None
+        if raw:
+            entries = list(struct.unpack(f"<{len(raw) // 8}Q", raw[:len(raw) // 8 * 8]))
+            while entries and not entries[-1]:
+                entries.pop()                       # el relleno de alineación hasta el símbolo siguiente
+            # un cero nunca es un gancho (esa llamada tumbaría el sistema): solo lo que apunta a otro sitio
+            bad = [(i, e) for i, e in enumerate(entries) if e and not lo <= e < hi]
+            st["syscalls"] = len(entries)
+            if bad and len(bad) < len(entries):      # todas fuera = no es la tabla (mal leída): no se acusa
+                nums = ", ".join(str(i) for i, _ in bad[:12]) + ("…" if len(bad) > 12 else "")
+                out.append(_finding(
+                    "rootkit_hook", "crit",
+                    tr("the system call table has {n} entries that point outside the kernel's code (numbers {nums}):"
+                       " something replaced them", n=len(bad), nums=nums),
+                    tr("replacing system calls with its own code is how kernel module rootkits hide files, processes "
+                       "and themselves (Diamorphine, Reptile); nothing legitimate does it"),
+                    "syscall_table|" + ",".join(str(i) for i, _ in bad[:32]),
+                    {"entries": [{"nr": i, "to": hex(e)} for i, e in bad[:32]]}))
+        if (machine or platform.machine()) == "x86_64":
+            probed = {k["func"] for k in kprobes(probes)}
+            for func in TEXT_FUNCS:
+                addr = syms.get(func)
+                if not addr or func in probed:      # una kprobe optimizada también es un salto: ya la avisa check_hooks
+                    continue
+                code = kcore_read(fd, segs, addr, 16)
+                what = inline_hook(code) if code else None
+                if what:
+                    out.append(_finding(
+                        "rootkit_hook", "crit",
+                        tr("{func} starts with a jump ({what}): code that runs before the kernel's own, on a function "
+                           "used to list processes, files or connections", func=func, what=what),
+                        tr("an inline hook is how rootkits that avoid ftrace intercept the kernel (khook, Reptile); "
+                           "the kernel itself only puts a no-op or the ftrace call there"),
+                        f"inline|{func}", {"func": func, "pattern": what, "bytes": code.hex()}))
+    finally:
+        os.close(fd)
+    return out
+
+
 # ── ritmos ───────────────────────────────────────────────────────────────────
 def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
     """Lo que toca en este barrido. `force`: light/medium/deep (arx triage y las pruebas)."""
@@ -682,7 +841,7 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         _state["deep_at"] = now
         _state["deep_next"] = now + random.uniform(DEEP_MIN_S, DEEP_MAX_S)
         _state["runs"]["deep"] += 1
-        out += check_ports()
+        out += check_ports() + check_kernel_text()
     return out
 
 
@@ -695,4 +854,5 @@ def _pids() -> list[int]:
 
 def status() -> dict:
     return {"runs": dict(_state["runs"]), "taint": _state["taint"], "bpf_programs": len(_state["bpf_seen"]),
-            "bpf_helpers_visible": not _state.get("bpf_blind")}
+            "bpf_helpers_visible": not _state.get("bpf_blind"),
+            "kernel_text": (_state.get("kcore") or {}).get("status")}

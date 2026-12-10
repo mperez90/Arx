@@ -3210,6 +3210,18 @@ ES = {
         'el puerto {p}/tcp contesta desde fuera, pero el servidor no lo cuenta entre los suyos: una puerta trasera que '
         'un rootkit esconde por dentro, o un puerto reenviado a un sitio que Arx no ve. Compruébalo desde otra '
         'máquina: nc -vz {addr} {p}  ·  si es tuyo:  arx witness port-ok {host} {p}',
+    "the system call table has {n} entries that point outside the kernel's code (numbers {nums}): something replaced them":
+        'la tabla de llamadas al sistema tiene {n} entradas que apuntan fuera del código del kernel (números {nums}): '
+        'algo las sustituyó',
+    'replacing system calls with its own code is how kernel module rootkits hide files, processes and themselves (Diamorphine, Reptile); nothing legitimate does it':
+        'sustituir llamadas al sistema por su propio código es como los rootkits de módulo esconden ficheros, procesos y '
+        'a sí mismos (Diamorphine, Reptile); nada legítimo lo hace',
+    "{func} starts with a jump ({what}): code that runs before the kernel's own, on a function used to list processes, files or connections":
+        '{func} empieza con un salto ({what}): código que corre antes que el del propio kernel, en una función con la '
+        'que se listan procesos, ficheros o conexiones',
+    'an inline hook is how rootkits that avoid ftrace intercept the kernel (khook, Reptile); the kernel itself only puts a no-op or the ftrace call there':
+        'un gancho en línea es como interceptan el kernel los rootkits que evitan ftrace (khook, Reptile); el propio '
+        'kernel solo pone ahí una instrucción vacía o la llamada de ftrace',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':
