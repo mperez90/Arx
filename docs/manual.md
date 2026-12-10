@@ -521,6 +521,11 @@ normal. This check needs no baseline. It looks for what an attack leaves on a Li
   Also units that run programs from writable places, a non-empty `/etc/ld.so.preload`, repositories without signature
   checks, and an `sshd` that asks a program for the keys or accepts empty passwords.
 - **Accounts:** uid 0 other than root, empty passwords, and SSH keys added in the last two weeks.
+- **History:** the last 14 days of SSH, `sudo` and `su` in the journal, judged by the same rule as live: a password
+  that logged in right after a burst of failures from the same place (guessed), the privilege escalation that
+  followed (`sudo` of a program just dropped in `/tmp`, `/var/tmp` or `/dev/shm`, `su` to root from a service
+  account), and the other accounts that logged in by password from the origin of an intrusion (same public address or
+  its /24). The guard contains these accounts the first time it starts after an install or an update.
 - **Binaries:** system programs (`ps`, `ls`, `ss`, `sshd`, `sudo`…) that no longer match their package, and SUID/SGID
   files from no package.
 - **Kernel:** out-of-tree, unsigned or hidden modules, and a kernel taint that no visible module explains.
@@ -788,9 +793,11 @@ back, remove a SUID bit. Arx proposes them; only you, with your word, carry them
 changes nothing. From Telegram, `/authorize <id> <code>` does the same with a one-time code instead
 of the word.
 
-For root, system accounts and the last account that can administer the host, `arx authorize` does
-not lock the account. It blocks the origin of that access (the block expires on its own) and closes
-that one session. The account stays open. The model never triggers this.
+For root, system accounts without a login shell and the last account that can administer the host, `arx authorize`
+does not lock the account. It blocks the origin of that access (the block expires on its own) and closes that one
+session. The account stays open. The model never triggers this. A system account that has a login shell and a
+password (`backup` with `/bin/bash`, say) is a door like any other: locking it closes its password, and the account
+too only if it has SSH keys, so its service and its scheduled jobs keep running.
 
 **Your own key from a new place is not an intruder.** When an account logs in from an origin Arx has
 not seen **with an SSH key (or a certificate from a CA) that its sealed `authorized_keys` already
@@ -839,8 +846,12 @@ sudo arx unblock <ip|id>       # lift one now (asks for your word)
 ```
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30
-for a flood. Use this for a false positive you do not want to wait for. To stop it coming back,
-`arx accept <id>`.
+for a flood. A source that comes back is blocked again on its own, for longer each time: 1 hour, 6 hours, 24 hours,
+then 7 days (the count is per address and is forgotten after 30 days without it). When three addresses of the same
+network (/24 in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked: 24 hours the first time,
+7 days after that. A network is never blocked whole if it is private, holds an address of this server or of your
+session, is out of bounds, or someone this server knows logged in from it. Use this for a false positive you do not
+want to wait for. To stop it coming back, `arx accept <id>`.
 
 ### 7.6 `arx unlock`: locked accounts
 
@@ -1432,8 +1443,14 @@ what is ambiguous (section 7.9).
 An account is judged by what it does after logging in, never by the login alone. What the rules confirm is contained
 by them (section 10.1). What is ambiguous (a new origin and a few odd steps, below the threshold) goes to the
 operator with the whole story; if it decides to lock the account, it does so within its levels and with the same
-guardrails: never root, system accounts or the last account that can administer the host, never an account with a
-verified live session of its own, and never what you unlocked before. Every lock comes with an Unlock button.
+guardrails: never root, system accounts without a login shell or the last account that can administer the host,
+never an account with a verified live session of its own, and never what you unlocked before. Every lock comes with an
+Unlock button.
+
+When an intrusion is confirmed, the other accounts that logged in by password from its origin (the same public
+address, or its /24) are contained with it: the same operator often comes back through a second account. A password
+guessed from this very server (a program here trying passwords against its own SSH) is unequivocal: the program is
+stopped and its account contained, and the guessed account is locked too.
 
 For root or the last admin account the only response is on your word: `sudo arx authorize <id>` blocks the origin
 and closes that session. The account itself stays open.
@@ -1454,8 +1471,10 @@ and closes that session. The account itself stays open.
 - Slowing down a flood has its own hourly limit, so an attacker cannot use up the safety brake with
   cheap actions first.
 - An account cannot be locked if that would leave nobody able to administer the server.
-- A threat that returns after its block expires is escalated to you, not re-blocked in a loop; one with clear signs of
-  harm is suspended again and held. A held process that someone resumes (`kill -CONT`) is suspended again.
+- A network source that returns after its block expires is blocked again for longer (up to 7 days); any other threat
+  that returns is escalated to you, not re-blocked in a loop, and one with clear signs of harm is suspended again and
+  held. A held process that someone resumes (`kill -CONT`) is suspended again; an account Arx locked that someone opens
+  outside `arx unlock` is locked again.
 - Losing contact with our servers never disarms Arx: licensing fails open, at worst to Core.
 
 ### 10.4 Floods and saturation

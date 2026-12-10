@@ -530,6 +530,11 @@ comprobación no necesita línea base. Busca lo que un ataque deja en un servido
   repositorios sin comprobación de firma, y un `sshd` que le pide las llaves a un programa o acepta contraseñas
   vacías.
 - **Cuentas:** uid 0 distinto de root, contraseñas vacías, y llaves SSH añadidas en las dos últimas semanas.
+- **Historia:** los últimos 14 días de SSH, `sudo` y `su` del journal, juzgados con la misma regla que en vivo: una
+  contraseña que entró justo después de una ráfaga de fallos desde el mismo sitio (adivinada), la escalada que siguió
+  (`sudo` de un programa recién soltado en `/tmp`, `/var/tmp` o `/dev/shm`, `su` a root desde una cuenta de servicio), y
+  las otras cuentas que entraron con contraseña desde el origen de una intrusión (la misma dirección pública o su /24).
+  El guardián contiene esas cuentas la primera vez que arranca tras instalar o actualizar.
 - **Binarios:** programas del sistema (`ps`, `ls`, `ss`, `sshd`, `sudo`…) que ya no coinciden con su paquete, y
   ficheros SUID/SGID que no son de ningún paquete.
 - **Núcleo:** módulos fuera de árbol, sin firmar o escondidos, y un «taint» del núcleo que ningún módulo visible
@@ -794,9 +799,11 @@ proceso que ha vuelto, quitar un bit SUID. Arx las propone; solo tú, con tu pal
 palabra equivocada no cambia nada. Desde Telegram, `/autorizar <id> <código>` hace lo mismo con un
 código de un solo uso en vez de la palabra.
 
-Para root, las cuentas de sistema y la última cuenta que puede administrar el host, `arx authorize`
-no bloquea la cuenta. Bloquea el origen de ese acceso (el bloqueo caduca solo) y cierra esa sesión. La
-cuenta sigue abierta. El modelo nunca dispara esto.
+Para root, las cuentas de sistema sin shell de entrada y la última cuenta que puede administrar el host, `arx
+authorize` no bloquea la cuenta. Bloquea el origen de ese acceso (el bloqueo caduca solo) y cierra esa sesión. La
+cuenta sigue abierta. El modelo nunca dispara esto. Una cuenta de sistema con shell y contraseña (`backup` con
+`/bin/bash`, por ejemplo) es una puerta como cualquier otra: bloquearla cierra su contraseña, y la cuenta también solo
+si tiene llaves SSH, así que su servicio y sus tareas programadas siguen.
 
 **Tu propia clave desde un sitio nuevo no es un intruso.** Cuando una cuenta entra desde un origen que
 Arx no ha visto **con una clave SSH (o un certificado de una CA) que su `authorized_keys` sellado ya
@@ -846,8 +853,12 @@ sudo arx unblock <ip|id>       # levantar uno ya (pide tu palabra)
 ```
 
 Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los
-60 minutos, o a los 30 si es una inundación. Úsalo con un falso positivo que no quieras esperar. Para
-que no vuelva, `arx accept <id>`.
+60 minutos, o a los 30 si es una inundación. Un origen que vuelve se bloquea otra vez solo, cada vez más tiempo: 1 hora,
+6 horas, 24 horas y después 7 días (la cuenta es por dirección y se olvida a los 30 días sin volver). Cuando tres
+direcciones de la misma red (/24 en IPv4, /64 en IPv6) quedan bloqueadas en 24 horas, se bloquea la red entera: 24
+horas la primera vez, 7 días después. Una red nunca se bloquea entera si es privada, contiene una dirección de este
+servidor o de tu sesión, está fuera de límites, o desde ella entró alguien que este servidor conoce. Úsalo con un falso
+positivo que no quieras esperar. Para que no vuelva, `arx accept <id>`.
 
 ### 7.6 `arx unlock`: cuentas bloqueadas
 
@@ -1449,8 +1460,14 @@ aplica a lo ambiguo (sección 7.9).
 Una cuenta se juzga por lo que hace después de entrar, nunca por el acceso solo. Lo que confirman las reglas lo
 contienen ellas (sección 10.1). Lo ambiguo (un origen nuevo y algún paso raro, por debajo del umbral) va al operador
 con la historia entera; si decide bloquear la cuenta, lo hace dentro de sus niveles y con las mismas salvaguardas:
-nunca root, las cuentas de sistema ni la última cuenta que puede administrar el host, nunca una cuenta con una sesión
-viva verificada propia y nunca lo que tú desbloqueaste antes. Cada bloqueo trae su botón para desbloquear.
+nunca root, las cuentas de sistema sin shell de entrada ni la última cuenta que puede administrar el host, nunca una
+cuenta con una sesión viva verificada propia y nunca lo que tú desbloqueaste antes. Cada bloqueo trae su botón para
+desbloquear.
+
+Cuando se confirma una intrusión, las otras cuentas que entraron con contraseña desde su origen (la misma dirección
+pública, o su /24) se contienen con ella: el mismo operador suele volver por una segunda cuenta. Una contraseña
+adivinada desde este mismo servidor (un programa de aquí probando contraseñas contra su propio SSH) es inequívoca: el
+programa se para, su cuenta se contiene, y la cuenta adivinada también se bloquea.
 
 Para root o la última cuenta de administración la única respuesta es con tu palabra: `sudo arx authorize <id>`
 bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
@@ -1472,9 +1489,10 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 - Frenar una inundación tiene su propio límite por hora, para que un atacante no pueda agotar antes el
   freno de seguridad con acciones baratas.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
-- Una amenaza que vuelve tras caducar su bloqueo se escala a ti, no se vuelve a bloquear en bucle; una con señales
-  claras de daño se suspende otra vez y queda retenida. Un proceso retenido que alguien reanuda (`kill -CONT`) se
-  suspende de nuevo.
+- Un origen de red que vuelve tras caducar su bloqueo se bloquea otra vez y más tiempo (hasta 7 días); cualquier otra
+  amenaza que vuelve se escala a ti, no se vuelve a bloquear en bucle, y una con señales claras de daño se suspende
+  otra vez y queda retenida. Un proceso retenido que alguien reanuda (`kill -CONT`) se suspende de nuevo; una cuenta que
+  Arx bloqueó y alguien abre por fuera de `arx unlock` se bloquea otra vez.
 - Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla abierta, como mucho
   a Core.
 
