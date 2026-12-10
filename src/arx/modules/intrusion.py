@@ -473,8 +473,12 @@ def _record_story(user: str, actor: dict, priv: str) -> None:
         return
     actor["story_recorded"] = stamp
     lines = story_lines(user, {**actor, "privilege": priv}, priv)
-    response.record({"kind": "incident", "finding_kind": "story", "sev": "high" if total >= THRESHOLD.get(priv, 60)
-                     else "med", "tier": 0, "detail": tr("attack story on account {user}: {tactics} ({n} points)",
+    # alta con la misma regla que confirmaría una intrusión: a quien administra, sus cambios de configuración
+    # (escalada y persistencia) no le hacen una historia de ataque sin ejecución, C2 o impacto (señuelo, B92: un
+    # sudoers de supervisión y una unidad de systemd del administrador sumaban 90 y salían como ataque, en alto)
+    high = total >= THRESHOLD.get(priv, 60) and (priv != "admin" or
+                                                 any(by.get(t, 0) >= POINTS_SERIOUS for t in _ADMIN_NEEDS))
+    response.record({"kind": "incident", "finding_kind": "story", "sev": "high" if high else "med", "tier": 0, "detail": tr("attack story on account {user}: {tactics} ({n} points)",
                                                           user=user, tactics=", ".join(
                                                               tr(TACTIC_NAMES.get(t, t)) for t in by), n=total),
                      "status": "\n".join(lines), "target": {"user": user, "ips": actor.get("ips") or []},

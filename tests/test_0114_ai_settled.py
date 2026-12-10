@@ -31,5 +31,21 @@ class Settled(unittest.TestCase):
         self.assertFalse(operator.settled({"members": []}))
 
 
+
+class AdminStory(unittest.TestCase):
+    def test_admin_config_changes_are_not_a_high_attack_story(self):
+        from unittest import mock
+        from arx.modules import intrusion, response
+        got = []
+        sigs = [{"cls": intrusion.PRIVESC, "sev": 4, "kind": "integrity", "detail": "sudoers.d/80-super"},
+                {"cls": intrusion.PERSIST, "sev": 4, "kind": "integrity", "detail": "htv-egress.service"}]
+        with mock.patch.object(response, "record", side_effect=got.append), \
+                mock.patch.object(intrusion, "story_lines", return_value=["x"]), \
+                mock.patch.object(intrusion, "graph", return_value={}):
+            intrusion._record_story("administrador", {"signals": sigs}, "admin")
+            intrusion._record_story("ana", {"signals": sigs}, "user")
+        self.assertEqual([(g["target"]["user"], g["sev"]) for g in got], [("administrador", "med"), ("ana", "high")])
+
+
 if __name__ == "__main__":
     unittest.main()
