@@ -1150,6 +1150,7 @@ def _apply_revert(revert) -> str | None:
             # con nacimiento, el mismo proceso aunque haya cambiado de programa (B52); sin él (anti reutilización de
             # PID), solo si sigue siendo el mismo binario. Y por pidfd: lo que muera entre medias no recibe nada
             done += _signal(pid, signal.SIGCONT, **({"birth": start} if isinstance(start, int) else {"exe": exe}))
+        _brake_thaw(pids)
         return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe)
     if isinstance(revert, dict) and revert.get("tool") == "confine":
         return _release_confinement(revert)
@@ -4314,7 +4315,17 @@ def _release_confinement(revert: dict) -> str:
         # anti reutilización de PID: solo si sigue siendo el mismo programa, y por pidfd
         if isinstance(pid, int) and pid > 1 and isinstance(mine, str) and _signal(pid, signal.SIGCONT, exe=mine):
             done.append(f"pid {pid}")
+    _brake_thaw(revert.get("stopped") or [])
     return tr("network restored to: {what}", what=", ".join(done) or "—")
+
+
+def _brake_thaw(pids) -> None:
+    """Lo que Arx reanuda tampoco queda frenado en el núcleo (rc9, kbrake): lo suelta el gate en un par de segundos."""
+    try:
+        from arx.modules import kbrake
+        kbrake.request_thaw(list(pids or []))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # Revisión de seguridad de la fase 1: un programa compartido (una shell, un intérprete, un demonio del sistema) nunca

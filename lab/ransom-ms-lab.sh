@@ -64,7 +64,17 @@ for mode in $MODES; do
        sort > /root/rlab-lost-$mode.txt"
     TOTAL=$(h "wc -l < /root/rlab-before.txt")
     SECS=$(python3 -c "print(round($T1 - $T0, 1))")
-    RESULTS+=("$(printf '%-8s perdidos %3s de %s · %s a los %s s' "$mode" "$LOST" "$TOTAL" "$STATE" "$SECS")")
+    EXTRA=""
+    if [ -n "${KBRAKE_CHECK:-}" ] && [ "$STATE" = parado ]; then
+        # rc9 (freno del núcleo): un cómplice lo reanuda; con el freno no debe perder ni un fichero más
+        h "cgs=\$(for p in \$(pgrep -u arxlab -f '$EMU'); do cut -d: -f3 /proc/\$p/cgroup; done | sort -u)
+           for c in \$cgs; do [ -w /sys/fs/cgroup\$c/cgroup.freeze ] && echo 0 > /sys/fs/cgroup\$c/cgroup.freeze; done
+           pkill -CONT -u arxlab 2>/dev/null; sleep 4"
+        AFTER=$(h "cd / && sha256sum -c /root/rlab-before.txt 2>/dev/null | grep -vc ': OK\$'")
+        DEN=$(h "$PY -c \"import json; print(json.load(open('/var/lib/arx/gate_state.json')).get('brake', {}).get('denied', '?'))\"")
+        EXTRA=" · reanudado por un cómplice: $((AFTER - LOST)) más (escrituras negadas: $DEN)"
+    fi
+    RESULTS+=("$(printf '%-8s perdidos %3s de %s · %s a los %s s%s' "$mode" "$LOST" "$TOTAL" "$STATE" "$SECS" "$EXTRA")")
     echo "  ${RESULTS[${#RESULTS[@]}-1]}"
     # dejar el siguiente limpio: primero se mata (deshacer la contención lo reanudaría) y luego se deshace lo contenido
     # (la API de arx undo, sin palabra: es el lab)

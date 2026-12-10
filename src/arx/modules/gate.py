@@ -222,6 +222,10 @@ def _read(path: str, limit: int = 8192) -> str:
 # El propio Arx: su servicio, el gate, el vigía de la red y su slice de mantenimiento (= response._OWN_CGROUP_RE, que
 # el gate no importa para no cargar el módulo de respuesta).
 _OWN_CG = re.compile(r"^(?:system\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
+# Una sesión de alguien (su login o un systemd-run): su cgroup entero se frena con el proceso (un cifrador que lanza un
+# proceso por fichero); un servicio no (pararía a todos sus clientes)
+_SESSION_CG = re.compile(r"/(?:session-\d+|run-[A-Za-z0-9_.-]+)\.scope$")
+_CONFINE_CG = re.compile(r"/arxconfine-\d+\.scope$")   # el scope propio al que la contención mueve a un proceso
 
 
 def _sigstop(pid: int) -> bool:
@@ -555,6 +559,10 @@ class Gate:
         self.bpf_polled = 0.0
         self.session_seen: dict[str, float] = {}   # ruta → cuándo se anotó su último exec de sesión
         self.canaries: set[tuple[int, int]] = set()  # rc8: (dispositivo, inodo) de cada cebo marcado
+        self.brake = None                         # rc9 (3c): el freno en el núcleo (kbrake.Brake), si se puede
+        self.brake_why: str | None = None
+        self.brake_thawed_at = 0.0
+        self.brake_denied = 0
 
     # backend bpf-lsm (experimental)
     def kernel_cgroups(self) -> set:
@@ -699,11 +707,81 @@ class Gate:
         return bool((getattr(self, "cfg", None) or {}).get("observe_only"))
 
     def _halt(self, pid: int) -> bool:
-        """SIGSTOP, salvo en solo observación: ahí se anota y nadie se para."""
+        """SIGSTOP, salvo en solo observación: ahí se anota y nadie se para. Con el freno del núcleo, en el mismo
+        instante el núcleo le niega escribir, truncar, borrar y renombrar (y a su sesión, si es una), aunque alguien lo
+        reanude."""
         if self.observing():
             self.counts["observed_only"] += 1
             return False
-        return _sigstop(pid)
+        stopped = _sigstop(pid)
+        if stopped and getattr(self, "brake", None) is not None:
+            try:
+                cg = (who(pid) or {}).get("cgroup") or ""
+                session = _SESSION_CG.search(cg)
+                from arx.modules import bpflsm
+                self.brake.freeze(pid, _start_of(pid), bpflsm.cgroup_id(cg) if session else None,
+                                  cg_path=cg if session else None)
+                self.counts["brake_frozen"] += 1
+            except Exception:  # noqa: BLE001 - el freno suma; el SIGSTOP ya está
+                self.counts["errors"] += 1
+        return stopped
+
+    def _unhalt(self, pid: int) -> None:
+        """SIGCONT y fuera del freno (leyó el cebo, no escribió)."""
+        _sigcont(pid)
+        if getattr(self, "brake", None) is not None:
+            self.brake.thaw(pid)
+
+    def brake_sync(self) -> None:
+        """Carga el freno del núcleo si el vigía de ransomware está activo, no lo apagaste y el núcleo lo permite."""
+        from arx.modules import kbrake
+        if not (ransomware_on(self.cfg) and kbrake.settings(self.cfg)["enabled"]) or self.root:
+            if self.brake is not None:
+                self.brake.close()
+                self.brake = None
+            self.brake_why = tr("off") if not kbrake.settings(self.cfg)["enabled"] else None
+            return
+        if self.brake is not None:
+            return
+        ok, why = kbrake.available()
+        if not ok:
+            self.brake_why = why
+            return
+        try:
+            self.brake = kbrake.Brake()
+            self.brake_why = None
+            print(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte more"),
+                  flush=True)
+        except (OSError, ValueError) as e:
+            self.brake_why = f"{type(e).__name__}: {str(e)[:300]}"
+            print(tr("⚠ gate: the kernel brake could not load ({e}); SIGSTOP and the cgroup freezer as before",
+                     e=self.brake_why), flush=True)
+
+    def brake_poll(self) -> None:
+        """Suelta lo que Arx reanudó (o lo que ya no existe), renueva lo demás y cuenta lo negado."""
+        if self.brake is None:
+            return
+        from arx.modules import kbrake
+        for e in kbrake.pending_thaws(self.brake_thawed_at):
+            self.brake_thawed_at = max(self.brake_thawed_at, float(e.get("at") or 0))
+            pid = e.get("pid")
+            if isinstance(pid, int) and (pid in self.brake.frozen or any(
+                    pid in r.get("seen", ()) for r in self.brake.frozen_cg.values())):
+                self.brake.thaw(pid)
+        self.brake.refresh(lambda pid, start: os.path.exists(f"/proc/{pid}") and
+                           (start is None or _start_of(pid) == start))
+        from arx.modules import bpflsm
+        for pid in list(self.brake.frozen):   # la contención lo movió a su scope: lo que lance nace ahí
+            cg = (who(pid) or {}).get("cgroup") or ""
+            if _SESSION_CG.search(cg) or _CONFINE_CG.search(cg):
+                self.brake.follow(pid, bpflsm.cgroup_id(cg) or 0, cg)
+        n = self.brake.denied()
+        if n:
+            self.brake_denied += n
+            self.counts["brake_denied"] += n
+            self.queue.append({"at": time.time(), "action": "brake_denied", "n": n,
+                               "frozen": sorted(self.brake.frozen)[:16]})
+            self.written.set()
 
     def handle_canary(self, efd: int, pid: int) -> None:
         """Una apertura de un cebo: con intención de escribir, se niega y el proceso se para AHORA (antes de que la
@@ -738,7 +816,7 @@ class Gate:
                     if intent == "write":
                         stopped = True
                     else:
-                        _sigcont(pid)
+                        self._unhalt(pid)
                 rec = {"at": time.time(), "action": "bait", "intent": intent, "pid": pid, "path": _fd_path(efd),
                        "who": w, "stopped": stopped, "start": _start_of(pid), "how": how}
                 try:
@@ -747,7 +825,7 @@ class Gate:
                     pass
         except Exception:
             if responded and not stopped:
-                _sigcont(pid)
+                self._unhalt(pid)
             intent = intent if responded else "unknown"
         finally:
             if not responded:   # en solo observación se anota y se permite: nada automático
@@ -1342,7 +1420,8 @@ def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s)."""
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
-           g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()))
+           g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
+           getattr(g, "brake_why", None), getattr(g, "brake_denied", 0))
     if getattr(g, "_saved_sig", None) == sig:
         return
     g._saved_sig = sig
@@ -1356,7 +1435,10 @@ def _save_status(g: Gate) -> None:
         "failed": g.failed[:20], "counts": dict(g.counts),
         "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
                     "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
-                    "denied": g.bpf_denied}})
+                    "denied": g.bpf_denied},
+        "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
+                  "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
+                  "denied": getattr(g, "brake_denied", 0)}})
     config.write_json(_state_path(), st)
 
 
@@ -1366,7 +1448,8 @@ SESSION_EXEC_GAP_S = 30.0
 # ── el guardián despierta con lo que anota el gate (P0-2) ─────────────────────
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
-WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "bait"')
+WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "bait"',
+                b'"action": "brake_denied"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -1485,6 +1568,7 @@ def run_service(cfg: dict | None = None) -> int:
              mode=g.mode, n=marked, zones=", ".join(sorted({z.get("name") for z in g.zones.values()})) or "—"),
           flush=True)
     g.bpf_sync()
+    g.brake_sync()
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
     keeper.serve()
     keeper.sync()
@@ -1532,6 +1616,7 @@ def run_service(cfg: dict | None = None) -> int:
             g.bpf_poll()
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
+                g.brake_poll()                        # rc9: soltar lo reanudado, renovar lo frenado
                 keeper.sync()
                 got = keeper.poll()
                 if got:
@@ -1553,6 +1638,7 @@ def run_service(cfg: dict | None = None) -> int:
                     last_files = time.monotonic()
                 g.cfg = config.load_config() or g.cfg
                 g.policy = Policy(g.cfg)
+                g.brake_sync()
                 keeper.sync(g.cfg)
                 new_mode = effective_mode(g.cfg)
                 if new_mode == "off" and g.mode != "off":
@@ -1834,6 +1920,15 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                              "not learned yet: arx gate log)", n=e.get("count")),
                 "why": tr("so as not to break a legitimate service, the gate does not keep denying in a storm")}
             continue
+        if action == "brake_denied":   # rc9: el freno del núcleo negó escrituras a algo ya parado: alguien lo reanudó
+            groups[("brake_denied",)] = {
+                "kind": "self_tamper", "sev": "high", "fp_key": "gate|brake_denied|" + ",".join(
+                    map(str, e.get("frozen") or [])),
+                "detail": tr("the kernel brake denied {n} writes to processes Arx had stopped for ransomware (pid {p}): "
+                             "something resumed them", n=e.get("n"), p=", ".join(map(str, e.get("frozen") or []))),
+                "why": tr("a stopped encryptor only writes again if someone sends it SIGCONT or thaws its cgroup: an "
+                          "accomplice, or someone with its account")}
+            continue
         if action == "bait":   # rc8: alguien abrió un cebo contra ransomware
             f = _bait_finding(e)
             if f:
@@ -1944,6 +2039,8 @@ def _release_if_known(e: dict) -> bool:
     if e.get("start") is not None and _start_of(pid) != e.get("start"):
         return True   # ya no es el mismo proceso: nada que soltar
     _sigcont(pid)
+    from arx.modules import kbrake
+    kbrake.request_thaw([pid])
     return True
 
 

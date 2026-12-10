@@ -5608,4 +5608,16 @@ ES = {
         "no se para a nadie por un cebo que alguien alteró: puede ser una trampa para otro usuario",
     "someone this server knows logged in from that IP, and a scan can be forged: alert only":
         "desde esa IP entró alguien que este servidor conoce, y un escaneo se puede falsificar: solo aviso",
+    "  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied":
+        "  freno núcleo   activo (bpf-lsm, {n} ganchos) · {d} escrituras negadas",
+    "  kernel brake   not available: {why}":
+        "  freno núcleo   no disponible: {why}",
+    "▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte more":
+        "▸ gate: freno del núcleo listo (bpf-lsm): lo parado por ransomware no escribe un byte más",
+    "⚠ gate: the kernel brake could not load ({e}); SIGSTOP and the cgroup freezer as before":
+        "⚠ gate: el freno del núcleo no se pudo cargar ({e}); SIGSTOP y el congelador de cgroups, como antes",
+    "the kernel brake denied {n} writes to processes Arx had stopped for ransomware (pid {p}): something resumed them":
+        "el freno del núcleo negó {n} escrituras a procesos que Arx había parado por ransomware (pid {p}): algo los reanudó",
+    "a stopped encryptor only writes again if someone sends it SIGCONT or thaws its cgroup: an accomplice, or someone with its account":
+        "un cifrador parado solo vuelve a escribir si alguien le manda SIGCONT o descongela su cgroup: un cómplice, o alguien con su cuenta",
 }

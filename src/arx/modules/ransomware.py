@@ -755,6 +755,8 @@ class Watch:
         finally:
             if early and not info.get("stopped"):
                 _signal(pid, signal.SIGCONT)   # al final no se congela (conocido, dudoso, aceptado): sigue
+                from arx.modules import kbrake
+                kbrake.request_thaw([pid])
         return True
 
     def _early_stop(self, pid: int, paths: list[str]) -> bool:

@@ -215,6 +215,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     if rb["baits"] or not rb["enabled"]:
         print(tr("  ransom baits   {n} in your data folders · {first} first in their folder", n=rb["baits"],
                  first=rb["first"]) if rb["enabled"] else tr("  ransom baits   off  (arx canaries baits place)"))
+    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    if brake:   # rc9: el freno del núcleo para lo parado por ransomware
+        print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
+                 d=brake.get("denied", 0)) if brake.get("on") else
+              tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     pend = sum(e["n"] for e in response.pending_decisions())
