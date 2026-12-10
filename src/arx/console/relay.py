@@ -32,14 +32,17 @@ MAX_ITEMS = 50
 MAX_ACTIONS = 5
 MAX_RESULTS = 20
 MUTE_MAX_H = 24
-ACTIONS = ("undo", "authorize", "mute", "block")
-NEEDS_CODE = {"undo", "authorize", "mute"}
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "lift")
+# mantener o hacer permanente un bloqueo sin plazo endurece: sin código; levantarlo afloja: con código
+NEEDS_CODE = {"undo", "authorize", "mute", "lift"}
+_DECISION_REF = re.compile(r"^[0-9A-Za-z_.:@\-]{1,100}$")   # intrusion:<cuenta>, una IP, IP:puerto o una huella
 _ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _CODE_RE = re.compile(r"^\d{6}$")
 # lo que cada acción acepta como referencia (lo mismo en la consola y aquí): un id de `arx undo` puede llevar el
 # nombre de un fichero en cuarentena, con espacios; nunca caracteres de control
 _REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compile(r"^[0-9A-Za-z_-]{1,40}$"),
-         "mute": re.compile(r"^\d{1,2}$"), "block": re.compile(r"^[0-9A-Fa-f.:]{2,45}$")}
+         "mute": re.compile(r"^\d{1,2}$"), "block": re.compile(r"^[0-9A-Fa-f.:]{2,45}$"),
+         "hold": _DECISION_REF, "permanent": _DECISION_REF, "lift": _DECISION_REF}
 
 
 def valid_ref(action: str, ref: str) -> bool:
@@ -110,6 +113,10 @@ def summary(url: str, cfg: dict | None = None) -> dict:
                           "detail": _txt(u.get("detail")), "until": _txt(u.get("until"), 32),
                           "since": _txt(u.get("since"), 32)}
                          for u in response.undoable()[:MAX_ITEMS]]
+        # lo que una intrusión dejó bloqueado sin plazo y espera a que alguien decida (rc7)
+        s["decisions"] = [{"group": _txt(e.get("group"), 100), "n": int(e.get("n") or 0),
+                           "detail": _txt("; ".join(e.get("details") or [])), "since": _txt(e.get("since"), 32)}
+                          for e in response.pending_decisions()[:MAX_ITEMS]]
         s["brake"] = bool(response.breaker_tripped())
     except Exception:  # noqa: BLE001
         pass
@@ -120,8 +127,8 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     s["sensors"] = _sensors()
-    while len(json.dumps(s)) > MAX_SUMMARY and (s.get("undoable") or s.get("pending")):
-        for k in ("undoable", "pending"):
+    while len(json.dumps(s)) > MAX_SUMMARY and (s.get("undoable") or s.get("pending") or s.get("decisions")):
+        for k in ("undoable", "pending", "decisions"):
             if s.get(k):
                 s[k] = s[k][: len(s[k]) // 2]
     return s
@@ -195,6 +202,12 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
         except ValueError:
             return False, tr("not an IP address: {ip}", ip=ref)
         return response.block_source(ref, "console")
+    if action == "hold":
+        return response.decide_blocks(ref, "kept", "console")
+    if action == "permanent":
+        return response.decide_blocks(ref, "permanent", "console")
+    if action == "lift":
+        return response.lift_blocks(ref, "console")
     return False, tr("Unknown action.")
 
 

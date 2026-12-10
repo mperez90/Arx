@@ -36,7 +36,7 @@ CONN_TIMEOUT_S = 20
 PAGE = 100
 TAIL_BYTES = 4 * 1024 * 1024
 SEVS = ("info", "low", "med", "high", "crit")
-ACTIONS = ("undo", "authorize", "mute", "block")
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "lift")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/static/app.css": ("app.css", "text/css; charset=utf-8")}
@@ -196,6 +196,10 @@ class Console:
                         for p in _l(cs.get("pending"))[:50] if isinstance(p, dict)],
             "undoable": [{k: _txt(u.get(k), 300) for k in ("id", "kind", "detail", "since", "until")}
                          for u in _l(cs.get("undoable"))[:50] if isinstance(u, dict)],
+            "decisions": [{"group": _txt(e.get("group"), 100), "detail": _txt(e.get("detail"), 600),
+                           "since": _txt(e.get("since"), 32),
+                           "n": e.get("n") if isinstance(e.get("n"), int) and 0 <= e["n"] < 10000 else 0}
+                          for e in _l(cs.get("decisions"))[:50] if isinstance(e, dict)],
             "hardening": cs.get("hardening") if isinstance(cs.get("hardening"), int) else None,
             "actions": bool(cs.get("actions")), "muted": bool(cs.get("muted")), "brake": bool(cs.get("brake")),
             "results": [{k: _txt(r.get(k), 400) for k in ("id", "msg", "at")} | {"ok": bool(r.get("ok"))}

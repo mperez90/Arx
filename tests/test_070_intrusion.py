@@ -74,7 +74,7 @@ class Base(unittest.TestCase):
         intrusion._priv_cache.clear()
         intrusion._unattributed.clear()
 
-        def contain_identity(finding, decided_by, verdict=None, cfg=None):
+        def contain_identity(finding, decided_by, verdict=None, cfg=None, indefinite_origin=False):
             self.locked.append((finding["target"]["user"], decided_by))
             return {"summary": f"cuenta {finding['target']['user']} bloqueada", "locked": True}
 
@@ -87,7 +87,7 @@ class Base(unittest.TestCase):
             mock.patch.object(response, "record", lambda e: self.records.append(e)),
             mock.patch.object(response, "contain_identity", contain_identity),
             mock.patch.object(response, "_block_origin",
-                              lambda ip, user, cfg, locked=True: self.blocked.append(ip) or f"{ip} bloqueada"),
+                              lambda ip, user, cfg, locked=True, indefinite=False: self.blocked.append(ip) or f"{ip} bloqueada"),
             mock.patch.object(response, "_execute_tier2", lambda f: self.tier2.append(f) or "a la cuarentena"),
             mock.patch.object(response, "_kill_and_quarantine", lambda f: self.fail("nunca por programa")),
             mock.patch.object(response, "_signal", lambda pid, sig, **k: self.killed.append((pid, k)) or True),

@@ -5261,4 +5261,71 @@ ES = {
         "no se pudo cortar {ip}:{port} ({e})",
     "C2 of the intrusion on {user}: {ip}:{port}":
         "C2 de la intrusión en {user}: {ip}:{port}",
+    # rc7: lo bloqueado sin plazo por una intrusión, y sus decisiones
+    "  decisions      {n} block(s) with no time limit wait for you   ⚠ arx blocks":
+        "  decisiones     {n} bloqueo(s) sin plazo esperan tu decisión   ⚠ arx blocks",
+    "waiting for you":
+        "te esperan",
+    "kept":
+        "mantenido",
+    "permanent":
+        "permanente",
+    "Blocked with no time limit (an intrusion's command-and-control server and origin):":
+        "Bloqueado sin plazo (el servidor de control y el origen de una intrusión):",
+    "\nDecide by id, IP, IP:port or a whole intrusion (intrusion:<account>):\n  arx blocks keep <ref>        keep it blocked with no time limit (no more reminders)\n  arx blocks permanent <ref>   permanent: it comes back even if the block registry is lost\n  arx blocks lift <ref>        lift it (asks for your word)":
+        "\nDecide por id, IP, IP:puerto o una intrusión entera (intrusion:<cuenta>):\n  arx blocks keep <ref>        mantenerlo bloqueado sin plazo (sin más recordatorios)\n  arx blocks permanent <ref>   permanente: vuelve aunque se pierda el registro de bloqueos\n  arx blocks lift <ref>        levantarlo (pide tu palabra)",
+    "Say which one:  arx blocks  lists them":
+        "Di cuál:  arx blocks  los lista",
+    "Wrong word. Nothing was lifted.":
+        "Palabra incorrecta. No se levantó nada.",
+    "what an intrusion left blocked with no time limit: keep it, make it permanent or lift it":
+        "lo que una intrusión dejó bloqueado sin plazo: mantenerlo, hacerlo permanente o levantarlo",
+    "id, IP, IP:port or intrusion:<account> (see arx blocks)":
+        "id, IP, IP:puerto o intrusion:<cuenta> (ver arx blocks)",
+    "Nothing is blocked with no time limit.":
+        "No hay nada bloqueado sin plazo.",
+    "  {id}  {state:<16} {group}  {detail}  ·  since {since}":
+        "  {id}  {state:<16} {group}  {detail}  ·  desde {since}",
+    "⏸ Keep it blocked":
+        "⏸ Mantener el bloqueo",
+    "🔒 Make it permanent":
+        "🔒 Hacerlo permanente",
+    "↩ Lift the block":
+        "↩ Levantar el bloqueo",
+    "keep {ref} blocked with no time limit":
+        "mantener {ref} bloqueado sin plazo",
+    "make the blocks of {ref} permanent":
+        "hacer permanentes los bloqueos de {ref}",
+    "lift the blocks of {ref}":
+        "levantar los bloqueos de {ref}",
+    "channel to {ip}:{port} cut with no time limit, until you decide: keep it, make it permanent or lift it (arx blocks)":
+        "canal con {ip}:{port} cortado sin plazo, hasta que decidas: mantenerlo, hacerlo permanente o levantarlo (arx blocks)",
+    "remind you: they stay blocked until you decide":
+        "recordártelo: siguen bloqueados hasta que decidas",
+    "an attacker's server cut for a week would be back after it: you decide when it ends":
+        "el servidor de un atacante cortado una semana volvería al terminarla: tú decides cuándo acaba",
+    "kept with no time limit":
+        "mantenido(s) sin plazo",
+    "made permanent":
+        "hecho(s) permanente(s)",
+    "{n} block(s) {what}.":
+        "{n} bloqueo(s) {what}.",
+    "{n} block(s) with no time limit are waiting for your decision (keep, make permanent or lift): arx blocks":
+        "{n} bloqueo(s) sin plazo esperan tu decisión (mantener, hacer permanente o levantar): arx blocks",
+    "they stay until someone decides: an attacker's server, cut for a week, would be back after it":
+        "siguen hasta que alguien decida: el servidor de un atacante, cortado una semana, volvería al terminarla",
+    "unknown decision":
+        "decisión desconocida",
+    "{n} block(s) {what}: {d}":
+        "{n} bloqueo(s) {what}: {d}",
+    "no block waiting for a decision matches {q}":
+        "ningún bloqueo que espere una decisión coincide con {q}",
+    ": the suspension undoes itself in {DEFAULT_TTL_MIN} min":
+        ": la suspensión se deshace sola en {DEFAULT_TTL_MIN} min",
+    "C2 channel cut in nftables ({ip}:{port}) with no time limit, until you decide (arx blocks)":
+        "canal C2 cortado en nftables ({ip}:{port}) sin plazo, hasta que decidas (arx blocks)",
+    "IP {ip} blocked in nftables with no time limit, until you decide: keep it, make it permanent or lift it (arx blocks)":
+        "IP {ip} bloqueada en nftables sin plazo, hasta que decidas: mantenerla, hacerla permanente o levantarla (arx blocks)",
+    "IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); only new connections: those already open stay up":
+        "IP {ip} bloqueada en ufw sin plazo, hasta que decidas (arx blocks); solo las conexiones nuevas: las ya abiertas siguen",
 }

@@ -872,11 +872,11 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
         f = {"kind": "login_users", "sev": "crit", "detail": tr("intrusion confirmed on account {user}", user=user),
              "target": {"user": f"{user}@{ip}" if ip else user}, "fp_key": f"intrusion|{user}"}
         ident = response.contain_identity(f, tr("Arx, on its own: intrusion confirmed by deterministic signals"),
-                                          cfg=cfg)
+                                          cfg=cfg, indefinite_origin=True)
         rep["done"].append(ident.get("summary") or "")
         rep["locked"] = bool(ident.get("locked"))
         for other in (actor.get("ips") or [])[1:]:
-            b = response._block_origin(other, user, cfg)
+            b = response._block_origin(other, user, cfg, indefinite=True)
             if b:
                 rep["done"].append(b)
     # sus procesos implicados: los de una cuenta de servicio (bloquearla tumbaría el servicio), y los que aún vivan de
@@ -1010,7 +1010,10 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
             if notify.channels(cfg or {}):
                 for r in reports:
                     buttons = actions.intrusion_offers(r["user"], r.get("summary") or "", r.get("fps")) \
-                        if r.get("user") and r.get("enforce") and r.get("locked") else None
+                        if r.get("user") and r.get("enforce") and r.get("locked") else []
+                    if r.get("user") and r.get("enforce"):   # su C2 y su origen, cortados sin plazo: tú decides
+                        buttons += actions.block_decision_offers(f"intrusion:{r['user']}", r.get("summary") or "")
+                    buttons = buttons or None
                     notify.send(r.get("summary") or str(r), cfg, actions=buttons)
         except Exception:  # noqa: BLE001 - el aviso nunca tumba la defensa
             pass

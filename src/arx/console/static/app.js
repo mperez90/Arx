@@ -16,6 +16,8 @@ const TX = {
   version: ["Version", "Versión"], none: ["Nothing.", "Nada."], ago: ["{s} ago", "hace {s}"],
   incidents: ["Incidents", "Incidentes"], results: ["Console actions", "Acciones de la consola"],
   undo: ["Undo", "Deshacer"], authorize: ["Authorize", "Autorizar"], mute: ["Mute alerts", "Silenciar avisos"],
+  decisions: ["Blocked with no time limit: your decision", "Bloqueado sin plazo: tu decisión"],
+  hold: ["Keep", "Mantener"], permanent: ["Make permanent", "Hacer permanente"], lift: ["Lift", "Levantar"],
   block: ["Block an IP", "Bloquear una IP"], code: ["6-digit code of THIS server (the one you use in Telegram)",
     "Código de 6 dígitos de ESTE servidor (el que usas en Telegram)"],
   send: ["Send", "Enviar"], cancel: ["Cancel", "Cancelar"],
@@ -219,7 +221,18 @@ function pendingView(box, h) {
   box.append(el("div", { class: "card" }, rows.length ? el("table", {}, el("tbody", {}, rows)) : el("p", { class: "muted" }, t("none"))));
 }
 
+function decisionsView(box, h) {
+  // lo que una intrusión dejó bloqueado sin plazo (su C2, su origen): mantener y hacer permanente endurecen; levantar
+  // afloja y pide el código en el host
+  const rows = (h.decisions || []).filter((d) => d.group).map((d) => el("tr", {},
+    el("td", {}, el("div", { class: "detail" }, d.detail), el("div", { class: "muted" }, d.group + " · " + d.n + " · " + d.since)),
+    el("td", {}, ...["hold", "permanent", "lift"].map((a) => el("button", { class: "btn small", disabled: !h.actions,
+      on: { click: () => askAction(h, a, d.group) } }, t(a))))));
+  if (rows.length) box.append(el("div", { class: "card" }, el("h3", {}, t("decisions")), el("table", {}, el("tbody", {}, rows))));
+}
+
 function undoView(box, h) {
+  decisionsView(box, h);
   const rows = (h.undoable || []).filter((u) => u.id).map((u) => el("tr", {}, el("td", {}, u.kind),
     el("td", {}, el("div", { class: "detail" }, u.detail), el("div", { class: "muted" }, u.id + (u.until ? " · " + u.until : ""))),
     el("td", {}, el("button", { class: "btn small", disabled: !h.actions, on: { click: () => askAction(h, "undo", u.id) } },
@@ -236,7 +249,7 @@ function resultsView(box, h) {
 
 function askAction(h, action, ref) {
   const d = clear(document.getElementById("dialog"));
-  const needsCode = action !== "block";
+  const needsCode = !["block", "hold", "permanent"].includes(action);   // endurecer no pide código; aflojar, sí
   const refInput = ref === null ? el("input", { type: "text", placeholder: action === "mute" ? t("hours") : t("ip") }) : null;
   const code = needsCode ? el("input", { type: "text", inputmode: "numeric", maxlength: 6, autocomplete: "one-time-code",
                                          placeholder: t("code") }) : null;

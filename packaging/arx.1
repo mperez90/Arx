@@ -84,6 +84,11 @@ also what that program starts.
 .BR "authorize " [ \fIid\fP ]
 List pending Tier 2 actions, or carry one out after asking for the authorization word.
 .TP
+.BR "blocks " [ keep | permanent | lift " " \fIref\fP ]
+What a confirmed intrusion left blocked with no time limit (its command-and-control server, its origin, a reverse
+shell's channel): list it, keep it, make it permanent or lift it (word). \fIref\fP is an id, an IP, IP:port or
+intrusion:\fIaccount\fP.
+.TP
 .BR "undo " [ \fIid\fP | \fIip\fP | \fIaccount\fP ]
 List everything Arx did on its own that is still in force (blocks, confinements, locked accounts,
 quarantine), or undo one (word). It does not teach the baseline: if it comes back, Arx watches and tells you.

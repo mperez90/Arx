@@ -777,6 +777,24 @@ back, Arx watches it and tells you, reminding you that you undid it. An incident
 (a reverse shell: its channel blocked and its process suspended; a container: its network cut and its
 process stopped) is listed once and undone whole. The specific commands below still work.
 
+#### `arx blocks`: what an intrusion left blocked with no time limit
+
+```bash
+sudo arx blocks                          # blocked with no time limit, and what waits for your decision
+sudo arx blocks keep <ref>               # keep it blocked with no time limit (no more reminders)
+sudo arx blocks permanent <ref>          # permanent: it comes back even if the block registry is lost
+sudo arx blocks lift <ref>               # lift it (asks for your word)
+```
+
+When an intrusion is confirmed, the channel to its command-and-control server, its origin address and the channel of
+a reverse shell are blocked **with no time limit**: cut for a week, the same server would be back after it, often with
+something worse. They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
+`IP:port`, or `intrusion:<account>` for everything one intrusion left. The alert carries the three buttons (Telegram,
+webhook, console); keeping and making permanent harden, so they need no code; lifting loosens, so it asks for your word
+or your code. While anything waits, `arx status` says so and Arx reminds you once a week. A reboot or a flush of the
+firewall does not give the channel back: Arx puts it back. Brute-force sources are different: their blocks still expire
+(an address changes hands), and grow if they come back.
+
 ### 7.5 `arx unblock`: lift a block early
 
 ```bash
@@ -1323,7 +1341,7 @@ transformation.
 | Tier | What happens | Authority |
 |---|---|---|
 | **0** | Record evidence and alert | Automatic, always |
-| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate; slow down the source of a flood | Automatic with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30); confinement waits for you, and so does a program suspended with clear signs of harm (memory-only, a miner, `ptrace`, a reverse shell, a flagged dropper from a temporary or hidden place): it is still suspended at 60 minutes and `arx authorize` offers to end it. `arx undo` undoes any of them now |
+| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate; slow down the source of a flood | Automatic with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30), except the channel of a reverse shell and, after a confirmed intrusion, its command-and-control server and its origin: those have no time limit and wait for you (`arx blocks`); confinement waits for you, and so does a program suspended with clear signs of harm (memory-only, a miner, `ptrace`, a reverse shell, a flagged dropper from a temporary or hidden place): it is still suspended at 60 minutes and `arx authorize` offers to end it. `arx undo` undoes any of them now |
 | **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back, remove a SUID bit | You, with your authorization word (or a one-time code from Telegram, a webhook button or the console). The AI operator at level 3, within its limits (section 7.9) |
 
 New software is judged by proof, not by its path. A program from a package in a signed repository,

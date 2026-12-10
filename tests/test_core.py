@@ -1836,8 +1836,8 @@ class RevShellActuatorTests(unittest.TestCase):
     def test_blocks_channel_and_suspends_only_the_owner(self):
         import signal
         o = self.r.handle(self._rev(), enforce=True, cfg={})
-        self.assertTrue(any("add element inet arx c2_out4 { 10.0.0.2 . 4444 timeout 60m }" in c
-                            for c in self._flat()))
+        # rc7: el canal, sin plazo (espera a que alguien decida); la suspensión del dueño sí caduca
+        self.assertTrue(any("add element inet arx c2_out4 { 10.0.0.2 . 4444 }" in c for c in self._flat()))
         self.assertEqual(self.kills, [(4242, signal.SIGSTOP)])
         self.assertIn("canal C2 cortado", o["status"])
         self.assertIn("suspendido", o["status"])
@@ -1886,8 +1886,7 @@ class RevShellActuatorTests(unittest.TestCase):
 
     def test_ipv6_channel_goes_to_its_set(self):
         self.r.handle(self._rev(ip="2001:db8::7"), enforce=True, cfg={})
-        self.assertTrue(any("c2_out6 { 2001:db8::7 . 4444 timeout 60m }" in c
-                            for c in self._flat()))
+        self.assertTrue(any("c2_out6 { 2001:db8::7 . 4444 }" in c for c in self._flat()))
 
     def test_without_nft_says_the_channel_stays_open(self):
         """Sin ejecutor no se finge contención: se suspende y se avisa de que sigue abierto."""
@@ -1961,7 +1960,8 @@ class RevShellActuatorTests(unittest.TestCase):
         self.assertIn("sin proceso vivo", o["status"])
         self.assertEqual([b["revert"]["tool"] for b in self.r._load_blocks()], ["nft_c2"])
 
-    def test_expiry_undoes_both_actions(self):
+    def test_expiry_resumes_the_owner_but_the_channel_waits_for_you(self):
+        """rc7 (decisión de Mauricio): el canal de una shell inversa no se reabre solo a la hora; la suspensión, sí."""
         import signal
         self.r.handle(self._rev(), enforce=True, cfg={})
         self.kills.clear()
@@ -1969,8 +1969,9 @@ class RevShellActuatorTests(unittest.TestCase):
         later = datetime.now(timezone.utc) + timedelta(minutes=61)
         self.r.expire_blocks(now=later)  # mismo exe (readlink→/bin/bash) → SIGCONT real
         self.assertEqual(self.kills, [(4242, signal.SIGCONT)])
-        self.assertEqual(self._flat(), ["nft delete element inet arx c2_out4 { 10.0.0.2 . 4444 }"])
-        self.assertEqual(self.r._load_blocks(), [])
+        self.assertEqual(self._flat(), [])                     # el canal sigue cortado
+        (b,) = self.r._load_blocks()
+        self.assertEqual((b["revert"]["tool"], b["decision"]), ("nft_c2", "pending"))
 
     def test_counts_as_one_action_for_the_breaker(self):
         self.r.handle(self._rev(), enforce=True, cfg={})
@@ -2487,6 +2488,13 @@ class Tier2ExecutorGapTests(unittest.TestCase):
              "fp_key": "reverse_shell|/bin/bash|198.51.100.1:4444",
              "target": {"ip": "198.51.100.1", "port": 4444, "exe": "/bin/bash", "pids": []}}
         o = self.r.handle(f, enforce=True, cfg={})
+        # un corte con plazo de antes de rc7 (una instalación actualizada): caduca por el reloj, sin que nadie lo
+        # revierta, y lo que vuelve escala a una persona (desde rc7 el canal ya no caduca: espera tu decisión)
+        blocks = self.r._load_blocks()
+        for b in blocks:
+            b.pop("decision", None)
+            b["expires_at"] = self.r._iso(datetime.now(timezone.utc) + timedelta(minutes=60))
+        self.r._save_blocks(blocks)
         later = datetime.now(timezone.utc) + timedelta(minutes=61)
         self.r.expire_blocks(now=later)
         o = self.r.handle(f, enforce=True, cfg={}, now=later)

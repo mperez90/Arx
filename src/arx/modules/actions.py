@@ -19,6 +19,9 @@ Acciones:
   block      bloquear el origen (IP) con caducidad                                          endurecer
   keep       «bien hecho»: confirma el hallazgo (etiqueta del corpus) y quita los botones   endurecer
   recover    devolver lo que cifró un ransomware desde la última versión de antes (B3)       código: sobrescribe
+  hold       mantener sin plazo lo que una intrusión dejó bloqueado (su C2, su origen)           endurecer
+  permanent  hacerlo permanente: también vuelve si se pierde el registro de bloqueos              endurecer
+  lift       levantarlo                                                                         aflojar · código
 """
 from __future__ import annotations
 
@@ -32,14 +35,14 @@ from arx.i18n import tr
 
 TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
-LOOSEN = {"undo", "normal", "unlock", "recover"}
+LOOSEN = {"undo", "normal", "unlock", "recover", "lift"}
 # Pendientes cuya ejecución solo endurece: bloquear un origen o un puerto nuevo (el de SSH y las IP intocables los
 # protege response.protected_reason) o quitar SUID/SGID/capacidades a un fichero NUEVO. Todo lo demás pide código:
 # restaurar desde el vault (revisión de seguridad de la fase 5: devolvía a authorized_keys la llave que acababas de
 # retirar), bloquear o confinar una cuenta, matar y poner en cuarentena, congelar.
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
-ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover")
+ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "lift")
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
 
@@ -58,7 +61,9 @@ def _load() -> dict:
 def label(action: str) -> str:
     return {"undo": tr("↩ Undo"), "normal": tr("✓ It is normal"), "authorize": tr("▶ Authorize"),
             "block": tr("⛔ Block the source"), "keep": tr("👍 Well done"), "unlock": tr("↩ Unlock the account"),
-            "shadow": tr("🌘 Back to the shadow"), "recover": tr("♻ Recover the files")}[action]
+            "shadow": tr("🌘 Back to the shadow"), "recover": tr("♻ Recover the files"),
+            "hold": tr("⏸ Keep it blocked"), "permanent": tr("🔒 Make it permanent"),
+            "lift": tr("↩ Lift the block")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -82,6 +87,16 @@ def intrusion_offers(user: str, detail: str, fps: list[str] | None = None) -> li
     ctx = {"fp": f"intrusion:{user}", "sev": "crit", "kind": "intrusion", "detail": str(detail or "")[:300]}
     return [{"action": "unlock", "ref": user, **ctx},
             {"action": "keep", "ref": f"intrusion:{user}", "fps": [str(f) for f in (fps or [])][:40], **ctx}]
+
+
+def block_decision_offers(group: str, detail: str) -> list[dict]:
+    """Los botones de lo que una intrusión dejó bloqueado sin plazo (su C2, su origen), si aún espera decisión:
+    mantenerlo, hacerlo permanente (los dos endurecen) o levantarlo (afloja: pide código)."""
+    from arx.modules import response
+    if not any(e["group"] == group for e in response.pending_decisions()):
+        return []
+    ctx = {"fp": f"blocks:{group}", "sev": "crit", "kind": "block_decisions", "detail": str(detail or "")[:300]}
+    return [{"action": a, "ref": group, **ctx} for a in ("hold", "permanent", "lift")]
 
 
 def offers(finding: dict, outcome: dict) -> list[dict]:
@@ -110,6 +125,10 @@ def offers(finding: dict, outcome: dict) -> list[dict]:
     ip = _blockable_ip(t.get("ip") or str(t.get("user") or "").partition("@")[2])
     if ip and finding.get("kind") in BLOCKABLE and not outcome.get("revert"):
         out.append({"action": "block", "ref": ip, **ctx})
+    if finding.get("kind") == "block_decisions":   # el recordatorio semanal: los botones de cada intrusión
+        for g in (t.get("groups") or [])[:3]:
+            out += block_decision_offers(str(g), str(finding.get("detail") or ""))
+        return out
     if fp and finding.get("kind") == "ransomware" and t.get("touched"):
         out.insert(0, {"action": "recover", "ref": fp, **ctx})   # B3: lo primero que quieres tras un cifrado
     if fp and finding.get("sev") in ("high", "crit"):
@@ -157,7 +176,10 @@ def describe(entry: dict) -> str:
             "block": tr("block {ip}", ip=entry.get("ref")), "keep": tr("confirm the finding"),
             "unlock": tr("unlock the account {user}", user=entry.get("ref")),
             "shadow": tr("send the AI operator back to the shadow"),
-            "recover": tr("bring back the files the encryptor touched")}.get(entry.get("action"),
+            "recover": tr("bring back the files the encryptor touched"),
+            "hold": tr("keep {ref} blocked with no time limit", ref=entry.get("ref")),
+            "permanent": tr("make the blocks of {ref} permanent", ref=entry.get("ref")),
+            "lift": tr("lift the blocks of {ref}", ref=entry.get("ref"))}.get(entry.get("action"),
                                                                              str(entry.get("action") or "?"))
     return f"{what}: {entry.get('detail') or ''}".strip(": ")
 
@@ -227,6 +249,12 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         response.record({"kind": "ransomware_recovered", "sev": "info", "detail": recovery.summary_text(res),
                          "by": by, "ref": ref, "result": {k: v for k, v in res.items() if k != "missing_paths"}})
         return bool(res.get("ok")), recovery.summary_text(res)
+    if action == "hold":
+        return response.decide_blocks(ref, "kept", by)
+    if action == "permanent":
+        return response.decide_blocks(ref, "permanent", by)
+    if action == "lift":
+        return response.lift_blocks(ref, by)
     if action == "keep":
         if e.get("fps"):   # una intrusión: lo que el operador IA juzgó de esa historia, confirmado (su precisión)
             from arx.ai import corpus

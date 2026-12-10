@@ -55,6 +55,10 @@ from arx.modules import procsig, recon
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
+# lo que una intrusión confirmada deja bloqueado sin plazo espera a una persona: «pending» hasta que decide;
+# «kept» si lo mantiene (sin plazo, sin recordatorios); «permanent» si lo hace permanente (también se repone aunque
+# se pierda el registro de bloqueos). Levantarlo es deshacerlo (`arx blocks lift`, con la palabra o el código).
+BLOCK_DECISIONS = ("pending", "kept", "permanent")
 MAX_QUARANTINE_BYTES = 1024 * 1024 * 1024
 # W0 (0.1.0): el freno es por clase y por origen, con un techo total. Antes era uno solo de 5 por hora y un atacante lo
 # agotaba a propósito con cinco acciones baratas (cinco IP escaneando) para que lo siguiente ya no se contuviera.
@@ -205,6 +209,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                       tr("fake log lines are an attempt to steer the defense: you decide")),
     "firewall_reset": (0, tr("log and alert: active containment was already put back"), True,
                        tr("it may be a legitimate reboot: your call")),
+    "block_decisions": (0, tr("remind you: they stay blocked until you decide"), True,
+                        tr("an attacker's server cut for a week would be back after it: you decide when it ends")),
 }
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego).
@@ -777,11 +783,16 @@ def _hold_worthy(finding: dict, revert: dict) -> bool:
     return False
 
 
-def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None) -> None:
+def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None,
+                   decision: str | None = None, group: str | None = None) -> None:
+    """`decision`="pending": un bloqueo sin plazo que espera a una persona (mantener, permanente, levantar); `group`
+    junta los de una misma intrusión para decidirlos de una vez (botones del aviso)."""
     now = now or _now()
     blocks = _load_blocks()
     blocks.append(
         {
+            **({"decision": decision} if decision in BLOCK_DECISIONS else {}),
+            **({"group": str(group)[:80]} if group else {}),
             "fp": fingerprint(finding),
             **({"bfp": h} if (h := _bfp(finding)) else {}),
             **({"kind": finding["kind"]} if finding.get("kind") else {}),
@@ -1041,11 +1052,14 @@ def _is_account_lock(block: dict) -> bool:
 
 
 def _holds_until_human(block: dict) -> bool:
-    """No caduca: lo levanta una persona, nunca el reloj. Un bloqueo de cuenta (`arx unlock`), y un
-    confinamiento (`arx accept`): este no para el programa, así que no hay prisa por soltarlo.
+    """No caduca: lo levanta una persona, nunca el reloj. Un bloqueo de cuenta (`arx unlock`), un
+    confinamiento (`arx accept`): este no para el programa, así que no hay prisa por soltarlo. Y lo que una
+    intrusión confirmada dejó bloqueado sin plazo (su C2, su origen): a los 7 días volverían (decisión de Mauricio,
+    2026-12-10), así que espera a que alguien lo mantenga, lo haga permanente o lo levante.
     Se decide por el tipo y no por la fecha: la v0.0.2 registró los de cuenta con caducidad."""
     revert = block.get("revert")
-    return _is_account_lock(block) or (isinstance(revert, dict) and revert.get("tool") == "confine")
+    return (_is_account_lock(block) or (isinstance(revert, dict) and revert.get("tool") == "confine")
+            or block.get("decision") in BLOCK_DECISIONS)
 
 
 def _until(block: dict) -> str:
@@ -1162,6 +1176,155 @@ def active_blocks(now=None) -> list[dict]:
             and not ((exp := _parse_dt(b.get("expires_at"))) and exp <= now)]
 
 
+def _liftable(block: dict) -> bool:
+    """Lo que `unblock`/`arx undo` levanta: todo bloqueo, también los que esperan una decisión (C2 y origen de una
+    intrusión). Una cuenta bloqueada (`arx unlock`) y un confinamiento (`arx accept`) tienen su propio camino."""
+    return not _holds_until_human(block) or block.get("decision") in BLOCK_DECISIONS
+
+
+# ── decisiones sobre lo que una intrusión dejó bloqueado sin plazo (rc7) ─────────────────────────────────────────
+DECISION_REMIND_S = 7 * 24 * 3600
+
+
+def _permanent_path():
+    return config.state_dir() / "blocks-permanent.json"
+
+
+def _permanent() -> list[dict]:
+    data = config.read_json(_permanent_path(), [])
+    return [e for e in data if isinstance(e, dict) and isinstance(e.get("revert"), dict)] if isinstance(data, list) \
+        else []
+
+
+def _add_permanent(blocks: list[dict]) -> None:
+    keep = _permanent()
+    have = {repr(e["revert"]) for e in keep}
+    for b in blocks:
+        if isinstance(b.get("revert"), dict) and repr(b["revert"]) not in have:
+            keep.append({k: b.get(k) for k in ("fp", "kind", "sev", "detail", "revert", "group", "decided_by",
+                                               "decided_at") if b.get(k) is not None})
+            have.add(repr(b["revert"]))
+    config.write_json(_permanent_path(), keep)
+
+
+def _drop_permanent(blocks: list[dict]) -> None:
+    gone = {repr(b.get("revert")) for b in blocks}
+    keep = _permanent()
+    left = [e for e in keep if repr(e["revert"]) not in gone]
+    if len(left) != len(keep):
+        config.write_json(_permanent_path(), left)
+
+
+def ensure_permanent(now=None) -> int:
+    """Lo que alguien hizo permanente vuelve al registro si se perdió (estado borrado o reconstruido): el kernel lo
+    repone después con todo lo demás. Devuelve cuántos se recuperaron."""
+    perm = _permanent()
+    if not perm:
+        return 0
+    now = now or _now()
+    with config.locked():
+        blocks = _load_blocks()
+        have = {repr(b.get("revert")) for b in blocks}
+        back = [e for e in perm if repr(e["revert"]) not in have]
+        for e in back:
+            blocks.append({**e, "decision": "permanent", "applied_at": _iso(now), "expires_at": None,
+                           "restored_from": "permanent"})
+        if back:
+            _save_blocks(blocks)
+    return len(back)
+
+
+def _decidable_matches(ref: str, blocks: list[dict]) -> list[dict]:
+    """Los bloqueos con decisión que nombra `ref`: el grupo de una intrusión (`intrusion:<cuenta>`), un prefijo de su
+    huella (≥ 6), su IP o «IP:puerto»."""
+    ref = str(ref or "").strip()
+    if not ref:
+        return []
+    out = []
+    for b in blocks:
+        if b.get("decision") not in BLOCK_DECISIONS:
+            continue
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        names = {str(b.get("group") or ""), str(rv.get("ip") or "")}
+        if rv.get("port") is not None:
+            names.add(f"{rv.get('ip')}:{rv.get('port')}")
+        if ref in names or (len(ref) >= 6 and str(b.get("fp") or "").startswith(ref)):
+            out.append(b)
+    return out
+
+
+def pending_decisions() -> list[dict]:
+    """Los bloqueos sin plazo que esperan a que alguien decida, agrupados: [{group, n, details, since}]."""
+    groups: dict[str, dict] = {}
+    for b in _load_blocks():
+        if b.get("decision") != "pending":
+            continue
+        g = str(b.get("group") or str(b.get("fp") or "")[:10])
+        e = groups.setdefault(g, {"group": g, "n": 0, "details": [], "since": b.get("applied_at")})
+        e["n"] += 1
+        if len(e["details"]) < 5:
+            e["details"].append(str(b.get("detail") or ""))
+        e["since"] = min(str(e["since"] or ""), str(b.get("applied_at") or "")) or e["since"]
+    return sorted(groups.values(), key=lambda e: str(e["since"]))
+
+
+def decide_blocks(ref: str, decision: str, by: str, now=None) -> tuple[bool, str]:
+    """Mantener («kept») o hacer permanente un bloqueo sin plazo (o todos los de una intrusión). Endurece: no pide
+    palabra. Levantarlo es `lift_blocks` (afloja: con palabra o código)."""
+    if decision not in ("kept", "permanent"):
+        return False, tr("unknown decision")
+    now = now or _now()
+    with config.locked():
+        blocks = _load_blocks()
+        hits = _decidable_matches(ref, blocks)
+        if not hits:
+            return False, tr("no block waiting for a decision matches {q}", q=ref)
+        for b in hits:
+            b.update(decision=decision, decided_by=str(by)[:60], decided_at=_iso(now))
+        _save_blocks(blocks)
+        if decision == "permanent":
+            _add_permanent(hits)
+    what = tr("kept with no time limit") if decision == "kept" else tr("made permanent")
+    record({"kind": "block_decision", "sev": "info", "decision": decision, "by": str(by)[:60],
+            "detail": tr("{n} block(s) {what}: {d}", n=len(hits), what=what,
+                         d="; ".join(str(b.get("detail") or "") for b in hits[:3]))})
+    return True, tr("{n} block(s) {what}.", n=len(hits), what=what)
+
+
+def lift_blocks(ref: str, by: str, now=None) -> tuple[bool, str]:
+    """Levantar un bloqueo con decisión (o todos los de una intrusión). Quien llama ya comprobó la palabra o el código."""
+    hits = _decidable_matches(ref, _load_blocks())
+    if not hits:
+        return False, tr("no block waiting for a decision matches {q}", q=ref)
+    msgs, ok_all = [], True
+    for fp in dict.fromkeys(str(b.get("fp") or "") for b in hits):
+        ok, msg = unblock(fp, now, by=str(by)[:60] or "lift")
+        ok_all &= ok
+        msgs.append(msg)
+    return ok_all, " · ".join(msgs)
+
+
+def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
+    """Una vez por semana, mientras haya bloqueos sin plazo esperando: un aviso con lo que espera y sus botones."""
+    pend = pending_decisions()
+    if not pend:
+        return None
+    now = now or _now()
+    path = config.state_dir() / "block-decisions.json"
+    st = config.read_json(path, {}) or {}
+    last = _parse_dt(st.get("reminded_at")) if isinstance(st, dict) else None
+    if last is not None and (now - last).total_seconds() < DECISION_REMIND_S:
+        return None
+    config.write_json(path, {"reminded_at": _iso(now)})
+    n = sum(e["n"] for e in pend)
+    return {"sev": "med", "kind": "block_decisions",
+            "detail": tr("{n} block(s) with no time limit are waiting for your decision (keep, make permanent or "
+                         "lift): arx blocks", n=n),
+            "why": tr("they stay until someone decides: an attacker's server, cut for a week, would be back after it"),
+            "target": {"groups": [e["group"] for e in pend[:10]]},
+            "fp_key": f"block_decisions|{now:%Y-%W}"}
+
+
 def unblock(query: str, now=None, by: str = "unblock") -> tuple[bool, str]:
     """Levanta YA un bloqueo temporal por IP exacta o por huella (prefijo, como accept).
     Lo decide una persona; si reaparece, ya no se re-bloquea solo: escala al humano (como al expirar)."""
@@ -1170,13 +1333,13 @@ def unblock(query: str, now=None, by: str = "unblock") -> tuple[bool, str]:
         blocks = _load_blocks()
         try:
             ip = str(ipaddress.ip_address(str(query)))
-            hits = [b for b in blocks if not _holds_until_human(b)
+            hits = [b for b in blocks if _liftable(b)
                     and isinstance(b.get("revert"), dict) and str(b["revert"].get("ip") or "") == ip]
         except ValueError:
-            hits = [b for b in blocks if not _holds_until_human(b)
+            hits = [b for b in blocks if _liftable(b)
                     and str(b.get("fp") or "").startswith(str(query))]
         if not hits:
-            held = [b for b in blocks if _holds_until_human(b)
+            held = [b for b in blocks if not _liftable(b)
                     and (str(b.get("fp") or "").startswith(str(query))
                          or str((b.get("revert") or {}).get("ip") or "") == str(query))]
             if held:
@@ -1199,6 +1362,7 @@ def unblock(query: str, now=None, by: str = "unblock") -> tuple[bool, str]:
         for b in lifted:
             blocks.remove(b)
         _save_blocks(blocks)
+        _drop_permanent(lifted)
         _note_reverted(lifted, by)
         st = load_findings()
         if lifted[0].get("fp") in st:
@@ -2058,9 +2222,11 @@ def _close_sessions(uid: int) -> tuple[list[dict], list[int]]:
     return [p for pid, p in closed.items() if pid not in alive], alive
 
 
-def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True) -> str | None:
+def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
+                  indefinite: bool = False) -> str | None:
     """También se cierra la IP de origen: con una credencial robada, el atacante probaría otra
-    cuenta. Esto sí expira (una IP cambia de manos) y respeta a quien nunca se bloquea.
+    cuenta. Respeta a quien nunca se bloquea. Con `indefinite` (una intrusión CONFIRMADA) no caduca: espera a que una
+    persona lo mantenga, lo haga permanente o lo levante (una IP cambia de manos, por eso decide alguien y no el reloj).
     `locked` False: la cuenta no se bloqueó (root, última de administración), solo se cerró esa sesión."""
     try:
         ipaddress.ip_address(origin)
@@ -2075,16 +2241,20 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True)
     reason = protected_reason(f, cfg)
     if reason:
         return tr("its IP {origin} is not blocked: {reason}", origin=origin, reason=reason)
-    status, revert = _execute_tier1(f, cfg)
+    if indefinite:
+        f["group"] = f"intrusion:{user}"
+    status, revert = _execute_tier1(f, cfg, ttl_min=None if indefinite else DEFAULT_TTL_MIN)
     if revert:
         _note_action(finding=f)
     return status
 
 
-C2_TTL_MIN = 7 * 24 * 60   # el C2 de una intrusión confirmada: una semana (arx undo lo levanta antes)
+# el C2 de una intrusión confirmada: SIN plazo (decisión de Mauricio, 2026-12-10: a los 7 días volverían, y con algo
+# peor). Queda hasta que una persona lo mantenga, lo haga permanente o lo levante; se le recuerda cada semana.
+C2_TTL_MIN = None
 
 
-def cut_c2(ip: str, port: int, user: str, ttl_min: int = C2_TTL_MIN) -> str | None:
+def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN) -> str | None:
     """Corta la salida hacia un C2 de una intrusión confirmada (dirección . puerto, en salida y reenvío), con su
     reversión registrada. Nunca una dirección no pública ni una de las intocables (las del host, la del operador)."""
     try:
@@ -2095,16 +2265,21 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int = C2_TTL_MIN) -> str | No
         return None
     if not (_nft_available() and _nft_setup()):
         return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
+    timeout = f" timeout {ttl_min}m" if ttl_min else ""
     r = subprocess.run(["nft", "add", "element", "inet", "arx", f"c2_out{addr.version}",
-                        f"{{ {addr} . {port} timeout {ttl_min}m }}"], capture_output=True, text=True, timeout=15)
+                        f"{{ {addr} . {port}{timeout} }}"], capture_output=True, text=True, timeout=15)
     if r.returncode != 0:
         return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
     f = {"kind": "c2_contact", "sev": "crit", "target": {"ip": str(addr), "port": port, "user": user},
          "detail": tr("C2 of the intrusion on {user}: {ip}:{port}", user=user, ip=addr, port=port),
          "fp_key": f"c2_contact|{user}|{addr}|{port}"}
-    register_block(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min=ttl_min)
-    return tr("channel to {ip}:{port} cut (it spoke with it; {d} days, arx undo lifts it)", ip=addr, port=port,
-              d=ttl_min // 1440)
+    register_block(f, {"tool": "nft_c2", "ip": str(addr), "port": port}, ttl_min=ttl_min,
+                   decision=None if ttl_min else "pending", group=f"intrusion:{user}")
+    if ttl_min:
+        return tr("channel to {ip}:{port} cut (it spoke with it; {d} days, arx undo lifts it)", ip=addr, port=port,
+                  d=max(1, ttl_min // 1440))
+    return tr("channel to {ip}:{port} cut with no time limit, until you decide: keep it, make it permanent or lift "
+              "it (arx blocks)", ip=addr, port=port)
 
 
 def block_source(ip: str, by: str, detail: str | None = None, cfg: dict | None = None) -> tuple[bool, str]:
@@ -2287,7 +2462,7 @@ def contain_session(finding: dict, decided_by: str, reason: str, cfg: dict | Non
 
 
 def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None,
-                     cfg: dict | None = None) -> dict:
+                     cfg: dict | None = None, indefinite_origin: bool = False) -> dict:
     """Cierra todo acceso de una cuenta: contraseña, llave SSH, sesiones abiertas e IP de origen.
 
     Si no se puede bloquear (root, última cuenta admin…) no se cierra nada: cortarle la sesión a
@@ -2303,7 +2478,7 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
            "closed": [], "survivors": [], "origin_block": None}
     if locked:
         rep["closed"], rep["survivors"] = _close_sessions(pwd.getpwnam(user).pw_uid)
-        rep["origin_block"] = _block_origin(origin, user, cfg)
+        rep["origin_block"] = _block_origin(origin, user, cfg, indefinite=indefinite_origin)
     rep["summary"] = _identity_summary(rep)
     record({"kind": "identity_contained" if locked else "identity_refused", "sev": finding.get("sev"),
             "detail": finding.get("detail"), "result": rep["summary"], "decided_by": decided_by,
@@ -2921,10 +3096,18 @@ def restore_kernel_blocks(now=None) -> dict | None:
     if not (_is_linux_root() and _nft_available()):
         return None
     now = now or _now()
+    ensure_permanent(now)
     blocks = _load_blocks()
     confines = [b for b in blocks if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"]
-    active = [(b, exp) for b in blocks if (exp := _parse_dt(b.get("expires_at"))) and exp > now
-              and isinstance(b.get("revert"), dict) and b["revert"].get("tool") in _NFT_ELEMENT]
+    # lo que caduca y aún no caducó, y lo que espera una decisión sin plazo (el C2 y el origen de una intrusión): un
+    # reinicio no puede devolverle su canal al atacante
+    active = []
+    for b in blocks:
+        if not (isinstance(b.get("revert"), dict) and b["revert"].get("tool") in _NFT_ELEMENT):
+            continue
+        exp = _parse_dt(b.get("expires_at"))
+        if (exp and exp > now) or (exp is None and b.get("decision") in BLOCK_DECISIONS):
+            active.append((b, exp))
     # M5.3: un bloqueo solo sale del kernel por una transacción de nftables (un flush, un `delete element`), y cada
     # transacción sube la generación. Con la misma generación y los mismos bloqueos que la última vez que todo
     # estaba en su sitio, no hay nada que preguntar (0,12 % de un núcleo en u24: un `nft get` por bloqueo y
@@ -2967,10 +3150,9 @@ def restore_kernel_blocks(now=None) -> dict | None:
             if _nft_has(name, element):
                 continue
             missing += 1
-            minutes = max(1, int((exp - now).total_seconds() // 60) + 1)
+            timeout = f" timeout {max(1, int((exp - now).total_seconds() // 60) + 1)}m" if exp else ""
             try:
-                r = subprocess.run(["nft", "add", "element", "inet", "arx", name,
-                                    f"{{ {element} timeout {minutes}m }}"],
+                r = subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
                                    capture_output=True, text=True, timeout=15)
             except (OSError, subprocess.TimeoutExpired):
                 continue
@@ -4212,7 +4394,8 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
     return tr("log and alert"), None
 
 
-def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | None]:
+def _execute_tier1(finding: dict, cfg: dict | None = None,
+                   ttl_min: int | None = DEFAULT_TTL_MIN) -> tuple[str, dict | None]:
     """Ejecuta una remediación Tier 1 reversible SOLO en Linux+root.
 
     Devuelve (status, revert). Fuera de Linux+root NO finge: informa que queda listo para
@@ -4350,14 +4533,19 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         if _nft_available():
             if not _nft_setup():
                 return tr("nftables present but the arx table could not be prepared"), None
+            timeout = f" timeout {ttl_min}m" if ttl_min else ""
             r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_ipv{fam}",
-                                f"{{ {ip} timeout {DEFAULT_TTL_MIN}m }}"],
+                                f"{{ {ip}{timeout} }}"],
                                capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
                 revert = {"tool": "nft_ip", "ip": ip}
-                register_block(finding, revert)
+                if not ttl_min:   # el origen de una intrusión confirmada: hasta que alguien decida
+                    register_block(finding, revert, ttl_min=None, decision="pending", group=finding.get("group"))
+                    return tr("IP {ip} blocked in nftables with no time limit, until you decide: keep it, make it "
+                              "permanent or lift it (arx blocks)", ip=ip), revert
+                register_block(finding, revert, ttl_min=ttl_min)
                 return (tr("IP {ip} blocked in nftables (native timeout {DEFAULT_TTL_MIN} min + "
-                           "Arx revert)", ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
+                           "Arx revert)", ip=ip, DEFAULT_TTL_MIN=ttl_min)), revert
             return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
         if shutil.which("ufw") and _ufw_active():
             # prepend: ufw aplica la primera regla que casa, y un `deny` añadido al final queda
@@ -4366,6 +4554,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
                                capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
                 revert = {"tool": "ufw_ip", "ip": ip}
+                if not ttl_min:
+                    register_block(finding, revert, ttl_min=None, decision="pending", group=finding.get("group"))
+                    return tr("IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); only new "
+                              "connections: those already open stay up", ip=ip), revert
                 register_block(finding, revert)
                 return (tr("IP {ip} blocked in ufw, for new connections only: those already open "
                            "stay up (install nftables to cut them). Auto-expires in "
@@ -4385,12 +4577,13 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         # 1) cortar el canal: el rc de `nft add element` es fiable; el de `ss -K` no lo es
         #    (devuelve 0 sin cortar nada si el kernel no trae INET_DIAG_DESTROY).
         if isinstance(port, int) and 0 < port < 65536 and _nft_available() and _nft_setup():
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"c2_out{fam}",
-                                f"{{ {ip} . {port} timeout {DEFAULT_TTL_MIN}m }}"],
+            # sin plazo, como el C2 de una intrusión: lo que vuelve a llamar a casa a la hora no ha terminado
+            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"c2_out{fam}", f"{{ {ip} . {port} }}"],
                                capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
                 reverts.append({"tool": "nft_c2", "ip": ip, "port": port})
-                actions.append(tr("C2 channel cut in nftables ({ip}:{port})", ip=ip, port=port))
+                actions.append(tr("C2 channel cut in nftables ({ip}:{port}) with no time limit, until you decide "
+                                  "(arx blocks)", ip=ip, port=port))
         if not reverts:
             actions.append(tr("the C2 channel IS STILL OPEN (no usable nftables)"))
         # 2) suspender SOLO el proceso dueño, nunca por nombre. Con su nacimiento (pid, inicio) es el mismo
@@ -4418,8 +4611,12 @@ def _execute_tier1(finding: dict, cfg: dict | None = None) -> tuple[str, dict | 
         if not reverts:
             return " · ".join(actions), None
         for revert in reverts:
-            register_block(finding, revert)
-        return " · ".join(actions) + tr(": undoes itself in {DEFAULT_TTL_MIN} min",
+            if revert.get("tool") == "nft_c2":   # el canal: hasta que alguien decida
+                register_block(finding, revert, ttl_min=None, decision="pending",
+                               group=f"revshell:{ip}:{port}")
+            else:
+                register_block(finding, revert)
+        return " · ".join(actions) + tr(": the suspension undoes itself in {DEFAULT_TTL_MIN} min",
                                          DEFAULT_TTL_MIN=DEFAULT_TTL_MIN), reverts[0]
     return tr("proposal (no safe automatic executor for this type)"), None
 

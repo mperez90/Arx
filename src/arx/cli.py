@@ -190,6 +190,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(tr("  canaries       {n} active, {n2} triggered", n=len(cs), n2=len(canaries.check())))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
+    pend = sum(e["n"] for e in response.pending_decisions())
+    if pend:   # rc7: lo que una intrusión dejó bloqueado sin plazo y espera tu decisión
+        print(tr("  decisions      {n} block(s) with no time limit wait for you   ⚠ arx blocks", n=pend))
     from arx import notify
     from arx.modules import guard, profile, proposals, vaccines
     seen = guard.mode_seen()
@@ -466,6 +469,50 @@ def cmd_undo(args: argparse.Namespace) -> int:
         print(tr("Wrong word. Nothing was undone."))
         return 1
     ok, msg = response.undo(args.ref)
+    print(("✓ " if ok else "⚠ ") + msg)
+    return 0 if ok else 1
+
+
+def cmd_blocks(args: argparse.Namespace) -> int:
+    """rc7: lo que una intrusión confirmada dejó bloqueado sin plazo (su C2, su origen). A los 7 días volverían: espera
+    a que decidas. Mantener y hacer permanente endurecen (sin palabra); levantar afloja (con tu palabra)."""
+    from arx import config
+    from arx.modules import response
+    from arx.redact import printable
+
+    if args.what is None:
+        names = {"pending": tr("waiting for you"), "kept": tr("kept"), "permanent": tr("permanent")}
+        rows = [b for b in response._load_blocks() if b.get("decision") in response.BLOCK_DECISIONS]
+        if not rows:
+            print(tr("Nothing is blocked with no time limit."))
+            return 0
+        print(tr("Blocked with no time limit (an intrusion's command-and-control server and origin):"))
+        for b in sorted(rows, key=lambda b: (str(b.get("group") or ""), str(b.get("applied_at") or ""))):
+            print(tr("  {id}  {state:<16} {group}  {detail}  ·  since {since}",
+                     id=printable(str(b.get("fp") or "")[:10]), state=names[b["decision"]],
+                     group=printable(str(b.get("group") or "—")), detail=printable(str(b.get("detail") or "")),
+                     since=printable(str(b.get("applied_at") or "")[:16])))
+        print(tr("\nDecide by id, IP, IP:port or a whole intrusion (intrusion:<account>):\n"
+                 "  arx blocks keep <ref>        keep it blocked with no time limit (no more reminders)\n"
+                 "  arx blocks permanent <ref>   permanent: it comes back even if the block registry is lost\n"
+                 "  arx blocks lift <ref>        lift it (asks for your word)"))
+        return 0
+    if not args.ref:
+        print(tr("Say which one:  arx blocks  lists them"))
+        return 1
+    if args.what in ("keep", "permanent"):
+        ok, msg = response.decide_blocks(args.ref, "kept" if args.what == "keep" else "permanent", "terminal")
+        print(("✓ " if ok else "⚠ ") + msg)
+        return 0 if ok else 1
+    cfg = config.load_config()
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return 1
+    word = config.read_word(tr("Authorization word: "))
+    if not config.verify_word(word, cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing was lifted."))
+        return 1
+    ok, msg = response.lift_blocks(args.ref, "terminal")
     print(("✓ " if ok else "⚠ ") + msg)
     return 0 if ok else 1
 
@@ -756,6 +803,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
+    p_blk = sub.add_parser("blocks", help=tr("what an intrusion left blocked with no time limit: keep it, make it "
+                                             "permanent or lift it"))
+    p_blk.add_argument("what", nargs="?", choices=["keep", "permanent", "lift"], default=None)
+    p_blk.add_argument("ref", nargs="?", default=None, help=tr("id, IP, IP:port or intrusion:<account> (see arx blocks)"))
     p_unl = sub.add_parser("unlock", help=tr("view/unlock accounts locked by Arx"))
     p_unl.add_argument("user", nargs="?", help=tr("account to unlock (no account: list locked)"))
     p_unb = sub.add_parser("unblock", help=tr("view/lift a temporary block (IP, port) before it expires"))
@@ -880,7 +931,7 @@ def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
     term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
-    handlers = {"undo": cmd_undo, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
+    handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,
                 "recover": cmd_recover,

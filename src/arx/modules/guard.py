@@ -1115,6 +1115,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     horario): solo cuando `events` está sano; guard decide."""
     sweepcache.begin_sweep()  # lo que se lee de fuera (nft, ss) se lee una vez por barrido
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
+    remind = _quietly(response.remind_decisions, None)      # lo bloqueado sin plazo que espera tu decisión (semanal)
     response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
     snap = baseline.snapshot()
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
@@ -1145,6 +1146,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings += _quietly(lambda: service.self_check(), [])
     if reset:
         findings.append(reset)
+    if remind:
+        findings.append(remind)
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
     scopes = {"files", *(["suid"] if include_suid else [])} if full else set()
     if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):

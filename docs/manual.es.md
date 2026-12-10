@@ -778,6 +778,24 @@ lo vigila y te avisa recordándote que lo deshiciste. Un incidente con varias ac
 shell: su canal bloqueado y su proceso suspendido; un contenedor: su red cortada y su proceso parado)
 sale una sola vez y se deshace entero. Los comandos específicos de abajo siguen funcionando.
 
+#### `arx blocks`: lo que una intrusión dejó bloqueado sin plazo
+
+```bash
+sudo arx blocks                          # lo bloqueado sin plazo, y lo que espera tu decisión
+sudo arx blocks keep <ref>               # mantenerlo bloqueado sin plazo (sin más recordatorios)
+sudo arx blocks permanent <ref>          # permanente: vuelve aunque se pierda el registro de bloqueos
+sudo arx blocks lift <ref>               # levantarlo (pide tu palabra)
+```
+
+Cuando se confirma una intrusión, el canal con su servidor de control, su dirección de origen y el canal de una reverse
+shell se bloquean **sin plazo**: cortado una semana, el mismo servidor volvería al terminarla, muchas veces con algo
+peor. Siguen hasta que decidas: mantenerlos, hacerlos permanentes o levantarlos. `<ref>` es el id, la IP, `IP:puerto`,
+o `intrusion:<cuenta>` para todo lo que dejó una intrusión. El aviso lleva los tres botones (Telegram, webhook,
+consola); mantener y hacer permanente endurecen, así que no piden código; levantar afloja y pide tu palabra o tu
+código. Mientras algo espere, `arx status` lo dice y Arx te lo recuerda una vez por semana. Un reinicio o un vaciado
+del cortafuegos no le devuelve el canal: Arx lo repone. El origen de una fuerza bruta es distinto: su bloqueo sigue
+caducando (una dirección cambia de manos), y crece si vuelve.
+
 ### 7.5 `arx unblock`: levantar un bloqueo antes de tiempo
 
 ```bash
@@ -1335,7 +1353,7 @@ Zapier…) pueden recibirlo directamente o con una pequeña transformación.
 | Nivel | Qué pasa | Quién decide |
 |---|---|---|
 | **0** | Registrar la evidencia y avisar | Automático, siempre |
-| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso o congelar un contenedor; confinar un programa de procedencia no probada; poner en cuarentena una webshell nueva; limitar la salida de un servicio; frenar el origen de una inundación | Automático con `--enforce`. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30); el confinamiento te espera, y también un programa suspendido con señales claras de daño (desde memoria, un minero, `ptrace`, una reverse shell, un dropper señalado de un sitio temporal u oculto): a los 60 minutos sigue suspendido y `arx authorize` ofrece terminarlo. `arx undo` deshace cualquiera ya |
+| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso o congelar un contenedor; confinar un programa de procedencia no probada; poner en cuarentena una webshell nueva; limitar la salida de un servicio; frenar el origen de una inundación | Automático con `--enforce`. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30), salvo el canal de una reverse shell y, tras una intrusión confirmada, su servidor de control y su origen: esos no tienen plazo y te esperan (`arx blocks`); el confinamiento te espera, y también un programa suspendido con señales claras de daño (desde memoria, un minero, `ptrace`, una reverse shell, un dropper señalado de un sitio temporal u oculto): a los 60 minutos sigue suspendido y `arx authorize` ofrece terminarlo. `arx undo` deshace cualquiera ya |
 | **2** | Restaurar ficheros críticos, poner en cuarentena lo plantado, bloquear una cuenta y cerrar sus sesiones, terminar un proceso que ha vuelto, quitar un bit SUID | Tú, con tu palabra de autorización (o un código de un solo uso desde Telegram, un botón del webhook o la consola). El operador IA en el nivel 3, dentro de sus límites (sección 7.9) |
 
 El software nuevo se juzga por pruebas, no por su ruta. Un programa de un paquete de un repositorio
