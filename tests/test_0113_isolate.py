@@ -5,7 +5,6 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import json  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
@@ -15,7 +14,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import isolate, response, witness  # noqa: E402
-from arx.modules import witness_server as ws  # noqa: E402
 from test_030_witness import Base  # noqa: E402
 
 
