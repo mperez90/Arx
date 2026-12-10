@@ -39,6 +39,32 @@ class Base(unittest.TestCase):
                     f.write("x")
 
 
+class Ext4Hash(unittest.TestCase):
+    """Comprobado contra `debugfs dx_hash` de e2fsprogs en un ext4 real (Ubuntu 24.04, Hetzner, 10-dic-2026): la
+    semilla y la variante con signo del superbloque de ese disco."""
+    SEED = (620123620, 357491868, 1018165419, 1624569083)
+
+    def test_the_same_hash_as_the_kernel(self):
+        vectors = {"factura-1.pdf": (0xc558bdea, 0xfbbe43e4), "Ünïcode-ñ.docx": (0x1073cb7e, 0xfb397df9),
+                   "a": (0x8a322482, 0xe84b85a4), ".bashrc": (0x3fe2584, 0xaf8319ed),
+                   "x" * 70: (0x9c66ab8, 0xa4a5f94d)}
+        for name, want in vectors.items():
+            self.assertEqual(ext4hash.dirhash(name, ext4hash.DX_HASH_HALF_MD4, self.SEED), want, name)
+
+    def test_the_superblock_says_seed_version_and_sign(self):
+        import struct
+        raw = bytearray(1024)
+        struct.pack_into("<H", raw, 0x38, ext4hash.MAGIC)
+        struct.pack_into("<I", raw, 0x5C, ext4hash.EXT4_FEATURE_COMPAT_DIR_INDEX)
+        struct.pack_into("<4I", raw, 0xEC, *self.SEED)
+        raw[0xFC] = ext4hash.DX_HASH_HALF_MD4
+        struct.pack_into("<I", raw, 0x160, ext4hash.EXT2_FLAGS_UNSIGNED_HASH)
+        sb = ext4hash.parse_superblock(bytes(raw))
+        self.assertEqual((sb["dir_index"], sb["seed"], sb["version"]),
+                         (True, self.SEED, ext4hash.DX_HASH_HALF_MD4_UNSIGNED))
+        self.assertIsNone(ext4hash.parse_superblock(bytes(1024)))   # no es ext4
+
+
 class Content(Base):
     def test_every_bait_is_a_valid_document_of_its_format(self):
         for ext in ransomcanary.EXTS:
