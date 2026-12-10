@@ -5,6 +5,11 @@
 #   ARX_HOST="-F cfg servidor" bash lab/rootkit-lab.sh preload       # libprocesshider (LD_PRELOAD)
 #   ARX_HOST="-F cfg servidor" bash lab/rootkit-lab.sh diamorphine   # módulo del kernel que se borra de la lista
 #   ARX_HOST="-F cfg servidor" bash lab/rootkit-lab.sh badbpf        # eBPF: pidhide (bpf_probe_write_user)
+#   ARX_HOST="-F cfg servidor" bash lab/rootkit-lab.sh singularity   # rc10: módulo ftrace para kernels 6.x que se
+#                                                                    # esconde de todo (taint, kcore, cgroup.procs…)
+#
+# Singularity: su disparador ICMP solo acepta 127.0.0.1 (por defecto) y su escritura falsea lo que contiene su nombre
+# o «taint» en tuberías: por eso aquí los ficheros escondidos usan su otro patrón («jira»). Su puerto es el 8081.
 #
 # Por muestra: lo instala y lo activa (con un proceso «rlab-hidden» que esconder), espera a que Arx lo vea en su
 # barrido (como mucho WAIT segundos, y fuerza la pasada media con arx triage), y cuenta por cuántos canales lo vio:
@@ -12,7 +17,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 : "${ARX_HOST:?ARX_HOST=\"opciones ssh destino\" (como root)}"
-SAMPLE=${1:?preload | diamorphine | badbpf}
+SAMPLE=${1:?preload | diamorphine | badbpf | singularity}
 WAIT=${WAIT:-120}
 h() { ssh $ARX_HOST "bash -c $(printf %q "$1")"; }
 echo "▸ $(h 'hostname') · $(h 'uname -r') · $(h 'arx --version') · $SAMPLE"
@@ -49,6 +54,17 @@ case $SAMPLE in
        cd /root/rk/src && make -s pidhide >/dev/null 2>&1 || make pidhide
        (setsid ./pidhide --pid-to-hide $PID </dev/null >/root/rk/pidhide.log 2>&1 &); sleep 3"
     h "ps -e | grep -c rlab-hidden || true" | sed 's/^/  ps lo ve (0 = escondido): /'
+    ;;
+  singularity)
+    deps "git build-essential linux-headers-\$(uname -r)" "git gcc make kernel-devel-\$(uname -r) elfutils-libelf-devel"
+    h "set -e; rm -rf /root/rk && git clone -q --depth 1 https://github.com/MatheuZSecurity/Singularity /root/rk
+       cd /root/rk && grep -q '\"127.0.0.1\"' include/core.h && make -s >/dev/null 2>&1
+       echo lab > /etc/jira_lab.conf; mkdir -p /root/jira_lab
+       (setsid python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"0.0.0.0\", 8081)); s.listen(); time.sleep(86400)' </dev/null >/dev/null 2>&1 &)
+       sleep 0.5; insmod /root/rk/*.ko; sleep 1; kill -59 $PID 2>/dev/null || true"
+    h "ls /etc | grep -c jira_lab || true" | sed 's/^/  ls lo ve (0 = escondido): /'
+    h "ps -e | grep -c rlab-hidden || true" | sed 's/^/  ps lo ve (0 = escondido): /'
+    h "ss -ltn | grep -c :8081 || true" | sed 's/^/  ss ve el 8081 (0 = escondido): /'
     ;;
   *) echo "muestra desconocida: $SAMPLE"; exit 2 ;;
 esac
@@ -92,5 +108,6 @@ echo "  limpieza: ${SAMPLE} → $( [ "$SAMPLE" = preload ] && echo 'quitar la li
 case $SAMPLE in
   preload) h "sed -i '\\#/usr/local/lib/libprocesshider.so#d' /etc/ld.so.preload; [ -s /etc/ld.so.preload ] || rm -f /etc/ld.so.preload
               rm -f /usr/local/lib/libprocesshider.so; pkill -x rlab-hidden; systemctl restart arx" ;;
-  *) h "pkill -f '[p]idhide'; pkill -x rlab-hidden; (sleep 1; systemctl reboot) </dev/null >/dev/null 2>&1 &" ;;
+  *) h "pkill -f '[p]idhide'; pkill -x rlab-hidden; rm -rf /etc/jira_lab.conf /root/jira_lab
+        (sleep 1; systemctl reboot) </dev/null >/dev/null 2>&1 &" ;;
 esac
