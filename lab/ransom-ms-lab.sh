@@ -36,7 +36,7 @@ echo "▸ $(h 'hostname') · $(h 'arx --version') · $D en $FS"
 PY_ARX="import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')"
 RESULTS=()
 for mode in $MODES; do
-    h "pkill -9 -f '[r]lab-emu' 2>/dev/null; rm -rf $D/*; mkdir -p $D; $PY /root/rlab-data.py $D
+    h "pkill -9 -f '[r]lab-emu' 2>/dev/null; rm -rf $D/* $D/.[!.]*; mkdir -p $D; $PY /root/rlab-data.py $D
        chown -R arxlab: $D
        $PY -c \"$PY_ARX; from arx.modules import ransomcanary as r; print(r.place(r.roots()))\" >/dev/null
        systemctl restart arx-gate; sleep 3
