@@ -722,18 +722,19 @@ class Gate:
         return stopped
 
     def _brake_freeze(self, brake, pid: int) -> None:
-        """El proceso parado, en el freno del núcleo; su cgroup entero solo si es una sesión (o su scope de contención)
-        y su lanzador no es una shell ni sshd: lo que el lanzador cree después tampoco escribe, y la sesión de la
-        persona sigue escribiendo cuando él ya no existe."""
+        """El proceso parado, en el freno del núcleo. Lo que su cuenta lance después en su mismo cgroup, también, solo
+        si ese cgroup es de SU cuenta (`user.slice/user-<uid>.slice/…`: nunca la sesión de root en la que alguien hizo
+        `su`) y su lanzador es de la misma cuenta y no una shell ni sshd (revisión de seguridad de rc9)."""
         from arx.modules import bpflsm, kbrake
         cg = (who(pid) or {}).get("cgroup") or ""
+        uid = _real_uid(pid)
         cgid = anchor = None
-        if _SESSION_CG.search(cg) or _CONFINE_CG.search(cg):
+        if uid is not None and _SESSION_CG.search(cg) and f"user.slice/user-{uid}.slice/" in f"/{cg}":
             ppid = _ppid(pid)
-            if ppid and ppid > 1 and _comm(ppid) not in kbrake.NOT_ANCHORS \
+            if ppid and ppid > 1 and _comm(ppid) not in kbrake.NOT_ANCHORS and _real_uid(ppid) == uid \
                     and ((who(ppid) or {}).get("cgroup") or "") == cg:
                 cgid, anchor = bpflsm.cgroup_id(cg), ppid
-        if brake.freeze(pid, _start_of(pid), cgid, cg_path=cg if cgid else None, anchor=anchor):
+        if brake.freeze(pid, _start_of(pid), cgid, cg_path=cg if cgid else None, anchor=anchor, uid=uid):
             self.counts["brake_frozen"] += 1
             self.gate_stopped = getattr(self, "gate_stopped", set()) | {pid}   # el aviso de cómplice mira solo estos
 
@@ -823,18 +824,19 @@ class Gate:
         brake.refresh(lambda pid, start: os.path.exists(f"/proc/{pid}") and
                       (start is None or _start_of(pid) == start))
         roots = {p for p, r in brake.frozen.items() if not r.get("root")}
-        if roots:   # los nietos y lo que nazca más abajo (el núcleo ya frena a los hijos directos)
+        if roots:   # los nietos nacidos DESPUÉS del freno (el núcleo ya frena a los hijos directos nacidos después)
             parents = {}
             for pid in _descendants(roots):
                 pp = _ppid(pid)
                 root = pp if pp in roots else brake.frozen.get(pp, {}).get("root") or parents.get(pp)
                 parents[pid] = root
-                if pid not in brake.frozen:
+                since = (brake.frozen.get(root) or {}).get("since")
+                if pid not in brake.frozen and root and since and _born_after(pid, since):
                     brake.freeze(pid, _start_of(pid), root=root)
         for pid in list(brake.frozen):   # la contención lo movió a su scope: lo que lance nace ahí
             cg = (who(pid) or {}).get("cgroup") or ""
             if _CONFINE_CG.search(cg):
-                brake.follow(pid, bpflsm.cgroup_id(cg) or 0, cg)
+                brake.follow(pid, bpflsm.cgroup_id(cg) or 0, cg, uid=_real_uid(pid))
         stopped = getattr(self, "gate_stopped", set())
         stopped.intersection_update(brake.frozen)
         hits = brake.denied()
@@ -1443,6 +1445,27 @@ def _comm(pid: int) -> str:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def _real_uid(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+_CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+def _born_after(pid: int, since_boot_ns: int) -> bool:
+    """¿Nació ese proceso después de `since_boot_ns` (CLOCK_BOOTTIME)? Su arranque en /proc está en ticks desde el
+    arranque del sistema."""
+    start = _start_of(pid)
+    return start is not None and start * (10**9 // max(1, _CLK_TCK)) >= since_boot_ns
 
 
 def _proc_state(pid: int) -> str:

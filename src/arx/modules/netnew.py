@@ -147,6 +147,51 @@ SWEEP_HOSTS = 15          # máquinas distintas en la ventana
 SWEEP_PORTS = 20          # puertos distintos de una misma máquina en la ventana
 _swept: dict[int, float] = {}   # uid → cuándo se avisó (uno por cuenta y ventana)
 ADMIN_PORTS = frozenset({22, 23, 139, 445, 3389, 5985, 5986, 3306, 5432, 6379, 1433, 27017})
+SWEEP_INTERNAL = 5        # máquinas internas distintas en puertos de administración para que sea grave
+
+
+def _internal(addr: str) -> bool:
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return a.is_private and not a.is_loopback
+
+
+def _serves(uid: int) -> bool:
+    """¿Tiene esa cuenta algún proceso en escucha (un servidor: sus conexiones las puede elegir un usuario de fuera)?
+    También si alguno vive en un contenedor (su uid es el del host, pero no es esa cuenta)."""
+    import os as _os
+    try:
+        listen = set()
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path, encoding="ascii", errors="replace") as f:
+                    next(f, None)
+                    for line in f:
+                        p = line.split()
+                        if len(p) > 9 and p[3] == "0A" and p[7] == str(uid):
+                            listen.add(p[9])
+            except OSError:
+                continue
+        if listen:
+            return True
+        for name in _os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                if _os.stat(f"/proc/{name}").st_uid != uid:
+                    continue
+                with open(f"/proc/{name}/cgroup", encoding="utf-8", errors="replace") as f:
+                    cg = f.read()
+            except OSError:
+                continue
+            if "docker-" in cg or "containerd" in cg or "libpod-" in cg or "/kubepods" in cg:
+                return True
+    except OSError:
+        return True
+    return False
 
 
 def sweeps(now: float | None = None) -> list[dict]:
@@ -175,11 +220,14 @@ def sweeps(now: float | None = None) -> list[dict]:
             continue
         _swept[uid] = now
         sample = sorted(hosts)[:8]
-        admin = {p for (_d, p), _t in recent if p in ADMIN_PORTS}
+        inside = {d for (d, p), _t in recent if p in ADMIN_PORTS and _internal(d)}
+        # Alto (una señal grave en la historia de la cuenta) solo contra puertos de administración (SSH, SMB, RDP,
+        # WinRM, bases de datos) de la red INTERNA y desde una cuenta que no es un servidor: es el bot del señuelo
+        # probando contraseñas en la red privada. Lo demás, medio (débil): una aplicación que abre las URL que le da
+        # un usuario de fuera (webhooks, vistas previas) no puede servir para contener a su cuenta (revisión de rc9).
+        strong = len(inside) >= SWEEP_INTERNAL and not _serves(uid)
         out.append({
-            # alto solo contra puertos de administración (SSH, SMB, RDP, WinRM, telnet, bases de datos): es como el bot
-            # del señuelo probando contraseñas en la red; un Ansible o un despliegue de CI, medio y aceptable
-            "sev": "high" if admin else "med", "kind": "outbound_sweep",
+            "sev": "high" if strong else "med", "kind": "outbound_sweep",
             "set": "outbound_sweepers", "item": pw.pw_name,
             "detail": tr("account {user} opened new connections to {h} machines (and {p} ports of {top}) in {s} s: "
                          "it is looking for where to jump ({sample})", user=pw.pw_name, h=len(hosts),

@@ -222,7 +222,8 @@ def assemble(parts: list) -> bytes:
             continue
         if isinstance(part, tuple):
             rel = labels[part[-1]] - pos - 1
-            code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D}[part[0]]
+            code = {"ja": 0x05, "jne_imm": 0x55, "jeq_imm": 0x15, "jeq_reg": 0x1D, "jgt_reg": 0x2D,
+                    "jne_reg": 0x5D}[part[0]]
             if part[0] == "ja":
                 out += insn(code, 0, 0, rel)
             elif part[0].endswith("_reg"):

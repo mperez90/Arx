@@ -200,8 +200,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EXEC, (sev if _strong_harm(finding) else min(sev, 2))
     if kind in ("fileless_exec", "reverse_shell", "unexpected_exec", "webshell_file", "attack_tool"):
         return EXEC, sev
-    if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia)
-        return DISCOVERY, sev
+    if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia);
+        return DISCOVERY, sev     # grave solo si fue contra la red interna desde una cuenta que no sirve nada
     if kind == "gate_denied" and t.get("user"):   # B2: intentó ejecutar desde /tmp y el gate se lo negó: es un intento
         return EXEC, sev
     if kind == "cryptominer":

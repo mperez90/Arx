@@ -19,7 +19,8 @@ from arx.modules import bpflsm, kbrake  # noqa: E402
 OFF = {"hooks": {k: i + 100 for i, k in enumerate(kbrake.HOOKS)}, "f_mode": 20, "mmap_prot": 2, "mmap_flags": 3,
        "perm_mask": 1, "arg": {"permission": 0, "open": 0, "ftruncate": 0, "mmap": 0, "unlink": 1, "rename": 1,
                                "truncate": 0},
-       "f_inode": 32, "i_mode": 0, "d_inode": 48, "p_dentry": 8, "real_parent": 1400, "tgid": 1300}
+       "f_inode": 32, "i_mode": 0, "d_inode": 48, "p_dentry": 8, "real_parent": 1400, "tgid": 1300,
+       "start_boottime": 1600}
 
 
 def decode(prog: bytes) -> list[tuple]:
@@ -52,10 +53,17 @@ class Assembly(unittest.TestCase):
         loads = [x[2] for x in insns if x[0] == 0x79 and (x[1] >> 4) == 6]   # ldx_dw desde ctx (r6)
         self.assertEqual(loads[:3], [0, 8, 16])
 
-    def test_the_children_of_a_braked_process_are_braked(self):
+    def test_the_children_of_a_braked_process_are_braked_only_if_born_after(self):
         insns = decode(kbrake.program("permission", OFF, 3, 4, 5, 6))
         self.assertIn(kbrake.HELPER_CURRENT_TASK_BTF, [x[3] for x in insns if x[0] == 0x85])
-        self.assertIn(OFF["real_parent"], [x[2] for x in insns if x[0] == 0x79])
+        loads = [x[2] for x in insns if x[0] == 0x79]
+        self.assertIn(OFF["real_parent"], loads)
+        self.assertEqual(loads.count(OFF["start_boottime"]), 2)      # hijos y cgroup: nacidos después del freno
+        self.assertIn(bpflsm.HELPER_UID_GID, [x[3] for x in insns if x[0] == 0x85])   # el cgroup, solo su cuenta
+
+    def test_values_carry_since_and_uid(self):
+        k = kbrake.Brake.__new__(kbrake.Brake)
+        self.assertEqual(len(struct.pack("<QQI4x", 1, 2, 3)), 24)
 
     def test_it_denies_with_eperm_and_allows_with_zero(self):
         insns = decode(kbrake.program("unlink", OFF, 3, 4, 5, 6))
@@ -131,7 +139,7 @@ class BrakeLogic(unittest.TestCase):
         self.assertNotIn("permission", self.k.links)
 
     def test_freeze_arms_and_thaw_disarms(self):
-        self.assertTrue(self.k.freeze(4242, "123", cgroup=777, anchor=4241))
+        self.assertTrue(self.k.freeze(4242, "123", cgroup=777, anchor=4241, uid=1001))
         self.assertIn(struct.pack("<I", 4242), self.m.by_name(b"arx_brk_tgid"))
         self.assertIn(struct.pack("<Q", 777), self.m.by_name(b"arx_brk_cg"))
         self.assertEqual(self.armed(), 2)
@@ -143,7 +151,7 @@ class BrakeLogic(unittest.TestCase):
     def test_never_init_itself_or_the_root_cgroup(self):
         self.assertFalse(self.k.freeze(1))
         self.assertFalse(self.k.freeze(os.getpid()))
-        self.assertTrue(self.k.freeze(4243, cgroup=1, anchor=4242))
+        self.assertTrue(self.k.freeze(4243, cgroup=1, anchor=4242, uid=1001))
         self.assertEqual(self.m.by_name(b"arx_brk_cg"), {})
 
     def test_without_a_launcher_only_the_process_is_braked(self):
@@ -153,7 +161,7 @@ class BrakeLogic(unittest.TestCase):
     def test_the_cgroup_stays_braked_while_its_launcher_lives(self):
         """El padre de un cifrador que lanza un proceso por fichero sigue vivo: el cgroup sigue frenado aunque muera el
         hijo; cuando el lanzador muere, se suelta (la sesión de la persona vuelve a escribir)."""
-        self.k.freeze(30, "a", cgroup=900, cg_path="user.slice/user-0.slice/session-9.scope", anchor=29)
+        self.k.freeze(30, "a", cgroup=900, cg_path="user.slice/user-0.slice/session-9.scope", anchor=29, uid=0)
         self.k.refresh(lambda pid, start: False, cg_alive=lambda path: True, pid_alive=lambda p: p == 29)
         self.assertNotIn(30, self.k.frozen)
         self.assertIn(struct.pack("<Q", 900), self.m.by_name(b"arx_brk_cg"))
@@ -161,7 +169,7 @@ class BrakeLogic(unittest.TestCase):
         self.assertEqual(self.m.by_name(b"arx_brk_cg"), {})
 
     def test_releasing_it_lets_its_cgroup_go(self):
-        self.k.freeze(31, "a", cgroup=901, cg_path="x/session-10.scope", anchor=29)
+        self.k.freeze(31, "a", cgroup=901, cg_path="x/session-10.scope", anchor=29, uid=1001)
         self.k.thaw(31, released=True)
         self.assertEqual(self.m.by_name(b"arx_brk_cg"), {})
 
@@ -184,7 +192,7 @@ class BrakeLogic(unittest.TestCase):
         self.k.frozen[21]["until"] = 0              # a punto de caducar
         gone = self.k.refresh(lambda pid, start: pid != 20)
         self.assertEqual(gone, [20])
-        until = struct.unpack("<Q", self.m.by_name(b"arx_brk_tgid")[struct.pack("<I", 21)])[0]
+        until = struct.unpack("<QQ", self.m.by_name(b"arx_brk_tgid")[struct.pack("<I", 21)])[0]
         self.assertGreater(until, kbrake._now_ns())
 
 
@@ -211,7 +219,7 @@ class GateIntegration(unittest.TestCase):
         class FakeBrake:
             frozen: dict = {}
 
-            def freeze(self, pid, start=None, cgroup=None, cg_path=None, anchor=None):
+            def freeze(self, pid, start=None, cgroup=None, cg_path=None, anchor=None, uid=None, root=None):
                 test.frozen.append((pid, cgroup))
                 self.frozen[pid] = {"start": start}
                 return True
@@ -238,6 +246,7 @@ class GateIntegration(unittest.TestCase):
 
     def test_a_launcher_that_is_not_a_shell_brakes_its_session(self):
         with mock.patch.object(self.gate, "_sigstop", return_value=True), \
+                mock.patch.object(self.gate, "_real_uid", lambda pid: 1001), \
                 mock.patch.object(self.gate, "who", lambda pid: {"cgroup": "user.slice/user-1001.slice/session-7.scope"}), \
                 mock.patch.object(self.gate, "_start_of", lambda pid: 99), \
                 mock.patch.object(self.gate, "_ppid", lambda pid: 4241), \
@@ -245,6 +254,17 @@ class GateIntegration(unittest.TestCase):
                 mock.patch.object(bpflsm, "cgroup_id", lambda path: 4711):
             self.assertTrue(self.g._halt(4242))
         self.assertEqual(self.frozen, [(4242, 4711)])
+
+    def test_never_the_session_of_another_account(self):
+        """Código de la cuenta 1001 corriendo en la sesión de root (un `su`): su sesión no se frena."""
+        with mock.patch.object(self.gate, "_sigstop", return_value=True), \
+                mock.patch.object(self.gate, "_real_uid", lambda pid: 1001), \
+                mock.patch.object(self.gate, "who", lambda pid: {"cgroup": "user.slice/user-0.slice/session-5.scope"}), \
+                mock.patch.object(self.gate, "_start_of", lambda pid: 99), \
+                mock.patch.object(self.gate, "_ppid", lambda pid: 4241), \
+                mock.patch.object(self.gate, "_comm", lambda pid: "python3"):
+            self.g._halt(4242)
+        self.assertEqual(self.frozen, [(4242, None)])
 
     def test_a_process_launched_from_a_shell_is_braked_alone(self):
         with mock.patch.object(self.gate, "_sigstop", return_value=True), \
@@ -322,10 +342,10 @@ class OutboundSweep(unittest.TestCase):
     def test_many_machines_in_two_minutes_is_a_sweep(self):
         for i in range(20):
             self.n.remember(1013, f"10.20.0.{i}", 22, now=1000.0 + i)
-        with self.pw("/bin/bash"):
+        with self.pw("/bin/bash"), mock.patch.object(self.n, "_serves", lambda uid: False):
             out = self.n.sweeps(now=1030.0)
             self.assertEqual(len(out), 1)
-            self.assertEqual((out[0]["kind"], out[0]["target"]["user"]), ("outbound_sweep", "test"))
+            self.assertEqual((out[0]["kind"], out[0]["target"]["user"], out[0]["sev"]), ("outbound_sweep", "test", "high"))
             self.assertEqual(self.n.sweeps(now=1031.0), [])           # una vez por ventana
 
     def test_a_service_without_a_shell_or_root_is_never_reported(self):
@@ -334,6 +354,18 @@ class OutboundSweep(unittest.TestCase):
             self.n.remember(0, f"10.0.1.{i}", 443, now=1000.0)
         with self.pw("/usr/sbin/nologin"):
             self.assertEqual(self.n.sweeps(now=1010.0), [])
+
+    def test_from_a_server_or_to_the_internet_it_is_only_weak(self):
+        """Una aplicación que abre las URL que le da alguien de fuera (webhooks) no contiene a su cuenta."""
+        for i in range(20):
+            self.n.remember(1013, f"203.0.113.{i}", 22 + i, now=1000.0)
+        with self.pw("/bin/bash"), mock.patch.object(self.n, "_serves", lambda uid: False):
+            self.assertEqual(self.n.sweeps(now=1010.0)[0]["sev"], "med")
+        self.n._swept.clear()
+        for i in range(20):
+            self.n.remember(1014, f"10.0.0.{i}", 22, now=1000.0)
+        with self.pw("/bin/bash"), mock.patch.object(self.n, "_serves", lambda uid: True):
+            self.assertEqual([f["sev"] for f in self.n.sweeps(now=1010.0) if f["target"]["uid"] == 1014], ["med"])
 
     def test_a_few_destinations_are_normal(self):
         for i in range(5):

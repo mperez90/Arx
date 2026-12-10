@@ -62,6 +62,10 @@ def ldx_h(dst, src, off):
     return b.insn(0x69, dst, src, off)
 
 
+def lsh_imm(dst, imm):
+    return b.insn(0x67, dst, 0, 0, imm)
+
+
 def func_params(btf: b.BTF, func: str) -> list[str] | None:
     """Los nombres de los parámetros de una función del núcleo según su BTF (FUNC → FUNC_PROTO), o None."""
     tid = btf.find(btf.KIND_FUNC, func)
@@ -82,8 +86,9 @@ def offsets(btf: b.BTF) -> dict | None:
     out = {"hooks": {}, "arg": {}, "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_mode": btf.member("inode", "i_mode"), "d_inode": btf.member("dentry", "d_inode"),
            "p_dentry": btf.member("path", "dentry"), "real_parent": btf.member("task_struct", "real_parent"),
-           "tgid": btf.member("task_struct", "tgid")}
-    if any(out[k] is None for k in ("f_mode", "f_inode", "i_mode", "d_inode", "p_dentry", "real_parent", "tgid")):
+           "tgid": btf.member("task_struct", "tgid"), "start_boottime": btf.member("task_struct", "start_boottime")}
+    if any(out[k] is None for k in ("f_mode", "f_inode", "i_mode", "d_inode", "p_dentry", "real_parent", "tgid",
+                                    "start_boottime")):
         return None
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
@@ -135,8 +140,11 @@ def _filter(hook: str, off: dict) -> list:
 
 
 def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_fd: int) -> bytes:
-    """r7 = hasta cuándo (ns). Nada parado (armed = 0): se permite con una sola consulta. Se frena a quien está en
-    `frozen`, a sus hijos directos (su padre está en `frozen`) y a quien está en un cgroup de `frozen_cg`."""
+    """r7 = hasta cuándo (ns); r8 = la tarea que escribe. Nada parado (armed = 0): se permite con una sola consulta. Se
+    frena a quien está en `frozen`; a sus hijos directos NACIDOS DESPUÉS del freno (un cifrador que lanza un proceso por
+    fichero; nunca los workers que un servidor ya tenía); y en un cgroup de `frozen_cg`, solo a los procesos de esa
+    misma cuenta nacidos después (nunca la shell de la persona ni otra cuenta en esa sesión). Valores: `frozen`
+    [hasta, desde]; `frozen_cg` [hasta, desde, uid]; «desde» en ns de CLOCK_BOOTTIME, como task->start_boottime."""
     return b.assemble(_filter(hook, off) + [
         b.st_w(10, -20, 0),
         b.ld_map_fd(1, armed_fd), b.mov_reg(2, 10), b.add_imm(2, -20),
@@ -147,23 +155,39 @@ def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -4),
         b.ld_map_fd(1, tgid_fd), b.mov_reg(2, 10), b.add_imm(2, -4),
         b.call(b.HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "found"),
-        b.call(HELPER_CURRENT_TASK_BTF),            # su padre: el hijo de un cifrador frenado tampoco escribe
-        ("jeq_imm", 0, 0, "cgroup"),
-        b.ldx_dw(0, 0, off["real_parent"]),
-        ("jeq_imm", 0, 0, "cgroup"),
-        b.ldx_w(0, 0, off["tgid"]),
-        b.stx_w(10, 0, -8),
+        ("jne_imm", 0, 0, "self"),
+        b.call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "allow"),
+        b.mov_reg(8, 0),
+        b.ldx_dw(1, 8, off["real_parent"]),         # su padre: ¿está frenado?
+        ("jeq_imm", 1, 0, "cgroup"),
+        b.ldx_w(1, 1, off["tgid"]),
+        b.stx_w(10, 1, -8),
         b.ld_map_fd(1, tgid_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.call(b.HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "found"),
+        ("jeq_imm", 0, 0, "cgroup"),
+        b.ldx_dw(2, 0, 8),                          # desde cuándo está frenado el padre
+        b.ldx_dw(3, 8, off["start_boottime"]),
+        ("jgt_reg", 2, 3, "cgroup"),                # este hijo ya existía: no es suyo
+        b.ldx_dw(7, 0, 0),
+        ("ja", "check"),
         "cgroup",
         b.call(b.HELPER_CGROUP_ID), b.stx_dw(10, 0, -16),
         b.ld_map_fd(1, cg_fd), b.mov_reg(2, 10), b.add_imm(2, -16),
         b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
-        "found",
-        b.ldx_dw(7, 0, 0),                          # hasta cuándo
+        b.ldx_dw(2, 0, 8),
+        b.ldx_dw(3, 8, off["start_boottime"]),
+        ("jgt_reg", 2, 3, "allow"),                 # ya estaba en ese cgroup antes del freno
+        b.ldx_w(9, 0, 16),                          # la cuenta del cgroup frenado
+        b.ldx_dw(7, 0, 0),
+        b.call(b.HELPER_UID_GID),
+        lsh_imm(0, 32), b.rsh_imm(0, 32),
+        ("jne_reg", 0, 9, "allow"),                 # otra cuenta en esa sesión: no
+        ("ja", "check"),
+        "self",
+        b.ldx_dw(7, 0, 0),
+        "check",
         b.call(b.HELPER_KTIME),
         ("jgt_reg", 0, 7, "allow"),                 # caducado: el gate dejó de renovarlo (o murió)
         b.ld_map_fd(1, hits_fd), b.mov_reg(2, 10), b.add_imm(2, -4),
@@ -204,6 +228,12 @@ def _now_ns() -> int:
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
 
+def _boot_ns() -> int:
+    """CLOCK_BOOTTIME, el reloj de task->start_boottime."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.clock_gettime_ns(clock) if clock is not None else time.monotonic_ns()
+
+
 class Brake:
     """En arx-gate: carga los programas, congela y suelta. Si no se puede (sin LSM bpf, sin BTF), lanza BpfError.
     Construirlo y cerrarlo tarda (verificador, sincronización del núcleo): hágase fuera del hilo que contesta al núcleo
@@ -220,9 +250,9 @@ class Brake:
         try:
             self.armed_fd = b.map_create(4, 8, 1, b"arx_brk_armed", b.BPF_MAP_TYPE_ARRAY)
             self.fds.append(self.armed_fd)
-            self.tgid_fd = b.map_create(4, 8, MAX_FROZEN, b"arx_brk_tgid")
+            self.tgid_fd = b.map_create(4, 16, MAX_FROZEN, b"arx_brk_tgid")
             self.fds.append(self.tgid_fd)
-            self.cg_fd = b.map_create(8, 8, MAX_FROZEN, b"arx_brk_cg")
+            self.cg_fd = b.map_create(8, 24, MAX_FROZEN, b"arx_brk_cg")
             self.fds.append(self.cg_fd)
             self.hits_fd = b.map_create(4, 8, b.MAX_DENIED, b"arx_brk_hits")
             self.fds.append(self.hits_fd)
@@ -297,45 +327,51 @@ class Brake:
         return all(h in self.links for h in self.hooks)
 
     def freeze(self, pid: int, start=None, cgroup: int | None = None, cg_path: str | None = None,
-               anchor: int | None = None, hold_ns: int = HOLD_NS, root: int | None = None) -> bool:
-        """Desde ya, el núcleo niega a ese proceso (y a sus hijos directos) escribir en ficheros regulares. Con `cgroup`
-        y un `anchor` (su lanzador, que no es una shell ni sshd), también a todo ese cgroup mientras el lanzador viva.
-        Devuelve si quedó en el mapa."""
+               anchor: int | None = None, hold_ns: int = HOLD_NS, root: int | None = None,
+               uid: int | None = None) -> bool:
+        """Desde ya, el núcleo niega a ese proceso (y a sus hijos directos que nazcan después) escribir en ficheros
+        regulares. Con `cgroup`, `uid` y un `anchor` (su lanzador, que no es una shell ni sshd), también a lo que esa
+        cuenta lance en ese cgroup después, mientras el lanzador viva. Devuelve si quedó en el mapa."""
         if pid <= 1 or pid == os.getpid() or (pid not in self.frozen and len(self.frozen) >= MAX_FROZEN):
             return False
-        until = _now_ns() + hold_ns
+        until, since = _now_ns() + hold_ns, _boot_ns()
         try:
-            b.map_update(self.tgid_fd, struct.pack("<I", pid), struct.pack("<Q", until))
+            b.map_update(self.tgid_fd, struct.pack("<I", pid), struct.pack("<QQ", until, since))
             with self.lock:
-                self.frozen[pid] = {"start": start, "until": until, "cg": None, **({"root": root} if root else {})}
-            if cgroup and anchor:
-                self._freeze_cg(pid, cgroup, cg_path, until, anchor)
+                self.frozen[pid] = {"start": start, "until": until, "since": since, "cg": None,
+                                    **({"root": root} if root else {})}
+            if cgroup and anchor and uid is not None:
+                self._freeze_cg(pid, cgroup, cg_path, until, anchor, uid, since)
             self._armed()
             return True
         except b.BpfError:
             return False
 
-    def _freeze_cg(self, pid: int, cgroup: int, cg_path: str | None, until: int, anchor: int) -> None:
+    def _freeze_cg(self, pid: int, cgroup: int, cg_path: str | None, until: int, anchor: int, uid: int,
+                   since: int) -> None:
         if cgroup in NO_CG or (cgroup not in self.frozen_cg and len(self.frozen_cg) >= MAX_FROZEN):
             return
-        b.map_update(self.cg_fd, struct.pack("<Q", cgroup), struct.pack("<Q", until))
+        rec = self.frozen_cg.get(cgroup)
+        since = min(since, rec["since"]) if rec else since
+        b.map_update(self.cg_fd, struct.pack("<Q", cgroup), struct.pack("<QQI4x", until, since, uid))
         with self.lock:
-            rec = self.frozen_cg.setdefault(cgroup, {"until": until, "path": cg_path, "anchors": set(), "seen": set()})
-            rec["until"] = until
-            rec["anchors"] |= {anchor, pid}
+            rec = self.frozen_cg.setdefault(cgroup, {"until": until, "path": cg_path, "anchors": set(), "seen": set(),
+                                                     "uid": uid, "since": since})
+            rec["until"], rec["since"] = until, since
+            rec["anchors"] |= {anchor}
             rec["seen"] |= {pid}
             if cg_path:
                 rec["path"] = cg_path
             self.frozen[pid]["cg"] = cgroup
 
-    def follow(self, pid: int, cgroup: int, cg_path: str | None = None) -> None:
+    def follow(self, pid: int, cgroup: int, cg_path: str | None = None, uid: int | None = None) -> None:
         """El proceso frenado está ahora en otro cgroup (la contención lo movió a su scope propio, que solo tiene a él
-        y a lo que lance): se frena también ese, mientras él viva."""
+        y a lo que lance): se frena también lo que nazca ahí de su cuenta, mientras él viva."""
         rec = self.frozen.get(pid)
-        if rec is None or not cgroup or cgroup in NO_CG or rec.get("cg") == cgroup:
+        if rec is None or not cgroup or cgroup in NO_CG or rec.get("cg") == cgroup or uid is None:
             return
         try:
-            self._freeze_cg(pid, cgroup, cg_path, rec["until"], pid)
+            self._freeze_cg(pid, cgroup, cg_path, rec["until"], pid, uid, rec["since"])
         except b.BpfError:
             return
         self._armed()
@@ -378,11 +414,11 @@ class Brake:
         until = _now_ns() + HOLD_NS
         for p, r in self.frozen.items():
             if r["until"] - _now_ns() < HOLD_NS // 2:
-                b.map_update(self.tgid_fd, struct.pack("<I", p), struct.pack("<Q", until))
+                b.map_update(self.tgid_fd, struct.pack("<I", p), struct.pack("<QQ", until, r["since"]))
                 r["until"] = until
         for cg, rec in self.frozen_cg.items():
             if rec["until"] - _now_ns() < HOLD_NS // 2:
-                b.map_update(self.cg_fd, struct.pack("<Q", cg), struct.pack("<Q", until))
+                b.map_update(self.cg_fd, struct.pack("<Q", cg), struct.pack("<QQI4x", until, rec["since"], rec["uid"]))
                 rec["until"] = until
         self._armed()
         return gone
