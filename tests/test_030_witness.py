@@ -486,5 +486,19 @@ class RealTLS(unittest.TestCase):
         self.assertEqual(r["_status"], 404)
 
 
+class NotifySocket(unittest.TestCase):
+    def test_children_never_inherit_the_service_notify_socket(self):
+        import subprocess
+        saved = dict(witness._notify_env)
+        self.addCleanup(lambda: (witness._notify_env.clear(), witness._notify_env.update(saved)))
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "@/org/test", "WATCHDOG_USEC": "900000000"}):
+            witness.keep_notify_private()
+            self.assertNotIn("NOTIFY_SOCKET", os.environ)
+            out = subprocess.run([sys.executable, "-c", "import os; print(os.environ.get('NOTIFY_SOCKET'))"],
+                                 capture_output=True, text=True).stdout.strip()
+            self.assertEqual(out, "None")                               # un hijo no lo ve
+            self.assertEqual(witness._notify_var("WATCHDOG_USEC"), "900000000")   # el guardián, sí
+
+
 if __name__ == "__main__":
     unittest.main()

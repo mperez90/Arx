@@ -499,8 +499,26 @@ def fleet_findings(findings: list[dict]) -> None:
     _fleet_queue.extend(findings)
 
 
+_NOTIFY_KEYS = ("NOTIFY_SOCKET", "WATCHDOG_PID", "WATCHDOG_USEC")
+_notify_env: dict[str, str] = {}
+
+
+def keep_notify_private() -> None:
+    """El socket de notificación de systemd es del proceso principal del servicio: se guarda aquí y se quita del
+    entorno, para que ningún hijo lo herede y le hable a systemd en nombre de arx.service (el diario se llenaba de
+    «Got notification message from PID …, but reception only permitted for main PID»)."""
+    for k in _NOTIFY_KEYS:
+        v = os.environ.pop(k, None)
+        if v is not None:
+            _notify_env[k] = v
+
+
+def _notify_var(k: str) -> str | None:
+    return _notify_env.get(k) or os.environ.get(k)
+
+
 def _sd_notify(msg: str) -> bool:
-    addr = os.environ.get("NOTIFY_SOCKET")
+    addr = _notify_var("NOTIFY_SOCKET")
     if not addr:
         return False
     if addr.startswith("@"):
@@ -548,7 +566,7 @@ class Heartbeater(threading.Thread):
                 step()
             except Exception:  # el latido nunca tumba nada; lo que falle se ve en `arx witness status`
                 pass
-        if os.environ.get("WATCHDOG_USEC") and guard_fresh():
+        if _notify_var("WATCHDOG_USEC") and guard_fresh():
             _sd_notify("WATCHDOG=1")
         self.beats += 1
 

@@ -2287,6 +2287,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         threading.Thread(target=telegram.loop, args=(cfg,), daemon=True).start()
     if not once and response._is_linux_root():  # W8: latido a los testigos, la llave del registro avanza, flota y
         from arx.modules import witness           # watchdog de systemd, en su hilo (el servicio: root en Linux)
+        witness.keep_notify_private()             # ningún hijo hereda el socket de notificación del servicio
         witness.start(cfg)
         ws = witness.settings(cfg)
         print(tr("  external witness: {v}", v=tr("{n} witness(es), a signed beat every {s} s",

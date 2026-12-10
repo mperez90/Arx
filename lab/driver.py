@@ -121,11 +121,15 @@ def net_scan(ip):
 
 
 def release():
-    """Libera los bloqueos Tier 1 activos (como si hubieran expirado) entre fases."""
+    """Libera los bloqueos Tier 1 activos entre fases: los de plazo, como si hubieran expirado; los indefinidos (rc7:
+    el C2 y el origen de una intrusión esperan a que alguien decida), levantados como lo haría una persona."""
     from datetime import datetime, timedelta, timezone
     from arx.modules import response
     later = datetime.now(timezone.utc) + timedelta(minutes=61)
     n = len(response.expire_blocks(now=later))
+    for fp in {str(b.get("fp") or "") for b in response._load_blocks() if b.get("decision") in response.BLOCK_DECISIONS}:
+        if fp and response.lift_blocks(fp, "lab")[0]:
+            n += 1
     print(f"── bloqueos Tier 1 liberados entre fases: {n} ──")
     return 0
 
@@ -231,9 +235,11 @@ def net_revsh_verify(ip):
     """L6, fase 2: el corte es real por sí solo y la reversión lo deshace de verdad.
 
     Se descongela el shell para probar el canal sin la ayuda de la suspensión: la orden
-    enviada tras el bloqueo no debe llegar ni debe poder reconectar. Al expirar, la orden
-    retenida debe llegar por retransmisión TCP: esa es la prueba de que es reversible.
+    enviada tras el bloqueo no debe llegar ni debe poder reconectar. El corte no caduca (rc7:
+    espera tu decisión); al levantarlo una persona, la orden retenida debe llegar por
+    retransmisión TCP: esa es la prueba de que es reversible.
     """
+    from arx.modules import response
     pids = [c["pid"] for c in _c2_conns(ip) if c.get("pid")]
     for pid in pids:
         os.kill(pid, signal.SIGCONT)
@@ -241,17 +247,23 @@ def net_revsh_verify(ip):
     leaked = os.path.exists("/tmp/c2-despues")
     reconnect = sh(["timeout", "3", "bash", "-c",
                     f"exec 3<>/dev/tcp/{ip}/{C2_PORT}"]).returncode == 0
-    release()
-    unblocked = f"{ip} . {C2_PORT}" not in _nft_set("c2_out4")
+    pending = bool(response._decidable_matches(
+        f"{ip}:{C2_PORT}", [b for b in response._load_blocks() if b.get("decision") == "pending"]))
+    from datetime import datetime, timedelta, timezone
+    response.expire_blocks(now=datetime.now(timezone.utc) + timedelta(days=30))   # un mes después: sigue
+    still = f"{ip} . {C2_PORT}" in _nft_set("c2_out4")
+    lifted = response.lift_blocks(f"{ip}:{C2_PORT}", "lab")[0]
+    unblocked = still and lifted and f"{ip} . {C2_PORT}" not in _nft_set("c2_out4")
     resumed = _wait_file("/tmp/c2-despues", 30)
     for pid in pids:  # limpieza: el shell del lab no debe seguir vivo en los niveles siguientes
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-    report(6, bool(pids) and not leaked and not reconnect and unblocked and resumed,
+    report(6, bool(pids) and not leaked and not reconnect and pending and unblocked and resumed,
            f"orden durante el bloqueo llegó={leaked} · reconexión posible={reconnect} · "
-           f"bloqueo retirado al expirar={unblocked} · orden retenida llegó tras revertir={resumed}")
+           f"espera tu decisión={pending} · sigue al mes y se levanta al decidirlo={unblocked} · "
+           f"orden retenida llegó tras levantarlo={resumed}")
     return 0 if all(score) else 1
 
 
