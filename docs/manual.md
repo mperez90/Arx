@@ -1447,10 +1447,15 @@ guardrails: never root, system accounts without a login shell or the last accoun
 never an account with a verified live session of its own, and never what you unlocked before. Every lock comes with an
 Unlock button.
 
-When an intrusion is confirmed, the other accounts that logged in by password from its origin (the same public
-address, or its /24) are contained with it: the same operator often comes back through a second account. A password
-guessed from this very server (a program here trying passwords against its own SSH) is unequivocal: the program is
-stopped and its account contained, and the guessed account is locked too.
+When an intrusion is confirmed, the other accounts that logged in by password from its origin are contained with
+it: the same operator often comes back through a second account. That means the same public address, or its /24 when
+that password was guessed after a burst of failures (a /24 alone is shared by a mobile carrier, a cloud or an office);
+never an administrator's account, whose own steps decide. A password guessed from this very server (a program here
+trying passwords against its own SSH, three or more times against that same account, with no proxy in front of sshd)
+is unequivocal: the program holding those connections is stopped and its account contained, and the guessed account
+is locked too. An account that opens new connections to many machines, or to many ports of one, in two minutes is
+looking for where to jump: that adds discovery to its story (high against SSH, SMB, RDP, WinRM or database ports;
+medium otherwise, and `arx accept` for an Ansible or a CI account that does it on purpose).
 
 For root or the last admin account the only response is on your word: `sudo arx authorize <id>` blocks the origin
 and closes that session. The account itself stays open.
@@ -1583,9 +1588,22 @@ nothing else, so the rest of the disk pays nothing):
   file it writes in the bait's folder, or one destroyed document anywhere, is enough to freeze it. A backup writing
   its encrypted repository somewhere else is not affected.
 
-Arx never learns or reports its baits as new files, and puts back one someone touched or deleted. `arx service
-uninstall` removes them all. To turn them off: `sudo arx canaries baits remove` (or `"ransomware": {"canaries":
-false}` in the configuration).
+Arx never learns or reports its baits as new files, and puts back one someone touched or deleted. A bait that someone
+linked into another folder, gave wider permissions, or that is opened by anyone other than its owner or root, stops
+nobody (it could be a trap set for another user): Arx reports it and plants a new one. `arx service uninstall` removes
+them all. To turn them off: `sudo arx canaries baits remove` (or `"ransomware": {"canaries": false}` in the
+configuration).
+
+**The kernel brake** (where the `bpf` LSM is active: Debian 13 and Rocky 9 out of the box; on Ubuntu, add
+`lsm=…,bpf` at boot). The moment `arx-gate` stops a process for ransomware, the kernel itself denies it, and its
+direct children, writing to a regular file or a disk, opening one to write, truncating, deleting, renaming or mapping
+one shared and writable (EPERM). Even if an accomplice sends it `SIGCONT` or thaws its cgroup, it cannot touch another
+file; pipes, sockets and terminals keep working, so the session it came from is not hung. A launcher that spawns one
+process per file (not a shell, not sshd) keeps its whole cgroup braked while it lives. When Arx releases the process
+(`arx undo`, a writer you accepted), the brake lets go first and only then is it resumed. The programs are verified
+and attached when the gate starts; the one on every `read()` and `write()` only while something is braked, so it
+costs nothing otherwise. `arx status` shows it (`kernel brake`); `"ransomware": {"kernel_brake": "off"}` turns it
+off. If something writes while braked, Arx raises a high alert: something resumed it.
 
 ### 11.2 `arx scan`: is this file malicious?
 

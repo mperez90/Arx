@@ -1464,10 +1464,15 @@ nunca root, las cuentas de sistema sin shell de entrada ni la última cuenta que
 cuenta con una sesión viva verificada propia y nunca lo que tú desbloqueaste antes. Cada bloqueo trae su botón para
 desbloquear.
 
-Cuando se confirma una intrusión, las otras cuentas que entraron con contraseña desde su origen (la misma dirección
-pública, o su /24) se contienen con ella: el mismo operador suele volver por una segunda cuenta. Una contraseña
-adivinada desde este mismo servidor (un programa de aquí probando contraseñas contra su propio SSH) es inequívoca: el
-programa se para, su cuenta se contiene, y la cuenta adivinada también se bloquea.
+Cuando se confirma una intrusión, las otras cuentas que entraron con contraseña desde su origen se contienen con ella:
+el mismo operador suele volver por una segunda cuenta. Eso es la misma dirección pública, o su /24 si esa contraseña se
+adivinó tras una ráfaga de fallos (una /24 sola la comparten un operador móvil, una nube o una oficina); nunca una cuenta
+de administración, a la que juzgan sus propios pasos. Una contraseña adivinada desde este mismo servidor (un programa de
+aquí probando contraseñas contra su propio SSH, tres o más veces contra esa misma cuenta y sin un proxy delante de sshd)
+es inequívoca: el programa que tiene esas conexiones se para, su cuenta se contiene, y la cuenta adivinada también se
+bloquea. Una cuenta que abre conexiones nuevas a muchas máquinas, o a muchos puertos de una, en dos minutos, busca
+adónde saltar: suma descubrimiento a su historia (alto contra puertos de SSH, SMB, RDP, WinRM o bases de datos; medio
+si no, y `arx accept` para un Ansible o una cuenta de CI que lo hace a propósito).
 
 Para root o la última cuenta de administración la única respuesta es con tu palabra: `sudo arx authorize <id>`
 bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
@@ -1606,9 +1611,21 @@ cebo y en nada más: el resto del disco no paga nada):
   fichero cifrado que escriba en la carpeta del cebo, o un documento destruido en cualquier sitio, bastan para
   congelarlo. Una copia de seguridad que escribe su repositorio cifrado en otra parte no se ve afectada.
 
-Arx nunca aprende ni avisa de sus cebos como ficheros nuevos, y repone el que alguien tocó o borró. `arx service
-uninstall` los quita todos. Para apagarlos: `sudo arx canaries baits remove` (o `"ransomware": {"canaries": false}` en
-la configuración).
+Arx nunca aprende ni avisa de sus cebos como ficheros nuevos, y repone el que alguien tocó o borró. Un cebo que
+alguien enlazó en otra carpeta, al que dio más permisos, o que abre alguien que no es su dueño ni root, no para a nadie
+(podría ser una trampa para otro usuario): Arx avisa y pone uno nuevo. `arx service uninstall` los quita todos. Para
+apagarlos: `sudo arx canaries baits remove` (o `"ransomware": {"canaries": false}` en la configuración).
+
+**El freno en el núcleo** (donde el LSM `bpf` está activo: Debian 13 y Rocky 9 de serie; en Ubuntu, añade
+`lsm=…,bpf` al arranque). En el instante en que `arx-gate` para un proceso por ransomware, el propio núcleo le niega,
+a él y a sus hijos directos, escribir en un fichero regular o en un disco, abrirlo para escribir, truncarlo, borrarlo,
+renombrarlo o proyectarlo compartido y con escritura (EPERM). Aunque un cómplice le mande `SIGCONT` o descongele su
+cgroup, no toca un fichero más; los pipes, los sockets y los terminales siguen funcionando, así que la sesión de la que
+salió no se cuelga. Un lanzador que crea un proceso por fichero (que no sea una shell ni sshd) mantiene frenado todo su
+cgroup mientras viva. Cuando Arx suelta el proceso (`arx undo`, un escritor que aceptaste), primero se quita el freno y
+solo después se reanuda. Los programas se verifican y enganchan al arrancar el gate; el de cada `read()` y `write()`,
+solo mientras haya algo frenado, así que si no, no cuesta nada. `arx status` lo dice (`freno núcleo`);
+`"ransomware": {"kernel_brake": "off"}` lo apaga. Si algo frenado escribe, Arx da un aviso alto: algo lo reanudó.
 
 ### 11.2 `arx scan`: ¿es malicioso este fichero?
 
