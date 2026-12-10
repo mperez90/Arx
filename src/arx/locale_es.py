@@ -3427,6 +3427,10 @@ ES = {
         'editar la configuración es como un intruso abriría el kernel; a propósito: arx protect modules guard … (con tu palabra)',
     'kernel modules can be loaded from a session with your word until {t} UTC':
         'con tu palabra se pueden cargar módulos del kernel desde una sesión hasta las {t} UTC',
+    'log; judged again when the package transaction ends':
+        'registrar; se vuelve a juzgar cuando termine la transacción de paquetes',
+    'a package manager is installing or updating right now: its database is half written':
+        'un gestor de paquetes está instalando o actualizando ahora: su base está a medio escribir',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

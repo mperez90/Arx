@@ -407,6 +407,14 @@ def classify(finding: dict) -> dict:
     if prov and prov.get("verified") and kind in ("listen_ports", "executables", "processes"):
         return {"tier": 0, "action": tr("log and alert (verified package)"), "reversible": True,
                 "why": prov.get("reason", "")}
+    # B97 (rc10): mientras un gestor de paquetes instala o actualiza, su base está a medio escribir y lo que acaba de
+    # poner sale «sin paquete» o «sin verificar» (Rocky 9: instalar podman confinó NetworkManager-dispatcher). Se
+    # vuelve a juzgar, como nuevo, en cuanto termina la transacción.
+    if kind in ("executables", "processes") and prov is not None and not prov.get("verified") \
+            and not finding.get("harm") and _package_manager_running():
+        return {"tier": 0, "recheck_tx": True, "reversible": True,
+                "action": tr("log; judged again when the package transaction ends"),
+                "why": tr("a package manager is installing or updating right now: its database is half written")}
     # Sin esa prueba y sin señales de daño (decisión E): sigue funcionando, pero sin salir a la red.
     # Así una puerta trasera no llama a casa, y tu programa no se para. Lo decide una persona.
     if kind in ("executables", "processes") and prov is not None and not finding.get("harm"):
@@ -646,6 +654,25 @@ def _never_block_ips() -> set[str]:
         p["last"] = now
     config.write_json(path, peers)
     return out | {ip for ip, p in peers.items() if ip in current and p["seen"] >= 2}
+
+
+def _package_manager_running(proc: str = "/proc") -> bool:
+    """¿Hay un gestor de paquetes trabajando ahora (dpkg, apt, rpm, dnf, yum, PackageKit…)?"""
+    from arx.modules import selfprotect
+    tools = set(selfprotect.PKG_TOOLS)
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for p in pids:
+        try:
+            with open(f"{proc}/{p}/cmdline", "rb") as f:
+                argv = f.read(512).split(b"\0")[:2]
+        except OSError:
+            continue
+        if {os.path.basename(a.decode("utf-8", "replace")) for a in argv if a} & tools:
+            return True
+    return False
 
 
 def _proc_title(pid: int) -> str:
@@ -5199,7 +5226,11 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         # cada hora no haya llegado a ver que se fue entre medias
         act = (finding.get("target") or {}).get("act") if finding.get("kind") in ("suid_new", "sgid_new") else None
         again = bool(act) and isinstance(entry, dict) and not back and entry.get("act") != act
-        outcome["new"] = entry is None or back or again
+        # B97: lo que se dejó para cuando terminara una transacción de paquetes se juzga otra vez, como nuevo
+        recheck = isinstance(entry, dict) and bool(entry.get("recheck_tx")) and not plan.get("recheck_tx")
+        if recheck:
+            entry.pop("recheck_tx", None)
+        outcome["new"] = entry is None or back or again or recheck
         if back:
             outcome["reappeared"] = entry.pop("gone_at")
         elif again:
@@ -5211,6 +5242,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                           **({"human_cleared": True} if finding.get("kind") == "login_users" and _was_cleared(fp) else {})}
         entry["seen"] += 1
         entry["last_seen"] = _iso(now)
+        if plan.get("recheck_tx"):
+            entry["recheck_tx"] = True
         if act:
             entry["act"] = act
         revised = bool(burst) and not outcome["new"]
