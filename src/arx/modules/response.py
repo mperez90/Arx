@@ -1197,7 +1197,11 @@ def _apply_revert(revert) -> str | None:
         if r.returncode != 0:
             return tr("could not restore account '{user}' ({v})",
                       user=user, v=r.stderr.strip()[:60])
-        return tr("{argv} (previous account state restored)", argv=' '.join(argv))
+        if revert.get("samba") and not _samba_enable(user):
+            return tr("account '{user}' restored, but its Samba access could not be enabled again: smbpasswd -e "
+                      "{user}", user=user)
+        return tr("{argv} (previous account state restored)", argv=' '.join(argv)) + \
+            (tr(" · Samba access enabled again") if revert.get("samba") else "")
     return None
 
 
@@ -2464,15 +2468,56 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
                                                                        "open again: locked again", user=user)})
         _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user)])
+    samba = _samba_disable(user)   # Samba autentica con su propia base: sin esto, un PC infectado vuelve a entrar
     register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
                              "was_locked": was_locked, "expire": expire,
-                             **({"system": True} if system else {})}, ttl_min=None)
+                             **({"system": True} if system else {}), **({"samba": True} if samba else {})},
+                   ttl_min=None)
     if system and not keys:
         return True, (tr("system account '{user}' (uid {uid}) was used to log in: its password is locked, its "
                          "services and scheduled jobs keep running. It does not unlock on its own: your call with  "
                          "arx unlock {user}", user=user, uid=uid))
     return True, (tr("account '{user}' locked: no entry by password or SSH key. It does not unlock "
-                     "on its own: your call with  arx unlock {user}", user=user))
+                     "on its own: your call with  arx unlock {user}", user=user)
+                  + (tr(" · its Samba access is disabled too") if samba else ""))
+
+
+# Samba guarda sus propias contraseñas (passdb): bloquear la de Unix no le quita el acceso a una cuenta por SMB
+# (señuelo, rc9: `compras` contenida tras un ransomware por Samba seguía con «Account Flags: [U]»).
+_SMB_FLAGS = re.compile(r"^Account Flags:\s*\[([A-Z ]*)\]", re.M)
+
+
+def _samba_flags(user: str) -> str | None:
+    """Las banderas de la cuenta en la base de Samba, o None si Samba no la tiene (o no hay Samba)."""
+    if not shutil.which("pdbedit"):
+        return None
+    try:
+        r = subprocess.run(["pdbedit", "-L", "-v", "-u", user], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = _SMB_FLAGS.search(r.stdout or "") if r.returncode == 0 else None
+    return m.group(1) if m else None
+
+
+def _samba_disable(user: str) -> bool:
+    """Deshabilita la cuenta en Samba si la tiene y estaba habilitada. True si Arx la deshabilitó (para devolverla)."""
+    flags = _samba_flags(user)
+    if flags is None or "D" in flags or not shutil.which("smbpasswd"):
+        return False
+    try:
+        r = subprocess.run(["smbpasswd", "-d", user], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def _samba_enable(user: str) -> bool:
+    if not shutil.which("smbpasswd"):
+        return False
+    try:
+        return subprocess.run(["smbpasswd", "-e", user], capture_output=True, text=True, timeout=15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _still_locked(state: tuple, block: dict) -> bool:

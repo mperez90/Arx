@@ -3331,6 +3331,12 @@ ES = {
         'AISLADO desde el proveedor tras un rootkit de kernel ({what}): cortafuegos {fw} (solo SSH desde tus redes), {n} cortafuegos más quitado(s), snapshot forense {snap}. Deshacer: arx witness isolate {host} --undo',
     'could not isolate it from the provider: {e}':
         'no se pudo aislar desde el proveedor: {e}',
+    "account '{user}' restored, but its Samba access could not be enabled again: smbpasswd -e {user}":
+        "cuenta '{user}' restaurada, pero su acceso por Samba no se pudo volver a habilitar: smbpasswd -e {user}",
+    ' · Samba access enabled again':
+        ' · acceso por Samba habilitado de nuevo',
+    ' · its Samba access is disabled too':
+        ' · su acceso por Samba queda deshabilitado también',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':
