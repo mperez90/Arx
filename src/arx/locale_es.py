@@ -3277,6 +3277,18 @@ ES = {
         'leído del disco por debajo del sistema de ficheros',
     'read through the file system':
         'leído a través del sistema de ficheros',
+    "the kernel's memory (/proc/kcore) could be read earlier in this boot and now it cannot ({why}): something is blocking it":
+        'la memoria del kernel (/proc/kcore) se podía leer antes en este arranque y ahora no ({why}): algo la está tapando',
+    'nothing legitimate takes /proc/kcore away from root without a reboot; rootkits do it so memory forensics and checks like this one go blind':
+        'nada legítimo le quita /proc/kcore a root sin reiniciar; los rootkits lo hacen para dejar ciegos el análisis forense de memoria y comprobaciones como esta',
+    '{n} process(es) the kernel saw start and never saw end are not in /proc (pids {pids}): hidden from inside the kernel':
+        '{n} proceso(s) que el kernel vio empezar y nunca vio terminar no están en /proc (pids {pids}): escondidos desde dentro del kernel',
+    'the kernel announces every process that starts and ends; one that started, did not end and that no list, signal or lookup admits exists is hidden by a rootkit (Singularity and others on kernels 6.x)':
+        'el kernel avisa de cada proceso que empieza y termina; uno que empezó, no terminó y que ninguna lista, señal o búsqueda admite que existe lo esconde un rootkit (Singularity y otros en kernels 6.x)',
+    "{func} is hooked through ftrace in the kernel's code, but ftrace's own list does not show it: someone hid the hook":
+        '{func} está enganchada por ftrace en el código del kernel, pero la propia lista de ftrace no lo enseña: alguien escondió el gancho',
+    "a rootkit that hooks through ftrace and also hides from ftrace's list (Singularity and others on kernels 6.x); the list and the code always agree otherwise":
+        'un rootkit que engancha por ftrace y además se esconde de la lista de ftrace (Singularity y otros en kernels 6.x); si no, la lista y el código siempre coinciden',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

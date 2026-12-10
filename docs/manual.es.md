@@ -1565,10 +1565,11 @@ que pasan por partes distintas del núcleo y busca dónde no coinciden:
 |---|---|---|
 | Código en el núcleo | la marca global de «taint» frente a los módulos de `/proc/modules`: un módulo que se quitó de la lista (Diamorphine) deja su marca (O fuera del árbol, E sin firmar) sin dueño visible | cada barrido |
 | Ganchos | ftrace y kprobes en las funciones que listan procesos, ficheros o conexiones (`getdents`, `filldir`, `tcp4_seq_show`, `kill`…); un gancho cuyo dueño el núcleo no sabe nombrar es código de un módulo escondido | cada barrido |
-| Memoria del núcleo | la memoria del propio núcleo (`/proc/kcore`): cada entrada de la tabla de llamadas al sistema debe apuntar al código del núcleo, y 26 funciones con las que se listan procesos, ficheros o conexiones no deben empezar con un salto (un gancho en línea, el de los rootkits que evitan ftrace) | al azar, cada 2-4 h |
+| Memoria del núcleo | la memoria del propio núcleo (`/proc/kcore`): cada entrada de la tabla de llamadas al sistema debe apuntar al código del núcleo; 26 funciones con las que se listan procesos, ficheros o conexiones no deben empezar con un salto (un gancho en línea, el de los rootkits que evitan ftrace) ni llevar la llamada de ftrace si la propia lista de ftrace no las enseña (un gancho de ftrace escondido); y que kcore desaparezca después de haberse podido leer en este arranque ya es un aviso | al azar, cada 2-4 h |
 | Programas BPF | las instrucciones de cada programa nuevo: helpers que solo usa un rootkit (escribir en la memoria de otro proceso, cambiar lo que devuelve una función del núcleo, mandar señales); programas que un proceso tiene abiertos y el núcleo no lista (la propia llamada `bpf()` enganchada) | los nuevos al momento; todos cada 5 min |
 | Ficheros | cada carpeta del sistema (`/etc`, cron, systemd, `/root`, `.ssh`, `/tmp`, `/usr/bin`…) leída directamente de los bloques del disco (ext2/3/4, solo lectura) frente a lo que lista el sistema: un nombre que está en el disco y que a todo programa se le dice que no existe lo esconde algo dentro del núcleo | al azar, cada 2-4 h |
 | Procesos | las listas de procesos de los grupos de control frente a `/proc`, por la librería de C y por la llamada al sistema directa: escondido en el núcleo, o por una librería cargada en todos los programas (`/etc/ld.so.preload`) | cada 5 min |
+| Procesos que anunció el núcleo | cada proceso del que el núcleo avisa al empezar y al terminar (el conector de procesos que Arx ya escucha): uno que empezó, nunca terminó y que ninguna lista, señal o búsqueda admite que existe está escondido | cada 5 min |
 | Puertos | un bind de prueba en cada puerto TCP y UDP frente a la lista de sockets del núcleo: un puerto ocupado que ninguna lista enseña es una puerta trasera o una conexión escondida | al azar, cada 2-4 h |
 
 Medido con muestras reales: Diamorphine (módulo del núcleo) y bad-bpf (eBPF, `bpf_probe_write_user`) avisaron en 3
@@ -1578,6 +1579,12 @@ comprobación de la memoria del núcleo nombró las tres llamadas al sistema que
 vez por arranque para encontrar los símbolos del núcleo, menos de 1 ms después). Con Diamorphine escondiendo
 `/etc/diamorphine_secret_cfg` y un fichero de `/root/.ssh`, la lectura del disco encontró los dos (36 ms para 26
 carpetas; nada en los tres sistemas limpios).
+
+Contra Singularity, un rootkit para núcleos 6.x hecho para burlar unhide, chkrootkit, rkhunter y las herramientas
+eBPF (se esconde de `/proc/modules` y `/sys/module`, borra la marca de taint, filtra `/proc/kcore`, `/proc/kallsyms`,
+`cgroup.procs` y sock_diag, y esconde sus ganchos de la lista de ftrace), en Debian 13: cinco avisos críticos por
+cuatro canales independientes, en 10 s: el proceso escondido (el núcleo avisó de él), su puerto escondido 8081 (el
+bind de prueba), dos ficheros escondidos (la lectura del disco) y `/proc/kcore` tapado.
 
 Un núcleo que miente no se limpia desde dentro: el aviso lo dice (crítico) y la salida es aislar el servidor y
 reinstalarlo desde una imagen de confianza. Los avisos de Arx salen por sus propios canales y por el testigo (sección

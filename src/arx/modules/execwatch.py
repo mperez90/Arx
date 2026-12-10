@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 
-from arx.modules import procring, procsig, statsig
+from arx.modules import born, procring, procsig, statsig
 
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = CN_VAL_PROC = 1
@@ -1160,7 +1160,12 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
         except OSError:  # ENOBUFS: el kernel tiró eventos; se cuenta y se sigue
             _state["lost"] += 1
             procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
+            born.lost()
             continue
+        try:
+            born.feed(data)   # nacimientos y salidas: la vista cruzada de procesos escondidos (rootcheck)
+        except Exception:
+            pass
         for what, pid, ts in parse_all(data):
             _observe(what, pid)
             if what != PROC_EVENT_EXEC:

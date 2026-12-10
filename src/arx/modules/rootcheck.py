@@ -759,8 +759,42 @@ def _table_size(table: int, proc_root: str = PROC) -> int | None:
     return size
 
 
+def ftrace_call(code: bytes) -> bool:
+    """¿Empieza (tras endbr64) con la llamada que pone ftrace cuando la función está enganchada?"""
+    c = code[4:] if code[:4] == ENDBR64 else code
+    return c[:1] == b"\xe8"
+
+
+def _kcore_mark(boot: str | None = None) -> str | None:
+    """El arranque en que /proc/kcore se pudo leer, guardado en el estado de Arx (o leído de él)."""
+    try:
+        from arx import config
+        path = config.state_dir() / "rootcheck.json"
+        if boot is None:
+            return (config.read_json(path, {}) or {}).get("kcore_ok_boot")
+        config.write_json(path, {**(config.read_json(path, {}) or {}), "kcore_ok_boot": boot})
+    except Exception:  # noqa: BLE001 — el estado nunca tumba una comprobación
+        return None
+    return boot
+
+
+def _kcore_gone(st: dict, boot: str, why: str) -> list[dict]:
+    """La memoria del kernel no se puede leer. Si en este mismo arranque se pudo, algo la está tapando (Singularity
+    bloquea /proc/kcore para que no lo lean AVML ni nadie): eso solo ya es un aviso."""
+    st["status"] = "unavailable"
+    if not boot or (st.get("ok_boot") or _kcore_mark()) != boot:
+        return []
+    return [_finding(
+        "rootkit_hook", "crit",
+        tr("the kernel's memory (/proc/kcore) could be read earlier in this boot and now it cannot ({why}): something "
+           "is blocking it", why=printable(why)[:80]),
+        tr("nothing legitimate takes /proc/kcore away from root without a reboot; rootkits do it so memory forensics "
+           "and checks like this one go blind"),
+        f"kcore_blocked|{boot}", {"why": printable(why)[:200]})]
+
+
 def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | None = None,
-                      machine: str | None = None) -> list[dict]:
+                      machine: str | None = None, enabled: str | None = None) -> list[dict]:
     """La tabla de llamadas al sistema y el principio de las funciones con las que se esconde algo, leídos del kernel."""
     syms = kallsyms(("sys_call_table", "_stext", "_etext", *TEXT_FUNCS), proc_root)
     lo, hi = syms.get("_stext"), syms.get("_etext")
@@ -768,18 +802,20 @@ def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | N
     if not lo or not hi:
         st["status"] = "no-kallsyms"
         return []
+    boot = _read(f"{proc_root}/sys/kernel/random/boot_id", 64).strip()
     try:
         fd = os.open(kcore, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        st["status"] = "unavailable"    # sin CAP_SYS_RAWIO, o lockdown=confidentiality
-        return []
+    except OSError as e:
+        return _kcore_gone(st, boot, str(e))   # sin CAP_SYS_RAWIO, o lockdown=confidentiality… o alguien lo tapa
     out = []
     try:
         segs = kcore_segments(fd)
         if not segs:
-            st["status"] = "unavailable"
-            return []
+            return _kcore_gone(st, boot, "no segments")
         st["status"] = "ok"
+        if st.get("ok_boot") != boot:
+            st["ok_boot"] = boot
+            _kcore_mark(boot)            # un reinicio del guardián tras el rootkit no lo olvida
         table = syms.get("sys_call_table")
         size = _table_size(table, proc_root) if table else None
         raw = kcore_read(fd, segs, table, size) if table and size else None
@@ -802,12 +838,31 @@ def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | N
                     {"entries": [{"nr": i, "to": hex(e)} for i, e in bad[:32]]}))
         if (machine or platform.machine()) == "x86_64":
             probed = {k["func"] for k in kprobes(probes)}
+            # lo que ftrace dice que tiene enganchado; None si tracefs no se puede leer (entonces no se cruza)
+            listing = _tracing_file("enabled_functions") if enabled is None else enabled
+            traceable = enabled is not None or bool(_tracing_file("available_filter_functions")[:1])
+            listed = {h["func"].split(".", 1)[0] for h in ftrace_hooks(listing)} if traceable else None
             for func in TEXT_FUNCS:
                 addr = syms.get(func)
                 if not addr or func in probed:      # una kprobe optimizada también es un salto: ya la avisa check_hooks
                     continue
                 code = kcore_read(fd, segs, addr, 16)
                 what = inline_hook(code) if code else None
+                if code and not what and listed is not None and ftrace_call(code) and func not in listed:
+                    # el código dice «enganchada por ftrace» y ftrace no la lista: alguien escondió su gancho de la
+                    # lista (se vuelve a mirar: uno que se acaba de poner o quitar no cuenta)
+                    again = _tracing_file("enabled_functions") if enabled is None else enabled
+                    code2 = kcore_read(fd, segs, addr, 16)
+                    if code2 and ftrace_call(code2) and func not in {h["func"].split(".", 1)[0]
+                                                                     for h in ftrace_hooks(again)}:
+                        out.append(_finding(
+                            "rootkit_hook", "crit",
+                            tr("{func} is hooked through ftrace in the kernel's code, but ftrace's own list does not "
+                               "show it: someone hid the hook", func=func),
+                            tr("a rootkit that hooks through ftrace and also hides from ftrace's list (Singularity "
+                               "and others on kernels 6.x); the list and the code always agree otherwise"),
+                            f"ftrace_hidden|{func}", {"func": func, "bytes": code2.hex()}))
+                        continue
                 if what:
                     out.append(_finding(
                         "rootkit_hook", "crit",
@@ -819,6 +874,31 @@ def check_kernel_text(proc_root: str = PROC, kcore: str = KCORE, probes: str | N
     finally:
         os.close(fd)
     return out
+
+
+# ── procesos que el kernel vio nacer y no ha visto morir, y que /proc no tiene (rc10) ─────────────────────────
+def check_born_hidden(exists=None, pause: float = 1.0) -> list[dict]:
+    """Singularity esconde un proceso de /proc, de cgroup.procs, de la lista de hijos del padre y de kill/pidfd/getsid;
+    no del aviso de nacimiento y de salida del conector de procesos. Dos miradas: una salida que aún está en la cola
+    no cuenta."""
+    from arx.modules import born
+    first = born.candidates(exists=exists)
+    if not first:
+        return []
+    time.sleep(pause)
+    again = born.candidates(exists=exists)
+    hidden = sorted(pid for pid in first if pid in again)
+    if not hidden:
+        return []
+    shown = ", ".join(str(p) for p in hidden[:12]) + ("…" if len(hidden) > 12 else "")
+    return [_finding(
+        "rootkit_process", "crit",
+        tr("{n} process(es) the kernel saw start and never saw end are not in /proc (pids {pids}): hidden from inside "
+           "the kernel", n=len(hidden), pids=shown),
+        tr("the kernel announces every process that starts and ends; one that started, did not end and that no list, "
+           "signal or lookup admits exists is hidden by a rootkit (Singularity and others on kernels 6.x)"),
+        "born_hidden|" + ",".join(str(p) for p in hidden[:32]),
+        {"pids": hidden[:64], "parents": {str(p): again[p].get("parent") for p in hidden[:64]}})]
 
 
 # ── ficheros escondidos: el directorio leído del disco frente a lo que lista el sistema (rc10) ─────────────────
@@ -905,7 +985,7 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         _state["runs"]["medium"] += 1
         from arx.modules import response
         own = {p for p in _pids() if response._is_own_process(p)}
-        out += check_processes() + check_bpf(own_pids=own) + check_listeners()
+        out += check_processes() + check_bpf(own_pids=own) + check_listeners() + check_born_hidden()
     else:
         out += check_bpf(held=False)
     if not _state["deep_next"]:

@@ -46,6 +46,10 @@ def _elf(segments):
 class KernelText(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
+        old = os.environ.get("ARX_STATE_DIR")
+        os.environ["ARX_STATE_DIR"] = str(self.d / "state")
+        self.addCleanup(lambda: os.environ.__setitem__("ARX_STATE_DIR", old) if old is not None
+                        else os.environ.pop("ARX_STATE_DIR", None))
         (self.d / "sys" / "kernel" / "random").mkdir(parents=True)
         (self.d / "sys" / "kernel" / "random" / "boot_id").write_text("boot-1\n")
         (self.d / "kallsyms").write_text(
@@ -63,8 +67,9 @@ class KernelText(unittest.TestCase):
         p.write_bytes(_elf(segs))
         return str(p)
 
-    def run_check(self, probes=""):
-        return rootcheck.check_kernel_text(str(self.d), self.kcore(), probes=probes, machine="x86_64")
+    def run_check(self, probes="", enabled=""):
+        return rootcheck.check_kernel_text(str(self.d), self.kcore(), probes=probes, machine="x86_64",
+                                           enabled=enabled)
 
     def test_a_clean_kernel(self):
         self.assertEqual(self.run_check(), [])
@@ -95,9 +100,21 @@ class KernelText(unittest.TestCase):
         got = {f["target"]["func"]: f["target"]["pattern"] for f in self.run_check()}
         self.assertEqual(got, {"__x64_sys_getdents64": "jmp rel32", "filldir64": "movabs+jmp"})
 
-    def test_ftrace_call_is_not_a_hook(self):
+    def test_ftrace_call_listed_by_ftrace_is_not_a_hook(self):
         self.code[FUNC] = ENDBR + b"\xe8\x10\x20\x30\x40" + b"\x90" * 7
-        self.assertEqual(self.run_check(), [])
+        listed = "__x64_sys_getdents64 (1) R I   tramp: 0xffffffffc0201000 (bpf_trampoline_6442+0x0/0x80)\n"
+        self.assertEqual(self.run_check(enabled=listed), [])
+
+    def test_an_ftrace_hook_hidden_from_ftraces_list(self):
+        self.code[FUNC] = ENDBR + b"\xe8\x10\x20\x30\x40" + b"\x90" * 7
+        got = self.run_check(enabled="tcp4_seq_show (1)   ->some_tracer\n")
+        self.assertEqual([f["target"]["func"] for f in got], ["__x64_sys_getdents64"])
+        self.assertIn("ftrace", got[0]["detail"])
+
+    def test_without_tracefs_there_is_no_cross_check(self):
+        self.code[FUNC] = ENDBR + b"\xe8\x10\x20\x30\x40" + b"\x90" * 7
+        got = rootcheck.check_kernel_text(str(self.d), self.kcore(), probes="", machine="x86_64")
+        self.assertEqual(got, [])     # en el Mac no hay tracefs: sin la lista no se acusa
 
     def test_an_optimized_kprobe_is_left_to_check_hooks(self):
         self.code[FUNC] = b"\xe9\x10\x20\x30\x40" + b"\x90" * 11
@@ -109,6 +126,19 @@ class KernelText(unittest.TestCase):
         self.assertEqual(got, [])
         self.assertEqual(rootcheck._state["kcore"]["status"], "unavailable")
         self.assertEqual(rootcheck.status()["kernel_text"], "unavailable")
+
+    def test_kcore_taken_away_in_the_same_boot(self):
+        self.assertEqual(self.run_check(), [])                                    # se pudo leer en este arranque
+        got = rootcheck.check_kernel_text(str(self.d), str(self.d / "nope"), probes="", machine="x86_64")
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["sev"], "crit")
+        self.assertIn("kcore", got[0]["detail"])
+        rootcheck._state.pop("kcore", None)                                       # el guardián se reinicia:
+        self.assertEqual(len(rootcheck.check_kernel_text(str(self.d), str(self.d / "nope"), probes="",
+                                                         machine="x86_64")), 1)   # lo recuerda el estado
+        (self.d / "sys" / "kernel" / "random" / "boot_id").write_text("boot-2\n")  # otro arranque: no es un aviso
+        rootcheck._state["kallsyms"] = None
+        self.assertEqual(rootcheck.check_kernel_text(str(self.d), str(self.d / "nope"), probes="", machine="x86_64"), [])
 
     def test_other_architectures_check_only_the_table(self):
         self.code[FUNC] = b"\xe9\x10\x20\x30\x40" + b"\x90" * 11
