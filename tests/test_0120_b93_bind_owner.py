@@ -4,7 +4,8 @@ hilo, cada 2 s) mientras el socket de prueba vivía.
 
 Dos arreglos, de lo exacto a lo general:
   1. Cada socket de prueba apunta su inodo; el vigía no toma por oyente uno de ellos durante la pasada (y su gracia).
-     Otro proceso de Arx que sondea (arx triage) deja una marca con su pid en /run/arx.
+     Desde otro proceso (arx triage con el guardián en marcha) no se sondea UDP: lo hace el guardián. Sin marcas en
+     disco que un atacante con root pudiera escribir para esconder sus oyentes.
   2. Con el LSM bpf, el gate apunta en el kernel quién hace cada bind (bindtrace): un oyente que se cerró antes de
      verle dueño lo tiene igual; si es de Arx no se avisa, si no, se avisa con su nombre, su unidad y su cuenta. Un
      puerto escondido por un rootkit sale con quién lo abrió.
@@ -13,7 +14,6 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import json
 import shutil
 import socket
 import struct
@@ -48,36 +48,48 @@ class ProbeWindow(unittest.TestCase):
         rootcheck._probe["until"] = time.time() - 1
         self.assertFalse(rootcheck.own_probe(777))   # pasada la gracia, ese número ya no dice nada
 
-    def test_check_ports_opens_the_window_while_it_binds_and_closes_it_after(self):
+    def proc(self):
         proc = os.path.join(self.tmp, "proc")
-        os.makedirs(os.path.join(proc, "net"))
+        os.makedirs(os.path.join(proc, "net"), exist_ok=True)
         for n in ("tcp", "tcp6", "udp", "udp6"):
             with open(os.path.join(proc, "net", n), "w") as f:
                 f.write("  sl  local_address\n")
+        return proc
+
+    def test_check_ports_opens_the_window_while_it_binds_and_closes_it_after(self):
         seen = []
 
         def busy(proto, port):
             seen.append(rootcheck._probe["active"])
             return False
-        rootcheck.check_ports(proc, busy=busy, ports=range(1, 5))
+        rootcheck.check_ports(self.proc(), busy=busy, ports=range(1, 5))
         self.assertTrue(seen and all(seen))
         self.assertFalse(rootcheck._probe["active"])
         self.assertGreater(rootcheck._probe["until"], time.time())
-        self.assertTrue(rootcheck.probing())
 
-    def test_another_arx_process_marks_its_probe_with_its_pid(self):
-        mark = os.path.join(self.tmp, "port-probe.json")
-        with open(mark, "w") as f:
-            json.dump({"pid": os.getpid(), "until": time.time() + 60}, f)
-        self.assertTrue(rootcheck.probing(mark=mark))
-        with open(mark, "w") as f:
-            json.dump({"pid": os.getpid(), "until": time.time() - 1}, f)
-        self.assertFalse(rootcheck.probing(mark=mark))       # caducada
-        with open(mark, "w") as f:
-            json.dump({"pid": 2 ** 22 + 12345, "until": time.time() + 60}, f)
-        self.assertFalse(rootcheck.probing(mark=mark))       # su proceso ya no existe
-        os.unlink(mark)
-        self.assertFalse(rootcheck.probing(mark=mark))
+    def test_no_mark_on_disk_that_root_could_forge(self):
+        self.assertFalse(hasattr(rootcheck, "probing"))
+        self.assertFalse(hasattr(rootcheck, "PROBE_MARK"))
+
+    def test_tcp_only_probe(self):
+        probed = []
+        rootcheck.check_ports(self.proc(), busy=lambda proto, p: probed.append(proto) or False, ports=range(1, 5),
+                              udp=False)
+        self.assertEqual(set(probed), {"tcp"})
+
+    def test_triage_leaves_udp_to_a_running_guard(self):
+        from arx.modules import triage
+        calls = []
+        with mock.patch.object(rootcheck, "check_hooks", lambda: []), \
+                mock.patch.object(rootcheck, "check_processes", lambda: []), \
+                mock.patch.object(rootcheck, "check_bpf", lambda: []), \
+                mock.patch.object(rootcheck, "check_ports", lambda udp=True: calls.append(udp) or []):
+            up = triage.rootkits(guard_up=True)
+            down = triage.rootkits(guard_up=False)
+        self.assertEqual(calls, [False, True])
+        self.assertEqual([f["kind"] for f in up], ["rootkit_port_udp_guard"])
+        self.assertEqual(up[0]["sev"], "info")
+        self.assertEqual(down, [])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "el bind de prueba, en Linux")
     def test_the_udp_probe_notes_its_own_socket(self):
@@ -106,9 +118,6 @@ class Watcher(unittest.TestCase):
         rootcheck._probe_inodes.clear()
         self.bound = None
         p = mock.patch.object(portwatch, "_bind_owner", lambda proto, port: self.bound)
-        p.start()
-        self.addCleanup(p.stop)
-        p = mock.patch.object(rootcheck, "probing", lambda now=None, mark=None: False)
         p.start()
         self.addCleanup(p.stop)
 

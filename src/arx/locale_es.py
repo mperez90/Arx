@@ -5988,4 +5988,8 @@ ES = {
         'bind hecho por {comm} (pid {pid}, uid {uid}) hace {ago} s',
     "owner from the kernel's bind record ({ago} s before)":
         'dueño según el registro de bind del kernel ({ago} s antes)',
+    'UDP ports: probed by the running guard in its deep pass (every 2 to 4 hours)':
+        'puertos UDP: los sondea el guardián en marcha en su pasada profunda (cada 2 a 4 horas)',
+    'a probe from here would look to the guard like new listeners without an owner':
+        'una sonda desde aquí le parecería al guardián un montón de oyentes nuevos sin dueño',
 }

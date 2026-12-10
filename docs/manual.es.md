@@ -2250,7 +2250,9 @@ segundos (un «knock» que recibe una orden y se cierra) dejaba solo «uid 0, si
 programa apunta cada `bind()` a un puerto concreto (TCP o UDP, IPv4 o IPv6): cuándo, el proceso, su cuenta, su servicio
 o sesión y su nombre. No niega nada y cuesta unos 3 µs por bind (medido en Debian 13 y Rocky 9). Un oyente que cerró
 antes del barrido se avisa con ese dueño; un puerto escondido por un rootkit, con quién hizo el bind; la sonda de
-puertos del propio Arx (`check_ports`, el bind a los 65.535 puertos) se reconoce como de Arx y no se avisa. Para
+puertos del propio Arx (`check_ports`, el bind a los 65.535 puertos) se reconoce como de Arx y no se avisa; con el
+guardián en marcha, `arx triage` deja los puertos UDP a la pasada profunda del guardián, para que su sonda no parezca
+un montón de oyentes nuevos. Para
 apagarlo: `"ports": {"bind_trace": "off"}` en la configuración.
 
 ### 11.17 `arx vulns`: vulnerabilidades conocidas en lo instalado

@@ -2214,7 +2214,8 @@ up afterwards in `/proc`. A listener that already closed had no owner: a backdoo
 `bind()` to a fixed port (TCP or UDP, IPv4 or IPv6): when, the process, its account, its service or session and its
 name. It never refuses anything, and costs about 3 µs per bind (measured on Debian 13 and Rocky 9). A listener that
 closed before the sweep is reported with that owner; a port hidden by a rootkit is reported with who bound it; Arx's
-own port probe (`check_ports`, the bind to all 65,535 ports) is recognized as Arx's and not reported. To switch it
+own port probe (`check_ports`, the bind to all 65,535 ports) is recognized as Arx's and not reported; with the guard
+running, `arx triage` leaves the UDP ports to the guard's deep pass, so its probe is not mistaken for new listeners. To switch it
 off: `"ports": {"bind_trace": "off"}` in the configuration.
 
 ### 11.17 `arx vulns`: known vulnerabilities in what is installed

@@ -275,11 +275,20 @@ def kernel(proc_root: str = "/proc", sys_root: str = "/sys") -> list[dict]:
     return out
 
 
-def rootkits() -> list[dict]:
-    """rc9: la vista cruzada entera, ahora (ganchos, procesos escondidos, BPF, todos los puertos)."""
-    from arx.modules import rootcheck
-    return [{**f, "check": "rootkits"} for f in (rootcheck.check_hooks() + rootcheck.check_processes()
-                                                 + rootcheck.check_bpf() + rootcheck.check_ports())]
+def rootkits(guard_up=None) -> list[dict]:
+    """rc9: la vista cruzada entera, ahora (ganchos, procesos escondidos, BPF, todos los puertos). Con el guardián en
+    marcha, los puertos UDP no se sondean desde aquí: su vigía de puertos tomaría cada socket de prueba por un oyente
+    nuevo sin dueño (B93); los sondea el guardián en su pasada profunda."""
+    from arx.modules import rootcheck, selfprotect
+    if guard_up is None:
+        guard_up = bool(selfprotect._procs_of("arx.service"))
+    out = rootcheck.check_hooks() + rootcheck.check_processes() + rootcheck.check_bpf() + \
+        rootcheck.check_ports(udp=not guard_up)
+    if guard_up:
+        out.append(_f("rootkits", "info", "rootkit_port_udp_guard",
+                      tr("UDP ports: probed by the running guard in its deep pass (every 2 to 4 hours)"),
+                      tr("a probe from here would look to the guard like new listeners without an owner")))
+    return [{**f, "check": "rootkits"} for f in out]
 
 
 def history() -> list[dict]:

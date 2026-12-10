@@ -136,14 +136,6 @@ def _own_probe(inode: int, uid: int) -> bool:
         return False
 
 
-def _probe_running() -> bool:
-    try:
-        from arx.modules import rootcheck
-        return rootcheck.probing()
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def _bind_owner(proto: str, port: int) -> dict | None:
     """Pregunta al gate quién hizo el último bind a ese puerto (hace menos de 30 s); None si no lo sabe."""
     try:
@@ -207,11 +199,9 @@ def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
             # el socket se cerró antes de verle dueño: quién hizo el bind, apuntado en el kernel (bindtrace, B93)
             bound = _bind_owner("udp" if len(key) == 4 else "tcp", port)
             if bound and bound.get("arx"):
-                continue  # la sonda de puertos de otro proceso de Arx (arx triage, rootcheck a mano)
+                continue  # lo abrió y cerró un proceso de Arx (el kernel lo apuntó; Arx está protegido de los demás)
             if bound:
                 rec.update(_from_bind(bound))
-        if len(key) == 4 and "pid" not in rec and rec.get("uid") == 0 and _probe_running():
-            continue      # UDP de root que desapareció antes de verle dueño, durante la sonda de otro Arx (B93)
         with _lock:
             _pending.append(rec)
             del _pending[:-PENDING_MAX]
