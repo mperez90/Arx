@@ -72,14 +72,17 @@ class EgressWatch(unittest.TestCase):
 
     def test_the_notice_rules_go_first_and_never_break_the_structure(self):
         calls = []
-        with mock.patch.object(profile, "_nft", lambda *a: calls.append(a) or False):
+        with mock.patch.object(profile, "_nft_script", lambda text: calls.append(text) or False):
             self.assertFalse(profile._egress_push_rules("", ["ct", "state", "new"]))
-        self.assertEqual(len(calls), 4)   # IPv4/IPv6 × servicio cortado/observado
-        self.assertTrue(all(c[0] == "insert" and '"arxegr:"' in c and "limit" in c for c in calls))
+        self.assertEqual(len(calls), 1)   # una transacción, un proceso
+        lines = calls[0].splitlines()
+        self.assertEqual(len(lines), 4)   # IPv4/IPv6 × servicio cortado/observado
+        self.assertTrue(all(r.startswith("insert rule inet arx output ") and 'log prefix "arxegr:" group 8' in r
+                            and "limit rate 5/second" in r for r in lines))
         present = "\n".join(f'... @{w} ... != @ok{f} limit rate 5/second burst 10 packets log prefix "arxegr:" group 8'
                             for f in ("4", "6") for w in ("watched2", "watched_obs"))
         calls.clear()
-        with mock.patch.object(profile, "_nft", lambda *a: calls.append(a) or True):
+        with mock.patch.object(profile, "_nft_script", lambda text: calls.append(text) or True):
             self.assertTrue(profile._egress_push_rules(present, ["ct", "state", "new"]))
         self.assertEqual(calls, [])   # ya están: nada que añadir
 

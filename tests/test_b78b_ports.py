@@ -79,6 +79,14 @@ class PortsFakeNft(FakeNft):
     def run(self, argv, **kw):
         argv = [str(a) for a in argv]
         args = argv[1:] if argv[0] == "nft" else []
+        if args[:2] == ["-f", "-"]:   # un guion por la entrada (las reglas de aviso de salida, rc7), con sus handles
+            self.calls.append(argv)
+            for line in (kw.get("input") or "").splitlines():
+                parts = line.split()
+                if parts[1:2] == ["rule"] and parts[0] in ("insert", "add") and len(parts) > 5 and parts[4] == "output":
+                    first = self.handles[0] if parts[0] == "insert" and self.handles else None
+                    self.add_rule(" ".join(parts[5:]), before=first)
+            return _R(0, "")
         if args[:4] == ["-a", "list", "chain", "inet"]:
             self.calls.append(argv)
             body = "".join(f"\t\t{r} # handle {h}\n" for r, h in zip(self.chains.get("output", []), self.handles))

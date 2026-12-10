@@ -110,6 +110,13 @@ class FakeNft:
             self.chains.setdefault(args[4], [])
         elif args[0] == "add" and args[1] == "rule":
             self.chains.setdefault(args[4], []).append(" ".join(args[5:]))
+        if args[:2] == ["-f", "-"]:  # un guion por la entrada (las reglas de aviso de salida, rc7): reglas, como nft
+            for line in (kw.get("input") or "").splitlines():
+                parts = line.split()
+                if parts[1:2] == ["rule"] and parts[0] in ("insert", "add") and len(parts) > 5:
+                    chain = self.chains.setdefault(parts[4], [])
+                    chain.insert(0 if parts[0] == "insert" else len(chain), " ".join(parts[5:]))
+            return _R(0, "")
         if args[0] == "-f":  # recarga de un servicio fijado, o la carga de los de «observar»
             try:
                 text = open(args[1]).read()

@@ -339,16 +339,27 @@ def _egress_push_rules(output: str, new: list) -> bool:
     vigía sigue leyendo los conjuntos cada 2 s: nunca tumba el resto de la estructura."""
     from arx.modules import netnew
     rules = output.splitlines()
-    ok = True
+    lines = []
     for fam, addr in (("4", "ip"), ("6", "ip6")):
         for wset in ("watched2", "watched_obs"):
             if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"@{wset} " in r and f"@ok{fam}" in r for r in rules):
                 continue
-            ok = _nft("insert", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level", "2", f"@{wset}",
-                      *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
-                      "limit", "rate", *netnew.EGRESS_RATE.split(), "log", "prefix", f'"{netnew.EGRESS_PREFIX}"',
-                      "group", str(netnew.GROUP)) and ok
-    return ok
+            lines.append(" ".join(["insert", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level", "2",
+                                   f"@{wset}", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
+                                   "limit", "rate", netnew.EGRESS_RATE, "log", "prefix", f'"{netnew.EGRESS_PREFIX}"',
+                                   "group", str(netnew.GROUP)]))
+    if not lines:
+        return True
+    return _nft_script("\n".join(lines) + "\n")   # una transacción, un proceso: todas o ninguna
+
+
+def _nft_script(text: str) -> bool:
+    sweepcache.forget(("nft",))
+    try:
+        return subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True,
+                              timeout=15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _seen_rules(new: list, fam: str, key: list) -> tuple[list, list]:
