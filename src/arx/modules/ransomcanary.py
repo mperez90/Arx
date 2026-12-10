@@ -87,7 +87,16 @@ def content(ext: str, seed: int) -> bytes:
         out.write(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
         return out.getvalue()
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+    # la fecha de cada entrada, de la semilla (un día laborable de 2024-2026): el mismo cebo es el mismo fichero byte a
+    # byte, y no lleva la hora exacta en que Arx lo creó
+    stamp = (2024 + rng.randint(0, 2), rng.randint(1, 12), rng.randint(1, 28), rng.randint(8, 18), rng.randint(0, 59),
+             2 * rng.randint(0, 29))
+
+    class _Zip(zipfile.ZipFile):
+        def writestr(self, name, data, *a, **k):   # noqa: D401 - la misma API, con la fecha fija
+            return super().writestr(zipfile.ZipInfo(name, date_time=stamp), data, compress_type=zipfile.ZIP_DEFLATED)
+
+    with _Zip(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml",
                    '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/'
                    '2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')
