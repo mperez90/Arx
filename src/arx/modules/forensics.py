@@ -162,7 +162,7 @@ def indicators(since: str | None = None) -> dict:
         for raw in ((e.get("target") or {}).get("ips") or []) if e.get("finding_kind") == "intrusion" else []:
             add(raw, "intrusion")
     # el C2 que cortó una intrusión confirmada (la red de Arx lo reparte primero: es lo más valioso)
-    for b in response.active_blocks():
+    for b in response.blocks_in_force():   # también los sin plazo: el C2 de una intrusión espera tu decisión
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         if b.get("kind") == "c2_contact" and rv.get("ip"):
             kinds.add("c2_contact")

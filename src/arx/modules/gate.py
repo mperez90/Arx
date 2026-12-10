@@ -693,6 +693,17 @@ class Gate:
         self.canaries = marked
         return len(marked)
 
+    def observing(self) -> bool:
+        """`observe_only` (solo para probar): nada automático, ni siquiera lo inequívoco."""
+        return bool((getattr(self, "cfg", None) or {}).get("observe_only"))
+
+    def _halt(self, pid: int) -> bool:
+        """SIGSTOP, salvo en solo observación: ahí se anota y nadie se para."""
+        if self.observing():
+            self.counts["observed_only"] += 1
+            return False
+        return _sigstop(pid)
+
     def handle_canary(self, efd: int, pid: int) -> None:
         """Una apertura de un cebo: con intención de escribir, se niega y el proceso se para AHORA (antes de que la
         llamada vuelva); para leer, se permite y se anota. El propio Arx (el vigía mira la cabecera de lo que se
@@ -708,8 +719,8 @@ class Gate:
             if w is not None and not _OWN_CG.match(w.get("cgroup") or ""):
                 intent = open_intent(pid)
                 if intent == "write":
-                    stopped = _sigstop(pid)
-                elif intent == "unknown" and _sigstop(pid):
+                    stopped = self._halt(pid)
+                elif intent == "unknown" and self._halt(pid):
                     how = "fdinfo"
                     try:
                         st = os.fstat(efd)
@@ -734,8 +745,8 @@ class Gate:
                 _sigcont(pid)
             intent = intent if responded else "unknown"
         finally:
-            if not responded:
-                self._respond(efd, intent != "write")
+            if not responded:   # en solo observación se anota y se permite: nada automático
+                self._respond(efd, intent != "write" or self.observing())
             self.pending_since = 0.0
         self.counts["bait"] += 1
         if rec is not None:
@@ -790,7 +801,7 @@ class Gate:
             return
         if not ransomware.scrambled(path, data):
             return
-        stopped = _sigstop(pid)
+        stopped = self._halt(pid)
         self.readers.pop(pid, None)
         w = who(pid)
         rec = {"at": time.time(), "action": "bait", "intent": "encrypt", "pid": pid, "path": path,
@@ -874,7 +885,7 @@ class Gate:
             return
         if os.path.basename(exe) in _PROTECTED or str(owner) not in uids:
             return
-        stopped = _sigstop(pid)
+        stopped = self._halt(pid)
         if stopped:
             self.stopped_pids.add(pid)
         parent = self._stop_spawner(pid, uids, cg) if len({k for _t, _p, k in q}) > 1 else None
@@ -903,7 +914,7 @@ class Gate:
         if ppid <= 1 or ppid == os.getpid() or os.path.basename(pexe) in _PROTECTED or puids[:1] != uids[:1] \
                 or (who(ppid).get("cgroup") or "") != cg:
             return None
-        if not _sigstop(ppid):
+        if not self._halt(ppid):
             return None
         self.stopped_pids.add(ppid)
         return {"pid": ppid, "exe": pexe, "start": _start_of(ppid)}

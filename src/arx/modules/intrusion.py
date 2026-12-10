@@ -935,8 +935,9 @@ def _net24(ip: str) -> str | None:
 
 
 def siblings(user: str, actor: dict, d: dict) -> list[str]:
-    """Las otras cuentas que entraron con contraseña desde el origen de una intrusión ya confirmada (la misma IP, o su
-    red /24 si es pública), en la ventana y sin contener aún. Señuelo HTV-FS01: el bot entró como `test` desde
+    """Las otras cuentas que entraron con contraseña desde el origen de una intrusión ya confirmada (la misma IP
+    pública; o su red /24 si además la contraseña se adivinó tras una ráfaga), en la ventana y sin contener aún. Una
+    /24 sola no basta: la comparten un operador móvil, una nube o una oficina. Señuelo HTV-FS01: el bot entró como `test` desde
     77.239.124.217 y el mismo operador, horas después, como `backup` desde 77.239.124.220: contener solo `test` dejó
     `backup` abierta con una contraseña que el atacante conoce. Root no: de root nunca hay contención automática."""
     # solo direcciones públicas: la del propio servidor o una de la red local la comparten todas sus cuentas (quien
@@ -956,7 +957,7 @@ def siblings(user: str, actor: dict, d: dict) -> list[str]:
             ip = str(((sig.get("finding") or {}).get("target") or {}).get("ip") or "")
             if not ip:
                 ip = str(((sig.get("finding") or {}).get("target") or {}).get("user") or "").partition("@")[2]
-            if ip and _net24(ip) and (ip in ips or _net24(ip) in nets):
+            if ip and _net24(ip) and (ip in ips or (_net24(ip) in nets and sig.get("kind") == "credential_guessed")):
                 hit = True
                 break
         if hit:
@@ -1125,7 +1126,8 @@ def retro_hunt(cfg: dict | None = None, enforce: bool = True, days: int = RETRO_
     Una vez por versión (salvo `force`). Devuelve los informes de contención."""
     from arx import __version__
     st = config.read_json(_retro_path(), {}) or {}
-    if not force and st.get("version") == __version__:
+    # repetir si cambió la versión, o si la vez anterior solo observaba y ahora protege
+    if not force and st.get("version") == __version__ and (st.get("enforce") or not enforce):
         return []
     with _lock:
         d = load()
@@ -1145,7 +1147,7 @@ def retro_hunt(cfg: dict | None = None, enforce: bool = True, days: int = RETRO_
                 a["ips"] = list(dict.fromkeys((a.get("ips") or []) + actor["ips"]))
         config.write_json(_path(), d)
     config.write_json(_retro_path(), {"version": __version__, "at": _now().isoformat(), "days": days,
-                                      "contained": sorted(hits)})
+                                      "enforce": bool(enforce), "contained": sorted(hits) if enforce else []})
     announce(reports, cfg)
     return reports
 
@@ -1253,6 +1255,12 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
                 actor["history"] = ((actor.get("history") or []) + actor["signals"])[-MAX_SIGNALS:]
                 actor["signals"] = []
                 for other in siblings(user, actor, d):
+                    if len(d["contained"]) >= MAX_PER_HOUR:   # el freno vale también para las hermanas
+                        response.record({"kind": "intrusion_brake", "sev": "high",
+                                         "detail": tr("intrusion confirmed on {user}, but Arx already contained {n} in "
+                                                      "the last hour: waiting for you", user=other, n=MAX_PER_HOUR)})
+                        break
+                    d["contained"].append(now.isoformat())
                     o = d["actors"][other]
                     rep2 = contain(other, o, cfg, enforce)
                     rep2["sibling_of"] = user

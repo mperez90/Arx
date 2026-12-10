@@ -5592,4 +5592,8 @@ ES = {
         "historia",
     "account '{user}' was locked by Arx and is open again: locked again":
         "la cuenta '{user}' la bloqueó Arx y vuelve a estar abierta: bloqueada otra vez",
+    "IP {ip} was already blocked with no time limit":
+        "la IP {ip} ya estaba bloqueada sin plazo",
+    "IP {ip} was already blocked until {v} UTC":
+        "la IP {ip} ya estaba bloqueada hasta las {v} UTC",
 }

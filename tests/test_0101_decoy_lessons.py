@@ -369,13 +369,19 @@ class History(Isolated):
         self.assertNotIn("ana", hits)
         self.assertNotIn("test", hits)   # ya estaba bloqueada
 
-    def test_a_sibling_from_the_same_network_is_contained_too(self):
-        events = DECOY[:7] + [(ts("2026-12-08T14:00:00"), "sshd",
-                               "Accepted password for maria from 77.239.124.99 port 3 ssh2")]
+    def test_a_sibling_from_the_same_network_with_a_guessed_password_is_contained_too(self):
+        burst = [(ts("2026-12-08T13:59:00") + i, "sshd", f"Failed password for maria from 77.239.124.99 port {i} ssh2")
+                 for i in range(6)]
+        events = DECOY[:7] + burst + [(ts("2026-12-08T14:00:00"), "sshd",
+                                       "Accepted password for maria from 77.239.124.99 port 3 ssh2"),
+                                      (ts("2026-12-08T15:00:00"), "sshd",
+                                       "Accepted password for carol from 77.239.124.50 port 4 ssh2")]
         self.patch(intrusion, "_locked_accounts", lambda: {"test"})
-        self.patch(intrusion, "privilege", lambda u: {"test": "user", "maria": "user"}.get(u, "unknown"))
+        privs = {"test": "user", "maria": "user", "carol": "user"}
+        self.patch(intrusion, "privilege", lambda u: privs.get(u, "unknown"))
         hits = intrusion.history_intrusions(events=events, d={"actors": {}, "contained": []})
         self.assertEqual(hits["maria"]["sibling_of"], "test")
+        self.assertNotIn("carol", hits)   # la misma /24 con una contraseña sin ráfaga: un operador móvil, una oficina
 
     def test_retro_hunt_contains_once_per_version(self):
         self.patch(intrusion, "_locked_accounts", lambda: {"test"})
@@ -396,14 +402,125 @@ class SiblingsLive(unittest.TestCase):
     def test_same_ip_or_same_public_network(self):
         with mock.patch.object(intrusion, "privilege", lambda u: "user"):
             d = {"actors": {
-                "backup": {"signals": [{"cls": intrusion.ACCESS, "sev": 3, "finding": {
+                "backup": {"signals": [{"cls": intrusion.ACCESS, "sev": 4, "kind": "credential_guessed", "finding": {
                     "target": {"user": "backup@77.239.124.220"}}}]},
+                "carol": {"signals": [{"cls": intrusion.ACCESS, "sev": 3, "kind": "login_users", "finding": {
+                    "target": {"user": "carol@77.239.124.50"}}}]},
+                "same": {"signals": [{"cls": intrusion.ACCESS, "sev": 3, "kind": "login_users", "finding": {
+                    "target": {"user": "same@77.239.124.217"}}}]},
                 "lan": {"signals": [{"cls": intrusion.ACCESS, "sev": 3, "finding": {
                     "target": {"user": "lan@10.20.0.9"}}}]},
                 "weak": {"signals": [{"cls": intrusion.ACCESS, "sev": 1, "finding": {
                     "target": {"user": "weak@77.239.124.5"}}}]}}}
-            self.assertEqual(intrusion.siblings("test", {"ips": ["77.239.124.217"]}, d), ["backup"])
+            self.assertEqual(intrusion.siblings("test", {"ips": ["77.239.124.217"]}, d), ["backup", "same"])
             self.assertEqual(intrusion.siblings("test", {"ips": ["10.20.0.8"]}, d), [])   # una red privada no es «la misma»
+
+
+class ReviewFixes(Isolated):
+    """/code-review high de rc8."""
+
+    def test_the_gate_stops_nobody_in_observe_only(self):
+        from arx.modules import gate
+        g = gate.Gate.__new__(gate.Gate)
+        g.cfg, g.counts = {"observe_only": True}, __import__("collections").Counter()
+        with mock.patch.object(gate, "_sigstop", side_effect=AssertionError("parado en observación")):
+            self.assertFalse(g._halt(1234))
+        self.assertEqual(g.counts["observed_only"], 1)
+        g.cfg = {}
+        with mock.patch.object(gate, "_sigstop", return_value=True) as stop:
+            self.assertTrue(g._halt(1234))
+            stop.assert_called_once_with(1234)
+
+    def test_indefinite_c2_blocks_are_in_force_for_indicators_and_metrics(self):
+        response._save_blocks([{"fp": "c", "kind": "c2_contact", "decision": "pending", "expires_at": None,
+                                "revert": {"tool": "nft_c2", "ip": "195.24.237.240", "port": 80}},
+                               {"fp": "l", "revert": {"tool": "usermod", "user": "x", "uid": 1001}}])
+        self.assertEqual([b["fp"] for b in response.blocks_in_force()], ["c"])
+        self.assertEqual(response.active_blocks(), [])   # `arx unblock` no los levanta: van por `arx blocks`
+
+    def test_an_existing_element_is_replaced_so_its_timeout_changes(self):
+        r = response._nft_put("block_ipv4", "203.0.113.9", None)   # fake: `nft get` dice que ya estaba
+        self.assertEqual(r.returncode, 0)
+        verbs = [c[1] for c in self.calls]
+        self.assertEqual(verbs, ["get", "delete", "add"])
+        self.assertEqual(self.calls[-1][-1], "{ 203.0.113.9 }")   # sin plazo
+
+    def test_a_block_is_never_shortened(self):
+        response._save_blocks([{"fp": "o", "origin_of": "test", "decision": "pending", "expires_at": None,
+                                "revert": {"tool": "nft_ip", "ip": "77.239.124.217"}}])
+        status, revert = response._execute_tier1(brute("77.239.124.217"), {}, ttl_min=60)
+        self.assertTrue(revert and revert.get("existing"))
+        self.assertIn("sin plazo", status)
+        self.assertFalse(self.nft_adds())
+
+    def test_an_expired_block_keeps_the_element_another_block_needs(self):
+        now = datetime.now(timezone.utc)
+        rv = {"tool": "nft_ip", "ip": "176.53.159.197"}
+        response._save_blocks([
+            {"fp": "a", "revert": rv, "expires_at": (now - timedelta(minutes=1)).isoformat()},
+            {"fp": "b", "revert": rv, "expires_at": (now + timedelta(hours=6)).isoformat()}])
+        gone = response.expire_blocks(now)
+        self.assertEqual([b["fp"] for b in gone], ["a"])
+        self.assertFalse([c for c in self.calls if c[:3] == ["nft", "delete", "element"]])
+
+    def test_unlocking_keeps_an_origin_someone_made_permanent(self):
+        response._save_blocks([
+            {"fp": "l", "revert": {"tool": "usermod", "user": "alice", "uid": 1001, "was_locked": False,
+                                   "expire": ""}, "expires_at": None},
+            {"fp": "p", "origin_of": "alice", "decision": "permanent", "expires_at": None,
+             "revert": {"tool": "nft_ip", "ip": "198.51.100.7"}},
+            {"fp": "q", "origin_of": "alice", "decision": "pending", "expires_at": None,
+             "revert": {"tool": "nft_ip", "ip": "198.51.100.8"}}])
+        with mock.patch("pwd.getpwnam", lambda u: types.SimpleNamespace(pw_name=u, pw_uid=1001)):
+            response.unlock_account("alice")
+        self.assertEqual([b["fp"] for b in response._load_blocks()], ["p"])
+
+    def test_a_failed_relock_keeps_the_state_unlock_restores(self):
+        response._save_blocks([{"fp": "l", "revert": {"tool": "usermod", "user": "bob", "uid": 1002,
+                                                      "was_locked": False, "expire": ""}, "expires_at": None}])
+        self.patch(response, "_shadow_state", lambda u: (False, ""))   # alguien la abrió
+        self.patch(response, "_leaves_no_admin", lambda u: False)
+        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+
+        class Fail:
+            returncode, stderr, stdout = 1, "shadow busy", ""
+        self.patch(response.subprocess, "run", lambda argv, **kw: Fail())
+        with mock.patch("pwd.getpwnam", lambda u: types.SimpleNamespace(pw_name=u, pw_uid=1002, pw_shell="/bin/bash",
+                                                                        pw_dir="/nonexistent")):
+            ok, _ = response._lock_account("bob", {"kind": "login_users", "detail": "x"})
+        self.assertFalse(ok)
+        self.assertEqual(response._load_blocks()[0]["fp"], "l")
+
+    def test_a_repeat_that_cannot_be_blocked_goes_back_to_a_person(self):
+        now = datetime.now(timezone.utc)
+        f = brute("176.53.159.198")
+        response.handle(f, enforce=True, cfg={}, now=now)
+        later = now + timedelta(minutes=61)
+        response.expire_blocks(later)
+        self.patch(response, "_nft_setup", lambda: False)   # sin tabla de Arx
+        out = response.handle(f, enforce=True, cfg={}, now=later)
+        self.assertEqual(out["tier"], 2)
+        self.assertTrue(out.get("pending_id"))
+
+    def test_retro_hunt_runs_again_when_protection_is_turned_on(self):
+        self.patch(intrusion, "history_intrusions", lambda events=None, days=14, d=None: {})
+        self.patch(intrusion, "announce", lambda reports, cfg: None)
+        intrusion.retro_hunt({}, False, events=[])
+        st = config.read_json(intrusion._retro_path(), {})
+        self.assertFalse(st["enforce"])
+        calls = []
+        self.patch(intrusion, "history_intrusions", lambda events=None, days=14, d=None: calls.append(1) or {})
+        intrusion.retro_hunt({}, True, events=[])
+        self.assertEqual(calls, [1])
+        intrusion.retro_hunt({}, True, events=[])
+        self.assertEqual(calls, [1])
+
+    def test_the_bait_is_owned_through_its_descriptor_never_its_path(self):
+        from arx.modules import ransomcanary
+        with mock.patch.object(ransomcanary.os, "chown", side_effect=AssertionError("chown por ruta")):
+            src = open(ransomcanary.__file__).read()
+        self.assertNotIn("os.chown(path", src)
+        self.assertIn("os.fchown(f.fileno()", src)
 
 
 class OneActOneAlert(unittest.TestCase):

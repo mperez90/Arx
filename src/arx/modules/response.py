@@ -948,10 +948,9 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
     e = (st.get("net") or {}).get(net) or {}
     ttl = NET_TTL_MIN[min(int(e.get("n") or 0), len(NET_TTL_MIN) - 1)]
     fam = ipaddress.ip_network(net).version
-    if not _nft_setup():
+    if not _nft_setup_net():
         return None
-    r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_net{fam}", f"{{ {net} timeout {ttl}m }}"],
-                       capture_output=True, text=True, timeout=15)
+    r = _nft_put(f"block_net{fam}", net, ttl)
     if r.returncode != 0:
         return tr("its network {net} could not be blocked ({v})", net=net, v=r.stderr.strip()[:48])
     f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": net, "ips": members[:16]},
@@ -1262,9 +1261,7 @@ def expire_blocks(now=None) -> list[dict]:
                 held.append(b)
                 continue
             if exp and exp <= now and not _holds_until_human(b):
-                done = _apply_revert(b.get("revert")) if _is_linux_root() else None
-                record({"kind": "block_expired", "detail": b.get("detail"), "reverted": done})
-                expired.append(b)
+                expired.append(b)   # su reversión, abajo: si otro bloqueo vigente comparte el elemento, no se toca
             elif b.get("held_at") and not exp and not (alive := _held_alive(b)):
                 # lo retenido ya no existe (lo terminó una decisión, la contención de una intrusión o un reinicio):
                 # no queda nada que soltar; si vuelve, nace otra vez y se juzga de nuevo
@@ -1282,6 +1279,14 @@ def expire_blocks(now=None) -> list[dict]:
                 keep.append(b)
             else:
                 keep.append(b)
+        live = {repr(b.get("revert")) for b in keep}
+        for b in expired:
+            if "held_at" in b and not b.get("expires_at"):
+                continue   # lo retenido que ya no existe: no hay reversión que hacer
+            shared = repr(b.get("revert")) in live   # la misma IP con un bloqueo más largo (reincidente, intrusión)
+            done = _apply_revert(b.get("revert")) if _is_linux_root() and not shared else None
+            record({"kind": "block_expired", "detail": b.get("detail"), "reverted": done,
+                    **({"kept_by": "a longer block of the same element"} if shared else {})})
         if expired or held:
             _save_blocks(keep)
         if expired:
@@ -1353,6 +1358,15 @@ def active_blocks(now=None) -> list[dict]:
     Los que no caducan solos (cuenta, confinamiento) van por unlock/accept, no por aquí."""
     now = now or _now()
     return [b for b in _load_blocks() if not _holds_until_human(b)
+            and not ((exp := _parse_dt(b.get("expires_at"))) and exp <= now)]
+
+
+def blocks_in_force(now=None) -> list[dict]:
+    """Todo bloqueo de red o proceso vigente: los temporales sin caducar y los que esperan o tienen una decisión (el C2
+    y el origen de una intrusión, sin plazo). Sin cuentas ni confinamientos. Lo que cuentan las métricas y lo que
+    reparten los indicadores; `active_blocks` es solo lo que `arx unblock` levanta."""
+    now = now or _now()
+    return [b for b in _load_blocks() if (not _holds_until_human(b) or b.get("decision") in BLOCK_DECISIONS)
             and not ((exp := _parse_dt(b.get("expires_at"))) and exp <= now)]
 
 
@@ -1467,9 +1481,11 @@ def upgrade_blocks(now=None) -> dict:
                            capture_output=True, text=True, timeout=15)
     for b in changed:
         record({"kind": "block_made_indefinite", "sev": "info", "detail": b.get("detail"), "group": b.get("group")})
-    stale = drop_pending(lambda p: p.get("kind") in NET_ORIGIN_KINDS,
-                         tr("network origins that come back are now blocked again on their own, for longer each time"))
-    out["pending"] = len(stale)
+    if _is_linux_root() and (_nft_available() or (shutil.which("ufw") and _ufw_active())):   # si aquí se puede bloquear
+        stale = drop_pending(lambda p: p.get("kind") in NET_ORIGIN_KINDS,
+                             tr("network origins that come back are now blocked again on their own, for longer each "
+                                "time"))
+        out["pending"] = len(stale)
     return out
 
 
@@ -2376,15 +2392,16 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     if prior:   # Arx la bloqueó y alguien la abrió por fuera de `arx unlock` (o es otra cuenta con el mismo nombre):
         # se vuelve a cerrar y se conserva el estado de ANTES del primer bloqueo, que es lo que `unlock` restaura
         was_locked, expire = bool(prior["revert"].get("was_locked")), str(prior["revert"].get("expire") or "")
-        record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
-                                                                       "open again: locked again", user=user)})
-        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user)])
     keys = system and _has_keys(user)
     argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
     note_own_write(shutil.which("usermod") or "usermod")
     r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
-    if r.returncode != 0:
+    if r.returncode != 0:   # el registro previo sigue: `arx unlock` sabrá restaurar el estado de antes
         return False, tr("could not lock the account ({v})", v=r.stderr.strip()[:48])
+    if prior:
+        record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
+                                                                       "open again: locked again", user=user)})
+        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user)])
     register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
                              "was_locked": was_locked, "expire": expire,
                              **({"system": True} if system else {})}, ttl_min=None)
@@ -2549,9 +2566,7 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN) -> s
         return None
     if not (_nft_available() and _nft_setup()):
         return tr("the channel to {ip}:{port} is STILL OPEN (no usable nftables)", ip=ip, port=port)
-    timeout = f" timeout {ttl_min}m" if ttl_min else ""
-    r = subprocess.run(["nft", "add", "element", "inet", "arx", f"c2_out{addr.version}",
-                        f"{{ {addr} . {port}{timeout} }}"], capture_output=True, text=True, timeout=15)
+    r = _nft_put(f"c2_out{addr.version}", f"{addr} . {port}", ttl_min)
     if r.returncode != 0:
         return tr("could not cut {ip}:{port} ({e})", ip=ip, port=port, e=r.stderr.strip()[:48])
     f = {"kind": "c2_contact", "sev": "crit", "target": {"ip": str(addr), "port": port, "user": user},
@@ -2941,8 +2956,9 @@ def unlock_account(user: str) -> str | None:
         done = _apply_revert(mine[0]["revert"]) if _is_linux_root() else tr("ready to run on the target")
         if revert_failed(done):
             return done  # sigue bloqueada: no se finge
-        # su IP de origen tampoco debe seguir cerrada una hora más
-        origin = [b for b in blocks if b.get("origin_of") == user]
+        # su IP de origen tampoco debe seguir cerrada una hora más; lo que alguien decidió mantener o hacer
+        # permanente es otra decisión, sobre esa IP: se respeta (se levanta con arx blocks lift)
+        origin = [b for b in blocks if b.get("origin_of") == user and b.get("decision") not in ("kept", "permanent")]
         for b in origin:
             if _is_linux_root():
                 _apply_revert(b.get("revert"))
@@ -3337,6 +3353,33 @@ def _flood_set(r: dict) -> str:
     return str(r["set"])
 
 
+def _nft_put(name: str, element: str, timeout_min: int | None):
+    """Añade un elemento a un set de Arx con su plazo (o sin él). Si ya estaba, `nft add` no le cambia el plazo: se
+    quita y se vuelve a poner (un bloqueo sin plazo sobre uno de 60 min caducaría a los 60 min con el viejo)."""
+    if _nft_has(name, element):
+        subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"],
+                       capture_output=True, text=True, timeout=15)
+    timeout = f" timeout {timeout_min}m" if timeout_min else ""
+    return subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+                          capture_output=True, text=True, timeout=15)
+
+
+def _ip_blocked_until(ip: str, now=None):
+    """Hasta cuándo está ya bloqueada esta IP según el registro: None (no lo está), «forever» (sin plazo) o la fecha."""
+    now = now or _now()
+    best = None
+    for b in _load_blocks():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if rv.get("tool") not in ("nft_ip", "ufw_ip") or str(rv.get("ip")) != str(ip):
+            continue
+        exp = _parse_dt(b.get("expires_at"))
+        if exp is None:
+            return "forever"
+        if exp > now and (best is None or exp > best):
+            best = exp
+    return best
+
+
 def _nft_has(name: str, element: str) -> bool:
     try:
         return subprocess.run(["nft", "get", "element", "inet", "arx", name, f"{{ {element} }}"],
@@ -3427,6 +3470,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
         return None
     if not _nft_setup():
         return None
+    if any(b["revert"].get("tool") == "nft_net" for b, _exp in active):
+        _nft_setup_net()
     missing, restored = 0, 0
     for b, exp in active:
         try:
@@ -3560,12 +3605,6 @@ def _nft_setup() -> bool:
                   "{", "type", "ipv4_addr;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "block_ipv6",
                   "{", "type", "ipv6_addr;", "flags", "timeout;", "}"]]
-    # Redes enteras que atacan desde varias direcciones (prefijos: hace falta `interval`)
-    if "block_net4" not in ruleset:
-        cmds += [["nft", "add", "set", "inet", "arx", "block_net4",
-                  "{", "type", "ipv4_addr;", "flags", "interval,timeout;", "}"],
-                 ["nft", "add", "set", "inet", "arx", "block_net6",
-                  "{", "type", "ipv6_addr;", "flags", "interval,timeout;", "}"]]
     # Parejas (origen, puerto) de cada SYN entrante: la PISTA de escaneo la guarda el
     # kernel (incluso contra puertos cerrados, donde no nace socket). La lee
     # sensors.detect_port_scan.
@@ -3644,10 +3683,6 @@ def _nft_setup() -> bool:
                   "@block_ipv4", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "forward", "ip6", "saddr",
                   "@block_ipv6", "drop"]]
-    for chain in ("input", "forward"):
-        if "ip saddr @block_net4" not in _nft_chain(ruleset, chain):
-            cmds += [["nft", "add", "rule", "inet", "arx", chain, "ip", "saddr", "@block_net4", "drop"],
-                     ["nft", "add", "rule", "inet", "arx", chain, "ip6", "saddr", "@block_net6", "drop"]]
     if "@scan4" not in ruleset:
         cmds += [["nft", "add", "rule", "inet", "arx", "input", "tcp", "flags", "&",
                   "(", "syn", "|", "ack", ")", "==", "syn", "add", "@scan4",
@@ -4070,6 +4105,27 @@ def release_all_confinements() -> int:
     if leftovers:
         subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
     return n
+
+
+def _nft_setup_net() -> bool:
+    """Los sets de redes enteras (prefijos: `interval` con `timeout`) y sus reglas. Aparte de _nft_setup: un nft o un
+    kernel que no los admita no puede dejar al host sin el resto de la contención."""
+    if not _nft_setup():
+        return False
+    listing = _table_listing()
+    if listing is None:
+        return False
+    cmds = []
+    if "set block_net4 " not in listing:
+        cmds += [["nft", "add", "set", "inet", "arx", "block_net4",
+                  "{", "type", "ipv4_addr;", "flags", "interval,timeout;", "}"],
+                 ["nft", "add", "set", "inet", "arx", "block_net6",
+                  "{", "type", "ipv6_addr;", "flags", "interval,timeout;", "}"]]
+    for chain in ("input", "forward"):
+        if "ip saddr @block_net4" not in _nft_chain(listing, chain):
+            cmds += [["nft", "add", "rule", "inet", "arx", chain, "ip", "saddr", "@block_net4", "drop"],
+                     ["nft", "add", "rule", "inet", "arx", chain, "ip6", "saddr", "@block_net6", "drop"]]
+    return _run_nft_cmds(cmds)
 
 
 def _nft_setup_confine() -> bool:
@@ -4834,13 +4890,16 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                                ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
                 return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
             # sin nft no hay tarpit posible → se sigue por la rama de bloqueo (honesto)
+        cur = _ip_blocked_until(ip)
+        if cur == "forever" or (cur is not None and ttl_min and cur >= _now() + timedelta(minutes=ttl_min)):
+            # ya bloqueada al menos hasta entonces (un reincidente, el origen de una intrusión): nunca se acorta
+            return (tr("IP {ip} was already blocked with no time limit", ip=ip) if cur == "forever" else
+                    tr("IP {ip} was already blocked until {v} UTC", ip=ip, v=cur.strftime("%Y-%m-%d %H:%M"))), \
+                {"tool": "nft_ip" if _nft_available() else "ufw_ip", "ip": ip, "existing": True}
         if _nft_available():
             if not _nft_setup():
                 return tr("nftables present but the arx table could not be prepared"), None
-            timeout = f" timeout {ttl_min}m" if ttl_min else ""
-            r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_ipv{fam}",
-                                f"{{ {ip}{timeout} }}"],
-                               capture_output=True, text=True, timeout=15)
+            r = _nft_put(f"block_ipv{fam}", ip, ttl_min)
             if r.returncode == 0:
                 revert = {"tool": "nft_ip", "ip": ip}
                 if not ttl_min:   # el origen de una intrusión confirmada: hasta que alguien decida
@@ -5059,6 +5118,13 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 outcome["revert"], outcome["repeat_ttl_min"] = revert, ttl
                 _note_action(now, finding=finding)
                 status = tr("came back: blocked again, for longer ({d}) · {done}", d=_span_text(ttl), done=status)
+            elif entry.get("blocked_before"):   # no se pudo bloquear (sin nft, ufw inactivo): decide una persona
+                outcome["tier"] = 2
+                pid = _add_pending(finding, {"action": tr("{action}: REAPPEARED after the block expired",
+                                                          action=plan['action'])})
+                outcome["pending_id"] = pid
+                status = tr("reappeared after the block expired → your call: arx authorize {pid}  ·  "
+                            "or accept: arx accept {fp}", pid=pid, fp=fp) + f" · {status}"
         elif tier == 1 and entry.get("blocked_before") and enforce and _hold_worthy(finding, {"tool": "sigstop"}) \
                 and not breaker_tripped(now, finding.get("sev"), finding):
             # Volvió tras caducar su bloqueo y sigue con señales claras de daño (señuelo HTV-FS01: el bot corrió 19 h

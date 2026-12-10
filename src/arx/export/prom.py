@@ -173,7 +173,7 @@ def _pending():
 
 def _blocks():
     from arx.modules import response
-    return len(response.active_blocks())
+    return len(response.blocks_in_force())
 
 
 def _last_sweep():

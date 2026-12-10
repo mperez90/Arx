@@ -290,9 +290,12 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
             response.note_own_write("ransomcanary", self_write=True)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
             with os.fdopen(fd, "wb") as f:
+                # del dueño del directorio (quien cifra sus ficheros lo abre), por el DESCRIPTOR: por la ruta, el dueño
+                # de la carpeta podría cambiar el cebo por un enlace a /etc/shadow entre crearlo y el chown
+                os.fchown(f.fileno(), dst.st_uid, dst.st_gid)
                 f.write(data)
-            os.chown(path, dst.st_uid, dst.st_gid)   # del dueño del directorio: quien cifra sus ficheros lo abre
-            st = os.lstat(path)
+                f.flush()
+                st = os.fstat(f.fileno())
         except OSError:
             continue
         top = _first_in_listing(d, name)
