@@ -86,9 +86,10 @@ def offsets(btf: b.BTF) -> dict | None:
     out = {"hooks": {}, "arg": {}, "f_mode": btf.member("file", "f_mode"), "f_inode": btf.member("file", "f_inode"),
            "i_mode": btf.member("inode", "i_mode"), "d_inode": btf.member("dentry", "d_inode"),
            "p_dentry": btf.member("path", "dentry"), "real_parent": btf.member("task_struct", "real_parent"),
-           "tgid": btf.member("task_struct", "tgid"), "start_boottime": btf.member("task_struct", "start_boottime")}
+           "tgid": btf.member("task_struct", "tgid"), "start_boottime": btf.member("task_struct", "start_boottime"),
+           "group_leader": btf.member("task_struct", "group_leader")}
     if any(out[k] is None for k in ("f_mode", "f_inode", "i_mode", "d_inode", "p_dentry", "real_parent", "tgid",
-                                    "start_boottime")):
+                                    "start_boottime", "group_leader")):
         return None
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
@@ -167,7 +168,9 @@ def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_
         b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "cgroup"),
         b.ldx_dw(2, 0, 8),                          # desde cuándo está frenado el padre
-        b.ldx_dw(3, 8, off["start_boottime"]),
+        b.ldx_dw(3, 8, off["group_leader"]),        # el nacimiento del PROCESO (su hilo principal), no del hilo
+        ("jeq_imm", 3, 0, "cgroup"),
+        b.ldx_dw(3, 3, off["start_boottime"]),
         ("jgt_reg", 2, 3, "cgroup"),                # este hijo ya existía: no es suyo
         b.ldx_dw(7, 0, 0),
         ("ja", "check"),
@@ -177,8 +180,10 @@ def program(hook: str, off: dict, armed_fd: int, tgid_fd: int, cg_fd: int, hits_
         b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
         b.ldx_dw(2, 0, 8),
-        b.ldx_dw(3, 8, off["start_boottime"]),
-        ("jgt_reg", 2, 3, "allow"),                 # ya estaba en ese cgroup antes del freno
+        b.ldx_dw(3, 8, off["group_leader"]),
+        ("jeq_imm", 3, 0, "allow"),
+        b.ldx_dw(3, 3, off["start_boottime"]),
+        ("jgt_reg", 2, 3, "allow"),                 # ese proceso ya estaba en ese cgroup antes del freno
         b.ldx_w(9, 0, 16),                          # la cuenta del cgroup frenado
         b.ldx_dw(7, 0, 0),
         b.call(b.HELPER_UID_GID),
@@ -335,6 +340,8 @@ class Brake:
         if pid <= 1 or pid == os.getpid() or (pid not in self.frozen and len(self.frozen) >= MAX_FROZEN):
             return False
         until, since = _now_ns() + hold_ns, _boot_ns()
+        if pid in self.frozen:   # frenado otra vez (otro cebo, el lanzador): sus hijos de desde la primera vez, siguen
+            since = min(since, self.frozen[pid].get("since") or since)
         try:
             b.map_update(self.tgid_fd, struct.pack("<I", pid), struct.pack("<QQ", until, since))
             with self.lock:
@@ -357,7 +364,7 @@ class Brake:
         with self.lock:
             rec = self.frozen_cg.setdefault(cgroup, {"until": until, "path": cg_path, "anchors": set(), "seen": set(),
                                                      "uid": uid, "since": since})
-            rec["until"], rec["since"] = until, since
+            rec["until"], rec["since"], rec["uid"] = until, since, uid
             rec["anchors"] |= {anchor}
             rec["seen"] |= {pid}
             if cg_path:

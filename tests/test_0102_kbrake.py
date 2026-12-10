@@ -20,7 +20,7 @@ OFF = {"hooks": {k: i + 100 for i, k in enumerate(kbrake.HOOKS)}, "f_mode": 20, 
        "perm_mask": 1, "arg": {"permission": 0, "open": 0, "ftruncate": 0, "mmap": 0, "unlink": 1, "rename": 1,
                                "truncate": 0},
        "f_inode": 32, "i_mode": 0, "d_inode": 48, "p_dentry": 8, "real_parent": 1400, "tgid": 1300,
-       "start_boottime": 1600}
+       "start_boottime": 1600, "group_leader": 1700}
 
 
 def decode(prog: bytes) -> list[tuple]:
@@ -36,7 +36,7 @@ class Assembly(unittest.TestCase):
                 if code & 0x07 == 0x05 and code not in (0x85, 0x95):   # saltos (no call, no exit)
                     self.assertTrue(0 <= i + 1 + off < n, (hook, i, off))
             self.assertEqual(insns[-1][0], 0x95)                       # termina en exit
-            self.assertLess(n, 100)
+            self.assertLess(n, 120)
 
     def test_reads_and_non_regular_files_do_not_touch_the_maps(self):
         """file_permission sin MAY_WRITE, file_open sin FMODE_WRITE y lo que no es un fichero regular (un pipe, un
@@ -61,8 +61,10 @@ class Assembly(unittest.TestCase):
         self.assertEqual(loads.count(OFF["start_boottime"]), 2)      # hijos y cgroup: nacidos después del freno
         self.assertIn(bpflsm.HELPER_UID_GID, [x[3] for x in insns if x[0] == 0x85])   # el cgroup, solo su cuenta
 
-    def test_values_carry_since_and_uid(self):
-        self.assertEqual(len(struct.pack("<QQI4x", 1, 2, 3)), 24)
+    def test_birth_is_the_process_not_the_thread(self):
+        insns = decode(kbrake.program("permission", OFF, 3, 4, 5, 6))
+        loads = [x[2] for x in insns if x[0] == 0x79]
+        self.assertEqual(loads.count(OFF["group_leader"]), 2)
 
     def test_it_denies_with_eperm_and_allows_with_zero(self):
         insns = decode(kbrake.program("unlink", OFF, 3, 4, 5, 6))
@@ -179,6 +181,20 @@ class BrakeLogic(unittest.TestCase):
         t = self.k.idle_since
         self.k.refresh(lambda pid, start: True)
         self.assertEqual(self.k.idle_since, t)
+
+    def test_freezing_again_keeps_the_first_since(self):
+        """El lanzador frenado otra vez (otro cebo): sus hijos de desde la primera vez siguen frenados."""
+        self.k.freeze(50)
+        first = self.k.frozen[50]["since"]
+        self.k.freeze(50)
+        self.assertEqual(self.k.frozen[50]["since"], first)
+        until, since = struct.unpack("<QQ", self.m.by_name(b"arx_brk_tgid")[struct.pack("<I", 50)])
+        self.assertEqual(since, first)
+
+    def test_the_cgroup_value_carries_since_and_uid(self):
+        self.k.freeze(60, cgroup=901, cg_path="user.slice/user-1001.slice/session-3.scope", anchor=59, uid=1001)
+        until, since, uid = struct.unpack("<QQI4x", self.m.by_name(b"arx_brk_cg")[struct.pack("<Q", 901)])
+        self.assertEqual((since, uid), (self.k.frozen[60]["since"], 1001))
 
     def test_denials_are_counted_per_writer(self):
         self.m.update(self.k.hits_fd, struct.pack("<I", 4242), struct.pack("<Q", 7))
@@ -317,9 +333,79 @@ class GateIntegration(unittest.TestCase):
             self.g._unhalt(4246)
         self.assertEqual(self.thawed, [4246])
 
+    def test_born_after_rounds_in_favour_of_braking(self):
+        tick = 10**9 // self.gate._CLK_TCK
+        with mock.patch.object(self.gate, "_start_of", lambda pid: 1000):
+            self.assertTrue(self.gate._born_after(1, 1000 * tick + tick // 2))   # en el mismo tick: frenar
+            self.assertFalse(self.gate._born_after(1, 1002 * tick))
+
+    def test_the_launcher_is_stopped_only_in_a_session_never_a_service(self):
+        calls = []
+        self.g._stop_spawner = lambda pid, uids, cg, skip_shells=False: calls.append(cg) or None
+        for cg, expect in (("user.slice/user-1001.slice/session-4.scope", 1), ("system.slice/smbd.service", 0)):
+            calls.clear()
+            rec_cg = cg
+            with mock.patch.object(self.gate, "who", lambda pid, c=rec_cg: {"cgroup": c}), \
+                    mock.patch.object(self.gate, "open_intent", lambda pid: "write"), \
+                    mock.patch.object(self.gate, "_halt", create=True), \
+                    mock.patch.object(self.gate, "_bait_tampered", lambda efd, pid: None), \
+                    mock.patch.object(self.gate, "_fd_path", lambda efd: "/srv/x/.!b.docx"), \
+                    mock.patch.object(self.gate, "_start_of", lambda pid: 1), \
+                    mock.patch("builtins.open", mock.mock_open(read_data="Uid:\t1001\t1001\t1001\t1001\n")), \
+                    mock.patch.object(self.gate.os, "readlink", lambda p: "/usr/bin/python3"):
+                self.g._halt = lambda pid: True
+                self.g._respond = lambda efd, allow: None
+                self.g.pending_since = 0.0
+                self.g.counts = __import__("collections").Counter()
+                self.g.handle_canary(3, 4242)
+            self.assertEqual(len(calls), expect, cg)
+
     def test_the_setting_turns_it_off(self):
         self.assertFalse(kbrake.settings({"ransomware": {"kernel_brake": "off"}})["enabled"])
         self.assertTrue(kbrake.settings({})["enabled"])
+
+
+class OutboundSweepServes(unittest.TestCase):
+    """Solo un servicio de systemd con más de 10 min que escucha hace de una cuenta un servidor; un `nc -l` del bot (en
+    su sesión o lanzado por cron) no la rebaja."""
+
+    def proc(self, cgroup: str, age_s: int, listening: bool):
+        import shutil
+        import tempfile
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        uid = os.getuid()
+        os.makedirs(f"{root}/net")
+        line = f"   0: 00000000:7A69 00000000:0000 0A 00000000:00000000 00:00000000 00000000 {uid} 0 4242 1\n"
+        with open(f"{root}/net/tcp", "w") as f:
+            f.write("  sl  local_address ...\n" + (line if listening else ""))
+        open(f"{root}/net/tcp6", "w").close()
+        tick = os.sysconf("SC_CLK_TCK")
+        with open(f"{root}/uptime", "w") as f:
+            f.write("100000.0 1.0\n")
+        os.makedirs(f"{root}/77/fd")
+        with open(f"{root}/77/cgroup", "w") as f:
+            f.write(f"0::/{cgroup}\n")
+        start = int((100000 - age_s) * tick)
+        with open(f"{root}/77/stat", "w") as f:
+            f.write("77 (x) S " + " ".join(["0"] * 18) + f" {start} 0\n")
+        os.symlink("socket:[4242]", f"{root}/77/fd/3")
+        return root
+
+    def test_a_long_running_service_listening_is_a_server(self):
+        from arx.modules import netnew
+        self.assertTrue(netnew._serves(os.getuid(), proc=self.proc("system.slice/gitea.service", 3600, True)))
+
+    def test_a_listener_from_cron_or_just_opened_is_not(self):
+        from arx.modules import netnew
+        self.assertFalse(netnew._serves(os.getuid(), proc=self.proc("system.slice/cron.service", 3600, True)))
+        self.assertFalse(netnew._serves(os.getuid(), proc=self.proc("system.slice/gitea.service", 30, True)))
+        self.assertFalse(netnew._serves(os.getuid(), proc=self.proc("user.slice/user-1000.slice/session-2.scope",
+                                                                    3600, True)))
+
+    def test_a_container_process_makes_it_one(self):
+        from arx.modules import netnew
+        self.assertTrue(netnew._serves(os.getuid(), proc=self.proc("system.slice/docker-abc.scope", 5, False)))
 
 
 class OutboundSweep(unittest.TestCase):

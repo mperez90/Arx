@@ -45,13 +45,16 @@ for mode in $MODES; do
        systemctl restart arx-gate; sleep 3
        find $D -type f ! -name '.!*' -exec sha256sum {} + | sort -k2 > /root/rlab-before.txt"
     T0=$(date +%s.%N)
-    # en una sesión propia de su cuenta (su -l: pam_systemd la pone en user-<uid>.slice), como un cifrador de verdad
-    h "cd /tmp && (su -l arxlab -s /bin/bash -c 'setsid timeout 120 $PY /usr/local/lib/rlab-emu.py $mode $D </dev/null >/dev/null 2>&1 &' </dev/null >/dev/null 2>&1 &)"
-    # que haya arrancado (sudo y setsid tardan un momento) y luego hasta que esté parado (T) o termine; como mucho 90 s
+    # en un scope de su cuenta (user-<uid>.slice/run-….scope), como un cifrador que corre en la sesión de esa persona
+    # (su -l desde la sesión de root no crea otra: seguiría en la de root)
+    h "cd /tmp && U=\$(id -u arxlab) && systemd-run --quiet --scope --uid=arxlab --slice=user-\$U.slice \
+       --unit=run-rlab-$mode-\$RANDOM setsid timeout 120 $PY /usr/local/lib/rlab-emu.py $mode $D </dev/null >/dev/null 2>&1 &"
+    # que haya arrancado (systemd-run y setsid tardan un momento) y luego hasta que esté parado (T) o termine; 90 s
     if ! h "for i in \$(seq 1 80); do pgrep -u arxlab -f '$EMU' >/dev/null && exit 0; sleep 0.1; done; exit 1"; then
         RESULTS+=("$(printf '%-8s el cifrador no arrancó (la medida no vale)' "$mode")"); echo "  ${RESULTS[${#RESULTS[@]}-1]}"
         continue
     fi
+    h "p=\$(pgrep -u arxlab -f '$EMU' | head -1); echo \"  (cgroup del cifrador: \$(cut -d: -f3 /proc/\$p/cgroup))\""
     STATE="corre"
     for _ in $(seq 1 90); do
         # los python3 del cifrador (no el timeout que lo lanzó): parado = alguno en T y ninguno en R/D (el padre de

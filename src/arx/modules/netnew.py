@@ -159,38 +159,53 @@ def _internal(addr: str) -> bool:
     return a.is_private and not a.is_loopback
 
 
-def _serves(uid: int) -> bool:
-    """¿Tiene esa cuenta algún proceso en escucha (un servidor: sus conexiones las puede elegir un usuario de fuera)?
-    También si alguno vive en un contenedor (su uid es el del host, pero no es esa cuenta)."""
+def _serves(uid: int, proc: str = "/proc") -> bool:
+    """¿Es esa cuenta la de un servidor (sus conexiones las puede elegir un usuario de fuera)? Solo si un proceso suyo
+    que vive en la unidad de un servicio (no cron ni atd: el bot del señuelo corría desde cron) y lleva más de 10 min
+    tiene un socket en escucha. Un oyente que abre la propia cuenta comprometida (un `nc -l`) no la rebaja. También si
+    algún proceso suyo vive en un contenedor (su uid es el del host, pero no es esa cuenta)."""
     import os as _os
+    import re as _re
+    listen = set()
+    for path in (f"{proc}/net/tcp", f"{proc}/net/tcp6"):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) > 9 and p[3] == "0A" and p[7] == str(uid):
+                        listen.add(p[9])
+        except OSError:
+            continue
     try:
-        listen = set()
-        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-            try:
-                with open(path, encoding="ascii", errors="replace") as f:
-                    next(f, None)
-                    for line in f:
-                        p = line.split()
-                        if len(p) > 9 and p[3] == "0A" and p[7] == str(uid):
-                            listen.add(p[9])
-            except OSError:
+        names = _os.listdir(proc)
+        uptime = float(open(f"{proc}/uptime").read().split()[0])
+        tick = _os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return False
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            if _os.stat(f"{proc}/{name}").st_uid != uid:
                 continue
-        if listen:
+            with open(f"{proc}/{name}/cgroup", encoding="utf-8", errors="replace") as f:
+                cg = f.read()
+        except OSError:
+            continue
+        if "docker-" in cg or "containerd" in cg or "libpod-" in cg or "/kubepods" in cg:
             return True
-        for name in _os.listdir("/proc"):
-            if not name.isdigit():
-                continue
-            try:
-                if _os.stat(f"/proc/{name}").st_uid != uid:
-                    continue
-                with open(f"/proc/{name}/cgroup", encoding="utf-8", errors="replace") as f:
-                    cg = f.read()
-            except OSError:
-                continue
-            if "docker-" in cg or "containerd" in cg or "libpod-" in cg or "/kubepods" in cg:
-                return True
-    except OSError:
-        return True
+        unit = _re.search(r"system\.slice/(?:[^/]+\.slice/)?([^/\n]+)\.service", cg)
+        if not listen or not unit or unit.group(1) in ("cron", "crond", "atd"):
+            continue
+        try:
+            with open(f"{proc}/{name}/stat", encoding="ascii", errors="replace") as f:
+                age = uptime - int(f.read().rsplit(")", 1)[1].split()[19]) / tick
+            fds = {_os.readlink(f"{proc}/{name}/fd/{fd}")[8:-1] for fd in _os.listdir(f"{proc}/{name}/fd")}
+        except (OSError, ValueError, IndexError):
+            continue
+        if age > 600 and fds & listen:
+            return True
     return False
 
 

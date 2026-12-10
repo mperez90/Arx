@@ -738,6 +738,18 @@ class Gate:
             self.counts["brake_frozen"] += 1
             self.gate_stopped = getattr(self, "gate_stopped", set()) | {pid}   # el aviso de cómplice mira solo estos
 
+    def _brake_siblings(self, parent: int, pid: int, uid: list, cg: str) -> None:
+        """Los hijos que el lanzador ya tenía (mismos uid y cgroup), al freno uno a uno: nacieron antes del freno y el
+        núcleo no los cubre por su padre."""
+        brake = getattr(self, "brake", None)
+        if brake is None:
+            return
+        for child in _children(parent):
+            if child == pid or child in brake.frozen:
+                continue
+            if [str(_real_uid(child))] == [str(u) for u in uid] and ((who(child) or {}).get("cgroup") or "") == cg:
+                brake.freeze(child, _start_of(child), root=parent)
+
     def _unhalt(self, pid: int) -> None:
         """Fuera del freno y SIGCONT, en ese orden (leyó el cebo, no escribió)."""
         brake = getattr(self, "brake", None)
@@ -902,15 +914,19 @@ class Gate:
                 self._respond(efd, intent != "write" or self.observing())
             self.pending_since = 0.0
         self.counts["bait"] += 1
-        if rec is not None and rec["intent"] == "write" and stopped:
-            # ya contestado: el que lo lanzó (si no es una shell ni sshd) también se para y frena; un cifrador que lanza
-            # un proceso por fichero no lanza el siguiente (lab de ransomware, modo «perfile», con un cómplice)
+        cg_rec = (rec or {}).get("who", {}).get("cgroup") or "" if rec else ""
+        if rec is not None and rec["intent"] == "write" and stopped and (_SESSION_CG.search(cg_rec) or
+                                                                          _CONFINE_CG.search(cg_rec)):
+            # ya contestado: en una sesión (nunca un servicio: el maestro de smbd o de gunicorn pararía a todos), el que
+            # lo lanzó (si no es una shell ni sshd) también se para y frena, y los otros hijos que ya tenía, uno a uno:
+            # un cifrador con un proceso por fichero, o con varios trabajadores, no sigue (lab de ransomware)
             try:
                 uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
                                                                   errors="replace") if line.startswith("Uid:")), [])
-                parent = self._stop_spawner(pid, uids, (rec.get("who") or {}).get("cgroup") or "", skip_shells=True)
+                parent = self._stop_spawner(pid, uids, cg_rec, skip_shells=True)
                 if parent:
                     rec["parent"] = parent
+                    self._brake_siblings(parent["pid"], pid, uids[:1], cg_rec)
             except Exception:  # noqa: BLE001
                 self.counts["errors"] += 1
         if rec is not None:
@@ -1480,8 +1496,8 @@ _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 def _born_after(pid: int, since_boot_ns: int) -> bool:
     """¿Nació ese proceso después de `since_boot_ns` (CLOCK_BOOTTIME)? Su arranque en /proc está en ticks desde el
     arranque del sistema."""
-    start = _start_of(pid)
-    return start is not None and start * (10**9 // max(1, _CLK_TCK)) >= since_boot_ns
+    start = _start_of(pid)   # en ticks (10 ms): se redondea a favor de frenar
+    return start is not None and (start + 1) * (10**9 // max(1, _CLK_TCK)) > since_boot_ns
 
 
 def _proc_state(pid: int) -> str:
@@ -1490,6 +1506,20 @@ def _proc_state(pid: int) -> str:
             return f.read().rsplit(")", 1)[1].split()[0]
     except (OSError, IndexError):
         return ""
+
+
+def _children(pid: int, limit: int = 256) -> list[int]:
+    out = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in names:
+        if name.isdigit() and _ppid(int(name)) == pid:
+            out.append(int(name))
+            if len(out) >= limit:
+                break
+    return out
 
 
 def _descendants(roots: set[int], limit: int = 256) -> list[int]:
