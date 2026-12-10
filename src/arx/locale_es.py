@@ -5353,4 +5353,97 @@ ES = {
         "observar (lo inequívoco se sigue conteniendo)",
     "Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, ransomware, a reverse shell, brute force) is still contained; what is only new is just alerted.":
         "Modo {target}: se aplica en el próximo barrido. Lo inequívoco (una intrusión confirmada, un ransomware, una reverse shell, la fuerza bruta) se sigue conteniendo; lo que solo es nuevo, solo se avisa.",
+    # rc7: triaje del día 0 y protección desde ya
+    "is this server already compromised? A one-time check that needs no baseline (processes, network, persistence, accounts, binaries, kernel)":
+        "¿ya está comprometido este servidor? Una comprobación de una vez que no necesita línea base (procesos, red, persistencia, cuentas, binarios, núcleo)",
+    "the findings as JSON":
+        "los hallazgos en JSON",
+    "\n10) Protection from now on  (first a check that this server is not already compromised; then Arx guards it and learns it at the same time, and seals the baseline by itself)":
+        "\n10) Protección desde ya  (primero se comprueba que este servidor no esté ya comprometido; después Arx lo vigila y lo aprende a la vez, y sella la línea base por sí solo)",
+    "\n▸ Protection":
+        "\n▸ Protección",
+    "\nArx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse shell, brute force) is contained already, while it learns what is normal here. See it:  arx status\n":
+        "\nArx vigila este servidor desde ya: lo inequívoco (una intrusión, un ransomware, una reverse shell, la fuerza bruta) ya se contiene, mientras aprende lo normal de aquí. Míralo:  arx status\n",
+    "   ⚠ The check could not finish ({e}). Repeat it with:  arx triage":
+        "   ⚠ La comprobación no pudo terminar ({e}). Repítela con:  arx triage",
+    "   ⚠ The service could not be installed ({e}):  arx service install":
+        "   ⚠ No se pudo instalar el servicio ({e}):  arx service install",
+    "   Start protecting now? (y/n)":
+        "   ¿Empezar a proteger ya? (s/n)",
+    "▸ Arx triage: is this server already compromised? (nothing depends on a baseline)":
+        "▸ Triaje de Arx: ¿está ya comprometido este servidor? (nada depende de una línea base)",
+    "\n✓ No sign of a previous compromise. Arx can learn this server as it is.":
+        "\n✓ Ninguna señal de un compromiso anterior. Arx puede aprender este servidor tal como está.",
+    "arx triage needs root (it reads every process, /etc/shadow and the kernel)":
+        "arx triage necesita root (lee todos los procesos, /etc/shadow y el núcleo)",
+    "  {label:<12} {v}":
+        "  {label:<12} {v}",
+    "\n⚠ {n} serious sign(s): treat the server as possibly compromised. They will never be learned as normal; the guard contains what is unequivocal. If a kernel or system program was replaced, the safe way out is to reinstall the server and restore your data from a backup.":
+        "\n⚠ {n} señal(es) grave(s): trata el servidor como posiblemente comprometido. Nunca se aprenderán como normales; el guardián contiene lo inequívoco. Si se sustituyó el núcleo o un programa del sistema, la salida segura es reinstalar el servidor y recuperar tus datos de una copia.",
+    "the kernel is tainted ({flags}){tail}":
+        "el núcleo está marcado ({flags}){tail}",
+    "code that is not from your distribution was loaded into the kernel; if no visible module explains it, something is hiding there":
+        "se cargó en el núcleo código que no es de tu distribución; si ningún módulo visible lo explica, algo se esconde ahí",
+    "a program runs from a place anyone can write: {exe} (pid {pid})":
+        "un programa corre desde un sitio en el que cualquiera escribe: {exe} (pid {pid})",
+    "droppers and bots run from /tmp, /var/tmp or /dev/shm; software you install does not":
+        "los droppers y los bots corren desde /tmp, /var/tmp o /dev/shm; el software que instalas, no",
+    "account {user} has an empty password":
+        "la cuenta {user} tiene la contraseña vacía",
+    "anyone can log in as it, wherever passwords are accepted":
+        "cualquiera puede entrar con ella allí donde se acepten contraseñas",
+    "system program(s) no longer match package {pkg}: {files}":
+        "programa(s) del sistema que ya no coinciden con el paquete {pkg}: {files}",
+    "a user-space rootkit replaces ps, ls, ss or sshd so they lie or let it in":
+        "un rootkit de usuario sustituye ps, ls, ss o sshd para que mientan o le dejen entrar",
+    "{path} runs with its owner's privileges (SUID/SGID) and belongs to no package":
+        "{path} corre con los privilegios de su dueño (SUID/SGID) y no es de ningún paquete",
+    "a SUID copy of a shell is the classic way back to root":
+        "una copia SUID de una shell es el camino clásico de vuelta a root",
+    "{exe} listens on {local} ({proto})":
+        "{exe} escucha en {local} ({proto})",
+    "a listener from a temporary place or from a deleted file is a backdoor waiting for its owner":
+        "un oyente desde un sitio temporal o desde un fichero borrado es una puerta trasera esperando a su dueño",
+    "{path} changed {d} day(s) ago ({n} key(s)): check every key is yours":
+        "{path} cambió hace {d} día(s) ({n} llave(s)): comprueba que todas son tuyas",
+    "an attacker who gets in adds a key to come back without a password":
+        "un atacante que entra añade una llave para volver sin contraseña",
+    "the {check} check could not run ({e})":
+        "la comprobación de {check} no pudo correr ({e})",
+    "nothing found ✓":
+        "nada encontrado ✓",
+    "{n} to review":
+        "{n} que revisar",
+    "{path} downloads code and runs it (or opens a channel out): {items}":
+        "{path} baja código y lo ejecuta (o abre un canal hacia fuera): {items}",
+    "no administrator schedules that: it is what a bot leaves to come back":
+        "ningún administrador programa eso: es lo que deja un bot para volver",
+    "{path} runs a program from a place anyone can write: {items}":
+        "{path} ejecuta un programa desde un sitio en el que cualquiera escribe: {items}",
+    "a service that starts what anyone could have put there":
+        "un servicio que arranca lo que cualquiera pudo dejar ahí",
+    "/etc/ld.so.preload loads {items} into every program":
+        "/etc/ld.so.preload carga {items} en todos los programas",
+    "it is how user-space rootkits hide processes and files; it is rarely legitimate":
+        "así esconden procesos y ficheros los rootkits de usuario; rara vez es legítimo",
+    ": no loaded module explains it":
+        ": ningún módulo cargado lo explica",
+    "{path}: a repository without signature check: {items}":
+        "{path}: un repositorio sin comprobación de firma: {items}",
+    "anything it serves is installed as if it were from your distribution":
+        "lo que sirva se instala como si fuera de tu distribución",
+    "{path}: {items}":
+        "{path}: {items}",
+    "sshd asks a program for the keys, or accepts empty passwords: check it is yours":
+        "sshd le pide las llaves a un programa, o acepta contraseñas vacías: comprueba que es cosa tuya",
+    "processes":
+        "procesos",
+    "network":
+        "red",
+    "accounts":
+        "cuentas",
+    "binaries":
+        "binarios",
+    "kernel":
+        "núcleo",
 }

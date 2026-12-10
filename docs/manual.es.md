@@ -505,6 +505,34 @@ Claves: `lang`, `openai_key`/`anthropic_key`/`kimi_key` y sus `*_model`, `word`,
 debe poder leerlo solo su dueño (`chmod 600`); si no, Arx lo rechaza. Aquí Telegram no espera a tu
 mensaje: indica `telegram_chat_id`.
 
+### 5.1.1 `arx triage`: ¿está ya comprometido este servidor?
+
+```bash
+sudo arx triage            # una comprobación de una vez; `arx setup` la hace antes de proteger
+sudo arx triage --json     # los hallazgos en JSON
+```
+
+Arx vigila y aprende desde que se instala, así que lo que un atacante ya dejó no puede aprenderse como normal. Esta
+comprobación no necesita línea base. Busca lo que un ataque deja en un servidor Linux:
+
+- **Procesos:** programas que corren desde memoria, desde un fichero borrado o desde un sitio en el que cualquiera
+  escribe (`/tmp`, `/var/tmp`, `/dev/shm`); mineros y herramientas de intruso por su binario o su línea de órdenes.
+- **Red:** shells con un canal hacia fuera, conexiones a direcciones que señalan las vacunas, y oyentes de programas
+  de un sitio temporal o de un fichero borrado.
+- **Persistencia:** entradas de cron, at, systemd, inicio de shell, `rc.local` y `motd` que bajan código y lo
+  ejecutan. También unidades que ejecutan desde sitios escribibles, un `/etc/ld.so.preload` con contenido,
+  repositorios sin comprobación de firma, y un `sshd` que le pide las llaves a un programa o acepta contraseñas
+  vacías.
+- **Cuentas:** uid 0 distinto de root, contraseñas vacías, y llaves SSH añadidas en las dos últimas semanas.
+- **Binarios:** programas del sistema (`ps`, `ls`, `ss`, `sshd`, `sudo`…) que ya no coinciden con su paquete, y
+  ficheros SUID/SGID que no son de ningún paquete.
+- **Núcleo:** módulos fuera de árbol, sin firmar o escondidos, y un «taint» del núcleo que ningún módulo visible
+  explica.
+
+Lo que encuentra nunca se aprende como normal. El guardián contiene lo inequívoco en su primer barrido, como siempre. Si
+se sustituyó el núcleo o un programa del sistema, la salida segura es reinstalar y recuperar tus datos de una copia. El
+código de salida 2 indica que hubo algo grave.
+
 ### 5.2 `arx recon`: el mapa del servidor
 
 ```bash

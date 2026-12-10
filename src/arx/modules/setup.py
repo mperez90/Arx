@@ -334,6 +334,17 @@ def _run() -> int:
                              "what is exposed and what leaks, and proposes fixes; it changes nothing (y/n)"),
                           tr("y") if interactive else "n", key="review_now").lower() in ("y", "s")
 
+    # rc7, minuto cero: proteger desde ya, sin días de aprendizaje sin defensa. «Sí» por defecto ante una persona, como
+    # root y con systemd (sin terminal, solo si se pide: instala un servicio)
+    can_start = hasattr(os, "geteuid") and os.geteuid() == 0 and os.path.isdir("/run/systemd/system")
+    start_now = False
+    if can_start:
+        print(tr("\n10) Protection from now on  (first a check that this server is not already compromised; then Arx "
+                 "guards it and learns it at the same time, and seals the baseline by itself)"))
+        interactive = _ANSWERS is None and sys.stdin is not None and sys.stdin.isatty()
+        start_now = _ask(tr("   Start protecting now? (y/n)"), tr("y") if interactive else "n",
+                         key="start_now").lower() in ("y", "s")
+
     cfg.update(
         {
             "telemetry": telemetry.decide(join, cfg.get("telemetry")),
@@ -370,5 +381,20 @@ def _run() -> int:
             print(tr("   ⚠ The review could not finish ({e}). Repeat it with:  arx vulns review", e=type(e).__name__))
     elif vul_on and not vul_prev.get("enabled"):
         print(tr("\nThe first vulnerability check runs with the guard within the hour; or now:  arx vulns update"))
+    if start_now:
+        from arx.modules import service, triage
+        print()
+        try:
+            triage.run_cli()
+        except Exception as e:  # noqa: BLE001 - la configuración ya está guardada: el triaje se repite con arx triage
+            print(tr("   ⚠ The check could not finish ({e}). Repeat it with:  arx triage", e=type(e).__name__))
+        print(tr("\n▸ Protection"))
+        try:
+            service.install()
+        except Exception as e:  # noqa: BLE001
+            print(tr("   ⚠ The service could not be installed ({e}):  arx service install", e=type(e).__name__))
+        print(tr("\nArx guards this server from now on: what is unequivocal (an intrusion, ransomware, a reverse "
+                 "shell, brute force) is contained already, while it learns what is normal here. See it:  arx status\n"))
+        return 0
     print(tr("\nNext step:  arx recon\n"))
     return 0

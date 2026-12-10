@@ -498,6 +498,32 @@ Keys: `lang`, `openai_key`/`anthropic_key`/`kimi_key` and their `*_model`, `word
 must be readable only by its owner (`chmod 600`), or Arx refuses it. Telegram does not wait for your
 message here: give `telegram_chat_id`.
 
+### 5.1.1 `arx triage`: is this server already compromised?
+
+```bash
+sudo arx triage            # a one-time check; `arx setup` runs it before protecting
+sudo arx triage --json     # the findings as JSON
+```
+
+Arx guards and learns from the moment it is installed, so whatever an attacker already left must not be learned as
+normal. This check needs no baseline. It looks for what an attack leaves on a Linux server:
+
+- **Processes:** programs running from memory, from a deleted file or from a place anyone can write (`/tmp`,
+  `/var/tmp`, `/dev/shm`); miners and intruder tools named by their binary or command line.
+- **Network:** shells with a channel out, connections to addresses the vaccines flag, and listeners of programs from a
+  temporary place or a deleted file.
+- **Persistence:** cron, at, systemd, shell start-up, `rc.local` and `motd` entries that download code and run it.
+  Also units that run programs from writable places, a non-empty `/etc/ld.so.preload`, repositories without signature
+  checks, and an `sshd` that asks a program for the keys or accepts empty passwords.
+- **Accounts:** uid 0 other than root, empty passwords, and SSH keys added in the last two weeks.
+- **Binaries:** system programs (`ps`, `ls`, `ss`, `sshd`, `sudo`…) that no longer match their package, and SUID/SGID
+  files from no package.
+- **Kernel:** out-of-tree, unsigned or hidden modules, and a kernel taint that no visible module explains.
+
+What it finds is never learned as normal. The guard contains what is unequivocal in its first sweep, as always. If a
+kernel or system program was replaced, the safe way out is to reinstall and restore your data from a backup. Exit
+code 2 means there was something serious.
+
 ### 5.2 `arx recon`: map the server
 
 ```bash

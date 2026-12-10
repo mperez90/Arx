@@ -42,6 +42,12 @@ window, license, alerts, automatic response, improvement program.
 .B \-\-show
 prints the configuration with secrets redacted.
 .TP
+.BR "triage " [ \-\-json ]
+Is this server already compromised? A one-time check that needs no baseline: processes from memory or writable
+places, shells with a channel out, persistence that downloads and runs code, uid 0 accounts, empty passwords, system
+programs that no longer match their package, SUID from no package, hidden or unsigned kernel modules. What it finds is
+never learned as normal. Exit code 2: something serious.
+.TP
 .BR "recon " [ "\-\-json \fIpath\fP" ] " " [ \-\-no\-save ]
 Read-only map of the host: hardware, packages, services, ports, users, SUID, cron, network.
 Saves the inventory as JSON unless

@@ -605,8 +605,10 @@ def download_exec(items) -> list:
     """Las líneas añadidas que bajan código y lo ejecutan (o abren un canal de vuelta)."""
     out = []
     for i in items or ():
+        # unidad: [Service] ExecStart= (el analizador guarda las claves en minúsculas: con «Exec» no casaba nunca y un
+        # ExecStart que baja y ejecuta código pasaba por un cambio normal de unidad)
         text = i if isinstance(i, str) else (i[2] if isinstance(i, tuple) and len(i) == 3 and
-                                             str(i[1]).startswith("Exec") else None)   # unidad: [Service] ExecStart=
+                                             str(i[1]).lower().startswith("exec") else None)
         if isinstance(text, str) and _DOWNLOAD_EXEC_RE.search(text):
             out.append(i)
     return out
@@ -636,6 +638,11 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
         return Change("high", tr("the file can no longer be understood ({why}): review it by hand",
                                  why=after.reason))
     added, removed = _diff(before, after)
+    # descargar y ejecutar plantado es crítico en cualquier sitio que ejecute órdenes, antes de la gradación de cada grupo
+    # (rc7: en una unidad de systemd la rama propia lo dejaba en «alto»)
+    if group in _RUNS_COMMANDS and download_exec(added):
+        return Change("crit", tr("a command that downloads code and runs it (or opens a channel out) was planted: "
+                                 "{items}", items=_short(download_exec(added))), added, removed)
     if not added and not removed:
         if before is not None and before.ok and after is not None and before.canon != after.canon:
             sev = "high" if group in ("sudoers", "sudoers_d") else "med"
@@ -740,9 +747,6 @@ def classify(group: str, before: Parsed | None, after: Parsed | None) -> Change 
             return Change("high" if runs else "med", tr("device rule changed{runs}: {items}",
                           runs=tr(" (runs a command)") if runs else "", items=_short(runs or added)), added, removed)
         return Change("low", tr("device rule removed: {items}", items=_short(removed)), added, removed)
-    if group in _RUNS_COMMANDS and download_exec(added):
-        return Change("crit", tr("a command that downloads code and runs it (or opens a channel out) was planted: "
-                                 "{items}", items=_short(download_exec(added))), added, removed)
     if group in ("at_jobs", "anacron"):
         if added:
             return Change("high", tr("new scheduled command: {items}", items=_short(added)), added, removed)

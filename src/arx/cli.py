@@ -517,6 +517,11 @@ def cmd_blocks(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_triage(args: argparse.Namespace) -> int:
+    from arx.modules import triage
+    return triage.run_cli(as_json=args.json)
+
+
 def cmd_ai(args: argparse.Namespace) -> int:
     from arx.ai import cli as ai_cli
     return ai_cli.run(args)
@@ -803,6 +808,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_undo = sub.add_parser("undo", help=tr("list or undo what Arx did on its own (blocks, confinements, "
                                             "accounts, quarantine)"))
     p_undo.add_argument("ref", nargs="?", default=None, help=tr("id, IP or account (see arx undo)"))
+    p_tri = sub.add_parser("triage", help=tr("is this server already compromised? A one-time check that needs no "
+                                             "baseline (processes, network, persistence, accounts, binaries, kernel)"))
+    p_tri.add_argument("--json", action="store_true", help=tr("the findings as JSON"))
     p_blk = sub.add_parser("blocks", help=tr("what an intrusion left blocked with no time limit: keep it, make it "
                                              "permanent or lift it"))
     p_blk.add_argument("what", nargs="?", choices=["keep", "permanent", "lift"], default=None)
@@ -931,7 +939,7 @@ def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
     term.install(term.grammar(p))  # solo si stdout es una terminal: usuarios, comandos y rutas en color
-    handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
+    handlers = {"undo": cmd_undo, "blocks": cmd_blocks, "triage": cmd_triage, "setup": cmd_setup, "recon": cmd_recon, "learn": cmd_learn,
                 "guard": cmd_guard, "status": cmd_status, "authorize": cmd_authorize, "unlock": cmd_unlock,
                 "unblock": cmd_unblock,
                 "recover": cmd_recover,

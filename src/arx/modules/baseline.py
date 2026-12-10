@@ -440,6 +440,13 @@ def _attacker_marks() -> tuple[set, set, set]:
                 paths.add(str(q["origin"]))
     except Exception:  # noqa: BLE001
         pass
+    try:   # lo que el triaje del día 0 señaló (rc7): ya estaba aquí al instalar, y no por eso es normal
+        from arx.modules import triage
+        tpaths, tusers = triage.flagged()
+        paths |= tpaths
+        users |= tusers
+    except Exception:  # noqa: BLE001
+        pass
     return users, ips, paths
 
 
