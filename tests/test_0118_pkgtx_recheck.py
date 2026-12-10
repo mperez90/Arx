@@ -59,5 +59,32 @@ class Recheck(unittest.TestCase):
         self.assertFalse(response._package_manager_running(str(d)))
 
 
+
+class OwnConfineDropin(unittest.TestCase):
+    """B98: el drop-in de confinamiento (systemd < 254) es de Arx: registrado al escribirlo, retirado al quitarlo."""
+
+    def test_registered_and_retired(self):
+        import hashlib
+        from arx.modules import integrity
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for k, sub in (("ARX_CONFIG_DIR", "c"), ("ARX_STATE_DIR", "s")):
+            old = os.environ.get(k)
+            os.environ[k] = os.path.join(d, sub)
+            self.addCleanup(lambda k=k, old=old: os.environ.__setitem__(k, old) if old is not None
+                            else os.environ.pop(k, None))
+        with mock.patch.object(response, "_systemd_nftset", return_value=False), \
+                mock.patch.object(response, "_SYSTEMD_DIR", d), \
+                mock.patch.object(response.subprocess, "run"):
+            response._pin_confinement("nm.service", "system.slice/nm.service", "confined2")
+            path = os.path.join(d, "nm.service.d", response._CONFINE_DROPIN)
+            own = integrity.own_artifacts()
+            self.assertEqual(own.get(path), hashlib.sha256(Path(path).read_bytes()).hexdigest())
+            with mock.patch("arx.modules.baseline.adopt_integrity_files"):
+                response._unpin_confinement("nm.service")
+            self.assertNotIn(path, integrity.own_artifacts())
+            self.assertFalse(os.path.exists(path))
+
+
 if __name__ == "__main__":
     unittest.main()

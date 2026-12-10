@@ -3928,14 +3928,21 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
         subprocess.run(["systemctl", "set-property", name, f"NFTSet=cgroup:inet:arx:{set_name}"],
                        capture_output=True, timeout=15)
         return
+    from arx.modules import integrity
     d = os.path.join(_SYSTEMD_DIR, f"{name}.d")
+    text = ("# Arx: confined without outbound network until you decide (arx accept).\n"
+            f"[Service]\nExecStartPre=-{shutil.which('nft') or '/usr/sbin/nft'} add element inet "
+            f"arx {set_name} '{{ \"{path}\" }}'\n")
+    target = os.path.join(d, _CONFINE_DROPIN)
     try:
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, _CONFINE_DROPIN), "w", encoding="utf-8") as f:
-            f.write("# Arx: confined without outbound network until you decide (arx accept).\n"
-                    f"[Service]\nExecStartPre=-{shutil.which('nft') or '/usr/sbin/nft'} add element inet "
-                    f"arx {set_name} '{{ \"{path}\" }}'\n")
+        # B98 (rc10, Rocky 9 con systemd 252): sin esto, el guardián avisaba en alto de su propio drop-in como «unidad
+        # nueva» (persistencia) justo después de confinar
+        integrity.register_own(target, text)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(text)
     except OSError:
+        integrity.forget_own(target)
         return
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
 
@@ -3944,8 +3951,12 @@ def _unpin_confinement(name: str) -> None:
     if _systemd_nftset():
         subprocess.run(["systemctl", "set-property", name, "NFTSet="], capture_output=True, timeout=15)
         return
+    from arx.modules import integrity
+    target = os.path.join(_SYSTEMD_DIR, f"{name}.d", _CONFINE_DROPIN)
+    if os.path.exists(target):
+        integrity.retire_own(target)   # fuera de la base y de las propias ANTES de quitarlo (si no, «removed»)
     try:
-        os.unlink(os.path.join(_SYSTEMD_DIR, f"{name}.d", _CONFINE_DROPIN))
+        os.unlink(target)
     except OSError:
         return
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
