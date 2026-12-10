@@ -902,7 +902,15 @@ sudo arx ai label <id> tp|fp|unsure  # your label: precision is measured with th
 sudo arx ai decisions                # what you reverted and Arx remembers (--forget to let it act again)
 sudo arx ai spend                    # queries, tokens and cost of the last 7 days
 sudo arx ai learned                  # what you confirmed as normal (add <fp> asks for your word; --forget)
+sudo arx ai key set kimi             # your API key (asked without echo) for openai, anthropic or kimi (Moonshot)
+sudo arx ai key set openai --model gpt-5.4 --stdin < key.txt   # from a script; it is tested when saved
+sudo arx ai key test                 # one short question to each provider · key remove <provider> to forget it
 ```
+
+The key is stored where only root can read it and is never shown, not even in an error. The first provider you add
+keeps going first; the rest are the fallback, in the order you added them. Use a key only for Arx, with a monthly
+spending limit at the provider. Without any key Arx defends exactly the same: the model adds judgement on top, it is
+never what stops an attack.
 
 With a model configured, the operator investigates each new incident with read-only checks (process tree,
 connections, file and package, sessions, logins, history) and gives a verdict. The **certainty is computed by

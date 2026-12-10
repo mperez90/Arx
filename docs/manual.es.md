@@ -909,7 +909,15 @@ sudo arx ai label <id> tp|fp|unsure  # tu etiqueta: con ellas se mide la precisi
 sudo arx ai decisions                # lo que revertiste y Arx recuerda (--forget para que vuelva a actuar)
 sudo arx ai spend                    # consultas, tokens y coste de los últimos 7 días
 sudo arx ai learned                  # lo que confirmaste como normal (add <fp> pide tu palabra; --forget)
+sudo arx ai key set kimi             # tu clave de API (se pide sin eco) de openai, anthropic o kimi (Moonshot)
+sudo arx ai key set openai --model gpt-5.4 --stdin < clave.txt   # desde un script; se prueba al guardarla
+sudo arx ai key test                 # una pregunta corta a cada proveedor · key remove <proveedor> para olvidarla
 ```
+
+La clave se guarda donde solo root puede leerla y nunca se muestra, ni siquiera en un error. El primer proveedor que
+añades sigue yendo primero; los demás son el respaldo, en el orden en que los añadiste. Usa una clave solo para Arx,
+con un límite de gasto mensual en el proveedor. Sin ninguna clave Arx defiende exactamente igual: el modelo suma
+criterio por encima, nunca es lo que para un ataque.
 
 Con un modelo configurado, el operador investiga cada incidente nuevo con comprobaciones de solo lectura (árbol de
 procesos, conexiones, fichero y paquete, sesiones, accesos, historial) y da un veredicto. La **certeza la calcula el

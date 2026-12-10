@@ -7,6 +7,8 @@
   arx ai label <id> tp|fp|unsure tu etiqueta de un incidente (la precisión se mide con ellas)
   arx ai decisions [--forget H]  lo que revertiste y Arx recuerda; --forget para que vuelva a actuar
   arx ai spend                   consultas, tokens y coste de los últimos 7 días
+  arx ai key set kimi [--model M] [--stdin]   tu clave de OpenAI, Anthropic o Moonshot (Kimi), probada al guardarla
+  arx ai key remove kimi | key test [kimi]    quitarla · probar las que hay (la clave nunca se muestra)
 """
 from __future__ import annotations
 
@@ -17,6 +19,9 @@ from arx.i18n import tr
 from arx.redact import printable
 
 SEVS = ("crit", "high", "med", "low")
+# los proveedores a los que basta tu clave (el mismo orden y modelo por defecto que arx setup)
+KEY_PROVIDERS = (("openai", "gpt-5.4-mini"), ("anthropic", "claude-sonnet-5-5"), ("kimi", "kimi-k3.1-pro"))
+_MIN_KEY = 16
 OFFER_MIN_DAYS = 7
 OFFER_MIN_JUDGED = 20
 OFFER_MIN_PRECISION = 80
@@ -42,6 +47,17 @@ def register(sub) -> None:
     le.add_argument("add", nargs="?", choices=["add"], help=tr("add <incident fp> (asks for your word)"))
     le.add_argument("fp", nargs="?")
     le.add_argument("--forget", metavar="FINGERPRINT")
+    ke = s.add_parser("key", help=tr("your API key for OpenAI, Anthropic or Moonshot (Kimi): set, remove, test"))
+    ks = ke.add_subparsers(dest="key_cmd")
+    kset = ks.add_parser("set", help=tr("save the key (asked without echo, or from standard input) and test it"))
+    kset.add_argument("provider", choices=[p for p, _ in KEY_PROVIDERS])
+    kset.add_argument("--model", help=tr("model to use (default: the recommended one for that provider)"))
+    kset.add_argument("--stdin", action="store_true", help=tr("read the key from standard input (scripts)"))
+    kset.add_argument("--no-test", action="store_true", help=tr("save it without asking the model anything"))
+    krm = ks.add_parser("remove", help=tr("forget the key and stop using that provider"))
+    krm.add_argument("provider", choices=[p for p, _ in KEY_PROVIDERS])
+    kt = ks.add_parser("test", help=tr("ask each configured provider one short question"))
+    kt.add_argument("provider", nargs="?", choices=[p for p, _ in KEY_PROVIDERS])
 
 
 def _word(cfg: dict) -> bool:
@@ -93,6 +109,8 @@ def status(cfg: dict) -> int:
         dec = engine.Engine(cfg, role="decision")
         print(tr("  models         triage {t} · decision {d}", t=", ".join(f"{p}/{tri.model_for(p)}" for p in provs),
                  d=", ".join(f"{p}/{dec.model_for(p)}" for p in provs)))
+    print(tr("  keys           {v}  (arx ai key set <provider>)",
+             v=" · ".join(f"{p} {'✓' if config.get_api_key(p) else '—'}" for p, _ in KEY_PROVIDERS)))
     print(tr("  mode           {m}", m=tr("SHADOW: it decides and records what it would do; Arx acts as always")
                                        if s["shadow"] else tr("ACTING within its levels")))
     names = {0: tr("explain"), 1: tr("ask"), 2: tr("reversible"), 3: tr("operator")}
@@ -275,6 +293,99 @@ def spend() -> int:
     return 0
 
 
+# ── tu clave de API (rc10): sin pasar por el asistente, probada al guardarla, nunca en pantalla ───────────────────
+def _read_key(from_stdin: bool) -> str:
+    import sys
+    if from_stdin:
+        return (sys.stdin.readline() or "").strip()
+    import getpass
+    return getpass.getpass(tr("API key (not shown): ")).strip()
+
+
+def test_provider(cfg: dict, prov: str) -> tuple[bool, str]:
+    """Una pregunta corta a ese proveedor solo (sin el resto de la cadena): (va, lo que dijo o por qué no)."""
+    from arx import engine
+    one = {**cfg, "fallback_order": [prov]}
+    try:
+        text, _ = engine.Engine(one, post=engine._http_post, role="triage", max_tokens=400).ask(
+            [{"role": "user", "content": "Reply with the single word: ready"}])
+    except Exception as e:  # noqa: BLE001 — cualquier fallo del proveedor se cuenta, la clave no sale en él
+        return False, _scrub(str(e), config.get_api_key(prov))[:200]
+    return True, printable((text or "").strip())[:40]
+
+
+def _scrub(text: str, key: str | None) -> str:
+    return text.replace(key, "•" * 8) if key else text
+
+
+def key_set(cfg: dict, prov: str, model: str | None, from_stdin: bool, test: bool) -> int:
+    key = _read_key(from_stdin)
+    if len(key) < _MIN_KEY or any(c.isspace() for c in key) or not key.isprintable():
+        print(tr("That does not look like an API key. Nothing changed."))
+        return 1
+    from arx.modules import setup
+    sec = config.load_secrets() or {}
+    old_key = sec.get(prov)
+    sec[prov] = key
+    config.save_secrets(sec)
+    prev = dict(cfg.get("providers") or {})
+    providers = {**prev, prov: model or prev.get(prov) or dict(KEY_PROVIDERS)[prov]}
+    order = [p for p in (cfg.get("fallback_order") or list(prev)) if p in providers]
+    order += [p for p in providers if p not in order]
+    ai = dict(cfg.get("ai") or {})
+    ai["models"] = setup._role_models(ai.get("models"), providers, prev)
+    new = {**cfg, "providers": providers, "fallback_order": order, "ai": ai}
+    config.save_config(new)
+    print(tr("✓ key for {prov} saved (only root can read it) · model {m} · order {o}", prov=prov,
+             m=providers[prov], o=" → ".join(order)))
+    if not test:
+        return 0
+    ok, said = test_provider(new, prov)
+    if ok:
+        print(tr("✓ {prov} answered: {t}", prov=prov, t=said))
+        return 0
+    print(tr("✗ {prov} did not answer: {e}", prov=prov, e=said))
+    print(tr("  The key stays saved; check it, the model name and that this server can reach the provider "
+             "(firewall). Undo:  arx ai key remove {prov}", prov=prov) if not old_key else
+          tr("  The new key stays saved; check it, the model name and that this server can reach the provider."))
+    return 2
+
+
+def key_remove(cfg: dict, prov: str) -> int:
+    sec = config.load_secrets() or {}
+    had = sec.pop(prov, None) is not None
+    config.save_secrets(sec)
+    providers = {p: m for p, m in (cfg.get("providers") or {}).items() if p != prov}
+    order = [p for p in (cfg.get("fallback_order") or []) if p != prov]
+    ai = dict(cfg.get("ai") or {})
+    models = {r: {p: m for p, m in v.items() if p != prov} for r, v in (ai.get("models") or {}).items()
+              if isinstance(v, dict)}
+    ai["models"] = {r: v for r, v in models.items() if v}
+    config.save_config({**cfg, "providers": providers, "fallback_order": order, "ai": ai})
+    print(tr("✓ {prov} removed", prov=prov) if had or prov in (cfg.get("providers") or {}) else
+          tr("{prov} was not configured", prov=prov))
+    if not providers:
+        print(tr("  No model left: the deterministic layer defends on its own."))
+    return 0
+
+
+def key_test(cfg: dict, prov: str | None) -> int:
+    provs = [prov] if prov else [p for p in (cfg.get("fallback_order") or list(cfg.get("providers") or {}))]
+    if not provs:
+        print(tr("  no model configured: the deterministic layer defends on its own. Run:  arx setup"))
+        return 1
+    bad = 0
+    for p in provs:
+        if not config.get_api_key(p) and p != "local":
+            print(tr("✗ {prov}: no key", prov=p))
+            bad += 1
+            continue
+        ok, said = test_provider(cfg, p)
+        print(tr("✓ {prov} answered: {t}", prov=p, t=said) if ok else tr("✗ {prov} did not answer: {e}", prov=p, e=said))
+        bad += not ok
+    return 0 if not bad else 2
+
+
 def run(args: argparse.Namespace) -> int:
     cfg = config.load_config()
     cmd = getattr(args, "ai_cmd", None) or "status"
@@ -297,4 +408,14 @@ def run(args: argparse.Namespace) -> int:
         return spend()
     if cmd == "learned":
         return learned_cmd(cfg, args.add, args.fp, args.forget)
+    if cmd == "key":
+        kc = getattr(args, "key_cmd", None)
+        if kc == "set":
+            return key_set(cfg, args.provider, args.model, args.stdin, not args.no_test)
+        if kc == "remove":
+            return key_remove(cfg, args.provider)
+        if kc == "test":
+            return key_test(cfg, args.provider)
+        print(tr("Use: arx ai key set|remove|test <provider>"))
+        return 1
     return 1

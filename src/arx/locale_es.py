@@ -3153,6 +3153,47 @@ ES = {
         'nada con esa huella',
     'queries, tokens and cost of the last 7 days':
         'consultas, tokens y coste de los últimos 7 días',
+    '  keys           {v}  (arx ai key set <provider>)':
+        '  claves         {v}  (arx ai key set <proveedor>)',
+    '✓ key for {prov} saved (only root can read it) · model {m} · order {o}':
+        '✓ clave de {prov} guardada (solo root puede leerla) · modelo {m} · orden {o}',
+    '✗ {prov} did not answer: {e}':
+        '✗ {prov} no respondió: {e}',
+    'your API key for OpenAI, Anthropic or Moonshot (Kimi): set, remove, test':
+        'tu clave de API de OpenAI, Anthropic o Moonshot (Kimi): poner, quitar, probar',
+    'save the key (asked without echo, or from standard input) and test it':
+        'guarda la clave (se pide sin eco, o por la entrada estándar) y la prueba',
+    'model to use (default: the recommended one for that provider)':
+        'modelo a usar (por defecto, el recomendado para ese proveedor)',
+    'read the key from standard input (scripts)':
+        'lee la clave de la entrada estándar (scripts)',
+    'save it without asking the model anything':
+        'guárdala sin preguntarle nada al modelo',
+    'forget the key and stop using that provider':
+        'olvida la clave y deja de usar ese proveedor',
+    'ask each configured provider one short question':
+        'hace una pregunta corta a cada proveedor configurado',
+    'That does not look like an API key. Nothing changed.':
+        'Eso no parece una clave de API. No cambió nada.',
+    '✓ {prov} answered: {t}':
+        '✓ {prov} respondió: {t}',
+    '  The key stays saved; check it, the model name and that this server can reach the provider (firewall). Undo:  arx ai key remove {prov}':
+        '  La clave queda guardada; revísala, el nombre del modelo y que este servidor llega al proveedor '
+        '(cortafuegos). Deshacer:  arx ai key remove {prov}',
+    '  The new key stays saved; check it, the model name and that this server can reach the provider.':
+        '  La clave nueva queda guardada; revísala, el nombre del modelo y que este servidor llega al proveedor.',
+    '✓ {prov} removed':
+        '✓ {prov} quitado',
+    '{prov} was not configured':
+        '{prov} no estaba configurado',
+    '  No model left: the deterministic layer defends on its own.':
+        '  No queda ningún modelo: la capa determinista defiende por su cuenta.',
+    'Use: arx ai key set|remove|test <provider>':
+        'Uso: arx ai key set|remove|test <proveedor>',
+    'API key (not shown): ':
+        'Clave de API (no se muestra): ',
+    '✗ {prov}: no key':
+        '✗ {prov}: sin clave',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':
