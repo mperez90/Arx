@@ -1805,6 +1805,14 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
         if q:
             quarantined.append(q)
     if not restored and not quarantined:
+        if not known and only is not None and not os.path.lexists(only):
+            # ya no está porque Arx lo puso en cuarentena (la contención quita la crontab de la cuenta antes de llegar
+            # aquí): no falta nada que restaurar a mano (señuelo, 9-dic: el incidente pedía restaurar «cron»)
+            at = max((str(m.get("at") or "") for m in manifest.values() if m.get("quarantined_from") == only),
+                     default=None)
+            if at is not None:
+                return tr("'{path}' is already in quarantine (since {at}): nothing to restore", path=printable(only),
+                          at=at)
         if not known:
             return tr("no backup in the vault for '{key}': manual restore needed", key=key)
         return tr("'{key}' already matches the sealed version: nothing to restore", key=key)

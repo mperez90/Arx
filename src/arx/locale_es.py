@@ -1295,6 +1295,8 @@ ES = {
         "no se pudo cambiar {path} ({strerror})",
     "SUID bit removed from {path}: it no longer gives privileges. If it was legitimate: chmod u+s":
         "bit SUID retirado de {path}: ya no da privilegios. Si era legítimo: chmod u+s",
+    "'{path}' is already in quarantine (since {at}): nothing to restore":
+        "'{path}' ya está en cuarentena (desde {at}): no hay nada que restaurar",
     "no backup in the vault for '{key}': manual restore needed":
         "sin respaldo en el vault para '{key}' — restauración manual necesaria",
     "'{key}' already matches the sealed version: nothing to restore":
