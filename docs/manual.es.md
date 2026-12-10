@@ -534,6 +534,8 @@ comprobación no necesita línea base. Busca lo que un ataque deja en un servido
   ficheros SUID/SGID que no son de ningún paquete.
 - **Núcleo:** módulos fuera de árbol, sin firmar o escondidos, y un «taint» del núcleo que ningún módulo visible
   explica.
+- **Rootkits:** la vista cruzada de la sección 10.5, entera, ahora (ganchos, procesos escondidos, programas BPF,
+  todos los puertos).
 
 Lo que encuentra nunca se aprende como normal. El guardián contiene lo inequívoco en su primer barrido, como siempre. Si
 se sustituyó el núcleo o un programa del sistema, la salida segura es reinstalar y recuperar tus datos de una copia. El
@@ -1522,6 +1524,26 @@ Umbrales en `/etc/arx/config.json`: `"flood": {"new_per_s": 100, "burst": 200, "
 "throttle_per_s": 5, "http_rps": 20, "allow": ["203.0.113.0/24"]}`; `"enabled": false` lo apaga.
 
 ---
+
+### 10.5 Rootkits y malware con root
+
+Un rootkit tiene que mentir igual por muchos caminos independientes a la vez. Arx hace la misma pregunta por canales
+que pasan por partes distintas del núcleo y busca dónde no coinciden:
+
+| Qué se esconde | Qué compara Arx | Cada cuánto |
+|---|---|---|
+| Código en el núcleo | la marca global de «taint» frente a los módulos de `/proc/modules`: un módulo que se quitó de la lista (Diamorphine) deja su marca (O fuera del árbol, E sin firmar) sin dueño visible | cada barrido |
+| Ganchos | ftrace y kprobes en las funciones que listan procesos, ficheros o conexiones (`getdents`, `filldir`, `tcp4_seq_show`, `kill`…); un gancho cuyo dueño el núcleo no sabe nombrar es código de un módulo escondido | cada barrido |
+| Programas BPF | las instrucciones de cada programa nuevo: helpers que solo usa un rootkit (escribir en la memoria de otro proceso, cambiar lo que devuelve una función del núcleo, mandar señales); programas que un proceso tiene abiertos y el núcleo no lista (la propia llamada `bpf()` enganchada) | los nuevos al momento; todos cada 5 min |
+| Procesos | las listas de procesos de los grupos de control frente a `/proc`, por la librería de C y por la llamada al sistema directa: escondido en el núcleo, o por una librería cargada en todos los programas (`/etc/ld.so.preload`) | cada 5 min |
+| Puertos | un bind de prueba en cada puerto TCP y UDP frente a la lista de sockets del núcleo: un puerto ocupado que ninguna lista enseña es una puerta trasera o una conexión escondida | al azar, cada 2-4 h |
+
+Medido con muestras reales: Diamorphine (módulo del núcleo) y bad-bpf (eBPF, `bpf_probe_write_user`) avisaron en 3
+segundos, libprocesshider (`LD_PRELOAD`) en 17; `arx triage` ve cada uno por al menos dos canales.
+
+Un núcleo que miente no se limpia desde dentro: el aviso lo dice (crítico) y la salida es aislar el servidor y
+reinstalarlo desde una imagen de confianza. Los avisos de Arx salen por sus propios canales y por el testigo (sección
+11.9). Para aceptar una herramienta legítima que engancha una de estas funciones: `sudo arx accept <id>`.
 
 ## 11. Herramientas
 

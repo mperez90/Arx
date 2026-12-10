@@ -524,6 +524,7 @@ normal. This check needs no baseline. It looks for what an attack leaves on a Li
 - **Binaries:** system programs (`ps`, `ls`, `ss`, `sshd`, `sudo`…) that no longer match their package, and SUID/SGID
   files from no package.
 - **Kernel:** out-of-tree, unsigned or hidden modules, and a kernel taint that no visible module explains.
+- **Rootkits:** the cross-view of section 10.5, all of it, now (hooks, hidden processes, BPF programs, every port).
 
 What it finds is never learned as normal. The guard contains what is unequivocal in its first sweep, as always. If a
 kernel or system program was replaced, the safe way out is to reinstall and restore your data from a backup. Exit
@@ -1500,6 +1501,26 @@ Thresholds in `/etc/arx/config.json`: `"flood": {"new_per_s": 100, "burst": 200,
 "throttle_per_s": 5, "http_rps": 20, "allow": ["203.0.113.0/24"]}`; `"enabled": false` turns it off.
 
 ---
+
+### 10.5 Rootkits and malware with root
+
+A rootkit has to lie the same way through many independent paths at once. Arx asks the same question through
+channels that go through different parts of the kernel and looks for where they disagree:
+
+| What is hidden | What Arx compares | How often |
+|---|---|---|
+| Kernel code | the kernel's global taint mark against the modules in `/proc/modules`: a module that removed itself from the list (Diamorphine) leaves its mark (O out of tree, E unsigned) with no visible owner | every sweep |
+| Hooks | ftrace and kprobes on the functions that list processes, files or connections (`getdents`, `filldir`, `tcp4_seq_show`, `kill`…); a hook whose owner the kernel cannot name is code from a hidden module | every sweep |
+| BPF programs | each new program's instructions: helpers only a rootkit uses (write another process's memory, change what a kernel function returns, send signals); programs a process holds that the kernel does not list (the `bpf()` call itself hooked) | new ones at once; all every 5 min |
+| Processes | the control groups' process lists against `/proc`, through the C library and the raw system call: hidden in the kernel, or by a library loaded into every program (`/etc/ld.so.preload`) | every 5 min |
+| Ports | a test bind on every TCP and UDP port against the kernel's socket list: a taken port no list shows is a hidden backdoor or connection | at random, every 2-4 h |
+
+Measured with real samples: Diamorphine (kernel module) and bad-bpf (eBPF, `bpf_probe_write_user`) alerted in 3
+seconds, libprocesshider (`LD_PRELOAD`) in 17; `arx triage` sees each one through at least two channels.
+
+A kernel that lies cannot be cleaned from inside: the alert says so (critical) and the way out is to isolate the server
+and reinstall it from a trusted image. Arx's alerts leave through its own channels and the witness (section 11.9).
+To accept a legitimate tool that hooks one of these functions: `sudo arx accept <id>`.
 
 ## 11. Tools
 
