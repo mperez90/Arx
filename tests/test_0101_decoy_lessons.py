@@ -275,6 +275,52 @@ class GuessedFromInside(Isolated):
         self.assertTrue(out[0]["target"]["internal"])
 
 
+class GuessedLive(Isolated):
+    """sshd escribe cada fallo tras su retardo: en plena ráfaga, el acceso bueno sale ANTES que fallos anteriores."""
+    def setUp(self):
+        super().setUp()
+        self.batches = []
+        self.patch(sensors, "_journal_sshd_lines", lambda: self.batches.pop(0) if self.batches else [])
+        self.patch(sensors, "AUTH_LOGS", ())
+        self.patch(sensors, "_own_addresses", lambda: {"10.20.0.15", "127.0.0.1"})
+        self.patch(sensors, "internal_bruteforce", lambda ip, e, user: [])
+
+    def guessed(self, out):
+        return [f for f in out if f["kind"] == "credential_guessed"]
+
+    def test_failures_written_after_the_success_count(self):
+        fail = "Failed password for {u} from 10.20.0.15 port {p} ssh2"
+        self.batches = [[fail.format(u="root", p=4000 + i) for i in range(3)] +
+                        ["Accepted password for labbk from 10.20.0.15 port 5000 ssh2"] +
+                        [fail.format(u="labbk", p=4100 + i) for i in range(3)]]
+        g = self.guessed(sensors.read_auth_log(now=1000.0))
+        self.assertEqual(len(g), 1)
+        self.assertEqual(g[0]["target"]["user"], "labbk")
+        self.assertTrue(g[0]["target"]["internal"])
+
+    def test_or_in_the_next_read(self):
+        fail = "Failed password for {u} from 203.0.113.7 port {p} ssh2"
+        self.batches = [[fail.format(u="root", p=4000 + i) for i in range(2)] +
+                        ["Accepted password for ana from 203.0.113.7 port 5000 ssh2"],
+                        [fail.format(u="ana", p=4100 + i) for i in range(4)]]
+        self.assertEqual(self.guessed(sensors.read_auth_log(now=1000.0)), [])
+        g = self.guessed(sensors.read_auth_log(now=1004.0))
+        self.assertEqual([f["target"]["user"] for f in g], ["ana"])
+        self.assertNotIn("internal", g[0]["target"])
+        self.assertEqual(self.guessed(sensors.read_auth_log(now=1008.0)), [])   # una vez
+
+    def test_a_key_is_never_guessed_and_late_typos_are_not_a_guess(self):
+        fail = "Failed password for {u} from 203.0.113.8 port {p} ssh2"
+        self.batches = [[fail.format(u="root", p=4000 + i) for i in range(6)] +
+                        ["Accepted publickey for ana from 203.0.113.8 port 5000 ssh2: ED25519 "
+                         "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"],
+                        ["Accepted password for bob from 203.0.113.9 port 5001 ssh2"],
+                        [fail.format(u="bob", p=4200 + i).replace(".8", ".9") for i in range(6)]]
+        self.assertEqual(self.guessed(sensors.read_auth_log(now=1000.0)), [])
+        self.assertEqual(self.guessed(sensors.read_auth_log(now=1001.0)), [])
+        self.assertEqual(self.guessed(sensors.read_auth_log(now=1100.0)), [])   # 99 s después: otra cosa
+
+
 def ts(s):
     return datetime.fromisoformat(s).replace(tzinfo=timezone.utc).timestamp()
 

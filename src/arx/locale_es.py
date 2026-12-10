@@ -5590,4 +5590,6 @@ ES = {
         "quien entró conoce su contraseña: el guardián la bloquea y retira lo que dejó",
     "history":
         "historia",
+    "account '{user}' was locked by Arx and is open again: locked again":
+        "la cuenta '{user}' la bloqueó Arx y vuelve a estar abierta: bloqueada otra vez",
 }

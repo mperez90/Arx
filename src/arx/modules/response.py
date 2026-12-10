@@ -2360,11 +2360,12 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         return False, tr("account '{user}' marked out-of-bounds: not locked", user=user)
     if not shutil.which("usermod"):
         return False, tr("no usermod on this host: no safe account-lock executor")
-    if any(b for b in _load_blocks() if _is_account_lock(b) and b["revert"].get("user") == user):
+    state = _shadow_state(user)
+    prior = next((b for b in _load_blocks() if _is_account_lock(b) and b["revert"].get("user") == user), None)
+    if prior and (state is None or _still_locked(state, prior)):
         # bloquear otra vez guardaría "bloqueada" como estado previo y nunca se restauraría
         return True, tr("account '{user}' was already locked by Arx. Your call:  arx unlock {user}",
                         user=user)
-    state = _shadow_state(user)
     if state is None:
         return False, tr("could not read the state of '{user}' in /etc/shadow: not locked",
                          user=user)
@@ -2372,6 +2373,12 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         return False, (tr("'{user}' is the last admin account with access: locking it would lock "
                           "you out of the server. Not locked", user=user))
     was_locked, expire = state
+    if prior:   # Arx la bloqueó y alguien la abrió por fuera de `arx unlock` (o es otra cuenta con el mismo nombre):
+        # se vuelve a cerrar y se conserva el estado de ANTES del primer bloqueo, que es lo que `unlock` restaura
+        was_locked, expire = bool(prior["revert"].get("was_locked")), str(prior["revert"].get("expire") or "")
+        record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
+                                                                       "open again: locked again", user=user)})
+        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user)])
     keys = system and _has_keys(user)
     argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
     note_own_write(shutil.which("usermod") or "usermod")
@@ -2387,6 +2394,14 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
                          "arx unlock {user}", user=user, uid=uid))
     return True, (tr("account '{user}' locked: no entry by password or SSH key. It does not unlock "
                      "on its own: your call with  arx unlock {user}", user=user))
+
+
+def _still_locked(state: tuple, block: dict) -> bool:
+    """¿Sigue como Arx la dejó? Caducada (-e 1) o, si solo se cerró la contraseña (cuenta de sistema), con «!»."""
+    was_locked, expire = state
+    if block["revert"].get("system") and not str(expire) == "1":
+        return bool(was_locked)
+    return str(expire) == "1"
 
 
 def _login_shell(user: str) -> bool:

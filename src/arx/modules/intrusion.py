@@ -939,8 +939,12 @@ def siblings(user: str, actor: dict, d: dict) -> list[str]:
     red /24 si es pública), en la ventana y sin contener aún. Señuelo HTV-FS01: el bot entró como `test` desde
     77.239.124.217 y el mismo operador, horas después, como `backup` desde 77.239.124.220: contener solo `test` dejó
     `backup` abierta con una contraseña que el atacante conoce. Root no: de root nunca hay contención automática."""
-    ips = {str(i) for i in (actor.get("ips") or []) if i}
+    # solo direcciones públicas: la del propio servidor o una de la red local la comparten todas sus cuentas (quien
+    # ataca desde dentro se atribuye por su proceso, no por su IP)
+    ips = {str(i) for i in (actor.get("ips") or []) if i and _net24(i)}
     nets = {n for n in (_net24(i) for i in ips) if n}
+    if not ips:
+        return []
     out = []
     for other, o in d["actors"].items():
         if other == user or o.get("contained_at") or privilege(other) in ("root", "unknown"):
@@ -952,7 +956,7 @@ def siblings(user: str, actor: dict, d: dict) -> list[str]:
             ip = str(((sig.get("finding") or {}).get("target") or {}).get("ip") or "")
             if not ip:
                 ip = str(((sig.get("finding") or {}).get("target") or {}).get("user") or "").partition("@")[2]
-            if ip and (ip in ips or (_net24(ip) or "-") in nets):
+            if ip and _net24(ip) and (ip in ips or _net24(ip) in nets):
                 hit = True
                 break
         if hit:

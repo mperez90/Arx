@@ -1055,11 +1055,15 @@ def read_auditd_events() -> list[dict]:
             paths = []
         sc = next(({k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(x)} for x in ev
                    if x.startswith("type=SYSCALL")), {})
-        key = (sc.get("auid"), sc.get("ses"), sc.get("exe"), tuple(paths)) if paths else (line,)
-        a = acts.setdefault(key, {"line": line, "paths": paths, "verbs": [], "n": 0})
+        # un acto es una ejecución de un programa (su pid y su ejecutable) en la sesión de alguien
+        key = (sc.get("pid"), sc.get("exe"), sc.get("auid"), sc.get("ses")) if sc.get("pid") else (line,)
+        a = acts.setdefault(key, {"line": line, "paths": [], "verbs": [], "n": 0})
         a["n"] += 1
-        if (m := _AUDIT_VERB.search(line)) and m.group(1) not in a["verbs"]:
-            a["verbs"].append(m.group(1))
+        a["paths"] += [p for p in paths if p not in a["paths"]][:4 - len(a["paths"])]
+        if (m := _AUDIT_VERB.search(line)):
+            what = f"{m.group(1)} {paths[0]}" if paths and len(a["paths"]) > 1 else m.group(1)
+            if what not in a["verbs"]:
+                a["verbs"].append(what)
     for a in acts.values():
         line = a["line"]
         more = a["verbs"][1:]
@@ -1910,10 +1914,12 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             # Una contraseña que entra justo después de una ráfaga de fallos desde el mismo sitio es una contraseña
             # adivinada (señuelo HTV-FS01: `test` desde 77.239.124.217 tras 6 fallos; `backup` desde la IP del propio
             # servidor tras ~40). Con llave no: una llave no se adivina.
-            w = win.get(ok.group(2)) or {}
-            if access.get("method") in ("password", "keyboard-interactive") and w.get("fails", 0) >= GUESSED_AFTER:
-                events.append(_ssh_guessed(ok.group(1), ok.group(2), w))
-                win.pop(ok.group(2), None)
+            # sshd escribe cada fallo tras su retardo (~2 s): con la ráfaga en curso, fallos que empezaron antes
+            # llegan DESPUÉS del acceso bueno. Por eso el acceso con contraseña queda anotado en la ventana y se juzga
+            # también al final de la lectura, con todos los fallos de este lote (lab de fuerza bruta desde dentro).
+            if access.get("method") in ("password", "keyboard-interactive"):
+                w = win.setdefault(ok.group(2), {"t": now, "fails": 0, "users": {}})
+                w.setdefault("ok", {}).setdefault(ok.group(1), now)
             continue
         m = AUTH_TRY_RE.search(line)
         pre = None if m else next((x for rx in AUTH_PREAUTH_RES if (x := rx.match(line))), None)
@@ -1940,6 +1946,14 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         e["users"][user] = e["users"].get(user, 0) + 1
     fired = []
     own = None
+    for ip, e in win.items():   # los fallos de la ventana: los de antes y los que llegan justo después (retardo de sshd)
+        for user, at in list((e.get("ok") or {}).items()):
+            if now - at <= GUESSED_LATE_S and e.get("fails", 0) >= GUESSED_AFTER \
+                    and user not in (e.get("guessed") or []):
+                e.setdefault("guessed", []).append(user)
+                events.append(_ssh_guessed(user, ip, e))
+            if now - at > GUESSED_LATE_S:
+                e["ok"].pop(user, None)
     for ip, e in win.items():
         if e["fails"] >= AUTH_THRESHOLD and not e.get("fired"):
             e["fired"] = True  # una alerta por IP y ventana; la dedup de response hace el resto
@@ -1962,6 +1976,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
 
 
 GUESSED_AFTER = 5   # fallos desde un mismo sitio antes de un acceso con contraseña: a partir de aquí, adivinada
+GUESSED_LATE_S = 15  # lo que se espera a los fallos que sshd escribe tarde (cada uno tras su retardo de ~2 s)
 
 
 def _ssh_guessed(user: str, ip: str, w: dict) -> dict:
@@ -2035,7 +2050,7 @@ def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
                        **({"unit": ctx["unit"]} if ctx.get("unit") else {}),
                        **({"alert_only": True, "alert_reason": ctx["alert_reason"]} if ctx.get("alert_reason")
                           else {})},
-            "fp_key": f"attack_tool|brute|{exe}"})
+            "fp_key": f"attack_tool|brute|{exe}|{ctx.get('user') or '?'}"})   # el mismo ssh desde otra cuenta es otro
     if out:
         return out
     return [{"sev": "crit", "kind": "auth_bruteforce",
