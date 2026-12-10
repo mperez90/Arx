@@ -138,7 +138,7 @@ def ensure(enforce: bool, st: dict, extra_allow=(), listing: str | None = None, 
     """La cadena, sus sets y sus reglas, como deben estar para este modo. Barato si ya están: compara el marcador en el
     listado de la tabla (que el barrido ya lee una vez) y la firma de la lista blanca."""
     from arx.modules import response
-    run = run or response._run_nft_cmds
+    run = run or (lambda c: response._run_nft_cmds(c, own=True))   # la lista blanca no toca ningún bloqueo
     if listing is None:
         listing = response._table_listing()
     if not listing:

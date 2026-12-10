@@ -2306,8 +2306,40 @@ def _can_log_in(user: str) -> bool:
         return False
 
 
+_ADMIN_SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d")
+_ADMIN_MAX_AGE_S = 600
+_admin_cache: dict = {}
+
+
+def _admin_signature() -> tuple:
+    out = []
+    for p in _ADMIN_SOURCES:
+        try:
+            st = os.stat(p)
+            out.append((p, st.st_ino, st.st_mtime_ns, st.st_size))
+            if os.path.isdir(p):
+                for e in sorted(os.scandir(p), key=lambda e: e.name):
+                    est = e.stat(follow_symlinks=False)
+                    out.append((e.name, est.st_ino, est.st_mtime_ns, est.st_size))
+        except OSError:
+            out.append((p, None))
+    return tuple(out)
+
+
 def _admin_accounts() -> set[str]:
-    """Cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers."""
+    """Cuentas con administración: uid 0, grupos de admin y lo que conceda sudoers. Se recuerda mientras passwd, group
+    y sudoers no cambien (10 min como mucho): en el señuelo (rc9) eran ~5 `sudo -l -U` por minuto, uno por cuenta y
+    por cada señal de una intrusión."""
+    sig, now = _admin_signature(), time.monotonic()
+    hit = _admin_cache.get("v")
+    if hit and hit[0] == sig and 0 <= now - hit[1] < _ADMIN_MAX_AGE_S:
+        return set(hit[2])
+    admins = _admin_accounts_now()
+    _admin_cache["v"] = (sig, now, frozenset(admins))
+    return admins
+
+
+def _admin_accounts_now() -> set[str]:
     import grp
     import pwd
 
@@ -3748,9 +3780,28 @@ def _nft_setup() -> bool:
     return _run_nft_cmds(cmds)
 
 
-def _run_nft_cmds(cmds: list[list[str]]) -> bool:
-    """Ejecuta las órdenes de montaje; lo leído de la tabla antes de cambiarla ya no vale."""
+def _run_nft_cmds(cmds: list[list[str]], own: bool = False) -> bool:
+    """Ejecuta las órdenes de montaje; lo leído de la tabla antes de cambiarla ya no vale.
+
+    `own`: un ajuste de Arx que no toca nada de lo que repone restore_kernel_blocks (la lista blanca de flood). Va en
+    UNA transacción (`nft -f -`, todo o nada) y por own_change: en el señuelo (rc9) cada ajuste de esa lista eran 4
+    procesos y 4 generaciones, y cada generación nueva obligaba a preguntar otra vez a nft por cada bloqueo."""
     from arx.modules import sweepcache
+    if own:
+        if not cmds:
+            return True
+        script = "\n".join(" ".join(argv[1:] if argv and argv[0] == "nft" else argv) for argv in cmds) + "\n"
+
+        def run():
+            try:
+                return subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        try:
+            r = own_change(run)
+            return r is not None and r.returncode == 0
+        finally:
+            sweepcache.forget(("nft",))
     try:
         for argv in cmds:
             try:
