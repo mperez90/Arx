@@ -1,4 +1,4 @@
-# Arx v0.1.0rc10 (draft)
+# Arx v0.1.0rc10
 
 Rootkits that hide from everything, a view from outside the server, a check of the disk from outside it, and the AI
 that looks for the stories the rules did not connect. This is a prerelease: `install.sh` keeps installing v0.0.9.2.
@@ -77,6 +77,26 @@ release had missed.
 
 `arx ai key set openai|anthropic|kimi` stores your own key (asked without echo, or from standard input), adds the
 provider to the fallback chain and tests it; the key is never shown, not even in a provider's error.
+
+## What rc9 taught us on the internet-facing decoy
+
+- **Locking an account now locks its Samba access too** (`smbpasswd -d`; `arx unlock` gives it back): Samba keeps its
+  own passwords, and an infected PC could have reconnected.
+- **Nothing is confined halfway through a package transaction:** a binary that comes out «unknown package» while dpkg or
+  rpm holds its lock is judged again, as new, when the transaction ends (installing podman on Rocky 9 had confined
+  NetworkManager-dispatcher). The lock is read from `/proc/locks`, not guessed from a process name.
+- **Arx's own confinement drop-in is not reported as persistence** (systemd older than 254).
+- **An administrator's configuration changes are not a «high» attack story** without execution, C2 or impact.
+- **The AI operator doesn't spend on what is already settled** (a brute force or a scan already blocked): on the decoy
+  that was most of its queries.
+- **Stale pending decisions retire themselves:** a program that is neither on disk nor running, or an account Arx
+  already contained (a deleted binary that still runs is kept).
+- **CPU:** the flood allowlist in one nft transaction that keeps the block verification; admin accounts remembered
+  while passwd, group and sudoers don't change; the hourly recovery copy skipped when nobody wrote (never more than two
+  in a row, and never after lost events).
+- **BPF map deletes now work.** The kernel requires everything after the key to be zero in a delete; with the value
+  pointer set, every delete failed with EINVAL: a process Arx released stayed braked in the kernel up to 15 minutes,
+  and self-protection kept protecting old pids.
 
 ## Blocks: ban and warn the network
 
