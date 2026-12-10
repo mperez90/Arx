@@ -36,6 +36,7 @@ NAMES = {
     "T1037.004": "Boot or Logon Initialization Scripts: RC Scripts",
     "T1041": "Exfiltration Over C2 Channel",
     "T1046": "Network Service Discovery",
+    "T1021": "Remote Services",
     "T1053.002": "Scheduled Task/Job: At",
     "T1053.003": "Scheduled Task/Job: Cron",
     "T1055.008": "Process Injection: Ptrace System Calls",
@@ -90,6 +91,7 @@ NAMES = {
 BY_KIND: dict[str, tuple[str, ...]] = {
     "auth_bruteforce": ("T1110",),
     "credential_guessed": ("T1110", "T1078"),
+    "outbound_sweep": ("T1046", "T1021"),
     "log_injection": ("T1685",),
     "service_login_new": ("T1078",),
     "local_auth_failure": ("T1110",),

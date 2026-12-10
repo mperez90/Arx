@@ -5620,4 +5620,12 @@ ES = {
         "el freno del núcleo negó {n} escrituras a procesos que Arx había parado por ransomware (pid {p}): algo los reanudó",
     "a stopped encryptor only writes again if someone sends it SIGCONT or thaws its cgroup: an accomplice, or someone with its account":
         "un cifrador parado solo vuelve a escribir si alguien le manda SIGCONT o descongela su cgroup: un cómplice, o alguien con su cuenta",
+    "account {user} opened new connections to {h} machines (and {p} ports of {top}) in {s} s: it is looking for where to jump ({sample})":
+        "la cuenta {user} abrió conexiones nuevas a {h} máquinas (y a {p} puertos de {top}) en {s} s: busca adónde saltar ({sample})",
+    "no account of a person connects to dozens of machines or ports in two minutes: that is a scan or a password sprayer running under it (lateral movement)":
+        "ninguna cuenta de una persona se conecta a decenas de máquinas o puertos en dos minutos: es un escaneo o una prueba de contraseñas corriendo bajo ella (movimiento lateral)",
+    "log and alert; the account's story decides the containment":
+        "registrar y avisar; la historia de la cuenta decide la contención",
+    "a scan from an account is one step: with a login from an unknown place or anything run from a writable place, it is an intrusion and the account is contained":
+        "un escaneo desde una cuenta es un paso: con un acceso desde un sitio desconocido o algo ejecutado desde un sitio escribible, es una intrusión y la cuenta se contiene",
 }

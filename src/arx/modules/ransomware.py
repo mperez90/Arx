@@ -753,10 +753,10 @@ class Watch:
             judged = {**judge(paths), "destroyed": len(set(paths)), "canary": bool(baited)}
             self.analyze(pid, info, paths, judged)
         finally:
-            if early and not info.get("stopped"):
-                _signal(pid, signal.SIGCONT)   # al final no se congela (conocido, dudoso, aceptado): sigue
-                from arx.modules import kbrake
+            if early and not info.get("stopped"):   # al final no se congela (conocido, dudoso, aceptado): sigue,
+                from arx.modules import kbrake      # primero fuera del freno del núcleo
                 kbrake.request_thaw([pid])
+                _signal(pid, signal.SIGCONT)
         return True
 
     def _early_stop(self, pid: int, paths: list[str]) -> bool:

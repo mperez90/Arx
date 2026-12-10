@@ -142,6 +142,9 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "uid0_account": (2, tr("lock that account (password and SSH key); root is not affected"), True,
                      tr("it may be legitimate → needs your word; if it is, accept it with arx "
                         "accept")),
+    "outbound_sweep": (0, tr("log and alert; the account's story decides the containment"), True,
+                       tr("a scan from an account is one step: with a login from an unknown place or anything run from "
+                          "a writable place, it is an intrusion and the account is contained")),
     "canary_tampered": (0, tr("log and alert; Arx puts a new bait in place"), True,
                         tr("nobody is stopped for a bait someone altered: it may be a trap for another user")),
     "canary": (1, tr("raise the alert level and capture the context of the canary access"), True,
@@ -1144,13 +1147,13 @@ def _apply_revert(revert) -> str | None:
                 and all(isinstance(p, int) and p > 1 for p in pids)):
             return None
         births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
+        _brake_thaw(pids)   # primero fuera del freno del núcleo (lo confirma el gate), después SIGCONT
         done = 0
         for pid in pids:
             start = births.get(str(pid))
             # con nacimiento, el mismo proceso aunque haya cambiado de programa (B52); sin él (anti reutilización de
             # PID), solo si sigue siendo el mismo binario. Y por pidfd: lo que muera entre medias no recibe nada
             done += _signal(pid, signal.SIGCONT, **({"birth": start} if isinstance(start, int) else {"exe": exe}))
-        _brake_thaw(pids)
         return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe)
     if isinstance(revert, dict) and revert.get("tool") == "confine":
         return _release_confinement(revert)
@@ -4305,6 +4308,7 @@ def _release_confinement(revert: dict) -> str:
     done += _release_ssh_instances(revert.get("templates"))
     if freed_ssh:  # si otro bloqueo sigue teniendo ssh confinado, el próximo barrido la repone
         _unpin_ssh_live()
+    _brake_thaw(revert.get("stopped") or [])   # fuera del freno del núcleo antes de reanudar nada
     for path in revert.get("frozen_cgroups") or []:  # primero descongelar el scope, luego SIGCONT
         if isinstance(path, str):
             _freeze_cgroup(path, False)
@@ -4315,7 +4319,6 @@ def _release_confinement(revert: dict) -> str:
         # anti reutilización de PID: solo si sigue siendo el mismo programa, y por pidfd
         if isinstance(pid, int) and pid > 1 and isinstance(mine, str) and _signal(pid, signal.SIGCONT, exe=mine):
             done.append(f"pid {pid}")
-    _brake_thaw(revert.get("stopped") or [])
     return tr("network restored to: {what}", what=", ".join(done) or "—")
 
 

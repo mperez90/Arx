@@ -17,7 +17,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx.modules import bpflsm, kbrake  # noqa: E402
 
 OFF = {"hooks": {k: i + 100 for i, k in enumerate(kbrake.HOOKS)}, "f_mode": 20, "mmap_prot": 2, "mmap_flags": 3,
-       "perm_mask": 1}
+       "perm_mask": 1, "arg": {"permission": 0, "open": 0, "ftruncate": 0, "mmap": 0, "unlink": 1, "rename": 1,
+                               "truncate": 0},
+       "f_inode": 32, "i_mode": 0, "d_inode": 48, "p_dentry": 8, "real_parent": 1400, "tgid": 1300}
 
 
 def decode(prog: bytes) -> list[tuple]:
@@ -35,19 +37,25 @@ class Assembly(unittest.TestCase):
             self.assertEqual(insns[-1][0], 0x95)                       # termina en exit
             self.assertLess(n, 80)
 
-    def test_reads_do_not_touch_the_maps(self):
-        """file_permission sin MAY_WRITE y file_open sin FMODE_WRITE salen antes de la primera consulta."""
-        for hook, field in (("permission", 8), ("open", 0)):
+    def test_reads_and_non_regular_files_do_not_touch_the_maps(self):
+        """file_permission sin MAY_WRITE, file_open sin FMODE_WRITE y lo que no es un fichero regular (un pipe, un
+        socket, un terminal) salen antes de la primera consulta a un mapa."""
+        for hook in kbrake.HOOKS:
             insns = decode(kbrake.program(hook, OFF, 3, 4, 5, 6))
             first_call = next(i for i, x in enumerate(insns) if x[0] == 0x85)
-            jeq = next(i for i, x in enumerate(insns) if x[0] == 0x15)
-            self.assertLess(jeq, first_call)
-            self.assertEqual(insns[0][2], field)     # el argumento que se lee: la máscara, o el fichero
+            mode = [i for i, x in enumerate(insns) if x[0] == 0x55 and x[3] == kbrake.S_IFREG]   # jne S_IFREG
+            self.assertTrue(mode and mode[0] < first_call, hook)
+            self.assertTrue(any(x[0] == 0x69 for x in insns[:first_call]), hook)              # ldx_h i_mode
 
     def test_the_mmap_filter_follows_the_kernels_argument_order(self):
         insns = decode(kbrake.program("mmap", {**OFF, "mmap_prot": 1, "mmap_flags": 2}, 3, 4, 5, 6))
-        loads = [x[2] for x in insns if x[0] == 0x79 and (x[1] >> 4) == 1]   # ldx_dw desde ctx (r1)
+        loads = [x[2] for x in insns if x[0] == 0x79 and (x[1] >> 4) == 6]   # ldx_dw desde ctx (r6)
         self.assertEqual(loads[:3], [0, 8, 16])
+
+    def test_the_children_of_a_braked_process_are_braked(self):
+        insns = decode(kbrake.program("permission", OFF, 3, 4, 5, 6))
+        self.assertIn(kbrake.HELPER_CURRENT_TASK_BTF, [x[3] for x in insns if x[0] == 0x85])
+        self.assertIn(OFF["real_parent"], [x[2] for x in insns if x[0] == 0x79])
 
     def test_it_denies_with_eperm_and_allows_with_zero(self):
         insns = decode(kbrake.program("unlink", OFF, 3, 4, 5, 6))
@@ -75,6 +83,9 @@ class FakeMaps:
     def by_name(self, name):
         return next(m["items"] for m in self.maps.values() if m["name"] == name)
 
+    def items(self, fd, key_size, value_size, limit=4096):
+        return dict(self.maps[fd]["items"])
+
 
 class BrakeLogic(unittest.TestCase):
     def setUp(self):
@@ -82,6 +93,7 @@ class BrakeLogic(unittest.TestCase):
         patches = [mock.patch.object(bpflsm, "map_create", self.m.create),
                    mock.patch.object(bpflsm, "map_update", self.m.update),
                    mock.patch.object(bpflsm, "map_delete", self.m.delete),
+                   mock.patch.object(bpflsm, "map_items", self.m.items),
                    mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name=b"": (99, "")),
                    mock.patch.object(bpflsm, "attach", lambda fd: 98),
                    mock.patch.object(kbrake, "offsets", lambda btf: OFF),
@@ -119,7 +131,7 @@ class BrakeLogic(unittest.TestCase):
         self.assertNotIn("permission", self.k.links)
 
     def test_freeze_arms_and_thaw_disarms(self):
-        self.assertTrue(self.k.freeze(4242, "123", cgroup=777))
+        self.assertTrue(self.k.freeze(4242, "123", cgroup=777, anchor=4241))
         self.assertIn(struct.pack("<I", 4242), self.m.by_name(b"arx_brk_tgid"))
         self.assertIn(struct.pack("<Q", 777), self.m.by_name(b"arx_brk_cg"))
         self.assertEqual(self.armed(), 2)
@@ -131,29 +143,40 @@ class BrakeLogic(unittest.TestCase):
     def test_never_init_itself_or_the_root_cgroup(self):
         self.assertFalse(self.k.freeze(1))
         self.assertFalse(self.k.freeze(os.getpid()))
-        self.assertTrue(self.k.freeze(4243, cgroup=1))
+        self.assertTrue(self.k.freeze(4243, cgroup=1, anchor=4242))
         self.assertEqual(self.m.by_name(b"arx_brk_cg"), {})
 
-    def test_a_shared_session_cgroup_stays_frozen_while_one_of_its_processes_does(self):
-        self.k.freeze(10, cgroup=55)
-        self.k.freeze(11, cgroup=55)
-        self.k.thaw(10)
-        self.assertIn(struct.pack("<Q", 55), self.m.by_name(b"arx_brk_cg"))
+    def test_without_a_launcher_only_the_process_is_braked(self):
+        self.k.freeze(10, cgroup=55)            # su padre es una shell o sshd: la sesión de la persona sigue escribiendo
+        self.assertEqual(self.m.by_name(b"arx_brk_cg"), {})
 
-    def test_a_session_stays_braked_after_its_first_process_dies(self):
-        """El padre de un cifrador que lanza un proceso por fichero sigue en la sesión: no se suelta al morir el hijo."""
-        self.k.freeze(30, "a", cgroup=900, cg_path="user.slice/user-0.slice/session-9.scope")
-        self.k.refresh(lambda pid, start: False, cg_alive=lambda path: True)
+    def test_the_cgroup_stays_braked_while_its_launcher_lives(self):
+        """El padre de un cifrador que lanza un proceso por fichero sigue vivo: el cgroup sigue frenado aunque muera el
+        hijo; cuando el lanzador muere, se suelta (la sesión de la persona vuelve a escribir)."""
+        self.k.freeze(30, "a", cgroup=900, cg_path="user.slice/user-0.slice/session-9.scope", anchor=29)
+        self.k.refresh(lambda pid, start: False, cg_alive=lambda path: True, pid_alive=lambda p: p == 29)
         self.assertNotIn(30, self.k.frozen)
         self.assertIn(struct.pack("<Q", 900), self.m.by_name(b"arx_brk_cg"))
-        self.k.refresh(lambda pid, start: False, cg_alive=lambda path: False)   # la sesión ya no tiene procesos
+        self.k.refresh(lambda pid, start: False, cg_alive=lambda path: True, pid_alive=lambda p: False)
         self.assertEqual(self.m.by_name(b"arx_brk_cg"), {})
 
-    def test_releasing_it_lets_its_session_go_even_if_it_died(self):
-        self.k.freeze(31, "a", cgroup=901, cg_path="x/session-10.scope")
-        self.k.refresh(lambda pid, start: False, cg_alive=lambda path: True)
+    def test_releasing_it_lets_its_cgroup_go(self):
+        self.k.freeze(31, "a", cgroup=901, cg_path="x/session-10.scope", anchor=29)
         self.k.thaw(31, released=True)
         self.assertEqual(self.m.by_name(b"arx_brk_cg"), {})
+
+    def test_the_armed_count_changes_only_when_it_changes(self):
+        """Sin cambios, refresh no toca el contador ni reinicia la cuenta para soltar el gancho caliente."""
+        self.k.freeze(40)
+        self.k.thaw(40)
+        t = self.k.idle_since
+        self.k.refresh(lambda pid, start: True)
+        self.assertEqual(self.k.idle_since, t)
+
+    def test_denials_are_counted_per_writer(self):
+        self.m.update(self.k.hits_fd, struct.pack("<I", 4242), struct.pack("<Q", 7))
+        self.assertEqual(self.k.denied(), {4242: 7})
+        self.assertEqual(self.k.denied(), {})
 
     def test_refresh_lets_go_of_the_dead_and_renews_the_rest(self):
         self.k.freeze(20, "a")
@@ -188,10 +211,12 @@ class GateIntegration(unittest.TestCase):
         class FakeBrake:
             frozen: dict = {}
 
-            def freeze(self, pid, start=None, cgroup=None, cg_path=None):
+            def freeze(self, pid, start=None, cgroup=None, cg_path=None, anchor=None):
                 test.frozen.append((pid, cgroup))
                 self.frozen[pid] = {"start": start}
                 return True
+
+            frozen_cg: dict = {}
 
             def thaw(self, pid):
                 test.thawed.append(pid)
@@ -201,9 +226,9 @@ class GateIntegration(unittest.TestCase):
                 return []
 
             def denied(self):
-                return 3
+                return {4245: 3}
 
-            def follow(self, pid, cg):
+            def follow(self, pid, cg, path=None):
                 pass
         self.g.brake = FakeBrake()
         self.g.brake_thawed_at = 0.0
@@ -211,13 +236,24 @@ class GateIntegration(unittest.TestCase):
         self.g.queue = __import__("collections").deque()
         self.g.written = __import__("threading").Event()
 
-    def test_a_stopped_session_process_is_braked_with_its_session(self):
+    def test_a_launcher_that_is_not_a_shell_brakes_its_session(self):
         with mock.patch.object(self.gate, "_sigstop", return_value=True), \
                 mock.patch.object(self.gate, "who", lambda pid: {"cgroup": "user.slice/user-1001.slice/session-7.scope"}), \
                 mock.patch.object(self.gate, "_start_of", lambda pid: 99), \
+                mock.patch.object(self.gate, "_ppid", lambda pid: 4241), \
+                mock.patch.object(self.gate, "_comm", lambda pid: "python3"), \
                 mock.patch.object(bpflsm, "cgroup_id", lambda path: 4711):
             self.assertTrue(self.g._halt(4242))
         self.assertEqual(self.frozen, [(4242, 4711)])
+
+    def test_a_process_launched_from_a_shell_is_braked_alone(self):
+        with mock.patch.object(self.gate, "_sigstop", return_value=True), \
+                mock.patch.object(self.gate, "who", lambda pid: {"cgroup": "user.slice/user-1001.slice/session-7.scope"}), \
+                mock.patch.object(self.gate, "_start_of", lambda pid: 99), \
+                mock.patch.object(self.gate, "_ppid", lambda pid: 4241), \
+                mock.patch.object(self.gate, "_comm", lambda pid: "bash"):
+            self.g._halt(4242)
+        self.assertEqual(self.frozen, [(4242, None)])
 
     def test_a_service_is_braked_alone_never_its_whole_unit(self):
         with mock.patch.object(self.gate, "_sigstop", return_value=True), \
@@ -231,14 +267,29 @@ class GateIntegration(unittest.TestCase):
         self.assertFalse(self.g._halt(4244))
         self.assertEqual(self.frozen, [])
 
-    def test_what_arx_resumes_is_let_go(self):
+    def test_what_arx_resumes_is_let_go_and_confirmed(self):
         self.g.brake.frozen[4245] = {"start": 1}
-        kbrake.request_thaw([4245])
-        with mock.patch.object(self.gate.os.path, "exists", lambda p: True):
+        with mock.patch.object(kbrake, "_gate_brake_on", lambda: True):
+            self.assertFalse(kbrake.request_thaw([4245], wait_s=0))   # sin confirmar aún
+        with mock.patch.object(self.gate.os.path, "exists", lambda p: True), \
+                mock.patch.object(self.gate, "_descendants", lambda roots: []), \
+                mock.patch.object(self.gate, "_proc_state", lambda pid: "S"):
             self.g.brake_poll()
         self.assertEqual(self.thawed, [4245])
+        req = kbrake.pending_thaws(set())
+        self.assertTrue(req and set(e["id"] for e in req) <= set(__import__("arx.config", fromlist=["x"]).read_json(
+            kbrake.acked_path(), [])))
         self.assertEqual(self.g.brake_denied, 3)
-        self.assertEqual(self.g.queue[-1]["action"], "brake_denied")
+
+    def test_an_alert_only_for_a_braked_process_someone_resumed(self):
+        self.g.brake.frozen[4245] = {"start": 1}
+        for state, alerted in (("T", False), ("R", True)):
+            self.g.queue.clear()
+            with mock.patch.object(self.gate.os.path, "exists", lambda p: True), \
+                    mock.patch.object(self.gate, "_descendants", lambda roots: []), \
+                    mock.patch.object(self.gate, "_proc_state", lambda pid, s=state: s):
+                self.g.brake_poll()
+            self.assertEqual(any(e.get("action") == "brake_denied" for e in self.g.queue), alerted, state)
 
     def test_reading_a_bait_resumes_and_unbrakes(self):
         with mock.patch.object(self.gate, "_sigcont", lambda pid: None):
@@ -248,6 +299,45 @@ class GateIntegration(unittest.TestCase):
     def test_the_setting_turns_it_off(self):
         self.assertFalse(kbrake.settings({"ransomware": {"kernel_brake": "off"}})["enabled"])
         self.assertTrue(kbrake.settings({})["enabled"])
+
+
+class OutboundSweep(unittest.TestCase):
+    """rc9: una cuenta que abre conexiones nuevas a muchas máquinas o puertos está explorando desde dentro."""
+
+    def setUp(self):
+        from arx.modules import netnew
+        self.n = netnew
+        self.saved = (dict(netnew._recent), dict(netnew._swept))
+        netnew._recent.clear()
+        netnew._swept.clear()
+        self.addCleanup(lambda: (netnew._recent.clear(), netnew._recent.update(self.saved[0]),
+                                 netnew._swept.clear(), netnew._swept.update(self.saved[1])))
+
+    def pw(self, shell):
+        import types
+        return mock.patch("pwd.getpwuid", lambda uid: types.SimpleNamespace(pw_name="test", pw_shell=shell))
+
+    def test_many_machines_in_two_minutes_is_a_sweep(self):
+        for i in range(20):
+            self.n.remember(1013, f"10.20.0.{i}", 22, now=1000.0 + i)
+        with self.pw("/bin/bash"):
+            out = self.n.sweeps(now=1030.0)
+            self.assertEqual(len(out), 1)
+            self.assertEqual((out[0]["kind"], out[0]["target"]["user"]), ("outbound_sweep", "test"))
+            self.assertEqual(self.n.sweeps(now=1031.0), [])           # una vez por ventana
+
+    def test_a_service_without_a_shell_or_root_is_never_reported(self):
+        for i in range(20):
+            self.n.remember(110, f"10.0.0.{i}", 9100, now=1000.0)
+            self.n.remember(0, f"10.0.1.{i}", 443, now=1000.0)
+        with self.pw("/usr/sbin/nologin"):
+            self.assertEqual(self.n.sweeps(now=1010.0), [])
+
+    def test_a_few_destinations_are_normal(self):
+        for i in range(5):
+            self.n.remember(1013, f"203.0.113.{i}", 443, now=1000.0)
+        with self.pw("/bin/bash"):
+            self.assertEqual(self.n.sweeps(now=1010.0), [])
 
 
 if __name__ == "__main__":

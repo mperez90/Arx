@@ -716,71 +716,120 @@ class Gate:
         stopped = _sigstop(pid)
         if stopped and getattr(self, "brake", None) is not None:
             try:
-                cg = (who(pid) or {}).get("cgroup") or ""
-                session = _SESSION_CG.search(cg)
-                from arx.modules import bpflsm
-                self.brake.freeze(pid, _start_of(pid), bpflsm.cgroup_id(cg) if session else None,
-                                  cg_path=cg if session else None)
-                self.counts["brake_frozen"] += 1
+                self._brake_freeze(pid)
             except Exception:  # noqa: BLE001 - el freno suma; el SIGSTOP ya está
                 self.counts["errors"] += 1
         return stopped
 
+    def _brake_freeze(self, pid: int) -> None:
+        """El proceso parado, en el freno del núcleo; su cgroup entero solo si es una sesión (o su scope de contención)
+        y su lanzador no es una shell ni sshd: lo que el lanzador cree después tampoco escribe, y la sesión de la
+        persona sigue escribiendo cuando él ya no existe."""
+        from arx.modules import bpflsm, kbrake
+        cg = (who(pid) or {}).get("cgroup") or ""
+        cgid = anchor = None
+        if _SESSION_CG.search(cg) or _CONFINE_CG.search(cg):
+            ppid = _ppid(pid)
+            if ppid and ppid > 1 and _comm(ppid) not in kbrake.NOT_ANCHORS \
+                    and ((who(ppid) or {}).get("cgroup") or "") == cg:
+                cgid, anchor = bpflsm.cgroup_id(cg), ppid
+        if self.brake.freeze(pid, _start_of(pid), cgid, cg_path=cg if cgid else None, anchor=anchor):
+            self.counts["brake_frozen"] += 1
+
     def _unhalt(self, pid: int) -> None:
-        """SIGCONT y fuera del freno (leyó el cebo, no escribió)."""
-        _sigcont(pid)
+        """Fuera del freno y SIGCONT, en ese orden (leyó el cebo, no escribió)."""
         if getattr(self, "brake", None) is not None:
             self.brake.thaw(pid)
+        _sigcont(pid)
 
     def brake_sync(self) -> None:
-        """Carga el freno del núcleo si el vigía de ransomware está activo, no lo apagaste y el núcleo lo permite."""
+        """Carga (o suelta) el freno del núcleo según la configuración, en su propio hilo: construirlo verifica siete
+        programas y cerrarlo espera al núcleo (hasta segundos en Rocky 9); el hilo que contesta al núcleo no espera.
+        Un fallo se recuerda hasta que cambie la configuración."""
         from arx.modules import kbrake
-        if not (ransomware_on(self.cfg) and kbrake.settings(self.cfg)["enabled"]) or self.root:
-            if self.brake is not None:
-                self.brake.close()
-                self.brake = None
+        want = bool(ransomware_on(self.cfg) and kbrake.settings(self.cfg)["enabled"] and not self.root)
+        sig = (want,)
+        if getattr(self, "_brake_sig", None) == sig or getattr(self, "_brake_busy", False):
+            return
+        self._brake_sig = sig
+        if not want and self.brake is None:
             self.brake_why = tr("off") if not kbrake.settings(self.cfg)["enabled"] else None
             return
-        if self.brake is not None:
-            return
-        ok, why = kbrake.available()
-        if not ok:
-            self.brake_why = why
-            return
-        try:
-            self.brake = kbrake.Brake()
-            self.brake_why = None
-            print(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte more"),
-                  flush=True)
-        except (OSError, ValueError) as e:
-            self.brake_why = f"{type(e).__name__}: {str(e)[:300]}"
-            print(tr("⚠ gate: the kernel brake could not load ({e}); SIGSTOP and the cgroup freezer as before",
-                     e=self.brake_why), flush=True)
+        self._brake_busy = True
+
+        def work():
+            try:
+                if not want:
+                    old, self.brake = self.brake, None
+                    if old is not None:
+                        old.close()
+                    self.brake_why = tr("off") if not kbrake.settings(self.cfg)["enabled"] else None
+                    return
+                if self.brake is not None:
+                    return
+                ok, why = kbrake.available()
+                if not ok:
+                    self.brake_why = why
+                    return
+                try:
+                    self.brake = kbrake.Brake()
+                    self.brake_why = None
+                    print(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte "
+                             "more"), flush=True)
+                except (OSError, ValueError) as e:
+                    self.brake_why = f"{type(e).__name__}: {str(e)[:300]}"
+                    print(tr("⚠ gate: the kernel brake could not load ({e}); SIGSTOP and the cgroup freezer as before",
+                             e=self.brake_why), flush=True)
+            finally:
+                self._brake_busy = False
+        threading.Thread(target=work, name="arx-kbrake-load", daemon=True).start()
 
     def brake_poll(self) -> None:
-        """Suelta lo que Arx reanudó (o lo que ya no existe), renueva lo demás y cuenta lo negado."""
+        """Suelta lo que Arx va a reanudar (y lo confirma), frena a los descendientes de lo frenado, sigue a lo que la
+        contención movió a su scope, renueva lo demás y avisa si alguien reanudó lo parado."""
         if self.brake is None:
             return
-        from arx.modules import kbrake
-        for e in kbrake.pending_thaws(self.brake_thawed_at):
-            self.brake_thawed_at = max(self.brake_thawed_at, float(e.get("at") or 0))
+        try:
+            self._brake_poll()
+        except Exception:  # noqa: BLE001 - el freno nunca tumba el gate
+            self.counts["errors"] += 1
+
+    def _brake_poll(self) -> None:
+        from arx.modules import bpflsm, kbrake
+        done = getattr(self, "_thaw_done", set())
+        self._thaw_done = done
+        reqs = kbrake.pending_thaws(done)
+        for e in reqs:
             pid = e.get("pid")
-            if isinstance(pid, int) and (pid in self.brake.frozen or any(
-                    pid in r.get("seen", ()) for r in self.brake.frozen_cg.values())):
+            if isinstance(pid, int):
                 self.brake.thaw(pid)
+            done.add(e["id"])
+        if reqs:
+            kbrake.ack([e["id"] for e in reqs])
+            if len(done) > 4096:
+                done.clear()
         self.brake.refresh(lambda pid, start: os.path.exists(f"/proc/{pid}") and
                            (start is None or _start_of(pid) == start))
-        from arx.modules import bpflsm
+        frozen = set(self.brake.frozen)
+        if frozen:   # los nietos y lo que nazca más abajo (el núcleo ya frena a los hijos directos)
+            for pid in _descendants(frozen):
+                self.brake.freeze(pid, _start_of(pid))
         for pid in list(self.brake.frozen):   # la contención lo movió a su scope: lo que lance nace ahí
             cg = (who(pid) or {}).get("cgroup") or ""
-            if _SESSION_CG.search(cg) or _CONFINE_CG.search(cg):
+            if _CONFINE_CG.search(cg):
                 self.brake.follow(pid, bpflsm.cgroup_id(cg) or 0, cg)
-        n = self.brake.denied()
-        if n:
-            self.brake_denied += n
-            self.counts["brake_denied"] += n
-            self.queue.append({"at": time.time(), "action": "brake_denied", "n": n,
-                               "frozen": sorted(self.brake.frozen)[:16]})
+        hits = self.brake.denied()
+        if not hits:
+            return
+        n = sum(hits.values())
+        self.brake_denied += n
+        self.counts["brake_denied"] += n
+        # aviso solo si quien chocó es uno de los frenados y ya no está parado: alguien lo reanudó (no los hilos que
+        # tenían una escritura en vuelo al pararlo, ni otros procesos de un cgroup frenado)
+        resumed = sorted(p for p in hits if p in self.brake.frozen and _proc_state(p) not in ("T", "t"))
+        if resumed:
+            self.queue.append({"at": time.time(), "action": "brake_denied", "n": sum(hits[p] for p in resumed),
+                               "frozen": resumed[:16]})
             self.written.set()
 
     def handle_canary(self, efd: int, pid: int) -> None:
@@ -1345,6 +1394,72 @@ def _bait_tampered(efd: int, pid: int) -> str | None:
     return None
 
 
+_thaw_stamp = [0.0]
+
+
+def _thaw_changed() -> bool:
+    """¿Hay peticiones nuevas de soltar? Un stat por vuelta, solo con el freno cargado."""
+    from arx.modules import kbrake
+    try:
+        m = os.stat(kbrake.thaw_path()).st_mtime
+    except OSError:
+        return False
+    if m != _thaw_stamp[0]:
+        _thaw_stamp[0] = m
+        return True
+    return False
+
+
+def _ppid(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _comm(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _proc_state(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return ""
+
+
+def _descendants(roots: set[int], limit: int = 256) -> list[int]:
+    """Los descendientes (no los hijos directos: esos los frena el núcleo por su padre) de esos procesos."""
+    children: dict[int, list[int]] = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        if name.isdigit():
+            pp = _ppid(int(name))
+            if pp:
+                children.setdefault(pp, []).append(int(name))
+    out, frontier = [], [c for r in roots for c in children.get(r, [])]
+    seen = set(roots) | set(frontier)
+    while frontier and len(out) < limit:
+        nxt = []
+        for p in frontier:
+            for c in children.get(p, []):
+                if c not in seen:
+                    seen.add(c)
+                    out.append(c)
+                    nxt.append(c)
+        frontier = nxt
+    return out
+
+
 def _fsuid(pid: int) -> int | None:
     """El uid con el que el proceso accede a ficheros (el cuarto de «Uid:»: el que cuenta para los permisos)."""
     try:
@@ -1614,6 +1729,8 @@ def run_service(cfg: dict | None = None) -> int:
         while True:
             g.loop_once()
             g.bpf_poll()
+            if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
+                g.brake_poll()
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
                 g.brake_poll()                        # rc9: soltar lo reanudado, renovar lo frenado
@@ -2038,9 +2155,9 @@ def _release_if_known(e: dict) -> bool:
     pid = int(e["pid"])
     if e.get("start") is not None and _start_of(pid) != e.get("start"):
         return True   # ya no es el mismo proceso: nada que soltar
-    _sigcont(pid)
     from arx.modules import kbrake
-    kbrake.request_thaw([pid])
+    kbrake.request_thaw([pid])   # primero fuera del freno (lo confirma el gate), después SIGCONT
+    _sigcont(pid)
     return True
 
 

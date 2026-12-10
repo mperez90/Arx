@@ -117,7 +117,7 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         user, _, ip = str(t.get("user") or "").partition("@")
         ips = [ip or str(t.get("ip") or "")]
         return (user or None), [i for i in ips if i]
-    if kind == "local_auth_failure":
+    if kind in ("local_auth_failure", "outbound_sweep"):
         return (str(t.get("user") or "") or None), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
         return str(t["user"]), []
@@ -199,6 +199,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EXEC, (sev if _strong_harm(finding) else min(sev, 2))
     if kind in ("fileless_exec", "reverse_shell", "unexpected_exec", "webshell_file", "attack_tool"):
         return EXEC, sev
+    if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia)
+        return EXEC, sev
     if kind == "gate_denied" and t.get("user"):   # B2: intentó ejecutar desde /tmp y el gate se lo negó: es un intento
         return EXEC, sev
     if kind == "cryptominer":
@@ -277,6 +279,8 @@ def tactic_of(sig: dict) -> str:
         return TA_C2
     if kind in ("sensitive_denied",):
         return TA_CRED
+    if kind == "outbound_sweep":
+        return TA_DISCOVERY
     if kind in ("exfiltration",):
         return TA_EXFIL
     if kind == "fileless_exec":

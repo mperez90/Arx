@@ -138,6 +138,55 @@ def remember(uid: int | None, daddr: str | None, port: int | None, now: float | 
             _recent.popitem(last=False)
 
 
+# ── explorar desde dentro (rc9): una cuenta que abre conexiones nuevas a muchas máquinas, o a muchos puertos de una
+# misma máquina, en poco tiempo, está buscando a quién saltar (señuelo HTV-FS01: el bot de `test` probaba contraseñas
+# contra la red privada y llevaba una lista de 89.856 IP). Solo cuentas con shell de entrada, nunca root ni un servicio
+# sin shell (un Prometheus raspa muchos destinos): lo decide la historia de la cuenta (intrusion.py), no esto solo.
+SWEEP_WINDOW_S = 120
+SWEEP_HOSTS = 15          # máquinas distintas en la ventana
+SWEEP_PORTS = 20          # puertos distintos de una misma máquina en la ventana
+_swept: dict[int, float] = {}   # uid → cuándo se avisó (uno por cuenta y ventana)
+
+
+def sweeps(now: float | None = None) -> list[dict]:
+    """Los hallazgos de exploración desde dentro de este momento (uno por cuenta y ventana)."""
+    import pwd
+    from arx.i18n import tr
+    now = time.time() if now is None else now
+    out = []
+    with _recent_lock:
+        snapshot = {u: [(k, t) for k, t in per.items() if now - t <= SWEEP_WINDOW_S] for u, per in _recent.items()}
+    for uid, recent in snapshot.items():
+        if not recent or uid == 0 or now - _swept.get(uid, 0) < SWEEP_WINDOW_S:
+            continue
+        hosts = {d for (d, _p), _t in recent}
+        per_host: dict[str, set] = {}
+        for (d, p), _t in recent:
+            per_host.setdefault(d, set()).add(p)
+        top_host, top_ports = max(per_host.items(), key=lambda kv: len(kv[1]))
+        if len(hosts) < SWEEP_HOSTS and len(top_ports) < SWEEP_PORTS:
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        if not pw.pw_shell or pw.pw_shell.endswith(("nologin", "false")):
+            continue
+        _swept[uid] = now
+        sample = sorted(hosts)[:8]
+        out.append({
+            "sev": "high", "kind": "outbound_sweep",
+            "detail": tr("account {user} opened new connections to {h} machines (and {p} ports of {top}) in {s} s: "
+                         "it is looking for where to jump ({sample})", user=pw.pw_name, h=len(hosts),
+                         p=len(top_ports), top=top_host, s=SWEEP_WINDOW_S, sample=", ".join(sample)),
+            "why": tr("no account of a person connects to dozens of machines or ports in two minutes: that is a scan or "
+                      "a password sprayer running under it (lateral movement)"),
+            "target": {"user": pw.pw_name, "uid": uid, "hosts": len(hosts), "ports": len(top_ports),
+                       "sample": sample},
+            "fp_key": f"outbound_sweep|{pw.pw_name}"})
+    return out
+
+
 def destinations(uid: int, since: float) -> list[tuple[str, int]]:
     """Los destinos (dirección, puerto) a los que habló la cuenta `uid` desde `since`."""
     cut = max(since, time.time() - KEEP_S)
