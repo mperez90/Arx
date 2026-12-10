@@ -49,6 +49,7 @@ import os
 import re
 import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -716,7 +717,11 @@ class Gate:
         intent, stopped, rec, responded, how = "unknown", False, None, False, "syscall"
         try:
             w = who(pid) if pid != os.getpid() else None
-            if w is not None and not _OWN_CG.match(w.get("cgroup") or ""):
+            tampered = _bait_tampered(efd, pid) if w is not None else None
+            if tampered:   # enlazado, con otros permisos, o lo abre quien no es su dueño: una trampa, no un cifrador
+                rec = {"at": time.time(), "action": "bait", "intent": "tampered", "why": tampered, "pid": pid,
+                       "path": _fd_path(efd), "who": w, "stopped": False, "start": _start_of(pid)}
+            elif w is not None and not _OWN_CG.match(w.get("cgroup") or ""):
                 intent = open_intent(pid)
                 if intent == "write":
                     stopped = self._halt(pid)
@@ -750,7 +755,7 @@ class Gate:
             self.pending_since = 0.0
         self.counts["bait"] += 1
         if rec is not None:
-            if rec["intent"] != "write":   # ya contestado: vigilar su carpeta no retrasa a nadie
+            if rec["intent"] not in ("write", "tampered"):   # ya contestado: vigilar su carpeta no retrasa a nadie
                 try:
                     self.watch_reader(pid, rec["start"], rec["path"])
                 except Exception:  # noqa: BLE001
@@ -1239,6 +1244,38 @@ def _path_of_inode(ino: int, tops: list[str], limit: int = 20000) -> str | None:
                     continue
                 if seen >= limit:
                     return None
+    return None
+
+
+def _bait_tampered(efd: int, pid: int) -> str | None:
+    """¿El cebo ya no es como Arx lo dejó, o lo abre alguien que no podría escribirlo sin esa manipulación? El cebo es
+    0644 y de quien es la carpeta: solo él (o root) puede abrirlo para escribir. Con otro dueño de la apertura, más de un
+    nombre (un enlace duro en una carpeta compartida) u otros permisos, su dueño lo convirtió en trampa para otro usuario
+    (revisión de seguridad de rc8): se permite, no se para a nadie, y el guardián lo repone y avisa."""
+    from arx.modules import ransomcanary
+    try:
+        st = os.fstat(efd)
+    except OSError:
+        return None
+    if st.st_nlink != 1:
+        return "nlink"
+    if stat.S_IMODE(st.st_mode) != ransomcanary.BAIT_MODE:
+        return "mode"
+    fsuid = _fsuid(pid)
+    if fsuid is not None and fsuid not in (0, st.st_uid):
+        return "owner"
+    return None
+
+
+def _fsuid(pid: int) -> int | None:
+    """El uid con el que el proceso accede a ficheros (el cuarto de «Uid:»: el que cuenta para los permisos)."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return int(line.split()[4])
+    except (OSError, ValueError, IndexError):
+        return None
     return None
 
 
@@ -1844,6 +1881,14 @@ def _bait_finding(e: dict) -> dict | None:
         e = {**e, "child": {k: e.get(k) for k in ("pid", "exe", "start")}, **{k: e["parent"].get(k)
                                                                               for k in ("pid", "exe", "start")}}
     pid = e.get("pid")
+    if e.get("intent") == "tampered":
+        return {"kind": "canary_tampered", "sev": "med", "fp_key": f"canary_tampered|{e.get('path')}",
+                "detail": tr("a bait file was altered ({why}): {path}; whoever opened it was not stopped, and Arx puts "
+                             "a new one in place", why=str(e.get("why") or "?"), path=printable(str(e.get("path") or
+                                                                                                "?"))),
+                "why": tr("a bait linked into another folder, with wider permissions, or opened by someone who is not "
+                          "its owner can be a trap set for another user: nobody is stopped for it"),
+                "target": {"path": e.get("path"), "uid": (e.get("who") or {}).get("uid")}}
     if isinstance(pid, int):
         ransomware.bait(pid, path=str(e.get("path") or "") or None)
     if e.get("intent") == "destroy" and isinstance(pid, int) and e.get("stopped") and _release_if_known(e):

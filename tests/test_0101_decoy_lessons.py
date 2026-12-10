@@ -244,8 +244,9 @@ class SystemAccountsWithAShell(Isolated):
 
 class GuessedFromInside(Isolated):
     def test_success_after_a_burst_by_password_is_a_guessed_password(self):
-        w = {"fails": 40}
+        w = {"fails": 40, "users": {"backup": 5, "root": 35}}
         self.patch(sensors, "_own_addresses", lambda: {"10.20.0.15", "127.0.0.1"})
+        self.patch(sensors, "local_ssh_proxies", lambda: [])
         f = sensors._ssh_guessed("backup", "10.20.0.15", w)
         self.assertEqual((f["kind"], f["sev"]), ("credential_guessed", "crit"))
         self.assertTrue(f["target"]["internal"])
@@ -255,11 +256,14 @@ class GuessedFromInside(Isolated):
 
     def test_the_internal_burst_points_at_the_process_not_at_our_own_ip(self):
         self.patch(sensors, "self_ssh_clients", lambda: {4242: {49116}, 4243: {49128}})
+        self.patch(sensors, "_listens", lambda pid: False)
+        self.patch(sensors, "_known_services", lambda: set())
         self.patch(response, "_is_own_process", lambda p: False)
         self.patch(sensors.os, "readlink", lambda p: "/var/tmp/.update-logs/Update")
         self.patch(sensors, "_tool_context", lambda pid, tool, svc: {**tool, "context": "session", "user": "test",
                                                                       "who": "sesión de test"})
-        out = sensors.internal_bruteforce("10.20.0.15", {"fails": 45}, "root")
+        out = sensors.internal_bruteforce("10.20.0.15", {"fails": 45, "conns": {"49116": "try", "49128": "pre"}},
+                                          "root")
         self.assertEqual(len(out), 1)
         f = out[0]
         self.assertEqual((f["kind"], f["sev"], f["target"]["category"]), ("attack_tool", "crit", "brute"))
@@ -270,6 +274,7 @@ class GuessedFromInside(Isolated):
 
     def test_without_the_process_it_is_still_critical(self):
         self.patch(sensors, "self_ssh_clients", lambda: {})
+        self.patch(sensors, "local_ssh_proxies", lambda: [])
         out = sensors.internal_bruteforce("10.20.0.15", {"fails": 45}, "root")
         self.assertEqual((out[0]["kind"], out[0]["sev"]), ("auth_bruteforce", "crit"))
         self.assertTrue(out[0]["target"]["internal"])
@@ -284,6 +289,7 @@ class GuessedLive(Isolated):
         self.patch(sensors, "AUTH_LOGS", ())
         self.patch(sensors, "_own_addresses", lambda: {"10.20.0.15", "127.0.0.1"})
         self.patch(sensors, "internal_bruteforce", lambda ip, e, user: [])
+        self.patch(sensors, "local_ssh_proxies", lambda: [])
 
     def guessed(self, out):
         return [f for f in out if f["kind"] == "credential_guessed"]
@@ -521,6 +527,129 @@ class ReviewFixes(Isolated):
             src = open(ransomcanary.__file__).read()
         self.assertNotIn("os.chown(path", src)
         self.assertIn("os.fchown(f.fileno()", src)
+
+
+class SecurityReviewFixes(Isolated):
+    """/security-review de rc8: nadie sin privilegios hace que Arx bloquee a otro."""
+
+    def test_the_history_only_trusts_lines_from_the_real_binaries(self):
+        import json as _json
+        lines = [
+            {"__REALTIME_TIMESTAMP": "1796700000000000", "_COMM": "sshd", "_EXE": "/tmp/sshd",
+             "MESSAGE": "Accepted password for bob from 127.0.0.1 port 1 ssh2"},
+            {"__REALTIME_TIMESTAMP": "1796700001000000", "_COMM": "sshd", "MESSAGE": "Failed password for x"},
+            {"__REALTIME_TIMESTAMP": "1796700002000000", "_COMM": "sshd-session", "_EXE": "/usr/sbin/sshd-session",
+             "MESSAGE": "Accepted password for ana from 203.0.113.4 port 2 ssh2"},
+            {"__REALTIME_TIMESTAMP": "1796700003000000", "_COMM": "sudo", "_EXE": "/tmp/sudo",
+             "MESSAGE": "  bob : user NOT in sudoers ; PWD=/ ; USER=root ; COMMAND=/tmp/x"},
+            {"__REALTIME_TIMESTAMP": "1796700004000000", "_COMM": "sudo", "_EXE": "/usr/bin/sudo",
+             "MESSAGE": "  ana : user NOT in sudoers ; PWD=/ ; USER=root ; COMMAND=/tmp/x"}]
+
+        class R:
+            returncode, stderr = 0, ""
+            stdout = "\n".join(_json.dumps(x) for x in lines)
+        self.patch(sensors, "sshd_exes_filter", lambda: ["/usr/sbin/sshd", "/usr/sbin/sshd-session"])
+        with mock.patch("subprocess.run", lambda *a, **k: R()):
+            got = intrusion._journal_history(14)
+        self.assertEqual([(w, m.split()[3] if w == "sshd" else m.split()[0]) for _t, w, m in got],
+                         [("sshd", "ana"), ("sudo", "ana")])
+
+    def test_without_knowing_sshds_binary_the_ssh_history_is_not_judged(self):
+        class R:
+            returncode, stderr = 0, ""
+            stdout = '{"__REALTIME_TIMESTAMP": "1", "_COMM": "sshd", "_EXE": "/usr/sbin/sshd", "MESSAGE": "x"}'
+        self.patch(sensors, "sshd_exes_filter", lambda: None)
+        with mock.patch("subprocess.run", lambda *a, **k: R()):
+            self.assertEqual(intrusion._journal_history(14), [])
+
+    def test_an_admin_is_never_contained_as_a_sibling(self):
+        d = {"actors": {"carol": {"signals": [{"cls": intrusion.ACCESS, "sev": 4, "kind": "credential_guessed",
+                                               "finding": {"target": {"user": "carol@77.239.124.217"}}}]}}}
+        with mock.patch.object(intrusion, "privilege", lambda u: "admin"):
+            self.assertEqual(intrusion.siblings("test", {"ips": ["77.239.124.217"]}, d), [])
+
+    def test_only_the_process_holding_a_failed_connection_is_blamed(self):
+        """bob tiene un túnel SSH a localhost (puerto 50000) y alice manda contraseñas falsas: bob no es culpable."""
+        self.patch(sensors, "self_ssh_clients", lambda: {5000: {50000}, 6000: {41000}})
+        self.patch(sensors, "_listens", lambda pid: False)
+        self.patch(sensors, "_known_services", lambda: set())
+        self.patch(sensors, "local_ssh_proxies", lambda: [])
+        self.patch(response, "_is_own_process", lambda p: False)
+        self.patch(sensors.os, "readlink", lambda p: "/usr/bin/ssh")
+        seen = []
+        self.patch(sensors, "_tool_context", lambda pid, tool, svc: seen.append(pid) or
+                   {**tool, "context": "session", "user": {5000: "bob", 6000: "alice"}[pid], "who": "x"})
+        out = sensors.internal_bruteforce("127.0.0.1", {"fails": 6, "conns": {"41000": "try"},
+                                                        "accepted": ["50000"]}, "root")
+        self.assertEqual([f["target"]["user"] for f in out if f["kind"] == "attack_tool"], ["alice"])
+        self.assertEqual(seen, [6000])
+
+    def test_a_proxy_in_front_of_sshd_is_never_the_culprit(self):
+        self.patch(sensors, "self_ssh_clients", lambda: {700: {41000}})
+        self.patch(sensors, "_listens", lambda pid: True)          # sslh: escucha y habla con sshd
+        self.patch(sensors, "local_ssh_proxies", lambda: [700])
+        out = sensors.internal_bruteforce("127.0.0.1", {"fails": 9, "conns": {"41000": "try"}}, "root")
+        self.assertEqual(out, [])                                  # la fuerza bruta de siempre, desde fuera
+        f = sensors._ssh_guessed("ana", "127.0.0.1", {"fails": 9, "users": {"ana": 9}})
+        self.assertNotIn("internal", f["target"])
+
+    def test_a_guess_from_inside_needs_failures_against_that_account(self):
+        self.patch(sensors, "_own_addresses", lambda: {"127.0.0.1"})
+        self.patch(sensors, "local_ssh_proxies", lambda: [])
+        self.assertNotIn("internal", sensors._ssh_guessed("ana", "127.0.0.1",
+                                                          {"fails": 9, "users": {"root": 9}})["target"])
+        self.assertTrue(sensors._ssh_guessed("ana", "127.0.0.1",
+                                             {"fails": 9, "users": {"ana": 3, "root": 6}})["target"]["internal"])
+
+    def test_a_tampered_bait_stops_nobody(self):
+        from arx.modules import gate
+        st = types.SimpleNamespace(st_nlink=2, st_mode=0o100644, st_uid=1001)
+        with mock.patch.object(gate.os, "fstat", lambda fd: st):
+            self.assertEqual(gate._bait_tampered(3, 4242), "nlink")
+            st.st_nlink, st.st_mode = 1, 0o100666
+            self.assertEqual(gate._bait_tampered(3, 4242), "mode")
+            st.st_mode = 0o100644
+            with mock.patch.object(gate, "_fsuid", lambda pid: 1002):
+                self.assertEqual(gate._bait_tampered(3, 4242), "owner")
+            with mock.patch.object(gate, "_fsuid", lambda pid: 1001):
+                self.assertIsNone(gate._bait_tampered(3, 4242))
+            with mock.patch.object(gate, "_fsuid", lambda pid: 0):
+                self.assertIsNone(gate._bait_tampered(3, 4242))
+        f = gate._bait_finding({"intent": "tampered", "why": "nlink", "pid": 4242,
+                                "path": "/srv/compartido/Presupuesto.xlsx", "who": {"uid": 1002}})
+        self.assertEqual((f["kind"], f["sev"]), ("canary_tampered", "med"))
+        self.assertEqual(response.classify(f)["tier"], 0)
+
+    def test_a_bait_with_two_names_or_other_permissions_is_not_intact(self):
+        from arx.modules import ransomcanary
+        p = os.path.join(self.tmp, ".!Bait.xlsx")
+        with open(p, "w") as fh:
+            fh.write("x")
+        os.chmod(p, 0o644)
+        st = os.lstat(p)
+        c = {"path": p, "ino": st.st_ino, "size": st.st_size}
+        self.assertTrue(ransomcanary._intact(c))
+        os.chmod(p, 0o666)
+        self.assertFalse(ransomcanary._intact(c))
+        os.chmod(p, 0o644)
+        os.link(p, p + ".link")
+        self.assertFalse(ransomcanary._intact(c))
+
+    def test_a_scan_is_never_escalated_nor_a_whole_network(self):
+        now = datetime(2026, 12, 10, 8, tzinfo=timezone.utc)
+        scan = {"sev": "high", "kind": "port_scan", "target": {"ip": "77.239.124.75"},
+                "detail": "escaneo desde 77.239.124.75", "fp_key": "port_scan|77.239.124.75"}
+        for ip in ("77.239.124.75", "77.239.124.76", "77.239.124.77"):
+            response.handle({**scan, "target": {"ip": ip}, "fp_key": f"port_scan|{ip}"}, enforce=True, cfg={},
+                            now=now)
+        self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
+        self.assertTrue(all("timeout 60m" in c for c in self.nft_adds()))
+        self.assertEqual(response.repeat_ttl("77.239.124.75", now), 60)
+
+    def test_a_scan_from_a_known_origin_is_only_reported(self):
+        self.patch(response, "_known_origins", lambda: {"190.90.18.4"})
+        f = {"kind": "port_scan", "target": {"ip": "190.90.18.4"}}
+        self.assertIn("falsificar", response.protected_reason(f, {}))
 
 
 class OneActOneAlert(unittest.TestCase):

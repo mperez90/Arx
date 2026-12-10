@@ -247,7 +247,7 @@ class TheGateDecides(Base):
         g = self.gate()
         common = (mock.patch.object(gate, "open_intent", lambda pid: "unknown"),
                   mock.patch.object(gate.os, "kill", lambda pid, sig: self.kills.append((pid, sig))),
-                  mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=2)),
+                  mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=2, st_nlink=1, st_mode=0o100644, st_uid=0)),
                   mock.patch.object(gate, "stopped_state", lambda pid: True),
                   mock.patch.object(gate, "_fd_path", lambda efd: "/srv/a/.!x.docx"),
                   mock.patch.object(gate, "who", lambda pid: {"kind": "session", "cgroup": "user.slice/u.slice"}),

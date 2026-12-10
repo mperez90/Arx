@@ -36,6 +36,8 @@ WORDS = ("Presupuesto", "Facturas", "Nominas", "Contratos", "Clientes", "Balance
 EXTS = (".xlsx", ".docx", ".pdf")
 
 
+BAIT_MODE = 0o644   # solo su dueño puede abrirlo para escribir (y root): lo que cifra sus ficheros
+
 def _path():
     return config.state_dir() / "ransom-canaries.json"
 
@@ -288,11 +290,12 @@ def place(roots: list[str], cfg: dict | None = None, now: float | None = None) -
         data = content(os.path.splitext(name)[1], seed)
         try:
             response.note_own_write("ransomcanary", self_write=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, BAIT_MODE)
             with os.fdopen(fd, "wb") as f:
                 # del dueño del directorio (quien cifra sus ficheros lo abre), por el DESCRIPTOR: por la ruta, el dueño
                 # de la carpeta podría cambiar el cebo por un enlace a /etc/shadow entre crearlo y el chown
                 os.fchown(f.fileno(), dst.st_uid, dst.st_gid)
+                os.fchmod(f.fileno(), BAIT_MODE)   # sin depender de la umask del guardián
                 f.write(data)
                 f.flush()
                 st = os.fstat(f.fileno())
@@ -316,7 +319,10 @@ def _intact(c: dict) -> bool:
         st = os.lstat(c["path"])
     except OSError:
         return False
-    return stat.S_ISREG(st.st_mode) and st.st_ino == c.get("ino") and st.st_size == c.get("size")
+    # también sus permisos (0644) y un solo nombre: un cebo con más permisos o enlazado en otro sitio por su dueño sería
+    # una trampa para otro usuario (revisión de seguridad de rc8): se repone
+    return stat.S_ISREG(st.st_mode) and st.st_ino == c.get("ino") and st.st_size == c.get("size") \
+        and stat.S_IMODE(st.st_mode) == BAIT_MODE and st.st_nlink == 1
 
 
 def _remove_one(c: dict) -> bool:

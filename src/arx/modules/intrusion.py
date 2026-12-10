@@ -948,8 +948,8 @@ def siblings(user: str, actor: dict, d: dict) -> list[str]:
         return []
     out = []
     for other, o in d["actors"].items():
-        if other == user or o.get("contained_at") or privilege(other) in ("root", "unknown"):
-            continue
+        if other == user or o.get("contained_at") or privilege(other) in ("root", "unknown", "admin"):
+            continue   # una cuenta de administración no se contiene por parentesco: sus propios pasos deciden
         hit = False
         for sig in o.get("signals") or []:
             if sig.get("cls") != ACCESS or int(sig.get("sev") or 0) < 3:
@@ -979,13 +979,20 @@ def _retro_path():
 
 
 def _journal_history(days: int) -> list[tuple[float, str, str]]:
-    """(epoch, identificador, mensaje) de sshd, sudo y su de los últimos `days` días; [] sin journald."""
+    """(epoch, sshd|sudo|su, mensaje) de los últimos `days` días; [] sin journald.
+
+    `_COMM` lo elige quien escribe (una copia de `logger` llamada sshd): solo cuenta la línea cuyo emisor de verdad
+    (`_EXE`, que journald lee del núcleo) es el binario de sshd, sudo o su, como en el camino en vivo (revisión de
+    seguridad de rc8: con líneas falsas, un usuario sin privilegios hacía que Arx bloqueara cuentas e IP ajenas). Sin
+    poder fijar los binarios de sshd, la historia de SSH no se juzga."""
     import json as _json
     import subprocess
+    from arx.modules import sensors
+    sshd = sensors.sshd_exes_filter()
     try:
         r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", f"--since=-{int(days)}d",
-                            "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_COMM",
-                            "_COMM=sshd", "+", "_COMM=sshd-session", "+", "_COMM=sudo", "+", "_COMM=su"],
+                            "--output-fields=MESSAGE,_COMM,_EXE",
+                            *sensors._SSHD_COMM_ALL, "+", "_COMM=sudo", "+", "_COMM=su"],
                            capture_output=True, text=True, errors="replace", timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -993,12 +1000,23 @@ def _journal_history(days: int) -> list[tuple[float, str, str]]:
     for line in r.stdout.splitlines()[-RETRO_LINES_MAX:]:
         try:
             e = _json.loads(line)
-            msg = e.get("MESSAGE")
-            if isinstance(msg, list):   # bytes en el journal
-                msg = bytes(msg).decode("utf-8", "replace")
-            out.append((int(e["__REALTIME_TIMESTAMP"]) / 1e6, str(e.get("_COMM") or e.get("SYSLOG_IDENTIFIER") or ""),
-                        str(msg or "")))
-        except (ValueError, KeyError, TypeError):
+        except ValueError:
+            continue
+        comm, exe = str(e.get("_COMM") or ""), e.get("_EXE")
+        if comm in ("sudo", "su"):
+            if exe not in sensors._LOCAL_AUTH_EXES:
+                continue
+            who = comm
+        elif sshd is not None and exe in sshd:
+            who = "sshd"
+        else:
+            continue
+        msg = e.get("MESSAGE")
+        if isinstance(msg, list):   # bytes en el journal
+            msg = bytes(b & 0xFF for b in msg if isinstance(b, int)).decode("utf-8", "replace")
+        try:
+            out.append((int(e["__REALTIME_TIMESTAMP"]) / 1e6, who, str(msg or "")))
+        except (KeyError, TypeError, ValueError):
             continue
     return out
 

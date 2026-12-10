@@ -1654,6 +1654,7 @@ def sshd_exes_filter() -> list[str] | None:
 
 
 _SSHD_COMM = ["_COMM=sshd", "_COMM=sshd-session", "_COMM=sshd-auth"]  # OpenSSH 10 separa la parte de antes de autenticar
+_SSHD_COMM_ALL = ["_COMM=sshd", "+", "_COMM=sshd-session", "+", "_COMM=sshd-auth"]   # en OR para journalctl
 # W7 (0.1.0): sudo y su van por el mismo seguidor (un solo journalctl). `_COMM` se imita: solo cuenta lo que lleva el
 # `_EXE` del binario de verdad; sin journald (auth.log, que escribe cualquiera con `logger`) no se leen.
 _LOCAL_AUTH_COMM = ["_COMM=sudo", "_COMM=su"]
@@ -1917,8 +1918,10 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             # sshd escribe cada fallo tras su retardo (~2 s): con la ráfaga en curso, fallos que empezaron antes
             # llegan DESPUÉS del acceso bueno. Por eso el acceso con contraseña queda anotado en la ventana y se juzga
             # también al final de la lectura, con todos los fallos de este lote (lab de fuerza bruta desde dentro).
+            w = win.setdefault(ok.group(2), {"t": now, "fails": 0, "users": {}})
+            if access.get("port"):   # esa conexión entró: nunca se culpa de una ráfaga
+                w["accepted"] = (w.get("accepted") or [])[-63:] + [str(access["port"])]
             if access.get("method") in ("password", "keyboard-interactive"):
-                w = win.setdefault(ok.group(2), {"t": now, "fails": 0, "users": {}})
                 w.setdefault("ok", {}).setdefault(ok.group(1), now)
             continue
         m = AUTH_TRY_RE.search(line)
@@ -1977,16 +1980,29 @@ def read_auth_log(now: float | None = None) -> list[dict]:
 
 GUESSED_AFTER = 5   # fallos desde un mismo sitio antes de un acceso con contraseña: a partir de aquí, adivinada
 GUESSED_LATE_S = 15  # lo que se espera a los fallos que sshd escribe tarde (cada uno tras su retardo de ~2 s)
+GUESSED_SAME_ACCOUNT = 3   # fallos contra la misma cuenta para llamarla adivinada «desde dentro» (inequívoca)
 
 
 def _ssh_guessed(user: str, ip: str, w: dict) -> dict:
+    # «desde dentro» (inequívoco) solo si los fallos fueron contra ESA cuenta y no hay un proxy local delante de sshd
+    # (sslh, stunnel, haproxy: todo el SSH llega desde 127.0.0.1 y los fallos de otros no adivinan esta contraseña)
+    internal = ip in _own_addresses() and (w.get("users") or {}).get(user, 0) >= GUESSED_SAME_ACCOUNT \
+        and not local_ssh_proxies()
     return {"sev": "crit", "kind": "credential_guessed",
             "detail": tr("{user} logged into {service} from {ip} right after {n} failed attempts from there",
                          user=user, service="SSH", ip=ip, n=w.get("fails", 0)),
             "why": tr("a password that was guessed: whoever tried it is now inside with that account"),
-            "target": {"ip": ip, "user": user, "service": "ssh", **({"internal": True} if ip in _own_addresses()
-                                                                     else {})},
+            "target": {"ip": ip, "user": user, "service": "ssh", **({"internal": True} if internal else {})},
             "fp_key": f"credential_guessed|ssh|{user}|{ip}"}
+
+
+def _known_services() -> set:
+    """Los servicios que ya estaban al sellar: lo suyo es del administrador (un proxy, un túnel de gestión)."""
+    try:
+        from arx.modules import baseline
+        return set(((baseline.load() or {}).get("sets") or {}).get("services") or [])
+    except Exception:  # noqa: BLE001
+        return set()
 
 
 def _own_addresses() -> set[str]:
@@ -2014,6 +2030,35 @@ def self_ssh_clients() -> dict[int, set[int]]:
     return out
 
 
+def _listen_inodes() -> set[str]:
+    out: set[str] = set()
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) > 9 and p[3] == "0A":
+                        out.add(p[9])
+        except OSError:
+            continue
+    return out
+
+
+def _listens(pid: int) -> bool:
+    """¿Tiene ese proceso algún socket en escucha? Un proxy delante de sshd escucha; quien adivina contraseñas no."""
+    from arx.modules import recon
+    return bool((recon._socket_inodes(pid) or set()) & _listen_inodes())
+
+
+def local_ssh_proxies() -> list[int]:
+    """Los procesos que escuchan y a la vez hablan con nuestro sshd (sslh, stunnel, haproxy, cloudflared…)."""
+    try:
+        return [pid for pid in self_ssh_clients() if _listens(pid)]
+    except Exception:  # noqa: BLE001 - sin saberlo, como si hubiera uno: nada se da por inequívoco
+        return [0]
+
+
 def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
     """Fuerza bruta contra el SSH de este servidor DESDE este servidor (señuelo HTV-FS01, 8-dic: el bot, corriendo como
     `test`, probó ~70 contraseñas contra 10.20.0.15, la IP privada del propio servidor, y entró como `backup`). Bloquear
@@ -2021,21 +2066,33 @@ def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
     nuestro sshd (las de la ráfaga siguen abiertas mientras prueba) y se atribuye a la cuenta con la que se ENTRÓ.
     Sin el proceso (ya terminó), se avisa crítico igualmente: alguien de dentro está probando contraseñas."""
     from arx.modules import execwatch, response
-    pids = [p for p in self_ssh_clients() if not response._is_own_process(p)]
-    groups: dict[str, list[int]] = {}
+    # Solo quien tiene abierta una de LAS conexiones que fallaron (su puerto de origen está en la ventana) y ninguna que
+    # entrara; nunca un proceso que escucha (un proxy delante de sshd), nunca Arx. Revisión de seguridad de rc8:
+    # culpar a cualquier cliente SSH local dejaba que un usuario hiciera bloquear el túnel o el rsync de otro.
+    failed = {str(p) for p, how in (e.get("conns") or {}).items() if how in ("pre", "try")}
+    accepted = {str(p) for p in (e.get("accepted") or [])}
+    pids = [p for p, ports in self_ssh_clients().items()
+            if {str(x) for x in ports} & failed and not {str(x) for x in ports} & accepted
+            and not response._is_own_process(p) and not _listens(p)]
+    services = _known_services()
+    groups: dict[tuple, list[int]] = {}
+    contexts: dict[tuple, dict] = {}
     for pid in pids:
         try:
             exe = os.readlink(f"/proc/{pid}/exe")
         except OSError:
             continue
-        groups.setdefault(exe, []).append(pid)
-    out = []
-    for exe, ps in sorted(groups.items()):
-        ps = sorted(ps)[:16]
-        ctx = _tool_context(ps[0], {"category": "brute", "sev": "crit", "unambiguous": True,
-                                    "why": tr("it is guessing passwords against this server's own SSH")}, ())
+        ctx = _tool_context(pid, {"category": "brute", "sev": "crit", "unambiguous": True,
+                                  "why": tr("it is guessing passwords against this server's own SSH")}, services)
         if ctx.get("skip"):
             continue
+        key = (exe, ctx.get("user"), ctx.get("unit"))
+        groups.setdefault(key, []).append(pid)
+        contexts.setdefault(key, ctx)
+    out = []
+    for key, ps in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        exe, ctx = key[0], contexts[key]
+        ps = sorted(ps)[:16]
         births = {str(p): st[1] for p in ps if (st := execwatch._stat(p))}
         out.append({
             "sev": ctx["sev"], "kind": "attack_tool",
@@ -2053,6 +2110,8 @@ def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
             "fp_key": f"attack_tool|brute|{exe}|{ctx.get('user') or '?'}"})   # el mismo ssh desde otra cuenta es otro
     if out:
         return out
+    if local_ssh_proxies():   # con un proxy delante de sshd, lo de 127.0.0.1 es de fuera: la fuerza bruta de siempre
+        return []
     return [{"sev": "crit", "kind": "auth_bruteforce",
              "detail": tr("{fails} authentication failures from {ip}, an address of this same server (most tried "
                           "user: {user}): a program here is guessing passwords", fails=e["fails"], ip=ip, user=user),

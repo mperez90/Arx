@@ -60,6 +60,10 @@ DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctri
 # más tiempo, sin preguntar: 1 h, 6 h, 24 h, 7 días. Techo de 7 días: una IP cambia de manos. Se cuenta por IP (la
 # huella de un aviso de fuerza bruta cambia con el número de fallos), y se olvida a los 30 días sin volver.
 NET_ORIGIN_KINDS = frozenset({"port_scan", "auth_bruteforce", "intel_ip", "credential_guessed"})
+# Solo escala (y suma para bloquear su red) lo que exige una conexión completa o viene de una vacuna validada: la fuerza
+# bruta y la contraseña adivinada (sshd las escribe tras el saludo TCP). Un escaneo se cuenta por SYN sueltos, que
+# cualquiera puede mandar con la IP de otro: se vuelve a bloquear, siempre 60 min (revisión de seguridad de rc8).
+ESCALATE_KINDS = frozenset({"auth_bruteforce", "intel_ip", "credential_guessed"})
 REPEAT_TTL_MIN = (60, 360, 1440, 10080)
 REPEAT_MEMORY_S = 30 * 24 * 3600
 # Una red que ataca desde varias direcciones a la vez (la del bot de B83: 77.239.124.75, .77, .217, .220; o
@@ -138,6 +142,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "uid0_account": (2, tr("lock that account (password and SSH key); root is not affected"), True,
                      tr("it may be legitimate → needs your word; if it is, accept it with arx "
                         "accept")),
+    "canary_tampered": (0, tr("log and alert; Arx puts a new bait in place"), True,
+                        tr("nobody is stopped for a bait someone altered: it may be a trap for another user")),
     "canary": (1, tr("raise the alert level and capture the context of the canary access"), True,
                tr("a touched canary is a strong sign of an intruder; raising and capturing is "
                   "reversible")),
@@ -664,6 +670,8 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("untouchable IP (the host's own or with an active operator session)")
         if ip in oob:
             return tr("IP marked out-of-bounds")
+        if kind == "port_scan" and ip in _known_origins():   # un SYN se falsifica: nunca a quien entra de verdad
+            return tr("someone this server knows logged in from that IP, and a scan can be forged: alert only")
     if kind == "reverse_shell":
         ip = str(target.get("ip") or "")
         if ip and ip in _never_block_ips():
@@ -976,6 +984,8 @@ def _span_text(minutes: int) -> str:
 def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tuple[str, dict | None]:
     """Bloquea un origen de red con el plazo que le toca por reincidencia, y su red si ataca desde varias direcciones."""
     ip = str((finding.get("target") or {}).get("ip") or "")
+    if finding.get("kind") not in ESCALATE_KINDS:
+        return _execute_tier1(finding, cfg, ttl_min=DEFAULT_TTL_MIN)
     status, revert = _execute_tier1(finding, cfg, ttl_min=ttl_min)
     if revert and ip:
         st = _strike(ip, now)
@@ -5111,7 +5121,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
             # Quien vuelve (con la misma huella tras caducar su bloqueo, o con otra: la de la fuerza bruta cambia con
             # el número de fallos) se bloquea otra vez y más tiempo, sin preguntar: es el mismo ataque (señuelo
             # HTV-FS01, 2026-12-10). Antes quedaba como Tier 2 pendiente y sin bloqueo.
-            ttl = repeat_ttl((finding.get("target") or {})["ip"], now)
+            ttl = repeat_ttl((finding.get("target") or {})["ip"], now) if finding.get("kind") in ESCALATE_KINDS \
+                else DEFAULT_TTL_MIN
             status, revert = _net_block(finding, cfg, now, ttl)
             if revert:
                 entry.pop("blocked_before", None)

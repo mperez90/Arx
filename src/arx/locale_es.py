@@ -5596,4 +5596,16 @@ ES = {
         "la IP {ip} ya estaba bloqueada sin plazo",
     "IP {ip} was already blocked until {v} UTC":
         "la IP {ip} ya estaba bloqueada hasta las {v} UTC",
+    "a bait file was altered ({why}): {path}; whoever opened it was not stopped, and Arx puts a new one in place":
+        "un cebo fue alterado ({why}): {path}; a quien lo abrió no se le paró, y Arx pone uno nuevo",
+    "a bait linked into another folder, with wider permissions, or opened by someone who is not its owner can be a trap set for another user: nobody is stopped for it":
+        "un cebo enlazado en otra carpeta, con más permisos o abierto por alguien que no es su dueño puede ser una trampa para otro usuario: no se para a nadie por ello",
+    "this kernel's BTF lacks the hooks the kernel brake needs":
+        "el BTF de este núcleo no tiene los ganchos que necesita el freno",
+    "log and alert; Arx puts a new bait in place":
+        "registrar y avisar; Arx pone un cebo nuevo",
+    "nobody is stopped for a bait someone altered: it may be a trap for another user":
+        "no se para a nadie por un cebo que alguien alteró: puede ser una trampa para otro usuario",
+    "someone this server knows logged in from that IP, and a scan can be forged: alert only":
+        "desde esa IP entró alguien que este servidor conoce, y un escaneo se puede falsificar: solo aviso",
 }
