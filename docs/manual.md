@@ -1546,6 +1546,17 @@ A kernel that lies cannot be cleaned from inside: the alert says so (critical) a
 and reinstall it from a trusted image. Arx's alerts leave through its own channels and the witness (section 11.9).
 To accept a legitimate tool that hooks one of these functions: `sudo arx accept <id>`.
 
+Better than catching a rootkit is not letting it in. The security score (`arx proposals`, `arx doctor`) checks the
+three kernel settings that close that door, and says why and how; Arx never applies them itself, because none can
+be undone without a reboot:
+
+- **Lockdown (`lockdown=integrity` at boot):** not even root can write kernel memory, load unsigned code or use
+  `bpf_probe_write_user`, the helper eBPF rootkits use to lie to programs. Check that your modules are signed first.
+- **No new modules (`kernel.modules_disabled=1`):** once everything is loaded, nobody can load a module until the
+  next boot: no kernel rootkit, and no new driver either. Put it in a unit that runs after `systemd-modules-load`.
+- **The bpf LSM (`bpf` in the kernel's `lsm=` list):** what lets Arx brake in the kernel what it stopped for
+  ransomware and refuse to be killed without your word. Debian 13 and Rocky 9 ship with it on; Ubuntu does not.
+
 ## 11. Tools
 
 ### 11.1 `arx canaries`: decoys

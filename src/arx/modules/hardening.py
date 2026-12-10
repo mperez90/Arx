@@ -210,6 +210,26 @@ def _sysctls() -> list[dict]:
     out.append(_item("module-signatures", 2, signed, tr("only signed kernel modules load"),
                      tr("a rootkit usually arrives as a kernel module"),
                      tr("boot with module.sig_enforce=1 (or lockdown=integrity)"), group="kernel"))
+    # rc10: lo que cierra la puerta a un rootkit de núcleo, con su porqué (Arx no lo aplica: no tiene vuelta atrás sin
+    # reiniciar, o es del arranque)
+    locked = None if not lock else ("[integrity]" in lock or "[confidentiality]" in lock)
+    out.append(_item("kernel-lockdown", 2, locked, tr("kernel lockdown (integrity)"),
+                     tr("even root cannot write kernel memory, load unsigned code or use bpf_probe_write_user (what "
+                        "eBPF rootkits use to lie to programs)"),
+                     tr("boot with lockdown=integrity (check that your modules are signed first)"), group="kernel"))
+    mods = sysctl("kernel.modules_disabled")
+    out.append(_item("modules-disabled", 1, None if mods is None else mods == "1",
+                     tr("no new kernel modules until the next boot"),
+                     tr("after boot, nobody (root included) can load a module: no kernel rootkit, also no new driver "
+                        "until you reboot"),
+                     tr("once everything is loaded: sysctl -w kernel.modules_disabled=1 (one-way until reboot; put it "
+                        "in a unit that runs after systemd-modules-load)"), group="kernel"))
+    lsms = (_read("/sys/kernel/security/lsm") or "").split(",")
+    out.append(_item("bpf-lsm", 2, None if not lsms[0] else "bpf" in lsms, tr("the bpf LSM is active"),
+                     tr("it lets Arx stop in the kernel what it stopped for ransomware (no byte more, even if "
+                        "someone resumes it) and refuse to be killed without your word"),
+                     tr("add bpf to the lsm= list on the kernel command line (Debian 13 and Rocky 9 have it on)"),
+                     group="kernel"))
     return out
 
 

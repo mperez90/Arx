@@ -1568,6 +1568,19 @@ Un núcleo que miente no se limpia desde dentro: el aviso lo dice (crítico) y l
 reinstalarlo desde una imagen de confianza. Los avisos de Arx salen por sus propios canales y por el testigo (sección
 11.9). Para aceptar una herramienta legítima que engancha una de estas funciones: `sudo arx accept <id>`.
 
+Mejor que cazar un rootkit es que no entre. La puntuación de seguridad (`arx proposals`, `arx doctor`) comprueba los
+tres ajustes del núcleo que cierran esa puerta, y dice por qué y cómo; Arx nunca los aplica por su cuenta, porque
+ninguno se deshace sin reiniciar:
+
+- **Lockdown (`lockdown=integrity` en el arranque):** ni root puede escribir en la memoria del núcleo, cargar código
+  sin firmar ni usar `bpf_probe_write_user`, con lo que los rootkits eBPF les mienten a los programas. Antes comprueba
+  que tus módulos están firmados.
+- **Ningún módulo nuevo (`kernel.modules_disabled=1`):** con todo cargado, nadie puede cargar un módulo hasta el
+  próximo arranque: ningún rootkit de núcleo, y tampoco un driver nuevo. Ponlo en una unidad que corra después de
+  `systemd-modules-load`.
+- **El LSM bpf (`bpf` en la lista `lsm=` del núcleo):** lo que permite a Arx frenar en el núcleo lo que paró por
+  ransomware y que no se le pueda matar sin tu palabra. Debian 13 y Rocky 9 lo traen activo; Ubuntu no.
+
 ## 11. Herramientas
 
 ### 11.1 `arx canaries`: señuelos

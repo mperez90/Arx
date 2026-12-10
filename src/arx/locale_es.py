@@ -4003,6 +4003,28 @@ ES = {
         'un rootkit suele llegar como módulo del kernel',
     'boot with module.sig_enforce=1 (or lockdown=integrity)':
         'arranca con module.sig_enforce=1 (o lockdown=integrity)',
+    'kernel lockdown (integrity)':
+        'kernel en modo lockdown (integrity)',
+    'even root cannot write kernel memory, load unsigned code or use bpf_probe_write_user (what eBPF rootkits use to lie to programs)':
+        'ni root puede escribir en la memoria del kernel, cargar código sin firmar ni usar bpf_probe_write_user (con lo que '
+        'los rootkits eBPF les mienten a los programas)',
+    'boot with lockdown=integrity (check that your modules are signed first)':
+        'arranca con lockdown=integrity (antes comprueba que tus módulos están firmados)',
+    'no new kernel modules until the next boot':
+        'ningún módulo del kernel nuevo hasta el próximo arranque',
+    'after boot, nobody (root included) can load a module: no kernel rootkit, also no new driver until you reboot':
+        'tras el arranque nadie (ni root) puede cargar un módulo: ningún rootkit de kernel, y tampoco un driver nuevo '
+        'hasta reiniciar',
+    'once everything is loaded: sysctl -w kernel.modules_disabled=1 (one-way until reboot; put it in a unit that runs after systemd-modules-load)':
+        'con todo cargado: sysctl -w kernel.modules_disabled=1 (sin vuelta atrás hasta reiniciar; ponlo en una unidad que '
+        'corra después de systemd-modules-load)',
+    'the bpf LSM is active':
+        'el LSM bpf está activo',
+    'it lets Arx stop in the kernel what it stopped for ransomware (no byte more, even if someone resumes it) and refuse to be killed without your word':
+        'permite que Arx frene en el kernel lo que paró por ransomware (ni un byte más, aunque alguien lo reanude) y que '
+        'no se le pueda matar sin tu palabra',
+    'add bpf to the lsm= list on the kernel command line (Debian 13 and Rocky 9 have it on)':
+        'añade bpf a la lista lsm= de la línea de arranque del kernel (Debian 13 y Rocky 9 lo traen activo)',
     'Arx contains on its own (--enforce)':
         'Arx contiene por su cuenta (--enforce)',
     'observing only, an attack is recorded but not stopped':
