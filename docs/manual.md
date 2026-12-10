@@ -1812,6 +1812,17 @@ Honest limit: whoever is already root on a server can read its beat key and, wit
 afterwards. What they cannot do is erase from the witness what already arrived, or take over without a signal:
 a missing beat, a stopped guard, a chain that does not follow.
 
+**The view from outside.** A rootkit can make the server lie about its ports to everything that runs inside,
+Arx included; it cannot lie to a connection that comes from another machine. Each beat declares the TCP ports the
+server listens on (and those it forwards to containers), and every 6 hours or so, at a random time, the witness
+calls all 65,535 from outside. A port that answers and is not declared is checked again after the next beat; if it
+still answers and the server still does not list it, the witness alerts (high): a backdoor hidden from inside, or a
+port forwarded somewhere Arx cannot see. If it is yours: `arx witness port-ok <server> <port>` on the witness.
+`arx witness agents` shows the last count. The server does not take its witness's calls for a scan. Only the
+address the beat comes from is scanned, and only if the server has it on an interface: behind NAT, the witness
+would be scanning the router, so it does not. UDP and a port that opens only after a magic packet are out of reach
+from outside; the cross-view inside (section 10.5) looks for those.
+
 ### 11.10 `arx log`: the sealed incident log
 
 ```bash

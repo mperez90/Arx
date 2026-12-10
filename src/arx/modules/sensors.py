@@ -2221,6 +2221,14 @@ SCAN_EVERY_S = 10
 _scan_read: dict = {"at": None, "nft": False}
 
 
+def _witness_ips() -> set[str]:
+    try:
+        from arx.modules import witness
+        return witness.peer_ips()
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                      listen_ports: set[int] | None = None) -> list[dict]:
     """Una IP que toca muchos puertos locales distintos en poco tiempo = escaneo.
@@ -2234,7 +2242,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
     last = _scan_read["at"]
     if _scan_read["nft"] and last is not None and 0 <= now - last < SCAN_EVERY_S:
         return []  # leída hace un momento (un barrido disparado por un evento): su aviso ya salió (se deduplica)
-    own = recon.local_ips()
+    own = recon.local_ips() | _witness_ips()   # el testigo llama desde fuera a todos los puertos (rc10, 4b)
     hits = _scan_from_nft()
     _scan_read.update(at=now, nft=hits is not None)  # sin nft (o sin tabla aún) no hay pausa: el respaldo corre cada barrido
     if hits is not None:

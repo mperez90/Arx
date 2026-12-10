@@ -40,7 +40,7 @@ from pathlib import Path
 
 from arx import config, consensus
 from arx.i18n import tr
-from arx.modules import logchain
+from arx.modules import logchain, outscan
 from arx.redact import printable
 
 try:
@@ -70,6 +70,11 @@ PAIR_FAILS = 10                 # códigos equivocados por IP en 10 minutos
 MAX_CONCURRENT = 32
 CONN_TIMEOUT_S = 15
 MONITOR_EVERY_S = 10
+# rc10 (4b): la vista desde fuera. Cada 6 h ± 30 % llama a los 65.535 puertos TCP del servidor y avisa de los que
+# contestan sin que el servidor los declare; lo sospechoso se confirma tras el latido siguiente.
+SCAN_EVERY_S = 6 * 3600
+SCAN_FIRST_S = (600, 1800)       # el primero, entre 10 y 30 min después de verlo (no todos a la vez al arrancar)
+HIDDEN_REALERT_S = 24 * 3600
 _HEX = re.compile(r"^[0-9a-f]+$")
 
 
@@ -260,7 +265,7 @@ class Witness:
                      **({"console": True} if self.console is not None else {})}
 
     # latido
-    def beat(self, body: dict) -> tuple[int, dict]:
+    def beat(self, body: dict, ip: str | None = None) -> tuple[int, dict]:
         aid = body.get("agent")
         with self.lock:
             a = self.agents.get(aid) if _hex(aid, 32) else None
@@ -302,6 +307,12 @@ class Witness:
                                                "unsealed_waiting")}
             if isinstance(p.get("interval"), int):
                 a["interval"] = max(15, min(600, p["interval"]))
+            if (decl := outscan.clean_declared(p.get("ports"))) is not None:
+                a["ports"], a["ports_at"], a["addr"] = decl, now, ip
+                st = a.setdefault("outscan", {})
+                if "next" not in st:
+                    lo, hi = SCAN_FIRST_S
+                    st["next"] = now + lo + secrets.randbelow(hi - lo)
             if self.console is not None and a.get("console") and status == 200:
                 self._console_in(a, p, now)
                 acts = self._console_out(a, now)
@@ -550,6 +561,79 @@ class Witness:
                 self._save()
         return n
 
+    # la vista desde fuera (rc10, 4b)
+    def _scan_jobs(self, now: float) -> list[tuple[str, str, list[int] | None]]:
+        """(agente, dirección, puertos: None = todos) de lo que toca ahora. Bajo el candado: solo leer y programar."""
+        jobs = []
+        with self.lock:
+            for aid, a in self.agents.items():
+                decl, addr = a.get("ports"), a.get("addr")
+                if a.get("status") == "silent" or not decl:
+                    continue
+                st = a.setdefault("outscan", {})
+                if not outscan.scannable(addr, decl):
+                    st["skip"] = "nat"
+                    continue
+                st.pop("skip", None)
+                sus = st.get("suspect")
+                if sus:
+                    if float(a.get("ports_at") or 0) > float(sus.get("at") or 0):   # ya hay un latido después
+                        jobs.append((aid, addr, list(sus.get("ports") or [])))
+                elif now >= float(st.get("next") or 0):
+                    jobs.append((aid, addr, None))
+        return jobs
+
+    def _next_scan(self, now: float) -> float:
+        return now + SCAN_EVERY_S * (0.7 + secrets.randbelow(600) / 1000)
+
+    def scan_round(self, scan_fn=None) -> int:
+        """Una vuelta del escáner: los avisos que dio. El escaneo corre fuera del candado (tarda minutos)."""
+        scan_fn = scan_fn or outscan.scan
+        alerts = 0
+        for aid, addr, ports in self._scan_jobs(self.now()):
+            t0 = self.now()
+            with self.lock:
+                before = set(((self.agents.get(aid) or {}).get("ports") or {}).get("tcp") or [])
+            try:
+                opened = scan_fn(addr, ports if ports is not None else range(1, 65536))
+            except Exception as e:  # un escaneo roto nunca tumba al testigo
+                print(f"witness scan: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
+                opened = None
+            now = self.now()
+            with self.lock:
+                a = self.agents.get(aid)
+                if a is None:
+                    continue
+                st = a.setdefault("outscan", {})
+                if opened is None:
+                    st["next"] = now + 3600
+                    st.pop("suspect", None)
+                    self._save()
+                    continue
+                decl = set((a.get("ports") or {}).get("tcp") or []) | before
+                hidden = sorted(set(opened) - decl - ports_ok(self.base, aid))
+                if ports is None:
+                    st["last"] = {"at": t0, "took_s": round(now - t0, 1), "open": sorted(opened)[:256],
+                                  "undeclared": hidden[:256]}
+                    if hidden:
+                        st["suspect"] = {"ports": hidden[:256], "at": now}   # se confirma tras el latido siguiente
+                    else:
+                        st["next"] = self._next_scan(now)
+                else:
+                    st.pop("suspect", None)
+                    st["next"] = self._next_scan(now)
+                    for port in hidden:
+                        alerts += self.alert(
+                            a, "high", f"hidden_port:{port}",
+                            tr("port {p}/tcp answers from outside, but the server does not list it among its own: a "
+                               "backdoor a rootkit hides from inside, or a port forwarded somewhere Arx cannot see. "
+                               "Check it from another machine: nc -vz {addr} {p}  ·  if it is yours:  arx witness "
+                               "port-ok {host} {p}", p=port, addr=addr, host=printable(a.get("host") or aid)[:40]),
+                            throttle=HIDDEN_REALERT_S)
+                    st["confirmed"] = {"at": now, "hidden": hidden[:256]}
+                self._save()
+        return alerts
+
     def verify_copy(self, aid: str) -> dict:
         """La copia del testigo, entera, desde el ancla del emparejamiento (para un informe o un juicio)."""
         a = self.agents.get(aid) or next((x for x in self.agents.values() if x.get("host") == aid), None)
@@ -574,6 +658,32 @@ class Witness:
 TIER_DIR = "/run/arx-console"
 TIER_FILE = f"{TIER_DIR}/tier.json"
 TIER_TTL_S = 15 * 86400          # lo que root dijo vale como la gracia de la licencia (14 días) y un margen
+
+
+# los puertos que contestan desde fuera y son tuyos (un reenvío que el servidor no ve): en su propio fichero, porque los
+# escribe la CLI mientras el servicio guarda agents.json
+def ports_ok(base: Path, aid: str) -> set[int]:
+    d = config.read_json(base / "ports_ok.json", {})
+    v = d.get(aid) if isinstance(d, dict) else None
+    return {int(x) for x in v or [] if isinstance(x, int) and 0 < x <= 65535}
+
+
+def set_port_ok(which: str, port: int, remove: bool = False, base: Path | None = None) -> str | None:
+    """El agente al que se aplicó (su nombre), o None si no hay uno solo con ese nombre o id."""
+    base = base or base_dir()
+    agents = config.read_json(base / "agents.json", {})
+    agents = agents if isinstance(agents, dict) else {}
+    hits = [a for aid, a in agents.items() if aid == which or a.get("host") == which]
+    if len(hits) != 1 or not 0 < port <= 65535:
+        return None
+    aid = hits[0]["id"]
+    with _flock(base, "ports_ok"):
+        d = config.read_json(base / "ports_ok.json", {})
+        d = d if isinstance(d, dict) else {}
+        cur = ports_ok(base, aid)
+        d[aid] = sorted(cur - {port} if remove else cur | {port})
+        _json_write(base / "ports_ok.json", d)
+    return str(hits[0].get("host") or aid)
 
 
 def _fleet_licensed() -> bool:
@@ -717,7 +827,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if self.path == "/v1/pair":
                 status, out = w.pair(obj, self.client_address[0])
             elif self.path == "/v1/beat":
-                status, out = w.beat(obj)
+                status, out = w.beat(obj, self.client_address[0])
             else:
                 status, out = 404, {"ok": False}
         except Exception as e:  # una petición rara nunca tumba al testigo
@@ -817,7 +927,15 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
             except Exception as e:
                 print(f"witness monitor: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
 
+    def scanner():
+        while not stop.wait(60):
+            try:
+                w.scan_round()
+            except Exception as e:
+                print(f"witness scanner: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
+
     threading.Thread(target=monitor, name="arx-witness-monitor", daemon=True).start()
+    threading.Thread(target=scanner, name="arx-witness-scanner", daemon=True).start()
     if ready is not None:
         ready(srv)
     try:
@@ -1009,4 +1127,11 @@ def print_agents(base: Path | None = None) -> int:
         print(f"  {printable(a.get('host'))[:40]:40} {a.get('status', '?'):11} "
               + tr("last beat {s} s ago · log {n} lines (seq {seq}) · {v}", s=ago, n=a.get("copy_lines", 0),
                    seq=ch.get("seq"), v=printable((a.get("last") or {}).get("version") or a.get("version"))[:20]))
+        st = a.get("outscan") or {}
+        if st.get("skip") == "nat":
+            print("  " + " " * 40 + tr("from outside: not scanned (it reaches this witness through NAT)"))
+        elif (last := st.get("last")):
+            print("  " + " " * 40 + tr("from outside: {o} open, {u} undeclared · {ago} min ago",
+                                       o=len(last.get("open") or []), u=len(last.get("undeclared") or []),
+                                       ago=int((now - float(last.get("at") or now)) / 60)))
     return 0

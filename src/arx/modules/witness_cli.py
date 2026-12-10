@@ -13,6 +13,7 @@ En el testigo:
   arx witness pair [--url URL]                     un código de un solo uso para emparejar
   arx witness agents                               los servidores que vigila
   arx witness verify SERVIDOR                      su copia del registro, desde el ancla
+  arx witness port-ok SERVIDOR PUERTO [--remove]   un puerto que contesta desde fuera y es tuyo (un reenvío)
 El registro:
   arx log verify [--anchor ID:ÉPOCA:LLAVE] [--file F]
   arx log anchor                                   la llave de ahora, para guardarla fuera del servidor
@@ -58,6 +59,11 @@ def register(sub) -> None:
     s.add_parser("agents", help=tr("the servers this witness watches"))
     pv = s.add_parser("verify", help=tr("verify this witness's copy of a server's log, from its anchor"))
     pv.add_argument("server", help=tr("host name or agent id"))
+    po = s.add_parser("port-ok", help=tr("a port that answers from outside and is yours (forwarded somewhere the "
+                                         "server cannot see): stop alerting on it"))
+    po.add_argument("server", help=tr("host name or agent id"))
+    po.add_argument("port", type=int)
+    po.add_argument("--remove", action="store_true")
 
     lg = sub.add_parser("log", help=tr("the sealed incident log: verify it, or keep its anchor off the server"))
     ls = lg.add_subparsers(dest="log_cmd")
@@ -96,10 +102,19 @@ def run(args: argparse.Namespace) -> int:
     from arx.modules import witness
     witness.set_source("cli")   # los latidos de la CLI llevan su cuenta y el testigo no los toma por el servicio
     cmd = getattr(args, "witness_cmd", None) or "status"
-    if cmd in ("install", "serve", "pair", "agents", "verify"):
+    if cmd in ("install", "serve", "pair", "agents", "verify", "port-ok"):
         from arx.modules import witness_server as ws
-        if cmd in ("pair", "agents", "verify"):
+        if cmd in ("pair", "agents", "verify", "port-ok"):
             ws.drop_privileges()   # root nunca toca el directorio de otro usuario (revisión de seguridad, fase 3)
+        if cmd == "port-ok":
+            host = ws.set_port_ok(args.server, args.port, args.remove)
+            if host is None:
+                print(tr("No single server with that name or id (arx witness agents), or the port is not valid."))
+                return 1
+            print(tr("✓ {host}: port {p} no longer alerts from outside", host=printable(host)[:40], p=args.port)
+                  if not args.remove else tr("✓ {host}: port {p} alerts again", host=printable(host)[:40],
+                                             p=args.port))
+            return 0
         if cmd == "install":
             return ws.install(args.listen)
         if cmd == "serve":

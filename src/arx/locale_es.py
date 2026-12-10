@@ -3194,6 +3194,22 @@ ES = {
         'Clave de API (no se muestra): ',
     '✗ {prov}: no key':
         '✗ {prov}: sin clave',
+    'a port that answers from outside and is yours (forwarded somewhere the server cannot see): stop alerting on it':
+        'un puerto que contesta desde fuera y es tuyo (reenviado a un sitio que el servidor no ve): deja de avisar',
+    'No single server with that name or id (arx witness agents), or the port is not valid.':
+        'No hay un único servidor con ese nombre o id (arx witness agents), o el puerto no es válido.',
+    '✓ {host}: port {p} no longer alerts from outside':
+        '✓ {host}: el puerto {p} ya no avisa desde fuera',
+    '✓ {host}: port {p} alerts again':
+        '✓ {host}: el puerto {p} vuelve a avisar',
+    'from outside: not scanned (it reaches this witness through NAT)':
+        'desde fuera: sin escanear (llega a este testigo a través de NAT)',
+    'from outside: {o} open, {u} undeclared · {ago} min ago':
+        'desde fuera: {o} abiertos, {u} sin declarar · hace {ago} min',
+    'port {p}/tcp answers from outside, but the server does not list it among its own: a backdoor a rootkit hides from inside, or a port forwarded somewhere Arx cannot see. Check it from another machine: nc -vz {addr} {p}  ·  if it is yours:  arx witness port-ok {host} {p}':
+        'el puerto {p}/tcp contesta desde fuera, pero el servidor no lo cuenta entre los suyos: una puerta trasera que '
+        'un rootkit esconde por dentro, o un puerto reenviado a un sitio que Arx no ve. Compruébalo desde otra '
+        'máquina: nc -vz {addr} {p}  ·  si es tuyo:  arx witness port-ok {host} {p}',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

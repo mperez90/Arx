@@ -270,8 +270,25 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
         "chain": logchain.head(), "pause": pause_info(now), "interval": settings()["interval_s"],
         "entries": entries or [], "source": _SOURCE[0],
     }
+    if _SOURCE[0] == "service":
+        from arx.modules import outscan
+        try:
+            if (decl := outscan.declared()) is not None:
+                beat["ports"] = decl   # rc10 (4b): el testigo llama desde fuera y compara
+        except Exception:  # noqa: BLE001 — declarar puertos nunca tumba el latido
+            pass
     beat.update(extra or {})
     return beat
+
+
+def peer_ips() -> set[str]:
+    """Las IP de los testigos a los que este servidor late: su escaneo desde fuera no es un escaneo hostil."""
+    out: set[str] = set()
+    for t in (_load().get("targets") or {}).values():
+        ip = t.get("peer") if isinstance(t, dict) else None
+        if isinstance(ip, str) and ip:
+            out.add(ip[7:] if ip.startswith("::ffff:") else ip)
+    return out
 
 
 def _gate_on() -> bool:
@@ -316,6 +333,10 @@ def post(url: str, pin: str, path: str, obj: dict, timeout: float = TIMEOUT_S) -
     try:
         conn.connect()
         der = conn.sock.getpeercert(binary_form=True) or b""
+        try:
+            peer = str(conn.sock.getpeername()[0])
+        except (OSError, IndexError):
+            peer = None
         if not hmac.compare_digest(cert_pin(der), _norm_pin(pin)):
             raise PinError(tr("the witness certificate is not the pinned one (someone in between, or the witness "
                               "changed its certificate)"))
@@ -334,6 +355,7 @@ def post(url: str, pin: str, path: str, obj: dict, timeout: float = TIMEOUT_S) -
             out = {}
         out.setdefault("ok", r.status == 200)
         out["_status"] = r.status
+        out["_peer"] = peer
         return out
     finally:
         conn.close()
@@ -421,6 +443,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         if resp.get("ok"):
             ack = resp.get("ack") or {}
             values = {"last_ok": now, "last_try": now, "last_error": None, "notes": resp.get("notes") or []}
+            if resp.get("_peer"):
+                values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
             if lines:
                 values.update(offset=new_off, seq=last_seq, id=head.get("id"), ino=cur.get("ino"),
                               tail=_tail_hash(lines[-1].encode("utf-8", "surrogateescape")), gap_ok=False)

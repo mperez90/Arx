@@ -1840,6 +1840,18 @@ Límite honesto: quien ya es root en un servidor puede leer su llave de latido y
 después. Lo que no puede es borrar del testigo lo que ya llegó, ni tomar el control sin una señal: un latido que
 falta, un guardián parado, una cadena que no sigue.
 
+**La vista desde fuera.** Un rootkit puede hacer que el servidor mienta sobre sus puertos a todo lo que corre dentro,
+Arx incluido; no puede mentirle a una conexión que llega de otra máquina. Cada latido declara los puertos TCP en los
+que escucha el servidor (y los que reenvía a contenedores), y cada 6 horas más o menos, a una hora al azar, el testigo
+llama a los 65.535 desde fuera. Un puerto que contesta sin estar declarado se vuelve a probar tras el latido
+siguiente; si sigue contestando y el servidor sigue sin contarlo, el testigo avisa (alto): una puerta trasera
+escondida por dentro, o un puerto reenviado a un sitio que Arx no ve. Si es tuyo: `arx witness port-ok <servidor>
+<puerto>` en el testigo. `arx witness agents` enseña el último recuento. El servidor no toma las llamadas de su
+testigo por un escaneo. Solo se escanea la dirección desde la que llega el latido, y solo si el servidor la tiene en
+una interfaz: detrás de un NAT el testigo estaría escaneando el router, así que no lo hace. UDP y un puerto que solo
+se abre tras un paquete mágico quedan fuera del alcance desde fuera; esos los busca la vista cruzada de dentro
+(sección 10.5).
+
 ### 11.10 `arx log`: el registro de incidentes sellado
 
 ```bash
