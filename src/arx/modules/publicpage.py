@@ -33,6 +33,15 @@ _VERSION = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?(?:(?:rc|a|b)\d{
 _TECH = re.compile(r"^T\d{4}(?:\.\d{3})?$")
 _KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 COVERAGE_URL = "https://github.com/mperez90/Arx/blob/f1-core-mvp/docs/attack-coverage.md"
+# avisos del propio trabajo de Arx, no cosas que le pasaron al servidor (señuelo, 10-dic: 11 de 163 «ataques» lo eran):
+# una entrada con una llave que la base sellada ya confía (el recolector de supervisión), la vigilancia que se amplía y
+# una actualización que se está comprobando. La que no se pudo verificar (update_check crit) sí cuenta: pide a alguien
+OWN_NOTICES = ("integrity_watch_added", "login_known")
+
+
+def _own_notice(e: dict) -> bool:
+    fk = e.get("finding_kind")
+    return fk in OWN_NOTICES or (fk == "update_check" and e.get("sev") != "crit")
 
 
 def _ip_of(e: dict) -> str | None:
@@ -70,7 +79,7 @@ def summary(days: int = 30, now: datetime | None = None) -> dict:
             d["contained"] += 1
             totals["accounts_contained"] += 1
             continue
-        if kind != "incident" or not e.get("new"):
+        if kind != "incident" or not e.get("new") or _own_notice(e):
             continue
         s = e.get("sev") if e.get("sev") in SEVS else "low"
         sev[s] += 1

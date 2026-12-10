@@ -85,6 +85,24 @@ class Summary(Base):
         self.assertLessEqual(s["days"], publicpage.MAX_DAYS)
         publicpage.validate(s)
 
+    def test_arx_own_notices_are_not_attacks(self):
+        """Señuelo, 10-dic: la página contaba como ataques la entrada diaria del recolector (una llave que la base ya
+        confía), la vigilancia ampliada y las actualizaciones en comprobación."""
+        before = self.summary()["totals"]["incidents"]
+        with open(os.path.join(self.d, "incidents.jsonl"), "a") as f:
+            for fk, sev in (("login_known", "low"), ("integrity_watch_added", "med"), ("update_check", "med")):
+                f.write(json.dumps({"at": "2026-12-09T10:00:00+00:00", "kind": "incident", "new": True, "sev": sev,
+                                    "finding_kind": fk}) + "\n")
+        s = self.summary()
+        self.assertEqual(s["totals"]["incidents"], before)
+        self.assertNotIn("login_known", s["kinds"])
+        self.assertNotIn("T1078", s["techniques"])   # la entrada legítima no es «Valid Accounts» abusadas
+        # una actualización que no se pudo verificar sí cuenta: es una alerta que pide a alguien
+        with open(os.path.join(self.d, "incidents.jsonl"), "a") as f:
+            f.write(json.dumps({"at": "2026-12-09T11:00:00+00:00", "kind": "incident", "new": True, "sev": "crit",
+                                "finding_kind": "update_check"}) + "\n")
+        self.assertEqual(self.summary()["totals"]["incidents"], before + 1)
+
     def test_techniques_only_when_a_finding_proves_them(self):
         from arx.modules import attack
         s = self.summary()
