@@ -10727,10 +10727,27 @@ class TelemetryCollectorTests(unittest.TestCase):
             self.assertEqual(self.c.vaccine_file("/vaccines/decoy.json"), b'{"feed": 1}')
             self.assertEqual(self.c.vaccine_file("/vaccines/decoy.json?x=1"), b'{"feed": 1}')
             for bad in ("/vaccines/../etc/passwd.json", "/vaccines/passwd.json", "/vaccines/Decoy.json",
-                        "/vaccines/decoy.txt", "/vaccines/", "/vaccines/a/b.json", "/etc/passwd"):
+                        "/vaccines/decoy.txt", "/vaccines/", "/vaccines/a/b.json", "/etc/passwd", "/vaccines/x.y.json",
+                        "/vaccines/feed..signed.json", "/vaccines/.signed.json", "/vaccines/feed.signed.signed.json"):
                 self.assertIsNone(self.c.vaccine_file(bad), bad)
         with mock.patch.dict(os.environ, {"ARX_COLLECTOR_VACCINES": ""}):
             self.assertIsNone(self.c.vaccine_file("/vaccines/decoy.json"))   # sin carpeta, nada
+
+    def test_it_serves_exactly_what_arx_asks_for(self):
+        """D2, NAS 10-dic: Arx pide feed.signed.json y el recolector solo servía nombres sin punto (404): el canal
+        revisado nunca habría llegado. El contrato, de las URL que usa Arx."""
+        from urllib.parse import urlparse
+
+        from arx.modules import vaccines
+        vdir = os.path.join(self.d, "vaccines")
+        os.makedirs(vdir)
+        with mock.patch.dict(os.environ, {"ARX_COLLECTOR_VACCINES": vdir}):
+            for url in (vaccines.FEED_URL, vaccines.DECOY_FEED_URL):
+                path = urlparse(url).path
+                self.assertTrue(path.startswith("/vaccines/"), url)
+                with open(os.path.join(vdir, os.path.basename(path)), "wb") as f:
+                    f.write(b"{}")
+                self.assertEqual(self.c.vaccine_file(path), b"{}", url)
 
     def test_the_daily_digest_summarizes_and_attaches_the_raw_day(self):
         store = self.c.Store(pathlib_path(self.d), min_gap_s=0, max_per_min=100)

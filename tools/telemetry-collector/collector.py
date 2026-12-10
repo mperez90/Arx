@@ -66,7 +66,8 @@ def data_dir() -> Path:
 
 # D2: los paquetes de vacunas (firmados fuera: la llave maestra en el Mac de ASL, la delegada en el contenedor del NAS
 # que los genera). Aquí solo se sirven, de una carpeta de solo lectura y por un nombre fijo: nada de rutas.
-VACCINE_NAMES = re.compile(r"^/vaccines/([a-z][a-z0-9-]{0,40})\.json$")
+# los nombres que piden los hosts (arx/modules/vaccines.py: feed.signed.json y decoy.json); ningún otro punto
+VACCINE_NAMES = re.compile(r"^/vaccines/([a-z][a-z0-9-]{0,40}(?:\.signed)?)\.json$")
 VACCINE_MAX = 2 * 1024 * 1024
 
 
