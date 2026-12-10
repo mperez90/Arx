@@ -99,7 +99,8 @@ LEARNING_KINDS = frozenset({
     "canary", "log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "firewall_weakened", "self_tamper",
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_avalanche", "sigma", "log_injection", "block_decisions",
-    "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer"})
+    "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
+    "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -862,6 +863,13 @@ def _kernel_modules(sets: dict) -> list[dict]:
     return sensors.detect_kernel_modules(known=known, check_hidden=hidden)
 
 
+def _rootcheck(sets: dict) -> list[dict]:
+    """rc9: lo que toca en este barrido (ligero siempre, medio cada 5 min, profundo al azar); lo aceptado no vuelve."""
+    from arx.modules import rootcheck
+    known = set(sets.get("rootcheck") or ())
+    return [f for f in rootcheck.sweep() if f.get("item") not in known]
+
+
 def _fileless(sets: dict) -> list[dict]:
     """W3. Con una base anterior a 0.1.0 (sin el conjunto), lo borrado que ya corría (un agente que se actualiza así)
     se adopta una vez con un aviso: no se suspende por actualizar Arx. Lo que corre desde memoria nunca se adopta."""
@@ -955,6 +963,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out: list[dict] = []
     out += _quietly(lambda: _fileless(sets), [])                 # W3: memfd y ejecutables borrados
     out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
+    out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
     out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or (),   # W3: criptomineros, y
                                                   services=sets.get("services") or ()), [])  # herramientas de intruso
     out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen
@@ -2180,6 +2189,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once:  # el servicio ya corre: ninguna operación de paquete tiene que volver a arrancarlo
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
+        # rc8: el vigía de ransomware compite por el intérprete con los demás hilos; un cifrador rápido escribe un
+        # fichero por milisegundo, así que el turno pasa cada 1 ms (5 por defecto). Solo cuesta si hay hilos en
+        # espera a la vez: en reposo, nada.
+        sys.setswitchinterval(0.001)
 
     base = baseline.load()
     # rc7, minuto cero: sin base sellada no se espera a nadie. Se vigila ya lo inequívoco y se aprende a la vez; la base

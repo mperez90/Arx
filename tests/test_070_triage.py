@@ -126,6 +126,20 @@ class Results(Base):
         with mock.patch.object(triage.os, "geteuid", lambda: 1000):
             self.assertEqual(triage.run_cli(), 2)
 
+    def test_json_is_only_json_and_every_check_has_a_name(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        found = [{"check": "rootkits", "sev": "crit", "kind": "rootkit_process", "detail": "x"}]
+        for as_json in (True, False):
+            buf = io.StringIO()
+            with mock.patch.object(triage.os, "geteuid", lambda: 0), \
+                    mock.patch.object(triage, "run_checks", lambda: found), redirect_stdout(buf):
+                self.assertEqual(triage.run_cli(as_json=as_json), 2)
+            if as_json:
+                self.assertEqual(json.loads(buf.getvalue()), found)   # nada antes ni después del JSON
+        self.assertEqual(set(triage.NAMES), {n for n, _fn in triage.CHECKS})
+
 
 class Speed(Base):
     def test_the_persistence_check_reads_little(self):

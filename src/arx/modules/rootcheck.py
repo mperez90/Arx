@@ -1,0 +1,598 @@
+"""Arx · rootcheck — malware con root y rootkits del kernel, por vista cruzada (rc9, punto 2 de Mauricio).
+
+Un rootkit tiene que mentir de forma coherente por muchos caminos a la vez. Arx pregunta lo mismo por canales que
+recorren caminos distintos del kernel y busca dónde no coinciden:
+
+  · procesos: /proc por getdents (libc y syscall crudo) · cgroup.procs de todos los cgroups (read(), otro iterador
+    del kernel) · stat directo de /proc/<pid>;
+  · el núcleo: la marca de taint global frente a la de cada módulo visible (un rootkit que se esconde deja la marca
+    O/E sin nadie que la explique) · ganchos de ftrace y kprobes en las funciones con las que se esconde algo
+    (getdents, filldir, *_seq_show, kill, la lectura de /proc);
+  · BPF: cada programa cargado, con sus instrucciones (helpers que solo usa un rootkit: escribir memoria de otro
+    proceso, cambiar lo que devuelve una función, mandar señales) · los programas que tienen abiertos los procesos
+    frente a los que el kernel enumera (ebpfkit engancha bpf() para esconder los suyos);
+  · puertos: intentar abrir cada puerto TCP y UDP; si está ocupado y nadie lo lista en /proc/net, hay un socket
+    escondido (el método de unhide-tcp).
+
+Ritmos: lo ligero en cada barrido (taint, ftrace, kprobes, recuento BPF), lo medio cada 5 minutos (procesos, getdents
+crudo, BPF a fondo), lo profundo a intervalos al azar entre 2 y 4 horas (todos los puertos: ~2 s de CPU), para que un
+rootkit no pueda prever cuándo esconderse. Todo de solo lectura; nunca carga nada en el kernel.
+"""
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import platform
+import random
+import re
+import socket
+import struct
+import sys
+import time
+
+from arx.i18n import tr
+
+PROC = "/proc"
+SYS = "/sys"
+CGROUP_ROOT = "/sys/fs/cgroup"
+TRACING = ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
+KPROBES = "/sys/kernel/debug/kprobes/list"
+MEDIUM_EVERY_S = 300
+DEEP_MIN_S, DEEP_MAX_S = 7200, 14400   # todos los puertos cuestan ~2 s de CPU: cada 2-4 h al azar (≈ 0,02 %)
+
+# Las letras de taint por bit (Documentation/admin-guide/tainted-kernels.rst) y las que pone cargar un módulo.
+TAINT_LETTERS = "PFSRMBUDAWCIOELKXTNJ"
+MODULE_TAINTS = {"P": 0, "C": 10, "O": 12, "E": 13}
+
+# Funciones con las que se esconde algo: un gancho en ellas es lo que hace un rootkit (Diamorphine, Reptile, KoviD,
+# Singularity). Las herramientas legítimas (perf, bpftrace, Falco, Tetragon) miran execve, connect o commit_creds, no
+# estas.
+HIDING_FUNCS = re.compile(
+    r"(?:^|_)(?:sys_getdents(?:64)?|getdents(?:64)?|filldir(?:64)?|compat_filldir|proc_pid_readdir|proc_root_readdir|"
+    r"proc_pid_lookup|proc_tgid_base_readdir|tcp[46]_seq_show|udp[46]?_seq_show|raw[46]?_seq_show|packet_rcv|tpacket_rcv|"
+    r"inet_diag_dump_icsk|tcp_diag_dump|sys_kill|kill_pid_info|do_send_sig_info|sys_bpf|bpf_prog_get_next_id|"
+    r"sys_init_module|sys_finit_module|sys_delete_module|audit_log_start|vfs_statx|sys_newfstatat|sys_statx)$")
+
+# Helpers de BPF que solo usa un rootkit o algo muy raro: escribir memoria de otro proceso, cambiar lo que devuelve una
+# función del kernel, mandar señales desde el kernel. (El kernel avisa al cargar uno con bpf_probe_write_user.)
+DANGEROUS_HELPERS = ("bpf_probe_write_user", "bpf_override_return", "bpf_send_signal", "bpf_send_signal_thread")
+BPF_PROG_GET_NEXT_ID, BPF_PROG_GET_FD_BY_ID, BPF_OBJ_GET_INFO_BY_FD = 11, 13, 15
+BPF_PROG_TYPES = {1: "socket_filter", 2: "kprobe", 3: "sched_cls", 4: "sched_act", 5: "tracepoint", 6: "xdp",
+                  7: "perf_event", 8: "cgroup_skb", 9: "cgroup_sock", 17: "raw_tracepoint", 26: "tracing",
+                  27: "struct_ops", 28: "ext", 29: "lsm", 30: "sk_lookup", 31: "syscall"}
+SYS_GETDENTS64 = {"x86_64": 217, "aarch64": 61, "arm64": 61, "riscv64": 61, "ppc64le": 202, "s390x": 322}
+SYS_BPF = {"x86_64": 321, "aarch64": 280, "arm64": 280, "riscv64": 280, "ppc64le": 361, "s390x": 351}
+
+_state: dict = {"taint": None, "seen_mod_taints": {}, "medium_at": 0.0, "deep_at": 0.0, "deep_next": 0.0,
+                "kallsyms": None, "bpf_seen": {}, "runs": {"light": 0, "medium": 0, "deep": 0}}
+
+
+def _read(path: str, limit: int = 1 << 20) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def _finding(kind: str, sev: str, detail: str, why: str, key: str, target: dict) -> dict:
+    return {"kind": kind, "sev": sev, "detail": detail, "why": why, "harm": sev == "crit",
+            "set": "rootcheck", "item": key, "fp_key": f"{kind}|{key}", "target": target}
+
+
+# ── taint ────────────────────────────────────────────────────────────────────
+def taint(proc_root: str = PROC) -> int | None:
+    t = _read(f"{proc_root}/sys/kernel/tainted").strip()
+    return int(t) if t.isdigit() else None
+
+
+def module_taints(sys_root: str = SYS) -> dict[str, str]:
+    """{módulo visible: sus letras de taint} (solo los cargables tienen /sys/module/<m>/taint)."""
+    out = {}
+    try:
+        names = os.listdir(f"{sys_root}/module")
+    except OSError:
+        return out
+    for n in names:
+        t = _read(f"{sys_root}/module/{n}/taint", 64).strip()
+        if t:
+            out[n] = t
+    return out
+
+
+def letters(value: int) -> str:
+    return "".join(ch for i, ch in enumerate(TAINT_LETTERS) if value >> i & 1)
+
+
+def check_taint(proc_root: str = PROC, sys_root: str = SYS, first_run: bool | None = None) -> list[dict]:
+    """La marca de un módulo (O fuera de árbol, E sin firmar, P propietario, C staging) que aparece en el taint global
+    sin que ningún módulo visible (ahora o en lo visto antes) la tenga: código en el kernel que no está en la lista de
+    módulos. Lo que ya estaba al arrancar Arx sin explicación es una sospecha (un módulo legítimo que se descargó);
+    lo que aparece mientras Arx mira, crítico."""
+    now = taint(proc_root)
+    if now is None:
+        return []
+    # solo explica una marca un módulo de la lista canónica (/proc/modules): uno que sigue en /sys/module pero se
+    # borró de la lista (Diamorphine) es justo lo escondido, no una explicación
+    listed = set(_modules_listed(proc_root))
+    mods = {n: t for n, t in module_taints(sys_root).items() if n in listed}
+    seen = _state["seen_mod_taints"]
+    seen.update(mods)
+    prev = _state["taint"]
+    _state["taint"] = now
+    first = prev is None if first_run is None else first_run
+    explained = {ch for t in seen.values() for ch in t}
+    out = []
+    for ch, bit in MODULE_TAINTS.items():
+        if not now >> bit & 1 or ch in explained:
+            continue
+        if first:
+            out.append(_finding(
+                "rootkit_taint", "med",
+                tr("the kernel carries the mark of a module ({ch}) that no loaded module accounts for (since boot)",
+                   ch=ch),
+                tr("a module that was loaded and then unloaded leaves this mark too; a kernel rootkit that hid itself "
+                   "from the module list leaves exactly this. Check with: arx triage"),
+                f"taint-boot|{ch}", {"taint": now, "letters": letters(now), "letter": ch}))
+        elif not prev >> bit & 1:
+            out.append(_finding(
+                "rootkit_taint", "crit",
+                tr("code was just loaded into the kernel ({ch}: {what}) and no module in the list accounts for it: a "
+                   "hidden kernel module", ch=ch, what=tr(_TAINT_WHAT.get(ch, ch))),
+                tr("loading a module marks the kernel; a module that removes itself from the list at once (what "
+                   "kernel rootkits like Diamorphine do) leaves the mark with no visible owner"),
+                f"taint-new|{ch}", {"taint": now, "letters": letters(now), "letter": ch}))
+    return out
+
+
+_TAINT_WHAT = {"O": "out of tree", "E": "unsigned", "P": "proprietary", "C": "staging"}
+
+
+# ── ftrace y kprobes ─────────────────────────────────────────────────────────
+def _tracing_file(name: str, roots=TRACING) -> str:
+    for r in roots:
+        t = _read(f"{r}/{name}", 4 << 20)
+        if t:
+            return t
+    return ""
+
+
+def ftrace_hooks(text: str | None = None) -> list[dict]:
+    """Funciones con ganchos de ftrace activos (enabled_functions): {func, module, owner, line}."""
+    text = _tracing_file("enabled_functions") if text is None else text
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        func = parts[0]
+        mod = re.search(r"\[([\w-]+)\]", line)
+        owner = re.search(r"(?:tramp:\s*0x[0-9a-f]+\s*\(|->|direct-->)\s*([\w.]+)", line)
+        out.append({"func": func, "module": mod.group(1) if mod else None,
+                    "owner": owner.group(1) if owner else None, "line": line.strip()[:240]})
+    return out
+
+
+def kprobes(text: str | None = None) -> list[dict]:
+    """kprobes registrados: {func, type, line}."""
+    text = _read(KPROBES) if text is None else text
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            out.append({"func": parts[2].split("+", 1)[0], "type": parts[1], "line": line.strip()[:240]})
+    return out
+
+
+def check_hooks(sys_root: str = SYS, enabled: str | None = None, probes: str | None = None,
+                proc_root: str = PROC) -> list[dict]:
+    visible = set(module_taints(sys_root)) | set(_modules_listed(proc_root))
+    out = []
+    for h in ftrace_hooks(enabled):
+        if not HIDING_FUNCS.search(h["func"]):
+            continue
+        # un módulo que no está en la lista, o un dueño que el kernel no sabe nombrar (una dirección sin símbolo: el
+        # código de un módulo que se borró de la lista): crítico. Sin módulo y con nombre: perf, bpftrace o un kprobe
+        # del administrador
+        anonymous = bool(h["owner"]) and re.fullmatch(r"0x[0-9a-f]+", h["owner"]) is not None
+        hidden_owner = (bool(h["module"]) and h["module"] not in visible) or anonymous
+        sev = "crit" if hidden_owner else "high"
+        out.append(_finding(
+            "rootkit_hook", sev,
+            tr("{func}, a function used to list processes, files or connections, is hooked through ftrace{by}",
+               func=h["func"], by=tr(" by module {m}", m=h["module"]) if h["module"] else ""),
+            tr("hooking the functions that list what runs or listens is how kernel rootkits hide (KoviD, "
+               "Singularity, Reptile); legitimate tools hook execve or connect, not these"),
+            f"ftrace|{h['func']}|{h['module'] or '-'}", {"func": h["func"], "module": h["module"], "line": h["line"]}))
+    for k in kprobes(probes):
+        if HIDING_FUNCS.search(k["func"]):
+            out.append(_finding(
+                "rootkit_hook", "high",
+                tr("a kprobe sits on {func}, a function used to list processes, files or connections", func=k["func"]),
+                tr("a probe there can change what the system shows; Arx does not use kprobes"),
+                f"kprobe|{k['func']}", {"func": k["func"], "line": k["line"]}))
+    return out
+
+
+def _modules_listed(proc_root: str = PROC) -> list[str]:
+    return [line.split()[0] for line in _read(f"{proc_root}/modules").splitlines() if line.strip()]
+
+
+# ── procesos ─────────────────────────────────────────────────────────────────
+def _getdents64(path: str) -> list[str] | None:
+    """Los nombres de un directorio por la llamada al sistema, sin libc (un LD_PRELOAD que esconde no la toca)."""
+    nr = SYS_GETDENTS64.get(platform.machine())
+    if nr is None or not sys.platform.startswith("linux"):
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return None
+    names: list[str] = []
+    buf = ctypes.create_string_buffer(1 << 16)
+    try:
+        while True:
+            n = libc.syscall(ctypes.c_long(nr), ctypes.c_int(fd), buf, ctypes.c_uint(len(buf)))
+            if n < 0:
+                return None
+            if n == 0:
+                return names
+            raw = buf.raw[:n]
+            pos = 0
+            while pos + 19 <= n:
+                reclen = struct.unpack_from("<H", raw, pos + 16)[0]
+                if reclen == 0:
+                    break
+                name = raw[pos + 19:pos + reclen].split(b"\0", 1)[0].decode("utf-8", "replace")
+                if name not in (".", ".."):
+                    names.append(name)
+                pos += reclen
+    finally:
+        os.close(fd)
+
+
+def cgroup_pids(root: str = CGROUP_ROOT, limit: int = 20000) -> set[int]:
+    """Los pids de todos los cgroups (cgroup.procs, leído con read(): otro iterador del kernel que getdents de
+    /proc)."""
+    out: set[int] = set()
+    stack = [root]
+    seen = 0
+    while stack and seen < limit:
+        d = stack.pop()
+        seen += 1
+        for line in _read(f"{d}/cgroup.procs", 4 << 20).split():
+            if line.isdigit():
+                out.add(int(line))
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+        except OSError:
+            continue
+    return out
+
+
+def check_processes(proc_root: str = PROC, cg_root: str = CGROUP_ROOT, listing=None, raw=None) -> list[dict]:
+    """Un proceso que existe (está en su cgroup y /proc/<pid> responde) pero no sale al listar /proc: escondido.
+    Se lista dos veces para no confundirlo con uno que acaba de nacer."""
+    def listed():
+        names = os.listdir(proc_root) if listing is None else listing()
+        return {int(n) for n in names if n.isdigit()}
+    try:
+        before = listed()
+    except OSError:
+        return []
+    in_cg = cgroup_pids(cg_root)
+    if not in_cg:
+        return []
+    out = []
+    rawset = None
+    if raw is not None or proc_root == PROC:
+        r = raw() if raw is not None else _getdents64(proc_root)
+        rawset = {int(n) for n in r if n.isdigit()} if r is not None else None
+    cands = sorted(p for p in in_cg - before if os.path.exists(f"{proc_root}/{p}"))
+    if cands:
+        after = listed()
+        cands = [p for p in cands if p not in after and os.path.exists(f"{proc_root}/{p}")]
+    for pid in cands:
+        comm = _read(f"{proc_root}/{pid}/comm", 64).strip() or "?"
+        exe = ""
+        try:
+            exe = os.readlink(f"{proc_root}/{pid}/exe")
+        except OSError:
+            pass
+        kernel = rawset is not None and pid not in rawset   # también escondido al getdents crudo: en el kernel
+        out.append(_finding(
+            "rootkit_process", "crit",
+            tr("process {pid} ({comm}) is running but hidden from the process list{where}", pid=pid, comm=comm,
+               where=(tr(" (hidden inside the kernel)") if kernel
+                      else tr(" (hidden by a library loaded into programs)"))),
+            tr("it is in its control group and answers by number, but listing /proc does not show it: something is "
+               "lying to every tool (ps, top) about what runs"),
+            f"proc|{exe or comm}", {"pid": pid, "comm": comm, "exe": exe, "kernel": kernel}))
+    return out
+
+
+# ── BPF ──────────────────────────────────────────────────────────────────────
+_libc = None
+
+
+def _bpf(cmd: int, attr: bytearray) -> int:
+    global _libc
+    nr = SYS_BPF.get(platform.machine())
+    if nr is None or not sys.platform.startswith("linux"):   # en otro sistema ese número es otra llamada
+        raise OSError(errno.ENOSYS, "bpf")
+    if _libc is None:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _libc.syscall.restype = ctypes.c_long
+    buf = (ctypes.c_char * len(attr)).from_buffer(attr)
+    r = _libc.syscall(ctypes.c_long(nr), ctypes.c_int(cmd), buf, ctypes.c_uint(len(attr)))
+    if r < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return int(r)
+
+
+def bpf_prog_ids(limit: int = 4096) -> list[int] | None:
+    ids, cur = [], 0
+    for _ in range(limit):
+        a = bytearray(16)
+        struct.pack_into("<I", a, 0, cur)
+        try:
+            _bpf(BPF_PROG_GET_NEXT_ID, a)
+        except OSError as e:
+            if e.errno == errno.ENOENT:
+                return ids
+            return None if not ids else ids
+        cur = struct.unpack_from("<I", a, 4)[0]
+        ids.append(cur)
+    return ids
+
+
+def bpf_prog_info(prog_id: int) -> dict | None:
+    """Tipo, nombre, uid que lo cargó y los helpers a los que llama (de sus instrucciones traducidas)."""
+    a = bytearray(16)
+    struct.pack_into("<I", a, 0, prog_id)
+    try:
+        fd = _bpf(BPF_PROG_GET_FD_BY_ID, a)
+    except OSError:
+        return None
+    try:
+        info = bytearray(256)
+        a = bytearray(16)
+        struct.pack_into("<IIQ", a, 0, fd, len(info), ctypes.addressof((ctypes.c_char * len(info)).from_buffer(info)))
+        _bpf(BPF_OBJ_GET_INFO_BY_FD, a)
+        ptype, _id = struct.unpack_from("<II", info, 0)
+        xlen = struct.unpack_from("<I", info, 20)[0]
+        uid = struct.unpack_from("<I", info, 48)[0]
+        name = bytes(info[64:80]).split(b"\0", 1)[0].decode("ascii", "replace")
+        calls: list[int] = []
+        if xlen:
+            insns = bytearray(xlen)
+            info2 = bytearray(256)
+            struct.pack_into("<I", info2, 20, xlen)
+            struct.pack_into("<Q", info2, 32, ctypes.addressof((ctypes.c_char * xlen).from_buffer(insns)))
+            a = bytearray(16)
+            struct.pack_into("<IIQ", a, 0, fd, len(info2),
+                             ctypes.addressof((ctypes.c_char * len(info2)).from_buffer(info2)))
+            try:
+                _bpf(BPF_OBJ_GET_INFO_BY_FD, a)
+                for i in range(0, xlen - 7, 8):
+                    code, regs = insns[i], insns[i + 1]
+                    if code == 0x85 and regs >> 4 == 0:       # BPF_JMP|BPF_CALL a un helper (src_reg 0)
+                        calls.append(struct.unpack_from("<i", insns, i + 4)[0])
+            except OSError:
+                pass
+        return {"id": prog_id, "type": BPF_PROG_TYPES.get(ptype, str(ptype)), "name": name, "uid": uid,
+                "calls": calls}
+    finally:
+        os.close(fd)
+
+
+def kallsyms(names, proc_root: str = PROC) -> dict[str, int]:
+    """Direcciones de unos símbolos (una vez por arranque: con KASLR no cambian hasta reiniciar)."""
+    cache = _state["kallsyms"]
+    boot = _read(f"{proc_root}/sys/kernel/random/boot_id", 64).strip()
+    if cache and cache.get("boot") == boot and (cache.get("failed") or all(n in cache["syms"] for n in names)):
+        return cache["syms"]
+    want, syms = set(names), {}
+    try:
+        with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] in want and parts[2] not in syms:
+                    syms[parts[2]] = int(parts[0], 16)
+    except OSError:
+        syms = {}
+    if syms and all(v == 0 for v in syms.values()):
+        syms = {}   # kptr_restrict: sin direcciones no se puede casar nada
+    # una vez por arranque, también si no se pudo (no releer 10 MB en cada barrido)
+    _state["kallsyms"] = {"boot": boot, "syms": syms, "failed": not syms}
+    return syms
+
+
+def helper_names(calls: list[int], syms: dict[str, int]) -> list[str]:
+    """Las llamadas a helpers en las instrucciones traducidas son desplazamientos desde __bpf_call_base."""
+    base = syms.get("__bpf_call_base")
+    if not base:
+        return []
+    by_addr = {v: k for k, v in syms.items() if k != "__bpf_call_base"}
+    return sorted({by_addr[base + c] for c in calls if base + c in by_addr})
+
+
+def bpf_held(proc_root: str = PROC) -> dict[int, list[int]]:
+    """{id de programa BPF: pids que lo tienen abierto} desde /proc/*/fd y fdinfo."""
+    out: dict[int, list[int]] = {}
+    try:
+        pids = [p for p in os.listdir(proc_root) if p.isdigit()]
+    except OSError:
+        return out
+    for p in pids:
+        try:
+            fds = os.listdir(f"{proc_root}/{p}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(f"{proc_root}/{p}/fd/{fd}") != "anon_inode:bpf-prog":
+                    continue
+            except OSError:
+                continue
+            m = re.search(r"^prog_id:\s*(\d+)", _read(f"{proc_root}/{p}/fdinfo/{fd}", 4096), re.M)
+            if m:
+                out.setdefault(int(m.group(1)), []).append(int(p))
+    return out
+
+
+def check_bpf(own_pids: set[int] | None = None, held: bool = True) -> list[dict]:
+    """Cada programa BPF nuevo, a fondo (sus helpers); con `held`, además los que tienen abiertos los procesos frente
+    a los que enumera el kernel (cada 5 minutos: recorre los descriptores de todos)."""
+    ids = bpf_prog_ids()
+    if ids is None:
+        return []
+    out = []
+    seen = _state["bpf_seen"]
+    current = set(ids)
+    new = [i for i in ids if i not in seen]
+    syms = kallsyms(("__bpf_call_base", *DANGEROUS_HELPERS)) if new else {}
+    if new and not syms:
+        _state["bpf_blind"] = True   # sin /proc/kallsyms no se pueden nombrar los helpers (status lo dice)
+    for i in new:
+        info = bpf_prog_info(i)
+        if info is None:
+            continue
+        seen[i] = info
+        bad = helper_names(info["calls"], syms) if syms else []
+        if bad:
+            out.append(_finding(
+                "rootkit_bpf", "crit" if "bpf_probe_write_user" in bad or "bpf_override_return" in bad else "high",
+                tr("a BPF program ({type} «{name}») calls {helpers}", type=info["type"], name=info["name"] or "?",
+                   helpers=", ".join(bad)),
+                tr("writing into another process's memory, changing what a kernel function returns or sending "
+                   "signals from inside the kernel is what eBPF rootkits do (TripleCross, ebpfkit, bad-bpf)"),
+                f"bpf|{info['type']}|{info['name']}|{','.join(bad)}", {**info, "helpers": bad}))
+    for gone in [k for k in seen if k not in current]:
+        seen.pop(gone, None)
+    if held:
+        own = own_pids if own_pids is not None else {os.getpid()}
+        for prog, pids in sorted(bpf_held().items()):
+            if prog in current or set(pids) <= own:
+                continue
+            comm = _read(f"{PROC}/{pids[0]}/comm", 64).strip() or "?"
+            out.append(_finding(
+                "rootkit_bpf", "crit",
+                tr("BPF program {id}, held by {comm} (pid {pid}), is hidden from the kernel's own list", id=prog,
+                   comm=comm, pid=pids[0]),
+                tr("a program a process has open always shows when the kernel lists them; one that does not means "
+                   "the bpf() system call itself is hooked (ebpfkit)"),
+                f"bpf-hidden|{comm}", {"prog_id": prog, "pids": pids, "comm": comm}))
+    return out
+
+
+# ── puertos ──────────────────────────────────────────────────────────────────
+def _listed_ports(proc_root: str = PROC) -> dict[str, set[int]] | None:
+    """Puertos locales de todos los sockets que /proc/net lista (cualquier estado): {tcp, udp}. None si no se puede
+    leer la lista (sin ella, todo puerto ocupado parecería escondido)."""
+    out = {"tcp": set(), "udp": set()}
+    for proto, files in (("tcp", ("tcp", "tcp6")), ("udp", ("udp", "udp6"))):
+        texts = [_read(f"{proc_root}/net/{f}", 64 << 20) for f in files]
+        if not texts[0]:
+            return None
+        for text in texts:
+            for line in text.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) > 2 and ":" in parts[1]:
+                    try:
+                        out[proto].add(int(parts[1].rsplit(":", 1)[1], 16))
+                    except ValueError:
+                        continue
+    return out
+
+
+def _busy(proto: str, port: int) -> bool:
+    """¿Ocupado? Un bind de prueba en todas las direcciones (v6 con v4), con SO_REUSEADDR: lo que esté en TIME_WAIT
+    no cuenta; un oyente o un socket conectado con ese puerto local, sí."""
+    kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    try:
+        s = socket.socket(socket.AF_INET6, kind)
+    except OSError:
+        s = socket.socket(socket.AF_INET, kind)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if s.family == socket.AF_INET6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.bind(("::", port))
+        else:
+            s.bind(("0.0.0.0", port))
+        return False
+    except OSError as e:
+        return e.errno == errno.EADDRINUSE
+    finally:
+        s.close()
+
+
+def check_ports(proc_root: str = PROC, busy=_busy, ports=range(1, 65536)) -> list[dict]:
+    """Un puerto ocupado que /proc/net no lista: un socket escondido (una puerta trasera que escucha, o la conexión
+    con su servidor de control). Lo que sale se vuelve a mirar al segundo: no es uno que acaba de abrirse."""
+    listed = _listed_ports(proc_root)
+    if listed is None:
+        return []
+    cands = [(proto, p) for proto in ("tcp", "udp") for p in ports if p not in listed[proto] and busy(proto, p)]
+    if not cands:
+        return []
+    time.sleep(1.0 if proc_root == PROC else 0)
+    listed = _listed_ports(proc_root)
+    if listed is None:
+        return []
+    out = []
+    for proto, p in cands:
+        if p in listed[proto] or not busy(proto, p):
+            continue
+        out.append(_finding(
+            "rootkit_port", "crit",
+            tr("{proto} port {port} is in use but no program shows it: a hidden socket", proto=proto.upper(), port=p),
+            tr("the port is taken (Arx could not open it) and the kernel's socket list does not include it: a "
+               "rootkit hides a backdoor or its connection to its controller like this"),
+            f"port|{proto}|{p}", {"proto": proto, "port": p}))
+    return out
+
+
+# ── ritmos ───────────────────────────────────────────────────────────────────
+def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
+    """Lo que toca en este barrido. `force`: light/medium/deep (arx triage y las pruebas)."""
+    now = time.monotonic() if now is None else now
+    out = check_taint() + check_hooks()
+    _state["runs"]["light"] += 1
+    medium = force in ("medium", "deep") or now - _state["medium_at"] >= MEDIUM_EVERY_S
+    if medium:
+        _state["medium_at"] = now
+        _state["runs"]["medium"] += 1
+        from arx.modules import response
+        own = {p for p in _pids() if response._is_own_process(p)}
+        out += check_processes() + check_bpf(own_pids=own)
+    else:
+        out += check_bpf(held=False)
+    if not _state["deep_next"]:
+        _state["deep_next"] = now + random.uniform(DEEP_MIN_S / 3, DEEP_MAX_S / 3)   # el primero, antes
+    if force == "deep" or now >= _state["deep_next"]:
+        _state["deep_at"] = now
+        _state["deep_next"] = now + random.uniform(DEEP_MIN_S, DEEP_MAX_S)
+        _state["runs"]["deep"] += 1
+        out += check_ports()
+    return out
+
+
+def _pids() -> list[int]:
+    try:
+        return [int(p) for p in os.listdir(PROC) if p.isdigit()]
+    except OSError:
+        return []
+
+
+def status() -> dict:
+    return {"runs": dict(_state["runs"]), "taint": _state["taint"], "bpf_programs": len(_state["bpf_seen"]),
+            "bpf_helpers_visible": not _state.get("bpf_blind")}

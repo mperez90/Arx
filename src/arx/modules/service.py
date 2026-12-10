@@ -98,7 +98,11 @@ ManagedOOMPreference=avoid
 # Hardened without blocking its job. No ProtectHome: authorizing from the chat happens inside this
 # service, and restoring an authorized_keys or removing a dropper from /home would fail.
 ProtectClock=true
-ProtectKernelTunables=true
+# What ProtectKernelTunables=true does, minus /proc/kallsyms and /proc/kcore, which systemd would hide and the rootkit
+# checks read (BPF helpers by address, the kernel's own code): the same tunables read-only, cgroups and SELinux writable.
+ReadOnlyPaths=-/proc/acpi -/proc/apm -/proc/asound -/proc/bus -/proc/fs -/proc/irq -/proc/latency_stats -/proc/mtrr
+ReadOnlyPaths=-/proc/scsi /proc/sys /proc/sysrq-trigger -/proc/timer_stats /sys
+ReadWritePaths=/sys/fs/cgroup -/sys/fs/selinux
 RestrictSUIDSGID=true
 LockPersonality=true
 

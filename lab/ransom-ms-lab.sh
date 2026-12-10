@@ -58,16 +58,21 @@ for mode in $MODES; do
     T1=$(date +%s.%N)
     sleep 3   # lo que un hilo tuviera en vuelo
     LOST=$(h "cd / && sha256sum -c /root/rlab-before.txt 2>/dev/null | grep -vc ': OK\$'")
+    # los perdidos con su hora (para ver qué pasó antes y después de pararlo)
+    h "cd / && sha256sum -c /root/rlab-before.txt 2>/dev/null | grep -v ': OK\$' | cut -d: -f1 |
+       while read -r f; do g=\$(ls -d \"\$f\"* 2>/dev/null | head -1); echo \"\$(stat -c %y \"\$g\" 2>/dev/null) \$f\"; done |
+       sort > /root/rlab-lost-$mode.txt"
     TOTAL=$(h "wc -l < /root/rlab-before.txt")
     SECS=$(python3 -c "print(round($T1 - $T0, 1))")
     RESULTS+=("$(printf '%-8s perdidos %3s de %s · %s a los %s s' "$mode" "$LOST" "$TOTAL" "$STATE" "$SECS")")
     echo "  ${RESULTS[${#RESULTS[@]}-1]}"
-    # dejar el siguiente limpio: lo contenido se suelta y se mata (la API de arx undo, sin palabra: es el lab)
-    h "$PY -c \"$PY_ARX
+    # dejar el siguiente limpio: primero se mata (deshacer la contención lo reanudaría) y luego se deshace lo contenido
+    # (la API de arx undo, sin palabra: es el lab)
+    h "pkill -9 -u arxlab 2>/dev/null; sleep 1; $PY -c \"$PY_ARX
 from arx.modules import response
 for u in response.undoable():
     if 'rlab' in str(u.get('detail')) or 'python3' in str(u.get('detail')) or 'emu' in str(u.get('detail')):
-        response.undo(u['id'])\" >/dev/null 2>&1; pkill -9 -u arxlab 2>/dev/null; sleep 1; true"
+        response.undo(u['id'])\" >/dev/null 2>&1; pkill -9 -u arxlab 2>/dev/null; true"
 done
 echo "▸ resumen ($FS)"
 printf '  %s\n' "${RESULTS[@]}"

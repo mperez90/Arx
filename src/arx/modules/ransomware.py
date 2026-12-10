@@ -27,6 +27,7 @@ import math
 import os
 import re
 import select
+import signal
 import struct
 import threading
 import time
@@ -109,8 +110,7 @@ HEAD_ENTROPY_MIN = 4.5
 def destroyed(path: str) -> bool | None:
     """True si el fichero ya no empieza como promete su extensión y lo que hay parece cifrado (destruido); False si
     empieza bien; None si no se sabe (otra extensión, vacío, ilegible o sin firma pero sin aspecto de cifrado)."""
-    sigs = EXT_MAGIC.get(_ext(path))
-    if not sigs:
+    if not EXT_MAGIC.get(_promised_ext(path)):
         return None
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -122,10 +122,16 @@ def destroyed(path: str) -> bool | None:
         return None
     finally:
         os.close(fd)
-    if len(head) < 8:
-        return None   # vacío o a medio escribir: no prueba nada
+    return destroyed_head(path, head)
+
+
+def destroyed_head(path: str, head: bytes) -> bool | None:
+    """Lo mismo que `destroyed`, con la cabecera ya leída (el gate la lee del descriptor de su evento)."""
+    sigs = EXT_MAGIC.get(_promised_ext(path))
+    if not sigs or len(head) < 8:
+        return None   # sin firma que prometer, o vacío o a medio escribir: no prueba nada
     if sigs == ("pdf",):
-        broken = b"%PDF" not in head
+        broken = b"%PDF" not in head[:HEAD_BYTES]
     else:
         broken = not any(head[off:off + len(sig)] == sig for off, sig in sigs)
     if not broken:
@@ -138,6 +144,14 @@ def destroyed(path: str) -> bool | None:
         return None
     text = sum(32 <= b < 127 or b in (9, 10, 13) for b in probe) / len(probe)
     return True if text < HEAD_TEXT_MAX and entropy(probe) >= HEAD_ENTROPY_MIN else None
+
+
+def scrambled(path: str, data: bytes) -> bool:
+    """¿Lo escrito (sus primeros SAMPLE_BYTES) es un documento destruido o algo cifrado? Para el gate."""
+    if destroyed_head(path, data[:HEAD_BYTES]):
+        return True
+    return len(data) >= MIN_SAMPLE_BYTES and entropy(data) >= ENTROPY_MIN and not known_format(data)
+
 
 # B3: lo que tocó cada cifrador señalado, desde el principio de su ventana hasta que se le para: la lista que usa
 # `arx recover`. En memoria mientras escribe y, en cada barrido y al señalarlo, en el estado (las últimas TOUCHED_KEEP).
@@ -155,6 +169,14 @@ _known: set[str] = set()          # escritores masivos que la base ya conoce («
 _stop = threading.Event()
 _baited: dict[int, dict] = {}      # pid → {at, dirs}: cuándo y en qué directorios abrió un cebo; 10 min de memoria
 BAIT_MEMORY_S = 600.0
+
+
+def _signal(pid: int, sig) -> bool:
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
 
 
 def bait(pid: int, now: float | None = None, path: str | None = None) -> None:
@@ -234,6 +256,27 @@ def _mount_points() -> list[str]:
     return out
 
 
+def watch_mounts(roots: list[str]) -> list[str]:
+    """Los puntos de montaje a marcar: el sistema de ficheros de cada raíz y los locales montados debajo (un disco de
+    datos en /srv/datos); en red o FUSE no (ahí no hay nada que este kernel vea escribir). Uno por sistema de ficheros:
+    dos montajes del mismo no duplican eventos."""
+    from arx.modules import ransomcanary
+    mounts = _mount_points()
+    types = ransomcanary.mount_types()
+    below = {m for m in mounts for r in roots
+             if m.startswith(r.rstrip("/") + "/") and types.get(os.path.normpath(m)) in ransomcanary.LOCAL_FS}
+    wanted, devs = [], set()
+    for m in sorted({_mount_of(r, mounts) for r in roots} | below):
+        try:
+            dev = os.stat(m).st_dev
+        except OSError:
+            continue
+        if dev not in devs:
+            devs.add(dev)
+            wanted.append(m)
+    return wanted
+
+
 # ── el contenido ─────────────────────────────────────────────────────────────
 def entropy(data: bytes) -> float:
     if not data:
@@ -271,6 +314,22 @@ def looks_encrypted(path: str) -> bool | None:
 def _ext(path: str) -> str:
     m = _EXT_RE.search(os.path.basename(path))
     return m.group(1).lower() if m else ""
+
+
+LEGIT_CRYPTO_EXT = frozenset({".gpg", ".pgp", ".asc", ".age", ".aes", ".kdbx", ".p7m", ".jwe", ".sig"})
+
+
+def _promised_ext(path: str) -> str:
+    """La extensión que promete un formato: la última, o la de dentro si la última no promete nada (un cifrador que
+    añade la suya y renombra antes de que nadie mire: foto.jpg.lockd, contrato.pdf.id-1A2B.[correo].locked)."""
+    ext = _ext(path)
+    if ext in EXT_MAGIC or ext in LEGIT_CRYPTO_EXT:
+        return ext   # copia.tar.gz.gpg, fotos.zip.age: lo cifró a propósito una herramienta tuya, no promete nada
+    parts = os.path.basename(path).lower().split(".")[1:-1]
+    for p in reversed(parts[-4:]):
+        if f".{p}" in EXT_MAGIC:
+            return f".{p}"
+    return ext
 
 
 def judge(paths: list[str], sample: int = SAMPLE) -> dict:
@@ -604,22 +663,7 @@ class Watch:
         return libc
 
     def mark(self, libc) -> None:
-        from arx.modules import ransomcanary
-        mounts = _mount_points()
-        types = ransomcanary.mount_types()
-        # el sistema de ficheros de cada raíz y los locales montados debajo (un disco de datos en /srv/datos); en red
-        # o FUSE no: ahí no hay nada que este kernel vea escribir
-        below = {m for m in mounts for r in self.roots
-                 if m.startswith(r.rstrip("/") + "/") and types.get(os.path.normpath(m)) in ransomcanary.LOCAL_FS}
-        wanted, devs = [], set()
-        for m in sorted({_mount_of(r, mounts) for r in self.roots} | below):
-            try:
-                dev = os.stat(m).st_dev
-            except OSError:
-                continue
-            if dev not in devs:   # una marca por sistema de ficheros: dos montajes del mismo no duplican eventos
-                devs.add(dev)
-                wanted.append(m)
+        wanted = watch_mounts(self.roots)
         marked, failed = [], []
         for m in wanted:
             ok = False
@@ -698,14 +742,48 @@ class Watch:
         if t - self.tracker.flagged.get(key, -1e18) < COOLDOWN_S:
             return True   # ya juzgado: lo demás lo cuenta la ventana de siempre
         self.tracker.flagged[key] = t
-        info = proc(pid)
-        self._who[pid] = (t, info)
         paths = [p for _t, p in q]
-        self._since = time.time() - (t - q[0][0])
-        self._keys = {key}
-        judged = {**judge(paths), "destroyed": len(set(paths)), "canary": bool(baited)}
-        self.analyze(pid, info, paths, judged)
+        early = self._early_stop(pid, paths)   # cada milisegundo es un fichero: parar antes de leer /proc y juzgar
+        info: dict = {}
+        try:
+            info = proc(pid)
+            self._who[pid] = (t, info)
+            self._since = time.time() - (t - q[0][0])
+            self._keys = {key}
+            judged = {**judge(paths), "destroyed": len(set(paths)), "canary": bool(baited)}
+            self.analyze(pid, info, paths, judged)
+        finally:
+            if early and not info.get("stopped"):
+                _signal(pid, signal.SIGCONT)   # al final no se congela (conocido, dudoso, aceptado): sigue
         return True
+
+    def _early_stop(self, pid: int, paths: list[str]) -> bool:
+        """SIGSTOP en el instante de la decisión, con lo barato de `attribution`: nunca a Arx, a init ni a un demonio
+        protegido, y solo si es dueño de lo que destruyó (un descriptor pasado a journald o a D-Bus sale como suyo).
+        Congelarlo con su familia, o soltarlo, lo decide `analyze` después."""
+        if not self.enforce() or pid in (os.getpid(), 1):
+            return False
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+                uids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
+        except OSError:
+            return False
+        from arx.modules import response
+        if os.path.basename(exe) in response._PROTECTED_DAEMONS or response._is_own_process(pid):
+            return False
+        owners = set()
+        for p in paths[-4:]:
+            try:
+                owners.add(os.lstat(p).st_uid)
+            except OSError:
+                continue
+        if not owners or not owners <= {int(u) for u in uids if u.isdigit()}:
+            return False
+        if _signal(pid, signal.SIGSTOP):
+            _state["early"] = _state.get("early", 0) + 1
+            return True
+        return False
 
     def analyze(self, pid: int, info: dict, paths: list[str], judged: dict | None = None) -> None:
         judged = judged or judge(paths)

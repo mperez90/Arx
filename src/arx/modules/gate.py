@@ -67,6 +67,15 @@ FAN_OPEN_PERM = 0x00010000
 FAN_CREATE, FAN_ONDIR, FAN_EVENT_ON_CHILD = 0x00000100, 0x40000000, 0x08000000
 FAN_ALLOW, FAN_DENY = 0x01, 0x02
 FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_FILESYSTEM = 0x1, 0x2, 0x100
+FAN_MARK_ONLYDIR = 0x8
+FAN_CLOSE_WRITE = 0x00000008
+BAIT_WATCH_S = 600.0       # lo que se vigila la carpeta de un cebo leído (= ransomware.BAIT_MEMORY_S)
+BAIT_READERS_MAX = 256
+FAN_MARK_FILESYSTEM_ADD = 0x1 | 0x100
+DESTROYED_WINDOW_S, DESTROYED_MIN = 10.0, 2   # = ransomware: dos documentos destruidos por el mismo proceso en 10 s
+# = response._PROTECTED_DAEMONS (el gate no carga el módulo de respuesta): nunca se paran solos
+_PROTECTED = frozenset({"sshd", "systemd", "init", "dbus-daemon", "journald", "systemd-journald", "auditd", "falco",
+                        "osqueryd", "arx"})
 FAN_Q_OVERFLOW = 0x00004000
 FANOTIFY_METADATA_VERSION = 3
 AT_FDCWD = -100
@@ -525,6 +534,12 @@ class Gate:
         self.stop = threading.Event()
         self.written = threading.Event()
         self.dirwatch_fd = -1
+        self.bait_fd = -1                         # rc8: las carpetas de los cebos leídos (notificación)
+        self.readers: dict[int, dict] = {}        # pid → {start, dirs, at}: quien leyó un cebo
+        self.bait_dirs: dict[str, float] = {}     # carpeta vigilada → última lectura de su cebo
+        self.data_marks: list[str] = []           # rc8: los sistemas de ficheros de datos (FAN_CLOSE_WRITE)
+        self.destroyed: dict[int, list] = {}      # pid → [(cuándo, ruta)]: documentos destruidos recientes
+        self.stopped_pids: set[int] = set()
         self.files: collections.deque = collections.deque(maxlen=4096)
         self.file_marks: list[str] = []
         self.file_failed: list[str] = []
@@ -724,8 +739,151 @@ class Gate:
             self.pending_since = 0.0
         self.counts["bait"] += 1
         if rec is not None:
+            if rec["intent"] != "write":   # ya contestado: vigilar su carpeta no retrasa a nadie
+                try:
+                    self.watch_reader(pid, rec["start"], rec["path"])
+                except Exception:  # noqa: BLE001
+                    self.counts["errors"] += 1
             self.queue.append(rec)
             self.written.set()
+
+    def watch_reader(self, pid: int, start, path: str, now: float | None = None) -> None:
+        """Quien leyó un cebo (una copia, un grep… o un cifrador que lee y escribe «.locked» al lado): su carpeta se
+        vigila 10 minutos, y su primera escritura cifrada ahí lo para en el acto (bait_write). Nada que vigilar fuera
+        de eso: el resto del disco no paga nada."""
+        if getattr(self, "bait_fd", -1) < 0 or not path:
+            return
+        now = time.monotonic() if now is None else now
+        d = os.path.dirname(path)
+        r = self.readers.get(pid)
+        if r is None or r.get("start") != start:
+            if len(self.readers) >= BAIT_READERS_MAX:
+                self.readers.pop(min(self.readers, key=lambda k: self.readers[k]["at"]), None)
+            r = self.readers[pid] = {"start": start, "dirs": set(), "at": now}
+        r["dirs"].add(d)
+        r["at"] = now
+        if d not in self.bait_dirs:
+            ctypes.set_errno(0)
+            if self.libc.fanotify_mark(self.bait_fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR,
+                                       FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode()) != 0:
+                self.counts["bait_mark_failed"] += 1
+                return
+        self.bait_dirs[d] = now
+
+    def bait_write(self, efd: int, pid: int) -> None:
+        """Una escritura en la carpeta de un cebo leído. Si la hizo quien lo leyó y es un documento destruido o algo
+        cifrado: SIGSTOP ya (lo demás lo hace el guardián con el registro). Se lee del descriptor del evento: el mismo
+        fichero, sin carreras de nombre."""
+        r = self.readers.get(pid)
+        if r is None:
+            return
+        try:
+            path = _fd_path(efd)
+        except OSError:
+            return
+        if os.path.dirname(path) not in r["dirs"] or _start_of(pid) != r.get("start"):
+            return
+        from arx.modules import ransomware
+        try:
+            data = os.pread(efd, ransomware.SAMPLE_BYTES, 0)
+        except OSError:
+            return
+        if not ransomware.scrambled(path, data):
+            return
+        stopped = _sigstop(pid)
+        self.readers.pop(pid, None)
+        w = who(pid)
+        rec = {"at": time.time(), "action": "bait", "intent": "encrypt", "pid": pid, "path": path,
+               "bait_dirs": sorted(r["dirs"])[:5], "who": w, "stopped": stopped, "start": r.get("start")}
+        try:
+            rec["exe"] = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            pass
+        self.counts["bait_encrypt"] += 1
+        self.queue.append(rec)
+        self.written.set()
+
+    def mark_data(self, cfg: dict | None = None) -> int:
+        """rc8: FAN_CLOSE_WRITE en los sistemas de ficheros de datos, en el grupo de notificación del gate. El camino
+        rápido del vigía de ransomware: un proceso aparte, sin el barrido ni los demás hilos del guardián, para en
+        el acto al que destruye documentos (en XFS y btrfs el cebo no puede ir el primero de la carpeta)."""
+        if self.bait_fd < 0:
+            return 0
+        from arx.modules import ransomware
+        try:
+            wanted = ransomware.watch_mounts(ransomware.data_roots(cfg if cfg is not None else self.cfg))
+        except Exception:  # noqa: BLE001
+            return 0
+        for m in wanted:
+            if m in self.data_marks:
+                continue
+            if self.libc.fanotify_mark(self.bait_fd, FAN_MARK_FILESYSTEM_ADD, FAN_CLOSE_WRITE, AT_FDCWD,
+                                       m.encode()) == 0:
+                self.data_marks.append(m)
+        return len(self.data_marks)
+
+    def data_write(self, efd: int, pid: int, now: float | None = None) -> None:
+        """Un fichero de datos cerrado tras escribir. Solo lo que promete un formato se mira (1 KB del descriptor del
+        evento); el segundo documento destruido por el mismo proceso en 10 s lo para, con lo barato de la atribución:
+        nunca Arx ni un demonio protegido, y solo si es dueño de lo que destruyó (un descriptor pasado a journald
+        sale como suyo)."""
+        if pid in self.stopped_pids or pid == os.getpid():
+            return
+        try:
+            path = _fd_path(efd)
+        except OSError:
+            return
+        from arx.modules import ransomware
+        if ransomware._promised_ext(path) not in ransomware.EXT_MAGIC:
+            return
+        try:
+            head = os.pread(efd, ransomware.HEAD_BYTES, 0)
+            owner = os.fstat(efd).st_uid
+        except OSError:
+            return
+        if ransomware.destroyed_head(path, head) is not True:
+            return
+        now = time.monotonic() if now is None else now
+        q = [(t, p) for t, p in self.destroyed.get(pid, []) if now - t <= DESTROYED_WINDOW_S]
+        if path not in {p for _t, p in q}:
+            q.append((now, path))
+        self.destroyed[pid] = q[-16:]
+        if len(self.destroyed) > 1024:
+            for k in sorted(self.destroyed, key=lambda k: self.destroyed[k][-1][0])[:256]:
+                self.destroyed.pop(k, None)
+        if len(q) < DESTROYED_MIN:
+            return
+        w = who(pid)
+        if _OWN_CG.match(w.get("cgroup") or ""):
+            return
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
+                                                              errors="replace") if line.startswith("Uid:")), [])
+        except OSError:
+            return
+        if os.path.basename(exe) in _PROTECTED or str(owner) not in uids:
+            return
+        stopped = _sigstop(pid)
+        if stopped:
+            self.stopped_pids.add(pid)
+        self.destroyed.pop(pid, None)
+        self.counts["destroyed_stop"] += 1
+        self.queue.append({"at": time.time(), "action": "bait", "intent": "destroy", "pid": pid,
+                           "path": path, "paths": [p for _t, p in q], "who": w, "stopped": stopped,
+                           "start": _start_of(pid), "exe": exe})
+        self.written.set()
+
+    def expire_readers(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        self.stopped_pids = {p for p in getattr(self, "stopped_pids", set()) if os.path.exists(f"/proc/{p}")}
+        for pid in [p for p, r in self.readers.items() if now - r["at"] > BAIT_WATCH_S]:
+            self.readers.pop(pid, None)
+        live = {d for r in self.readers.values() for d in r["dirs"]}
+        for d in [d for d in self.bait_dirs if d not in live]:
+            self.bait_dirs.pop(d, None)
+            self.libc.fanotify_mark(self.bait_fd, FAN_MARK_REMOVE | FAN_MARK_ONLYDIR,
+                                    FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode())
 
     def handle_file(self, efd: int, pid: int) -> None:
         """Una apertura sensible: identidad y permitir, siempre. Nunca se deniega una lectura."""
@@ -822,6 +980,9 @@ class Gate:
         dfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME,
                                       os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         self.dirwatch_fd = dfd if dfd >= 0 else -1  # sin FID (kernel < 5.9): los directorios nuevos, en cada repaso
+        bfd = self.libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK,
+                                      os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | getattr(os, "O_CLOEXEC", 0))
+        self.bait_fd = bfd if bfd >= 0 else -1
 
     # decidir y contestar
     def _respond(self, efd: int, allow: bool) -> None:
@@ -904,8 +1065,8 @@ class Gate:
         return True
 
     def loop_once(self) -> None:
-        r, _, _ = select.select([self.fd] + ([self.dirwatch_fd] if self.dirwatch_fd >= 0 else []), [], [],
-                                POLL_MS / 1000)
+        fds = [self.fd] + [f for f in (self.dirwatch_fd, self.bait_fd) if f >= 0]
+        r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
         if self.fd in r:
             try:
                 data = os.read(self.fd, 64 * 1024)
@@ -929,6 +1090,26 @@ class Gate:
                         self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
                 finally:
                     os.close(efd)
+        if self.bait_fd >= 0 and self.bait_fd in r:
+            try:
+                data = os.read(self.bait_fd, 64 * 1024)
+            except OSError:
+                data = b""
+            for mask, efd, pid in parse(data):
+                if efd < 0:
+                    continue
+                try:
+                    if mask & FAN_CLOSE_WRITE and pid in self.readers:
+                        self.bait_write(efd, pid)
+                    if mask & FAN_CLOSE_WRITE and self.data_marks:
+                        self.data_write(efd, pid)
+                except Exception:  # noqa: BLE001 - un evento raro no para el gate
+                    self.counts["errors"] += 1
+                finally:
+                    os.close(efd)
+        if (self.readers or self.stopped_pids) and time.monotonic() - getattr(self, "_expired_at", 0.0) > 30:
+            self._expired_at = time.monotonic()
+            self.expire_readers()
         if self.dirwatch_fd >= 0 and self.dirwatch_fd in r:
             try:
                 while os.read(self.dirwatch_fd, 64 * 1024):  # qué directorio da igual: se repasa el árbol
@@ -1014,6 +1195,12 @@ def _path_of_inode(ino: int, tops: list[str], limit: int = 20000) -> str | None:
                 if seen >= limit:
                     return None
     return None
+
+
+def ransomware_on(cfg: dict | None) -> bool:
+    """El vigía de ransomware no está apagado en la configuración (`ransomware.watch: false`)."""
+    r = (cfg or {}).get("ransomware") if isinstance((cfg or {}).get("ransomware"), dict) else {}
+    return r.get("watch", True) is not False
 
 
 def _fd_path(efd: int) -> str:
@@ -1192,6 +1379,7 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
         _sd_notify("READY=1")
         return 0
+    sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     g = Gate(cfg, mode)
     try:
         g.open()
@@ -1208,6 +1396,8 @@ def run_service(cfg: dict | None = None) -> int:
     g.root = provenance.system_root()
     files = g.mark_files() if settings(cfg)["files"] else 0
     g.mark_canaries()   # rc8: los cebos contra ransomware, siempre (no dependen de la vigilancia de ficheros sensibles)
+    if ransomware_on(cfg):
+        g.mark_data()   # rc8: el camino rápido contra lo destruido
     marked = g.mark_zones()
     print(tr("▸ Arx gate · sensitive files: {f} · exec prevention: {mode} · {n} zone(s): {zones}", f=files,
              mode=g.mode, n=marked, zones=", ".join(sorted({z.get("name") for z in g.zones.values()})) or "—"),
@@ -1291,6 +1481,8 @@ def run_service(cfg: dict | None = None) -> int:
                 if settings(g.cfg)["files"]:
                     g.mark_files()
                 g.mark_canaries()
+                if ransomware_on(g.cfg):
+                    g.mark_data()   # un disco de datos montado después
                 cleared = float((config.read_json(_state_path(), {}) or {}).get("avalanche_cleared") or 0)
                 if g.avalanched and cleared > g.avalanched:
                     g.avalanched = 0.0     # volviste a «prevent» después de la avalancha (arx gate prevent)
@@ -1605,18 +1797,60 @@ def _bait_finding(e: dict) -> dict | None:
     pid = e.get("pid")
     if isinstance(pid, int):
         ransomware.bait(pid, path=str(e.get("path") or "") or None)
-    if e.get("intent") != "write":
+    if e.get("intent") == "destroy" and isinstance(pid, int) and e.get("stopped") and _release_if_known(e):
+        return None
+    if e.get("intent") not in ("write", "encrypt", "destroy"):
         return None
     w = e.get("who") or {}
     exe = str(e.get("exe") or "?")
+    if e.get("intent") == "destroy":
+        paths = [str(p) for p in (e.get("paths") or [])][:5]
+        detail = tr("ransomware stopped at once: {exe} (pid {pid}) destroyed {n} documents in seconds ({paths})",
+                    exe=printable(exe), pid=pid, n=len(paths) or 2, paths=printable(", ".join(paths)))
+        why = tr("files that no longer start as their format promises and look encrypted, one after another by the "
+                 "same process: the encryption starts at the beginning of each file (intermittent and header-only "
+                 "encryption included)")
+    elif e.get("intent") == "encrypt":
+        detail = tr("ransomware stopped at its first encrypted file: {exe} (pid {pid}) read a bait file and wrote "
+                    "{path} encrypted next to it", exe=printable(exe), pid=pid,
+                    path=printable(str(e.get("path") or "?")))
+        why = tr("a process that opened a hidden bait file Arx planted and then wrote something encrypted in that same "
+                 "folder is an encryptor that reads each file and writes its encrypted copy")
+    else:
+        detail = tr("ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for "
+                    "writing ({path})", exe=printable(exe), pid=pid, path=printable(str(e.get("path") or "?")))
+        why = tr("nothing legitimate writes into a hidden bait file Arx planted: this is what an encryptor walking "
+                 "your folders does, and it reached the bait first")
+    unit = w.get("unit") or (os.path.basename(str(w.get("cgroup") or ""))
+                             if str(w.get("cgroup") or "").endswith((".scope", ".service")) else "")
+    # lo destruido es lo mismo que ve el vigía del guardián (con la lista de lo tocado para `arx recover`): la misma
+    # huella, un solo incidente
+    fp_key = f"ransomware|{unit}|{exe}" if e.get("intent") == "destroy" else \
+        f"ransomware|bait|{w.get('unit') or '-'}|{exe}"
     return {"kind": "ransomware", "sev": "crit", "harm": True, "set": "bulk_writers",
-            "item": f"{w.get('unit') or '-'}|{exe}", "fp_key": f"ransomware|bait|{w.get('unit') or '-'}|{exe}",
-            "detail": tr("ransomware stopped before it touched a byte: {exe} (pid {pid}) tried to open a bait file for "
-                         "writing ({path})", exe=printable(exe), pid=pid, path=printable(str(e.get("path") or "?"))),
-            "why": tr("nothing legitimate writes into a hidden bait file Arx planted: this is what an encryptor walking "
-                      "your folders does, and it reached the bait first"),
+            "item": f"{unit or '-'}|{exe}", "fp_key": fp_key,
+            "detail": detail, "why": why,
             "target": {"pid": pid, "exe": exe, "start": e.get("start"), "unit": w.get("unit"), "uid": w.get("uid"),
                        "cgroup": w.get("cgroup"), "path": e.get("path"), "stopped": bool(e.get("stopped"))}}
+
+
+def _release_if_known(e: dict) -> bool:
+    """El gate paró a quien destruía documentos sin saber lo que ya aprendiste: un escritor masivo que la base conoce
+    o que dijiste que es normal sigue (SIGCONT al mismo proceso, por su nacimiento) y no hay aviso."""
+    from arx.modules import ransomware, response
+    w = e.get("who") or {}
+    cg = str(w.get("cgroup") or "")
+    unit = w.get("unit") or (os.path.basename(cg) if cg.endswith((".scope", ".service")) else "")
+    exe = str(e.get("exe") or "")
+    probe = {"kind": "ransomware", "sev": "crit", "set": "bulk_writers", "item": f"{unit or '-'}|{exe}",
+             "fp_key": f"ransomware|{unit}|{exe}", "target": {"exe": exe, "unit": unit}}
+    if f"{unit or '-'}|{exe}" not in ransomware._known and not response._learned_exception(probe):
+        return False
+    pid = int(e["pid"])
+    if e.get("start") is not None and _start_of(pid) != e.get("start"):
+        return True   # ya no es el mismo proceso: nada que soltar
+    _sigcont(pid)
+    return True
 
 
 def _account_name(uid) -> str:

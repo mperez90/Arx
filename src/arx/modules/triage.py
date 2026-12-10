@@ -275,8 +275,15 @@ def kernel(proc_root: str = "/proc", sys_root: str = "/sys") -> list[dict]:
     return out
 
 
+def rootkits() -> list[dict]:
+    """rc9: la vista cruzada entera, ahora (ganchos, procesos escondidos, BPF, todos los puertos)."""
+    from arx.modules import rootcheck
+    return [{**f, "check": "rootkits"} for f in (rootcheck.check_hooks() + rootcheck.check_processes()
+                                                 + rootcheck.check_bpf() + rootcheck.check_ports())]
+
+
 CHECKS = (("processes", processes), ("network", network), ("persistence", persistence), ("accounts", accounts),
-          ("binaries", binaries), ("kernel", kernel))
+          ("binaries", binaries), ("kernel", kernel), ("rootkits", rootkits))
 
 
 def run_checks() -> list[dict]:
@@ -313,14 +320,15 @@ def flagged() -> tuple[set, set]:
 
 
 NAMES = {"processes": "processes", "network": "network", "persistence": "persistence", "accounts": "accounts",
-         "binaries": "binaries", "kernel": "kernel"}
+         "binaries": "binaries", "kernel": "kernel", "rootkits": "rootkits"}
 
 
 def run_cli(as_json: bool = False) -> int:
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         print(tr("arx triage needs root (it reads every process, /etc/shadow and the kernel)"))
         return 2
-    print(tr("▸ Arx triage: is this server already compromised? (nothing depends on a baseline)"))
+    if not as_json:   # con --json, la salida es solo el JSON (para quien la lea con un programa)
+        print(tr("▸ Arx triage: is this server already compromised? (nothing depends on a baseline)"))
     found = run_checks()
     if as_json:
         print(json.dumps(found, ensure_ascii=False, indent=1))

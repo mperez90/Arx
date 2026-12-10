@@ -7,6 +7,7 @@ os.environ["ARX_LANG"] = "es"
 
 import base64  # noqa: E402
 import gzip  # noqa: E402
+import io  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -422,6 +423,13 @@ class DestroyedFormat(Base):
                      "v.docx": base64.b64encode(os.urandom(600))}
         for name, data in not_proof.items():
             self.assertIsNone(ransomware.destroyed(self.write(name, data)), name)
+        # cifrado y renombrado antes de que nadie mire: la extensión de dentro es la que promete el formato
+        for name in ("w.jpg.lockd", "x.pdf.id-1A2B.[rescate@correo].locked", "y.docx.encrypted"):
+            self.assertIs(ransomware.destroyed(self.write(name, os.urandom(512))), True, name)
+        self.assertIs(ransomware.destroyed(self.write("z.jpg.lockd", b"\xff\xd8\xff\xe0" + b"x" * 64)), False)
+        self.assertIsNone(ransomware.destroyed(self.write("v1.2.3.tar", os.urandom(512))))   # versiones, no formatos
+        for name in ("copia.tar.gz.gpg", "fotos.zip.age", "volcado.sql.gz.aes"):      # cifrado a propósito: no
+            self.assertIsNone(ransomware.destroyed(self.write(name, os.urandom(512))), name)
 
     def test_two_destroyed_files_freeze_at_once_and_a_good_save_never_does(self):
         frozen, flagged = [], []
@@ -466,6 +474,57 @@ class DestroyedFormat(Base):
             w.note(5151, self.write("y/a.xlsx", os.urandom(512)), proc=lambda pid: {"pid": pid})
         self.assertEqual(len(flagged), 1)
         self.assertTrue(flagged[0]["canary"])
+
+    def proc_view(self, exe, uid):
+        real_open = open
+
+        def fake_open(path, *a, **k):
+            if str(path).startswith("/proc/") and str(path).endswith("/status"):
+                return io.StringIO(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+            return real_open(path, *a, **k)
+        return (mock.patch.object(ransomware.os, "readlink", lambda p: exe),
+                mock.patch("builtins.open", fake_open),
+                mock.patch.object(response, "_is_own_process", lambda pid: False))
+
+    def test_it_is_stopped_the_instant_it_is_decided_and_let_go_if_it_is_not_frozen(self):
+        sigs = []
+        info = {"pid": 4242, "start": 777, "exe": "/tmp/.x/locker", "uid": os.getuid()}
+        for frozen in (True, False):
+            sigs.clear()
+            w = ransomware.Watch([str(self.data)], enforce=lambda: True)
+            w.tracker = ransomware.Tracker(now=Clock())
+
+            def analyze(pid, inf, paths, judged=None, frozen=frozen):
+                self.assertEqual(sigs, [(4242, ransomware.signal.SIGSTOP)])   # ya parado al juzgar
+                inf["stopped"] = frozen
+            patches = self.proc_view("/tmp/.x/locker", os.getuid())
+            for p in patches:
+                p.start()
+            try:
+                with mock.patch.object(ransomware, "_signal", lambda pid, sig: sigs.append((pid, sig)) or True), \
+                        mock.patch.object(w, "analyze", analyze):
+                    w.note(4242, self.write(f"e{frozen}/a.pdf", os.urandom(512)), proc=lambda pid: dict(info))
+                    w.note(4242, self.write(f"e{frozen}/b.jpg", os.urandom(512)), proc=lambda pid: dict(info))
+            finally:
+                for p in patches:
+                    p.stop()
+            want = [(4242, ransomware.signal.SIGSTOP)] + ([] if frozen else [(4242, ransomware.signal.SIGCONT)])
+            self.assertEqual(sigs, want)
+
+    def test_never_stopped_early_a_protected_daemon_or_what_it_does_not_own(self):
+        w = ransomware.Watch([str(self.data)], enforce=lambda: True)
+        paths = [self.write("f/a.pdf", os.urandom(512))]
+        for exe, uid in (("/usr/lib/systemd/systemd-journald", os.getuid()), ("/tmp/.x/locker", os.getuid() + 1)):
+            patches = self.proc_view(exe, uid)
+            for p in patches:
+                p.start()
+            try:
+                with mock.patch.object(ransomware, "_signal", lambda pid, sig: self.fail("no se para")):
+                    self.assertFalse(w._early_stop(4242, paths))
+            finally:
+                for p in patches:
+                    p.stop()
+        self.assertFalse(ransomware.Watch([str(self.data)], enforce=lambda: False)._early_stop(4242, paths))
 
     def test_the_finding_says_why(self):
         info = {"pid": 4242, "exe": "/tmp/.x/locker", "unit": "session-3.scope"}

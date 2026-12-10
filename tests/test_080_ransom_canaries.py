@@ -270,6 +270,120 @@ class TheGateDecides(Base):
             for p in common:
                 p.stop()
 
+    def test_who_read_a_bait_is_stopped_at_its_first_encrypted_write_in_that_folder(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        folder = os.path.join(root, "docs")
+        os.makedirs(os.path.join(root, "backup"))
+        os.makedirs(folder)
+        g = self.gate()
+        g.bait_fd, g.readers, g.bait_dirs = 11, {}, {}
+        marks = []
+
+        class Libc:
+            def fanotify_mark(self, fd, flags, mask, dirfd, path):
+                marks.append((flags, mask, path.decode()))
+                return 0
+        g.libc = Libc()
+        with mock.patch.object(gate, "_start_of", lambda pid: 555):
+            g.watch_reader(4242, 555, os.path.join(folder, ".!Facturas_2026-00001.xlsx"))
+            self.assertEqual(marks, [(gate.FAN_MARK_ADD | gate.FAN_MARK_ONLYDIR,
+                                      gate.FAN_CLOSE_WRITE | gate.FAN_EVENT_ON_CHILD, folder)])
+
+            def write(rel, data, pid=4242):
+                p = os.path.join(root, rel)
+                with open(p, "wb") as f:
+                    f.write(data)
+                fd = os.open(p, os.O_RDONLY)
+                self.addCleanup(os.close, fd)
+                with mock.patch.object(gate, "_fd_path", lambda efd: p), \
+                        mock.patch.object(gate.os, "kill", lambda p_, sig: self.kills.append((p_, sig))), \
+                        mock.patch.object(gate, "who", lambda p_: {"kind": "session"}):
+                    g.bait_write(fd, pid)
+            write("docs/nota.txt", b"texto normal " * 400)                    # en claro: nada
+            write("backup/pack", os.urandom(8192))                            # cifrado, pero en otra carpeta: nada
+            write("docs/otro.bin", os.urandom(8192), pid=999)                 # otro proceso: nada
+            self.assertEqual((self.kills, list(g.queue)), ([], []))
+            write("docs/factura.pdf.locked", os.urandom(8192))                # su copia cifrada al lado del cebo
+        self.assertEqual(self.kills, [(4242, gate.signal.SIGSTOP)])
+        self.assertEqual((g.queue[-1]["intent"], g.queue[-1]["stopped"]), ("encrypt", True))
+        self.assertNotIn(4242, g.readers)
+        f = gate.findings([{**g.queue[-1], "exe": "/tmp/.x/locker"}])
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("ransomware", "crit")])
+        self.assertIn("primer fichero cifrado", f[0]["detail"])
+        self.addCleanup(ransomware._baited.clear)
+        g.readers[7] = {"start": 1, "dirs": {folder}, "at": 0.0}
+        g.bait_dirs[folder] = 0.0
+        marks.clear()
+        g.expire_readers(now=gate.BAIT_WATCH_S + 1)                            # 10 minutos después: se deja de vigilar
+        self.assertEqual((g.readers, g.bait_dirs), ({}, {}))
+        self.assertEqual(marks[0][0], gate.FAN_MARK_REMOVE | gate.FAN_MARK_ONLYDIR)
+
+    def test_the_gate_stops_the_second_destroyed_document_at_once(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        g = self.gate()
+        g.destroyed, g.stopped_pids, g.data_marks = {}, set(), ["/srv"]
+        uid = os.getuid()
+
+        def close_write(name, data, pid=4242, exe="/tmp/.x/locker", owner_uid=uid):
+            p = os.path.join(root, name)
+            with open(p, "wb") as f:
+                f.write(data)
+            fd = os.open(p, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            real_open = open
+
+            def fake_open(path, *a, **k):
+                if str(path) == f"/proc/{pid}/status":
+                    return io.StringIO(f"Uid:\t{owner_uid}\t{owner_uid}\t{owner_uid}\t{owner_uid}\n")
+                return real_open(path, *a, **k)
+            with mock.patch.object(gate, "_fd_path", lambda efd: p), \
+                    mock.patch.object(gate.os, "readlink", lambda q: exe), \
+                    mock.patch("builtins.open", fake_open), \
+                    mock.patch.object(gate.os, "kill", lambda p_, sig: self.kills.append((p_, sig))), \
+                    mock.patch.object(gate, "who", lambda p_: {"kind": "session",
+                                                              "cgroup": "user.slice/user-1000.slice/session-3.scope"}), \
+                    mock.patch.object(gate, "_start_of", lambda p_: 555):
+                g.data_write(fd, pid, now=100.0)
+        close_write("bien.docx", b"PK\x03\x04" + os.urandom(600))           # un guardado bueno: nada
+        close_write("nota.txt", os.urandom(600))                             # sin formato que prometer: ni se mira
+        close_write("a.pdf", os.urandom(600))                                 # el primero destruido: aún no
+        self.assertEqual(self.kills, [])
+        close_write("b.jpg.lockd", os.urandom(600))                           # el segundo: parado
+        self.assertEqual(self.kills, [(4242, gate.signal.SIGSTOP)])
+        rec = g.queue[-1]
+        self.assertEqual((rec["intent"], rec["stopped"], len(rec["paths"])), ("destroy", True, 2))
+        f = gate.findings([rec])[0]
+        self.assertEqual((f["sev"], f["fp_key"]), ("crit", "ransomware|session-3.scope|/tmp/.x/locker"))
+        self.addCleanup(ransomware._baited.clear)
+        self.kills.clear()
+        for name in ("c.pdf", "d.png"):                                      # journald con un descriptor ajeno: nunca
+            close_write(name, os.urandom(600), pid=77, exe="/usr/lib/systemd/systemd-journald")
+        for name in ("e.pdf", "f.png"):                                      # lo destruido no es suyo: no se para
+            close_write(name, os.urandom(600), pid=78, owner_uid=uid + 1)
+        self.assertEqual(self.kills, [])
+
+    def test_a_writer_you_already_accepted_is_let_go_without_an_alert(self):
+        sigs = []
+        ev = {"action": "bait", "intent": "destroy", "pid": 4343, "start": 9, "stopped": True, "exe": "/usr/bin/restic",
+              "who": {"kind": "service", "unit": "copias.service", "cgroup": "system.slice/copias.service"},
+              "paths": ["/srv/a.pdf", "/srv/b.pdf"], "path": "/srv/b.pdf"}
+        self.addCleanup(ransomware.set_known, set(ransomware._known))
+        self.addCleanup(ransomware._baited.clear)
+        ransomware.set_known({"copias.service|/usr/bin/restic"})
+        with mock.patch.object(gate.os, "kill", lambda p, sig: sigs.append((p, sig))), \
+                mock.patch.object(gate, "_start_of", lambda p: 9):
+            self.assertEqual(gate.findings([ev]), [])
+        self.assertEqual(sigs, [(4343, gate.signal.SIGCONT)])
+        ransomware.set_known(set())
+        with mock.patch("arx.modules.response._learned_exception", lambda f: None):
+            self.assertEqual([f["kind"] for f in gate.findings([ev])], ["ransomware"])   # sin aprender: aviso
+
+    def test_protected_daemons_match_the_response_module(self):
+        from arx.modules import response
+        self.assertEqual(set(gate._PROTECTED), set(response._PROTECTED_DAEMONS))
+
     def test_arx_itself_reading_a_bait_is_not_an_event(self):
         g = self.gate()
         with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "cgroup": "system.slice/arx.service"}), \

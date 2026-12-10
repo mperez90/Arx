@@ -113,6 +113,10 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                              "reinstalling the server")),
     "kernel_module_hidden": (0, tr("log and alert"), True,
                              tr("a hidden kernel module means the kernel is compromised: reinstall the server")),
+    **{k: (0, tr("log and alert"), True,
+           tr("the kernel or the system's own tools are lying: nothing inside this server can be trusted to clean it; "
+              "isolate it and reinstall it from a trusted image"))
+       for k in ("rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port")},
     "sgid_new": (2, tr("remove its SGID bit (chmod g-s); the file stays as evidence"), True,
                  tr("it may come from a package → needs your word")),
     "file_caps_new": (2, tr("remove its capabilities (setcap -r); the file stays as evidence"), True,

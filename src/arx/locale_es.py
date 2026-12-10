@@ -5480,4 +5480,62 @@ ES = {
         "Cebos contra ransomware: {n} · los primeros de su carpeta: {first} · intactos: {intact}",
     "(touched: replaced at the next pass)":
         "(tocado: se repone en la siguiente pasada)",
+    "ransomware stopped at its first encrypted file: {exe} (pid {pid}) read a bait file and wrote {path} encrypted next to it":
+        "ransomware parado en su primer fichero cifrado: {exe} (pid {pid}) leyó un fichero cebo y escribió {path} cifrado a su lado",
+    "a process that opened a hidden bait file Arx planted and then wrote something encrypted in that same folder is an encryptor that reads each file and writes its encrypted copy":
+        "un proceso que abrió un fichero cebo oculto que puso Arx y después escribió algo cifrado en esa misma carpeta es un cifrador que lee cada fichero y escribe su copia cifrada",
+    "the kernel carries the mark of a module ({ch}) that no loaded module accounts for (since boot)":
+        "el núcleo lleva la marca de un módulo ({ch}) que ningún módulo cargado explica (desde el arranque)",
+    "a module that was loaded and then unloaded leaves this mark too; a kernel rootkit that hid itself from the module list leaves exactly this. Check with: arx triage":
+        "un módulo que se cargó y después se descargó también deja esta marca; un rootkit del núcleo que se escondió de la lista de módulos deja exactamente esto. Compruébalo con: arx triage",
+    "code was just loaded into the kernel ({ch}: {what}) and no module in the list accounts for it: a hidden kernel module":
+        "acaba de cargarse código en el núcleo ({ch}: {what}) y ningún módulo de la lista lo explica: un módulo del núcleo escondido",
+    "loading a module marks the kernel; a module that removes itself from the list at once (what kernel rootkits like Diamorphine do) leaves the mark with no visible owner":
+        "cargar un módulo marca el núcleo; un módulo que se quita de la lista al momento (lo que hacen rootkits como Diamorphine) deja la marca sin dueño visible",
+    "{func}, a function used to list processes, files or connections, is hooked through ftrace{by}":
+        "{func}, una función con la que se listan procesos, ficheros o conexiones, está enganchada con ftrace{by}",
+    " by module {m}":
+        " por el módulo {m}",
+    "hooking the functions that list what runs or listens is how kernel rootkits hide (KoviD, Singularity, Reptile); legitimate tools hook execve or connect, not these":
+        "enganchar las funciones que listan lo que corre o escucha es como se esconden los rootkits del núcleo (KoviD, Singularity, Reptile); las herramientas legítimas enganchan execve o connect, no estas",
+    "a kprobe sits on {func}, a function used to list processes, files or connections":
+        "hay un kprobe en {func}, una función con la que se listan procesos, ficheros o conexiones",
+    "a probe there can change what the system shows; Arx does not use kprobes":
+        "una sonda ahí puede cambiar lo que el sistema enseña; Arx no usa kprobes",
+    "process {pid} ({comm}) is running but hidden from the process list{where}":
+        "el proceso {pid} ({comm}) está corriendo pero escondido de la lista de procesos{where}",
+    " (hidden inside the kernel)":
+        " (escondido dentro del núcleo)",
+    " (hidden by a library loaded into programs)":
+        " (escondido por una librería cargada en los programas)",
+    "it is in its control group and answers by number, but listing /proc does not show it: something is lying to every tool (ps, top) about what runs":
+        "está en su grupo de control y responde por su número, pero al listar /proc no sale: algo le miente a todas las herramientas (ps, top) sobre lo que corre",
+    "a BPF program ({type} «{name}») calls {helpers}":
+        "un programa BPF ({type} «{name}») llama a {helpers}",
+    "writing into another process's memory, changing what a kernel function returns or sending signals from inside the kernel is what eBPF rootkits do (TripleCross, ebpfkit, bad-bpf)":
+        "escribir en la memoria de otro proceso, cambiar lo que devuelve una función del núcleo o mandar señales desde dentro del núcleo es lo que hacen los rootkits eBPF (TripleCross, ebpfkit, bad-bpf)",
+    "BPF program {id}, held by {comm} (pid {pid}), is hidden from the kernel's own list":
+        "el programa BPF {id}, que tiene abierto {comm} (pid {pid}), está escondido de la propia lista del núcleo",
+    "a program a process has open always shows when the kernel lists them; one that does not means the bpf() system call itself is hooked (ebpfkit)":
+        "un programa que un proceso tiene abierto siempre sale cuando el núcleo los lista; si no sale, la propia llamada bpf() está enganchada (ebpfkit)",
+    "{proto} port {port} is in use but no program shows it: a hidden socket":
+        "el puerto {proto} {port} está en uso pero ningún programa lo enseña: un socket escondido",
+    "the port is taken (Arx could not open it) and the kernel's socket list does not include it: a rootkit hides a backdoor or its connection to its controller like this":
+        "el puerto está ocupado (Arx no pudo abrirlo) y la lista de sockets del núcleo no lo incluye: así esconde un rootkit una puerta trasera o su conexión con quien lo controla",
+    "out of tree":
+        "fuera del árbol",
+    "unsigned":
+        "sin firmar",
+    "proprietary":
+        "propietario",
+    "staging":
+        "staging",
+    "the kernel or the system's own tools are lying: nothing inside this server can be trusted to clean it; isolate it and reinstall it from a trusted image":
+        "el núcleo o las propias herramientas del sistema mienten: nada dentro de este servidor es de fiar para limpiarlo; aíslalo y reinstálalo desde una imagen de confianza",
+    "ransomware stopped at once: {exe} (pid {pid}) destroyed {n} documents in seconds ({paths})":
+        "ransomware parado en el acto: {exe} (pid {pid}) destruyó {n} documentos en segundos ({paths})",
+    "files that no longer start as their format promises and look encrypted, one after another by the same process: the encryption starts at the beginning of each file (intermittent and header-only encryption included)":
+        "ficheros que ya no empiezan como promete su formato y parecen cifrados, uno tras otro del mismo proceso: el cifrado empieza por el principio de cada fichero (también el intermitente y el de solo la cabecera)",
+    "rootkits":
+        "rootkits",
 }
