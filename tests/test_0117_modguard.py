@@ -32,6 +32,20 @@ class Programs(unittest.TestCase):
         self.assertEqual(len(modguard.bpf_program(OFF, 5, 6, 7)) % 8, 0)
 
 
+class MapDelete(unittest.TestCase):
+    def test_a_delete_leaves_everything_after_the_key_at_zero(self):
+        """CHECK_ATTR: con el puntero de valor puesto, el núcleo devolvía EINVAL y nunca se borraba nada."""
+        from arx.modules import bpflsm
+        seen = {}
+        with mock.patch.object(bpflsm, "_sys", side_effect=lambda cmd, attr: seen.update(cmd=cmd, attr=attr) or 0):
+            bpflsm.map_delete(5, b"\x07\x00\x00\x00")
+        self.assertEqual(seen["cmd"], bpflsm.BPF_MAP_DELETE_ELEM)
+        self.assertEqual(seen["attr"][16:], b"\0" * (len(seen["attr"]) - 16))
+        with mock.patch.object(bpflsm, "_sys", side_effect=lambda cmd, attr: seen.update(attr=attr) or 0):
+            bpflsm.map_update(5, b"\x07\x00\x00\x00", b"\x01" * 8)
+        self.assertNotEqual(seen["attr"][16:24], b"\0" * 8)          # una actualización sí lleva el valor
+
+
 class Signed(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())

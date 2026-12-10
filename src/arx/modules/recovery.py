@@ -42,6 +42,7 @@ from arx import config
 from arx.i18n import tr
 
 EVERY_S = 3600
+MAX_IDLE_SKIPS = 2
 KEEP_HOURLY = 24
 KEEP_DAILY = 7
 SNAP_DIR = ".arx-snapshots"
@@ -437,11 +438,16 @@ def tick(roots: list[str], cfg: dict | None = None, now: float | None = None) ->
         r["last_try"] = now
         r["kind"] = b.get("kind")
         last = (r.get("versions") or [{}])[-1]
-        if b.get("kind") == "copies" and last.get("started") and not vanished:
+        if b.get("kind") == "copies" and last.get("started") and not vanished \
+                and int(r.get("idle_run") or 0) < MAX_IDLE_SKIPS:
             from arx.modules import ransomware
+            # un fichero que nunca se cierra (una base de datos) no avisa al cerrarse: como mucho MAX_IDLE_SKIPS horas
+            # seguidas sin copia nueva (revisión de rc10)
             if ransomware.quiet_since(root, float(last["started"])):
                 r["idle_skips"] = int(r.get("idle_skips") or 0) + 1   # nada escrito desde la anterior: la misma vale
+                r["idle_run"] = int(r.get("idle_run") or 0) + 1
                 continue
+        r["idle_run"] = 0
         t0 = time.monotonic()
         name, err = take(b, now, cfg) if b.get("kind") else (None, b.get("why"))
         if name:

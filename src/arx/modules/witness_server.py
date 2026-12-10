@@ -575,7 +575,7 @@ class Witness:
             return
         cfg = isolate.load(self.base).get(a.get("id"))
         if not cfg or cfg.get("isolated"):
-            return
+            return                       # «en curso» no para: un nuevo aviso reintenta desde donde se quedó
         host = printable(a.get("host") or a.get("id", "?"))[:40]
         what = printable(e.get("detail") or "?")[:200]
         if cfg.get("mode") != "auto":

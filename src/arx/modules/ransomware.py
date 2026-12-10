@@ -898,6 +898,7 @@ class Watch:
                 for mask, efd, pid in parse(data):
                     if mask & FAN_Q_OVERFLOW:
                         _state["overflow"] += 1
+                        _watch.update(since=None)   # se tiraron escrituras: ninguna raíz se da por quieta
                     if efd >= 0:
                         try:
                             self.handle(efd, pid, mask)

@@ -27,7 +27,8 @@ def ts(s):
 EVENTS = (
     [(ts("2026-12-08T13:05:00") + i, "sshd", f"Failed password for backup from 77.239.124.220 port {i} ssh2")
      for i in range(6)] +
-    [(ts("2026-12-08T13:07:04"), "sshd", "Accepted password for backup from 77.239.124.220 port 54656 ssh2"),
+    [(ts("2026-12-08T01:14:05"), "sshd", "Accepted password for backup from 10.20.0.15 port 40100 ssh2"),
+     (ts("2026-12-08T13:07:04"), "sshd", "Accepted password for backup from 77.239.124.220 port 54656 ssh2"),
      (ts("2026-12-08T13:09:24"), "sudo",
       "  backup : user NOT in sudoers ; PWD=/var/tmp ; USER=root ; COMMAND=/var/tmp/KTdZQwaa")])
 
@@ -63,7 +64,7 @@ class Hunter(unittest.TestCase):
 
     def test_a_verified_story_adds_to_the_account_but_never_contains_alone(self):
         def answer(text):
-            ids = self.facts(text, "backup: credential_guessed") + self.facts(text, "backup: privilege")
+            ids = self.facts(text, "backup: credential_guessed") + self.facts(text, "backup: login_users")
             return {"hypotheses": [{"accounts": ["backup"], "tactics": ["initial access"], "confidence": 80,
                                     "summary": "backup reached by the operator of the test bot", "action": "watch",
                                     "evidence_used": ids}]}
@@ -75,6 +76,16 @@ class Hunter(unittest.TestCase):
         sig = [s for s in actor["signals"] if s["kind"] == "ai_hunt"][0]
         self.assertLessEqual(sig["sev"], 3)                       # como mucho grave
         self.assertFalse(intrusion.confirmed([sig], "service"))   # sola, nunca confirma
+
+    def test_privilege_and_an_ordinary_login_prove_nothing(self):
+        def answer(text):
+            ids = self.facts(text, "backup: privilege") + self.facts(text, "backup: login_users")
+            return {"hypotheses": [{"accounts": ["backup"], "confidence": 90, "summary": "z", "action": "watch",
+                                    "evidence_used": ids}]}
+        eng = FakeEngine(answer)
+        out = hunter.hunt({"providers": {"kimi": "kimi-k3.1-pro"}}, eng_factory=lambda r: eng, events=EVENTS)
+        self.assertEqual(out[0]["sev"], "low")
+        self.assertNotIn("backup", intrusion.load()["actors"])
 
     def test_citing_only_attacker_text_is_not_verified(self):
         def answer(text):

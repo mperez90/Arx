@@ -369,7 +369,7 @@ _SSH_SESSION_RE = re.compile(r"sshd(?:-session)?: [^\s@]+@\S+")
 _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 
-def classify(finding: dict) -> dict:
+def classify(finding: dict, tx_wait_over: bool = False) -> dict:
     kind = finding.get("kind")
     prov = finding.get("provenance")
     if finding.get("sev") == "info":  # informativo por definición (una adopción al actualizar, una imagen nueva)
@@ -411,7 +411,7 @@ def classify(finding: dict) -> dict:
     # poner sale «sin paquete» o «sin verificar» (Rocky 9: instalar podman confinó NetworkManager-dispatcher). Se
     # vuelve a juzgar, como nuevo, en cuanto termina la transacción.
     if kind in ("executables", "processes") and prov is not None and not prov.get("verified") \
-            and not finding.get("harm") and _package_manager_running():
+            and not finding.get("harm") and not tx_wait_over and _package_manager_running():
         return {"tier": 0, "recheck_tx": True, "reversible": True,
                 "action": tr("log; judged again when the package transaction ends"),
                 "why": tr("a package manager is installing or updating right now: its database is half written")}
@@ -656,21 +656,32 @@ def _never_block_ips() -> set[str]:
     return out | {ip for ip, p in peers.items() if ip in current and p["seen"] >= 2}
 
 
-def _package_manager_running(proc: str = "/proc") -> bool:
-    """¿Hay un gestor de paquetes trabajando ahora (dpkg, apt, rpm, dnf, yum, PackageKit…)?"""
-    from arx.modules import selfprotect
-    tools = set(selfprotect.PKG_TOOLS)
-    try:
-        pids = [p for p in os.listdir(proc) if p.isdigit()]
-    except OSError:
-        return False
-    for p in pids:
+PKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock", "/var/lib/rpm/.rpm.lock",
+             "/usr/lib/sysimage/rpm/.rpm.lock")
+TX_WAIT_MAX_S = 1800
+
+
+def _package_manager_running(locks=PKG_LOCKS, proc_locks: str = "/proc/locks") -> bool:
+    """¿Hay una transacción de paquetes de verdad ahora? La que tiene el cerrojo de dpkg o de rpm (en /proc/locks), no
+    un proceso que se llame apt (revisión de rc10: `exec -a apt sleep 1d` apagaba el confinamiento) ni un PackageKit
+    que espera sin hacer nada."""
+    ids = set()
+    for p in locks:
         try:
-            with open(f"{proc}/{p}/cmdline", "rb") as f:
-                argv = f.read(512).split(b"\0")[:2]
+            st = os.stat(p)
         except OSError:
             continue
-        if {os.path.basename(a.decode("utf-8", "replace")) for a in argv if a} & tools:
+        ids.add((os.major(st.st_dev), os.minor(st.st_dev), st.st_ino))
+    if not ids:
+        return False
+    try:
+        with open(proc_locks, encoding="ascii", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        m = re.search(r"\s([0-9a-f]+):([0-9a-f]+):(\d+)\s", line)
+        if m and (int(m.group(1), 16), int(m.group(2), 16), int(m.group(3))) in ids:
             return True
     return False
 
@@ -2044,7 +2055,8 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
 def list_quarantine() -> list[dict]:
     manifest = config.read_json(_vault_manifest_path(), {})
     return [{"id": os.path.basename(q), "origin": m.get("quarantined_from"), "sha256": m.get("sha256"),
-             "at": m.get("at"), "copy": bool(m.get("copy"))} for q, m in manifest.items() if m.get("quarantined_from")]
+             "at": m.get("at"), "copy": bool(m.get("copy")), "bfp": m.get("bfp")}
+            for q, m in manifest.items() if m.get("quarantined_from")]
 
 
 def restore_quarantined(qid: str) -> str | None:
@@ -2495,7 +2507,9 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
                                                                        "open again: locked again", user=user)})
         _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user)])
-    samba = _samba_disable(user)   # Samba autentica con su propia base: sin esto, un PC infectado vuelve a entrar
+    # Samba autentica con su propia base: sin esto, un PC infectado vuelve a entrar. Al volver a cerrarla, lo que Arx
+    # ya deshabilitó la primera vez sigue siendo suyo (unlock lo devuelve)
+    samba = _samba_disable(user) or bool(prior and prior["revert"].get("samba"))
     register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
                              "was_locked": was_locked, "expire": expire,
                              **({"system": True} if system else {}), **({"samba": True} if samba else {})},
@@ -3207,7 +3221,7 @@ _stale_at = [0.0]
 STALE_EVERY_S = 600
 
 
-def retire_stale_pending(now: float | None = None, exists=os.path.exists) -> list[str]:
+def retire_stale_pending(now: float | None = None, exists=os.path.exists, running: set | None = None) -> list[str]:
     """Lo pendiente que ya no tiene objeto (señuelo, rc9: 10 pendientes, 6 sin nada detrás): un programa que ya no
     está ni en disco ni corriendo, o un acceso de una cuenta que Arx ya contuvo entera. Se retira y queda registrado."""
     now = time.monotonic() if now is None else now
@@ -3216,11 +3230,15 @@ def retire_stale_pending(now: float | None = None, exists=os.path.exists) -> lis
     _stale_at[0] = now
     locked = {b["revert"].get("user") for b in _load_blocks() if _is_account_lock(b)}
 
+    running = _running_exes() if running is None else running
+
     def program_gone(p: dict) -> bool:
         t = p.get("target") or {}
         exe = str(t.get("exe") or t.get("path") or "")
         if p.get("kind") not in ("executables", "processes") or not exe.startswith("/") or exists(exe):
             return False
+        if exe.endswith(" (deleted)") or exe in running or f"{exe} (deleted)" in running:
+            return False     # borrado de disco y aún corriendo: lo típico de un malware, no se retira
         return not any(isinstance(pid, int) and exists(f"/proc/{pid}") for pid in t.get("pids") or [])
 
     def account_contained(p: dict) -> bool:
@@ -3230,6 +3248,20 @@ def retire_stale_pending(now: float | None = None, exists=os.path.exists) -> lis
 
     out = drop_pending(program_gone, tr("the program is gone: neither on disk nor running"))
     out += drop_pending(account_contained, tr("Arx already contained that account"))
+    return out
+
+
+def _running_exes(proc: str = "/proc") -> set[str]:
+    out = set()
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return out
+    for p in pids:
+        try:
+            out.add(os.readlink(f"{proc}/{p}/exe"))
+        except OSError:
+            continue
     return out
 
 
@@ -5242,6 +5274,13 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     """
     now = now or _now()
     plan = classify(finding)
+    if plan.get("recheck_tx"):   # esperar a que cierre la transacción, como mucho media hora (un cerrojo retenido)
+        try:
+            since = float((config.read_json(_findings_path(), {}).get(fingerprint(finding)) or {}).get("recheck_tx") or 0)
+        except (TypeError, ValueError):
+            since = 0.0
+        if since and now.timestamp() - since > TX_WAIT_MAX_S:
+            plan = classify(finding, tx_wait_over=True)
     tier = plan["tier"]
     fp = fingerprint(finding)
     burst = finding.get("burst") if isinstance(finding.get("burst"), dict) else None  # un estado más de la ráfaga de un fichero
@@ -5283,8 +5322,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                           **({"human_cleared": True} if finding.get("kind") == "login_users" and _was_cleared(fp) else {})}
         entry["seen"] += 1
         entry["last_seen"] = _iso(now)
-        if plan.get("recheck_tx"):
-            entry["recheck_tx"] = True
+        if plan.get("recheck_tx") and not entry.get("recheck_tx"):
+            entry["recheck_tx"] = now.timestamp()
         if act:
             entry["act"] = act
         revised = bool(burst) and not outcome["new"]

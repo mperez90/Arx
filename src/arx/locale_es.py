@@ -3435,6 +3435,12 @@ ES = {
         'el programa ya no está: ni en disco ni corriendo',
     'Arx already contained that account':
         'Arx ya contuvo esa cuenta',
+    'a unit that no longer exists':
+        'una unidad que ya no existe',
+    '{who} loaded {what} from {unit} (a short-lived unit: how someone in a session would get around the module guard)':
+        '{who} cargó {what} desde {unit} (una unidad efímera: como alguien en una sesión esquivaría el guardián de módulos)',
+    'Docker, udev and the kernel load modules from units that stay; a transient one (systemd-run) is unusual':
+        'Docker, udev y el kernel cargan módulos desde unidades que se quedan; una efímera (systemd-run) es rara',
     'the AI operator: autonomy, shadow mode, history, spend':
         'el operador IA: autonomía, modo sombra, historial, gasto',
     'what the operator judged, proposed and did':

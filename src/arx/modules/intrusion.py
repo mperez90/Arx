@@ -644,14 +644,14 @@ def _end(fi: dict, user: str | None = None) -> str | None:
                  for p in pids) if exe.startswith("/") else 0
     parts = [tr("{n} process(es) of {exe} ended", n=killed, exe=exe)] if killed else []
     if exe.startswith("/") and not response.shared_exe(exe) and _actor_owns_dropper(exe, user):
-        q = response.quarantine_file(exe)
+        q = response.quarantine_file(exe, bfp=f"intrusion:{user}")   # de esta intrusión (el informe a la red)
         if q:
             parts.append(tr("{exe} moved to quarantine (arx restore {q} puts it back)", exe=exe,
                             q=os.path.basename(q)))
     return " · ".join(parts) or None
 
 
-def _evidence(signals: list[dict]) -> list[str]:
+def _evidence(signals: list[dict], user: str | None = None) -> list[str]:
     from arx.modules import response
     kept = []
     for s in signals:
@@ -662,7 +662,8 @@ def _evidence(signals: list[dict]) -> list[str]:
         for pid in _recorded_pids(t)[:4]:
             if not exe.startswith("/"):
                 break
-            q = response.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
+            q = response.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False,
+                                         bfp=f"intrusion:{user}" if user else None)
             if q:
                 kept.append(os.path.basename(q))
                 break
@@ -892,7 +893,7 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
                               "and its persistence removed"))
         rep["summary"] = _summary(rep)
         return rep
-    rep["evidence"] = _evidence([s for s in actor["signals"] if s["cls"] in (EXEC, IMPACT)])
+    rep["evidence"] = _evidence([s for s in actor["signals"] if s["cls"] in (EXEC, IMPACT)], user)
     if rep["evidence"]:
         rep["done"].append(tr("programs kept as evidence: {q}", q=", ".join(rep["evidence"])))
     # la cuenta: si puede entrar al sistema y no es la última de administración

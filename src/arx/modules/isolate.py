@@ -177,45 +177,76 @@ def configure(base: Path, aid: str, server_id: int, keep, witness_ips, witness_p
 
 
 # ── aislar y deshacer ─────────────────────────────────────────────────────────
+def _benign(err: IsolateError, *words: str) -> bool:
+    return any(w in str(err) for w in words)
+
+
 def isolate(base: Path, aid: str, host: str, reason: str, api=None, snapshot: bool = True) -> dict:
+    """Aislado solo cuando TODO se hizo: el cortafuegos nuevo puesto y los viejos fuera. Mientras, queda «en curso» y
+    un reintento sigue desde donde se quedó; si poner el nuevo falla, se borra (revisión de rc10: un fallo a medias lo
+    daba por aislado para siempre con el servidor abierto)."""
     data = load(base)
     e = data.get(aid)
     if not e:
         raise IsolateError("no isolation configured for this server")
     if e.get("isolated"):
         return e["isolated"]
-    tok = token(base, e.get("provider", "hetzner"))
     if api is None:
+        tok = token(base, e.get("provider", "hetzner"))
         if not tok:
             raise IsolateError("no provider token on this witness")
         api = Hetzner(tok)
     sid = int(e["server_id"])
-    before = api.firewalls_of(sid)
-    name = f"arx-isolate-{''.join(c for c in host.lower() if c.isalnum() or c == '-')[:40] or aid[:12]}-{int(time.time())}"
-    fid = api.create_firewall(name, rules(e.get("keep") or [], e.get("witness_ips") or [], e.get("witness_port") or 8445))
-    rec = {"at": int(time.time()), "firewall": fid, "previous": before, "reason": reason[:300], "snapshot": None,
-           "removed": []}
-    e["isolated"] = rec
-    save(base, data)                     # antes de tocar nada más: deshacer sabe qué había
-    api.apply(fid, sid)                  # primero el nuevo…
-    for old in before:                   # …después fuera los demás (sus reglas se sumarían)
-        if old != fid:
+    rec = e.get("in_progress")
+    if not rec:
+        before = api.firewalls_of(sid)
+        safe = "".join(c for c in host.lower() if c.isalnum() or c == "-")[:40] or aid[:12]
+        fid = api.create_firewall(f"arx-isolate-{safe}-{int(time.time())}",
+                                  rules(e.get("keep") or [], e.get("witness_ips") or [], e.get("witness_port") or 8445))
+        rec = {"at": int(time.time()), "firewall": fid, "previous": before, "reason": reason[:300], "snapshot": None,
+               "removed": [], "applied": False}
+        e["in_progress"] = rec
+        save(base, data)                 # antes de tocar nada más: deshacer y reintentar saben qué había
+    if not rec.get("applied"):
+        try:
+            api.apply(rec["firewall"], sid)          # primero el nuevo…
+        except IsolateError as err:
+            if not _benign(err, "already"):
+                try:
+                    api.delete_firewall(rec["firewall"])
+                except IsolateError:
+                    pass
+                e.pop("in_progress", None)
+                save(base, data)
+                raise
+        rec["applied"] = True
+        save(base, data)
+    for old in rec.get("previous") or []:            # …después fuera los demás (sus reglas se sumarían)
+        if old == rec["firewall"] or old in rec["removed"]:
+            continue
+        try:
             api.remove(old, sid)
-            rec["removed"].append(old)
-            save(base, data)
-    if snapshot:
+        except IsolateError as err:
+            if not _benign(err, "already", "not_found", "not found"):
+                save(base, data)
+                raise                                # sigue «en curso»: el reintento continúa aquí
+        rec["removed"].append(old)
+        save(base, data)
+    if snapshot and rec.get("snapshot") is None:
         try:
             rec["snapshot"] = api.snapshot(sid, f"arx forensic: {host} {time.strftime('%Y-%m-%d %H:%M')} UTC")
         except IsolateError as err:
             rec["snapshot_error"] = str(err)[:200]
-        save(base, data)
+    e.pop("in_progress", None)
+    e["isolated"] = rec
+    save(base, data)
     return rec
 
 
 def undo(base: Path, aid: str, api=None) -> dict:
     data = load(base)
     e = data.get(aid) or {}
-    rec = e.get("isolated")
+    rec = e.get("isolated") or e.get("in_progress")
     if not rec:
         raise IsolateError("this server is not isolated")
     if api is None:
@@ -225,13 +256,22 @@ def undo(base: Path, aid: str, api=None) -> dict:
         api = Hetzner(tok)
     sid = int(e["server_id"])
     for old in rec.get("removed") or []:
-        api.apply(old, sid)              # primero los de antes…
-    api.remove(rec["firewall"], sid)     # …después fuera el aislamiento
+        try:
+            api.apply(old, sid)          # primero los de antes…
+        except IsolateError as err:
+            if not _benign(err, "already"):
+                raise
+    try:
+        api.remove(rec["firewall"], sid)     # …después fuera el aislamiento (si llegó a ponerse)
+    except IsolateError as err:
+        if not _benign(err, "already", "not_found", "not found", "not applied"):
+            raise
     try:
         api.delete_firewall(rec["firewall"])
     except IsolateError:
         pass                             # quitado del servidor ya no aísla; borrarlo es limpieza
     e.pop("isolated", None)
+    e.pop("in_progress", None)
     e["last_undo"] = int(time.time())
     save(base, data)
     return rec

@@ -49,15 +49,29 @@ class Recheck(unittest.TestCase):
             o4 = response.handle(dict(F), enforce=False)
             self.assertFalse(o4["new"])
 
-    def test_package_manager_detection(self):
+    def test_package_manager_detection_by_its_lock(self):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
-        (d / "10").mkdir()
-        (d / "10" / "cmdline").write_bytes(b"/usr/bin/python3\0/usr/bin/dnf\0install\0podman\0")
-        self.assertTrue(response._package_manager_running(str(d)))
-        (d / "10" / "cmdline").write_bytes(b"/usr/bin/bash\0-c\0ls\0")
-        self.assertFalse(response._package_manager_running(str(d)))
+        lock = d / "lock-frontend"
+        lock.write_text("")
+        st = os.stat(lock)
+        dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        locks = d / "locks"
+        locks.write_text(f"1: POSIX  ADVISORY  WRITE 4242 {dev} 0 EOF\n")
+        self.assertTrue(response._package_manager_running((str(lock),), str(locks)))
+        locks.write_text("1: POSIX  ADVISORY  WRITE 4242 08:01:99999999 0 EOF\n")   # otro fichero
+        self.assertFalse(response._package_manager_running((str(lock),), str(locks)))   # un nombre no basta
 
+    def test_the_wait_is_capped(self):
+        import json
+        with mock.patch.object(response, "_package_manager_running", return_value=True):
+            response.handle(dict(F), enforce=False)
+            path = response._findings_path()
+            st = json.loads(Path(path).read_text())
+            fp = response.fingerprint(F)
+            st[fp]["recheck_tx"] = 1.0                           # hace muchísimo
+            Path(path).write_text(json.dumps(st))
+            self.assertNotEqual(response.classify(F, tx_wait_over=True).get("recheck_tx"), True)
 
 
 class OwnConfineDropin(unittest.TestCase):

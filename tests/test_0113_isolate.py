@@ -72,6 +72,39 @@ class Isolation(Base):
         again = isolate.isolate(self.d / "w", self.aid, "casa", "rootkit", api=FakeAPI())   # ya aislado: nada nuevo
         self.assertEqual(again["firewall"], 99)
 
+    def test_a_failure_halfway_is_not_isolated_and_is_resumed(self):
+        self.conf()
+
+        class Flaky(FakeAPI):
+            fail_remove = True
+
+            def remove(self, fid, sid):
+                if self.fail_remove and fid == 12:
+                    raise isolate.IsolateError("HTTP 503")
+                super().remove(fid, sid)
+        api = Flaky()
+        with self.assertRaises(isolate.IsolateError):
+            isolate.isolate(self.d / "w", self.aid, "casa", "rootkit", api=api)
+        e = isolate.load(self.d / "w")[self.aid]
+        self.assertNotIn("isolated", e)
+        self.assertEqual(e["in_progress"]["removed"], [11])
+        api.fail_remove, api.calls = False, []
+        rec = isolate.isolate(self.d / "w", self.aid, "casa", "rootkit", api=api)
+        self.assertEqual([c[0] for c in api.calls], ["remove", "snapshot"])     # sigue donde se quedó
+        self.assertEqual(rec["removed"], [11, 12])
+
+    def test_a_failed_apply_deletes_the_new_firewall(self):
+        self.conf()
+
+        class NoApply(FakeAPI):
+            def apply(self, fid, sid):
+                raise isolate.IsolateError("HTTP 500")
+        api = NoApply()
+        with self.assertRaises(isolate.IsolateError):
+            isolate.isolate(self.d / "w", self.aid, "casa", "rootkit", api=api)
+        self.assertIn(("delete", 99), api.calls)
+        self.assertNotIn("in_progress", isolate.load(self.d / "w")[self.aid])
+
     def test_undo_puts_the_old_ones_back_first(self):
         self.conf()
         isolate.isolate(self.d / "w", self.aid, "casa", "rootkit", api=FakeAPI())

@@ -63,5 +63,15 @@ class Share(unittest.TestCase):
         self.assertEqual(config.read_json(netreport._queue_path(), []), [])
 
 
+
+class OnlyThatIntrusion(unittest.TestCase):
+    def test_only_hashes_quarantined_by_that_intrusion(self):
+        from unittest import mock
+        items = [{"sha256": "a" * 64, "bfp": "intrusion:backup"}, {"sha256": "b" * 64, "bfp": None},
+                 {"sha256": "c" * 64, "bfp": "intrusion:test"}, {"sha256": "d" * 64}]
+        with mock.patch.object(response, "list_quarantine", return_value=items):
+            self.assertEqual(netreport._quarantine_hashes("intrusion:backup"), ["a" * 64])
+            self.assertEqual(netreport._quarantine_hashes("c2:x"), [])
+
 if __name__ == "__main__":
     unittest.main()

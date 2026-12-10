@@ -632,7 +632,7 @@ class Eradication(unittest.TestCase):
                 mock.patch.object(intrusion, "_artifact_c2", lambda u: [("195.24.237.240", 80)]), \
                 mock.patch.object(intrusion, "_sweep_drops", lambda u: calls.append("drops") or []), \
                 mock.patch.object(intrusion, "_drop_jobs", lambda u: calls.append("jobs") or []), \
-                mock.patch.object(intrusion, "_evidence", lambda s: []), \
+                mock.patch.object(intrusion, "_evidence", lambda s, u=None: []), \
                 mock.patch.object(intrusion, "_can_log_in", lambda u: False), \
                 mock.patch.object(response, "record", lambda e: None), \
                 mock.patch.object(response, "_load_pending", lambda: []), \

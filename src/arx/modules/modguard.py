@@ -44,6 +44,9 @@ READING_MODULE, READING_KEXEC_IMAGE, READING_KEXEC_INITRAMFS = 2, 3, 4
 KIND = {READING_MODULE: 1, READING_KEXEC_IMAGE: 2, READING_KEXEC_INITRAMFS: 2}   # 1 módulo, 2 kexec
 HOOKS = {"read": "bpf_lsm_kernel_read_file", "load": "bpf_lsm_kernel_load_data", "bpf": "bpf_lsm_bpf"}
 BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
+OBJ_PROG, OBJ_MAP, OBJ_LINK = 1, 2, 3
+BPF_MAP_TYPE_LRU_HASH = 9
+HELPER_CURRENT_TASK_BTF = 158
 DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window"}
 MAX_LOG = 1024
 MAX_IDS = 512
@@ -164,7 +167,7 @@ def apply_signed(cfg: dict | None, path: str = SIG_PARAM, check=blockers) -> dic
 # ── los programas del núcleo ──────────────────────────────────────────────────
 def offsets(btf: b.BTF) -> dict | None:
     from arx.modules import kbrake
-    out = {"hooks": {}, "arg": {}}
+    out = {"hooks": {}, "arg": {}, "loginuid": btf.member("task_struct", "loginuid")}
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
         params = kbrake.func_params(btf, func) or []
@@ -179,9 +182,17 @@ def offsets(btf: b.BTF) -> dict | None:
 
 
 def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
-    """r6 = decisión, r7 = estado, r8 = cómo (1 fichero, 2 memoria), r9 = qué (1 módulo, 2 kexec)."""
+    """r6 = decisión, r7 = estado, r8 = cómo (1 fichero, 2 memoria), r9 = qué (1 módulo, 2 kexec).
+    De una sesión es quien está en user.slice o quien nació de un inicio de sesión (loginuid puesto: lo hereda todo lo
+    que sale de él aunque se mueva de cgroup, cron y at incluidos); un servicio que arranca systemd y lo que pide el
+    propio kernel no lo tienen. Se anota todo salvo lo que pide el kernel (sin cgroup de servicio ni sesión)."""
     arg = 8 * off["arg"][hook]
     via = 1 if hook == "read" else 2
+    lu = off.get("loginuid")
+    session_by_login = [] if lu is None else [
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "not_session"),
+        # «sin sesión» es 0xFFFFFFFF; un salto con inmediato compara 64 bits con signo: (x+1) mod 2^32 == 0
+        b.ldx_w(2, 0, lu), b.add_imm(2, 1), kbrake_lsh(2, 32), b.rsh_imm(2, 32), ("jne_imm", 2, 0, "session")]
     head = [b.ldx_dw(2, 1, arg),
             b.mov_imm(9, 1), ("jeq_imm", 2, READING_MODULE, "kind"),
             b.mov_imm(9, 2), ("jeq_imm", 2, READING_KEXEC_IMAGE, "kind"), ("jeq_imm", 2, READING_KEXEC_INITRAMFS, "kind"),
@@ -193,9 +204,14 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             ("jeq_imm", 0, 0, "allow"),
             b.mov_reg(7, 0),
             b.mov_imm(6, 0),
-            b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP),     # el cgroup de primer nivel: user.slice o no
+            b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP),     # el cgroup de primer nivel
+            ("jeq_imm", 0, 0, "allow"),                          # sin él: lo pidió el kernel (o es el arranque)
             b.ldx_dw(3, 7, 16),
-            ("jne_reg", 0, 3, "record"),                         # un servicio, el kernel o el arranque: se permite
+            ("jeq_reg", 0, 3, "session"),                        # user.slice
+            *session_by_login,
+            "not_session",
+            ("ja", "record"),                                    # un servicio: se permite, y se anota
+            "session",
             b.mov_imm(6, 2),
             b.ldx_dw(2, 7, 8),
             ("jeq_imm", 2, 0, "record"),                         # solo observar
@@ -214,7 +230,7 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, -64),
             b.stx_dw(10, 6, -56),
             b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, -48),
-            b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, -40),   # de quién es la sesión
+            b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, -40),   # la sesión, o la unidad
             b.mov_reg(1, 10), b.add_imm(1, -32), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
             b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
             b.mov_reg(3, 10), b.add_imm(3, -72), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
@@ -237,11 +253,17 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int) -> bytes:
         ("jeq_imm", 2, BPF_LINK_GET_FD_BY_ID, "byid"),
         ("ja", "allow"),
         "byid",
+        # la clave es (clase, id): programas, mapas y enlaces se numeran cada uno por su cuenta
+        b.mov_imm(4, OBJ_PROG), ("jeq_imm", 2, BPF_PROG_GET_FD_BY_ID, "typed"),
+        b.mov_imm(4, OBJ_MAP), ("jeq_imm", 2, BPF_MAP_GET_FD_BY_ID, "typed"),
+        b.mov_imm(4, OBJ_LINK),
+        "typed",
+        b.stx_w(10, 4, -16),
         b.ldx_dw(3, 6, 8 * off["arg"]["attr"]),
         ("jeq_imm", 3, 0, "allow"),
         b.ldx_w(3, 3, 0),                                        # attr->prog_id / map_id / link_id
-        b.stx_w(10, 3, -4),
-        b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        b.stx_w(10, 3, -12),
+        b.ld_map_fd(1, ids_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
         b.ld_map_fd(1, procs_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
@@ -251,9 +273,9 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int) -> bytes:
         b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
         ("ja", "deny"),
         "first",
-        b.st_dw(10, -16, 1),
+        b.st_dw(10, -24, 1),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
-        b.mov_reg(3, 10), b.add_imm(3, -16), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
         "deny",
         b.mov_imm(0, -b.EPERM),
         b.exit_(),
@@ -270,15 +292,18 @@ def add_reg(dst: int, src: int) -> bytes:
     return b.insn(0x0F, dst, src)
 
 
-def obj_id(fd: int) -> int | None:
-    """El id de un programa, mapa o enlace BPF por su descriptor (BPF_OBJ_GET_INFO_BY_FD)."""
-    import ctypes
-    info = ctypes.create_string_buffer(256)
+def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
+    """(clase, id) de un programa, mapa o enlace BPF por su descriptor, de su fdinfo (prog_id / map_id / link_id)."""
     try:
-        b._sys(15, b._attr([(0, "I", fd), (4, "I", 256), (8, "Q", ctypes.addressof(info))]))
-    except (b.BpfError, OSError):
+        with open(f"{proc}/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+            text = f.read(4096)
+    except OSError:
         return None
-    return struct.unpack_from("<I", info.raw, 4)[0] or None
+    for cls, key in ((OBJ_LINK, "link_id"), (OBJ_PROG, "prog_id"), (OBJ_MAP, "map_id")):
+        m = re.search(rf"^{key}:\s*(\d+)", text, re.M)
+        if m and int(m.group(1)):
+            return cls, int(m.group(1))
+    return None
 
 
 class ModGuard:
@@ -293,8 +318,9 @@ class ModGuard:
         self.links: list[int] = []
         try:
             self.state_fd = self._map(4, 32, 1, b"arx_mod_state", b.BPF_MAP_TYPE_ARRAY)
-            self.log_fd = self._map(4, LOG_VALUE, MAX_LOG, b"arx_mod_log")
-            self.ids_fd = self._map(4, 4, MAX_IDS, b"arx_mod_ids")
+            # LRU: nunca se llena (señal perdida); además se vacía al leerlo
+            self.log_fd = self._map(4, LOG_VALUE, MAX_LOG, b"arx_mod_log", BPF_MAP_TYPE_LRU_HASH)
+            self.ids_fd = self._map(8, 4, MAX_IDS, b"arx_mod_ids")
             self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs")
             self.denied_fd = self._map(4, 8, MAX_LOG, b"arx_mod_denied")
             for hook in ("read", "load"):
@@ -346,24 +372,27 @@ class ModGuard:
     def protect_ids(self, fds) -> None:
         want = {i for i in (obj_id(fd) for fd in fds) if i}
         want = set(list(want)[:MAX_IDS])
-        for i in self.ids - want:
-            b.map_delete(self.ids_fd, struct.pack("<I", i))
-        for i in want - self.ids:
-            b.map_update(self.ids_fd, struct.pack("<I", i), struct.pack("<I", 1))
+        for cls, i in self.ids - want:
+            b.map_delete(self.ids_fd, struct.pack("<II", cls, i))
+        for cls, i in want - self.ids:
+            b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", 1))
         self.ids = want
+
+    @property
+    def prog_ids(self) -> set[int]:
+        return {i for cls, i in self.ids if cls == OBJ_PROG}
 
     def attempts(self) -> list[dict]:
         out = []
         for k, v in b.map_items(self.log_fd, 4, LOG_VALUE, limit=MAX_LOG).items():
+            b.map_delete(self.log_fd, k)          # leído: fuera (un mapa lleno perdería las siguientes)
             tgid = struct.unpack("<I", k)[0]
             n, kv, decision, ugid, slice_id = struct.unpack_from("<QQQQQ", v)
-            new = n - self.seen.get(tgid, 0)
-            if new <= 0:
-                continue
-            self.seen[tgid] = n
-            out.append({"pid": tgid, "n": new, "kind": "kexec" if (kv & 0xFF) == 2 else "module",
-                        "via": "memory" if (kv >> 8) == 2 else "file", "decision": DECIDED.get(int(decision), "?"),
+            d = DECIDED.get(int(decision), "?")
+            out.append({"pid": tgid, "n": int(n), "kind": "kexec" if (kv & 0xFF) == 2 else "module",
+                        "via": "memory" if (kv >> 8) == 2 else "file", "decision": d,
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
+                        "unit": unit_of(slice_id) if d == "allowed" else None,
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
         for k, v in b.map_items(self.denied_fd, 4, 8, limit=MAX_LOG).items():
             tgid, n = struct.unpack("<I", k)[0], struct.unpack("<Q", v)[0]
@@ -384,6 +413,19 @@ class ModGuard:
 
 def user_slice_id() -> int | None:
     return b.cgroup_id("user.slice")
+
+
+def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
+    """La unidad (system.slice/<unidad>) de un cgroup de segundo nivel; «» si ya no existe (una unidad efímera)."""
+    if not cg_id:
+        return None
+    try:
+        for e in os.scandir(os.path.join(root, "system.slice")):
+            if e.inode() == cg_id:
+                return e.name
+    except OSError:
+        return None
+    return ""
 
 
 def session_uid(slice_id: int, root: str = b.CGROUP_ROOT) -> int | None:
@@ -436,6 +478,17 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"),
                                    "uid": e.get("uid"), "user": e.get("user")},
                         "fp_key": f"kernel_code_load|{e.get('exe')}|{e.get('uid')}"})
+        elif d == "allowed" and e.get("unit") is not None and (e.get("unit") == "" or
+                                                              str(e.get("unit")).startswith("run-")):
+            # un servicio que ya no existe o una unidad de systemd-run: la vía para esquivar la regla de la sesión
+            unit = e.get("unit") or tr("a unit that no longer exists")
+            out.append({"sev": "high", "kind": "kernel_code_load",
+                        "detail": tr("{who} loaded {what} from {unit} (a short-lived unit: how someone in a session "
+                                     "would get around the module guard)", who=who, what=what, unit=unit),
+                        "why": tr("Docker, udev and the kernel load modules from units that stay; a transient one "
+                                  "(systemd-run) is unusual"),
+                        "target": {"pid": e.get("pid"), "comm": e.get("comm"), "unit": e.get("unit")},
+                        "fp_key": f"kernel_code_unit|{e.get('comm')}|{e.get('unit')}"})
         elif d == "window":
             out.append({"sev": "info", "kind": "kernel_code_load",
                         "detail": tr("{who} loaded {what} inside the window you opened with your word", who=who,

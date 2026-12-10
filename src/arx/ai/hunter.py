@@ -148,16 +148,25 @@ def _incidents(limit: int) -> list[dict]:
     return out[-limit:]
 
 
+# Lo que describe una cuenta, no lo que hizo: su privilegio, si Arx la contuvo, su historia abierta. Es contexto y no
+# prueba nada (revisión de rc10: privilegio + un acceso normal «verificaban» una hipótesis contra cualquier admin).
+CONTEXT_FACTS = ("privilege", "contained by Arx", "open story")
+ACTIVITY_FACTS = ("login_users", "credential_guessed", "new outbound destinations (24 h)")
+
+
 def verify(h: dict, d: dos.Dossier, owner: dict) -> dict:
     """Lo que el código da por bueno de una hipótesis: los hechos citados que existen, cuántos son de fiar (y de clases
-    distintas: no vale citar diez líneas del mismo registro), y las cuentas que de verdad aparecen en lo citado."""
+    distintas: no vale citar diez líneas del mismo registro; lo que solo describe la cuenta no cuenta), con al menos uno
+    que no sea un acceso corriente, y las cuentas que de verdad aparecen en lo citado."""
     cited = [f for f in dict.fromkeys(h.get("evidence_used") or []) if f in d.by_id]
     good = d.trusted_ids()
-    trusted = [f for f in cited if f in good]
-    kinds = {d.by_id[f]["name"].split(":")[-1].strip() for f in trusted}
+    kind_of = {f: d.by_id[f]["name"].split(":")[-1].strip() for f in cited}
+    trusted = [f for f in cited if f in good and kind_of[f] not in CONTEXT_FACTS]
+    kinds = {kind_of[f] for f in trusted}
+    attack = any(k not in ACTIVITY_FACTS for k in kinds) or "credential_guessed" in kinds
     named = {str(a) for a in (h.get("accounts") or [])}
     accounts = sorted({owner[f] for f in cited if f in owner} & named)
-    verified = len(trusted) >= MIN_TRUSTED and len(kinds) >= 2 and bool(accounts)
+    verified = len(trusted) >= MIN_TRUSTED and len(kinds) >= 2 and attack and bool(accounts)
     return {"cited": cited, "trusted": trusted, "accounts": accounts, "verified": verified}
 
 

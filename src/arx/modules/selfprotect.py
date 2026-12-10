@@ -210,7 +210,7 @@ class Keeper:
                 except Exception:  # noqa: BLE001
                     pass
             self.mg.protect_ids(fds)
-            _publish_ids(self.mg.ids)
+            _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
 

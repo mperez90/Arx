@@ -78,12 +78,12 @@ def _quarantine_hashes(group: str) -> list[str]:
         items = response.list_quarantine()
     except Exception:  # noqa: BLE001
         return []
-    user = group.partition(":")[2]
     out = []
     for q in items:
         h = str(q.get("sha256") or "")
-        owner = str(q.get("owner") or q.get("user") or "")
-        if len(h) == 64 and all(c in "0123456789abcdef" for c in h) and (not owner or owner == user):
+        # solo lo que la contención de ESA intrusión puso en cuarentena (etiquetado al ponerlo): nada más del
+        # servidor (revisión de rc10: sin etiqueta, cualquier fichero en cuarentena salía como herramienta del atacante)
+        if q.get("bfp") == group and len(h) == 64 and all(c in "0123456789abcdef" for c in h):
             out.append(h)
     return sorted(set(out))[:10]
 

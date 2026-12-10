@@ -39,6 +39,13 @@ class Stale(unittest.TestCase):
         self.assertEqual(sorted(gone), ["a1", "a3"])
         self.assertEqual([p["id"] for p in response.list_pending()], ["a2", "a4", "a5"])
 
+    def test_deleted_but_running_is_kept(self):
+        response._save_pending([{"id": "c1", "kind": "executables", "target": {"exe": "/var/tmp/implant"}},
+                                {"id": "c2", "kind": "executables", "target": {"exe": "/tmp/x (deleted)"}}])
+        response._stale_at[0] = -1e9
+        self.assertEqual(response.retire_stale_pending(exists=lambda p: False,
+                                                       running={"/var/tmp/implant (deleted)"}), [])
+
     def test_not_every_sweep(self):
         response.retire_stale_pending(now=1000.0, exists=lambda p: True)
         response._save_pending([{"id": "b1", "kind": "executables", "target": {"exe": "/gone"}}])

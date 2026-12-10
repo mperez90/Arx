@@ -344,12 +344,18 @@ def map_create(key_size: int, value_size: int, max_entries: int, name: bytes, ki
 
 
 def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int = 0) -> bytes | None:
+    """Una operación sobre un elemento. El núcleo exige a cero todo lo que va detrás del último campo de cada orden
+    (CHECK_ATTR): en un borrado, el último es la clave. Con el puntero de valor puesto, BPF_MAP_DELETE_ELEM daba
+    EINVAL y ningún borrado ocurría (rc10: el freno dejaba frenado hasta 15 min lo que Arx soltaba, y la
+    autoprotección seguía protegiendo pids viejos)."""
     kbuf = ctypes.create_string_buffer(key, len(key))
-    vbuf = ctypes.create_string_buffer(value, len(value)) if value is not None else ctypes.create_string_buffer(64)
-    attr = _attr([(0, "I", fd), (8, "Q", ctypes.addressof(kbuf)), (16, "Q", ctypes.addressof(vbuf)),
-                  (24, "Q", flags)])
-    _sys(cmd, attr)
-    return vbuf.raw
+    fields = [(0, "I", fd), (8, "Q", ctypes.addressof(kbuf))]
+    vbuf = None
+    if cmd != BPF_MAP_DELETE_ELEM:
+        vbuf = ctypes.create_string_buffer(value, len(value)) if value is not None else ctypes.create_string_buffer(64)
+        fields += [(16, "Q", ctypes.addressof(vbuf)), (24, "Q", flags)]
+    _sys(cmd, _attr(fields))
+    return vbuf.raw if vbuf is not None else None
 
 
 def map_update(fd: int, key: bytes, value: bytes) -> None:
