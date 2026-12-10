@@ -22,6 +22,9 @@ PLAZO=${ARX_INTRUSION_DEADLINE:-120}
 # ARX_INTRUSION_PREEXISTING=1: el caso del señuelo tras actualizar (9-dic): la intrusión ocurre con Arx PARADO (rc4 en el
 # señuelo no la erradicó) y Arx arranca después; tiene que erradicar lo que ya estaba
 PREEXISTING=${ARX_INTRUSION_PREEXISTING:-0}
+# ARX_INTRUSION_LEARNING=1: el minuto cero (rc7, punto 4 de Mauricio): Arx recién instalado con «¿Empezar a proteger ya?»,
+# SIN sellar y SIN --enforce, aprendiendo. El ataque llega mientras aprende: se contiene igual, y nada suyo se aprende
+LEARNING=${ARX_INTRUSION_LEARNING:-0}
 WORD=$(head -1)
 [ -n "$WORD" ] || { echo "falta la palabra de autorización por la entrada estándar"; exit 2; }
 v() { ssh $ARX_VICTIM "bash -c $(printf %q "$1")"; }
@@ -60,21 +63,34 @@ fi
 # el guion va como fichero; la palabra, sola por la entrada estándar (no queda en ningún fichero ni en argv)
 ssh $ARX_VICTIM "cat > /root/arx-prep.sh" <<'PREP'
 set -euo pipefail
-PKG=$1; WORD=$(head -1)
+PKG=$1; LEARNING=$2; WORD=$(head -1)
 DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq "$PKG" >/dev/null
 umask 077
-printf '{"lang": "en"}\n' > /root/arx-answers.json
-printf '%s\n' "$WORD" | arx setup --answers /root/arx-answers.json --word-stdin >/dev/null
-rm -f /root/arx-answers.json
-arx recon >/dev/null; arx learn >/dev/null; sleep 3; arx learn >/dev/null; arx learn --seal >/dev/null
-arx service install --enforce >/dev/null
-systemctl start arx; sleep 20
+if [ "$LEARNING" = 1 ]; then   # minuto cero: el asistente termina con el triaje y el servicio, sin sellar ni --enforce
+    printf '{"lang": "en", "start_now": true}\n' > /root/arx-answers.json
+    printf '%s\n' "$WORD" | arx setup --answers /root/arx-answers.json --word-stdin > /root/arx-setup.log 2>&1
+    rm -f /root/arx-answers.json
+    sleep 20
+else
+    printf '{"lang": "en"}\n' > /root/arx-answers.json
+    printf '%s\n' "$WORD" | arx setup --answers /root/arx-answers.json --word-stdin >/dev/null
+    rm -f /root/arx-answers.json
+    arx recon >/dev/null; arx learn >/dev/null; sleep 3; arx learn >/dev/null; arx learn --seal >/dev/null
+    arx service install --enforce >/dev/null
+    systemctl start arx; sleep 20
+fi
 echo "  $(arx --version) · $(systemctl is-active arx)"
 PREP
-printf '%s\n' "$WORD" | ssh $ARX_VICTIM "bash /root/arx-prep.sh $PKG; rc=\$?; rm -f /root/arx-prep.sh; exit \$rc" \
+printf '%s\n' "$WORD" | ssh $ARX_VICTIM "bash /root/arx-prep.sh $PKG $LEARNING; rc=\$?; rm -f /root/arx-prep.sh; exit \$rc" \
     || { echo "no se pudo preparar Arx"; exit 1; }
 v "systemctl is-active arx" | grep -qx active || { echo "arx no está activo"; exit 1; }
 SINCE=$(v "date -u +%Y-%m-%dT%H:%M:%S")
+if [ "$LEARNING" = 1 ]; then
+    check "el asistente hizo el triaje antes de proteger" "grep -q 'Arx triage' /root/arx-setup.log"
+    check "la línea base NO está sellada (aprende mientras vigila)" \
+          "python3 -c \"import json,sys; sys.exit(1 if json.load(open('/var/lib/arx/baseline.json'))['meta'].get('sealed') else 0)\""
+    check "el servicio corre sin --enforce" "! grep -q -- '--enforce' /etc/systemd/system/arx.service"
+fi
 
 echo "▸ 3. el ataque del señuelo desde $ATTACKER_IP: contraseña, programa oculto en /var/tmp y crontab que baja y ejecuta"
 a "command -v sshpass >/dev/null || { apt-get update -qq >/dev/null 2>&1; \
@@ -148,6 +164,13 @@ else
     ok "el atacante ya no puede volver a entrar"
 fi
 check "Arx sigue activo" "systemctl is-active arx | grep -qx active"
+if [ "$LEARNING" = 1 ]; then
+    v "arx learn >/dev/null 2>&1"   # una muestra más, ahora: lo del ataque no puede entrar en lo normal
+    check "nada del bot se aprendió como normal (su programa)" \
+          "! python3 -c \"import json; b=json.load(open('/var/lib/arx/baseline.json')); print(b['sets'].get('executables', {}))\" | grep -q update-logs"
+    check "nada del bot se aprendió como normal (su acceso)" \
+          "! python3 -c \"import json; b=json.load(open('/var/lib/arx/baseline.json')); print(b['sets'].get('login_users', {}))\" | grep -q 'test@'"
+fi
 
 echo "▸ 5. herramientas de intruso desde otra cuenta normal (bob): un túnel renombrado y un kit de escalada"
 # el atacante ya está bloqueado: bob entra por SSH con su contraseña desde la propia víctima (127.0.0.1, que Arx nunca

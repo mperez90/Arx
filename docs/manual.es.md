@@ -505,7 +505,8 @@ echo "$ARX_WORD" | sudo arx setup --answers respuestas.json --word-stdin
 
 Claves: `lang`, `openai_key`/`anthropic_key`/`kimi_key` y sus `*_model`, `word`, `scope`, `out_of_bounds`,
 `baseline_days`, `llm_daily_budget`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
-`telegram_interactive`, `webhook_url`, `min_sev`, `ip_response`, `llm_actions`, `telemetry`. Un valor
+`telegram_interactive`, `webhook_url`, `min_sev`, `ip_response`, `llm_actions`, `telemetry`, `start_now`
+(el triaje y el servicio, ya). Un valor
 `env:NOMBRE` se lee de esa variable de entorno. Un fichero con un secreto escrito tal cual (no `env:`)
 debe poder leerlo solo su dueño (`chmod 600`); si no, Arx lo rechaza. Aquí Telegram no espera a tu
 mensaje: indica `telegram_chat_id`.

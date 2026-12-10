@@ -103,6 +103,14 @@ LEARNING_KINDS = frozenset({
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
+def _never_normal(finding: dict) -> bool:
+    """Un programa que la base nunca aprenderá (aprendizaje limpio): su novedad es señal también mientras se aprende."""
+    if finding.get("kind") not in ("executables", "processes"):
+        return False
+    item = str(finding.get("item") or (finding.get("target") or {}).get("exe") or "")
+    return item.startswith(baseline._NEVER_LEARN_EXEC) or "/." in item or item.endswith(" (deleted)")
+
+
 def learning_keeps(finding: dict) -> bool:
     """¿Se avisa (y se contiene si toca) mientras Arx aprende? Lo que es ataque sin mirar la base."""
     kind = finding.get("kind")
@@ -1150,11 +1158,17 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     snap = baseline.snapshot()
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
     sensors.set_known_agents((base.get("sets") or {}).get("remote_agents") or ())
+    # Aprendiendo, «nuevo» no significa nada todavía: de la comparación solo cuenta lo que nunca se aprende (un programa
+    # desde /tmp, /var/tmp, /dev/shm, una ruta oculta o borrado), y la integridad contra la primera muestra (un crontab
+    # que baja y ejecuta). Las dos son señales para la historia de una intrusión; avisar, solo lo inequívoco.
+    novel = baseline.compare(base, snap)
+    if learning:
+        novel = [f for f in novel if _never_normal(f)]
     findings = (
-        ([] if learning else baseline.compare(base, snap))   # aprendiendo, «nuevo» no significa nada todavía
+        novel
         + _quietly(lambda: _closed_listeners(portwatch.take(),
                                              set((snap.get("sets") or {}).get("listen_ports") or ())), [])
-        + (_integrity_drift(base, include_suid) if full and not learning else [])
+        + (_integrity_drift(base, include_suid) if full else [])
         + canaries.check()
         + sensors.collect_events()
     )

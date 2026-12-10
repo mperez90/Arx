@@ -70,9 +70,13 @@ class WhatIsSaidWhileLearning(unittest.TestCase):
         compared = []
         login = {"kind": "login_users", "sev": "high", "item": "test@77.239.124.217", "detail": "acceso"}
         brute = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": "77.239.124.217"}, "detail": "fuerza"}
+        novel = [{"kind": "executables", "sev": "med", "item": "/opt/app/bin/app", "detail": "nuevo"},
+                 {"kind": "executables", "sev": "high", "item": "/var/tmp/.update-logs/Update", "detail": "bot"},
+                 {"kind": "services", "sev": "med", "item": "web.service", "detail": "nuevo"}]
+        planted = {"kind": "integrity", "sev": "crit", "detail": "crontab", "target": {"file": "cron_spool"}}
         handled = []
-        with mock.patch.object(guard.baseline, "compare", lambda b, s: compared.append(1) or []), \
-                mock.patch.object(guard, "_integrity_drift", lambda b, s: compared.append(2) or []), \
+        with mock.patch.object(guard.baseline, "compare", lambda b, s: compared.append(1) or [dict(f) for f in novel]), \
+                mock.patch.object(guard, "_integrity_drift", lambda b, s: compared.append(2) or [dict(planted)]), \
                 mock.patch.object(guard.baseline, "snapshot", lambda: {"sets": {}, "gauges": {}}), \
                 mock.patch.object(guard.response, "restore_kernel_blocks", lambda: None), \
                 mock.patch.object(guard.response, "remind_decisions", lambda: None), \
@@ -86,10 +90,12 @@ class WhatIsSaidWhileLearning(unittest.TestCase):
                                   lambda f, enforce=False, cfg=None: handled.append((f["kind"], enforce)) or {}):
             findings, outcomes = guard.sweep({"meta": {"sealed": False}, "sets": {}}, enforce=False, full=True,
                                              learning=True, protect=True)
-        self.assertEqual(compared, [])                                  # aprendiendo, «nuevo» no significa nada
-        self.assertEqual([f["kind"] for f in findings], ["auth_bruteforce"])
-        self.assertEqual(handled, [("auth_bruteforce", True)])          # contenido sin --enforce
-        self.assertEqual({f["kind"] for f in guard._last_signals[0]}, {"login_users", "auth_bruteforce"})
+        self.assertEqual(compared, [1, 2])
+        self.assertEqual([f["kind"] for f in findings], ["auth_bruteforce"])   # se avisa solo lo inequívoco
+        self.assertEqual(handled, [("auth_bruteforce", True)])                  # y se contiene sin --enforce
+        # la historia lo ve todo menos lo que solo es nuevo: el acceso, el programa desde /var/tmp y el crontab plantado
+        self.assertEqual(sorted(f.get("item") or f["kind"] for f in guard._last_signals[0]),
+                         sorted(["test@77.239.124.217", "auth_bruteforce", "/var/tmp/.update-logs/Update", "integrity"]))
 
 
 class CleanLearning(Isolated):
