@@ -2246,6 +2246,35 @@ _MINER_NAMES = re.compile(r"^(?:xmrig.*|xmr-stak.*|cpuminer.*|minerd|ccminer|t-r
 MINER_CPU = 0.75
 MINER_SWEEPS = 3
 _cpu_seen: dict[tuple, dict] = {}       # (pid, arranque) → {ticks, at, streak, marked}
+# rc7 (CPU en reposo): un proceso ya visto en un cgroup que no gastó CPU desde el barrido anterior no puede pasar de
+# MINER_CPU: no se relee su /proc/<pid>/stat (en reposo, casi ninguno). Cada FULL_EVERY barridos se relee todo, también
+# el cgroup de cada proceso (uno que se muda a otro cgroup para minar no se esconde tras el tranquilo que dejó; un pid
+# reutilizado no hereda lo de otro), y lo nuevo se mira siempre. Lo que se saltó no pierde nada: su tasa es la media
+# desde la última lectura.
+_pid_key: dict[int, tuple] = {}          # pid → (pid, arranque) de lo ya visto
+_cg_cpu: dict[str, tuple] = {}           # cgroup → (usage_usec, monotonic) de la última lectura
+_miner_sweeps = [0]
+FULL_EVERY = 10
+CG_ROOT = "/sys/fs/cgroup"
+PREFILTER_PROC = "/proc"                 # el prefiltro por cgroup, solo sobre el /proc de verdad (las pruebas lo mueven)
+
+
+def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
+    """Núcleos que gastó el cgroup desde la última lectura; None si no se puede saber (se mira el proceso)."""
+    if cg in cache:
+        return cache[cg]
+    rate = None
+    try:
+        with open(f"{CG_ROOT}/{cg}/cpu.stat", encoding="ascii") as f:
+            usage = int(f.readline().split()[1])
+        prev = _cg_cpu.get(cg)
+        _cg_cpu[cg] = (usage, now)
+        if prev and now > prev[1]:
+            rate = (usage - prev[0]) / 1e6 / (now - prev[1])
+    except (OSError, ValueError, IndexError):
+        rate = None
+    cache[cg] = rate
+    return rate
 _verified_cache: dict[str, tuple] = {}  # exe → (verificado, cuándo)
 
 
@@ -2280,21 +2309,37 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     except (OSError, ValueError):
         return []
     alive, hits = set(), {}
+    _miner_sweeps[0] += 1
+    live = proc_root == PREFILTER_PROC
+    full = not live or _miner_sweeps[0] % FULL_EVERY == 1
+    rates: dict = {}
     for name in entries:
         if not name.isdigit():
             continue
+        pid = int(name)
+        old = _pid_key.get(pid)
+        prev = _cpu_seen.get(old) if old else None
+        if prev is not None and not full and prev.get("cg") is not None:
+            r = _cgroup_rate(prev["cg"], now, rates)
+            if r is not None and r < MINER_CPU and not prev.get("marked") and not prev.get("tool"):
+                alive.add(old)          # vivo y en un cgroup tranquilo: ni CPU ni nada nuevo que mirar
+                prev["streak"] = 0
+                continue
         try:
             with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
                 rest = fh.read().rsplit(")", 1)[1].split()
             ticks, start = int(rest[11]) + int(rest[12]), int(rest[19])
         except (OSError, ValueError, IndexError):
             continue
-        pid = int(name)
         key = (pid, start)
         alive.add(key)
+        _pid_key[pid] = key
         seen = _cpu_seen.get(key)
         if seen is None:  # primera vez: el nombre y la línea de órdenes, una sola vez en la vida del proceso
-            seen = _cpu_seen[key] = {"ticks": ticks, "at": now, "streak": 0, "marked": None}
+            seen = _cpu_seen[key] = {"ticks": ticks, "at": now, "streak": 0, "marked": None,
+                                     "cg": _proc_cgroup(pid) if live else None}
+            if live:
+                _cgroup_rate(seen["cg"], now, rates)   # la primera lectura de su cgroup: la referencia del siguiente
             try:
                 exe = os.readlink(f"{proc_root}/{name}/exe").removesuffix(" (deleted)")
                 with open(f"{proc_root}/{name}/cmdline", "rb") as fh:
@@ -2317,6 +2362,9 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 tools.setdefault(exe, {**seen["tool"], "pids": []})["pids"].append(pid)
             continue
         dt = now - seen["at"]
+        if full and live:
+            seen["cg"] = _proc_cgroup(pid)
+            _cgroup_rate(seen["cg"], now, rates)
         rate = (ticks - seen["ticks"]) / hz / dt if dt > 0 else 0.0
         seen.update(ticks=ticks, at=now, streak=seen["streak"] + 1 if rate >= MINER_CPU else 0, rate=rate)
         exe = seen.get("exe") or ""
@@ -2333,6 +2381,8 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                                   "rate": rate, "heuristic": True})["pids"].append(pid)
     for key in set(_cpu_seen) - alive:
         _cpu_seen.pop(key, None)
+    for pid in [p for p, k in _pid_key.items() if k not in _cpu_seen]:
+        _pid_key.pop(pid, None)
     from arx.modules import execwatch
     out = []
     for exe, h in sorted(hits.items()):

@@ -27,6 +27,8 @@ class Miners(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         sensors._cpu_seen.clear()
         sensors._verified_cache.clear()
+        sensors._pid_key.clear()
+        sensors._cg_cpu.clear()
         self.verified, self.cg, self.own = set(), {}, set()
         for target, name, value in ((sensors, "_verified_exe", lambda exe, now: exe in self.verified),
                                     (sensors, "_proc_cgroup", lambda pid: self.cg.get(pid, "")),
@@ -104,6 +106,68 @@ class Miners(unittest.TestCase):
         plan = response.classify({"kind": "cryptominer", "sev": "crit"})
         self.assertEqual((plan["tier"], plan["reversible"]), (1, True))
         self.assertEqual(response.brake_class({"kind": "cryptominer"}), "proc")
+
+
+class QuietCgroups(Miners):
+    """rc7, CPU en reposo: lo ya visto en un cgroup que no gastó CPU no se relee; lo que se muda no se esconde."""
+
+    def setUp(self):
+        super().setUp()
+        self.cgroot = tempfile.mkdtemp()
+        for name, value in (("PREFILTER_PROC", self.root), ("CG_ROOT", self.cgroot)):
+            p = mock.patch.object(sensors, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.usage = {}
+        sensors._miner_sweeps[0] = 0
+
+    def cpu(self, cg, usec):
+        os.makedirs(os.path.join(self.cgroot, cg), exist_ok=True)
+        with open(os.path.join(self.cgroot, cg, "cpu.stat"), "w") as f:
+            f.write(f"usage_usec {usec}\nuser_usec 0\n")
+
+    def test_a_process_in_a_quiet_cgroup_is_not_reread_until_its_cgroup_spends(self):
+        self.cg[200] = "system.slice/app.service"
+        reads = []
+        real_open = open
+
+        def counting_open(path, *a, **k):
+            if str(path).endswith("/200/stat"):
+                reads.append(path)
+            return real_open(path, *a, **k)
+        self.proc(200, "/opt/app/worker", "/opt/app/worker", 0)
+        self.cpu("system.slice/app.service", 0)
+        with mock.patch("builtins.open", counting_open):
+            self.sweep(0.0)                                   # primera vez: se lee (y es pasada completa)
+            self.cpu("system.slice/app.service", 1_000)       # 1 ms en 30 s: tranquilo
+            self.sweep(30.0)
+            self.sweep(60.0)
+        self.assertEqual(len(reads), 1)
+        ev = []
+        for i in range(3, 9):                                 # el cgroup gasta 90 % de un núcleo: se lee cada barrido
+            self.cpu("system.slice/app.service", int(i * 30 * 0.9 * 1e6))
+            self.proc(200, "/opt/app/worker", "/opt/app/worker", int(i * 30 * HZ * 0.9))
+            ev = self.sweep(i * 30.0)
+            if ev:
+                break
+        self.assertEqual((ev[0]["sev"], ev[0]["target"]["exe"]), ("med", "/opt/app/worker"))
+
+    def test_moving_to_another_cgroup_to_mine_does_not_hide_behind_the_quiet_one(self):
+        self.cg[201] = "user.slice/quiet.scope"
+        self.cpu("user.slice/quiet.scope", 0)
+        self.proc(201, "/home/u/.local/bin/w", "/home/u/.local/bin/w", 0)
+        self.sweep(0.0)
+        self.cg[201] = "user.slice/busy.scope"                # se muda y mina; el que dejó sigue tranquilo
+        ev, found_at = [], None
+        for i in range(1, 3 * sensors.FULL_EVERY):
+            self.cpu("user.slice/busy.scope", int(i * 30 * 0.95 * 1e6))
+            self.proc(201, "/home/u/.local/bin/w", "/home/u/.local/bin/w", int(i * 30 * HZ * 0.95))
+            ev = self.sweep(i * 30.0)
+            if ev:
+                found_at = i
+                break
+        self.assertTrue(ev, "un minero que cambió de cgroup tiene que salir")
+        self.assertLessEqual(found_at, sensors.FULL_EVERY + sensors.MINER_SWEEPS)
 
 
 if __name__ == "__main__":
