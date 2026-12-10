@@ -60,6 +60,23 @@ class Image(unittest.TestCase):
             self.assertEqual(data[i * 65536:i * 65536 + 768], (b"S%02d" % i) * 256)
         self.assertEqual(data[768:65536], b"\0" * (65536 - 768))          # el hueco son ceros
 
+    def test_chunks_match_read_with_holes_and_odd_chunk_sizes(self):
+        fs = self.open("ext4.img")
+        for name in ("sparse", "blob"):
+            ino = fs.lookup([name])
+            whole = fs.read(ino)
+            for chunk in (1000, 4096, 1 << 20):
+                self.assertEqual(b"".join(fs.chunks(ino, chunk)), whole, (name, chunk))
+        ext2 = self.open("ext2.img")
+        ino = ext2.lookup(["ind"])
+        self.assertEqual(b"".join(ext2.chunks(ino, 3000)), pattern(400000))
+
+    def test_a_huge_claimed_size_is_streamed_not_allocated(self):
+        fs = self.open("ext4.img")
+        ino = dict(fs.lookup(["etc", "hostname"]), size=1 << 40)       # «mide un terabyte»
+        first = next(iter(fs.chunks(ino, 4096)))
+        self.assertEqual(first[:6], b"hello\n")
+
     def test_ext2_indirect_blocks(self):
         fs = self.open("ext2.img")
         self.assertEqual(fs.read(fs.lookup(["ind"])), pattern(400000))    # directos, indirecto y doble

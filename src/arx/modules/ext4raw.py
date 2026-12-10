@@ -140,6 +140,42 @@ class Ext4:
             level(ptrs[i], depth)
         return out
 
+    def chunks(self, ino: dict, chunk: int = 1 << 20):
+        """Los datos de un fichero en orden, a trozos (los huecos, ceros): para resumir sin tenerlo entero en memoria
+        (un inodo puede decir que mide un terabyte: un fichero disperso, o una imagen preparada)."""
+        size = ino["size"]
+        if ino["flags"] & INLINE_DATA_FL:
+            yield ino["block"][:size]
+            return
+        bs, pos = self.block_size, 0
+        for lblk, phys, count, init in sorted(self.extents(ino)):
+            start = lblk * bs
+            if start >= size:
+                break
+            if start > pos:                       # un hueco
+                gap = start - pos
+                while gap > 0:
+                    n = min(gap, chunk)
+                    yield bytes(n)
+                    gap -= n
+                pos = start
+            end = min(start + count * bs, size)
+            while pos < end:
+                n = min(chunk, end - pos)
+                if init:
+                    off = pos - start
+                    first = phys + off // bs
+                    nblk = (off % bs + n + bs - 1) // bs
+                    data = self.block(first, nblk)[off % bs:off % bs + n]
+                    yield data if len(data) == n else data + bytes(n - len(data))
+                else:
+                    yield bytes(n)
+                pos += n
+        while pos < size:
+            n = min(chunk, size - pos)
+            yield bytes(n)
+            pos += n
+
     def read(self, ino: dict, limit: int | None = None) -> bytes:
         size = ino["size"] if limit is None else min(ino["size"], limit)
         if ino["flags"] & INLINE_DATA_FL:

@@ -45,6 +45,7 @@ MANIFEST_DIRS = ("/usr/bin", "/usr/sbin", "/usr/lib/systemd/systemd", "/etc/ld.s
                  "/etc/ssh/sshd_config", "/etc/sudoers", "/etc/passwd", "/etc/shadow", "/etc/group",
                  "/etc/systemd/system", "/etc/cron.d", "/etc/crontab")
 MAX_MANIFEST = 20000
+MAX_HASH = 8 << 30
 
 
 # ── el disco: particiones ─────────────────────────────────────────────────────
@@ -200,12 +201,16 @@ class Disk:
         return sorted(f"{d}/{n}" for n in self.listdir(d or "/") if fnmatch.fnmatch(n, pat))
 
     def hash(self, path: str, algo: str = "sha256") -> str | None:
-        data = self.read(path)
-        if data is None:
-            return None
+        """El resumen de un fichero leído a trozos: un inodo que dice medir un terabyte no llena la memoria."""
+        ino = self.stat(path, follow=True)
+        if ino is None or not stat.S_ISREG(ino["mode"]) or ino["size"] > MAX_HASH:
+            return None            # ningún fichero de paquete mide eso: un inodo preparado no tiene a Arx horas resumiendo
         try:
-            return hashlib.new(algo, data).hexdigest()
-        except ValueError:
+            h = hashlib.new(algo)
+            for part in self.fs.chunks(ino):
+                h.update(part)
+            return h.hexdigest()
+        except (ValueError, OSError, struct.error):
             return None
 
     def walk(self, root: str, limit: int = 500_000):
