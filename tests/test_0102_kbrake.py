@@ -62,7 +62,6 @@ class Assembly(unittest.TestCase):
         self.assertIn(bpflsm.HELPER_UID_GID, [x[3] for x in insns if x[0] == 0x85])   # el cgroup, solo su cuenta
 
     def test_values_carry_since_and_uid(self):
-        k = kbrake.Brake.__new__(kbrake.Brake)
         self.assertEqual(len(struct.pack("<QQI4x", 1, 2, 3)), 24)
 
     def test_it_denies_with_eperm_and_allows_with_zero(self):
