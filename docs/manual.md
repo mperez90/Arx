@@ -59,8 +59,9 @@ troubleshooting and a reference you can come back to. If you only want the short
 3. **When something does not fit, it tells you**, with what changed, who changed it and what it
    means, and **it responds** according to the tier of the action (section 10):
    - **Tier 0**: it only records and alerts.
-   - **Tier 1**: with `--enforce`, it acts on its own in a reversible way (blocks an IP for an hour,
-     cuts a program's network, freezes a reverse shell). Each action undoes itself or waits for you.
+   - **Tier 1**: it acts on its own in a reversible way (blocks an IP for an hour, cuts a program's network,
+     freezes a reverse shell). What is unequivocal, from the first minute; what is only new, with `--enforce`. Each
+     action undoes itself or waits for you.
    - **Tier 2**: actions that do not undo themselves (restore a file, lock an account, end a process). Arx
      takes them on its own only when the rules confirm an intrusion (section 10.1) or a strong pending action
      waited 60 seconds; otherwise they wait for your authorization word. Each one says how to undo it.
@@ -83,11 +84,18 @@ anywhere you did not configure.
   unique.
 - Output shown here is in English. Arx also speaks Spanish (see [4.2](#42-language)).
 
-### 1.4 Observe first
+### 1.4 Protected from minute zero
 
-Arx starts in **observe** mode: it reports what it would have done and changes nothing outside its
-own files. Switch to **protect** mode (`--enforce`) once you trust what it reports, usually after a
-few days.
+Arx protects a server from the moment it is installed. It first checks that the server is not already compromised
+(`arx triage`), then guards and learns at the same time:
+
+- **What is unequivocal is contained from the first minute**, with or without `--enforce`: a confirmed intrusion,
+  ransomware, a reverse shell, a program running from memory, a miner, a webshell, brute force, a scan, a flood and a
+  known command-and-control server. None of these depends on what is normal on this server.
+- **What depends on this server's normal** (a new program, port, service or destination) is learned while the
+  baseline matures. Once it is sealed (by itself, after 3 days by default), Arx reports it, and acts on it only in
+  **protect** mode (`--enforce`), once you trust what it reports.
+- `"observe_only": true` in the configuration turns everything automatic off, for tests.
 
 ---
 
@@ -104,20 +112,16 @@ sudo sh install.sh
 # 2. Configure: language, authorization word, and optionally a model and Telegram (section 5.1)
 sudo arx setup
 
-# 3. Look at the server once
+# 3. It ends with «Start protecting now?» (yes): a check that the server is not already compromised
+#    (arx triage), then the 24/7 service, which contains the unequivocal at once and learns what is normal here,
+#    sealing the baseline by itself (3 days by default). By hand: sudo arx triage && sudo arx service install
+
+# 4. Look at the server once, and check that everything really works
 sudo arx recon
-
-# 4. Learn what is normal, by itself, for at least 3 days; it seals the baseline when it is mature
-sudo arx learn --auto
-
-# 5. Install the 24/7 service now: it waits for the seal and starts guarding by itself
-sudo arx service install
-
-# 6. Check that everything really works
 sudo arx doctor
 ```
 
-After a few days of reports you agree with, switch to protect mode:
+After a few days of reports you agree with, let it act on what is only new too (protect mode):
 
 ```bash
 sudo arx service install --enforce      # or, from Telegram: /mode protect <code>
@@ -436,10 +440,10 @@ by step for someone who has never used Telegram.
   saturation…). Low and informational findings are never sent; they stay in `arx status` and in the
   daily summary.
 
-**Step 7: automatic response** (only acts in protect mode).
+**Step 7: automatic response** (for what is only new; what is unequivocal is always contained).
 
 ```
-7) Automatic response  (only acts with --enforce)
+7) Automatic response  (the unequivocal is always contained; this is about what is only new)
    On a scan: block (cut the IP) or tarpit (throttle it: useful if the IP may be shared) [block]:
    If the model confirms unknown access as a threat, Arx can lock that account and
    close its sessions without waiting for you, and alerts you with the full context. It never touches root,
@@ -542,7 +546,12 @@ surface and a defense plan tailored to the host, and saves the inventory as JSON
 
 ### 5.3 `arx learn`: learn what is normal
 
-There are two ways. **By itself (recommended):**
+**The service learns by itself.** Once installed (by `arx setup` or `arx service install`), the guard takes a sample
+every hour, guards at the same time and seals the baseline when it is mature; there is nothing to run. What an
+attacker does meanwhile is never learned: programs from `/tmp`, `/var/tmp`, `/dev/shm` or memory, logins of an account
+with an intrusion story or from an address Arx blocks, and what is in quarantine or was flagged by `arx triage`.
+
+Without the service, there are two ways. **By itself:**
 
 ```bash
 sudo arx learn --auto             # a sample every hour; seals by itself when the baseline is mature
@@ -553,8 +562,7 @@ sudo arx learn --cancel           # stop it without sealing
 
 The baseline is **mature** when its samples span at least 24 hours, cover every part of the day (four
 6-hour bands, UTC) and the last three added nothing new. Then, and not before the minimum days,
-Arx seals it and tells you. If the service is already installed (section 6), it starts guarding at
-that moment.
+Arx seals it and tells you. From then on the guard also reports what is new on this server.
 
 **By hand:**
 
@@ -598,13 +606,13 @@ You can learn again and seal again at any time; `arx accept` adds single changes
 ### 5.4 `arx guard`: on guard, in the foreground
 
 ```bash
-sudo arx guard               # observe mode, until Ctrl+C
-sudo arx guard --enforce     # protect mode: automatic Tier 1 actions
+sudo arx guard               # contains what is unequivocal, reports what is new, until Ctrl+C
+sudo arx guard --enforce     # protect mode: also acts on what is new
 ```
 
 | Option | Effect |
 |---|---|
-| `--enforce` | apply automatic, reversible Tier 1 actions. Without it, Arx only reports |
+| `--enforce` | also apply automatic, reversible Tier 1 actions to what is only new. Without it, Arx contains what is unequivocal and reports the rest (`"observe_only": true` in the configuration: nothing automatic) |
 | `--interval <s>` | seconds between sweeps (30 by default) |
 | `--once` | one sweep and exit (for cron or tests) |
 | `--verbose` | print every finding on every sweep, not only new ones |
@@ -636,8 +644,8 @@ Then each new finding is printed with what Arx did, for example:
 ## 6. Running 24/7 with systemd
 
 ```bash
-sudo arx service install              # observe mode
-sudo arx service install --enforce    # protect mode
+sudo arx service install              # contains what is unequivocal; reports what is new
+sudo arx service install --enforce    # protect mode: also acts on what is new
 sudo arx service status
 sudo arx service uninstall
 ```
@@ -657,11 +665,11 @@ itself, and a floor: more CPU and disk priority than an ordinary service, a 64 M
 it is almost the last process the kernel or systemd-oomd will kill. Flooding the server does not
 switch it off (section 10.4).
 
-**Installing before the baseline is sealed.** Without a sealed baseline the guardian cannot run, so
-`install` writes and prepares everything but does not start `arx.service`. Sealing the baseline, by
-hand (`arx learn --seal`) or by `arx learn --auto`, starts it. `arx doctor` shows it as waiting.
+**Installing before the baseline is sealed.** The guardian starts at once: it contains what is unequivocal from the
+first minute and learns at the same time, sealing the baseline by itself when it is mature (section 5.3).
 
-**Switching between observe and protect.** Install again with or without `--enforce`, or use
+**Switching between observe and protect.** In both, what is unequivocal is contained; protect (`--enforce`) also acts
+on what is only new. Install again with or without `--enforce`, or use
 `/mode observe <code>` or `/mode protect <code>` from Telegram. A mode chosen from Telegram stays in
 force, also after restarts, until you change it again from Telegram or install the service again on
 the server: what you ask for on the server replaces it, and Arx says so.
@@ -728,7 +736,7 @@ sudo arx status --json     # the same, for scripts
 | `service` | systemd state of `arx.service` |
 | `canaries` | decoys planted and triggered |
 | `T1 blocks` | automatic blocks in force. `⚠ SAFETY BRAKE active` means Arx stopped acting automatically for now (see [10.3](#103-guardrails)) |
-| `mode` | `observe`, `protect (--enforce)`, or `has not run yet` |
+| `mode` | `observe (the unequivocal is still contained)`, `protect (--enforce)`, `observe only` (nothing automatic, from `"observe_only": true`) or `has not run yet` |
 | `process watch`, `capture stats` | the kernel process watcher and short-lived process capture. `dropped` or `overflow` above 0 mean events were lost |
 | `sensitive files` | the fanotify watch on shadow, keys and credentials: `full`, `partial`, `degraded` or `unavailable` |
 | `alerts` | configured channels |
@@ -990,7 +998,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | A service "started …, which it never ran" | Isolated that process without network | Expected: `sudo arx accept <id>` |
 | sshd "before authenticating anyone, ran …" | Froze and isolated that process | Treat it as a compromise. Only if you configured that command: `sudo arx accept <id>` |
 | A web server or database "started a shell" | Froze that process | Look for a webshell, then `sudo arx accept <id>` |
-| "Mass encryption of data" (critical): one process rewrote dozens of files in several data folders and what it wrote looks encrypted (data folders: /home, /srv, /var/www, /data, /mnt, /media, Samba shares, NFS exports and web roots; add yours in `ransomware.roots`) | With `--enforce`, froze it at once (and what it launched, its scope frozen and without network): the files it had not reached are intact. Exception: if the process that closed the files does not own them and has none open (a daemon that received descriptors another process passed to it, so the kernel reports it as the writer), Arx does not freeze it on its own and asks for your authorization; journald, D-Bus, sshd and the other critical daemons are never frozen | Not yours: treat the server as compromised and restore what it encrypted from your backup. Your backup tool encrypting its repository (restic, borg): `sudo arx undo <id>` lets it continue, and the «It is normal» button (or `arx accept <id>`) teaches Arx that tool |
+| "Mass encryption of data" (critical): one process rewrote dozens of files in several data folders and what it wrote looks encrypted (data folders: /home, /srv, /var/www, /data, /mnt, /media, Samba shares, NFS exports and web roots; add yours in `ransomware.roots`) | Froze it at once, also without `--enforce` (and what it launched, its scope frozen and without network): the files it had not reached are intact. Exception: if the process that closed the files does not own them and has none open (a daemon that received descriptors another process passed to it, so the kernel reports it as the writer), Arx does not freeze it on its own and asks for your authorization; journald, D-Bus, sshd and the other critical daemons are never frozen | Not yours: treat the server as compromised and restore what it encrypted from your backup. Your backup tool encrypting its repository (restic, borg): `sudo arx undo <id>` lets it continue, and the «It is normal» button (or `arx accept <id>`) teaches Arx that tool |
 | "… sent N MB in the last 10 min; at this hour it never sent more than …" (high) | A network-facing service: limited its outbound traffic to 1 MB/s for an hour (it keeps working, slowly). Others (a backup, a timer): alert only | A dump of your database or files leaving: find what it sent and where. A legitimate big transfer: `sudo arx undo <id>` and «It is normal» |
 | "… logged into HTTP/FTP/SMB/PG from a new place" (medium): a known account, from a network it never used for that service | Logged and alerted (the networks are learned while the baseline matures) | Travel or a new office: «It is normal» or `arx accept <id>`. Otherwise change that password |
 | "… logged in right after N failed attempts from there" (critical): a guessed password | Blocked that IP (temporary) and alerted | Change that password now and check what the account did; PostgreSQL needs `log_connections = on` to be watched |
@@ -1276,7 +1284,8 @@ change joins the baseline and what contained it is lifted.
 `sudo arx unlock <account>`.
 
 **`/mode observe <code>`** or **`/mode protect <code>`** (`/modo observar|proteger`): switch between
-observe and protect mode. It applies at the next sweep (within 30 seconds) and stays in force, also
+observe and protect mode (in both, what is unequivocal is contained; protect also acts on what is only new). It
+applies at the next sweep (within 30 seconds) and stays in force, also
 after restarts, until you change it again from Telegram or reinstall the service on the server
 (`arx service install`), which replaces it.
 
@@ -1367,7 +1376,7 @@ transformation.
 | Tier | What happens | Authority |
 |---|---|---|
 | **0** | Record evidence and alert | Automatic, always |
-| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate; slow down the source of a flood | Automatic with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30), except the channel of a reverse shell and, after a confirmed intrusion, its command-and-control server and its origin: those have no time limit and wait for you (`arx blocks`); confinement waits for you, and so does a program suspended with clear signs of harm (memory-only, a miner, `ptrace`, a reverse shell, a flagged dropper from a temporary or hidden place): it is still suspended at 60 minutes and `arx authorize` offers to end it. `arx undo` undoes any of them now |
+| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate; slow down the source of a flood | Automatic for what is unequivocal, from the first minute; for what is only new, with `--enforce`. Each block undoes itself after 60 minutes (a flood slowdown after 30), except the channel of a reverse shell and, after a confirmed intrusion, its command-and-control server and its origin: those have no time limit and wait for you (`arx blocks`); confinement waits for you, and so does a program suspended with clear signs of harm (memory-only, a miner, `ptrace`, a reverse shell, a flagged dropper from a temporary or hidden place): it is still suspended at 60 minutes and `arx authorize` offers to end it. `arx undo` undoes any of them now |
 | **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back, remove a SUID bit | You, with your authorization word (or a one-time code from Telegram, a webhook button or the console). The AI operator at level 3, within its limits (section 7.9) |
 
 New software is judged by proof, not by its path. A program from a package in a signed repository,
@@ -1409,7 +1418,8 @@ waiting for you, set in `/etc/arx/config.json`:
 "autonomy": {"mode": "assisted"}
 ```
 
-(`"decide_after_s"` changes the 60 seconds). Without `--enforce`, Arx only says what it would have done.
+(`"decide_after_s"` changes the 60 seconds). This does not need `--enforce`; with `"observe_only": true`, Arx only says
+what it would have done.
 
 ### 10.2 The AI operator and accounts
 
@@ -1463,7 +1473,8 @@ the CPU or the disk at 100 %. Arx is built to stay up and say so:
 **Network floods** are throttled per source, in the kernel, without cutting anyone off:
 
 - **An address that opens new connections faster than 100 per second, or holds more than 300 at once**, is marked
-  by the kernel itself. In observation Arx only tells you. With `--enforce` the kernel throttles it that same instant:
+  by the kernel itself, which throttles it that same instant (a flood is unequivocal: also without `--enforce`; with
+  `"observe_only": true` Arx only tells you):
   5 new connections per second and no more than 300 open. What it already had open keeps working, and anyone who
   shares that address (an office behind one public IP) still gets in, slowly. Every other address is untouched. The
   mark lifts 10 minutes after the flood stops; `arx unblock <ip>` lifts it now, and from then on Arx leaves that
@@ -1471,12 +1482,12 @@ the CPU or the disk at 100 %. Arx is built to stay up and say so:
 - **Never throttled:** private networks (a load balancer, your containers), the server's own addresses, any address
   with an authenticated SSH session, and what you list in `flood.allow`.
 - **SYN floods** from spoofed sources can't be throttled one by one: the kernel's SYN cookies absorb them and Arx
-  tells you. If SYN cookies are off and the flood is shutting legitimate clients out, `--enforce` turns them on.
+  tells you. If SYN cookies are off and the flood is shutting legitimate clients out, Arx turns them on.
 - **A full connection tracking table** (the kernel starts dropping new connections) is a high alert with the command
   that enlarges it.
 - **HTTP floods**, from nginx or Apache logs: an address over 20 requests per second that hammers one page or keeps
   failing, and that the kernel sees connected (a forged `X-Forwarded-For` header is not enough to throttle someone
-  else), goes to the tarpit with `--enforce` (about 2 new connections and 50 packets per second, one hour). A varied
+  else), goes to the tarpit (about 2 new connections and 50 packets per second, one hour). A varied
   crawler without errors is only reported.
 
 Measured on Hetzner (Ubuntu 24.04, nginx, `--enforce`): a connection flood was held to 5 per second from the second
@@ -2193,9 +2204,8 @@ Start with `sudo arx doctor`: it checks almost everything below and gives the fi
 **`arx status` says "configured no" but I ran setup.** You ran it without `sudo`. Without root the
 configuration goes to `~/.arx`. Run `sudo arx setup` again.
 
-**The service does not start.** `journalctl -u arx -n 50` shows why. If `arx doctor` says it waits
-for the baseline to be sealed, it starts by itself when you run `sudo arx learn --seal` (or when
-`arx learn --auto` seals it).
+**The service does not start.** `journalctl -u arx -n 50` shows why. It no longer waits for the baseline: from 0.1.0
+it guards while it learns. If an older install left it waiting, `sudo arx service install` starts it.
 
 **No alerts arrive.** `sudo arx notify test`. If it prints `ok` but nothing arrives, check the chat
 id in `sudo arx setup --show`. Below the severity you chose, findings are not sent; during quiet

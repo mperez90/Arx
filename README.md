@@ -25,32 +25,32 @@ response. Arx closes that gap on a server with no SOC behind it. It ties each st
 the evidence leaves no doubt, with actions it can undo. What only you can judge, it asks you, in three lines and with
 a button.
 
-## Try it without risk
+## Install: protected from minute zero
 
-Arx starts in **observe mode**. Without `--enforce` it blocks nothing and never touches a
-process; it only reports what it would have done.
+Arx protects a server from the moment it is installed; there are no days of learning without a defense. First it
+checks that the server is not already compromised. Then it guards and learns at the same time. What is unequivocal is
+contained on its own from the first minute: a confirmed intrusion, ransomware, a reverse shell, a program running from
+memory, a miner, a webshell, brute force, a scan, a flood, a known command-and-control server. What depends on this
+server's normal (a new program, port or destination) is only reported until the baseline is sealed (it seals itself
+when mature, 3 days by default), and acted on only once you allow it.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
 less install.sh          # a root installer for a security tool: read it first
 sudo sh install.sh       # Debian/Ubuntu (.deb) or RHEL/Rocky/Alma/Fedora/Amazon Linux (.rpm); verifies its SHA-256
 
-sudo arx setup           # authorization word; LLM keys and alerts are optional
-sudo arx recon           # map this server
-sudo arx learn           # learn what's normal; repeat over a few days
-sudo arx learn --seal    # close the baseline
-                         # or: sudo arx learn --auto, which samples hourly and seals when it is mature
-sudo arx guard           # watch, in observe mode (Ctrl-C to stop)
+sudo arx setup           # authorization word; LLM keys and alerts are optional. It ends with «Start protecting now?»:
+                         # a check that the server is not already compromised (arx triage), then the service, guarding
+sudo arx status          # what it sees and how the learning goes
 ```
 
-When you trust what it reports, switch on the automatic responses with
-`sudo arx guard --enforce`, or run it 24/7 under systemd with
-`sudo arx service install --enforce`. On other distros, download `arx.pyz` from
+When you trust what it reports, let it act on anomalies too: `sudo arx service install --enforce`. To try it with
+nothing automatic at all, set `"observe_only": true` in its configuration. On other distros, download `arx.pyz` from
 [Releases](https://github.com/mperez90/Arx/releases) and run it with Python 3.10 or newer.
 From v0.0.7 each release also carries signed build provenance:
 `gh attestation verify arx.pyz -R mperez90/Arx`.
 
-**What observe mode does change on your system:** its config and state (`/etc/arx`,
+**What it changes on your system:** its config and state (`/etc/arx`,
 `/var/lib/arx`), a backup of your critical files in its vault when you seal the baseline,
 its own `inet arx` nftables table (a passive SYN tracker and empty block sets), and auditd
 watch rules. auditd is installed with Arx.
@@ -168,7 +168,7 @@ Reports hold numbers only, never host names, IPs, paths, users or secrets:
 | Tier | What happens | Authority |
 |------|---------|-----------|
 | **0** | Record evidence and alert | Automatic, always |
-| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic with `--enforce`; each action undoes itself after 60 minutes, except confinement and the suspension of a program with clear signs of harm, which wait for you. `arx undo` undoes any of them now |
+| **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic for what is unequivocal, from the first minute; for what is only new, with `--enforce`. Each action undoes itself after 60 minutes, except confinement, the suspension of a program with clear signs of harm, a reverse shell's channel and, after a confirmed intrusion, its command-and-control server and its origin: those wait for you (`arx blocks`). `arx undo` undoes any of them now |
 | **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | Arx itself when the rules confirm an intrusion, or when a strong pending action waited 60 seconds without an answer; the AI operator within its levels; or **you**, with your word or a one-time code |
 
 **The story of an attack, contained as one.** Each finding is tied to an account: the one that logged in, the one that
@@ -183,13 +183,14 @@ needs 85, with execution, command and control or impact among them; root never. 
 persistence, reaches for root or runs those tools. The rules decide, never a model, and Arx contains the whole story
 at once: it keeps each program involved as evidence, locks the account and closes its sessions (a service account
 isn't locked, since that would take the service down: its processes are ended), sends its persistence to quarantine
-or back from the vault, blocks its source IPs, cuts its command-and-control channel on the way out and sends
+or back from the vault, blocks its source IPs, cuts its command-and-control channel on the way out (with no time
+limit: cut for a week, the same server would be back after it; you keep it, make it permanent or lift it) and sends
 everything it left in `/tmp`, `/var/tmp` and `/dev/shm` to quarantine, even what never ran. The alert carries the story (the process tree from the login down,
 with its audit session) and two buttons: Unlock (with your one-time code) and Well done. A login accepted by sshd, a
 failed `sudo` and a session running something from `/tmp` or `/var/tmp` wake Arx at once, so the story is judged in
 seconds, not at the next sweep. What still waits for a word with strong signals from a normal or service account
 runs on its own after 60 seconds. At most 3 containments an hour. `"autonomy": {"mode": "assisted"}` brings back
-waiting for you, and without `--enforce` Arx only says what it would do. This comes from a real decoy: a bot that
+waiting for you, and `"observe_only": true` makes Arx only say what it would do. This comes from a real decoy: a bot that
 logged in with a weak password ran for 19 hours because each step was seen separately and the serious ones waited for
 a person who wasn't there. Replayed against a server with nobody answering, it is now contained in 11 to 13 seconds.
 
@@ -226,7 +227,8 @@ Guardrails against self-inflicted damage:
 - New software is judged by proof, not by its path. If it comes from a package in a signed
   repository, intact, it's only logged. If it can't prove that, it's confined: it keeps working,
   without network. Only signs of harm suspend it: a temporary or hidden path, a static-analysis hit,
-  being started by a web server, or coming from an unknown login. All of this needs `--enforce`.
+  being started by a web server, or coming from an unknown login. Suspending on signs of harm is automatic;
+  confining what merely cannot prove its origin needs `--enforce`.
 - The safety brake counts by kind and by origin: 20 network actions, 10 on processes, 6 on services an hour, at most
   3 on the same program, unit or account, and 40 in all. Critical findings keep a reserve, so cheap actions can't be
   used to exhaust it before a reverse shell. An attacker's IP is never rationed.

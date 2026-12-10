@@ -196,8 +196,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     from arx import notify
     from arx.modules import guard, profile, proposals, vaccines
     seen = guard.mode_seen()
+    observe_only = bool((config.load_config() or {}).get("observe_only"))
     print(tr("  mode           {v}",
-             v=tr("has not run yet") if seen is None else tr("protect (--enforce)") if seen else tr("observe")))
+             v=tr("has not run yet") if seen is None else tr("observe only (observe_only): nothing automatic")
+             if observe_only else tr("protect (--enforce)") if seen else tr("observe (the unequivocal is still contained)")))
     watch = guard.watch_status()
     if watch:
         process = watch.get("process") or {}

@@ -26,12 +26,28 @@ behavior) and returns a structured verdict: what it is, what to do, which eviden
 Rule: if the fast layer can decide alone and the action is reversible, it acts now; the model explains, refines and,
 if you let it, acts within the limits in section 2. Containing never waits for it.
 
+**From minute zero.** There is no time without a defense while Arx learns:
+
+1. `arx setup` (or `arx triage`) first checks, with no baseline, whether the server is already compromised: processes
+   from memory or writable places, shells with a channel out, persistence that downloads and runs code, uid 0
+   accounts, system programs that no longer match their package, hidden or unsigned kernel modules.
+2. The guard then starts at once and learns at the same time. Detectors are split in two classes:
+   - **Unequivocal ones** (`guard.learning_keeps`, `response.unequivocal`) report and contain from the first sweep,
+     with or without `--enforce`.
+   - **Ones that depend on the baseline** (new programs, ports, services, destinations, file integrity) are not
+     compared until it is sealed. Logins still feed the intrusion story.
+3. The guard takes a sample every hour and seals the baseline by itself when it is mature (`baseline_days`).
+4. Learning is clean (`baseline.clean_sample`). These are never learned:
+   - programs from `/tmp`, `/var/tmp`, `/dev/shm`, `/run/user` or memory;
+   - logins of an account with an intrusion story, or from an address Arx blocks;
+   - whatever is in quarantine or was flagged by the triage.
+
 ## 2. Tiered response
 
 | Tier | Examples | Authority |
 |------|----------|-----------|
 | **0** | log evidence and alert | automatic, always |
-| **1** | block an IP, a port or a reverse shell channel; suspend a process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | automatic with `--enforce`; undoes itself after 60 min (confinement, and a suspended program with clear signs of harm, wait for you) |
+| **1** | block an IP, a port or a reverse shell channel; suspend a process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | automatic for what is unequivocal from the first minute (`response.unequivocal`: confirmed intrusion, ransomware, reverse shell, memory-only program, miner, webshell, brute force, scan, flood, command-and-control, a program with harm that does not depend on the baseline); for what is only new, with `--enforce`; undoes itself after 60 min (confinement, a suspended program with clear signs of harm, a reverse shell's channel and an intrusion's command-and-control server and origin wait for you) |
 | **2** | restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back, remove a SUID bit | **you**, with your word or a one-time code |
 
 Everything Arx does on its own is in one undo register: `arx undo` lists it and undoes an incident with all its

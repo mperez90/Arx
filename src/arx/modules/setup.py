@@ -299,7 +299,7 @@ def _run() -> int:
     notify_cfg["min_sev"] = _ask(tr("   Alert from severity (crit/high/med)"), notify_cfg.get("min_sev", "high"),
                                  key="min_sev")
 
-    print(tr("\n7) Automatic response  (only acts with --enforce)"))
+    print(tr("\n7) Automatic response  (the unequivocal is always contained; this is about what is only new)"))
     ip_response = _ask(tr("   On a scan: block (cut the IP) or tarpit (throttle it: useful if the "
                           "IP may be shared)"), cfg.get("ip_response", "block"), key="ip_response").lower()
     llm_acts = True

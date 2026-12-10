@@ -1714,8 +1714,8 @@ ES = {
         "   URL de webhook (Slack/Discord/n8n…)",
     "   Alert from severity (crit/high/med)":
         "   Avisar desde severidad (crit/high/med)",
-    "\n7) Automatic response  (only acts with --enforce)":
-        "\n7) Respuesta automática  (solo actúa con --enforce)",
+    "\n7) Automatic response  (the unequivocal is always contained; this is about what is only new)":
+        "\n7) Respuesta automática  (lo inequívoco siempre se contiene; esto es para lo que solo es nuevo)",
     "   On a scan: block (cut the IP) or tarpit (throttle it: useful if the IP may be shared)":
         "   Ante un escaneo: block (cortar la IP) o tarpit (estrangularla: útil si la IP puede ser compartida)",
     "   If the model confirms unknown access as a threat, Arx can lock that account and\n   close its sessions without waiting for you, and alerts you with the full context. It never touches root,\n   system accounts or the last admin account.":

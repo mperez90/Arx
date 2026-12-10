@@ -60,8 +60,9 @@ problemas y una referencia a la que volver. Si solo quieres el camino más corto
 3. **Cuando algo no encaja, te lo dice**, con qué cambió, quién lo cambió y qué significa, y
    **responde** según el nivel de la acción (sección 10):
    - **Tier 0**: solo registra y avisa.
-   - **Tier 1**: con `--enforce`, actúa solo y de forma reversible (bloquea una IP una hora, corta
-     la red de un programa, congela una reverse shell). Cada acción se deshace sola o te espera.
+   - **Tier 1**: actúa solo y de forma reversible (bloquea una IP una hora, corta la red de un programa, congela
+     una reverse shell). Lo inequívoco, desde el primer minuto; lo que solo es nuevo, con `--enforce`. Cada acción
+     se deshace sola o te espera.
    - **Tier 2**: acciones que no se deshacen solas (restaurar un fichero, bloquear una cuenta, terminar un
      proceso). Arx las toma por su cuenta solo cuando las reglas confirman una intrusión (sección 10.1) o una acción
      pendiente con señales fuertes lleva 60 segundos sin respuesta; si no, esperan tu palabra. Cada una dice cómo se
@@ -85,11 +86,18 @@ servidor, ni enviar nada a ningún sitio que no hayas configurado.
   un hallazgo si no se repiten.
 - Las salidas de ejemplo están en español. Arx también habla inglés (ver [4.2](#42-idioma)).
 
-### 1.4 Primero observar
+### 1.4 Protegido desde el minuto cero
 
-Arx empieza en modo **observar**: informa de lo que habría hecho y no cambia nada fuera de sus propios
-ficheros. Pasa al modo **proteger** (`--enforce`) cuando te fíes de lo que informa, normalmente tras
-unos días.
+Arx protege un servidor desde que se instala. Primero comprueba que no esté ya comprometido (`arx triage`) y después
+vigila y aprende a la vez:
+
+- **Lo inequívoco se contiene desde el primer minuto**, con o sin `--enforce`: una intrusión confirmada, un
+  ransomware, una reverse shell, un programa que corre desde memoria, un minero, una webshell, la fuerza bruta, un
+  escaneo, una inundación y un servidor de control conocido. Nada de eso depende de lo que es normal en este servidor.
+- **Lo que depende de lo normal de este servidor** (un programa, un puerto, un servicio o un destino nuevos) se
+  aprende mientras madura la línea base. Cuando se sella (sola, a los 3 días por defecto), Arx lo avisa, y solo actúa
+  sobre ello en modo **proteger** (`--enforce`), cuando te fíes de lo que informa.
+- `"observe_only": true` en la configuración apaga todo lo automático, para pruebas.
 
 ---
 
@@ -107,20 +115,17 @@ sudo sh install.sh
 # 2. Configurar: idioma, palabra de autorización y, si quieres, un modelo y Telegram (sección 5.1)
 sudo arx setup
 
-# 3. Mirar el servidor una vez
+# 3. Termina con «¿Empezar a proteger ya?» (sí): una comprobación de que el servidor no está ya comprometido
+#    (arx triage) y el servicio 24/7, que contiene lo inequívoco desde ya y aprende lo normal de aquí, sellando la
+#    línea base solo (a los 3 días por defecto). A mano: sudo arx triage && sudo arx service install
+
+# 4. Mirar el servidor una vez, y comprobar que de verdad funciona todo
 sudo arx recon
-
-# 4. Aprender lo normal, solo, durante al menos 3 días; sella la línea base cuando está madura
-sudo arx learn --auto
-
-# 5. Instalar ya el servicio 24/7: espera al sellado y empieza a vigilar solo
-sudo arx service install
-
-# 6. Comprobar que de verdad funciona todo
 sudo arx doctor
 ```
 
-Tras unos días de informes con los que estés de acuerdo, pasa al modo proteger:
+Tras unos días de informes con los que estés de acuerdo, deja que actúe también sobre lo que solo es nuevo (modo
+proteger):
 
 ```bash
 sudo arx service install --enforce      # o, desde Telegram: /modo proteger <código>
@@ -443,10 +448,10 @@ quien nunca ha usado Telegram.
   de paquetes, saturación…). Los hallazgos bajos e informativos no se envían nunca: quedan en
   `arx status` y en el resumen del día.
 
-**Paso 7: respuesta automática** (solo actúa en modo proteger).
+**Paso 7: respuesta automática** (para lo que solo es nuevo; lo inequívoco siempre se contiene).
 
 ```
-7) Respuesta automática  (solo actúa con --enforce)
+7) Respuesta automática  (lo inequívoco siempre se contiene; esto es para lo que solo es nuevo)
    Ante un escaneo: block (cortar la IP) o tarpit (estrangularla: útil si la IP puede ser compartida) [block]:
    Si el modelo confirma como amenaza un acceso desconocido, Arx puede bloquear esa cuenta y
    cerrar sus sesiones sin esperarte, y te avisa con todo el contexto. Nunca toca root,
@@ -551,7 +556,13 @@ superficie de ataque y un plan de defensa a medida del host, y guarda el inventa
 
 ### 5.3 `arx learn`: aprender lo normal
 
-Hay dos maneras. **Solo (recomendada):**
+**El servicio aprende solo.** Una vez instalado (por `arx setup` o `arx service install`), el guardián toma una
+muestra cada hora, vigila a la vez y sella la línea base cuando está madura; no hay nada que ejecutar. Lo que haga un
+atacante mientras tanto nunca se aprende: programas de `/tmp`, `/var/tmp`, `/dev/shm` o de memoria, accesos de una
+cuenta con una historia de intrusión o desde una dirección que Arx bloquea, y lo que está en cuarentena o señaló
+`arx triage`.
+
+Sin el servicio, hay dos maneras. **Solo:**
 
 ```bash
 sudo arx learn --auto             # una muestra cada hora; sella solo cuando la línea base está madura
@@ -562,8 +573,8 @@ sudo arx learn --cancel           # pararlo sin sellar
 
 La línea base está **madura** cuando sus muestras abarcan al menos 24 horas, cubren todas las partes
 del día (cuatro franjas de 6 horas, UTC) y las tres últimas no añadieron nada nuevo. Entonces, y no
-antes de los días mínimos, Arx la sella y te lo dice. Si el servicio ya está instalado (sección 6),
-empieza a vigilar en ese momento.
+antes de los días mínimos, Arx la sella y te lo dice. Desde entonces el guardián avisa también de lo que es nuevo
+en este servidor.
 
 **A mano:**
 
@@ -609,13 +620,13 @@ Puedes volver a aprender y sellar cuando quieras; `arx accept` añade cambios su
 ### 5.4 `arx guard`: de guardia, en primer plano
 
 ```bash
-sudo arx guard               # modo observar, hasta Ctrl+C
-sudo arx guard --enforce     # modo proteger: acciones Tier 1 automáticas
+sudo arx guard               # contiene lo inequívoco y avisa de lo nuevo, hasta Ctrl+C
+sudo arx guard --enforce     # modo proteger: actúa también sobre lo nuevo
 ```
 
 | Opción | Efecto |
 |---|---|
-| `--enforce` | aplicar las acciones Tier 1, automáticas y reversibles. Sin ella, Arx solo informa |
+| `--enforce` | aplicar también a lo que solo es nuevo las acciones Tier 1, automáticas y reversibles. Sin ella, Arx contiene lo inequívoco y avisa del resto (`"observe_only": true` en la configuración: nada automático) |
 | `--interval <s>` | segundos entre barridos (30 por defecto) |
 | `--once` | un barrido y salir (para cron o pruebas) |
 | `--verbose` | mostrar todos los hallazgos en cada barrido, no solo los nuevos |
@@ -646,8 +657,8 @@ Después, cada hallazgo nuevo aparece con lo que hizo Arx, por ejemplo:
 ## 6. En marcha 24/7 con systemd
 
 ```bash
-sudo arx service install              # modo observar
-sudo arx service install --enforce    # modo proteger
+sudo arx service install              # contiene lo inequívoco; avisa de lo nuevo
+sudo arx service install --enforce    # modo proteger: actúa también sobre lo nuevo
 sudo arx service status
 sudo arx service uninstall
 ```
@@ -667,11 +678,11 @@ servidor, y un suelo: más prioridad de CPU y disco que un servicio corriente, u
 memoria, y es casi el último proceso que mataría el kernel o systemd-oomd. Saturar el servidor no lo
 apaga (sección 10.4).
 
-**Instalar antes de sellar la línea base.** Sin una línea base sellada el guardián no puede funcionar,
-así que `install` escribe y prepara todo pero no arranca `arx.service`. Sellar la línea base, a mano
-(`arx learn --seal`) o con `arx learn --auto`, lo arranca. `arx doctor` lo muestra en espera.
+**Instalar antes de sellar la línea base.** El guardián arranca enseguida: contiene lo inequívoco desde el primer
+minuto y aprende a la vez, y sella la línea base solo cuando está madura (sección 5.3).
 
-**Cambiar entre observar y proteger.** Vuelve a instalar con o sin `--enforce`, o usa
+**Cambiar entre observar y proteger.** En los dos se contiene lo inequívoco; proteger (`--enforce`) actúa también
+sobre lo que solo es nuevo. Vuelve a instalar con o sin `--enforce`, o usa
 `/modo observar <código>` o `/modo proteger <código>` desde Telegram. El modo elegido desde Telegram
 sigue en vigor, también tras reinicios, hasta que lo cambies desde Telegram o vuelvas a instalar el
 servicio en el servidor: lo que pides en el servidor lo sustituye, y Arx lo dice.
@@ -729,7 +740,7 @@ sudo arx status --json     # lo mismo, para scripts
 | servicio | estado de `arx.service` en systemd |
 | `canarios` | señuelos plantados y disparados |
 | `bloqueos T1` | bloqueos automáticos en vigor. `⚠ FRENO DE SEGURIDAD activo` significa que Arx ha dejado de actuar solo por ahora (ver [10.3](#103-salvaguardas)) |
-| modo | `observar`, `proteger (--enforce)` o `aún no ha corrido` |
+| modo | `observar (lo inequívoco se sigue conteniendo)`, `proteger (--enforce)`, `solo observar` (nada automático, por `"observe_only": true`) o `aún no ha corrido` |
 | procesos, captura | el vigilante de procesos del kernel y la captura de procesos breves. `descartados` u `overflow` por encima de 0 significan que se perdieron eventos |
 | ficheros sensibles | la vigilancia con fanotify de shadow, claves y credenciales: `completa`, `parcial`, `degradada` o `no disponible` |
 | alertas | canales configurados |
@@ -997,7 +1008,7 @@ resumen:
 | Un servicio «lanzó …, que nunca lanzó mientras Arx lo observaba» | Aisló ese proceso sin red | Esperado: `sudo arx accept <id>` |
 | sshd «antes de autenticar a nadie, ejecutó …» | Congeló y aisló ese proceso | Trátalo como un compromiso. Solo si configuraste ese comando: `sudo arx accept <id>` |
 | Un servidor web o una base de datos «lanzó una shell» | Congeló ese proceso | Busca una webshell, y después `sudo arx accept <id>` |
-| «Cifrado masivo de datos» (crítico): un proceso reescribió decenas de ficheros en varias carpetas de datos y lo que escribió parece cifrado (carpetas de datos: /home, /srv, /var/www, /data, /mnt, /media, las compartidas de Samba, las exportaciones NFS y las raíces web; añade las tuyas en `ransomware.roots`) | Con `--enforce`, lo congeló al momento (y lo que lanzó; su scope, congelado y sin red): lo que no alcanzó sigue intacto. Excepción: si el proceso que cerró los ficheros no es su dueño ni tiene ninguno abierto (un demonio que recibió descriptores que le pasó otro proceso, y el núcleo lo da por quien escribió), Arx no lo congela solo y pide tu autorización; journald, D-Bus, sshd y los demás demonios críticos nunca se congelan | No es tuyo: trata el servidor como comprometido y recupera de tu copia lo cifrado. Tu copia de seguridad cifrando su repositorio (restic, borg): `sudo arx undo <id>` la deja seguir, y el botón «Es normal» (o `arx accept <id>`) le enseña a Arx esa herramienta |
+| «Cifrado masivo de datos» (crítico): un proceso reescribió decenas de ficheros en varias carpetas de datos y lo que escribió parece cifrado (carpetas de datos: /home, /srv, /var/www, /data, /mnt, /media, las compartidas de Samba, las exportaciones NFS y las raíces web; añade las tuyas en `ransomware.roots`) | Lo congeló al momento, también sin `--enforce` (y lo que lanzó; su scope, congelado y sin red): lo que no alcanzó sigue intacto. Excepción: si el proceso que cerró los ficheros no es su dueño ni tiene ninguno abierto (un demonio que recibió descriptores que le pasó otro proceso, y el núcleo lo da por quien escribió), Arx no lo congela solo y pide tu autorización; journald, D-Bus, sshd y los demás demonios críticos nunca se congelan | No es tuyo: trata el servidor como comprometido y recupera de tu copia lo cifrado. Tu copia de seguridad cifrando su repositorio (restic, borg): `sudo arx undo <id>` la deja seguir, y el botón «Es normal» (o `arx accept <id>`) le enseña a Arx esa herramienta |
 | «… envió N MB en los últimos 10 min; a esta hora nunca envió más de …» (alto) | Un servicio que atiende la red: limitó su salida a 1 MB/s durante una hora (sigue funcionando, despacio). Los demás (una copia, un temporizador): solo el aviso | Un volcado de tu base de datos o de ficheros saliendo: averigua qué envió y adónde. Una transferencia grande legítima: `sudo arx undo <id>` y «Es normal» |
 | «… entró en HTTP/FTP/SMB/PG desde un sitio nuevo» (medio): una cuenta conocida, desde una red que nunca usó para ese servicio | Lo registró y avisó (las redes se aprenden mientras madura la base) | Un viaje o una oficina nueva: «Es normal» o `arx accept <id>`. Si no, cambia esa contraseña |
 | «… entró justo después de N intentos fallidos desde allí» (crítico): una contraseña adivinada | Bloqueó esa IP (temporal) y avisó | Cambia esa contraseña ya y revisa qué hizo la cuenta; PostgreSQL necesita `log_connections = on` para vigilarse |
@@ -1287,7 +1298,8 @@ cambio entra en la línea base y se levanta lo que lo contenía.
 `sudo arx unlock <cuenta>`.
 
 **`/modo observar <código>`** o **`/modo proteger <código>`** (`/mode observe|protect`): cambia entre
-observar y proteger. Se aplica en el siguiente barrido (antes de 30 segundos) y sigue en vigor, también
+observar y proteger (en los dos se contiene lo inequívoco; proteger actúa también sobre lo que solo es nuevo). Se
+aplica en el siguiente barrido (antes de 30 segundos) y sigue en vigor, también
 tras reinicios, hasta que lo cambies desde Telegram o vuelvas a instalar el servicio en el servidor
 (`arx service install`), que lo sustituye.
 
@@ -1381,7 +1393,7 @@ Zapier…) pueden recibirlo directamente o con una pequeña transformación.
 | Nivel | Qué pasa | Quién decide |
 |---|---|---|
 | **0** | Registrar la evidencia y avisar | Automático, siempre |
-| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso o congelar un contenedor; confinar un programa de procedencia no probada; poner en cuarentena una webshell nueva; limitar la salida de un servicio; frenar el origen de una inundación | Automático con `--enforce`. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30), salvo el canal de una reverse shell y, tras una intrusión confirmada, su servidor de control y su origen: esos no tienen plazo y te esperan (`arx blocks`); el confinamiento te espera, y también un programa suspendido con señales claras de daño (desde memoria, un minero, `ptrace`, una reverse shell, un dropper señalado de un sitio temporal u oculto): a los 60 minutos sigue suspendido y `arx authorize` ofrece terminarlo. `arx undo` deshace cualquiera ya |
+| **1** | Bloquear una IP, un puerto o el canal de una reverse shell; suspender un proceso sospechoso o congelar un contenedor; confinar un programa de procedencia no probada; poner en cuarentena una webshell nueva; limitar la salida de un servicio; frenar el origen de una inundación | Automático con `--enforce` lo que solo es nuevo; lo inequívoco, desde el primer minuto. Cada bloqueo se deshace solo a los 60 minutos (el freno de una inundación a los 30), salvo el canal de una reverse shell y, tras una intrusión confirmada, su servidor de control y su origen: esos no tienen plazo y te esperan (`arx blocks`); el confinamiento te espera, y también un programa suspendido con señales claras de daño (desde memoria, un minero, `ptrace`, una reverse shell, un dropper señalado de un sitio temporal u oculto): a los 60 minutos sigue suspendido y `arx authorize` ofrece terminarlo. `arx undo` deshace cualquiera ya |
 | **2** | Restaurar ficheros críticos, poner en cuarentena lo plantado, bloquear una cuenta y cerrar sus sesiones, terminar un proceso que ha vuelto, quitar un bit SUID | Tú, con tu palabra de autorización (o un código de un solo uso desde Telegram, un botón del webhook o la consola). El operador IA en el nivel 3, dentro de sus límites (sección 7.9) |
 
 El software nuevo se juzga por pruebas, no por su ruta. Un programa de un paquete de un repositorio
@@ -1422,7 +1434,8 @@ volver a que todo te espere, pon en `/etc/arx/config.json`:
 "autonomy": {"mode": "assisted"}
 ```
 
-(`"decide_after_s"` cambia los 60 segundos). Sin `--enforce`, Arx solo dice lo que habría hecho.
+(`"decide_after_s"` cambia los 60 segundos). No necesita `--enforce`; con `"observe_only": true`, Arx solo dice lo
+que habría hecho.
 
 ### 10.2 El operador IA y las cuentas
 
@@ -1480,7 +1493,8 @@ CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
 **Las inundaciones de red** se frenan por origen, en el núcleo, sin cortar a nadie:
 
 - **Una dirección que abre conexiones nuevas a más de 100 por segundo, o que mantiene más de 300 a la vez**, la marca
-  el propio núcleo. En observación Arx solo te avisa. Con `--enforce` el núcleo la frena en ese mismo instante: 5
+  el propio núcleo, que la frena en ese mismo instante (una inundación es inequívoca: también sin `--enforce`; con
+  `"observe_only": true` Arx solo te avisa): 5
   conexiones nuevas por segundo y no más de 300 abiertas. Lo que ya tenía abierto sigue funcionando, y quien comparte
   esa dirección (una oficina tras una IP pública) sigue entrando, despacio. Las demás direcciones ni se enteran. La
   marca se levanta 10 minutos después de que pare; `arx unblock <ip>` la levanta ya, y desde entonces Arx deja en paz
@@ -1489,12 +1503,12 @@ CPU o el disco al 100 %. Arx está hecho para seguir en pie y decirlo:
   cualquier dirección con una sesión SSH autenticada y lo que pongas en `flood.allow`.
 - **Las inundaciones SYN** desde orígenes falsificados no se pueden frenar una a una: las SYN cookies del núcleo las
   absorben y Arx te lo dice. Si las SYN cookies están apagadas y la inundación deja fuera a los clientes legítimos,
-  `--enforce` las enciende.
+  Arx las enciende.
 - **La tabla de seguimiento de conexiones llena** (el núcleo empieza a tirar conexiones nuevas) es un aviso alto con
   la orden que la amplía.
 - **Las inundaciones HTTP**, desde los registros de nginx o Apache: una dirección de más de 20 peticiones por segundo
   que machaca una página o no para de fallar, y que el núcleo ve conectada (una cabecera `X-Forwarded-For` falsa no
-  basta para frenar a otro), va al tarpit con `--enforce` (unas 2 conexiones nuevas y 50 paquetes por segundo, una
+  basta para frenar a otro), va al tarpit (unas 2 conexiones nuevas y 50 paquetes por segundo, una
   hora). Un rastreador variado y sin errores solo se avisa.
 
 Medido en Hetzner (Ubuntu 24.04, nginx, `--enforce`): una inundación de conexiones quedó en 5 por segundo desde el
@@ -2225,9 +2239,8 @@ Empieza por `sudo arx doctor`: comprueba casi todo lo de abajo y da el arreglo e
 **`arx status` dice «configurado no» pero ejecuté setup.** Lo ejecutaste sin `sudo`. Sin root, la
 configuración va a `~/.arx`. Vuelve a ejecutar `sudo arx setup`.
 
-**El servicio no arranca.** `journalctl -u arx -n 50` dice por qué. Si `arx doctor` dice que espera a
-que se selle la línea base, arranca solo cuando ejecutes `sudo arx learn --seal` (o cuando
-`arx learn --auto` la selle).
+**El servicio no arranca.** `journalctl -u arx -n 50` dice por qué. Ya no espera a la línea base: desde la 0.1.0
+vigila mientras aprende. Si una instalación anterior lo dejó esperando, `sudo arx service install` lo arranca.
 
 **No llegan alertas.** `sudo arx notify test`. Si muestra `ok` pero no llega nada, revisa el chat id en
 `sudo arx setup --show`. Por debajo de la severidad elegida los hallazgos no se envían; durante las
