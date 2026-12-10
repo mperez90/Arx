@@ -145,7 +145,7 @@ class Buttons(Base):
         self.assertEqual(actions.block_decision_offers("intrusion:test", "x"), [])   # nada pendiente: sin botones
         self.cut()
         offers = actions.block_decision_offers("intrusion:test", "x")
-        self.assertEqual([o["action"] for o in offers], ["hold", "permanent", "lift"])
+        self.assertEqual([o["action"] for o in offers], ["hold", "permanent", "share", "lift"])
         hold, perm, lift = offers
         self.assertFalse(actions.needs_code(hold))     # endurecer: sin código
         self.assertFalse(actions.needs_code(perm))
@@ -163,7 +163,7 @@ class Buttons(Base):
         self.cut()
         finding = response.remind_decisions()
         offers = actions.offers(finding, {"fp": "x"})
-        self.assertEqual([o["action"] for o in offers], ["hold", "permanent", "lift"])
+        self.assertEqual([o["action"] for o in offers], ["hold", "permanent", "share", "lift"])
 
     def test_the_console_needs_the_code_only_to_lift(self):
         from arx.console import relay

@@ -529,13 +529,20 @@ def cmd_blocks(args: argparse.Namespace) -> int:
         print(tr("\nDecide by id, IP, IP:port or a whole intrusion (intrusion:<account>):\n"
                  "  arx blocks keep <ref>        keep it blocked with no time limit (no more reminders)\n"
                  "  arx blocks permanent <ref>   permanent: it comes back even if the block registry is lost\n"
+                 "  arx blocks share <ref>       permanent, and reported to the Arx network (--preview: see it first)\n"
                  "  arx blocks lift <ref>        lift it (asks for your word)"))
         return 0
     if not args.ref:
         print(tr("Say which one:  arx blocks  lists them"))
         return 1
-    if args.what in ("keep", "permanent"):
-        ok, msg = response.decide_blocks(args.ref, "kept" if args.what == "keep" else "permanent", "terminal")
+    if args.what == "share" and getattr(args, "preview", False):
+        from arx.modules import netreport
+        hits = response._decidable_matches(args.ref, response._load_blocks())
+        print(netreport.preview_text([r for r in (netreport.build(b) for b in hits) if r]))
+        return 0
+    if args.what in ("keep", "permanent", "share"):
+        ok, msg = response.decide_blocks(args.ref, {"keep": "kept", "permanent": "permanent",
+                                                    "share": "shared"}[args.what], "terminal")
         print(("✓ " if ok else "⚠ ") + msg)
         return 0 if ok else 1
     cfg = config.load_config()
@@ -847,7 +854,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tri.add_argument("--json", action="store_true", help=tr("the findings as JSON"))
     p_blk = sub.add_parser("blocks", help=tr("what an intrusion left blocked with no time limit: keep it, make it "
                                              "permanent or lift it"))
-    p_blk.add_argument("what", nargs="?", choices=["keep", "permanent", "lift"], default=None)
+    p_blk.add_argument("what", nargs="?", choices=["keep", "permanent", "share", "lift"], default=None)
+    p_blk.add_argument("--preview", action="store_true", help=tr("share: show what would be sent, send nothing"))
     p_blk.add_argument("ref", nargs="?", default=None, help=tr("id, IP, IP:port or intrusion:<account> (see arx blocks)"))
     p_unl = sub.add_parser("unlock", help=tr("view/unlock accounts locked by Arx"))
     p_unl.add_argument("user", nargs="?", help=tr("account to unlock (no account: list locked)"))

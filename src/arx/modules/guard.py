@@ -517,6 +517,25 @@ def _intrusions(findings: list[dict], cfg: dict | None, enforce: bool) -> list[d
     return intrusion.step(findings, cfg, enforce)
 
 
+_reporting = threading.Event()
+
+
+def _reports_due() -> bool:
+    from arx.modules import netreport
+    return not _reporting.is_set() and bool(netreport.pending())
+
+
+def _send_reports(cfg: dict | None) -> None:
+    from arx.modules import netreport
+    _reporting.set()
+    try:
+        netreport.send_due(config.load_config() or cfg)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        _reporting.clear()
+
+
 _hunting = threading.Event()
 
 
@@ -2354,6 +2373,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             threading.Thread(target=consensus.participate_safely, args=(cfg,), daemon=True).start()
         if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
             threading.Thread(target=telemetry.send_safely, daemon=True).start()
+        if not once and _quietly(_reports_due, False):   # rc10: lo que decidiste avisar a la red de Arx
+            threading.Thread(target=_send_reports, args=(cfg,), name="arx-netreport", daemon=True).start()
         if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
             threading.Thread(target=_hunt_safely, args=(cfg,), name="arx-hunt", daemon=True).start()
         expired = response.expire_blocks()  # auto-expira bloqueos Tier 1 vencidos

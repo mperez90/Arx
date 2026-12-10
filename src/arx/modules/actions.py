@@ -42,7 +42,8 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift"}
 # retirar), bloquear o confinar una cuenta, matar y poner en cuarentena, congelar.
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
-ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "lift")
+ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
+           "lift")
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
 
@@ -63,6 +64,7 @@ def label(action: str) -> str:
             "block": tr("⛔ Block the source"), "keep": tr("👍 Well done"), "unlock": tr("↩ Unlock the account"),
             "shadow": tr("🌘 Back to the shadow"), "recover": tr("♻ Recover the files"),
             "hold": tr("⏸ Keep it blocked"), "permanent": tr("🔒 Make it permanent"),
+            "share": tr("📣 Ban and warn the network"),
             "lift": tr("↩ Lift the block")}[action]
 
 
@@ -96,7 +98,7 @@ def block_decision_offers(group: str, detail: str) -> list[dict]:
     if not any(e["group"] == group for e in response.pending_decisions()):
         return []
     ctx = {"fp": f"blocks:{group}", "sev": "crit", "kind": "block_decisions", "detail": str(detail or "")[:300]}
-    return [{"action": a, "ref": group, **ctx} for a in ("hold", "permanent", "lift")]
+    return [{"action": a, "ref": group, **ctx} for a in ("hold", "permanent", "share", "lift")]
 
 
 def offers(finding: dict, outcome: dict) -> list[dict]:
@@ -179,6 +181,7 @@ def describe(entry: dict) -> str:
             "recover": tr("bring back the files the encryptor touched"),
             "hold": tr("keep {ref} blocked with no time limit", ref=entry.get("ref")),
             "permanent": tr("make the blocks of {ref} permanent", ref=entry.get("ref")),
+            "share": tr("make the blocks of {ref} permanent and warn the Arx network", ref=entry.get("ref")),
             "lift": tr("lift the blocks of {ref}", ref=entry.get("ref"))}.get(entry.get("action"),
                                                                              str(entry.get("action") or "?"))
     return f"{what}: {entry.get('detail') or ''}".strip(": ")
@@ -253,6 +256,8 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         return response.decide_blocks(ref, "kept", by)
     if action == "permanent":
         return response.decide_blocks(ref, "permanent", by)
+    if action == "share":
+        return response.decide_blocks(ref, "shared", by)
     if action == "lift":
         return response.lift_blocks(ref, by)
     if action == "keep":

@@ -1546,20 +1546,30 @@ def pending_decisions() -> list[dict]:
 def decide_blocks(ref: str, decision: str, by: str, now=None) -> tuple[bool, str]:
     """Mantener («kept») o hacer permanente un bloqueo sin plazo (o todos los de una intrusión). Endurece: no pide
     palabra. Levantarlo es `lift_blocks` (afloja: con palabra o código)."""
-    if decision not in ("kept", "permanent"):
+    if decision not in ("kept", "permanent", "shared"):
         return False, tr("unknown decision")
     now = now or _now()
+    shared = decision == "shared"   # rc10: permanente y, además, avisado a la red de Arx con su informe
+    if shared:
+        decision = "permanent"
     with config.locked():
         blocks = _load_blocks()
         hits = _decidable_matches(ref, blocks)
         if not hits:
             return False, tr("no block waiting for a decision matches {q}", q=ref)
         for b in hits:
-            b.update(decision=decision, decided_by=str(by)[:60], decided_at=_iso(now))
+            b.update(decision=decision, decided_by=str(by)[:60], decided_at=_iso(now),
+                     **({"shared": True} if shared else {}))
         _save_blocks(blocks)
         if decision == "permanent":
             _add_permanent(hits)
-    what = tr("kept with no time limit") if decision == "kept" else tr("made permanent")
+    n_shared = 0
+    if shared:
+        from arx.modules import netreport
+        n_shared = netreport.queue([r for r in (netreport.build(b) for b in hits) if r])
+    what = tr("kept with no time limit") if decision == "kept" else (
+        tr("made permanent and reported to the Arx network ({n} report(s) queued)", n=n_shared) if shared
+        else tr("made permanent"))
     record({"kind": "block_decision", "sev": "info", "decision": decision, "by": str(by)[:60],
             "detail": tr("{n} block(s) {what}: {d}", n=len(hits), what=what,
                          d="; ".join(str(b.get("detail") or "") for b in hits[:3]))})

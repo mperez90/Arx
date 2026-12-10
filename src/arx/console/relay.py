@@ -32,7 +32,7 @@ MAX_ITEMS = 50
 MAX_ACTIONS = 5
 MAX_RESULTS = 20
 MUTE_MAX_H = 24
-ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "lift")
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "lift")
 # mantener o hacer permanente un bloqueo sin plazo endurece: sin código; levantarlo afloja: con código
 NEEDS_CODE = {"undo", "authorize", "mute", "lift"}
 _DECISION_REF = re.compile(r"^[0-9A-Za-z_.:@\-]{1,100}$")   # intrusion:<cuenta>, una IP, IP:puerto o una huella
@@ -42,7 +42,7 @@ _CODE_RE = re.compile(r"^\d{6}$")
 # nombre de un fichero en cuarentena, con espacios; nunca caracteres de control
 _REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compile(r"^[0-9A-Za-z_-]{1,40}$"),
          "mute": re.compile(r"^\d{1,2}$"), "block": re.compile(r"^[0-9A-Fa-f.:]{2,45}$"),
-         "hold": _DECISION_REF, "permanent": _DECISION_REF, "lift": _DECISION_REF}
+         "hold": _DECISION_REF, "permanent": _DECISION_REF, "share": _DECISION_REF, "lift": _DECISION_REF}
 
 
 def valid_ref(action: str, ref: str) -> bool:
@@ -206,6 +206,8 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
         return response.decide_blocks(ref, "kept", "console")
     if action == "permanent":
         return response.decide_blocks(ref, "permanent", "console")
+    if action == "share":
+        return response.decide_blocks(ref, "shared", "console")
     if action == "lift":
         return response.lift_blocks(ref, "console")
     return False, tr("Unknown action.")

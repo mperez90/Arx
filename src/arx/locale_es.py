@@ -5642,4 +5642,18 @@ ES = {
         "el proceso escondido no se pudo identificar con seguridad (nacimiento o programa ilegibles): solo observado",
     "hidden process":
         "proceso escondido",
+    "\nDecide by id, IP, IP:port or a whole intrusion (intrusion:<account>):\n  arx blocks keep <ref>        keep it blocked with no time limit (no more reminders)\n  arx blocks permanent <ref>   permanent: it comes back even if the block registry is lost\n  arx blocks share <ref>       permanent, and reported to the Arx network (--preview: see it first)\n  arx blocks lift <ref>        lift it (asks for your word)":
+        "\nDecide por id, IP, IP:puerto o una intrusión entera (intrusion:<cuenta>):\n  arx blocks keep <ref>        mantenerlo bloqueado sin plazo (sin más recordatorios)\n  arx blocks permanent <ref>   permanente: vuelve aunque se pierda el registro de bloqueos\n  arx blocks share <ref>       permanente, y avisado a la red de Arx (--preview: verlo antes)\n  arx blocks lift <ref>        levantarlo (pide tu palabra)",
+    "share: show what would be sent, send nothing":
+        "share: enseñar lo que se enviaría, sin enviar nada",
+    "📣 Ban and warn the network":
+        "📣 Banear y avisar a la red",
+    "make the blocks of {ref} permanent and warn the Arx network":
+        "hacer permanentes los bloqueos de {ref} y avisar a la red de Arx",
+    "Nothing to share: only public addresses of an intrusion or a repeat offender can be reported.":
+        "Nada que compartir: solo se avisan direcciones públicas de una intrusión o de un reincidente.",
+    "This is exactly what would be sent to the Arx network (nothing else from your server):":
+        "Esto es exactamente lo que se enviaría a la red de Arx (nada más de tu servidor):",
+    "made permanent and reported to the Arx network ({n} report(s) queued)":
+        "hecho permanente y avisado a la red de Arx ({n} informe(s) en cola)",
 }
