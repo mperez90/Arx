@@ -33,6 +33,11 @@ from arx.modules import dnswatch
 GROUP = 8
 PREFIX = "arxnew:"
 RATE = "20/second burst 50 packets"
+# el aviso de un corte de salida (profile.py: un servicio vigilado sale fuera de lo permitido). Lo deja una regla sin
+# veredicto delante de la que corta; aquí solo despierta al vigía de salida, que lee entonces sus conjuntos (antes
+# los leía cada 2 s: un 0,1 % de CPU en reposo)
+EGRESS_PREFIX = "arxegr:"
+EGRESS_RATE = "5/second burst 10 packets"
 SEEN_TTL = "10m"
 OLD_SETS = ("seen_out4", "seen_out6")    # los de 0.1.0rc2 (solo destino, una hora): se retiran al instalar
 WAKE_GAP_S = 5.0          # como mucho un despertar cada 5 s (y solo del barrido ligero: guard.LIGHT_WAKES)
@@ -68,9 +73,10 @@ def _dest(payload: bytes | None) -> tuple[str | None, int | None]:
     return None, None
 
 
-def events(data: bytes) -> list[tuple[int | None, str | None, int | None]]:
-    """(uid, destino, puerto) de cada aviso de conexión nueva de Arx en un datagrama de NFLOG."""
-    out, off = [], 0
+def scan(data: bytes) -> tuple[list[tuple[int | None, str | None, int | None]], int]:
+    """De un datagrama de NFLOG: (uid, destino, puerto) de cada aviso de conexión nueva, y cuántos avisos de corte de
+    salida trae."""
+    out, egress, off = [], 0, 0
     while off + 16 <= len(data):
         length, mtype = struct.unpack_from("=IH", data, off)
         if length < 16 or off + length > len(data):
@@ -85,6 +91,8 @@ def events(data: bytes) -> list[tuple[int | None, str | None, int | None]]:
                 body, t = data[a + 4:a + alen], atype & 0x7FFF
                 if t == dnswatch.NFULA_PREFIX and body.startswith(PREFIX.encode()):
                     ours = True
+                elif t == dnswatch.NFULA_PREFIX and body.startswith(EGRESS_PREFIX.encode()):
+                    egress += 1
                 elif t == NFULA_UID and len(body) >= 4:
                     uid = struct.unpack("!I", body[:4])[0]
                 elif t == dnswatch.NFULA_PAYLOAD:
@@ -93,7 +101,26 @@ def events(data: bytes) -> list[tuple[int | None, str | None, int | None]]:
             if ours:
                 out.append((uid, *_dest(payload)))
         off += (length + 3) & ~3
-    return out
+    return out, egress
+
+
+def events(data: bytes) -> list[tuple[int | None, str | None, int | None]]:
+    """(uid, destino, puerto) de cada aviso de conexión nueva de Arx en un datagrama de NFLOG."""
+    return scan(data)[0]
+
+
+_egress_listeners: list = []
+
+
+def on_egress(callback) -> None:
+    """Quien quiere saber al momento de un corte de salida (el vigía de profile.py). Una vez."""
+    if callback not in _egress_listeners:
+        _egress_listeners.append(callback)
+
+
+def pushing() -> bool:
+    """¿Llegan los avisos de corte por NFLOG? (si no, el vigía de salida vuelve a mirar cada 2 s)"""
+    return _state["mode"] == "on"
 
 
 def remember(uid: int | None, daddr: str | None, port: int | None, now: float | None = None) -> None:
@@ -240,7 +267,13 @@ def _listen(sock: socket.socket, wake) -> None:
             _state.update(error=type(e).__name__)
             time.sleep(0.5)
             continue
-        evs = events(data)
+        evs, egress = scan(data)
+        if egress:
+            for cb in list(_egress_listeners):
+                try:
+                    cb()
+                except Exception:  # noqa: BLE001 - un oyente roto no para la escucha
+                    pass
         n = len(evs)
         if not n:
             continue

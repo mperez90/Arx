@@ -181,6 +181,40 @@ class DecoyChannel(Base):
         raw = json.dumps(outer).encode()
         return vaccines.update_decoy(fetch=lambda url: raw, pubkey=self.pub, cfg={}, now=now)
 
+    def test_the_nas_does_not_reissue_the_same_package(self):
+        """rc7: el firmador del NAS da una vuelta cada 10 min; sin nada nuevo, el paquete no se reemite (cada host lo
+        volvería a comprobar contra sus binarios), salvo cada 12 h para que no caduque."""
+        paths = {n: os.path.join(self.d, n) for n in ("ind.json", "nas.key", "deleg.json", "serial.json", "out.json")}
+        with open(paths["ind.json"], "w") as f:
+            json.dump(INDICATORS, f)
+        with open(paths["nas.key"], "w") as f:
+            f.write(self.nas.hex())
+        with open(paths["deleg.json"], "w") as f:
+            json.dump(self.deleg, f)
+        argv = ["decoy-feed", "--from", paths["ind.json"], "--source", "d1", "--key", paths["nas.key"],
+                "--delegation", paths["deleg.json"], "--state", paths["serial.json"], "--out", paths["out.json"]]
+        clock = [NOW]
+        with mock.patch.object(feed, "_now", lambda: clock[0]):
+            self.assertEqual(feed.main(argv), 0)
+            first = os.path.getmtime(paths["out.json"])
+            os.unlink(paths["out.json"])
+            clock[0] = NOW + timedelta(minutes=10)
+            self.assertEqual(feed.main(argv), 0)
+            self.assertFalse(os.path.exists(paths["out.json"]))          # nada nuevo: no se escribe
+            with open(paths["serial.json"]) as f:
+                self.assertEqual(json.load(f)["serial"], 1)
+            with open(paths["ind.json"], "w") as f:                       # un atacante nuevo: paquete nuevo
+                json.dump({**INDICATORS, "ips": INDICATORS["ips"] + ["185.220.101.9"]}, f)
+            self.assertEqual(feed.main(argv), 0)
+            self.assertTrue(os.path.exists(paths["out.json"]))
+            with open(paths["serial.json"]) as f:
+                self.assertEqual(json.load(f)["serial"], 2)
+            os.unlink(paths["out.json"])
+            clock[0] = NOW + timedelta(hours=13)                          # lo mismo, pero hace 12 h: se renueva
+            self.assertEqual(feed.main(argv), 0)
+            self.assertTrue(os.path.exists(paths["out.json"]))
+        self.assertTrue(first)
+
     def test_a_decoy_finding_reaches_a_host(self):
         out = self.receive_decoy(self.pkg())
         self.assertTrue(out["ok"], out)
@@ -240,6 +274,52 @@ class DecoyChannel(Base):
             self.assertTrue(vaccines.decoy_due())
             self.receive_decoy(self.pkg(), now=datetime.now(timezone.utc))
             self.assertFalse(vaccines.decoy_due())
+
+
+
+class HostSamples(unittest.TestCase):
+    """rc7: el canal de los señuelos trae un paquete cada pocos minutos; releer y resumir 200 binarios del host cada vez
+    costaba ~0,3 s. Lo que no cambió no se vuelve a leer; lo que cambió, sí."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for n in ("a", "b"):
+            with open(os.path.join(self.d, n), "wb") as f:
+                f.write(n.encode() * 100)
+        self.hashed = []
+        real = vaccines.hashlib.sha256
+
+        def counting(data=b""):
+            self.hashed.append(len(data))
+            return real(data)
+        for p in (mock.patch.object(vaccines, "HOST_BIN_DIRS", (self.d,)),
+                  mock.patch.object(vaccines.hashlib, "sha256", counting),
+                  mock.patch.object(vaccines.statsig, "RACY_NS", -10 ** 12)):   # recién escritos, pero asentados
+            p.start()
+            self.addCleanup(p.stop)
+        vaccines._samples_cache.clear()
+        self.addCleanup(vaccines._samples_cache.clear)
+
+    def test_what_did_not_change_is_not_read_again(self):
+        first = vaccines._host_samples()
+        self.assertEqual(len(self.hashed), 2)
+        self.assertEqual(vaccines._host_samples(), first)
+        self.assertEqual(len(self.hashed), 2)
+        with open(os.path.join(self.d, "b"), "wb") as f:
+            f.write(b"otro contenido")
+        again = vaccines._host_samples()
+        self.assertEqual(len(self.hashed), 3)   # solo el que cambió
+        self.assertNotEqual(dict((p, h) for p, _, h in again), dict((p, h) for p, _, h in first))
+        os.unlink(os.path.join(self.d, "a"))
+        self.assertEqual([p for p, _, _ in vaccines._host_samples()], [os.path.join(self.d, "b")])
+        self.assertNotIn(os.path.join(self.d, "a"), vaccines._samples_cache)
+
+    def test_a_file_written_just_now_is_never_taken_from_the_cache(self):
+        with mock.patch.object(vaccines.statsig, "RACY_NS", 10 ** 15):
+            vaccines._host_samples()
+            vaccines._host_samples()
+        self.assertEqual(len(self.hashed), 4)
 
 
 if __name__ == "__main__":

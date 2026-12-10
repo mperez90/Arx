@@ -35,6 +35,7 @@ from arx import consensus, ed25519  # noqa: E402
 MAX_TTL_DAYS = 30
 DEFAULT_TTL_DAYS = 7
 DECOY_TTL_HOURS = 48           # el canal de los señuelos: los hosts no aceptan más de 72 h
+DECOY_REISSUE_HOURS = 12       # sin nada nuevo, el mismo paquete se renueva cada 12 h (no cada pocos minutos)
 MAX_DELEGATION_DAYS = 30
 KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT = "arx-vaccines", "master"
 _SOURCE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
@@ -88,6 +89,24 @@ def delegate(master: bytes, decoy_pub: str, days: int, serial: int, now: datetim
     now = now or _now()
     return consensus.seal({"kind": "decoy-delegation", "decoy_key": decoy_pub, "serial": serial,
                            "not_before": _iso(now), "not_after": _iso(now + timedelta(days=days))}, master)
+
+
+def decoy_digest(payload: dict, delegation: dict) -> str:
+    """Lo que hace distinto a un paquete de los señuelos: sus vacunas (id e indicadores) y la delegación que lo avala.
+    La fecha de emisión y la versión no cuentan: cambian en cada vuelta sin que cambie nada de lo que se protege."""
+    import hashlib
+    body = {"vaccines": sorted(({"id": v.get("id"), "iocs": v.get("iocs")} for v in payload.get("vaccines") or []),
+                               key=lambda x: str(x["id"])),
+            "delegation": delegation.get("sig") if isinstance(delegation, dict) else None}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def _parse_iso(value) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 def decoy_feed(indicators: list[dict], source: str, secret: bytes, delegation: dict, serial: int,
@@ -279,10 +298,22 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError):
             serial = 1
         out = decoy_feed(inds, a.source, secret, deleg, serial, a.hours)
+        payload = verify(out["feed"], ed25519.public_key(secret).hex())
+        digest = decoy_digest(payload, deleg)
+        try:
+            with open(a.state, encoding="utf-8") as f:
+                prev = json.load(f)
+        except (OSError, ValueError):
+            prev = {}
+        last = _parse_iso(prev.get("at")) if isinstance(prev, dict) else None
+        if (isinstance(prev, dict) and prev.get("digest") == digest and last is not None
+                and _now() - last < timedelta(hours=DECOY_REISSUE_HOURS)):
+            # lo mismo que hace un rato: cada host lo volvería a comprobar contra sus binarios para nada
+            print(f"decoy package {serial - 1} unchanged: nothing written")
+            return 0
         _write_json(a.out, out)
-        _write_json(a.state, {"serial": serial})
-        print(f"decoy package {serial}: {len(verify(out['feed'], ed25519.public_key(secret).hex())['vaccines'])} "
-              f"vaccine(s) → {a.out}")
+        _write_json(a.state, {"serial": serial, "digest": digest, "at": _iso(_now())})
+        print(f"decoy package {serial}: {len(payload['vaccines'])} vaccine(s) → {a.out}")
         return 0
     if a.cmd == "candidates":
         inds = []

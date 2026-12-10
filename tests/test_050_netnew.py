@@ -66,6 +66,35 @@ class Reader(unittest.TestCase):
         self.assertEqual(netnew.parse(data), 2)
         self.assertEqual(netnew.parse(b"\x00" * 10), 0)
 
+    def test_an_egress_cut_notice_is_told_apart(self):
+        """rc7: el aviso de corte de salida (`arxegr:`) no es una conexión nueva: solo despierta al vigía de salida."""
+        data = nflog(b"arxegr:") + nflog(b"arxnew:") + nflog(b"arxegr:")
+        evs, egress = netnew.scan(data)
+        self.assertEqual((len(evs), egress), (1, 2))
+        self.assertEqual(netnew.parse(data), 1)
+
+    def test_the_listener_tells_the_egress_watch_at_once(self):
+        told = []
+
+        class Sock:
+            def __init__(self):
+                self.left = [nflog(b"arxegr:")]
+
+            def recv(self, n):
+                if self.left:
+                    return self.left.pop()
+                netnew._stop.set()
+                raise netnew.socket.timeout()
+        netnew._stop.clear()
+        self.addCleanup(netnew._stop.clear)
+        self.addCleanup(netnew._egress_listeners.clear)
+        netnew.on_egress(lambda: told.append(1))
+        netnew.on_egress(lambda: 1 / 0)   # un oyente roto no para la escucha
+        woken = []
+        netnew._listen(Sock(), woken.append)
+        self.assertEqual(told, [1])
+        self.assertEqual(woken, [])   # no es una conexión nueva: el barrido no despierta por esto
+
     def test_wakes_at_most_every_gap(self):
         class Sock:
             def __init__(self):

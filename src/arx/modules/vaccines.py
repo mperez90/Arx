@@ -158,9 +158,14 @@ def _unsafe_regex(pattern: str) -> str | None:
     return None
 
 
+_samples_cache: dict[str, tuple] = {}
+
+
 def _host_samples() -> list[tuple[str, bytes, str]]:
-    """Binarios reales del host: (ruta, inicio del fichero, sha256), con presupuesto de tiempo."""
-    out = []
+    """Binarios reales del host: (ruta, inicio del fichero, sha256), con presupuesto de tiempo. Lo que no cambió (firma
+    de statsig: con ctime y sin fiarse de lo recién escrito) no se vuelve a leer ni a resumir: el canal de los señuelos
+    trae un paquete cada pocos minutos y releer 200 binarios cada vez costaba ~0,3 s (0,03 % de CPU en reposo)."""
+    out, seen = [], set()
     deadline = time.monotonic() + HOST_SWEEP_BUDGET_S
     for d in HOST_BIN_DIRS:
         try:
@@ -172,13 +177,27 @@ def _host_samples() -> list[tuple[str, bytes, str]]:
                 return out
             path = os.path.join(d, name)
             try:
-                if not os.path.isfile(path) or os.path.getsize(path) > 16 * 1024 * 1024:
-                    continue
+                st = os.stat(path)
+            except OSError:
+                continue
+            if not os.path.isfile(path) or st.st_size > 16 * 1024 * 1024:
+                continue
+            sig = statsig.sig(st)
+            seen.add(path)
+            hit = _samples_cache.get(path)
+            if hit is not None and hit[0] == sig:
+                out.append((path, hit[1], hit[2]))
+                continue
+            try:
                 with open(path, "rb") as f:
                     data = f.read()
             except OSError:
                 continue
-            out.append((path, data[:HOST_SWEEP_READ], hashlib.sha256(data).hexdigest()))
+            sample = (path, data[:HOST_SWEEP_READ], hashlib.sha256(data).hexdigest())
+            _samples_cache[path] = (sig, sample[1], sample[2])
+            out.append(sample)
+    for gone in set(_samples_cache) - seen:
+        _samples_cache.pop(gone, None)
     return out
 
 

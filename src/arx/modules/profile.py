@@ -328,7 +328,27 @@ def _setup_structure(response) -> bool:
                          "2", "@watched_obs", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
                          "add", f"@novel{fam}", *key])
     ok = all(_nft(*c) for c in cmds)
+    _egress["push"] = _egress_push_rules(output, new)
     return _replace_seen_rules(migrate) if ok and migrate else ok
+
+
+def _egress_push_rules(output: str, new: list) -> bool:
+    """El aviso al momento de un corte de salida (rc7): una regla sin veredicto, al principio de la cadena (delante de
+    la que corta), deja un mensaje por NFLOG en el grupo de netnew cuando un servicio vigilado sale fuera de lo
+    permitido. Con límite de tasa: un servicio que insiste no inunda. Si no se puede (un núcleo sin nfnetlink_log), el
+    vigía sigue leyendo los conjuntos cada 2 s: nunca tumba el resto de la estructura."""
+    from arx.modules import netnew
+    rules = output.splitlines()
+    ok = True
+    for fam, addr in (("4", "ip"), ("6", "ip6")):
+        for wset in ("watched2", "watched_obs"):
+            if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"@{wset} " in r and f"@ok{fam}" in r for r in rules):
+                continue
+            ok = _nft("insert", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level", "2", f"@{wset}",
+                      *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
+                      "limit", "rate", *netnew.EGRESS_RATE.split(), "log", "prefix", f'"{netnew.EGRESS_PREFIX}"',
+                      "group", str(netnew.GROUP)) and ok
+    return ok
 
 
 def _seen_rules(new: list, fam: str, key: list) -> tuple[list, list]:
@@ -440,7 +460,13 @@ def _live_cgroups(fresh: bool = False) -> dict[int, str]:
 EGRESS_WATCH_S = 2.0
 EGRESS_SLOW_S = 10.0
 EGRESS_SLOW_OVER = 2000
-_egress = {"mode": "off", "stop": threading.Event()}
+EGRESS_PUSH_IDLE_S = 60.0   # con los avisos por NFLOG, leer los conjuntos sin aviso es solo una red de seguridad
+EGRESS_MIN_GAP_S = 1.0      # un servicio que insiste contra un destino cortado no hace leer más de una vez por segundo
+_egress = {"mode": "off", "stop": threading.Event(), "kick": threading.Event(), "push": False}
+
+
+def _egress_kick() -> None:
+    _egress["kick"].set()
 
 
 def _egress_keys() -> frozenset | None:
@@ -463,20 +489,34 @@ def egress_watch_start(wake) -> bool:
         return False
     _egress["mode"] = "on"
     _egress["stop"].clear()
+    from arx.modules import netnew
+    netnew.on_egress(_egress_kick)
 
     def loop():
-        prev, wait = _egress_keys() or frozenset(), EGRESS_WATCH_S
-        while not _egress["stop"].wait(wait):
+        prev, wait, last = _egress_keys() or frozenset(), EGRESS_WATCH_S, time.monotonic()
+        while not _egress["stop"].is_set():
+            _egress["kick"].wait(wait)
+            _egress["kick"].clear()
+            if _egress["stop"].is_set():
+                break
+            gap = EGRESS_MIN_GAP_S - (time.monotonic() - last)
+            if gap > 0 and _egress["stop"].wait(gap):
+                break
             try:
                 cur = _egress_keys()
             except Exception:  # noqa: BLE001 - el vigía no tumba al guardián: queda el barrido
                 _egress["mode"] = "failed"
                 return
+            last = time.monotonic()
             if cur is None:
                 continue
             if cur - prev:
                 wake("egress")
-            prev, wait = cur, EGRESS_SLOW_S if len(cur) > EGRESS_SLOW_OVER else EGRESS_WATCH_S
+            prev = cur
+            if _egress["push"] and netnew.pushing():
+                wait = EGRESS_PUSH_IDLE_S
+            else:
+                wait = EGRESS_SLOW_S if len(cur) > EGRESS_SLOW_OVER else EGRESS_WATCH_S
         _egress["mode"] = "off"
 
     threading.Thread(target=loop, name="arx-egress", daemon=True).start()
@@ -485,6 +525,7 @@ def egress_watch_start(wake) -> bool:
 
 def egress_watch_stop() -> None:
     _egress["stop"].set()
+    _egress["kick"].set()
 
 
 def _nl_elements(set_name: str):
