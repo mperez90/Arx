@@ -35,6 +35,13 @@ when drawn, what others report. What a jury approves reaches every Arx through a
 - **The relay holds no keys.** A Cloudflare Worker receives signed envelopes and serves what the authority signs; it
   does not draw juries, count votes or sign anything. Rate limits per network prefix and per day; no logs of headers or
   addresses; your server's provider, country and a keyed hash of its /16, never the full address.
+- **A stable network, for reporters and jurors.** A juror needs 14 days on the same network provider and country, and
+  a report is only accepted from the provider and country the reporter has sent heartbeats from for 7 days: reporting
+  through a VPN to keep one's own other servers eligible for one's jury does not work. One that always uses the VPN
+  still meets the caps per provider, range and country on every jury.
+- **Built to grow.** What the authority publishes is paged: a signed index with the SHA-256 of every page. A server
+  downloads only the page of its own key and those of its own reports, and applies nothing from an index whose pages do
+  not match it. No file the relay serves grows past its limit as the network does.
 
 It replaces the paid-organization voting channel of earlier releases, which never opened: one consensus mechanism.
 Commands: `arx network status | join | leave | sync | reviews | preview`. Manual: section 11.4.1.
