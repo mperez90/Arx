@@ -1403,5 +1403,173 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(int(f.read()), int(self.w.t))
 
 
+# ── R2 · red estable del informante y de los jurados ─────────────────────────
+class StableNetwork(unittest.TestCase):
+    """«14 días con latidos desde la misma red»: el ASN y el país, no el /16."""
+
+    def setUp(self):
+        self.w = mature(self)
+        self.node = self.w.nodes[3]
+
+    def row(self, node=None):
+        return self.w.authority.store.one("SELECT * FROM nodes WHERE node = ?", (node or self.node).pub)
+
+    def move(self, node, **network):
+        """El nodo late desde otra red (un minuto después, para que el latido no sea un reenvío)."""
+        for field, value in network.items():
+            setattr(node, field, value)
+        self.w.t += 60
+        self.w.beat_all([node])
+        self.w.cycle()
+
+    def rejected(self, cid, why):
+        c = self.w.case(cid)
+        self.assertEqual((c["status"], c["reason"]), ("rejected", why))
+
+    def test_net_since_is_when_the_asn_or_the_country_last_changed_and_not_the_prefix(self):
+        first = self.row()["first_seen"]
+        self.assertEqual(self.row()["net_since"], first)                # desde su primer latido
+        self.move(self.node, prefix="otro-16")                          # el /16 puede variar dentro del mismo ASN
+        self.assertEqual(self.row()["net_since"], first)
+        self.move(self.node)                                            # y lo mismo, otra vez
+        self.assertEqual(self.row()["net_since"], first)
+        self.move(self.node, asn=64999)
+        self.assertEqual(self.row()["net_since"], int(self.w.t))
+        since = self.row()["net_since"]
+        self.move(self.node)
+        self.assertEqual(self.row()["net_since"], since)
+        self.move(self.node, country="ZZ")
+        self.assertEqual(self.row()["net_since"], int(self.w.t))
+        self.assertGreater(self.row()["net_since"], since)
+
+    def test_a_juror_that_changed_network_is_not_one_until_it_has_been_stable_for_the_juror_age(self):
+        w = self.w
+        self.assertTrue(w.authority._juror_ok(self.row(), int(w.t)))
+        self.move(self.node, asn=64999)
+        self.assertFalse(w.authority._juror_ok(self.row(), int(w.t)))
+        w.days(13)
+        self.assertFalse(w.authority._juror_ok(self.row(), int(w.t)))   # 13 días: aún no
+        w.days(1)
+        self.assertTrue(w.authority._juror_ok(self.row(), int(w.t)))    # 14 días desde el cambio
+
+    def test_a_node_that_moved_leaves_the_next_pool_snapshot(self):
+        w = self.w
+        w.t += HOUR
+        w.beat_all()
+        w.cycle()
+        self.assertIn(self.node.pub, [e["node"] for e in json.loads(w.authority.store.one(
+            "SELECT entries FROM pools ORDER BY h DESC")["entries"])])
+        self.move(self.node, country="ZZ")
+        w.t += HOUR
+        w.beat_all()
+        w.cycle()
+        self.assertNotIn(self.node.pub, [e["node"] for e in json.loads(w.authority.store.one(
+            "SELECT entries FROM pools ORDER BY h DESC")["entries"])])
+
+    def test_a_report_from_another_network_than_the_registered_one_is_rejected(self):
+        """El informe por VPN de quien late desde casa: ni el ASN ni el país del informe son los de sus latidos."""
+        w = self.w
+        w.ready_for_a_report()
+        reporter = w.nodes[0]
+        for i, (field, value) in enumerate((("asn", 64999), ("country", "ZZ"))):
+            cid = w.report(reporter, target=f"45.9.148.{100 + i}", relay={field: value}, at=int(w.t) - i)
+            w.cycle()
+            self.rejected(cid, "network")
+        cid = w.report(reporter, target="45.9.148.120", relay={"prefix_h": "otro-16"}, at=int(w.t) - 5)
+        w.cycle()
+        self.assertEqual(w.case(cid)["status"], "waiting")              # solo el /16: es la misma red
+
+    def test_a_report_that_does_not_say_its_network_is_still_an_attributes_problem(self):
+        w = self.w
+        w.ready_for_a_report()
+        cid = w.report(w.nodes[0], relay={"asn": None})
+        w.cycle()
+        self.rejected(cid, "attributes")
+
+    def test_a_reporter_that_changed_network_waits_the_reporter_age_even_if_it_always_reports_from_there(self):
+        w = self.w
+        w.ready_for_a_report()
+        reporter = w.nodes[0]
+        self.move(reporter, asn=64999)                                  # latidos e informes, ya desde la red nueva
+        cid = w.report(reporter, target="45.9.148.130")
+        w.cycle()
+        self.rejected(cid, "reporter")
+        w.days(6)
+        cid = w.report(reporter, target="45.9.148.131")
+        w.cycle()
+        self.rejected(cid, "reporter")
+        w.days(1)                                                       # 7 días
+        cid = w.report(reporter, target="45.9.148.132")
+        w.cycle()
+        self.assertEqual(w.case(cid)["status"], "waiting")
+
+    def test_the_jury_of_that_case_is_drawn_without_the_reporters_registered_network(self):
+        w = self.w
+        w.ready_for_a_report()
+        reporter = w.nodes[0]
+        cid = w.report(reporter)
+        w.draw(cid)
+        panel = w.panel(cid)
+        shared = {n.pub for n in w.nodes if n.asn == reporter.asn or n.country == reporter.country
+                  or n.prefix == reporter.prefix}
+        self.assertFalse(shared & {p["node"] for p in panel["panel"]})
+
+    def test_the_lab_applies_the_same_rules_with_lab_ages(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        nodes = [Node(i, asn=64500, country="ES", prefix="mismo") for i in range(3)]
+        w = World(root, nodes, net="lab")
+        self.addCleanup(w.authority.close)
+        w.beat_all()
+        w.cycle()
+        w.t += 600
+        w.beat_all()
+        w.cycle()
+        mover = nodes[0]
+        self.assertTrue(w.authority._reporter_ok(mover.pub, int(w.t)))
+        self.assertTrue(w.authority._juror_ok(w.authority.store.one("SELECT * FROM nodes WHERE node = ?", mover.pub),
+                                              int(w.t)))
+        mover.asn = 64999
+        w.t += 60
+        w.beat_all([mover])
+        w.cycle()
+        row = w.authority.store.one("SELECT * FROM nodes WHERE node = ?", mover.pub)
+        self.assertFalse(w.authority._reporter_ok(mover.pub, int(w.t)))
+        self.assertFalse(w.authority._juror_ok(row, int(w.t)))
+        w.t += 600
+        w.beat_all()
+        w.cycle()
+        self.assertTrue(w.authority._reporter_ok(mover.pub, int(w.t)))
+        self.assertTrue(w.authority._juror_ok(row, int(w.t)))
+        cid = w.report(mover, relay={"asn": 64500})                      # del ASN de antes: no es la red registrada
+        w.cycle()
+        self.assertEqual((w.case(cid)["status"], w.case(cid)["reason"]), ("rejected", "network"))
+
+    def test_a_state_from_before_net_since_is_migrated_without_losing_anyone(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        state = os.path.join(root, "state")
+        os.makedirs(state)
+        import sqlite3
+        db = sqlite3.connect(os.path.join(state, "authority.db"))
+        db.executescript("""
+            CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            CREATE TABLE nodes(node TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+              beat_at INTEGER NOT NULL, x25519 TEXT NOT NULL, ai INTEGER NOT NULL, participate INTEGER NOT NULL,
+              version TEXT, asn INTEGER, country TEXT, prefix_h TEXT, admitted INTEGER,
+              suspended_until INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO meta VALUES('net', '"prod"');
+            INSERT INTO nodes VALUES('ab', 1000, 5000, 5000, 'x', 1, 1, '0.1.0', 64500, 'ES', 'p', NULL, 0);
+        """)
+        db.commit()
+        db.close()
+        made = authority.Authority(state, "prod", worker="https://relay.test", secret=NAS, clock=lambda: T0)
+        self.addCleanup(made.close)
+        self.assertEqual(made.store.one("SELECT net_since FROM nodes")[0], 1000)
+        again = authority.Authority(state, "prod", worker="https://relay.test", secret=NAS, clock=lambda: T0)
+        self.addCleanup(again.close)                                     # abrir otra vez no lo toca
+        self.assertEqual(again.store.one("SELECT net_since FROM nodes")[0], 1000)
+
+
 if __name__ == "__main__":
     unittest.main()

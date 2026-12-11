@@ -94,7 +94,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS nodes(node TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
   beat_at INTEGER NOT NULL, x25519 TEXT NOT NULL, ai INTEGER NOT NULL, participate INTEGER NOT NULL, version TEXT,
-  asn INTEGER, country TEXT, prefix_h TEXT, admitted INTEGER, suspended_until INTEGER NOT NULL DEFAULT 0);
+  asn INTEGER, country TEXT, prefix_h TEXT, admitted INTEGER, suspended_until INTEGER NOT NULL DEFAULT 0,
+  net_since INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS seen_days(node TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(node, day));
 CREATE TABLE IF NOT EXISTS pools(h INTEGER PRIMARY KEY, root TEXT NOT NULL, prev TEXT NOT NULL, size INTEGER NOT NULL,
   asns INTEGER NOT NULL, entries TEXT NOT NULL);
@@ -205,6 +206,10 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(SCHEMA)
+        if not any(c["name"] == "net_since" for c in self.db.execute("PRAGMA table_info(nodes)")):
+            # un estado anterior a la red estable (rc11): nadie pierde lo que ya tenía, su red cuenta desde su alta
+            self.db.execute("ALTER TABLE nodes ADD COLUMN net_since INTEGER NOT NULL DEFAULT 0")
+            self.db.execute("UPDATE nodes SET net_since = first_seen")
 
     def close(self) -> None:
         self.db.close()
@@ -354,7 +359,7 @@ class Authority:
         if not _hex64(beat.get("x25519")) or not isinstance(beat.get("ai"), bool) \
                 or not isinstance(beat.get("participate"), bool):
             return "fields"
-        old = self.store.one("SELECT beat_at FROM nodes WHERE node = ?", node)
+        old = self.store.one("SELECT beat_at, asn, country, net_since FROM nodes WHERE node = ?", node)
         if old and at <= old["beat_at"]:
             return "replay"
         version = beat.get("version")
@@ -364,19 +369,28 @@ class Authority:
                   asn if _int(asn, 0, 2**32) else None,
                   country if isinstance(country, str) and 0 < len(country) <= 8 else None,
                   prefix if isinstance(prefix, str) and 0 < len(prefix) <= 128 else None)
+        # la red estable es el ASN y el país: el /16 puede variar dentro del mismo ASN. Cambiar de uno (o dejar de
+        # saberlo) reinicia la cuenta: la antigüedad que cuenta es la de latir desde la misma red
+        same = old and (old["asn"], old["country"]) == (values[4], values[5])
         self.store.db.execute(
             "INSERT INTO nodes(node, first_seen, last_seen, beat_at, x25519, ai, participate, version, asn, country, "
-            "prefix_h) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node) DO UPDATE SET last_seen = excluded.last_seen, "
-            "beat_at = excluded.beat_at, x25519 = excluded.x25519, ai = excluded.ai, participate = excluded.participate, "
-            "version = excluded.version, asn = excluded.asn, country = excluded.country, prefix_h = excluded.prefix_h",
-            (node, now, now, at, *values))
+            "prefix_h, net_since) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node) DO UPDATE SET "
+            "last_seen = excluded.last_seen, beat_at = excluded.beat_at, x25519 = excluded.x25519, ai = excluded.ai, "
+            "participate = excluded.participate, version = excluded.version, asn = excluded.asn, "
+            "country = excluded.country, prefix_h = excluded.prefix_h, net_since = excluded.net_since",
+            (node, now, now, at, *values, old["net_since"] if same else now))
         self.store.db.execute("INSERT OR IGNORE INTO seen_days(node, day) VALUES(?, ?)", (node, now // DAY))
         return None
 
     def _reporter_ok(self, node: str, now: int) -> bool:
         row = self.store.one("SELECT * FROM nodes WHERE node = ?", node)
         return bool(row and now - row["first_seen"] >= self.policy.reporter_age
+                    and now - row["net_since"] >= self.policy.reporter_age
                     and now - row["last_seen"] <= self.policy.seen_within and row["suspended_until"] <= now)
+
+    def _registered_network(self, node: str, attributes: dict) -> bool:
+        row = self.store.one("SELECT asn, country FROM nodes WHERE node = ?", node)
+        return bool(row and (row["asn"], row["country"]) == (attributes["asn"], attributes["country"]))
 
     def _report(self, row: dict, now: int) -> str | None:
         """Un informe del relevo: se guarda (aceptado a la espera de sorteo, o rechazado con su porqué)."""
@@ -413,6 +427,10 @@ class Authority:
                 reason = "never_block"
             elif not (_int(attributes["asn"], 0, 2**32) and attributes["country"] and attributes["prefix_h"]):
                 reason = "attributes"  # sin ellos no se puede apartar del jurado a quien comparte su red
+            elif not self._registered_network(node, attributes):
+                # informa desde otra red que la de sus latidos (una VPN): el jurado se aparta por la red del informe y
+                # así colaría a los de su red real. Solo cuentan el ASN y el país: el /16 puede variar dentro del ASN
+                reason = "network"
             else:
                 reporter = json.dumps({"node": node, **attributes})
         self.store.db.execute(
@@ -481,8 +499,8 @@ class Authority:
         policy = self.policy
         if not (row["ai"] and row["participate"] and row["asn"] is not None and row["country"] and row["prefix_h"]):
             return False
-        if now - row["first_seen"] < policy.juror_age or now - row["last_seen"] > policy.seen_within \
-                or row["suspended_until"] > now:
+        if now - row["first_seen"] < policy.juror_age or now - row["net_since"] < policy.juror_age \
+                or now - row["last_seen"] > policy.seen_within or row["suspended_until"] > now:
             return False
         days = self.store.one("SELECT COUNT(*) FROM seen_days WHERE node = ? AND day > ?", row["node"],
                               now // DAY - policy.seen_window)[0]
