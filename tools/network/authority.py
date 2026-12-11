@@ -695,14 +695,17 @@ class Authority:
         with self.store.tx():
             if self.store.one("SELECT 1 FROM pools WHERE h = ?", h):
                 return
-            eligible = [r for r in self.store.all("SELECT * FROM nodes") if self._juror_ok(r, now) and self._entry_ok(r)]
+            eligible = [r for r in self.store.all("SELECT * FROM nodes") if self._juror_ok(r, now)]
             members = [r for r in eligible if r["admitted"] is not None]
             newcomers = sorted((r for r in eligible if r["admitted"] is None), key=lambda r: (r["first_seen"], r["node"]))
             admitted_now = self.store.one("SELECT COUNT(*) FROM nodes WHERE admitted = ?", period)[0]
             room = max(0, max(ADMIT_MIN, int(len(members) * ADMIT_SHARE)) - admitted_now)
             for r in newcomers[:room]:
                 self.store.db.execute("UPDATE nodes SET admitted = ? WHERE node = ?", (period, r["node"]))
-            entries = sorted((jury.pool_entry(dict(r)) for r in members + newcomers[:room]), key=lambda p: p["node"])
+            # la admisión (quiénes son miembros y cuántas altas caben) no depende de lo que se publique: solo se deja
+            # fuera de la foto la entrada que no vale, y el nodo conserva su plaza
+            entries = sorted((jury.pool_entry(dict(r)) for r in members + newcomers[:room] if self._entry_ok(r)),
+                             key=lambda p: p["node"])
             last = self.store.one("SELECT root FROM pools ORDER BY h DESC LIMIT 1")
             self.store.db.execute("INSERT INTO pools(h, root, prev, size, asns, entries) VALUES(?,?,?,?,?,?)",
                                   (h, jury.pool_root(entries), last["root"] if last else "0" * 64, len(entries),

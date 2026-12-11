@@ -1910,6 +1910,53 @@ class PoolEntries(unittest.TestCase):
         self.assertTrue(all(len(w.read(f"network-pool-{k}.json")) < authority.PAGE_MAX
                             for k in range(1, len(pool["pages"]) + 1)))
 
+    def newcomers(self, w, count):
+        """`count` nodos que hoy cumplen todo para ser jurados y aún no han sido admitidos (el más antiguo, primero)."""
+        now = int(w.t)
+        made = [Node(100 + i) for i in range(count)]
+        for i, n in enumerate(made):
+            w.authority.store.db.execute(
+                "INSERT INTO nodes(node, first_seen, last_seen, beat_at, x25519, ai, participate, version, asn, country, "
+                "prefix_h, admitted, suspended_until, net_since) VALUES(?,?,?,?,?,1,1,'0.1.0',?,?,?,NULL,0,?)",
+                (n.pub, now - 20 * DAY + i, now, now, n.x25519, n.asn, n.country, n.prefix, now - 20 * DAY + i))
+            for back in range(14):
+                w.authority.store.db.execute("INSERT OR IGNORE INTO seen_days(node, day) VALUES(?, ?)",
+                                             (n.pub, now // DAY - back))
+        return made
+
+    def admitted_today(self, w, nodes):
+        period = int(w.t) // DAY
+        return sum(w.authority.store.one("SELECT admitted FROM nodes WHERE node = ?", n.pub)[0] == period for n in nodes)
+
+    def test_a_bad_member_does_not_change_how_many_newcomers_are_admitted(self):
+        """El cupo de altas es el 2 % de los miembros: un miembro cuya entrada no vale se queda fuera de la foto, pero
+        sigue contando para el cupo (la admisión no depende de lo que se publique)."""
+        w = mature(self)
+        w.t += DAY
+        w.beat_all()
+        made = self.newcomers(w, 12)
+        w.authority.store.db.execute("UPDATE nodes SET prefix_h = ? WHERE node = ?", ("p" * 129, w.nodes[3].pub))
+        with mock.patch.object(authority, "ADMIT_SHARE", 0.5):                       # cupo = max(5, 20 × 0,5) = 10
+            w.authority.snapshot_pool()
+        self.assertEqual(self.admitted_today(w, made), 10)
+        pool = w.authority.store.one("SELECT size, entries FROM pools ORDER BY h DESC")
+        self.assertEqual(pool["size"], 20 - 1 + 10)                                  # el miembro malo, fuera de la foto
+        self.assertNotIn(w.nodes[3].pub, [e["node"] for e in json.loads(pool["entries"])])
+
+    def test_a_bad_newcomer_takes_its_place_in_the_queue_and_stays_out_of_the_photo(self):
+        w = mature(self)
+        w.t += DAY
+        w.beat_all()
+        made = self.newcomers(w, 12)
+        w.authority.store.db.execute("UPDATE nodes SET prefix_h = ? WHERE node = ?", ("p" * 129, made[0].pub))
+        w.authority.snapshot_pool()                                                  # cupo: max(5, 2 % de 20) = 5
+        self.assertEqual(self.admitted_today(w, made), 5)                            # el cupo no se corre por el malo
+        self.assertEqual(self.admitted_today(w, made[:1]), 1)                        # el más antiguo ocupa su plaza
+        entries = json.loads(w.authority.store.one("SELECT entries FROM pools ORDER BY h DESC")["entries"])
+        keys = {e["node"] for e in entries}
+        self.assertEqual((len(keys), made[0].pub in keys), (20 + 4, False))
+        self.assertEqual(len([line for line in w.logs if "left out of the pool" in line]), 1)
+
     def test_an_entry_that_would_not_fit_the_page_is_left_out_whatever_its_fields_say(self):
         w = mature(self)
         w.t += HOUR
