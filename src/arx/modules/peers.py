@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import threading
@@ -106,13 +107,23 @@ def identity() -> dict:
 
 
 # ── transporte ───────────────────────────────────────────────────────────────
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Un sobre firmado va al Worker configurado y a nadie más: una redirección no se sigue."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
+
+
 def _http_post(url: str, body: dict, timeout: int = TIMEOUT_S) -> tuple[int, dict]:
     if not (url.startswith("https://") or url.startswith("http://127.0.0.1")):
         raise ValueError("the network URL must be https")
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": f"arx/{__version__}"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 - URL de configuración (https)
+        with _NO_REDIRECT.open(req, timeout=timeout) as r:  # URL de configuración (https); sin redirecciones
             raw, status = r.read(MAX_RESPONSE + 1), r.status
     except urllib.error.HTTPError as e:
         raw, status = e.read(65536), e.code
@@ -259,7 +270,15 @@ def local_knowledge(ip: str, now: float | None = None) -> dict:
         blocks = []
     for b in blocks:
         rv = b.get("revert") if isinstance(b, dict) and isinstance(b.get("revert"), dict) else {}
-        if str(rv.get("ip") or "") == ip and b.get("kind") in BLOCK_KINDS:   # nunca los de las vacunas (circular)
+        if b.get("kind") not in BLOCK_KINDS:   # nunca los de las vacunas (circular)
+            continue
+        hit = str(rv.get("ip") or "") == ip
+        if not hit and rv.get("net"):
+            try:
+                hit = ipaddress.ip_address(ip) in ipaddress.ip_network(str(rv["net"]), strict=False)
+            except ValueError:
+                hit = False
+        if hit:
             out["blocked_here"] += 1
             out["flagged"] = True
     try:   # ¿la aprendió este host como origen legítimo, sellado hace ≥ 7 días?
@@ -575,6 +594,10 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
     st = _load()
     if now - float(st.get("last_beat_try") or 0) >= BEAT_EVERY_S:
         out["beat"] = beat(cfg, post, now, ai=has_ai)
+        fresh = _load()   # beat() apuntó su hora en el fichero: que el volcado final no la pise con la vieja
+        for k in ("last_beat", "last_beat_try", "clock_skew_s"):
+            if k in fresh:
+                st[k] = fresh[k]
     # informes pendientes (la IA de este host decide si salen)
     for ip, entry in list((st.get("outbox") or {}).items()):
         if entry.get("state") != "candidate" or now - float(entry.get("tried") or 0) < SEND_RETRY_S:
@@ -586,11 +609,12 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
             out["why"].append(f"{ip}: {why}")
             continue
         status, resp = _send(s, ident, "report", obj, post)
-        if 200 <= status < 300 and isinstance(resp.get("case_id"), str):
-            payload = consensus.canonical(obj)
-            entry.update(state="sent", case_id=resp["case_id"], local_case_id=jury.case_id(payload),
-                         sent_at=now, samples=samples, samples_sent=[])
+        local = jury.case_id(consensus.canonical(obj))   # el id lo calcula este host; el Worker no lo elige
+        if 200 <= status < 300 and resp.get("case_id") == local:
+            entry.update(state="sent", case_id=local, sent_at=now, samples=samples, samples_sent=[])
             out["sent"] += 1
+        elif 200 <= status < 300:
+            entry.update(state="held", why="the relay answered another case id")
     # paneles
     if now - float(st.get("last_panels") or 0) >= PANELS_EVERY_S:
         st["last_panels"] = now

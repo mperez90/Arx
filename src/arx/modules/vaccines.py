@@ -502,6 +502,9 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
             addr = ipaddress.ip_address(ip)
             if ip in legit_ips or any(addr.version == n.version and addr in n for n in legit_nets):
                 out["skipped_ips"].append(ip)   # legítima AQUÍ: la red no la bloquea en este host
+                if applied.pop(vid, None) is not None:   # y si ya estaba (pasó a legítima después), se retira
+                    out["withdrawn"].append(vid)
+                keep.discard(vid)
                 continue
             if vid in disabled or (vid in applied and applied[vid].get("expires") == v["expires"]):
                 continue
