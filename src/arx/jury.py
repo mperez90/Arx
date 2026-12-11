@@ -158,6 +158,11 @@ def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dic
         return None   # sin saber de dónde informa, no se puede excluir su país, proveedor ni rango: sin jurado
     root = pool_root(pool)
     lim = caps(n) if net != "lab" else {"asn": n, "prefix": n, "country": n}   # lab: mismas VMs, mismo proveedor
+    # el jurado a conservar es el de ANTES de esta recusación (keep explícito, o el que saldría sin recusar nada): así
+    # una recusación nunca reordena a los demás ni abre la puerta a quien los topes dejaban fuera
+    if keep is None and recused:
+        base = draw(cid, round_, randomness, pool, reporter, n, net=net)
+        keep = [p["node"] for p in base] if base else []
     used = {"asn": {}, "prefix": {}, "country": {}}
     panel = []
     keep = [k for k in (keep or []) if k not in recused]
