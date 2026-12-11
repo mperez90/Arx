@@ -1724,7 +1724,8 @@ The report is signed with your host's key and carries the address, its kind (the
 origin, a repeat offender), the ATT&CK tactics, a timeline of detector codes and the static sandbox verdict of the
 samples. Nothing else: no host names, accounts, paths or free text. `arx network preview` shows it exactly.
 
-**The jury.** It is drawn among eligible peers (AI, joined, seen by the network for 14 days or more) with public
+**The jury.** It is drawn among eligible peers (AI, joined, seen by the network for 14 days or more from the same
+network provider and country) with public
 randomness (drand) from a round after the report arrived: nobody chooses the jurors, not the reporter and not ASL.
 No juror shares country, network provider (ASN) or address range with the reporter, and there are caps per
 provider, range and country. Size: 7 jurors and 5 confirmations while there are fewer than 1,000 eligible hosts;
@@ -1758,8 +1759,11 @@ processed on the basis of legitimate interest in network security (Recital 49). 
 address. Objections and removals: the contact in `SECURITY.md`.
 
 **Honest limits.** That a host "has AI" is the host's own word. The provider and country are what Cloudflare sees.
-Whoever stole the authority's key could invent jurors; its delegation lasts 30 days at most, ASL can revoke it, and
-your host's limits still apply (single addresses, 7 days, never against what is legitimate on your host).
+A host reports from the provider and country it has sent heartbeats from for 7 days or more (a report from anywhere
+else is refused); one that always goes through a VPN looks like the VPN's network, and then only the caps per
+provider, range and country on every jury stand between its own other hosts and its jury. Whoever stole the
+authority's key could invent jurors; its delegation lasts 30 days at most, ASL can revoke it, and your host's limits
+still apply (single addresses, 7 days, never against what is legitimate on your host).
 
 ```json
 "network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true}

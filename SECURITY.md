@@ -39,7 +39,11 @@ Anything that lets someone:
 - tamper with the sealed incident log (`arx log verify`) or the forensic seal without it showing;
 - get a program past the gate (`arx gate`, including the experimental eBPF-LSM backend) in a case the manual says it
   denies;
-- install a package from the Arx APT or dnf repositories that the release key did not sign.
+- install a package from the Arx APT or dnf repositories that the release key did not sign;
+- get the Arx network channel applied on a host for an address that the jury drawn for it did not confirm with its own
+  evidence and signed votes; choose, predict or capture a jury beyond what the manual's honest limits (11.4.1) say;
+  forge or replay a report, a vote or a heartbeat; make a juror contact the reported address; or read a sample
+  encrypted for another juror.
 
 These are **not** vulnerabilities in Arx:
 

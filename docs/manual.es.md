@@ -1751,8 +1751,8 @@ origen, un reincidente), las tácticas ATT&CK, una línea de tiempo de códigos 
 sandbox estático de las muestras. Nada más: ni nombres de máquina, ni cuentas, ni rutas, ni texto libre.
 `arx network preview` lo enseña tal cual.
 
-**El jurado.** Se sortea entre los pares elegibles (con IA, que participan y que la red ve desde hace 14 días o más)
-con aleatoriedad pública (drand) de una ronda posterior a la llegada del informe: nadie elige a los jurados, ni quien
+**El jurado.** Se sortea entre los pares elegibles (con IA, que participan y que la red ve desde hace 14 días o más
+desde el mismo proveedor de red y el mismo país) con aleatoriedad pública (drand) de una ronda posterior a la llegada del informe: nadie elige a los jurados, ni quien
 informa ni ASL. Ningún jurado comparte país, proveedor de red (ASN) ni rango de direcciones con quien informa, y hay
 topes por proveedor, rango y país. Tamaño: 7 jurados y 5 confirmaciones mientras haya menos de 1000 elegibles; 15 y
 9 (60 %) desde 1000; 25 y 15 desde 10 000. Quien no vota no confirma. Es una muestra al azar, no el 60 % de todos
@@ -1785,7 +1785,9 @@ jurados sean diversos, el relevo (un Worker de Cloudflare) guarda el proveedor d
 con llave de su rango /16, nunca la dirección entera. Oposición y retirada: el contacto de `SECURITY.md`.
 
 **Límites honestos.** Que un host «tiene IA» lo dice el propio host. El proveedor y el país son lo que ve Cloudflare.
-Quien robara la llave de la autoridad podría inventar jurados; su delegación dura 30 días como mucho, ASL puede
+Un host informa desde el proveedor y el país desde los que lleva 7 días o más enviando latidos (un informe desde
+otro sitio se rechaza); uno que pase siempre por una VPN parece de la red de la VPN, y entonces solo los topes por
+proveedor, rango y país de cada jurado separan a sus otros hosts de su jurado. Quien robara la llave de la autoridad podría inventar jurados; su delegación dura 30 días como mucho, ASL puede
 retirarla, y los límites de tu host siguen valiendo (direcciones sueltas, 7 días, nunca contra lo legítimo de tu
 host).
 

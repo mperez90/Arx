@@ -173,10 +173,15 @@ YARA rules are optional.
   names, the host name and internal addresses). The one exception is opt-in: an owner who joins the improvement
   program sends an anonymous report of counters every few days ([telemetry.md](telemetry.md)).
 - **On the service side (higher tiers):** managed intelligence, licensing and the console for more than 5 servers.
-- **Vaccine consensus** (Pro and Business vote, every tier receives): a proposal goes out on its own only with more
-  than two thirds of the paid organizations that vote, from several networks, and only if it carries plain indicators.
-  Model reviewers can stop it, never approve it. Each host recounts the signed votes against a voter list signed
-  offline, validates the vaccine again, caps how much it can change and lets it expire within days.
+- **The Arx network: peer jury** (opt-in for hosts with an AI provider; every host receives what it approves). A host
+  whose rules confirmed an intrusion reports the attacker, signed, once its own AI agrees. The relay (a Cloudflare
+  Worker with no signing key) stores reports and votes. The network authority (run by ASL, outbound only) takes an
+  hourly signed snapshot of eligible peers, draws a jury with public drand randomness from a round after the report
+  arrived (other country, provider and range than the reporter; caps per provider, range and country), and counts
+  the signed votes. Each juror checks only its own evidence and the samples encrypted for it, never contacts the
+  address, and confirms only if its AI agrees. What the jury approves (and, while the network is small, a person at
+  ASL) is signed into the network channel; each host counts the signed votes again before applying a single address
+  for at most 7 days, never against what is legitimate on that host. Details: manual 11.4.1.
 
 **Core is defense only.** It includes no offensive tools of any kind. Authorized assessment, paid and only on your own
 assets, is planned for the paid tiers, with scope enforced in code and human approval per exercise; its code doesn't
