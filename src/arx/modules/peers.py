@@ -812,9 +812,9 @@ def status_text(cfg: dict | None, net_stats: dict | None = None) -> str:
 
 
 def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
-    """Exactamente lo que saldría de este host para esos bloqueos, sin enviar nada, sin preguntar a la IA y sin
-    ejecutar el sandbox: las muestras se enseñan como candidatas (al enviar, solo viajan las que su sandbox da por
-    maliciosas)."""
+    """El informe que saldría de este host para esos bloqueos, sin enviar nada, sin preguntar a la IA y sin ejecutar
+    el sandbox. Por eso no es «exactamente» lo que saldría: las muestras se enseñan como candidatas y, al enviar, solo
+    viajan las que su sandbox da por maliciosas (HZ#18 de la RV de D)."""
     ident = identity()
     share = settings(cfg)["share_samples"]
     out = []
@@ -829,8 +829,9 @@ def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
                           "(only those it finds malicious travel): {list}", list=", ".join(cands)))
     if not out:
         return tr("Nothing to share: only public addresses of an intrusion or a repeat offender can be reported.")
-    return "\n".join([tr("This is exactly what would be sent to the Arx network if the AI on this host agrees (nothing "
-                         "else from your server); samples travel encrypted, only to the jurors drawn:")]
+    return "\n".join([tr("This is the report that would be sent to the Arx network if the AI on this host agrees "
+                         "(nothing else from your server). Which samples go with it is decided by the sandbox when it "
+                         "is sent: only those it finds malicious travel, encrypted, only to the jurors drawn:")]
                      + out)
 
 

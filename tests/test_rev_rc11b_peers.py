@@ -7,6 +7,7 @@
   HZ#12 un 2xx del relevo con otro case_id dejaba la entrada «held» para siempre.
   HZ#13 una clave muerta en locale_es.
   HZ#14 preview_text ejecutaba el sandbox con las muestras para enseñar una vista previa.
+  HZ#18 (nit) y, sin ese veredicto, la cabecera ya no podía decir «exactamente lo que se enviaría».
 """
 import base64
 import http.server
@@ -327,7 +328,8 @@ class NoDeadLocaleKey(unittest.TestCase):
 # ── HZ#14 ────────────────────────────────────────────────────────────────────
 class PreviewDoesNotRunTheSandbox(_Isolated):
 
-    def test_preview_lists_the_candidate_samples_without_analysing_them(self):
+    def _preview(self):
+        """(texto de la vista previa, lo que se pasó al sandbox, la muestra ELF de la cuarentena)."""
         response._save_blocks([
             {"fp": "orbbbbbbbb", "kind": "auth_bruteforce", "decision": "pending", "group": "intrusion:test",
              "origin_of": "test", "detail": "origen", "applied_at": "2026-12-10T00:29:27+00:00",
@@ -341,9 +343,25 @@ class PreviewDoesNotRunTheSandbox(_Isolated):
         with mock.patch.object(response, "list_quarantine", lambda: [{"id": "q1", "bfp": "intrusion:test"}]), \
                 mock.patch.object(sandbox, "analyze_isolated", lambda data: ran.append(data) or {"verdict": "malicious"}):
             text = peers.preview_text(self.cfg, response._load_blocks())
+        return text, ran, elf
+
+    def test_preview_lists_the_candidate_samples_without_analysing_them(self):
+        text, ran, elf = self._preview()
         self.assertEqual(ran, [], "la vista previa no ejecuta el sandbox")
         import hashlib
         self.assertIn(hashlib.sha256(elf).hexdigest(), text, text)
+
+    def test_hz18_the_preview_does_not_claim_to_be_exact_and_says_the_sandbox_decides(self):
+        # sin el veredicto del sandbox, las muestras que saldrían no se saben: no es «exactamente» lo que se enviaría
+        from arx import i18n
+        for lang, exact in (("es", "exactamente"), ("en", "exactly")):
+            with self.subTest(lang=lang):
+                i18n.set_lang(lang)
+                self.addCleanup(i18n.set_lang, None)
+                text, _ran, _elf = self._preview()
+                head = text.splitlines()[0].lower()
+                self.assertNotIn(exact, head, head)
+                self.assertIn("sandbox", head, head)
 
 
 if __name__ == "__main__":

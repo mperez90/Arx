@@ -6050,8 +6050,8 @@ ES = {
         '  revisiones (30 d) {n}',
     'Not reportable: {why}':
         'No se puede informar: {why}',
-    'This is exactly what would be sent to the Arx network if the AI on this host agrees (nothing else from your server); samples travel encrypted, only to the jurors drawn:':
-        'Esto es exactamente lo que se enviaría a la red de Arx si la IA de este host está de acuerdo (nada más de tu servidor); las muestras viajan cifradas, solo para los jurados sorteados:',
+    'This is the report that would be sent to the Arx network if the AI on this host agrees (nothing else from your server). Which samples go with it is decided by the sandbox when it is sent: only those it finds malicious travel, encrypted, only to the jurors drawn:':
+        'Este es el informe que se enviaría a la red de Arx si la IA de este host está de acuerdo (nada más de tu servidor). Qué muestras lo acompañan lo decide el sandbox al enviarlo: solo viajan las que dé por maliciosas, cifradas y solo para los jurados sorteados:',
     'Needs root (sudo).':
         'Necesita root (sudo).',
     'Left the Arx network. This host keeps receiving what the network approves (network.feed).':
