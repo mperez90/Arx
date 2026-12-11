@@ -153,6 +153,30 @@ class LegitAfterApply(_Isolated):
                          "una IP legítima aquí no debe seguir marcada por la red en este host")
 
 
+class BlockedHereIsThatAddress(_Isolated):
+    """HZ#5 (del arreglo de una nota de Q en 09f3ac0): «bloqueada aquí» es ESA dirección. Un bloqueo de red /24 se
+    pone cuando varias de sus direcciones atacaron, y cada una ya tiene su bloqueo exacto (y sus incidentes cuentan
+    como auth_attempts); contar el /24 entero da una señal que confirma a un vecino que nunca atacó este host."""
+
+    NEIGHBOUR = "185.220.101.77"
+
+    def _blocks(self, *revs):
+        from arx.modules import response
+        response._save_blocks([{"fp": f"{i:010x}", "kind": "auth_bruteforce", "detail": "x", "revert": rv,
+                                "applied_at": "2025-12-10T00:00:00+00:00", "expires_at": None}
+                               for i, rv in enumerate(revs)])
+
+    def test_control_the_exact_address_counts(self):
+        self._blocks({"tool": "nft_ip", "ip": self.NEIGHBOUR})
+        self.assertEqual(peers.local_knowledge(self.NEIGHBOUR, NOW)["blocked_here"], 1)
+
+    def test_a_neighbour_inside_a_blocked_network_does_not(self):
+        self._blocks({"tool": "nft_net", "net": "185.220.101.0/24"})
+        know = peers.local_knowledge(self.NEIGHBOUR, NOW)
+        self.assertEqual((know["blocked_here"], know["flagged"]), (0, False),
+                         "un /24 bloqueado no es evidencia propia contra cada dirección que contiene")
+
+
 class IsolatedSandboxForReal(unittest.TestCase):
     """Cobertura: analyze_isolated de verdad, en su subproceso con límites (sin simularlo)."""
 
