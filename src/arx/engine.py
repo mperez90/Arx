@@ -74,7 +74,9 @@ def _local_url(cfg: dict) -> str:
 # envía. La serie K2 de Kimi no lo admite (y se retira a finales de 2026).
 # La revisión de seguridad (C2) es puntual y se reutiliza si nada cambia: «high» (lab C2, Debian 13, 40 hechos, Kimi
 # K3.1 Pro: 197 s y 0,08 USD; «low», 75 s y 0,03 USD, con un juicio menos fino). Sin él, Kimi K3 razonaría en «max».
-REASONING_DEFAULT = {"triage": "low", "decision": "high", "critical": "max", "second": "high", "review": "high"}
+# rc11 · «peer»: la revisión de un caso de la red de Arx (solo enumerados y números): modelo fuerte, pensar poco.
+REASONING_DEFAULT = {"triage": "low", "decision": "high", "critical": "max", "second": "high", "review": "high",
+                     "peer": "low"}
 _KIMI_REASONING = re.compile(r"^kimi-k3")
 _OPENAI_REASONING = re.compile(r"^(?:gpt-5|o\d)")
 
@@ -250,7 +252,7 @@ class Engine:
         """El modelo de este papel; «critical» y «review» sin modelo propio usan el de «decision», y sin ninguno, el del
         proveedor."""
         models = (self.cfg.get("ai") or {}).get("models") or {}
-        for role in ((self.role, "decision") if self.role in ("critical", "review") else (self.role,)):
+        for role in ((self.role, "decision") if self.role in ("critical", "review", "peer") else (self.role,)):
             hit = (models.get(role or "") or {}).get(prov)
             if hit:
                 return hit

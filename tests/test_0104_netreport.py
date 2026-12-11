@@ -34,34 +34,35 @@ class Share(unittest.TestCase):
              "origin_of": "test", "detail": "origen", "applied_at": "2026-12-10T00:29:27+00:00",
              "revert": {"tool": "nft_ip", "ip": "10.20.0.15"}, "expires_at": None}])
 
-    def test_share_makes_permanent_and_queues_a_report_without_anything_of_the_server(self):
-        ok, msg = response.decide_blocks("intrusion:test", "shared", "telegram")
+    def test_share_makes_permanent_and_hands_it_to_the_network_without_anything_of_the_server(self):
+        from unittest import mock
+        from arx.modules import peers
+        cfg = {"network": {"participate": True}}
+        with mock.patch.object(config, "load_config", lambda: cfg):
+            ok, msg = response.decide_blocks("intrusion:test", "shared", "telegram")
         self.assertTrue(ok, msg)
         self.assertTrue(all(b["decision"] == "permanent" and b.get("shared") for b in response._load_blocks()))
-        q = netreport.pending()
-        self.assertEqual([(r["kind"], r["ip"], r.get("port")) for r in q], [("c2", "195.24.237.240", 80)])   # la IP
-        text = json.dumps(q)                                                                     # privada, no
+        box = peers._load()["outbox"]
+        self.assertEqual(set(box), {"195.24.237.240"})          # la IP privada no se informa
+        rep = netreport.build(response._load_blocks()[0])
+        text = json.dumps(rep)
         for leak in ("test", "intrusión", "HTV", "/var", "10.20.0.15"):
             self.assertNotIn(leak, text)
-        self.assertEqual(q[0]["reason"], "confirmed_intrusion_c2")
+        self.assertEqual(rep["reason"], "confirmed_intrusion_c2")
 
-    def test_sending_empties_the_queue_and_a_failure_waits(self):
-        response.decide_blocks("intrusion:test", "shared", "terminal")
-        sent = []
-        res = netreport.send_due({}, now=1000.0, post=lambda url, body: sent.append(body) or False)
-        self.assertEqual(res["sent"], 0)
-        self.assertEqual(netreport.send_due({}, now=2000.0, post=lambda url, body: True)["sent"], 0)   # espera
-        self.assertEqual(netreport.send_due({}, now=1000.0 + netreport.RETRY_S + 1,
-                                            post=lambda url, body: True)["sent"], 1)
-        self.assertEqual(netreport.pending(), [])
+    def test_share_without_participating_only_makes_it_permanent(self):
+        from unittest import mock
+        with mock.patch.object(config, "load_config", lambda: {}):
+            ok, msg = response.decide_blocks("intrusion:test", "shared", "terminal")
+        self.assertTrue(ok)
+        self.assertIn("arx network", msg)
 
     def test_preview_sends_nothing(self):
+        from arx.modules import peers
         hits = response._decidable_matches("intrusion:test", response._load_blocks())
-        text = netreport.preview_text([r for r in (netreport.build(b) for b in hits) if r])
+        text = peers.preview_text({}, hits)
         self.assertIn("195.24.237.240", text)
-        self.assertEqual(netreport.pending(), [])
-        self.assertEqual(config.read_json(netreport._queue_path(), []), [])
-
+        self.assertEqual(peers._load().get("outbox") or {}, {})
 
 
 class OnlyThatIntrusion(unittest.TestCase):

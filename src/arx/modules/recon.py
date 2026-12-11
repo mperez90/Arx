@@ -11,6 +11,7 @@ Así el mismo módulo corre parcial en el equipo de desarrollo y completo en des
 from __future__ import annotations
 
 import glob
+import ipaddress
 import os
 import platform
 import re
@@ -577,6 +578,28 @@ def connection_owners(all_netns: bool = False) -> list[dict]:
     for c in (collect_connections(all_netns=True) if all_netns else collect_connections()):
         for pid, exe in owners.get(c.get("inode", "")) or [(None, None)]:
             out.append({**c, "pid": pid, "exe": exe})
+    return out
+
+
+def default_gateways(route: str = "/proc/net/route", route6: str = "/proc/net/ipv6_route") -> set[str]:
+    """Las puertas de enlace por defecto (IPv4 e IPv6) de las tablas del núcleo. Nunca lanza."""
+    out: set[str] = set()
+    try:
+        with open(route) as f:
+            for line in list(f)[1:]:
+                parts = line.split()
+                if len(parts) > 3 and parts[1] == "00000000" and int(parts[3], 16) & 0x2:   # destino 0/0, RTF_GATEWAY
+                    out.add(str(ipaddress.IPv4Address(int(parts[2], 16).to_bytes(4, "little"))))
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(route6) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 10 and parts[0] == "0" * 32 and parts[1] == "00" and parts[4] != "0" * 32:
+                    out.add(str(ipaddress.IPv6Address(bytes.fromhex(parts[4]))))
+    except (OSError, ValueError):
+        pass
     return out
 
 

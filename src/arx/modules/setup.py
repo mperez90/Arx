@@ -319,6 +319,16 @@ def _run() -> int:
     join = _ask(tr("   Join? (y/n)"), tr("y") if joined else "n", key="telemetry").lower() in ("y", "s")
     if not join:
         telemetry.forget_state()
+    # rc11: la red de Arx por pares. Solo con IA (quien informa y quien juzga la usan); por defecto no
+    net_prev = cfg.get("network") if isinstance(cfg.get("network"), dict) else {}
+    net_join = net_prev.get("participate") is True
+    if providers:
+        print(tr("   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, "
+                 "judge\n   what other Arx report, with your AI and this server's own history. Nothing of this "
+                 "server leaves\n   it but the attacker's address and codes; at most {n} reviews a day.  "
+                 "See it:  arx network status", n=int(net_prev.get("max_reviews_day", 10) or 10)))
+        net_join = _ask(tr("   Join the Arx network? (y/n)"), tr("y") if net_join else "n",
+                        key="network").lower() in ("y", "s")
 
     print(tr("\n9) Known vulnerabilities  (public lists: OSV for your distribution, CISA KEV, EPSS; nothing about "
              "this server is sent to them)"))
@@ -364,6 +374,7 @@ def _run() -> int:
             "notify": {k: v for k, v in notify_cfg.items() if v},
             "license_tier": tier if tier in ("core", "pro", "business") else "core",
             "vulns": {**(cfg.get("vulns") or {}), "enabled": vul_on},
+            "network": {**net_prev, "participate": bool(net_join and providers)},
         }
     )
     config.save_config(cfg)

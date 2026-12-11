@@ -34,10 +34,10 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, consensus, engine, notify, redact, telemetry
+from arx import config, engine, notify, redact, telemetry
 from arx import license as lic
 from arx.i18n import lang, tr
-from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
+from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, webroots)
 
@@ -515,25 +515,6 @@ def _intrusions(findings: list[dict], cfg: dict | None, enforce: bool) -> list[d
     """La cadena por cuenta (intrusion.py): lo que confirma una intrusión se contiene sin esperar a nadie."""
     from arx.modules import intrusion
     return intrusion.step(findings, cfg, enforce)
-
-
-_reporting = threading.Event()
-
-
-def _reports_due() -> bool:
-    from arx.modules import netreport
-    return not _reporting.is_set() and bool(netreport.pending())
-
-
-def _send_reports(cfg: dict | None) -> None:
-    from arx.modules import netreport
-    _reporting.set()
-    try:
-        netreport.send_due(config.load_config() or cfg)
-    except Exception:  # noqa: BLE001
-        pass
-    finally:
-        _reporting.clear()
 
 
 _hunting = threading.Event()
@@ -2377,14 +2358,12 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             lic.validate()
             _quietly(_publish_console_tier, False)   # W10: el nivel, para la consola de este host (si la hay)
             last_val = time.monotonic()
-        if not once and (vaccines.due() or vaccines.decoy_due()):  # en un hilo: la capa rápida no espera a la red
-            threading.Thread(target=vaccines.update_safely, daemon=True).start()
-        if not once and _quietly(lambda: consensus.due(cfg), False):  # Pro/Business con servidor
-            threading.Thread(target=consensus.participate_safely, args=(cfg,), daemon=True).start()
+        if not once and (vaccines.due() or vaccines.decoy_due() or vaccines.network_due()):  # la capa rápida no
+            threading.Thread(target=vaccines.update_safely, daemon=True).start()           # espera a la red
+        if not once and _quietly(lambda: peers.due(config.load_config() or cfg), False):   # rc11: red por pares
+            threading.Thread(target=peers.participate_safely, args=(cfg,), name="arx-peers", daemon=True).start()
         if not once and _quietly(telemetry.due, False):  # solo con el «sí» del dueño; lee la config viva
             threading.Thread(target=telemetry.send_safely, daemon=True).start()
-        if not once and _quietly(_reports_due, False):   # rc10: lo que decidiste avisar a la red de Arx
-            threading.Thread(target=_send_reports, args=(cfg,), name="arx-netreport", daemon=True).start()
         if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
             threading.Thread(target=_hunt_safely, args=(cfg,), name="arx-hunt", daemon=True).start()
         expired = response.expire_blocks()  # auto-expira bloqueos Tier 1 vencidos

@@ -235,6 +235,10 @@ prints the current key, to keep off the server.
 .BR "vaccines " [ list " | " update " | " "remove \fIid\fP" ]
 Signed vaccines learned by other Arx hosts, validated locally before they apply.
 .TP
+.BR "network " [ status " | " join " | " leave " | " reviews " | " "preview \fIref\fP" ]
+The Arx network (peer jury): report the attackers this host confirms and judge, when drawn, what other Arx hosts
+report. Needs an AI provider; receiving what the network approves does not.
+.TP
 .BR "proposals " [ list " | " "apply \fIid\fP" " | " "revert \fIid\fP" ]
 Changes Arx suggests. Nothing applies without the word.
 .TP

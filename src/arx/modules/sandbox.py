@@ -25,6 +25,7 @@ import os
 import re
 import signal
 import stat
+import sys
 import threading
 import time
 
@@ -292,6 +293,104 @@ def analyze(path: str, budget: float = SCAN_BUDGET_S, with_yara: bool = False) -
                 "type": tr("unknown"), "shebang": None, "entropy": None, "strings": [],
                 "hits": [{"rule": "analysis-budget", "sev": "suspicious", "why": why}],
                 "reasons": [why], "verdict": "suspicious", "rules_version": RULES_VERSION}
+
+
+# ── bytes que no son de este host (rc11: la muestra de un caso de la red de Arx) ──────────────────────────────
+# Un jurado analiza el binario de un intruso que le llegó por la red: nunca toca el disco (no dispara el antivirus ni
+# el propio Arx del jurado), nunca pasa por el programa `yara` del sistema (un analizador en C con datos de la red es
+# una puerta para exploits de parser: solo el motor propio sobre bytes) y corre en un subproceso que se pone sus
+# límites ANTES de leer nada: CPU, memoria, escribir ficheros y descriptores. `_time_budget` no vale aquí: la revisión
+# corre en un hilo, y la alarma solo funciona en el principal.
+ISOLATED_CPU_S = 10
+ISOLATED_MEM_MB = 512
+ISOLATED_TIMEOUT_S = 60
+MAX_BYTES_SAMPLE = 1024 * 1024
+_CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); "
+          "from arx.modules import sandbox; sandbox._isolated_child(int(sys.argv[2]), int(sys.argv[3]))")
+
+
+def analyze_bytes(data: bytes) -> dict:
+    """Análisis estático de unos bytes en memoria (sin ruta, sin disco). Nunca los ejecuta."""
+    head = data[:MAX_READ]
+    tail = data[len(head):][-TAIL_READ:] if len(data) > len(head) else b""
+    sample = head + b"\n" + tail if tail else head
+    ftype, entropy = file_type(head), shannon_entropy(head)
+    text = sample.decode("latin-1")
+    sha = hashlib.sha256(data).hexdigest()
+    hits = _rule_hits(sample, text, ftype, entropy)
+    try:
+        from arx.modules import vaccines
+        hits += vaccines.static_hits(text, sha)
+    except Exception:  # noqa: BLE001 - una vacuna rota no deja sin análisis
+        pass
+    try:
+        from arx.modules import yara
+        hits += yara.hits(sample, len(data))      # sin ruta: el motor propio, nunca el programa del sistema
+    except Exception:  # noqa: BLE001
+        pass
+    verdict = _verdict(hits)
+    if verdict == "clean" and len(data) > len(head) + len(tail):
+        verdict = "unknown"
+    return {"ok": True, "sha256": sha, "size": len(data), "type": ftype, "entropy": round(entropy, 3),
+            "verdict": verdict, "rules": sorted({str(h.get("rule")) for h in hits})[:20],
+            "rules_version": RULES_VERSION}
+
+
+def _isolated_child(cpu_s: int, mem_mb: int) -> None:
+    """El subproceso: primero los límites, después leer. Solo escribe un JSON en stdout."""
+    import json
+    import resource
+    for lim, val in ((resource.RLIMIT_CPU, cpu_s), (getattr(resource, "RLIMIT_AS", None), mem_mb * 1024 * 1024),
+                     (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_NOFILE, 32), (resource.RLIMIT_CORE, 0)):
+        if lim is None:
+            continue
+        try:
+            resource.setrlimit(lim, (val, val))
+        except (ValueError, OSError):   # macOS no limita RLIMIT_AS: lo demás sigue valiendo
+            pass
+    data = sys.stdin.buffer.read(MAX_BYTES_SAMPLE + 1)
+    if len(data) > MAX_BYTES_SAMPLE:
+        out = {"ok": False, "verdict": "unknown", "why": "too large"}
+    else:
+        out = analyze_bytes(data)
+    sys.stdout.write(json.dumps(out))
+
+
+def _clean_isolated(out) -> dict | None:
+    """Lo que vuelve del subproceso, solo si tiene la forma esperada (es otro proceso: no se fía a ciegas)."""
+    if not isinstance(out, dict) or out.get("verdict") not in ("malicious", "suspicious", "clean", "unknown"):
+        return None
+    sha = out.get("sha256")
+    if out.get("ok") and not (isinstance(sha, str) and len(sha) == 64):
+        return None
+    rules = out.get("rules") if isinstance(out.get("rules"), list) else []
+    return {"ok": bool(out.get("ok")), "sha256": sha, "size": out.get("size") if type(out.get("size")) is int else None,
+            "type": str(out.get("type") or "")[:40], "verdict": out["verdict"],
+            "rules": [printable(str(r))[:80] for r in rules[:20]], "rules_version": str(out.get("rules_version") or "")}
+
+
+def analyze_isolated(data: bytes, cpu_s: int = ISOLATED_CPU_S, mem_mb: int = ISOLATED_MEM_MB,
+                     timeout_s: int = ISOLATED_TIMEOUT_S) -> dict:
+    """`analyze_bytes` en un subproceso con límites. Si se agota o falla: «unknown», nunca «clean»."""
+    import json
+    import subprocess
+    import arx
+    if len(data) > MAX_BYTES_SAMPLE:
+        return {"ok": False, "verdict": "unknown", "why": tr("sample too large")}
+    root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))   # el directorio o el .pyz de arx
+    env = {k: v for k, v in os.environ.items() if k in ("ARX_LANG", "ARX_CONFIG_DIR", "ARX_STATE_DIR", "LANG")}
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", _CHILD, root, str(int(cpu_s)), str(int(mem_mb))],
+                           input=data, capture_output=True, timeout=timeout_s, env=env, cwd="/", check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"ok": False, "verdict": "unknown", "why": tr("the isolated analysis did not finish")}
+    try:
+        out = _clean_isolated(json.loads(r.stdout[:65536] or b"{}"))
+    except ValueError:
+        out = None
+    if r.returncode != 0 or out is None:
+        return {"ok": False, "verdict": "unknown", "why": tr("the isolated analysis did not finish")}
+    return out
 
 
 _CACHE: dict[tuple, dict] = {}  # el hallazgo se repite cada barrido: no re-analizar lo igual

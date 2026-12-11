@@ -1632,12 +1632,14 @@ def decide_blocks(ref: str, decision: str, by: str, now=None) -> tuple[bool, str
         if decision == "permanent":
             _add_permanent(hits)
     n_shared = 0
-    if shared:
-        from arx.modules import netreport
-        n_shared = netreport.queue([r for r in (netreport.build(b) for b in hits) if r])
+    if shared:   # rc11: a la red por pares (la IA de este host lo revisa y un jurado de otros Arx lo valida)
+        from arx.modules import peers
+        n_shared = sum(1 for b in hits if peers.consider(b, by))
     what = tr("kept with no time limit") if decision == "kept" else (
-        tr("made permanent and reported to the Arx network ({n} report(s) queued)", n=n_shared) if shared
-        else tr("made permanent"))
+        tr("made permanent and handed to the Arx network ({n} report(s) for the AI on this host to review)",
+           n=n_shared) if shared and n_shared else
+        tr("made permanent; not reported: this host is not in the Arx network or nothing here is reportable "
+           "(arx network status)") if shared else tr("made permanent"))
     record({"kind": "block_decision", "sev": "info", "decision": decision, "by": str(by)[:60],
             "detail": tr("{n} block(s) {what}: {d}", n=len(hits), what=what,
                          d="; ".join(str(b.get("detail") or "") for b in hits[:3]))})

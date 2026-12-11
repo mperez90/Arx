@@ -1683,7 +1683,7 @@ sudo arx vaccines remove <id>
 ```
 
 Signed updates with what other Arx hosts learned. Each one is validated on your host before it
-applies, and in Core a vaccine is data, never code. Two channels, both downloads only (nothing about your
+applies, and in Core a vaccine is data, never code. Three channels, all downloads only (nothing about your
 server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
 
 - **Reviewed** (once a day): signed by ASL's master key, which lives offline. Addresses, file hashes and rules.
@@ -1693,9 +1693,76 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
   networks, no rules), at most 50 addresses, gone after 72 hours, and **never an address your server knows as
   legitimate** (its own, an open SSH session, an origin you logged in from). An address is only acted on if it
   connects or scans; blocking it is reversible.
+- **From the Arx network** (every 30 minutes): addresses that a randomly drawn jury of other Arx hosts confirmed with
+  their own evidence (11.4.1). It is signed by the network authority with a key the master key delegates for at
+  most 30 days; your host counts the signed votes again before applying anything, and sets its own limits: single
+  addresses only, gone after 7 days at most, never an address your server knows as legitimate. What the authority
+  stops publishing is withdrawn.
 
-`"vaccines_decoy": false` in `/etc/arx/config.json` turns off the second; `"vaccines_enabled": false`, both. The
-channel opens with the version that carries ASL's public key.
+`"vaccines_decoy": false` in `/etc/arx/config.json` turns off the second; `"network": {"feed": false}`, the third;
+`"vaccines_enabled": false`, all of them. The channels open with the version that carries ASL's public key.
+
+### 11.4.1 `arx network` (the Arx network: peer jury)
+
+```bash
+sudo arx network                 # participation, AI, network size and this host's reports
+sudo arx network join            # report and judge as a peer (needs an AI provider)
+sudo arx network leave           # stop; you keep receiving what the network approves
+sudo arx network reviews         # the cases this host judged
+sudo arx network preview <ref>   # exactly what would be reported for a block (nothing is sent)
+```
+
+Hosts that join report the attackers they confirm and, when drawn as jurors, judge what other Arx hosts report.
+What a jury approves reaches every Arx through the network channel (11.4). Joining is optional (`arx setup` asks;
+the default is no) and needs an AI provider on the host: the AI reviews before anything is reported and before every
+vote.
+
+**Who reports, and what.** After an intrusion your rules confirmed (or `arx blocks share`), the AI on your host looks
+at the evidence; the code computes the confidence (it must be 80 or more) and the AI can only hold the report back.
+The report is signed with your host's key and carries the address, its kind (the C2 of a confirmed intrusion, its
+origin, a repeat offender), the ATT&CK tactics, a timeline of detector codes and the static sandbox verdict of the
+samples. Nothing else: no host names, accounts, paths or free text. `arx network preview` shows it exactly.
+
+**The jury.** It is drawn among eligible peers (AI, joined, seen by the network for 14 days or more) with public
+randomness (drand) from a round after the report arrived: nobody chooses the jurors, not the reporter and not ASL.
+No juror shares country, network provider (ASN) or address range with the reporter, and there are caps per
+provider, range and country. Size: 7 jurors and 5 confirmations while there are fewer than 1,000 eligible hosts;
+15 and 9 (60 %) from 1,000; 25 and 15 from 10,000. A juror who does not vote does not confirm. This is a random
+sample, not 60 % of every host online: it scales, it answers in hours instead of days, and fake hosts cannot pick
+the jury (with 10 % fake hosts, the chance of capturing a jury of 15 is about 3 in a million).
+
+**What a juror does.** It never contacts the address and never opens a URL. It looks at its own history: login
+attempts from that address (an established TCP session, which cannot be forged with someone else's address), an
+intrusion from it, its own blocks; and the samples, encrypted for that juror alone, with its static sandbox in an
+isolated process (never run, never written to disk, never handed to the system's `yara`). Scans, lone SYN packets,
+UDP and ICMP never count: they can be spoofed. It confirms only with its own evidence **and** its AI agreeing; the
+AI can only hold back. A juror for which that address is a login origin learned more than 7 days before, and never
+flagged, vetoes it: the case goes to a person.
+
+**Publication.** The network authority (run by ASL) checks everything again (signatures, the draw, the count, a
+never-block list) and signs the network channel; your host counts the signed votes again before applying. While the
+network is small (fewer than 200 eligible hosts or 15 providers), a person at ASL reviews what a jury approved
+before it is published. An address that attacks only your server cannot be validated by peers and is not
+published: your host protects you from it as always.
+
+**Samples.** `share_samples`: `"elf"` (default: only ELF binaries from the quarantine of that intrusion that your
+sandbox finds malicious), `"all"` (scripts too; a script can carry your credentials) or `"off"`. At most 1 MiB and
+3 per case, encrypted for each juror (X25519 + ChaCha20-Poly1305): the relay only sees ciphertext and deletes it
+after 72 hours.
+
+**Cost and privacy.** At most `max_reviews_day` reviews a day (10), each a short AI call with codes and numbers
+only; none once your AI daily budget is reached. Attacker addresses are personal data under the GDPR; they are
+processed on the basis of legitimate interest in network security (Recital 49). To keep juries diverse, the relay
+(a Cloudflare Worker) keeps your host's network provider, country and a keyed hash of its /16 range, never the full
+address. Objections and removals: the contact in `SECURITY.md`.
+
+**Honest limits.** That a host "has AI" is the host's own word. The provider and country are what Cloudflare sees.
+Whoever stole the authority's key could invent jurors; its delegation lasts 30 days at most, ASL can revoke it, and
+your host's limits still apply (single addresses, 7 days, never against what is legitimate on your host).
+
+```json
+"network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true}
+```
 
 ### 11.5 `arx proposals`
 
@@ -2514,6 +2581,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx scan` | `<path>` | static analysis, never runs the file |
 | `arx forensics` | `--since <iso>`, `--verify <path>`, `--indicators` | sealed report |
 | `arx vaccines` | `list`, `update`, `remove <id>` | signed vaccines |
+| `arx network` | `status`, `join`, `leave`, `reviews`, `preview <ref>` | the Arx network (peer jury) |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (word) |
 | `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <file>`, `--from <file>`, `--title <text>` | noise on this host; what Arx did here, in public (section 11.6) |
 | `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | where the running guard spends its CPU |

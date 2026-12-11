@@ -942,6 +942,15 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
                                "reaches for privileges is not a user having a bad day"),
                      "new": True, "fp": f"intrusion:{user}", "graph": graph(user, actor),
                      "story": rep["story"]})
+    # rc11: su origen y su C2, candidatos a la red de Arx (si este host participa). Solo se apunta: la IA de este host
+    # y el envío van en el hilo de la red, nunca aquí.
+    try:
+        from arx.modules import peers
+        for b in response._load_blocks():
+            if b.get("group") == f"intrusion:{user}":
+                peers.consider(b, "ai")
+    except Exception:  # noqa: BLE001 - la red nunca frena una contención
+        pass
     return rep
 
 

@@ -536,9 +536,9 @@ def cmd_blocks(args: argparse.Namespace) -> int:
         print(tr("Say which one:  arx blocks  lists them"))
         return 1
     if args.what == "share" and getattr(args, "preview", False):
-        from arx.modules import netreport
-        hits = response._decidable_matches(args.ref, response._load_blocks())
-        print(netreport.preview_text([r for r in (netreport.build(b) for b in hits) if r]))
+        from arx.modules import peers
+        print(peers.preview_text(config.load_config() or {},
+                                 response._decidable_matches(args.ref, response._load_blocks())))
         return 0
     if args.what in ("keep", "permanent", "share"):
         ok, msg = response.decide_blocks(args.ref, {"keep": "kept", "permanent": "permanent",
@@ -663,6 +663,11 @@ def cmd_explain(args: argparse.Namespace) -> int:
 def cmd_vaccines(args: argparse.Namespace) -> int:
     from arx.modules import vaccines
     return vaccines.run(args.vaction or "list", getattr(args, "vid", None))
+
+
+def cmd_network(args: argparse.Namespace) -> int:
+    from arx.modules import peers
+    return peers.cli([a for a in (args.naction or "status", getattr(args, "ref", None)) if a])
 
 
 def cmd_proposals(args: argparse.Namespace) -> int:
@@ -880,6 +885,14 @@ def build_parser() -> argparse.ArgumentParser:
     vsub.add_parser("update", help=tr("check for new vaccines now"))
     p_vr = vsub.add_parser("remove", help=tr("remove a vaccine from this host"))
     p_vr.add_argument("vid", help=tr("vaccine id"))
+    p_net = sub.add_parser("network", help=tr("the Arx network: report to and judge for other Arx hosts (peer jury)"))
+    nsub = p_net.add_subparsers(dest="naction")
+    nsub.add_parser("status", help=tr("participation, AI, network size and this host's reports"))
+    nsub.add_parser("join", help=tr("report and judge as a peer (needs an AI provider)"))
+    nsub.add_parser("leave", help=tr("stop reporting and judging (still receive what the network approves)"))
+    nsub.add_parser("reviews", help=tr("the cases this host judged"))
+    p_np = nsub.add_parser("preview", help=tr("exactly what would be reported for a block (nothing is sent)"))
+    p_np.add_argument("ref", help=tr("block id, IP or intrusion:<account>"))
     p_pro = sub.add_parser("proposals", help=tr("what Arx proposes you change (nothing applies on "
                                                 "its own)"))
     psub = p_pro.add_subparsers(dest="paction")
@@ -1002,7 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
                 "unblock": cmd_unblock,
                 "recover": cmd_recover,
                 "restore": cmd_restore, "metrics": cmd_metrics, "profile": cmd_profile, "doctor": cmd_doctor, "verify-disk": cmd_verify_disk, "vaccines": cmd_vaccines,
-                "proposals": cmd_proposals,
+                "network": cmd_network, "proposals": cmd_proposals,
                 "canaries": cmd_canaries, "scan": cmd_scan, "forensics": cmd_forensics,
                 "service": cmd_service, "fleet": cmd_fleet, "license": cmd_license,
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,

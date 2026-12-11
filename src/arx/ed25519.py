@@ -2,7 +2,7 @@
 
 La biblioteca estándar de Python no verifica firmas asimétricas, y un HMAC no sirve para vacunas:
 con la misma clave, cualquier receptor podría firmar. Verificar no toca ningún secreto. Firmar sí:
-lo hace ASL con su clave offline (scripts/vaccine_tool.py) y cada nodo con la suya, para sus votos
+lo hace ASL con su clave offline (tools/vaccines/feed.py) y cada nodo con la suya, para sus votos
 del consenso. Python no da tiempo constante, así que la multiplicación con secreto da siempre el
 mismo número de pasos y el escalar va cegado con un múltiplo aleatorio del orden: lo que se pudiera
 medir no corresponde a los bits del secreto. Probado contra los vectores de la RFC y contra OpenSSL.

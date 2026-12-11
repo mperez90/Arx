@@ -47,17 +47,16 @@ MAX_HASHES = 20000
 MAX_RULES = 50
 MAX_SAMPLE = 4096
 FP_ROLLBACK = 3              # desmentida tantas veces por el operador, se retira sola
-# Canal automático: lo firma el servidor de consenso con una clave que la maestra delega por poco
-# tiempo. Lo que llega por él tiene límites que pone cada Arx, no el servidor: si ese servidor cae en
-# malas manos, lo peor que puede hacer es poco, a pocos hosts y por pocos días.
-AUTO_FEED_URL = ""           # vacía: el canal automático aún no está abierto (no hay servidor)
-AUTO_MAX_DELEGATION_DAYS = 30
-AUTO_MAX_NEW = 5
-AUTO_MAX_ROLLOUT = 25        # % de hosts, como mucho
-AUTO_MAX_DAYS = 7            # caducidad máxima de una vacuna automática
-AUTO_MAX_IPS = 256
-AUTO_MAX_HASHES = 1000
-AUTO_MIN_PREFIX = {4: 24, 6: 48}
+# Canal «red» (rc11): lo que un jurado sorteado de Arx de otros países, proveedores y redes confirmó con sus propias
+# pruebas. Lo firma la autoridad de la red (hoy el NAS) con una llave que la maestra delega por poco tiempo; cada Arx
+# vuelve a contar los votos firmados (jury.verify_item) y pone sus límites: solo IPs sueltas, caducidad ≤ 7 días, y
+# nunca una IP que este host tiene por legítima. DevelopDocs/diseno-red-pares-rc11.md.
+NETWORK_FEED_URL = "https://telemetry.adsyslabs.com/vaccines/network.json"
+NETWORK_EVERY_S = 1800
+NETWORK_MAX_DELEGATION_DAYS = 30
+NETWORK_MAX_ITEMS = 200
+NETWORK_MAX_TTL_S = 7 * 86400
+_NETWORK_ATTACK = {"c2": ["TA0011", "T1071"], "origin": ["TA0001", "T1110", "T1078"], "repeat": ["TA0001", "T1110"]}
 # Canal de los señuelos (D2, «B»): lo que confirma un señuelo de ASL llega a todos en minutos. Lo firma el NAS con una
 # llave que la maestra delega por poco tiempo; cada Arx comprueba las dos firmas y pone sus propios límites: solo IPs
 # sueltas y hashes (nada de reglas ni redes), caducidad corta, pocos por paquete, y NUNCA una IP que este host tiene
@@ -311,6 +310,12 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
         return {"ok": False, "unavailable": True, "reason": tr("no channel right now ({name}); defense carries on the "
                                           "same", name=type(e).__name__)}
     feed = open_feed(raw, key)
+    if feed is not None and feed.get("kind") != "feed":
+        # rc11: la maestra firma también delegaciones; una servida aquí no es un paquete (subiría el serial y dejaría
+        # fuera los paquetes buenos)
+        response.record({"kind": "vaccine_rejected", "sev": "high",
+                         "detail": tr("signed object that is not a vaccine package: discarded")})
+        return {"ok": False, "reason": tr("not a vaccine package")}
     if feed is None:
         response.record({"kind": "vaccine_rejected", "sev": "high",
                          "detail": tr("vaccine package with an invalid signature: discarded "
@@ -341,9 +346,9 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
             for vid in [vid for vid, a in applied.items() if a.get("channel") == "decoy" and a.get("key") in decoy_revoked]:
                 del applied[vid]
                 out["revoked"].append(vid)
-        revoked_keys = [k for k in feed.get("auto_revoked") or [] if isinstance(k, str)]
-        if revoked_keys:
-            st["auto_revoked"] = sorted(set(st.get("auto_revoked") or []) | set(revoked_keys))
+        revoked_keys = [k for k in feed.get("network_revoked") or [] if isinstance(k, str)]
+        if revoked_keys:   # la llave de la autoridad de la red en malas manos: fuera ella y lo que trajo
+            st["network_revoked"] = sorted(set(st.get("network_revoked") or []) | set(revoked_keys))
             for vid in [vid for vid, a in applied.items() if a.get("key") in revoked_keys]:
                 del applied[vid]
                 out["revoked"].append(vid)
@@ -387,155 +392,151 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
     return out
 
 
-def auto_problem(v: dict) -> str | None:
-    """Por qué esta vacuna no puede llegar por el canal automático (o None si puede).
-
-    Solo indicadores concretos: una regla es código que casa con texto, y eso lo revisa una persona."""
-    if not isinstance(v, dict):
-        return tr("unexpected structure")
-    if v.get("rules"):
-        return tr("the automatic channel carries indicators only, not rules")
-    iocs = v.get("iocs") if isinstance(v.get("iocs"), dict) else {}
-    ips, hashes = iocs.get("ips") or [], iocs.get("sha256") or []
-    if not isinstance(ips, list) or not isinstance(hashes, list):
-        return tr("unexpected structure")
-    if len(ips) > AUTO_MAX_IPS or len(hashes) > AUTO_MAX_HASHES:
-        return tr("more indicators than the automatic channel allows")
-    for ip in ips:
-        try:
-            net = ipaddress.ip_network(str(ip), strict=False)
-        except ValueError:
-            return tr("invalid IP: {ip}", ip=printable(ip))
-        if net.prefixlen < AUTO_MIN_PREFIX[net.version]:
-            return tr("network too broad for the automatic channel: {net}", net=net)
-    return None
-
-
-def _delegation(outer: dict, master: str, st: dict, now: datetime) -> tuple[dict | None, str]:
-    """La clave automática vigente, si la maestra la firmó, por poco tiempo y sin revocar."""
+def _delegated(outer: dict, master: str, st: dict, now: datetime, kind: str, key_field: str, revoked: str,
+               serial_key: str, max_days: int, revoked_msg: str) -> tuple[dict | None, str]:
+    """La llave delegada vigente de un canal (señuelos, red), si la maestra la firmó para ESO (kind propio), por poco
+    tiempo, sin retirar y no más vieja que la que ya estaba en vigor."""
     d = consensus.unseal(outer.get("delegation") or {}, master)
-    if d is None or d.get("kind") != "auto-delegation":  # nunca un paquete de vacunas leído como otra cosa
+    if d is None or d.get("kind") != kind:   # nunca otro paquete leído como este
         return None, tr("invalid delegation signature")
-    key, serial = d.get("auto_key"), d.get("serial")
+    key, serial = d.get(key_field), d.get("serial")
     start, end = consensus._parse(d.get("not_before")), consensus._parse(d.get("not_after"))
-    if not (isinstance(key, str) and len(key) == 64 and type(serial) is int and start and end
-            and isinstance(d.get("roster"), dict)):
+    if not (isinstance(key, str) and _SHA_RE.fullmatch(key) and type(serial) is int and start and end):
         return None, tr("malformed delegation")
-    if end - start > timedelta(days=AUTO_MAX_DELEGATION_DAYS):
-        return None, tr("delegation longer than {days} days", days=AUTO_MAX_DELEGATION_DAYS)
+    if end - start > timedelta(days=max_days):
+        return None, tr("delegation longer than {days} days", days=max_days)
     if not start <= now <= end:
         return None, tr("delegation not in force")
-    if key in (st.get("auto_revoked") or []):
-        return None, tr("automatic key revoked by ASL")
-    if serial < st.get("auto_delegation_serial", 0):
+    if key in (st.get(revoked) or []):
+        return None, revoked_msg
+    if serial < st.get(serial_key, 0):
         return None, tr("delegation older than the one in force: possible replay")
     return d, ""
 
 
-def update_auto(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
-                now: datetime | None = None) -> dict:
-    """El canal automático: lo que el consenso aprobó, con los límites de este host. Nunca lanza."""
-    fetch = fetch or _fetch   # al llamar, no al definir: se puede sustituir (y probar sin red)
+def network_settings(cfg: dict | None) -> dict:
+    n = (cfg or {}).get("network") if isinstance((cfg or {}).get("network"), dict) else {}
+    net = n.get("net") if n.get("net") in ("prod", "lab") else "prod"
+    return {"enabled": n.get("feed", True) is not False and (cfg or {}).get("vaccines_enabled") is not False,
+            "url": str(n.get("feed_url") or NETWORK_FEED_URL), "net": net}
+
+
+def _network_vaccine(item: dict, ip: str, issued: datetime, key: str, now: datetime) -> tuple[str, dict]:
+    kind = item["kind"]
+    exp = min(datetime.fromtimestamp(item["expires"], timezone.utc), issued + timedelta(seconds=NETWORK_MAX_TTL_S))
+    confirms = sum(1 for v in item["votes"] if isinstance(v, dict))
+    vid = f"net.{item['case_id'][:16]}"
+    return vid, {"version": 1, "description": tr("Arx network: {kind} confirmed by a jury of {n} peers "
+                                                 "({k} signed votes)", kind=kind, n=len(item["panel"]), k=confirms),
+                 "attack": _NETWORK_ATTACK.get(kind, []), "iocs": {"ips": [ip]}, "rules": [], "expires": _iso(exp),
+                 "applied_at": _iso(now), "channel": "network", "key": key, "case": item["case_id"]}
+
+
+def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
+                   now: datetime | None = None) -> dict:
+    """El canal «red»: lo que aprobó un jurado de pares, vuelto a contar aquí y con los límites de este host. Lo que
+    deja de venir en el paquete deja de aplicarse (la autoridad retiró el caso). Nunca lanza."""
+    from arx import jury
+    fetch = fetch or _fetch
     cfg = cfg if cfg is not None else config.load_config()
     now = now or _now()
     master = ASL_PUBKEY if pubkey is None else pubkey
-    url = cfg.get("vaccine_auto_url") or AUTO_FEED_URL
-    if cfg.get("vaccines_enabled") is False or cfg.get("vaccines_auto") is False:
-        return {"ok": False, "reason": tr("disabled in the configuration (vaccines_enabled)")}
-    if not master or not url:
-        return {"ok": False, "unavailable": True, "reason": tr("the automatic channel is not open yet")}
-    try:
-        raw = fetch(url)
-        outer = json.loads(raw)
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
-        return {"ok": False, "unavailable": True, "reason": tr("no channel right now ({name}); defense carries on the "
-                                          "same", name=type(e).__name__)}
+    s = network_settings(cfg)
+    if not s["enabled"]:
+        return {"ok": False, "reason": tr("disabled in the configuration (network.feed)")}
+    if not master:
+        return {"ok": False, "unavailable": True, "reason": tr("the network channel is not open yet")}
     with config.locked("vaccines"):
         st = _load()
-        d, why = _delegation(outer if isinstance(outer, dict) else {}, master, st, now)
-        feed = consensus.unseal(outer.get("feed") or {}, d["auto_key"]) if d else None
-        if d and (feed is None or feed.get("kind") != "auto-feed"):
+        st["network_last_check"] = _iso(now)
+        _save(st)
+    try:
+        outer = json.loads(fetch(s["url"]))
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
+        return {"ok": False, "unavailable": True, "reason": tr("no channel right now ({name}); defense carries on the "
+                                                               "same", name=type(e).__name__)}
+    with config.locked("vaccines"):
+        st = _load()
+        d, why = _delegated(outer if isinstance(outer, dict) else {}, master, st, now, "network-delegation",
+                            "network_key", "network_revoked", "network_delegation_serial",
+                            NETWORK_MAX_DELEGATION_DAYS, tr("network key revoked by ASL"))
+        feed = consensus.unseal(outer.get("feed") or {}, d["network_key"]) if d else None
+        if d and (feed is None or feed.get("kind") != "network-feed" or feed.get("net") != s["net"]):
             why = tr("invalid signature: discarded unopened")
-        if not d or feed is None or feed.get("kind") != "auto-feed":
+        if not d or feed is None or feed.get("kind") != "network-feed" or feed.get("net") != s["net"]:
             response.record({"kind": "vaccine_rejected", "sev": "high",
-                             "detail": tr("automatic channel package rejected: {why}", why=why)})
+                             "detail": tr("network channel package rejected: {why}", why=why)})
             return {"ok": False, "reason": why}
-        serial = feed.get("serial")
-        if type(serial) is not int or serial < st.get("auto_serial", 0):
+        serial, issued = feed.get("serial"), consensus._parse(feed.get("issued"))
+        if type(serial) is not int or serial < st.get("network_serial", 0) or issued is None \
+                or issued > now + timedelta(seconds=jury.CLOCK_SKEW_S):
             response.record({"kind": "vaccine_rejected", "sev": "high",
                              "detail": tr("old package (serial {serial} < {serial2}): possible "
-                                          "replay", serial=serial, serial2=st.get("auto_serial"))})
-            return {"ok": False, "reason": tr("package older than the one applied: possible replay "
-                                              "attack")}
+                                          "replay", serial=serial, serial2=st.get("network_serial"))})
+            return {"ok": False, "reason": tr("package older than the one applied: possible replay attack")}
+        out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "skipped_ips": [], "withdrawn": []}
+        if serial == st.get("network_serial") and st.get("network_delegation_serial") == d["serial"]:
+            return out
         applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
-        rejected = st.setdefault("rejected", {})
-        out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "waiting": []}
-        samples = None
-        limit = now + timedelta(days=AUTO_MAX_DAYS)
+        legit_ips, legit_nets = _legit_sources()
+        cache = st.get("network_verified") if isinstance(st.get("network_verified"), dict) else {}
+        fresh, keep = {}, set()
         items = feed.get("items") if isinstance(feed.get("items"), list) else []
-        for item in items:
-            v, why = consensus.verify_item(item, d["roster"], now)  # el servidor no es de fiar: se recuenta aquí
-            if v is None or not _ID_RE.fullmatch(str(v.get("id", ""))):
-                response.record({"kind": "vaccine_rejected", "sev": "high",
-                                 "detail": tr("automatic channel package rejected: {why}", why=why or "id")})
-                continue
-            vid = f"auto.{v['id']}"[:64]
-            known = applied.get(vid) or {}
-            version = v.get("version") if type(v.get("version")) is int else 0
-            if vid in disabled or (known and known.get("version", 0) >= version):
-                continue
-            rollout = v.get("rollout", 100) if type(v.get("rollout", 100)) is int else 0
-            if _host_bucket(vid) >= min(rollout, AUTO_MAX_ROLLOUT) or len(out["applied"]) >= AUTO_MAX_NEW:
-                out["waiting"].append(vid)
-                continue
-            problem = auto_problem(v)
-            if problem:
-                status, reason = "hostile", problem
+        for item in items[:NETWORK_MAX_ITEMS]:
+            ih = hashlib.sha256(jury.canonical(item)).hexdigest() if isinstance(item, dict) else ""
+            if ih and ih in cache:
+                ip, why = cache[ih], ""
             else:
-                if samples is None:
-                    samples = _host_samples()
-                status, reason = validate(v, samples)
-            if status != "valid":
-                rejected[vid] = {"status": status, "reason": reason, "at": _iso(now)}
-                out["rejected"].append({"id": vid, "status": status, "reason": reason})
-                response.record({"kind": "vaccine_rejected", "sev": "high" if status == "hostile" else "low",
-                                 "detail": tr("vaccine {vid} {status} on this host", vid=vid, status=status),
-                                 "result": reason})
+                ip, why = jury.verify_item(item, s["net"], int(issued.timestamp()), consensus.unseal)
+            if not ip:
+                out["rejected"].append({"id": printable(str((item or {}).get("case_id", "?")))[:16] if
+                                        isinstance(item, dict) else "?", "status": "hostile", "reason": why})
+                response.record({"kind": "vaccine_rejected", "sev": "high",
+                                 "detail": tr("network channel item rejected: {why}", why=why)})
                 continue
-            exp = consensus._parse(item["closed"]) + timedelta(days=AUTO_MAX_DAYS)
-            applied[vid] = {"version": version, "description": v["description"], "attack": v.get("attack") or [],
-                            "iocs": v.get("iocs") or {}, "rules": [], "expires": _iso(min(exp, limit)),
-                            "applied_at": _iso(now), "channel": "auto", "key": d["auto_key"]}
-            rejected.pop(vid, None)
+            fresh[ih] = ip
+            vid, v = _network_vaccine(item, ip, issued, d["network_key"], now)
+            keep.add(vid)
+            addr = ipaddress.ip_address(ip)
+            if ip in legit_ips or any(addr.version == n.version and addr in n for n in legit_nets):
+                out["skipped_ips"].append(ip)   # legítima AQUÍ: la red no la bloquea en este host
+                continue
+            if vid in disabled or (vid in applied and applied[vid].get("expires") == v["expires"]):
+                continue
+            if consensus._parse(v["expires"]) <= now:
+                continue
+            status, reason = validate({**v, "id": vid}, [])
+            if status != "valid":
+                out["rejected"].append({"id": vid, "status": status, "reason": reason})
+                continue
+            applied[vid] = v
             out["applied"].append(vid)
-            response.record({"kind": "vaccine_applied", "detail": tr("vaccine {vid} v{version} validated and "
-                                                                     "applied (automatic channel)",
-                                                                     vid=vid, version=version)})
-        st["auto_serial"], st["auto_delegation_serial"] = serial, d["serial"]
+        for vid in [k for k, a in applied.items() if a.get("channel") == "network" and k not in keep]:
+            del applied[vid]
+            out["withdrawn"].append(vid)
+        if out["applied"] or out["withdrawn"]:
+            response.record({"kind": "vaccine_applied", "detail": tr("network channel: {n} applied, {w} withdrawn",
+                                                                     n=len(out["applied"]), w=len(out["withdrawn"]))})
+        st["network_verified"] = fresh
+        st["network_serial"], st["network_delegation_serial"] = serial, d["serial"]
+        st["network_issued"] = _iso(issued)
         _save(st)
     _reset_index()
     return out
 
 
+def network_due(now: datetime | None = None) -> bool:
+    if not ASL_PUBKEY:
+        return False
+    last = _parse(_load().get("network_last_check"))
+    return last is None or ((now or _now()) - last).total_seconds() >= NETWORK_EVERY_S
+
+
 # ── el canal de los señuelos ─────────────────────────────────────────────────
 def _decoy_delegation(outer: dict, master: str, st: dict, now: datetime) -> tuple[dict | None, str]:
-    """La llave del NAS vigente, si la maestra la firmó para ESTO (kind propio), por poco tiempo y sin retirar."""
-    d = consensus.unseal(outer.get("delegation") or {}, master)
-    if d is None or d.get("kind") != "decoy-delegation":   # nunca otro paquete leído como este
-        return None, tr("invalid delegation signature")
-    key, serial = d.get("decoy_key"), d.get("serial")
-    start, end = consensus._parse(d.get("not_before")), consensus._parse(d.get("not_after"))
-    if not (isinstance(key, str) and _SHA_RE.fullmatch(key) and type(serial) is int and start and end):
-        return None, tr("malformed delegation")
-    if end - start > timedelta(days=DECOY_MAX_DELEGATION_DAYS):
-        return None, tr("delegation longer than {days} days", days=DECOY_MAX_DELEGATION_DAYS)
-    if not start <= now <= end:
-        return None, tr("delegation not in force")
-    if key in (st.get("decoy_revoked") or []):
-        return None, tr("decoy key revoked by ASL")
-    if serial < st.get("decoy_delegation_serial", 0):
-        return None, tr("delegation older than the one in force: possible replay")
-    return d, ""
+    """La llave del NAS vigente para el canal de los señuelos."""
+    return _delegated(outer, master, st, now, "decoy-delegation", "decoy_key", "decoy_revoked",
+                      "decoy_delegation_serial", DECOY_MAX_DELEGATION_DAYS, tr("decoy key revoked by ASL"))
 
 
 def _legit_sources() -> tuple[set[str], list]:
@@ -546,6 +547,7 @@ def _legit_sources() -> tuple[set[str], list]:
         ips |= response.ssh_session_peers()
     except Exception:  # noqa: BLE001
         pass
+    ips |= recon.default_gateways()
     nets = []
     sets = (baseline.load() or {}).get("sets") or {}
     for item in sets.get("login_users") or {}:
@@ -675,7 +677,9 @@ def decoy_due(now: datetime | None = None) -> bool:
 
 def update_safely() -> None:
     """Para el hilo de guardia: nada de esto puede tumbar la defensa local."""
-    steps = [update, update_auto] if due() else []
+    steps = [update] if due() else []
+    if network_due():
+        steps.append(update_network)
     if decoy_due():
         steps.append(update_decoy)
     for step in steps:
@@ -843,6 +847,9 @@ def run(action: str = "list", vid: str | None = None) -> int:
     print(tr("  package        {serial}  ·  issued {v}  ·  last check {v2}",
              serial=st.get('serial', '—'), v=str(st.get('issued') or '—')[:16],
              v2=str(st.get('last_check') or '—')[:16]))
+    if st.get("network_serial") or st.get("network_last_check"):
+        print(tr("  Arx network    package {serial}  ·  last check {v}", serial=st.get("network_serial", "—"),
+                 v=str(st.get("network_last_check") or "—")[:16]))
     if st.get("decoy_serial") or st.get("decoy_last_check"):
         print(tr("  decoys         package {serial}  ·  last check {v}", serial=st.get("decoy_serial", "—"),
                  v=str(st.get("decoy_last_check") or "—")[:16]))
@@ -851,7 +858,8 @@ def run(action: str = "list", vid: str | None = None) -> int:
         iocs = v.get("iocs") or {}
         print(tr("    {k} v{version}: {n} IPs · {n2} hashes · {n3} rules · {v}",
                  k=k + (tr(" (decoys, until {t})", t=str(v.get("expires") or "")[:16]) if v.get("channel") == "decoy"
-                        else ""), version=v.get('version'), n=len(iocs.get('ips') or []),
+                        else tr(" (Arx network, until {t})", t=str(v.get("expires") or "")[:16])
+                        if v.get("channel") == "network" else ""), version=v.get('version'), n=len(iocs.get('ips') or []),
                  n2=len(iocs.get('sha256') or []), n3=len(v.get('rules') or []),
                  v=printable(v.get('description', ''))[:60]))
     for k, v in (st.get("rejected") or {}).items():

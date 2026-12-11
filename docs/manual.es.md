@@ -1708,7 +1708,7 @@ sudo arx vaccines remove <id>
 ```
 
 Actualizaciones firmadas con lo que aprendieron otros hosts con Arx. Cada una se valida en tu host
-antes de aplicarse, y en Core una vacuna es un dato, nunca código. Dos canales, los dos solo de descarga (de tu
+antes de aplicarse, y en Core una vacuna es un dato, nunca código. Tres canales, todos solo de descarga (de tu
 servidor no sale nada), desde `https://telemetry.adsyslabs.com/vaccines/`:
 
 - **Revisado** (una vez al día): firmado por la llave maestra de ASL, que vive fuera de línea. Direcciones, hashes
@@ -1719,9 +1719,78 @@ servidor no sale nada), desde `https://telemetry.adsyslabs.com/vaccines/`:
   (ni redes ni reglas), como mucho 50 direcciones, caducan a las 72 horas y **nunca una dirección que tu servidor
   tiene por legítima** (las suyas, una sesión SSH abierta, un origen desde el que iniciaste sesión). Una dirección
   solo se toca si se conecta o escanea; bloquearla se puede deshacer.
+- **De la red de Arx** (cada 30 minutos): direcciones que un jurado sorteado de otros Arx confirmó con sus propias
+  pruebas (11.4.1). Lo firma la autoridad de la red con una llave en la que la maestra delega como mucho 30 días;
+  tu host vuelve a contar los votos firmados antes de aplicar nada y pone sus límites: solo direcciones sueltas,
+  caducan a los 7 días como mucho y nunca una dirección que tu servidor tiene por legítima. Lo que la autoridad deja
+  de publicar se retira.
 
-`"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"vaccines_enabled": false`, los dos. El canal
-se abre con la versión que lleva la clave pública de ASL.
+`"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"network": {"feed": false}`, el tercero;
+`"vaccines_enabled": false`, todos. Los canales se abren con la versión que lleva la clave pública de ASL.
+
+### 11.4.1 `arx network` (la red de Arx: jurado de pares)
+
+```bash
+sudo arx network                 # participación, IA, tamaño de la red y los informes de este host
+sudo arx network join            # informar y juzgar como par (necesita un proveedor de IA)
+sudo arx network leave           # dejarlo; sigues recibiendo lo que aprueba la red
+sudo arx network reviews         # los casos que juzgó este host
+sudo arx network preview <ref>   # exactamente lo que se informaría de un bloqueo (no se envía nada)
+```
+
+Los hosts que participan informan de los atacantes que confirman y, cuando les toca en el sorteo, juzgan lo que
+informan otros Arx. Lo que aprueba un jurado llega a todos los Arx por el canal de la red (11.4). Participar es
+opcional (`arx setup` lo pregunta; por defecto no) y necesita un proveedor de IA en el host: la IA revisa antes de
+informar y antes de cada voto.
+
+**Quién informa, y qué.** Tras una intrusión que confirmaron tus reglas (o un `arx blocks share`), la IA de tu host
+mira la evidencia; la confianza la calcula el código (tiene que ser 80 o más) y la IA solo puede frenar el informe.
+El informe va firmado con la llave de tu host y lleva la dirección, su tipo (el C2 de una intrusión confirmada, su
+origen, un reincidente), las tácticas ATT&CK, una línea de tiempo de códigos de los detectores y el veredicto del
+sandbox estático de las muestras. Nada más: ni nombres de máquina, ni cuentas, ni rutas, ni texto libre.
+`arx network preview` lo enseña tal cual.
+
+**El jurado.** Se sortea entre los pares elegibles (con IA, que participan y que la red ve desde hace 14 días o más)
+con aleatoriedad pública (drand) de una ronda posterior a la llegada del informe: nadie elige a los jurados, ni quien
+informa ni ASL. Ningún jurado comparte país, proveedor de red (ASN) ni rango de direcciones con quien informa, y hay
+topes por proveedor, rango y país. Tamaño: 7 jurados y 5 confirmaciones mientras haya menos de 1000 elegibles; 15 y
+9 (60 %) desde 1000; 25 y 15 desde 10 000. Quien no vota no confirma. Es una muestra al azar, no el 60 % de todos
+los hosts en línea: escala, responde en horas y no en días, y los hosts falsos no pueden elegir al jurado (con un
+10 % de falsos, la probabilidad de capturar un jurado de 15 es de unas 3 entre un millón).
+
+**Qué hace un jurado.** Nunca contacta la dirección ni abre una URL. Mira su propia historia: intentos de inicio de
+sesión desde esa dirección (una sesión TCP establecida, que no se falsifica con la dirección de otro), una intrusión
+desde ella, sus propios bloqueos; y las muestras, cifradas solo para ese jurado, con su sandbox estático en un proceso
+aislado (nunca se ejecutan, nunca se escriben en disco, nunca pasan por el `yara` del sistema). Los escaneos, los
+SYN sueltos, UDP e ICMP no cuentan nunca: se pueden falsificar. Confirma solo con pruebas propias **y** con su IA de
+acuerdo; la IA solo puede frenar. Un jurado para el que esa dirección es un origen de inicio de sesión aprendido hace
+más de 7 días, y nunca marcado, la veta: el caso pasa a una persona.
+
+**Publicación.** La autoridad de la red (la lleva ASL) lo vuelve a comprobar todo (firmas, sorteo, recuento, una
+lista de «nunca bloquear») y firma el canal de la red; tu host vuelve a contar los votos firmados antes de aplicar.
+Mientras la red sea pequeña (menos de 200 elegibles o de 15 proveedores), una persona de ASL revisa lo que aprobó un
+jurado antes de publicarlo. Una dirección que solo ataca a tu servidor no la pueden validar los pares y no se
+publica: tu host te protege de ella como siempre.
+
+**Muestras.** `share_samples`: `"elf"` (por defecto: solo binarios ELF de la cuarentena de esa intrusión que tu
+sandbox da por maliciosos), `"all"` (también scripts; un script puede llevar tus credenciales) u `"off"`. Como mucho
+1 MiB y 3 por caso, cifradas para cada jurado (X25519 + ChaCha20-Poly1305): el relevo solo ve texto cifrado y lo
+borra a las 72 horas.
+
+**Coste y privacidad.** Como mucho `max_reviews_day` revisiones al día (10), cada una una llamada corta a la IA con
+códigos y números; ninguna si se alcanzó el tope diario de tu IA. Las direcciones de los atacantes son datos
+personales según el RGPD; se tratan por interés legítimo en la seguridad de la red (considerando 49). Para que los
+jurados sean diversos, el relevo (un Worker de Cloudflare) guarda el proveedor de red de tu host, su país y un hash
+con llave de su rango /16, nunca la dirección entera. Oposición y retirada: el contacto de `SECURITY.md`.
+
+**Límites honestos.** Que un host «tiene IA» lo dice el propio host. El proveedor y el país son lo que ve Cloudflare.
+Quien robara la llave de la autoridad podría inventar jurados; su delegación dura 30 días como mucho, ASL puede
+retirarla, y los límites de tu host siguen valiendo (direcciones sueltas, 7 días, nunca contra lo legítimo de tu
+host).
+
+```json
+"network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true}
+```
 
 ### 11.5 `arx proposals`
 
@@ -2555,6 +2624,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
+| `arx network` | `status`, `join`, `leave`, `reviews`, `preview <ref>` | la red de Arx (jurado de pares) |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que sugiere Arx (palabra) |
 | `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <fichero>`, `--from <fichero>`, `--title <texto>` | el ruido en este host; lo que Arx hizo aquí, en público (sección 11.6) |
 | `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | en qué gasta CPU el guardián en marcha |

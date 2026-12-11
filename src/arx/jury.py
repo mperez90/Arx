@@ -32,6 +32,7 @@ CASE_TTL_S = 48 * 3600
 ITEM_MAX_TTL_S = 7 * 86400
 MAX_DRAWS_PER_TARGET_30D = 2
 MAX_REPORTS_PER_NODE_DAY = 20
+REPORT_MIN_CONFIDENCE = 80   # quien informa solo manda lo que su código da por ≥ 80 (y su modelo no frenó)
 BOOTSTRAP_MIN_POOL = 200
 BOOTSTRAP_MIN_ASNS = 15
 
@@ -200,7 +201,7 @@ def report_problem(obj, net: str) -> str | None:
         return "samples"
     ai = obj.get("ai")
     if not isinstance(ai, dict) or set(ai) != {"verdict", "confidence"} or ai["verdict"] != "confirm" \
-            or not _int(ai["confidence"], 0, 100):
+            or not _int(ai["confidence"], REPORT_MIN_CONFIDENCE, 100):
         return "ai"
     if set(obj) != {"ctx", "net", "node", "at", "target", "kind", "tactics", "timeline", "samples", "ai"}:
         return "fields"
@@ -234,6 +235,8 @@ def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict,
         return "sandbox"
     if body["verdict"] == "confirm" and not (set(sig) & CONFIRMING):
         return "confirm without own evidence"   # un modelo nunca aprueba solo
+    if body["verdict"] == "confirm" and body["llm"] != "confirm":
+        return "confirm without the model's agreement"   # y sin su modelo tampoco: el modelo solo puede frenar
     if body["verdict"] == "veto" and "legit_established_login" not in sig:
         return "veto without evidence"
     if not _int(body.get("at"), 1_600_000_000, 4_000_000_000):

@@ -47,6 +47,17 @@ class RfcVectors(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sealbox.shared(os.urandom(32), bad)
 
+    def test_bit_255_of_the_point_is_ignored(self):
+        k = os.urandom(32)
+        u = bytearray(h("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
+        plain = sealbox.x25519(k, bytes(u))
+        u[31] |= 0x80
+        self.assertEqual(sealbox.x25519(k, bytes(u)), plain)
+
+    def test_wrapping_for_a_small_order_key_is_refused(self):
+        with self.assertRaises(ValueError):
+            sealbox.wrap_key(os.urandom(32), "prod", "c" * 64, "0" * 64, "ab" * 32, "00" * 32)
+
     def test_hkdf_rfc5869_case_1(self):
         okm = sealbox.hkdf(b"\x0b" * 22, h("000102030405060708090a0b0c"), h("f0f1f2f3f4f5f6f7f8f9"), 42)
         self.assertEqual(okm.hex(), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")

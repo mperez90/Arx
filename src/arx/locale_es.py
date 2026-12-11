@@ -5991,5 +5991,93 @@ ES = {
     'UDP ports: probed by the running guard in its deep pass (every 2 to 4 hours)':
         'puertos UDP: los sondea el guardián en marcha en su pasada profunda (cada 2 a 4 horas)',
     'a probe from here would look to the guard like new listeners without an owner':
-        'una sonda desde aquí le parecería al guardián un montón de oyentes nuevos sin dueño',
+        'una sonda desde aquí le haría creer al guardián que hay oyentes nuevos sin dueño',
+    'the Arx network: report to and judge for other Arx hosts (peer jury)':
+        'la red de Arx: informar a otros Arx y juzgar lo que informan (jurado de pares)',
+    "participation, AI, network size and this host's reports":
+        'participación, IA, tamaño de la red y los informes de este host',
+    'report and judge as a peer (needs an AI provider)':
+        'informar y juzgar como par (necesita un proveedor de IA)',
+    'stop reporting and judging (still receive what the network approves)':
+        'dejar de informar y juzgar (sigue recibiendo lo que aprueba la red)',
+    'the cases this host judged':
+        'los casos que juzgó este host',
+    'exactly what would be reported for a block (nothing is sent)':
+        'exactamente lo que se informaría de un bloqueo (no se envía nada)',
+    'block id, IP or intrusion:<account>':
+        'id del bloqueo, IP o intrusion:<cuenta>',
+    'AI daily budget reached':
+        'tope diario de la IA alcanzado',
+    'the model answered outside the schema':
+        'el modelo contestó fuera del esquema',
+    'not a vaccine package':
+        'no es un paquete de vacunas',
+    'Arx network: {kind} confirmed by a jury of {n} peers ({k} signed votes)':
+        'red de Arx: {kind} confirmado por un jurado de {n} pares ({k} votos firmados)',
+    'disabled in the configuration (network.feed)':
+        'desactivado en la configuración (network.feed)',
+    'the network channel is not open yet':
+        'el canal de la red aún no está abierto',
+    'network key revoked by ASL':
+        'llave de la red retirada por ASL',
+    '  Arx network    package {serial}  ·  last check {v}':
+        '  red de Arx     paquete {serial}  ·  última comprobación {v}',
+    'signed object that is not a vaccine package: discarded':
+        'objeto firmado que no es un paquete de vacunas: descartado',
+    'network channel package rejected: {why}':
+        'paquete del canal de la red rechazado: {why}',
+    'network channel: {n} applied, {w} withdrawn':
+        'canal de la red: {n} aplicada(s), {w} retirada(s)',
+    'network channel item rejected: {why}':
+        'ítem del canal de la red rechazado: {why}',
+    ' (Arx network, until {t})':
+        ' (red de Arx, hasta {t})',
+    '▸ Arx network (peer jury)':
+        '▸ Red de Arx (jurado de pares)',
+    '  participating  {v}':
+        '  participa      {v}',
+    '  AI on this host {v}':
+        '  IA en este host {v}',
+    '  samples shared {v}  ·  reviews per day {n}':
+        '  muestras       {v}  ·  revisiones al día {n}',
+    'usage: arx network [status|join|leave|reviews|preview <ref>]':
+        'uso: arx network [status|join|leave|reviews|preview <ref>]',
+    '  network        {o} online (24 h) · jury in force {n} (needs {k})':
+        '  red            {o} en línea (24 h) · jurado en vigor {n} (hacen falta {k})',
+    '  last beat      {t}':
+        '  último latido  {t}',
+    '  reports        {n}':
+        '  informes       {n}',
+    '  reviews (30 d) {n}':
+        '  revisiones (30 d) {n}',
+    'Not reportable: {why}':
+        'No se puede informar: {why}',
+    'This is exactly what would be sent to the Arx network (nothing else from your server). The AI on this host must agree first; samples travel encrypted, only to the jurors drawn:':
+        'Esto es exactamente lo que se enviaría a la red de Arx (nada más de tu servidor). Antes tiene que estar de acuerdo la IA de este host; las muestras viajan cifradas, solo para los jurados sorteados:',
+    'Needs root (sudo).':
+        'Necesita root (sudo).',
+    'Left the Arx network. This host keeps receiving what the network approves (network.feed).':
+        'Has salido de la red de Arx. Este host sigue recibiendo lo que aprueba la red (network.feed).',
+    'No block matches {q}.':
+        'Ningún bloqueo coincide con {q}.',
+    'no (arx network join)':
+        'no (arx network join)',
+    'no: it cannot report or judge':
+        'no: no puede informar ni juzgar',
+    'Joined the Arx network as reporter and juror.':
+        'Dentro de la red de Arx: informa y hace de jurado.',
+    'Joined, but this host has no AI provider: it cannot report or judge until you configure one (arx setup).':
+        'Dentro, pero este host no tiene proveedor de IA: no puede informar ni juzgar hasta que configures uno (arx setup).',
+    'made permanent and handed to the Arx network ({n} report(s) for the AI on this host to review)':
+        'hecho permanente y entregado a la red de Arx ({n} informe(s) para que los revise la IA de este host)',
+    'made permanent; not reported: this host is not in the Arx network or nothing here is reportable (arx network status)':
+        'hecho permanente; sin informe: este host no está en la red de Arx o aquí no hay nada que se pueda informar (arx network status)',
+    'sample too large':
+        'muestra demasiado grande',
+    'the isolated analysis did not finish':
+        'el análisis aislado no terminó',
+    "   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, judge\n   what other Arx report, with your AI and this server's own history. Nothing of this server leaves\n   it but the attacker's address and codes; at most {n} reviews a day.  See it:  arx network status":
+        '   Red de Arx (jurado de pares): informar de los atacantes que confirma este servidor y, si le toca en el\n   sorteo, juzgar lo que informan otros Arx, con tu IA y la historia de este servidor. De aquí solo sale la\n   dirección del atacante y códigos; como mucho {n} revisiones al día.  Míralo:  arx network status',
+    '   Join the Arx network? (y/n)':
+        '   ¿Entrar en la red de Arx? (s/n)',
 }

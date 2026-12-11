@@ -121,6 +121,7 @@ class Report(unittest.TestCase):
                                    "path": "/root/x"}]),
                self.good(ai={"verdict": "confirm", "confidence": 88, "why": "trust me"}),
                self.good(ai={"verdict": "insufficient", "confidence": 88}),
+               self.good(ai={"verdict": "confirm", "confidence": 79}),          # bajo el mínimo de quien informa
                {**self.good(), "hostname": "srv1"}]
         for r in bad:
             self.assertIsNotNone(jury.report_problem(r, "prod"), r)
@@ -138,9 +139,10 @@ class ItemVerification(unittest.TestCase):
         self.target = {"type": "ip", "value": "185.220.101.50"}
 
     def vote(self, juror, verdict="confirm", signals=("auth_attempts",), **kw):
+        llm = kw.pop("llm", "confirm" if verdict == "confirm" else "none")
         body = jury.vote_body(kw.pop("net", "prod"), kw.pop("cid", self.cid), kw.pop("round", self.round),
                               kw.pop("root", self.root), kw.pop("target", self.target), juror, verdict,
-                              list(signals), [], "confirm" if verdict == "confirm" else "none", AT + 4000)
+                              list(signals), [], llm, AT + 4000)
         return {"node": juror, **consensus.seal(body, self.sec[juror])}
 
     def item(self, votes, **kw):
@@ -182,6 +184,8 @@ class ItemVerification(unittest.TestCase):
             "other target": good + [self.vote(self.panel[4], target={"type": "ip", "value": "1.1.1.1"})],
             "lab vote": good + [self.vote(self.panel[4], net="lab")],
             "model alone": good + [self.vote(self.panel[4], signals=())],
+            "evidence without the model": good + [self.vote(self.panel[4], llm="insufficient")],
+            "evidence, model silent": good + [self.vote(self.panel[4], llm="none")],
         }
         for name, votes in cases.items():
             self.assertIsNone(self.check(self.item(votes))[0], name)

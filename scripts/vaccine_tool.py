@@ -7,12 +7,11 @@ sin conexión: quien la tenga puede repartir reglas a todos los Arx del mundo.
     python3 scripts/vaccine_tool.py genkey asl-vaccines.key    # crea la clave (0600) y dice la pública
     python3 scripts/vaccine_tool.py pubkey asl-vaccines.key    # la pública, para ASL_PUBKEY en vaccines.py
     python3 scripts/vaccine_tool.py sign feed.json asl-vaccines.key -o feed.signed.json
-    python3 scripts/vaccine_tool.py delegate <pública-auto> asl-vaccines.key --serial 7 \\
-        --roster roster.json -o delegation.json
 
-`delegate` autoriza la clave automática del servidor de consenso por pocos días (30 como mucho: cada
-Arx rechaza más) y firma con ella la lista de votantes (revísala: es la que usan los Arx para
-recontar). Para cortarla antes, `auto_revoked` en el paquete firmado con la maestra.
+El productor de producción es `tools/vaccines/feed.py` (llave en el Llavero, delegaciones de los canales de los
+señuelos y de la red, validación con la misma función que los hosts). Esto queda para firmar a mano un paquete del
+canal revisado: siempre con `kind: feed` (desde rc11 cada Arx lo exige; la delegación «auto» del consenso antiguo ya
+no existe: la sustituyó el jurado de pares).
 
 La firma es la de `arx.ed25519` (cegada y con pasos fijos). Aun así, la clave maestra se usa en una
 máquina offline: nadie mide tiempos donde no hay red.
@@ -24,7 +23,6 @@ import json
 import os
 import secrets
 import sys
-from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -35,8 +33,10 @@ public_key, sign = ed25519.public_key, ed25519.sign
 
 
 def signed_feed(feed: dict, secret: bytes) -> dict:
-    """El receptor verifica estos bytes exactos ANTES de interpretar nada de su contenido."""
-    return consensus.seal(feed, secret)
+    """El receptor verifica estos bytes exactos ANTES de interpretar nada de su contenido. Siempre `kind: feed`."""
+    if feed.get("kind", "feed") != "feed":
+        raise ValueError("a reviewed-channel package must have kind 'feed'")
+    return consensus.seal({**feed, "kind": "feed"}, secret)
 
 
 def _read_key(path: str) -> bytes:
@@ -52,13 +52,6 @@ def main() -> int:
     s.add_argument("feed")
     s.add_argument("key")
     s.add_argument("-o", "--out", required=True)
-    d = sub.add_parser("delegate")
-    d.add_argument("auto_pubkey")
-    d.add_argument("key")
-    d.add_argument("--serial", type=int, required=True)
-    d.add_argument("--days", type=int, default=30)
-    d.add_argument("--roster", required=True, help="votantes exportados por el servidor (roster)")
-    d.add_argument("-o", "--out", required=True)
     args = ap.parse_args()
     if args.cmd == "genkey":
         secret = secrets.token_bytes(32)
@@ -68,16 +61,6 @@ def main() -> int:
         print(f"Clave en {args.key}. Guárdala sin conexión.\nPública: {public_key(secret).hex()}")
     elif args.cmd == "pubkey":
         print(public_key(_read_key(args.key)).hex())
-    elif args.cmd == "delegate":
-        start = datetime.now(timezone.utc)
-        with open(args.roster, encoding="utf-8") as f:
-            voters = json.load(f)
-        claim = {"kind": "auto-delegation", "auto_key": args.auto_pubkey, "serial": args.serial, "roster": voters,
-                 "not_before": start.isoformat(timespec="seconds"),
-                 "not_after": (start + timedelta(days=args.days)).isoformat(timespec="seconds")}
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(consensus.seal(claim, _read_key(args.key)), f)
-        print(f"Delegación: {args.out} (serial {args.serial}, hasta {claim['not_after']})")
     else:
         with open(args.feed, encoding="utf-8") as f:
             feed = json.load(f)
