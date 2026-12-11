@@ -184,12 +184,16 @@ while [ $(( $(date +%s) - T0 )) -lt 180 ]; do
     sleep 2
 done
 [ -n "$C" ] && ok "intrusión contenida en ${C} s" || ko "no se contuvo"
-for N in "$N2" "$N3"; do
-    n "$N" "python3 -c \"import json,sys
+saw_bf() {   # ¿registró ese nodo la fuerza bruta del atacante? Lo ve en su barrido: hasta 2 min de margen
+    n "$1" "python3 -c \"import json,sys
 ok = any(e.get('at','') >= '$SINCE' and (e.get('finding_kind') or e.get('kind')) == 'auth_bruteforce'
          and '$ATK' in json.dumps(e.get('target')) for e in map(json.loads, open('/var/lib/arx/incidents.jsonl')))
-sys.exit(0 if ok else 1)\"" \
-        && ok "$(n "$N" hostname) registró la fuerza bruta de $ATK" || ko "$(n "$N" hostname) no registró la fuerza bruta"
+sys.exit(0 if ok else 1)\""
+}
+for N in "$N2" "$N3"; do
+    SEEN=""
+    for _ in $(seq 1 24); do saw_bf "$N" && { SEEN=1; break; }; sleep 5; done
+    [ -n "$SEEN" ] && ok "$(n "$N" hostname) registró la fuerza bruta de $ATK" || ko "$(n "$N" hostname) no registró la fuerza bruta"
 done
 REP=""
 for _ in $(seq 1 20); do

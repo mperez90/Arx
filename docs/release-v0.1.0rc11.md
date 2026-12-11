@@ -65,5 +65,23 @@ seen by the port watcher a few milliseconds later, looked like a new root listen
 
 ## Measured
 
-TODO(centro): lab de punta a punta en Hetzner (Ubuntu 24.04, Debian 13, Rocky 9): intrusión contenida, informe
-revisado por Kimi, jurado, publicación y vacuna aplicada en los tres; tiempos y coste de IA por revisión. CPU en reposo.
+End to end on Hetzner lab servers (Ubuntu 24.04, Debian 13 and Rocky 9, each with its own AI provider) against a real
+attacker server: it guessed SSH passwords on two of them and logged into the third with a weak password, dropped a
+binary in `/var/tmp` and added a cron entry.
+
+| Step | Time |
+|---|---|
+| Intrusion contained on the server it broke into | 3 s |
+| Report sent, after that server's AI reviewed it | 19 s after the intrusion |
+| Jury drawn with drand (the draw waits for a public round after the report) | 27.5 min after the report |
+| The drawn juror confirmed with its own evidence (the password guessing it saw) and its AI; a person approved (small network) | 28.8 min |
+| Network vaccine applied on all three servers, each counting the signed vote again | 30 min |
+
+- **AI cost of a review:** one call of about 900 tokens in and 50 to 140 out: about USD 0.002 and 8 seconds.
+- **CPU at rest** (Arx's guard and gate, 30 minutes, measured by cgroup on 2-vCPU servers): 0.96 % of one core on
+  Ubuntu 24.04, 1.45 % on Debian 13, 1.41 % on Rocky 9.
+- **What the lab caught before release.** Once an intrusion was contained, its report carried only what was seen
+  after containment, so the reporting server's AI held every such report back as weak, and no contained intrusion
+  would ever have reached the network. The report now carries the whole story from the intruder's first access, and
+  the AI receives a legend of what each code means. On the lab case: 5 of 5 confirmations as reporter and 5 of 5 as
+  juror; two weak cases were still held back 3 of 3 times.
