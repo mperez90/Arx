@@ -170,6 +170,29 @@ def _canonical(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
+# lo que pesa una página de la piscina sin entradas, en el peor caso (h y página con todos sus dígitos)
+POOL_PAGE_OVERHEAD = len(_canonical({"ctx": "arx-pool-page-v1", "net": "prod", "h": 2 ** 40, "page": 256, "entries": []}))
+
+
+def pool_entry_problem(entry, limit: int | None = None) -> str | None:
+    """Por qué una entrada no puede ir en la foto de la piscina, o None. Los límites son los que ya exige el latido
+    (ASN, país de hasta 8 caracteres, prefijo de hasta 128) y que quepa sola en una página: una foto nunca lleva una
+    página fuera de tope, y lo que no vale se queda fuera de la foto (con registro) en vez de romperla."""
+    limit = PAGE_MAX if limit is None else limit
+    if not isinstance(entry, dict) or set(entry) != set(jury.POOL_FIELDS):
+        return "fields"
+    if not (_hex64(entry["node"]) and _hex64(entry["x25519"])):
+        return "key"
+    if not _int(entry["asn"], 0, 2**32):
+        return "asn"
+    if not (isinstance(entry["country"], str) and 0 < len(entry["country"]) <= 8
+            and isinstance(entry["prefix_h"], str) and 0 < len(entry["prefix_h"]) <= 128):
+        return "network"
+    if POOL_PAGE_OVERHEAD + len(_canonical(entry)) >= limit:
+        return "size"
+    return None
+
+
 def _splice(head: bytes, key: str, items: list[bytes]) -> bytes:
     """El JSON canónico de `head` (con `key` vacía) con `items` ya codificados dentro de `key`: los mismos bytes que
     daría `jury.canonical` con la lista llena, sin volver a codificar cada elemento en cada página en que va."""
@@ -234,6 +257,8 @@ def pool_pages(entries: list[dict], net: str, h: int, limit: int | None = None) 
     chunks: list[list[bytes]] = [[]]
     used = len(head(1))
     for item in encoded:
+        if POOL_PAGE_OVERHEAD + len(item) >= limit:              # ni sola cabe: nunca una página fuera de tope
+            raise ValueError(f"a pool entry of {len(item)} bytes does not fit a page of less than {limit}")
         if chunks[-1] and used + len(item) + len(chunks[-1]) >= limit:    # lo que ya hay + una coma por cada una + la nueva
             chunks.append([])
             used = len(head(len(chunks)))
@@ -654,6 +679,14 @@ class Authority:
                               now // DAY - policy.seen_window)[0]
         return days >= policy.seen_days
 
+    def _entry_ok(self, row) -> bool:
+        """La entrada de este nodo en la foto, acotada: si no vale (campos fuera de rango, o no cabe en una página) el
+        nodo se queda fuera de la foto con registro, y lo que se firma y lo que se publica siguen siendo lo mismo."""
+        problem = pool_entry_problem(jury.pool_entry(dict(row)))
+        if problem:
+            self.log(f"node {str(row['node'])[:12]} left out of the pool ({problem})")
+        return not problem
+
     def snapshot_pool(self) -> None:
         """La foto de la hora en curso (una por hora). Cuenta la de la hora ANTERIOR a la de cada informe, así que
         siempre está firmada antes de que el informe exista. Una hora sin autoridad no tiene foto."""
@@ -662,7 +695,7 @@ class Authority:
         with self.store.tx():
             if self.store.one("SELECT 1 FROM pools WHERE h = ?", h):
                 return
-            eligible = [r for r in self.store.all("SELECT * FROM nodes") if self._juror_ok(r, now)]
+            eligible = [r for r in self.store.all("SELECT * FROM nodes") if self._juror_ok(r, now) and self._entry_ok(r)]
             members = [r for r in eligible if r["admitted"] is not None]
             newcomers = sorted((r for r in eligible if r["admitted"] is None), key=lambda r: (r["first_seen"], r["node"]))
             admitted_now = self.store.one("SELECT COUNT(*) FROM nodes WHERE admitted = ?", period)[0]

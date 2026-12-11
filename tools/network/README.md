@@ -66,6 +66,10 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
     versiones. Las páginas pesan **menos** de 1 500 000 bytes (estricto).
   - **Refresco:** el relevo borra lo que lleva más de 7 días sin subirse; lo que cita el índice vigente se vuelve a
     subir cada 6 h aunque no cambie.
+  - **Entradas de la piscina:** cada una se valida acotada (los campos de `POOL_FIELDS`, ASN, país de hasta 8
+    caracteres, prefijo de hasta 128) y tiene que caber sola en una página. El nodo cuya entrada no vale se queda
+    fuera de la foto con una línea en el registro (`left out of the pool`): la foto firmada y la publicada son
+    siempre lo mismo, y nunca hay una página fuera de tope.
   - **Piscina (solo auditoría):** `pool` baja el índice y todas las páginas (por defecto, lo que este estado publicó en
     `--out`; con `--source https://…/vaccines`, lo que sirve el relevo), comprueba delegación, firma, hashes, orden de
     llaves, tamaño y `pool_root`. Sale con código 1 si algo no cuadra

@@ -10,6 +10,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import base64
+import collections
 import contextlib
 import hashlib
 import io
@@ -1183,6 +1184,35 @@ class RealReceiver(unittest.TestCase):
         applied = host_reads(w.read("network.json"), w.t, {})
         self.assertEqual((applied["ok"], applied["rejected"], applied["applied"]), (True, [], [f"net.{cid[:16]}"]))
 
+    def test_with_several_buckets_each_host_reads_only_its_own_page_with_the_real_client(self):
+        """El autor de verdad reparte en varios cubos (se baja el tope de página para forzarlo) y el cliente de verdad de
+        peers lee la página de su llave (jurado) o la del case_id de su informe, y solo esa."""
+        w = mature(self)
+        w.ready_for_a_report()
+        cids = [w.report(w.nodes[i], target=f"45.9.152.{i + 1}", at=int(w.t) - i) for i in range(5)]
+        for cid in cids:
+            w.draw(cid)
+        panels = w.panels()
+        one_bucket = len(w.read("network-panels-1.json"))
+        # la página de un jurado lleva todos los casos que juzga: el tope deja sitio al que más juzga, y a nadie más
+        most = max(collections.Counter(m["node"] for p in panels for m in p["panel"]).values())
+        limit = (one_bucket - 200) * (most + 1) // len(panels)
+        self.assertLess(limit, one_bucket)                                          # con un solo cubo no cabrían
+        with mock.patch.object(authority, "PAGE_MAX", limit):
+            w.t += 600
+            w.cycle()
+        buckets = w.published("network-panels.json", "panels")["buckets"]
+        self.assertGreater(buckets, 1)
+        self.assertFalse([line for line in w.logs if "overflow" in line])           # ningún caso retenido
+        for cid in cids:
+            readers = [("reporter", cid)] + [("juror", m["node"]) for m in w.panel(cid)["panel"]]
+            self.assertEqual(len(readers), 8)
+            for role, key in readers:
+                found, why, asked = host_panels(w.read, w.t, {}, [key])
+                self.assertEqual(why, "", (role, key))
+                self.assertIn(cid, [p["case_id"] for p in found], (role, key))
+                self.assertEqual(asked, ["network-panels.json", f"network-panels-{jury.bucket(key, buckets) + 1}.json"])
+
 
 # ── publicar también por el relevo ───────────────────────────────────────────
 class Publishing(unittest.TestCase):
@@ -1810,6 +1840,84 @@ class PoolPages(unittest.TestCase):
             self.assertEqual(len(json.loads(pages[0])["entries"]), count)               # por debajo del límite: cabe
             self.assertEqual(len(json.loads(authority.pool_pages(entries, "prod", 5, limit=len(page))[0])["entries"]),
                              count - 1)                                                   # justo en el límite: ya no
+
+
+    def test_an_entry_that_alone_does_not_fit_a_page_is_refused_not_put_out_of_the_limit(self):
+        big = {**pool_entries(1)[0], "prefix_h": "p" * 5000}
+        with self.assertRaises(ValueError):
+            authority.pool_pages([big], "prod", 5, limit=2_000)
+        with self.assertRaises(ValueError):                                          # ni en medio de otras
+            authority.pool_pages(pool_entries(3) + [big], "prod", 5, limit=2_000)
+        self.assertEqual(len(authority.pool_pages(pool_entries(3), "prod", 5, limit=2_000)), 1)
+
+
+class PoolEntries(unittest.TestCase):
+    """Una entrada de la piscina se valida acotada antes de publicarse: la que no vale no entra en la foto."""
+
+    GOOD = pool_entries(1)[0]
+
+    def problem(self, **over):
+        return authority.pool_entry_problem({**self.GOOD, **over})
+
+    def test_a_well_formed_entry_has_no_problem(self):
+        self.assertIsNone(authority.pool_entry_problem(self.GOOD))
+        self.assertIsNone(self.problem(country="C" * 8, prefix_h="p" * 128, asn=2 ** 32))
+
+    def test_every_field_is_bounded(self):
+        for over, why in (({"asn": -1}, "asn"), ({"asn": 2 ** 32 + 1}, "asn"), ({"asn": True}, "asn"),
+                          ({"asn": "1"}, "asn"), ({"asn": None}, "asn"),
+                          ({"country": ""}, "network"), ({"country": "C" * 9}, "network"), ({"country": 5}, "network"),
+                          ({"prefix_h": ""}, "network"), ({"prefix_h": "p" * 129}, "network"),
+                          ({"prefix_h": None}, "network"),
+                          ({"node": "zz"}, "key"), ({"node": "A" * 64}, "key"), ({"x25519": None}, "key"),
+                          ({"x25519": "a" * 63}, "key")):
+            self.assertEqual(self.problem(**over), why, over)
+
+    def test_an_entry_with_other_fields_than_the_pool_has_is_not_one(self):
+        self.assertEqual(authority.pool_entry_problem({**self.GOOD, "extra": 1}), "fields")
+        self.assertEqual(authority.pool_entry_problem({k: v for k, v in self.GOOD.items() if k != "asn"}), "fields")
+
+    def test_one_that_does_not_fit_a_page_is_a_size_problem(self):
+        self.assertEqual(authority.pool_entry_problem(self.GOOD, limit=100), "size")
+        self.assertIsNone(authority.pool_entry_problem(self.GOOD, limit=authority.PAGE_MAX))
+
+    def test_the_page_must_be_below_the_limit_with_the_entry_alone_in_it(self):
+        """La página de una sola entrada, en el peor caso de dígitos, pesa justo `overhead + entrada`."""
+        item = authority._canonical(self.GOOD)
+        worst = authority.pool_pages([self.GOOD], "prod", 2 ** 40, limit=10 ** 6)[0]
+        self.assertLessEqual(len(worst), authority.POOL_PAGE_OVERHEAD + len(item))         # el peor caso es una cota
+        exact = authority.POOL_PAGE_OVERHEAD + len(item)
+        self.assertEqual(authority.pool_entry_problem(self.GOOD, limit=exact), "size")
+        self.assertIsNone(authority.pool_entry_problem(self.GOOD, limit=exact + 1))
+        with self.assertRaises(ValueError):
+            authority.pool_pages([self.GOOD], "prod", 5, limit=exact)
+        self.assertEqual(len(authority.pool_pages([self.GOOD], "prod", 5, limit=exact + 1)), 1)
+
+    def test_a_node_whose_entry_is_out_of_bounds_is_left_out_with_a_log_and_the_pool_stays_consistent(self):
+        w = mature(self)
+        victim, another = w.nodes[7].pub, w.nodes[8].pub
+        w.authority.store.db.execute("UPDATE nodes SET prefix_h = ? WHERE node = ?", ("p" * 129, victim))
+        w.authority.store.db.execute("UPDATE nodes SET country = ? WHERE node = ?", ("C" * 9, another))
+        w.t += HOUR
+        w.authority.snapshot_pool()
+        w.authority.publish()
+        pool = w.pool()
+        keys = {e["node"] for e in pool["entries"]}
+        self.assertEqual((pool["size"], len(keys), victim in keys, another in keys), (18, 18, False, False))
+        self.assertEqual(len([line for line in w.logs if "left out of the pool" in line]), 2)
+        self.assertEqual(jury.pool_root(pool["entries"]), pool["pool_root"])          # lo publicado es lo que se firmó
+        authority.audit_pool(w.read, master=MASTER_PUB, now=w.t)
+        self.assertTrue(all(len(w.read(f"network-pool-{k}.json")) < authority.PAGE_MAX
+                            for k in range(1, len(pool["pages"]) + 1)))
+
+    def test_an_entry_that_would_not_fit_the_page_is_left_out_whatever_its_fields_say(self):
+        w = mature(self)
+        w.t += HOUR
+        with mock.patch.object(authority, "PAGE_MAX", 100):                           # ninguna cabe: la foto queda vacía
+            w.authority.snapshot_pool()
+        row = w.authority.store.one("SELECT size FROM pools ORDER BY h DESC LIMIT 1")
+        self.assertEqual(row["size"], 0)
+        self.assertEqual(len([line for line in w.logs if "left out of the pool" in line]), 20)
 
 
 class PagedPublishing(unittest.TestCase):
