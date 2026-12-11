@@ -1710,7 +1710,7 @@ sudo arx network join            # report and judge as a peer (needs an AI provi
 sudo arx network leave           # stop; you keep receiving what the network approves
 sudo arx network sync            # one round now: beat, pending reports, panels and the network channel
 sudo arx network reviews         # the cases this host judged
-sudo arx network preview <ref>   # exactly what would be reported for a block (nothing is sent)
+sudo arx network preview <ref>   # what would be reported for a block (nothing is sent, no AI, no sandbox)
 ```
 
 Hosts that join report the attackers they confirm and, when drawn as jurors, judge what other Arx hosts report.
@@ -1722,7 +1722,8 @@ vote.
 at the evidence; the code computes the confidence (it must be 80 or more) and the AI can only hold the report back.
 The report is signed with your host's key and carries the address, its kind (the C2 of a confirmed intrusion, its
 origin, a repeat offender), the ATT&CK tactics, a timeline of detector codes and the static sandbox verdict of the
-samples. Nothing else: no host names, accounts, paths or free text. `arx network preview` shows it exactly.
+samples. Nothing else: no host names, accounts, paths or free text. `arx network preview` shows the report
+and the candidate samples; which samples travel is decided by your sandbox when the report is sent.
 
 **The jury.** It is drawn among eligible peers (AI, joined, seen by the network for 14 days or more from the same
 network provider and country) with public

@@ -13,7 +13,7 @@ when drawn, what others report. What a jury approves reaches every Arx through a
   the AI on your server looks at the evidence; the code computes the confidence and the AI can only hold the report
   back. The report is signed and carries the attacker's address, its kind, the ATT&CK tactics, a timeline of detector
   codes and the static sandbox verdict of the samples. Nothing about your server: no host names, accounts, paths or
-  free text (`arx network preview` shows it exactly).
+  free text (`arx network preview` shows the report and the candidate samples).
 - **A jury nobody picks.** It is drawn among eligible peers with public randomness (drand) from a round after the
   report arrived: not the reporter, not ASL. No juror shares country, network provider or address range with the
   reporter, and there are caps per provider, range and country. 7 jurors and 5 confirmations below 1,000 eligible
