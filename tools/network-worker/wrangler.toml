@@ -14,7 +14,7 @@ routes = [
 
 [vars]
 NET = "prod"
-NAS_PUBKEY = ""
+NAS_PUBKEY = "b92b2bf492925645dba24b097ce9bf1b6026ed8147440b5bff24efef2987e0f2"   # llave «red» de la autoridad (NAS, 2026-12-11)
 # Topes globales por día (429 al llegar); los de cada prefijo van en el código (20 altas, 40 informes, 30 muestras)
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
