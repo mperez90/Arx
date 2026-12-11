@@ -51,10 +51,10 @@ class TimelineOfAContainedIntrusion(unittest.TestCase):
                                                 "contained_at": "2026-12-11T20:11:35+00:00"})
         codes = {e["code"]: e for e in tl}
         self.assertTrue(confirmed)
-        self.assertEqual(set(codes), {"access", "exec", "persist"})
-        self.assertEqual(codes["persist"]["n"], 4)          # las 3 del shell (una vez cada una) y el cron
-        self.assertEqual(codes["access"]["dt"], 668)         # desde la primera señal de la historia
-        self.assertLessEqual(codes["access"]["dt"], codes["exec"]["dt"])
+        self.assertEqual([e["code"] for e in tl], ["access", "exec", "persist"])   # en su orden
+        self.assertEqual(codes["persist"]["n"], 1)          # el cron; lo del shell es de ANTES del acceso
+        self.assertEqual(codes["access"]["dt"], 0)           # la historia empieza en el acceso
+        self.assertEqual(codes["exec"]["dt"], 2)
         self.assertIn("TA0001", tactics)                     # acceso inicial: lo trae la historia
 
     def test_an_open_story_still_reads_its_signals(self):
@@ -62,8 +62,15 @@ class TimelineOfAContainedIntrusion(unittest.TestCase):
         self.assertEqual({e["code"] for e in tl}, {"access", "exec", "persist"})
 
     def test_a_signal_seen_twice_counts_once(self):
-        tl, _t, _c = self.timeline({"signals": STORY, "history": STORY, "ips": [ATTACKER]})
-        self.assertEqual({e["code"]: e["n"] for e in tl}, {"persist": 4, "access": 1, "exec": 1})
+        tl, _t, _c = self.timeline({"signals": STORY + AFTER, "history": STORY, "ips": [ATTACKER]})
+        self.assertEqual({e["code"]: e["n"] for e in tl}, {"persist": 1, "access": 1, "exec": 1})
+
+    def test_without_an_access_the_whole_story_counts(self):
+        """Sin un acceso en la historia (una web, una caza retroactiva sin el login), nada se recorta."""
+        story = [s for s in STORY if s["cls"] != "access"]
+        tl, _t, _c = self.timeline({"signals": story, "ips": [ATTACKER]})
+        self.assertEqual({e["code"]: e["n"] for e in tl}, {"persist": 4, "exec": 1})
+        self.assertEqual(tl[0]["dt"], 0)
 
 
 if __name__ == "__main__":

@@ -498,6 +498,13 @@ def _timeline(block: dict, kind: str, ip: str, now: float) -> tuple[list[dict], 
                 continue
             fps.add(sg.get("fp"))
             sigs.append(sg)
+        # la historia de quien entró empieza en su acceso: lo de esa cuenta de antes (un administrador, el alta de la
+        # cuenta) no es suyo y, delante del acceso, hace incoherente la historia para la IA (lab rc11: «persist» 11 min
+        # antes del login). Sin un acceso en la historia (una web, una caza retroactiva), nada se recorta
+        starts = [consensus._parse(sg.get("at")) for sg in sigs if sg.get("cls") == "access"]
+        start = min((t for t in starts if t), default=None)
+        if start:
+            sigs = [sg for sg in sigs if (consensus._parse(sg.get("at")) or start) >= start]
         # un bloqueo con grupo «intrusion:» solo lo crea la contención de una intrusión que confirmaron las reglas
         confirmed = True
         if not sigs:   # la historia del actor ya salió de su ventana (24 h): queda lo que el bloqueo prueba
