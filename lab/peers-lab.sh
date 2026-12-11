@@ -5,8 +5,8 @@
 # contra los NODOS 2 y 3. El nodo 1 lo contiene solo (--enforce); su IA (Kimi) revisa la intrusión y manda el informe
 # firmado al Worker de pruebas (workers.dev, net = lab). La autoridad de laboratorio (aquí, en esta máquina) sortea
 # con drand, publica el panel por el Worker; los nodos 2 y 3 (el jurado de laboratorio: 2 y confirman los 2) miran SU
-# historia (los intentos del atacante contra ellos), su IA lo revisa y votan (net = lab: jury.jury_size da 2 y
-# jury.need, 2); la autoridad cierra y firma el canal
+# historia (los intentos del atacante contra ellos), su IA lo revisa y votan (net = lab: jurado de 1); la autoridad
+# cierra, el operador aprueba (arranque: menos de 200 elegibles) y firma el canal
 # «red»; los tres nodos lo reciben, vuelven a contar los votos firmados y aplican la vacuna.
 #
 #   ARX_NODES="opts-ssh-1|opts-ssh-2|opts-ssh-3"  ARX_ATTACKER="opts-ssh"  ARX_WORKER=https://…workers.dev \
