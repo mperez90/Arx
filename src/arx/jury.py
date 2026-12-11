@@ -150,6 +150,8 @@ def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dic
     `reporter`: {node, asn, country, prefix_h} de quien informa. `recused`: llaves que se recusaron firmando (se
     salta a la siguiente válida del mismo orden; nadie más se sustituye)."""
     n = n or jury_size(len(pool), net)
+    if net != "lab" and any(reporter.get(k) in (None, "") for k in ("asn", "country", "prefix_h")):
+        return None   # sin saber de dónde informa, no se puede excluir su país, proveedor ni rango: sin jurado
     root = pool_root(pool)
     lim = caps(n) if net != "lab" else {"asn": n, "prefix": n, "country": n}   # lab: mismas VMs, mismo proveedor
     used = {"asn": {}, "prefix": {}, "country": {}}
@@ -171,11 +173,22 @@ def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dic
 
 
 # ── el informe ───────────────────────────────────────────────────────────────
+_EMBEDS_V4 = (ipaddress.ip_network("::/96"), ipaddress.ip_network("::ffff:0:0/96"),
+              ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"),
+              ipaddress.ip_network("2002::/16"), ipaddress.ip_network("2001::/32"))
+
+
 def target_ip(value) -> str | None:
-    """La IP del objetivo, reimpresa por ipaddress, si es una sola dirección global; si no, None."""
+    """La IP del objetivo, reimpresa por ipaddress, si es una sola dirección global; si no, None.
+
+    Una IPv6 que lleva dentro una IPv4 (mapeada, compatible, NAT64, 6to4, Teredo) no vale: la misma IPv4 escrita de
+    cuatro formas serían cuatro objetivos (esquivaría el tope por objetivo y las listas de «nunca bloquear»), y un
+    bloqueo /128 no cortaría su tráfico IPv4."""
     try:
         ip = ipaddress.ip_address(str(value))
     except ValueError:
+        return None
+    if ip.version == 6 and any(ip in n for n in _EMBEDS_V4):
         return None
     return str(ip) if ip.is_global and not ip.is_multicast else None
 

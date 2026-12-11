@@ -93,6 +93,16 @@ class Draw(unittest.TestCase):
         tiny, _ = _pool(6)
         self.assertIsNone(jury.draw(self.cid, 9, self.rnd, tiny, dict(tiny[0]), n=7))
 
+    def test_a_reporter_of_unknown_origin_gets_no_jury(self):
+        for k in ("asn", "country", "prefix_h"):
+            self.assertIsNone(jury.draw(self.cid, 9, self.rnd, self.pool, {**self.rep, k: None}, n=7), k)
+
+    def test_ipv4_written_as_ipv6_is_not_a_target(self):
+        for v in ("::ffff:185.220.101.50", "::185.220.101.50", "64:ff9b::185.220.101.50", "2002:b9dc:6532::1",
+                  "2001:0:53aa:64c:0:0:0:1"):
+            self.assertIsNone(jury.target_ip(v), v)
+        self.assertEqual(jury.target_ip("2a01:4f8:c17:1::1"), "2a01:4f8:c17:1::1")
+
     def test_a_recusal_brings_in_the_next_valid_of_the_same_order(self):
         panel = jury.draw(self.cid, 9, self.rnd, self.pool, self.rep, n=7)
         gone = panel[2]["node"]
