@@ -29,7 +29,7 @@ simple = { limit = 60, period = 60 }
 [[d1_databases]]
 binding = "DB"
 database_name = "arx-network"
-database_id = ""            # se rellena al desplegar (wrangler d1 create arx-network)
+database_id = "a14f6a33-52bd-44b0-9e3d-0587b3db865a"   # Europa occidental (wrangler d1 create --location weur)
 migrations_dir = "migrations"
 
 [triggers]
