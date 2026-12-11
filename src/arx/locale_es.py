@@ -6052,8 +6052,8 @@ ES = {
         '  revisiones (30 d) {n}',
     'Not reportable: {why}':
         'No se puede informar: {why}',
-    'This is exactly what would be sent to the Arx network (nothing else from your server). The AI on this host must agree first; samples travel encrypted, only to the jurors drawn:':
-        'Esto es exactamente lo que se enviaría a la red de Arx (nada más de tu servidor). Antes tiene que estar de acuerdo la IA de este host; las muestras viajan cifradas, solo para los jurados sorteados:',
+    'This is exactly what would be sent to the Arx network if the AI on this host agrees (nothing else from your server); samples travel encrypted, only to the jurors drawn:':
+        'Esto es exactamente lo que se enviaría a la red de Arx si la IA de este host está de acuerdo (nada más de tu servidor); las muestras viajan cifradas, solo para los jurados sorteados:',
     'Needs root (sudo).':
         'Necesita root (sudo).',
     'Left the Arx network. This host keeps receiving what the network approves (network.feed).':
@@ -6065,9 +6065,9 @@ ES = {
     'no: it cannot report or judge':
         'no: no puede informar ni juzgar',
     'Joined the Arx network as reporter and juror.':
-        'Dentro de la red de Arx: informa y hace de jurado.',
+        'Te has unido a la red de Arx: informa y hace de jurado.',
     'Joined, but this host has no AI provider: it cannot report or judge until you configure one (arx setup).':
-        'Dentro, pero este host no tiene proveedor de IA: no puede informar ni juzgar hasta que configures uno (arx setup).',
+        'Te has unido, pero este host no tiene proveedor de IA: no puede informar ni juzgar hasta que configures uno (arx setup).',
     'made permanent and handed to the Arx network ({n} report(s) for the AI on this host to review)':
         'hecho permanente y entregado a la red de Arx ({n} informe(s) para que los revise la IA de este host)',
     'made permanent; not reported: this host is not in the Arx network or nothing here is reportable (arx network status)':
@@ -6076,8 +6076,8 @@ ES = {
         'muestra demasiado grande',
     'the isolated analysis did not finish':
         'el análisis aislado no terminó',
-    "   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, judge\n   what other Arx report, with your AI and this server's own history. Nothing of this server leaves\n   it but the attacker's address and codes; at most {n} reviews a day.  See it:  arx network status":
-        '   Red de Arx (jurado de pares): informar de los atacantes que confirma este servidor y, si le toca en el\n   sorteo, juzgar lo que informan otros Arx, con tu IA y la historia de este servidor. De aquí solo sale la\n   dirección del atacante y códigos; como mucho {n} revisiones al día.  Míralo:  arx network status',
+    "   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, judge\n   what other Arx report, with your AI and this server's own history. Nothing of this server leaves\n   it but the attacker's address, detector codes and sandbox verdicts (and, only if you allow it, the\n   attacker's binaries, encrypted for the jurors); at most {n} reviews a day.  See it:  arx network status":
+        '   Red de Arx (jurado de pares): informar de los atacantes que confirma este servidor y, si le toca en el\n   sorteo, juzgar lo que informan otros Arx, con tu IA y la historia de este servidor. De aquí solo salen la\n   dirección del atacante, códigos de los detectores y veredictos del sandbox (y, solo si lo permites, los\n   binarios del atacante, cifrados para los jurados); como mucho {n} revisiones al día.  Míralo:  arx network status',
     '   Join the Arx network? (y/n)':
         '   ¿Entrar en la red de Arx? (s/n)',
 }

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import ipaddress
 import json
 import os
 import threading
@@ -43,7 +42,7 @@ MAX_OUTBOX = 50
 TIMEOUT_S = 20
 MAX_RESPONSE = 6 * 1024 * 1024
 AUTH_KINDS = frozenset({"auth_bruteforce", "credential_guessed"})
-BLOCK_KINDS = frozenset({"auth_bruteforce", "credential_guessed", "intrusion", "login_users", "service_login_new"})
+BLOCK_KINDS = frozenset({"auth_bruteforce", "credential_guessed", "intrusion"})   # fuerza bruta o intrusión
 _CLS_CODE = {"access": "access", "exec": "exec", "persist": "persist", "privesc": "privesc", "evasion": "evasion",
              "impact": "impact", "discovery": "discovery"}
 _lock = threading.Lock()
@@ -127,6 +126,8 @@ def _http_post(url: str, body: dict, timeout: int = TIMEOUT_S) -> tuple[int, dic
 
 
 def _http_get(url: str, timeout: int = TIMEOUT_S) -> bytes:
+    if not (url.startswith("https://") or url.startswith("http://127.0.0.1")):
+        raise ValueError("the network URL must be https")
     req = urllib.request.Request(url, headers={"User-Agent": f"arx/{__version__}"})
     with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
         raw = r.read(MAX_RESPONSE + 1)
@@ -265,13 +266,9 @@ def local_knowledge(ip: str, now: float | None = None) -> dict:
         base = baseline.load() or {}
         sealed = consensus._parse(base.get("sealed_at") or base.get("created_at"))
         sets = base.get("sets") or {}
+        # solo esa IP exacta, aprendida como origen de un inicio de sesión: una red de service_logins no vale (una red
+        # amplia dejaría vetar a atacantes ajenos que caen dentro)
         learned = any(str(x).rsplit("@", 1)[-1] == ip for x in sets.get("login_users") or {})
-        for item in sets.get("service_logins") or {}:
-            try:
-                if ipaddress.ip_address(ip) in ipaddress.ip_network(str(item).rsplit("@", 1)[-1], strict=False):
-                    learned = True
-            except ValueError:
-                continue
         if learned and sealed:
             out["legit_since"] = sealed.timestamp()
     except Exception:  # noqa: BLE001
@@ -360,8 +357,7 @@ def review(cfg: dict | None, panel: dict, ident: dict, post=None, now: float | N
                                                                  if t in jury.TACTICS or t in jury.TECHNIQUES),
                  "this_server": {"auth_attempts_30d": know["auth_attempts"], "blocked_here_30d": know["blocked_here"],
                                  "intrusion_from_it": know["intrusion_actor"]},
-                 "samples_this_server_analyzed": [{"verdict": x["verdict"]} for x in sandbox_out],
-                 "reported_timeline": [{"code": e["code"], "n": e["n"], "dt": e["dt"]} for e in body["timeline"]]}
+                 "samples_this_server_analyzed": [{"verdict": x["verdict"]} for x in sandbox_out]}
         res = judge(facts) or {}
         llm = res.get("verdict") if res.get("verdict") in jury.LLM_VERDICTS else "none"
         verdict = "confirm" if llm == "confirm" else "insufficient"
@@ -572,12 +568,13 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
     out = {"beat": None, "sent": 0, "reviewed": 0, "samples": 0, "why": []}
     if not s["participate"]:
         return {**out, "why": ["not participating (arx network join)"]}
-    if not peerreview.ai_ready(cfg) and judge is None:
+    has_ai = peerreview.ai_ready(cfg) or judge is not None
+    if not has_ai:
         return {**out, "why": ["no AI provider on this host: it cannot report or judge"]}
     ident = identity()
     st = _load()
     if now - float(st.get("last_beat_try") or 0) >= BEAT_EVERY_S:
-        out["beat"] = beat(cfg, post, now, ai=True)
+        out["beat"] = beat(cfg, post, now, ai=has_ai)
     # informes pendientes (la IA de este host decide si salen)
     for ip, entry in list((st.get("outbox") or {}).items()):
         if entry.get("state") != "candidate" or now - float(entry.get("tried") or 0) < SEND_RETRY_S:
@@ -601,7 +598,8 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
             raw = (fetch or _http_get)(s["panels_url"])
         except (urllib.error.URLError, OSError, ValueError, TimeoutError):
             raw = None
-        doc, why = open_panels(raw, s, vaccines.ASL_PUBKEY if master is None else master,
+        lab_master = vaccines.network_settings(cfg)["lab_master"]
+        doc, why = open_panels(raw, s, (lab_master or vaccines.ASL_PUBKEY) if master is None else master,
                                datetime.fromtimestamp(now, timezone.utc)) if raw else (None, "unavailable")
         if doc:
             st["panels_serial"], st["panels_delegation_serial"] = doc["serial"], doc["_delegation_serial"]
@@ -674,9 +672,9 @@ def status_text(cfg: dict | None, net_stats: dict | None = None) -> str:
     lines.append(tr("  samples shared {v}  ·  reviews per day {n}", v=s["share_samples"], n=s["max_reviews_day"]))
     if net_stats:
         online = int(net_stats.get("online_24h") or 0)
-        n = jury.jury_size(online)
+        n = jury.jury_size(online, s["net"])
         lines.append(tr("  network        {o} online (24 h) · jury in force {n} (needs {k})", o=online, n=n,
-                        k=jury.need(n)))
+                        k=jury.need(n, s["net"])))
     if st.get("last_beat"):
         lines.append(tr("  last beat      {t}", t=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(st["last_beat"]))))
     box = st.get("outbox") or {}
@@ -699,8 +697,8 @@ def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
         out.append(json.dumps(obj, indent=1, ensure_ascii=False) if obj else tr("Not reportable: {why}", why=why))
     if not out:
         return tr("Nothing to share: only public addresses of an intrusion or a repeat offender can be reported.")
-    return "\n".join([tr("This is exactly what would be sent to the Arx network (nothing else from your server). The "
-                         "AI on this host must agree first; samples travel encrypted, only to the jurors drawn:")]
+    return "\n".join([tr("This is exactly what would be sent to the Arx network if the AI on this host agrees (nothing "
+                         "else from your server); samples travel encrypted, only to the jurors drawn:")]
                      + out)
 
 

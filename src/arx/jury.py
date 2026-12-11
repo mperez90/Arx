@@ -70,13 +70,20 @@ def _int(v, lo: int, hi: int) -> bool:
 
 
 # ── tamaños y tiempos ────────────────────────────────────────────────────────
-def jury_size(pool_size: int) -> int:
+LAB_JURY = 2                 # solo con net = "lab" (pocas VMs de laboratorio): 2 jurados y los 2 confirman
+
+
+def jury_size(pool_size: int, net: str = "prod") -> int:
     """n según la piscina de elegibles: 7, 15 desde 1000 (la cifra de Mauricio) y 25 desde 10 000."""
+    if net == "lab":
+        return LAB_JURY
     return 25 if pool_size >= 10_000 else 15 if pool_size >= 1000 else 7
 
 
-def need(n: int) -> int:
-    """Confirmaciones exigidas: el 60 % del jurado, y nunca menos de 5."""
+def need(n: int, net: str = "prod") -> int:
+    """Confirmaciones exigidas: el 60 % del jurado, y nunca menos de 5 (en el laboratorio, todos)."""
+    if net == "lab":
+        return n
     return max(5, math.ceil(0.6 * n))
 
 
@@ -137,20 +144,20 @@ def caps(n: int) -> dict:
 
 
 def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dict, n: int | None = None,
-         recused: set | frozenset = frozenset()) -> list[dict] | None:
+         recused: set | frozenset = frozenset(), net: str = "prod") -> list[dict] | None:
     """El jurado de un caso (n entradas de la piscina, en orden de sorteo) o None si la piscina no da para tanto.
 
     `reporter`: {node, asn, country, prefix_h} de quien informa. `recused`: llaves que se recusaron firmando (se
     salta a la siguiente válida del mismo orden; nadie más se sustituye)."""
-    n = n or jury_size(len(pool))
+    n = n or jury_size(len(pool), net)
     root = pool_root(pool)
-    lim = caps(n)
+    lim = caps(n) if net != "lab" else {"asn": n, "prefix": n, "country": n}   # lab: mismas VMs, mismo proveedor
     used = {"asn": {}, "prefix": {}, "country": {}}
     panel = []
     for p in order(pool, seed(round_, randomness, cid, root)):
         if p["node"] == reporter.get("node") or p["node"] in recused:
             continue
-        if any(p.get(k) is None or p.get(k) == reporter.get(k) for k in ("asn", "country", "prefix_h")):
+        if net != "lab" and any(p.get(k) is None or p.get(k) == reporter.get(k) for k in ("asn", "country", "prefix_h")):
             continue
         keys = {"asn": p["asn"], "prefix": p["prefix_h"], "country": p["country"]}
         if any(used[k].get(v, 0) >= lim[k] for k, v in keys.items()):
@@ -244,13 +251,13 @@ def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict,
     return None
 
 
-def tally(panel: list[str], votes: dict[str, dict], n: int) -> dict:
+def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod") -> dict:
     """El recuento de un caso. `panel`: las llaves del jurado (sin recusados); `votes`: llave → cuerpo de voto ya
     abierto y comprobado (vote_problem). Quien no votó no confirma."""
     confirms = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm")
     vetoes = [k for k in panel if (votes.get(k) or {}).get("verdict") == "veto"]
     return {"confirms": confirms, "vetoes": vetoes, "voted": sum(1 for k in panel if k in votes),
-            "need": need(n), "approved": confirms >= need(n) and not vetoes}
+            "need": need(n, net), "approved": confirms >= need(n, net) and not vetoes}
 
 
 # ── lo que comprueba cada Arx antes de aplicar un ítem del canal «red» ───────
@@ -278,8 +285,8 @@ def verify_item(item, net: str, issued: int, unseal) -> tuple[str | None, str]:
             or not _hex64(d.get("randomness")) or not _hex64(d.get("pool_root")) \
             or not _int(d.get("pool_size"), 1, 10**8):
         return None, "draw"
-    n = jury_size(d["pool_size"])
-    if d.get("n") != n or d.get("need") != need(n):
+    n = jury_size(d["pool_size"], net)
+    if d.get("n") != n or d.get("need") != need(n, net):
         return None, "jury size does not match the pool"
     panel = item.get("panel")
     if not isinstance(panel, list) or len(panel) != n or len(set(panel)) != n or not all(_hex64(k) for k in panel):
@@ -298,7 +305,7 @@ def verify_item(item, net: str, issued: int, unseal) -> tuple[str | None, str]:
         if why:
             return None, f"vote: {why}"
         votes[juror] = body
-    res = tally(panel, votes, n)
+    res = tally(panel, votes, n, net)
     if res["vetoes"]:
         return None, "vetoed"
     if not res["approved"]:

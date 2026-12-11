@@ -417,8 +417,10 @@ def _delegated(outer: dict, master: str, st: dict, now: datetime, kind: str, key
 def network_settings(cfg: dict | None) -> dict:
     n = (cfg or {}).get("network") if isinstance((cfg or {}).get("network"), dict) else {}
     net = n.get("net") if n.get("net") in ("prod", "lab") else "prod"
+    lab_master = n.get("lab_master") if net == "lab" and isinstance(n.get("lab_master"), str) \
+        and _SHA_RE.fullmatch(n.get("lab_master")) else None   # una maestra de laboratorio, nunca en prod
     return {"enabled": n.get("feed", True) is not False and (cfg or {}).get("vaccines_enabled") is not False,
-            "url": str(n.get("feed_url") or NETWORK_FEED_URL), "net": net}
+            "url": str(n.get("feed_url") or NETWORK_FEED_URL), "net": net, "lab_master": lab_master}
 
 
 def _network_vaccine(item: dict, ip: str, issued: datetime, key: str, now: datetime) -> tuple[str, dict]:
@@ -440,8 +442,8 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
     fetch = fetch or _fetch
     cfg = cfg if cfg is not None else config.load_config()
     now = now or _now()
-    master = ASL_PUBKEY if pubkey is None else pubkey
     s = network_settings(cfg)
+    master = (s["lab_master"] or ASL_PUBKEY) if pubkey is None else pubkey
     if not s["enabled"]:
         return {"ok": False, "reason": tr("disabled in the configuration (network.feed)")}
     if not master:
@@ -526,7 +528,7 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
 
 
 def network_due(now: datetime | None = None) -> bool:
-    if not ASL_PUBKEY:
+    if not ASL_PUBKEY and not network_settings(config.load_config())["lab_master"]:
         return False
     last = _parse(_load().get("network_last_check"))
     return last is None or ((now or _now()) - last).total_seconds() >= NETWORK_EVERY_S

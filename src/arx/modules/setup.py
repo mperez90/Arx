@@ -325,7 +325,7 @@ def _run() -> int:
     if providers:
         print(tr("   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, "
                  "judge\n   what other Arx report, with your AI and this server's own history. Nothing of this "
-                 "server leaves\n   it but the attacker's address and codes; at most {n} reviews a day.  "
+                 "server leaves\n   it but the attacker's address, detector codes and sandbox verdicts (and, only if you allow it, the\n   attacker's binaries, encrypted for the jurors); at most {n} reviews a day.  "
                  "See it:  arx network status", n=int(net_prev.get("max_reviews_day", 10) or 10)))
         net_join = _ask(tr("   Join the Arx network? (y/n)"), tr("y") if net_join else "n",
                         key="network").lower() in ("y", "s")

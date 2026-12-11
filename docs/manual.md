@@ -1736,8 +1736,8 @@ attempts from that address (an established TCP session, which cannot be forged w
 intrusion from it, its own blocks; and the samples, encrypted for that juror alone, with its static sandbox in an
 isolated process (never run, never written to disk, never handed to the system's `yara`). Scans, lone SYN packets,
 UDP and ICMP never count: they can be spoofed. It confirms only with its own evidence **and** its AI agreeing; the
-AI can only hold back. A juror for which that address is a login origin learned more than 7 days before, and never
-flagged, vetoes it: the case goes to a person.
+AI can only hold back. A juror for which that exact address is a login origin it learned before sealing its baseline, at least
+7 days before the case, and never flagged, vetoes it: the case goes to a person.
 
 **Publication.** The network authority (run by ASL) checks everything again (signatures, the draw, the count, a
 never-block list) and signs the network channel; your host counts the signed votes again before applying. While the

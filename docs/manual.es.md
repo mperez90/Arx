@@ -1763,8 +1763,8 @@ sesión desde esa dirección (una sesión TCP establecida, que no se falsifica c
 desde ella, sus propios bloqueos; y las muestras, cifradas solo para ese jurado, con su sandbox estático en un proceso
 aislado (nunca se ejecutan, nunca se escriben en disco, nunca pasan por el `yara` del sistema). Los escaneos, los
 SYN sueltos, UDP e ICMP no cuentan nunca: se pueden falsificar. Confirma solo con pruebas propias **y** con su IA de
-acuerdo; la IA solo puede frenar. Un jurado para el que esa dirección es un origen de inicio de sesión aprendido hace
-más de 7 días, y nunca marcado, la veta: el caso pasa a una persona.
+acuerdo; la IA solo puede frenar. Un jurado para el que esa dirección exacta es un origen de inicio de sesión que aprendió
+antes de sellar su línea base, al menos 7 días antes del caso, y nunca marcado, la veta: el caso pasa a una persona.
 
 **Publicación.** La autoridad de la red (la lleva ASL) lo vuelve a comprobar todo (firmas, sorteo, recuento, una
 lista de «nunca bloquear») y firma el canal de la red; tu host vuelve a contar los votos firmados antes de aplicar.

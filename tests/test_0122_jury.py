@@ -32,6 +32,10 @@ class Sizes(unittest.TestCase):
         self.assertEqual([jury.jury_size(x) for x in (7, 999, 1000, 9999, 10_000)], [7, 7, 15, 15, 25])
         self.assertEqual([jury.need(n) for n in (7, 15, 25)], [5, 9, 15])
 
+    def test_lab_sizes_only_in_lab(self):
+        self.assertEqual((jury.jury_size(3, "lab"), jury.need(2, "lab")), (2, 2))
+        self.assertEqual((jury.jury_size(3, "prod"), jury.need(7, "prod")), (7, 5))
+
     def test_capture_probability_matches_what_we_told_mauricio(self):
         def p(n, f):
             k0 = jury.need(n)
