@@ -1127,8 +1127,7 @@ class Review(unittest.TestCase):
 
 # ── con el receptor de verdad ────────────────────────────────────────────────
 def host_reads(feed_raw: bytes, now: float, cfg: dict):
-    """Un Arx con su propio estado lee el canal: `vaccines.update_network`, tal cual. (Los paneles paginados los lee
-    `peers` en la rama de Q; aquí `World.panels()` los reúne como lo hará él: índice, páginas y hashes.)"""
+    """Un Arx con su propio estado lee el canal: `vaccines.update_network`, tal cual."""
     from arx.modules import vaccines
     d = tempfile.mkdtemp()
     when = datetime.fromtimestamp(now, timezone.utc)
@@ -1141,6 +1140,28 @@ def host_reads(feed_raw: bytes, now: float, cfg: dict):
     return applied
 
 
+def host_panels(read, now: float, cfg: dict, wanted: list[str]) -> tuple[list | None, str, list[str]]:
+    """Un Arx lee los paneles como `peers.participate`: el índice firmado (`peers.open_panels`) y solo las páginas que le
+    tocan (`peers.open_pages`), comprobadas por hash. Devuelve (paneles, por qué no, ficheros que pidió)."""
+    from arx.modules import peers, vaccines
+    d = tempfile.mkdtemp()
+    when = datetime.fromtimestamp(now, timezone.utc)
+    master = vaccines.network_settings(cfg)["lab_master"] or MASTER_PUB
+    s = peers.settings(cfg)
+    asked = []
+
+    def fetch(url):
+        asked.append(url.rsplit("/", 1)[-1])
+        return read(asked[-1])
+
+    with mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "s"), "ARX_CONFIG_DIR": os.path.join(d, "c")}):
+        os.makedirs(os.path.join(d, "s"))
+        doc, why = peers.open_panels(fetch(s["panels_url"]), s, master, when)
+        panels, why = peers.open_pages(doc, wanted, s, fetch) if doc else (None, why)
+    shutil.rmtree(d, ignore_errors=True)
+    return panels, why, asked
+
+
 class RealReceiver(unittest.TestCase):
 
     def test_a_host_reads_the_panels_and_applies_the_approved_case(self):
@@ -1149,6 +1170,12 @@ class RealReceiver(unittest.TestCase):
         cid = w.report(w.nodes[0])
         w.draw(cid)
         self.assertEqual([p["case_id"] for p in w.panels()], [cid])
+        # quien informa encuentra su caso por el case_id; un jurado, por su llave (con el lector de verdad de peers)
+        juror = w.panel(cid)["panel"][0]["node"]
+        for wanted in ([cid], [juror]):
+            panels, why, asked = host_panels(w.read, w.t, {}, wanted)
+            self.assertEqual((why, [p["case_id"] for p in panels]), ("", [cid]))
+            self.assertEqual(asked, ["network-panels.json", "network-panels-1.json"])
         w.vote_all(cid)
         w.cycle()
         w.authority.approve(cid)

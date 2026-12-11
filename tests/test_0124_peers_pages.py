@@ -198,15 +198,18 @@ class Fetching(Pages):
         self.assertEqual(peers.page_url("http://127.0.0.1:8787/vaccines/network-panels.json", 255),
                          "http://127.0.0.1:8787/vaccines/network-panels-256.json")
 
-    def test_the_bucket_is_the_spec_one(self):
-        for h, B, want in (("00000000" + "0" * 56, 1, 0), ("ffffffff" + "0" * 56, 256, 255),
-                           ("0000010a" + "f" * 56, 256, 10), ("80000001" + "a" * 56, 2, 1),
-                           ("12345678" + "9" * 56, 64, 0x12345678 % 64)):
-            self.assertEqual(peers._bucket(h, B), want)
+    def test_the_host_and_the_authority_use_the_same_buckets_shared_vectors(self):
+        # los mismos vectores que la autoridad y quien lo implemente fuera de Python (tests/vectors/jury.json)
+        with open(os.path.join(os.path.dirname(__file__), "vectors", "jury.json")) as f:
+            vectors = json.load(f)["bucket"]
+        self.assertTrue(vectors)
+        for v in vectors:
+            self.assertEqual(jury.bucket(v["hex"], v["buckets"]), v["bucket"], v)
+            self.assertEqual(spec_bucket(v["hex"], v["buckets"]), v["bucket"], v)
         for i in range(200):
             h = hashlib.sha256(str(i).encode()).hexdigest()
-            for B in (1, 2, 4, 32, 256):
-                self.assertEqual(peers._bucket(h, B), spec_bucket(h, B))
+            for B in jury.BUCKETS:
+                self.assertEqual(jury.bucket(h, B), spec_bucket(h, B))
 
 
 class NothingHalfApplied(Pages):

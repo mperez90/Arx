@@ -219,13 +219,7 @@ def open_panels(raw: bytes, s: dict, master: str, now: datetime) -> tuple[dict |
 # ── las páginas de los paneles (rc11b) ───────────────────────────────────────
 # El índice firmado lleva el sha256 de cada página; un caso va en la página de cada jurado y en la de su case_id, así
 # que este host solo baja la de su llave y las de los case_id de sus informes enviados (y nadie sabe cuáles mira).
-MAX_BUCKETS = 256
 PAGES_RETRY_S = 300   # una página a medio actualizar (el relevo guarda 60 s en memoria): se reintenta pronto
-
-
-def _bucket(h: str, buckets: int) -> int:
-    """La página de una llave o un case_id (spec rc11-paginado; la misma definición que jury.bucket)."""
-    return int(h[:8], 16) % buckets
 
 
 def _is_hex64(v) -> bool:
@@ -234,7 +228,7 @@ def _is_hex64(v) -> bool:
 
 def _index_ok(doc: dict) -> bool:
     b, pages = doc.get("buckets"), doc.get("pages")
-    return type(b) is int and 1 <= b <= MAX_BUCKETS and not b & (b - 1) and isinstance(pages, list) \
+    return type(b) is int and b in jury.BUCKETS and isinstance(pages, list) \
         and len(pages) == b and all(_is_hex64(h) for h in pages)
 
 
@@ -249,7 +243,7 @@ def open_pages(doc: dict, wanted: list[str], s: dict, fetch) -> tuple[list | Non
     frente al índice; un caso que sale en dos páginas, una vez. Si una sola falla, (None, por qué): nada a medias."""
     n = doc["buckets"]
     panels, seen = [], set()
-    for b in sorted({_bucket(h, n) for h in wanted if _is_hex64(h)}):
+    for b in sorted({jury.bucket(h, n) for h in wanted if _is_hex64(h)}):
         try:
             raw = fetch(page_url(s["panels_url"], b))
         except (urllib.error.URLError, OSError, ValueError, TimeoutError):
