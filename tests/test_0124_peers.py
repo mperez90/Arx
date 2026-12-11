@@ -282,7 +282,7 @@ class NetworkChannel(_Isolated):
         if serial is None:
             self.serial += 1
             serial = self.serial
-        deleg = consensus.seal({"kind": deleg_kind, "network_key": self.net_pk, "serial": 1,
+        deleg = consensus.seal({"kind": deleg_kind, "net": net, "network_key": self.net_pk, "serial": 1,
                                 "not_before": (self.now - timedelta(days=1)).isoformat(),
                                 "not_after": (self.now + timedelta(days=20)).isoformat()}, self.master_sec)
         feed = consensus.seal({"kind": kind, "net": net, "serial": serial, "issued": self.now.isoformat(),
@@ -332,7 +332,7 @@ class NetworkChannel(_Isolated):
         self.assertFalse(self._update(self._package([self._item()]))["ok"])
 
     def test_a_master_signed_delegation_served_as_the_reviewed_feed_is_refused(self):
-        deleg = consensus.seal({"kind": "network-delegation", "network_key": self.net_pk, "serial": 99,
+        deleg = consensus.seal({"kind": "network-delegation", "net": "prod", "network_key": self.net_pk, "serial": 99,
                                 "not_before": self.now.isoformat(), "not_after": self.now.isoformat()},
                                self.master_sec)
         out = vaccines.update(fetch=lambda url: json.dumps(deleg).encode(), pubkey=self.master_pk, cfg={},

@@ -130,7 +130,7 @@ class LegitAfterApply(_Isolated):
 
     def _package(self, items):
         self.serial += 1
-        deleg = consensus.seal({"kind": "network-delegation", "network_key": self.net_pk, "serial": 1,
+        deleg = consensus.seal({"kind": "network-delegation", "net": "prod", "network_key": self.net_pk, "serial": 1,
                                 "not_before": (self.now - timedelta(days=1)).isoformat(),
                                 "not_after": (self.now + timedelta(days=20)).isoformat()}, self.master_sec)
         feed = consensus.seal({"kind": "network-feed", "net": "prod", "serial": self.serial,

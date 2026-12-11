@@ -467,8 +467,9 @@ class Authority:
         """Una recusación firmada: se sortea de nuevo sin quien se recusa (el siguiente del mismo orden)."""
         recused = set(json.loads(case["recused"] or "[]")) | {juror}
         entries = json.loads(self.store.one("SELECT entries FROM pools WHERE h = ?", case["pool_h"])["entries"])
+        prior = [p["node"] for p in json.loads(case["panel"] or "[]")]   # conservar a los demás en su sitio
         panel = jury.draw(case["case_id"], case["round"], case["randomness"], entries, json.loads(case["reporter"]),
-                          case["n"], recused=recused, net=self.net)
+                          case["n"], recused=recused, net=self.net, keep=prior)
         if panel is None:
             self._close(case["case_id"], "rejected", "no_jury")
             return
@@ -709,7 +710,7 @@ class Authority:
         end = consensus._parse(d.get("not_after")) if d else None
         now = datetime.fromtimestamp(int(self.clock()), timezone.utc)
         if not d or d.get("kind") != "network-delegation" or d.get("network_key") != self.pub \
-                or d.get("net", self.net) != self.net:
+                or d.get("net") != self.net:
             problem = "is not a delegation of the master key for this key and net"
         elif not start or not end or end - start > MAX_DELEGATION or not start <= now <= end:
             problem = "is not in force"

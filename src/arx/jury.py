@@ -70,7 +70,9 @@ def _int(v, lo: int, hi: int) -> bool:
 
 
 # ── tamaños y tiempos ────────────────────────────────────────────────────────
-LAB_JURY = 2                 # solo con net = "lab" (pocas VMs de laboratorio): 2 jurados y los 2 confirman
+# solo con net = "lab": un jurado, que confirma. Las VMs de laboratorio son pocas y una hace de atacante; el recuento con
+# varios jurados lo cubren las pruebas (y en prod nunca baja de 7 y 5)
+LAB_JURY = 1
 
 
 def jury_size(pool_size: int, net: str = "prod") -> int:
@@ -144,11 +146,13 @@ def caps(n: int) -> dict:
 
 
 def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dict, n: int | None = None,
-         recused: set | frozenset = frozenset(), net: str = "prod") -> list[dict] | None:
+         recused: set | frozenset = frozenset(), net: str = "prod", keep: list | None = None) -> list[dict] | None:
     """El jurado de un caso (n entradas de la piscina, en orden de sorteo) o None si la piscina no da para tanto.
 
-    `reporter`: {node, asn, country, prefix_h} de quien informa. `recused`: llaves que se recusaron firmando (se
-    salta a la siguiente válida del mismo orden; nadie más se sustituye)."""
+    `reporter`: {node, asn, country, prefix_h} de quien informa. `recused`: llaves que se recusaron firmando. `keep`:
+    las llaves del jurado anterior (una recusación conserva a los demás en su sitio y solo rellena la plaza libre con
+    el siguiente válido del orden; recalcular desde cero dejaría que un jurado se recusara para expulsar a otro, ya
+    que al liberar sus topes entraría alguien antes en el orden)."""
     n = n or jury_size(len(pool), net)
     if net != "lab" and any(reporter.get(k) in (None, "") for k in ("asn", "country", "prefix_h")):
         return None   # sin saber de dónde informa, no se puede excluir su país, proveedor ni rango: sin jurado
@@ -156,7 +160,12 @@ def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dic
     lim = caps(n) if net != "lab" else {"asn": n, "prefix": n, "country": n}   # lab: mismas VMs, mismo proveedor
     used = {"asn": {}, "prefix": {}, "country": {}}
     panel = []
-    for p in order(pool, seed(round_, randomness, cid, root)):
+    keep = [k for k in (keep or []) if k not in recused]
+    by_node = {p["node"]: p for p in pool}
+    ordered = order(pool, seed(round_, randomness, cid, root))
+    # primero los que ya estaban (menos el recusado), en su orden del sorteo; luego el resto del orden rellena
+    for p in [by_node[k] for k in sorted(keep, key=lambda k: ordered.index(by_node[k]) if k in by_node else len(pool))
+              if k in by_node] + [p for p in ordered if p["node"] not in keep]:
         if p["node"] == reporter.get("node") or p["node"] in recused:
             continue
         if net != "lab" and any(p.get(k) is None or p.get(k) == reporter.get(k) for k in ("asn", "country", "prefix_h")):

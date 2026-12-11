@@ -462,7 +462,7 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
         d, why = _delegated(outer if isinstance(outer, dict) else {}, master, st, now, "network-delegation",
                             "network_key", "network_revoked", "network_delegation_serial",
                             NETWORK_MAX_DELEGATION_DAYS, tr("network key revoked by ASL"))
-        if d and d.get("net", s["net"]) != s["net"]:   # una delegación de laboratorio nunca vale en prod (ni al revés)
+        if d and d.get("net") != s["net"]:   # una delegación de laboratorio nunca vale en prod (ni al revés)
             d, why = None, tr("invalid delegation signature")
         feed = consensus.unseal(outer.get("feed") or {}, d["network_key"]) if d else None
         if d and (feed is None or feed.get("kind") != "network-feed" or feed.get("net") != s["net"]):

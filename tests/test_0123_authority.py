@@ -1249,7 +1249,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(policy.seen_within, DAY)
 
     def test_a_lab_of_a_few_machines_of_one_provider_judges_and_publishes(self):
-        """VMs del mismo proveedor y país: en `lab` solo se excluye a quien informa, jurado de 2 y confirman los 2."""
+        """VMs del mismo proveedor y país: en `lab` solo se excluye a quien informa, y un jurado que confirma."""
         nodes = [Node(i, asn=64500, country="ES", prefix="mismo") for i in range(4)]
         w = World(self.root, nodes, net="lab")
         self.addCleanup(w.authority.close)
@@ -1263,7 +1263,7 @@ class Setup(unittest.TestCase):
         cid = w.report(nodes[0])
         w.draw(cid)
         panel = w.panel(cid)
-        self.assertEqual((panel["n"], panel["need"], len(panel["panel"])), (2, 2, 2))
+        self.assertEqual((panel["n"], panel["need"], len(panel["panel"])), (1, 1, 1))
         self.assertNotIn(nodes[0].pub, [p["node"] for p in panel["panel"]])
         w.vote_all(cid)
         w.cycle()
