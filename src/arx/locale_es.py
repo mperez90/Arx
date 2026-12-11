@@ -5962,8 +5962,8 @@ ES = {
         "hacer permanentes los bloqueos de {ref} y avisar a la red de Arx",
     "Nothing to share: only public addresses of an intrusion or a repeat offender can be reported.":
         "Nada que compartir: solo se avisan direcciones públicas de una intrusión o de un reincidente.",
-    "This is exactly what would be sent to the Arx network (nothing else from your server):":
-        "Esto es exactamente lo que se enviaría a la red de Arx (nada más de tu servidor):",
+    "Samples from this intrusion's quarantine that its sandbox would analyse before sending (only those it finds malicious travel): {list}":
+        "Muestras de la cuarentena de esa intrusión que su sandbox analizaría antes de enviar (solo viajan las que dé por maliciosas): {list}",
     "made permanent and reported to the Arx network ({n} report(s) queued)":
         "hecho permanente y avisado a la red de Arx ({n} informe(s) en cola)",
     "TCP port {port} is listening (the kernel's socket diagnostics say so) but /proc/net hides it":

@@ -228,19 +228,22 @@ class Juror(_Isolated):
         self.assertEqual(vote["verdict"], "insufficient")
 
     def test_a_long_known_clean_origin_is_vetoed(self):
-        from arx.modules import baseline
+        from arx.modules import baseline, sensors
         sealed = datetime.fromtimestamp(NOW - 40 * 86400, timezone.utc).isoformat()
-        with mock.patch.object(baseline, "load", lambda: {"sealed_at": sealed,
-                                                          "sets": {"login_users": {f"ana@{ATTACKER}": 1}}}):
+        # la base como la guarda baseline; lo que cuenta es el primer acceso aceptado desde esa IP (HZ#2 de la RV de D)
+        with mock.patch.object(baseline, "load", lambda: {"meta": {"sealed": True, "sealed_at": sealed},
+                                                          "sets": {"login_users": [f"ana@{ATTACKER}"]}}), \
+                mock.patch.object(sensors, "first_accepted_login", lambda ip, **kw: NOW - 40 * 86400):
             vote = self._review(self._publish())
         self.assertEqual((vote["verdict"], vote["signals"]), ("veto", ["legit_established_login"]))
 
     def test_no_veto_if_this_host_also_flagged_it(self):
-        from arx.modules import baseline
+        from arx.modules import baseline, sensors
         self._saw_it()
         sealed = datetime.fromtimestamp(NOW - 40 * 86400, timezone.utc).isoformat()
-        with mock.patch.object(baseline, "load", lambda: {"sealed_at": sealed,
-                                                          "sets": {"login_users": {f"ana@{ATTACKER}": 1}}}):
+        with mock.patch.object(baseline, "load", lambda: {"meta": {"sealed": True, "sealed_at": sealed},
+                                                          "sets": {"login_users": [f"ana@{ATTACKER}"]}}), \
+                mock.patch.object(sensors, "first_accepted_login", lambda ip, **kw: NOW - 40 * 86400):
             self.assertEqual(self._review(self._publish())["verdict"], "confirm")
 
 

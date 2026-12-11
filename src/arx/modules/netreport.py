@@ -6,7 +6,7 @@ rutas, ni texto libre. Solo la dirección (y puerto o red), el tipo (el C2 de un
 reincidente), las técnicas ATT&CK, cuándo empezó y los sha256 de lo que quedó en cuarentena por esa intrusión.
 
 Desde rc11 lo envía `peers` (la red por pares: la IA de este host lo revisa, lo firma, y un jurado sorteado de otros
-Arx lo valida antes de que nadie lo aplique). Aquí queda cómo se arma y cómo se enseña antes de enviarlo.
+Arx lo valida antes de que nadie lo aplique). Aquí queda cómo se arma; lo que se enseña antes de enviarlo es `peers.preview_text`.
 """
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import ipaddress
 import json
 
 from arx import __version__
-from arx.i18n import tr
 
 _KIND = {"nft_c2": "c2", "nft_ip": "origin", "ufw_ip": "origin", "nft_net": "network"}
 _TACTICS = {"c2": ["TA0011", "T1071"], "origin": ["TA0001", "T1110", "T1078"], "network": ["TA0001", "T1110"]}
@@ -75,10 +74,3 @@ def _quarantine_hashes(group: str) -> list[str]:
         if q.get("bfp") == group and len(h) == 64 and all(c in "0123456789abcdef" for c in h):
             out.append(h)
     return sorted(set(out))[:10]
-
-
-def preview_text(reports: list[dict]) -> str:
-    if not reports:
-        return tr("Nothing to share: only public addresses of an intrusion or a repeat offender can be reported.")
-    return tr("This is exactly what would be sent to the Arx network (nothing else from your server):") + "\n" + \
-        json.dumps(reports, indent=1, ensure_ascii=False)

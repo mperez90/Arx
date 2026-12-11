@@ -15,6 +15,7 @@ detección por anomalía de la baseline.
 from __future__ import annotations
 
 import glob
+import ipaddress
 import json
 import os
 import re
@@ -1672,7 +1673,7 @@ _LOCAL_AUTH_MAX = 2000
 _local_auth: list[tuple[str, str]] = []   # (comm, mensaje) pendientes para el barrido
 
 
-def _sshd_entries(out: str) -> list[str]:
+def _sshd_entries(out: str, stamped: bool = False) -> list:
     """Los mensajes de sshd de una salida `journalctl -o json`, decidiendo por entrada con su `_EXE`.
 
     Con los binarios de sshd fijados, solo lo que lleva el `_EXE` de uno de ellos. Sin `_EXE` (el proceso murió antes de
@@ -1703,8 +1704,45 @@ def _sshd_entries(out: str) -> list[str]:
             continue  # nunca como línea de sshd
         if exes is not None and exe not in exes:
             continue
-        lines.append(msg)
+        lines.append((_journal_time(e), msg) if stamped else msg)
     return lines
+
+
+def _journal_time(e: dict) -> float | None:
+    try:
+        return int(e["__REALTIME_TIMESTAMP"]) / 1_000_000
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def first_accepted_login(ip: str, since: str = "-90d") -> float | None:
+    """Cuándo entró por primera vez alguien desde esa IP exacta (dentro de lo que guarda el journal), con un acceso
+    aceptado que escribió un binario de sshd: el mismo filtro `_EXE` que el resto. None sin journald, si no contesta o
+    si no hay ninguno. Lo usa la red de Arx para saber desde cuándo es de verdad un origen legítimo; con el journal
+    rotado sale una fecha más reciente que la real, nunca una más vieja."""
+    try:
+        want = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+        return None
+    # solo los accesos aceptados (pocos), no los miles de fallos de una fuerza bruta
+    text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", since, "--grep", "^Accepted ",
+                       *_SSHD_COMM], timeout=30)
+    if not text:
+        return None
+    first = None
+    for ts, line in _sshd_entries(text, stamped=True):
+        m = AUTH_OK_RE.match(line)
+        if not m or ts is None:
+            continue
+        try:
+            if ipaddress.ip_address(m.group(2)) != want:
+                continue
+        except ValueError:
+            continue
+        first = ts if first is None else min(first, ts)
+    return first
 
 
 # ── M5.4b: un solo `journalctl -f` en vez de uno por barrido ──────────────────

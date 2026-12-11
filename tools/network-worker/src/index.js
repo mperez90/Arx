@@ -284,7 +284,12 @@ async function exportRows({ env, e }) {
 // Lo que firma la autoridad (el paquete del canal «red», los paneles, la foto de la piscina) lo sirve el Worker: así
 // el NAS no acepta conexiones de nadie. El Worker no lo interpreta ni lo firma: cada receptor verifica la firma de
 // dentro. `at` creciente por nombre: un sobre viejo repetido (dentro de los 300 s) no vuelve a una versión anterior.
-const PUBLISHED = new Set(["network.json", "network-panels.json", "network-pool.json"]);
+// Los tres nombres son índices firmados; los paneles y la piscina van además en páginas network-<familia>-<1..256>.json
+// (sin firmar: el índice firma el sha256 de cada una). Nombre estricto: sin ceros a la izquierda ni nada más.
+const INDEXES = new Set(["network.json", "network-panels.json", "network-pool.json"]);
+const PAGE = /^network-(?:panels|pool)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json$/;
+const PAGE_TTL_S = 7 * DAY; // la autoridad resube cada pocas horas lo que sigue citando: lo que pasa de 7 días, sobra
+const isPublished = (name) => typeof name === "string" && (INDEXES.has(name) || PAGE.test(name));
 const MAX_PUBLISHED = 1_900_000; // bytes; una fila de D1 admite 2 000 000
 // El cuerpo HTTP en el peor caso: JSON escapado dentro del payload (hasta ×2) y en base64 (×4/3) ≈ 5,1 MB
 const MAX_PUBLISH_BODY = 6 * 1024 * 1024;
@@ -293,7 +298,7 @@ const publishedMemo = new WeakMap();
 
 async function publish({ env, now, e }) {
   const o = e.obj;
-  if (!PUBLISHED.has(o.name)) throw bad("name");
+  if (!isPublished(o.name)) throw bad("name");
   if (typeof o.body !== "string" || !HEX64.test(o.sha256 || "")) throw bad("payload");
   const bytes = new TextEncoder().encode(o.body);
   if (bytes.length > MAX_PUBLISHED) throw new HttpError(413, { error: "too large" });
@@ -366,6 +371,9 @@ export async function purge(env, now) {
     env.DB.prepare("DELETE FROM reports WHERE rx_at < ?1").bind(now - 30 * DAY),
     env.DB.prepare("DELETE FROM votes WHERE rx_at < ?1").bind(now - 30 * DAY),
     env.DB.prepare("DELETE FROM nodes WHERE rx_at < ?1").bind(now - 90 * DAY),
+    // solo páginas (un índice viejo no se borra nunca); GLOB distingue mayúsculas y no tiene comodines en «-» ni «_»
+    env.DB.prepare("DELETE FROM published WHERE at < ?1 AND (name GLOB 'network-panels-[1-9]*.json' " +
+      "OR name GLOB 'network-pool-[1-9]*.json')").bind(now - PAGE_TTL_S),
   ]);
 }
 
@@ -379,7 +387,7 @@ const ROUTES = {
   "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true, nas: true },
   "/network/v1/publish": { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true },
 };
-const VACCINES = /^\/vaccines\/([a-z-]+\.json)$/;
+const VACCINES = /^\/vaccines\/([a-z0-9-]+\.json)$/;
 
 export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1000)) {
   const path = new URL(request.url).pathname;
@@ -387,7 +395,7 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
     const pub = VACCINES.exec(path);
-    if (pub && request.method === "GET" && PUBLISHED.has(pub[1])) return await served(env, pub[1], now);
+    if (pub && request.method === "GET" && isPublished(pub[1])) return await served(env, pub[1], now);
     const route = ROUTES[path];
     if (!route || request.method !== "POST") return json(404, { error: "not found" });
     // antes de leer el cuerpo y verificar firmas: quien abusa no gasta CPU de Ed25519

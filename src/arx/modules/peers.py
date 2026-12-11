@@ -23,6 +23,7 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -116,8 +117,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
 
 
+def _url_ok(url: str) -> bool:
+    """https a cualquier sitio, o http solo al 127.0.0.1 de verdad (el Worker local de pruebas). Se mira el host ya
+    separado: «http://127.0.0.1.evil…» o «http://127.0.0.1@evil…» empiezan igual y van a otro sitio en claro."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname
+    except ValueError:
+        return False
+    if u.username is not None or u.password is not None or not host:
+        return False
+    return u.scheme == "https" or (u.scheme == "http" and host == "127.0.0.1")
+
+
 def _http_post(url: str, body: dict, timeout: int = TIMEOUT_S) -> tuple[int, dict]:
-    if not (url.startswith("https://") or url.startswith("http://127.0.0.1")):
+    if not _url_ok(url):
         raise ValueError("the network URL must be https")
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": f"arx/{__version__}"})
@@ -136,10 +150,10 @@ def _http_post(url: str, body: dict, timeout: int = TIMEOUT_S) -> tuple[int, dic
 
 
 def _http_get(url: str, timeout: int = TIMEOUT_S) -> bytes:
-    if not (url.startswith("https://") or url.startswith("http://127.0.0.1")):
+    if not _url_ok(url):
         raise ValueError("the network URL must be https")
     req = urllib.request.Request(url, headers={"User-Agent": f"arx/{__version__}"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+    with _NO_REDIRECT.open(req, timeout=timeout) as r:  # lo que se configuró y nada más: sin redirecciones
         raw = r.read(MAX_RESPONSE + 1)
     if len(raw) > MAX_RESPONSE:
         raise ValueError("response too large")
@@ -194,12 +208,72 @@ def open_panels(raw: bytes, s: dict, master: str, now: datetime) -> tuple[dict |
     if not d or d.get("net") != s["net"]:
         return None, why or tr("invalid delegation signature")
     doc = consensus.unseal(outer.get("panels") or {}, d["network_key"])
-    if not doc or doc.get("kind") != "network-panels" or doc.get("net") != s["net"] \
-            or type(doc.get("serial")) is not int or not isinstance(doc.get("panels"), list):
+    if not doc or doc.get("ctx") != "arx-panels-v1" or doc.get("kind") != "network-panels" \
+            or doc.get("net") != s["net"] or type(doc.get("serial")) is not int or not _index_ok(doc):
         return None, tr("invalid signature: discarded unopened")
     if doc["serial"] < st.get("panels_serial", 0):
         return None, tr("package older than the one applied: possible replay attack")
     return {**doc, "_delegation_serial": d["serial"]}, ""
+
+
+# ── las páginas de los paneles (rc11b) ───────────────────────────────────────
+# El índice firmado lleva el sha256 de cada página; un caso va en la página de cada jurado y en la de su case_id, así
+# que este host solo baja la de su llave y las de los case_id de sus informes enviados (y nadie sabe cuáles mira).
+MAX_BUCKETS = 256
+PAGES_RETRY_S = 300   # una página a medio actualizar (el relevo guarda 60 s en memoria): se reintenta pronto
+
+
+def _bucket(h: str, buckets: int) -> int:
+    """La página de una llave o un case_id (spec rc11-paginado; la misma definición que jury.bucket)."""
+    return int(h[:8], 16) % buckets
+
+
+def _is_hex64(v) -> bool:
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+
+
+def _index_ok(doc: dict) -> bool:
+    b, pages = doc.get("buckets"), doc.get("pages")
+    return type(b) is int and 1 <= b <= MAX_BUCKETS and not b & (b - 1) and isinstance(pages, list) \
+        and len(pages) == b and all(_is_hex64(h) for h in pages)
+
+
+def page_url(panels_url: str, b: int) -> str:
+    """network-panels.json → network-panels-<b+1>.json, en el mismo sitio que el índice configurado."""
+    base = panels_url[:-len(".json")] if panels_url.endswith(".json") else panels_url
+    return f"{base}-{b + 1}.json"
+
+
+def open_pages(doc: dict, wanted: list[str], s: dict, fetch) -> tuple[list | None, str]:
+    """Los paneles de las páginas que tocan a `wanted` (llaves y case_id), cada página bajada una vez y comprobada
+    frente al índice; un caso que sale en dos páginas, una vez. Si una sola falla, (None, por qué): nada a medias."""
+    n = doc["buckets"]
+    panels, seen = [], set()
+    for b in sorted({_bucket(h, n) for h in wanted if _is_hex64(h)}):
+        try:
+            raw = fetch(page_url(s["panels_url"], b))
+        except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+            return None, f"page {b + 1} unavailable"
+        if not isinstance(raw, (bytes, bytearray)) or hashlib.sha256(raw).hexdigest() != doc["pages"][b]:
+            return None, f"page {b + 1} does not match its index"
+        try:
+            page = json.loads(raw)
+        except ValueError:
+            page = None
+        if not isinstance(page, dict) or page.get("ctx") != "arx-panels-page-v1" or page.get("net") != s["net"] \
+                or type(page.get("serial")) is not int or page["serial"] != doc["serial"] \
+                or type(page.get("bucket")) is not int or page["bucket"] != b \
+                or type(page.get("buckets")) is not int or page["buckets"] != n \
+                or not isinstance(page.get("panels"), list):
+            return None, f"page {b + 1} does not match its index"
+        for p in page["panels"]:
+            cid = p.get("case_id") if isinstance(p, dict) else None
+            if isinstance(cid, str):
+                if cid in seen:
+                    continue
+                seen.add(cid)
+            panels.append(p)   # lo que no tenga forma de panel lo descarta _panel_ok
+    return panels, ""
 
 
 def _panel_ok(p) -> bool:
@@ -243,7 +317,7 @@ def _ips_of(target) -> set[str]:
 
 def local_knowledge(ip: str, now: float | None = None) -> dict:
     """Lo que ESTE host vio de `ip` en los últimos 30 días, por canales que no se falsifican con la IP de otro."""
-    from arx.modules import baseline, intrusion, response
+    from arx.modules import baseline, intrusion, response, sensors
     now = time.time() if now is None else now
     since = datetime.fromtimestamp(now - EVIDENCE_DAYS * 86400, timezone.utc).isoformat(timespec="seconds")
     out = {"auth_attempts": 0, "intrusion_actor": False, "blocked_here": 0, "flagged": False, "legit_since": None}
@@ -276,15 +350,15 @@ def local_knowledge(ip: str, now: float | None = None) -> dict:
         if str(rv.get("ip") or "") == ip:
             out["blocked_here"] += 1
             out["flagged"] = True
-    try:   # ¿la aprendió este host como origen legítimo, sellado hace ≥ 7 días?
-        base = baseline.load() or {}
-        sealed = consensus._parse(base.get("sealed_at") or base.get("created_at"))
-        sets = base.get("sets") or {}
+    try:   # ¿la aprendió este host como origen legítimo, y desde cuándo entra de verdad desde ahí?
+        sets = (baseline.load() or {}).get("sets") or {}
         # solo esa IP exacta, aprendida como origen de un inicio de sesión: una red de service_logins no vale (una red
         # amplia dejaría vetar a atacantes ajenos que caen dentro)
         learned = any(str(x).rsplit("@", 1)[-1] == ip for x in sets.get("login_users") or {})
-        if learned and sealed:
-            out["legit_since"] = sealed.timestamp()
+        # desde su primer acceso aceptado, no desde que se selló la base: una IP aceptada ayer (`arx accept` de un
+        # acceso nuevo tras sellar) no es «de siempre» (HZ#2 de la RV de D)
+        if learned:
+            out["legit_since"] = sensors.first_accepted_login(ip)
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -453,21 +527,18 @@ def _timeline(block: dict, kind: str, ip: str, now: float) -> tuple[list[dict], 
     return tl, sorted(tactics), confirmed
 
 
-def _samples(block: dict, share: str, analyze) -> list[dict]:
-    """Las muestras que pueden viajar: de la cuarentena de ESA intrusión, maliciosas para su sandbox, y por defecto
-    solo binarios ELF (un script infectado puede llevar contraseñas del cliente)."""
+def _sample_candidates(block: dict, share: str):
+    """(entrada de cuarentena, bytes, tipo) de lo que podría viajar, sin analizar nada: de la cuarentena de ESA
+    intrusión, y por defecto solo binarios ELF (un script infectado puede llevar contraseñas del cliente)."""
     from arx.modules import response
     group = str(block.get("group") or "")
     if share == "off" or not group.startswith("intrusion:"):
-        return []
-    out = []
+        return
     try:
         items = [q for q in response.list_quarantine() if q.get("bfp") == group]
     except Exception:  # noqa: BLE001
-        return []
+        return
     for q in items:
-        if len(out) >= jury.MAX_SAMPLES:
-            break
         path = config.state_dir() / "vault" / str(q.get("id") or "")
         try:
             if os.path.getsize(path) > sealbox.MAX_SAMPLE:
@@ -479,6 +550,15 @@ def _samples(block: dict, share: str, analyze) -> list[dict]:
         typ = "elf" if data[:4] == b"\x7fELF" else "script" if data[:2] == b"#!" else "other"
         if typ == "other" or (typ == "script" and share != "all"):
             continue
+        yield q, data, typ
+
+
+def _samples(block: dict, share: str, analyze) -> list[dict]:
+    """Las muestras que pueden viajar: las candidatas que su sandbox da por maliciosas."""
+    out = []
+    for q, data, typ in _sample_candidates(block, share):
+        if len(out) >= jury.MAX_SAMPLES:
+            break
         res = analyze(data)
         if res.get("verdict") != "malicious":
             continue
@@ -558,6 +638,21 @@ def _upload_samples(s: dict, ident: dict, entry: dict, panel: dict, post=None) -
 
 # ── el ciclo del hilo de la red ──────────────────────────────────────────────
 _running = threading.Event()
+MAX_MISMATCHES = 3   # respuestas con otro case_id antes de dejar de gastar IA en ese informe
+
+
+def _relay_has(s: dict, ident: dict, cid: str, post, now: float) -> bool:
+    """¿Guarda el relevo, bajo `cid`, el informe que firmó este host?"""
+    req = {"ctx": "arx-req-v1", "net": s["net"], "at": int(now), "node": ident["node"], "path": "/network/v1/case",
+           "case_id": cid}
+    status, case = _send(s, ident, "case", req, post)
+    rep = case.get("report") if 200 <= status < 300 and isinstance(case.get("report"), dict) else None
+    try:
+        payload = base64.b64decode(str((rep or {}).get("payload")), validate=True) if rep else b""
+    except ValueError:
+        return False
+    return bool(payload) and jury.case_id(payload) == cid and rep.get("node") == ident["node"] \
+        and consensus.unseal(rep, ident["node"]) is not None
 
 
 def due(cfg: dict | None, now: float | None = None) -> bool:
@@ -605,11 +700,21 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
             continue
         status, resp = _send(s, ident, "report", obj, post)
         local = jury.case_id(consensus.canonical(obj))   # el id lo calcula este host; el Worker no lo elige
-        if 200 <= status < 300 and resp.get("case_id") == local:
+        if 200 <= status < 300 and resp.get("case_id") != local:
+            # otro id: se apunta el del relevo (para quien lo investigue; nunca para buscar paneles) y se le pregunta
+            # por el de este host. Si no lo tiene, se reintenta más tarde y, tras unos cuantos, se deja «held» con el
+            # porqué; la entrada no se pierde nunca (HZ#12 de la RV de D)
+            rid = resp.get("case_id")
+            entry["relay_case_id"] = rid if _is_hex64(rid) else None
+            if not _relay_has(s, ident, local, post, now):
+                entry["mismatches"] = int(entry.get("mismatches") or 0) + 1
+                if entry["mismatches"] >= MAX_MISMATCHES:
+                    entry.update(state="held", why="the relay answered another case id")
+                continue
+        if 200 <= status < 300:
             entry.update(state="sent", case_id=local, sent_at=now, samples=samples, samples_sent=[])
+            entry.pop("mismatches", None)
             out["sent"] += 1
-        elif 200 <= status < 300:
-            entry.update(state="held", why="the relay answered another case id")
     # paneles
     if force or now - float(st.get("last_panels") or 0) >= PANELS_EVERY_S:
         st["last_panels"] = now
@@ -620,11 +725,16 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
         lab_master = vaccines.network_settings(cfg)["lab_master"]
         doc, why = open_panels(raw, s, (lab_master or vaccines.ASL_PUBKEY) if master is None else master,
                                datetime.fromtimestamp(now, timezone.utc)) if raw else (None, "unavailable")
+        mine = {e.get("case_id"): e for e in (st.get("outbox") or {}).values() if e.get("state") == "sent"}
+        panels = None
         if doc:
+            panels, why = open_pages(doc, [ident["node"], *mine], s, fetch or _http_get)
+            if panels is None:   # a medio publicar: nada de este índice se aplica; otra vuelta en unos minutos
+                st["last_panels"] = now - PANELS_EVERY_S + PAGES_RETRY_S
+        if panels is not None:
             st["panels_serial"], st["panels_delegation_serial"] = doc["serial"], doc["_delegation_serial"]
-            mine = {e.get("case_id"): e for e in (st.get("outbox") or {}).values() if e.get("state") == "sent"}
             voted = st.setdefault("voted", {})
-            for p in doc["panels"]:
+            for p in panels:
                 if not _panel_ok(p) or now > p["deadline"]:
                     continue
                 if p["case_id"] in mine and mine[p["case_id"]].get("samples"):
@@ -708,12 +818,21 @@ def status_text(cfg: dict | None, net_stats: dict | None = None) -> str:
 
 
 def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
-    """Exactamente lo que saldría de este host para esos bloqueos (sin enviar nada ni preguntar a la IA)."""
+    """Exactamente lo que saldría de este host para esos bloqueos, sin enviar nada, sin preguntar a la IA y sin
+    ejecutar el sandbox: las muestras se enseñan como candidatas (al enviar, solo viajan las que su sandbox da por
+    maliciosas)."""
     ident = identity()
+    share = settings(cfg)["share_samples"]
     out = []
     for b in blocks:
-        obj, _samples, why = prepare(cfg, {"block": b}, ident, judge=lambda facts: {"verdict": "confirm"})
+        obj, _samples, why = prepare(cfg, {"block": b}, ident, judge=lambda facts: {"verdict": "confirm"},
+                                     analyze=lambda data: {"verdict": "unknown"})
         out.append(json.dumps(obj, indent=1, ensure_ascii=False) if obj else tr("Not reportable: {why}", why=why))
+        cands = [f"{hashlib.sha256(data).hexdigest()} ({typ}, {len(data)} B)"
+                 for _q, data, typ in _sample_candidates(b, share)][:jury.MAX_SAMPLES] if obj else []
+        if cands:
+            out.append(tr("Samples from this intrusion's quarantine that its sandbox would analyse before sending "
+                          "(only those it finds malicious travel): {list}", list=", ".join(cands)))
     if not out:
         return tr("Nothing to share: only public addresses of an intrusion or a repeat offender can be reported.")
     return "\n".join([tr("This is exactly what would be sent to the Arx network if the AI on this host agrees (nothing "

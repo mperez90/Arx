@@ -34,8 +34,8 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 | `POST /network/v1/case` | `arx-req-v1` | Returns the signed report and its samples, each with the caller's key wrap or `null`. The caller must have sent a heartbeat. |
 | `POST /network/v1/vote` | `arx-vote-v1` | Stores a signed vote if the case exists. One per (case, juror); at most 50 per juror per day. |
 | `POST /network/v1/export` | `arx-req-v1` | Only for `NAS_PUBKEY`: rows with `seq` above a cursor, per table, up to 500 each, without sample blobs. |
-| `POST /network/v1/publish` | `arx-publish-v1` | Only for `NAS_PUBKEY` (checked before the signature): stores `network.json`, `network-panels.json` or `network-pool.json` (≤ 1.9 MB, `sha256` checked, valid JSON). An older signed `at` than the stored one → 409, so a replayed envelope cannot roll a file back. |
-| `GET /vaccines/<name>` | – | One of those three files, byte for byte as published (`Cache-Control: public, max-age=60`), or 404. Receivers verify the signature inside; the Worker does not interpret it. |
+| `POST /network/v1/publish` | `arx-publish-v1` | Only for `NAS_PUBKEY` (checked before the signature): stores `network.json`, `network-panels.json` or `network-pool.json` (signed indexes), or a page `network-panels-<k>.json` / `network-pool-<k>.json` with `k` in 1–256 and no leading zeros (each ≤ 1.9 MB, `sha256` checked, valid JSON). An older signed `at` than the stored one → 409, so a replayed envelope cannot roll a file back. |
+| `GET /vaccines/<name>` | – | One of those files (indexes and pages), byte for byte as published (`Cache-Control: public, max-age=60`), or 404. Receivers verify the signature inside (a page through the sha256 its signed index carries); the Worker does not interpret it. |
 | `GET /network/v1/stats` | – | Public counts, no identities: `online_3h`, `online_24h`, `nodes`, `reports_24h` (cached 60 s). |
 | `/reports/*` | – | `410 {"error": "gone: update Arx"}` (the endpoint of earlier releases). |
 
@@ -62,7 +62,7 @@ heartbeats when new nodes are full.
 - The prefix is pseudonymous: HMAC-SHA256, with a secret only the Worker has (`PREFIX_KEY`), of the /16 (IPv4) or
   /32 (IPv6). A plain or salted hash would not do: a /16 is small enough to enumerate.
 - Observability and logs are off. No headers, IP addresses or `request.cf` data are logged anywhere.
-- A daily cron deletes samples after 72 h, reports and votes after 30 days, and nodes without a heartbeat for 90 days.
+- A daily cron deletes samples after 72 h, reports and votes after 30 days, nodes without a heartbeat for 90 days, and pages whose signed `at` is older than 7 days (the authority republishes every page it still references every few hours; indexes are never purged).
 - With `NET = "lab"` (staging only), the `X-Arx-Lab-Attrs: asn,country,ip` header replaces `request.cf`, so lab VMs
   from one provider can simulate a diverse network. In production the header is ignored.
 
