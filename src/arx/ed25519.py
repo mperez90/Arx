@@ -68,6 +68,19 @@ def _decompress(data: bytes) -> tuple | None:
     return None if x is None else (x, y, 1, x * y % _P)
 
 
+def valid_public(public) -> bool:
+    """Una clave pública que vale como identidad de un nodo (red de Arx, rc11): un punto de la curva, codificado de
+    forma canónica y que no es de orden pequeño. `verify` no multiplica por el cofactor: con una clave de orden pequeño
+    hay firmas que valen para varios mensajes, y otra implementación (WebCrypto en el Worker) podría opinar distinto."""
+    if not isinstance(public, (bytes, bytearray)) or len(public) != 32:
+        return False
+    point = _decompress(bytes(public))
+    if point is None or compress(point) != bytes(public):
+        return False
+    eight = mul(8, point)
+    return not (eight[0] % _P == 0 and (eight[1] - eight[2]) % _P == 0)
+
+
 def hash_mod_q(data: bytes) -> int:
     return int.from_bytes(hashlib.sha512(data).digest(), "little") % _Q
 
