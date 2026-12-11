@@ -1,0 +1,73 @@
+# Arx network relay (Cloudflare Worker)
+
+The Arx peer network (0.1.0) lets Arx nodes report an attacker, lets a randomly drawn jury of other nodes check the
+report against their own evidence, and publishes what the jury confirms. This Worker is only the **relay** in front
+of that network:
+
+- it receives envelopes signed by nodes, adds what only it can see (the caller's ASN, country and network prefix, and
+  the arrival time) and stores them in D1;
+- the authority (the NAS) exports everything, paginated, and does the rest: eligibility, the draw, the count and the
+  publication;
+- it **does not** draw juries, count votes or sign anything. It holds no signing key.
+
+It is plain JavaScript (ES modules), with no dependencies and no build step. It is **not** part of the Arx package.
+
+## Requests
+
+Every `POST` body is a signed envelope, the same as Arx's `consensus.seal` plus the signer's key:
+
+```json
+{"node": "<Ed25519 public key, hex>", "payload": "<base64 of the canonical JSON>", "sig": "<hex>"}
+```
+
+The signature is checked (WebCrypto Ed25519) over the decoded `payload` bytes before anything in it is read. The key
+must be canonical and not of small order. Then `payload.ctx` must match the endpoint, `payload.net` must be this
+deployment's `NET` (`prod` or `lab`), `payload.node` must be the signer (`payload.juror` for a vote), and
+`payload.at` must be within 300 s of the Worker's clock; otherwise `401 {"error": "clock", "server_time": …}`.
+Bodies are limited to 16 KB (2 MiB for `/samples`).
+
+| Endpoint | `ctx` | What it does |
+|---|---|---|
+| `POST /network/v1/beat` | `arx-beat-v1` | Node heartbeat (every 3 h). Replayed or older `at` → 409; less than 10 min since the last one → 429. |
+| `POST /network/v1/report` | `arx-report-v1` | Stores a report. `case_id = sha256("arx-case-v1" ‖ payload bytes)`; a duplicate returns `dup: true`. At most 20 per node in 24 h. |
+| `POST /network/v1/samples` | `arx-samples-v1` | Stores one encrypted sample of a case, with one key wrap per juror (≤ 25). Only the reporter; only a hash listed in the report; at most 3 per case. |
+| `POST /network/v1/case` | `arx-req-v1` | Returns the signed report and its samples, each with the caller's key wrap or `null`. The caller must have sent a heartbeat. |
+| `POST /network/v1/vote` | `arx-vote-v1` | Stores a signed vote if the case exists. One per (case, juror); at most 50 per juror per day. |
+| `POST /network/v1/export` | `arx-req-v1` | Only for `NAS_PUBKEY`: rows with `seq` above a cursor, per table, up to 500 each, without sample blobs. |
+| `GET /network/v1/stats` | – | Public counts, no identities: `online_3h`, `online_24h`, `nodes`, `reports_24h` (cached 60 s). |
+| `/reports/*` | – | `410 {"error": "gone: update Arx"}` (the endpoint of earlier releases). |
+
+`case` and `export` requests also sign the path they are meant for: a request signed for one does not work on the
+other.
+
+## Privacy
+
+- The prefix is pseudonymous: HMAC-SHA256, with a secret only the Worker has (`PREFIX_KEY`), of the /16 (IPv4) or
+  /32 (IPv6). A plain or salted hash would not do: a /16 is small enough to enumerate.
+- Observability and logs are off. No headers, IP addresses or `request.cf` data are logged anywhere.
+- A daily cron deletes samples after 72 h, reports and votes after 30 days, and nodes without a heartbeat for 90 days.
+- With `NET = "lab"` (staging only), the `X-Arx-Lab-Attrs: asn,country,ip` header replaces `request.cf`, so lab VMs
+  from one provider can simulate a diverse network. In production the header is ignored.
+
+## Deploy
+
+```sh
+cd tools/network-worker
+wrangler d1 create arx-network                   # put the id in wrangler.toml (database_id)
+wrangler d1 migrations apply arx-network --remote
+wrangler secret put PREFIX_KEY                   # a long random value; never in wrangler.toml or D1
+# set NAS_PUBKEY in wrangler.toml to the NAS's network public key, then:
+wrangler deploy
+```
+
+Staging (`workers.dev`, `NET = "lab"`, its own D1, no routes): the same with `--env staging` and the
+`arx-network-staging` database.
+
+## Tests
+
+```sh
+node --test 'tools/network-worker/test/*.test.mjs'     # Node 24; D1 is emulated with node:sqlite
+```
+
+`test/fixtures/py-fixtures.json` holds envelopes signed by Arx's Python code, so the Worker is tested against what
+the nodes really send. Regenerate it with `test/fixtures/gen_py_fixtures.py` (test-only keys).

@@ -1,0 +1,54 @@
+# Red de Arx (rc11): el relevo de los nodos hacia el NAS. Ver README.md.
+# Secreto (no va aquí ni en D1):  wrangler secret put PREFIX_KEY   (y con --env staging, el suyo)
+name = "arx-network"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [
+  { pattern = "telemetry.adsyslabs.com/network/*", zone_id = "b32f68604b469fc3a37908e89e473659" },
+  { pattern = "telemetry.adsyslabs.com/reports/*", zone_id = "b32f68604b469fc3a37908e89e473659" },
+]
+
+[vars]
+NET = "prod"
+NAS_PUBKEY = ""
+
+[[d1_databases]]
+binding = "DB"
+database_name = "arx-network"
+database_id = ""            # se rellena al desplegar (wrangler d1 create arx-network)
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["17 3 * * *"]
+
+# Sin observabilidad ni registros: no se guardan cabeceras ni `cf` de nadie
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+
+[env.staging]
+name = "arx-network-staging"
+workers_dev = true
+routes = []
+
+[env.staging.vars]
+NET = "lab"
+NAS_PUBKEY = ""
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "arx-network-staging"
+database_id = ""
+migrations_dir = "migrations"
+
+[env.staging.triggers]
+crons = ["17 3 * * *"]
+
+[env.staging.observability]
+enabled = false
+
+[env.staging.observability.logs]
+enabled = false
