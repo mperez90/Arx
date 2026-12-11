@@ -280,6 +280,62 @@ async function exportRows({ env, e }) {
   return json(200, { ...out, cursor: next, more });
 }
 
+// ── POST /network/v1/publish (solo el NAS) y GET /vaccines/<name> ────────────
+// Lo que firma la autoridad (el paquete del canal «red», los paneles, la foto de la piscina) lo sirve el Worker: así
+// el NAS no acepta conexiones de nadie. El Worker no lo interpreta ni lo firma: cada receptor verifica la firma de
+// dentro. `at` creciente por nombre: un sobre viejo repetido (dentro de los 300 s) no vuelve a una versión anterior.
+const PUBLISHED = new Set(["network.json", "network-panels.json", "network-pool.json"]);
+const MAX_PUBLISHED = 1_900_000; // bytes; una fila de D1 admite 2 000 000
+// El cuerpo HTTP en el peor caso: JSON escapado dentro del payload (hasta ×2) y en base64 (×4/3) ≈ 5,1 MB
+const MAX_PUBLISH_BODY = 6 * 1024 * 1024;
+const PUBLISHED_TTL_S = 60;
+const publishedMemo = new WeakMap();
+
+async function publish({ env, now, e }) {
+  const o = e.obj;
+  if (!PUBLISHED.has(o.name)) throw bad("name");
+  if (typeof o.body !== "string" || !HEX64.test(o.sha256 || "")) throw bad("payload");
+  const bytes = new TextEncoder().encode(o.body);
+  if (bytes.length > MAX_PUBLISHED) throw new HttpError(413, { error: "too large" });
+  if (hex(await sha256(bytes)) !== o.sha256) throw bad("sha256");
+  try {
+    JSON.parse(o.body);
+  } catch {
+    throw bad("body");
+  }
+  const r = await env.DB.prepare(
+    "INSERT INTO published (name, body, sha256, at, rx_at) VALUES (?1, ?2, ?3, ?4, ?5) " +
+    "ON CONFLICT(name) DO UPDATE SET body = excluded.body, sha256 = excluded.sha256, at = excluded.at, " +
+    "rx_at = excluded.rx_at WHERE excluded.at > published.at",
+  ).bind(o.name, o.body, o.sha256, o.at, now).run();
+  if (!r.meta.changes) {
+    const cur = await env.DB.prepare("SELECT sha256, at FROM published WHERE name = ?1").bind(o.name).first();
+    if (cur && cur.at === o.at && cur.sha256 === o.sha256) return json(200, { ok: true, name: o.name, dup: true });
+    throw new HttpError(409, { error: "stale" });
+  }
+  memoFor(env).set(o.name, { at: now, body: o.body });
+  return json(200, { ok: true, name: o.name, sha256: o.sha256 });
+}
+
+function memoFor(env) {
+  let m = publishedMemo.get(env.DB);
+  if (!m) publishedMemo.set(env.DB, (m = new Map()));
+  return m;
+}
+
+async function served(env, name, now) {
+  const memo = memoFor(env);
+  let hit = memo.get(name);
+  if (!hit || now - hit.at >= PUBLISHED_TTL_S) {
+    const row = await env.DB.prepare("SELECT body FROM published WHERE name = ?1").bind(name).first();
+    hit = { at: now, body: row ? row.body : null };
+    memo.set(name, hit);
+  }
+  if (hit.body === null) return json(404, { error: "not found" });
+  return new Response(hit.body, { status: 200, headers: { "content-type": "application/json",
+    "cache-control": `public, max-age=${PUBLISHED_TTL_S}` } });
+}
+
 // ── GET /network/v1/stats (público, sin identidades) ─────────────────────────
 const statsMemo = new WeakMap();
 
@@ -320,21 +376,27 @@ const ROUTES = {
   "/network/v1/samples": { ctx: "arx-samples-v1", fn: samples, max: MAX_SAMPLES_BODY },
   "/network/v1/case": { ctx: "arx-req-v1", fn: getCase, req: true },
   "/network/v1/vote": { ctx: "arx-vote-v1", fn: vote, signer: "juror" },
-  "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true },
+  "/network/v1/export": { ctx: "arx-req-v1", fn: exportRows, req: true, nas: true },
+  "/network/v1/publish": { ctx: "arx-publish-v1", fn: publish, max: MAX_PUBLISH_BODY, nas: true },
 };
+const VACCINES = /^\/vaccines\/([a-z-]+\.json)$/;
 
 export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1000)) {
   const path = new URL(request.url).pathname;
   try {
     if (path === "/reports" || path.startsWith("/reports/")) return json(410, { error: "gone: update Arx" });
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
+    const pub = VACCINES.exec(path);
+    if (pub && request.method === "GET" && PUBLISHED.has(pub[1])) return await served(env, pub[1], now);
     const route = ROUTES[path];
     if (!route || request.method !== "POST") return json(404, { error: "not found" });
     // antes de leer el cuerpo y verificar firmas: quien abusa no gasta CPU de Ed25519
     const a = await attrs(request, env);
     if (!(await allowed(env, a.prefix_h))) throw new HttpError(429, { error: "rate" });
     const body = await readBody(request, route.max || MAX_BODY);
-    const e = await openEnvelope(body, env, route.ctx, now, route.signer || "node");
+    // solo el NAS: con NAS_PUBKEY vacía o no válida no entra nadie
+    const only = route.nas ? (HEX64.test(env.NAS_PUBKEY || "") ? env.NAS_PUBKEY : "-") : null;
+    const e = await openEnvelope(body, env, route.ctx, now, route.signer || "node", only);
     if (route.req && e.obj.path !== path) throw bad("path"); // una petición firmada para /case no vale en /export
     return await route.fn({ env, now, e, a });
   } catch (err) {

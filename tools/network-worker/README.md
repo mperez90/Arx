@@ -34,6 +34,8 @@ Bodies are limited to 16 KB (2 MiB for `/samples`).
 | `POST /network/v1/case` | `arx-req-v1` | Returns the signed report and its samples, each with the caller's key wrap or `null`. The caller must have sent a heartbeat. |
 | `POST /network/v1/vote` | `arx-vote-v1` | Stores a signed vote if the case exists. One per (case, juror); at most 50 per juror per day. |
 | `POST /network/v1/export` | `arx-req-v1` | Only for `NAS_PUBKEY`: rows with `seq` above a cursor, per table, up to 500 each, without sample blobs. |
+| `POST /network/v1/publish` | `arx-publish-v1` | Only for `NAS_PUBKEY` (checked before the signature): stores `network.json`, `network-panels.json` or `network-pool.json` (≤ 1.9 MB, `sha256` checked, valid JSON). An older signed `at` than the stored one → 409, so a replayed envelope cannot roll a file back. |
+| `GET /vaccines/<name>` | – | One of those three files, byte for byte as published (`Cache-Control: public, max-age=60`), or 404. Receivers verify the signature inside; the Worker does not interpret it. |
 | `GET /network/v1/stats` | – | Public counts, no identities: `online_3h`, `online_24h`, `nodes`, `reports_24h` (cached 60 s). |
 | `/reports/*` | – | `410 {"error": "gone: update Arx"}` (the endpoint of earlier releases). |
 

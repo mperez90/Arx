@@ -61,6 +61,16 @@ CREATE TABLE votes (
 CREATE UNIQUE INDEX votes_seq ON votes (seq);
 CREATE INDEX votes_juror ON votes (juror, rx_at);       -- tope por jurado y día
 
+-- Lo que publica la autoridad (firmado por ella dentro de `body`): el Worker solo lo sirve en /vaccines/<name>, para
+-- que el NAS no tenga que aceptar conexiones de nadie
+CREATE TABLE published (
+  name   TEXT PRIMARY KEY,        -- network.json, network-panels.json o network-pool.json
+  body   TEXT NOT NULL,           -- el JSON tal cual (≤ 1,9 MB)
+  sha256 TEXT NOT NULL,
+  at     INTEGER NOT NULL,        -- `at` firmado del sobre: uno más viejo no pisa lo publicado
+  rx_at  INTEGER NOT NULL
+);
+
 -- El `seq` más alto de cada tabla antes de cada purga: un `seq` nunca se reutiliza aunque se borre su fila
 CREATE TABLE floors (
   t TEXT PRIMARY KEY,

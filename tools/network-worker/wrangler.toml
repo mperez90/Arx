@@ -7,6 +7,8 @@ workers_dev = false
 routes = [
   { pattern = "telemetry.adsyslabs.com/network/*", zone_id = "b32f68604b469fc3a37908e89e473659" },
   { pattern = "telemetry.adsyslabs.com/reports/*", zone_id = "b32f68604b469fc3a37908e89e473659" },
+  # solo lo del canal «red»: las demás vacunas (/vaccines/*) siguen donde estén
+  { pattern = "telemetry.adsyslabs.com/vaccines/network*", zone_id = "b32f68604b469fc3a37908e89e473659" },
 ]
 
 [vars]

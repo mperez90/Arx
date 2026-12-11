@@ -90,8 +90,9 @@ async function verify(pub, sig, msg) {
 }
 
 // Abre el sobre: forma, llave canónica y sin orden pequeño, firma, y luego ctx, net, quién firma y reloj.
-// `signer`: el campo del payload que tiene que ser `node` («node», o «juror» en un voto).
-export async function openEnvelope(body, env, ctx, now, signer = "node") {
+// `signer`: el campo del payload que tiene que ser `node` («node», o «juror» en un voto). `only`: si no es null, la
+// única llave admitida, comprobada ANTES de verificar la firma (un extraño no gasta CPU con un cuerpo grande).
+export async function openEnvelope(body, env, ctx, now, signer = "node", only = null) {
   let outer;
   try {
     outer = JSON.parse(utf8(body));
@@ -101,6 +102,7 @@ export async function openEnvelope(body, env, ctx, now, signer = "node") {
   if (!isObj(outer) || !HEX64.test(outer.node) || !HEX128.test(outer.sig) || typeof outer.payload !== "string") {
     throw new HttpError(400, { error: "envelope" });
   }
+  if (only !== null && outer.node !== only) throw new HttpError(403, { error: "forbidden" });
   const pub = unhex(outer.node);
   if (!validPublic(pub)) throw new HttpError(400, { error: "key" });
   const bytes = b64decode(outer.payload);
