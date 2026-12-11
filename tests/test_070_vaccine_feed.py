@@ -173,6 +173,11 @@ class DecoyChannel(Base):
         p = mock.patch.object(vaccines, "_legit_sources", lambda: self.legit)
         p.start()
         self.addCleanup(p.stop)
+        # lo vigente se mide con el reloj de vaccines: el de la prueba, no el real (con el real, las vacunas del 9-dic
+        # caducaban a los días y las pruebas fallaban según la fecha en que se pasaran)
+        c = mock.patch.object(vaccines, "_now", lambda: NOW)
+        c.start()
+        self.addCleanup(c.stop)
 
     def pkg(self, serial=1, now=NOW, inds=None, deleg=None, secret=None):
         return feed.decoy_feed([inds or INDICATORS], "htv-fs01", secret or self.nas, deleg or self.deleg, serial, now=now)

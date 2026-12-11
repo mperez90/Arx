@@ -4,13 +4,18 @@
 # Un ATACANTE real entra por SSH con contraseña en el NODO 1 (el patrón del bot del señuelo, B83) y prueba contraseñas
 # contra los NODOS 2 y 3. El nodo 1 lo contiene solo (--enforce); su IA (Kimi) revisa la intrusión y manda el informe
 # firmado al Worker de pruebas (workers.dev, net = lab). La autoridad de laboratorio (aquí, en esta máquina) sortea
-# con drand, publica el panel por el Worker; los nodos 2 y 3 (el jurado de laboratorio: 2 y confirman los 2) miran SU
-# historia (los intentos del atacante contra ellos), su IA lo revisa y votan (net = lab: jurado de 1); la autoridad
-# cierra, el operador aprueba (arranque: menos de 200 elegibles) y firma el canal
-# «red»; los tres nodos lo reciben, vuelven a contar los votos firmados y aplican la vacuna.
+# con drand y publica el panel por el Worker. Con net = lab el jurado es de 1, sorteado entre los nodos 2 y 3: el que
+# sale mira SU historia (los intentos del atacante contra él), su IA lo revisa y vota. La autoridad cierra, el operador
+# aprueba (arranque: menos de 200 elegibles; aquí lo hace el script y lo dice) y firma el canal «red»; los tres nodos
+# lo reciben, vuelven a contar los votos firmados y aplican la vacuna.
 #
 #   ARX_NODES="opts-ssh-1|opts-ssh-2|opts-ssh-3"  ARX_ATTACKER="opts-ssh"  ARX_WORKER=https://…workers.dev \
 #   ARX_LAB_DIR=dir-con-lab-master.key-y-lab-authority.key  bash lab/peers-lab.sh
+#
+# La foto de la piscina que cuenta para un informe es la de la hora ANTERIOR, y un jurado de lab necesita 10 minutos de
+# antigüedad: si los nodos se unen ahora, el ataque espera a la hora siguiente a la primera foto que los incluya (el
+# paso 3b lo hace solo). Para no esperar, se puede tener la autoridad corriendo de antes con el mismo ARX_LAB_DIR
+# (ARX_AUTHORITY_EXTERNAL=1: el script no la arranca ni la para).
 #
 # Los nodos ya tienen Arx (esta versión) en --enforce con la línea base sellada y un proveedor de IA. Solo para
 # servidores de laboratorio: crea una cuenta con contraseña débil y abre SSH con contraseña en el nodo 1 (y lo deshace
@@ -108,15 +113,32 @@ echo "  Worker: $STATS"
 echo "$STATS" | grep -q '"online_3h":3' && ok "los tres nodos laten" || ko "no laten los tres"
 
 echo "▸ 3. la autoridad de laboratorio, en esta máquina, un ciclo por minuto (solo salida: tira del Worker y publica en él)"
-( while true; do
-    python3 tools/network/authority.py run --once --state "$STATE" --worker "$ARX_WORKER" \
-        --key "$ARX_LAB_DIR/lab-authority.key" --delegation "$ARX_LAB_DIR/delegation.json" --out "$OUT" --net lab \
-        --master "$MASTER_PUB"
+if [ "${ARX_AUTHORITY_EXTERNAL:-0}" = 1 ]; then
+    ok "autoridad de antes (ARX_AUTHORITY_EXTERNAL=1), con el estado de $STATE"
+else
+    ( while true; do
+        python3 tools/network/authority.py run --once --state "$STATE" --worker "$ARX_WORKER" \
+            --key "$ARX_LAB_DIR/lab-authority.key" --delegation "$ARX_LAB_DIR/delegation.json" --out "$OUT" --net lab \
+            --master "$MASTER_PUB"
+        sleep 60
+      done ) >> "$ARX_LAB_DIR/authority.log" 2>&1 &
+    AUTH_PID=$!
+    sleep 5
+    kill -0 $AUTH_PID 2>/dev/null && ok "autoridad en marcha (pid $AUTH_PID)" || { ko "la autoridad no arrancó"; tail -5 "$ARX_LAB_DIR/authority.log"; exit 1; }
+fi
+auth() { python3 tools/network/authority.py "$@" --state "$STATE"; }
+pool_size() {   # tamaño de la foto de la hora $1 (0 si no la hay)
+    python3 -c "import sqlite3,sys; r=sqlite3.connect('file:$STATE/authority.db?mode=ro', uri=True).execute(
+'SELECT size FROM pools WHERE h = ?', (int(sys.argv[1]),)).fetchone(); print(r[0] if r else 0)" "$1" 2>/dev/null || echo 0
+}
+
+echo "▸ 3b. la foto de la piscina de la hora anterior tiene que incluir a los jurados (2 y 3) y a quien informa (1)"
+WAIT_T0=$(date +%s)
+while [ "$(pool_size $(( $(date +%s) / 3600 - 1 )))" -lt 3 ]; do
+    if [ $(( $(date +%s) - WAIT_T0 )) -gt 7800 ]; then ko "la piscina no llegó a 3 en 2 h 10 min"; exit 1; fi
     sleep 60
-  done ) >> "$ARX_LAB_DIR/authority.log" 2>&1 &
-AUTH_PID=$!
-sleep 5
-kill -0 $AUTH_PID 2>/dev/null && ok "autoridad en marcha (pid $AUTH_PID)" || { ko "la autoridad no arrancó"; tail -5 "$ARX_LAB_DIR/authority.log"; exit 1; }
+done
+ok "foto de la hora $(( $(date +%s) / 3600 - 1 )): $(pool_size $(( $(date +%s) / 3600 - 1 ))) elegibles (esperado $(( $(date +%s) - WAIT_T0 )) s)"
 
 echo "▸ 4. el nodo 1 de víctima: cuenta test con contraseña débil y SSH con contraseña (Arx parado y la base vuelta a sellar)"
 n "$N1" "systemctl stop arx
@@ -177,13 +199,28 @@ echo "  caso ${CASE:0:16}"
 VID="net.${CASE:0:16}"
 
 echo "▸ 7. el sorteo (drand, ~20-30 min tras el informe), el jurado y la publicación"
-PUB=""
+PUB=""; DRAWN=""; APPROVED=""
+case_status() {   # estado y motivo del caso en la autoridad
+    python3 -c "import sqlite3,sys; r=sqlite3.connect('file:$STATE/authority.db?mode=ro', uri=True).execute(
+'SELECT status, COALESCE(reason, \"\") FROM cases WHERE case_id = ?', (sys.argv[1],)).fetchone(); print(*(r or ('none', '')))" "$CASE" 2>/dev/null
+}
 while [ $(( $(date +%s) - T_REPORT )) -lt "$DEADLINE" ]; do
     for N in "$N2" "$N3" "$N1"; do n "$N" "arx network sync >/dev/null 2>&1"; done
+    read -r ST WHY <<< "$(case_status)"
+    if [ "$ST" = drawn ] && [ -z "$DRAWN" ]; then DRAWN=$(( $(date +%s) - T_REPORT )); echo "  jurado sorteado $DRAWN s después del informe"; fi
+    if [ "$ST" = escalated ] && [ "$WHY" = bootstrap ] && [ -z "$APPROVED" ]; then
+        # arranque (menos de 200 elegibles): el jurado confirmó y lo aprueba la persona; aquí, el script, y lo dice
+        auth approve "$CASE" >/dev/null && APPROVED=$(( $(date +%s) - T_REPORT )) \
+            && echo "  el jurado confirmó; el operador aprueba el arranque $APPROVED s después del informe"
+    fi
+    if [ "$ST" = rejected ] || { [ "$ST" = escalated ] && [ "$WHY" != bootstrap ]; }; then
+        ko "la autoridad cerró el caso: $ST $WHY"; break
+    fi
     if [ -n "$CASE" ] && n "$N2" "python3 -c \"import json,sys; a=json.load(open('/var/lib/arx/vaccines.json')).get('applied') or {}; \
           sys.exit(0 if a.get('$VID',{}).get('iocs',{}).get('ips')==['$ATK'] else 1)\""; then PUB=$(( $(date +%s) - T_REPORT )); break; fi
     sleep 60
 done
+[ -n "$DRAWN" ] && ok "jurado sorteado con drand ($DRAWN s)" || ko "no hubo sorteo"
 [ -n "$PUB" ] && ok "vacuna de la red aplicada $PUB s después del informe" || ko "no llegó la vacuna de la red en $DEADLINE s"
 for N in "$N1" "$N2" "$N3"; do
     n "$N" "arx network sync >/dev/null 2>&1; python3 -c \"import json,sys; a=json.load(open('/var/lib/arx/vaccines.json')).get('applied') or {}; \
@@ -193,11 +230,17 @@ for N in "$N2" "$N3"; do
     n "$N" "python3 -c \"import json; v=json.load(open('/var/lib/arx/network_peer.json')).get('voted') or {}; \
        print(sorted((x['verdict'], x.get('target')) for x in v.values()))\""
 done
+# net = lab: jurado de 1, sorteado entre los nodos 2 y 3. El que salió confirma; el otro no tenía nada que votar.
+CONFIRM=0; OTHER=0
 for N in "$N2" "$N3"; do
-    n "$N" "python3 -c \"import json,sys; v=(json.load(open('/var/lib/arx/network_peer.json')).get('voted') or {}).get('$CASE') or {}; \
-       sys.exit(0 if v.get('verdict')=='confirm' else 1)\"" \
-        && ok "$(n "$N" hostname) confirmó con su propia evidencia y su IA" || ko "$(n "$N" hostname) no confirmó el caso"
+    V=$(n "$N" "python3 -c \"import json; v=(json.load(open('/var/lib/arx/network_peer.json')).get('voted') or {}).get('$CASE') or {}; \
+       print(v.get('verdict') or 'none')\"")
+    echo "  $(n "$N" hostname): $V"
+    case "$V" in confirm) CONFIRM=$((CONFIRM + 1));; none) ;; *) OTHER=$((OTHER + 1));; esac
 done
+[ "$CONFIRM" -ge 1 ] && [ "$OTHER" -eq 0 ] && ok "el jurado sorteado confirmó con su propia evidencia y su IA ($CONFIRM)" \
+    || ko "el jurado no confirmó ($CONFIRM confirmaciones, $OTHER otros votos)"
+echo "  tiempos: contención ${C:-?} s · informe $(( T_REPORT - T0 )) s tras la intrusión · sorteo ${DRAWN:-?} s · aprobación ${APPROVED:-?} s · vacuna ${PUB:-?} s (desde el informe)"
 
 echo "▸ resultado: $PASS bien, $FAIL mal · registro de la autoridad: $ARX_LAB_DIR/authority.log"
 [ "$FAIL" -eq 0 ]
