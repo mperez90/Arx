@@ -6,8 +6,10 @@ retirada), validación local que no ejecuta nada y despliegue escalonado (`arx v
 
   keygen      la llave maestra (privada, 0600, para guardarla offline; o --keychain: directa al Llavero de macOS, sin
               mostrarla) y su pública para ASL_PUBKEY
-  delegate    la maestra autoriza la llave del NAS a firmar el canal de los señuelos, por ≤ 30 días
+  delegate    la maestra autoriza una llave del NAS (señuelos, o la autoridad de la red: --kind network), por ≤ 30 días
+  renew       las dos delegaciones a la vez, con UNA lectura de la maestra (renew-delegation.sh)
   decoy-keygen / decoy-feed   en el NAS: su llave, y de los indicadores del señuelo al paquete firmado del canal
+  network-keygen              en el NAS: la llave de la autoridad de la red (tools/network/authority.py)
   candidates  de los indicadores de un señuelo (`arx forensics --indicators`) a vacunas candidatas: IPs públicas
               de atacantes confirmados y hashes de lo que quedó en cuarentena, con caducidad corta
   build       valida cada vacuna con la MISMA función que usará cada host (`vaccines.validate`, sin muestras del
@@ -30,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
 
-from arx import consensus, ed25519  # noqa: E402
+from arx import consensus, ed25519, jury  # noqa: E402
 
 MAX_TTL_DAYS = 30
 DEFAULT_TTL_DAYS = 7
@@ -49,9 +51,9 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
-def keygen(out_dir: str) -> str:
+def keygen(out_dir: str, name: str = "asl-vaccines.key") -> str:
     secret = os.urandom(32)
-    path = os.path.join(out_dir, "asl-vaccines.key")
+    path = os.path.join(out_dir, name)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # nunca pisa una llave que ya existe
     with os.fdopen(fd, "w") as f:
         f.write(secret.hex() + "\n")
@@ -82,13 +84,20 @@ def keychain_secret(service: str = KEYCHAIN_SERVICE, account: str = KEYCHAIN_ACC
     return bytes.fromhex(raw)
 
 
-def delegate(master: bytes, decoy_pub: str, days: int, serial: int, now: datetime | None = None) -> dict:
-    """La maestra autoriza la llave del NAS a firmar el canal de los señuelos, por ≤ 30 días."""
-    if not re.fullmatch(r"[0-9a-f]{64}", decoy_pub) or not 1 <= days <= MAX_DELEGATION_DAYS or serial < 1:
+def delegate(master: bytes, pub: str, days: int, serial: int, now: datetime | None = None, kind: str = "decoy",
+             net: str = "prod") -> dict:
+    """La maestra autoriza una llave del NAS, por ≤ 30 días: la de los señuelos o la de la autoridad de la red (que
+    además dice de qué red: una delegación de laboratorio no vale en la real)."""
+    if not re.fullmatch(r"[0-9a-f]{64}", pub) or not 1 <= days <= MAX_DELEGATION_DAYS or serial < 1 \
+            or kind not in ("decoy", "network") or net not in jury.NETS:
         raise ValueError("delegation")
     now = now or _now()
-    return consensus.seal({"kind": "decoy-delegation", "decoy_key": decoy_pub, "serial": serial,
-                           "not_before": _iso(now), "not_after": _iso(now + timedelta(days=days))}, master)
+    body = {"serial": serial, "not_before": _iso(now), "not_after": _iso(now + timedelta(days=days))}
+    if kind == "decoy":
+        body.update(kind="decoy-delegation", decoy_key=pub)
+    else:
+        body.update(kind="network-delegation", ctx="arx-delegation-v1", net=net, network_key=pub)
+    return consensus.seal(body, master)
 
 
 def decoy_digest(payload: dict, delegation: dict) -> str:
@@ -230,14 +239,28 @@ def main(argv: list[str] | None = None) -> int:
     k.add_argument("--keychain", action="store_true", help="straight into the macOS keychain, never shown")
     pk = sub.add_parser("pubkey")
     pk.add_argument("--keychain", action="store_true", required=True)
-    dg = sub.add_parser("delegate", help="the master key authorizes the NAS key for the decoy channel")
-    dg.add_argument("--decoy-pub", required=True)
+    dg = sub.add_parser("delegate", help="the master key authorizes a NAS key (decoy channel, or network authority)")
+    dg.add_argument("--kind", choices=["decoy", "network"], default="decoy")
+    dg.add_argument("--decoy-pub")
+    dg.add_argument("--network-pub")
+    dg.add_argument("--net", choices=list(jury.NETS), default="prod", help="the network of a network delegation")
     dg.add_argument("--days", type=int, default=MAX_DELEGATION_DAYS)
     dg.add_argument("--serial", type=int, required=True)
     dg.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     dg.add_argument("--out", required=True)
     dk = sub.add_parser("decoy-keygen", help="the NAS key (a file 0600); its public goes to `delegate`")
     dk.add_argument("--out", required=True)
+    nk = sub.add_parser("network-keygen", help="the network authority key (a file 0600); its public goes to `delegate`")
+    nk.add_argument("--out", required=True)
+    rn = sub.add_parser("renew", help="both NAS delegations with a single read of the master key")
+    rn.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
+    rn.add_argument("--days", type=int, default=MAX_DELEGATION_DAYS)
+    rn.add_argument("--decoy-pub", required=True)
+    rn.add_argument("--decoy-serial", type=int, required=True)
+    rn.add_argument("--decoy-out", required=True)
+    rn.add_argument("--network-pub")
+    rn.add_argument("--network-serial", type=int)
+    rn.add_argument("--network-out")
     df = sub.add_parser("decoy-feed", help="on the NAS: indicators of a decoy → the signed decoy package")
     df.add_argument("--from", dest="sources", action="append", required=True)
     df.add_argument("--source", required=True, help="a neutral decoy name, e.g. d1: it is public, so never the decoy's hostname")
@@ -276,12 +299,30 @@ def main(argv: list[str] | None = None) -> int:
         print(ed25519.public_key(keychain_secret()).hex())
         return 0
     if a.cmd == "delegate":
+        pub = a.network_pub if a.kind == "network" else a.decoy_pub
+        if not pub:
+            raise SystemExit(f"--{a.kind}-pub is required")
         master = keychain_secret() if a.keychain else _read_secret()
-        _write_json(a.out, delegate(master, a.decoy_pub, a.days, a.serial))
-        print(f"delegation written: {a.out} ({a.days} days, serial {a.serial})")
+        _write_json(a.out, delegate(master, pub, a.days, a.serial, kind=a.kind, net=a.net))
+        print(f"delegation written: {a.out} ({a.kind}, {a.days} days, serial {a.serial})")
+        return 0
+    if a.cmd == "renew":
+        network = a.network_pub is not None
+        if network and (a.network_serial is None or not a.network_out):
+            raise SystemExit("--network-pub needs --network-serial and --network-out")
+        master = keychain_secret() if a.keychain else _read_secret()           # una sola vez: un «Permitir»
+        signed = [(a.decoy_out, delegate(master, a.decoy_pub, a.days, a.decoy_serial))]
+        if network:
+            signed.append((a.network_out, delegate(master, a.network_pub, a.days, a.network_serial, kind="network")))
+        for path, sealed in signed:                                            # todo firmado antes de escribir nada
+            _write_json(path, sealed)
+        print(f"{len(signed)} delegation(s) written ({a.days} days)")
         return 0
     if a.cmd == "decoy-keygen":
         print(keygen(a.out))
+        return 0
+    if a.cmd == "network-keygen":
+        print(keygen(a.out, "arx-network.key"))
         return 0
     if a.cmd == "decoy-feed":
         inds = []

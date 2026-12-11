@@ -1,0 +1,35 @@
+[Unit]
+Description=Arx network authority (one cycle)
+After=network-online.target
+Wants=network-online.target
+
+# Instalación en tools/network/README.md. La llave es un fichero propio de arx-authority (0400): con LoadCredential=
+# systemd da el acceso por ACL y la comprobación de permisos de la llave la rechazaría.
+[Service]
+Type=oneshot
+User=arx-authority
+Group=arx-authority
+StateDirectory=arx-authority
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I /opt/arx-authority/tools/network/authority.py run --once \
+    --state /var/lib/arx-authority --worker https://telemetry.adsyslabs.com \
+    --key /etc/arx-authority/arx-network.key --delegation /srv/arx-delegation/network-delegation.json \
+    --out /srv/arx-network --net prod
+ReadWritePaths=/srv/arx-network
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+MemoryMax=256M
+TimeoutStartSec=9min

@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+"""Arx · la autoridad de la red de Arx (rc11): registro de nodos, foto de la piscina, sorteo, recuento y firma.
+
+Corre en el NAS de ASL (contenedor `arx-red`: sin puertos, solo salida, uid 1001, raíz de solo lectura) y, el día que
+toque, en un VPS (systemd): el mismo fichero. Manda la especificación (DevelopDocs/diseno-red-pares-rc11.md). Lo puro
+(sorteo, recuento, forma de informes, votos e ítems) es `arx.jury`; aquí, lo que necesita memoria, reloj y red:
+
+  · tirar del relevo (`/network/v1/export`, sobre firmado, cursor). El Worker no sortea, no cuenta y no firma nada: lo
+    único que se le cree es lo que solo él ve (ASN, país, prefijo y hora de llegada);
+  · el registro propio de nodos: la antigüedad y los días vistos son lo que ESTA autoridad vio, no lo que alguien diga;
+  · la foto horaria de la piscina, encadenada y firmada;
+  · los casos: comprobar el informe, sortear con drand (dos operadores que deben coincidir) y publicar los paneles;
+  · los votos, el recuento, los vetos, la revisión humana del arranque y la reputación;
+  · el canal «red» (`network.json`), que cada Arx vuelve a verificar antes de aplicar nada. Los ficheros se escriben en
+    `--out` y, salvo `--no-publish`, se suben al relevo (`/network/v1/publish`): quien la aloje no necesita entrada.
+
+Todo lo firmado lleva `ctx` y `net`. La llave nunca se imprime ni sale de la máquina. Solo la biblioteca estándar.
+
+Uso:  authority.py run --state DIR --worker URL --key FILE --delegation FILE --out DIR --net prod|lab [--once]
+                       [--no-publish]
+      authority.py status|pool|rewind --state DIR      authority.py approve CASO --state DIR
+      authority.py reject CASO --reason TEXTO --state DIR
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import contextlib
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "src"))
+
+from arx import consensus, ed25519, jury  # noqa: E402
+
+HOUR, DAY = 3600, 86400
+CYCLE_S = 600
+EXPORT_PATH = "/network/v1/export"
+PUBLISH_PATH = "/network/v1/publish"
+PUBLISH_REFRESH_S = 6 * 3600          # aunque nada cambie: si el relevo pierde lo guardado, vuelve en horas
+MAX_ITEMS = 200                       # los hosts leen como mucho estos (vaccines.NETWORK_MAX_ITEMS): los más recientes
+PAGE = 500
+MAX_PAGES = 200                      # por ciclo: lo que no quepa, al siguiente (el cursor no se pierde)
+MAX_RESPONSE = 32 * 1024 * 1024
+MAX_PAYLOAD = 24 * 1024              # un informe: el Worker ya no admite más de 16 KB
+BEAT_GRACE_H = 2                     # el latido de la hora h cuenta si se ve antes de h + 2 h
+ADMIT_MIN, ADMIT_SHARE = 5, 0.02     # cupo de altas de jurados al día: max(5, 2 % de la piscina)
+DRAWS_PER_NODE = 10                  # cupo diario de sorteos: ≤ piscina × 10 / n / 2
+SUSPEND_AFTER, SUSPEND_WINDOW, SUSPEND_FOR = 2, 30 * DAY, 30 * DAY
+DRAND_URLS = ("https://drand.cloudflare.com/{chain}/public/{round}", "https://api.drand.sh/{chain}/public/{round}")
+DRAND_GIVE_UP_S = HOUR
+PURGE_TARGET_S = 30 * DAY            # objetivos de los casos rechazados
+KEEP_S = 90 * DAY                    # casos, fotos y nodos sin latido
+DELEGATION_WARN = timedelta(days=5)
+MAX_DELEGATION = timedelta(days=30)
+# la pública maestra que lleva cada Arx (vaccines.ASL_PUBKEY): la delegación tiene que estar firmada con su privada
+MASTER_PUBKEY = "27f571fdc377b08b6291f42997ce42f31c3686cfbff2aa17a44c9a812f1d4e03"
+NEVER_BLOCK_FILE = os.path.join(HERE, "never-block.txt")
+MANUAL_NEVER_BLOCK = "never-block.local.txt"
+OWN_HOSTS = ("telemetry.adsyslabs.com", "drand.cloudflare.com", "api.drand.sh")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_SIGNATURE = re.compile(r"[0-9a-f]{64,256}")
+
+
+@dataclass(frozen=True)
+class Policy:
+    juror_age: int
+    reporter_age: int
+    seen_days: int            # días vistos exigidos al jurado…
+    seen_window: int          # …de los últimos tantos
+    seen_within: int          # y visto hace como mucho esto
+    admit_every: int          # el periodo del cupo de altas de jurados
+
+
+PROD = Policy(14 * DAY, 7 * DAY, 10, 14, DAY, DAY)
+# laboratorio: 10 minutos de antigüedad y, también en minutos, el cupo de altas (si no, un laboratorio no juntaría un
+# jurado en su sesión). Solo con --net lab
+LAB = Policy(10 * 60, 10 * 60, 1, 14, DAY, 60)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS nodes(node TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+  beat_at INTEGER NOT NULL, x25519 TEXT NOT NULL, ai INTEGER NOT NULL, participate INTEGER NOT NULL, version TEXT,
+  asn INTEGER, country TEXT, prefix_h TEXT, admitted INTEGER, suspended_until INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS seen_days(node TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(node, day));
+CREATE TABLE IF NOT EXISTS pools(h INTEGER PRIMARY KEY, root TEXT NOT NULL, prev TEXT NOT NULL, size INTEGER NOT NULL,
+  asns INTEGER NOT NULL, entries TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cases(case_id TEXT PRIMARY KEY, node TEXT NOT NULL, report_hash TEXT NOT NULL,
+  at INTEGER NOT NULL, seen_at INTEGER NOT NULL, target TEXT, kind TEXT, reporter TEXT, status TEXT NOT NULL,
+  report TEXT, reason TEXT, drawn_at INTEGER, round INTEGER, randomness TEXT, pool_h INTEGER, pool_root TEXT, pool_size INTEGER,
+  pool_asns INTEGER, n INTEGER, panel TEXT, recused TEXT, deadline INTEGER, approved_at INTEGER, drand_failed_at INTEGER);
+CREATE INDEX IF NOT EXISTS cases_status ON cases(status);
+CREATE INDEX IF NOT EXISTS cases_target ON cases(target);
+CREATE TABLE IF NOT EXISTS votes(case_id TEXT NOT NULL, juror TEXT NOT NULL, verdict TEXT NOT NULL, body TEXT NOT NULL,
+  sealed TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY(case_id, juror));
+CREATE TABLE IF NOT EXISTS penalties(node TEXT NOT NULL, case_id TEXT NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY(node, case_id, why));
+"""
+# estados de un caso: waiting (esperando su sorteo) → drawn (jurado votando) → approved | escalated | rejected
+
+
+def _iso(t: int) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+
+
+def _log(message: str) -> None:
+    print(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} {message}", flush=True)
+
+
+def _hex64(v) -> bool:
+    return isinstance(v, str) and bool(_HEX64.fullmatch(v))
+
+
+def _int(v, lo: int, hi: int) -> bool:
+    return type(v) is int and lo <= v <= hi
+
+
+def _envelope(raw) -> dict:
+    """El sobre firmado de una fila del export: texto JSON o ya el objeto."""
+    obj = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(obj, dict):
+        raise ValueError("envelope")
+    return obj
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def http(url: str, data: bytes | None = None, timeout: int = 30) -> bytes:
+    headers = {"User-Agent": "arx-authority", **({"Content-Type": "application/json"} if data is not None else {})}
+    with _OPENER.open(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as r:  # noqa: S310
+        body = r.read(MAX_RESPONSE + 1)
+    if len(body) > MAX_RESPONSE:
+        raise ValueError("response too large")
+    return body
+
+
+# ── nunca bloquear ───────────────────────────────────────────────────────────
+class NeverBlock:
+    """Direcciones que el canal «red» no publica jamás, aunque un jurado las confirme: resolvers, raíz, CDN, lo propio."""
+
+    def __init__(self, nets: list):
+        self.nets = nets
+
+    @classmethod
+    def load(cls, files, hosts=(), resolve=socket.getaddrinfo) -> NeverBlock:
+        nets = []
+        for path, required in files:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            except FileNotFoundError:
+                if required:
+                    raise
+                continue
+            for number, line in enumerate(lines, 1):
+                entry = line.split("#", 1)[0].strip()
+                if not entry:
+                    continue
+                try:
+                    nets.append(ipaddress.ip_network(entry, strict=False))
+                except ValueError:  # una errata no puede dejar sin protección lo que se quiso proteger
+                    raise ValueError(f"{path}:{number}: neither an address nor a network") from None
+        for host in hosts:
+            try:
+                for info in resolve(host, 443, proto=socket.IPPROTO_TCP):
+                    nets.append(ipaddress.ip_network(info[4][0].split("%")[0]))
+            except (OSError, ValueError):
+                _log(f"never-block: {host} did not resolve this time")
+        return cls(nets)
+
+    def __contains__(self, ip: str) -> bool:
+        address = ipaddress.ip_address(ip)
+        mapped = getattr(address, "ipv4_mapped", None)
+        return any(a.version == n.version and a in n for a in (address, mapped) if a is not None for n in self.nets)
+
+
+# ── estado ───────────────────────────────────────────────────────────────────
+class Store:
+    def __init__(self, directory: str):
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        self.directory = directory
+        path = os.path.join(directory, "authority.db")
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+        self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
+
+    @contextlib.contextmanager
+    def tx(self):
+        """Una transacción de escritura. Nunca se hace red dentro: la CLI (`approve`) escribe a la vez que el bucle."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def one(self, sql: str, *args):
+        return self.db.execute(sql, args).fetchone()
+
+    def all(self, sql: str, *args) -> list:
+        return self.db.execute(sql, args).fetchall()
+
+    def meta(self, key: str, default=None):
+        row = self.one("SELECT v FROM meta WHERE k = ?", key)
+        return json.loads(row[0]) if row else default
+
+    def set_meta(self, key: str, value) -> None:
+        self.db.execute("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        (key, json.dumps(value)))
+
+
+# ── la autoridad ─────────────────────────────────────────────────────────────
+class Authority:
+    def __init__(self, state: str, net: str | None = None, *, worker: str = "", secret: bytes | None = None,
+                 delegation: str = "", out: str = "", master: str = MASTER_PUBKEY,
+                 never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
+                 resolve=socket.getaddrinfo, log=_log):
+        self.worker = worker.rstrip("/")
+        self.store = Store(state)
+        try:
+            with self.store.tx():
+                stored = self.store.meta("net")
+                if net and stored and stored != net:  # un estado de laboratorio no alimenta la red real, ni al revés
+                    raise ValueError(f"this state belongs to net {stored}, not {net}")
+                self.net = net or stored
+                if self.net not in jury.NETS:
+                    raise ValueError("net must be prod or lab")
+                if self.worker and self.net == "prod" and not self.worker.startswith("https://"):
+                    raise ValueError("the production worker must be https")
+                self.store.set_meta("net", self.net)
+        except BaseException:
+            self.store.close()
+            raise
+        self.policy = LAB if self.net == "lab" else PROD
+        self.secret = secret
+        self.pub = ed25519.public_key(secret).hex() if secret else ""
+        self.delegation_path, self.out, self.master = delegation, out, master
+        self.never_block_file, self.resolve, self.relay_publish = never_block, resolve, relay_publish
+        self.clock, self.log = clock, log
+        self.post = post or (lambda url, body: http(url, body))
+        self.get = get or (lambda url: http(url, timeout=15))
+        self._never: NeverBlock | None = None
+
+    def close(self) -> None:
+        self.store.close()
+
+    # ── un ciclo ─────────────────────────────────────────────────────────────
+    def cycle(self) -> None:
+        self.load_never_block()
+        try:
+            self.pull()
+        except (OSError, ValueError, KeyError, TypeError) as e:  # el relevo caído no detiene lo que ya está en marcha
+            self.log(f"pull failed: {type(e).__name__}: {e}")
+        self.snapshot_pool()
+        self.draw_due()
+        self.close_due()
+        self.publish()
+        self.purge()
+        with self.store.tx():
+            self.store.set_meta("last_cycle", int(self.clock()))
+        with open(os.path.join(self.store.directory, "last_cycle"), "w", encoding="ascii") as f:
+            f.write(f"{int(self.clock())}\n")                              # para el healthcheck del contenedor
+
+    def load_never_block(self) -> NeverBlock:
+        hosts = list(OWN_HOSTS)
+        if self.worker:
+            hosts.append(self.worker.split("//", 1)[-1].split("/", 1)[0].split(":")[0])
+        self._never = NeverBlock.load([(self.never_block_file, True),
+                                       (os.path.join(self.store.directory, MANUAL_NEVER_BLOCK), False)],
+                                      hosts=hosts, resolve=self.resolve)
+        return self._never
+
+    @property
+    def never(self) -> NeverBlock:
+        return self._never or self.load_never_block()
+
+    # ── tirar del relevo ─────────────────────────────────────────────────────
+    def _export(self, cursor: dict) -> dict:
+        request = consensus.seal({"ctx": "arx-req-v1", "net": self.net, "path": EXPORT_PATH, "at": int(self.clock()),
+                                  "node": self.pub, "cursor": cursor, "limit": PAGE}, self.secret)
+        request["node"] = self.pub
+        try:
+            raw = self.post(self.worker + EXPORT_PATH, json.dumps(request).encode())
+        except urllib.error.HTTPError as e:
+            detail = e.read(200).decode(errors="replace") if e.fp else ""
+            raise OSError(f"export answered {e.code} {detail}") from None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(data.get("more"), bool) \
+                or any(not isinstance(data.get(k), list) for k in ("nodes", "reports", "votes")) \
+                or not isinstance(data.get("cursor"), dict) \
+                or any(not _int(data["cursor"].get(k), cursor.get(k, 0), 2**62) for k in cursor):
+            raise ValueError("export: unexpected answer")
+        return data
+
+    def pull(self) -> None:
+        cursor = self.store.meta("cursor") or {"nodes": 0, "reports": 0, "votes": 0, "samples": 0}
+        for _page in range(MAX_PAGES):
+            data = self._export(cursor)
+            now = int(self.clock())
+            with self.store.tx():
+                # primero los latidos: quién puede informar depende de ellos
+                for kind, handle in (("nodes", self._beat), ("reports", self._report), ("votes", self._vote)):
+                    for row in data[kind]:
+                        try:
+                            handle(row, now)
+                        except (ValueError, KeyError, TypeError) as e:  # una fila rota no atasca el resto
+                            self.log(f"{kind}: row ignored ({type(e).__name__})")
+                self.store.set_meta("cursor", data["cursor"])
+            advanced, cursor = data["cursor"] != cursor, data["cursor"]
+            if not data["more"] or not advanced:
+                return
+
+    def _beat(self, row: dict, now: int) -> str | None:
+        """Un latido firmado. Devuelve por qué no cuenta, o None."""
+        node = row["node"]
+        if not _hex64(node) or not ed25519.valid_public(bytes.fromhex(node)):
+            return "key"
+        envelope = _envelope(row["env"])
+        beat = consensus.unseal(envelope, node) if envelope.get("node") == node else None
+        if not beat or beat.get("ctx") != "arx-beat-v1" or beat.get("net") != self.net or beat.get("node") != node:
+            return "signature"
+        at = beat.get("at")
+        if not _int(at, 1_600_000_000, 4_000_000_000) or at > now + jury.CLOCK_SKEW_S:
+            return "clock"
+        if now >= (at // HOUR + BEAT_GRACE_H) * HOUR:
+            return "late"
+        if not _hex64(beat.get("x25519")) or not isinstance(beat.get("ai"), bool) \
+                or not isinstance(beat.get("participate"), bool):
+            return "fields"
+        old = self.store.one("SELECT beat_at FROM nodes WHERE node = ?", node)
+        if old and at <= old["beat_at"]:
+            return "replay"
+        version = beat.get("version")
+        asn, country, prefix = row.get("asn"), row.get("country"), row.get("prefix_h")
+        values = (beat["x25519"], int(beat["ai"]), int(beat["participate"]),
+                  version if isinstance(version, str) and len(version) <= 32 else "",
+                  asn if _int(asn, 0, 2**32) else None,
+                  country if isinstance(country, str) and 0 < len(country) <= 8 else None,
+                  prefix if isinstance(prefix, str) and 0 < len(prefix) <= 128 else None)
+        self.store.db.execute(
+            "INSERT INTO nodes(node, first_seen, last_seen, beat_at, x25519, ai, participate, version, asn, country, "
+            "prefix_h) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node) DO UPDATE SET last_seen = excluded.last_seen, "
+            "beat_at = excluded.beat_at, x25519 = excluded.x25519, ai = excluded.ai, participate = excluded.participate, "
+            "version = excluded.version, asn = excluded.asn, country = excluded.country, prefix_h = excluded.prefix_h",
+            (node, now, now, at, *values))
+        self.store.db.execute("INSERT OR IGNORE INTO seen_days(node, day) VALUES(?, ?)", (node, now // DAY))
+        return None
+
+    def _reporter_ok(self, node: str, now: int) -> bool:
+        row = self.store.one("SELECT * FROM nodes WHERE node = ?", node)
+        return bool(row and now - row["first_seen"] >= self.policy.reporter_age
+                    and now - row["last_seen"] <= self.policy.seen_within and row["suspended_until"] <= now)
+
+    def _report(self, row: dict, now: int) -> str | None:
+        """Un informe del relevo: se guarda (aceptado a la espera de sorteo, o rechazado con su porqué)."""
+        node, payload_b64, sig = row["node"], row["payload"], row["sig"]
+        if not _hex64(node) or not isinstance(payload_b64, str) or not isinstance(sig, str) \
+                or len(payload_b64) > MAX_PAYLOAD:
+            return "malformed"
+        payload = base64.b64decode(payload_b64, validate=True)
+        case_id = jury.case_id(payload)
+        if self.store.one("SELECT 1 FROM cases WHERE case_id = ?", case_id):
+            return "duplicate"
+        report = consensus.unseal({"payload": payload_b64, "sig": sig}, node)
+        if report is None or report.get("node") != node:
+            # no se guarda: no es de quien dice (y así no puede ocupar el case_id ni gastar el cupo de nadie)
+            self.log(f"case {case_id[:12]} ignored: not signed by its reporter")
+            return "signature"
+        at, target, kind, reporter = now, None, None, None
+        reason = jury.report_problem(report, self.net)
+        if reason is None:
+            at, target, kind = report["at"], report["target"]["value"], report["kind"]
+            attributes = {"asn": row.get("asn"), "country": row.get("country"), "prefix_h": row.get("prefix_h")}
+            received = row.get("rx_at")
+            recent = self.store.one("SELECT COUNT(*) FROM cases WHERE node = ? AND seen_at > ?", node, now - DAY)[0]
+            if not _int(received, 0, 4_000_000_000) or abs(received - at) > jury.CLOCK_SKEW_S \
+                    or at > now + jury.CLOCK_SKEW_S:
+                reason = "clock"
+            elif now >= jury.draw_time(at) - jury.SEEN_BEFORE_S:
+                reason = "late"
+            elif not self._reporter_ok(node, now):
+                reason = "reporter"
+            elif recent >= jury.MAX_REPORTS_PER_NODE_DAY:
+                reason = "reporter_cap"
+            elif target in self.never:
+                reason = "never_block"
+            elif not (_int(attributes["asn"], 0, 2**32) and attributes["country"] and attributes["prefix_h"]):
+                reason = "attributes"  # sin ellos no se puede apartar del jurado a quien comparte su red
+            else:
+                reporter = json.dumps({"node": node, **attributes})
+        self.store.db.execute(
+            "INSERT INTO cases(case_id, node, report_hash, at, seen_at, target, kind, reporter, report, status, reason) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (case_id, node, hashlib.sha256(payload).hexdigest(), at, now, target, kind, reporter,
+             json.dumps(report) if target else None, "rejected" if reason else "waiting", reason))
+        if reason:
+            self.log(f"case {case_id[:12]} rejected: {reason}")
+        return reason
+
+    def _vote(self, row: dict, now: int) -> str | None:
+        case_id, juror = row["case_id"], row["juror"]
+        case = self.store.one("SELECT * FROM cases WHERE case_id = ? AND status = 'drawn'", case_id)
+        if not case:
+            return "no open case"
+        if not _int(row.get("rx_at"), 0, 4_000_000_000) or row["rx_at"] > case["deadline"]:
+            return "late"
+        envelope = _envelope(row["sealed"])
+        if envelope.get("node") != juror or juror not in {p["node"] for p in json.loads(case["panel"])}:
+            return "outside the panel"
+        if self.store.one("SELECT 1 FROM votes WHERE case_id = ? AND juror = ?", case_id, juror):
+            return "already voted"                      # de cada jurado, el primero válido
+        body = consensus.unseal(envelope, juror)
+        target = {"type": "ip", "value": case["target"]}
+        why = "signature" if body is None else jury.vote_problem(body, self.net, case_id, case["round"],
+                                                                 case["pool_root"], target, juror)
+        if why:
+            self.log(f"case {case_id[:12]}: vote ignored ({why})")
+            return why
+        if body["verdict"] in ("confirm", "veto") and self._contradicts_report(case, body):
+            # evidencia determinista: dice haber visto muestras que el informe firmado no lleva
+            self.log(f"case {case_id[:12]}: vote ignored (its sample claims contradict the signed report)")
+            self._strike(juror, case_id, "vote")
+            return "contradicts the report"
+        if body["verdict"] == "recuse":
+            self._recuse(case, juror)
+            return None
+        self.store.db.execute("INSERT INTO votes(case_id, juror, verdict, body, sealed, seen_at) VALUES(?,?,?,?,?,?)",
+                              (case_id, juror, body["verdict"], json.dumps(body), json.dumps(envelope), now))
+        return None
+
+    @staticmethod
+    def _contradicts_report(case, body: dict) -> bool:
+        listed = {x["sha256"] for x in json.loads(case["report"])["samples"]}
+        seen, signals = body["sandbox"], set(body["signals"])
+        return (any(x["sha256"] not in listed for x in seen)
+                or "sample_malicious" in signals and not any(x["verdict"] == "malicious" for x in seen)
+                or "sample_known_here" in signals and not listed)
+
+    def _recuse(self, case, juror: str) -> None:
+        """Una recusación firmada: se sortea de nuevo sin quien se recusa (el siguiente del mismo orden)."""
+        recused = set(json.loads(case["recused"] or "[]")) | {juror}
+        entries = json.loads(self.store.one("SELECT entries FROM pools WHERE h = ?", case["pool_h"])["entries"])
+        panel = jury.draw(case["case_id"], case["round"], case["randomness"], entries, json.loads(case["reporter"]),
+                          case["n"], recused=recused, net=self.net)
+        if panel is None:
+            self._close(case["case_id"], "rejected", "no_jury")
+            return
+        self.store.db.execute("UPDATE cases SET panel = ?, recused = ? WHERE case_id = ?",
+                              (json.dumps(panel), json.dumps(sorted(recused)), case["case_id"]))
+
+    # ── la foto de la piscina ────────────────────────────────────────────────
+    def _juror_ok(self, row, now: int) -> bool:
+        policy = self.policy
+        if not (row["ai"] and row["participate"] and row["asn"] is not None and row["country"] and row["prefix_h"]):
+            return False
+        if now - row["first_seen"] < policy.juror_age or now - row["last_seen"] > policy.seen_within \
+                or row["suspended_until"] > now:
+            return False
+        days = self.store.one("SELECT COUNT(*) FROM seen_days WHERE node = ? AND day > ?", row["node"],
+                              now // DAY - policy.seen_window)[0]
+        return days >= policy.seen_days
+
+    def snapshot_pool(self) -> None:
+        """La foto de la hora en curso (una por hora). Cuenta la de la hora ANTERIOR a la de cada informe, así que
+        siempre está firmada antes de que el informe exista. Una hora sin autoridad no tiene foto."""
+        now = int(self.clock())
+        h, period = now // HOUR, now // self.policy.admit_every
+        with self.store.tx():
+            if self.store.one("SELECT 1 FROM pools WHERE h = ?", h):
+                return
+            eligible = [r for r in self.store.all("SELECT * FROM nodes") if self._juror_ok(r, now)]
+            members = [r for r in eligible if r["admitted"] is not None]
+            newcomers = sorted((r for r in eligible if r["admitted"] is None), key=lambda r: (r["first_seen"], r["node"]))
+            admitted_now = self.store.one("SELECT COUNT(*) FROM nodes WHERE admitted = ?", period)[0]
+            room = max(0, max(ADMIT_MIN, int(len(members) * ADMIT_SHARE)) - admitted_now)
+            for r in newcomers[:room]:
+                self.store.db.execute("UPDATE nodes SET admitted = ? WHERE node = ?", (period, r["node"]))
+            entries = sorted((jury.pool_entry(dict(r)) for r in members + newcomers[:room]), key=lambda p: p["node"])
+            last = self.store.one("SELECT root FROM pools ORDER BY h DESC LIMIT 1")
+            self.store.db.execute("INSERT INTO pools(h, root, prev, size, asns, entries) VALUES(?,?,?,?,?,?)",
+                                  (h, jury.pool_root(entries), last["root"] if last else "0" * 64, len(entries),
+                                   len({e["asn"] for e in entries}), json.dumps(entries)))
+
+    # ── el sorteo ────────────────────────────────────────────────────────────
+    def beacon(self, round_: int) -> str | None:
+        """La aleatoriedad de drand de esa ronda, si los dos operadores dan la misma firma y cuadra; si no, None."""
+        answers = []
+        for url in DRAND_URLS:
+            try:
+                data = json.loads(self.get(url.format(chain=jury.DRAND_CHAIN, round=round_)))
+                signature, randomness = data["signature"], data["randomness"]
+                if data["round"] != round_ or not isinstance(signature, str) or not _SIGNATURE.fullmatch(signature) \
+                        or randomness != jury.randomness_of(signature):
+                    return None
+                answers.append((signature, randomness))
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+        return answers[0][1] if answers[0] == answers[1] else None
+
+    def _why_not_draw(self, case, now: int) -> str | None:
+        case_id, target, at = case["case_id"], case["target"], case["at"]
+        if now >= jury.draw_time(at) + jury.CASE_TTL_S:
+            return "expired"
+        if target in self.never:
+            return "never_block"
+        window = [r for r in self.store.all("SELECT case_id, at, status, drawn_at FROM cases WHERE target = ?", target)
+                  if jury.case_window(r["at"]) == jury.case_window(at)]
+        if any(r["drawn_at"] for r in window if r["case_id"] != case_id) \
+                or min((r["case_id"] for r in window if r["status"] == "waiting"), default=case_id) != case_id:
+            return "duplicate_window"           # un caso por objetivo y ventana: gana el case_id más bajo
+        drawn = self.store.one("SELECT COUNT(*) FROM cases WHERE target = ? AND drawn_at > ?", target, now - 30 * DAY)[0]
+        if drawn >= jury.MAX_DRAWS_PER_TARGET_30D:
+            return "target_cap"
+        pool = self.store.one("SELECT size FROM pools WHERE h = ?", jury.pool_hour(at))
+        if not pool:
+            return "no_pool"
+        if not pool["size"]:
+            return "no_jury"
+        today = self.store.one("SELECT COUNT(*) FROM cases WHERE drawn_at >= ?", now - now % DAY)[0]
+        if today >= pool["size"] * DRAWS_PER_NODE // (jury.jury_size(pool["size"], self.net) * 2):
+            return "quota"
+        return None
+
+    def draw_due(self) -> None:
+        for row in self.store.all("SELECT * FROM cases WHERE status = 'waiting' ORDER BY at, case_id"):
+            now = int(self.clock())
+            if now < jury.draw_time(row["at"]):
+                continue
+            with self.store.tx():
+                case = self.store.one("SELECT * FROM cases WHERE case_id = ? AND status = 'waiting'", row["case_id"])
+                why = case and self._why_not_draw(case, now)
+                if why:
+                    self._close(case["case_id"], "rejected", why)
+            if not case or why:
+                continue
+            round_ = jury.drand_round(case["at"])
+            randomness = self.beacon(round_)            # red: fuera de la transacción
+            with self.store.tx():
+                case = self.store.one("SELECT * FROM cases WHERE case_id = ? AND status = 'waiting'", row["case_id"])
+                if not case:
+                    continue
+                if randomness is None:                  # se congela y se reintenta; al cabo de una hora, se cierra
+                    failed = case["drand_failed_at"] or now
+                    self.store.db.execute("UPDATE cases SET drand_failed_at = ? WHERE case_id = ?",
+                                          (failed, case["case_id"]))
+                    self.log(f"case {case['case_id'][:12]}: drand round {round_} not agreed yet")
+                    if now - failed >= DRAND_GIVE_UP_S:
+                        self._close(case["case_id"], "rejected", "drand_mismatch")
+                    continue
+                why = self._why_not_draw(case, now)
+                if why:
+                    self._close(case["case_id"], "rejected", why)
+                    continue
+                self._draw(case, round_, randomness, now)
+
+    def _draw(self, case, round_: int, randomness: str, now: int) -> None:
+        pool = self.store.one("SELECT * FROM pools WHERE h = ?", jury.pool_hour(case["at"]))
+        entries = json.loads(pool["entries"])
+        n = jury.jury_size(len(entries), self.net)
+        panel = jury.draw(case["case_id"], round_, randomness, entries, json.loads(case["reporter"]), n, net=self.net)
+        if panel is None:
+            self._close(case["case_id"], "rejected", "no_jury")
+            return
+        self.store.db.execute(
+            "UPDATE cases SET status = 'drawn', drawn_at = ?, round = ?, randomness = ?, pool_h = ?, pool_root = ?, "
+            "pool_size = ?, pool_asns = ?, n = ?, panel = ?, recused = '[]', deadline = ? WHERE case_id = ?",
+            (now, round_, randomness, pool["h"], pool["root"], len(entries), pool["asns"], n, json.dumps(panel),
+             jury.draw_time(case["at"]) + jury.CASE_TTL_S, case["case_id"]))
+        self.log(f"case {case['case_id'][:12]}: jury of {n} drawn from {len(entries)}")
+
+    # ── el recuento ──────────────────────────────────────────────────────────
+    def _votes(self, case_id: str) -> dict:
+        return {r["juror"]: json.loads(r["body"]) for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", case_id)}
+
+    def _close(self, case_id: str, status: str, reason: str | None) -> None:
+        self.store.db.execute("UPDATE cases SET status = ?, reason = ?, approved_at = ? WHERE case_id = ?",
+                              (status, reason, int(self.clock()) if status == "approved" else None, case_id))
+        self.log(f"case {case_id[:12]}: {status}{f' ({reason})' if reason else ''}")
+
+    def _escalation_log(self, entry: dict) -> None:
+        fd = os.open(os.path.join(self.store.directory, "escalated.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": int(self.clock()), **entry}, sort_keys=True) + "\n")
+
+    def close_due(self) -> None:
+        for row in self.store.all("SELECT case_id FROM cases WHERE status = 'drawn' ORDER BY case_id"):
+            with self.store.tx():
+                case = self.store.one("SELECT * FROM cases WHERE case_id = ? AND status = 'drawn'", row["case_id"])
+                if not case:
+                    continue
+                panel = json.loads(case["panel"])
+                keys = [p["node"] for p in panel]
+                votes = {k: v for k, v in self._votes(case["case_id"]).items() if k in keys}
+                if int(self.clock()) < case["deadline"] and len(votes) < len(keys):
+                    continue
+                result = jury.tally(keys, votes, case["n"], self.net)
+                veto_networks = {p["asn"] for p in panel if p["node"] in result["vetoes"]}
+                if len(veto_networks) >= 2:
+                    self._close(case["case_id"], "rejected", "veto")
+                    self._strike(case["node"], case["case_id"], "report")
+                    continue
+                if result["vetoes"]:
+                    why = "veto"
+                elif not result["approved"]:
+                    self._close(case["case_id"], "rejected", "confirmations")
+                    continue
+                elif case["pool_size"] < jury.BOOTSTRAP_MIN_POOL or case["pool_asns"] < jury.BOOTSTRAP_MIN_ASNS:
+                    why = "bootstrap"
+                else:
+                    self._close(case["case_id"], "approved", None)
+                    continue
+                self._close(case["case_id"], "escalated", why)
+                self._escalation_log({"why": why, **self.evidence(case["case_id"])})
+
+    # ── revisión humana y reputación ─────────────────────────────────────────
+    def evidence(self, case_id: str) -> dict:
+        """Lo que necesita quien revisa un caso: el informe firmado y lo que dijo cada jurado, en números."""
+        case = self.store.one("SELECT * FROM cases WHERE case_id = ?", case_id)
+        report = json.loads(case["report"] or "{}")
+        keys = [p["node"] for p in json.loads(case["panel"] or "[]")]
+        votes = [v for k, v in self._votes(case_id).items() if k in keys]
+        return {"case_id": case_id, "target": case["target"], "kind": case["kind"], "reporter": case["node"],
+                "tactics": report.get("tactics"), "timeline": report.get("timeline"),
+                "samples": report.get("samples"), "verdicts": dict(collections.Counter(v["verdict"] for v in votes)),
+                "jurors": len(keys), "need": jury.need(case["n"], self.net) if case["n"] else None,
+                "signals": dict(collections.Counter(x for v in votes for x in v["signals"])),
+                "pool_size": case["pool_size"], "pool_asns": case["pool_asns"]}
+
+    def _strike(self, node: str, case_id: str, why: str) -> None:
+        """Un castigo. Solo lo que contradice una revisión humana o un veto: nunca votar contra la mayoría ni decir
+        «insuficiente». Dos del mismo tipo en 30 días, 30 días fuera."""
+        now = int(self.clock())
+        self.store.db.execute("INSERT OR IGNORE INTO penalties(node, case_id, why, at) VALUES(?,?,?,?)",
+                              (node, case_id, why, now))
+        count = self.store.one("SELECT COUNT(*) FROM penalties WHERE node = ? AND why = ? AND at > ?", node, why,
+                               now - SUSPEND_WINDOW)[0]
+        if count >= SUSPEND_AFTER:
+            self.store.db.execute("UPDATE nodes SET suspended_until = MAX(suspended_until, ?) WHERE node = ?",
+                                  (now + SUSPEND_FOR, node))
+            self.log(f"node {node[:12]} suspended for 30 days ({count} {why} strikes)")
+
+    def approve(self, case_id: str) -> None:
+        """La revisión humana aprueba un caso escalado. Un veto descartado por la revisión cuesta un castigo."""
+        with self.store.tx():
+            case = self.store.one("SELECT * FROM cases WHERE case_id = ?", case_id)
+            if not case or case["status"] != "escalated":
+                raise ValueError("no escalated case with that id")
+            keys = [p["node"] for p in json.loads(case["panel"])]
+            votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
+            result = jury.tally(keys, votes, case["n"], self.net)
+            if result["confirms"] < result["need"]:
+                raise ValueError(f"only {result['confirms']} of {result['need']} confirmations: every Arx would reject it")
+            self._close(case_id, "approved", f"review: {case['reason']}")
+            for juror in result["vetoes"]:
+                self._strike(juror, case_id, "vote")
+            self._escalation_log({"case_id": case_id, "decision": "approve"})
+
+    def reject(self, case_id: str, reason: str) -> None:
+        """La revisión humana rechaza (o retira, si ya estaba publicado). Castiga a quien confirmó y a quien informó."""
+        with self.store.tx():
+            case = self.store.one("SELECT * FROM cases WHERE case_id = ?", case_id)
+            if not case or case["status"] not in ("escalated", "approved"):
+                raise ValueError("no escalated or published case with that id")
+            self._close(case_id, "rejected", f"review: {reason}")
+            for juror, body in self._votes(case_id).items():
+                if body["verdict"] == "confirm":
+                    self._strike(juror, case_id, "vote")
+            self._strike(case["node"], case_id, "report")
+            self._escalation_log({"case_id": case_id, "decision": "reject", "reason": reason})
+
+    # ── la publicación ───────────────────────────────────────────────────────
+    def delegation(self) -> dict | None:
+        """La delegación de la maestra para ESTA llave, vigente; si no, None (y entonces no se publica nada)."""
+        try:
+            with open(self.delegation_path, encoding="utf-8") as f:
+                outer = json.load(f)
+        except (OSError, ValueError) as e:
+            self.log(f"delegation unreadable ({type(e).__name__}): nothing published")
+            return None
+        d = consensus.unseal(outer, self.master)
+        start = consensus._parse(d.get("not_before")) if d else None
+        end = consensus._parse(d.get("not_after")) if d else None
+        now = datetime.fromtimestamp(int(self.clock()), timezone.utc)
+        if not d or d.get("kind") != "network-delegation" or d.get("network_key") != self.pub \
+                or d.get("net", self.net) != self.net:
+            problem = "is not a delegation of the master key for this key and net"
+        elif not start or not end or end - start > MAX_DELEGATION or not start <= now <= end:
+            problem = "is not in force"
+        else:
+            if end - now < DELEGATION_WARN:
+                self.log(f"delegation expires on {end:%Y-%m-%d}: renew it")
+            return outer
+        self.log(f"delegation {problem}: nothing published")
+        return None
+
+    def _sealed(self, name: str, body: dict) -> dict:
+        """El sobre firmado de `name`. El serial (y `issued`) solo cambian cuando cambia el contenido."""
+        digest = hashlib.sha256(jury.canonical(body)).hexdigest()
+        now = int(self.clock())
+        with self.store.tx():
+            last = self.store.meta(f"signed:{name}") or {}
+            if last.get("digest") == digest:
+                return last["sealed"]
+            # a lo menos el reloj: perder el estado no deja el canal clavado en un serial que los nodos ya pasaron
+            serial = max(int(last.get("serial", 0)) + 1, now)
+            sealed = consensus.seal({**body, "serial": serial, "issued": _iso(now)}, self.secret)
+            self.store.set_meta(f"signed:{name}", {"digest": digest, "serial": serial, "sealed": sealed})
+            return sealed
+
+    def _write(self, name: str, obj: dict) -> bytes:
+        """Escritura atómica y legible por quien la sirve; si no cambió nada, no se toca. Devuelve lo que hay."""
+        if not os.path.isdir(self.out):
+            os.makedirs(self.out, exist_ok=True)
+            os.chmod(self.out, 0o755)                     # el umask es 077: quien publica tiene que poder entrar
+        path = os.path.join(self.out, name)
+        data = json.dumps(obj, sort_keys=True).encode()
+        with contextlib.suppress(OSError), open(path, "rb") as f:
+            if f.read() == data:
+                return data
+        tmp = f"{path}.{os.getpid()}.part"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            with os.fdopen(fd, "wb") as f:
+                os.fchmod(f.fileno(), 0o644)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+        return data
+
+    def _relay(self, name: str, data: bytes) -> None:
+        """Sube un fichero firmado al relevo si cambió (o toca refrescarlo). Si falla, el ciclo siguiente lo repite."""
+        digest, now = hashlib.sha256(data).hexdigest(), int(self.clock())
+        last = self.store.meta(f"relay:{name}") or {}
+        if last.get("sha256") == digest and 0 <= now - last.get("at", 0) < PUBLISH_REFRESH_S:
+            return
+        request = consensus.seal({"ctx": "arx-publish-v1", "net": self.net, "path": PUBLISH_PATH, "at": now,
+                                  "node": self.pub, "name": name, "body": data.decode("ascii"), "sha256": digest},
+                                 self.secret)
+        request["node"] = self.pub
+        try:
+            answer = json.loads(self.post(self.worker + PUBLISH_PATH, json.dumps(request).encode()))
+            if not isinstance(answer, dict) or answer.get("ok") is not True:
+                raise ValueError("the relay did not accept it")
+        except (OSError, ValueError) as e:
+            self.log(f"publish {name} failed: {type(e).__name__}: {e}")
+            return
+        with self.store.tx():
+            self.store.set_meta(f"relay:{name}", {"sha256": digest, "at": now})
+
+    def panels(self) -> list[dict]:
+        out = []
+        for c in self.store.all("SELECT * FROM cases WHERE status = 'drawn' ORDER BY case_id"):
+            out.append({"case_id": c["case_id"], "report_hash": c["report_hash"],
+                        "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"], "round": c["round"],
+                        "randomness": c["randomness"], "pool_root": c["pool_root"], "pool_size": c["pool_size"],
+                        "n": c["n"], "need": jury.need(c["n"], self.net), "deadline": c["deadline"],
+                        "panel": [{"node": p["node"], "x25519": p["x25519"]} for p in json.loads(c["panel"])]})
+        return out
+
+    def items(self) -> list[dict]:
+        now = int(self.clock())
+        out = []
+        newest = self.store.all("SELECT * FROM cases WHERE status = 'approved' AND approved_at > ? "
+                                "ORDER BY approved_at DESC, case_id LIMIT ?", now - jury.ITEM_MAX_TTL_S, MAX_ITEMS)
+        for c in sorted(newest, key=lambda r: r["case_id"]):
+            if c["target"] in self.never:
+                continue
+            keys = [p["node"] for p in json.loads(c["panel"])]
+            votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
+            item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
+                    "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
+                    "expires": c["approved_at"] + jury.ITEM_MAX_TTL_S,
+                    "reporter": {"node": c["node"], "report_hash": c["report_hash"]},
+                    "draw": {"chain": jury.DRAND_CHAIN, "round": c["round"], "randomness": c["randomness"],
+                             "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
+                             "need": jury.need(c["n"], self.net)},
+                    "panel": keys,
+                    # un veto descartado por la revisión humana no viaja: quien lo dio cuenta como «no confirmó»
+                    "votes": [json.loads(votes[k]["sealed"]) for k in keys
+                              if k in votes and votes[k]["verdict"] != "veto"]}
+            ip, why = jury.verify_item(item, self.net, now, consensus.unseal)
+            if not ip:  # nunca se publica lo que los propios nodos rechazarían
+                self.log(f"case {c['case_id'][:12]} not published: {why}")
+                continue
+            out.append(item)
+        return out
+
+    def publish(self) -> None:
+        delegation = self.delegation()
+        if delegation is None:
+            return
+        files = []
+        pool = self.store.one("SELECT * FROM pools ORDER BY h DESC LIMIT 1")
+        if pool:
+            sealed = self._sealed("pool", {"ctx": "arx-pool-v1", "kind": "network-pool", "net": self.net,
+                                           "h": pool["h"], "pool_root": pool["root"], "prev": pool["prev"],
+                                           "size": pool["size"], "asns": pool["asns"],
+                                           "entries": json.loads(pool["entries"])})
+            files.append(("network-pool.json", {"delegation": delegation, "pool": sealed}))
+        panels = self._sealed("panels", {"ctx": "arx-panels-v1", "kind": "network-panels", "net": self.net,
+                                         "panels": self.panels()})
+        files.append(("network-panels.json", {"delegation": delegation, "panels": panels}))
+        feed = self._sealed("feed", {"ctx": "arx-network-feed-v1", "kind": "network-feed", "net": self.net,
+                                     "items": self.items()})
+        files.append(("network.json", {"delegation": delegation, "feed": feed}))
+        for name, obj in files:
+            data = self._write(name, obj)
+            if self.relay_publish and self.worker:
+                self._relay(name, data)
+
+    # ── limpieza ─────────────────────────────────────────────────────────────
+    def purge(self) -> None:
+        now = int(self.clock())
+        with self.store.tx():
+            db = self.store.db
+            old = "SELECT case_id FROM cases WHERE status = 'rejected' AND seen_at < ?"
+            db.execute(f"DELETE FROM votes WHERE case_id IN ({old})", (now - PURGE_TARGET_S,))  # noqa: S608
+            db.execute("UPDATE cases SET target = NULL, reporter = NULL, panel = NULL, report = NULL "
+                       "WHERE status = 'rejected' AND seen_at < ?", (now - PURGE_TARGET_S,))
+            db.execute("DELETE FROM votes WHERE case_id IN (SELECT case_id FROM cases WHERE seen_at < ?)",
+                       (now - KEEP_S,))
+            db.execute("DELETE FROM cases WHERE seen_at < ? AND status IN ('rejected', 'approved')", (now - KEEP_S,))
+            db.execute("DELETE FROM penalties WHERE at < ?", (now - 2 * SUSPEND_WINDOW,))
+            db.execute("DELETE FROM seen_days WHERE day < ?", (now // DAY - 2 * self.policy.seen_window,))
+            db.execute("DELETE FROM nodes WHERE last_seen < ?", (now - KEEP_S,))
+            db.execute("DELETE FROM pools WHERE h < ? AND h NOT IN (SELECT pool_h FROM cases WHERE status = 'drawn' "
+                       "AND pool_h IS NOT NULL)", ((now - KEEP_S) // HOUR,))
+
+    # ── para la persona ──────────────────────────────────────────────────────
+    def status(self) -> dict:
+        pool = self.store.one("SELECT h, size, asns, root FROM pools ORDER BY h DESC LIMIT 1")
+        counts = dict(self.store.all("SELECT status, COUNT(*) FROM cases GROUP BY status"))
+        escalated = [{"why": r["reason"], **self.evidence(r["case_id"])}
+                     for r in self.store.all("SELECT * FROM cases WHERE status = 'escalated' ORDER BY seen_at")]
+        return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),
+                "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0],
+                "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated}
+
+
+def load_key(path: str) -> bytes:
+    """La semilla de la llave «red» (64 hex), de un fichero que solo su dueño puede leer. Nunca se imprime."""
+    mode = os.stat(path).st_mode
+    if mode & 0o077:
+        raise ValueError(f"{path}: the key must be readable only by its owner (chmod 600)")
+    with open(path, encoding="ascii") as f:
+        raw = f.read().strip()
+    if not _HEX64.fullmatch(raw):
+        raise ValueError(f"{path}: not a key")
+    return bytes.fromhex(raw)
+
+
+def main(argv: list[str] | None = None, **deps) -> int:
+    p = argparse.ArgumentParser(prog="authority.py", description="Arx network authority")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run", help="one cycle every 10 minutes (or --once)")
+    run.add_argument("--worker", required=True, help="base URL of the relay")
+    run.add_argument("--key", required=True, help="the network key file (0600)")
+    run.add_argument("--delegation", required=True, help="the delegation signed by the master key")
+    run.add_argument("--out", required=True, help="where the signed files are published")
+    run.add_argument("--net", required=True, choices=list(jury.NETS))
+    run.add_argument("--once", action="store_true")
+    run.add_argument("--publish", action=argparse.BooleanOptionalAction, default=True,
+                     help="also upload the signed files to the relay (default: yes)")
+    run.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
+    run.add_argument("--never-block", default=NEVER_BLOCK_FILE)
+    for name in ("status", "pool", "approve", "reject", "rewind"):
+        s = sub.add_parser(name)
+        if name in ("approve", "reject"):
+            s.add_argument("case_id")
+        if name == "reject":
+            s.add_argument("--reason", required=True)
+    for s in sub.choices.values():
+        s.add_argument("--state", required=True)
+    a = p.parse_args(argv)
+    os.umask(0o077)
+    if a.cmd == "run":
+        if a.net == "prod" and a.master != MASTER_PUBKEY:
+            raise SystemExit("--master is for the lab: production uses the master key that every Arx carries")
+        authority = Authority(a.state, a.net, worker=a.worker, secret=load_key(a.key), delegation=a.delegation,
+                              out=a.out, master=a.master, never_block=a.never_block, relay_publish=a.publish,
+                              **deps)
+        with contextlib.closing(authority):
+            return _serve(authority, a.once)
+    if not os.path.exists(os.path.join(a.state, "authority.db")):
+        raise SystemExit(f"no authority state in {a.state}")
+    authority = Authority(a.state, **deps)
+    with contextlib.closing(authority):
+        return _command(authority, a)
+
+
+def _serve(authority: Authority, once: bool) -> int:
+    """Un ciclo cada 10 minutos. Un ciclo roto no para la autoridad: se dice y se reintenta en el siguiente."""
+    while True:
+        started = time.monotonic()
+        try:
+            authority.cycle()
+        except Exception as e:  # noqa: BLE001
+            authority.log(f"cycle failed: {type(e).__name__}: {e}")
+            if once:
+                return 1
+        if once:
+            return 0
+        time.sleep(max(1.0, CYCLE_S - (time.monotonic() - started)))
+
+
+def _command(authority: Authority, a: argparse.Namespace) -> int:
+    if a.cmd == "status":
+        print(json.dumps(authority.status(), indent=1, sort_keys=True))
+    elif a.cmd == "pool":
+        pool = authority.store.one("SELECT * FROM pools ORDER BY h DESC LIMIT 1")
+        if not pool:
+            print("no pool snapshot yet")
+        else:
+            entries = json.loads(pool["entries"])
+            print(json.dumps({"h": pool["h"], "root": pool["root"], "prev": pool["prev"], "size": pool["size"],
+                              "asns": pool["asns"], "countries": len({e["country"] for e in entries})}, indent=1))
+    elif a.cmd == "rewind":                                # si se reconstruye el relevo: volver a tirar de todo
+        with authority.store.tx():
+            authority.store.db.execute("DELETE FROM meta WHERE k = 'cursor'")
+        print("cursor rewound: the next cycle pulls the relay from the beginning (nothing is counted twice)")
+    else:
+        try:
+            authority.approve(a.case_id) if a.cmd == "approve" else authority.reject(a.case_id, a.reason)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
+        print(f"{a.cmd}: {a.case_id} (published in the next cycle)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,12 +1,17 @@
 #!/bin/bash
-# D2 · Renueva la delegación del canal de los señuelos: la llave maestra (Llavero de este Mac) autoriza 30 días más a la
-# llave del NAS. Lo lanza launchd cada 20 días (com.adsyslabs.arx-vaccines-renew); macOS pide «Permitir» al leer la
-# llave maestra. Si nadie lo permite, no pasa nada grave: al caducar, el canal de los señuelos se cierra solo.
+# D2 · Renueva las delegaciones del NAS: la llave maestra (Llavero de este Mac) autoriza 30 días más a la llave de los
+# señuelos y, si está configurada, a la de la autoridad de la red (rc11), con UNA sola lectura de la maestra: macOS
+# pide «Permitir» una vez. Lo lanza launchd cada 20 días (com.adsyslabs.arx-vaccines-renew). Si nadie lo permite, no
+# pasa nada grave: al caducar, esos canales se cierran solos.
 #
 # Configuración en ~/Library/Application Support/arx-vaccines/renew.conf:
 #   NAS_PUB=<pública de la llave del NAS (64 hex)>
 #   NAS_SSH="-i ~/.ssh/nas_telemetria -o IdentitiesOnly=yes -o BatchMode=yes claudeadmin@100.115.95.36"
 #   NAS_PATH=/volume2/docker/volumes/arx-vaccines/state/delegation.json
+# Y, para la red de Arx (opcional; sin NETWORK_PUB todo queda como antes):
+#   NETWORK_PUB=<pública de la llave «red» (64 hex)>
+#   NETWORK_PATH=/volume2/docker/volumes/arx-red/delegation/network-delegation.json
+#   NETWORK_SSH=…            solo si la autoridad no está en el NAS (por defecto, NAS_SSH)
 set -euo pipefail
 DIR="$HOME/Library/Application Support/arx-vaccines"
 CONF="$DIR/renew.conf"
@@ -18,6 +23,14 @@ echo "── $(date -u +%FT%TZ)"
 # shellcheck source=/dev/null
 source "$CONF"
 [[ "$NAS_PUB" =~ ^[0-9a-f]{64}$ ]] || { echo "NAS_PUB no válida"; exit 1; }
+# la red: un dato mal no puede dejar sin renovar los señuelos; se salta, se dice y se sale con error al final
+STATUS=0
+NETWORK_PUB="${NETWORK_PUB:-}"
+if [[ -n "$NETWORK_PUB" ]] && ! [[ "$NETWORK_PUB" =~ ^[0-9a-f]{64}$ && -n "${NETWORK_PATH:-}" ]]; then
+  echo "NETWORK_PUB no válida o falta NETWORK_PATH: la delegación de la red no se renueva"
+  NETWORK_PUB=""
+  STATUS=1
+fi
 # Arx pide Python ≥ 3.10 y el /usr/bin/python3 de macOS es 3.9: el de renew.conf (PYTHON=…) o el primero que valga.
 PY=""
 for c in ${PYTHON:-} /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
@@ -25,10 +38,25 @@ for c in ${PYTHON:-} /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/p
 done
 [[ -n "$PY" ]] || { echo "no hay Python ≥ 3.10"; exit 1; }
 SERIAL=$(( $(cat "$DIR/serial" 2>/dev/null || echo 0) + 1 ))
+NETWORK_SERIAL=$(( $(cat "$DIR/network-serial" 2>/dev/null || echo 0) + 1 ))
 TMP=$(mktemp "$DIR/delegation.XXXXXX")
-trap 'rm -f -- "$TMP"' EXIT
-"$PY" "$HERE/feed.py" delegate --keychain --decoy-pub "$NAS_PUB" --days 30 --serial "$SERIAL" --out "$TMP"
+NETWORK_TMP=$(mktemp "$DIR/network-delegation.XXXXXX")
+trap 'rm -f -- "$TMP" "$NETWORK_TMP"' EXIT
+NETWORK_ARGS=()
+if [[ -n "$NETWORK_PUB" ]]; then
+  NETWORK_ARGS=(--network-pub "$NETWORK_PUB" --network-serial "$NETWORK_SERIAL" --network-out "$NETWORK_TMP")
+fi
+# ${A[@]+…}: con set -u, el bash 3.2 de macOS da un array vacío por variable sin definir
+"$PY" "$HERE/feed.py" renew --keychain --days 30 --decoy-pub "$NAS_PUB" --decoy-serial "$SERIAL" --decoy-out "$TMP" \
+    ${NETWORK_ARGS[@]+"${NETWORK_ARGS[@]}"}
 # shellcheck disable=SC2086
 ssh $NAS_SSH "cat > '$NAS_PATH.part' && mv '$NAS_PATH.part' '$NAS_PATH'" < "$TMP"
 echo "$SERIAL" > "$DIR/serial"
 echo "delegación $SERIAL subida al NAS (30 días)"
+if [[ -n "$NETWORK_PUB" ]]; then
+  # shellcheck disable=SC2086
+  ssh ${NETWORK_SSH:-$NAS_SSH} "cat > '$NETWORK_PATH.part' && mv '$NETWORK_PATH.part' '$NETWORK_PATH'" < "$NETWORK_TMP"
+  echo "$NETWORK_SERIAL" > "$DIR/network-serial"
+  echo "delegación de la red $NETWORK_SERIAL subida (30 días)"
+fi
+exit "$STATUS"
