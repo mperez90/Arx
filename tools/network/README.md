@@ -47,9 +47,25 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
     authority.py status --state DIR               # lo que espera revisión humana, con veredictos y señales
     authority.py approve CASO --state DIR          # se publica en el ciclo siguiente
     authority.py reject CASO --reason "…" --state DIR   # también retira uno ya publicado
-    authority.py pool --state DIR
+    authority.py pool --state DIR [--source DIR|URL]   # resumen de la foto y auditoría de lo publicado (ver abajo)
     authority.py rewind --state DIR               # si se reconstruye el relevo: volver a tirar de todo
 
+- **Qué se publica:** tres índices firmados (`network.json`, `network-panels.json`, `network-pool.json`) y las páginas
+  de los dos últimos (`network-panels-<b>.json`, `network-pool-<k>.json`). Las páginas no van firmadas: el índice firma
+  el sha256 de sus bytes exactos. El relevo guarda cada fichero en una fila de ≤ 1,9 MB; las páginas, de ≤ 1,5 MB.
+  - **Paneles:** `B` cubos (potencia de 2 de 1 a 256, la menor con la que todas las páginas caben). Cada caso va a la
+    página de cada uno de sus jurados y a la de su `case_id` (`jury.bucket`): cada Arx baja la de su llave y las de sus
+    informes. Si ni con 256 caben, se retienen los casos de plazo más lejano y el registro dice `panels overflow: N
+    case(s) held`; la publicación nunca se salta.
+  - **Orden:** primero el feed; luego las páginas de los paneles y, solo si subieron todas, su índice; luego lo mismo
+    con la piscina. Un fallo en una familia se registra (`publish … failed`), se repite en el ciclo siguiente y no
+    detiene a las demás.
+  - **Piscina (solo auditoría):** `pool` baja el índice y todas las páginas (por defecto, lo que este estado publicó en
+    `--out`; con `--source https://…/vaccines`, lo que sirve el relevo), comprueba delegación, firma, hashes, orden de
+    llaves, tamaño y `pool_root`. Sale con código 1 si algo no cuadra.
+- **Red estable:** un jurado necesita 14 días con su ASN y su país sin cambiar (7 quien informa), y el informe tiene que
+  llegar del ASN y el país de sus latidos (si no, `network`). El /16 puede variar. En un estado anterior, `net_since`
+  se rellena con el alta de cada nodo al abrirlo.
 - **Nunca bloquear:** `never-block.txt` (global) y `<estado>/never-block.local.txt` (a mano, una dirección o red por
   línea). Una errata para la publicación hasta que se corrija: no se pierde la protección en silencio.
 - **Arranque:** con menos de 200 elegibles o 15 ASN, todo lo aprobado espera `approve`.

@@ -1,0 +1,245 @@
+{
+ "note": "jury.bucket(hex, buckets) = int(hex[:8], 16) % buckets; buckets: a power of two from 1 to 256",
+ "bucket": [
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "buckets": 2,
+   "bucket": 0
+  },
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "buckets": 4,
+   "bucket": 0
+  },
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "buckets": 16,
+   "bucket": 0
+  },
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "buckets": 64,
+   "bucket": 0
+  },
+  {
+   "hex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "buckets": 256,
+   "bucket": 0
+  },
+  {
+   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
+   "buckets": 2,
+   "bucket": 1
+  },
+  {
+   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
+   "buckets": 4,
+   "bucket": 3
+  },
+  {
+   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
+   "buckets": 16,
+   "bucket": 15
+  },
+  {
+   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
+   "buckets": 64,
+   "bucket": 63
+  },
+  {
+   "hex": "ffffffff00000000000000000000000000000000000000000000000000000000",
+   "buckets": 256,
+   "bucket": 255
+  },
+  {
+   "hex": "12345678abababababababababababababababababababababababababababab",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "12345678abababababababababababababababababababababababababababab",
+   "buckets": 2,
+   "bucket": 0
+  },
+  {
+   "hex": "12345678abababababababababababababababababababababababababababab",
+   "buckets": 4,
+   "bucket": 0
+  },
+  {
+   "hex": "12345678abababababababababababababababababababababababababababab",
+   "buckets": 16,
+   "bucket": 8
+  },
+  {
+   "hex": "12345678abababababababababababababababababababababababababababab",
+   "buckets": 64,
+   "bucket": 56
+  },
+  {
+   "hex": "12345678abababababababababababababababababababababababababababab",
+   "buckets": 256,
+   "bucket": 120
+  },
+  {
+   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "buckets": 2,
+   "bucket": 1
+  },
+  {
+   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "buckets": 4,
+   "bucket": 3
+  },
+  {
+   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "buckets": 16,
+   "bucket": 15
+  },
+  {
+   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "buckets": 64,
+   "bucket": 47
+  },
+  {
+   "hex": "deadbeefcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "buckets": 256,
+   "bucket": 239
+  },
+  {
+   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
+   "buckets": 2,
+   "bucket": 1
+  },
+  {
+   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
+   "buckets": 4,
+   "bucket": 3
+  },
+  {
+   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
+   "buckets": 16,
+   "bucket": 15
+  },
+  {
+   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
+   "buckets": 64,
+   "bucket": 15
+  },
+  {
+   "hex": "0000000f11111111111111111111111111111111111111111111111111111111",
+   "buckets": 256,
+   "bucket": 15
+  },
+  {
+   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "buckets": 2,
+   "bucket": 0
+  },
+  {
+   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "buckets": 4,
+   "bucket": 0
+  },
+  {
+   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "buckets": 16,
+   "bucket": 0
+  },
+  {
+   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "buckets": 64,
+   "bucket": 0
+  },
+  {
+   "hex": "80000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "buckets": 256,
+   "bucket": 0
+  },
+  {
+   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
+   "buckets": 2,
+   "bucket": 0
+  },
+  {
+   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
+   "buckets": 4,
+   "bucket": 0
+  },
+  {
+   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
+   "buckets": 16,
+   "bucket": 4
+  },
+  {
+   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
+   "buckets": 64,
+   "bucket": 20
+  },
+  {
+   "hex": "a1b2c3d400000000000000000000000000000000000000000000000000000000",
+   "buckets": 256,
+   "bucket": 212
+  },
+  {
+   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
+   "buckets": 1,
+   "bucket": 0
+  },
+  {
+   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
+   "buckets": 2,
+   "bucket": 1
+  },
+  {
+   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
+   "buckets": 4,
+   "bucket": 3
+  },
+  {
+   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
+   "buckets": 16,
+   "bucket": 15
+  },
+  {
+   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
+   "buckets": 64,
+   "bucket": 63
+  },
+  {
+   "hex": "7fffffff99999999999999999999999999999999999999999999999999999999",
+   "buckets": 256,
+   "bucket": 255
+  }
+ ]
+}
