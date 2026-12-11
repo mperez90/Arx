@@ -24,6 +24,16 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
+  # Red de Arx (rc11): el Worker de Cloudflare, JavaScript sin dependencias; D1 imitado con node:sqlite. El patrón va
+  # entre comillas para que lo expanda node: `node --test <directorio>` no busca dentro en Node 24.
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Worker tests (node --test)
+        run: docker run --rm -v "$PWD":/src:ro -w /src node:24-slim node --test 'tools/network-worker/test/*.test.mjs'
+
   # W9: la suite y el .rpm en la familia RHEL. La suite como usuario normal (como root se niega: test_000), el .rpm
   # construido, instalado, usado y desinstalado con dnf. SELinux de verdad no hay en un contenedor: eso es el lab RPM
   # en una VM (lab/rpm-lab.sh).
