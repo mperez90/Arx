@@ -1,0 +1,70 @@
+# La autoridad de la red de Arx (rc11)
+
+`authority.py` es la autoridad: lleva el registro de nodos, firma cada hora la foto de la piscina, sortea los jurados
+con drand, cuenta los votos y publica el canal «red». El relevo (el Worker) no sortea, no cuenta y no firma nada.
+Solo la biblioteca estándar; el mismo código en el NAS (contenedor) y en un VPS (systemd).
+
+## La llave y su delegación
+
+1. **La llave «red»**, en la máquina que la va a usar (nunca sale de ella):
+
+       python3 tools/vaccines/feed.py network-keygen --out /ruta/segura      # imprime solo la pública
+
+2. **El relevo** tiene que saber a quién exportar: la pública va en la variable `NAS_PUBKEY` del Worker.
+3. **La delegación** de la maestra (≤ 30 días) la renueva el Mac junto a la de los señuelos, con un solo «Permitir».
+   En `~/Library/Application Support/arx-vaccines/renew.conf`:
+
+       NETWORK_PUB=<la pública del paso 1>
+       NETWORK_PATH=<ruta de network-delegation.json en el servidor>
+       NETWORK_SSH="…"                      # solo si no es el NAS
+
+## En el NAS (Docker)
+
+    /volume2/docker/services/arx-red/    compose.yml, src/, tools/, arx-network.key (chmod 400, chown 1001)
+    /volume2/docker/volumes/arx-red/     state/ y public/ (del 1001) y delegation/ (donde escribe la renovación; legible)
+
+A los hosts se los sirve el relevo (`/vaccines/network*.json`): la autoridad los sube en cada cambio, así que ni el NAS
+ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
+
+    docker compose -f compose.yml up -d
+    docker logs --tail 20 arx-red
+    docker exec arx-red python3 -I /app/tools/network/authority.py status --state /state
+
+## En un VPS (systemd)
+
+    useradd --system --home-dir /var/lib/arx-authority --shell /usr/sbin/nologin arx-authority
+    install -d /opt/arx-authority && cp -r src tools /opt/arx-authority/
+    install -d -m 0755 /etc/arx-authority /srv/arx-delegation
+    install -d -o arx-authority -m 0755 /srv/arx-network
+    python3 /opt/arx-authority/tools/vaccines/feed.py network-keygen --out /etc/arx-authority
+    chown arx-authority /etc/arx-authority/arx-network.key && chmod 400 /etc/arx-authority/arx-network.key
+    cp tools/network/arx-authority.{service,timer} /etc/systemd/system/
+    systemctl daemon-reload && systemctl enable --now arx-authority.timer
+    journalctl -u arx-authority -n 20
+
+## El día a día
+
+    authority.py status --state DIR               # lo que espera revisión humana, con veredictos y señales
+    authority.py approve CASO --state DIR          # se publica en el ciclo siguiente
+    authority.py reject CASO --reason "…" --state DIR   # también retira uno ya publicado
+    authority.py pool --state DIR
+    authority.py rewind --state DIR               # si se reconstruye el relevo: volver a tirar de todo
+
+- **Nunca bloquear:** `never-block.txt` (global) y `<estado>/never-block.local.txt` (a mano, una dirección o red por
+  línea). Una errata para la publicación hasta que se corrija: no se pierde la protección en silencio.
+- **Arranque:** con menos de 200 elegibles o 15 ASN, todo lo aprobado espera `approve`.
+- **Laboratorio:** `--net lab` (10 minutos de antigüedad) con la llave y la delegación de laboratorio
+  (`--master` y `delegate --net lab`). Un estado de laboratorio nunca sirve a `prod`, ni al revés.
+
+## Comprobar lo publicado como un host
+
+    python3 - <<'PY'
+    import json, sys, urllib.request
+    sys.path.insert(0, "src")
+    from arx import consensus
+    from arx.modules.vaccines import ASL_PUBKEY
+    doc = json.load(urllib.request.urlopen("https://telemetry.adsyslabs.com/vaccines/network.json"))
+    key = consensus.unseal(doc["delegation"], ASL_PUBKEY)["network_key"]
+    feed = consensus.unseal(doc["feed"], key)
+    print(feed["serial"], feed["issued"], len(feed["items"]), "item(s)")
+    PY

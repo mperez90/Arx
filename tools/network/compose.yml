@@ -1,0 +1,50 @@
+# Arx · red de Arx (rc11): la autoridad, en el NAS. Sin puertos, solo salida, uid 1001, raíz de solo lectura.
+#
+#   /volume2/docker/services/arx-red/             este fichero, src/ (el paquete arx), tools/network/ y la llave
+#                                                 arx-network.key (0400, del uid 1001)
+#   /volume2/docker/volumes/arx-red/state         el registro, las fotos, los casos y never-block.local.txt (del 1001)
+#   /volume2/docker/volumes/arx-red/delegation    network-delegation.json: la sube el Mac (renew-delegation.sh)
+#   /volume2/docker/volumes/arx-red/public        copia local de network*.json; a los hosts se los sirve el relevo
+#
+# No escribe en la carpeta de las vacunas: nada de este contenedor puede tocar los otros canales.
+services:
+  arx-red:
+    image: ${ARX_RED_IMAGE:-python:3.12-alpine}
+    container_name: arx-red
+    command:
+      - python3
+      - -I
+      - /app/tools/network/authority.py
+      - run
+      - --state=/state
+      - --worker=https://telemetry.adsyslabs.com
+      - --key=/app/arx-network.key
+      - --delegation=/delegation/network-delegation.json
+      - --out=/public
+      - --net=prod
+    user: "1001:100"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
+    restart: unless-stopped
+    volumes:
+      - ./src:/app/src:ro
+      - ./tools:/app/tools:ro
+      - ./arx-network.key:/app/arx-network.key:ro
+      - /volume2/docker/volumes/arx-red/state:/state
+      - /volume2/docker/volumes/arx-red/delegation:/delegation:ro
+      - /volume2/docker/volumes/arx-red/public:/public
+    networks: [solo-salida]
+    healthcheck:                         # un ciclo cada 10 min: media hora sin ninguno es que algo va mal
+      test: ["CMD", "python3", "-c", "import os,sys,time; sys.exit(time.time()-os.path.getmtime('/state/last_cycle')>1800)"]
+      interval: 5m
+      timeout: 10s
+      retries: 2
+      start_period: 15m
+networks:
+  solo-salida:
+    driver: bridge
