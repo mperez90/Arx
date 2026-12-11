@@ -4,6 +4,7 @@ name = "arx-network"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = false
+preview_urls = false
 routes = [
   { pattern = "telemetry.adsyslabs.com/network/*", zone_id = "b32f68604b469fc3a37908e89e473659" },
   { pattern = "telemetry.adsyslabs.com/reports/*", zone_id = "b32f68604b469fc3a37908e89e473659" },
@@ -44,11 +45,12 @@ enabled = false
 [env.staging]
 name = "arx-network-staging"
 workers_dev = true
+preview_urls = false
 routes = []
 
 [env.staging.vars]
 NET = "lab"
-NAS_PUBKEY = ""
+NAS_PUBKEY = "9ada7e27371173e41e85b3a553ba494c92022b1f38e23344293793eda80099eb"   # llave de la autoridad del laboratorio (no es la de producción)
 MAX_NEW_NODES_DAY = "500"
 MAX_REPORTS_DAY = "2000"
 MAX_SAMPLES_DAY = "300"
@@ -61,7 +63,7 @@ simple = { limit = 60, period = 60 }
 [[env.staging.d1_databases]]
 binding = "DB"
 database_name = "arx-network-staging"
-database_id = ""
+database_id = "6ad74a88-2e26-4164-9bb7-a9b9dd2c0b37"
 migrations_dir = "migrations"
 
 [env.staging.triggers]
