@@ -488,7 +488,16 @@ def _timeline(block: dict, kind: str, ip: str, now: float) -> tuple[list[dict], 
     confirmed = False
     if group.startswith("intrusion:"):
         actor = ((intrusion.load() or {}).get("actors") or {}).get(group.split(":", 1)[1]) or {}
-        sigs = actor.get("signals") if isinstance(actor.get("signals"), list) else []
+        # toda la historia: al contener, lo visto pasa a «history» y «signals» vuelve a empezar. Leyendo solo
+        # «signals», cada intrusión contenida salía con lo visto DESPUÉS de contenerla (lab rc11: `persist ×3` sin el
+        # acceso ni el ejecutable) y la IA del host la retenía por débil. Una señal vista dos veces cuenta una
+        sigs, fps = [], set()
+        for sg in [*(actor.get("history") or []), *(actor.get("signals") or [])] \
+                if isinstance(actor.get("history") or [], list) and isinstance(actor.get("signals") or [], list) else []:
+            if not isinstance(sg, dict) or (sg.get("fp") and sg["fp"] in fps):
+                continue
+            fps.add(sg.get("fp"))
+            sigs.append(sg)
         # un bloqueo con grupo «intrusion:» solo lo crea la contención de una intrusión que confirmaron las reglas
         confirmed = True
         if not sigs:   # la historia del actor ya salió de su ventana (24 h): queda lo que el bloqueo prueba

@@ -62,7 +62,11 @@ PY
           rm -f /var/lib/arx/network_peer.json" || true
     done
 }
-trap cleanup EXIT INT TERM
+# una señal termina el script (la limpieza va en EXIT): con «trap cleanup INT TERM» limpiaba y SEGUÍA, y la segunda
+# vuelta del lab se encontraba a la primera deshaciéndole la víctima
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 PASS=0; FAIL=0
 ok() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 ko() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
