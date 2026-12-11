@@ -14,12 +14,18 @@ toque, en un VPS (systemd): el mismo fichero. Manda la especificación (DevelopD
   · el canal «red» (`network.json`), que cada Arx vuelve a verificar antes de aplicar nada. Los ficheros se escriben en
     `--out` y, salvo `--no-publish`, se suben al relevo (`/network/v1/publish`): quien la aloje no necesita entrada.
 
+Lo publicado va en índices firmados y páginas comprobadas por hash (el relevo guarda cada fichero en una fila de ≤ 1,9 MB):
+`network-panels.json` e `network-pool.json` son el índice (firmado, con el sha256 de cada página) y `network-panels-<b>.json`
+/ `network-pool-<k>.json` las páginas, que no van firmadas: el índice firma los bytes exactos de cada una. Los paneles se
+reparten por cubo (`jury.bucket`): cada Arx baja solo la página de su llave y las de los case_id de sus propios informes.
+La piscina es solo para auditar: `authority.py pool` baja todas las páginas, las junta y comprueba la raíz y el tamaño.
+
 Todo lo firmado lleva `ctx` y `net`. La llave nunca se imprime ni sale de la máquina. Solo la biblioteca estándar.
 
 Uso:  authority.py run --state DIR --worker URL --key FILE --delegation FILE --out DIR --net prod|lab [--once]
                        [--no-publish]
-      authority.py status|pool|rewind --state DIR      authority.py approve CASO --state DIR
-      authority.py reject CASO --reason TEXTO --state DIR
+      authority.py status|rewind --state DIR           authority.py pool --state DIR [--source DIR|URL] [--master HEX]
+      authority.py approve CASO --state DIR            authority.py reject CASO --reason TEXTO --state DIR
 """
 from __future__ import annotations
 
@@ -67,6 +73,9 @@ KEEP_S = 90 * DAY                    # casos, fotos y nodos sin latido
 DELEGATION_WARN = timedelta(days=5)
 MAX_DELEGATION = timedelta(days=30)
 # la pública maestra que lleva cada Arx (vaccines.ASL_PUBKEY): la delegación tiene que estar firmada con su privada
+PAGE_MAX = 1_500_000                  # bytes por página publicada; el relevo admite 1,9 MB por fichero
+PANELS_PAGE, POOL_PAGE = "network-panels-{}.json", "network-pool-{}.json"
+_PAGE_FILE = re.compile(r"network-(panels|pool)-([1-9][0-9]*)\.json")
 MASTER_PUBKEY = "27f571fdc377b08b6291f42997ce42f31c3686cfbff2aa17a44c9a812f1d4e03"
 NEVER_BLOCK_FILE = os.path.join(HERE, "never-block.txt")
 MANUAL_NEVER_BLOCK = "never-block.local.txt"
@@ -152,6 +161,145 @@ def http(url: str, data: bytes | None = None, timeout: int = 30) -> bytes:
     if len(body) > MAX_RESPONSE:
         raise ValueError("response too large")
     return body
+
+
+# ── lo publicado, en páginas ─────────────────────────────────────────────────
+def _canonical(obj) -> bytes:
+    """Como `jury.canonical` (claves ordenadas, sin espacios) pero solo ASCII: el relevo recibe el cuerpo como texto ASCII,
+    y para lo que publica la autoridad (hex, enteros, IP, códigos) son los mismos bytes."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _splice(head: bytes, key: str, items: list[bytes]) -> bytes:
+    """El JSON canónico de `head` (con `key` vacía) con `items` ya codificados dentro de `key`: los mismos bytes que
+    daría `jury.canonical` con la lista llena, sin volver a codificar cada elemento en cada página en que va."""
+    empty = f'"{key}":[]'.encode()
+    before, after = head.split(empty)
+    return before + f'"{key}":['.encode() + b",".join(items) + b"]" + after
+
+
+def panel_pages(panels: list[dict], net: str, serial: int, limit: int | None = None) -> tuple[int, list[bytes], int]:
+    """Los paneles abiertos, repartidos en páginas: `(cubos, páginas, retenidos)`.
+
+    Cada caso va a la página del cubo de cada uno de sus jurados y a la de su case_id (así quien informa encuentra el suyo
+    sin publicar quién es). Se toma la menor cantidad de cubos (potencia de 2, de 1 a 256) con la que todas las páginas
+    caben en `limit` bytes. Si ni con 256, se queda con 256 y retiene los casos de plazo más lejano hasta que quepa:
+    `retenidos` dice cuántos. Nunca deja la publicación sin hacer. Las páginas son JSON canónico, casos por case_id."""
+    limit = PAGE_MAX if limit is None else limit
+    encoded = {p["case_id"]: _canonical(p) for p in panels}
+
+    def head(b: int, buckets: int) -> bytes:
+        return _canonical({"ctx": "arx-panels-page-v1", "net": net, "serial": serial, "bucket": b, "buckets": buckets,
+                           "panels": []})
+
+    def layout(cases: list[dict], buckets: int) -> list[list[str]]:
+        pages: list[list[str]] = [[] for _ in range(buckets)]
+        for p in sorted(cases, key=lambda p: p["case_id"]):
+            for b in {jury.bucket(m["node"], buckets) for m in p["panel"]} | {jury.bucket(p["case_id"], buckets)}:
+                pages[b].append(p["case_id"])
+        return pages
+
+    def fits(pages: list[list[str]], buckets: int) -> bool:
+        return all(len(head(b, buckets)) + sum(len(encoded[c]) for c in ids) + max(0, len(ids) - 1) <= limit
+                   for b, ids in enumerate(pages))
+
+    held = 0
+    for buckets in jury.BUCKETS:
+        pages = layout(panels, buckets)
+        if fits(pages, buckets):
+            break
+    else:
+        ordered = sorted(panels, key=lambda p: (p["deadline"], p["case_id"]))
+        low, high = 0, len(ordered) - 1            # el más largo que cabe de los de plazo más cercano
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fits(layout(ordered[:middle], buckets), buckets):
+                low = middle
+            else:
+                high = middle - 1
+        held = len(ordered) - low
+        pages = layout(ordered[:low], buckets)
+    return buckets, [_splice(head(b, buckets), "panels", [encoded[c] for c in ids]) for b, ids in enumerate(pages)], held
+
+
+def pool_pages(entries: list[dict], net: str, h: int, limit: int | None = None) -> list[bytes]:
+    """La foto de la piscina en trozos de ≤ `limit` bytes, en el orden en que vienen (el de llave). Es solo para auditar.
+    Más de 256 páginas no caben en lo que el relevo publica: ValueError (mejor no publicar que publicar a medias)."""
+    limit = PAGE_MAX if limit is None else limit
+    encoded = [_canonical(e) for e in entries]
+
+    def head(k: int) -> bytes:
+        return _canonical({"ctx": "arx-pool-page-v1", "net": net, "h": h, "page": k, "entries": []})
+
+    chunks: list[list[bytes]] = [[]]
+    used = len(head(1))
+    for item in encoded:
+        if chunks[-1] and used + len(item) + len(chunks[-1]) > limit:     # lo que ya hay + una coma por cada una + la nueva
+            chunks.append([])
+            used = len(head(len(chunks)))
+        chunks[-1].append(item)
+        used += len(item)
+    if len(chunks) > jury.BUCKETS[-1]:
+        raise ValueError(f"the pool needs {len(chunks)} pages of {limit} bytes (at most {jury.BUCKETS[-1]})")
+    return [_splice(head(k), "entries", chunk) for k, chunk in enumerate(chunks, 1)]
+
+
+def audit_pool(read, master: str = MASTER_PUBKEY, now: float | None = None, expect_net: str | None = None) -> dict:
+    """Audita la foto de la piscina publicada: baja el índice y todas las páginas con `read(nombre) -> bytes`, comprueba
+    la delegación, la firma del índice y el hash de cada página, las junta y comprueba el orden, el tamaño y la raíz.
+    Devuelve un resumen; si algo no cuadra, ValueError que dice qué."""
+    when = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc)
+
+    def fetch(name: str, what: str) -> bytes:
+        try:
+            return read(name)
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{what} unreadable ({name}: {type(e).__name__})") from None
+
+    try:
+        outer = json.loads(fetch("network-pool.json", "the index"))
+        delegation = consensus.unseal(outer["delegation"], master)
+        start = consensus._parse(delegation.get("not_before")) if delegation else None
+        end = consensus._parse(delegation.get("not_after")) if delegation else None
+        if not delegation or delegation.get("kind") != "network-delegation" or not start or not end \
+                or end - start > MAX_DELEGATION or not start <= when <= end:
+            raise ValueError("the delegation is not one of the master key in force")
+        index = consensus.unseal(outer["pool"], delegation["network_key"])
+        if not index:
+            raise ValueError("the index is not signed by the delegated key (signature)")
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"index malformed ({type(e).__name__})") from None
+    net = index.get("net")
+    if net not in jury.NETS or net != delegation.get("net") or expect_net not in (None, net):
+        raise ValueError(f"the index is of net {net}, not the one expected (net)")
+    pages, size = index.get("pages"), index.get("size")
+    if (index.get("ctx"), index.get("kind")) != ("arx-pool-v1", "network-pool") or not isinstance(pages, list) \
+            or not 1 <= len(pages) <= jury.BUCKETS[-1] or not all(_hex64(d) for d in pages) \
+            or not _int(size, 0, 2**32) or not _int(index.get("h"), 0, 2**40) or not _hex64(index.get("pool_root")):
+        raise ValueError("index malformed")
+    entries: list[dict] = []
+    for k, digest in enumerate(pages, 1):
+        raw = fetch(POOL_PAGE.format(k), f"page {k}")
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError(f"page {k} does not match the hash its index signs")
+        try:
+            page = json.loads(raw)
+            ok = (page["ctx"], page["net"], page["h"], page["page"]) == ("arx-pool-page-v1", net, index["h"], k) \
+                and isinstance(page["entries"], list)
+        except (ValueError, KeyError, TypeError):
+            ok = False
+        if not ok:
+            raise ValueError(f"page {k} is not a page of this snapshot")
+        entries += page["entries"]
+    keys = [e.get("node") if isinstance(e, dict) else None for e in entries]
+    if not all(_hex64(k) for k in keys) or any(a >= b for a, b in zip(keys, keys[1:], strict=False)):
+        raise ValueError("entries out of key order (order)")
+    if len(entries) != size:
+        raise ValueError(f"the pages hold {len(entries)} entries, the index says {size} (size)")
+    if jury.pool_root(entries) != index["pool_root"]:
+        raise ValueError("the entries do not make the pool_root the index signs (root)")
+    return {"ok": True, "net": net, "h": index["h"], "size": size, "asns": index.get("asns"), "pages": len(pages),
+            "pool_root": index["pool_root"], "serial": index.get("serial"), "issued": index.get("issued")}
 
 
 # ── nunca bloquear ───────────────────────────────────────────────────────────
@@ -753,16 +901,15 @@ class Authority:
             self.store.set_meta(f"signed:{name}", {"digest": digest, "serial": serial, "sealed": sealed})
             return sealed
 
-    def _write(self, name: str, obj: dict) -> bytes:
-        """Escritura atómica y legible por quien la sirve; si no cambió nada, no se toca. Devuelve lo que hay."""
+    def _write(self, name: str, data: bytes) -> None:
+        """Escritura atómica y legible por quien la sirve; si no cambió nada, no se toca."""
         if not os.path.isdir(self.out):
             os.makedirs(self.out, exist_ok=True)
             os.chmod(self.out, 0o755)                     # el umask es 077: quien publica tiene que poder entrar
         path = os.path.join(self.out, name)
-        data = json.dumps(obj, sort_keys=True).encode()
         with contextlib.suppress(OSError), open(path, "rb") as f:
             if f.read() == data:
-                return data
+                return
         tmp = f"{path}.{os.getpid()}.part"
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -775,14 +922,16 @@ class Authority:
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
-        return data
 
-    def _relay(self, name: str, data: bytes) -> None:
-        """Sube un fichero firmado al relevo si cambió (o toca refrescarlo). Si falla, el ciclo siguiente lo repite."""
+    def _relay(self, name: str, data: bytes) -> bool:
+        """Sube un fichero al relevo si cambió (o toca refrescarlo). True si el relevo ya lo tiene; False si no pudo
+        (se dice, y el ciclo siguiente lo repite)."""
+        if not (self.relay_publish and self.worker):
+            return True
         digest, now = hashlib.sha256(data).hexdigest(), int(self.clock())
         last = self.store.meta(f"relay:{name}") or {}
         if last.get("sha256") == digest and 0 <= now - last.get("at", 0) < PUBLISH_REFRESH_S:
-            return
+            return True
         request = consensus.seal({"ctx": "arx-publish-v1", "net": self.net, "path": PUBLISH_PATH, "at": now,
                                   "node": self.pub, "name": name, "body": data.decode("ascii"), "sha256": digest},
                                  self.secret)
@@ -795,9 +944,10 @@ class Authority:
             self.log(f"publish {name} failed: {type(e).__name__}: {e}")
             if isinstance(e, urllib.error.HTTPError):
                 e.close()
-            return
+            return False
         with self.store.tx():
             self.store.set_meta(f"relay:{name}", {"sha256": digest, "at": now})
+        return True
 
     def panels(self) -> list[dict]:
         out = []
@@ -838,27 +988,80 @@ class Authority:
         return out
 
     def publish(self) -> None:
+        """Lo publicado, por familias y en este orden: el feed (acotado por MAX_ITEMS, por su cuenta); las páginas de los
+        paneles y, solo si subieron todas, su índice; las de la piscina y, solo si subieron todas, su índice. Si una
+        familia falla se dice y se repite en el ciclo siguiente, sin detener a las demás."""
         delegation = self.delegation()
         if delegation is None:
             return
-        files = []
-        pool = self.store.one("SELECT * FROM pools ORDER BY h DESC LIMIT 1")
-        if pool:
-            sealed = self._sealed("pool", {"ctx": "arx-pool-v1", "kind": "network-pool", "net": self.net,
-                                           "h": pool["h"], "pool_root": pool["root"], "prev": pool["prev"],
-                                           "size": pool["size"], "asns": pool["asns"],
-                                           "entries": json.loads(pool["entries"])})
-            files.append(("network-pool.json", {"delegation": delegation, "pool": sealed}))
-        panels = self._sealed("panels", {"ctx": "arx-panels-v1", "kind": "network-panels", "net": self.net,
-                                         "panels": self.panels()})
-        files.append(("network-panels.json", {"delegation": delegation, "panels": panels}))
+        if self.store.meta("out") != self.out:                  # para que `pool` sepa qué auditar sin que se lo digan
+            with self.store.tx():
+                self.store.set_meta("out", self.out)
         feed = self._sealed("feed", {"ctx": "arx-network-feed-v1", "kind": "network-feed", "net": self.net,
                                      "items": self.items()})
-        files.append(("network.json", {"delegation": delegation, "feed": feed}))
-        for name, obj in files:
-            data = self._write(name, obj)
-            if self.relay_publish and self.worker:
-                self._relay(name, data)
+        data = self._json({"delegation": delegation, "feed": feed})
+        self._write("network.json", data)
+        self._relay("network.json", data)
+        sealed, pages, held = self._panels()
+        if held:
+            self.log(f"panels overflow: {held} case(s) held")
+        self._family("panels", {PANELS_PAGE.format(b + 1): raw for b, raw in enumerate(pages)}, "network-panels.json",
+                     {"delegation": delegation, "panels": sealed})
+        pool = self.store.one("SELECT * FROM pools ORDER BY h DESC LIMIT 1")
+        if pool:
+            try:
+                raws = pool_pages(json.loads(pool["entries"]), self.net, pool["h"])
+            except ValueError as e:                             # mejor sin foto que una foto a medias
+                self.log(f"pool not published: {e}")
+                return
+            sealed = self._sealed("pool", {"ctx": "arx-pool-v1", "kind": "network-pool", "net": self.net, "h": pool["h"],
+                                           "pool_root": pool["root"], "prev": pool["prev"], "size": pool["size"],
+                                           "asns": pool["asns"], "pages": [hashlib.sha256(r).hexdigest() for r in raws]})
+            self._family("pool", {POOL_PAGE.format(k): raw for k, raw in enumerate(raws, 1)}, "network-pool.json",
+                         {"delegation": delegation, "pool": sealed})
+
+    @staticmethod
+    def _json(obj: dict) -> bytes:
+        return json.dumps(obj, sort_keys=True).encode()
+
+    def _panels(self) -> tuple[dict, list[bytes], int]:
+        """El índice firmado de los paneles, sus páginas y cuántos casos quedaron retenidos. Las páginas llevan el serial
+        del índice, así que el serial se decide antes: no cambia mientras no cambien los casos, y entonces ni un byte."""
+        panels = self.panels()
+        digest = hashlib.sha256(jury.canonical({"net": self.net, "panels": panels})).hexdigest()
+        last = self.store.meta("signed:panels") or {}
+        if last.get("digest") == digest:
+            buckets, pages, held = panel_pages(panels, self.net, int(last["serial"]))
+            signed = consensus.unseal(last["sealed"], self.pub) or {}
+            if signed.get("buckets") == buckets and signed.get("pages") == [hashlib.sha256(r).hexdigest() for r in pages]:
+                return last["sealed"], pages, held
+        now = int(self.clock())
+        with self.store.tx():
+            last = self.store.meta("signed:panels") or {}
+            # a lo menos el reloj: perder el estado no deja el canal clavado en un serial que los nodos ya pasaron
+            serial = max(int(last.get("serial", 0)) + 1, now)
+            buckets, pages, held = panel_pages(panels, self.net, serial)
+            sealed = consensus.seal({"ctx": "arx-panels-v1", "kind": "network-panels", "net": self.net, "serial": serial,
+                                     "issued": _iso(now), "buckets": buckets,
+                                     "pages": [hashlib.sha256(r).hexdigest() for r in pages]}, self.secret)
+            self.store.set_meta("signed:panels", {"digest": digest, "serial": serial, "sealed": sealed})
+        return sealed, pages, held
+
+    def _family(self, family: str, pages: dict[str, bytes], index_name: str, index: dict) -> None:
+        """Escribe las páginas y el índice y sube al relevo primero las páginas y, solo si todas están arriba, el índice:
+        el relevo nunca sirve un índice cuyas páginas no tiene. Tras un fallo, el resto de la familia espera al ciclo
+        siguiente (sin esperar 256 veces a un relevo caído); lo que ya subió no se vuelve a subir."""
+        index_data = self._json(index)
+        for name, data in pages.items():
+            self._write(name, data)
+        self._write(index_name, index_data)
+        for name in os.listdir(self.out):                       # las páginas que sobran de un reparto mayor
+            found = _PAGE_FILE.fullmatch(name)
+            if found and found.group(1) == family and int(found.group(2)) > len(pages):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(self.out, name))
+        if all(self._relay(name, data) for name, data in pages.items()):
+            self._relay(index_name, index_data)
 
     # ── limpieza ─────────────────────────────────────────────────────────────
     def purge(self) -> None:
@@ -879,6 +1082,16 @@ class Authority:
                        "AND pool_h IS NOT NULL)", ((now - KEEP_S) // HOUR,))
 
     # ── para la persona ──────────────────────────────────────────────────────
+    def reader(self, source: str):
+        """Cómo leer lo publicado: un directorio, o la URL del relevo (`https://…/vaccines`)."""
+        if source.startswith("https://"):
+            return lambda name: self.get(f"{source.rstrip('/')}/{name}")
+
+        def read(name: str) -> bytes:
+            with open(os.path.join(source, name), "rb") as f:
+                return f.read()
+        return read
+
     def status(self) -> dict:
         pool = self.store.one("SELECT h, size, asns, root FROM pools ORDER BY h DESC LIMIT 1")
         counts = dict(self.store.all("SELECT status, COUNT(*) FROM cases GROUP BY status"))
@@ -921,6 +1134,10 @@ def main(argv: list[str] | None = None, **deps) -> int:
             s.add_argument("case_id")
         if name == "reject":
             s.add_argument("--reason", required=True)
+        if name == "pool":
+            s.add_argument("--source", help="audit what a directory or a relay URL (https://…/vaccines) serves "
+                                            "(default: the directory this state last published to)")
+            s.add_argument("--master", default=MASTER_PUBKEY, help="master public key (lab only)")
     for s in sub.choices.values():
         s.add_argument("--state", required=True)
     a = p.parse_args(argv)
@@ -971,8 +1188,16 @@ def _command(authority: Authority, a: argparse.Namespace) -> int:
             print("no pool snapshot yet")
         else:
             entries = json.loads(pool["entries"])
-            print(json.dumps({"h": pool["h"], "root": pool["root"], "prev": pool["prev"], "size": pool["size"],
-                              "asns": pool["asns"], "countries": len({e["country"] for e in entries})}, indent=1))
+            summary = {"h": pool["h"], "root": pool["root"], "prev": pool["prev"], "size": pool["size"],
+                       "asns": pool["asns"], "countries": len({e["country"] for e in entries})}
+            source = a.source or authority.store.meta("out")
+            if source:                      # lo publicado, auditado como lo haría cualquiera: todas las páginas
+                try:
+                    summary["audit"] = audit_pool(authority.reader(source), a.master, authority.clock(), authority.net)
+                except ValueError as e:
+                    summary["audit"] = {"ok": False, "error": str(e)}
+            print(json.dumps(summary, indent=1))
+            return 0 if summary.get("audit", {}).get("ok", True) else 1
     elif a.cmd == "rewind":                                # si se reconstruye el relevo: volver a tirar de todo
         with authority.store.tx():
             authority.store.db.execute("DELETE FROM meta WHERE k = 'cursor'")

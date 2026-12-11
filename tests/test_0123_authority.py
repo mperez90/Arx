@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -31,6 +32,9 @@ import authority  # noqa: E402
 from arx import consensus, ed25519, jury  # noqa: E402
 
 DAY, HOUR = 86400, 3600
+# lo que el relevo publica: los tres de siempre y las páginas 1…256 de los paneles y de la piscina, sin ceros a la izquierda
+PUBLISHED_NAME = re.compile(r"network\.json|network-panels\.json|network-pool\.json|"
+                            r"network-(?:panels|pool)-(?:[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-6])\.json")
 T0 = 1_766_000_000 - 1_766_000_000 % DAY + 12 * HOUR      # mediodía UTC
 NOWHERE = lambda *a, **k: []  # noqa: E731 - las pruebas no resuelven nombres
 
@@ -75,6 +79,7 @@ class Relay:
         self.seq = {"nodes": 0, "reports": 0, "votes": 0, "samples": 0}
         self.limit, self.requests = None, []
         self.published, self.uploads, self.publish_fails = {}, [], False
+        self.fail_names: set = set()          # nombres que el relevo rechaza (los demás suben)
 
     def _next(self, table):
         self.seq[table] += 1
@@ -102,8 +107,11 @@ class Relay:
             raise urllib.error.HTTPError(url, 500, "no", {}, io.BytesIO(b"boom"))
         body = request["body"].encode()
         assert envelope["node"] == request["node"] == NAS_PUB and request["ctx"] == "arx-publish-v1"
-        assert request["net"] == self.net and request["name"] in ("network.json", "network-panels.json", "network-pool.json")
+        assert request["net"] == self.net and PUBLISHED_NAME.fullmatch(request["name"]), request["name"]
         assert request["sha256"] == hashlib.sha256(body).hexdigest() and abs(request["at"] - self.clock()) <= 300
+        assert len(body) <= 1_900_000, "the real relay answers 413"
+        if request["name"] in self.fail_names:
+            raise urllib.error.HTTPError(url, 500, "no", {}, io.BytesIO(b"boom"))
         old = self.published.get(request["name"])
         if old and request["at"] <= old["at"] and old["sha256"] != request["sha256"]:
             raise urllib.error.HTTPError(url, 409, "stale", {}, io.BytesIO(b'{"error":"stale"}'))
@@ -237,9 +245,39 @@ class World:
         assert delegation["network_key"] == NAS_PUB
         return consensus.unseal(outer[field], delegation["network_key"])
 
+    def read(self, name: str) -> bytes:
+        with open(os.path.join(self.out, name), "rb") as f:
+            return f.read()
+
+    def pages(self, family: str) -> tuple[dict, list[dict]]:
+        """El índice firmado de `network-<family>.json` y sus páginas, cada una comprobada contra el hash del índice."""
+        index = self.published(f"network-{family}.json", family)
+        raws = [self.read(f"network-{family}-{k + 1}.json") for k in range(len(index["pages"]))]
+        for k, (raw, digest) in enumerate(zip(raws, index["pages"], strict=True)):
+            assert hashlib.sha256(raw).hexdigest() == digest, f"{family} page {k + 1}"
+        return index, [json.loads(raw) for raw in raws]
+
+    def panels(self) -> list[dict]:
+        """Todos los paneles publicados (una vez cada caso), como los reuniría quien bajara todas las páginas."""
+        index, pages = self.pages("panels")
+        found = {}
+        for b, page in enumerate(pages):
+            assert (page["ctx"], page["net"], page["serial"], page["bucket"], page["buckets"]) == \
+                ("arx-panels-page-v1", index["net"], index["serial"], b, index["buckets"])
+            found.update({p["case_id"]: p for p in page["panels"]})
+        return [found[k] for k in sorted(found)]
+
+    def pool(self) -> dict:
+        """La foto de la piscina: su índice y las entradas de todas las páginas, comprobadas y concatenadas."""
+        index, pages = self.pages("pool")
+        entries = []
+        for k, page in enumerate(pages, 1):
+            assert (page["ctx"], page["net"], page["h"], page["page"]) == ("arx-pool-page-v1", index["net"], index["h"], k)
+            entries += page["entries"]
+        return {**index, "entries": entries}
+
     def panel(self, case_id: str) -> dict:
-        panels = self.published("network-panels.json", "panels")["panels"]
-        return next(p for p in panels if p["case_id"] == case_id)
+        return next(p for p in self.panels() if p["case_id"] == case_id)
 
     def vote(self, case_id: str, juror: str, verdict="confirm", signals=None, panel=None, rx_at=None, **over):
         panel = panel or self.panel(case_id)
@@ -315,10 +353,10 @@ class EndToEnd(unittest.TestCase):
         w.beat_all()
         w.cycle()
         w.days(13)
-        self.assertEqual(w.published("network-pool.json", "pool")["entries"], [])          # aún no hay antigüedad
+        self.assertEqual(w.pool()["entries"], [])                                          # aún no hay antigüedad
         w.days(4)
         w.ready_for_a_report()
-        pool = w.published("network-pool.json", "pool")
+        pool = w.pool()
         self.assertEqual((pool["kind"], pool["net"], pool["size"], len(pool["entries"])), ("network-pool", "prod", 14, 14))
         self.assertEqual(pool["pool_root"], jury.pool_root(pool["entries"]))
         self.assertEqual(set(pool["entries"][0]), set(jury.POOL_FIELDS))
@@ -1030,10 +1068,12 @@ class Review(unittest.TestCase):
         self.w.cycle()
         first = self.w.published("network.json", "feed")
         panels = self.w.published("network-panels.json", "panels")
+        files = {n: self.w.read(n) for n in os.listdir(self.w.out)}
         self.w.t += 600
         self.w.cycle()
         self.assertEqual(self.w.published("network.json", "feed"), first)
         self.assertEqual(self.w.published("network-panels.json", "panels"), panels)
+        self.assertEqual({n: self.w.read(n) for n in os.listdir(self.w.out)}, files)     # ni un byte, páginas incluidas
 
     def test_an_expired_item_leaves_the_channel(self):
         cid, _ = self.judged()
@@ -1086,19 +1126,19 @@ class Review(unittest.TestCase):
 
 
 # ── con el receptor de verdad ────────────────────────────────────────────────
-def host_reads(feed_raw: bytes, panels_raw: bytes | None, now: float, cfg: dict):
-    """Un Arx con su propio estado lee lo publicado: `vaccines.update_network` y `peers.open_panels`, tal cual."""
-    from arx.modules import peers, vaccines
+def host_reads(feed_raw: bytes, now: float, cfg: dict):
+    """Un Arx con su propio estado lee el canal: `vaccines.update_network`, tal cual. (Los paneles paginados los lee
+    `peers` en la rama de Q; aquí `World.panels()` los reúne como lo hará él: índice, páginas y hashes.)"""
+    from arx.modules import vaccines
     d = tempfile.mkdtemp()
     when = datetime.fromtimestamp(now, timezone.utc)
     master = vaccines.network_settings(cfg)["lab_master"] or MASTER_PUB
     with mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "s"), "ARX_CONFIG_DIR": os.path.join(d, "c")}), \
             mock.patch.object(vaccines, "_legit_sources", lambda: (set(), [])):
         os.makedirs(os.path.join(d, "s"))
-        panels = peers.open_panels(panels_raw, vaccines.network_settings(cfg), master, when) if panels_raw else None
         applied = vaccines.update_network(fetch=lambda url: feed_raw, pubkey=master, cfg=cfg, now=when)
     shutil.rmtree(d, ignore_errors=True)
-    return panels, applied
+    return applied
 
 
 class RealReceiver(unittest.TestCase):
@@ -1108,16 +1148,12 @@ class RealReceiver(unittest.TestCase):
         w.ready_for_a_report()
         cid = w.report(w.nodes[0])
         w.draw(cid)
-        with open(os.path.join(w.out, "network-panels.json"), "rb") as f:
-            panels_raw = f.read()
+        self.assertEqual([p["case_id"] for p in w.panels()], [cid])
         w.vote_all(cid)
         w.cycle()
         w.authority.approve(cid)
         w.cycle()
-        with open(os.path.join(w.out, "network.json"), "rb") as f:
-            feed_raw = f.read()
-        (doc, why), applied = host_reads(feed_raw, panels_raw, w.t, {})
-        self.assertEqual((why, [p["case_id"] for p in doc["panels"]]), ("", [cid]))
+        applied = host_reads(w.read("network.json"), w.t, {})
         self.assertEqual((applied["ok"], applied["rejected"], applied["applied"]), (True, [], [f"net.{cid[:16]}"]))
 
 
@@ -1131,9 +1167,13 @@ class Publishing(unittest.TestCase):
         with open(os.path.join(self.w.out, name), "rb") as f:
             return f.read()
 
-    def test_the_three_signed_files_go_up_to_the_relay_with_their_exact_bytes(self):
+    def test_every_published_file_goes_up_to_the_relay_with_its_exact_bytes(self):
         self.w.cycle()
-        for name in ("network-pool.json", "network-panels.json", "network.json"):
+        names = set(os.listdir(self.w.out))
+        self.assertEqual(names, {"network.json", "network-panels.json", "network-panels-1.json", "network-pool.json",
+                                 "network-pool-1.json"})
+        self.assertEqual(set(self.w.relay.published), names)
+        for name in names:
             self.assertEqual(self.w.relay.published[name]["body"], self.on_disk(name), name)
 
     def test_what_did_not_change_is_not_uploaded_again_until_it_is_time_to_refresh(self):
@@ -1273,7 +1313,7 @@ class Setup(unittest.TestCase):
         (item,) = feed["items"]
         self.assertEqual(jury.verify_item(item, "lab", epoch(feed["issued"]), consensus.unseal), ("45.9.148.99", ""))
         with open(os.path.join(w.out, "network.json"), "rb") as f:      # un host de laboratorio, con su maestra de lab
-            _, applied = host_reads(f.read(), None, w.t, {"network": {"net": "lab", "lab_master": MASTER_PUB}})
+            applied = host_reads(f.read(), w.t, {"network": {"net": "lab", "lab_master": MASTER_PUB}})
         self.assertEqual((applied["ok"], applied["rejected"], len(applied["applied"])), (True, [], 1))
 
     def test_a_state_of_one_net_never_serves_the_other(self):
@@ -1569,6 +1609,523 @@ class StableNetwork(unittest.TestCase):
         again = authority.Authority(state, "prod", worker="https://relay.test", secret=NAS, clock=lambda: T0)
         self.addCleanup(again.close)                                     # abrir otra vez no lo toca
         self.assertEqual(again.store.one("SELECT net_since FROM nodes")[0], 1000)
+
+
+# ── R1 · lo publicado, en páginas ────────────────────────────────────────────
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def fake_panel(i: int, n: int = 7) -> dict:
+    """Un panel como los que publica la autoridad (mismo objeto), sin pasar por un sorteo."""
+    return {"case_id": sha(f"case-{i}"), "report_hash": sha(f"report-{i}"),
+            "target": {"type": "ip", "value": f"45.9.{i % 250 + 1}.{i // 250 + 1}"}, "kind": "c2", "round": 1000 + i,
+            "randomness": sha(f"rand-{i}"), "pool_root": sha(f"root-{i % 3}"), "pool_size": 20, "n": n, "need": 5,
+            "deadline": 1_770_000_000 + i * 600,
+            "panel": [{"node": sha(f"juror-{i}-{k}"), "x25519": sha(f"x-{i}-{k}")} for k in range(n)]}
+
+
+def oracle_pages(panels: list[dict], buckets: int, serial: int, net: str = "prod") -> list[bytes]:
+    """Las páginas de los paneles como las pide el brief, escritas aparte de la autoridad: cada caso, en la página de
+    cada jurado y en la de su case_id; dentro de la página, por case_id; JSON canónico."""
+    pages = [[] for _ in range(buckets)]
+    for p in sorted(panels, key=lambda p: p["case_id"]):
+        for b in {jury.bucket(m["node"], buckets) for m in p["panel"]} | {jury.bucket(p["case_id"], buckets)}:
+            pages[b].append(p)
+    return [jury.canonical({"ctx": "arx-panels-page-v1", "net": net, "serial": serial, "bucket": b, "buckets": buckets,
+                            "panels": ps}) for b, ps in enumerate(pages)]
+
+
+def pool_entries(count: int) -> list[dict]:
+    return [{"node": f"{i:064x}", "x25519": sha(f"x{i}"), "asn": 64500 + i % 900, "country": f"C{i % 12}",
+             "prefix_h": sha(f"p{i}")[:32]} for i in range(count)]
+
+
+class PagePartition(unittest.TestCase):
+    """`authority.panel_pages`: la partición en cubos, sin relevo ni sorteo."""
+
+    SERIAL = 1_770_000_123
+
+    def test_the_default_limit_is_what_the_relay_can_carry_with_room(self):
+        self.assertEqual(authority.PAGE_MAX, 1_500_000)
+
+    def test_no_cases_is_one_empty_page(self):
+        buckets, pages, held = authority.panel_pages([], "prod", self.SERIAL)
+        self.assertEqual((buckets, held, pages), (1, 0, oracle_pages([], 1, self.SERIAL)))
+        self.assertEqual(json.loads(pages[0])["panels"], [])
+
+    def test_what_fits_in_one_page_is_one_page_with_every_case_in_case_id_order(self):
+        panels = [fake_panel(i) for i in range(5)]
+        buckets, pages, held = authority.panel_pages(panels, "prod", self.SERIAL)
+        self.assertEqual((buckets, held), (1, 0))
+        self.assertEqual(pages, oracle_pages(panels, 1, self.SERIAL))
+        self.assertEqual([p["case_id"] for p in json.loads(pages[0])["panels"]], sorted(p["case_id"] for p in panels))
+
+    def test_it_takes_the_smallest_power_of_two_that_keeps_every_page_under_the_limit(self):
+        panels = [fake_panel(i) for i in range(200)]
+        for limit in (400_000, 120_000, 60_000, 40_000, 25_000):
+            buckets, pages, held = authority.panel_pages(panels, "prod", self.SERIAL, limit)
+            fitting = [b for b in jury.BUCKETS if max(map(len, oracle_pages(panels, b, self.SERIAL))) <= limit]
+            self.assertEqual((buckets, held), (fitting[0], 0), limit)
+            self.assertEqual(pages, oracle_pages(panels, buckets, self.SERIAL), limit)
+            self.assertTrue(all(len(raw) <= limit for raw in pages))
+        self.assertGreater(buckets, 1)
+
+    def test_the_limit_counts_every_byte_of_the_page_and_is_inclusive(self):
+        panels = [fake_panel(i) for i in range(30)]
+
+        def smallest(limit):
+            return next((b for b in jury.BUCKETS if max(map(len, oracle_pages(panels, b, self.SERIAL))) <= limit), None)
+        for buckets in (4, 16):
+            biggest = max(map(len, oracle_pages(panels, buckets, self.SERIAL)))
+            for limit in (biggest, biggest - 1):
+                got, pages, held = authority.panel_pages(panels, "prod", self.SERIAL, limit)
+                self.assertEqual((got, held), (smallest(limit), 0), limit)
+                self.assertTrue(all(len(raw) <= limit for raw in pages), limit)
+
+    def test_a_case_is_in_the_page_of_each_juror_and_of_its_case_id_and_in_no_other(self):
+        panels = [fake_panel(i, n=7 if i % 2 else 15) for i in range(60)]
+        buckets, pages, _ = authority.panel_pages(panels, "prod", self.SERIAL, 30_000)
+        self.assertGreater(buckets, 4)
+        where = {p["case_id"]: set() for p in panels}
+        for b, raw in enumerate(pages):
+            page = json.loads(raw)
+            self.assertEqual((page["bucket"], page["buckets"], page["serial"], page["net"]),
+                             (b, buckets, self.SERIAL, "prod"))
+            for p in page["panels"]:
+                where[p["case_id"]].add(b)
+        for p in panels:
+            self.assertEqual(where[p["case_id"]], {jury.bucket(m["node"], buckets) for m in p["panel"]}
+                             | {jury.bucket(p["case_id"], buckets)})
+
+    def test_what_does_not_fit_even_in_256_pages_holds_back_the_farthest_deadlines(self):
+        panels = [fake_panel(i) for i in range(600)]
+        buckets, pages, held = authority.panel_pages(panels, "prod", self.SERIAL, 4_000)
+        self.assertEqual((buckets, len(pages)), (256, 256))
+        self.assertGreater(held, 0)
+        self.assertTrue(all(len(raw) <= 4_000 for raw in pages))
+        ordered = sorted(panels, key=lambda p: (p["deadline"], p["case_id"]))
+        kept = ordered[:len(panels) - held]
+        self.assertEqual(pages, oracle_pages(kept, 256, self.SERIAL))               # los de plazo más cercano se quedan
+        self.assertGreater(max(map(len, oracle_pages(ordered[:len(kept) + 1], 256, self.SERIAL))), 4_000)   # y es lo máximo
+
+    def test_a_limit_nothing_fits_in_holds_every_case_but_still_makes_the_pages(self):
+        buckets, pages, held = authority.panel_pages([fake_panel(i) for i in range(5)], "prod", self.SERIAL, 300)
+        self.assertEqual((buckets, held), (256, 5))
+        self.assertTrue(all(json.loads(raw)["panels"] == [] for raw in pages))
+
+    def test_the_same_cases_always_give_the_same_bytes(self):
+        panels = [fake_panel(i) for i in range(50)]
+        self.assertEqual(authority.panel_pages(panels, "prod", self.SERIAL, 20_000),
+                         authority.panel_pages(list(reversed(panels)), "prod", self.SERIAL, 20_000))
+
+    def test_four_thousand_open_cases_fit_the_real_limit_quickly(self):
+        """El escenario que motivó el paginado: unos 4000 casos abiertos a la vez con jurados de 15."""
+        import time
+        panels = [fake_panel(i, n=15) for i in range(4000)]
+        started = time.monotonic()
+        buckets, pages, held = authority.panel_pages(panels, "prod", self.SERIAL)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(held, 0)
+        self.assertGreater(buckets, 1)
+        self.assertLess(max(map(len, pages)), authority.PAGE_MAX)
+
+
+class PoolPages(unittest.TestCase):
+
+    def test_a_big_pool_is_split_in_key_order_under_the_limit(self):
+        entries = pool_entries(12_000)
+        pages = authority.pool_pages(entries, "prod", 480_000)
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(raw) <= authority.PAGE_MAX for raw in pages))
+        got = []
+        for k, raw in enumerate(pages, 1):
+            page = json.loads(raw)
+            self.assertEqual(set(page), {"ctx", "net", "h", "page", "entries"})
+            self.assertEqual((page["ctx"], page["net"], page["h"], page["page"]), ("arx-pool-page-v1", "prod", 480_000, k))
+            self.assertEqual(raw, jury.canonical(page))
+            got += page["entries"]
+        self.assertEqual(got, entries)
+
+    def test_pages_are_filled_before_the_next_one_is_opened(self):
+        pages = authority.pool_pages(pool_entries(300), "prod", 7, limit=6_000)
+        self.assertGreater(len(pages), 3)
+        sizes = [len(json.loads(raw)["entries"]) for raw in pages]
+        self.assertTrue(all(len(raw) <= 6_000 for raw in pages))
+        one_more = jury.canonical({"ctx": "arx-pool-page-v1", "net": "prod", "h": 7, "page": 1,
+                                   "entries": pool_entries(sizes[0] + 1)})
+        self.assertGreater(len(one_more), 6_000)                                    # la primera no admitía otra entrada
+
+    def test_an_empty_pool_is_one_empty_page(self):
+        (raw,) = authority.pool_pages([], "prod", 5)
+        self.assertEqual(json.loads(raw)["entries"], [])
+
+    def test_a_pool_that_would_need_more_than_256_pages_is_refused_not_cut(self):
+        with self.assertRaises(ValueError):
+            authority.pool_pages(pool_entries(300), "prod", 5, limit=400)
+
+    def test_256_pages_are_allowed_and_257_are_not(self):
+        self.assertEqual(len(authority.pool_pages(pool_entries(256), "prod", 5, limit=400)), 256)
+        with self.assertRaises(ValueError):
+            authority.pool_pages(pool_entries(257), "prod", 5, limit=400)
+
+    def test_the_limit_is_inclusive_for_pool_pages_too(self):
+        entries = pool_entries(40)
+        for count in (3, 7):
+            page = jury.canonical({"ctx": "arx-pool-page-v1", "net": "prod", "h": 5, "page": 1, "entries": entries[:count]})
+            pages = authority.pool_pages(entries, "prod", 5, limit=len(page))
+            self.assertEqual(len(json.loads(pages[0])["entries"]), count)               # cabe justo
+            self.assertEqual(len(json.loads(authority.pool_pages(entries, "prod", 5, limit=len(page) - 1)[0])["entries"]),
+                             count - 1)
+
+
+class PagedPublishing(unittest.TestCase):
+    """La autoridad de verdad, con paneles inventados y un límite pequeño para que haya muchas páginas."""
+
+    def setUp(self):
+        self.w = mature(self)
+        self.fake = [fake_panel(i) for i in range(40)]
+        for patcher in (mock.patch.object(authority.Authority, "panels", lambda me: list(self.fake)),
+                        mock.patch.object(authority, "PAGE_MAX", 20_000)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def names(self, prefix):
+        return sorted((n for n in os.listdir(self.w.out) if re.fullmatch(prefix + r"-\d+\.json", n)),
+                      key=lambda n: int(re.search(r"-(\d+)\.json", n).group(1)))
+
+    def test_the_index_is_signed_and_every_page_is_checked_by_its_hash(self):
+        self.w.cycle()
+        index, pages = self.w.pages("panels")
+        self.assertEqual(set(index), {"ctx", "kind", "net", "serial", "issued", "buckets", "pages"})
+        self.assertEqual((index["ctx"], index["kind"], index["net"]), ("arx-panels-v1", "network-panels", "prod"))
+        self.assertGreater(index["buckets"], 1)
+        self.assertIn(index["buckets"], jury.BUCKETS)
+        self.assertEqual(len(self.names("network-panels")), index["buckets"])
+        for raw in (self.w.read(n) for n in self.names("network-panels")):
+            self.assertLessEqual(len(raw), 20_000)
+            self.assertNotIn("sig", json.loads(raw))                                 # las páginas no van firmadas
+        self.assertEqual([p["case_id"] for p in self.w.panels()], sorted(p["case_id"] for p in self.fake))
+        self.assertEqual(index["serial"], pages[0]["serial"])
+
+    def test_the_feed_goes_first_then_the_pages_of_each_family_and_only_then_its_index(self):
+        self.w.cycle()
+        up = self.w.relay.uploads
+        panel_pages, pool_pages = self.names("network-panels"), self.names("network-pool")
+        self.assertEqual(up[0], "network.json")
+        self.assertEqual(up[1:1 + len(panel_pages)], panel_pages)
+        self.assertEqual(up[1 + len(panel_pages)], "network-panels.json")
+        rest = up[2 + len(panel_pages):]
+        self.assertEqual(rest, pool_pages + ["network-pool.json"])
+
+    def test_a_page_that_does_not_go_up_holds_back_its_index_and_not_the_other_families(self):
+        self.w.relay.fail_names = {"network-panels-2.json"}
+        self.w.cycle()
+        up = self.w.relay.uploads
+        self.assertNotIn("network-panels.json", up)
+        self.assertIn("network-panels-1.json", up)
+        self.assertNotIn("network-panels-3.json", up)                              # tras un fallo, el resto espera al ciclo
+        self.assertIn("network.json", up)
+        self.assertIn("network-pool.json", up)
+        self.assertTrue(any("publish network-panels-2.json failed" in line for line in self.w.logs))
+        self.assertTrue(os.path.exists(os.path.join(self.w.out, "network-panels.json")))      # en disco, todo
+        self.w.relay.fail_names = set()
+        self.w.t += 600
+        self.w.cycle()
+        self.assertEqual(up.count("network-panels-1.json"), 1)                     # lo que subió no se repite
+        for name in self.names("network-panels") + ["network-panels.json"]:
+            self.assertEqual(self.w.relay.published[name]["body"], self.w.read(name), name)
+
+    def test_while_a_page_is_missing_the_relay_keeps_serving_the_previous_index(self):
+        self.w.cycle()
+        before = self.w.relay.published["network-panels.json"]["body"]
+        self.fake = self.fake[:-3]
+        self.w.relay.fail_names = {"network-panels-3.json"}
+        self.w.t += 600
+        self.w.cycle()
+        self.assertEqual(self.w.relay.published["network-panels.json"]["body"], before)
+        self.w.relay.fail_names = set()
+        self.w.t += 600
+        self.w.cycle()
+        self.assertNotEqual(self.w.relay.published["network-panels.json"]["body"], before)
+
+    def test_a_family_that_cannot_be_published_does_not_stop_the_others(self):
+        with mock.patch.object(authority, "pool_pages", side_effect=ValueError("too big")):
+            self.w.cycle()
+        self.assertIn("network.json", self.w.relay.uploads)
+        self.assertIn("network-panels.json", self.w.relay.uploads)
+        self.assertNotIn("network-pool.json", self.w.relay.uploads)
+        self.assertTrue(any("pool" in line and "not published" in line for line in self.w.logs))
+
+    def test_the_serial_and_every_page_move_together_and_only_when_the_cases_change(self):
+        self.w.cycle()
+        first, files = self.w.published("network-panels.json", "panels"), \
+            {n: self.w.read(n) for n in os.listdir(self.w.out)}
+        self.w.t += 600
+        self.w.cycle()
+        self.assertEqual({n: self.w.read(n) for n in os.listdir(self.w.out)}, files)
+        self.fake = self.fake[:-1]
+        self.w.t += 600
+        self.w.cycle()
+        second = self.w.published("network-panels.json", "panels")
+        self.assertGreater(second["serial"], first["serial"])
+        self.assertGreaterEqual(second["serial"], int(self.w.t))
+        self.assertEqual({page["serial"] for page in self.w.pages("panels")[1]}, {second["serial"]})
+
+    def test_the_serial_stays_ahead_of_what_the_old_format_had_signed(self):
+        """Un estado de rc11 trae su serial en la meta: el nuevo índice nunca baja de ahí."""
+        with self.w.authority.store.tx():
+            self.w.authority.store.set_meta("signed:panels", {"digest": "viejo", "serial": int(self.w.t) + 5000,
+                                                              "sealed": {}})
+        self.w.cycle()
+        self.assertGreater(self.w.published("network-panels.json", "panels")["serial"], int(self.w.t) + 5000)
+
+    def test_when_the_cases_shrink_the_pages_that_are_left_over_leave_the_public_directory(self):
+        self.w.cycle()
+        many = len(self.names("network-panels"))
+        self.assertGreater(many, 1)
+        self.fake = self.fake[:1]
+        self.w.t += 600
+        self.w.cycle()
+        self.assertEqual(self.names("network-panels"), [f"network-panels-{k}.json" for k in range(1, len(
+            self.w.published("network-panels.json", "panels")["pages"]) + 1)])
+        self.assertLess(len(self.names("network-panels")), many)
+        self.assertTrue(os.path.exists(os.path.join(self.w.out, "network-pool-1.json")))
+
+    def test_when_nothing_fits_even_in_256_pages_the_farthest_cases_wait_and_the_rest_is_published(self):
+        with mock.patch.object(authority, "PAGE_MAX", 5_000):
+            self.w.cycle()
+        index, _ = self.w.pages("panels")
+        self.assertEqual(index["buckets"], 256)
+        published = [p["case_id"] for p in self.w.panels()]
+        kept = sorted(self.fake, key=lambda p: (p["deadline"], p["case_id"]))[:len(published)]
+        self.assertEqual(sorted(published), sorted(p["case_id"] for p in kept))
+        self.assertLess(len(published), len(self.fake))
+        self.assertTrue(any(f"panels overflow: {len(self.fake) - len(published)} case(s) held" in line
+                            for line in self.w.logs), self.w.logs)
+        self.assertIn("network-panels.json", self.w.relay.uploads)                  # nunca deja la publicación sin hacer
+
+    def test_a_new_limit_with_the_same_cases_gives_a_new_index_with_a_new_serial(self):
+        self.w.cycle()
+        first = self.w.published("network-panels.json", "panels")
+        with mock.patch.object(authority, "PAGE_MAX", 40_000):
+            self.w.t += 600
+            self.w.cycle()
+        second = self.w.published("network-panels.json", "panels")
+        self.assertLess(second["buckets"], first["buckets"])
+        self.assertGreater(second["serial"], first["serial"])
+        self.assertEqual({p["serial"] for p in self.w.pages("panels")[1]}, {second["serial"]})   # y las páginas, comprobadas
+
+    def test_tidying_one_family_never_touches_the_other(self):
+        self.w.cycle()
+        for stray in ("network-pool-7.json", "network-panels-7.json", "network-pool-0.json", "readme-7.json"):
+            with open(os.path.join(self.w.out, stray), "w") as f:
+                f.write("{}")
+        self.w.authority._family("panels", {"network-panels-1.json": b"{}"}, "network-panels.json", {})
+        left = set(os.listdir(self.w.out))
+        self.assertNotIn("network-panels-7.json", left)
+        self.assertNotIn("network-panels-2.json", left)
+        self.assertTrue({"network-panels-1.json", "network-pool-7.json", "network-pool-0.json", "readme-7.json"} <= left)
+
+    def test_a_country_that_is_not_ascii_still_publishes_and_audits(self):
+        w = self.w
+        w.cycle()
+        pub = w.nodes[5].pub
+        w.t += HOUR
+        w.authority.store.db.execute("UPDATE nodes SET country = ? WHERE node = ?", ("É", pub))
+        w.authority.snapshot_pool()
+        w.authority.publish()
+        raw = w.read("network-pool-1.json")
+        raw.decode("ascii")                                                      # el relevo recibe texto ASCII
+        self.assertIn("É", [e["country"] for e in w.pool()["entries"]])
+        self.assertEqual(w.relay.published["network-pool-1.json"]["body"], raw)
+        authority.audit_pool(lambda name: w.read(name), master=MASTER_PUB, now=w.t)
+
+    def test_the_lab_pages_say_their_net(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        w = World(root, [Node(i, asn=64500, country="ES", prefix="mismo") for i in range(3)], net="lab")
+        self.addCleanup(w.authority.close)
+        w.beat_all()
+        w.cycle()
+        index, pages = w.pages("panels")
+        self.assertEqual({index["net"]} | {p["net"] for p in pages}, {"lab"})
+
+
+class PoolPublishing(unittest.TestCase):
+
+    def setUp(self):
+        self.w = mature(self)
+        patcher = mock.patch.object(authority, "PAGE_MAX", 3_000)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.w.cycle()
+
+    def test_the_pool_is_an_index_with_the_hash_of_each_page_and_no_entries(self):
+        index, pages = self.w.pages("pool")
+        self.assertEqual(set(index), {"ctx", "kind", "net", "serial", "issued", "h", "pool_root", "prev", "size", "asns",
+                                      "pages"})
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(self.w.read(f"network-pool-{k}.json")) <= 3_000 for k in range(1, len(pages) + 1)))
+        pool = self.w.pool()
+        self.assertEqual((len(pool["entries"]), pool["size"]), (20, 20))
+        self.assertEqual(jury.pool_root(pool["entries"]), pool["pool_root"])
+        self.assertEqual([e["node"] for e in pool["entries"]], sorted(e["node"] for e in pool["entries"]))
+
+    def test_the_pool_pages_that_are_left_over_leave_the_public_directory(self):
+        before = len(self.w.pages("pool")[1])
+        with mock.patch.object(authority, "PAGE_MAX", 1_500_000):
+            self.w.t += HOUR
+            self.w.beat_all()
+            self.w.cycle()
+        self.assertEqual(len(self.w.pages("pool")[1]), 1)
+        self.assertEqual(sorted(n for n in os.listdir(self.w.out) if n.startswith("network-pool-")),
+                         ["network-pool-1.json"])
+        self.assertGreater(before, 1)
+
+
+class PoolAudit(unittest.TestCase):
+    """Quien audite baja todas las páginas, comprueba los hashes, las junta y comprueba la raíz y el tamaño."""
+
+    def setUp(self):
+        self.w = mature(self)
+        with mock.patch.object(authority, "PAGE_MAX", 3_000):
+            self.w.cycle()
+
+    def reader(self, directory=None):
+        directory = directory or self.w.out
+
+        def read(name):
+            with open(os.path.join(directory, name), "rb") as f:
+                return f.read()
+        return read
+
+    def audit(self, directory=None, **kw):
+        return authority.audit_pool(self.reader(directory), master=MASTER_PUB, now=self.w.t, **kw)
+
+    def copy(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        directory = os.path.join(directory, "out")
+        shutil.copytree(self.w.out, directory)
+        return directory
+
+    def rewrite_index(self, directory, mutate):
+        path = os.path.join(directory, "network-pool.json")
+        with open(path) as f:
+            outer = json.load(f)
+        body = consensus.unseal(outer["pool"], NAS_PUB)
+        mutate(body)
+        outer["pool"] = consensus.seal(body, NAS)
+        with open(path, "w") as f:
+            json.dump(outer, f)
+
+    def test_the_published_pool_audits_clean(self):
+        result = self.audit()
+        index = self.w.published("network-pool.json", "pool")
+        self.assertEqual((result["size"], result["pages"], result["pool_root"], result["h"]),
+                         (20, len(index["pages"]), index["pool_root"], index["h"]))
+        self.assertGreater(result["pages"], 1)
+
+    def test_a_page_that_was_touched_is_found(self):
+        directory = self.copy()
+        path = os.path.join(directory, "network-pool-2.json")
+        with open(path, "rb") as f:
+            raw = f.read()
+        with open(path, "wb") as f:
+            f.write(raw.replace(b"C1", b"C9", 1) if b"C1" in raw else raw[:-3] + b"}  ")
+        with self.assertRaisesRegex(ValueError, "page 2"):
+            self.audit(directory)
+
+    def test_a_missing_page_is_found(self):
+        directory = self.copy()
+        os.unlink(os.path.join(directory, "network-pool-2.json"))
+        with self.assertRaisesRegex(ValueError, "page 2"):
+            self.audit(directory)
+
+    def test_a_page_of_another_snapshot_is_found(self):
+        old = self.copy()
+        self.w.t += HOUR
+        self.w.beat_all()
+        with mock.patch.object(authority, "PAGE_MAX", 3_000):
+            self.w.cycle()
+        directory = self.copy()
+        shutil.copy(os.path.join(old, "network-pool-1.json"), os.path.join(directory, "network-pool-1.json"))
+        with self.assertRaisesRegex(ValueError, "page 1"):
+            self.audit(directory)
+
+    def test_an_index_that_lies_about_the_size_or_the_root_is_found(self):
+        for field, value, why in (("size", 21, "size"), ("pool_root", "0" * 64, "root")):
+            directory = self.copy()
+            self.rewrite_index(directory, lambda body, f=field, v=value: body.update({f: v}))
+            with self.assertRaisesRegex(ValueError, why):
+                self.audit(directory)
+
+    def test_entries_out_of_key_order_are_found(self):
+        directory = self.copy()
+        index, pages = self.w.pages("pool")
+        page = dict(pages[0])
+        page["entries"] = list(reversed(page["entries"]))
+        raw = jury.canonical(page)
+        with open(os.path.join(directory, "network-pool-1.json"), "wb") as f:
+            f.write(raw)
+        self.rewrite_index(directory, lambda body: body.update({"pages": [hashlib.sha256(raw).hexdigest()] + body["pages"][1:]}))
+        with self.assertRaisesRegex(ValueError, "order"):
+            self.audit(directory)
+
+    def test_a_repeated_entry_is_found(self):
+        directory = self.copy()
+        index, pages = self.w.pages("pool")
+        page = dict(pages[0])
+        page["entries"] = [page["entries"][0]] + page["entries"]                  # la misma entrada dos veces seguidas
+        raw = jury.canonical(page)
+        with open(os.path.join(directory, "network-pool-1.json"), "wb") as f:
+            f.write(raw)
+        everything = [e for p in [page] + pages[1:] for e in p["entries"]]
+
+        def mutate(body):
+            body.update({"size": len(everything), "pool_root": jury.pool_root(everything),
+                         "pages": [hashlib.sha256(raw).hexdigest()] + body["pages"][1:]})
+        self.rewrite_index(directory, mutate)
+        with self.assertRaisesRegex(ValueError, "order"):
+            self.audit(directory)
+
+    def test_an_index_that_is_not_the_networks_is_not_audited(self):
+        with self.assertRaisesRegex(ValueError, "delegation|signature"):
+            authority.audit_pool(self.reader(), master=secret("otra").hex(), now=self.w.t)
+        with self.assertRaisesRegex(ValueError, "net"):
+            self.audit(expect_net="lab")
+
+    def test_the_command_line_audits_what_the_state_published_and_what_the_relay_serves(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = authority.main(["pool", "--state", self.w.state, "--master", MASTER_PUB], resolve=NOWHERE,
+                                  clock=lambda: self.w.t, log=self.w.logs.append)
+        data = json.loads(out.getvalue())
+        self.assertEqual((code, data["size"], data["audit"]["ok"], data["audit"]["size"]), (0, 20, True, 20))
+        asked = []
+
+        def get(url):
+            asked.append(url)
+            return self.w.read(url.rsplit("/", 1)[1])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            authority.main(["pool", "--state", self.w.state, "--master", MASTER_PUB, "--source",
+                            "https://relay.test/vaccines"], resolve=NOWHERE, get=get, clock=lambda: self.w.t,
+                           log=self.w.logs.append)
+        self.assertTrue(json.loads(out.getvalue())["audit"]["ok"])
+        self.assertEqual(asked[0], "https://relay.test/vaccines/network-pool.json")
+        self.assertEqual(len(asked), 1 + json.loads(out.getvalue())["audit"]["pages"])
+
+    def test_the_command_line_says_so_when_the_audit_fails(self):
+        os.unlink(os.path.join(self.w.out, "network-pool-2.json"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = authority.main(["pool", "--state", self.w.state, "--master", MASTER_PUB], resolve=NOWHERE,
+                                  clock=lambda: self.w.t, log=self.w.logs.append)
+        data = json.loads(out.getvalue())
+        self.assertEqual((code, data["audit"]["ok"]), (1, False))
+        self.assertIn("page 2", data["audit"]["error"])
 
 
 if __name__ == "__main__":
