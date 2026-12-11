@@ -309,6 +309,7 @@ class Authority:
             raw = self.post(self.worker + EXPORT_PATH, json.dumps(request).encode())
         except urllib.error.HTTPError as e:
             detail = e.read(200).decode(errors="replace") if e.fp else ""
+            e.close()
             raise OSError(f"export answered {e.code} {detail}") from None
         data = json.loads(raw)
         if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(data.get("more"), bool) \
@@ -773,6 +774,8 @@ class Authority:
                 raise ValueError("the relay did not accept it")
         except (OSError, ValueError) as e:
             self.log(f"publish {name} failed: {type(e).__name__}: {e}")
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
             return
         with self.store.tx():
             self.store.set_meta(f"relay:{name}", {"sha256": digest, "at": now})
@@ -902,7 +905,14 @@ def main(argv: list[str] | None = None, **deps) -> int:
     for s in sub.choices.values():
         s.add_argument("--state", required=True)
     a = p.parse_args(argv)
-    os.umask(0o077)
+    previous = os.umask(0o077)           # el estado y la llave, privados; y quien nos llame conserva el suyo
+    try:
+        return _dispatch(a, deps)
+    finally:
+        os.umask(previous)
+
+
+def _dispatch(a: argparse.Namespace, deps: dict) -> int:
     if a.cmd == "run":
         if a.net == "prod" and a.master != MASTER_PUBKEY:
             raise SystemExit("--master is for the lab: production uses the master key that every Arx carries")

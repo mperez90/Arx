@@ -1085,6 +1085,42 @@ class Review(unittest.TestCase):
         self.assertEqual(escalated["reporter"], self.reporter.pub)
 
 
+# ── con el receptor de verdad ────────────────────────────────────────────────
+def host_reads(feed_raw: bytes, panels_raw: bytes | None, now: float, cfg: dict):
+    """Un Arx con su propio estado lee lo publicado: `vaccines.update_network` y `peers.open_panels`, tal cual."""
+    from arx.modules import peers, vaccines
+    d = tempfile.mkdtemp()
+    when = datetime.fromtimestamp(now, timezone.utc)
+    master = vaccines.network_settings(cfg)["lab_master"] or MASTER_PUB
+    with mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "s"), "ARX_CONFIG_DIR": os.path.join(d, "c")}), \
+            mock.patch.object(vaccines, "_legit_sources", lambda: (set(), [])):
+        os.makedirs(os.path.join(d, "s"))
+        panels = peers.open_panels(panels_raw, vaccines.network_settings(cfg), master, when) if panels_raw else None
+        applied = vaccines.update_network(fetch=lambda url: feed_raw, pubkey=master, cfg=cfg, now=when)
+    shutil.rmtree(d, ignore_errors=True)
+    return panels, applied
+
+
+class RealReceiver(unittest.TestCase):
+
+    def test_a_host_reads_the_panels_and_applies_the_approved_case(self):
+        w = mature(self)
+        w.ready_for_a_report()
+        cid = w.report(w.nodes[0])
+        w.draw(cid)
+        with open(os.path.join(w.out, "network-panels.json"), "rb") as f:
+            panels_raw = f.read()
+        w.vote_all(cid)
+        w.cycle()
+        w.authority.approve(cid)
+        w.cycle()
+        with open(os.path.join(w.out, "network.json"), "rb") as f:
+            feed_raw = f.read()
+        (doc, why), applied = host_reads(feed_raw, panels_raw, w.t, {})
+        self.assertEqual((why, [p["case_id"] for p in doc["panels"]]), ("", [cid]))
+        self.assertEqual((applied["ok"], applied["rejected"], applied["applied"]), (True, [], [f"net.{cid[:16]}"]))
+
+
 # ── publicar también por el relevo ───────────────────────────────────────────
 class Publishing(unittest.TestCase):
 
@@ -1236,6 +1272,9 @@ class Setup(unittest.TestCase):
         feed = w.published("network.json", "feed")
         (item,) = feed["items"]
         self.assertEqual(jury.verify_item(item, "lab", epoch(feed["issued"]), consensus.unseal), ("45.9.148.99", ""))
+        with open(os.path.join(w.out, "network.json"), "rb") as f:      # un host de laboratorio, con su maestra de lab
+            _, applied = host_reads(f.read(), None, w.t, {"network": {"net": "lab", "lab_master": MASTER_PUB}})
+        self.assertEqual((applied["ok"], applied["rejected"], len(applied["applied"])), (True, [], 1))
 
     def test_a_state_of_one_net_never_serves_the_other(self):
         self.make("lab")
@@ -1339,6 +1378,13 @@ class CommandLine(unittest.TestCase):
         self.assertIsNone(self.w.authority.store.meta("cursor"))
         self.w.cycle()
         self.assertEqual(self.w.authority.store.one("SELECT COUNT(*) FROM cases")[0], before)
+
+    def test_the_command_line_does_not_leave_its_umask_behind(self):
+        before = os.umask(0o022)
+        self.addCleanup(os.umask, before)
+        self.run_cli("status")
+        after = os.umask(0o022)
+        self.assertEqual(after, 0o022)
 
     def test_commands_on_a_missing_state_say_so(self):
         with self.assertRaises(SystemExit):
