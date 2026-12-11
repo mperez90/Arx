@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import ipaddress
 import json
 import os
 import threading
@@ -272,13 +271,9 @@ def local_knowledge(ip: str, now: float | None = None) -> dict:
         rv = b.get("revert") if isinstance(b, dict) and isinstance(b.get("revert"), dict) else {}
         if b.get("kind") not in BLOCK_KINDS:   # nunca los de las vacunas (circular)
             continue
-        hit = str(rv.get("ip") or "") == ip
-        if not hit and rv.get("net"):
-            try:
-                hit = ipaddress.ip_address(ip) in ipaddress.ip_network(str(rv["net"]), strict=False)
-            except ValueError:
-                hit = False
-        if hit:
+        # solo esa IP exacta: un bloqueo de red (/24) confirmaría a los vecinos inocentes de esa red, y los que
+        # atacaron ya tienen su bloqueo exacto y sus incidentes (revisión de la pista Q, HZ#5)
+        if str(rv.get("ip") or "") == ip:
             out["blocked_here"] += 1
             out["flagged"] = True
     try:   # ¿la aprendió este host como origen legítimo, sellado hace ≥ 7 días?
