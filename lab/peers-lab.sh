@@ -33,7 +33,7 @@ a() { ssh $SSHO $ARX_ATTACKER "bash -c $(printf %q "$1")"; }
 locked() { n "$1" "passwd -S $2 | awk '{print \$2}' | grep -qE '^(L|LK)\$'"; }   # Debian/Ubuntu «L», Rocky «LK»
 AUTH_PID=""
 cleanup() {   # pase lo que pase (también con Ctrl-C): los nodos vuelven a como estaban
-    [ -n "$AUTH_PID" ] && kill "$AUTH_PID" 2>/dev/null
+    [ -n "$AUTH_PID" ] && { pkill -P "$AUTH_PID" 2>/dev/null; kill "$AUTH_PID" 2>/dev/null; }
     echo "▸ limpieza"
     n "$N1" "systemctl start arx 2>/dev/null; crontab -u test -r 2>/dev/null; pkill -u test 2>/dev/null; sleep 1
       userdel -r test 2>/dev/null; rm -rf /var/tmp/.update-logs" || true
@@ -81,7 +81,8 @@ from arx import consensus
 d, pub = sys.argv[1], sys.argv[2]
 master = bytes.fromhex(open(f"{d}/lab-master.key").read().strip())
 now = datetime.now(timezone.utc)
-deleg = consensus.seal({"kind": "network-delegation", "network_key": pub, "serial": int(now.timestamp()),
+deleg = consensus.seal({"kind": "network-delegation", "ctx": "arx-delegation-v1", "net": "lab", "network_key": pub,
+                        "serial": int(now.timestamp()),
                         "not_before": (now - timedelta(minutes=5)).isoformat(timespec="seconds"),
                         "not_after": (now + timedelta(days=7)).isoformat(timespec="seconds")}, master)
 json.dump(deleg, open(f"{d}/delegation.json", "w"))
@@ -107,8 +108,12 @@ echo "  Worker: $STATS"
 echo "$STATS" | grep -q '"online_3h":3' && ok "los tres nodos laten" || ko "no laten los tres"
 
 echo "▸ 3. la autoridad de laboratorio, en esta máquina, un ciclo por minuto (solo salida: tira del Worker y publica en él)"
-python3 tools/network/authority.py run --state "$STATE" --worker "$ARX_WORKER" --key "$ARX_LAB_DIR/lab-authority.key" \
-    --delegation "$ARX_LAB_DIR/delegation.json" --out "$OUT" --net lab --interval 60 > "$ARX_LAB_DIR/authority.log" 2>&1 &
+( while true; do
+    python3 tools/network/authority.py run --once --state "$STATE" --worker "$ARX_WORKER" \
+        --key "$ARX_LAB_DIR/lab-authority.key" --delegation "$ARX_LAB_DIR/delegation.json" --out "$OUT" --net lab \
+        --master "$MASTER_PUB"
+    sleep 60
+  done ) >> "$ARX_LAB_DIR/authority.log" 2>&1 &
 AUTH_PID=$!
 sleep 5
 kill -0 $AUTH_PID 2>/dev/null && ok "autoridad en marcha (pid $AUTH_PID)" || { ko "la autoridad no arrancó"; tail -5 "$ARX_LAB_DIR/authority.log"; exit 1; }

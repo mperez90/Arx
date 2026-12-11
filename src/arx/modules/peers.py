@@ -191,8 +191,8 @@ def open_panels(raw: bytes, s: dict, master: str, now: datetime) -> tuple[dict |
     d, why = vaccines._delegated(outer, master, probe, now, "network-delegation", "network_key", "network_revoked",
                                  "network_delegation_serial", vaccines.NETWORK_MAX_DELEGATION_DAYS,
                                  tr("network key revoked by ASL"))
-    if not d:
-        return None, why
+    if not d or d.get("net", s["net"]) != s["net"]:
+        return None, why or tr("invalid delegation signature")
     doc = consensus.unseal(outer.get("panels") or {}, d["network_key"])
     if not doc or doc.get("kind") != "network-panels" or doc.get("net") != s["net"] \
             or type(doc.get("serial")) is not int or not isinstance(doc.get("panels"), list):
