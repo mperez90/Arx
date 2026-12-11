@@ -2093,6 +2093,21 @@ class PagedPublishing(unittest.TestCase):
                             for line in self.w.logs), self.w.logs)
         self.assertIn("network-panels.json", self.w.relay.uploads)                  # nunca deja la publicación sin hacer
 
+    def test_an_index_that_does_not_describe_the_pages_it_would_ship_is_signed_again(self):
+        """Mismo contenido y mismos cubos, pero las páginas ya no son las que firmó el índice guardado (otra versión del
+        código, por ejemplo): se firma uno nuevo con otro serial, nunca se publica el viejo sobre páginas nuevas."""
+        self.w.cycle()
+        first = self.w.published("network-panels.json", "panels")
+        last = self.w.authority.store.meta("signed:panels")
+        stale = consensus.seal({**consensus.unseal(last["sealed"], NAS_PUB), "pages": ["0" * 64] * first["buckets"]}, NAS)
+        with self.w.authority.store.tx():
+            self.w.authority.store.set_meta("signed:panels", {**last, "sealed": stale})
+        self.w.t += 600
+        self.w.cycle()
+        second = self.w.published("network-panels.json", "panels")
+        self.assertGreater(second["serial"], first["serial"])
+        self.assertEqual(self.w.pages("panels")[0]["buckets"], first["buckets"])         # y los hashes cuadran con las páginas
+
     def test_a_new_limit_with_the_same_cases_gives_a_new_index_with_a_new_serial(self):
         self.w.cycle()
         first = self.w.published("network-panels.json", "panels")
@@ -2123,6 +2138,7 @@ class PagedPublishing(unittest.TestCase):
                     oldest = max(oldest, int(self.w.t) - self.w.relay.published[name]["at"])
             self.assertEqual(self.w.read("network-panels-1.json"), panel_files)       # y sin cambiar nada: solo refresco
         self.assertLess(oldest, 7 * DAY)
+        self.assertLessEqual(authority.PUBLISH_REFRESH_S, 6 * HOUR)
         self.assertLessEqual(oldest, 6 * HOUR + step)                              # el refresco de 6 h del brief
 
     def test_tidying_one_family_never_touches_the_other(self):
@@ -2237,14 +2253,30 @@ class PoolAudit(unittest.TestCase):
         self.assertGreater(result["pages"], 1)
 
     def test_a_page_that_was_touched_is_found(self):
+        """Un solo valor cambiado, con JSON válido y todo lo demás en su sitio: solo el hash del índice lo delata."""
         directory = self.copy()
         path = os.path.join(directory, "network-pool-2.json")
         with open(path, "rb") as f:
-            raw = f.read()
+            page = json.loads(f.read())
+        page["entries"][0]["country"] = "ZZ"
         with open(path, "wb") as f:
-            f.write(raw.replace(b"C1", b"C9", 1) if b"C1" in raw else raw[:-3] + b"}  ")
-        with self.assertRaisesRegex(ValueError, "page 2"):
+            f.write(jury.canonical(page))
+        with self.assertRaisesRegex(ValueError, "page 2 does not match the hash"):
             self.audit(directory)
+
+    def test_a_page_that_says_it_belongs_elsewhere_is_found_even_when_its_hash_is_right(self):
+        index, pages = self.w.pages("pool")
+        for field, value in (("ctx", "arx-pool-page-v2"), ("net", "lab"), ("h", index["h"] - 1), ("page", 2),
+                             ("entries", {})):
+            directory = self.copy()
+            page = {**pages[0], field: value}
+            raw = jury.canonical(page)
+            with open(os.path.join(directory, "network-pool-1.json"), "wb") as f:
+                f.write(raw)
+            self.rewrite_index(directory, lambda body, r=raw: body.update(
+                {"pages": [hashlib.sha256(r).hexdigest()] + body["pages"][1:]}))
+            with self.assertRaisesRegex(ValueError, "page 1 is not a page of this snapshot", msg=field):
+                self.audit(directory)
 
     def test_a_missing_page_is_found(self):
         directory = self.copy()
@@ -2304,6 +2336,68 @@ class PoolAudit(unittest.TestCase):
             authority.audit_pool(self.reader(), master=secret("otra").hex(), now=self.w.t)
         with self.assertRaisesRegex(ValueError, "net"):
             self.audit(expect_net="lab")
+
+    def rewrite_outer(self, directory, field, mutate, key):
+        """Rehace `field` ('delegation' o 'pool') del índice con `mutate(cuerpo)` y la firma de `key`."""
+        path = os.path.join(directory, "network-pool.json")
+        with open(path) as f:
+            outer = json.load(f)
+        signer = MASTER_PUB if field == "delegation" else NAS_PUB
+        body = consensus.unseal(outer[field], signer)
+        mutate(body)
+        outer[field] = consensus.seal(body, key)
+        with open(path, "w") as f:
+            json.dump(outer, f)
+
+    def test_an_index_that_is_not_a_pool_index_is_not_audited(self):
+        for field, value in (("ctx", "arx-panels-v1"), ("kind", "network-panels")):
+            directory = self.copy()
+            self.rewrite_index(directory, lambda body, f=field, v=value: body.update({f: v}))
+            with self.assertRaisesRegex(ValueError, "malformed", msg=field):
+                self.audit(directory)
+
+    def test_the_command_line_audits_against_the_net_of_the_state_it_runs_on(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        lab = World(root, [Node(i, asn=64500, country="ES", prefix="mismo") for i in range(3)], net="lab")
+        self.addCleanup(lab.authority.close)
+        lab.beat_all()
+        lab.cycle()
+        self.assertTrue(os.path.exists(os.path.join(lab.out, "network-pool.json")))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = authority.main(["pool", "--state", self.w.state, "--master", MASTER_PUB, "--source", lab.out],
+                                  resolve=NOWHERE, clock=lambda: lab.t, log=self.w.logs.append)
+        data = json.loads(out.getvalue())
+        self.assertEqual((code, data["audit"]["ok"]), (1, False))
+        self.assertIn("net", data["audit"]["error"])
+
+    def test_a_delegation_out_of_its_window_is_not_audited(self):
+        for shift in (40 * DAY, -40 * DAY):                      # ya caducada / aún no vigente
+            with self.assertRaisesRegex(ValueError, "delegation"):
+                authority.audit_pool(self.reader(), master=MASTER_PUB, now=self.w.t + shift)
+
+    def test_a_delegation_longer_than_thirty_days_is_not_audited(self):
+        directory = self.copy()
+
+        def stretch(body):
+            start = datetime.fromisoformat(body["not_before"])
+            body["not_after"] = (start + timedelta(days=31)).isoformat(timespec="seconds")
+        self.rewrite_outer(directory, "delegation", stretch, MASTER)
+        with self.assertRaisesRegex(ValueError, "delegation"):
+            self.audit(directory)
+
+    def test_an_index_signed_by_another_key_than_the_delegated_one_is_not_audited(self):
+        directory = self.copy()
+        self.rewrite_outer(directory, "pool", lambda body: None, secret("otra"))
+        with self.assertRaisesRegex(ValueError, "signature"):
+            self.audit(directory)
+
+    def test_a_delegation_of_another_net_is_not_audited(self):
+        directory = self.copy()
+        self.rewrite_outer(directory, "delegation", lambda body: body.update({"net": "lab"}), MASTER)
+        with self.assertRaisesRegex(ValueError, "net"):
+            self.audit(directory)
 
     def test_the_command_line_audits_what_the_state_published_and_what_the_relay_serves(self):
         out = io.StringIO()
