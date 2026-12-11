@@ -6040,8 +6040,6 @@ ES = {
         '  IA en este host {v}',
     '  samples shared {v}  ·  reviews per day {n}':
         '  muestras       {v}  ·  revisiones al día {n}',
-    'usage: arx network [status|join|leave|reviews|preview <ref>]':
-        'uso: arx network [status|join|leave|reviews|preview <ref>]',
     '  network        {o} online (24 h) · jury in force {n} (needs {k})':
         '  red            {o} en línea (24 h) · jurado en vigor {n} (hacen falta {k})',
     '  last beat      {t}':
@@ -6080,4 +6078,14 @@ ES = {
         '   Red de Arx (jurado de pares): informar de los atacantes que confirma este servidor y, si le toca en el\n   sorteo, juzgar lo que informan otros Arx, con tu IA y la historia de este servidor. De aquí solo salen la\n   dirección del atacante, códigos de los detectores y veredictos del sandbox (y, solo si lo permites, los\n   binarios del atacante, cifrados para los jurados); como mucho {n} revisiones al día.  Míralo:  arx network status',
     '   Join the Arx network? (y/n)':
         '   ¿Entrar en la red de Arx? (s/n)',
+    'one round now: beat, pending reports, panels and the network channel':
+        'una vuelta ahora: latido, informes pendientes, paneles y el canal de la red',
+    'beat {b} · reports sent {s} · samples {m} · reviews {r}':
+        'latido {b} · informes enviados {s} · muestras {m} · revisiones {r}',
+    'network channel: {r}':
+        'canal de la red: {r}',
+    '{n} applied, {w} withdrawn':
+        '{n} aplicada(s), {w} retirada(s)',
+    'usage: arx network [status|join|leave|sync|reviews|preview <ref>]':
+        'uso: arx network [status|join|leave|sync|reviews|preview <ref>]',
 }

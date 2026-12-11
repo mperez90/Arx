@@ -1708,6 +1708,7 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
 sudo arx network                 # participation, AI, network size and this host's reports
 sudo arx network join            # report and judge as a peer (needs an AI provider)
 sudo arx network leave           # stop; you keep receiving what the network approves
+sudo arx network sync            # one round now: beat, pending reports, panels and the network channel
 sudo arx network reviews         # the cases this host judged
 sudo arx network preview <ref>   # exactly what would be reported for a block (nothing is sent)
 ```
@@ -2581,7 +2582,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx scan` | `<path>` | static analysis, never runs the file |
 | `arx forensics` | `--since <iso>`, `--verify <path>`, `--indicators` | sealed report |
 | `arx vaccines` | `list`, `update`, `remove <id>` | signed vaccines |
-| `arx network` | `status`, `join`, `leave`, `reviews`, `preview <ref>` | the Arx network (peer jury) |
+| `arx network` | `status`, `join`, `leave`, `sync`, `reviews`, `preview <ref>` | the Arx network (peer jury) |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (word) |
 | `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <file>`, `--from <file>`, `--title <text>` | noise on this host; what Arx did here, in public (section 11.6) |
 | `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | where the running guard spends its CPU |

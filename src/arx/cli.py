@@ -890,6 +890,7 @@ def build_parser() -> argparse.ArgumentParser:
     nsub.add_parser("status", help=tr("participation, AI, network size and this host's reports"))
     nsub.add_parser("join", help=tr("report and judge as a peer (needs an AI provider)"))
     nsub.add_parser("leave", help=tr("stop reporting and judging (still receive what the network approves)"))
+    nsub.add_parser("sync", help=tr("one round now: beat, pending reports, panels and the network channel"))
     nsub.add_parser("reviews", help=tr("the cases this host judged"))
     p_np = nsub.add_parser("preview", help=tr("exactly what would be reported for a block (nothing is sent)"))
     p_np.add_argument("ref", help=tr("block id, IP or intrusion:<account>"))

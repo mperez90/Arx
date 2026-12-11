@@ -1734,6 +1734,7 @@ servidor no sale nada), desde `https://telemetry.adsyslabs.com/vaccines/`:
 sudo arx network                 # participación, IA, tamaño de la red y los informes de este host
 sudo arx network join            # informar y juzgar como par (necesita un proveedor de IA)
 sudo arx network leave           # dejarlo; sigues recibiendo lo que aprueba la red
+sudo arx network sync            # una vuelta ahora: latido, informes pendientes, paneles y el canal de la red
 sudo arx network reviews         # los casos que juzgó este host
 sudo arx network preview <ref>   # exactamente lo que se informaría de un bloqueo (no se envía nada)
 ```
@@ -2624,7 +2625,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |
-| `arx network` | `status`, `join`, `leave`, `reviews`, `preview <ref>` | la red de Arx (jurado de pares) |
+| `arx network` | `status`, `join`, `leave`, `sync`, `reviews`, `preview <ref>` | la red de Arx (jurado de pares) |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que sugiere Arx (palabra) |
 | `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <fichero>`, `--from <fichero>`, `--title <texto>` | el ruido en este host; lo que Arx hizo aquí, en público (sección 11.6) |
 | `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | en qué gasta CPU el guardián en marcha |

@@ -578,7 +578,7 @@ def due(cfg: dict | None, now: float | None = None) -> bool:
 
 
 def participate(cfg: dict | None, post=None, fetch=None, now: float | None = None, judge=None, analyze=None,
-                master: str | None = None) -> dict:
+                master: str | None = None, force: bool = False) -> dict:
     """Un ciclo: latido, informes pendientes, paneles (muestras de lo propio y votos de lo que toca juzgar)."""
     from arx.ai import peerreview
     from arx.modules import vaccines
@@ -592,7 +592,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
         return {**out, "why": ["no AI provider on this host: it cannot report or judge"]}
     ident = identity()
     st = _load()
-    if now - float(st.get("last_beat_try") or 0) >= BEAT_EVERY_S:
+    if force or now - float(st.get("last_beat_try") or 0) >= BEAT_EVERY_S:
         out["beat"] = beat(cfg, post, now, ai=has_ai)
         fresh = _load()   # beat() apuntó su hora en el fichero: que el volcado final no la pise con la vieja
         for k in ("last_beat", "last_beat_try", "clock_skew_s"):
@@ -600,7 +600,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
                 st[k] = fresh[k]
     # informes pendientes (la IA de este host decide si salen)
     for ip, entry in list((st.get("outbox") or {}).items()):
-        if entry.get("state") != "candidate" or now - float(entry.get("tried") or 0) < SEND_RETRY_S:
+        if entry.get("state") != "candidate" or (not force and now - float(entry.get("tried") or 0) < SEND_RETRY_S):
             continue
         entry["tried"] = now
         obj, samples, why = prepare(cfg, entry, ident, now, judge, analyze)
@@ -616,7 +616,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
         elif 200 <= status < 300:
             entry.update(state="held", why="the relay answered another case id")
     # paneles
-    if now - float(st.get("last_panels") or 0) >= PANELS_EVERY_S:
+    if force or now - float(st.get("last_panels") or 0) >= PANELS_EVERY_S:
         st["last_panels"] = now
         try:
             raw = (fetch or _http_get)(s["panels_url"])
@@ -727,7 +727,7 @@ def preview_text(cfg: dict | None, blocks: list[dict]) -> str:
 
 
 def cli(args: list[str]) -> int:
-    """arx network [status|join|leave|reviews|preview <ref>]"""
+    """arx network [status|join|leave|sync|reviews|preview <ref>]"""
     cmd = args[0] if args else "status"
     cfg = config.load_config() or {}
     if cmd == "status":
@@ -747,6 +747,27 @@ def cli(args: list[str]) -> int:
         else:
             print(tr("Left the Arx network. This host keeps receiving what the network approves (network.feed)."))
         return 0
+    if cmd == "sync":
+        if os.geteuid() != 0:
+            print(tr("Needs root (sudo)."))
+            return 1
+        if _running.is_set():
+            return 0
+        _running.set()
+        try:
+            res = participate(cfg, force=True)
+        finally:
+            _running.clear()
+        print(tr("beat {b} · reports sent {s} · samples {m} · reviews {r}",
+                 b=(res.get("beat") or {}).get("status", "—"), s=res["sent"], m=res["samples"], r=res["reviewed"]))
+        for why in res["why"]:
+            print("  · " + why)
+        from arx.modules import vaccines
+        out = vaccines.update_network()
+        print(tr("network channel: {r}", r=out.get("reason") or tr("{n} applied, {w} withdrawn",
+                                                                    n=len(out.get("applied") or []),
+                                                                    w=len(out.get("withdrawn") or []))))
+        return 0
     if cmd == "reviews":
         for case, v in sorted((_load().get("voted") or {}).items(), key=lambda kv: -float(kv[1].get("at") or 0)):
             print(f"  {time.strftime('%Y-%m-%d %H:%M', time.gmtime(v.get('at') or 0))}  {v.get('target')}  "
@@ -762,5 +783,5 @@ def cli(args: list[str]) -> int:
             return 1
         print(preview_text(cfg, hits))
         return 0
-    print(tr("usage: arx network [status|join|leave|reviews|preview <ref>]"))
+    print(tr("usage: arx network [status|join|leave|sync|reviews|preview <ref>]"))
     return 2
