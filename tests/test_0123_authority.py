@@ -10,6 +10,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import base64
+import collections
 import contextlib
 import hashlib
 import io
@@ -1183,6 +1184,35 @@ class RealReceiver(unittest.TestCase):
         applied = host_reads(w.read("network.json"), w.t, {})
         self.assertEqual((applied["ok"], applied["rejected"], applied["applied"]), (True, [], [f"net.{cid[:16]}"]))
 
+    def test_with_several_buckets_each_host_reads_only_its_own_page_with_the_real_client(self):
+        """El autor de verdad reparte en varios cubos (se baja el tope de página para forzarlo) y el cliente de verdad de
+        peers lee la página de su llave (jurado) o la del case_id de su informe, y solo esa."""
+        w = mature(self)
+        w.ready_for_a_report()
+        cids = [w.report(w.nodes[i], target=f"45.9.152.{i + 1}", at=int(w.t) - i) for i in range(5)]
+        for cid in cids:
+            w.draw(cid)
+        panels = w.panels()
+        one_bucket = len(w.read("network-panels-1.json"))
+        # la página de un jurado lleva todos los casos que juzga: el tope deja sitio al que más juzga, y a nadie más
+        most = max(collections.Counter(m["node"] for p in panels for m in p["panel"]).values())
+        limit = (one_bucket - 200) * (most + 1) // len(panels)
+        self.assertLess(limit, one_bucket)                                          # con un solo cubo no cabrían
+        with mock.patch.object(authority, "PAGE_MAX", limit):
+            w.t += 600
+            w.cycle()
+        buckets = w.published("network-panels.json", "panels")["buckets"]
+        self.assertGreater(buckets, 1)
+        self.assertFalse([line for line in w.logs if "overflow" in line])           # ningún caso retenido
+        for cid in cids:
+            readers = [("reporter", cid)] + [("juror", m["node"]) for m in w.panel(cid)["panel"]]
+            self.assertEqual(len(readers), 8)
+            for role, key in readers:
+                found, why, asked = host_panels(w.read, w.t, {}, [key])
+                self.assertEqual(why, "", (role, key))
+                self.assertIn(cid, [p["case_id"] for p in found], (role, key))
+                self.assertEqual(asked, ["network-panels.json", f"network-panels-{jury.bucket(key, buckets) + 1}.json"])
+
 
 # ── publicar también por el relevo ───────────────────────────────────────────
 class Publishing(unittest.TestCase):
@@ -1812,6 +1842,131 @@ class PoolPages(unittest.TestCase):
                              count - 1)                                                   # justo en el límite: ya no
 
 
+    def test_an_entry_that_alone_does_not_fit_a_page_is_refused_not_put_out_of_the_limit(self):
+        big = {**pool_entries(1)[0], "prefix_h": "p" * 5000}
+        with self.assertRaises(ValueError):
+            authority.pool_pages([big], "prod", 5, limit=2_000)
+        with self.assertRaises(ValueError):                                          # ni en medio de otras
+            authority.pool_pages(pool_entries(3) + [big], "prod", 5, limit=2_000)
+        self.assertEqual(len(authority.pool_pages(pool_entries(3), "prod", 5, limit=2_000)), 1)
+
+
+class PoolEntries(unittest.TestCase):
+    """Una entrada de la piscina se valida acotada antes de publicarse: la que no vale no entra en la foto."""
+
+    GOOD = pool_entries(1)[0]
+
+    def problem(self, **over):
+        return authority.pool_entry_problem({**self.GOOD, **over})
+
+    def test_a_well_formed_entry_has_no_problem(self):
+        self.assertIsNone(authority.pool_entry_problem(self.GOOD))
+        self.assertIsNone(self.problem(country="C" * 8, prefix_h="p" * 128, asn=2 ** 32))
+
+    def test_every_field_is_bounded(self):
+        for over, why in (({"asn": -1}, "asn"), ({"asn": 2 ** 32 + 1}, "asn"), ({"asn": True}, "asn"),
+                          ({"asn": "1"}, "asn"), ({"asn": None}, "asn"),
+                          ({"country": ""}, "network"), ({"country": "C" * 9}, "network"), ({"country": 5}, "network"),
+                          ({"prefix_h": ""}, "network"), ({"prefix_h": "p" * 129}, "network"),
+                          ({"prefix_h": None}, "network"),
+                          ({"node": "zz"}, "key"), ({"node": "A" * 64}, "key"), ({"x25519": None}, "key"),
+                          ({"x25519": "a" * 63}, "key")):
+            self.assertEqual(self.problem(**over), why, over)
+
+    def test_an_entry_with_other_fields_than_the_pool_has_is_not_one(self):
+        self.assertEqual(authority.pool_entry_problem({**self.GOOD, "extra": 1}), "fields")
+        self.assertEqual(authority.pool_entry_problem({k: v for k, v in self.GOOD.items() if k != "asn"}), "fields")
+
+    def test_one_that_does_not_fit_a_page_is_a_size_problem(self):
+        self.assertEqual(authority.pool_entry_problem(self.GOOD, limit=100), "size")
+        self.assertIsNone(authority.pool_entry_problem(self.GOOD, limit=authority.PAGE_MAX))
+
+    def test_the_page_must_be_below_the_limit_with_the_entry_alone_in_it(self):
+        """La página de una sola entrada, en el peor caso de dígitos, pesa justo `overhead + entrada`."""
+        item = authority._canonical(self.GOOD)
+        worst = authority.pool_pages([self.GOOD], "prod", 2 ** 40, limit=10 ** 6)[0]
+        self.assertLessEqual(len(worst), authority.POOL_PAGE_OVERHEAD + len(item))         # el peor caso es una cota
+        exact = authority.POOL_PAGE_OVERHEAD + len(item)
+        self.assertEqual(authority.pool_entry_problem(self.GOOD, limit=exact), "size")
+        self.assertIsNone(authority.pool_entry_problem(self.GOOD, limit=exact + 1))
+        with self.assertRaises(ValueError):
+            authority.pool_pages([self.GOOD], "prod", 5, limit=exact)
+        self.assertEqual(len(authority.pool_pages([self.GOOD], "prod", 5, limit=exact + 1)), 1)
+
+    def test_a_node_whose_entry_is_out_of_bounds_is_left_out_with_a_log_and_the_pool_stays_consistent(self):
+        w = mature(self)
+        victim, another = w.nodes[7].pub, w.nodes[8].pub
+        w.authority.store.db.execute("UPDATE nodes SET prefix_h = ? WHERE node = ?", ("p" * 129, victim))
+        w.authority.store.db.execute("UPDATE nodes SET country = ? WHERE node = ?", ("C" * 9, another))
+        w.t += HOUR
+        w.authority.snapshot_pool()
+        w.authority.publish()
+        pool = w.pool()
+        keys = {e["node"] for e in pool["entries"]}
+        self.assertEqual((pool["size"], len(keys), victim in keys, another in keys), (18, 18, False, False))
+        self.assertEqual(len([line for line in w.logs if "left out of the pool" in line]), 2)
+        self.assertEqual(jury.pool_root(pool["entries"]), pool["pool_root"])          # lo publicado es lo que se firmó
+        authority.audit_pool(w.read, master=MASTER_PUB, now=w.t)
+        self.assertTrue(all(len(w.read(f"network-pool-{k}.json")) < authority.PAGE_MAX
+                            for k in range(1, len(pool["pages"]) + 1)))
+
+    def newcomers(self, w, count):
+        """`count` nodos que hoy cumplen todo para ser jurados y aún no han sido admitidos (el más antiguo, primero)."""
+        now = int(w.t)
+        made = [Node(100 + i) for i in range(count)]
+        for i, n in enumerate(made):
+            w.authority.store.db.execute(
+                "INSERT INTO nodes(node, first_seen, last_seen, beat_at, x25519, ai, participate, version, asn, country, "
+                "prefix_h, admitted, suspended_until, net_since) VALUES(?,?,?,?,?,1,1,'0.1.0',?,?,?,NULL,0,?)",
+                (n.pub, now - 20 * DAY + i, now, now, n.x25519, n.asn, n.country, n.prefix, now - 20 * DAY + i))
+            for back in range(14):
+                w.authority.store.db.execute("INSERT OR IGNORE INTO seen_days(node, day) VALUES(?, ?)",
+                                             (n.pub, now // DAY - back))
+        return made
+
+    def admitted_today(self, w, nodes):
+        period = int(w.t) // DAY
+        return sum(w.authority.store.one("SELECT admitted FROM nodes WHERE node = ?", n.pub)[0] == period for n in nodes)
+
+    def test_a_bad_member_does_not_change_how_many_newcomers_are_admitted(self):
+        """El cupo de altas es el 2 % de los miembros: un miembro cuya entrada no vale se queda fuera de la foto, pero
+        sigue contando para el cupo (la admisión no depende de lo que se publique)."""
+        w = mature(self)
+        w.t += DAY
+        w.beat_all()
+        made = self.newcomers(w, 12)
+        w.authority.store.db.execute("UPDATE nodes SET prefix_h = ? WHERE node = ?", ("p" * 129, w.nodes[3].pub))
+        with mock.patch.object(authority, "ADMIT_SHARE", 0.5):                       # cupo = max(5, 20 × 0,5) = 10
+            w.authority.snapshot_pool()
+        self.assertEqual(self.admitted_today(w, made), 10)
+        pool = w.authority.store.one("SELECT size, entries FROM pools ORDER BY h DESC")
+        self.assertEqual(pool["size"], 20 - 1 + 10)                                  # el miembro malo, fuera de la foto
+        self.assertNotIn(w.nodes[3].pub, [e["node"] for e in json.loads(pool["entries"])])
+
+    def test_a_bad_newcomer_takes_its_place_in_the_queue_and_stays_out_of_the_photo(self):
+        w = mature(self)
+        w.t += DAY
+        w.beat_all()
+        made = self.newcomers(w, 12)
+        w.authority.store.db.execute("UPDATE nodes SET prefix_h = ? WHERE node = ?", ("p" * 129, made[0].pub))
+        w.authority.snapshot_pool()                                                  # cupo: max(5, 2 % de 20) = 5
+        self.assertEqual(self.admitted_today(w, made), 5)                            # el cupo no se corre por el malo
+        self.assertEqual(self.admitted_today(w, made[:1]), 1)                        # el más antiguo ocupa su plaza
+        entries = json.loads(w.authority.store.one("SELECT entries FROM pools ORDER BY h DESC")["entries"])
+        keys = {e["node"] for e in entries}
+        self.assertEqual((len(keys), made[0].pub in keys), (20 + 4, False))
+        self.assertEqual(len([line for line in w.logs if "left out of the pool" in line]), 1)
+
+    def test_an_entry_that_would_not_fit_the_page_is_left_out_whatever_its_fields_say(self):
+        w = mature(self)
+        w.t += HOUR
+        with mock.patch.object(authority, "PAGE_MAX", 100):                           # ninguna cabe: la foto queda vacía
+            w.authority.snapshot_pool()
+        row = w.authority.store.one("SELECT size FROM pools ORDER BY h DESC LIMIT 1")
+        self.assertEqual(row["size"], 0)
+        self.assertEqual(len([line for line in w.logs if "left out of the pool" in line]), 20)
+
+
 class PagedPublishing(unittest.TestCase):
     """La autoridad de verdad, con paneles inventados y un límite pequeño para que haya muchas páginas."""
 
@@ -1938,6 +2093,21 @@ class PagedPublishing(unittest.TestCase):
                             for line in self.w.logs), self.w.logs)
         self.assertIn("network-panels.json", self.w.relay.uploads)                  # nunca deja la publicación sin hacer
 
+    def test_an_index_that_does_not_describe_the_pages_it_would_ship_is_signed_again(self):
+        """Mismo contenido y mismos cubos, pero las páginas ya no son las que firmó el índice guardado (otra versión del
+        código, por ejemplo): se firma uno nuevo con otro serial, nunca se publica el viejo sobre páginas nuevas."""
+        self.w.cycle()
+        first = self.w.published("network-panels.json", "panels")
+        last = self.w.authority.store.meta("signed:panels")
+        stale = consensus.seal({**consensus.unseal(last["sealed"], NAS_PUB), "pages": ["0" * 64] * first["buckets"]}, NAS)
+        with self.w.authority.store.tx():
+            self.w.authority.store.set_meta("signed:panels", {**last, "sealed": stale})
+        self.w.t += 600
+        self.w.cycle()
+        second = self.w.published("network-panels.json", "panels")
+        self.assertGreater(second["serial"], first["serial"])
+        self.assertEqual(self.w.pages("panels")[0]["buckets"], first["buckets"])         # y los hashes cuadran con las páginas
+
     def test_a_new_limit_with_the_same_cases_gives_a_new_index_with_a_new_serial(self):
         self.w.cycle()
         first = self.w.published("network-panels.json", "panels")
@@ -1968,6 +2138,7 @@ class PagedPublishing(unittest.TestCase):
                     oldest = max(oldest, int(self.w.t) - self.w.relay.published[name]["at"])
             self.assertEqual(self.w.read("network-panels-1.json"), panel_files)       # y sin cambiar nada: solo refresco
         self.assertLess(oldest, 7 * DAY)
+        self.assertLessEqual(authority.PUBLISH_REFRESH_S, 6 * HOUR)
         self.assertLessEqual(oldest, 6 * HOUR + step)                              # el refresco de 6 h del brief
 
     def test_tidying_one_family_never_touches_the_other(self):
@@ -2082,14 +2253,30 @@ class PoolAudit(unittest.TestCase):
         self.assertGreater(result["pages"], 1)
 
     def test_a_page_that_was_touched_is_found(self):
+        """Un solo valor cambiado, con JSON válido y todo lo demás en su sitio: solo el hash del índice lo delata."""
         directory = self.copy()
         path = os.path.join(directory, "network-pool-2.json")
         with open(path, "rb") as f:
-            raw = f.read()
+            page = json.loads(f.read())
+        page["entries"][0]["country"] = "ZZ"
         with open(path, "wb") as f:
-            f.write(raw.replace(b"C1", b"C9", 1) if b"C1" in raw else raw[:-3] + b"}  ")
-        with self.assertRaisesRegex(ValueError, "page 2"):
+            f.write(jury.canonical(page))
+        with self.assertRaisesRegex(ValueError, "page 2 does not match the hash"):
             self.audit(directory)
+
+    def test_a_page_that_says_it_belongs_elsewhere_is_found_even_when_its_hash_is_right(self):
+        index, pages = self.w.pages("pool")
+        for field, value in (("ctx", "arx-pool-page-v2"), ("net", "lab"), ("h", index["h"] - 1), ("page", 2),
+                             ("entries", {})):
+            directory = self.copy()
+            page = {**pages[0], field: value}
+            raw = jury.canonical(page)
+            with open(os.path.join(directory, "network-pool-1.json"), "wb") as f:
+                f.write(raw)
+            self.rewrite_index(directory, lambda body, r=raw: body.update(
+                {"pages": [hashlib.sha256(r).hexdigest()] + body["pages"][1:]}))
+            with self.assertRaisesRegex(ValueError, "page 1 is not a page of this snapshot", msg=field):
+                self.audit(directory)
 
     def test_a_missing_page_is_found(self):
         directory = self.copy()
@@ -2149,6 +2336,68 @@ class PoolAudit(unittest.TestCase):
             authority.audit_pool(self.reader(), master=secret("otra").hex(), now=self.w.t)
         with self.assertRaisesRegex(ValueError, "net"):
             self.audit(expect_net="lab")
+
+    def rewrite_outer(self, directory, field, mutate, key):
+        """Rehace `field` ('delegation' o 'pool') del índice con `mutate(cuerpo)` y la firma de `key`."""
+        path = os.path.join(directory, "network-pool.json")
+        with open(path) as f:
+            outer = json.load(f)
+        signer = MASTER_PUB if field == "delegation" else NAS_PUB
+        body = consensus.unseal(outer[field], signer)
+        mutate(body)
+        outer[field] = consensus.seal(body, key)
+        with open(path, "w") as f:
+            json.dump(outer, f)
+
+    def test_an_index_that_is_not_a_pool_index_is_not_audited(self):
+        for field, value in (("ctx", "arx-panels-v1"), ("kind", "network-panels")):
+            directory = self.copy()
+            self.rewrite_index(directory, lambda body, f=field, v=value: body.update({f: v}))
+            with self.assertRaisesRegex(ValueError, "malformed", msg=field):
+                self.audit(directory)
+
+    def test_the_command_line_audits_against_the_net_of_the_state_it_runs_on(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        lab = World(root, [Node(i, asn=64500, country="ES", prefix="mismo") for i in range(3)], net="lab")
+        self.addCleanup(lab.authority.close)
+        lab.beat_all()
+        lab.cycle()
+        self.assertTrue(os.path.exists(os.path.join(lab.out, "network-pool.json")))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = authority.main(["pool", "--state", self.w.state, "--master", MASTER_PUB, "--source", lab.out],
+                                  resolve=NOWHERE, clock=lambda: lab.t, log=self.w.logs.append)
+        data = json.loads(out.getvalue())
+        self.assertEqual((code, data["audit"]["ok"]), (1, False))
+        self.assertIn("net", data["audit"]["error"])
+
+    def test_a_delegation_out_of_its_window_is_not_audited(self):
+        for shift in (40 * DAY, -40 * DAY):                      # ya caducada / aún no vigente
+            with self.assertRaisesRegex(ValueError, "delegation"):
+                authority.audit_pool(self.reader(), master=MASTER_PUB, now=self.w.t + shift)
+
+    def test_a_delegation_longer_than_thirty_days_is_not_audited(self):
+        directory = self.copy()
+
+        def stretch(body):
+            start = datetime.fromisoformat(body["not_before"])
+            body["not_after"] = (start + timedelta(days=31)).isoformat(timespec="seconds")
+        self.rewrite_outer(directory, "delegation", stretch, MASTER)
+        with self.assertRaisesRegex(ValueError, "delegation"):
+            self.audit(directory)
+
+    def test_an_index_signed_by_another_key_than_the_delegated_one_is_not_audited(self):
+        directory = self.copy()
+        self.rewrite_outer(directory, "pool", lambda body: None, secret("otra"))
+        with self.assertRaisesRegex(ValueError, "signature"):
+            self.audit(directory)
+
+    def test_a_delegation_of_another_net_is_not_audited(self):
+        directory = self.copy()
+        self.rewrite_outer(directory, "delegation", lambda body: body.update({"net": "lab"}), MASTER)
+        with self.assertRaisesRegex(ValueError, "net"):
+            self.audit(directory)
 
     def test_the_command_line_audits_what_the_state_published_and_what_the_relay_serves(self):
         out = io.StringIO()
