@@ -52,7 +52,7 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
 
 - **Qué se publica:** tres índices firmados (`network.json`, `network-panels.json`, `network-pool.json`) y las páginas
   de los dos últimos (`network-panels-<b>.json`, `network-pool-<k>.json`). Las páginas no van firmadas: el índice firma
-  el sha256 de sus bytes exactos. El relevo guarda cada fichero en una fila de ≤ 1,9 MB; las páginas, de ≤ 1,5 MB.
+  el sha256 de sus bytes exactos. El relevo guarda cada fichero en una fila de ≤ 1,9 MB; las páginas, de menos de 1,5 MB.
   - **Paneles:** `B` cubos (potencia de 2 de 1 a 256, la menor con la que todas las páginas caben). Cada caso va a la
     página de cada uno de sus jurados y a la de su `case_id` (`jury.bucket`): cada Arx baja la de su llave y las de sus
     informes. Si ni con 256 caben, se retienen los casos de plazo más lejano y el registro dice `panels overflow: N
@@ -60,9 +60,16 @@ ni el VPS aceptan conexiones. `--no-publish` solo los deja en `--out`.
   - **Orden:** primero el feed; luego las páginas de los paneles y, solo si subieron todas, su índice; luego lo mismo
     con la piscina. Un fallo en una familia se registra (`publish … failed`), se repite en el ciclo siguiente y no
     detiene a las demás.
+  - **Si un índice no sube:** el relevo se queda con páginas nuevas bajo el índice viejo. Cada página se comprueba
+    contra el hash que firma el índice, así que el cliente que lo baje en ese hueco ve que no cuadra, lo trata como
+    «no disponible este ciclo» y reintenta en el siguiente: es un hueco de disponibilidad, nunca una mezcla de
+    versiones. Las páginas pesan **menos** de 1 500 000 bytes (estricto).
+  - **Refresco:** el relevo borra lo que lleva más de 7 días sin subirse; lo que cita el índice vigente se vuelve a
+    subir cada 6 h aunque no cambie.
   - **Piscina (solo auditoría):** `pool` baja el índice y todas las páginas (por defecto, lo que este estado publicó en
     `--out`; con `--source https://…/vaccines`, lo que sirve el relevo), comprueba delegación, firma, hashes, orden de
-    llaves, tamaño y `pool_root`. Sale con código 1 si algo no cuadra.
+    llaves, tamaño y `pool_root`. Sale con código 1 si algo no cuadra
+    o si no hay qué auditar (sin `--source` y sin nada publicado todavía: «not audited»).
 - **Red estable:** un jurado necesita 14 días con su ASN y su país sin cambiar (7 quien informa), y el informe tiene que
   llegar del ASN y el país de sus latidos (si no, `network`). El /16 puede variar. En un estado anterior, `net_since`
   se rellena con el alta de cada nodo al abrirlo.

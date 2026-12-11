@@ -73,7 +73,7 @@ KEEP_S = 90 * DAY                    # casos, fotos y nodos sin latido
 DELEGATION_WARN = timedelta(days=5)
 MAX_DELEGATION = timedelta(days=30)
 # la pública maestra que lleva cada Arx (vaccines.ASL_PUBKEY): la delegación tiene que estar firmada con su privada
-PAGE_MAX = 1_500_000                  # bytes por página publicada; el relevo admite 1,9 MB por fichero
+PAGE_MAX = 1_500_000                  # toda página pesa menos que esto (estricto); el relevo admite 1,9 MB por fichero
 PANELS_PAGE, POOL_PAGE = "network-panels-{}.json", "network-pool-{}.json"
 _PAGE_FILE = re.compile(r"network-(panels|pool)-([1-9][0-9]*)\.json")
 MASTER_PUBKEY = "27f571fdc377b08b6291f42997ce42f31c3686cfbff2aa17a44c9a812f1d4e03"
@@ -183,7 +183,7 @@ def panel_pages(panels: list[dict], net: str, serial: int, limit: int | None = N
 
     Cada caso va a la página del cubo de cada uno de sus jurados y a la de su case_id (así quien informa encuentra el suyo
     sin publicar quién es). Se toma la menor cantidad de cubos (potencia de 2, de 1 a 256) con la que todas las páginas
-    caben en `limit` bytes. Si ni con 256, se queda con 256 y retiene los casos de plazo más lejano hasta que quepa:
+    pesan menos de `limit` bytes. Si ni con 256, se queda con 256 y retiene los casos de plazo más lejano hasta que quepa:
     `retenidos` dice cuántos. Nunca deja la publicación sin hacer. Las páginas son JSON canónico, casos por case_id."""
     limit = PAGE_MAX if limit is None else limit
     encoded = {p["case_id"]: _canonical(p) for p in panels}
@@ -200,7 +200,7 @@ def panel_pages(panels: list[dict], net: str, serial: int, limit: int | None = N
         return pages
 
     def fits(pages: list[list[str]], buckets: int) -> bool:
-        return all(len(head(b, buckets)) + sum(len(encoded[c]) for c in ids) + max(0, len(ids) - 1) <= limit
+        return all(len(head(b, buckets)) + sum(len(encoded[c]) for c in ids) + max(0, len(ids) - 1) < limit
                    for b, ids in enumerate(pages))
 
     held = 0
@@ -223,7 +223,7 @@ def panel_pages(panels: list[dict], net: str, serial: int, limit: int | None = N
 
 
 def pool_pages(entries: list[dict], net: str, h: int, limit: int | None = None) -> list[bytes]:
-    """La foto de la piscina en trozos de ≤ `limit` bytes, en el orden en que vienen (el de llave). Es solo para auditar.
+    """La foto de la piscina en trozos de menos de `limit` bytes, en el orden en que vienen (el de llave). Solo para auditar.
     Más de 256 páginas no caben en lo que el relevo publica: ValueError (mejor no publicar que publicar a medias)."""
     limit = PAGE_MAX if limit is None else limit
     encoded = [_canonical(e) for e in entries]
@@ -234,7 +234,7 @@ def pool_pages(entries: list[dict], net: str, h: int, limit: int | None = None) 
     chunks: list[list[bytes]] = [[]]
     used = len(head(1))
     for item in encoded:
-        if chunks[-1] and used + len(item) + len(chunks[-1]) > limit:     # lo que ya hay + una coma por cada una + la nueva
+        if chunks[-1] and used + len(item) + len(chunks[-1]) >= limit:    # lo que ya hay + una coma por cada una + la nueva
             chunks.append([])
             used = len(head(len(chunks)))
         chunks[-1].append(item)
@@ -990,7 +990,12 @@ class Authority:
     def publish(self) -> None:
         """Lo publicado, por familias y en este orden: el feed (acotado por MAX_ITEMS, por su cuenta); las páginas de los
         paneles y, solo si subieron todas, su índice; las de la piscina y, solo si subieron todas, su índice. Si una
-        familia falla se dice y se repite en el ciclo siguiente, sin detener a las demás."""
+        familia falla se dice y se repite en el ciclo siguiente, sin detener a las demás.
+
+        Si un índice no llega a subir, el relevo se queda con páginas nuevas bajo el índice viejo: cada página se
+        comprueba contra el hash que firma el índice, así que un cliente que lo baje en ese hueco ve que no cuadra,
+        la trata como «no disponible este ciclo» y reintenta en el siguiente. Es un hueco de disponibilidad: nunca
+        mezcla páginas de una versión con el índice de otra."""
         delegation = self.delegation()
         if delegation is None:
             return
@@ -1191,13 +1196,14 @@ def _command(authority: Authority, a: argparse.Namespace) -> int:
             summary = {"h": pool["h"], "root": pool["root"], "prev": pool["prev"], "size": pool["size"],
                        "asns": pool["asns"], "countries": len({e["country"] for e in entries})}
             source = a.source or authority.store.meta("out")
-            if source:                      # lo publicado, auditado como lo haría cualquiera: todas las páginas
-                try:
-                    summary["audit"] = audit_pool(authority.reader(source), a.master, authority.clock(), authority.net)
-                except ValueError as e:
-                    summary["audit"] = {"ok": False, "error": str(e)}
+            try:                            # lo publicado, auditado como lo haría cualquiera: todas las páginas
+                if not source:
+                    raise ValueError("not audited: no --source, and this state has not published anything yet")
+                summary["audit"] = audit_pool(authority.reader(source), a.master, authority.clock(), authority.net)
+            except ValueError as e:
+                summary["audit"] = {"ok": False, "error": str(e)}
             print(json.dumps(summary, indent=1))
-            return 0 if summary.get("audit", {}).get("ok", True) else 1
+            return 0 if summary["audit"]["ok"] else 1
     elif a.cmd == "rewind":                                # si se reconstruye el relevo: volver a tirar de todo
         with authority.store.tx():
             authority.store.db.execute("DELETE FROM meta WHERE k = 'cursor'")

@@ -1486,9 +1486,12 @@ class StableNetwork(unittest.TestCase):
         w = self.w
         self.assertTrue(w.authority._juror_ok(self.row(), int(w.t)))
         self.move(self.node, asn=64999)
+        since = self.row()["net_since"]
         self.assertFalse(w.authority._juror_ok(self.row(), int(w.t)))
         w.days(13)
         self.assertFalse(w.authority._juror_ok(self.row(), int(w.t)))   # 13 días: aún no
+        self.assertFalse(w.authority._juror_ok(self.row(), since + 14 * DAY - 1))     # ni un segundo antes…
+        self.assertTrue(w.authority._juror_ok(self.row(), since + 14 * DAY))          # …ni uno después
         w.days(1)
         self.assertTrue(w.authority._juror_ok(self.row(), int(w.t)))    # 14 días desde el cambio
 
@@ -1535,6 +1538,9 @@ class StableNetwork(unittest.TestCase):
         w.cycle()
         self.rejected(cid, "reporter")
         w.days(6)
+        since = w.authority.store.one("SELECT net_since FROM nodes WHERE node = ?", reporter.pub)[0]
+        self.assertFalse(w.authority._reporter_ok(reporter.pub, since + 7 * DAY - 1))
+        self.assertTrue(w.authority._reporter_ok(reporter.pub, since + 7 * DAY))
         cid = w.report(reporter, target="45.9.148.131")
         w.cycle()
         self.rejected(cid, "reporter")
@@ -1665,23 +1671,23 @@ class PagePartition(unittest.TestCase):
         panels = [fake_panel(i) for i in range(200)]
         for limit in (400_000, 120_000, 60_000, 40_000, 25_000):
             buckets, pages, held = authority.panel_pages(panels, "prod", self.SERIAL, limit)
-            fitting = [b for b in jury.BUCKETS if max(map(len, oracle_pages(panels, b, self.SERIAL))) <= limit]
+            fitting = [b for b in jury.BUCKETS if max(map(len, oracle_pages(panels, b, self.SERIAL))) < limit]
             self.assertEqual((buckets, held), (fitting[0], 0), limit)
             self.assertEqual(pages, oracle_pages(panels, buckets, self.SERIAL), limit)
-            self.assertTrue(all(len(raw) <= limit for raw in pages))
+            self.assertTrue(all(len(raw) < limit for raw in pages))
         self.assertGreater(buckets, 1)
 
-    def test_the_limit_counts_every_byte_of_the_page_and_is_inclusive(self):
+    def test_the_limit_counts_every_byte_of_the_page_and_a_page_must_be_below_it(self):
         panels = [fake_panel(i) for i in range(30)]
 
         def smallest(limit):
-            return next((b for b in jury.BUCKETS if max(map(len, oracle_pages(panels, b, self.SERIAL))) <= limit), None)
+            return next((b for b in jury.BUCKETS if max(map(len, oracle_pages(panels, b, self.SERIAL))) < limit), None)
         for buckets in (4, 16):
             biggest = max(map(len, oracle_pages(panels, buckets, self.SERIAL)))
-            for limit in (biggest, biggest - 1):
+            for limit in (biggest + 1, biggest):                   # con `biggest` justo, esa página ya no queda por debajo
                 got, pages, held = authority.panel_pages(panels, "prod", self.SERIAL, limit)
                 self.assertEqual((got, held), (smallest(limit), 0), limit)
-                self.assertTrue(all(len(raw) <= limit for raw in pages), limit)
+                self.assertTrue(all(len(raw) < limit for raw in pages), limit)
 
     def test_a_case_is_in_the_page_of_each_juror_and_of_its_case_id_and_in_no_other(self):
         panels = [fake_panel(i, n=7 if i % 2 else 15) for i in range(60)]
@@ -1703,11 +1709,11 @@ class PagePartition(unittest.TestCase):
         buckets, pages, held = authority.panel_pages(panels, "prod", self.SERIAL, 4_000)
         self.assertEqual((buckets, len(pages)), (256, 256))
         self.assertGreater(held, 0)
-        self.assertTrue(all(len(raw) <= 4_000 for raw in pages))
+        self.assertTrue(all(len(raw) < 4_000 for raw in pages))
         ordered = sorted(panels, key=lambda p: (p["deadline"], p["case_id"]))
         kept = ordered[:len(panels) - held]
         self.assertEqual(pages, oracle_pages(kept, 256, self.SERIAL))               # los de plazo más cercano se quedan
-        self.assertGreater(max(map(len, oracle_pages(ordered[:len(kept) + 1], 256, self.SERIAL))), 4_000)   # y es lo máximo
+        self.assertGreaterEqual(max(map(len, oracle_pages(ordered[:len(kept) + 1], 256, self.SERIAL))), 4_000)  # lo máximo
 
     def test_a_limit_nothing_fits_in_holds_every_case_but_still_makes_the_pages(self):
         buckets, pages, held = authority.panel_pages([fake_panel(i) for i in range(5)], "prod", self.SERIAL, 300)
@@ -1737,7 +1743,7 @@ class PoolPages(unittest.TestCase):
         entries = pool_entries(12_000)
         pages = authority.pool_pages(entries, "prod", 480_000)
         self.assertGreater(len(pages), 1)
-        self.assertTrue(all(len(raw) <= authority.PAGE_MAX for raw in pages))
+        self.assertTrue(all(len(raw) < authority.PAGE_MAX for raw in pages))
         got = []
         for k, raw in enumerate(pages, 1):
             page = json.loads(raw)
@@ -1751,10 +1757,10 @@ class PoolPages(unittest.TestCase):
         pages = authority.pool_pages(pool_entries(300), "prod", 7, limit=6_000)
         self.assertGreater(len(pages), 3)
         sizes = [len(json.loads(raw)["entries"]) for raw in pages]
-        self.assertTrue(all(len(raw) <= 6_000 for raw in pages))
+        self.assertTrue(all(len(raw) < 6_000 for raw in pages))
         one_more = jury.canonical({"ctx": "arx-pool-page-v1", "net": "prod", "h": 7, "page": 1,
                                    "entries": pool_entries(sizes[0] + 1)})
-        self.assertGreater(len(one_more), 6_000)                                    # la primera no admitía otra entrada
+        self.assertGreaterEqual(len(one_more), 6_000)                               # la primera no admitía otra entrada
 
     def test_an_empty_pool_is_one_empty_page(self):
         (raw,) = authority.pool_pages([], "prod", 5)
@@ -1769,14 +1775,14 @@ class PoolPages(unittest.TestCase):
         with self.assertRaises(ValueError):
             authority.pool_pages(pool_entries(257), "prod", 5, limit=400)
 
-    def test_the_limit_is_inclusive_for_pool_pages_too(self):
+    def test_a_pool_page_is_below_the_limit_not_just_at_it(self):
         entries = pool_entries(40)
         for count in (3, 7):
             page = jury.canonical({"ctx": "arx-pool-page-v1", "net": "prod", "h": 5, "page": 1, "entries": entries[:count]})
-            pages = authority.pool_pages(entries, "prod", 5, limit=len(page))
-            self.assertEqual(len(json.loads(pages[0])["entries"]), count)               # cabe justo
-            self.assertEqual(len(json.loads(authority.pool_pages(entries, "prod", 5, limit=len(page) - 1)[0])["entries"]),
-                             count - 1)
+            pages = authority.pool_pages(entries, "prod", 5, limit=len(page) + 1)
+            self.assertEqual(len(json.loads(pages[0])["entries"]), count)               # por debajo del límite: cabe
+            self.assertEqual(len(json.loads(authority.pool_pages(entries, "prod", 5, limit=len(page))[0])["entries"]),
+                             count - 1)                                                   # justo en el límite: ya no
 
 
 class PagedPublishing(unittest.TestCase):
@@ -1803,7 +1809,7 @@ class PagedPublishing(unittest.TestCase):
         self.assertIn(index["buckets"], jury.BUCKETS)
         self.assertEqual(len(self.names("network-panels")), index["buckets"])
         for raw in (self.w.read(n) for n in self.names("network-panels")):
-            self.assertLessEqual(len(raw), 20_000)
+            self.assertLess(len(raw), 20_000)
             self.assertNotIn("sig", json.loads(raw))                                 # las páginas no van firmadas
         self.assertEqual([p["case_id"] for p in self.w.panels()], sorted(p["case_id"] for p in self.fake))
         self.assertEqual(index["serial"], pages[0]["serial"])
@@ -1916,6 +1922,27 @@ class PagedPublishing(unittest.TestCase):
         self.assertGreater(second["serial"], first["serial"])
         self.assertEqual({p["serial"] for p in self.w.pages("panels")[1]}, {second["serial"]})   # y las páginas, comprobadas
 
+    def test_every_page_the_index_cites_is_uploaded_again_before_the_relay_forgets_it(self):
+        """El relevo borra lo que lleva más de 7 días sin subirse: lo que cita el índice vigente se refresca (≤ 6 h)
+        aunque no cambie. Se recorren 8 días de ciclos y, tras cada uno, ninguna página citada es más vieja que eso."""
+        step, oldest = 3 * HOUR, 0
+        with mock.patch.object(authority, "PAGE_MAX", 60_000):
+            self.w.cycle()
+            panel_files = self.w.read("network-panels-1.json")
+            for _ in range(int(8 * DAY // step)):
+                self.w.t += step
+                self.w.beat_all()
+                self.w.cycle()
+                cited = ["network.json", "network-panels.json", "network-pool.json"]
+                for family in ("panels", "pool"):
+                    cited += [f"network-{family}-{k + 1}.json" for k in range(len(self.w.published(
+                        f"network-{family}.json", family)["pages"]))]
+                for name in cited:
+                    oldest = max(oldest, int(self.w.t) - self.w.relay.published[name]["at"])
+            self.assertEqual(self.w.read("network-panels-1.json"), panel_files)       # y sin cambiar nada: solo refresco
+        self.assertLess(oldest, 7 * DAY)
+        self.assertLessEqual(oldest, 6 * HOUR + step)                              # el refresco de 6 h del brief
+
     def test_tidying_one_family_never_touches_the_other(self):
         self.w.cycle()
         for stray in ("network-pool-7.json", "network-panels-7.json", "network-pool-0.json", "readme-7.json"):
@@ -1966,7 +1993,7 @@ class PoolPublishing(unittest.TestCase):
         self.assertEqual(set(index), {"ctx", "kind", "net", "serial", "issued", "h", "pool_root", "prev", "size", "asns",
                                       "pages"})
         self.assertGreater(len(pages), 1)
-        self.assertTrue(all(len(self.w.read(f"network-pool-{k}.json")) <= 3_000 for k in range(1, len(pages) + 1)))
+        self.assertTrue(all(len(self.w.read(f"network-pool-{k}.json")) < 3_000 for k in range(1, len(pages) + 1)))
         pool = self.w.pool()
         self.assertEqual((len(pool["entries"]), pool["size"]), (20, 20))
         self.assertEqual(jury.pool_root(pool["entries"]), pool["pool_root"])
@@ -2116,6 +2143,17 @@ class PoolAudit(unittest.TestCase):
         self.assertTrue(json.loads(out.getvalue())["audit"]["ok"])
         self.assertEqual(asked[0], "https://relay.test/vaccines/network-pool.json")
         self.assertEqual(len(asked), 1 + json.loads(out.getvalue())["audit"]["pages"])
+
+    def test_a_state_that_has_published_nothing_and_has_no_source_is_not_audited_and_says_so(self):
+        with self.w.authority.store.tx():
+            self.w.authority.store.db.execute("DELETE FROM meta WHERE k = 'out'")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = authority.main(["pool", "--state", self.w.state, "--master", MASTER_PUB], resolve=NOWHERE,
+                                  clock=lambda: self.w.t, log=self.w.logs.append)
+        data = json.loads(out.getvalue())
+        self.assertEqual((code, data["audit"]["ok"], data["size"]), (1, False, 20))      # el resumen sigue ahí
+        self.assertIn("not audited", data["audit"]["error"])
 
     def test_the_command_line_says_so_when_the_audit_fails(self):
         os.unlink(os.path.join(self.w.out, "network-pool-2.json"))
