@@ -118,6 +118,22 @@ def randomness_of(signature_hex: str) -> str:
     return hashlib.sha256(bytes.fromhex(signature_hex)).hexdigest()
 
 
+# ── el reparto por páginas ───────────────────────────────────────────────────
+BUCKETS = tuple(2 ** k for k in range(9))      # 1, 2, 4 … 256: los cubos posibles de lo que la autoridad publica
+
+
+def bucket(key: str, buckets: int) -> int:
+    """El cubo de una llave o de un case_id (64 hex): `int(key[:8], 16) % buckets`, con `buckets` potencia de 2 de 1 a 256.
+
+    La autoridad pone cada caso en el cubo de cada jurado y en el de su case_id; cada Arx baja solo el de su llave y los
+    de sus propios informes. Quien lo implemente fuera de Python usa `tests/vectors/jury.json`."""
+    if type(buckets) is not int or buckets not in BUCKETS:
+        raise ValueError("buckets must be a power of two from 1 to 256")
+    if not _hex64(key):
+        raise ValueError("key must be 64 lowercase hex digits")
+    return int(key[:8], 16) % buckets
+
+
 # ── la piscina y el sorteo ───────────────────────────────────────────────────
 POOL_FIELDS = ("node", "x25519", "asn", "country", "prefix_h")
 

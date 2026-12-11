@@ -1,4 +1,5 @@
 """rc11 · jury: tamaño, sorteo con drand, diversidad, recuento y lo que comprueba cada Arx antes de aplicar un ítem."""
+import json
 import os
 import sys
 import unittest
@@ -55,6 +56,35 @@ class Sizes(unittest.TestCase):
         self.assertLess(emitted - t, jury.DRAND_PERIOD)
         self.assertEqual(jury.drand_round(AT + 1), r)        # misma ventana, misma ronda: no se elige
         self.assertEqual(jury.pool_hour(AT), AT // 3600 - 1)
+
+
+class Buckets(unittest.TestCase):
+    """El reparto de lo publicado por páginas (rc11b): quien baja solo lo suyo."""
+
+    def test_the_shared_vectors(self):
+        with open(os.path.join(os.path.dirname(__file__), "vectors", "jury.json"), encoding="utf-8") as f:
+            vectors = json.load(f)["bucket"]
+        self.assertGreaterEqual(len(vectors), 40)
+        for v in vectors:
+            self.assertEqual(jury.bucket(v["hex"], v["buckets"]), v["bucket"], v)
+
+    def test_a_bucket_is_the_first_eight_hex_digits_modulo_the_count(self):
+        self.assertEqual(jury.bucket("ffffffff" + "0" * 56, 256), 255)
+        self.assertEqual(jury.bucket("00000100" + "f" * 56, 256), 0)        # lo que sigue a 8 dígitos no cuenta
+        self.assertEqual(jury.bucket("0" * 64, 1), 0)
+
+    def test_the_count_is_a_power_of_two_from_1_to_256_and_the_key_is_64_hex(self):
+        for bad in (0, 3, 6, 100, 512, -2, 1.0, True, "2", None):
+            with self.assertRaises(ValueError, msg=bad):
+                jury.bucket("a" * 64, bad)
+        for bad in ("", "a" * 63, "A" * 64, "g" * 64, None, 5, b"a" * 64):
+            with self.assertRaises(ValueError, msg=bad):
+                jury.bucket(bad, 4)
+        self.assertEqual(jury.BUCKETS, tuple(2 ** k for k in range(9)))
+
+    def test_keys_spread_over_every_bucket(self):
+        seen = {jury.bucket(f"{i * 0x1000193 % 2 ** 32:08x}" + "0" * 56, 16) for i in range(400)}
+        self.assertEqual(seen, set(range(16)))
 
 
 class Draw(unittest.TestCase):
