@@ -1736,7 +1736,7 @@ sudo arx network join            # informar y juzgar como par (necesita un prove
 sudo arx network leave           # dejarlo; sigues recibiendo lo que aprueba la red
 sudo arx network sync            # una vuelta ahora: latido, informes pendientes, paneles y el canal de la red
 sudo arx network reviews         # los casos que juzgó este host
-sudo arx network preview <ref>   # exactamente lo que se informaría de un bloqueo (no se envía nada)
+sudo arx network preview <ref>   # lo que se informaría de un bloqueo (no envía nada, ni IA ni sandbox)
 ```
 
 Los hosts que participan informan de los atacantes que confirman y, cuando les toca en el sorteo, juzgan lo que
@@ -1749,7 +1749,7 @@ mira la evidencia; la confianza la calcula el código (tiene que ser 80 o más) 
 El informe va firmado con la llave de tu host y lleva la dirección, su tipo (el C2 de una intrusión confirmada, su
 origen, un reincidente), las tácticas ATT&CK, una línea de tiempo de códigos de los detectores y el veredicto del
 sandbox estático de las muestras. Nada más: ni nombres de máquina, ni cuentas, ni rutas, ni texto libre.
-`arx network preview` lo enseña tal cual.
+`arx network preview` enseña el informe y las muestras candidatas; cuáles viajan lo decide tu sandbox al enviar.
 
 **El jurado.** Se sortea entre los pares elegibles (con IA, que participan y que la red ve desde hace 14 días o más
 desde el mismo proveedor de red y el mismo país) con aleatoriedad pública (drand) de una ronda posterior a la llegada del informe: nadie elige a los jurados, ni quien
