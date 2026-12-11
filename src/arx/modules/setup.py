@@ -100,6 +100,11 @@ def _from_answers(key: str | None, default):
     return str(v)
 
 
+def _peer_quota(cfg: dict) -> int:
+    from arx.modules import peers
+    return peers.settings(cfg)["max_reviews_day"]   # tolera un valor tocado a mano (revisión de la pista Q, HZ#6)
+
+
 def _ask(prompt: str, default: str | None = None, key: str | None = None) -> str:
     if _ANSWERS is not None:
         v = _from_answers(key, default)
@@ -326,7 +331,7 @@ def _run() -> int:
         print(tr("   Arx network (peer jury): report the attackers this server confirms and, when drawn as a juror, "
                  "judge\n   what other Arx report, with your AI and this server's own history. Nothing of this "
                  "server leaves\n   it but the attacker's address, detector codes and sandbox verdicts (and, only if you allow it, the\n   attacker's binaries, encrypted for the jurors); at most {n} reviews a day.  "
-                 "See it:  arx network status", n=int(net_prev.get("max_reviews_day", 10) or 10)))
+                 "See it:  arx network status", n=_peer_quota(cfg)))
         net_join = _ask(tr("   Join the Arx network? (y/n)"), tr("y") if net_join else "n",
                         key="network").lower() in ("y", "s")
 

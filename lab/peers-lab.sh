@@ -5,7 +5,8 @@
 # contra los NODOS 2 y 3. El nodo 1 lo contiene solo (--enforce); su IA (Kimi) revisa la intrusión y manda el informe
 # firmado al Worker de pruebas (workers.dev, net = lab). La autoridad de laboratorio (aquí, en esta máquina) sortea
 # con drand, publica el panel por el Worker; los nodos 2 y 3 (el jurado de laboratorio: 2 y confirman los 2) miran SU
-# historia (los intentos del atacante contra ellos), su IA lo revisa y votan; la autoridad cierra y firma el canal
+# historia (los intentos del atacante contra ellos), su IA lo revisa y votan (net = lab: jury.jury_size da 2 y
+# jury.need, 2); la autoridad cierra y firma el canal
 # «red»; los tres nodos lo reciben, vuelven a contar los votos firmados y aplican la vacuna.
 #
 #   ARX_NODES="opts-ssh-1|opts-ssh-2|opts-ssh-3"  ARX_ATTACKER="opts-ssh"  ARX_WORKER=https://…workers.dev \
@@ -26,12 +27,42 @@ DEADLINE=${ARX_PEERS_DEADLINE:-3600}
 STATE=${ARX_LAB_DIR}/authority-state
 OUT=${ARX_LAB_DIR}/public
 mkdir -p "$STATE" "$OUT"
-n() { local who=$1; shift; ssh $who "bash -c $(printf %q "$1")"; }
-a() { ssh $ARX_ATTACKER "bash -c $(printf %q "$1")"; }
+SSHO="-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15"
+n() { local who=$1; shift; ssh $SSHO $who "bash -c $(printf %q "$1")"; }
+a() { ssh $SSHO $ARX_ATTACKER "bash -c $(printf %q "$1")"; }
+locked() { n "$1" "passwd -S $2 | awk '{print \$2}' | grep -qE '^(L|LK)\$'"; }   # Debian/Ubuntu «L», Rocky «LK»
+AUTH_PID=""
+cleanup() {   # pase lo que pase (también con Ctrl-C): los nodos vuelven a como estaban
+    [ -n "$AUTH_PID" ] && kill "$AUTH_PID" 2>/dev/null
+    echo "▸ limpieza"
+    n "$N1" "systemctl start arx 2>/dev/null; crontab -u test -r 2>/dev/null; pkill -u test 2>/dev/null; sleep 1
+      userdel -r test 2>/dev/null; rm -rf /var/tmp/.update-logs" || true
+    for N in "$N1" "$N2" "$N3"; do
+        n "$N" "rm -f /etc/ssh/sshd_config.d/00-peers-lab.conf; (sshd -t && (systemctl reload ssh 2>/dev/null || systemctl reload sshd)) >/dev/null 2>&1
+          python3 - <<'PY'
+import json, os
+for p, drop in (('/etc/arx/config.json', 'network'),):
+    c = json.load(open(p)); c.pop(drop, None)
+    json.dump(c, open(p + '.part', 'w'), indent=1); os.chmod(p + '.part', 0o600); os.replace(p + '.part', p)
+p = '/var/lib/arx/vaccines.json'
+try:
+    v = json.load(open(p))
+    v['applied'] = {k: a for k, a in (v.get('applied') or {}).items() if a.get('channel') != 'network'}
+    for k in [k for k in v if k.startswith('network_')]:
+        v.pop(k)
+    json.dump(v, open(p, 'w'))
+except (OSError, ValueError):
+    pass
+PY
+          rm -f /var/lib/arx/network_peer.json" || true
+    done
+}
+trap cleanup EXIT INT TERM
 PASS=0; FAIL=0
 ok() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 ko() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 ip_of() { n "$1" "curl -s4 --max-time 10 https://api.ipify.org || hostname -I | cut -d' ' -f1"; }
+SINCE=$(date -u +%Y-%m-%dT%H:%M:%S)
 MASTER_PUB=$(python3 -c "import sys; sys.path.insert(0,'src'); from arx import ed25519; \
 print(ed25519.public_key(bytes.fromhex(open('$ARX_LAB_DIR/lab-master.key').read().strip())).hex())")
 AUTH_PUB=$(python3 -c "import sys; sys.path.insert(0,'src'); from arx import ed25519; \
@@ -71,7 +102,7 @@ json.dump(c, open(p + '.part', 'w'), indent=1); os.chmod(p + '.part', 0o600); os
 PY
 arx network sync | head -3"
 done
-STATS=$(curl -s "$ARX_WORKER/network/v1/stats")
+STATS=$(curl -s --max-time 15 "$ARX_WORKER/network/v1/stats")
 echo "  Worker: $STATS"
 echo "$STATS" | grep -q '"online_3h":3' && ok "los tres nodos laten" || ko "no laten los tres"
 
@@ -79,7 +110,6 @@ echo "▸ 3. la autoridad de laboratorio, en esta máquina, un ciclo por minuto 
 python3 tools/network/authority.py run --state "$STATE" --worker "$ARX_WORKER" --key "$ARX_LAB_DIR/lab-authority.key" \
     --delegation "$ARX_LAB_DIR/delegation.json" --out "$OUT" --net lab --interval 60 > "$ARX_LAB_DIR/authority.log" 2>&1 &
 AUTH_PID=$!
-trap 'kill $AUTH_PID 2>/dev/null' EXIT
 sleep 5
 kill -0 $AUTH_PID 2>/dev/null && ok "autoridad en marcha (pid $AUTH_PID)" || { ko "la autoridad no arrancó"; tail -5 "$ARX_LAB_DIR/authority.log"; exit 1; }
 
@@ -87,13 +117,16 @@ echo "▸ 4. el nodo 1 de víctima: cuenta test con contraseña débil y SSH con
 n "$N1" "systemctl stop arx
   id test >/dev/null 2>&1 || useradd -m -s /bin/bash test; echo test:test123 | chpasswd
   printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/00-peers-lab.conf
-  systemctl reload ssh 2>/dev/null || systemctl reload sshd
-  arx learn >/dev/null 2>&1; arx learn --seal >/dev/null 2>&1; systemctl start arx; sleep 20; systemctl is-active arx"
+  sshd -t && (systemctl reload ssh 2>/dev/null || systemctl reload sshd)
+  arx learn >/dev/null 2>&1 && arx learn --seal >/dev/null 2>&1 || echo 'SEAL-FAILED'
+  systemctl start arx; sleep 20; systemctl is-active arx" | grep -q SEAL-FAILED && { ko "no se pudo volver a sellar"; exit 1; }
 for N in "$N2" "$N3"; do
     n "$N" "printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/00-peers-lab.conf
-      systemctl reload ssh 2>/dev/null || systemctl reload sshd"
+      sshd -t && (systemctl reload ssh 2>/dev/null || systemctl reload sshd)"
 done
 a "command -v sshpass >/dev/null || { apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sshpass >/dev/null 2>&1; }"
+a "command -v sshpass >/dev/null" || { ko "el atacante no tiene sshpass"; exit 1; }
+n "$N1" "command -v crontab >/dev/null" || { ko "el nodo 1 no tiene crontab"; exit 1; }
 
 echo "▸ 5. EQUIPO ROJO: fuerza bruta contra los nodos 2 y 3, e intrusión en el nodo 1"
 for V in "$V2" "$V3"; do
@@ -113,49 +146,53 @@ T0=$(date +%s)
 echo "▸ 6. EQUIPO AZUL: el nodo 1 contiene, su IA revisa y manda el informe; los nodos 2 y 3 vieron al atacante"
 C=""
 while [ $(( $(date +%s) - T0 )) -lt 180 ]; do
-    if n "$N1" "passwd -S test | awk '{print \$2}' | grep -qx L"; then C=$(( $(date +%s) - T0 )); break; fi
+    if locked "$N1" test; then C=$(( $(date +%s) - T0 )); break; fi
     sleep 2
 done
 [ -n "$C" ] && ok "intrusión contenida en ${C} s" || ko "no se contuvo"
 for N in "$N2" "$N3"; do
-    n "$N" "grep -F '$ATK' /var/lib/arx/incidents.jsonl | grep -q auth_bruteforce" \
+    n "$N" "python3 -c \"import json,sys
+ok = any(e.get('at','') >= '$SINCE' and (e.get('finding_kind') or e.get('kind')) == 'auth_bruteforce'
+         and '$ATK' in json.dumps(e.get('target')) for e in map(json.loads, open('/var/lib/arx/incidents.jsonl')))
+sys.exit(0 if ok else 1)\"" \
         && ok "$(n "$N" hostname) registró la fuerza bruta de $ATK" || ko "$(n "$N" hostname) no registró la fuerza bruta"
 done
 REP=""
 for _ in $(seq 1 20); do
     n "$N1" "arx network sync >/dev/null 2>&1"
     if n "$N1" "python3 -c \"import json,sys; d=json.load(open('/var/lib/arx/network_peer.json')); \
-          sys.exit(0 if (d.get('outbox') or {}).get('$ATK',{}).get('state')=='sent' else 1)\""; then REP=1; break; fi
+          e=(d.get('outbox') or {}).get('$ATK',{}); sys.exit(0 if e.get('state')=='sent' and e.get('sent_at',0) >= $T0 else 1)\""; then REP=1; break; fi
     sleep 30
 done
 if [ -n "$REP" ]; then ok "informe de $ATK enviado (revisado por la IA del nodo 1)"
 else ko "el informe no salió"; n "$N1" "python3 -c \"import json; print(json.load(open('/var/lib/arx/network_peer.json')).get('outbox'))\""; fi
 T_REPORT=$(date +%s)
+CASE=$(n "$N1" "python3 -c \"import json; print((json.load(open('/var/lib/arx/network_peer.json')).get('outbox') or {}).get('$ATK',{}).get('case_id',''))\"")
+echo "  caso ${CASE:0:16}"
+VID="net.${CASE:0:16}"
 
 echo "▸ 7. el sorteo (drand, ~20-30 min tras el informe), el jurado y la publicación"
 PUB=""
 while [ $(( $(date +%s) - T_REPORT )) -lt "$DEADLINE" ]; do
     for N in "$N2" "$N3" "$N1"; do n "$N" "arx network sync >/dev/null 2>&1"; done
-    if n "$N2" "arx vaccines 2>/dev/null | grep -q 'net\.'"; then PUB=$(( $(date +%s) - T_REPORT )); break; fi
+    if [ -n "$CASE" ] && n "$N2" "python3 -c \"import json,sys; a=json.load(open('/var/lib/arx/vaccines.json')).get('applied') or {}; \
+          sys.exit(0 if a.get('$VID',{}).get('iocs',{}).get('ips')==['$ATK'] else 1)\""; then PUB=$(( $(date +%s) - T_REPORT )); break; fi
     sleep 60
 done
 [ -n "$PUB" ] && ok "vacuna de la red aplicada $PUB s después del informe" || ko "no llegó la vacuna de la red en $DEADLINE s"
 for N in "$N1" "$N2" "$N3"; do
-    n "$N" "arx network sync >/dev/null 2>&1; arx vaccines 2>/dev/null | grep 'net\.'" | head -2
+    n "$N" "arx network sync >/dev/null 2>&1; python3 -c \"import json,sys; a=json.load(open('/var/lib/arx/vaccines.json')).get('applied') or {}; \
+       sys.exit(0 if '$VID' in a else 1)\"" && ok "$(n "$N" hostname) aplica $VID" || ko "$(n "$N" hostname) no aplica $VID"
 done
 for N in "$N2" "$N3"; do
     n "$N" "python3 -c \"import json; v=json.load(open('/var/lib/arx/network_peer.json')).get('voted') or {}; \
        print(sorted((x['verdict'], x.get('target')) for x in v.values()))\""
 done
-n "$N2" "python3 -c \"import json,sys; v=json.load(open('/var/lib/arx/network_peer.json')).get('voted') or {}; \
-   sys.exit(0 if any(x['verdict']=='confirm' and x.get('target')=='$ATK' for x in v.values()) else 1)\"" \
-    && ok "el jurado confirmó con su propia evidencia y su IA" || ko "el jurado no confirmó"
-
-echo "▸ 8. limpieza (los nodos vuelven a como estaban)"
-n "$N1" "rm -f /etc/ssh/sshd_config.d/00-peers-lab.conf; systemctl reload ssh 2>/dev/null || systemctl reload sshd
-  pkill -u test 2>/dev/null; userdel -r test 2>/dev/null; true"
 for N in "$N2" "$N3"; do
-    n "$N" "rm -f /etc/ssh/sshd_config.d/00-peers-lab.conf; systemctl reload ssh 2>/dev/null || systemctl reload sshd"
+    n "$N" "python3 -c \"import json,sys; v=(json.load(open('/var/lib/arx/network_peer.json')).get('voted') or {}).get('$CASE') or {}; \
+       sys.exit(0 if v.get('verdict')=='confirm' else 1)\"" \
+        && ok "$(n "$N" hostname) confirmó con su propia evidencia y su IA" || ko "$(n "$N" hostname) no confirmó el caso"
 done
+
 echo "▸ resultado: $PASS bien, $FAIL mal · registro de la autoridad: $ARX_LAB_DIR/authority.log"
 [ "$FAIL" -eq 0 ]
