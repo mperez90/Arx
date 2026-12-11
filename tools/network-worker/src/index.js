@@ -18,12 +18,25 @@ const EXPORT_MAX = 500;
 const STATS_TTL_S = 60;
 const DAY = 86400;
 const VERDICTS = ["confirm", "insufficient", "veto", "recuse"];
+// Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
+const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30 };
+const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300 };
 const TABLES = {
-  nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, seq",
+  nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
   reports: "case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq",
   votes: "case_id, juror, sealed, rx_at, seq",
-  samples: "case_id, sha256, node, wraps, rx_at, seq", // sin blob: el NAS no lo necesita
+  samples: "case_id, sha256, node, wraps, rx_at, prefix_h, seq", // sin blob: el NAS no lo necesita
 };
+
+// Un tope global de `vars`; si falta o no es un entero positivo, el de serie (nunca «sin tope»)
+function globalCap(env, name) {
+  const v = Number(env[name]);
+  return Number.isSafeInteger(v) && v > 0 ? v : GLOBAL_DAY[name];
+}
+
+function quota(scope) {
+  return new HttpError(429, { error: "quota", scope });
+}
 
 // `seq` creciente por tabla y en la misma sentencia (D1 serializa las escrituras). `floors` guarda el máximo que había
 // antes de cada purga: si la purga se llevara la fila de `seq` más alto, el siguiente reutilizaría un número que el
@@ -69,28 +82,53 @@ function bad(error) {
   return new HttpError(400, { error });
 }
 
+// El binding `ratelimit` (60 por minuto y prefijo, por ubicación de Cloudflare: aproximado). Si el binding falla, deja
+// pasar: los topes diarios de D1 siguen ahí, y un limitador roto no debe tumbar la red.
+async function allowed(env, prefixH) {
+  if (!env.RL) return true;
+  try {
+    return (await env.RL.limit({ key: prefixH || "none" })).success !== false;
+  } catch {
+    return true;
+  }
+}
+
 // ── POST /network/v1/beat ────────────────────────────────────────────────────
-async function beat({ request, env, now, e }) {
+// Un nodo conocido se actualiza; uno nuevo solo entra dentro de los topes de altas (por prefijo y global). Los topes
+// van en la misma sentencia que la escritura; `IS` para que un prefijo desconocido (NULL) también tenga tope.
+async function beat({ env, now, e, a }) {
   const o = e.obj;
   if (!HEX64.test(o.x25519 || "") || typeof o.ai !== "boolean" || typeof o.participate !== "boolean" ||
       typeof o.version !== "string" || o.version.length > 32) throw bad("payload");
   const prev = await env.DB.prepare("SELECT last_at, rx_at FROM nodes WHERE node = ?1").bind(e.node).first();
-  if (prev && o.at <= prev.last_at) throw new HttpError(409, { error: "replay" });
-  if (prev && now - prev.rx_at < BEAT_MIN_GAP_S) throw new HttpError(429, { error: "too soon" });
-  const a = await attrs(request, env);
+  if (prev) {
+    if (o.at <= prev.last_at) throw new HttpError(409, { error: "replay" });
+    if (now - prev.rx_at < BEAT_MIN_GAP_S) throw new HttpError(429, { error: "too soon" });
+    const r = await env.DB.prepare(
+      "UPDATE nodes SET x25519 = ?2, env = ?3, last_at = ?4, rx_at = ?5, asn = ?6, country = ?7, prefix_h = ?8, " +
+      `seq = ${nextSeq("nodes")} WHERE node = ?1 AND last_at < ?4 AND rx_at <= ?5 - ${BEAT_MIN_GAP_S}`,
+    ).bind(e.node, o.x25519, e.text, o.at, now, a.asn, a.country, a.prefix_h).run();
+    if (!r.meta.changes) throw new HttpError(409, { error: "replay" }); // otro latido se coló entre medias
+    return json(200, { ok: true, server_time: now });
+  }
+  const maxNew = globalCap(env, "MAX_NEW_NODES_DAY");
   const r = await env.DB.prepare(
-    "INSERT INTO nodes (node, x25519, env, last_at, rx_at, asn, country, prefix_h, seq) " +
-    `VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ${nextSeq("nodes")}) ` +
-    "ON CONFLICT(node) DO UPDATE SET x25519 = excluded.x25519, env = excluded.env, last_at = excluded.last_at, " +
-    "rx_at = excluded.rx_at, asn = excluded.asn, country = excluded.country, prefix_h = excluded.prefix_h, " +
-    `seq = excluded.seq WHERE excluded.last_at > nodes.last_at AND excluded.rx_at - nodes.rx_at >= ${BEAT_MIN_GAP_S}`,
-  ).bind(e.node, o.x25519, e.text, o.at, now, a.asn, a.country, a.prefix_h).run();
-  if (!r.meta.changes) throw new HttpError(409, { error: "replay" }); // otro latido se coló entre medias
-  return json(200, { ok: true, server_time: now });
+    "INSERT INTO nodes (node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq) " +
+    `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?5, ?8, ${nextSeq("nodes")} ` +
+    `WHERE (SELECT COUNT(*) FROM nodes WHERE born_prefix IS ?8 AND born_at > ?9) < ${PER_PREFIX_DAY.nodes} ` +
+    "AND (SELECT COUNT(*) FROM nodes WHERE born_at > ?9) < ?10 ON CONFLICT(node) DO NOTHING",
+  ).bind(e.node, o.x25519, e.text, o.at, now, a.asn, a.country, a.prefix_h, now - DAY, maxNew).run();
+  if (r.meta.changes) return json(200, { ok: true, server_time: now });
+  if (await env.DB.prepare("SELECT 1 AS x FROM nodes WHERE node = ?1").bind(e.node).first()) {
+    throw new HttpError(409, { error: "replay" }); // dos altas de la misma llave a la vez
+  }
+  const c = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM nodes WHERE born_prefix IS ?1 AND born_at > ?2) AS n")
+    .bind(a.prefix_h, now - DAY).first();
+  throw quota(c.n >= PER_PREFIX_DAY.nodes ? "prefix" : "global");
 }
 
 // ── POST /network/v1/report ──────────────────────────────────────────────────
-async function report({ request, env, now, e }) {
+async function report({ env, now, e, a }) {
   const o = e.obj;
   const t = o.target;
   if (!isObj(t) || t.type !== "ip" || typeof t.value !== "string" || !/^[0-9a-f.:]{1,45}$/.test(t.value)) {
@@ -100,18 +138,30 @@ async function report({ request, env, now, e }) {
       !Array.isArray(o.samples) || o.samples.length > MAX_SAMPLES_PER_CASE || typeof o.kind !== "string" ||
       !isObj(o.ai)) throw bad("payload");
   const caseId = hex(await sha256(new Uint8Array([...new TextEncoder().encode("arx-case-v1"), ...e.bytes])));
-  const a = await attrs(request, env);
+  const counts = [
+    ["node", `(SELECT COUNT(*) FROM reports WHERE node = ?2 AND rx_at > ?9)`, MAX_REPORTS_PER_DAY],
+    ["prefix", `(SELECT COUNT(*) FROM reports WHERE prefix_h IS ?8 AND rx_at > ?9)`, PER_PREFIX_DAY.reports],
+    ["global", `(SELECT COUNT(*) FROM reports WHERE rx_at > ?9)`, globalCap(env, "MAX_REPORTS_DAY")],
+  ];
+  const args = [caseId, e.node, e.payload, e.sig, now, a.asn, a.country, a.prefix_h, now - DAY];
   const r = await env.DB.prepare(
     "INSERT INTO reports (case_id, node, payload, sig, rx_at, asn, country, prefix_h, seq) " +
     `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ${nextSeq("reports")} ` +
-    `WHERE (SELECT COUNT(*) FROM reports WHERE node = ?2 AND rx_at > ?9) < ${MAX_REPORTS_PER_DAY} ` +
-    "ON CONFLICT(case_id) DO NOTHING",
-  ).bind(caseId, e.node, e.payload, e.sig, now, a.asn, a.country, a.prefix_h, now - DAY).run();
+    `WHERE ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ON CONFLICT(case_id) DO NOTHING`,
+  ).bind(...args).run();
   if (r.meta.changes) return json(200, { ok: true, case_id: caseId });
   if (await env.DB.prepare("SELECT 1 AS x FROM reports WHERE case_id = ?1").bind(caseId).first()) {
     return json(200, { ok: true, case_id: caseId, dup: true });
   }
-  throw new HttpError(429, { error: "quota" });
+  throw quota(await whichCap(env, counts, args));
+}
+
+// Qué tope se llenó (para el 429): la primera cuenta que llegó a su máximo
+async function whichCap(env, counts, args) {
+  const row = await env.DB.prepare(`SELECT ${counts.map(([name, q]) => `${q} AS "${name}"`).join(", ")}`)
+    .bind(...args).first();
+  const hit = counts.find(([name, , max]) => row[name] >= max);
+  return hit ? hit[0] : "global";
 }
 
 // ── POST /network/v1/samples ─────────────────────────────────────────────────
@@ -138,7 +188,7 @@ function reportShas(payloadB64) {
   }
 }
 
-async function samples({ env, now, e }) {
+async function samples({ env, now, e, a }) {
   const o = e.obj;
   if (!HEX64.test(o.case_id || "") || !HEX64.test(o.sha256 || "")) throw bad("payload");
   const blob = b64decode(o.blob);
@@ -150,16 +200,21 @@ async function samples({ env, now, e }) {
   if (rep.node !== e.node) throw new HttpError(403, { error: "not the reporter" });
   if (!reportShas(rep.payload).includes(o.sha256)) throw bad("sample not in report");
   const body = blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength);
+  const counts = [
+    ["case", "(SELECT COUNT(*) FROM samples WHERE case_id = ?1)", MAX_SAMPLES_PER_CASE],
+    ["prefix", "(SELECT COUNT(*) FROM samples WHERE prefix_h IS ?7 AND rx_at > ?8)", PER_PREFIX_DAY.samples],
+    ["global", "(SELECT COUNT(*) FROM samples WHERE rx_at > ?8)", globalCap(env, "MAX_SAMPLES_DAY")],
+  ];
   const r = await env.DB.prepare(
-    "INSERT INTO samples (case_id, sha256, node, blob, wraps, rx_at, seq) " +
-    `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ${nextSeq("samples")} ` +
-    `WHERE (SELECT COUNT(*) FROM samples WHERE case_id = ?1) < ${MAX_SAMPLES_PER_CASE} ` +
-    "ON CONFLICT(case_id, sha256) DO NOTHING",
-  ).bind(o.case_id, o.sha256, e.node, body, JSON.stringify(wraps), now).run();
+    "INSERT INTO samples (case_id, sha256, node, blob, wraps, rx_at, prefix_h, seq) " +
+    `SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ${nextSeq("samples")} ` +
+    `WHERE ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ON CONFLICT(case_id, sha256) DO NOTHING`,
+  ).bind(o.case_id, o.sha256, e.node, body, JSON.stringify(wraps), now, a.prefix_h, now - DAY).run();
   if (r.meta.changes) return json(200, { ok: true });
   if (await env.DB.prepare("SELECT 1 AS x FROM samples WHERE case_id = ?1 AND sha256 = ?2")
     .bind(o.case_id, o.sha256).first()) return json(200, { ok: true, dup: true });
-  throw new HttpError(429, { error: "quota" });
+  // sin el blob: la consulta del tope no lo necesita y D1 no tiene por qué recibirlo dos veces
+  throw quota(await whichCap(env, counts, [o.case_id, null, null, null, null, null, a.prefix_h, now - DAY]));
 }
 
 // ── POST /network/v1/case ────────────────────────────────────────────────────
@@ -275,10 +330,13 @@ export async function handle(request, env, _ctx, now = Math.floor(Date.now() / 1
     if (path === "/network/v1/stats" && request.method === "GET") return await stats(env, now);
     const route = ROUTES[path];
     if (!route || request.method !== "POST") return json(404, { error: "not found" });
+    // antes de leer el cuerpo y verificar firmas: quien abusa no gasta CPU de Ed25519
+    const a = await attrs(request, env);
+    if (!(await allowed(env, a.prefix_h))) throw new HttpError(429, { error: "rate" });
     const body = await readBody(request, route.max || MAX_BODY);
     const e = await openEnvelope(body, env, route.ctx, now, route.signer || "node");
     if (route.req && e.obj.path !== path) throw bad("path"); // una petición firmada para /case no vale en /export
-    return await route.fn({ request, env, now, e });
+    return await route.fn({ env, now, e, a });
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, err.body);
     return json(500, { error: "internal" });

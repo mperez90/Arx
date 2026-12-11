@@ -12,6 +12,16 @@ routes = [
 [vars]
 NET = "prod"
 NAS_PUBKEY = ""
+# Topes globales por día (429 al llegar); los de cada prefijo van en el código (20 altas, 40 informes, 30 muestras)
+MAX_NEW_NODES_DAY = "500"
+MAX_REPORTS_DAY = "2000"
+MAX_SAMPLES_DAY = "300"
+
+# 60 peticiones POST por minuto y prefijo (por ubicación de Cloudflare: aproximado)
+[[ratelimits]]
+name = "RL"
+namespace_id = "1001"
+simple = { limit = 60, period = 60 }
 
 [[d1_databases]]
 binding = "DB"
@@ -37,6 +47,14 @@ routes = []
 [env.staging.vars]
 NET = "lab"
 NAS_PUBKEY = ""
+MAX_NEW_NODES_DAY = "500"
+MAX_REPORTS_DAY = "2000"
+MAX_SAMPLES_DAY = "300"
+
+[[env.staging.ratelimits]]
+name = "RL"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }
 
 [[env.staging.d1_databases]]
 binding = "DB"

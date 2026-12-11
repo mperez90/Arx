@@ -11,9 +11,13 @@ CREATE TABLE nodes (
   asn      INTEGER,
   country  TEXT,
   prefix_h TEXT,
+  born_at     INTEGER NOT NULL,   -- alta (no cambia): topes de nodos nuevos por día
+  born_prefix TEXT,               -- prefijo del alta (no cambia)
   seq      INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX nodes_seq ON nodes (seq);
+CREATE INDEX nodes_born ON nodes (born_at);                       -- tope global de altas
+CREATE INDEX nodes_born_prefix ON nodes (born_prefix, born_at);   -- tope de altas por prefijo
 
 CREATE TABLE reports (
   case_id  TEXT PRIMARY KEY,      -- sha256("arx-case-v1" ‖ bytes del payload)
@@ -28,6 +32,8 @@ CREATE TABLE reports (
 );
 CREATE UNIQUE INDEX reports_seq ON reports (seq);
 CREATE INDEX reports_node ON reports (node, rx_at);     -- tope por nodo y día
+CREATE INDEX reports_prefix ON reports (prefix_h, rx_at); -- tope por prefijo y día
+CREATE INDEX reports_rx ON reports (rx_at);              -- tope global por día, purga y stats
 
 CREATE TABLE samples (
   case_id TEXT NOT NULL,
@@ -36,10 +42,13 @@ CREATE TABLE samples (
   blob    BLOB NOT NULL,          -- cifrado (ChaCha20-Poly1305)
   wraps   TEXT NOT NULL,          -- JSON {jurado_pk: {eph, key}}
   rx_at   INTEGER NOT NULL,
+  prefix_h TEXT,                  -- de quien la subió: tope por prefijo y día
   seq     INTEGER NOT NULL,
   PRIMARY KEY (case_id, sha256)
 );
 CREATE UNIQUE INDEX samples_seq ON samples (seq);
+CREATE INDEX samples_prefix ON samples (prefix_h, rx_at);
+CREATE INDEX samples_rx ON samples (rx_at);
 
 CREATE TABLE votes (
   case_id TEXT NOT NULL,
