@@ -160,6 +160,34 @@ def cmd_pause(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
+    """rc14: bajar de versión o quitar Arx, con el permiso de una cuenta («configure»), 15 min. `--check` es para los
+    scripts del paquete (sin preguntas: sale 0 si se puede)."""
+    from arx import accounts
+    from arx.modules import upgrade_permit as up
+    if not _is_root():
+        print(tr("This needs root:  sudo arx authorize-upgrade …"))
+        return 1
+    if args.check:
+        import sys
+        ok, msg = up.check(args.check, args.to)
+        if msg:
+            print(msg, file=sys.stderr)
+        return 0 if ok else 3   # 3 = negado: lo único que hace abortar al paquete (un Arx roto no bloquea quitarlo)
+    if bool(args.remove) == bool(args.to):
+        print(tr("Say what to allow:  --to <older version>  or  --remove"))
+        return 1
+    if not accounts.exist():
+        print(tr("Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>)."))
+        return 0
+    creds = accounts.authorize_creds("configure", "authorize-upgrade")
+    if creds is None:
+        return 1
+    ok, msg = up.issue("remove" if args.remove else "downgrade", args.to, creds)
+    print(msg if ok else "⚠ " + msg)
+    return 0 if ok else 1
+
+
 def cmd_resume(_args: argparse.Namespace) -> int:
     from arx.modules import pause
     if not _is_root():
@@ -884,6 +912,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pause.add_argument("duration", nargs="?", help=tr("30m, 90m, 2h… (without it: is Arx paused?)"))
     p_pause.add_argument("--reason", default="", help=tr("what you are doing (it goes in the alert and the sealed log)"))
     sub.add_parser("resume", help=tr("end the maintenance pause now"))
+    p_aup = sub.add_parser("authorize-upgrade", help=tr("allow going back to an older Arx or removing it, for 15 min "
+                                                        "(an account with «configure»; upgrading needs nothing)"))
+    p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to"))
+    p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
+    p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
+                       help=tr("for the package scripts: exit 0 if it is allowed"))
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
@@ -1071,7 +1105,8 @@ def main(argv: list[str] | None = None) -> int:
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,
-                "account": cmd_account, "pause": cmd_pause, "resume": cmd_resume}
+                "account": cmd_account, "pause": cmd_pause, "resume": cmd_resume,
+                "authorize-upgrade": cmd_authorize_upgrade}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.

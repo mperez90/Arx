@@ -1,0 +1,148 @@
+"""rc14 · bajar de versión o quitar Arx solo con el permiso de una cuenta (arx authorize-upgrade).
+
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import accounts, config  # noqa: E402
+from arx.modules import selfprotect  # noqa: E402
+from arx.modules import upgrade_permit as up  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+
+
+class Versions(unittest.TestCase):
+    def test_order_in_every_spelling(self):
+        chain = ["0.0.9", "0.0.9.1", "0.0.9.2", "0.1.0rc1", "0.1.0~rc2", "0.1.0-0.rc13", "0.1.0rc14", "0.1.0-1", "0.1.1"]
+        for a, b in zip(chain, chain[1:]):
+            self.assertLess(up.version_key(a), up.version_key(b), (a, b))
+        self.assertTrue(up.same_version("0.1.0rc13", "0.1.0~rc13"))
+        self.assertTrue(up.same_version("0.1.0rc13", "0.1.0-0.rc13"))
+        self.assertTrue(up.is_downgrade("0.0.9.2", "0.1.0rc14"))
+        self.assertFalse(up.is_downgrade("0.1.0", "0.1.0rc14"))
+        for bad in ("", "; rm -rf /", "v1", "1" * 50):
+            self.assertFalse(up.valid_version(bad), bad)
+
+
+class Permits(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        self.records, self.sent = [], []
+        for p in (mock.patch.object(up, "_record", lambda kind, sev, detail, **e: self.records.append((kind, sev))),
+                  mock.patch.object(up, "_notify", lambda text: self.sent.append(text)),
+                  mock.patch.object(up, "__version__", "0.1.0rc14"),
+                  mock.patch.object(accounts, "exist", lambda: True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.creds = ("mperez", "una frase larga de verdad", "123456")
+
+    def test_upgrading_needs_nothing(self):
+        self.assertEqual(up.check("upgrade", "0.1.0"), (True, ""))
+        self.assertEqual(self.records, [])
+
+    def test_going_back_needs_a_permit_for_that_exact_version(self):
+        ok, msg = up.check("upgrade", "0.1.0rc13")
+        self.assertFalse(ok)
+        self.assertIn("authorize-upgrade --to 0.1.0rc13", msg)
+        self.assertEqual(self.records, [("upgrade_refused", "high")])
+        self.assertTrue(up.issue("downgrade", "0.1.0rc13", self.creds, cfg={})[0])
+        self.assertFalse(up.check("upgrade", "0.0.9.2")[0], "otra versión, no")
+        self.assertFalse(up.check("remove")[0], "permitir volver no es permitir quitar")
+        self.assertTrue(up.check("upgrade", "0.1.0~rc13")[0])
+        self.assertIn(("upgrade_permit_used", "high"), self.records)
+        self.assertTrue(any("mperez" in t for t in self.sent), "cada uso se avisa, con la cuenta")
+
+    def test_a_permit_expires_and_a_tampered_one_is_worthless(self):
+        now = time.time()
+        up.issue("remove", None, self.creds, cfg={}, now=now)
+        self.assertTrue(up.check("remove", now=now + 60)[0])
+        self.assertFalse(up.check("remove", now=now + up.TTL_S + 1)[0])
+        p = json.load(open(up._path()))
+        p["until"] = now + 10 * 86400
+        config.write_json(up._path(), p)
+        self.assertFalse(up.check("remove", now=now + up.TTL_S + 1)[0])
+
+    def test_no_permit_to_go_forward_or_to_the_same_version(self):
+        self.assertFalse(up.issue("downgrade", "0.1.0", self.creds, cfg={})[0])
+        self.assertFalse(up.issue("downgrade", "0.1.0rc14", self.creds, cfg={})[0])
+        self.assertFalse(up.issue("downgrade", "x; reboot", self.creds, cfg={})[0])
+
+    def test_without_accounts_nothing_changes(self):
+        with mock.patch.object(accounts, "exist", lambda: False):
+            self.assertEqual(up.check("remove"), (True, ""))
+            self.assertEqual(up.check("upgrade", "0.0.9.2"), (True, ""))
+        self.assertEqual(self.sent, [])
+
+
+class Guardian(Permits):
+    """La autoprotección: el guardián no se para para una bajada de versión sin permiso, aunque el paquete viejo no
+    sepa nada de permisos (la versión se lee del paquete)."""
+
+    def policy(self, targets):
+        pol = selfprotect.StopPolicy({"protect": {"enabled": True}})
+        self.enterContext(mock.patch.object(selfprotect, "shutting_down", lambda: False))
+        self.enterContext(mock.patch.object(selfprotect, "package_transaction", lambda: True))
+        self.enterContext(mock.patch.object(selfprotect.os.path, "exists", lambda p: p == selfprotect.PLANNED_STOP))
+        self.enterContext(mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None))
+        self.enterContext(mock.patch.object(up, "transaction_targets", lambda: targets))
+        return pol
+
+    def test_an_upgrade_goes_through(self):
+        self.assertEqual(self.policy(["0.1.0"]).decide(), "package")
+
+    def test_a_downgrade_without_a_permit_does_not(self):
+        pol = self.policy(["0.0.9.2"])
+        self.assertIsNone(pol.decide())
+        self.assertIn("0.0.9.2", pol.why_refused)
+        up.issue("downgrade", "0.0.9.2", self.creds, cfg={})
+        self.assertEqual(pol.decide(), "package")
+        self.assertIsNone(pol.why_refused)
+
+    def test_the_version_is_read_from_the_package_not_its_name(self):
+        proc = os.path.join(self.tmp, "proc")
+        os.makedirs(os.path.join(proc, "42", "fd"))
+        deb = os.path.join(self.tmp, "arx_9.9.9_all.deb")
+        open(deb, "wb").close()
+        with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
+            f.write(b"\0".join([b"/usr/bin/dpkg", b"--unpack", deb.encode()]) + b"\0")
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="0.0.9.2\n", stderr="")
+        self.assertEqual(up.transaction_targets(proc, run=run), ["0.0.9.2"])
+        self.assertEqual(seen[0][:2], ["dpkg-deb", "-f"])
+
+
+class PackageScripts(unittest.TestCase):
+    def test_deb_and_rpm_scripts_ask_for_the_permit(self):
+        deb = open(os.path.join(ROOT, "packaging", "build-deb.sh")).read()
+        self.assertIn('authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@"', deb)
+        self.assertIn('s/@ARX_DEB_VERSION@/$VERSION/', deb)
+        self.assertIn("authorize-upgrade --check remove", deb)
+        self.assertIn('authorize-upgrade --check upgrade --to "$2"', deb)
+        rpm = open(os.path.join(ROOT, "packaging", "build-rpm.sh")).read()
+        self.assertIn('authorize-upgrade --check upgrade --to "$VERSION"', rpm)
+        self.assertIn("authorize-upgrade --check remove", rpm)
+        for text in (deb, rpm):   # solo «negado» (3) aborta: un Arx roto se puede quitar
+            self.assertGreaterEqual(text.count('= 3 ] && exit 1'), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

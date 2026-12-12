@@ -6944,4 +6944,48 @@ ES = {
         'una pausa dura entre 5 minutos y 4 horas',
     'Arx is not paused.':
         'Arx no está en pausa.',
+    'This needs root:  sudo arx authorize-upgrade …':
+        'Esto necesita root:  sudo arx authorize-upgrade …',
+    'Say what to allow:  --to <older version>  or  --remove':
+        'Di qué permitir:  --to <versión anterior>  o  --remove',
+    'Without Arx accounts no permit is needed (create the superadmin:  sudo arx account init <name>).':
+        'Sin cuentas de Arx no hace falta permiso (crea el superadmin:  sudo arx account init <nombre>).',
+    'allow going back to an older Arx or removing it, for 15 min (an account with «configure»; upgrading needs nothing)':
+        'permitir volver a un Arx anterior o quitarlo, durante 15 min (una cuenta con «configure»; actualizar no pide nada)',
+    'the exact older version to go back to':
+        'la versión anterior exacta a la que volver',
+    'allow removing Arx':
+        'permitir quitar Arx',
+    'for the package scripts: exit 0 if it is allowed':
+        'para los scripts del paquete: sale con 0 si está permitido',
+    '{by} allowed removing Arx for 15 min':
+        '{by} permitió quitar Arx durante 15 min',
+    '{by} allowed going back to Arx {to} for 15 min':
+        '{by} permitió volver a Arx {to} durante 15 min',
+    'someone tried to remove Arx without a permit':
+        'alguien intentó quitar Arx sin permiso',
+    'someone tried to take Arx back to {to} without a permit':
+        'alguien intentó volver a Arx {to} sin permiso',
+    'arx: {d}. An account with «configure» allows it for 15 min:  sudo arx authorize-upgrade {how}':
+        'arx: {d}. Una cuenta con «configure» lo permite durante 15 min:  sudo arx authorize-upgrade {how}',
+    'unknown permit {w}':
+        'permiso desconocido {w}',
+    'say the exact version:  --to 0.1.0rc13':
+        'di la versión exacta:  --to 0.1.0rc13',
+    '{to} is not older than this Arx ({v}): upgrading needs no permit':
+        '{to} no es anterior a este Arx ({v}): actualizar no necesita permiso',
+    "If it wasn't you, someone has that account's key and code.":
+        'Si no fuiste tú, alguien tiene la clave y el código de esa cuenta.',
+    ' The self-protection window is open too.':
+        ' La ventana de la autoprotección también está abierta.',
+    ' ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect unlock':
+        ' ⚠ El gate no abrió la ventana de la autoprotección ({why}): ábrela también con  sudo arx protect unlock',
+    ' Now:  sudo apt remove arx  (or dnf remove arx)':
+        ' Ahora:  sudo apt remove arx  (o dnf remove arx)',
+    ' Now install that version with your package manager.':
+        ' Ahora instala esa versión con tu gestor de paquetes.',
+    'Arx is being removed with the permit of {by}':
+        'Arx se está quitando con el permiso de {by}',
+    'Arx is going back to {to} with the permit of {by}':
+        'Arx vuelve a {to} con el permiso de {by}',
 }

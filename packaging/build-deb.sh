@@ -61,6 +61,12 @@ EOF
 cat > "$PKG/DEBIAN/preinst" <<'EOF'
 #!/bin/sh
 set -e
+# rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
+# el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
+if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
+  rc=0; /usr/bin/arx authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@" || rc=$?
+  [ "$rc" = 3 ] && exit 1
+fi
 # Un zipapp no es un ELF: zipimport vuelve a abrir /usr/lib/arx/arx.pyz en cada import perezoso, así que el
 # archive no puede cambiar bajo un guardián vivo. Va en el preinst del paquete NUEVO: dpkg lo ejecuta antes de
 # unpack en toda actualización, también desde versiones cuyo prerm no paraba nada (≤ 0.0.8), y si falla la
@@ -107,6 +113,7 @@ if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ]; then
 fi
 exit 0
 EOF
+sed -i.bak "s/@ARX_DEB_VERSION@/$VERSION/" "$PKG/DEBIAN/preinst" && rm -f "$PKG/DEBIAN/preinst.bak"
 chmod 0755 "$PKG/DEBIAN/preinst"
 
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
@@ -146,7 +153,15 @@ cat > "$PKG/DEBIAN/prerm" <<'EOF'
 set -e
 # Una actualización no se gestiona aquí sino en el preinst del paquete nuevo (lo ejecuta siempre).
 # Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus units, drop-ins y tabla nft se van.
+# rc14: bajar de versión o quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade). Solo «negado»
+# (3) aborta: un Arx roto se puede quitar.
+if [ "$1" = "upgrade" ] && [ -n "$2" ]; then
+  rc=0; arx authorize-upgrade --check upgrade --to "$2" || rc=$?
+  [ "$rc" = 3 ] && exit 1
+fi
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  rc=0; arx authorize-upgrade --check remove || rc=$?
+  [ "$rc" = 3 ] && exit 1
   if [ -d /run/systemd/system ]; then
     rc=0; arx service uninstall >/dev/null 2>&1 || rc=$?
     if [ "$rc" = 3 ]; then

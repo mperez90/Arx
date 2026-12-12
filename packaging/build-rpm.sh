@@ -81,6 +81,12 @@ install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
+# rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
+# el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
+if [ "\$1" -ge 2 ] && [ -x /usr/bin/arx ] && /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
+  rc=0; /usr/bin/arx authorize-upgrade --check upgrade --to "$VERSION" || rc=\$?
+  [ "\$rc" = 3 ] && exit 1
+fi
 MARK=/run/arx/package-upgrade-active
 if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/arx.service ]; }; then
   systemctl stop arx-gate.service 2>/dev/null || true
@@ -139,6 +145,11 @@ exit 0
 %preun
 # \$1 = 0: se desinstala (no es una actualización). Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus
 # unidades, drop-ins y tabla nft se van (como el prerm del .deb)
+# rc14: quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade --remove). Solo «negado» (3) aborta
+if [ "\$1" -eq 0 ]; then
+  rc=0; /usr/bin/arx authorize-upgrade --check remove || rc=\$?
+  [ "\$rc" = 3 ] && exit 1
+fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
   rc=0; /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
   if [ "\$rc" = 3 ]; then

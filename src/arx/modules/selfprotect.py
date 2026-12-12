@@ -712,20 +712,40 @@ class StopPolicy:
             self.accts = None
         self.record = record
         self.refused = 0
+        self.why_refused: str | None = None
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
+        self.why_refused = None
         if not settings(self.cfg)["enabled"]:
             return "off"
         if shutting_down():
             ask_gate({"op": "shutdown"})
             return "shutdown"
         if os.path.exists(PLANNED_STOP) and package_transaction():
-            return "package"   # el preinst de una actualización de Arx (deja la marca justo antes de parar)
+            # el preinst de una actualización de Arx (deja la marca justo antes de parar). rc14: bajar de versión es
+            # librarse de Arx sin pararlo a mano: solo con el permiso de una cuenta para ESA versión, también si el
+            # paquete viejo no sabe nada de permisos (la versión se lee del paquete, no de su nombre)
+            self.why_refused = self._downgrade_without_permit()
+            if self.why_refused is None:
+                return "package"
+            return None
         st = ask_gate({"op": "status"})
         if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time() \
                 and (st.get("word") in self._words() or (st.get("accounts") and st.get("accounts") in self._accts())):
             return "unlocked"
+        return None
+
+    def _downgrade_without_permit(self) -> str | None:
+        try:
+            from arx.modules import upgrade_permit as up
+            for v in up.transaction_targets():
+                if up.is_downgrade(v):
+                    ok, why = up.check("downgrade", v)
+                    if not ok:
+                        return why
+        except Exception:  # noqa: BLE001 - si no se puede leer, se juzga como siempre
+            return None
         return None
 
     def _accts(self) -> set:
@@ -753,6 +773,8 @@ class StopPolicy:
         if why:
             raise SystemExit(0)
         self.refused += 1
+        if self.record and self.why_refused:   # una bajada de versión sin permiso: ya se apuntó y se avisó
+            return
         if self.record:
             try:
                 self.record({"kind": "self_tamper", "sev": "high",
