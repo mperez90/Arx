@@ -47,25 +47,40 @@ printf '%s\n' "$args" | grep -qE -- '^-[A-Za-z]*R[A-Za-z]*$|^--recursive$' && re
 
 printf '%s\n' "$args" | while IFS= read -r f; do
   [ -n "$f" ] || continue
-  # pista D (HZ#9, HZ#10): nada se salta por empezar por guion (dpkg -i -- -viejo.deb), y nada en /proc ni en /dev es
-  # un paquete que se pueda comprobar (dpkg -i <(cat …) le pasa /dev/fd/63 o /proc/thread-self/fd/63)
-  case "$f" in
+  # el valor de una opción (--root /, --admindir …, --log …, --status-fd 66) no es un paquete (pista D, HZ#12)
+  case "${prev:-}" in
+    --root|--admindir|--instdir|--log|--status-fd|--command-fd|--status-logger|--path-exclude|--path-include) prev=""; continue ;;
+  esac
+  prev="$f"
+  [ "$f" = /dev/null ] && continue
+  # la ruta REAL, no su texto (pista D, HZ#11): un relativo desde /dev/fd o un enlace a /proc/self/fd/63 se resuelven
+  # aquí a /proc/<pid>/fd/63; nada en /proc ni en /dev es un paquete que se pueda comprobar (y los descriptores de
+  # dpkg no existen en este proceso: se niegan aunque no se vean)
+  case "$f" in /*) r="$f" ;; *) r="/proc/$pid/cwd/$f" ;; esac
+  r=$(readlink -f -- "$r" 2>/dev/null) || r=""
+  case "$r" in
     /dev/null) continue ;;
-    /proc/*|/dev/*)
+    /proc/*/fd|/proc/*/fd/*|/dev/fd|/dev/fd/*|/dev/stdin|/dev/stdout|/dev/stderr|/proc/self*|/proc/thread-self*)
       echo "arx: dpkg was given $f: Arx cannot check it" >&2
       exit 3 ;;
+    /proc/*|/dev/*)
+      if [ -e "$r" ] || [ -L "$r" ]; then
+        echo "arx: dpkg was given $f: Arx cannot check it" >&2
+        exit 3
+      fi
+      continue ;;
+    "") continue ;;
   esac
-  case "$f" in /*) ;; *) f="/proc/$pid/cwd/$f" ;; esac
-  if [ -p "$f" ] || [ -c "$f" ]; then
+  if [ -p "$r" ] || [ -c "$r" ] || [ -b "$r" ] || [ -S "$r" ]; then
     echo "arx: dpkg was given a pipe or a device ($f): Arx cannot check it" >&2
     exit 3
-  elif [ -d "$f" ]; then
+  elif [ -d "$r" ]; then
     [ "$recursive" = 1 ] || continue
-    find -L "$f" -type f -name '*.deb' 2>/dev/null | while IFS= read -r g; do   # -L: dpkg -R sigue enlaces (HZ#6)
+    find -L "$r" -type f -name '*.deb' 2>/dev/null | while IFS= read -r g; do   # -L: dpkg -R sigue enlaces (HZ#6)
       check "$g" || exit 3
     done || exit 3
-  elif [ -f "$f" ] && [ -r "$f" ]; then
-    check "$f" || exit 3
+  elif [ -f "$r" ] && [ -r "$r" ]; then
+    check "$r" || exit 3
   fi
 done
 st=$?
