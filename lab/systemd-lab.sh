@@ -220,6 +220,15 @@ if wait_for 15 gone; then pass "autorizado desde el chat, la llave plantada ya n
 check "la legítima sigue" v grep -q legitima /root/.ssh/authorized_keys
 v systemctl stop arx
 
+step "bajar de versión sin permiso: el gancho de dpkg lo para antes de desempaquetar (rc14)"
+# un «arx» 0.0.1 de mentira (como uno anterior a 0.1.0, que no sabe de permisos): tal cual, renombrado y en un -R
+v bash -c 'rm -rf /root/viejo && mkdir -p /root/viejo/p/DEBIAN /root/viejo/dir && printf "Package: arx\nVersion: 0.0.1\nArchitecture: all\nMaintainer: lab <lab@example.invalid>\nDescription: lab\n" > /root/viejo/p/DEBIAN/control && dpkg-deb --build /root/viejo/p /root/viejo/arx_0.0.1_all.deb >/dev/null && cp /root/viejo/arx_0.0.1_all.deb /root/viejo/renombrado.pkg && cp /root/viejo/arx_0.0.1_all.deb /root/viejo/dir/x.deb'
+check "dpkg -i de un Arx anterior, negado" bash -c "! docker exec $VIC dpkg -i /root/viejo/arx_0.0.1_all.deb >/dev/null 2>&1"
+check "también renombrado a .pkg" bash -c "! docker exec $VIC dpkg -i /root/viejo/renombrado.pkg >/dev/null 2>&1"
+check "y dentro de un directorio con -R" bash -c "! docker exec $VIC dpkg -R -i /root/viejo/dir >/dev/null 2>&1"
+check "Arx sigue en su versión" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*0.1.0'"
+check "el intento queda en el registro" v bash -c "grep -q 'without a permit' /var/lib/arx/incidents.jsonl"
+
 step "desinstalación (rc14: solo con el permiso de una cuenta)"
 check "sin permiso, apt no puede quitar Arx" bash -c "! docker exec $VIC apt-get remove -y -qq arx >/dev/null 2>&1"
 check "y Arx sigue instalado" v which arx
