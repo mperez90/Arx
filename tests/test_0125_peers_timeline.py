@@ -72,6 +72,14 @@ class TimelineOfAContainedIntrusion(unittest.TestCase):
         self.assertEqual({e["code"]: e["n"] for e in tl}, {"persist": 4, "exec": 1})
         self.assertEqual(tl[0]["dt"], 0)
 
+    def test_a_malformed_fingerprint_is_skipped_not_fatal(self):
+        """RV de la pista Q: un fp que no es texto (estado dañado) lanzaba TypeError al meterlo en el conjunto y el
+        informe entero se caía. Esa señal se descarta; las demás cuentan."""
+        bad = [_sig("exec", "executables", ["x"], "2026-12-11T20:11:36+00:00", 3),
+               _sig("exec", "executables", {"x": 1}, "2026-12-11T20:11:36+00:00", 3)]
+        tl, _t, _c = self.timeline({"signals": STORY + bad, "ips": [ATTACKER]})
+        self.assertEqual({e["code"]: e["n"] for e in tl}, {"persist": 1, "access": 1, "exec": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

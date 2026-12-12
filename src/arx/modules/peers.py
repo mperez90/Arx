@@ -494,7 +494,8 @@ def _timeline(block: dict, kind: str, ip: str, now: float) -> tuple[list[dict], 
         sigs, fps = [], set()
         for sg in [*(actor.get("history") or []), *(actor.get("signals") or [])] \
                 if isinstance(actor.get("history") or [], list) and isinstance(actor.get("signals") or [], list) else []:
-            if not isinstance(sg, dict) or (sg.get("fp") and sg["fp"] in fps):
+            # un fp que no es texto es estado dañado: esa señal fuera (en el conjunto lanzaría TypeError)
+            if not isinstance(sg, dict) or not isinstance(sg.get("fp") or "", str) or (sg.get("fp") and sg["fp"] in fps):
                 continue
             fps.add(sg.get("fp"))
             sigs.append(sg)
