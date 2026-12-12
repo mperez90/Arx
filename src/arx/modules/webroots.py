@@ -96,14 +96,32 @@ def _state_path():
     return config.state_dir() / "webroots.json"
 
 
-def _web_uids() -> set[int]:
+PASSWD = "/etc/passwd"
+UIDS_TTL_S = 600.0
+_uids_cache: dict = {"sig": None, "uids": frozenset(), "at": 0.0}
+
+
+def _web_uids(now: float | None = None) -> set[int]:
+    """Las cuentas del servidor web. rc12: getpwnam de cada una en cada barrido costaba ~10 ms en Debian 13 (las que
+    no existen llegan hasta systemd-userdb): se guardan mientras /etc/passwd no cambie (firma con ctime, statsig) y
+    como mucho UIDS_TTL_S (una cuenta de otra fuente, LDAP o userdb, se ve igual a los 10 min)."""
     import pwd
+    import time
+    now = time.monotonic() if now is None else now
+    try:
+        sig = statsig.sig(os.stat(PASSWD))
+    except OSError:
+        sig = None
+    c = _uids_cache
+    if sig is not None and sig == c["sig"] and now - c["at"] < UIDS_TTL_S:
+        return set(c["uids"])
     out = set()
     for name in WEB_USERS:
         try:
             out.add(pwd.getpwnam(name).pw_uid)
         except KeyError:
             continue
+    c.update(sig=sig, uids=frozenset(out), at=now)
     return out
 
 

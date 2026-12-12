@@ -116,10 +116,13 @@ def check_taint(proc_root: str = PROC, sys_root: str = SYS, first_run: bool | No
         return []
     # solo explica una marca un módulo de la lista canónica (/proc/modules): uno que sigue en /sys/module pero se
     # borró de la lista (Diamorphine) es justo lo escondido, no una explicación
-    listed = set(_modules_listed(proc_root))
-    mods = {n: t for n, t in module_taints(sys_root).items() if n in listed}
     seen = _state["seen_mod_taints"]
-    seen.update(mods)
+    marks = {ch for ch, bit in MODULE_TAINTS.items() if now >> bit & 1}
+    if marks - {ch for t in seen.values() for ch in t}:
+        # rc12: la marca de cada módulo (~12 ms por barrido en Debian 13) solo se lee cuando el kernel lleva una que
+        # nada visto explica todavía; si todas tienen dueño conocido, leerlas no cambia nada
+        listed = set(_modules_listed(proc_root))
+        seen.update({n: t for n, t in module_taints(sys_root).items() if n in listed})
     prev = _state["taint"]
     _state["taint"] = now
     first = prev is None if first_run is None else first_run

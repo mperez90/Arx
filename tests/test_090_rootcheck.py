@@ -82,6 +82,30 @@ class Taint(Base):
         self.assertEqual(rootcheck.check_taint(self.proc, self.sys), [])
 
 
+    def test_the_modules_are_read_only_when_a_mark_has_no_owner_yet(self):
+        """rc12 (CPU en reposo): leer la marca de cada módulo en cada barrido costaba ~12 ms en Debian 13. Solo hace
+        falta cuando el kernel lleva una marca de módulo que nada visto explica todavía."""
+        reads = []
+        real = rootcheck.module_taints
+        with mock.patch.object(rootcheck, "module_taints", lambda *a: reads.append(1) or real(*a)):
+            self.taint(0)
+            for _ in range(3):
+                self.assertEqual(rootcheck.check_taint(self.proc, self.sys), [])
+            self.assertEqual(len(reads), 0)                 # sin marcas de módulo: nada que explicar
+            self.taint(1 << 12)
+            self.module("vboxdrv", "OE")
+            self.write("proc/modules", "vboxdrv 4096 0 - Live 0x0 (OE)\n")
+            self.assertEqual(rootcheck.check_taint(self.proc, self.sys), [])
+            self.assertEqual(len(reads), 1)                 # la marca nueva: se busca su dueño
+            for _ in range(3):
+                self.assertEqual(rootcheck.check_taint(self.proc, self.sys), [])
+            self.assertEqual(len(reads), 1)                 # ya explicada: no se relee
+            self.taint(1 << 12 | 1 << 13 | 1 << 0)          # P además: sin dueño visto → se lee y avisa
+            out = rootcheck.check_taint(self.proc, self.sys)
+            self.assertEqual(len(reads), 2)
+            self.assertEqual([f["target"]["letter"] for f in out], ["P"])
+
+
 class Hooks(Base):
     ENABLED = (
         "__x64_sys_getdents64 (1) R I \ttramp: 0xffffffffc0a01000 (fh_ftrace_thunk+0x0/0x30 [kovid]) "

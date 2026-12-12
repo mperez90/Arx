@@ -212,6 +212,58 @@ class Respond(_Root):
         self.assertEqual(response.classify({"kind": "webshell_file", "sev": "low"})["tier"], 0)
         self.assertEqual(response.classify({"kind": "webshell_file", "sev": "crit"})["tier"], 1)
 
+class WebUidsCache(unittest.TestCase):
+    """rc12 (CPU en reposo): getpwnam de cada cuenta web en cada barrido costaba ~10 ms en Debian 13 (las que no
+    existen van hasta systemd-userdb). Se guarda mientras /etc/passwd no cambie (firma con ctime) y como mucho 10 min."""
+    def setUp(self):
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.passwd = os.path.join(self.d, "passwd")
+        with open(self.passwd, "w") as f:
+            f.write("root:x:0:0::/root:/bin/sh\n")
+        old = os.stat(self.passwd).st_mtime - 60
+        os.utime(self.passwd, (old, old))
+        webroots._uids_cache.update(sig=None, uids=frozenset(), at=0.0)
+        self.calls = []
+        import pwd
+        fake = {"www-data": 33}
+
+        def getpwnam(name):
+            self.calls.append(name)
+            if name not in fake:
+                raise KeyError(name)
+            return mock.Mock(pw_uid=fake[name])
+        p = mock.patch.object(pwd, "getpwnam", getpwnam)
+        p.start()
+        self.addCleanup(p.stop)
+        self.fake = fake
+
+    def uids(self, now):
+        with mock.patch.object(webroots, "PASSWD", self.passwd), \
+                mock.patch.object(webroots.statsig, "_clock", lambda: 10 ** 30):
+            return webroots._web_uids(now=now)
+
+    def test_unchanged_accounts_are_not_looked_up_again(self):
+        self.assertEqual(self.uids(1000.0), {33})
+        n = len(self.calls)
+        self.assertEqual(self.uids(1030.0), {33})
+        self.assertEqual(len(self.calls), n)
+
+    def test_a_changed_passwd_is_looked_up_again(self):
+        self.uids(1000.0)
+        n = len(self.calls)
+        self.fake["nginx"] = 101
+        with open(self.passwd, "a") as f:
+            f.write("nginx:x:101:101::/nonexistent:/usr/sbin/nologin\n")
+        self.assertEqual(self.uids(1030.0), {33, 101})
+        self.assertGreater(len(self.calls), n)
+
+    def test_at_most_ten_minutes_without_looking(self):
+        self.uids(1000.0)
+        n = len(self.calls)
+        self.uids(1000.0 + webroots.UIDS_TTL_S + 1)
+        self.assertGreater(len(self.calls), n)
+
 
 if __name__ == "__main__":
     unittest.main()
