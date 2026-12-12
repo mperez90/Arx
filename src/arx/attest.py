@@ -95,7 +95,7 @@ def _rsa_from_spki(data: bytes, vs: int, ve: int) -> tuple[int, int]:
     alg = data[kids[0][2]:kids[0][3]]
     if b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" not in alg:        # rsaEncryption
         raise DerError("not rsa")
-    bs, be = kids[1][2], kids[1][3]
+    bs = kids[1][2]
     if data[bs] != 0:
         raise DerError("bitstring")
     tag, rs, re_ = _tlv(data, bs + 1)

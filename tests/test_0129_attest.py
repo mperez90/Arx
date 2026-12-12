@@ -204,7 +204,6 @@ class CloudId(unittest.TestCase):
     def test_elsewhere_there_is_nothing_and_no_proxy_is_used(self):
         from arx.modules import cloudid
         self.assertIsNone(cloudid.fetch(NET, NODE, opener=_Metadata({})))
-        import urllib.request
         with mock.patch.dict(os.environ, {"http_proxy": "http://203.0.113.7:3128"}):
             opener = __import__("importlib").reload(cloudid)._OPENER
         self.assertFalse(any(getattr(h, "proxies", None) for h in opener.handlers))   # ni la del entorno
