@@ -43,7 +43,8 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift"}
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
-           "lift")
+           "lift", "pending_undo", "pending_choose")
+MAX_TTL_S = 7 * 86400   # rc13: lo que decidió la IA se puede deshacer una semana (el resto, TOKEN_TTL_S)
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
 
@@ -65,7 +66,8 @@ def label(action: str) -> str:
             "shadow": tr("🌘 Back to the shadow"), "recover": tr("♻ Recover the files"),
             "hold": tr("⏸ Keep it blocked"), "permanent": tr("🔒 Make it permanent"),
             "share": tr("📣 Ban and warn the network"),
-            "lift": tr("↩ Lift the block")}[action]
+            "lift": tr("↩ Lift the block"), "pending_undo": tr("↩ Undo the AI's decision"),
+            "pending_choose": tr("Choose another option")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -150,7 +152,8 @@ def issue(offer: dict, now: float | None = None) -> str:
         if len(data) >= MAX_TOKENS:
             for k in sorted(data, key=lambda k: data[k].get("expires", 0))[:len(data) - MAX_TOKENS + 1]:
                 data.pop(k, None)
-        data[token] = {**offer, "issued": now, "expires": now + TOKEN_TTL_S}
+        ttl = min(MAX_TTL_S, max(60, int(offer.get("ttl_s") or TOKEN_TTL_S)))
+        data[token] = {**offer, "issued": now, "expires": now + ttl}
         config.write_json(_path(), data)
     return token
 
@@ -167,6 +170,10 @@ def needs_code(entry: dict) -> bool:
     """Aflojar pide código; autorizar, también, salvo lo que solo endurece y se puede deshacer."""
     if entry.get("action") in LOOSEN:
         return True
+    if entry.get("action") in ("pending_undo", "pending_choose"):   # rc13: lo calcula ai.pendings al emitirlo
+        from arx.ai import pendings
+        rid, _, opt = str(entry.get("ref") or "").partition(":")
+        return bool(entry.get("code")) or pendings.needs_code(rid, opt or None)
     if entry.get("action") != "authorize":
         return False
     return not (entry.get("reversible") and entry.get("kind") in AUTHORIZE_HARDENS)
@@ -182,7 +189,10 @@ def describe(entry: dict) -> str:
             "hold": tr("keep {ref} blocked with no time limit", ref=entry.get("ref")),
             "permanent": tr("make the blocks of {ref} permanent", ref=entry.get("ref")),
             "share": tr("make the blocks of {ref} permanent and warn the Arx network", ref=entry.get("ref")),
-            "lift": tr("lift the blocks of {ref}", ref=entry.get("ref"))}.get(entry.get("action"),
+            "lift": tr("lift the blocks of {ref}", ref=entry.get("ref")),
+            "pending_undo": tr("undo the AI decision {ref}", ref=entry.get("ref")),
+            "pending_choose": tr("choose «{opt}» instead", opt=str(entry.get("text") or entry.get("ref")))}.get(
+                entry.get("action"),
                                                                              str(entry.get("action") or "?"))
     return f"{what}: {entry.get('detail') or ''}".strip(": ")
 
@@ -260,6 +270,13 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         return response.decide_blocks(ref, "shared", by)
     if action == "lift":
         return response.lift_blocks(ref, by)
+    if action == "pending_undo":
+        from arx.ai import pendings
+        return pendings.undo(ref, by)
+    if action == "pending_choose":
+        from arx.ai import pendings
+        rid, _, opt = ref.partition(":")
+        return pendings.choose(rid, opt, by)
     if action == "keep":
         if e.get("fps"):   # una intrusión: lo que el operador IA juzgó de esa historia, confirmado (su precisión)
             from arx.ai import corpus

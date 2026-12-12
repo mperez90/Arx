@@ -6105,4 +6105,211 @@ ES = {
         '{n} aplicada(s), {w} retirada(s)',
     'usage: arx network [status|join|leave|sync|reviews|preview <ref>]':
         'uso: arx network [status|join|leave|sync|reviews|preview <ref>]',
+    # rc13 · ai.pendings: la IA y lo que espera a una persona
+    'Leave it for you':
+        'Dejarlo para ti',
+    'nothing changes; it keeps waiting for you, with this analysis':
+        'no cambia nada; sigue esperándote, con este análisis',
+    'unknown option':
+        'opción desconocida',
+    'unknown undo':
+        'no se sabe cómo deshacerlo',
+    'it had not been applied (shadow): nothing to undo on the server':
+        'no se había aplicado (en sombra): no hay nada que deshacer en el servidor',
+    "🧭 Arx's AI decided something that was waiting for you":
+        '🧭 La IA de Arx decidió algo que te esperaba',
+    "🧭 Arx's AI analyzed something that is waiting for you":
+        '🧭 La IA de Arx analizó algo que te espera',
+    'What was pending':
+        'Qué estaba pendiente',
+    'What I analyzed':
+        'Qué analicé',
+    'Options I had':
+        'Qué opciones tenía',
+    'What I decided':
+        'Qué decidí',
+    '{n}. {label}  ·  certainty {c}/100':
+        '{n}. {label}  ·  certeza {c}/100',
+    'What changes':
+        'Qué cambia',
+    'To undo it or choose another option: the buttons, or':
+        'Para deshacerlo o elegir otra opción: los botones, o',
+    'Accept the change as legitimate':
+        'Aceptar el cambio como legítimo',
+    'it becomes part of what is normal here; Arx stops offering to revert it':
+        'pasa a ser parte de lo normal aquí; Arx deja de proponer revertirlo',
+    'Arx can only verify who made a change to a watched file':
+        'Arx solo puede verificar quién hizo un cambio en un fichero vigilado',
+    'auditd did not see who wrote it':
+        'auditd no vio quién lo escribió',
+    'it was written outside any login session':
+        'se escribió fuera de toda sesión de acceso',
+    'the account {user} is part of an intrusion':
+        'la cuenta {user} es parte de una intrusión',
+    'the login that opened that session is no longer in the audit log':
+        'el acceso que abrió esa sesión ya no está en el registro de auditoría',
+    'that session had been open for more than a week':
+        'esa sesión llevaba abierta más de una semana',
+    'that session was not opened by sshd for {user}':
+        'esa sesión no la abrió sshd para {user}',
+    'that session came from an origin this server does not know':
+        'esa sesión vino de un origen que este servidor no conoce',
+    'that option does not exist for this pending item':
+        'esa opción no existe para este pendiente',
+    'already {n} decisions in the last day':
+        'ya hubo {n} decisiones en el último día',
+    'nothing was changed: it keeps waiting for you':
+        'no se cambió nada: sigue esperándote',
+    'closed by the AI: that attack is over':
+        'cerrado por la IA: ese ataque ya terminó',
+    'there was nothing to undo':
+        'no había nada que deshacer',
+    'the change is no longer accepted: on the next sweep Arx shows it again and offers to revert it':
+        'el cambio ya no está aceptado: en el próximo barrido Arx lo vuelve a mostrar y a proponer revertirlo',
+    'it is pending again':
+        'vuelve a estar pendiente',
+    'no AI decision with id {rid}':
+        'no hay ninguna decisión de la IA con id {rid}',
+    '(shadow: this is what it would have done; nothing was changed)':
+        '(en sombra: es lo que habría hecho; no se cambió nada)',
+    'Only you: {opts}':
+        'Solo tú: {opts}',
+    'I recommend «{label}», but I left it for you: {why}':
+        'Recomiendo «{label}», pero lo dejé para ti: {why}',
+    'Carry out the pending action: {what}':
+        'Ejecutar la acción pendiente: {what}',
+    'Keep the account locked':
+        'Mantener la cuenta bloqueada',
+    'the account stays locked and stops being a reminder; only you can unlock it':
+        'la cuenta sigue bloqueada y deja de ser un recordatorio; solo tú puedes desbloquearla',
+    'Unlock the account (only you, with your code)':
+        'Desbloquear la cuenta (solo tú, con tu código)',
+    'the account can log in again':
+        'la cuenta puede volver a entrar',
+    'the login account {auid} does not exist any more':
+        'la cuenta de acceso {auid} ya no existe',
+    'accepting a change needs a benign verdict with confidence ≥ {n}':
+        'aceptar un cambio exige un veredicto «benigno» con confianza ≥ {n}',
+    'accepting needs trustworthy evidence and certainty ≥ {n} (it was {v})':
+        'aceptar exige evidencia de fiar y certeza ≥ {n} (fue {v})',
+    'who made the change could not be verified: {why}':
+        'no se pudo verificar quién hizo el cambio: {why}',
+    'no acceptable finding':
+        'no hay un hallazgo aceptable',
+    'no pending action with id {id}':
+        'no hay ninguna acción pendiente con id {id}',
+    'closed':
+        'cerrado',
+    'it was no longer pending':
+        'ya no estaba pendiente',
+    'the account {user} was not locked by Arx':
+        'Arx no bloqueó la cuenta {user}',
+    'that decision was already undone':
+        'esa decisión ya estaba deshecha',
+    'AI decision {rid} undone by {by}: {msg}':
+        'decisión de la IA {rid} deshecha por {by}: {msg}',
+    'for AI decision {rid}, {by} chose «{opt}»: {msg}':
+        'para la decisión de la IA {rid}, {by} eligió «{opt}»: {msg}',
+    'AI on pending {cid}: {d}':
+        'IA sobre el pendiente {cid}: {d}',
+    'it hardens the server and can be undone':
+        'endurece el servidor y se puede deshacer',
+    'it can affect the server: only against a serious attack in progress':
+        'puede afectar al servidor: solo ante un ataque grave en curso',
+    'Close it: that attack is over':
+        'Cerrarlo: ese ataque ya terminó',
+    'nothing changes on the server; if it comes back, Arx handles it again':
+        'no cambia nada en el servidor; si vuelve, Arx lo atiende otra vez',
+    'Keep it blocked with no time limit':
+        'Mantenerlo bloqueado sin plazo',
+    'the block stays and stops being a reminder':
+        'el bloqueo sigue y deja de ser un recordatorio',
+    'Make the block permanent':
+        'Hacer el bloqueo permanente',
+    'the block stays and comes back even if the block registry is lost':
+        'el bloqueo sigue y vuelve aunque se pierda el registro de bloqueos',
+    'Lift the block (only you, with your code)':
+        'Levantar el bloqueo (solo tú, con tu código)',
+    'that address can reach the server again':
+        'esa dirección puede volver a llegar al servidor',
+    'Make it permanent and warn the Arx network (only you)':
+        'Hacerlo permanente y avisar a la red de Arx (solo tú)',
+    'the block stays and other Arx servers can learn from it':
+        'el bloqueo sigue y otros servidores con Arx pueden aprender de él',
+    'hardening needs a threat or suspicion verdict':
+        'endurecer exige un veredicto de amenaza o sospecha',
+    'Accept it as normal (only you, with your code)':
+        'Aceptarlo como normal (solo tú, con tu código)',
+    'it needs a threat verdict with certainty ≥ {n}':
+        'exige un veredicto de amenaza con certeza ≥ {n}',
+    'autonomy level 3 for high or critical findings':
+        'nivel 3 de autonomía para hallazgos altos o críticos',
+    'it was not seen in the last hour':
+        'no se vio en la última hora',
+    'code sees no evident harm':
+        'el código no ve un daño evidente',
+    'only against a serious attack in progress: {why}':
+        'solo ante un ataque grave en curso: {why}',
+    'account {user} stays locked; it is no longer waiting for a decision':
+        'la cuenta {user} sigue bloqueada; ya no espera una decisión',
+    'account {user} is still locked and waiting for your decision again':
+        'la cuenta {user} sigue bloqueada y vuelve a esperar tu decisión',
+    '{n} block(s) still in force and waiting for your decision again':
+        '{n} bloqueo(s) siguen en vigor y vuelven a esperar tu decisión',
+    'account {user} stays locked by decision of {by}':
+        'la cuenta {user} sigue bloqueada por decisión de {by}',
+    'Arx has not locked account {user}.':
+        'Arx no ha bloqueado la cuenta {user}.',
+    'no decided block matches {q}':
+        'ningún bloqueo decidido coincide con {q}',
+    '  locked accts   {v}   (kept locked by decision)':
+        '  cuentas bloq.  {v}   (se mantienen bloqueadas por decisión)',
+    '  AI on pending  {mode} · {n} analyzed in 24 h · {w} waiting more than {h} h   (arx ai pending)':
+        '  IA pendientes  {mode} · {n} analizados en 24 h · {w} esperan más de {h} h   (arx ai pending)',
+    '  ·  kept locked by decision of {by}':
+        '  ·  se mantiene bloqueada por decisión de {by}',
+    "↩ Undo the AI's decision":
+        '↩ Deshacer lo que decidió la IA',
+    'Choose another option':
+        'Elegir otra opción',
+    'undo the AI decision {ref}':
+        'deshacer la decisión de la IA {ref}',
+    'choose «{opt}» instead':
+        'elegir «{opt}» en su lugar',
+    'what waits for a person and what the AI decided about it: list, run, show, undo, choose':
+        'lo que espera a una persona y lo que la IA decidió: list, run, show, undo, choose',
+    'id of an AI decision':
+        'id de una decisión de la IA',
+    'number or name of the option (choose)':
+        'número o nombre de la opción (choose)',
+    'Wrong word. Nothing was done.':
+        'Palabra incorrecta. No se hizo nada.',
+    'AI on what waits for a person: {mode} · analyzes what has waited more than {h} h':
+        'La IA y lo que espera a una persona: {mode} · analiza lo que lleva más de {h} h esperando',
+    'No AI decision with id {rid}. List them:  arx ai pending':
+        'No hay ninguna decisión de la IA con id {rid}. Lístalas:  arx ai pending',
+    '\nWaiting now:':
+        '\nEsperando ahora:',
+    '\nNothing is waiting for a person.':
+        '\nNada espera a una persona.',
+    '\nWhat the AI decided (most recent first):':
+        '\nLo que decidió la IA (lo más reciente primero):',
+    '\nSee one with:  arx ai pending show <id>':
+        '\nVer una con:  arx ai pending show <id>',
+    'This needs root:  sudo arx ai pending run':
+        'Hace falta root:  sudo arx ai pending run',
+    'No model configured: arx ai key set <provider>':
+        'No hay ningún modelo configurado: arx ai key set <proveedor>',
+    'Nothing to analyze now (or the model did not answer).':
+        'Nada que analizar ahora (o el modelo no contestó).',
+    '  {cid}  {h} h  ·  {detail}':
+        '  {cid}  {h} h  ·  {detail}',
+    '  {rid}  {at}  {cid}  →  {d} ({state}, certainty {c})':
+        '  {rid}  {at}  {cid}  →  {d} ({state}, certeza {c})',
+    'applied':
+        'aplicada',
+    'left for you':
+        'dejada para ti',
+    'The AI decided nothing about pending items in the last day.':
+        'La IA no decidió nada sobre pendientes en el último día.',
 }

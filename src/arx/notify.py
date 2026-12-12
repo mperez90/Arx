@@ -113,7 +113,7 @@ def keyboard(offers: list[dict] | None, cfg: dict | None = None) -> dict | None:
             rows.append(row)
             row = []
         last_fp = o.get("fp")
-        text = actions.label(o["action"]) + (f" · {str(o.get('fp') or '')[:6]}" if many else "")
+        text = str(o.get("text") or actions.label(o["action"])) + (f" · {str(o.get('fp') or '')[:6]}" if many else "")
         row.append({"text": text, "callback_data": "a:" + actions.issue(o)})
         if len(rows) >= MAX_BUTTON_ROWS:
             break

@@ -537,6 +537,22 @@ def _hunt_safely(cfg: dict | None) -> None:
         _hunting.clear()
 
 
+def _pending_due(cfg: dict | None) -> bool:
+    from arx.ai import pendings
+    return pendings.due(config.load_config() or cfg)
+
+
+def _pending_safely(cfg: dict | None, base: dict | None) -> None:
+    """rc13: la IA analiza lo que lleva horas esperando a una persona (ai.pendings). En su hilo; no ejecuta nada."""
+    from arx.ai import pendings
+    pendings.run_safely(config.load_config() or cfg or {}, base)
+
+
+def _pending_apply(cfg: dict | None, enforce: bool) -> None:
+    from arx.ai import pendings
+    pendings.apply_queued(config.load_config() or cfg or {}, enforce)
+
+
 def _retro_hunt(cfg: dict | None, protect: bool) -> None:
     """Al instalar o actualizar: lo que entró antes de que esta versión lo juzgara (intrusion.retro_hunt)."""
     from arx.modules import intrusion
@@ -2384,6 +2400,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             threading.Thread(target=telemetry.send_safely, daemon=True).start()
         if not once and protect and _quietly(lambda: _hunt_due(cfg), False):   # rc10: el cazador con IA, en su hilo
             threading.Thread(target=_hunt_safely, args=(cfg,), name="arx-hunt", daemon=True).start()
+        if not once and protect and _quietly(lambda: _pending_due(cfg), False):   # rc13: la IA y lo que espera
+            threading.Thread(target=_pending_safely, args=(cfg, base), name="arx-pending", daemon=True).start()
+        if not once:   # lo que la IA decidió sobre los pendientes se ejecuta aquí, en el hilo del guardián
+            _quietly(lambda: _pending_apply(cfg, enforce), None)
         expired = response.expire_blocks()  # auto-expira bloqueos Tier 1 vencidos
         if expired:
             print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))

@@ -47,6 +47,11 @@ def register(sub) -> None:
     le.add_argument("add", nargs="?", choices=["add"], help=tr("add <incident fp> (asks for your word)"))
     le.add_argument("fp", nargs="?")
     le.add_argument("--forget", metavar="FINGERPRINT")
+    pe = s.add_parser("pending", help=tr("what waits for a person and what the AI decided about it: list, run, show, "
+                                         "undo, choose"))
+    pe.add_argument("pending_cmd", nargs="?", default="list", choices=["list", "run", "show", "undo", "choose"])
+    pe.add_argument("rid", nargs="?", help=tr("id of an AI decision"))
+    pe.add_argument("option", nargs="?", help=tr("number or name of the option (choose)"))
     ke = s.add_parser("key", help=tr("your API key for OpenAI, Anthropic or Moonshot (Kimi): set, remove, test"))
     ks = ke.add_subparsers(dest="key_cmd")
     kset = ks.add_parser("set", help=tr("save the key (asked without echo, or from standard input) and test it"))
@@ -406,6 +411,8 @@ def run(args: argparse.Namespace) -> int:
         return decisions_cmd(args.forget)
     if cmd == "spend":
         return spend()
+    if cmd == "pending":
+        return pending_cmd(cfg, args.pending_cmd, args.rid, args.option)
     if cmd == "learned":
         return learned_cmd(cfg, args.add, args.fp, args.forget)
     if cmd == "key":
@@ -419,3 +426,93 @@ def run(args: argparse.Namespace) -> int:
         print(tr("Use: arx ai key set|remove|test <provider>"))
         return 1
     return 1
+
+
+def _ask_word_ok(cfg: dict) -> bool:
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return False
+    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing was done."))
+        return False
+    return True
+
+
+def pending_cmd(cfg: dict, sub: str, rid: str | None, option: str | None) -> int:
+    """rc13: `arx ai pending` — lo que espera a una persona y lo que la IA decidió (ai.pendings)."""
+    from datetime import datetime, timezone
+
+    from arx.ai import pendings
+    from arx.modules import response
+    if sub == "list":
+        ps = pendings.settings(cfg)
+        print(tr("AI on what waits for a person: {mode} · analyzes what has waited more than {h} h",
+                 mode=ps["mode"], h=int(ps["after_h"])))
+        waiting = pendings.collect(cfg, every=True)
+        now = datetime.now(timezone.utc)
+        if waiting:
+            print(tr("\nWaiting now:"))
+            for c in waiting:
+                since = pendings._dt(c.get("since"))
+                hours = round((now - since).total_seconds() / 3600, 1) if since else "?"
+                print(tr("  {cid}  {h} h  ·  {detail}", cid=c["cid"], h=hours,
+                         detail=printable(str(c.get("detail") or ""))[:110]))
+        else:
+            print(tr("\nNothing is waiting for a person."))
+        recs = pendings.records(15)
+        if recs:
+            print(tr("\nWhat the AI decided (most recent first):"))
+            for r in recs:
+                state = tr("undone") if r.get("undone") else tr("shadow") if r.get("shadow") else \
+                    tr("applied") if r.get("applied") else tr("left for you") if r.get("decision") == "leave" else "—"
+                print(tr("  {rid}  {at}  {cid}  →  {d} ({state}, certainty {c})", rid=r["rid"], at=r["at"][:16],
+                         cid=r["cid"], d=r.get("decision"), state=state, c=r.get("certainty")))
+            print(tr("\nSee one with:  arx ai pending show <id>"))
+        return 0
+    if sub == "run":
+        if not response._is_linux_root():
+            print(tr("This needs root:  sudo arx ai pending run"))
+            return 1
+        from arx.modules import baseline
+        from arx.modules import guard as _guard
+        if not cfg.get("providers"):
+            print(tr("No model configured: arx ai key set <provider>"))
+            return 1
+        got = pendings.run_once(cfg, baseline.load())
+        done = pendings.apply_queued(cfg, enforce=_guard.mode_seen() is not False)
+        if not got:
+            print(tr("Nothing to analyze now (or the model did not answer)."))
+        for r in done:
+            print("\n" + pendings.report_text(r))
+        return 0
+    if sub == "show" and not rid:   # todos los del último día (el informe diario del señuelo los recoge así)
+        from datetime import timedelta
+        cut = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+        recent = [r for r in pendings.records(100) if str(r.get("at", "")) >= cut]
+        if not recent:
+            print(tr("The AI decided nothing about pending items in the last day."))
+        for r in reversed(recent):
+            print(pendings.report_text(r) + "\n")
+        return 0
+    rec = pendings._load()["records"].get(str(rid or ""))
+    if not rec:
+        print(tr("No AI decision with id {rid}. List them:  arx ai pending", rid=rid))
+        return 1
+    if sub == "show":
+        print(pendings.report_text(rec))
+        return 0
+    if sub == "undo":
+        if pendings.needs_code(rec["rid"]) and not _ask_word_ok(cfg):
+            return 1
+        ok, msg = pendings.undo(rec["rid"], by="cli")
+        print(("✓ " if ok else "⚠ ") + msg)
+        return 0 if ok else 1
+    opts = rec.get("options") or []
+    choice = str(option or "")
+    if choice.isdigit() and 1 <= int(choice) <= len(opts):
+        choice = opts[int(choice) - 1]["id"]
+    if pendings.needs_code(rec["rid"], choice) and not _ask_word_ok(cfg):
+        return 1
+    ok, msg = pendings.choose(rec["rid"], choice, by="cli")
+    print(("✓ " if ok else "⚠ ") + msg)
+    return 0 if ok else 1

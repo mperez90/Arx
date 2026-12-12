@@ -173,6 +173,7 @@ def _status_data() -> dict:
 def cmd_status(args: argparse.Namespace) -> int:
     import json
     import subprocess
+    from datetime import datetime, timedelta, timezone
 
     from arx import config
     from arx import license as lic
@@ -274,9 +275,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     pend = response.list_pending()
     print(tr("  Tier 2 pending {n}", n=len(pend)) + (tr("   ⚠ use: arx authorize") if pend else ""))
     locked = response.locked_accounts()
-    if locked:
+    waiting = [a for a in locked if not a.get("kept_by")]
+    kept = [a for a in locked if a.get("kept_by")]
+    if waiting:
         print(tr("  locked accts   {v}   ⚠ your call: arx unlock",
-                 v=', '.join(term.user(a['user']) for a in locked)))
+                 v=', '.join(term.user(a['user']) for a in waiting)))
+    if kept:
+        print(tr("  locked accts   {v}   (kept locked by decision)", v=', '.join(term.user(a['user']) for a in kept)))
+    if (cfg or {}).get("providers"):   # rc13: la IA y lo que espera a una persona
+        from arx.ai import pendings
+        ps = pendings.settings(cfg)
+        cut = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+        recent = [r for r in pendings.records(100) if str(r.get("at", "")) >= cut]
+        print(tr("  AI on pending  {mode} · {n} analyzed in 24 h · {w} waiting more than {h} h   (arx ai pending)",
+                 mode=ps["mode"], n=len(recent), w=len(pendings.collect(cfg)), h=int(ps["after_h"])))
     inc = config.state_dir() / "incidents.jsonl"
     try:
         lines = inc.read_text().splitlines()[-5:]
@@ -374,7 +386,8 @@ def cmd_unlock(args: argparse.Namespace) -> int:
         print(tr("Accounts locked by Arx (they do not unlock on their own):"))
         for a in locked:
             print(tr("  {user}  since {v} UTC  ·  {detail}",
-                     user=term.user(a['user']), v=str(a['since'])[:16], detail=a['detail']))
+                     user=term.user(a['user']), v=str(a['since'])[:16], detail=a['detail'])
+                  + (tr("  ·  kept locked by decision of {by}", by=a["kept_by"]) if a.get("kept_by") else ""))
         print(tr("\nUnlock one with:  arx unlock <account>"))
         return 0
     if not any(a["user"] == args.user for a in locked):

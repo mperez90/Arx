@@ -34,6 +34,9 @@ Anything that lets someone:
 - learn from the improvement program anything beyond what `arx telemetry show` prints;
 - make the AI operator do something its autonomy level, the severity or the one-time-code rule does not allow, for
   example by writing text the model reads (a process title, a file, a log line);
+- make the AI resolve a pending item (`arx ai pending`) beyond its rules: accept a change whose author code did not
+  verify, run an action that can affect the server without a serious attack in progress, or unlock, lift or share
+  anything;
 - forge or replay a heartbeat or a console report, use the console to act on a server whose owner did not turn its
   actions on, or loosen protection from the console without that server's own code;
 - tamper with the sealed incident log (`arx log verify`) or the forensic seal without it showing;

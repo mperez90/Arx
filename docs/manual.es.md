@@ -973,6 +973,42 @@ también por un segundo modelo (de otro proveedor si configuraste otro; `ai.mode
 mismo expediente: si no coinciden en el veredicto o en la acción, solo sigue lo que se puede deshacer y lo demás se te
 pregunta.
 
+**Lo que te espera, decidido por la IA.** Un aviso que nadie atiende deja de proteger: se vuelve ruido. Con un
+modelo configurado, lo que lleva más de `ai.pending_after_h` horas (6 por defecto) esperando a una persona pasa a la
+IA: las acciones de nivel 2 sin autorizar, los bloqueos sin plazo y las cuentas que Arx bloqueó. Investiga cada uno con
+las mismas comprobaciones de solo lectura y elige una opción. Las opciones y lo que cambia cada una las calcula el
+código; el modelo solo elige. Las reglas las impone el código, diga lo que diga el modelo:
+
+- **Neutral** (no cambia nada en el servidor): mantener un bloqueo sin plazo, mantener una cuenta bloqueada, cerrar el
+  pendiente de un escaneo que ya terminó o dejarlo para ti.
+- **Legítimo** (aceptar un cambio como normal): solo para un cambio en un fichero vigilado cuyo autor verificó el
+  código. auditd dice qué sesión lo escribió, esa sesión la abrió sshd (o la consola), la cuenta no está en ninguna
+  intrusión y el origen ya está en tu línea base. Aun así pide un veredicto benigno, confianza del modelo ≥ 80 y tres
+  hechos de fiar citados (uno sobre el autor). Un acceso nuevo o un programa nuevo nunca los acepta la IA.
+- **Endurecer** (ejecutar un bloqueo pendiente, hacer permanente un bloqueo): pide amenaza o sospecha, certeza ≥ 70 y
+  que no sea nada protegido.
+- **Amputar** (ejecutar un pendiente que puede afectar al servidor: restaurar un fichero, cuarentena, bloquear una
+  cuenta): solo ante un ataque grave en curso. Eso es amenaza con certeza ≥ 85, nivel 3, gravedad alta o crítica, daño
+  evidente según el código y visto en la última hora.
+- **Nunca**: desbloquear una cuenta, levantar un bloqueo o avisar a la red de Arx. Eso es tuyo, con tu palabra o tu
+  código.
+
+Lo que no pasa sus reglas se deja para ti, con la recomendación del modelo y el porqué. Cada decisión llega por
+Telegram en cinco partes: qué estaba pendiente (sin tecnicismos), qué se analizó, qué opciones había, qué se decidió y
+qué cambia. Lleva botones para deshacerla o elegir otra opción (lo que afloja pide tu código), válidos durante una
+semana. Si deshaces una decisión, ese pendiente es tuyo desde entonces. En la terminal:
+
+```bash
+sudo arx ai pending                  # lo que espera ahora y lo que decidió la IA
+sudo arx ai pending show [<id>]      # el informe en cinco partes (sin id: todos los del último día)
+sudo arx ai pending undo <id>        # deshacerla (tu palabra si deshacer afloja algo)
+sudo arx ai pending choose <id> <n>  # otra opción, por número o nombre (desbloquear y levantar piden tu palabra)
+sudo arx ai pending run              # analizar ya, sin esperar a la próxima pasada (cada 30 min)
+```
+
+Con `"ai": {"pending": "shadow"}` decide y lo cuenta todo sin tocar nada (también si Arx corre sin `--enforce`);
+`"off"` lo apaga. Como mucho 4 análisis por pasada y 20 decisiones al día, dentro de los topes de gasto de la IA.
+
 ### 7.10 `arx recover`: lo que cifró un ransomware, de vuelta
 
 ```bash

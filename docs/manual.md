@@ -966,6 +966,41 @@ incidents also go to a second model (another provider if you configured one; `ai
 the same dossier: if they disagree on the verdict or the action, only what can be undone goes ahead and the rest is
 asked to you.
 
+**What waits for you, decided by the AI.** An alert nobody answers stops protecting: it becomes noise. With a model
+configured, what has waited more than `ai.pending_after_h` hours (6 by default) for a person goes to the AI: Tier 2
+actions not authorized yet, blocks with no time limit and accounts Arx locked. It investigates each one with the same
+read-only checks and picks one option. Code computes the options and what each one changes; the model only chooses.
+The rules are enforced by code, whatever the model says:
+
+- **Neutral** (nothing changes on the server): keep a block with no time limit, keep an account locked, close a
+  pending scan that is over, or leave it for you.
+- **Legitimate** (accept a change as normal): only for a change to a watched file whose author code verified. auditd
+  says which login session wrote it, sshd (or the console) opened that session, the account is in no intrusion, and
+  the origin is one your baseline already knows. Then it still needs a benign verdict, the model's confidence ≥ 80 and
+  three trustworthy facts cited (one about the author). A new login or a new program is never accepted by the AI.
+- **Harden** (run a pending block, make a block permanent): needs a threat or suspicion verdict, certainty ≥ 70 and
+  nothing protected.
+- **Amputate** (run a pending action that can affect the server: restore a file, quarantine, lock an account): only
+  against a serious attack in progress. That means a threat with certainty ≥ 85, level 3, high or critical, evident
+  harm as code sees it, and seen in the last hour.
+- **Never**: unlock an account, lift a block or warn the Arx network. Those are yours, with your word or your code.
+
+Whatever does not pass its rules is left for you, with the model's recommendation and why. Each decision reaches
+Telegram in five parts: what was pending (in plain words), what was analyzed, the options, what was decided and what
+changes. It has buttons to undo it or choose another option (loosening asks for your code), and they work for a week.
+If you undo a decision, that pending item is yours from then on. In the terminal:
+
+```bash
+sudo arx ai pending                  # what waits now and what the AI decided
+sudo arx ai pending show [<id>]      # the five-part report (without id: all of the last day)
+sudo arx ai pending undo <id>        # undo it (your word if undoing loosens something)
+sudo arx ai pending choose <id> <n>  # another option, by number or name (unlock and lift ask for your word)
+sudo arx ai pending run              # analyze now instead of waiting for the next pass (every 30 min)
+```
+
+`"ai": {"pending": "shadow"}` decides and reports without touching anything (also when Arx runs without
+`--enforce`); `"off"` turns it off. At most 4 analyses per pass and 20 decisions a day, within the AI spending caps.
+
 ### 7.10 `arx recover`: what ransomware encrypted, back
 
 ```bash

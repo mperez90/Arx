@@ -3160,9 +3160,72 @@ def apply_verdicts(pairs: list[tuple[dict, dict]], verdicts: list[dict], enforce
 
 
 def locked_accounts() -> list[dict]:
-    """Cuentas que Arx mantiene bloqueadas a la espera de que una persona decida."""
-    return [{"user": b["revert"].get("user"), "since": b.get("applied_at"), "detail": b.get("detail")}
+    """Cuentas que Arx mantiene bloqueadas. `kept_by`: alguien (la IA o una persona) decidió mantenerla bloqueada; ya no
+    es un recordatorio, pero solo una persona la desbloquea."""
+    return [{"user": b["revert"].get("user"), "since": b.get("applied_at"), "detail": b.get("detail"),
+             **({"kept_by": b["kept_by"], "kept_at": b.get("kept_at")} if b.get("kept_by") else {})}
             for b in _load_blocks() if _is_account_lock(b)]
+
+
+def keep_account_locked(user: str, by: str, now=None) -> tuple[bool, str]:
+    """rc13: «mantener la cuenta bloqueada». No cambia nada en el sistema: la cuenta sigue cerrada y deja de esperar
+    una decisión (sin recordatorios). Endurece: no pide palabra."""
+    now = now or _now()
+    with config.locked():
+        blocks = _load_blocks()
+        mine = [b for b in blocks if _is_account_lock(b) and b["revert"].get("user") == user]
+        if not mine:
+            return False, tr("Arx has not locked account {user}.", user=user)
+        for b in mine:
+            b.update(kept_by=str(by)[:40], kept_at=_iso(now))
+        _save_blocks(blocks)
+    record({"kind": "account_kept_locked", "sev": "info", "user": user, "by": str(by)[:40],
+            "detail": tr("account {user} stays locked by decision of {by}", user=user, by=str(by)[:40])})
+    return True, tr("account {user} stays locked; it is no longer waiting for a decision", user=user)
+
+
+def unkeep_account(user: str) -> tuple[bool, str]:
+    """Deshace «mantener bloqueada»: la cuenta sigue bloqueada y vuelve a esperar una decisión."""
+    with config.locked():
+        blocks = _load_blocks()
+        mine = [b for b in blocks if _is_account_lock(b) and b["revert"].get("user") == user]
+        if not mine:
+            return False, tr("Arx has not locked account {user}.", user=user)
+        for b in mine:
+            b.pop("kept_by", None)
+            b.pop("kept_at", None)
+        _save_blocks(blocks)
+    return True, tr("account {user} is still locked and waiting for your decision again", user=user)
+
+
+def undecide_blocks(ref: str) -> tuple[bool, str]:
+    """Deshace «mantener» o «permanente» de un bloqueo con decisión: sigue bloqueado y vuelve a esperar una decisión.
+    Lo permanente deja de serlo (sale de la lista que lo repone)."""
+    with config.locked():
+        blocks = _load_blocks()
+        hits = [b for b in _decidable_matches(ref, blocks) if b.get("decision") in ("kept", "permanent")]
+        if not hits:
+            return False, tr("no decided block matches {q}", q=ref)
+        if any(b.get("decision") == "permanent" for b in hits):
+            _drop_permanent([b for b in hits if b.get("decision") == "permanent"])
+        for b in hits:
+            b["decision"] = "pending"
+            for k in ("decided_by", "decided_at", "shared"):
+                b.pop(k, None)
+        _save_blocks(blocks)
+    return True, tr("{n} block(s) still in force and waiting for your decision again", n=len(hits))
+
+
+def restore_pending(item: dict) -> bool:
+    """Vuelve a poner un pendiente de nivel 2 que se había cerrado (deshacer «cerrarlo»)."""
+    if not isinstance(item, dict) or not item.get("id"):
+        return False
+    with config.locked():
+        pend = _load_pending()
+        if not any(p.get("id") == item["id"] for p in pend):
+            pend.append(item)
+            _save_pending(pend)
+    return True
 
 
 def revert_failed(done: str | None) -> bool:
