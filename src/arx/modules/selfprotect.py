@@ -845,34 +845,17 @@ class StopPolicy:
         if why:
             raise SystemExit(0)
         self.refused += 1
-        gate_back = self.revive_gate()
         if self.record and self.why_refused:   # una bajada de versión sin permiso: ya se apuntó y se avisó
             return
         if self.record:
             try:
                 self.record({"kind": "self_tamper", "sev": "high",
                              "detail": tr("someone tried to stop Arx without an Arx account (SIGTERM from systemd: "
-                                          "systemctl stop or kill): Arx keeps guarding") +
-                             (tr("; the protection process had been stopped first and was started again")
-                              if gate_back else ""),
+                                          "systemctl stop or kill): Arx keeps guarding"),
                              "why": tr("stopping the guard is what an intruder does first; to stop it on purpose: "
                                        "arx protect unlock (with an account)")})
             except Exception:  # noqa: BLE001
                 pass
-
-    def revive_gate(self, run=subprocess.run) -> bool:
-        """Campo, rc14: el preinst de un paquete viejo (o un intruso) para primero arx-gate (falla abierto a propósito)
-        y después este servicio: el guardián negaba su SIGTERM, pero sin el gate el SIGKILL de systemd a los 90 s
-        llegaba y la bajada de versión seguía. Al negarse, si el gate no corre, se vuelve a arrancar: el núcleo vuelve a
-        negar ese SIGKILL antes de que llegue, `systemctl stop` falla y el paquete viejo aborta. Root puede insistir;
-        cada paso queda en el registro."""
-        if ask_gate({"op": "status"}, timeout=1.0) is not None:
-            return False
-        try:
-            run(["systemctl", "--no-block", "start", "arx-gate.service"], capture_output=True, timeout=10)
-            return True
-        except (OSError, subprocess.TimeoutExpired):
-            return False
 
     def install(self) -> None:
         signal.signal(signal.SIGTERM, self.on_term)

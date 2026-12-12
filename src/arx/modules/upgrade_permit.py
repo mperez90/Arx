@@ -168,11 +168,15 @@ def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now)
     if p is not None:
-        if p:   # con cuentas: cada uso, apuntado y avisado (un permiso falsificado no pasa en silencio)
-            used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else
-                    tr("Arx is going back to {to} with the permit of {by}", to=to, by=p.get("by")))
+        if p and not p.get("used_at"):   # con cuentas: el uso, apuntado y avisado UNA vez (un permiso falsificado no
+            used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else  # pasa
+                    tr("Arx is going back to {to} with the permit of {by}", to=to, by=p.get("by")))  # en silencio)
             _record("upgrade_permit_used", "high", used, what=what, to=to, by=p.get("by"))
             _notify("⚠ Arx: " + used + ".")
+            try:   # el prerm, el preinst, el gancho de dpkg y el guardián lo comprueban: un aviso, no cuatro
+                config.write_json(_path(), {**p, "used_at": time.time() if now is None else now})
+            except OSError:
+                pass
         return True, ""
     detail = (tr("someone tried to remove Arx without a permit") if what == "remove" else
               tr("someone tried to take Arx back to {to} without a permit", to=to))

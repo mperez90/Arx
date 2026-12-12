@@ -1245,9 +1245,11 @@ Without a permit:
 
 - the package scripts (`.deb` and `.rpm`, from 0.1.0 on) refuse to go back or to uninstall, say why, and
   the attempt goes to the sealed log with an alert;
-- with self-protection on, the guard does not let itself be stopped for a package that installs an older
-  Arx, even an old package that knows nothing about permits. The version is read from inside the package,
-  not from its file name.
+- on Debian and Ubuntu, a dpkg hook stops a package that installs an older Arx before anything is unpacked,
+  even an old package that knows nothing about permits. The version is read from inside the package, not from
+  its file name;
+- on RHEL-family systems there is no such hook: a package older than 0.1.0 cannot be stopped by Arx. With
+  self-protection on, the guard still refuses to stop for it and every channel is told.
 
 An honest limit: root has the last word on its own server (it can read Arx's files, boot another system or
 force the package tool to skip its scripts). The permit makes the normal path need an account, and makes

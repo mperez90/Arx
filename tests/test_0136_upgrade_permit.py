@@ -66,7 +66,10 @@ class Permits(unittest.TestCase):
         self.assertFalse(up.check("remove")[0], "permitir volver no es permitir quitar")
         self.assertTrue(up.check("upgrade", "0.1.0~rc13")[0])
         self.assertIn(("upgrade_permit_used", "high"), self.records)
-        self.assertTrue(any("mperez" in t for t in self.sent), "cada uso se avisa, con la cuenta")
+        self.assertTrue(any("mperez" in t for t in self.sent), "el uso se avisa, con la cuenta")
+        n = len(self.sent)
+        self.assertTrue(up.check("upgrade", "0.1.0rc13")[0], "sigue valiendo en sus 15 min")
+        self.assertEqual(len(self.sent), n, "campo: un aviso por permiso, no uno por cada script que lo mira")
 
     def test_a_permit_expires_and_a_tampered_one_is_worthless(self):
         now = time.time()
@@ -173,6 +176,11 @@ class PackageScripts(unittest.TestCase):
         self.assertIn('s/@ARX_DEB_VERSION@/$VERSION/', deb)
         self.assertIn("authorize-upgrade --check remove", deb)
         self.assertIn('authorize-upgrade --check upgrade --to "$2"', deb)
+        self.assertIn('pre-invoke=test ! -x /usr/lib/arx/dpkg-guard || /usr/lib/arx/dpkg-guard', deb,
+                      "el gancho de dpkg, que no estorba si el script falta")
+        guard = open(os.path.join(ROOT, "packaging", "dpkg-guard")).read()
+        self.assertIn('authorize-upgrade --check upgrade --to "$v"', guard)
+        self.assertIn('dpkg-deb -f "$f" Package', guard, "por el paquete, no por el nombre del fichero")
         rpm = open(os.path.join(ROOT, "packaging", "build-rpm.sh")).read()
         self.assertIn('authorize-upgrade --check upgrade --to "$VERSION"', rpm)
         self.assertIn("authorize-upgrade --check remove", rpm)

@@ -7040,8 +7040,6 @@ ES = {
         '👤 Arx: la cuenta {name} completó su alta. Si {name} no la hizo hace un momento, borra la cuenta e invita de nuevo.',
     'someone tried to stop Arx without an Arx account (SIGTERM from systemd: systemctl stop or kill): Arx keeps guarding':
         'alguien intentó parar Arx sin una cuenta de Arx (SIGTERM de systemd: systemctl stop o kill): Arx sigue de guardia',
-    '; the protection process had been stopped first and was started again':
-        '; antes habían parado el proceso de protección, que se volvió a arrancar',
     'stopping the guard is what an intruder does first; to stop it on purpose: arx protect unlock (with an account)':
         'parar al guardián es lo primero que hace un intruso; para pararlo a propósito: arx protect unlock (con una cuenta)',
     "Arx's self-protection opened by the account {a} until {t} UTC":

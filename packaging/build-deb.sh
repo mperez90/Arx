@@ -42,6 +42,14 @@ exec /usr/bin/env python3 /usr/lib/arx/arx.pyz "$@"
 EOF
 chmod 0755 "$PKG/usr/bin/arx"
 
+# rc14: el gancho de dpkg que no deja instalar un Arx ANTERIOR sin permiso (ni siquiera uno que no sabe de permisos).
+# La configuración no es un conffile: se va con el paquete, y si el script falta, la línea no estorba.
+install -m 0755 "$ROOT/packaging/dpkg-guard" "$PKG/usr/lib/arx/dpkg-guard"
+mkdir -p "$PKG/etc/dpkg/dpkg.cfg.d"
+printf '%s\n' "# Arx: no instalar un Arx anterior sin el permiso de una cuenta (arx authorize-upgrade)" \
+  "pre-invoke=test ! -x /usr/lib/arx/dpkg-guard || /usr/lib/arx/dpkg-guard" > "$PKG/etc/dpkg/dpkg.cfg.d/arx"
+chmod 0644 "$PKG/etc/dpkg/dpkg.cfg.d/arx"
+
 INSTALLED_KB="$(du -sk "$PKG" | cut -f1)"
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: arx

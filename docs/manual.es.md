@@ -1258,8 +1258,10 @@ Sin permiso:
 
 - los scripts del paquete (`.deb` y `.rpm`, desde 0.1.0) se niegan a volver atrás o a desinstalar, dicen por qué, y el
   intento queda en el registro sellado con un aviso;
-- con la autoprotección encendida, el guardián no se deja parar por un paquete que instala un Arx anterior, aunque sea
-  un paquete viejo que no sabe nada de permisos. La versión se lee de dentro del paquete, no del nombre del fichero.
+- en Debian y Ubuntu, un gancho de dpkg para un paquete que instala un Arx anterior antes de desempaquetar nada, aunque
+  sea un paquete viejo que no sabe nada de permisos. La versión se lee de dentro del paquete, no del nombre del fichero;
+- en los sistemas de la familia RHEL no existe ese gancho: Arx no puede parar un paquete anterior a 0.1.0. Con la
+  autoprotección encendida, el guardián se niega igualmente a pararse por él y se avisa por todos los canales.
 
 Un límite honesto: root tiene la última palabra en su propio servidor (puede leer los ficheros de Arx, arrancar otro
 sistema o forzar al gestor de paquetes a saltarse sus scripts). El permiso hace que el camino normal necesite una

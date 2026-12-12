@@ -1,0 +1,46 @@
+#!/bin/sh
+# Arx (0.1.0): dpkg ejecuta esto antes de cada operación (pre-invoke, /etc/dpkg/dpkg.cfg.d/arx). Si va a instalar un
+# paquete de Arx ANTERIOR al instalado sin el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>), lo
+# para antes de desempaquetar nada. Un paquete anterior a 0.1.0 no sabe de permisos y su preinst para el servicio:
+# este es el único punto que llega a tiempo (campo, f-u24, 2026-12-12). La versión se lee de dentro del paquete.
+# Si Arx no puede contestar, no estorba: solo «negado» (código 3) aborta.
+[ -x /usr/bin/arx ] || exit 0
+case "${DPKG_HOOK_ACTION:-}" in remove|purge|configure|triggers|trigproc) exit 0 ;; esac
+
+# la línea de órdenes del dpkg que nos llama (este script es hijo de un sh que es hijo de dpkg)
+pid=$PPID
+args=""
+for _ in 1 2 3 4 5; do
+  [ -r "/proc/$pid/cmdline" ] || exit 0
+  first=$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1)
+  case "$first" in
+    */dpkg|dpkg) args=$(tr '\0' '\n' < "/proc/$pid/cmdline"); break ;;
+  esac
+  pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null)
+  [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null || exit 0
+done
+[ -n "$args" ] || exit 0
+n=$(printf '%s\n' "$args" | grep -c '\.deb$')
+[ "$n" -gt 0 ] || exit 0
+
+printf '%s\n' "$args" | grep '\.deb$' | while IFS= read -r f; do
+  case "$f" in /*) ;; *) f="/proc/$pid/cwd/$f" ;; esac
+  # con muchos paquetes (una actualización de apt, que los nombra paquete_versión), solo los que se llaman arx
+  if [ "$n" -gt 20 ]; then
+    case "$(basename "$f")" in arx_*|arx-*) ;; *) continue ;; esac
+  fi
+  [ -r "$f" ] || continue
+  [ "$(dpkg-deb -f "$f" Package 2>/dev/null)" = arx ] || continue
+  v=$(dpkg-deb -f "$f" Version 2>/dev/null) || continue
+  rc=0
+  /usr/bin/arx authorize-upgrade --check upgrade --to "$v" || rc=$?
+  if [ "$rc" = 3 ]; then
+    exit 3
+  fi
+done
+st=$?
+if [ "$st" = 3 ]; then
+  echo "arx: not installing an older Arx without a permit: sudo arx authorize-upgrade --to <version>" >&2
+  exit 1
+fi
+exit 0

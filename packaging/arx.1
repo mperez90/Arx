@@ -131,8 +131,8 @@ End the maintenance pause now (it only hardens: asks for nothing).
 .TP
 .BR "authorize-upgrade " [ \-\-to " \fIversion\fP | " \-\-remove ]
 Allow going back to exactly that older Arx, or removing it, for 15 minutes (an account with configure; every channel is
-told). Without it the package scripts refuse to downgrade or uninstall and, with self\-protection on, the guard does
-not let itself be stopped for an older package.
+told). Without it the package scripts refuse to downgrade or uninstall; on Debian and Ubuntu a dpkg hook also stops
+an older package, even one that knows nothing about permits, before it is unpacked.
 .B \-\-check upgrade|remove
 is for the package scripts. Upgrading needs nothing.
 .TP
