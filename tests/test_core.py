@@ -7873,7 +7873,7 @@ class LanguageTests(unittest.TestCase):
         from arx.modules import setup
         answers = {"Language / Idioma (en/es)": "es"}
         with mock.patch.object(setup, "_ask", lambda p, d=None, key=None: answers.get(p.strip(), d or "")), \
-                mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"):
+                mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), mock.patch.object(setup, "_superadmin_step", lambda cfg: None):
             self.assertEqual(setup.run(), 0)
         self.assertEqual(config.load_config()["lang"], "es")
         self.i18n.set_lang(None)
@@ -7905,7 +7905,7 @@ class LanguageTests(unittest.TestCase):
                 if "(y/n)" in p and "Control" in p or "(s/n)" in p and "Gobernar" in p:
                     return a
                 return "tok:en" if "token" in p.lower() or "Token" in p else (d or "")
-            with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), \
+            with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), mock.patch.object(setup, "_superadmin_step", lambda cfg: None), \
                     mock.patch.object(setup.telegram, "bot_name", lambda *a, **k: None):
                 setup.run()
             self.assertTrue(config.load_config()["notify"]["telegram_interactive"], answer)
@@ -7924,7 +7924,7 @@ class SetupAuthenticatorKeyTests(unittest.TestCase):
                 return keep
             return d or ""
         out = io.StringIO()
-        with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), \
+        with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), mock.patch.object(setup, "_superadmin_step", lambda cfg: None), \
                 mock.patch.object(setup.telegram, "bot_name", lambda *a, **k: None), mock.patch("sys.stdout", new=out):
             setup.run()
         return out.getvalue()
@@ -10173,7 +10173,7 @@ class TelemetryTests(unittest.TestCase):
 
             def ask(p, d=None, key=None, a=answer):
                 return a if a and ("¿Te unes?" in p or "Join?" in p) else (d or "")
-            with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), \
+            with mock.patch.object(setup, "_ask", ask), mock.patch.object(setup, "_ask_secret", lambda p, key=None: "palabra"), mock.patch.object(setup, "_superadmin_step", lambda cfg: None), \
                     mock.patch.object(setup.telegram, "bot_name", lambda token: None), \
                     mock.patch("sys.stdout", new=io.StringIO()):
                 setup.run()
