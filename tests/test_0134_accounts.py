@@ -249,6 +249,32 @@ class SetupAgain(_Base):
         self.assertEqual(accounts.owner(), "mperez")
 
 
+class Lost(_Base):
+    """Revisión rc14 (pista D, B3): sin accounts.json, la palabra volvía a valer en silencio y los comandos que solo
+    piden cuenta «si hay cuentas» dejaban pasar a cualquiera."""
+
+    def test_the_word_goes_away_with_the_first_superadmin(self):
+        config.save_config({"auth_word": config.hash_word("la palabra de antes, larga")})
+        self.superadmin()
+        cfg = config.load_config()
+        self.assertNotIn("auth_word", cfg)
+        self.assertTrue(cfg.get("accounts_since"))
+
+    def test_without_the_accounts_file_nothing_is_authorized_and_recreating_is_loud(self):
+        self.superadmin()
+        os.remove(accounts._path())
+        self.assertTrue(accounts.exist(), "sigue en modo cuentas")
+        self.assertTrue(accounts.lost())
+        with mock.patch("builtins.input", side_effect=AssertionError("no debe preguntar")):
+            self.assertIsNone(accounts.authorize("decide", "x", ask_secret=lambda p: "la palabra de antes, larga"))
+        self.assertIn("accounts_missing", self.records)
+        self.assertIn("falta o está dañado", accounts.warning() or "")
+        ok, *_ = accounts.init_superadmin("mperez2", "M", KEY)
+        self.assertTrue(ok)
+        self.assertIn("accounts_recreated", self.records)
+        self.assertTrue(any("se está quedando con Arx" in t for t in self.sent))
+
+
 class Channels(_Base):
     """Telegram y la consola hablan como UNA cuenta: sus códigos y sus permisos (por defecto, el superadmin)."""
 

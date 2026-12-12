@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import sys
 import socket
+import time
 
 from arx import config, telemetry, totp
 from arx.i18n import SUPPORTED, lang, set_lang, tr
@@ -432,6 +433,11 @@ def _run() -> int:
         start_now = _ask(tr("   Start protecting now? (y/n)"), tr("y") if interactive else "n",
                          key="start_now").lower() in ("y", "s")
 
+    if accounts.load()["accounts"]:   # rc14 (B3): con superadmin, la palabra deja de existir y queda la marca
+        cfg.pop("auth_word", None)
+        auth = None
+        cfg["accounts_since"] = cfg.get("accounts_since") or (config.load_config() or {}).get("accounts_since") \
+            or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     cfg.update(
         {
             "telemetry": telemetry.decide(join, cfg.get("telemetry")),

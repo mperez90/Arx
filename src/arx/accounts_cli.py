@@ -164,7 +164,8 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "list":
         d = accounts.load()
         if not d["accounts"]:
-            print(tr("No Arx accounts yet: the authorization word still works. Create the superadmin:  "
+            print(accounts.warning() if accounts.lost() else
+                  tr("No Arx accounts yet: the authorization word still works. Create the superadmin:  "
                      "sudo arx account init <name>"))
             return 0
         for n, a in sorted(d["accounts"].items(), key=lambda kv: accounts.ROLES.index(kv[1].get("role", "subadmin"))):
@@ -189,9 +190,12 @@ def run(args: argparse.Namespace) -> int:
         print(("✓ " if ok else "⚠ ") + msg)
         return 0 if ok else 1
     if cmd == "init":
-        if accounts.exist():
+        if accounts.load()["accounts"]:
             print(tr("There are already accounts: the superadmin is {o}.", o=accounts.owner()))
             return 1
+        if accounts.lost():   # rc14 (B3): se puede, como root, pero con aviso crítico por todos los canales
+            print(tr("⚠ The Arx accounts file is missing or empty. Creating a new superadmin is recorded as critical "
+                     "and every channel is told."))
         word = None
         if config.load_config().get("auth_word"):   # migrar: quien sabe la palabra crea el superadmin
             creds = accounts.authorize_creds("configure", "account init")

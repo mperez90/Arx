@@ -7008,4 +7008,16 @@ ES = {
         '  ⚠ la autoprotección aún no tomó el cambio ({why}): lo tomará la siguiente apertura válida de  arx protect unlock.',
     "Arx's self-protection took the account changes made by {by} (accounts: {names})":
         'La autoprotección de Arx tomó los cambios de cuentas que hizo {by} (cuentas: {names})',
+    '🚨 This server is governed by Arx accounts and their file is missing or damaged: nothing can be authorized. Put /etc/arx/accounts.json back from a backup, or  sudo arx account init <name>':
+        '🚨 Este servidor se gobierna con cuentas de Arx y su fichero falta o está dañado: no se puede autorizar nada. Devuelve /etc/arx/accounts.json desde una copia, o  sudo arx account init <nombre>',
+    '⛔ This server is governed by Arx accounts and their file is missing or damaged (/etc/arx/accounts.json): nothing can be authorized. Put it back from a backup, or create the superadmin again with  sudo arx account init <name>  (every channel is told).':
+        '⛔ Este servidor se gobierna con cuentas de Arx y su fichero falta o está dañado (/etc/arx/accounts.json): no se puede autorizar nada. Devuélvelo desde una copia, o vuelve a crear el superadmin con  sudo arx account init <nombre>  (se avisa por todos los canales).',
+    'the Arx accounts file is missing or damaged; refused: {action}':
+        'falta o está dañado el fichero de cuentas de Arx; denegado: {action}',
+    'the Arx accounts file was lost or emptied and {name} was created as the new superadmin (by {by})':
+        'se perdió o se vació el fichero de cuentas de Arx y se creó a {name} como nuevo superadmin (por {by})',
+    "🚨 Arx: the accounts file was lost or emptied and {name} was created as the new superadmin. If it wasn't you, someone with root is taking over Arx on this server.":
+        '🚨 Arx: se perdió o se vació el fichero de cuentas y se creó a {name} como nuevo superadmin. Si no fuiste tú, alguien con root se está quedando con Arx en este servidor.',
+    '⚠ The Arx accounts file is missing or empty. Creating a new superadmin is recorded as critical and every channel is told.':
+        '⚠ Falta o está vacío el fichero de cuentas de Arx. Crear un superadmin nuevo queda registrado como crítico y se avisa por todos los canales.',
 }

@@ -67,8 +67,15 @@ def _save(d: dict) -> None:
 
 
 def exist() -> bool:
-    """¿Hay cuentas? Sin ninguna, la palabra de autorización de siempre sigue valiendo (migración)."""
-    return bool(load()["accounts"])
+    """¿Se gobierna con cuentas? Sin ninguna todavía, la palabra de siempre sigue valiendo (migración). Desde el primer
+    superadmin queda la marca `accounts_since` en la configuración: si accounts.json desaparece o se daña, esto sigue
+    siendo verdad y no se autoriza nada (revisión rc14, pista D, B3: la palabra volvía a valer en silencio)."""
+    return bool(load()["accounts"]) or bool((config.load_config() or {}).get("accounts_since"))
+
+
+def lost() -> bool:
+    """El servidor se gobernaba con cuentas y su fichero ya no las tiene."""
+    return not load()["accounts"] and bool((config.load_config() or {}).get("accounts_since"))
 
 
 def owner() -> str | None:
@@ -232,6 +239,9 @@ def can_manage(actor: dict, target: dict) -> bool:
 def warning(cfg: dict | None = None) -> str | None:
     """rc14: lo que `arx status` y el resumen diario recuerdan: sin superadmin todavía, o una sola persona."""
     d = load()["accounts"]
+    if not d and lost():
+        return tr("🚨 This server is governed by Arx accounts and their file is missing or damaged: nothing can be "
+                  "authorized. Put /etc/arx/accounts.json back from a backup, or  sudo arx account init <name>")
     if not d:
         if (cfg if cfg is not None else config.load_config() or {}).get("auth_word"):
             return tr("⚠ No Arx accounts yet: the shared authorization word still works. Create the superadmin (its "
@@ -326,6 +336,7 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup",
     problem = name_problem(name) or password_problem(pw, name)
     if problem:
         return False, problem, None, None
+    was_lost = lost()
     with config.locked("accounts"):
         d = load()
         if d["accounts"]:
@@ -334,8 +345,18 @@ def init_superadmin(name: str, display: str, pw: str, by: str = "setup",
         d["accounts"][name] = a
         _set_secret(name, secret)
         _save(d)
-    _record("account_created", "med", tr("account {name} created as superadmin (by {by})", name=name, by=by),
-            account=name, role="superadmin")
+    cfg = config.load_config() or {}
+    cfg.pop("auth_word", None)            # la palabra deja de existir: nada vuelve a ella
+    cfg.setdefault("accounts_since", _iso(_now()))
+    config.save_config(cfg)
+    if was_lost:   # recrear el superadmin tras perder accounts.json: root puede, pero nunca en silencio
+        _record("accounts_recreated", "crit", tr("the Arx accounts file was lost or emptied and {name} was created as "
+                                                  "the new superadmin (by {by})", name=name, by=by), account=name)
+        _notify(tr("🚨 Arx: the accounts file was lost or emptied and {name} was created as the new superadmin. If it "
+                   "wasn't you, someone with root is taking over Arx on this server.", name=name))
+    else:
+        _record("account_created", "med", tr("account {name} created as superadmin (by {by})", name=name, by=by),
+                account=name, role="superadmin")
     return True, "", secret, seed
 
 
@@ -622,6 +643,14 @@ class Denied(Exception):
     pass
 
 
+def _lost_alarm(action: str) -> None:
+    print(tr("⛔ This server is governed by Arx accounts and their file is missing or damaged (/etc/arx/accounts.json): "
+             "nothing can be authorized. Put it back from a backup, or create the superadmin again with  sudo arx "
+             "account init <name>  (every channel is told)."))
+    _record("accounts_missing", "crit", tr("the Arx accounts file is missing or damaged; refused: {action}",
+                                           action=action))
+
+
 def authenticate(name: str, pw: str, code: str | None, need_code: bool = True) -> str | None:
     """None si la cuenta, su clave y (si hace falta) su código valen; si no, por qué. Gasta el código."""
     a = load()["accounts"].get(name)
@@ -677,6 +706,9 @@ def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | 
             print(tr("Wrong word. Nothing was done."))
             return None
         return "word"
+    if lost():
+        _lost_alarm(action)
+        return None
     name = name or os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
     a = load()["accounts"].get(name)
     if not a:
@@ -775,6 +807,9 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> tuple 
             print(tr("Wrong word. Nothing was done."))
             return None
         return ("word", w, None)
+    if lost():
+        _lost_alarm(action)
+        return None
     name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
     a = load()["accounts"].get(name)
     if not a or perm not in perms_of(a):
