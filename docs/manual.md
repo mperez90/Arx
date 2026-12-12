@@ -1246,8 +1246,9 @@ Without a permit:
 - the package scripts (`.deb` and `.rpm`, from 0.1.0 on) refuse to go back or to uninstall, say why, and
   the attempt goes to the sealed log with an alert;
 - on Debian and Ubuntu, a dpkg hook stops a package that installs an older Arx before anything is unpacked,
-  even an old package that knows nothing about permits. The version is read from inside the package, not from
-  its file name;
+  even an old package that knows nothing about permits. It looks inside every file given to dpkg, whatever its
+  name. If Arx itself is broken and cannot answer, the hook does not get in the way, so the system can still be
+  repaired with dpkg;
 - on RHEL-family systems there is no such hook: a package older than 0.1.0 cannot be stopped by Arx. With
   self-protection on, the guard still refuses to stop for it and every channel is told.
 
@@ -1268,7 +1269,8 @@ everything else leave a trace and an alert.
 **Moving on from the authorization word.** On a server installed before rc14, the word keeps working until the
 superadmin exists. `sudo arx account init <name>` asks for the word once and then removes it from the configuration:
 it never works again. If the accounts file (`/etc/arx/accounts.json`) is later lost or damaged, Arx does not go back
-to the word: nothing can be authorized until you put the file back from a backup, or create the superadmin again with
+to the word: nothing can be authorized (not even going back to an older version or removing Arx) until you put the
+file back from a backup, or create the superadmin again with
 `arx account init`, which every channel is told about as critical. If self-protection was already on, creating the
 superadmin hands the word to it once so that it takes the accounts; if that could not happen, the first
 `arx protect unlock` asks for the previous word once.

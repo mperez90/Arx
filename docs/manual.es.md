@@ -1259,7 +1259,9 @@ Sin permiso:
 - los scripts del paquete (`.deb` y `.rpm`, desde 0.1.0) se niegan a volver atrás o a desinstalar, dicen por qué, y el
   intento queda en el registro sellado con un aviso;
 - en Debian y Ubuntu, un gancho de dpkg para un paquete que instala un Arx anterior antes de desempaquetar nada, aunque
-  sea un paquete viejo que no sabe nada de permisos. La versión se lee de dentro del paquete, no del nombre del fichero;
+  sea un paquete viejo que no sabe nada de permisos. Mira dentro de cada fichero que se le da a dpkg, se llame como se
+  llame. Si el propio Arx está roto y no puede contestar, el gancho no estorba, para que el sistema se pueda reparar con
+  dpkg;
 - en los sistemas de la familia RHEL no existe ese gancho: Arx no puede parar un paquete anterior a 0.1.0. Con la
   autoprotección encendida, el guardián se niega igualmente a pararse por él y se avisa por todos los canales.
 
@@ -1281,7 +1283,8 @@ cuenta, y que todo lo demás deje rastro y aviso.
 **Dejar la palabra de autorización.** En un servidor instalado antes de rc14, la palabra sigue valiendo hasta que
 exista el superadmin. `sudo arx account init <nombre>` pide la palabra una vez y después la quita de la configuración:
 nunca vuelve a valer. Si más adelante se pierde o se daña el fichero de cuentas (`/etc/arx/accounts.json`), Arx no
-vuelve a la palabra: no se puede autorizar nada hasta que devuelvas el fichero desde una copia, o vuelvas a crear el
+vuelve a la palabra: no se puede autorizar nada (tampoco volver a una versión anterior ni quitar Arx) hasta que
+devuelvas el fichero desde una copia, o vuelvas a crear el
 superadmin con `arx account init`, de lo que se avisa como crítico por todos los canales. Si la autoprotección ya
 estaba encendida, crear el superadmin le entrega la palabra una vez para que tome las cuentas; si eso no pudo hacerse,
 el primer `arx protect unlock` pide la palabra anterior una vez.

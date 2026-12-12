@@ -486,9 +486,14 @@ class Keeper:
         if problem:
             return {"ok": False, "why": problem}
         try:
-            self.accts = accounts.snapshot()
+            disk = accounts.snapshot()
         except Exception:  # noqa: BLE001
             return {"ok": False, "why": "snapshot"}
+        # revisión de pista D (HZ#3): el refresh solo adopta cuentas que la foto ya tenía (claves, TOTP, permisos o
+        # papeles nuevos de esas); nunca añade una. Una cuenta nueva entra con la siguiente apertura válida.
+        known = set(self.accts.get("accounts") or {})
+        self.accts = {"accounts": {n: a for n, a in (disk.get("accounts") or {}).items() if n in known},
+                      "secrets": {n: v for n, v in (disk.get("secrets") or {}).items() if n in known}}
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_accounts_adopted", "peer": pid,
                                 "accounts": sorted(self.accts.get("accounts") or {}), "by": name})
@@ -500,18 +505,15 @@ class Keeper:
         antes). Con cuentas, la palabra ya no abre nada."""
         from arx import accounts
         name = str(req.get("account") or "")[:32]
+        disk = accounts.snapshot()   # revisión de pista D (HZ#4): se comprueba y se adopta la MISMA lectura
         problem = accounts.check_against(self.accts, name, str(req.get("key") or ""), str(req.get("code") or ""),
-                                         "maintain", self.acct_counters, disk=accounts.snapshot(),
-                                         fails=self.acct_fails)
+                                         "maintain", self.acct_counters, disk=disk, fails=self.acct_fails)
         if problem:
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
                                     "comm": _comm(pid) if pid else None, "account": name, "why": problem})
             return {"ok": False, "why": problem}
-        try:
-            self.accts = accounts.snapshot()
-        except Exception:  # noqa: BLE001
-            pass
+        self.accts = disk
         if req.get("scope") == "modules":
             from arx.modules import modguard
             try:

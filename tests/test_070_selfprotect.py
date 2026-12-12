@@ -267,6 +267,26 @@ class GateSocket(Base):
         self.assertEqual(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
                                          "code": "000000"})["why"], "locked", "5 fallos: 15 min sin probar")
 
+    def test_a_refresh_never_adds_an_account_written_behind_the_gates_back(self):
+        """Revisión de pista D (HZ#3): con una cuenta válida, el refresh adoptaba lo que root hubiera escrito en
+        accounts.json, también un superadmin nuevo."""
+        from arx import accounts
+        secret = self._accounts()
+        k = selfprotect.Keeper(self.cfg)
+        d = accounts.load()
+        d["accounts"]["intruso"] = {**d["accounts"]["mperez"], "name": "intruso"}
+        accounts._save(d)
+        sec = config.load_secrets()
+        sec["accounts_totp"]["intruso"] = sec["accounts_totp"]["mperez"]
+        config.save_secrets(sec)
+        r = self.handle(k, {"op": "refresh", "account": "mperez", "key": "una frase larga de verdad",
+                            "code": self._code(secret)})
+        self.assertTrue(r["ok"])
+        self.assertIn("mperez", k.accts["accounts"])
+        self.assertNotIn("intruso", k.accts["accounts"])
+        self.assertEqual(self.handle(k, {"op": "unlock", "account": "intruso", "key": "una frase larga de verdad",
+                                         "code": self._code(secret, 30)})["why"], "account")
+
     def test_migrating_from_the_word_the_gate_adopts_the_accounts_only_with_its_word(self):
         """Revisión rc14: el gate arrancó con la palabra; tras crear el superadmin, `protect unlock` mandaba la cuenta
         y el gate (sin cuentas) la tomaba por una palabra vacía: nadie podía abrir la ventana hasta reiniciarlo."""

@@ -767,8 +767,9 @@ GATE_FAILS_MAX = 5
 
 def revoked(snap: dict, disk: dict | None, name: str, perm: str) -> bool:
     """¿Lo de ahora en disco le quita a esa cuenta lo que la foto le daba? (borrada, deshabilitada, sin el permiso, o
-    con otra clave u otro TOTP). Quitar se respeta en el acto: lo peor que logra un root editando el disco es negar,
-    nunca abrir. Revisión rc14 (pista D, B1): borrar una cuenta o cambiar su clave tras un robo no llegaba al gate."""
+    con otra clave u otro TOTP). En la COMPROBACIÓN, quitar se respeta en el acto y lo de disco nunca abre nada. Lo que
+    se añade en disco lo toma el gate solo al adoptar la foto nueva, tras una apertura o un refresh válidos de una
+    cuenta que ya conocía (y el refresh nunca añade cuentas). Revisión rc14 (pista D, B1 y HZ#3)."""
     if disk is None:
         return False
     a, d = (snap.get("accounts") or {}).get(name) or {}, (disk.get("accounts") or {}).get(name)
