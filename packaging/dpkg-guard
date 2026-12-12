@@ -36,6 +36,13 @@ check() {   # $1: un fichero; 3 si es un Arx anterior sin permiso
 
 printf '%s\n' "$args" | while IFS= read -r f; do
   case "$f" in -*|"") continue ;; esac
+  # un descriptor de dpkg (dpkg -i <(cat …) le pasa /dev/fd/63): aquí no es el mismo, y una tubería no se puede leer
+  # sin quitárselo a dpkg; se niega (revisión de pista D, HZ#5)
+  case "$f" in
+    /dev/fd/*|/proc/self/fd/*|/proc/[0-9]*/fd/*|/dev/stdin)
+      echo "arx: dpkg was given a file descriptor ($f): Arx cannot check it" >&2
+      exit 3 ;;
+  esac
   case "$f" in /*) ;; *) f="/proc/$pid/cwd/$f" ;; esac
   if [ -p "$f" ] || [ -c "$f" ]; then
     echo "arx: dpkg was given a pipe or a device ($f): Arx cannot check it" >&2

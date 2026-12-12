@@ -183,6 +183,7 @@ class PackageScripts(unittest.TestCase):
         self.assertIn('dpkg-deb -f "$1" Package', guard, "por el paquete, no por el nombre del fichero")
         self.assertNotIn("grep '\\.deb$'", guard, "pista D (HZ#1): «arx.pkg» o el n.º 21 de una lista se saltaban")
         self.assertIn("find \"$f\" -type f -name '*.deb'", guard, "dpkg -R: los .deb de un directorio")
+        self.assertIn("/dev/fd/*|/proc/self/fd/*", guard, "pista D (HZ#5): dpkg -i <(cat …) se saltaba")
         rpm = open(os.path.join(ROOT, "packaging", "build-rpm.sh")).read()
         self.assertIn('authorize-upgrade --check upgrade --to "$VERSION"', rpm)
         self.assertIn("authorize-upgrade --check remove", rpm)
