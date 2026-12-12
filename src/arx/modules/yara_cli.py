@@ -27,6 +27,10 @@ def register(sub) -> None:
 def run(args: argparse.Namespace) -> int:
     from arx.modules import yara
     cmd = getattr(args, "yara_cmd", None) or "list"
+    if cmd in ("import", "rm"):   # rc14: cambiar las reglas, con una cuenta con «configure»
+        from arx import accounts
+        if accounts.exist() and accounts.authorize("configure", f"yara {cmd}") is None:
+            return 1
     if cmd == "import":
         results = yara.import_path(args.path)
         if not results:

@@ -46,6 +46,11 @@ def cmd_learn(args: argparse.Namespace) -> int:
         return baseline.auto_tick()
     if getattr(args, "cancel", False):  # `arx learn --cancel` a secas también cancela: nunca toma una muestra
         return baseline.auto_cancel()
+    # rc14: sobre una base sellada, aprender absorbe lo que cambió y volver a sellar guarda como buenas las copias de
+    # los ficheros críticos de ahora: afloja (decide)
+    if not args.status and ((baseline.load() or {}).get("meta") or {}).get("sealed") \
+            and not _account_ok("decide", "learn on a sealed baseline"):
+        return 1
     if getattr(args, "auto", False):
         return baseline.auto_start(days=args.days)
     return baseline.run(samples=args.samples, interval=args.interval,
@@ -63,6 +68,13 @@ def _authorized(perm: str, action: str) -> bool:
     """rc14: una cuenta con el permiso, su clave y su código; sin cuentas todavía, la palabra de siempre."""
     from arx import accounts
     return accounts.authorize(perm, action) is not None
+
+
+def _account_ok(perm: str, action: str) -> bool:
+    """rc14: lo que antes no pedía la palabra (root en la terminal bastaba) y el diseño de cuentas sí cuenta como
+    crítico (§6): con cuentas, una con ese permiso; sin ellas, como siempre."""
+    from arx import accounts
+    return not accounts.exist() or accounts.authorize(perm, action) is not None
 
 
 def cmd_canaries(args: argparse.Namespace) -> int:
@@ -97,7 +109,20 @@ def cmd_forensics(args: argparse.Namespace) -> int:
 
 
 def cmd_service(args: argparse.Namespace) -> int:
+    import os
+
     from arx.modules import service
+    # rc14: quitar el servicio es apagar Arx; reinstalarlo cambia su modo: «configure». Quitarlo con el permiso de
+    # desinstalación (el prerm del paquete) no vuelve a preguntar
+    if args.saction == "uninstall":
+        from arx import accounts
+        from arx.modules import upgrade_permit
+        if accounts.exist() and not upgrade_permit.permitted("remove") \
+                and not _account_ok("configure", "service uninstall"):
+            return 1
+    if args.saction == "install" and os.path.exists("/etc/systemd/system/arx.service") \
+            and not _account_ok("configure", "service install"):
+        return 1
     return service.run(args.saction, exec_start=getattr(args, "exec_path", None),
                        enforce=getattr(args, "enforce", False))
 
@@ -117,6 +142,8 @@ def cmd_accept(args: argparse.Namespace) -> int:
                      fp=fp, detail=e.get('detail'), seen=e.get('seen'), v=e.get('last_seen', '')[:16]))
         print(tr("\nAccept one with:  arx accept <id>"))
         return 0
+    if not _account_ok("decide", f"accept {args.fp}"):   # rc14: aceptar es aflojar
+        return 1
     msg = response.accept(args.fp, "dir" if getattr(args, "dir", False) else
                           "children" if getattr(args, "children", False) else None)
     if msg is None:
@@ -725,11 +752,15 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
 def cmd_vaccines(args: argparse.Namespace) -> int:
     from arx.modules import vaccines
+    if args.vaction == "remove" and not _account_ok("decide", "vaccines remove"):   # rc14: quitar una vacuna afloja
+        return 1
     return vaccines.run(args.vaction or "list", getattr(args, "vid", None))
 
 
 def cmd_network(args: argparse.Namespace) -> int:
     from arx.modules import peers
+    if args.naction in ("join", "leave") and not _account_ok("configure", f"network {args.naction}"):
+        return 1
     return peers.cli([a for a in (args.naction or "status", getattr(args, "ref", None)) if a])
 
 
@@ -766,6 +797,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_fleet(args: argparse.Namespace) -> int:
     from arx.modules import fleet
 
+    if args.faction == "enroll" and not _account_ok("configure", "fleet enroll"):
+        return 1
     if args.faction == "enroll":
         r = fleet.enroll(args.console, args.token)
         if r.get("ok"):
@@ -801,6 +834,8 @@ def cmd_license(args: argparse.Namespace) -> int:
     from arx import config
     from arx import license as lic
 
+    if args.laction in ("activate", "deactivate") and not _account_ok("configure", f"license {args.laction}"):
+        return 1
     if args.laction == "activate":
         res = lic.activate(args.key, socket.gethostname(), platform.platform(), __version__)
         if not res.get("ok"):
@@ -847,6 +882,8 @@ def cmd_shell(args: argparse.Namespace) -> int:
 
 def cmd_telemetry(args: argparse.Namespace) -> int:
     from arx import telemetry
+    if args.taction in ("enable", "disable") and not _account_ok("configure", f"telemetry {args.taction}"):
+        return 1
     return telemetry.run(args.taction or "status")
 
 
