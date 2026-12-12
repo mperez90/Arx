@@ -47,6 +47,15 @@ Anything that lets someone:
   evidence and signed votes; choose, predict or capture a jury beyond what the manual's honest limits (11.4.1) say;
   forge or replay a report, a vote or a heartbeat; make a juror contact the reported address; or read a sample
   encrypted for another juror;
+- do anything the manual says needs an Arx account (its security key and a fresh authenticator code) without them,
+  or with an account that lacks that permission; make Telegram, the web console or `arx remote` act beyond the
+  permissions of the account behind them; reuse a code; use the recovery words without root on the server; or take
+  the superadmin role other than by the handover, the emergency claim or the recovery the manual describes (7.12);
+- run over `arx remote` a command outside its closed list, get a shell through it, or make a sensitive change from
+  outside the server's network other than through break-glass with its delay and its alert (11.19);
+- go back to an older Arx or remove it through the package manager without a permit (`arx authorize-upgrade`), or
+  stop the guard for an older package while self-protection is on, without it showing in the sealed log and on the
+  alert channels;
 - get a node shown as verified (11.4.1, "Verified node") without a valid signature from Google or AWS for that very
   node, or with one instance verifying more than one node; or read the instance proof a node sends sealed for the
   authority.
