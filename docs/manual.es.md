@@ -404,7 +404,7 @@ todas). Este paso crea la primera, la del **superadmin**: la persona responsable
    puedes volver a entrar si pierdes el teléfono o el ordenador.
 
 El asistente no termina sin el superadmin. En un servidor que ya tiene cuentas, este paso solo dice quién es el
-superadmin. En un servidor instalado antes de rc14 que todavía usa la palabra de autorización, la palabra se pide una
+superadmin. En un servidor instalado antes de 0.1.0 que todavía usa la palabra de autorización, la palabra se pide una
 vez y después el superadmin la sustituye.
 
 **Paso 3: alcance.**
@@ -1281,7 +1281,7 @@ cuenta, y que todo lo demás deje rastro y aviso.
 - Si solo existe una cuenta, `arx account` y el resumen diario lo recuerdan: si esa persona pierde su teléfono y sus
   palabras, nadie podrá gobernar Arx aquí. Invita a un admin.
 
-**Dejar la palabra de autorización.** En un servidor instalado antes de rc14, la palabra sigue valiendo hasta que
+**Dejar la palabra de autorización.** En un servidor instalado antes de 0.1.0, la palabra sigue valiendo hasta que
 exista el superadmin. `sudo arx account init <nombre>` pide la palabra una vez y después la quita de la configuración:
 nunca vuelve a valer. Si más adelante se pierde o se daña el fichero de cuentas (`/etc/arx/accounts.json`), Arx no
 vuelve a la palabra: no se puede autorizar nada (tampoco volver a una versión anterior ni quitar Arx) hasta que
@@ -1512,7 +1512,7 @@ la clave.
 Enter conserva la clave actual. Responde **n** solo si perdiste el móvil o la app: Arx crea y muestra
 una clave nueva, y la anterior deja de valer.
 
-**Con cuentas de Arx (toda instalación desde rc14), el chat no tiene una clave aparte.** El chat actúa como una
+**Con cuentas de Arx (toda instalación desde 0.1.0), el chat no tiene una clave aparte.** El chat actúa como una
 cuenta, por defecto el superadmin, y el `<código>` es el que ya muestra el autenticador de esa cuenta (el que añadiste
 en el paso 2 de `arx setup`). El chat solo puede hacer lo que esa cuenta puede. Para que el chat actúe como otra
 persona: `sudo arx account channel telegram <cuenta>` (sección 7.12). La clave que se describe arriba es solo para

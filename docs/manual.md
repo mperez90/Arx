@@ -396,7 +396,7 @@ This step creates the first one, the **superadmin**: the person responsible for 
    you can get back in if you lose your phone or your computer.
 
 Setup cannot finish without the superadmin. On a server that already has accounts, this step only says
-who the superadmin is. On a server installed before rc14 that still uses the authorization word, the
+who the superadmin is. On a server installed before 0.1.0 that still uses the authorization word, the
 word is asked once and then the superadmin replaces it.
 
 **Step 3: scope.**
@@ -1267,7 +1267,7 @@ everything else leave a trace and an alert.
 - If only one account exists, `arx account` and the daily summary remind you: if that person loses their phone and
   their words, nobody can govern Arx here. Invite an admin.
 
-**Moving on from the authorization word.** On a server installed before rc14, the word keeps working until the
+**Moving on from the authorization word.** On a server installed before 0.1.0, the word keeps working until the
 superadmin exists. `sudo arx account init <name>` asks for the word once and then removes it from the configuration:
 it never works again. If the accounts file (`/etc/arx/accounts.json`) is later lost or damaged, Arx does not go back
 to the word: nothing can be authorized (not even going back to an older version or removing Arx) until you put the
@@ -1494,7 +1494,7 @@ Some apps can also import the `otpauth://` line; if yours does, use it instead o
 Enter keeps the current key. Answer **n** only if you lost your phone or the app: Arx creates and
 shows a new key, and the old one stops working.
 
-**With Arx accounts (every install from rc14 on), there is no separate key for the chat.** The chat acts as
+**With Arx accounts (every install from 0.1.0 on), there is no separate key for the chat.** The chat acts as
 one account, by default the superadmin, and the `<code>` is the code that account's authenticator already
 shows (the one you added in step 2 of `arx setup`). The chat can do only what that account may. To make the
 chat act as someone else: `sudo arx account channel telegram <account>` (section 7.12). The key described

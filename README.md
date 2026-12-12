@@ -8,8 +8,8 @@ from your phone.
 
 <sub>Real output of [`lab/demo.sh`](lab/demo.sh), with long waits shortened.</sub>
 
-> **Status:** v0.0.9.2 (Core) is the stable release; v0.1.0rc14 is the latest release candidate of 0.1.0, under test
-> (`install.sh` keeps installing the stable one). **Arx Core is free and available now.** The paid
+> **Status:** v0.1.0 (Core) is the stable release (`install.sh` installs it). **Arx Core is free and available
+> now.** The paid
 > tiers open after Core completes its public testing phase, **Pro first, Business last**.
 > Founding pricing (half price, first 500 purchases of each plan) is reserved for that
 > opening: [get notified](https://github.com/mperez90/Arx/discussions/1).
@@ -39,7 +39,8 @@ curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging
 less install.sh          # a root installer for a security tool: read it first
 sudo sh install.sh       # Debian/Ubuntu (.deb) or RHEL/Rocky/Alma/Fedora/Amazon Linux (.rpm); verifies its SHA-256
 
-sudo arx setup           # authorization word; LLM keys and alerts are optional. It ends with «Start protecting now?»:
+sudo arx setup           # your superadmin account (key, authenticator, recovery words); LLM keys and alerts are
+                         # optional. It ends with «Start protecting now?»:
                          # a check that the server is not already compromised (arx triage), then the service, guarding
 sudo arx status          # what it sees and how the learning goes
 ```
@@ -128,7 +129,12 @@ most; `arx --help` lists them all:
 | `arx proposals` | What Arx suggests changing, like closing SSH passwords. Nothing applies by itself |
 | `arx vulns` | Known vulnerabilities in what is installed: exploited, exposed, fixable now. `arx vulns review`: a security review of this server with your model |
 | `arx recover` | After ransomware: the files as they were before, from read-only snapshots |
-| `arx protect` | Nobody, not even root, stops, kills or traces Arx without your word |
+| `arx protect` | Nobody, not even root, stops, kills or traces Arx without an Arx account |
+| `arx account` | Who governs Arx: one superadmin, admins and subadmins, each with their own key, authenticator and recovery words |
+| `arx config` | Every setting from the console, checked against its type and limits |
+| `arx remote` | Manage Arx from another terminal over SSH, never with a shell: read from anywhere, operate with your code, sensitive changes only from inside the network |
+| `arx pause` | A maintenance pause with an end (4 hours at most): what is unequivocal is still contained |
+| `arx authorize-upgrade` | Allow going back to an older Arx, or removing it, for 15 minutes |
 | `arx metrics` | How much noise it makes on this host. `--json` has only numbers, safe to share |
 | `arx scan <file>` | Static verdict on a file, without ever running it |
 | `arx forensics` | A sealed report of what happened |
@@ -146,7 +152,7 @@ most; `arx --help` lists them all:
 
 If you want to hear from it, or decide from your phone, give it your own Telegram bot in `arx setup`: each alert
 says what happened, what Arx did and what it needs, with buttons. Anything that loosens protection takes a one-time
-code from an authenticator app: your authorization word never travels through a chat. It only makes outbound
+code from an authenticator app: your security key never travels through a chat. It only makes outbound
 connections and opens no port. A signed webhook and the terminal can do everything the chat does.
 
 Output is in English; Arx also speaks Spanish. Pick it in `arx setup` or with `ARX_LANG=es`. On a
@@ -294,6 +300,12 @@ Read these before you rely on it.
 - **Root can blind Arx.** Stopping or crashing the service sends an alert through your channels, but an attacker who
   is already root can suppress it locally. A witness on another host (`arx witness`) is what notices the silence; a
   silent Arx without one isn't proof of a quiet server.
+- **Accounts govern what is done with Arx; root still owns the server.** Every action that loosens, pauses, configures
+  or removes asks for an Arx account (its key and a fresh authenticator code), self-protection included. Going back to
+  an older version or uninstalling needs a 15-minute permit; on Debian and Ubuntu a dpkg hook stops an older package
+  before it is unpacked. Root can still read Arx's files, boot another system or force the package tool past its
+  scripts, and on the RHEL family nothing stops a package older than 0.1.0 (self-protection refuses to stop and every
+  channel is told). All of it leaves a trace in the sealed log.
 - **Locking an account ends everything running under it,** services included, and lists it for you. It doesn't cover
   API tokens, keys stolen for other services, or persistence already installed as root.
 - **`arx scan` is heuristic.** "Clean" only means no rule matched. YARA rules are yours.
@@ -329,6 +341,7 @@ setup  →  recon  →  learn  →  guard
 sudo arx canaries list       # note any decoys you planted, then delete them
 sudo arx unlock              # unlock any account you left locked
 sudo arx proposals           # undo any applied change: arx proposals revert <id>
+sudo arx authorize-upgrade --remove   # an account with «configure» allows the removal for 15 minutes
 sudo apt purge arx           # or: sudo dnf remove arx. Also deletes /etc/arx and /var/lib/arx (its evidence and vault)
 ```
 
