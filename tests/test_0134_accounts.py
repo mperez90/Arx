@@ -199,6 +199,20 @@ class Authorize(_Base):
             self.assertIsNone(accounts.authorize("configure", "config set"))
 
 
+class SetupAgain(_Base):
+    def test_running_setup_again_needs_an_account_with_configure_before_any_question(self):
+        """Revisión rc14: con cuentas, `arx setup` otra vez no pedía nada y cambiaba claves, alcance y canales."""
+        from arx.modules import setup
+        self.superadmin()
+        asked = []
+        with mock.patch.object(setup, "_ask", lambda q, d="", key=None: asked.append(q) or "es"), \
+                mock.patch.object(setup, "_ask_secret", side_effect=AssertionError("no debe preguntar claves")), \
+                mock.patch.object(accounts, "authorize", return_value=None) as au:
+            self.assertEqual(setup.run(), 1)
+        self.assertEqual(au.call_args.args[0], "configure")
+        self.assertEqual(len(asked), 1, "solo el idioma")
+
+
 class Channels(_Base):
     """Telegram y la consola hablan como UNA cuenta: sus códigos y sus permisos (por defecto, el superadmin)."""
 

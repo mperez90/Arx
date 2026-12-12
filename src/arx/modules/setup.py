@@ -188,8 +188,6 @@ def _superadmin_step(cfg: dict):
     print(tr("\n2) Superadmin account  (required: the person responsible for Arx on this server)"))
     print(tr("   Each person who governs Arx has an account with their own security key, an authenticator code "
              "(Google or Microsoft Authenticator) and 12 recovery words. This is the first one."))
-    if cfg.get("auth_word") and _ANSWERS is None and accounts.authorize("configure", "account init") is None:
-        return False   # migrar desde la palabra: quien la sabe crea el superadmin
     default = os.environ.get("SUDO_USER") or ""
     default = default if accounts.name_problem(default) is None else ""
     for _ in range(5):
@@ -241,6 +239,12 @@ def _run() -> int:
     chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang(), key="lang").lower()
     set_lang(chosen if chosen in SUPPORTED else lang())
     print(tr("\n═ Arx · configuration ═"))
+    # rc14: volver a pasar el asistente cambia claves, alcance y canales: una cuenta con «configure» (o, antes de
+    # crear el superadmin, la palabra de siempre), ANTES de preguntar nada
+    from arx import accounts
+    if _ANSWERS is None and (accounts.exist() or cfg.get("auth_word")) \
+            and accounts.authorize("configure", "setup") is None:
+        return 1
 
     print(tr("\n1) LLM providers  (Enter on the key = skip that provider)"))
     print(tr("   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real "
