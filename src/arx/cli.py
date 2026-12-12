@@ -686,8 +686,8 @@ def cmd_metrics(args: argparse.Namespace) -> int:
 def cmd_profile(args: argparse.Namespace) -> int:
     from arx.modules import selfprofile
     if args.last:
-        return selfprofile.print_last()
-    return selfprofile.run_cli(args.seconds, wait=not args.no_wait)
+        return selfprofile.print_last(gate=args.gate)
+    return selfprofile.run_cli(args.seconds, wait=not args.no_wait, gate=args.gate)
 
 
 def cmd_verify_disk(args: argparse.Namespace) -> int:
@@ -920,6 +920,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--no-wait", action="store_true", dest="no_wait",
                         help=tr("leave the request and return; read it later with --last"))
     p_prof.add_argument("--last", action="store_true", help=tr("show the last report"))
+    p_prof.add_argument("--gate", action="store_true",
+                        help=tr("profile the gate (arx-gate.service) instead of the guard"))
     p_vd = sub.add_parser("verify-disk", help=tr("check a server's disk from outside it (a rescue system or "
                                                  "another machine): packages, persistence and your manifest"))
     p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (read-only, never mounted)"))

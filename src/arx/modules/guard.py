@@ -547,11 +547,22 @@ def _retro_hunt(cfg: dict | None, protect: bool) -> None:
 def _quietly(fn, default):
     """Un sensor roto se queda sin ver lo suyo; no deja al host sin guardia."""
     try:
+        if selfprofile._sections_on[0]:   # `arx profile`: la CPU exacta de cada detector (rc12)
+            with selfprofile.section(_label(fn)):
+                return fn()
         return fn()
     except Exception as e:
         print(tr("  ⚠ {fn} failed ({name}); the rest continues.",
                  fn=getattr(fn, '__name__', None) or getattr(getattr(fn, 'func', None), '__name__', 'sensor'), name=type(e).__name__))
         return default
+
+
+def _label(fn) -> str:
+    """«guard:guard.py:<lambda>@1006» o «guard:sweep»: el detector, para el perfilado."""
+    code = getattr(fn, "__code__", None) or getattr(getattr(fn, "func", None), "__code__", None)
+    if code is None:
+        return f"guard:{getattr(fn, '__name__', type(fn).__name__)}"
+    return f"guard:{os.path.basename(code.co_filename)}:{code.co_name}@{code.co_firstlineno}"
 
 
 # ── M3: periodo de maduración tras sellar — adopción SOLO de lo verificado ────
@@ -1296,7 +1307,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     outcomes = []
     for f in findings:
         try:
-            outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
+            with selfprofile.section("guard:response.handle (each finding)"):
+                outcomes.append(response.handle(f, enforce=acts_on(f, enforce, protect), cfg=cfg))
         except Exception as e:  # un hallazgo hostil no puede dejar el host sin guardia
             outcomes.append({"new": False, "tier": 0, "sev": f.get("sev"), "detail": f.get("detail"),
                              "status": tr("error processing the finding ({name})",
@@ -2389,8 +2401,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(selfprofile.maybe_start, False)  # `arx profile`: se mide dentro del servicio, sin reiniciarlo
         last_start = time.monotonic()
         try:
-            findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full,
-                                       learning=learning, protect=protect)
+            with selfprofile.section("guard:sweep (total)"):
+                findings, outcomes = sweep(base, enforce=enforce, include_suid=include_suid, cfg=cfg, full=full,
+                                           learning=learning, protect=protect)
             if not once:   # CrowdSec activado después de arrancar (arx intel crowdsec --key): sin reiniciar Arx
                 from arx.modules import crowdsec
                 _quietly(crowdsec.start, False)

@@ -129,10 +129,13 @@ class Keeper:
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
         from arx.modules import bpflsm
+        from arx.modules.selfprofile import section
         if cfg is not None:
             self.cfg = cfg
-        self._sync_binds()
-        self._sync_modules()
+        with section("keeper.binds"):
+            self._sync_binds()
+        with section("keeper.modules"):
+            self._sync_modules()
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -161,9 +164,12 @@ class Keeper:
                 print(tr("⚠ gate: self-protection could not load ({e})", e=self.why), flush=True)
                 return
         try:
-            self.sg.protect(arx_procs())
-            self.sg.protect_files(arx_cgfiles())
-            self.sg.allow_systemd(self.shutdown or self._guard_stale())
+            with section("keeper.procs"):
+                self.sg.protect(arx_procs())
+            with section("keeper.cgfiles"):
+                self.sg.protect_files(arx_cgfiles())
+            with section("keeper.allow_systemd"):
+                self.sg.allow_systemd(self.shutdown or self._guard_stale())
         except OSError as e:
             self.why = f"{type(e).__name__}: {str(e)[:200]}"
 

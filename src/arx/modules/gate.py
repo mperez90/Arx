@@ -1297,6 +1297,12 @@ class Gate:
     def loop_once(self) -> None:
         fds = [self.fd] + [f for f in (self.dirwatch_fd, self.bait_fd) if f >= 0]
         r, _, _ = select.select(fds, [], [], POLL_MS / 1000)
+        from arx.modules import selfprofile
+        if r and selfprofile._sections_on[0]:   # rc12: qué despierta al gate (cuántas veces, cada fuente)
+            for name, f in (("perm", self.fd), ("dirs", self.dirwatch_fd), ("data", self.bait_fd)):
+                if f >= 0 and f in r:
+                    with selfprofile.section(f"gate.wake.{name}"):
+                        pass
         if self.fd in r:
             try:
                 data = os.read(self.fd, 64 * 1024)
@@ -1739,7 +1745,7 @@ def run_service(cfg: dict | None = None) -> int:
     if not sys.platform.startswith("linux"):
         print(tr("The gate needs Linux (fanotify)."))
         return 1
-    from arx.modules import provenance, selfprotect
+    from arx.modules import provenance, selfprofile, selfprotect
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
@@ -1818,26 +1824,39 @@ def run_service(cfg: dict | None = None) -> int:
     last_mark = last_ping = last_files = last_self = time.monotonic()
     cfg_sig = _cfg_sig()
     try:
+        sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
         while True:
-            g.loop_once()
-            g.bpf_poll()
+            with sec("gate.loop_once"):
+                g.loop_once()
+            with sec("gate.bpf_poll"):
+                g.bpf_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
-                g.brake_poll()
+                with sec("gate.brake_poll(thaw)"):
+                    g.brake_poll()
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
-                g.brake_poll()                        # rc9: soltar lo reanudado, renovar lo frenado
-                keeper.sync()
-                got = keeper.poll()
+                try:                                  # rc12: `arx profile --gate`, medido dentro del gate
+                    selfprofile.maybe_start(gate=True)
+                except Exception:  # noqa: BLE001 - perfilar nunca tumba el gate
+                    pass
+                with sec("gate.2s.brake_poll"):
+                    g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
+                with sec("gate.2s.keeper_sync"):
+                    keeper.sync()
+                with sec("gate.2s.keeper_poll"):
+                    got = keeper.poll()
                 if got:
                     g.queue.extend(got)
                     g.written.set()
             if time.monotonic() - last_ping >= WATCHDOG_PING_S:
                 last_ping = time.monotonic()
-                _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
+                with sec("gate.2s.watchdog_ping"):
+                    _sd_notify("WATCHDOG=1")   # fallo abierto nº 3: congelado, systemd lo mata y el kernel suelta todo
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
                 if g.bpf is not None:
-                    g.bpf_sync()           # servicios nuevos o parados: el mapa del núcleo al día
+                    with sec("gate.15s.bpf_sync"):
+                        g.bpf_sync()       # servicios nuevos o parados: el mapa del núcleo al día
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S
                 if sig_now == cfg_sig and not due:

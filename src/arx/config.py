@@ -116,6 +116,10 @@ def _file_sig(path: Path) -> tuple | None:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid, st.st_gid)
 
 
+# `arx profile` (rc12): quién escribe qué fichero de estado (cada escritura real despierta al gate y hace fsync)
+_write_observers: list = []
+
+
 def write_json(path: Path, data) -> None:
     """Escritura atómica: temporal 0600 en el mismo dir → fsync → rename. Si el contenido es el que este proceso dejó y el
     fichero no ha cambiado desde entonces (otro proceso, la CLI, pudo tocarlo), no se escribe."""
@@ -146,6 +150,11 @@ def write_json(path: Path, data) -> None:
     if key not in _last_written and len(_last_written) >= WRITE_MEMORY_MAX:
         _last_written.pop(next(iter(_last_written)))  # acotado: lo más antiguo se olvida y se vuelve a escribir una vez
     _last_written[key] = (digest, _file_sig(path))
+    for obs in list(_write_observers):
+        try:
+            obs(path)
+        except Exception:  # noqa: BLE001 - observar nunca rompe una escritura
+            pass
 
 
 @contextlib.contextmanager

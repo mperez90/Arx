@@ -30,6 +30,7 @@ from arx import config
 SAMPLE_HZ = 50
 MAX_SECONDS = 3600
 REQUEST = "profile.request"
+GATE_REQUEST = "profile-gate.request"   # rc12: el gate (arx-gate) es otro proceso; recoge solo la suya
 TOP = 25
 TOP_CUMULATIVE = 60
 # hojas que son esperas: un hilo parado ahí no gasta CPU
@@ -39,34 +40,99 @@ _IDLE_LEAVES = {"wait", "poll", "select", "recv", "recv_into", "recvfrom", "read
 _running = threading.Event()
 
 
+# ── tramos con su CPU exacta (rc12) ──────────────────────────────────────────
+# El muestreo no ve lo que dura menos que una muestra: los repasos de 2 s del gate o cada detector del barrido salían
+# sumados a la espera en la que estaba el hilo al muestrear. Un tramo marcado con `section()` suma la CPU de su hilo
+# (CLOCK_THREAD_CPUTIME_ID) y sus llamadas; fuera de un perfilado devuelve siempre el mismo objeto nulo.
+_sections: dict[str, list] = {}
+_sections_on = [False]
+
+
+class _Null:
+    __slots__ = ()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NULL = _Null()
+
+
+class _Section:
+    __slots__ = ("label", "t0")
+
+    def __init__(self, label: str):
+        self.label = label
+        self.t0 = 0
+
+    def __enter__(self):
+        self.t0 = time.thread_time_ns()
+        return self
+
+    def __exit__(self, *exc):
+        if _sections_on[0]:
+            acc = _sections.setdefault(self.label, [0, 0])
+            acc[0] += time.thread_time_ns() - self.t0
+            acc[1] += 1
+        return False
+
+
+def section(label: str):
+    """`with section("gate.keeper_sync"):` — su CPU exacta durante un perfilado; nada fuera de él."""
+    return _Section(label) if _sections_on[0] else _NULL
+
+
+def _sections_start() -> None:
+    _sections.clear()
+    _sections_on[0] = True
+
+
+def _sections_stop() -> dict[str, list]:
+    _sections_on[0] = False
+    got = {k: list(v) for k, v in _sections.items()}
+    _sections.clear()
+    return got
+
+
 def _path(name: str):
     return config.state_dir() / name
 
 
-def request(seconds: int) -> dict:
-    """Lo que hace `arx profile`: deja la petición para el guardián en marcha."""
+def _names(gate: bool) -> tuple[str, str, str]:
+    """(petición, prefijo del informe, metadatos del último) del guardián o del gate."""
+    return (GATE_REQUEST, "profile-gate-", "profile-gate-last.json") if gate else \
+        (REQUEST, "profile-", "profile-last.json")
+
+
+def request(seconds: int, gate: bool = False) -> dict:
+    """Lo que hace `arx profile`: deja la petición para el guardián (o el gate) en marcha."""
     seconds = max(10, min(int(seconds), MAX_SECONDS))
     req = {"seconds": seconds, "at": time.time()}
-    config.write_json(_path(REQUEST), req)
+    config.write_json(_path(_names(gate)[0]), req)
     return req
 
 
-def pending() -> dict | None:
-    req = config.read_json(_path(REQUEST), None)
+def pending(gate: bool = False) -> dict | None:
+    req = config.read_json(_path(_names(gate)[0]), None)
     return req if isinstance(req, dict) and isinstance(req.get("seconds"), (int, float)) else None
 
 
-def maybe_start() -> bool:
-    """El guardián lo llama en cada vuelta: si hay petición y no hay un perfilado en curso, lo arranca en un hilo."""
-    req = pending()
+def maybe_start(gate: bool = False) -> bool:
+    """El guardián (o el gate) lo llama en cada vuelta: si hay petición suya y no hay un perfilado en curso, lo arranca
+    en un hilo."""
+    req = pending(gate)
     if not req or _running.is_set():
         return False
     try:
-        os.unlink(_path(REQUEST))
+        os.unlink(_path(_names(gate)[0]))
     except OSError:
         pass
     _running.set()
-    threading.Thread(target=_run, args=(int(req["seconds"]),), name="arx-profile", daemon=True).start()
+    threading.Thread(target=_run, args=(int(req["seconds"]),), kwargs={"gate": gate}, name="arx-profile",
+                     daemon=True).start()
     return True
 
 
@@ -175,16 +241,17 @@ def _count_spawns(counter: collections.Counter, lock: threading.Lock, callers: c
     return original, init
 
 
-def _run(seconds: int) -> None:
+def _run(seconds: int, gate: bool = False) -> None:
+    _req, prefix, last = _names(gate)
     try:
         report = measure(seconds)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        path = _path(f"profile-{stamp}.txt")
+        path = _path(f"{prefix}{stamp}.txt")
         path.write_text(report, encoding="utf-8")
         os.chmod(path, 0o600)
-        config.write_json(_path("profile-last.json"), {"file": str(path), "at": time.time()})
+        config.write_json(_path(last), {"file": str(path), "at": time.time()})
     except Exception as e:  # noqa: BLE001 - un perfilado fallido nunca tumba al guardián
-        config.write_json(_path("profile-last.json"), {"error": f"{type(e).__name__}: {e}"[:300], "at": time.time()})
+        config.write_json(_path(last), {"error": f"{type(e).__name__}: {e}"[:300], "at": time.time()})
     finally:
         _running.clear()
 
@@ -209,6 +276,13 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     last_ns: dict[int, int] = {}
     last_stack: dict[int, list[str] | None] = {}
     period = 1.0 / max(1, hz)
+    _sections_start()
+    writes: collections.Counter = collections.Counter()
+
+    def on_write(path) -> None:
+        with lock:
+            writes[(os.path.basename(str(path)), _caller(3))] += 1
+    config._write_observers.append(on_write)
     try:
         end = t0 + seconds
         while time.monotonic() < end:
@@ -248,6 +322,9 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
             time.sleep(period)
     finally:
         subprocess.Popen.__init__ = original
+        sections = _sections_stop()
+        if on_write in config._write_observers:
+            config._write_observers.remove(on_write)
     wall = time.monotonic() - t0
     c1, tc1 = _process_cpu(), _threads_cpu()
     names.update({t.native_id: t.name for t in threading.enumerate() if getattr(t, "native_id", None)})
@@ -275,6 +352,15 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
         for (cname, where), m in callers.most_common():
             if cname == name:
                 lines.append(f"           {m:4d}  from {where}")
+    lines += ["", f"## state files written ({sum(writes.values())} in {wall:.0f} s; identical content is skipped "
+                  "and not counted)"]
+    for (name, where), n in writes.most_common(TOP):
+        lines.append(f"  {n:5d}  {name}  ({60.0 * n / max(wall, 1):.1f}/min)  from {where}")
+    if sections:
+        lines += ["", "## exact CPU by section (ms of CPU · calls · ms per call; nested sections also count in "
+                      "their parent)"]
+        for label, (ns, calls) in sorted(sections.items(), key=lambda kv: -kv[1][0])[:TOP_CUMULATIVE]:
+            lines.append(f"  {ns / 1e6:9.1f}  {calls:7d}  {ns / 1e6 / max(calls, 1):8.3f}  {label}")
     order = sorted(set(busy_samples) | set(unseen), key=lambda n: -(busy_samples[n] + unseen[n]))
     for name in order:
         if clocked:
@@ -301,9 +387,9 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     return "\n".join(lines) + "\n"
 
 
-def last_report() -> tuple[str | None, str | None]:
+def last_report(gate: bool = False) -> tuple[str | None, str | None]:
     """(texto del último informe, error) para `arx profile`."""
-    meta = config.read_json(_path("profile-last.json"), {}) or {}
+    meta = config.read_json(_path(_names(gate)[2]), {}) or {}
     if meta.get("error"):
         return None, meta["error"]
     try:
@@ -313,26 +399,30 @@ def last_report() -> tuple[str | None, str | None]:
         return None, None
 
 
-def run_cli(seconds: int, wait: bool = True) -> int:
+def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
     from arx.i18n import tr
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         print(tr("arx profile needs root (it reads Arx's state)"))
         return 2
-    active = subprocess.run(["systemctl", "is-active", "--quiet", "arx"], check=False).returncode == 0
+    unit = "arx-gate" if gate else "arx"
+    active = subprocess.run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
     if not active:
-        print(tr("the guard (arx.service) is not running: there is nothing to profile"))
+        print(tr("the gate (arx-gate.service) is not running: there is nothing to profile") if gate else
+              tr("the guard (arx.service) is not running: there is nothing to profile"))
         return 1
-    before = (config.read_json(_path("profile-last.json"), {}) or {}).get("at", 0)
-    req = request(seconds)
-    print(tr("profile requested for {s} s: the guard starts it at its next sweep (30 s at most)", s=req["seconds"]))
+    last = _names(gate)[2]
+    before = (config.read_json(_path(last), {}) or {}).get("at", 0)
+    req = request(seconds, gate=gate)
+    print(tr("profile requested for {s} s: the gate starts it within 2 s", s=req["seconds"]) if gate else
+          tr("profile requested for {s} s: the guard starts it at its next sweep (30 s at most)", s=req["seconds"]))
     if not wait:
         return 0
     deadline = time.time() + req["seconds"] + 120
     while time.time() < deadline:
         time.sleep(5)
-        meta = config.read_json(_path("profile-last.json"), {}) or {}
+        meta = config.read_json(_path(last), {}) or {}
         if meta.get("at", 0) > before:
-            text, err = last_report()
+            text, err = last_report(gate)
             if err:
                 print(tr("the profile failed: {e}", e=err))
                 return 1
@@ -343,9 +433,9 @@ def run_cli(seconds: int, wait: bool = True) -> int:
     return 1
 
 
-def print_last() -> int:
+def print_last(gate: bool = False) -> int:
     from arx.i18n import tr
-    text, err = last_report()
+    text, err = last_report(gate)
     if err:
         print(tr("the profile failed: {e}", e=err))
         return 1

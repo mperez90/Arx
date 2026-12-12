@@ -2847,6 +2847,11 @@ ES = {
         'el guardián (arx.service) no está en marcha: no hay nada que medir',
     'profile requested for {s} s: the guard starts it at its next sweep (30 s at most)':
         'perfilado pedido para {s} s: el guardián lo empieza en su próximo barrido (30 s como mucho)',
+    'profile the gate (arx-gate.service) instead of the guard': 'mide el gate (arx-gate.service) en vez del guardián',
+    'the gate (arx-gate.service) is not running: there is nothing to profile':
+        'el gate (arx-gate.service) no está en marcha: no hay nada que medir',
+    'profile requested for {s} s: the gate starts it within 2 s':
+        'perfilado pedido para {s} s: el gate lo empieza en 2 s como mucho',
     'the profile failed: {e}': 'el perfilado falló: {e}',
     'saved in {path}': 'guardado en {path}',
     'no report yet: look later with  arx profile --last': 'aún no hay informe: míralo luego con  arx profile --last',
