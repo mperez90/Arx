@@ -586,6 +586,58 @@ def load_findings() -> dict:
     return _merge_pending(config.read_json(_findings_path())) if _pending_seen else config.read_json(_findings_path())
 
 
+# rc12: findings.json se releía y analizaba entero por cada hallazgo de cada barrido (en el señuelo, 283 entradas y
+# 111 KB tras 5 días, ~57 más al día). Lo leído se guarda con la firma del fichero (statsig, con ctime y la regla
+# «racy»): mientras nadie lo cambie se devuelve una copia (cada entrada copiada: `handle` solo cambia sus campos);
+# otro proceso que lo escriba (la CLI) cambia la firma y se vuelve a leer.
+_findings_cache: dict = {"sig": None, "data": None}
+
+
+def _read_findings() -> dict:
+    from arx.modules import statsig
+    path = _findings_path()
+    try:
+        sig = statsig.sig(os.stat(path))
+    except OSError:
+        sig = None
+    c = _findings_cache
+    if sig is not None and c["data"] is not None and sig == c["sig"]:
+        return {fp: (dict(e) if isinstance(e, dict) else e) for fp, e in c["data"].items()}
+    data = config.read_json(path)
+    c["sig"], c["data"] = sig, {fp: (dict(e) if isinstance(e, dict) else e) for fp, e in data.items()}
+    return data
+
+
+# rc12: lo de una IP de internet (escaneos, fuerza bruta) dejaba una entrada para siempre: en un servidor expuesto,
+# decenas al día, y el fichero entero se lee en cada barrido. Lo que lleva FINDINGS_KEEP_DAYS sin verse, sin bloqueo
+# activo, sin decisión pendiente y sin que una persona lo revisara, se olvida (net_strikes guarda lo mismo: 30 días).
+FINDINGS_KEEP_DAYS = 30
+PRUNE_EVERY_S = 3600.0
+_pruned_at = [-PRUNE_EVERY_S]
+
+
+def _prune_findings(st: dict, now: datetime) -> bool:
+    cutoff = now - timedelta(days=FINDINGS_KEEP_DAYS)
+    blocked = {b.get("fp") for b in _load_blocks() if isinstance(b, dict)}
+    pending = {p.get("id") for p in _load_pending() if isinstance(p, dict)}
+    drop = []
+    for fp, e in st.items():
+        if not isinstance(e, dict) or not e.get("ip") or e.get("human_cleared"):
+            continue
+        try:
+            last = datetime.fromisoformat(str(e.get("last_seen") or e.get("first_seen")))
+        except ValueError:
+            continue
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        if last >= cutoff or fp in blocked or fp[:6] in pending or fp in _pending_seen:
+            continue
+        drop.append(fp)
+    for fp in drop:
+        st.pop(fp, None)
+    return bool(drop)
+
+
 def _save_findings(st: dict) -> None:
     """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
     config.write_json(_findings_path(), st)
@@ -5283,12 +5335,18 @@ def settle_state(present: set, scopes: set, now=None) -> int:
     ido. Devuelve cuántos. Solo escribe si alguno cambia."""
     now = now or _now()
     with config.locked():
-        st = load_findings()
+        st = _read_findings()
+        if _pending_seen:
+            _merge_pending(st)
         gone = [fp for fp, e in st.items() if isinstance(e, dict) and not e.get("gone_at") and fp not in present
                 and state_scope(e) in scopes]
-        if gone:
-            for fp in gone:
-                st[fp]["gone_at"] = _iso(now)
+        for fp in gone:
+            st[fp]["gone_at"] = _iso(now)
+        pruned = False
+        if _mono() - _pruned_at[0] >= PRUNE_EVERY_S:
+            _pruned_at[0] = _mono()
+            pruned = _prune_findings(st, now)
+        if gone or pruned:
             _save_findings(st)
     return len(gone)
 
@@ -5329,7 +5387,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     from arx.modules.selfprofile import section
     with config.locked():
         with section("handle.read_findings"):
-            st = config.read_json(_findings_path())  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
+            st = _read_findings()  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
         entry = st.get(fp)
         back = isinstance(entry, dict) and bool(entry.get("gone_at"))  # se fue y vuelve: otra vez (reinfección)
         # W12: un SUID/SGID puesto OTRA vez (otro acto de auditd sobre la misma ruta) es otra vez, aunque el barrido de

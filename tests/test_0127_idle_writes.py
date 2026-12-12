@@ -5,6 +5,7 @@ Arx, y cada uno despierta al gate (que vigila los discos de datos contra ransomw
 bloqueo abiertos para escribir sin escribir nada (`.state.lock`: 81 en 3 min) y otro cuarto el cursor de auditd
 reescrito con el mismo valor."""
 import fcntl
+import json
 import os
 import shutil
 import sys
@@ -94,6 +95,119 @@ class AuditCursor(Base):
             sensors._audit_poll()
         self.assertEqual(len(self.saves), n + 1)
         self.assertEqual(self.saves[-1][2], os.path.getsize(self.log))
+
+def _isolate_env(test):
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d, True)
+    env = {"ARX_CONFIG_DIR": os.path.join(d, "cfg"), "ARX_STATE_DIR": os.path.join(d, "state")}
+    p = mock.patch.dict(os.environ, env)
+    p.start()
+    test.addCleanup(p.stop)
+    config._dirs.clear()
+    test.addCleanup(config._dirs.clear)
+    return d
+
+
+def _scan(ip):
+    return {"sev": "med", "kind": "port_scan", "detail": f"escaneo desde {ip}", "why": "w",
+            "target": {"ip": ip}, "set": "net", "item": ip}
+
+
+class FindingsParsedOnce(unittest.TestCase):
+    """findings.json se releía y analizaba entero por cada hallazgo de cada barrido (en el señuelo, 283 entradas y
+    111 KB tras 5 días; ~57 más al día)."""
+    def setUp(self):
+        _isolate_env(self)
+        from arx.modules import response, statsig
+        self.r = response
+        self.r._pending_seen.clear()
+        self.addCleanup(self.r._pending_seen.clear)
+        self.r._findings_cache.update(sig=None, data=None)
+        q = mock.patch.object(statsig, "_clock", lambda: 10 ** 30)   # todo asentado (sin la regla «racy»)
+        q.start()
+        self.addCleanup(q.stop)
+        self.reads = []
+        real = config.read_json
+        q = mock.patch.object(self.r.config, "read_json",
+                              lambda path, default=None: (self.reads.append(1) if str(path) == str(
+                                  self.r._findings_path()) else None) or real(path, default))
+        q.start()
+        self.addCleanup(q.stop)
+        self.f = {"sev": "med", "kind": "listen_ports", "detail": "puerto nuevo: tcp 127.0.0.1:631", "why": "w",
+                  "target": {"port": 631, "proto": "tcp", "exposed": "local"}, "set": "listen_ports",
+                  "item": "tcp:631"}
+        self.fp = self.r.fingerprint(self.f)
+
+    def handle(self):
+        return self.r.handle(self.f, enforce=False, cfg={})
+
+    def test_an_unchanged_file_is_parsed_once(self):
+        self.handle()
+        n = len(self.reads)
+        for _ in range(5):
+            self.assertFalse(self.handle()["new"])
+        self.assertLessEqual(len(self.reads) - n, 1)
+        self.r.flush_seen()
+        self.assertEqual(json.loads(open(self.r._findings_path()).read())[self.fp]["seen"], 6)   # la cuenta, exacta
+
+    def test_a_change_from_another_process_is_read(self):
+        self.handle()
+        self.handle()
+        path = self.r._findings_path()
+        data = json.loads(open(path).read())
+        data[self.fp]["gone_at"] = "2026-12-01T00:00:00+00:00"         # la CLI (otro proceso) la marcó
+        tmp = str(path) + ".x"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+        out = self.handle()
+        self.assertTrue(out["new"])                                     # vuelve: lo de disco manda
+        self.assertIn("reappeared", out)
+
+
+class FindingsPruned(unittest.TestCase):
+    def setUp(self):
+        _isolate_env(self)
+        from arx.modules import response
+        self.r = response
+        self.r._pending_seen.clear()
+        self.addCleanup(self.r._pending_seen.clear)
+        self.r._findings_cache.update(sig=None, data=None)
+        self.r._pruned_at[0] = 0.0
+
+    def entry(self, ip, last, **k):
+        fp = self.r.fingerprint(_scan(ip))
+        return fp, {"first_seen": last, "last_seen": last, "seen": 3, "kind": "port_scan", "ip": ip, **k}
+
+    def test_old_internet_noise_goes_and_what_matters_stays(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        old, recent = "2026-11-01T00:00:00+00:00", "2026-12-10T00:00:00+00:00"
+        rows = dict([self.entry("203.0.113.1", old), self.entry("203.0.113.2", recent),
+                     self.entry("203.0.113.3", old), self.entry("203.0.113.4", old),
+                     self.entry("203.0.113.5", old, human_cleared=True)])
+        fps = list(rows)
+        rows["exe"] = {"first_seen": old, "last_seen": old, "seen": 1, "kind": "executables", "ip": None}
+        config.write_json(self.r._findings_path(), rows)
+        config.write_json(self.r._blocks_path(), [{"fp": fps[2], "until": "2099-01-01T00:00:00+00:00"}])
+        config.write_json(self.r._pending_path(), [{"id": fps[3][:6], "kind": "port_scan"}])
+        self.r.settle_state(set(), set(), now=now)
+        kept = json.loads(open(self.r._findings_path()).read())
+        self.assertNotIn(fps[0], kept)                  # 41 días sin verse, sin bloqueo ni decisión: fuera
+        for fp in fps[1:]:
+            self.assertIn(fp, kept)                     # reciente · bloqueada · pendiente · revisada por alguien
+        self.assertIn("exe", kept)                      # lo del host (sin IP) no se poda
+
+    def test_at_most_once_an_hour(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        config.write_json(self.r._findings_path(), dict([self.entry("203.0.113.9", "2026-11-01T00:00:00+00:00")]))
+        with mock.patch.object(self.r, "_mono", lambda: 5000.0):
+            self.r.settle_state(set(), set(), now=now)
+        config.write_json(self.r._findings_path(), dict([self.entry("203.0.113.8", "2026-11-01T00:00:00+00:00")]))
+        with mock.patch.object(self.r, "_mono", lambda: 5000.0 + 60):
+            self.r.settle_state(set(), set(), now=now)
+        self.assertEqual(len(json.loads(open(self.r._findings_path()).read())), 1)   # aún no tocaba
 
 
 if __name__ == "__main__":
