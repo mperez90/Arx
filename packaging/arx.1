@@ -109,6 +109,14 @@ lists what has waited hours for a person and what the AI decided about it (it ma
 evidence, accept; it never unlocks, lifts or shares), with
 .BR show ", " undo ", " choose " and " run .
 .TP
+.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover ]
+Who governs Arx on this server: one superadmin, admins and subadmins with permission groups (read, operate, decide,
+maintain, configure). Each account has its own security key, a mandatory authenticator code (TOTP) and 12 recovery
+words (BIP\-39), shown once; with them and root on the server,
+.B recover
+gives a new key, code and words. Critical actions ask for the account's key and a fresh code. Succession: a handover
+accepted by the receiving admin, or an emergency claim by two admins that passes after 72 h unless vetoed.
+.TP
 .BR "config " [ show " [" \-\-all "] | " keys " | " "get \fIkey\fP" " | " "set \fIkey value\fP" " | " "unset \fIkey\fP" ]
 Every setting from the console, checked against its type and limits. Changing one asks for the word unless the new
 value only hardens; each change goes to the sealed log. What has its own command (model keys, the word, alerts, AI

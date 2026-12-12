@@ -1114,6 +1114,98 @@ Las claves:
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo |
 | `remote.local_nets` | CIDR, CIDR… | — | redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas) |
 
+### 7.12 `arx account`: quién gobierna Arx en este servidor
+
+Arx no usa una contraseña compartida. Cada persona que gobierna Arx tiene su propia **cuenta**. Cada acción del
+registro sellado dice qué cuenta la hizo.
+
+**Lo que tiene cada cuenta**
+
+- **Un nombre.** De 3 a 32 caracteres: minúsculas, dígitos y `.` `-` `_`, empezando por letra. Son las mismas reglas
+  que los usuarios de Linux. Evitan las letras que se parecen a otras y son seguras en registros, terminales y
+  Telegram. Hay nombres reservados, como `root`, `arx` o `admin`. Aparte hay un nombre visible de hasta 64 caracteres
+  («Mauricio Pérez»).
+- **Una clave de seguridad.** De 12 a 128 caracteres, los que quieras, espacios incluidos, así que una frase va muy
+  bien. Se rechazan las claves comunes y las que contienen el nombre de la cuenta. Arx guarda solo un hash scrypt,
+  nunca la clave.
+- **Un código de autenticador (TOTP). Es un requisito estricto.** Sirve Google Authenticator, Microsoft Authenticator
+  o cualquier aplicación que siga el RFC 6238.
+  - Al crear la cuenta, Arx muestra un código QR (si está instalado `qrencode`) o la clave en grupos de cuatro para
+    escribirla a mano. La cuenta solo queda activa después de escribir un código válido.
+  - Cada código vale una vez. Tras 5 códigos incorrectos, esa cuenta no acepta ninguno durante 15 minutos y Arx
+    avisa.
+- **12 palabras de recuperación.** Salen de la lista BIP-39, como en una billetera de bitcoin, en español o en inglés,
+  e incluyen una suma de comprobación que detecta la mayoría de los errores al copiarlas.
+  - Se muestran **una sola vez**. Escríbelas en papel y guárdalas fuera del servidor.
+  - Si pierdes el teléfono o el ordenador, `sudo arx account recover <nombre>` en el servidor, con esas palabras, te
+    da una clave nueva, una entrada nueva en el autenticador y palabras **nuevas** (las anteriores dejan de valer). Se
+    avisa por todos los canales y a las demás cuentas.
+  - Las palabras solas no sirven. Nunca funcionan por Telegram, la consola ni `arx remote`: hace falta además root en
+    el servidor.
+
+**Roles**
+
+| Rol | Cuántas | Puede |
+|---|---|---|
+| superadmin | exactamente una, la persona responsable de Arx en este servidor | todo, incluido gestionar cualquier cuenta por debajo (aunque la haya creado otra persona), dar y quitar permisos, y entregar el puesto |
+| admin | las que hagan falta | todo lo operativo y la configuración; invitar y borrar subadmins; nunca toca admins ni al superadmin |
+| subadmin | las que hagan falta | solo los grupos de permisos que le den; nunca gestiona cuentas |
+
+Los grupos de permisos:
+
+- `read` — estado, informes, historia y lo que decidió la IA;
+- `operate` — endurecer, como mantener un bloqueo o volver a la sombra;
+- `decide` — aflojar: desbloquear, levantar, aceptar, autorizar, deshacer, restaurar;
+- `maintain` — ventanas de mantenimiento: `protect unlock`, `gate observe`, `witness pause`;
+- `configure` — `arx config`, los niveles y las claves de la IA, las alertas, la red de Arx, las exportaciones, los
+  testigos, el gate y la autoprotección.
+
+**Las acciones críticas piden la clave de la cuenta y un código nuevo del autenticador:**
+
+- los cambios de cuentas;
+- cambiar o borrar la clave de la IA (se escribe como `***` y nunca se vuelve a mostrar a nadie);
+- pausar, apagar o quitar Arx;
+- `arx config`;
+- todo lo que debilita la defensa: alertas, autoprotección, gate, testigos, exportaciones, la red;
+- todo lo que afloja.
+
+Lo que solo endurece no pide nada en la terminal. Por `arx remote` y Telegram pide el código de la cuenta.
+
+**Comandos**
+
+```bash
+sudo arx account                                   # las cuentas, sus roles y permisos
+sudo arx account init <nombre>                     # el superadmin (arx setup lo hace en una instalación nueva)
+sudo arx account invite ana --role admin           # un código de alta, válido 48 h y una vez, para dárselo a Ana
+sudo arx account invite luis --role subadmin --perms read,maintain
+sudo arx account enroll ana                        # Ana, en el servidor: código, su propia clave, autenticador, palabras
+sudo arx account perms luis read,maintain,decide   # cambiar los permisos de un subadmin
+sudo arx account remove luis                       # borrar una cuenta por debajo de la tuya
+sudo arx account passwd                            # cambiar tu clave
+sudo arx account recover <nombre>                  # con las 12 palabras y root en el servidor
+```
+
+Quien crea una cuenta nunca conoce su clave: la elige la persona con `enroll`.
+
+**Sucesión, para cuando cambian las personas**
+
+- **Entregar el puesto.** `arx account transfer ana` (el superadmin, con clave y código) ofrece el puesto. Ana lo acepta
+  con `arx account accept` y su propia clave y código. Sin las dos partes no cambia nada. El superadmin anterior queda
+  como admin.
+- **Emergencia.** Si el superadmin ya no está y nadie tiene sus palabras, dos admins ejecutan `arx account claim`.
+  A las 72 horas, con avisos por todos los canales, el puesto pasa al primero, salvo que el superadmin lo vete con
+  `arx account veto`.
+- Si solo existe una cuenta, `arx account` y el resumen diario lo recuerdan: si esa persona pierde su teléfono y sus
+  palabras, nadie podrá gobernar Arx aquí. Invita a un admin.
+
+**Dejar la palabra de autorización.** En un servidor instalado antes de rc14, la palabra sigue valiendo hasta que
+exista el superadmin. `sudo arx account init <nombre>` pide la palabra una vez y después la deja sin efecto.
+
+**Un límite honesto.** Las cuentas gobiernan todo lo que se hace con Arx: la terminal, Telegram, la consola,
+`arx remote` y la autoprotección. Root en el servidor sigue pudiendo leer los ficheros de Arx, incluida la clave de la
+IA guardada. Con la autoprotección encendida, root no puede parar Arx sin una cuenta, porque el proceso de protección
+comprueba cada cuenta con lo que vio al arrancar.
+
 ## 8. Cuando llega una alerta
 
 Cada alerta lleva el id de un hallazgo. La guía completa está en [docs/runbook.md](runbook.md). En
@@ -2829,6 +2921,7 @@ máquina, con menos que vigilar (sin auditd, procesos comprobados en cada barrid
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | lo que una intrusión dejó bloqueado sin plazo: mantener, permanente, compartir con la red, levantar (palabra) |
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
+| `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |

@@ -1103,6 +1103,95 @@ The keys:
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutes a sensitive change requested from outside waits, so you can cancel it |
 | `remote.local_nets` | CIDR, CIDR… | — | networks that count as inside the server's network for arx remote (besides its own) |
 
+### 7.12 `arx account`: who governs Arx on this server
+
+Arx does not use one shared password. Each person who governs Arx has their own **account**. Every action in the sealed
+log says which account did it.
+
+**What every account has**
+
+- **A name.** 3 to 32 characters: lowercase letters, digits and `.` `-` `_`, starting with a letter. These are the
+  same rules as Linux user names. They avoid look-alike letters and are safe in logs, terminals and Telegram. Names
+  such as `root`, `arx` or `admin` are reserved. There is also a display name of up to 64 characters
+  ("Mauricio Pérez").
+- **A security key.** 12 to 128 characters, any you like, spaces included, so a phrase works well. Common keys and keys
+  that contain the account name are refused. Arx keeps only a scrypt hash, never the key itself.
+- **An authenticator code (TOTP). This is a strict requirement.** Use Google Authenticator, Microsoft Authenticator or
+  any app that follows RFC 6238.
+  - When the account is created, Arx shows a QR code (with `qrencode` installed) or the key in groups of four to type
+    by hand. The account only becomes active after you type one valid code.
+  - Each code works once. After 5 wrong codes, that account accepts none for 15 minutes, and Arx sends an alert.
+- **12 recovery words.** They come from the BIP-39 list, as in a bitcoin wallet, in English or Spanish, and include a
+  checksum that catches most copying mistakes.
+  - They are shown **once**. Write them on paper and keep them off the server.
+  - If you lose your phone or your computer, `sudo arx account recover <name>` on the server, with those words, gives
+    you a new key, a new authenticator entry and **new** words (the old ones stop working). Every channel and every
+    other account is told.
+  - The words alone are useless. They never work over Telegram, the console or `arx remote`: you also need root on the
+    server.
+
+**Roles**
+
+| Role | How many | Can |
+|---|---|---|
+| superadmin | exactly one, the person responsible for Arx on this server | everything, including managing any account below (even one someone else created), giving and taking permissions, and handing the role over |
+| admin | as many as needed | everything operational and the configuration; invite and remove subadmins; never touches admins or the superadmin |
+| subadmin | as many as needed | only the permission groups given to them; never manages accounts |
+
+The permission groups:
+
+- `read` — status, reports, history and what the AI decided;
+- `operate` — hardening, such as keeping a block or going back to the shadow;
+- `decide` — loosening: unlock, lift, accept, authorize, undo, restore;
+- `maintain` — maintenance windows: `protect unlock`, `gate observe`, `witness pause`;
+- `configure` — `arx config`, the AI levels and keys, alerts, the Arx network, exports, witnesses, the gate and
+  self-protection.
+
+**Critical actions ask for the account's key and a fresh authenticator code:**
+
+- account changes;
+- changing or removing the AI key (typed as `***`, never shown again to anyone);
+- pausing, stopping or removing Arx;
+- `arx config`;
+- anything that weakens the defense: alerts, self-protection, the gate, witnesses, exports, the network;
+- anything that loosens.
+
+What only hardens asks nothing at the terminal. Over `arx remote` and Telegram it asks for the account's code.
+
+**Commands**
+
+```bash
+sudo arx account                                   # the accounts, their roles and permissions
+sudo arx account init <name>                       # the superadmin (arx setup does this on a new install)
+sudo arx account invite ana --role admin           # an enrollment code, valid 48 h and once, to give to Ana
+sudo arx account invite luis --role subadmin --perms read,maintain
+sudo arx account enroll ana                        # Ana, on the server: code, her own key, authenticator, words
+sudo arx account perms luis read,maintain,decide   # change a subadmin's permissions
+sudo arx account remove luis                       # remove an account below yours
+sudo arx account passwd                            # change your key
+sudo arx account recover <name>                    # with the 12 words and root on the server
+```
+
+Whoever creates an account never knows its key: the person chooses it with `enroll`.
+
+**Succession, for when people change**
+
+- **Handing over.** `arx account transfer ana` (the superadmin, with key and code) offers the role. Ana accepts it with
+  `arx account accept` and her own key and code. Without both, nothing changes. The old superadmin stays as an admin.
+- **Emergency.** If the superadmin is gone and nobody has their words, two admins run `arx account claim`. After
+  72 hours, with alerts on every channel, the role passes to the first one, unless the superadmin vetoes it with
+  `arx account veto`.
+- If only one account exists, `arx account` and the daily summary remind you: if that person loses their phone and
+  their words, nobody can govern Arx here. Invite an admin.
+
+**Moving on from the authorization word.** On a server installed before rc14, the word keeps working until the
+superadmin exists. `sudo arx account init <name>` asks for the word once and then turns it off.
+
+**An honest limit.** Accounts govern everything done with Arx: the terminal, Telegram, the console, `arx remote` and
+self-protection. Root on the server can still read Arx's files, including the stored AI key. With self-protection on,
+root cannot stop Arx without an account, because the protection process checks each account against what it saw when
+it started.
+
 ## 8. When an alert arrives
 
 Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md). In short:
@@ -2785,6 +2874,7 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | what an intrusion left blocked with no time limit: keep, make permanent, share with the network, lift (word) |
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
+| `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
 | `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
