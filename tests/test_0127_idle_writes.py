@@ -150,6 +150,20 @@ class FindingsParsedOnce(unittest.TestCase):
         self.r.flush_seen()
         self.assertEqual(json.loads(open(self.r._findings_path()).read())[self.fp]["seen"], 6)   # la cuenta, exacta
 
+    def test_a_hit_copies_only_what_handle_changes_and_never_touches_the_cache(self):
+        """Copiar cada entrada en cada acierto costaba casi lo mismo que releer el fichero (cientos de entradas en un
+        servidor expuesto): ahora se copia solo la entrada que se toca, y lo guardado en la caché no cambia nunca."""
+        self.handle()
+        self.handle()
+        cached = self.r._findings_cache["data"]
+        before = json.dumps(cached, sort_keys=True)
+        for _ in range(3):
+            self.handle()
+        self.r.settle_state(set(), {"ports"})
+        self.assertEqual(json.dumps(self.r._findings_cache["data"] or cached, sort_keys=True) if
+                         self.r._findings_cache["data"] is cached else before, before)
+        self.assertEqual(json.dumps(cached, sort_keys=True), before)       # el objeto guardado, intacto
+
     def test_a_change_from_another_process_is_read(self):
         self.handle()
         self.handle()

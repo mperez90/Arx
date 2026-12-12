@@ -576,9 +576,8 @@ def _merge_pending(st: dict) -> dict:
     """Lo pendiente sumado al estado que se acaba de leer; lo de hallazgos que ya no existen se descarta."""
     for fp, p in list(_pending_seen.items()):
         e = st.get(fp)
-        if isinstance(e, dict):
-            e["seen"] = int(e.get("seen", 0)) + p["n"]
-            e["last_seen"] = p["last"]
+        if isinstance(e, dict):   # una copia: la entrada puede ser la de la caché de `_read_findings`
+            st[fp] = {**e, "seen": int(e.get("seen", 0)) + p["n"], "last_seen": p["last"]}
     return st
 
 
@@ -588,8 +587,9 @@ def load_findings() -> dict:
 
 # rc12: findings.json se releía y analizaba entero por cada hallazgo de cada barrido (en el señuelo, 283 entradas y
 # 111 KB tras 5 días, ~57 más al día). Lo leído se guarda con la firma del fichero (statsig, con ctime y la regla
-# «racy»): mientras nadie lo cambie se devuelve una copia (cada entrada copiada: `handle` solo cambia sus campos);
-# otro proceso que lo escriba (la CLI) cambia la firma y se vuelve a leer.
+# «racy»): mientras nadie lo cambie se devuelve una copia del diccionario de fuera; las entradas se comparten y quien
+# cambia una la sustituye por una copia (`handle`, `_merge_pending`, `settle_state`): lo guardado no cambia nunca. Otro
+# proceso que lo escriba (la CLI) cambia la firma y se vuelve a leer.
 _findings_cache: dict = {"sig": None, "data": None}
 
 
@@ -602,10 +602,10 @@ def _read_findings() -> dict:
         sig = None
     c = _findings_cache
     if sig is not None and c["data"] is not None and sig == c["sig"]:
-        return {fp: (dict(e) if isinstance(e, dict) else e) for fp, e in c["data"].items()}
+        return dict(c["data"])
     data = config.read_json(path)
-    c["sig"], c["data"] = sig, {fp: (dict(e) if isinstance(e, dict) else e) for fp, e in data.items()}
-    return data
+    c["sig"], c["data"] = sig, data
+    return dict(data)
 
 
 # rc12: lo de una IP de internet (escaneos, fuerza bruta) dejaba una entrada para siempre: en un servidor expuesto,
@@ -5341,7 +5341,7 @@ def settle_state(present: set, scopes: set, now=None) -> int:
         gone = [fp for fp, e in st.items() if isinstance(e, dict) and not e.get("gone_at") and fp not in present
                 and state_scope(e) in scopes]
         for fp in gone:
-            st[fp]["gone_at"] = _iso(now)
+            st[fp] = {**st[fp], "gone_at": _iso(now)}   # una copia (ver `_read_findings`)
         pruned = False
         if _mono() - _pruned_at[0] >= PRUNE_EVERY_S:
             _pruned_at[0] = _mono()
@@ -5389,6 +5389,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         with section("handle.read_findings"):
             st = _read_findings()  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
         entry = st.get(fp)
+        if isinstance(entry, dict):
+            entry = dict(entry)   # se cambia abajo: una copia (la de `_read_findings` es la de su caché)
         back = isinstance(entry, dict) and bool(entry.get("gone_at"))  # se fue y vuelve: otra vez (reinfección)
         # W12: un SUID/SGID puesto OTRA vez (otro acto de auditd sobre la misma ruta) es otra vez, aunque el barrido de
         # cada hora no haya llegado a ver que se fue entre medias
