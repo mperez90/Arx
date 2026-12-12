@@ -100,7 +100,7 @@ v bash -c 'rm -rf /build && mkdir /build && cp -r /src/src /src/packaging /build
 check "el paquete instala arx" v arx --version
 # Sin proveedores LLM. rc14: desatendido, desde un fichero de respuestas 0600 con el superadmin; su autenticador y sus
 # palabras quedan en un fichero 0600 que la persona recoge y borra (aquí lo lee el lab para calcular los códigos).
-v bash -c "umask 077; cat > /root/answers.json" <<JSON
+docker exec -i "$VIC" bash -c "umask 077; cat > /root/answers.json" <<JSON
 {"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "baseline_days": 1, "tier": "core",
  "min_sev": "high", "ip_response": "block"}
 JSON
