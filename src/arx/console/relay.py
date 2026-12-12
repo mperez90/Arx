@@ -172,11 +172,25 @@ def _remember(url: str, results: list[dict], done_ids: list[str]) -> None:
         config.write_json(_state_path(), d)
 
 
-def _check_code(code: str) -> str | None:
+def _check_code(code: str | None, perm: str) -> str | None:
+    """Con cuentas (rc14): la cuenta ligada a la consola necesita `perm` y, si se da `code`, es SU código. Sin
+    cuentas: el código del servidor (el de Telegram), solo para lo que lo pide."""
+    from arx import accounts
+    if accounts.exist():
+        why, _name = accounts.channel_check("console", perm, code)
+        return why
+    if code is None:
+        return None
     from arx.modules import telegram
     if not config.load_secrets().get("telegram_totp"):
         return tr("this host has no TOTP code configured (arx console actions on creates it)")
     return telegram._check_code(code)
+
+
+def _by() -> str:
+    from arx import accounts
+    name = accounts.channel_account("console")
+    return f"console:{name}" if name else "console"
 
 
 def _do(action: str, ref: str) -> tuple[bool, str]:
@@ -201,15 +215,15 @@ def _do(action: str, ref: str) -> tuple[bool, str]:
             ipaddress.ip_address(ref)
         except ValueError:
             return False, tr("not an IP address: {ip}", ip=ref)
-        return response.block_source(ref, "console")
+        return response.block_source(ref, _by())
     if action == "hold":
-        return response.decide_blocks(ref, "kept", "console")
+        return response.decide_blocks(ref, "kept", _by())
     if action == "permanent":
-        return response.decide_blocks(ref, "permanent", "console")
+        return response.decide_blocks(ref, "permanent", _by())
     if action == "share":
-        return response.decide_blocks(ref, "shared", "console")
+        return response.decide_blocks(ref, "shared", _by())
     if action == "lift":
-        return response.lift_blocks(ref, "console")
+        return response.lift_blocks(ref, _by())
     return False, tr("Unknown action.")
 
 
@@ -253,14 +267,15 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
             results.append({"id": aid, "ok": False, "msg": tr("Unknown action.")})
             continue
         if action in NEEDS_CODE:
-            why = _check_code(code) if _CODE_RE.fullmatch(code) else tr("This needs your 6-digit code.")
-            if why:
-                results.append({"id": aid, "ok": False, "msg": why})
-                response.record({"kind": "console_action_refused", "sev": "med", "action": action, "ref": ref,
-                                 "detail": tr("the console asked to {a} {r} with a wrong or reused code",
-                                              a=action, r=ref)})
-                continue
-        response.record({"kind": "operator_action", "sev": "info", "action": action, "ref": ref, "by": "console",
+            why = _check_code(code, "decide") if _CODE_RE.fullmatch(code) else tr("This needs your 6-digit code.")
+        else:
+            why = _check_code(None, "operate")
+        if why:
+            results.append({"id": aid, "ok": False, "msg": why})
+            response.record({"kind": "console_action_refused", "sev": "med", "action": action, "ref": ref,
+                             "detail": tr("the console asked to {a} {r}: {why}", a=action, r=ref, why=why)})
+            continue
+        response.record({"kind": "operator_action", "sev": "info", "action": action, "ref": ref, "by": _by(),
                          "detail": tr("from the console: {a} {r}", a=action, r=ref)})
         try:
             ok, msg = _do(action, ref)

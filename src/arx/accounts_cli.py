@@ -51,6 +51,9 @@ def register(sub) -> None:
     s.add_parser("veto", help=tr("the superadmin vetoes an emergency claim"))
     rc = s.add_parser("recover", help=tr("with your 12 recovery words and root on this server: a new key, code and words"))
     rc.add_argument("name")
+    ch = s.add_parser("channel", help=tr("which account Telegram or the web console act as (by default, the superadmin)"))
+    ch.add_argument("channel", choices=list(accounts.CHANNELS))
+    ch.add_argument("name", nargs="?", help=tr("the account; without it, shows the current one"))
 
 
 # ── preguntas ────────────────────────────────────────────────────────────────
@@ -155,7 +158,20 @@ def run(args: argparse.Namespace) -> int:
                      "can. Invite an admin:  sudo arx account invite <name> --role admin"))
         if d.get("claims"):
             print(tr("\n🚨 Emergency claim for the superadmin role by {who}.", who=", ".join(d["claims"].get("by") or [])))
+        print("\n" + "  ".join(tr("{c} acts as {a}", c=c, a=accounts.channel_account(c)) for c in accounts.CHANNELS))
         return 0
+    if cmd == "channel":
+        if not accounts.exist():
+            print(tr("No Arx accounts yet: create the superadmin first (sudo arx account init <name>)."))
+            return 1
+        if not args.name:
+            print(tr("{c} acts as {a}", c=args.channel, a=accounts.channel_account(args.channel)))
+            return 0
+        if accounts.authorize("configure", f"account channel {args.channel}") is None:
+            return 1
+        ok, msg = accounts.bind_channel(args.channel, args.name)
+        print(("✓ " if ok else "⚠ ") + msg)
+        return 0 if ok else 1
     if cmd == "init":
         if accounts.exist():
             print(tr("There are already accounts: the superadmin is {o}.", o=accounts.owner()))

@@ -179,6 +179,11 @@ def needs_code(entry: dict) -> bool:
     return not (entry.get("reversible") and entry.get("kind") in AUTHORIZE_HARDENS)
 
 
+def perm_for(entry: dict) -> str:
+    """rc14: el permiso de cuenta que pide ese botón. Lo que pide código afloja (decide); el resto endurece (operate)."""
+    return "decide" if needs_code(entry) else "operate"
+
+
 def describe(entry: dict) -> str:
     what = {"undo": tr("undo what Arx did"), "normal": tr("treat it as normal"),
             "authorize": tr("run the pending action {id}", id=entry.get("ref")),

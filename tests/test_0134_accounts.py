@@ -199,5 +199,57 @@ class Authorize(_Base):
             self.assertIsNone(accounts.authorize("configure", "config set"))
 
 
+class Channels(_Base):
+    """Telegram y la consola hablan como UNA cuenta: sus códigos y sus permisos (por defecto, el superadmin)."""
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import telegram
+        self.telegram = telegram
+        self.sup_secret, _ = self.superadmin()
+        self.luis_secret, _ = self.member("mperez", "luis", "subadmin", ["read"])
+
+    def test_by_default_the_superadmin_and_its_codes(self):
+        self.assertEqual(accounts.channel_account("telegram"), "mperez")
+        later = time.time() + 31
+        self.assertIsNone(self.telegram._check_code(code_for(self.sup_secret, later), later))
+        self.assertIsNotNone(self.telegram._check_code(code_for(self.sup_secret, later), later), "una vez")
+        self.assertIsNotNone(self.telegram._check_code(code_for(self.luis_secret, later + 30), later + 30),
+                             "el código de otra cuenta no vale en este chat")
+
+    def test_a_bound_subadmin_reads_but_does_not_decide_and_keeps_its_code(self):
+        ok, _ = accounts.bind_channel("telegram", "luis")
+        self.assertTrue(ok)
+        self.assertIsNone(self.telegram._may("read"))
+        later = time.time() + 31
+        why = self.telegram._check_code(code_for(self.luis_secret, later), later)
+        self.assertIn("decide", why)
+        self.assertIsNone(accounts.check_code("luis", code_for(self.luis_secret, later), later),
+                          "sin permiso, el código no se gasta")
+        with mock.patch("arx.modules.response.record"):
+            self.assertIn("decide", self.telegram.handle_text("/unlock ana 123456", {}, later))
+        self.assertIsNotNone(self.telegram._may("operate"))
+
+    def test_removing_the_bound_account_gives_the_channel_back_to_the_superadmin(self):
+        accounts.bind_channel("console", "luis")
+        self.assertEqual(accounts.channel_account("console"), "luis")
+        accounts.remove("mperez", "luis")
+        self.assertEqual(accounts.channel_account("console"), "mperez")
+        self.assertFalse(accounts.bind_channel("console", "nadie")[0])
+        self.assertFalse(accounts.bind_channel("correo", "mperez")[0])
+
+    def test_console_actions_use_the_console_account(self):
+        from arx.console import relay
+        accounts.bind_channel("console", "luis")
+        with mock.patch.object(relay, "allowed", lambda url, cfg=None: True), \
+                mock.patch("arx.modules.response.record"), \
+                mock.patch.object(relay, "_do", side_effect=AssertionError("no debe ejecutarse")), \
+                mock.patch.object(relay, "_remember", lambda *a: None):
+            res = relay.handle("https://c", [{"id": "a" * 16, "action": "block", "ref": "203.0.113.9"},
+                                             {"id": "b" * 16, "action": "undo", "ref": "x", "code": "123456"}])
+        self.assertEqual([r["ok"] for r in res], [False, False])
+        self.assertTrue(all("luis" in r["msg"] for r in res), res)
+
+
 if __name__ == "__main__":
     unittest.main()

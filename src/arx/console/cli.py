@@ -221,8 +221,12 @@ def _actions(args) -> int:
     if args.state == "on":
         if not _word(cfg):
             return 1
+        from arx import accounts
         sec = config.load_secrets()
-        if not sec.get("telegram_totp"):          # el mismo código que en Telegram; si no hay, se crea
+        if accounts.exist():                       # rc14: los códigos son los de la cuenta ligada a la consola
+            print(tr("The console acts as the account {a}: its codes and its permissions (change it with  "
+                     "arx account channel console <account>).", a=accounts.channel_account("console")))
+        elif not sec.get("telegram_totp"):          # el mismo código que en Telegram; si no hay, se crea
             sec["telegram_totp"] = totp.new_secret()
             config.save_secrets(sec)
             import socket

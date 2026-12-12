@@ -4770,8 +4770,8 @@ ES = {
         'no es una dirección IP: {ip}',
     'actions from the console are off on this host (arx console actions on, there)':
         'las acciones desde la consola están apagadas en este host (arx console actions on, allí)',
-    'the console asked to {a} {r} with a wrong or reused code':
-        'la consola pidió {a} {r} con un código equivocado o ya usado',
+    'the console asked to {a} {r}: {why}':
+        'la consola pidió {a} {r}: {why}',
     "🖥 Arx console: 5 wrong codes, login locked for 15 min. If it wasn't you, someone is trying to get into the console.":
         '🖥 Consola de Arx: 5 códigos equivocados, acceso bloqueado 15 min. Si no fuiste tú, alguien intenta entrar en la consola.',
     'Add this to your authenticator app (it is the ONLY way into the screen; shown once):':
@@ -6874,4 +6874,30 @@ ES = {
         'Clave del autenticador: {k}',
     'Arx · enrollment of the superadmin {name}. Add the key to your authenticator, keep the 12 words on paper off the server, then DELETE this file.':
         'Arx · alta del superadmin {name}. Añade la clave a tu autenticador, guarda las 12 palabras en papel fuera del servidor y después BORRA este fichero.',
+    '{c} now acts as the account {name}':
+        '{c} actúa ahora como la cuenta {name}',
+    '{c} now acts as the account {name}: its codes and its permissions.':
+        '{c} actúa ahora como la cuenta {name}: con sus códigos y sus permisos.',
+    'unknown channel {c} (telegram or console)':
+        'canal desconocido {c} (telegram o console)',
+    'no account':
+        'no hay cuenta',
+    'no active account {name}':
+        'no hay ninguna cuenta activa {name}',
+    'which account Telegram or the web console act as (by default, the superadmin)':
+        'como qué cuenta actúan Telegram o la consola web (por defecto, el superadmin)',
+    'the account; without it, shows the current one':
+        'la cuenta; sin ella, muestra la actual',
+    'No Arx accounts yet: create the superadmin first (sudo arx account init <name>).':
+        'Aún no hay cuentas de Arx: crea primero el superadmin (sudo arx account init <nombre>).',
+    '{c} acts as {a}':
+        '{c} actúa como {a}',
+    "6-digit codes: each key belongs to an account and uses that account's codes (arx remote add … --account <account>).":
+        'Códigos de 6 dígitos: cada llave pertenece a una cuenta y usa los códigos de esa cuenta (arx remote add … --account <cuenta>).',
+    'Not allowed: {why}.':
+        'No permitido: {why}.',
+    'Nothing was done: {why}.':
+        'No se hizo nada: {why}.',
+    'The console acts as the account {a}: its codes and its permissions (change it with  arx account channel console <account>).':
+        'La consola actúa como la cuenta {a}: con sus códigos y sus permisos (cámbialo con  arx account channel console <cuenta>).',
 }

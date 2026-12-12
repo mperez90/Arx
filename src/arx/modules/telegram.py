@@ -72,11 +72,12 @@ def _post(url: str, payload: dict, timeout: int = 15) -> dict:
 
 
 def enabled(cfg: dict | None = None) -> bool:
+    from arx import accounts
     cfg = cfg if cfg is not None else config.load_config()
     n = cfg.get("notify") or {}
     sec = config.load_secrets()
     return bool(n.get("telegram_interactive") and n.get("telegram_chat_id")
-                and sec.get("telegram_bot_token") and sec.get("telegram_totp"))
+                and sec.get("telegram_bot_token") and (sec.get("telegram_totp") or accounts.exist()))
 
 
 def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -> dict:
@@ -91,9 +92,30 @@ def _reply(cfg: dict, chat_id, text: str, post=_post) -> None:
 
 
 # ── códigos ──────────────────────────────────────────────────────────────────
-def _check_code(code: str, now: float | None = None) -> str | None:
-    """None si el código vale; si no, por qué. Un código usado no sirve dos veces."""
+def _by() -> str:
+    """Quién actúa por el chat, para el registro sellado: la cuenta ligada a Telegram (rc14) o «telegram»."""
+    from arx import accounts
+    name = accounts.channel_account("telegram")
+    return f"telegram:{name}" if name else "telegram"
+
+
+def _may(perm: str) -> str | None:
+    """rc14: None si la cuenta del chat tiene ese permiso (sin cuentas, el chat configurado lo puede todo)."""
+    from arx import accounts
+    if not accounts.exist():
+        return None
+    why, _name = accounts.channel_check("telegram", perm)
+    return (tr("Not allowed: {why}.", why=why)) if why else None
+
+
+def _check_code(code: str, now: float | None = None, perm: str = "decide") -> str | None:
+    """None si el código vale; si no, por qué. Un código usado no sirve dos veces. Con cuentas (rc14), el código es
+    el de la cuenta ligada al chat y esa cuenta necesita `perm`."""
+    from arx import accounts
     now = time.time() if now is None else now
+    if accounts.exist():
+        why, _name = accounts.channel_check("telegram", perm, code, now)
+        return (tr("Nothing was done: {why}.", why=why)) if why else None
     st = _load()
     if now < st.get("locked_until", 0):
         return tr("Too many failed codes: none accepted for another {v} min.",
@@ -287,10 +309,12 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     typed = parts[0].split("@")[0].lower()
     cmd = _ALIASES.get(typed, typed)
     args = parts[1:]
-    if not cmd.startswith("/"):
-        return _ask_model(text, cfg)
     if cmd in ("/start", "/help"):
         return HELP
+    if (no := _may("read")):
+        return no
+    if not cmd.startswith("/"):
+        return _ask_model(text, cfg)
     if cmd == "/status":
         return _estado()
     if cmd == "/findings":
@@ -313,10 +337,11 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return tr("Usage: {cmd} <{v}> <6-digit code>",
                   cmd=typed, v=tr("account") if cmd == "/unlock" else "id")
     target, code = args
-    problem = _check_code(code, now)
+    # rc14: «/mode protect» endurece (operate); todo lo demás de aquí afloja (decide). Ambos, con código
+    problem = _check_code(code, now, "operate" if cmd == "/mode" and target in _MODES and _MODES[target] else "decide")
     if problem:
         return problem
-    response.record({"kind": "telegram_command", "detail": f"{typed} {redact.printable(target)}"})
+    response.record({"kind": "telegram_command", "detail": f"{typed} {redact.printable(target)}", "by": _by()})
     if cmd == "/authorize":
         item = response.authorize_pending(target)
         return tr("Authorized: {detail}\n{executed}",
@@ -361,11 +386,12 @@ def _set_awaiting(token: str | None, now: float | None = None) -> None:
 
 def _confirm_with_code(token: str, code: str, now: float | None = None) -> str:
     from arx.modules import actions
-    problem = _check_code(code, now)
+    entry = actions.peek(token, now)
+    problem = _check_code(code, now, actions.perm_for(entry) if entry else "decide")
     if problem:
         return problem
     _set_awaiting(None, now)
-    _ok, msg = actions.execute(token, by="telegram", code_ok=True, now=now)
+    _ok, msg = actions.execute(token, by=_by(), code_ok=True, now=now)
     return msg
 
 
@@ -385,12 +411,14 @@ def _on_button(cfg: dict, cq: dict, allowed: str, post=_post, now: float | None 
     entry = actions.peek(token, now)
     if entry is None:
         answer = tr("That button expired or was already used. Nothing was done.")
+    elif (no := _may(actions.perm_for(entry))):
+        answer, entry = no, None
     elif actions.needs_code(entry):
         _set_awaiting(token, now)
         answer = tr("To {what}, send your 6-digit code now (2 minutes).", what=actions.describe(entry))
     else:
         try:
-            _ok, answer = actions.execute(token, by="telegram", now=now)
+            _ok, answer = actions.execute(token, by=_by(), now=now)
         except Exception as e:  # noqa: BLE001 - un botón roto no para el canal
             answer = tr("Could not handle it ({name}).", name=type(e).__name__)
     if entry is not None and msg.get("message_id") is not None and not actions.needs_code(entry):

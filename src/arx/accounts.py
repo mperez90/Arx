@@ -229,6 +229,55 @@ def can_manage(actor: dict, target: dict) -> bool:
     return False
 
 
+# ── canales: Telegram y la consola hablan como UNA cuenta ────────────────────
+CHANNELS = ("telegram", "console")
+
+
+def channel_account(channel: str) -> str | None:
+    """La cuenta que actúa por ese canal: la ligada (arx account channel) si sigue activa; si no, el superadmin.
+    None sin cuentas (entonces vale el código del servidor de siempre)."""
+    d = load()
+    if not d["accounts"]:
+        return None
+    name = (d.get("channels") or {}).get(channel)
+    a = d["accounts"].get(name) if name else None
+    if a and a.get("status") == "active":
+        return name
+    return owner()
+
+
+def bind_channel(channel: str, name: str) -> tuple[bool, str]:
+    """Liga el canal a una cuenta activa. Quien lo pide ya pasó `authorize("configure", …)`."""
+    if channel not in CHANNELS:
+        return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    with config.locked("accounts"):
+        d = load()
+        a = d["accounts"].get(name)
+        if not a or a.get("status") != "active":
+            return False, tr("no active account {name}", name=name)
+        d.setdefault("channels", {})[channel] = name
+        _save(d)
+    _record("account_channel", "med", tr("{c} now acts as the account {name}", c=channel, name=name),
+            account=name, channel=channel)
+    return True, tr("{c} now acts as the account {name}: its codes and its permissions.", c=channel, name=name)
+
+
+def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
+    """(None, cuenta) si la cuenta del canal tiene el permiso (y, si se da `code`, el código es suyo y nuevo);
+    (por qué no, cuenta) si no. El permiso se mira ANTES que el código: un código no se gasta en lo que no se puede."""
+    name = channel_account(channel)
+    if name is None:
+        return tr("no account"), None
+    a = load()["accounts"].get(name)
+    if perm not in perms_of(a):
+        return tr("the account {a} has no «{p}» permission", a=name, p=perm), name
+    if code is not None:
+        why = check_code(name, code, now)
+        if why:
+            return why, name
+    return None, name
+
+
 def _record(kind: str, sev: str, detail: str, **extra) -> None:
     try:
         from arx.modules import response
@@ -372,6 +421,8 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
         if not actor or not can_manage(actor, target):
             return False, tr("{actor} cannot remove {name}", actor=actor_name, name=name)
         d["accounts"].pop(name)
+        for c in [c for c, n in (d.get("channels") or {}).items() if n == name]:
+            d["channels"].pop(c)          # el canal vuelve al superadmin
         _save(d)
     _set_secret(name, None)
     _drop_devices_of(name)

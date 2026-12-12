@@ -785,9 +785,13 @@ def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
     allow = _sshd_allowed(run)
     if allow:
         out.append(tr("⚠ sshd has {d}: add {a} to it or it will not be able to log in", d=allow, a=ACCOUNT))
-    # 4) el código de 6 dígitos (el mismo de Telegram y de la consola)
+    # 4) el código de 6 dígitos: con cuentas (rc14), el de la cuenta de cada llave; sin ellas, el del servidor
+    from arx import accounts
     sec = config.load_secrets()
-    if not sec.get("telegram_totp"):
+    if accounts.exist():
+        out.append(tr("6-digit codes: each key belongs to an account and uses that account's codes "
+                      "(arx remote add … --account <account>)."))
+    elif not sec.get("telegram_totp"):
         import socket
         sec["telegram_totp"] = totp.new_secret()
         config.save_secrets(sec)

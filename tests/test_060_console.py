@@ -381,7 +381,7 @@ class ConsoleWitness(Base):
         witness.beat_once()
         ok, qid = self.w.queue_action(aid, "undo", "abc123", "123456")
         self.assertTrue(ok)
-        with mock.patch.object(relay, "_check_code", lambda c: None), \
+        with mock.patch.object(relay, "_check_code", lambda c, perm: None), \
                 mock.patch.object(response, "undo", lambda ref: (True, f"deshecho {ref}")):
             witness.beat_once()                            # la recoge y la ejecuta
         self.assertEqual(self.w.agents[aid]["console_queue"], [])
@@ -501,7 +501,7 @@ class Relay(Base):
         config.save_config({"console": {"actions_from": [URL]}})
         sent = []
         from arx import notify
-        with mock.patch.object(relay, "_check_code", lambda c: None), \
+        with mock.patch.object(relay, "_check_code", lambda c, perm: None), \
                 mock.patch.object(response, "undo", lambda ref: (True, "ok")), \
                 mock.patch.object(notify, "channels", lambda cfg=None: ["telegram"]), \
                 mock.patch.object(notify, "send", lambda text, **k: sent.append(text)), \
