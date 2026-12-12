@@ -18,7 +18,7 @@ arx \- autonomous defensive security agent for Linux servers
 .SH DESCRIPTION
 Arx sees the whole server, ties each step of an intruder into one story and contains what is plainly an attack the
 moment it starts, with actions it can undo; its AI operator, the owner's model and key, judges the rest. What is not
-plain waits for the owner's authorization word or a one-time code.
+plain waits for the owner's account (its key and code) or a one-time code.
 .PP
 Arx starts in observe mode: it reports what it would do and changes nothing outside its own files.
 Automatic responses need
@@ -37,7 +37,7 @@ Most commands need root.
 .SS Setting up
 .TP
 .BR "setup " [ \-\-show ]
-Configuration wizard: language, model providers (optional), authorization word, scope, baseline
+Configuration wizard: language, model providers (optional), the superadmin account (mandatory), scope, baseline
 window, license, alerts, automatic response, improvement program.
 .B \-\-show
 prints the configuration with secrets redacted.
@@ -88,51 +88,70 @@ accepts a service's program directory;
 also what that program starts.
 .TP
 .BR "authorize " [ \fIid\fP ]
-List pending Tier 2 actions, or carry one out after asking for the authorization word.
+List pending Tier 2 actions, or carry one out after asking for an account.
 .TP
 .BR "blocks " [ keep | permanent | lift " " \fIref\fP ]
 What a confirmed intrusion left blocked with no time limit (its command-and-control server, its origin, a reverse
-shell's channel): list it, keep it, make it permanent or lift it (word). \fIref\fP is an id, an IP, IP:port or
+shell's channel): list it, keep it, make it permanent or lift it (an account). \fIref\fP is an id, an IP, IP:port or
 intrusion:\fIaccount\fP.
 .TP
 .BR "undo " [ \fIid\fP | \fIip\fP | \fIaccount\fP ]
 List everything Arx did on its own that is still in force (blocks, confinements, locked accounts,
-quarantine), or undo one (word). It does not teach the baseline: if it comes back, Arx watches and tells you.
+quarantine), or undo one (an account). It does not teach the baseline: if it comes back, Arx watches and tells you.
 .TP
 .BR "ai " [ status | level | shadow | history | label | decisions | spend | learned | pending | key ]
 The AI operator: autonomy level per severity (0 explain, 1 ask, 2 reversible, 3 operator), shadow mode (only
 for what is ambiguous: it records what it would do, and lifts by itself when its labeled precision earns it), what it
 judged and did, your labels, what you reverted and Arx remembers, and the model spend. Raising its autonomy or
-leaving shadow mode asks for the word; going back to the shadow does not.
+leaving shadow mode asks for an account; going back to the shadow does not.
 .B pending
 lists what has waited hours for a person and what the AI decided about it (it may keep, close or, with code-verified
 evidence, accept; it never unlocks, lifts or shares), with
 .BR show ", " undo ", " choose " and " run .
 .TP
-.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover ]
+.BR "account " [ list | init | invite | enroll | remove | perms | passwd | transfer | accept | claim | veto | recover | channel ]
 Who governs Arx on this server: one superadmin, admins and subadmins with permission groups (read, operate, decide,
 maintain, configure). Each account has its own security key, a mandatory authenticator code (TOTP) and 12 recovery
 words (BIP\-39), shown once; with them and root on the server,
 .B recover
-gives a new key, code and words. Critical actions ask for the account's key and a fresh code. Succession: a handover
-accepted by the receiving admin, or an emergency claim by two admins that passes after 72 h unless vetoed.
+gives a new key, code and words. Critical actions ask for the account's key and a fresh code ("asks for an account"
+below). Succession: a handover accepted by the receiving admin, or an emergency claim by two admins that passes after
+72 h unless vetoed.
+.B "channel telegram|console"
+\fIname\fP makes the Telegram chat or the web console act as that account (by default the superadmin): its codes and
+only its permissions. The AI in the chat knows who asks and never offers a way around a permission.
+.TP
+.BR "pause " [ \fI30m\-4h\fP ] " [" \-\-reason " \fItext\fP]"
+A maintenance pause with an end (at most 4 h): Arx keeps watching and containing what is unequivocal, does not act on
+what is only new, the AI does not decide pending items, and every channel is told when it starts and ends. Starting it
+asks for an account with maintain. Without a duration: whether Arx is paused.
+.TP
+.B resume
+End the maintenance pause now (it only hardens: asks for nothing).
+.TP
+.BR "authorize-upgrade " [ \-\-to " \fIversion\fP | " \-\-remove ]
+Allow going back to exactly that older Arx, or removing it, for 15 minutes (an account with configure; every channel is
+told). Without it the package scripts refuse to downgrade or uninstall and, with self\-protection on, the guard does
+not let itself be stopped for an older package.
+.B \-\-check upgrade|remove
+is for the package scripts. Upgrading needs nothing.
 .TP
 .BR "config " [ show " [" \-\-all "] | " keys " | " "get \fIkey\fP" " | " "set \fIkey value\fP" " | " "unset \fIkey\fP" ]
-Every setting from the console, checked against its type and limits. Changing one asks for the word unless the new
-value only hardens; each change goes to the sealed log. What has its own command (model keys, the word, alerts, AI
+Every setting from the console, checked against its type and limits. Changing one asks for an account with configure unless the new
+value only hardens; each change goes to the sealed log. What has its own command (model keys, accounts, alerts, AI
 levels, self\-protection, the Arx network) is shown with it.
 .TP
 .BR "unblock " [ \fIip\fP | \fIid\fP ]
-List temporary blocks, or lift one now (word).
+List temporary blocks, or lift one now (an account).
 .TP
 .BR "unlock " [ \fIaccount\fP ]
-List accounts Arx locked, or unlock one (word). Locked accounts never unlock on their own.
+List accounts Arx locked, or unlock one (an account). Locked accounts never unlock on their own.
 .TP
 .BR "restore " [ \fIid\fP ]
-List quarantined files, or put one back (word).
+List quarantined files, or put one back (an account).
 .TP
 .BR "recover " [ \fIid\fP ]
-Bring back what ransomware encrypted, each file from the last version kept before the attack (word); the encrypted
+Bring back what ransomware encrypted, each file from the last version kept before the attack (an account); the encrypted
 files are kept as evidence. No id lists the versions kept per data root (snapshots or protected copies).
 .TP
 .BR "explain " [ \fIid\fP "] [" \-\-json ]
@@ -145,7 +164,7 @@ Plant, list or check decoy files. Default locations: each user's home and /root.
 .BR "canaries baits " [ list " | " place " | " remove ]
 The ransomware baits: hidden documents in each data folder, named to be listed first, that the kernel will not let
 anyone open for writing until Arx decides (the process is stopped before it touches a byte). Arx plants them on its
-own; place plants them now, remove takes them all away and stops planting them (asks for the word).
+own; place plants them now, remove takes them all away and stops planting them (asks for an account).
 .TP
 .BI "scan " path
 Static analysis of a file; it is never run. Exit status 0 means no rule matched.
@@ -161,7 +180,7 @@ External witness. On the server: pair with a witness host
 which then receives a signed beat every minute and the incident log as it is written, and alerts when the
 server goes silent, Arx stops without notice, the guard stops sweeping or the log chain breaks.
 .B pause
-declares a maintenance stop (word, at most 24 h);
+declares a maintenance stop (an account, at most 24 h);
 .B deadman
 sets a URL called on every healthy beat. On the witness host:
 .BR install " (service, no root), " pair " (one-time code), " agents ", " verify .
@@ -182,21 +201,21 @@ asks your AI model for a security review of the verified facts, with proposals f
 .B apply
 and
 .B undo
-change one of them, checking the service and undoing it if it fails. off, apply and undo ask for the word.
+change one of them, checking the service and undoing it if it fails. off, apply and undo ask for an account.
 .TP
 .BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | modules ]"
-Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or your word, and
-where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for the word.
+Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or a window opened with an account, and
+where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for an account.
 .B "protect modules"
 [ status | unlock | lock | signed " auto|on|off" | guard " enforce|observe|off" ]
 is the module guard: only signed kernel modules (switched on at runtime when nothing needs unsigned ones; Docker and
-the distribution's modules keep loading), none loaded from an interactive session without the word (bpf LSM), and
+the distribution's modules keep loading), none loaded from an interactive session without an account (bpf LSM), and
 Arx's own BPF programs cannot be taken by id.
 .TP
 .BR "gate " [ status | on | prevent | observe | off | allow | immutable | deny-hash | backend | log ]
 Prevention before exec: a separate process (arx-gate.service) that the kernel asks before each exec in writable
 places (world-writable tmpfs, /tmp and /var/tmp) and in containers of images marked immutable. In prevent mode
-(word; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
+(an account; guard with \-\-enforce) a service or container cannot run a file from those places. System binaries are never
 marked; it fails open. It also records who opens the sensitive files.
 .B "backend bpf-lsm"
 (experimental) has the kernel itself deny, with an eBPF LSM program, a service running a file from a tmpfs; it needs
@@ -208,20 +227,20 @@ UDP, TCP or TLS; JSON or CEF), a JSON Lines file, Slack, Discord, Teams, signed 
 and a Prometheus textfile. Each destination keeps its own cursor in the log, so nothing is lost while it is down.
 Secrets (webhook URLs, SMTP password, signing key) live in secrets.json.
 .B rm
-asks for the word.
+asks for an account.
 .TP
 .BR "intel " [ status | abuseipdb | check | crowdsec ]
 IP reputation with AbuseIPDB and your own key: the public IPs of attacks and logins carry their abuse confidence
 in alerts and in the AI operator's dossier.
 .B "abuseipdb \-\-report on"
 reports what Arx blocked (brute force, scans, guessed passwords); it is off by default, and turning it on shows
-what is sent and asks for the word.
+what is sent and asks for an account.
 .TP
 .BR "sigma " [ import | list | test | rm ]
 Imported Sigma rules (process_creation), evaluated on what services and containers run. A rule only warns, never
 makes Arx act, and its level is kept up to high.
 .B rm
-asks for the word.
+asks for an account.
 .TP
 .BR "yara " [ import | list | rm ]
 Your YARA rules, used by
@@ -239,14 +258,14 @@ gives a one-time code for
 Login with the console's TOTP code, a device cookie and CSRF; everything a server sends is shown as text. On a
 protected server,
 .B actions on
-(with your word) lets that console relay undo, authorize and mute, each with that server's own 6-digit code, checked
+(with your account) lets that console relay undo, authorize and mute, each with the 6\-digit code of the account the console acts as, checked
 by the server. Core: up to 5 servers per console.
 .TP
 .BR "remote " [ status | init | add | remove | enable | cancel | queue | log | off ]
 Manage Arx from another terminal over SSH without a shell: an account,
 .BR arx\-admin ,
 whose keys force the Arx gateway and a closed list of commands. Reading works from anywhere; operating needs the
-6\-digit code; sensitive changes need the code and the word from a trusted device inside the server's network. From
+6\-digit code; sensitive changes need the code and the security key from a trusted device inside the server's network. From
 outside, break\-glass (FIDO2 key with a PIN) schedules the change 15 minutes later and announces it, with a button to
 cancel it. Everything goes to the sealed log.
 .TP
@@ -265,7 +284,7 @@ The Arx network (peer jury): report the attackers this host confirms and judge, 
 report. Needs an AI provider; receiving what the network approves does not.
 .TP
 .BR "proposals " [ list " | " "apply \fIid\fP" " | " "revert \fIid\fP" ]
-Changes Arx suggests. Nothing applies without the word.
+Changes Arx suggests. Nothing applies without an account.
 .TP
 .BR "metrics " [ "\-\-days \fIn\fP" ] " " [ \-\-json ] " " [ \-\-public ] " " [ "\-\-html \fIfile\fP" ] " " [ "\-\-from \fIfile\fP" ] " " [ "\-\-title \fItext\fP" ]
 Noise on this host: high alerts, false positives, unreviewed alerts.
@@ -334,12 +353,13 @@ standard input.
 Alerts and the daily summary can go to a Telegram bot of your own (\fBarx setup\fP, step 6: create the
 bot with @BotFather, paste its token, then send the bot any message so Arx learns your chat). Only that
 chat is answered. With control from the chat enabled, the bot also answers:
-.BR /status ", " /findings ", " /pending ", " /report ", " "/mute \fIhours\fP" ,
+.BR /status ", " /findings ", " /pending ", " /report ", " "/mute \fIhours\fP" ", " /resume ,
 and, with a 6\-digit one\-time code from an authenticator app,
-.BR "/authorize \fIid code\fP" ", " "/accept \fIid code\fP" ", " "/unlock \fIaccount code\fP" ", " "/mode observe|protect \fIcode\fP" .
+.BR "/authorize \fIid code\fP" ", " "/accept \fIid code\fP" ", " "/unlock \fIaccount code\fP" ", " "/mode observe|protect \fIcode\fP" ", " "/pause \fI30m\-4h code\fP" .
 Spanish names work too
-.RB ( /estado ", " /hallazgos ", " /pendientes ", " /informe ", " /callar ", " /autorizar ", " /aceptar ", " /desbloquear ", " /modo ).
-Each code works once; five wrong codes block codes for 15 minutes. The authorization word never travels
+.RB ( /estado ", " /hallazgos ", " /pendientes ", " /informe ", " /callar ", " /autorizar ", " /aceptar ", " /desbloquear ", " /modo ", " /pausa ", " /reanudar ).
+With Arx accounts the chat acts as one account (by default the superadmin): the codes are that account's, and it can
+do only what that account may. Each code works once; five wrong codes block codes for 15 minutes. The security key never travels
 through the chat. Step by step, for someone new to Telegram: the manual, section 9.
 .SH COLORS
 On a terminal Arx colors user names blue, commands yellow and paths green. Only its own output, and
@@ -384,7 +404,7 @@ The program.
 .I ~/.arx_history
 Console history.
 .SH EXIT STATUS
-0 when the command did what was asked; 1 when it could not or the answer is negative (wrong word,
+0 when the command did what was asked; 1 when it could not or the answer is negative (wrong key or code,
 file not clean, nothing sent); 2 on a usage error.
 .SH EXAMPLES
 .nf
