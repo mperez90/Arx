@@ -512,6 +512,32 @@ class TheStory(Base):
         self.assertEqual([(r["sev"], r["revision"]) for r in stories], [("med", False), ("med", True)])
         self.assertEqual(self.locked, [])
 
+    def test_what_a_person_accepts_leaves_the_authors_story_and_a_shrunk_story_is_not_news(self):
+        """Señuelo, rc14: el sudoers de la supervisión, ya aceptado con arx accept, seguía en la historia de
+        administrador hasta caducar la ventana; y una historia que solo mengua (caducó algo) se volvía a registrar."""
+        weak = bot(harm=[tr("runs from a temporary directory")])
+        self.step([login(), weak, crontab()])
+        self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 1)
+        a = intrusion.load()["actors"]["test"]
+        fp = next(sg["fp"] for sg in a["signals"] if sg.get("cls") == intrusion.PERSIST)
+        self.assertEqual(intrusion.forget_signal(fp), ["test"])
+        a = intrusion.load()["actors"]["test"]
+        self.assertNotIn(fp, [sg.get("fp") for sg in a["signals"]])
+        self.assertIn(fp, a["cleared"])
+        self.assertEqual(a["story_recorded"][0], len(a["signals"]), "la foto de la historia, al día y sin avisar")
+        self.step([login(), weak], at=30)
+        self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 1,
+                         "menguar no es noticia")
+        # arx accept llama a forget_signal con el id del hallazgo
+        with mock.patch.object(response, "load_findings", lambda: {"abc": {"set": "executables", "item": "/x",
+                                                                            "detail": "d"}}), \
+                mock.patch("arx.modules.baseline.accept", lambda s, i: True), \
+                mock.patch.object(response, "_active_block", lambda fp: False), \
+                mock.patch.object(response, "forget", lambda fp: None), \
+                mock.patch.object(intrusion, "forget_signal") as fs:
+            self.assertIn("✓", response.accept("abc") or "")
+        fs.assert_called_once_with("abc")
+
     def test_explain_and_the_ai_dossier_get_the_whole_story(self):
         from arx.ai import operator
         from arx.modules import explain

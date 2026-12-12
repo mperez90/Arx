@@ -477,6 +477,9 @@ def _record_story(user: str, actor: dict, priv: str) -> None:
     prev = actor.get("story_recorded")
     if total < STORY_OPEN or prev == stamp:
         return
+    if prev and stamp[0] <= prev[0] and total <= prev[1]:
+        actor["story_recorded"] = stamp   # la historia solo menguó (caducó la ventana, se aceptó algo): no es noticia
+        return
     actor["story_recorded"] = stamp
     lines = story_lines(user, {**actor, "privilege": priv}, priv)
     # alta con la misma regla que confirmaría una intrusión: a quien administra, sus cambios de configuración
@@ -1298,6 +1301,31 @@ def _judge(actor: dict, now: datetime) -> None:
         if isinstance(sg, dict) and sg.get("fp"):
             judged[_judged_key(sg["fp"], (sg.get("finding") or {}).get("target"))] = now.isoformat()
     actor["judged"] = judged
+
+
+def forget_signal(fp: str, now: datetime | None = None) -> list[str]:
+    """`arx accept`: lo aceptado como normal deja de ser una señal en la historia de quien lo hizo (señuelo, rc14: el
+    sudoers de la supervisión, ya aceptado, seguía en la historia de `administrador` hasta que caducara la ventana).
+    Queda como juzgado (`cleared`): si vuelve, no cuenta. La foto de la historia se pone al día sin avisar. Devuelve
+    las cuentas tocadas. Se llama FUERA del bloqueo del estado de response (orden: intrusión → estado)."""
+    now = now or _now()
+    touched = []
+    with _lock, config.locked("intrusion"):
+        d = load()
+        for user, a in d["actors"].items():
+            sigs = [sg for sg in a.get("signals") or [] if not (isinstance(sg, dict) and sg.get("fp") == fp)]
+            hist = [sg for sg in a.get("history") or [] if not (isinstance(sg, dict) and sg.get("fp") == fp)]
+            if len(sigs) == len(a.get("signals") or []) and len(hist) == len(a.get("history") or []):
+                continue
+            cleared = dict(a.get("cleared") or {})
+            cleared[fp] = now.isoformat()
+            a.update(signals=sigs, history=hist, cleared=cleared)
+            if a.get("story_recorded"):
+                a["story_recorded"] = [len(sigs), score(sigs)[0]]
+            touched.append(user)
+        if touched:
+            config.write_json(_path(), d)
+    return touched
 
 
 def human_cleared(user: str, now: datetime | None = None) -> None:

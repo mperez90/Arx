@@ -158,7 +158,9 @@ and the release fixes:
 - running `arx setup` again, `arx accept`, learning again on a sealed baseline, removing or reinstalling the service,
   telemetry, the license, the Arx network, the central console, YARA rules and removing a vaccine all ask for an
   account with the right permission;
-- the AI no longer treats the author of a change as an intruder because of the very change it is judging.
+- the AI no longer treats the author of a change as an intruder because of the very change it is judging, and what a
+  person accepts as normal (`arx accept`) leaves the attack story of the account that made it; a story that only
+  shrinks is not recorded again.
 
 See [SECURITY.md](../SECURITY.md) for the reporting policy and the scope for audits, and [AI-USE.md](../AI-USE.md)
 for how Arx is built.

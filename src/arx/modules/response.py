@@ -3492,6 +3492,11 @@ def accept(fp: str, scope: str | None = None) -> str | None:
     if e["set"] == "login_users":
         _mark_cleared(fp)  # una persona lo decidió: si vuelve, nace decidido, y el modelo no lo contradice (como `unlock`)
     forget(fp)
+    try:   # rc14 (señuelo): lo aceptado deja de contar en la historia de ataque de quien lo hizo
+        from arx.modules import intrusion
+        intrusion.forget_signal(fp)
+    except Exception:  # noqa: BLE001 - la historia no impide aceptar
+        pass
     if e["set"] == "untrusted_update":  # el preventivo y el veredicto de esa versión: los dos se levantan
         for other, oe in list(load_findings().items()):
             if oe.get("set") == "untrusted_update" and oe.get("item") == e["item"]:
