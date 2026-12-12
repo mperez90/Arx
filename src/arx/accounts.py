@@ -655,17 +655,16 @@ def _lost_alarm(action: str) -> None:
                                            action=action))
 
 
-def authenticate(name: str, pw: str, code: str | None, need_code: bool = True) -> str | None:
-    """None si la cuenta, su clave y (si hace falta) su código valen; si no, por qué. Gasta el código."""
+def authenticate(name: str, pw: str, code: str | None) -> str | None:
+    """None si la cuenta, su clave y su código valen; si no, por qué. Gasta el código. El código es siempre obligatorio:
+    no existe (ni debe existir) un camino sin autenticador (0.1.1: fuera el parámetro `need_code`, que nadie usaba)."""
     a = load()["accounts"].get(name)
     if not a or a.get("status") == "disabled":
         return tr("unknown or disabled account")
     if not verify_pw(pw, a.get("pw")):
         _record("account_auth_failed", "high", tr("account {name}: wrong security key", name=name), account=name)
         return tr("wrong key")
-    if need_code:
-        return check_code(name, code or "")
-    return None
+    return check_code(name, code or "")
 
 
 _PRE: list[str] = []
@@ -695,8 +694,7 @@ def _input(prompt: str) -> str:
         return ""
 
 
-def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | None = None,
-              need_code: bool = True) -> str | None:
+def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | None = None) -> str | None:
     """Quién autoriza `action` (que pide el permiso `perm`): el nombre de la cuenta, «word» (sin cuentas todavía: la
     palabra de siempre) o None, tras explicar por qué no. En la terminal pregunta la cuenta, su clave y su código."""
     import os
@@ -733,8 +731,8 @@ def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | 
         print(tr("⛔ {name} has no «{perm}» permission for this", name=name, perm=perm))
         return None
     pw = ask_secret(tr("Security key: "))
-    code = ask(tr("Authenticator code: ")).strip() if need_code else None
-    problem = authenticate(name, pw, code, need_code)
+    code = ask(tr("Authenticator code: ")).strip()
+    problem = authenticate(name, pw, code)
     if problem:
         print("⛔ " + problem)
         return None

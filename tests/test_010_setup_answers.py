@@ -110,12 +110,14 @@ class Answers(unittest.TestCase):
         self.addCleanup(os.environ.pop, "ARX_TEST_WORD", None)
         rc, _ = self.run_setup(self.answers({"admin_name": "mperez", "admin_key": "env:ARX_TEST_WORD"}, mode=0o644))
         self.assertEqual(rc, 0)
-        self.assertIsNone(accounts.authenticate("mperez", KEY, None, need_code=False))
+        # Solo la clave (la cuenta queda «pendiente» hasta su primer código): el código es siempre obligatorio en authenticate.
+        self.assertTrue(accounts.verify_pw(KEY, accounts.load()["accounts"]["mperez"]["pw"]))
 
     def test_the_superadmin_key_can_come_from_standard_input(self):
         rc, _ = self.run_setup(self.answers({"lang": "es", "admin_name": "mperez"}, mode=0o644), stdin=KEY + "\n")
         self.assertEqual(rc, 0)
-        self.assertIsNone(accounts.authenticate("mperez", KEY, None, need_code=False))
+        # Solo la clave (la cuenta queda «pendiente» hasta su primer código): el código es siempre obligatorio en authenticate.
+        self.assertTrue(accounts.verify_pw(KEY, accounts.load()["accounts"]["mperez"]["pw"]))
 
     def test_without_the_superadmin_nothing_is_saved(self):
         with self.assertRaises(SystemExit) as cm:

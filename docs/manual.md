@@ -1,6 +1,6 @@
 # Arx Core manual
 
-Version 0.1.0 · [Versión en español](manual.es.md) · `man arx` once installed
+Version 0.1.1 · [Versión en español](manual.es.md) · `man arx` once installed
 
 Arx is used from the terminal. The agent has no web interface, on purpose: an agent that defends a server
 should not add another login page to it. From your phone, you follow it and answer it through a
