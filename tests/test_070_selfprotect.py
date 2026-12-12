@@ -78,12 +78,29 @@ class StopPolicyTests(Base):
     def test_a_refused_sigterm_is_recorded_and_ignored(self):
         got = []
         pol = selfprotect.StopPolicy(self.cfg, record=got.append)
-        with mock.patch.object(pol, "decide", lambda: None):
+        with mock.patch.object(pol, "decide", lambda: None), mock.patch.object(pol, "revive_gate", lambda: False):
             pol.on_term(15, None)
         self.assertEqual([(g["kind"], g["sev"]) for g in got], [("self_tamper", "high")])
         with mock.patch.object(pol, "decide", lambda: "shutdown"):
             with self.assertRaises(SystemExit):
                 pol.on_term(15, None)
+
+    def test_refusing_a_stop_brings_the_stopped_gate_back(self):
+        """Campo, rc14 (f-u24): el preinst de rc13 paró arx-gate y después arx; sin el gate, el SIGKILL de systemd a
+        los 90 s mataba al guardián y la bajada de versión seguía."""
+        ran = []
+        pol = selfprotect.StopPolicy(self.cfg)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+            self.assertTrue(pol.revive_gate(run=lambda argv, **k: ran.append(argv)))
+        self.assertEqual(ran, [["systemctl", "--no-block", "start", "arx-gate.service"]])
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True}):
+            self.assertFalse(pol.revive_gate(run=lambda argv, **k: ran.append(argv)), "si corre, no se toca")
+        self.assertEqual(len(ran), 1)
+        got = []
+        pol = selfprotect.StopPolicy(self.cfg, record=got.append)
+        with mock.patch.object(pol, "decide", lambda: None), mock.patch.object(pol, "revive_gate", lambda: True):
+            pol.on_term(15, None)
+        self.assertIn("volvió a arrancar", got[0]["detail"])
 
     def test_who_is_updating_arx(self):
         proc = os.path.join(self.d, "proc")

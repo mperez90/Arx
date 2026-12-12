@@ -528,7 +528,7 @@ class Keeper:
             minutes = max(1, min(UNLOCK_MAX_MIN, int(req.get("minutes") or 5)))
         except (TypeError, ValueError):
             minutes = 5
-        return self._unlock_until(time.time() + 60 * minutes, pid, "unlock")
+        return self._unlock_until(time.time() + 60 * minutes, pid, "unlock", account=name)
 
     def _unlock(self, word: str, minutes, pid) -> dict:
         if not word or not config.verify_word(word, self.word or {}):
@@ -567,7 +567,7 @@ class Keeper:
                                 "until": self.mod_unlocked_until})
         return {"ok": True, "until": self.mod_unlocked_until}
 
-    def _unlock_until(self, until: float, pid, what: str) -> dict:
+    def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
         self.unlocked_until = until
         self.last_window = until or time.time()
         if self.sg is not None:
@@ -578,7 +578,8 @@ class Keeper:
             except Exception:  # noqa: BLE001
                 pass
         with self.lock:
-            self.events.append({"at": time.time(), "action": f"self_{what}", "peer": pid, "until": until})
+            self.events.append({"at": time.time(), "action": f"self_{what}", "peer": pid, "until": until,
+                                **({"account": account} if account else {})})
         return {"ok": True, "until": until}
 
     def close(self) -> None:
@@ -844,17 +845,34 @@ class StopPolicy:
         if why:
             raise SystemExit(0)
         self.refused += 1
+        gate_back = self.revive_gate()
         if self.record and self.why_refused:   # una bajada de versión sin permiso: ya se apuntó y se avisó
             return
         if self.record:
             try:
                 self.record({"kind": "self_tamper", "sev": "high",
-                             "detail": tr("someone tried to stop Arx without the authorization word (SIGTERM from "
-                                          "systemd: systemctl stop or kill): Arx keeps guarding"),
+                             "detail": tr("someone tried to stop Arx without an Arx account (SIGTERM from systemd: "
+                                          "systemctl stop or kill): Arx keeps guarding") +
+                             (tr("; the protection process had been stopped first and was started again")
+                              if gate_back else ""),
                              "why": tr("stopping the guard is what an intruder does first; to stop it on purpose: "
-                                       "arx protect unlock (with your word)")})
+                                       "arx protect unlock (with an account)")})
             except Exception:  # noqa: BLE001
                 pass
+
+    def revive_gate(self, run=subprocess.run) -> bool:
+        """Campo, rc14: el preinst de un paquete viejo (o un intruso) para primero arx-gate (falla abierto a propósito)
+        y después este servicio: el guardián negaba su SIGTERM, pero sin el gate el SIGKILL de systemd a los 90 s
+        llegaba y la bajada de versión seguía. Al negarse, si el gate no corre, se vuelve a arrancar: el núcleo vuelve a
+        negar ese SIGKILL antes de que llegue, `systemctl stop` falla y el paquete viejo aborta. Root puede insistir;
+        cada paso queda en el registro."""
+        if ask_gate({"op": "status"}, timeout=1.0) is not None:
+            return False
+        try:
+            run(["systemctl", "--no-block", "start", "arx-gate.service"], capture_output=True, timeout=10)
+            return True
+        except (OSError, subprocess.TimeoutExpired):
+            return False
 
     def install(self) -> None:
         signal.signal(signal.SIGTERM, self.on_term)
@@ -954,9 +972,11 @@ def findings(events: list[dict]) -> list[dict]:
                            "no longer opens it", names=names),
                         "fp_key": f"self_accounts|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock":
+            until = time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))
             out.append({"sev": "info", "kind": "self_unlocked",
-                        "detail": tr("Arx's self-protection opened with your word until {t} UTC",
-                                     t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
+                        "detail": tr("Arx's self-protection opened by the account {a} until {t} UTC", a=e["account"],
+                                     t=until) if e.get("account") else
+                        tr("Arx's self-protection opened with your word until {t} UTC", t=until),
                         "fp_key": f"self_unlocked|{int(float(e.get('at') or 0))}"})
     return out
 
