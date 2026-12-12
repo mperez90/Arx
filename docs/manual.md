@@ -1253,7 +1253,8 @@ Without a permit:
   self-protection on, the guard still refuses to stop for it and every channel is told.
 
 An honest limit: root has the last word on its own server (it can read Arx's files, boot another system or
-force the package tool to skip its scripts). The permit makes the normal path need an account, and makes
+force the package tool to skip its scripts). And a package file that someone else can write could change between
+the check and the install: install Arx from a place only root can write. The permit makes the normal path need an account, and makes
 everything else leave a trace and an alert.
 
 **Succession, for when people change**

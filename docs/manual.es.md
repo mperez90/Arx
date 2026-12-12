@@ -1266,7 +1266,8 @@ Sin permiso:
   autoprotección encendida, el guardián se niega igualmente a pararse por él y se avisa por todos los canales.
 
 Un límite honesto: root tiene la última palabra en su propio servidor (puede leer los ficheros de Arx, arrancar otro
-sistema o forzar al gestor de paquetes a saltarse sus scripts). El permiso hace que el camino normal necesite una
+sistema o forzar al gestor de paquetes a saltarse sus scripts). Y un paquete que otra persona puede escribir podría
+cambiar entre la comprobación y la instalación: instala Arx desde un sitio que solo root pueda escribir. El permiso hace que el camino normal necesite una
 cuenta, y que todo lo demás deje rastro y aviso.
 
 **Sucesión, para cuando cambian las personas**
