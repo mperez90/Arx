@@ -40,13 +40,19 @@ check() {   # $1: un fichero; 3 si es un Arx anterior sin permiso
   return 0
 }
 
+# -R (o un grupo de opciones cortas con R): solo entonces un directorio son los .deb que contiene; si no, un
+# directorio (--root /, --admindir …) no es un paquete y no se recorre
+recursive=0
+printf '%s\n' "$args" | grep -qE -- '^-[A-Za-z]*R[A-Za-z]*$|^--recursive$' && recursive=1
+
 printf '%s\n' "$args" | while IFS= read -r f; do
-  case "$f" in -*|"") continue ;; esac
-  # un descriptor de dpkg (dpkg -i <(cat …) le pasa /dev/fd/63): aquí no es el mismo, y una tubería no se puede leer
-  # sin quitárselo a dpkg; se niega (revisión de pista D, HZ#5)
+  [ -n "$f" ] || continue
+  # pista D (HZ#9, HZ#10): nada se salta por empezar por guion (dpkg -i -- -viejo.deb), y nada en /proc ni en /dev es
+  # un paquete que se pueda comprobar (dpkg -i <(cat …) le pasa /dev/fd/63 o /proc/thread-self/fd/63)
   case "$f" in
-    /dev/fd/*|/proc/self/fd/*|/proc/[0-9]*/fd/*|/dev/stdin)
-      echo "arx: dpkg was given a file descriptor ($f): Arx cannot check it" >&2
+    /dev/null) continue ;;
+    /proc/*|/dev/*)
+      echo "arx: dpkg was given $f: Arx cannot check it" >&2
       exit 3 ;;
   esac
   case "$f" in /*) ;; *) f="/proc/$pid/cwd/$f" ;; esac
@@ -54,7 +60,7 @@ printf '%s\n' "$args" | while IFS= read -r f; do
     echo "arx: dpkg was given a pipe or a device ($f): Arx cannot check it" >&2
     exit 3
   elif [ -d "$f" ]; then
-    # dpkg -R: los .deb de ese directorio
+    [ "$recursive" = 1 ] || continue
     find -L "$f" -type f -name '*.deb' 2>/dev/null | while IFS= read -r g; do   # -L: dpkg -R sigue enlaces (HZ#6)
       check "$g" || exit 3
     done || exit 3
