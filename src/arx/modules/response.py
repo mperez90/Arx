@@ -3200,6 +3200,12 @@ def unlock_account(user: str) -> str | None:
         _save_pending([p for p in _load_pending() if not (
             p.get("kind") == "login_users"
             and str((p.get("target") or {}).get("user", "")).partition("@")[0] == user)])
+    # B100 (señuelo, 11-dic): la prueba que tenía la cuenta queda juzgada; fuera del bloqueo del estado (ver intrusion)
+    try:
+        from arx.modules import intrusion
+        intrusion.human_cleared(user)
+    except Exception:  # noqa: BLE001 - el desbloqueo ya está hecho; esto solo evita que vuelva por lo mismo
+        pass
     record({"kind": "identity_unlocked", "detail": tr("account '{user}' unlocked by human decision",
                                                       user=user),
             "result": done})

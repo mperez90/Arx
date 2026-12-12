@@ -504,6 +504,17 @@ def load() -> dict:
     return d
 
 
+def _when(value) -> datetime | None:
+    """Una hora ISO de un hallazgo (con zona; sin ella, UTC), o None."""
+    if not value:
+        return None
+    try:
+        t = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
 def _prune(d: dict, now: datetime) -> None:
     cut = (now - timedelta(seconds=WINDOW_S)).isoformat()
     for user in list(d["actors"]):
@@ -512,7 +523,13 @@ def _prune(d: dict, now: datetime) -> None:
         a["history"] = [s for s in a.get("history") or [] if s.get("at", "") >= cut][-MAX_SIGNALS:]
         if a.get("contained_at") and a["contained_at"] < cut:
             a.pop("contained_at")          # pasada la ventana, otra intrusión de la misma cuenta se vuelve a contener
-        if not a["signals"] and not a.get("contained_at") and not a["history"]:
+        keep = (now - timedelta(seconds=CLEARED_KEEP_S)).isoformat()
+        for k in ("cleared", "judged"):
+            a[k] = {key: t for key, t in (a.get(k) or {}).items() if t >= keep}
+            if not a[k]:
+                a.pop(k)
+        if not a["signals"] and not a.get("contained_at") and not a["history"] and not a.get("cleared") \
+                and not a.get("judged"):
             d["actors"].pop(user)
     hour = (now - timedelta(hours=1)).isoformat()
     d["contained"] = [c for c in d["contained"] if c >= hour]
@@ -563,10 +580,14 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
         if not user:
             _unattributed[fp] = mono
             continue
+        # lo pendiente se anota con SU hora (la de cuando pasó), no con la de cada barrido: si no, nunca caduca
+        at = _when(f.get("_at")) or now
+        if (now - at).total_seconds() > WINDOW_S:
+            continue
         a = d["actors"].setdefault(user, {"signals": [], "ips": []})
         chain = _proc_chain(_recorded_pids(t)) if sig[0] in (EXEC, IMPACT) or f.get("kind") in (
             "attack_tool", "reverse_shell", "fileless_exec", "sensitive_denied") else []
-        a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": now.isoformat(),
+        a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": at.isoformat(),
                              **({"u": True} if f.get("kind") == "attack_tool" and t.get("unambiguous") else {}),
                              **({"internal": True} if t.get("internal") else {}),
                              **({"category": t.get("category")} if f.get("kind") == "attack_tool" else {}),
@@ -1240,14 +1261,61 @@ def _summary(rep: dict) -> str:
 
 def step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime | None = None) -> list[dict]:
     """Desde el guardián, tras cada barrido: anota, confirma, contiene, y decide lo que lleva esperando de más."""
-    with _lock:
+    with _lock, config.locked("intrusion"):   # B100: `arx unlock` (otro proceso) también escribe este estado
         return _step(findings, cfg, enforce, now)
 
 
 def note_now(findings: list[dict]) -> None:
     """Desde el vigía de exec (lo congelado en caliente no sale en el barrido): solo anota; decide el barrido."""
-    with _lock:
+    with _lock, config.locked("intrusion"):
         d = note(findings)
+        config.write_json(_path(), d)
+
+
+CLEARED_KEEP_S = 30 * 86400
+
+
+def _judged_key(fp, target) -> str:
+    """Una ejecución concreta: la huella y sus procesos (el mismo programa en otro proceso es otra ejecución)."""
+    t = target if isinstance(target, dict) else {}
+    pids = t.get("pids") if isinstance(t.get("pids"), list) else ([t["pid"]] if t.get("pid") is not None else [])
+    return f"{fp}|{','.join(sorted(str(p) for p in pids))}"
+
+
+def _only_judged(actor: dict) -> bool:
+    """¿Son todas sus señales algo ya juzgado (contenido antes, o revisado por una persona al desbloquear)?"""
+    judged, cleared = actor.get("judged") or {}, actor.get("cleared") or {}
+    sigs = [sg for sg in actor.get("signals") or [] if isinstance(sg, dict)]
+    return bool(sigs) and bool(judged or cleared) and all(
+        sg.get("fp") in cleared or _judged_key(sg.get("fp"), (sg.get("finding") or {}).get("target")) in judged
+        for sg in sigs)
+
+
+def _judge(actor: dict, now: datetime) -> None:
+    """Lo que se acaba de contener queda juzgado (CLEARED_KEEP_S): si el barrido lo vuelve a ver, no es prueba nueva."""
+    judged = dict(actor.get("judged") or {})
+    for sg in actor.get("signals") or []:
+        if isinstance(sg, dict) and sg.get("fp"):
+            judged[_judged_key(sg["fp"], (sg.get("finding") or {}).get("target"))] = now.isoformat()
+    actor["judged"] = judged
+
+
+def human_cleared(user: str, now: datetime | None = None) -> None:
+    """B100: una persona desbloqueó la cuenta. Lo que la cuenta tenía como prueba (señales e historial) queda juzgado:
+    no vuelve a contenerla, ni hoy ni cuando caduque la ventana. Lo nuevo (otra huella) sí cuenta. Se llama FUERA del
+    bloqueo del estado de response (orden de bloqueos: intrusión → estado, como en el barrido)."""
+    now = now or _now()
+    with _lock, config.locked("intrusion"):
+        d = load()
+        a = d["actors"].get(user)
+        if not a:
+            return
+        cleared = dict(a.get("cleared") or {})
+        for sg in (a.get("signals") or []) + (a.get("history") or []):
+            if isinstance(sg, dict) and sg.get("fp"):
+                cleared[sg["fp"]] = now.isoformat()
+        a.update(signals=[], history=[], cleared=cleared)
+        a.pop("contained_at", None)
         config.write_json(_path(), d)
 
 
@@ -1262,11 +1330,16 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
     s = settings(cfg)
     d = load()
     pending = [{"kind": p.get("kind"), "sev": p.get("sev"), "detail": p.get("detail"), "target": p.get("target"),
-                "fp_key": p.get("fp_key")} for p in response._load_pending()]
+                "fp_key": p.get("fp_key"), "_at": p.get("at")} for p in response._load_pending()]
     note(list(findings) + pending, now, d)
     reports = []
     if s["mode"] == "autonomous":
         for user, actor in list(d["actors"].items()):
+            if _only_judged(actor):
+                # B100 (señuelo, 11-dic): todo lo que tiene ya se contuvo (la misma ejecución) o lo revisó una persona al
+                # desbloquear. El barrido lo repite mientras siga ahí; al caducar la marca de «ya contenida» (24 h)
+                # volvía a contener con esa misma prueba, cada día. Basta una ejecución nueva para que vuelva a contar
+                continue
             if actor.get("contained_at"):
                 try:
                     since = (now - datetime.fromisoformat(actor["contained_at"])).total_seconds()
@@ -1298,6 +1371,7 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
             if enforce:
                 actor["contained_at"] = now.isoformat()
                 d["contained"].append(now.isoformat())
+                _judge(actor, now)
                 # lo de esta historia pasa al historial: lo que vuelva a aparecer es una historia nueva
                 actor["history"] = ((actor.get("history") or []) + actor["signals"])[-MAX_SIGNALS:]
                 actor["signals"] = []
@@ -1313,6 +1387,7 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
                     rep2["sibling_of"] = user
                     reports.append(rep2)
                     o["contained_at"] = now.isoformat()
+                    _judge(o, now)
                     o["history"] = ((o.get("history") or []) + o["signals"])[-MAX_SIGNALS:]
                     o["signals"] = []
         if enforce:
