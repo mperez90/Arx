@@ -455,6 +455,28 @@ class FinishUndoChoose(_Base):
         pendings.undo(rec["rid"], "cli")
         self.assertNotIn("kept_by", response.locked_accounts()[0])
 
+    def test_a_case_decided_meanwhile_by_another_pass_is_not_decided_again(self):
+        """f-u24, 12-dic: la pasada del guardián y un `arx ai pending run` a la vez daban decisiones y avisos dobles."""
+        self._blocks()
+        blk = {"cid": "blk:intrusion:test", "source": "blocks", "ref": "intrusion:test", "sev": "high",
+               "kind": "block_decisions", "detail": "C2", "target": {}}
+        start = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(timespec="seconds")
+        sent = []
+        first = pendings._finish({**self._r(blk, "hold"), "started_at": start}, self.CFG, True,
+                                 notify_send=lambda *a, **k: sent.append(1))
+        self.assertIsNotNone(first)
+        second = pendings._finish({**self._r(blk, "hold"), "started_at": start}, self.CFG, True,
+                                  notify_send=lambda *a, **k: sent.append(1))
+        self.assertIsNone(second)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(pendings._load()["records"]), 1)
+
+    def test_only_one_pass_at_a_time_across_processes(self):
+        with pendings._RunLock() as mine:
+            self.assertTrue(mine)
+            with mock.patch.object(pendings, "collect", lambda *a, **k: self.fail("no debe analizar")):
+                self.assertEqual(pendings.run_once(self.CFG, None), [])
+
     def test_left_for_you_reports_the_recommendation_and_the_reason(self):
         case = t2()
         r = {**self._r(case, "leave"), "recommended": "accept",

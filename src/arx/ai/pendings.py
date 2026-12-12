@@ -884,9 +884,38 @@ def due(cfg: dict | None, now: float | None = None) -> bool:
     return now - last >= EVERY_S
 
 
+class _RunLock:
+    """Una sola pasada a la vez entre procesos (f-u24, 12-dic: la del guardián y un `arx ai pending run` analizaron
+    los mismos casos a la vez y salieron decisiones y avisos dobles). Sin espera: si otro analiza, esta no."""
+
+    def __enter__(self):
+        import fcntl
+        self.f = open(config.state_dir() / "ai_pending.run.lock", "a")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            self.f.close()
+            self.f = None
+            return False
+
+    def __exit__(self, *exc):
+        if self.f is not None:
+            self.f.close()
+
+
 def run_once(cfg: dict, base: dict | None, eng_factory=None, now: datetime | None = None,
              login_of=session_login) -> list[dict]:
-    """Analiza hasta MAX_PER_RUN pendientes y deja sus decisiones en la cola (no ejecuta nada)."""
+    """Analiza hasta MAX_PER_RUN pendientes y deja sus decisiones en la cola (no ejecuta nada). Si otro proceso ya
+    está analizando, no hace nada."""
+    with _RunLock() as mine:
+        if not mine:
+            return []
+        return _run_once(cfg, base, eng_factory, now, login_of)
+
+
+def _run_once(cfg: dict, base: dict | None, eng_factory=None, now: datetime | None = None,
+              login_of=session_login) -> list[dict]:
     now = now or _now()
     with _Locked():
         st = _load()
@@ -904,6 +933,7 @@ def run_once(cfg: dict, base: dict | None, eng_factory=None, now: datetime | Non
             continue
         if r is None:
             continue
+        r["started_at"] = _iso(now)
         with _lock:
             _queue.append(r)
         out.append(r)
@@ -927,15 +957,20 @@ def apply_queued(cfg: dict, enforce: bool, notify_send=None) -> list[dict]:
         todo, _queue[:] = list(_queue), []
     done = []
     for r in todo:
-        done.append(_finish(r, cfg, enforce, notify_send))
+        rec = _finish(r, cfg, enforce, notify_send)
+        if rec is not None:
+            done.append(rec)
     return done
 
 
-def _finish(r: dict, cfg: dict, enforce: bool, notify_send=None) -> dict:
+def _finish(r: dict, cfg: dict, enforce: bool, notify_send=None) -> dict | None:
     from arx import notify
     from arx.modules import response
     now = _now()
     at = _iso(now)
+    seen = (_load()["seen"].get(r["cid"]) or {})
+    if r.get("started_at") and str(seen.get("at") or "") >= r["started_at"]:
+        return None   # otro (otra pasada, otro proceso) lo decidió mientras se analizaba: ni se repite ni se avisa
     shadow = settings(cfg)["mode"] == "shadow" or not enforce
     rec = {k: r[k] for k in ("cid", "case", "verdict", "certainty", "options", "human_options", "decision",
                              "recommended", "why_not", "provenance", "model", "steps")}
