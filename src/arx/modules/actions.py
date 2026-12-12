@@ -241,7 +241,7 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         return response.block_source(ref, by)
     if action == "normal":
         if e.get("set"):
-            msg = response.accept(ref)
+            msg = response.accept(ref, by=by)
             return (True, msg) if msg else (False, tr("No acceptable finding with id {target}.", target=ref))
         from arx.ai import decisions
         ok, why = decisions.learn(e.get("bfp"), e.get("parts") or {}, by, detail=e.get("detail"), sev=e.get("sev"))

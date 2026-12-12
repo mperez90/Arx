@@ -70,11 +70,14 @@ def _authorized(perm: str, action: str) -> bool:
     return accounts.authorize(perm, action) is not None
 
 
-def _account_ok(perm: str, action: str) -> bool:
+def _account_ok(perm: str, action: str) -> str | None:
     """rc14: lo que antes no pedía la palabra (root en la terminal bastaba) y el diseño de cuentas sí cuenta como
-    crítico (§6): con cuentas, una con ese permiso; sin ellas, como siempre."""
+    crítico (§6): con cuentas, una con ese permiso; sin ellas, como siempre. Devuelve quién (la cuenta, o «root» sin
+    cuentas), o None."""
     from arx import accounts
-    return not accounts.exist() or accounts.authorize(perm, action) is not None
+    if not accounts.exist():
+        return "root"
+    return accounts.authorize(perm, action)
 
 
 def cmd_canaries(args: argparse.Namespace) -> int:
@@ -142,10 +145,11 @@ def cmd_accept(args: argparse.Namespace) -> int:
                      fp=fp, detail=e.get('detail'), seen=e.get('seen'), v=e.get('last_seen', '')[:16]))
         print(tr("\nAccept one with:  arx accept <id>"))
         return 0
-    if not _account_ok("decide", f"accept {args.fp}"):   # rc14: aceptar es aflojar
+    who = _account_ok("decide", f"accept {args.fp}")   # rc14: aceptar es aflojar
+    if not who:
         return 1
     msg = response.accept(args.fp, "dir" if getattr(args, "dir", False) else
-                          "children" if getattr(args, "children", False) else None)
+                          "children" if getattr(args, "children", False) else None, by=who)
     if msg is None:
         print(tr("No acceptable finding with id '{fp}'. List them:  arx accept", fp=args.fp))
         return 1

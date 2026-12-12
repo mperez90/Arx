@@ -264,7 +264,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
             print(tr("\nApply one with:  arx proposals apply <id>\n"))
         return 0
     from arx import accounts
-    if accounts.authorize("configure", f"proposals {action}") is None:
+    who = accounts.authorize("configure", f"proposals {action}")
+    if who is None:
         return 1
     from arx.modules import hardening, noexec
     if str(pid).startswith("noexec:"):
@@ -276,6 +277,6 @@ def run(action: str = "list", pid: str | None = None) -> int:
     elif pid in _SSH_FIXES:
         msg = apply_ssh(str(pid))
     else:
-        msg = response.accept(str(pid)) or tr("no proposal with id {pid}", pid=printable(pid))
+        msg = response.accept(str(pid), by=who) or tr("no proposal with id {pid}", pid=printable(pid))
     print(msg)
     return 0 if msg.startswith((tr("done"), tr("undone"), "✓")) else 1

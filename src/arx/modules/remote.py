@@ -619,7 +619,7 @@ def _execute(argv: list[str]) -> tuple[bool, str]:
     if argv[:2] == ["blocks", "lift"]:
         return response.lift_blocks(argv[2], "remote-breakglass")
     if h == "accept":
-        msg = response.accept(argv[1])
+        msg = response.accept(argv[1], by="remote-breakglass")
         return bool(msg) and msg.startswith("✓"), msg or tr("no acceptable finding")
     if h == "authorize":
         item = response.authorize_pending(argv[1])

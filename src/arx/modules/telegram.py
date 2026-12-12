@@ -382,7 +382,7 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return tr("Account {target}: {done}", target=target, done=done) if done else tr("Arx has not locked account {target}.",
                                                           target=target)
     if cmd == "/accept":
-        msg = response.accept(target)
+        msg = response.accept(target, by=_by())
         return msg or tr("No acceptable finding with id {target}.", target=target)
     if target not in _MODES:
         return tr("Usage: /mode observe|protect <code>")
