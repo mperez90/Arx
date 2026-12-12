@@ -61,6 +61,20 @@ Where it went, measured with the new `arx profile` (exact CPU per section, not s
 which state files were written and from where, measures marked sections exactly, costs half as much while it runs,
 and `arx profile --gate` profiles the gate.
 
+## Found on the decoy: the same evidence contained an account again a day later
+
+On the public decoy, Arx contained an account whose employee (simulated) touched a ransomware bait over Samba; a
+person unlocked it the same evening. Exactly 24 hours after the first containment, with nothing new, Arx contained it
+again with the same evidence, and it would have done so every day. After a containment the sweep kept seeing the
+same finding (the same process) and took it as a new signal; while the account was contained that did nothing, but
+when the "already contained" mark expired, the old signal contained it again.
+
+- What was contained is now judged, execution by execution (the finding and its processes), for 30 days: an account
+  whose signals are all already judged is not contained again. One new execution (another process) is enough to
+  contain again, with the earlier steps added to the story.
+- `arx unlock` stands: what the account had is reviewed by a person and does not lock it again.
+- A pending decision keeps its own time: after 24 hours it starts no story.
+
 ## Also in this release
 
 - A report's timeline could fail on a damaged intrusion state (a non-text fingerprint): that signal is skipped.
