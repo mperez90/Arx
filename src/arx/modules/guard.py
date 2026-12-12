@@ -1238,24 +1238,28 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     reset = _quietly(response.restore_kernel_blocks, None)  # antes de nada: lo que se creía contenido, lo esté
     remind = _quietly(response.remind_decisions, None)      # lo bloqueado sin plazo que espera tu decisión (semanal)
     _quietly(response.retire_stale_pending, [])             # rc10: lo pendiente que ya no tiene objeto
-    response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
-    snap = baseline.snapshot()
+    sec = selfprofile.section   # `arx profile`: cada parte del barrido (nada fuera de un perfilado)
+    with sec("sweep.ensure_nft"):
+        response.ensure_nft_tracking()  # la pista de escaneo debe existir ANTES del ataque
+    with sec("sweep.snapshot"):
+        snap = baseline.snapshot()
     portwatch.set_known((base.get("sets") or {}).get("listen_ports") or ())
     sensors.set_known_agents((base.get("sets") or {}).get("remote_agents") or ())
     # Aprendiendo, «nuevo» no significa nada todavía: de la comparación solo cuenta lo que nunca se aprende (un programa
     # desde /tmp, /var/tmp, /dev/shm, una ruta oculta o borrado), y la integridad contra la primera muestra (un crontab
     # que baja y ejecuta). Las dos son señales para la historia de una intrusión; avisar, solo lo inequívoco.
-    novel = baseline.compare(base, snap)
+    with sec("sweep.compare"):
+        novel = baseline.compare(base, snap)
     if learning:
         novel = [f for f in novel if _never_normal(f)]
-    findings = (
-        novel
-        + _quietly(lambda: _closed_listeners(portwatch.take(),
-                                             set((snap.get("sets") or {}).get("listen_ports") or ())), [])
-        + (_integrity_drift(base, include_suid) if full else [])
-        + canaries.check()
-        + sensors.collect_events()
-    )
+    findings = novel + _quietly(lambda: _closed_listeners(portwatch.take(),
+                                                          set((snap.get("sets") or {}).get("listen_ports") or ())), [])
+    with sec("sweep.integrity"):
+        findings += _integrity_drift(base, include_suid) if full else []
+    with sec("sweep.canaries"):
+        findings += canaries.check()
+    with sec("sweep.collect_events"):
+        findings += sensors.collect_events()
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
@@ -1289,13 +1293,15 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         _sysctl_checked[0] = False
     present = {response.fingerprint(f) for f in findings if response.state_scope(f) in scopes}
     findings = _quietly(lambda: _drop_only_arx(findings), findings)  # B82
-    findings = _new_logins_only(findings, base)
-    findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
+    with sec("sweep.logins_maturation"):
+        findings = _new_logins_only(findings, base)
+        findings = _maturation_step(findings, base)  # M3: adopta en silencio lo verificado mientras la base madura
     deadline = time.monotonic() + ENRICH_SWEEP_BUDGET_S
     provenance.set_batch_logins(str(f.get("item") or "").partition("@")[0] for f in findings
                                 if f.get("kind") == "login_users" and not response._was_cleared(response.fingerprint(f)))
     try:
-        findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
+        with sec("sweep.prepare"):
+            findings = _ready([_prepare(f, enrich=time.monotonic() < deadline) for f in findings])
     finally:
         provenance.set_batch_logins(())
     findings.sort(key=lambda f: _SEV_RANK.get(f["sev"], 9))

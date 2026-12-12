@@ -62,21 +62,75 @@ def word_print(stored: dict | None) -> str | None:
 
 
 # ── quién es Arx ─────────────────────────────────────────────────────────────
+def _descendants(d: str) -> int | None:
+    """Cuántos cgroups cuelgan de `d` (cgroup.stat); None si no se sabe (cgroup v1, un árbol de prueba)."""
+    try:
+        with open(os.path.join(d, "cgroup.stat")) as f:
+            for line in f:
+                if line.startswith("nr_descendants "):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
-    out = []
-    for dirpath, _dirs, files in os.walk(os.path.join(root, unit)):
-        if "cgroup.procs" in files:
-            try:
-                with open(os.path.join(dirpath, "cgroup.procs")) as f:
-                    out += [int(x) for x in f.read().split() if x.isdigit()]
-            except OSError:
-                continue
+    """Los procesos de la unidad y de sus cgroups de dentro. rc12: el gate lo pide cada 2 s y os.walk listaba los ~35
+    ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los hay."""
+    out: list[int] = []
+    stack = [os.path.join(root, unit)]
+    while stack:
+        d = stack.pop()
+        try:
+            with open(os.path.join(d, "cgroup.procs")) as f:
+                out += [int(x) for x in f.read().split() if x.isdigit()]
+        except OSError:
+            pass
+        if _descendants(d) == 0:
+            continue
+        try:
+            with os.scandir(d) as it:
+                stack += [e.path for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
     return out
 
 
-def arx_cgfiles(root: str = CGROUP) -> dict[int, int]:
+CGFILES_EVERY_S = 60.0
+_cgfiles_cache: dict = {"key": None, "at": 0.0, "value": None}
+
+
+def _cgfiles_key(root: str) -> tuple | None:
+    """Qué cgroup es cada unidad (su inodo, que cambia si systemd la recrea); None si alguna tiene cgroups dentro o no
+    se sabe: entonces se recorre siempre (uno de dentro recreado tendría ficheros nuevos con la misma cuenta)."""
+    key = []
+    for unit in ("arx.service", "arx-gate.service"):
+        d = os.path.join(root, unit)
+        try:
+            ino = os.stat(d).st_ino
+        except OSError:
+            ino = None
+        if ino is not None and _descendants(d) != 0:
+            return None
+        key.append((unit, ino))
+    return tuple(key)
+
+
+def arx_cgfiles(root: str = CGROUP, now: float | None = None) -> dict[int, int]:
     """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
-    dentro) y de kill/freeze de system.slice, que los contiene a todos."""
+    dentro) y de kill/freeze de system.slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
+    autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
+    now = time.monotonic() if now is None else now
+    key = _cgfiles_key(root)
+    c = _cgfiles_cache
+    if key is not None and key == c["key"] and c["value"] is not None and 0 <= now - c["at"] < CGFILES_EVERY_S:
+        return dict(c["value"])
+    value = _arx_cgfiles(root)
+    c.update(key=key, at=now, value=dict(value))
+    return value
+
+
+def _arx_cgfiles(root: str) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     for unit, role in (("arx.service", bpflsm.ROLE_GUARD), ("arx-gate.service", bpflsm.ROLE_GATE)):
@@ -461,11 +515,21 @@ def _user(uid) -> str | None:
 IDS_FILE = "arx-bpf-ids.json"
 
 
-def _publish_ids(ids) -> None:
+PUBLISH_EVERY_S = 60.0
+_published: dict = {"ids": None, "at": 0.0}
+
+
+def _publish_ids(ids, now: float | None = None) -> None:
     """Los ids de los programas y mapas de Arx, para que las comprobaciones de Arx no los pidan (lo negaría el núcleo
-    a la CLI, que no es un proceso del servicio)."""
+    a la CLI, que no es un proceso del servicio). rc12: los mismos ids no se reescriben cada 2 s (0,3 ms): al cambiar,
+    al momento; si no, una vez por minuto (por si alguien borró el fichero)."""
+    now = time.monotonic() if now is None else now
+    ids = frozenset(int(i) for i in ids)
+    if ids == _published["ids"] and 0 <= now - _published["at"] < PUBLISH_EVERY_S:
+        return
     try:
-        config.write_json(config.state_dir() / IDS_FILE, sorted(int(i) for i in ids))
+        config.write_json(config.state_dir() / IDS_FILE, sorted(ids))
+        _published.update(ids=ids, at=now)
     except OSError:
         pass
 

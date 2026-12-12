@@ -300,6 +300,7 @@ def add_reg(dst: int, src: int) -> bytes:
 
 
 IDS_REFRESH_S = 60.0
+STATE_EVERY_S = 30.0
 
 
 def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
@@ -362,14 +363,19 @@ class ModGuard:
     def own_fds(self) -> list[int]:
         return list(self.fds)
 
-    def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None) -> None:
+    def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None,
+            now: float | None = None) -> None:
         self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
         # sin user.slice conocido (0) nada casa con una sesión: no se niega nada (falla abierto)
-        b.map_update(self.state_fd, struct.pack("<I", 0),
-                     struct.pack("<QQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
-                                 0))
+        value = struct.pack("<QQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF, 0)
+        now = time.monotonic() if now is None else now
+        # rc12: el mismo estado no se reescribe en el núcleo cada 2 s; al cambiar, al momento; si no, cada STATE_EVERY_S
+        if value == getattr(self, "_state_value", None) and 0 <= now - getattr(self, "_state_at", 0.0) < STATE_EVERY_S:
+            return
+        b.map_update(self.state_fd, struct.pack("<I", 0), value)
+        self._state_value, self._state_at = value, now
 
     def protect(self, procs) -> None:
         want = set(list(procs)[:MAX_IDS])

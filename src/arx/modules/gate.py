@@ -85,6 +85,7 @@ _RESPONSE = struct.Struct("=iI")
 
 DECIDE_BUDGET_S = 0.1          # una decisión que tarda más, permite
 STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
+BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 REMARK_EVERY_S = 15            # ¿cambió la configuración? (por su fecha, sin leerla si no cambió)
@@ -804,11 +805,19 @@ class Gate:
                 self._brake_busy = False
         threading.Thread(target=work, name="arx-kbrake-load", daemon=True).start()
 
-    def brake_poll(self) -> None:
+    def brake_poll(self, now: float | None = None, force: bool = False) -> None:
         """Suelta lo que Arx va a reanudar (y lo confirma), frena a los descendientes de lo frenado, sigue a lo que la
-        contención movió a su scope, renueva lo demás y avisa si alguien reanudó lo parado."""
+        contención movió a su scope, renueva lo demás y avisa si alguien reanudó lo parado. rc12: sin nada frenado ni
+        parado no hay nada que renovar ni denegaciones posibles (el núcleo solo frena lo que está en el freno); las
+        peticiones de soltar llegan con `force` (su fichero cambió). Aun así, un repaso completo cada BRAKE_IDLE_S."""
         if self.brake is None:
             return
+        now = time.monotonic() if now is None else now
+        idle = not self.brake.frozen and not getattr(self.brake, "frozen_cg", None) \
+            and not getattr(self, "gate_stopped", None)
+        if idle and not force and 0 <= now - getattr(self, "_brake_full_at", -BRAKE_IDLE_S) < BRAKE_IDLE_S:
+            return
+        self._brake_full_at = now
         try:
             self._brake_poll()
         except Exception:  # noqa: BLE001 - el freno nunca tumba el gate
@@ -1585,6 +1594,9 @@ def _no_gil_holding_spawn() -> None:
 
 
 # ── el servicio ──────────────────────────────────────────────────────────────
+_notify_sock: list = [None]   # rc12: un socket para todos los latidos (antes, uno nuevo cada 2 s)
+
+
 def _sd_notify(msg: str) -> None:
     addr = os.environ.get("NOTIFY_SOCKET")
     if not addr:
@@ -1592,12 +1604,22 @@ def _sd_notify(msg: str) -> None:
     import socket
     if addr.startswith("@"):
         addr = "\0" + addr[1:]
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
-            s.connect(addr)
+    for _attempt in range(2):   # si systemd se reinició (otro socket), uno nuevo y otra vez
+        s = _notify_sock[0]
+        try:
+            if s is None:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                s.connect(addr)
+                _notify_sock[0] = s
             s.sendall(msg.encode())
-    except OSError:
-        pass
+            return
+        except OSError:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            _notify_sock[0] = None
 
 
 def _append_events(items: list[dict], path=None) -> None:
@@ -1832,7 +1854,7 @@ def run_service(cfg: dict | None = None) -> int:
                 g.bpf_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
                 with sec("gate.brake_poll(thaw)"):
-                    g.brake_poll()
+                    g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
                 try:                                  # rc12: `arx profile --gate`, medido dentro del gate

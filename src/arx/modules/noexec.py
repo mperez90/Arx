@@ -42,14 +42,27 @@ def _systemctl(*args: str, timeout: int = 20) -> subprocess.CompletedProcess | N
         return None
 
 
-def exposed_units() -> dict[str, list[int]]:
-    """{servicio: [puertos]} de lo que escucha en todas las interfaces o en una IP concreta (no solo en localhost)."""
+EXPOSED_EVERY_S = 300.0
+_exposed_cache: dict = {"key": None, "at": 0.0, "value": None}
+
+
+def exposed_units(now: float | None = None) -> dict[str, list[int]]:
+    """{servicio: [puertos]} de lo que escucha en todas las interfaces o en una IP concreta (no solo en localhost).
+    rc12: el dueño de cada oyente se buscaba recorriendo los descriptores de todos los procesos (13 ms, cada minuto
+    desde exfil); los mismos sockets (sus inodos) tienen el mismo dueño: se reutiliza mientras no cambien y como mucho
+    EXPOSED_EVERY_S."""
+    import time
     from arx.modules import portwatch, provenance, recon
+    now = time.monotonic() if now is None else now
     out: dict[str, list[int]] = {}
     try:
         listeners = portwatch.listening()
     except (OSError, AttributeError):
         return {}
+    key = frozenset(listeners.items())
+    c = _exposed_cache
+    if key == c["key"] and c["value"] is not None and 0 <= now - c["at"] < EXPOSED_EVERY_S:
+        return {u: list(p) for u, p in c["value"].items()}
     for (host, port, inode), _uid in listeners.items():
         local = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         if recon._classify_exposure(local) == "local":
@@ -66,6 +79,7 @@ def exposed_units() -> dict[str, list[int]]:
         out.setdefault(name, [])
         if port not in out[name]:
             out[name].append(port)
+    c.update(key=key, at=now, value={u: list(p) for u, p in out.items()})
     return out
 
 
