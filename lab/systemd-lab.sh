@@ -226,7 +226,8 @@ v bash -c 'rm -rf /root/viejo && mkdir -p /root/viejo/p/DEBIAN /root/viejo/dir &
 check "dpkg -i de un Arx anterior, negado" bash -c "! docker exec $VIC dpkg -i /root/viejo/arx_0.0.1_all.deb >/dev/null 2>&1"
 check "también renombrado a .pkg" bash -c "! docker exec $VIC dpkg -i /root/viejo/renombrado.pkg >/dev/null 2>&1"
 check "y dentro de un directorio con -R" bash -c "! docker exec $VIC dpkg -R -i /root/viejo/dir >/dev/null 2>&1"
-check "Arx sigue en su versión" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*0.1.0'"
+ARX_VER=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' src/arx/__init__.py)   # la del árbol, no una escrita a mano (0.1.1)
+check "Arx sigue en su versión ($ARX_VER)" bash -c "docker exec $VIC dpkg -l arx | grep -q '^ii .*${ARX_VER}'"
 check "el intento queda en el registro" v bash -c "grep -q 'without a permit' /var/lib/arx/incidents.jsonl"
 
 step "desinstalación (rc14: solo con el permiso de una cuenta)"
