@@ -207,7 +207,7 @@ class SetupAgain(_Base):
         asked = []
         with mock.patch.object(setup, "_ask", lambda q, d="", key=None: asked.append(q) or "es"), \
                 mock.patch.object(setup, "_ask_secret", side_effect=AssertionError("no debe preguntar claves")), \
-                mock.patch.object(accounts, "authorize", return_value=None) as au:
+                mock.patch.object(accounts, "authorize_creds", return_value=None) as au:
             self.assertEqual(setup.run(), 1)
         self.assertEqual(au.call_args.args[0], "configure")
         self.assertEqual(len(asked), 1, "solo el idioma")
@@ -230,6 +230,23 @@ class SetupAgain(_Base):
         with self.assertRaises(SystemExit):
             setup.load_answers(answers(word="otra"))
         self.assertEqual(setup.load_answers(answers(word="la palabra de antes, larga"))["admin_name"], "mperez")
+
+
+    def test_account_init_from_the_word_hands_that_word_to_the_running_gate(self):
+        import argparse
+
+        from arx import accounts_cli
+        from arx.modules import selfprotect
+        config.save_config({"auth_word": config.hash_word("la palabra de antes, larga")})
+        args = argparse.Namespace(account_cmd="init", name="mperez", display="M")
+        with mock.patch("arx.modules.response._is_linux_root", lambda: True), \
+                mock.patch.object(accounts, "authorize_creds", return_value=("word", "la palabra de antes, larga", None)), \
+                mock.patch.object(accounts_cli, "_new_key", lambda n: KEY), \
+                mock.patch.object(accounts_cli, "_finish_enrollment", lambda *a: 0), \
+                mock.patch.object(selfprotect, "adopt_accounts", return_value=None) as adopt:
+            self.assertEqual(accounts_cli.run(args), 0)
+        adopt.assert_called_once_with("la palabra de antes, larga")
+        self.assertEqual(accounts.owner(), "mperez")
 
 
 class Channels(_Base):

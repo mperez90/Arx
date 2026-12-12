@@ -57,6 +57,7 @@ def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None
 # M02: respuestas desde un fichero (`arx setup --answers`), para instalar sin terminal. Cada pregunta tiene un id
 # estable; lo que falte toma el valor por defecto, como en el asistente.
 _ANSWERS: dict | None = None
+_MIGRATION_WORD: str | None = None   # rc14: la palabra ya comprobada, para que el gate adopte las cuentas
 SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
@@ -213,6 +214,9 @@ def _superadmin_step(cfg: dict):
     if not ok:
         print("   ⚠ " + why)
         return False
+    from arx.modules import selfprotect
+    if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
+        print("   " + warn)
     if _ANSWERS is None:
         accounts_cli._finish_enrollment(name, secret, seed)
     else:
@@ -246,9 +250,14 @@ def _run() -> int:
     # rc14: volver a pasar el asistente cambia claves, alcance y canales: una cuenta con «configure» (o, antes de
     # crear el superadmin, la palabra de siempre), ANTES de preguntar nada
     from arx import accounts
-    if _ANSWERS is None and (accounts.exist() or cfg.get("auth_word")) \
-            and accounts.authorize("configure", "setup") is None:
-        return 1
+    global _MIGRATION_WORD
+    _MIGRATION_WORD = str((_ANSWERS or {}).get("word") or "") or None
+    if _ANSWERS is None and (accounts.exist() or cfg.get("auth_word")):
+        creds = accounts.authorize_creds("configure", "setup")
+        if creds is None:
+            return 1
+        if creds[0] == "word":
+            _MIGRATION_WORD = creds[1]
 
     print(tr("\n1) LLM providers  (Enter on the key = skip that provider)"))
     print(tr("   Use a key only for Arx, with a monthly spending limit set at your provider: that limit is the real "

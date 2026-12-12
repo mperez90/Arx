@@ -428,6 +428,8 @@ class Keeper:
             self.mod_unlocked_until = 0.0
             self._sync_modules()
             reply = {"ok": True}
+        elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
+            reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
@@ -449,6 +451,26 @@ class Keeper:
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
+
+    def _adopt_accounts(self, word: str, pid) -> dict:
+        """rc14: el gate arrancó sin cuentas (protegía la palabra) y ya existe el superadmin. Solo la palabra de SU
+        arranque hace que adopte las cuentas de ahora: quien escribe accounts.json como root no abre nada con eso."""
+        from arx import accounts
+        if self.accts.get("accounts"):
+            return {"ok": False, "why": "has_accounts"}
+        if not word or not config.verify_word(word, self.word or {}):
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
+                                    "comm": _comm(pid) if pid else None})
+            return {"ok": False, "why": "word"}
+        snap = accounts.snapshot()
+        if not snap.get("accounts"):
+            return {"ok": False, "why": "no_accounts"}
+        self.accts = snap
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_accounts_adopted", "peer": pid,
+                                "accounts": sorted(snap["accounts"])})
+        return {"ok": True}
 
     def _unlock_account(self, req: dict, pid) -> dict:
         """rc14: la ventana (o la de módulos) con una cuenta: el gate comprueba su clave y su código contra la foto de
@@ -633,6 +655,28 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK) -> dict | None:
         return json.loads(data.decode("utf-8", "replace"))
     except (OSError, ValueError):
         return None
+
+
+def adopt_accounts(word: str | None, cfg: dict | None = None) -> str | None:
+    """rc14: tras crear el superadmin con la palabra, el gate en marcha las adopta con esa misma palabra. Devuelve un
+    aviso si no pudo (el gate parado: las adopta al arrancar; o lo pedirá `arx protect unlock`)."""
+    cfg = cfg if cfg is not None else config.load_config()
+    if not settings(cfg)["enabled"] or not word:
+        return None
+    r = ask_gate({"op": "adopt_accounts", "word": word})
+    if r is None or r.get("ok") or r.get("why") == "has_accounts":
+        return None
+    return tr("⚠ Self-protection did not take the accounts yet ({why}): the first  arx protect unlock  will ask for the "
+              "previous authorization word once.", why=r.get("why") or "?")
+
+
+def gate_without_accounts() -> bool:
+    """¿El gate en marcha protege todavía con la palabra aunque ya hay cuentas? (una migración a medias)"""
+    from arx import accounts
+    if not accounts.exist():
+        return False
+    st = ask_gate({"op": "status"})
+    return bool(st) and not st.get("accounts") and bool(st.get("word"))
 
 
 def window_open() -> bool:
@@ -874,6 +918,11 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("kernel modules can be loaded from a session with your word until {t} UTC",
                                      t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
                         "fp_key": f"modules_unlocked|{int(float(e.get('at') or 0))}"})
+        elif a == "self_accounts_adopted":   # rc14: la migración de la palabra a cuentas, con la palabra
+            out.append({"sev": "med", "kind": "self_accounts",
+                        "detail": tr("Arx's self-protection now works with the Arx accounts ({names}); the "
+                                     "authorization word no longer opens it", names=", ".join(e.get("accounts") or [])),
+                        "fp_key": f"self_accounts|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",
                         "detail": tr("Arx's self-protection opened with your word until {t} UTC",
@@ -995,6 +1044,14 @@ def run(args) -> int:
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
         return 0 if r else 1
     from arx import accounts
+    if gate_without_accounts():   # rc14: migración a medias: la palabra de su arranque, una vez, y adopta las cuentas
+        print(tr("Self-protection started before the Arx accounts existed: it still holds the authorization word. "
+                 "Type that previous word once and it takes the accounts."))
+        r = ask_gate({"op": "adopt_accounts", "word": config.read_word(tr("Previous authorization word: "))})
+        if not r or not r.get("ok"):
+            print(tr("Wrong word. Nothing changed."))
+            return 1
+        print(tr("✓ Self-protection now works with the Arx accounts."))
     creds = accounts.authorize_creds("maintain" if cmd == "unlock" else "configure", f"protect {cmd}")
     if creds is None:
         return 1

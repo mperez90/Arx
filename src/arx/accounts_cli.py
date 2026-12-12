@@ -175,8 +175,12 @@ def run(args: argparse.Namespace) -> int:
         if accounts.exist():
             print(tr("There are already accounts: the superadmin is {o}.", o=accounts.owner()))
             return 1
-        if config.load_config().get("auth_word") and accounts.authorize("configure", "account init") is None:
-            return 1
+        word = None
+        if config.load_config().get("auth_word"):   # migrar: quien sabe la palabra crea el superadmin
+            creds = accounts.authorize_creds("configure", "account init")
+            if creds is None:
+                return 1
+            word = creds[1] if creds[0] == "word" else None
         problem = accounts.name_problem(args.name)
         if problem:
             print("⚠ " + problem)
@@ -189,6 +193,9 @@ def run(args: argparse.Namespace) -> int:
             print("⚠ " + why)
             return 1
         print(tr("✓ {name} is the superadmin of Arx on this server.", name=args.name))
+        from arx.modules import selfprotect
+        if (warn := selfprotect.adopt_accounts(word)):   # el gate en marcha las adopta con esa misma palabra
+            print(warn)
         return _finish_enrollment(args.name, secret, seed)
     if cmd == "enroll":
         code = _ask(tr("Enrollment code you were given: "))

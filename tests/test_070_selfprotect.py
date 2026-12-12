@@ -244,6 +244,20 @@ class GateSocket(Base):
                             "code": self._code(sec["accounts_totp"]["intruso"])})
         self.assertEqual((r["ok"], r["why"]), (False, "account"))
 
+    def test_migrating_from_the_word_the_gate_adopts_the_accounts_only_with_its_word(self):
+        """Revisión rc14: el gate arrancó con la palabra; tras crear el superadmin, `protect unlock` mandaba la cuenta
+        y el gate (sin cuentas) la tomaba por una palabra vacía: nadie podía abrir la ventana hasta reiniciarlo."""
+        k = selfprotect.Keeper(self.cfg)               # arranca sin cuentas, con la palabra «buena»
+        secret = self._accounts()
+        creds = {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad"}
+        self.assertFalse(self.handle(k, {**creds, "code": self._code(secret)})["ok"], "aún no las tiene")
+        self.assertEqual(self.handle(k, {"op": "adopt_accounts", "word": "mala"})["why"], "word")
+        self.assertTrue(self.handle(k, {"op": "adopt_accounts", "word": "buena"})["ok"])
+        self.assertEqual(self.handle(k, {"op": "adopt_accounts", "word": "buena"})["why"], "has_accounts")
+        self.assertTrue(self.handle(k, {**creds, "code": self._code(secret, 30)})["ok"])
+        self.assertFalse(self.handle(k, {"op": "unlock", "word": "buena"})["ok"], "y la palabra ya no abre")
+        self.assertIn("self_accounts", [f["kind"] for f in selfprotect.findings(k.events)])
+
     def test_the_configuration_alone_does_not_switch_it_off(self):
         """Revisión de código: con protect.enabled=false en config.json, el gate soltaba el núcleo a los 2 s y root
         podía matar al guardián sin la palabra. Solo con la ventana de `arx protect off` (que la pide)."""

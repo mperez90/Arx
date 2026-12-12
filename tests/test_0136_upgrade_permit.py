@@ -96,11 +96,13 @@ class Guardian(Permits):
 
     def policy(self, targets):
         pol = selfprotect.StopPolicy({"protect": {"enabled": True}})
-        self.enterContext(mock.patch.object(selfprotect, "shutting_down", lambda: False))
-        self.enterContext(mock.patch.object(selfprotect, "package_transaction", lambda: True))
-        self.enterContext(mock.patch.object(selfprotect.os.path, "exists", lambda p: p == selfprotect.PLANNED_STOP))
-        self.enterContext(mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None))
-        self.enterContext(mock.patch.object(up, "transaction_targets", lambda: targets))
+        for p in (mock.patch.object(selfprotect, "shutting_down", lambda: False),   # sin enterContext: Python 3.10
+                  mock.patch.object(selfprotect, "package_transaction", lambda: True),
+                  mock.patch.object(selfprotect.os.path, "exists", lambda p: p == selfprotect.PLANNED_STOP),
+                  mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None),
+                  mock.patch.object(up, "transaction_targets", lambda: targets)):
+            p.start()
+            self.addCleanup(p.stop)
         return pol
 
     def test_an_upgrade_goes_through(self):

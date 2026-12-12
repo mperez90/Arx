@@ -6994,4 +6994,14 @@ ES = {
         '  cuentas        {n} · superadmin {o}  (arx account)',
     'This server still uses the authorization word: put it in the answers ("word") to create the superadmin.':
         'Este servidor todavía usa la palabra de autorización: ponla en las respuestas ("word") para crear el superadmin.',
+    '⚠ Self-protection did not take the accounts yet ({why}): the first  arx protect unlock  will ask for the previous authorization word once.':
+        '⚠ La autoprotección aún no tomó las cuentas ({why}): el primer  arx protect unlock  pedirá una vez la palabra de autorización anterior.',
+    'Self-protection started before the Arx accounts existed: it still holds the authorization word. Type that previous word once and it takes the accounts.':
+        'La autoprotección arrancó antes de que existieran las cuentas de Arx: todavía guarda la palabra de autorización. Escribe esa palabra anterior una vez y toma las cuentas.',
+    '✓ Self-protection now works with the Arx accounts.':
+        '✓ La autoprotección ya funciona con las cuentas de Arx.',
+    'Previous authorization word: ':
+        'Palabra de autorización anterior: ',
+    "Arx's self-protection now works with the Arx accounts ({names}); the authorization word no longer opens it":
+        'La autoprotección de Arx ya funciona con las cuentas de Arx ({names}); la palabra de autorización ya no la abre',
 }
