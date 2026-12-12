@@ -955,8 +955,8 @@ ES = {
         "no enrolado o sin Business",
     "could not reach the console: {e}":
         "no se pudo contactar la consola: {e}",
-    "Commands:\n/status · /findings · /pending · /report\n/mute <hours>: silence non-critical alerts\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\nAny other text goes to the model, if there is one. It cannot act.":
-        "Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> — silencia las alertas no críticas\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.",
+    "Commands:\n/status · /findings · /pending · /report\n/mute <hours>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nAny other text goes to the model, if there is one. It cannot act.":
+        "Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.",
     "Too many failed codes: none accepted for another {v} min.":
         "Demasiados códigos fallidos: no acepto ninguno hasta dentro de {v} min.",
     "Wrong or already used code. Nothing was done.":
@@ -6828,8 +6828,8 @@ ES = {
         'esas no son las palabras: mira lo que escribiste',
     'No Arx accounts yet: the authorization word still works. Create the superadmin:  sudo arx account init <name>':
         'Todavía no hay cuentas de Arx: la palabra de autorización sigue valiendo. Crea el superadmin:  sudo arx account init <nombre>',
-    '\n⚠ Only one person governs Arx here: if they lose their phone and their recovery words, nobody can. Invite an admin:  sudo arx account invite <name> --role admin':
-        '\n⚠ Aquí gobierna Arx una sola persona: si pierde su teléfono y sus palabras de recuperación, nadie podrá. Invita a un admin:  sudo arx account invite <nombre> --role admin',
+    '⚠ Only one person governs Arx here: if they lose their phone and their recovery words, nobody can. Invite an admin:  sudo arx account invite <name> --role admin':
+        '⚠ Aquí gobierna Arx una sola persona: si pierde su teléfono y sus palabras de recuperación, nadie podrá. Invita a un admin:  sudo arx account invite <nombre> --role admin',
     '\n🚨 Emergency claim for the superadmin role by {who}.':
         '\n🚨 Petición de emergencia del puesto de superadmin por {who}.',
     'There are already accounts: the superadmin is {o}.':
@@ -6900,4 +6900,48 @@ ES = {
         'No se hizo nada: {why}.',
     'The console acts as the account {a}: its codes and its permissions (change it with  arx account channel console <account>).':
         'La consola actúa como la cuenta {a}: con sus códigos y sus permisos (cámbialo con  arx account channel console <cuenta>).',
+    '⚠ No Arx accounts yet: the shared authorization word still works. Create the superadmin (its own key, authenticator and recovery words):  sudo arx account init <name>':
+        '⚠ Aún no hay cuentas de Arx: sigue valiendo la palabra de autorización compartida. Crea el superadmin (con su propia clave, su autenticador y sus palabras de recuperación):  sudo arx account init <nombre>',
+    'This needs root:  sudo arx pause <time>':
+        'Esto necesita root:  sudo arx pause <tiempo>',
+    '⚠ Say how long, between 5 minutes and 4 hours: 30m, 90m, 2h, 4h':
+        '⚠ Di cuánto tiempo, entre 5 minutos y 4 horas: 30m, 90m, 2h, 4h',
+    'This needs root:  sudo arx resume':
+        'Esto necesita root:  sudo arx resume',
+    'a maintenance pause, 5 min to 4 h: Arx keeps watching and still contains the unequivocal, does not act on what is only new, and resumes on its own':
+        'una pausa de mantenimiento, de 5 min a 4 h: Arx sigue mirando y conteniendo lo inequívoco, no actúa sobre lo que solo es nuevo y se reanuda solo',
+    '30m, 90m, 2h… (without it: is Arx paused?)':
+        '30m, 90m, 2h… (sin él: ¿está Arx en pausa?)',
+    'what you are doing (it goes in the alert and the sealed log)':
+        'qué vas a hacer (va en el aviso y en el registro sellado)',
+    'end the maintenance pause now':
+        'terminar ya la pausa de mantenimiento',
+    'Arx is not paused. Pause it for maintenance:  sudo arx pause 2h --reason "…"  (5 min to 4 h; it resumes on its own)':
+        'Arx no está en pausa. Para un mantenimiento:  sudo arx pause 2h --reason "…"  (de 5 min a 4 h; se reanuda solo)',
+    'Usage: /pause <30m-4h> <code>, between 5 minutes and 4 hours.':
+        'Uso: /pausa <30m-4h> <código>, entre 5 minutos y 4 horas.',
+    'from Telegram':
+        'desde Telegram',
+    'maintenance pause until {t} UTC by {by}: {why}':
+        'pausa de mantenimiento hasta las {t} UTC, de {by}: {why}',
+    '⏸ Maintenance pause until {t} UTC ({by}: {why}) · only the unequivocal is contained · arx resume':
+        '⏸ Pausa de mantenimiento hasta las {t} UTC ({by}: {why}) · solo se contiene lo inequívoco · arx resume',
+    'maintenance pause over: Arx acts again as before':
+        'terminó la pausa de mantenimiento: Arx vuelve a actuar como antes',
+    '▶ Arx: the maintenance pause is over; it acts again as before.':
+        '▶ Arx: terminó la pausa de mantenimiento; vuelve a actuar como antes.',
+    "⏸ Arx: {d}. It keeps watching and still contains the unequivocal; it does not act on what is only new. If it wasn't you, end it now: /resume here or  arx resume  on the server":
+        '⏸ Arx: {d}. Sigue mirando y conteniendo lo inequívoco; no actúa sobre lo que solo es nuevo. Si no fuiste tú, termínala ya: /reanudar aquí o  arx resume  en el servidor',
+    '⏸ Paused until {t} UTC (it resumes on its own). Arx keeps watching and recording, and still contains a confirmed intrusion, ransomware or a reverse shell; it does not act on what is only new. End it earlier with  arx resume':
+        '⏸ En pausa hasta las {t} UTC (se reanuda sola). Arx sigue mirando y registrándolo todo, y sigue conteniendo una intrusión confirmada, un ransomware o una shell inversa; no actúa sobre lo que solo es nuevo. Termínala antes con  arx resume',
+    'maintenance pause ended early by {by}':
+        '{by} terminó antes la pausa de mantenimiento',
+    '▶ Arx: {by} ended the maintenance pause; it acts again as before.':
+        '▶ Arx: {by} terminó la pausa de mantenimiento; vuelve a actuar como antes.',
+    '▶ Pause over: Arx acts again as before.':
+        '▶ Pausa terminada: Arx vuelve a actuar como antes.',
+    'a pause lasts between 5 minutes and 4 hours':
+        'una pausa dura entre 5 minutos y 4 horas',
+    'Arx is not paused.':
+        'Arx no está en pausa.',
 }

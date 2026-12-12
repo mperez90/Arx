@@ -1,0 +1,121 @@
+"""Arx · pause: una pausa de mantenimiento con plazo (rc14).
+
+Para trabajar en el servidor (actualizar paquetes, cambiar configuraciones, reiniciar servicios) sin que Arx congele
+lo que haces. Durante la pausa Arx:
+
+  · SIGUE mirando y apuntándolo todo en el registro sellado, y sigue latiendo hacia sus testigos;
+  · no actúa sobre lo que solo es nuevo o ambiguo (el modo observar) y el operador IA no ejecuta nada;
+  · SIGUE conteniendo lo inequívoco (una intrusión confirmada, ransomware, una shell inversa, fuerza bruta);
+  · avisa por todos los canales al empezar y al terminar.
+
+Tiene plazo: como mucho MAX_S (4 h). Al vencer, Arx vuelve solo al modo que tenía; nadie tiene que acordarse.
+Empezarla afloja (permiso «maintain», con clave y código); terminarla antes (`arx resume`) endurece y no pide nada.
+Para apagar Arx de verdad está `arx protect unlock` y la parada del servicio, aparte.
+"""
+from __future__ import annotations
+
+import re
+import threading
+import time
+
+from arx import config
+from arx.i18n import tr
+
+MAX_S = 4 * 3600
+MIN_S = 5 * 60
+_DUR = re.compile(r"^(\d{1,4})\s*([mh]?)$")
+_lock = threading.Lock()
+
+
+def _path():
+    return config.state_dir() / "pause.json"
+
+
+def parse(text: str) -> int | None:
+    """«90», «90m», «2h» → segundos (entre 5 min y 4 h); None si no vale."""
+    m = _DUR.match(str(text or "").strip().lower())
+    if not m:
+        return None
+    s = int(m.group(1)) * (3600 if m.group(2) == "h" else 60)
+    return s if MIN_S <= s <= MAX_S else None
+
+
+def _record(kind: str, sev: str, detail: str, **extra) -> None:
+    try:
+        from arx.modules import response
+        response.record({"kind": kind, "sev": sev, "detail": detail[:400], **extra})
+    except Exception:  # noqa: BLE001 - el registro no para la pausa
+        pass
+
+
+def _notify(text: str) -> None:
+    try:
+        from arx import notify
+        notify.send(text, config.load_config(), budget_s=20)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _hhmm(t: float) -> str:
+    return time.strftime("%H:%M", time.gmtime(t))
+
+
+def active(now: float | None = None) -> dict | None:
+    """La pausa en curso, o None. Una pausa vencida se cierra aquí (una vez): se apunta y se avisa."""
+    now = time.time() if now is None else now
+    p = config.read_json(_path(), {}) or {}
+    if not isinstance(p, dict) or not p.get("until"):
+        return None
+    if now < float(p["until"]):
+        return p
+    with _lock, config.locked("pause"):
+        p = config.read_json(_path(), {}) or {}
+        if not p.get("until") or now < float(p["until"]):
+            return p if p.get("until") else None
+        try:
+            _path().unlink()
+        except OSError:
+            pass
+    _record("arx_resumed", "info", tr("maintenance pause over: Arx acts again as before"), by="plazo",
+            paused_by=p.get("by"))
+    _notify(tr("▶ Arx: the maintenance pause is over; it acts again as before."))
+    return None
+
+
+def start(seconds: int, reason: str, by: str, now: float | None = None) -> tuple[bool, str]:
+    now = time.time() if now is None else now
+    if not MIN_S <= int(seconds) <= MAX_S:
+        return False, tr("a pause lasts between 5 minutes and 4 hours")
+    reason = " ".join(str(reason or "").split())[:200]
+    p = {"at": now, "until": now + int(seconds), "by": str(by)[:80], "reason": reason}
+    with _lock, config.locked("pause"):
+        config.write_json(_path(), p)
+    detail = tr("maintenance pause until {t} UTC by {by}: {why}", t=_hhmm(p["until"]), by=by, why=reason or "—")
+    _record("arx_paused", "med", detail, by=by, until=p["until"], reason=reason)
+    _notify(tr("⏸ Arx: {d}. It keeps watching and still contains the unequivocal; it does not act on what is only "
+               "new. If it wasn't you, end it now: /resume here or  arx resume  on the server", d=detail))
+    return True, tr("⏸ Paused until {t} UTC (it resumes on its own). Arx keeps watching and recording, and still "
+                    "contains a confirmed intrusion, ransomware or a reverse shell; it does not act on what is only "
+                    "new. End it earlier with  arx resume", t=_hhmm(p["until"]))
+
+
+def end(by: str, now: float | None = None) -> tuple[bool, str]:
+    """Terminar antes: endurece, no pide nada."""
+    if active(now) is None:
+        return False, tr("Arx is not paused.")
+    with _lock, config.locked("pause"):
+        try:
+            _path().unlink()
+        except OSError:
+            pass
+    _record("arx_resumed", "info", tr("maintenance pause ended early by {by}", by=by), by=by)
+    _notify(tr("▶ Arx: {by} ended the maintenance pause; it acts again as before.", by=by))
+    return True, tr("▶ Pause over: Arx acts again as before.")
+
+
+def status_line(now: float | None = None) -> str | None:
+    p = active(now)
+    if not p:
+        return None
+    return tr("⏸ Maintenance pause until {t} UTC ({by}: {why}) · only the unequivocal is contained · "
+              "arx resume", t=_hhmm(float(p["until"])), by=p.get("by") or "?", why=p.get("reason") or "—")

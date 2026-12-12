@@ -136,6 +136,40 @@ def cmd_account(args: argparse.Namespace) -> int:
     return accounts_cli.run(args)
 
 
+def cmd_pause(args: argparse.Namespace) -> int:
+    """rc14: una pausa de mantenimiento con plazo (máximo 4 h): Arx mira y contiene lo inequívoco, no actúa sobre lo
+    que solo es nuevo, y vuelve solo."""
+    from arx import accounts
+    from arx.modules import pause
+    if not _is_root():
+        print(tr("This needs root:  sudo arx pause <time>"))
+        return 1
+    if not args.duration:
+        print(pause.status_line() or tr("Arx is not paused. Pause it for maintenance:  sudo arx pause 2h "
+                                        "--reason \"…\"  (5 min to 4 h; it resumes on its own)"))
+        return 0
+    secs = pause.parse(args.duration)
+    if secs is None:
+        print(tr("⚠ Say how long, between 5 minutes and 4 hours: 30m, 90m, 2h, 4h"))
+        return 1
+    who = accounts.authorize("maintain", "pause")
+    if who is None:
+        return 1
+    ok, msg = pause.start(secs, args.reason or "", by=who if who != "word" else "cli")
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_resume(_args: argparse.Namespace) -> int:
+    from arx.modules import pause
+    if not _is_root():
+        print(tr("This needs root:  sudo arx resume"))
+        return 1
+    ok, msg = pause.end("cli")
+    print(msg)
+    return 0 if ok else 1
+
+
 def cmd_remote(args: argparse.Namespace) -> int:
     from arx.modules import remote
     return remote.run(args)
@@ -182,7 +216,19 @@ def _status_data() -> dict:
                         for p in response.list_pending()],
             "locked_accounts": response.locked_accounts(), "quarantine": len(response.list_quarantine()),
             "observation": profile.summary(), "watch": guard.watch_status(),
-            "telemetry": telemetry.consent(cfg)}
+            "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg)}
+
+
+def _pause_info() -> dict | None:
+    from arx.modules import pause
+    p = pause.active()
+    return {"until": p.get("until"), "by": p.get("by"), "reason": p.get("reason")} if p else None
+
+
+def _accounts_info(cfg: dict | None) -> dict:
+    from arx import accounts
+    d = accounts.load()["accounts"]
+    return {"count": len(d), "superadmin": accounts.owner(), "word_only": not d and bool((cfg or {}).get("auth_word"))}
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -248,6 +294,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(tr("  mode           {v}",
              v=tr("has not run yet") if seen is None else tr("observe only (observe_only): nothing automatic")
              if observe_only else tr("protect (--enforce)") if seen else tr("observe (the unequivocal is still contained)")))
+    from arx.modules import pause as _pause
+    if (pl := _pause.status_line()):
+        print("  " + pl)
+    from arx import accounts as _accounts
+    if (aw := _accounts.warning(cfg)):
+        print("  " + aw)
     watch = guard.watch_status()
     if watch:
         process = watch.get("process") or {}
@@ -826,6 +878,12 @@ def build_parser() -> argparse.ArgumentParser:
     remote.register(sub)
     from arx import accounts_cli
     accounts_cli.register(sub)
+    p_pause = sub.add_parser("pause", help=tr("a maintenance pause, 5 min to 4 h: Arx keeps watching and still contains "
+                                              "the unequivocal, does not act on what is only new, and resumes on "
+                                              "its own"))
+    p_pause.add_argument("duration", nargs="?", help=tr("30m, 90m, 2h… (without it: is Arx paused?)"))
+    p_pause.add_argument("--reason", default="", help=tr("what you are doing (it goes in the alert and the sealed log)"))
+    sub.add_parser("resume", help=tr("end the maintenance pause now"))
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
@@ -1013,7 +1071,7 @@ def main(argv: list[str] | None = None) -> int:
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
                 "console": cmd_console, "config": cmd_config, "remote": cmd_remote,
-                "account": cmd_account}
+                "account": cmd_account, "pause": cmd_pause, "resume": cmd_resume}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.

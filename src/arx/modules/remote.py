@@ -312,6 +312,12 @@ def classify(argv: list[str]) -> tuple[str | None, str]:
         return SENSITIVE, "protect unlock"
     if h == "notify" and n == 1:
         return OPERATE, "notify"
+    if h == "pause" and n == 1:
+        return READ, "pause"
+    if h == "pause" and (n == 2 or (n == 4 and a[2] == "--reason")):   # rc14: aflojar con plazo
+        return SENSITIVE, "pause"
+    if a == ["resume"]:
+        return OPERATE, "resume"
     if h == "config":
         sub = a[1] if n > 1 else "show"
         if sub in ("show", "keys") and n <= 3 or sub == "get" and n == 3:
@@ -331,7 +337,7 @@ def perm_for(level: str, name: str) -> str:
         return "read"
     if level == OPERATE:
         return "operate"
-    if name in ("protect unlock",):
+    if name in ("protect unlock", "pause"):
         return "maintain"
     if name.startswith("config") or name in ("ai shadow", "ai level", "blocks share"):
         return "configure"

@@ -153,9 +153,8 @@ def run(args: argparse.Namespace) -> int:
         for n, a in sorted(d["accounts"].items(), key=lambda kv: accounts.ROLES.index(kv[1].get("role", "subadmin"))):
             perms = "all" if a.get("role") != "subadmin" else (",".join(a.get("perms") or []) or "—")
             print(f"  {n:<20} {a.get('role'):<11} {a.get('status'):<9} {perms:<36} {a.get('display', '')}")
-        if len(d["accounts"]) == 1:
-            print(tr("\n⚠ Only one person governs Arx here: if they lose their phone and their recovery words, nobody "
-                     "can. Invite an admin:  sudo arx account invite <name> --role admin"))
+        if (w := accounts.warning()):
+            print("\n" + w)
         if d.get("claims"):
             print(tr("\n🚨 Emergency claim for the superadmin role by {who}.", who=", ".join(d["claims"].get("by") or [])))
         print("\n" + "  ".join(tr("{c} acts as {a}", c=c, a=accounts.channel_account(c)) for c in accounts.CHANNELS))

@@ -229,6 +229,20 @@ def can_manage(actor: dict, target: dict) -> bool:
     return False
 
 
+def warning(cfg: dict | None = None) -> str | None:
+    """rc14: lo que `arx status` y el resumen diario recuerdan: sin superadmin todavía, o una sola persona."""
+    d = load()["accounts"]
+    if not d:
+        if (cfg if cfg is not None else config.load_config() or {}).get("auth_word"):
+            return tr("⚠ No Arx accounts yet: the shared authorization word still works. Create the superadmin (its "
+                      "own key, authenticator and recovery words):  sudo arx account init <name>")
+        return None
+    if len(d) == 1:
+        return tr("⚠ Only one person governs Arx here: if they lose their phone and their recovery words, nobody "
+                  "can. Invite an admin:  sudo arx account invite <name> --role admin")
+    return None
+
+
 # ── canales: Telegram y la consola hablan como UNA cuenta ────────────────────
 CHANNELS = ("telegram", "console")
 

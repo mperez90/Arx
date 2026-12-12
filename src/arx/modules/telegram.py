@@ -29,17 +29,17 @@ MAX_FAILS = 5
 LOCKOUT_S = 900
 MAX_MUTE_H = 72
 HELP = (tr("Commands:\n/status · /findings · /pending · /report\n"
-           "/mute <hours>: silence non-critical alerts\n"
+           "/mute <hours>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
-           "/mode observe|protect <code>\nAny other text goes to the model, if there is one. It "
-           "cannot act."))
+           "/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n"
+           "Any other text goes to the model, if there is one. It cannot act."))
 
 
 # Los comandos en español siguen valiendo, sea cual sea el idioma de la salida
 _ALIASES = {"/ayuda": "/help", "/estado": "/status", "/hallazgos": "/findings", "/pendientes": "/pending",
             "/informe": "/report", "/callar": "/mute", "/autorizar": "/authorize", "/desbloquear": "/unlock",
-            "/aceptar": "/accept", "/modo": "/mode"}
+            "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume"}
 _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True}
 
 
@@ -274,7 +274,12 @@ def _arx_rss_mb():
 
 def daily_text() -> str:
     # HZ#M7-2: lo que pide una decisión (pendientes) va primero, para que no se lo lleve el recorte del final.
+    from arx import accounts
+    from arx.modules import pause
     head = tr("Daily summary\n") + _pendientes() + "\n\n" + _m7_day()
+    for extra in (pause.status_line(), accounts.warning()):   # rc14
+        if extra:
+            head += "\n\n" + extra
     from arx.modules import guard, hardening
     if guard.mode_seen() is False and (would := hardening.would_have_blocked_text()):
         head += "\n\n" + would   # W6: en observación, lo que habría parado
@@ -333,12 +338,26 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         notify.mute(int(hours), now)
         return tr("Non-critical alerts silenced for {hours} h. Critical ones still arrive.",
                   hours=hours) if int(hours) else tr("Alerts on.")
-    if cmd not in ("/authorize", "/unlock", "/accept", "/mode"):
+    if cmd == "/resume":   # rc14: terminar la pausa endurece (operate), sin código
+        if (no := _may("operate")):
+            return no
+        from arx.modules import pause
+        return pause.end(_by())[1]
+    if cmd not in ("/authorize", "/unlock", "/accept", "/mode", "/pause"):
         return tr("I don't know that command. ") + HELP
     if len(args) != 2:
         return tr("Usage: {cmd} <{v}> <6-digit code>",
                   cmd=typed, v=tr("account") if cmd == "/unlock" else "id")
     target, code = args
+    if cmd == "/pause":
+        from arx.modules import pause
+        secs = pause.parse(target)
+        if secs is None:
+            return tr("Usage: /pause <30m-4h> <code>, between 5 minutes and 4 hours.")
+        problem = _check_code(code, now, "maintain")
+        if problem:
+            return problem
+        return pause.start(secs, tr("from Telegram"), _by(), now)[1]
     # rc14: «/mode protect» endurece (operate); todo lo demás de aquí afloja (decide). Ambos, con código
     problem = _check_code(code, now, "operate" if cmd == "/mode" and target in _MODES and _MODES[target] else "decide")
     if problem:
@@ -443,6 +462,9 @@ def set_mode(mode: str) -> None:
 
 
 def effective_enforce(started_with: bool | None) -> bool:
+    from arx.modules import pause
+    if pause.active():   # rc14: en la pausa de mantenimiento, solo lo inequívoco
+        return False
     mode = config.read_json(_mode_path(), {}).get("mode")
     if mode in _MODES:
         return _MODES[mode]

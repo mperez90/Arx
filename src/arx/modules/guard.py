@@ -539,6 +539,9 @@ def _hunt_safely(cfg: dict | None) -> None:
 
 def _pending_due(cfg: dict | None) -> bool:
     from arx.ai import pendings
+    from arx.modules import pause
+    if pause.active():   # rc14: en la pausa de mantenimiento la IA no decide pendientes
+        return False
     return pendings.due(config.load_config() or cfg)
 
 
