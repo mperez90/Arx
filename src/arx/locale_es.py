@@ -7020,4 +7020,12 @@ ES = {
         '🚨 Arx: se perdió o se vació el fichero de cuentas y se creó a {name} como nuevo superadmin. Si no fuiste tú, alguien con root se está quedando con Arx en este servidor.',
     '⚠ The Arx accounts file is missing or empty. Creating a new superadmin is recorded as critical and every channel is told.':
         '⚠ Falta o está vacío el fichero de cuentas de Arx. Crear un superadmin nuevo queda registrado como crítico y se avisa por todos los canales.',
+    'could not read the Arx package being installed ({name}): open the window first  arx protect unlock':
+        'no se pudo leer el paquete de Arx que se instala ({name}): abre antes la ventana  arx protect unlock',
+    'arx: the permit could not be checked ({name}): refused':
+        'arx: no se pudo comprobar el permiso ({name}): denegado',
+    'package: a version Arx cannot read ({to}): refused':
+        'paquete: una versión que Arx no puede leer ({to}): denegado',
+    'arx: the package version cannot be read ({to}): refused':
+        'arx: no se puede leer la versión del paquete ({to}): denegado',
 }

@@ -89,10 +89,13 @@ def _mac(p: dict) -> str:
 
 
 def _file_permit(now: float) -> dict | None:
-    p = config.read_json(_path(), {}) or {}
-    if not isinstance(p, dict) or not p.get("mac") or float(p.get("until") or 0) <= now:
+    try:   # revisión rc14 (pista D, B5): un fichero dañado no puede hacer fallar la comprobación
+        p = config.read_json(_path(), {}) or {}
+        if not isinstance(p, dict) or not p.get("mac") or float(p.get("until") or 0) <= now:
+            return None
+        return p if hmac.compare_digest(str(p["mac"]), _mac(p)) else None
+    except (TypeError, ValueError, OSError):
         return None
-    return p if hmac.compare_digest(str(p["mac"]), _mac(p)) else None
 
 
 # ── conceder ─────────────────────────────────────────────────────────────────
@@ -143,11 +146,24 @@ def permitted(what: str, to: str | None = None, now: float | None = None) -> dic
 
 
 def check(what: str, to: str | None = None, now: float | None = None) -> tuple[bool, str]:
-    """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión."""
-    if what == "upgrade":
-        if not to or not valid_version(to) or not is_downgrade(to):
-            return True, ""
-        what = "downgrade"
+    """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
+    se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D)."""
+    from arx import accounts
+    try:
+        if what == "upgrade":
+            if (not to or not valid_version(to)) and accounts.exist():
+                _record("upgrade_refused", "high", tr("package: a version Arx cannot read ({to}): refused",
+                                                      to=str(to)[:60]), what=what)
+                return False, tr("arx: the package version cannot be read ({to}): refused", to=str(to)[:60])
+            if not to or not valid_version(to) or not is_downgrade(to):
+                return True, ""
+            what = "downgrade"
+        return _check(what, to, now)
+    except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
+        return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
+
+
+def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now)
@@ -197,9 +213,13 @@ def _package_version(path: str, run=None) -> str | None:
     return v if r.returncode == 0 and valid_version(v) else None
 
 
-def transaction_targets(proc: str = "/proc", run=None) -> list[str]:
+MAX_PACKAGES = 64
+
+
+def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> list[str]:
     """Las versiones de Arx que instalan los gestores de paquetes que corren ahora (de sus argumentos y de los
-    paquetes que tienen abiertos), leídas del paquete y no de su nombre."""
+    paquetes que tienen abiertos), leídas del paquete y no de su nombre. `strict` (el guardián): un paquete de Arx que
+    no se puede leer, o más de MAX_PACKAGES, es un error (falla cerrado; antes se miraban solo los 8 primeros)."""
     import os
 
     from arx.modules import selfprotect
@@ -237,9 +257,13 @@ def transaction_targets(proc: str = "/proc", run=None) -> list[str]:
                 continue
             if t.startswith("/") and selfprotect._PKG_FILE.match(os.path.basename(t)):
                 paths.add(t)
+    if strict and len(paths) > MAX_PACKAGES:
+        raise ValueError("too many packages")
     out = []
-    for path in sorted(paths)[:8]:
+    for path in sorted(paths)[:MAX_PACKAGES]:
         v = _package_version(path, run)
         if v:
             out.append(v)
+        elif strict:
+            raise ValueError("unreadable package")
     return out

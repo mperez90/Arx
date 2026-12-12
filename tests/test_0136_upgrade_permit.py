@@ -100,10 +100,44 @@ class Guardian(Permits):
                   mock.patch.object(selfprotect, "package_transaction", lambda: True),
                   mock.patch.object(selfprotect.os.path, "exists", lambda p: p == selfprotect.PLANNED_STOP),
                   mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: None),
-                  mock.patch.object(up, "transaction_targets", lambda: targets)):
+                  mock.patch.object(up, "transaction_targets", self._targets(targets))):
             p.start()
             self.addCleanup(p.stop)
         return pol
+
+    @staticmethod
+    def _targets(targets):
+        def f(strict=False):
+            if isinstance(targets, Exception):
+                raise targets
+            return targets
+        return f
+
+    def test_what_cannot_be_read_fails_closed(self):
+        """Revisión rc14 (pista D, B4): un error al leer el paquete dejaba parar al guardián."""
+        pol = self.policy(ValueError("unreadable package"))
+        self.assertIsNone(pol.decide())
+        self.assertIn("protect unlock", pol.why_refused)
+
+    def test_an_unreadable_version_or_a_damaged_permit_is_refused_not_waved_through(self):
+        self.assertFalse(up.check("upgrade", "")[0])
+        self.assertFalse(up.check("upgrade", "; reboot")[0])
+        config.write_json(up._path(), {"what": "remove", "until": "pronto", "mac": "x", "by": "y"})
+        self.assertFalse(up.check("remove")[0], "un permiso dañado no hace fallar la comprobación: niega")
+
+    def test_more_than_eight_packages_are_all_read(self):
+        proc = os.path.join(self.tmp, "proc")
+        os.makedirs(os.path.join(proc, "42", "fd"))
+        debs = [os.path.join(self.tmp, f"arx_{i}.0_all.deb") for i in range(10)]
+        with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
+            f.write(b"\0".join([b"/usr/bin/dpkg", b"--unpack", *[d.encode() for d in debs]]) + b"\0")
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, stdout="0.0.9.2\n", stderr="")
+        self.assertEqual(len(up.transaction_targets(proc, run=run, strict=True)), 10)
+        self.assertEqual(len(seen), 10)
 
     def test_an_upgrade_goes_through(self):
         self.assertEqual(self.policy(["0.1.0"]).decide(), "package")

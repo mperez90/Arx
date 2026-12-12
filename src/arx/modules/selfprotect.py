@@ -796,7 +796,7 @@ class StopPolicy:
             self.why_refused = self._downgrade_without_permit()
             if self.why_refused is None:
                 return "package"
-            return None
+            # sin permiso: solo la ventana de una cuenta (arx protect unlock), que ya deja parar Arx, la deja pasar
         st = ask_gate({"op": "status"})
         if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time() \
                 and (st.get("word") in self._words() or (st.get("accounts") and st.get("accounts") in self._accts())):
@@ -804,15 +804,19 @@ class StopPolicy:
         return None
 
     def _downgrade_without_permit(self) -> str | None:
+        """Por qué no se deja parar para esta transacción (una versión menor sin permiso), o None. Revisión rc14 (pista
+        D, B4): lo que no se puede leer falla CERRADO; la salida es la ventana de una cuenta (arx protect unlock)."""
         try:
             from arx.modules import upgrade_permit as up
-            for v in up.transaction_targets():
+            targets = up.transaction_targets(strict=True)
+            for v in targets:
                 if up.is_downgrade(v):
                     ok, why = up.check("downgrade", v)
                     if not ok:
                         return why
-        except Exception:  # noqa: BLE001 - si no se puede leer, se juzga como siempre
-            return None
+        except Exception as e:  # noqa: BLE001
+            return tr("could not read the Arx package being installed ({name}): open the window first  arx protect "
+                      "unlock", name=type(e).__name__)
         return None
 
     def _accts(self) -> set:
