@@ -59,21 +59,21 @@ def cmd_guard(args: argparse.Namespace) -> int:
                      verbose=args.verbose)
 
 
+def _authorized(perm: str, action: str) -> bool:
+    """rc14: una cuenta con el permiso, su clave y su código; sin cuentas todavía, la palabra de siempre."""
+    from arx import accounts
+    return accounts.authorize(perm, action) is not None
+
+
 def cmd_canaries(args: argparse.Namespace) -> int:
     from arx.modules import canaries
     if args.caction == "baits":   # rc8: los cebos contra ransomware
-        from arx import config
         from arx.modules import ransomcanary
         if args.bait_action in ("place", "remove") and not _is_root():
             print(tr("This needs root:  sudo arx canaries baits {a}", a=args.bait_action))
             return 1
         if args.bait_action == "remove":   # aflojar: con tu palabra
-            cfg = config.load_config()
-            if not cfg.get("auth_word"):
-                print(tr("No authorization word configured. Run:  arx setup"))
-                return 1
-            if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
-                print(tr("Wrong word. Nothing was removed."))
+            if not _authorized("configure", "canaries baits remove"):
                 return 1
         return ransomcanary.run_cli(args.bait_action)
     return canaries.run(args.caction, locations=getattr(args, "in_dirs", None))
@@ -129,6 +129,11 @@ def cmd_accept(args: argparse.Namespace) -> int:
 def cmd_config(args: argparse.Namespace) -> int:
     from arx.modules import config_cli
     return config_cli.run(args)
+
+
+def cmd_account(args: argparse.Namespace) -> int:
+    from arx import accounts_cli
+    return accounts_cli.run(args)
 
 
 def cmd_remote(args: argparse.Namespace) -> int:
@@ -318,7 +323,6 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_authorize(args: argparse.Namespace) -> int:
 
-    from arx import config
     from arx.modules import response
 
     pend = response.list_pending()
@@ -336,16 +340,10 @@ def cmd_authorize(args: argparse.Namespace) -> int:
     if item is None:
         print(tr("No pending action with id '{pending_id}'.", pending_id=printable(args.pending_id)))
         return 1
-    cfg = config.load_config()
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    # lo que vas a autorizar, antes de pedirte la palabra
+    # lo que vas a autorizar, antes de pedirte nada
     print(f"  [{item['sev']}] {printable(item['detail'])}")
     print(f"  → {printable(item['remediation'])}")
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Action NOT authorized."))
+    if not _authorized("decide", "authorize"):
         return 1
     item = response.authorize_pending(args.pending_id)
     print(tr("✓ Authorized: {detail}", detail=printable(item['detail'])))
@@ -356,7 +354,6 @@ def cmd_authorize(args: argparse.Namespace) -> int:
 
 def cmd_unblock(args: argparse.Namespace) -> int:
 
-    from arx import config
     from arx.modules import response
 
     if args.query is None:
@@ -370,13 +367,7 @@ def cmd_unblock(args: argparse.Namespace) -> int:
                      detail=b.get("detail"), until=response._until(b)))
         print(tr("\nLift one now with:  arx unblock <ip|fp>"))
         return 0
-    cfg = config.load_config()
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. The block stays in force."))
+    if not _authorized("decide", "unblock"):
         return 1
     ok, msg = response.unblock(args.query)
     print(("✓ " if ok else "⚠ ") + msg)
@@ -385,7 +376,6 @@ def cmd_unblock(args: argparse.Namespace) -> int:
 
 def cmd_unlock(args: argparse.Namespace) -> int:
 
-    from arx import config
     from arx.modules import response
 
     locked = response.locked_accounts()
@@ -403,13 +393,7 @@ def cmd_unlock(args: argparse.Namespace) -> int:
     if not any(a["user"] == args.user for a in locked):
         print(tr("Arx has not locked account '{user}'.", user=args.user))
         return 1
-    cfg = config.load_config()
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. The account stays locked."))
+    if not _authorized("decide", "unlock"):
         return 1
     done = response.unlock_account(args.user)
     if response.revert_failed(done):
@@ -443,11 +427,7 @@ def cmd_recover(args: argparse.Namespace) -> int:
     if not found:
         print(tr("No ransomware incident with id {target}.", target=printable(args.ref)))
         return 1
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing changed."))
+    if not _authorized("decide", "recover"):
         return 1
     res = recovery.recover(found[0], found[1], cfg)
     response.record({"kind": "ransomware_recovered", "sev": "info", "detail": recovery.summary_text(res),
@@ -461,7 +441,6 @@ def cmd_recover(args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
 
-    from arx import config
     from arx.modules import response
     from arx.redact import printable
 
@@ -482,13 +461,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
     if not any(q["id"] == args.qid for q in items):
         print(tr("Nothing in quarantine with id '{v}'.", v=printable(args.qid)))
         return 1
-    cfg = config.load_config()
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. It stays in quarantine."))
+    if not _authorized("decide", "restore"):
         return 1
     done = response.restore_quarantined(args.qid)
     print(("✓ " if done and done.startswith(tr("restored")) else "⚠ ") + str(done))
@@ -499,7 +472,6 @@ def cmd_undo(args: argparse.Namespace) -> int:
     """W0 (0.1.0): un solo comando para deshacer lo que Arx hizo por su cuenta (bloqueos, confinamientos, cuentas,
     cuarentena). Sin argumento lo lista; con uno, lo deshace con tu palabra: deshacer es aflojar."""
 
-    from arx import config
     from arx.modules import response
     from arx.redact import printable
 
@@ -517,13 +489,7 @@ def cmd_undo(args: argparse.Namespace) -> int:
                      detail=printable(str(it.get("detail") or "")), until=until))
         print(tr("\nUndo one with:  arx undo <id>"))
         return 0
-    cfg = config.load_config()
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing was undone."))
+    if not _authorized("decide", "undo"):
         return 1
     ok, msg = response.undo(args.ref)
     print(("✓ " if ok else "⚠ ") + msg)
@@ -568,13 +534,7 @@ def cmd_blocks(args: argparse.Namespace) -> int:
                                                     "share": "shared"}[args.what], "terminal")
         print(("✓ " if ok else "⚠ ") + msg)
         return 0 if ok else 1
-    cfg = config.load_config()
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing was lifted."))
+    if not _authorized("decide", "blocks"):
         return 1
     ok, msg = response.lift_blocks(args.ref, "terminal")
     print(("✓ " if ok else "⚠ ") + msg)
@@ -864,6 +824,8 @@ def build_parser() -> argparse.ArgumentParser:
     from arx.modules import config_cli, remote
     config_cli.register(sub)
     remote.register(sub)
+    from arx import accounts_cli
+    accounts_cli.register(sub)
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
@@ -1050,7 +1012,8 @@ def main(argv: list[str] | None = None) -> int:
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
-                "console": cmd_console, "config": cmd_config, "remote": cmd_remote}
+                "console": cmd_console, "config": cmd_config, "remote": cmd_remote,
+                "account": cmd_account}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.

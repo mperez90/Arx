@@ -6625,4 +6625,229 @@ ES = {
         'reactivar un equipo desactivado por palabras incorrectas (tu palabra)',
     '✓ enabled':
         '✓ reactivado',
+    # rc14 · cuentas de Arx
+    'an account name has 3 to 32 characters: lowercase letters, digits and . - _, starting with a letter':
+        'un nombre de cuenta tiene de 3 a 32 caracteres: minúsculas, dígitos y . - _, y empieza por letra',
+    '{name} is reserved':
+        '{name} está reservado',
+    'the security key needs {lo} to {hi} characters (a phrase is fine)':
+        'la clave de seguridad necesita de {lo} a {hi} caracteres (vale una frase)',
+    'that key is too common or too repetitive':
+        'esa clave es demasiado común o repetitiva',
+    'the key cannot contain the account name':
+        'la clave no puede contener el nombre de la cuenta',
+    'account {name} created as superadmin (by {by})':
+        'cuenta {name} creada como superadmin (por {by})',
+    'account {name} ({role}) invited by {actor}':
+        'cuenta {name} ({role}) invitada por {actor}',
+    '👤 Arx: {actor} invited {name} as {role}.':
+        '👤 Arx: {actor} invitó a {name} como {role}.',
+    'account {name} completed its enrollment':
+        'la cuenta {name} completó su alta',
+    'account {name} created as {role} by {actor}':
+        'cuenta {name} creada como {role} por {actor}',
+    '👤 Arx: {actor} created the account {name} ({role}).':
+        '👤 Arx: {actor} creó la cuenta {name} ({role}).',
+    'account {name} removed by {actor}':
+        'cuenta {name} borrada por {actor}',
+    '👤 Arx: {actor} removed the account {name}.':
+        '👤 Arx: {actor} borró la cuenta {name}.',
+    'account {name} removed':
+        'cuenta {name} borrada',
+    'permissions of {name}: {old} → {new} (by {actor})':
+        'permisos de {name}: {old} → {new} (por {actor})',
+    'permissions of {name}: {p}':
+        'permisos de {name}: {p}',
+    '{o} offered the superadmin role to {t}':
+        '{o} ofreció el puesto de superadmin a {t}',
+    '👑 Arx: {o} offered the superadmin role to {t}. It takes effect when {t} accepts (24 h).':
+        '👑 Arx: {o} ofreció el puesto de superadmin a {t}. Vale cuando {t} lo acepte (24 h).',
+    'offered to {t}: it takes effect when {t} accepts with their key and code (24 h)':
+        'ofrecido a {t}: vale cuando {t} lo acepte con su clave y su código (24 h)',
+    '{t} is now the superadmin (handed over by {o})':
+        '{t} es ahora el superadmin (lo entregó {o})',
+    '👑 Arx: {t} is now the superadmin; {o} stays as admin.':
+        '👑 Arx: {t} es ahora el superadmin; {o} queda como admin.',
+    'you are now the superadmin; {o} stays as admin':
+        'ahora eres el superadmin; {o} queda como admin',
+    '{a} asked for the superadmin role ({n}/{m})':
+        '{a} pidió el puesto de superadmin ({n}/{m})',
+    'noted ({n} of {m} admins)':
+        'anotado ({n} de {m} admins)',
+    'the superadmin {o} vetoed the claim for the role':
+        'el superadmin {o} vetó la petición del puesto',
+    '👑 Arx: {o} vetoed the claim for the superadmin role.':
+        '👑 Arx: {o} vetó la petición del puesto de superadmin.',
+    'vetoed':
+        'vetado',
+    'emergency succession: {n} is now the superadmin':
+        'sucesión de emergencia: {n} es ahora el superadmin',
+    '👑 Arx: emergency succession done, {n} is now the superadmin.':
+        '👑 Arx: sucesión de emergencia hecha, {n} es ahora el superadmin.',
+    'account {name} recovered with its seed: new key, new code, new seed':
+        'cuenta {name} recuperada con su semilla: clave, código y semilla nuevos',
+    '🔑 Arx: the account {name} was recovered with its seed (new key, new authenticator code, new seed). If it was not you, act now.':
+        '🔑 Arx: la cuenta {name} se recuperó con su semilla (clave nueva, código del autenticador nuevo y semilla nueva). Si no fuiste tú, actúa ya.',
+    'account {name} changed its security key':
+        'la cuenta {name} cambió su clave de seguridad',
+    'security key changed':
+        'clave de seguridad cambiada',
+    'unknown or disabled account':
+        'cuenta desconocida o desactivada',
+    'wrong key':
+        'clave incorrecta',
+    'Security key: ':
+        'Clave de seguridad: ',
+    '{name} authorized: {action}':
+        '{name} autorizó: {action}',
+    'unknown account':
+        'cuenta desconocida',
+    'too many failed codes for {name}: none accepted for another {m} min':
+        'demasiados códigos fallidos para {name}: no se acepta ninguno durante {m} min más',
+    'wrong or already used code':
+        'código incorrecto o ya usado',
+    'the role is admin or subadmin (there is only one superadmin: use transfer)':
+        'el rol es admin o subadmin (superadmin hay uno solo: usa transfer)',
+    '🚨 Arx: {a} asks for the superadmin role ({n} of {m} admins). The superadmin can veto it with  arx account veto':
+        '🚨 Arx: {a} pide el puesto de superadmin ({n} de {m} admins). El superadmin puede vetarlo con  arx account veto',
+    'nobody is asking for the role':
+        'nadie está pidiendo el puesto',
+    'account {name}: wrong security key':
+        'cuenta {name}: clave de seguridad incorrecta',
+    '⛔ {name} has no «{perm}» permission for this':
+        '⛔ {name} no tiene el permiso «{perm}» para esto',
+    '{name} has no «{perm}» permission for {action}':
+        '{name} no tiene el permiso «{perm}» para {action}',
+    'there are already accounts: the superadmin is {o}':
+        'ya hay cuentas: el superadmin es {o}',
+    '{actor} cannot create a {role} account':
+        '{actor} no puede crear una cuenta {role}',
+    'the account {name} already exists':
+        'la cuenta {name} ya existe',
+    'there is no invitation for {name}':
+        'no hay ninguna invitación para {name}',
+    'wrong or expired enrollment code':
+        'código de alta incorrecto o caducado',
+    'no account {name}':
+        'no hay ninguna cuenta {name}',
+    '{actor} cannot remove {name}':
+        '{actor} no puede borrar {name}',
+    'only a subadmin has a list of permissions':
+        'solo un subadmin tiene una lista de permisos',
+    '{actor} cannot change {name}':
+        '{actor} no puede cambiar {name}',
+    'only the superadmin can hand over the role':
+        'solo el superadmin puede entregar el puesto',
+    'the role goes to an active admin account':
+        'el puesto pasa a una cuenta admin activa',
+    'there is no role handover waiting for {t}':
+        'no hay ninguna entrega del puesto esperando a {t}',
+    'only an active admin can ask for the superadmin role':
+        'solo un admin activo puede pedir el puesto de superadmin',
+    'only the superadmin can veto':
+        'solo el superadmin puede vetar',
+    'account {name}: wrong recovery seed':
+        'cuenta {name}: semilla de recuperación incorrecta',
+    'the recovery words do not match':
+        'las palabras de recuperación no coinciden',
+    'account {name}: too many failed codes, locked for 15 min':
+        'cuenta {name}: demasiados códigos fallidos, bloqueada 15 min',
+    'It passes at {at} UTC unless vetoed.':
+        'Pasa a las {at} UTC si nadie lo veta.',
+    'Arx account: ':
+        'Cuenta de Arx: ',
+    'Authenticator code: ':
+        'Código del autenticador: ',
+    '\nAdd this account to your authenticator app (Google Authenticator, Microsoft Authenticator…):':
+        '\nAñade esta cuenta a tu aplicación de autenticación (Google Authenticator, Microsoft Authenticator…):',
+    '  Key to type by hand: {k}':
+        '  Clave para escribir a mano: {k}',
+    '  Or this link: {u}':
+        '  O este enlace: {u}',
+    '\nYour 12 recovery words. Write them on paper NOW and keep them off this server (a safe). They are shown only once; with them and root on this server you can get back in if you lose your phone or your computer:':
+        '\nTus 12 palabras de recuperación. Escríbelas en papel AHORA y guárdalas fuera de este servidor (una caja fuerte). Se muestran una sola vez; con ellas y root en este servidor puedes volver a entrar si pierdes el teléfono o el ordenador:',
+    'the Arx accounts: superadmin, admins and subadmins (rc14)':
+        'las cuentas de Arx: superadmin, admins y subadmins (rc14)',
+    'the accounts, their roles and permissions':
+        'las cuentas, sus roles y sus permisos',
+    'create the superadmin (a new install, or moving on from the authorization word)':
+        'crear el superadmin (una instalación nueva, o al dejar la palabra de autorización)',
+    'invite someone as admin or subadmin: they choose their own key':
+        'invitar a alguien como admin o subadmin: elige su propia clave',
+    'for a subadmin: read, operate, decide, maintain, configure':
+        'para un subadmin: read, operate, decide, maintain, configure',
+    'complete your enrollment with the code you were given':
+        'completar tu alta con el código que te dieron',
+    'remove an account below yours':
+        'borrar una cuenta por debajo de la tuya',
+    "change a subadmin's permissions":
+        'cambiar los permisos de un subadmin',
+    'comma-separated: read, operate, decide, maintain, configure':
+        'separados por comas: read, operate, decide, maintain, configure',
+    'change your security key':
+        'cambiar tu clave de seguridad',
+    'offer the superadmin role to an admin':
+        'ofrecer el puesto de superadmin a un admin',
+    'accept the superadmin role you were offered':
+        'aceptar el puesto de superadmin que te ofrecieron',
+    'emergency: ask for the superadmin role (two admins, 72 h, it can be vetoed)':
+        'emergencia: pedir el puesto de superadmin (dos admins, 72 h, se puede vetar)',
+    'the superadmin vetoes an emergency claim':
+        'el superadmin veta una petición de emergencia',
+    'with your 12 recovery words and root on this server: a new key, code and words':
+        'con tus 12 palabras de recuperación y root en este servidor: clave, código y palabras nuevos',
+    'New security key (12-128 characters; a phrase is fine): ':
+        'Clave de seguridad nueva (12-128 caracteres; vale una frase): ',
+    'The account stays pending: finish it with  arx account recover {name}  and your recovery words.':
+        'La cuenta queda pendiente: termínala con  arx account recover {name}  y tus palabras de recuperación.',
+    'This needs root:  sudo arx account …':
+        'Hace falta root:  sudo arx account …',
+    '✓ {name} is the superadmin of Arx on this server.':
+        '✓ {name} es el superadmin de Arx en este servidor.',
+    'Enrollment code you were given: ':
+        'Código de alta que te dieron: ',
+    'Your 12 recovery words, separated by spaces: ':
+        'Tus 12 palabras de recuperación, separadas por espacios: ',
+    '✓ Recovered: new key. Now a new authenticator entry and new recovery words (the old ones stop working).':
+        '✓ Recuperada: clave nueva. Ahora, una entrada nueva en el autenticador y palabras de recuperación nuevas (las anteriores dejan de valer).',
+    '✓ Invited. Give {name} this enrollment code (valid 48 h, once): {code}':
+        '✓ Invitación hecha. Dale a {name} este código de alta (vale 48 h, una vez): {code}',
+    '  {name} completes it on this server with:  sudo arx account enroll {name}':
+        '  {name} lo completa en este servidor con:  sudo arx account enroll {name}',
+    'Repeat it: ':
+        'Repítela: ',
+    'Code your app shows now (6 digits): ':
+        'Código que muestra tu aplicación ahora (6 dígitos): ',
+    '✓ Authenticator verified.':
+        '✓ Autenticador comprobado.',
+    'Word number {n}: ':
+        'Palabra número {n}: ',
+    '✓ Recovery words noted.':
+        '✓ Palabras de recuperación anotadas.',
+    'those are not the words: look at what you wrote':
+        'esas no son las palabras: mira lo que escribiste',
+    'No Arx accounts yet: the authorization word still works. Create the superadmin:  sudo arx account init <name>':
+        'Todavía no hay cuentas de Arx: la palabra de autorización sigue valiendo. Crea el superadmin:  sudo arx account init <nombre>',
+    '\n⚠ Only one person governs Arx here: if they lose their phone and their recovery words, nobody can. Invite an admin:  sudo arx account invite <name> --role admin':
+        '\n⚠ Aquí gobierna Arx una sola persona: si pierde su teléfono y sus palabras de recuperación, nadie podrá. Invita a un admin:  sudo arx account invite <nombre> --role admin',
+    '\n🚨 Emergency claim for the superadmin role by {who}.':
+        '\n🚨 Petición de emergencia del puesto de superadmin por {who}.',
+    'There are already accounts: the superadmin is {o}.':
+        'Ya hay cuentas: el superadmin es {o}.',
+    'they do not match':
+        'no coinciden',
+    'the Arx account this device acts as (rc14; default: yours)':
+        'la cuenta de Arx con la que actúa este equipo (rc14; por defecto, la tuya)',
+    'this device belongs to no active account (arx remote add … --account)':
+        'este equipo no pertenece a ninguna cuenta activa (arx remote add … --account)',
+    'the account {a} has no «{p}» permission':
+        'la cuenta {a} no tiene el permiso «{p}»',
+    'you can only add devices to your own account or to accounts below yours':
+        'solo puedes añadir equipos a tu cuenta o a las que están por debajo de la tuya',
+    'API key (shown as ***): ':
+        'Clave de la API (se ve como ***): ',
+    'AbuseIPDB API key (shown as ***): ':
+        'Clave de la API de AbuseIPDB (se ve como ***): ',
+    'CrowdSec bouncer key (shown as ***): ':
+        'Clave del bouncer de CrowdSec (se ve como ***): ',
 }

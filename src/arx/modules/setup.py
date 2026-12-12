@@ -15,7 +15,6 @@ muestra la configuración actual con los secretos redactados.
 """
 from __future__ import annotations
 
-import getpass
 import os
 import sys
 import socket
@@ -123,7 +122,7 @@ def _ask_secret(prompt: str, key: str | None = None) -> str:
         v = _from_answers(key, "")
         print(f"{prompt}: {'••••' if v else ''}")
         return v
-    return getpass.getpass(f"{prompt}: ").strip()
+    return config.read_masked(f"{prompt}: ").strip()
 
 
 def show() -> int:

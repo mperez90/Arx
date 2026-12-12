@@ -197,6 +197,55 @@ def hash_word(word: str) -> dict:
     return {"algo": "scrypt", "n": 2**14, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
 
 
+def read_masked(prompt: str) -> str:
+    """rc14: un secreto escrito o pegado se ve como «***» (un asterisco por carácter), nunca en claro. Sin terminal,
+    la primera línea de la entrada estándar (scripts). Borrar con la tecla de retroceso funciona; Ctrl+C cancela."""
+    import sys
+    stdin = sys.stdin
+    if stdin is None or not stdin.isatty():
+        try:
+            print(prompt, end="", flush=True)
+            line = stdin.readline() if stdin is not None else ""
+            print()
+            return line.strip()
+        except (EOFError, OSError):
+            return ""
+    try:
+        import termios
+        import tty
+    except ImportError:   # sin termios: sin eco, como siempre
+        import getpass
+        return getpass.getpass(prompt).strip()
+    fd = stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out, chars = sys.stdout, []
+    out.write(prompt)
+    out.flush()
+    try:
+        tty.setraw(fd)
+        while True:
+            ch = os.read(fd, 1).decode("utf-8", "ignore")
+            if ch in ("\r", "\n"):
+                break
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch == "\x04" and not chars:
+                break
+            if ch in ("\x7f", "\x08"):
+                if chars:
+                    chars.pop()
+                    out.write("\b \b")
+            elif ch and ch.isprintable():
+                chars.append(ch)
+                out.write("*")
+            out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\r\n")
+        out.flush()
+    return "".join(chars).strip()
+
+
 def read_word(prompt: str) -> str:
     """La palabra de autorización: sin eco en una terminal; sin terminal (un script, `ssh host arx …`), la primera línea
     de la entrada estándar, sin el aviso de getpass ni una traza si no llega nada (antes: EOFError a la cara)."""

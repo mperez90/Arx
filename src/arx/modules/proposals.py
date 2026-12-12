@@ -17,7 +17,6 @@ import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
 
-from arx import config
 from arx.i18n import tr
 from arx.modules import procsig, response
 from arx.redact import printable
@@ -264,13 +263,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
         if props:
             print(tr("\nApply one with:  arx proposals apply <id>\n"))
         return 0
-    cfg = config.load_config()
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return 1
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing was changed."))
+    from arx import accounts
+    if accounts.authorize("configure", f"proposals {action}") is None:
         return 1
     from arx.modules import hardening, noexec
     if str(pid).startswith("noexec:"):

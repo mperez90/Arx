@@ -174,7 +174,7 @@ class UndoCommand(unittest.TestCase):
         rc, out = self.run_cmd("aaaa", "otra")
         self.assertEqual(rc, 1)
         self.assertEqual(self.calls, [])
-        self.assertIn("No se deshizo nada", out)
+        self.assertIn("No se hizo nada", out)   # rc14: el mensaje es de accounts.authorize
 
     def test_the_right_word_undoes(self):
         rc, _out = self.run_cmd("aaaa", "la-palabra-buena")

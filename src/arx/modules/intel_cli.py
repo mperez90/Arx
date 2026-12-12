@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import sys
 import time
 
@@ -109,7 +108,7 @@ def _abuseipdb(args) -> int:
         return 0
     if args.key or args.key_stdin:
         key = sys.stdin.readline().strip() if args.key_stdin or not sys.stdin.isatty() \
-            else getpass.getpass(tr("AbuseIPDB API key (not shown): ")).strip()
+            else config.read_masked(tr("AbuseIPDB API key (shown as ***): ")).strip()
         if not key or len(key) < 32 or not key.isalnum():
             print(tr("That does not look like an AbuseIPDB key (letters and digits, about 80 characters)."))
             return 1
@@ -124,13 +123,8 @@ def _abuseipdb(args) -> int:
             print(tr("First the key:  arx intel abuseipdb --key"))
             return 1
         print(tr(WARNING))
-        cfg = config.load_config()
-        if not cfg.get("auth_word"):
-            print(tr("No authorization word configured. Run:  arx setup"))
-            return 1
-        word = config.read_word(tr("To turn reporting on, your authorization word: "))
-        if not config.verify_word(word, cfg.get("auth_word", {})):
-            print(tr("Wrong word. Nothing changed."))
+        from arx import accounts
+        if accounts.authorize("configure", "abuseipdb report on") is None:
             return 1
         _set(report=True)
         response.record({"kind": "intel_report_on", "sev": "info",
@@ -173,7 +167,7 @@ def _crowdsec(args) -> int:
     config.save_config(cfg)
     if args.key or args.key_stdin:
         key = sys.stdin.readline().strip() if args.key_stdin or not sys.stdin.isatty() \
-            else getpass.getpass(tr("CrowdSec bouncer key (not shown): ")).strip()
+            else config.read_masked(tr("CrowdSec bouncer key (shown as ***): ")).strip()
         if not key or len(key) < 16:
             print(tr("That does not look like a bouncer key (cscli bouncers add arx)."))
             return 1

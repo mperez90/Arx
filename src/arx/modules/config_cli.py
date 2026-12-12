@@ -234,13 +234,9 @@ def _hardens(spec: dict, new) -> bool:
 
 
 def _word_ok(cfg: dict) -> bool:
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return False
-    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing was changed."))
-        return False
-    return True
+    """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+    from arx import accounts
+    return accounts.authorize("configure", "config") is not None
 
 
 def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bool, str]:

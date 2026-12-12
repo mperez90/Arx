@@ -2407,6 +2407,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if not once and response._is_linux_root():   # rc13: lo sensible pedido desde fuera, cuando vence su espera
             from arx.modules import remote
             _quietly(lambda: remote.run_due(config.load_config() or cfg), [])
+            from arx import accounts   # rc14: una sucesión de emergencia que cumplió sus 72 h sin veto
+            _quietly(accounts.process_claims, None)
         expired = response.expire_blocks()  # auto-expira bloqueos Tier 1 vencidos
         if expired:
             print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))

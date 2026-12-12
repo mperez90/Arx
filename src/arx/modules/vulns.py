@@ -857,21 +857,15 @@ def run_cli(args) -> int:
         return _review_cli(cfg, new=bool(getattr(args, "new", False)))
     if cmd in ("apply", "undo"):
         from arx.modules import review
-        if not cfg.get("auth_word"):
-            print(tr("No authorization word configured. Run:  arx setup"))
-            return 1
-        if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
-            print(tr("Wrong word. Nothing changed."))
+        from arx import accounts
+        if accounts.authorize("configure", f"vulns {cmd}") is None:
             return 1
         ok, msg = (review.apply if cmd == "apply" else review.undo)(str(args.id))
         print(("✓ " if ok else "⚠ ") + printable(msg))
         return 0 if ok else 1
     if cmd == "off":
-        if not cfg.get("auth_word"):
-            print(tr("No authorization word configured. Run:  arx setup"))
-            return 1
-        if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
-            print(tr("Wrong word. Nothing changed."))
+        from arx import accounts
+        if accounts.authorize("configure", f"vulns {cmd}") is None:
             return 1
         cfg.setdefault("vulns", {})["enabled"] = False
         config.save_config(cfg)

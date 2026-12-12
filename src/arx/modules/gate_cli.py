@@ -56,15 +56,10 @@ def register(sub) -> None:
     s.add_parser("run", help=tr("the service (systemd runs it)"))
 
 
-def _word(cfg: dict) -> bool:
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return False
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing changed."))
-        return False
-    return True
+def _word(cfg: dict, perm: str = "configure", action: str = "gate") -> bool:
+    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+    from arx import accounts
+    return accounts.authorize(perm, action) is not None
 
 
 def _set(**values) -> dict:
@@ -172,7 +167,7 @@ def run(args: argparse.Namespace) -> int:
         if s["mode"] == "off" or (cmd == "observe" and s["mode"] == "observe"):
             print(tr("Nothing to change (the gate is {mode}).", mode=s["mode"]))
             return 0
-        if not _word(cfg):
+        if not _word(cfg, "maintain" if cmd == "observe" else "configure", f"gate {cmd}"):
             return 1
         if cmd == "off":
             # el bloqueo previo se apaga; el proceso sigue (quién abre los ficheros sensibles): al reiniciar, sin zonas

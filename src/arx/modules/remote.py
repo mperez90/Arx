@@ -131,7 +131,8 @@ def render_keys(d: dict, arx_path: str = "/usr/bin/arx") -> str:
     return "\n".join(lines) + "\n"
 
 
-def add_device(name: str, key_line: str, trusted: bool = False, breakglass: bool = False) -> tuple[bool, str]:
+def add_device(name: str, key_line: str, trusted: bool = False, breakglass: bool = False,
+               account: str | None = None) -> tuple[bool, str]:
     try:
         k = parse_key(key_line)
     except ValueError as e:
@@ -143,6 +144,7 @@ def add_device(name: str, key_line: str, trusted: bool = False, breakglass: bool
     if did in d["devices"]:
         return False, tr("that key is already enrolled as {name} ({id})", name=d["devices"][did].get("name"), id=did)
     d["devices"][did] = {"name": str(name)[:40], "type": k["type"], "blob": k["blob"], "fp": k["fp"],
+                         **({"account": account} if account else {}),
                          "trusted": bool(trusted), "breakglass": bool(breakglass),
                          "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     _save(d)
@@ -323,6 +325,19 @@ def classify(argv: list[str]) -> tuple[str | None, str]:
     return None, tr("not available remotely: do it on the server")
 
 
+def perm_for(level: str, name: str) -> str:
+    """El permiso de cuenta que pide un comando remoto (rc14)."""
+    if level == READ:
+        return "read"
+    if level == OPERATE:
+        return "operate"
+    if name in ("protect unlock",):
+        return "maintain"
+    if name.startswith("config") or name in ("ai shadow", "ai level", "blocks share"):
+        return "configure"
+    return "decide"
+
+
 def decide(dev: dict, level: str, name: str, is_inside: bool) -> tuple[str, str]:
     """("run"|"schedule"|"deny", motivo)."""
     if level == READ or level == OPERATE:
@@ -401,7 +416,18 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
                 allowed=False, **base)
         print("⛔ " + name)
         return 2
-    action, why = decide(dev, level, name, where)
+    from arx import accounts
+    acct = dev.get("account") if accounts.exist() else None
+    if accounts.exist():
+        a = accounts.load()["accounts"].get(acct or "")
+        if not a or a.get("status") not in ("active",):
+            action, why = "deny", tr("this device belongs to no active account (arx remote add … --account)")
+        elif perm_for(level, name) not in accounts.perms_of(a):
+            action, why = "deny", tr("the account {a} has no «{p}» permission", a=acct, p=perm_for(level, name))
+        else:
+            action, why = decide(dev, level, name, where)
+    else:
+        action, why = decide(dev, level, name, where)
     if action == "deny":
         _record("remote_command", "med", tr("arx remote ({name}, {origin}): refused «{cmd}»: {why}",
                                             name=dev.get("name"), origin=origin, cmd=shown, why=why),
@@ -410,7 +436,8 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
         return 2
     word = None
     if level in (OPERATE, SENSITIVE):
-        problem = _code_ok(code or _ask(tr("Your 6-digit code: "), False, stdin))
+        typed = code or _ask(tr("Your 6-digit code: "), False, stdin)
+        problem = accounts.check_code(acct, typed) if acct else _code_ok(typed)
         if problem:
             _record("remote_command", "med", tr("arx remote ({name}, {origin}): wrong code for «{cmd}»",
                                                 name=dev.get("name"), origin=origin, cmd=shown),
@@ -418,8 +445,10 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
             print("⛔ " + problem)
             return 2
     if level == SENSITIVE:
-        word = _ask(tr("Authorization word: "), True, stdin)
-        if not cfg.get("auth_word") or not config.verify_word(word, cfg.get("auth_word", {})):
+        word = _ask(tr("Security key: ") if acct else tr("Authorization word: "), True, stdin)
+        ok_word = accounts.verify_pw(word, accounts.load()["accounts"][acct].get("pw")) if acct else \
+            bool(cfg.get("auth_word")) and config.verify_word(word, cfg.get("auth_word", {}))
+        if not ok_word:
             _record("remote_command", "high", tr("arx remote ({name}, {origin}): wrong word for «{cmd}»",
                                                  name=dev.get("name"), origin=origin, cmd=shown),
                     allowed=False, level=level, **base)
@@ -449,6 +478,9 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
         return 0 if ok else 1
     if argv[:2] in (["remote", "queue"], ["remote", "log"]):
         return print_queue() if argv[1] == "queue" else print_log()
+    if acct:   # ya autenticado: los comandos no vuelven a preguntar, y solo para lo que su rol permite
+        with accounts.preauthorized(acct):
+            return _run_cli(argv, None)
     return _run_cli(argv, word)
 
 
@@ -819,6 +851,7 @@ def register(sub) -> None:
     g.add_argument("--key-file", help=tr("a .pub file"))
     a.add_argument("--trusted", action="store_true",
                    help=tr("it may make sensitive changes, but only when connected from inside the server's network"))
+    a.add_argument("--account", help=tr("the Arx account this device acts as (rc14; default: yours)"))
     a.add_argument("--breakglass", action="store_true",
                    help=tr("from outside too, delayed and announced (needs a FIDO2 sk- key with a PIN)"))
     r = s.add_parser("remove", help=tr("remove a device (no word: it only hardens)"))
@@ -848,13 +881,9 @@ def _root() -> bool:
 
 
 def _word(cfg: dict) -> bool:
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return False
-    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing was done."))
-        return False
-    return True
+    """rc14: gestionar `arx remote` pide una cuenta con «configure», su clave y su código."""
+    from arx import accounts
+    return accounts.authorize("configure", "remote") is not None
 
 
 def run(args) -> int:
@@ -911,9 +940,18 @@ def run(args) -> int:
             except OSError as e:
                 print(tr("cannot read {f}: {e}", f=args.key_file, e=type(e).__name__))
                 return 1
-        if not _word(cfg):
+        from arx import accounts
+        who = accounts.authorize("configure", "remote add")
+        if who is None:
             return 1
-        ok, res = add_device(args.name, key, args.trusted, args.breakglass)
+        account = args.account or (who if who != "word" else None)
+        if accounts.exist():
+            target = accounts.load()["accounts"].get(account or "")
+            actor = accounts.load()["accounts"].get(who) or {}
+            if not target or (account != who and not accounts.can_manage(actor, target)):
+                print("⚠ " + tr("you can only add devices to your own account or to accounts below yours"))
+                return 1
+        ok, res = add_device(args.name, key, args.trusted, args.breakglass, account)
         if not ok:
             print("⚠ " + res)
             return 1

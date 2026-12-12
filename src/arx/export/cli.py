@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import secrets
 import sys
 import time
@@ -121,7 +120,7 @@ def _list(_args) -> int:
 def _read_secret(prompt: str, from_stdin: bool) -> str:
     if from_stdin or not sys.stdin.isatty():
         return sys.stdin.readline().strip()
-    return getpass.getpass(prompt).strip()
+    return config.read_masked(prompt).strip()
 
 
 def _split(v):

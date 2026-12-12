@@ -65,15 +65,10 @@ def register(sub) -> None:
     kt.add_argument("provider", nargs="?", choices=[p for p, _ in KEY_PROVIDERS])
 
 
-def _word(cfg: dict) -> bool:
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return False
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing changed."))
-        return False
-    return True
+def _word(cfg: dict, perm: str = "configure", action: str = "ai settings") -> bool:
+    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+    from arx import accounts
+    return accounts.authorize(perm, action) is not None
 
 
 def offer(cfg: dict) -> str | None:
@@ -249,7 +244,7 @@ def learned_cmd(cfg: dict, add: str | None, fp: str | None, forget: str | None) 
             return 1
         print(tr("Treat as normal for {d} days exactly this: {detail}", d=decisions.LEARNED_TTL_DAYS,
                  detail=printable(str(f.get("detail") or ""))[:200]))
-        if not _word(cfg):
+        if not _word(cfg, "decide", "learn as normal"):
             return 1
         ok, why = decisions.learn(beh["fp"], beh["parts"], "terminal", detail=f.get("detail"), sev=f.get("sev"))
         print(tr("✓ learned: {bfp}", bfp=beh["fp"]) if ok else tr("Not learned: {why}", why=why))
@@ -303,8 +298,7 @@ def _read_key(from_stdin: bool) -> str:
     import sys
     if from_stdin:
         return (sys.stdin.readline() or "").strip()
-    import getpass
-    return getpass.getpass(tr("API key (not shown): ")).strip()
+    return config.read_masked(tr("API key (shown as ***): ")).strip()
 
 
 def test_provider(cfg: dict, prov: str) -> tuple[bool, str]:
@@ -429,13 +423,9 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _ask_word_ok(cfg: dict) -> bool:
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return False
-    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing was done."))
-        return False
-    return True
+    """rc14: deshacer o cambiar lo que decidió la IA cuando afloja: una cuenta con «decide», su clave y su código."""
+    from arx import accounts
+    return accounts.authorize("decide", "ai pending") is not None
 
 
 def pending_cmd(cfg: dict, sub: str, rid: str | None, option: str | None) -> int:

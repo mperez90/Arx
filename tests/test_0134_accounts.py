@@ -1,0 +1,203 @@
+"""rc14 · las cuentas de Arx: superadmin, admins y subadmins, TOTP obligatorio, semilla BIP-39 y sucesión.
+
+Diseño aprobado por Mauricio el 2026-12-12 (DevelopDocs/diseno-cuentas-rc14.md).
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import accounts, config, totp  # noqa: E402
+
+KEY = "una frase larga de verdad"
+MKEY = "otra frase distinta y larga"
+
+
+def code_for(secret, t=None):
+    import base64
+    t = time.time() if t is None else t
+    return totp._code(base64.b32decode(secret), int(t // totp.STEP_S))
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
+        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        accounts.SCRYPT_N = 2 ** 10   # rápido en las pruebas
+        self.addCleanup(setattr, accounts, "SCRYPT_N", 2 ** 15)
+        self.records, self.sent = [], []
+        for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
+                  mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def superadmin(self, name="mperez"):
+        ok, why, secret, seed = accounts.init_superadmin(name, "Mauricio Pérez", KEY)
+        self.assertTrue(ok, why)
+        self.assertIsNone(accounts.check_code(name, code_for(secret)))
+        return secret, seed
+
+    def member(self, actor, name, role, perms=()):
+        ok, code = accounts.invite(actor, name, name, role, list(perms))
+        self.assertTrue(ok, code)
+        ok, why, secret, seed = accounts.enroll(name, code, MKEY)
+        self.assertTrue(ok, why)
+        self.assertIsNone(accounts.check_code(name, code_for(secret)))
+        return secret, seed
+
+
+class Validation(_Base):
+    def test_names(self):
+        self.assertIsNone(accounts.name_problem("mperez"))
+        self.assertIsNone(accounts.name_problem("ana.gomez_2"))
+        for bad in ("ab", "Mperez", "1ana", "ana gomez", "año", "a" * 33, "root", "arx", "ana;rm", ""):
+            self.assertIsNotNone(accounts.name_problem(bad), bad)
+
+    def test_keys(self):
+        self.assertIsNone(accounts.password_problem(KEY, "mperez"))
+        self.assertIsNone(accounts.password_problem("Ñandú y café con 12 €", "mperez"))
+        for bad in ("corta", "x" * 129, "password1234", "aaaaaaaaaaaaaaa", "mperez es mi clave", ""):
+            self.assertIsNotNone(accounts.password_problem(bad, "mperez"), bad)
+
+
+class Seed(_Base):
+    def test_bip39_vectors_and_checksum(self):
+        self.assertEqual(" ".join(accounts.new_seed("en", bytes(16))),
+                         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about")
+        self.assertEqual(" ".join(accounts.new_seed("en", bytes.fromhex("80" * 16))),
+                         "letter advice cage absurd amount doctor acoustic avoid letter advice cage above")
+        es = accounts.new_seed("es")
+        self.assertEqual(len(es), 12)
+        ent = accounts.seed_entropy(" ".join(es))
+        self.assertIsNotNone(ent)
+        self.assertEqual(accounts.seed_entropy(" ".join(accounts._plain(w).upper() for w in es)), ent,
+                         "sin tildes y en mayúsculas también vale")
+        self.assertIsNone(accounts.seed_entropy(" ".join(es[:11])))
+        self.assertIsNone(accounts.seed_entropy(" ".join(es[:11] + ["noexiste"])))
+
+
+class Codes(_Base):
+    def test_each_code_once_and_five_failures_lock_the_account(self):
+        secret, _ = self.superadmin()
+        now = time.time() + 120
+        c = code_for(secret, now)
+        self.assertIsNone(accounts.check_code("mperez", c, now))
+        self.assertIsNotNone(accounts.check_code("mperez", c, now), "un código no sirve dos veces")
+        for _ in range(4):
+            accounts.check_code("mperez", "000000", now)
+        self.assertIn("account_locked_out", self.records)
+        self.assertIn("15", accounts.check_code("mperez", code_for(secret, now + 30), now + 30))
+
+
+class Roles(_Base):
+    def test_who_manages_whom(self):
+        self.superadmin()
+        self.member("mperez", "ana", "admin")
+        self.member("ana", "luis", "subadmin", ["read", "maintain"])
+        self.assertEqual(accounts.perms_of(accounts.load()["accounts"]["luis"]), {"read", "maintain"})
+        ok, _ = accounts.invite("ana", "pedro", "Pedro", "admin", [])
+        self.assertFalse(ok, "un admin no crea admins")
+        ok, _ = accounts.invite("luis", "eva", "Eva", "subadmin", ["read"])
+        self.assertFalse(ok, "un subadmin no gestiona cuentas")
+        self.assertFalse(accounts.remove("ana", "mperez")[0], "nadie toca al superadmin")
+        self.assertTrue(accounts.set_perms("mperez", "luis", ["read", "decide"])[0],
+                        "el superadmin gestiona lo que creó otro")
+        self.assertTrue(accounts.remove("mperez", "luis")[0])
+        self.assertNotIn("luis", accounts.load()["accounts"])
+        self.assertFalse(accounts.add("mperez", "otro", "", "superadmin", [], KEY)[0], "solo hay un superadmin")
+
+    def test_an_invitation_is_once_and_expires(self):
+        self.superadmin()
+        ok, code = accounts.invite("mperez", "ana", "Ana", "admin", [])
+        self.assertFalse(accounts.enroll("ana", "AAAA-BBBB-CCCC", MKEY)[0])
+        self.assertFalse(accounts.enroll("ana", code, MKEY, now=time.time() + 49 * 3600)[0])
+        self.assertTrue(accounts.enroll("ana", code, MKEY)[0])
+        self.assertFalse(accounts.enroll("ana", code, MKEY)[0], "un solo uso")
+
+
+class Succession(_Base):
+    def test_transfer_needs_both_sides(self):
+        self.superadmin()
+        self.member("mperez", "ana", "admin")
+        self.assertFalse(accounts.transfer_accept("ana")[0], "sin oferta, nada")
+        self.assertTrue(accounts.transfer_start("mperez", "ana")[0])
+        self.assertEqual(accounts.owner(), "mperez", "hasta que acepte, sigue el mismo")
+        self.assertTrue(accounts.transfer_accept("ana")[0])
+        self.assertEqual(accounts.owner(), "ana")
+        self.assertEqual(accounts.load()["accounts"]["mperez"]["role"], "admin")
+
+    def test_emergency_claim_two_admins_72h_and_veto(self):
+        self.superadmin()
+        self.member("mperez", "ana", "admin")
+        self.member("mperez", "luis", "admin")
+        t0 = time.time()
+        accounts.claim("ana", now=t0)
+        self.assertIsNone(accounts.load()["claims"]["since"], "con un admin no corre el plazo")
+        accounts.claim("luis", now=t0 + 10)
+        self.assertIsNone(accounts.process_claims(now=t0 + 3600))
+        self.assertTrue(accounts.veto("mperez")[0])
+        self.assertNotIn("claims", accounts.load())
+        accounts.claim("ana", now=t0)
+        accounts.claim("luis", now=t0 + 10)
+        self.assertEqual(accounts.process_claims(now=t0 + 10 + 72 * 3600), "ana")
+        self.assertEqual(accounts.owner(), "ana")
+
+
+class Recover(_Base):
+    def test_the_seed_gives_a_new_key_code_and_seed(self):
+        old_secret, seed = self.superadmin()
+        self.assertFalse(accounts.recover("mperez", " ".join(accounts.new_seed("es")), KEY + " nueva")[0])
+        ok, why, secret, seed2 = accounts.recover("mperez", " ".join(seed), KEY + " nueva")
+        self.assertTrue(ok, why)
+        self.assertNotEqual(secret, old_secret)
+        self.assertFalse(accounts.recover("mperez", " ".join(seed), KEY + " otra")[0], "la semilla vieja ya no vale")
+        self.assertIsNone(accounts.authenticate("mperez", KEY + " nueva", code_for(secret)))
+        self.assertTrue(self.sent)
+
+
+class Authorize(_Base):
+    def test_without_accounts_the_word_still_works(self):
+        config.save_config({"auth_word": config.hash_word("palabra")})
+        self.assertEqual(accounts.authorize("decide", "x", ask_secret=lambda p: "palabra"), "word")
+        self.assertIsNone(accounts.authorize("decide", "x", ask_secret=lambda p: "otra"))
+
+    def test_account_key_code_and_permission(self):
+        secret, _ = self.superadmin()
+        self.member("mperez", "luis", "subadmin", ["read"])
+        sec_luis = config.load_secrets()["accounts_totp"]["luis"]
+        answers = iter(["luis"])
+        self.assertIsNone(accounts.authorize("decide", "unlock", ask=lambda p: next(answers),
+                                             ask_secret=lambda p: MKEY), "sin el permiso")
+        t = time.time() + 300
+        with mock.patch("time.time", lambda: t):
+            answers = iter(["mperez", code_for(secret, t)])
+            self.assertEqual(accounts.authorize("decide", "unlock", ask=lambda p: next(answers),
+                                                ask_secret=lambda p: KEY), "mperez")
+            answers = iter(["mperez", code_for(secret, t + 30)])
+            self.assertIsNone(accounts.authorize("decide", "unlock", ask=lambda p: next(answers),
+                                                 ask_secret=lambda p: "mala clave larga"))
+        self.assertTrue(sec_luis)
+
+    def test_a_preauthorized_session_answers_only_within_its_role(self):
+        self.superadmin()
+        self.member("mperez", "luis", "subadmin", ["read", "maintain"])
+        with accounts.preauthorized("luis"):
+            self.assertEqual(accounts.authorize("maintain", "protect unlock"), "luis")
+            self.assertIsNone(accounts.authorize("configure", "config set"))
+
+
+if __name__ == "__main__":
+    unittest.main()

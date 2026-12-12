@@ -138,15 +138,10 @@ def _isolate(ws, args) -> int:
     return 0
 
 
-def _word(cfg: dict) -> bool:
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
-        return False
-    word = config.read_word(tr("Authorization word: "))
-    if not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing changed."))
-        return False
-    return True
+def _word(cfg: dict, perm: str = "configure", action: str = "witness") -> bool:
+    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+    from arx import accounts
+    return accounts.authorize(perm, action) is not None
 
 
 def parse_duration(text: str | None) -> int | None:
@@ -237,7 +232,7 @@ def run(args: argparse.Namespace) -> int:
         if not secs:
             print(tr("Say how long: arx witness pause 30m (s, m, h, d; at most 24 h)."))
             return 1
-        if not _word(cfg):
+        if not _word(cfg, "maintain", "witness pause"):
             return 1
         p = witness.set_pause(secs, args.reason)
         witness.beat_once(cfg)  # que el testigo lo sepa ya, no al minuto

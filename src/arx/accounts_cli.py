@@ -1,0 +1,237 @@
+"""Arx · `arx account` — las cuentas desde la terminal (rc14). Ver arx/accounts.py y DevelopDocs/diseno-cuentas-rc14.md.
+
+    arx account                         las cuentas, sus roles y permisos, y quién es el superadmin
+    arx account init <nombre>           crear el superadmin (instalación nueva, o al migrar desde la palabra)
+    arx account invite <nombre> --role admin|subadmin [--perms read,operate,…] [--display «…»]
+    arx account enroll <nombre>         la persona invitada completa su alta (código, clave, autenticador, semilla)
+    arx account remove <nombre>         borrar una cuenta por debajo
+    arx account perms <nombre> <permisos>
+    arx account passwd                  cambiar tu clave
+    arx account transfer <admin>        ofrecer el puesto de superadmin; quien lo recibe: arx account accept
+    arx account claim | veto            sucesión de emergencia (dos admins, 72 h) y su veto
+    arx account recover <nombre>        con la semilla y root en el servidor: clave, autenticador y semilla nuevos
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+
+from arx import accounts, config, totp
+from arx.i18n import tr
+
+
+def register(sub) -> None:
+    p = sub.add_parser("account", help=tr("the Arx accounts: superadmin, admins and subadmins (rc14)"))
+    s = p.add_subparsers(dest="account_cmd")
+    s.add_parser("list", help=tr("the accounts, their roles and permissions"))
+    i = s.add_parser("init", help=tr("create the superadmin (a new install, or moving on from the authorization word)"))
+    i.add_argument("name")
+    i.add_argument("--display", default="")
+    v = s.add_parser("invite", help=tr("invite someone as admin or subadmin: they choose their own key"))
+    v.add_argument("name")
+    v.add_argument("--role", required=True, choices=["admin", "subadmin"])
+    v.add_argument("--perms", default="read", help=tr("for a subadmin: read, operate, decide, maintain, configure"))
+    v.add_argument("--display", default="")
+    e = s.add_parser("enroll", help=tr("complete your enrollment with the code you were given"))
+    e.add_argument("name")
+    r = s.add_parser("remove", help=tr("remove an account below yours"))
+    r.add_argument("name")
+    pe = s.add_parser("perms", help=tr("change a subadmin's permissions"))
+    pe.add_argument("name")
+    pe.add_argument("perms", help=tr("comma-separated: read, operate, decide, maintain, configure"))
+    s.add_parser("passwd", help=tr("change your security key"))
+    t = s.add_parser("transfer", help=tr("offer the superadmin role to an admin"))
+    t.add_argument("name")
+    s.add_parser("accept", help=tr("accept the superadmin role you were offered"))
+    s.add_parser("claim", help=tr("emergency: ask for the superadmin role (two admins, 72 h, it can be vetoed)"))
+    s.add_parser("veto", help=tr("the superadmin vetoes an emergency claim"))
+    rc = s.add_parser("recover", help=tr("with your 12 recovery words and root on this server: a new key, code and words"))
+    rc.add_argument("name")
+
+
+# ── preguntas ────────────────────────────────────────────────────────────────
+def _ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        return ""
+
+
+def _new_key(name: str) -> str | None:
+    for _ in range(3):
+        k1 = config.read_word(tr("New security key (12-128 characters; a phrase is fine): "))
+        problem = accounts.password_problem(k1, name)
+        if problem:
+            print("⚠ " + problem)
+            continue
+        if config.read_word(tr("Repeat it: ")) != k1:
+            print("⚠ " + tr("they do not match"))
+            continue
+        return k1
+    return None
+
+
+def _actor(prompt_name: str | None = None) -> str | None:
+    """Quién actúa: su cuenta, su clave y su código (no se mira ningún permiso: eso lo decide cada operación)."""
+    name = prompt_name or os.environ.get("ARX_ACCOUNT") or _ask(tr("Arx account: "))
+    problem = accounts.authenticate(name, config.read_word(tr("Security key: ")), _ask(tr("Authenticator code: ")))
+    if problem:
+        print("⛔ " + problem)
+        return None
+    return name
+
+
+def show_totp(name: str, secret: str) -> None:
+    """El alta en el autenticador: un QR en la terminal si hay qrencode; si no, la clave en grupos y el enlace."""
+    import socket
+    uri = totp.uri(secret, f"{name}@{socket.gethostname()}")
+    print(tr("\nAdd this account to your authenticator app (Google Authenticator, Microsoft Authenticator…):"))
+    if shutil.which("qrencode") and sys.stdout.isatty():
+        subprocess.run(["qrencode", "-t", "ANSIUTF8", uri], check=False)
+    print(tr("  Key to type by hand: {k}", k=" ".join(secret[i:i + 4] for i in range(0, len(secret), 4))))
+    print(tr("  Or this link: {u}", u=uri))
+
+
+def verify_totp(name: str) -> bool:
+    for _ in range(3):
+        problem = accounts.check_code(name, _ask(tr("Code your app shows now (6 digits): ")))
+        if problem is None:
+            print(tr("✓ Authenticator verified."))
+            return True
+        print("⚠ " + problem)
+    return False
+
+
+def show_seed(seed: list[str]) -> bool:
+    """Las 12 palabras, una sola vez; luego se piden dos al azar para comprobar que quedaron apuntadas."""
+    print(tr("\nYour 12 recovery words. Write them on paper NOW and keep them off this server (a safe). They are "
+             "shown only once; with them and root on this server you can get back in if you lose your phone or your "
+             "computer:"))
+    for i in range(0, 12, 4):
+        print("   " + "   ".join(f"{n + 1:>2}. {w:<10}" for n, w in enumerate(seed[i:i + 4], start=i)))
+    picks = sorted(secrets.SystemRandom().sample(range(12), 2))
+    for _ in range(3):
+        got = [_ask(tr("Word number {n}: ", n=k + 1)) for k in picks]
+        if [accounts._plain(g) for g in got] == [accounts._plain(seed[k]) for k in picks]:
+            if sys.stdout.isatty():
+                print("\033[2J\033[H", end="")   # fuera de la pantalla
+            print(tr("✓ Recovery words noted."))
+            return True
+        print("⚠ " + tr("those are not the words: look at what you wrote"))
+    return False
+
+
+def _finish_enrollment(name: str, secret: str, seed: list[str]) -> int:
+    show_totp(name, secret)
+    if not verify_totp(name):
+        print(tr("The account stays pending: finish it with  arx account recover {name}  and your recovery words.",
+                 name=name))
+    show_seed(seed)
+    return 0
+
+
+# ── comandos ─────────────────────────────────────────────────────────────────
+def run(args: argparse.Namespace) -> int:
+    from arx.modules import response
+    cmd = getattr(args, "account_cmd", None) or "list"
+    if cmd != "list" and not response._is_linux_root():
+        print(tr("This needs root:  sudo arx account …"))
+        return 1
+    if cmd == "list":
+        d = accounts.load()
+        if not d["accounts"]:
+            print(tr("No Arx accounts yet: the authorization word still works. Create the superadmin:  "
+                     "sudo arx account init <name>"))
+            return 0
+        for n, a in sorted(d["accounts"].items(), key=lambda kv: accounts.ROLES.index(kv[1].get("role", "subadmin"))):
+            perms = "all" if a.get("role") != "subadmin" else (",".join(a.get("perms") or []) or "—")
+            print(f"  {n:<20} {a.get('role'):<11} {a.get('status'):<9} {perms:<36} {a.get('display', '')}")
+        if len(d["accounts"]) == 1:
+            print(tr("\n⚠ Only one person governs Arx here: if they lose their phone and their recovery words, nobody "
+                     "can. Invite an admin:  sudo arx account invite <name> --role admin"))
+        if d.get("claims"):
+            print(tr("\n🚨 Emergency claim for the superadmin role by {who}.", who=", ".join(d["claims"].get("by") or [])))
+        return 0
+    if cmd == "init":
+        if accounts.exist():
+            print(tr("There are already accounts: the superadmin is {o}.", o=accounts.owner()))
+            return 1
+        if config.load_config().get("auth_word") and accounts.authorize("configure", "account init") is None:
+            return 1
+        problem = accounts.name_problem(args.name)
+        if problem:
+            print("⚠ " + problem)
+            return 1
+        key = _new_key(args.name)
+        if not key:
+            return 1
+        ok, why, secret, seed = accounts.init_superadmin(args.name, args.display or args.name, key, by="cli")
+        if not ok:
+            print("⚠ " + why)
+            return 1
+        print(tr("✓ {name} is the superadmin of Arx on this server.", name=args.name))
+        return _finish_enrollment(args.name, secret, seed)
+    if cmd == "enroll":
+        code = _ask(tr("Enrollment code you were given: "))
+        key = _new_key(args.name)
+        if not key:
+            return 1
+        ok, why, secret, seed = accounts.enroll(args.name, code, key)
+        if not ok:
+            print("⚠ " + why)
+            return 1
+        return _finish_enrollment(args.name, secret, seed)
+    if cmd == "recover":
+        words = config.read_word(tr("Your 12 recovery words, separated by spaces: "))
+        key = _new_key(args.name)
+        if not key:
+            return 1
+        ok, why, secret, seed = accounts.recover(args.name, words, key)
+        if not ok:
+            print("⚠ " + why)
+            return 1
+        print(tr("✓ Recovered: new key. Now a new authenticator entry and new recovery words (the old ones stop "
+                 "working)."))
+        return _finish_enrollment(args.name, secret, seed)
+    if cmd == "accept":
+        actor = _actor()
+        if not actor:
+            return 1
+        ok, msg = accounts.transfer_accept(actor)
+        print(("✓ " if ok else "⚠ ") + msg)
+        return 0 if ok else 1
+    actor = _actor()
+    if not actor:
+        return 1
+    if cmd == "invite":
+        perms = [p.strip() for p in str(args.perms or "").split(",") if p.strip()]
+        ok, res = accounts.invite(actor, args.name, args.display or args.name, args.role, perms)
+        if not ok:
+            print("⚠ " + res)
+            return 1
+        print(tr("✓ Invited. Give {name} this enrollment code (valid 48 h, once): {code}", name=args.name, code=res))
+        print(tr("  {name} completes it on this server with:  sudo arx account enroll {name}", name=args.name))
+        return 0
+    if cmd == "remove":
+        ok, msg = accounts.remove(actor, args.name)
+    elif cmd == "perms":
+        ok, msg = accounts.set_perms(actor, args.name, [p.strip() for p in args.perms.split(",")])
+    elif cmd == "passwd":
+        key = _new_key(actor)
+        if not key:
+            return 1
+        ok, msg = accounts.passwd(actor, key)
+    elif cmd == "transfer":
+        ok, msg = accounts.transfer_start(actor, args.name)
+    elif cmd == "claim":
+        ok, msg = accounts.claim(actor)
+    elif cmd == "veto":
+        ok, msg = accounts.veto(actor)
+    else:
+        return 1
+    print(("✓ " if ok else "⚠ ") + msg)
+    return 0 if ok else 1

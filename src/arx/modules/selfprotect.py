@@ -54,6 +54,11 @@ def settings(cfg: dict | None) -> dict:
     return {"enabled": p.get("enabled") is True}
 
 
+def _accounts_print(snap: dict | None) -> str | None:
+    from arx import accounts
+    return accounts.snapshot_print(snap)
+
+
 def word_print(stored: dict | None) -> str | None:
     """Una huella de la palabra guardada (su hash scrypt), para comparar sin moverla."""
     if not isinstance(stored, dict) or not stored.get("hash"):
@@ -164,6 +169,12 @@ class Keeper:
     def __init__(self, cfg: dict | None, watch_path=None):
         self.cfg = cfg or {}
         self.word = (self.cfg.get("auth_word") or None)   # la de ESTE arranque: cambiarla después no abre nada
+        from arx import accounts                          # rc14: y las cuentas de ESTE arranque, igual
+        try:
+            self.accts = accounts.snapshot()
+        except Exception:  # noqa: BLE001
+            self.accts = {"accounts": {}, "secrets": {}}
+        self.acct_counters: dict = {}
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -409,7 +420,9 @@ class Keeper:
         except ValueError:
             req = {}
         op = req.get("op")
-        if op == "unlock" and req.get("scope") == "modules":
+        if op == "unlock" and self.accts.get("accounts"):   # rc14: con cuentas, solo una cuenta abre (la palabra no)
+            reply = self._unlock_account(req, pid)
+        elif op == "unlock" and req.get("scope") == "modules":
             reply = self._unlock_modules(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "lock" and req.get("scope") == "modules":
             self.mod_unlocked_until = 0.0
@@ -430,11 +443,47 @@ class Keeper:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
+                     "accounts": _accounts_print(self.accts),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
+
+    def _unlock_account(self, req: dict, pid) -> dict:
+        """rc14: la ventana (o la de módulos) con una cuenta: el gate comprueba su clave y su código contra la foto de
+        su arranque, con su propio contador; y solo entonces adopta las cuentas de ahora (las cambiaste con una de
+        antes). Con cuentas, la palabra ya no abre nada."""
+        from arx import accounts
+        name = str(req.get("account") or "")[:32]
+        problem = accounts.check_against(self.accts, name, str(req.get("key") or ""), str(req.get("code") or ""),
+                                         "maintain", self.acct_counters)
+        if problem:
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
+                                    "comm": _comm(pid) if pid else None, "account": name, "why": problem})
+            return {"ok": False, "why": problem}
+        try:
+            self.accts = accounts.snapshot()
+        except Exception:  # noqa: BLE001
+            pass
+        if req.get("scope") == "modules":
+            from arx.modules import modguard
+            try:
+                minutes = max(1, min(modguard.UNLOCK_MAX_MIN, int(req.get("minutes") or 10)))
+            except (TypeError, ValueError):
+                minutes = 10
+            self.mod_unlocked_until = time.time() + 60 * minutes
+            self._sync_modules()
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
+                                    "until": self.mod_unlocked_until, "account": name})
+            return {"ok": True, "until": self.mod_unlocked_until}
+        try:
+            minutes = max(1, min(UNLOCK_MAX_MIN, int(req.get("minutes") or 5)))
+        except (TypeError, ValueError):
+            minutes = 5
+        return self._unlock_until(time.time() + 60 * minutes, pid, "unlock")
 
     def _unlock(self, word: str, minutes, pid) -> dict:
         if not word or not config.verify_word(word, self.word or {}):
@@ -656,6 +705,11 @@ class StopPolicy:
     def __init__(self, cfg: dict | None, record=None):
         self.cfg = cfg or {}
         self.word = word_print((self.cfg or {}).get("auth_word"))
+        try:
+            from arx import accounts
+            self.accts = accounts.snapshot_print(accounts.snapshot())
+        except Exception:  # noqa: BLE001
+            self.accts = None
         self.record = record
         self.refused = 0
 
@@ -670,9 +724,19 @@ class StopPolicy:
             return "package"   # el preinst de una actualización de Arx (deja la marca justo antes de parar)
         st = ask_gate({"op": "status"})
         if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time() \
-                and st.get("word") in self._words():
+                and (st.get("word") in self._words() or (st.get("accounts") and st.get("accounts") in self._accts())):
             return "unlocked"
         return None
+
+    def _accts(self) -> set:
+        """La huella de las cuentas de su arranque y la de ahora (como con la palabra)."""
+        out = {self.accts}
+        try:
+            from arx import accounts
+            out.add(accounts.snapshot_print(accounts.snapshot()))
+        except Exception:  # noqa: BLE001
+            pass
+        return {x for x in out if x}
 
     def _words(self) -> set:
         """La huella de la palabra de su arranque y la de la configuración de ahora: tras cambiarla, el gate abre con
@@ -852,15 +916,14 @@ def modules_cmd(cfg: dict, args) -> int:
     if act in ("signed", "guard") and val not in (("auto", "off") if act == "signed" else ("observe", "off")):
         print(tr("Use: arx protect modules signed auto|on|off · arx protect modules guard enforce|observe|off"))
         return 2
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
+    from arx import accounts
+    creds = accounts.authorize_creds("maintain", f"protect modules {act}")
+    if creds is None:
         return 1
-    word = config.read_word(tr("Authorization word: "))
     minutes = max(1, min(modguard.UNLOCK_MAX_MIN, getattr(args, "minutes", 10) or 10))
-    r = ask_gate({"op": "unlock", "scope": "modules", "word": word, "minutes": minutes if act == "unlock" else 2})
-    if r is None and not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing changed."))
-        return 1
+    req = {"op": "unlock", "scope": "modules", "minutes": minutes if act == "unlock" else 2}
+    req.update({"word": creds[1]} if creds[0] == "word" else {"account": creds[0], "key": creds[1], "code": creds[2]})
+    r = ask_gate(req)
     if r is not None and not r.get("ok"):
         print(tr("Wrong word. Nothing changed."))
         return 1
@@ -909,19 +972,18 @@ def run(args) -> int:
         r = ask_gate({"op": "lock"})
         print(tr("✓ Window closed.") if r and r.get("ok") else tr("The gate did not answer."))
         return 0 if r else 1
-    if not cfg.get("auth_word"):
-        print(tr("No authorization word configured. Run:  arx setup"))
+    from arx import accounts
+    creds = accounts.authorize_creds("maintain" if cmd == "unlock" else "configure", f"protect {cmd}")
+    if creds is None:
         return 1
-    word = config.read_word(tr("Authorization word: "))
     minutes = max(1, min(UNLOCK_MAX_MIN, getattr(args, "minutes", 5) or 5))
-    r = ask_gate({"op": "unlock", "word": word, "minutes": minutes if cmd == "unlock" else 10})
+    req = {"op": "unlock", "minutes": minutes if cmd == "unlock" else 10}
+    req.update({"word": creds[1]} if creds[0] == "word" else {"account": creds[0], "key": creds[1], "code": creds[2]})
+    r = ask_gate(req)
     if r is not None and not r.get("ok"):   # el gate decide con la palabra de su arranque
         print(tr("Arx's self-protection still holds the word from when it started: use the previous word once and it "
                  "takes the new one. Nothing changed.") if r.get("why") == "stale_word"
               else tr("Wrong word. Nothing changed."))
-        return 1
-    if r is None and not config.verify_word(word, cfg.get("auth_word", {})):
-        print(tr("Wrong word. Nothing changed."))
         return 1
     if cmd == "unlock":
         if not r or not r.get("ok"):

@@ -94,7 +94,7 @@ class Learnable(_State):
         path.write_text(json.dumps(inc) + "\n")
         out = io.StringIO()
         with mock.patch.object(fingerprint, "content_hash", lambda path=None, pids=(): None), \
-                mock.patch.object(ai_cli, "_word", lambda cfg: True), mock.patch("sys.stdout", out):
+                mock.patch.object(ai_cli, "_word", lambda cfg, *a, **k: True), mock.patch("sys.stdout", out):
             rc = ai_cli.learned_cmd({}, "add", o["fp"], None)          # el proceso ya no vive: sin hash ahora
         self.assertEqual(rc, 0, out.getvalue())
         self.assertIsNotNone(decisions.learned(inc["bfp"], "med"))
