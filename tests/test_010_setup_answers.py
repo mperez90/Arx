@@ -79,6 +79,16 @@ class Answers(unittest.TestCase):
         self.assertFalse(cfg["llm_identity_actions"])
         self.assertNotIn(KEY, out)
         self.assertNotIn("sk-test-0123456789", out)
+        # lab de la CI (rc14): guardar los secretos al final borraba el TOTP que el superadmin escribió entre medias
+        import base64
+        import time
+
+        from arx import totp
+        secret = (store.get("accounts_totp") or {}).get("mperez")
+        self.assertTrue(secret, "el TOTP del superadmin sobrevive al final del asistente")
+        self.assertIn(secret.replace(" ", ""), open(enroll).read().replace(" ", ""), "es el mismo del fichero de alta")
+        code = totp._code(base64.b32decode(secret), int(time.time() // totp.STEP_S))
+        self.assertIsNone(accounts.authenticate("mperez", KEY, code), "y con él se entra")
 
     def test_missing_answers_take_the_wizard_defaults(self):
         rc, _ = self.run_setup(self.answers(dict(ADMIN)))

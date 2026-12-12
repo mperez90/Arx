@@ -461,6 +461,11 @@ def _run() -> int:
         }
     )
     config.save_config(cfg)
+    # rc14 (lab de la CI): `store` se cargó al principio; el superadmin escribió su TOTP en secrets.json entre medias.
+    # Sin esto, guardar `store` lo borraba y nadie podía entrar.
+    current = config.load_secrets()
+    if current.get("accounts_totp"):
+        store["accounts_totp"] = current["accounts_totp"]
     config.save_secrets(store)
 
     print(tr("\n✓ Configuration saved:"))

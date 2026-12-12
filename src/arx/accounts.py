@@ -686,6 +686,15 @@ class preauthorized:
         _PRE.pop()
 
 
+def _input(prompt: str) -> str:
+    """Una respuesta de la terminal; sin entrada (un script, </dev/null) es «nada», nunca una traza."""
+    try:
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+
+
 def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | None = None,
               need_code: bool = True) -> str | None:
     """Quién autoriza `action` (que pide el permiso `perm`): el nombre de la cuenta, «word» (sin cuentas todavía: la
@@ -699,7 +708,7 @@ def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | 
             return _PRE[-1]
         print(tr("⛔ {name} has no «{perm}» permission for this", name=_PRE[-1], perm=perm))
         return None
-    ask = ask or (lambda p: input(p))
+    ask = ask or _input
     ask_secret = ask_secret or config.read_word
     if not exist():
         cfg = config.load_config()
@@ -799,7 +808,7 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> tuple 
     """Como `authorize`, pero devuelve lo escrito para pasárselo al gate: (cuenta, clave, código) o ("word", palabra,
     None) sin cuentas todavía. None si no se autoriza."""
     import os
-    ask = ask or (lambda p: input(p))
+    ask = ask or _input
     ask_secret = ask_secret or config.read_word
     if not exist():
         cfg = config.load_config()
