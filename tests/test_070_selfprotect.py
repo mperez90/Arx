@@ -192,6 +192,58 @@ class GateSocket(Base):
         self.assertFalse(self.handle(k, {"op": "unlock", "word": "mala"})["ok"])
         self.assertEqual([e["action"] for e in k.poll()][-1], "self_unlock_refused")
 
+    def _accounts(self):
+        """rc14: un superadmin y un subadmin sin «maintain», creados antes de arrancar el gate."""
+        from arx import accounts
+        accounts.SCRYPT_N = 2 ** 10
+        self.addCleanup(setattr, accounts, "SCRYPT_N", 2 ** 15)
+        with mock.patch.object(accounts, "_record", lambda *a, **k: None), \
+                mock.patch.object(accounts, "_notify", lambda *a: None):
+            ok, _, secret, _seed = accounts.init_superadmin("mperez", "M", "una frase larga de verdad")
+            ok2, code = accounts.invite("mperez", "luis", "L", "subadmin", ["read"])
+            accounts.enroll("luis", code, "otra frase larga distinta")
+        return secret
+
+    def _code(self, secret, offset=0):
+        import base64
+
+        from arx import totp
+        return totp._code(base64.b32decode(secret), int((time.time() + offset) // totp.STEP_S))
+
+    def test_with_accounts_only_an_account_with_maintain_opens_and_the_word_no_longer_does(self):
+        secret = self._accounts()
+        k = selfprotect.Keeper(self.cfg)
+        self.assertFalse(self.handle(k, {"op": "unlock", "word": "buena"})["ok"], "con cuentas, la palabra no abre")
+        self.assertEqual(self.handle(k, {"op": "unlock", "account": "luis", "key": "otra frase larga distinta",
+                                         "code": "000000"})["why"], "account", "sin «maintain»")
+        self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "mala",
+                                         "code": self._code(secret)})["why"], "key")
+        r = self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
+                            "code": self._code(secret)})
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
+                                         "code": self._code(secret)})["why"], "code", "un código, una vez")
+        st = self.handle(k, {"op": "status"})
+        pol = selfprotect.StopPolicy(self.cfg)
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st):
+            self.assertEqual(pol.decide(), "unlocked")
+
+    def test_an_account_added_behind_the_gates_back_opens_nothing(self):
+        """Un root que edita accounts.json después de arrancar el gate no abre nada con eso."""
+        from arx import accounts
+        self._accounts()
+        k = selfprotect.Keeper(self.cfg)
+        d = accounts.load()
+        d["accounts"]["intruso"] = {**d["accounts"]["mperez"], "name": "intruso", "pw": accounts.hash_pw("una clave larga del intruso")}
+        accounts._save(d)
+        sec = config.load_secrets()
+        sec["accounts_totp"]["intruso"] = sec["accounts_totp"]["mperez"]
+        config.save_secrets(sec)
+        r = self.handle(k, {"op": "unlock", "account": "intruso", "key": "una clave larga del intruso",
+                            "code": self._code(sec["accounts_totp"]["intruso"])})
+        self.assertEqual((r["ok"], r["why"]), (False, "account"))
+
     def test_the_configuration_alone_does_not_switch_it_off(self):
         """Revisión de código: con protect.enabled=false en config.json, el gate soltaba el núcleo a los 2 s y root
         podía matar al guardián sin la palabra. Solo con la ventana de `arx protect off` (que la pide)."""
