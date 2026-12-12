@@ -173,7 +173,7 @@ class FindingsPruned(unittest.TestCase):
         self.r._pending_seen.clear()
         self.addCleanup(self.r._pending_seen.clear)
         self.r._findings_cache.update(sig=None, data=None)
-        self.r._pruned_at[0] = 0.0
+        self.r._pruned_at[0] = -self.r.PRUNE_EVERY_S   # como al arrancar (un runner recién encendido: monotonic < 1 h)
 
     def entry(self, ip, last, **k):
         fp = self.r.fingerprint(_scan(ip))

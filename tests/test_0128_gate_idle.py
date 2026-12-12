@@ -172,8 +172,11 @@ class ControlFiles(unittest.TestCase):
 
     def test_a_restarted_unit_is_walked_again(self):
         first = selfprotect.arx_cgfiles(self.root, now=1000.0)
+        # el guardián reiniciado: otro cgroup (en cgroupfs su inodo es el id del cgroup y no se reutiliza; aquí el
+        # nuevo se crea antes de borrar el viejo para que tampoco lo reutilice ext4 o tmpfs)
+        _cg(self.root, "arx.service.new", (12,), descendants=0)
         shutil.rmtree(os.path.join(self.root, "arx.service"))
-        _cg(self.root, "arx.service", (12,), descendants=0)          # el guardián reiniciado: otro cgroup
+        os.rename(os.path.join(self.root, "arx.service.new"), os.path.join(self.root, "arx.service"))
         again = selfprotect.arx_cgfiles(self.root, now=1002.0)
         self.assertNotEqual(set(again), set(first))
 
