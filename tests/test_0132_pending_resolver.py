@@ -231,7 +231,26 @@ class Provenance(_Base):
         self.assertFalse(self._prov(self.W, {**self.L, "acct": "otro"})["ok"])
         self.assertFalse(self._prov(self.W, {**self.L, "at": self.W["at"] - 8 * 86400})["ok"])
         self.assertFalse(self._prov(self.W, self.L, locked=("administrador",))["ok"], "cuenta bloqueada por Arx")
-        self.assertFalse(self._prov(self.W, self.L, actors={"administrador": {"signals": [{"kind": "x"}]}})["ok"])
+        self.assertFalse(self._prov(self.W, self.L, actors={"administrador": {"contained_at": "2026-12-12T00:00:00"}})["ok"],
+                         "una cuenta contenida")
+
+    # Las dos señales reales del señuelo (12-dic): el sudoers de la supervisión y la unidad de systemd del
+    # administrador. Para quien administra no hacen una intrusión (sin ejecución, C2 ni impacto).
+    ADMIN_SIGNALS = [{"cls": "persist", "sev": 3, "kind": "integrity", "fp": "a8f69258a8", "at": "2026-12-11T17:46:58"},
+                     {"cls": "privesc", "sev": 4, "kind": "integrity", "fp": "b9bbdd5a70", "at": "2026-12-12T06:30:37"}]
+
+    def test_the_change_itself_does_not_make_its_author_an_intruder(self):
+        """Señuelo, rc13: contaba cualquier historia con señales, y el cambio que se juzga es una señal en la historia
+        de quien lo hizo: «una sesión que Arx asocia a una intrusión» para el sudoers de nuestra supervisión."""
+        actors = {"administrador": {"privilege": "admin", "signals": self.ADMIN_SIGNALS}}
+        p = self._prov(self.W, self.L, actors=actors)
+        self.assertTrue(p["ok"], p["why"])
+        self.assertEqual(p["facts"]["author.account_in_an_intrusion"], (False, "arx"))
+        shell = {"cls": "exec", "sev": 4, "kind": "reverse_shell", "fp": "r1", "at": "2026-12-12T06:31:00"}
+        c2 = {"cls": "c2", "sev": 4, "kind": "egress", "fp": "c1", "at": "2026-12-12T06:32:00"}
+        hostile = {"administrador": {"privilege": "admin", "signals": [*self.ADMIN_SIGNALS, shell, c2]}}
+        self.assertTrue(intrusion.confirmed(hostile["administrador"]["signals"], "admin"))
+        self.assertFalse(self._prov(self.W, self.L, actors=hostile)["ok"], "una historia que sí confirma")
 
     def test_a_change_that_names_an_account_in_an_intrusion_is_never_verified(self):
         """f-u24: root, desde un origen conocido, dio de alta «test» (luego intrusa) y escribió /home/test/.bashrc."""

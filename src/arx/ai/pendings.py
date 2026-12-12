@@ -295,14 +295,26 @@ def session_login(auid: str, ses: str, before: float | None = None, logdir: str 
 
 
 def _intrusion_accounts() -> set[str]:
-    """Las cuentas de una intrusión: las que Arx bloqueó y las que tienen señales en su historia."""
+    """Las cuentas de una intrusión: las que Arx bloqueó, las contenidas y aquellas cuya historia CONFIRMA una
+    intrusión por las reglas del módulo de intrusión. Señuelo, rc13: contaba cualquier historia con señales, y el
+    propio cambio que se juzga es una señal en la historia de quien lo hizo: ningún cambio de una persona podía
+    aceptarse nunca (el sudoers de la supervisión, escrito por administrador, salía «de una intrusión»)."""
     from arx.modules import intrusion, response
     out = {str(a.get("user")) for a in response.locked_accounts() if a.get("user")}
     try:
         actors = intrusion.load().get("actors") or {}
     except Exception:  # noqa: BLE001 - sin la historia, al menos las bloqueadas
         actors = {}
-    out |= {str(u) for u, a in actors.items() if (a or {}).get("signals") or (a or {}).get("contained_at")}
+    for u, a in actors.items():
+        a = a or {}
+        if a.get("contained_at"):
+            out.add(str(u))
+            continue
+        try:
+            if intrusion.confirmed(a.get("signals") or [], a.get("privilege") or intrusion.privilege(u)):
+                out.add(str(u))
+        except Exception:  # noqa: BLE001 - una historia dañada cuenta como sospechosa
+            out.add(str(u))
     return out
 
 
