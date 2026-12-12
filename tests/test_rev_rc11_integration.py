@@ -52,8 +52,10 @@ class _Isolated(unittest.TestCase):
                                          "ARX_STATE_DIR": os.path.join(self.tmp, "state")})
         p.start()
         self.addCleanup(p.stop)
-        os.makedirs(os.environ["ARX_CONFIG_DIR"])
-        os.makedirs(os.environ["ARX_STATE_DIR"])
+        # exist_ok: un hilo rezagado de otra prueba puede crear el directorio del estado entre el patch y aquí (la CI
+        # de 5dfa1cf falló una vez con FileExistsError).
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
 
     def participate(self, on=True):
         config.save_config({"network": {"participate": on}})
