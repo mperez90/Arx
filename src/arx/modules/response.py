@@ -3496,9 +3496,13 @@ def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     if by != "ai":   # rc14 (señuelo): lo que acepta una persona deja de contar en la historia de ataque de su autor
         try:
             from arx.modules import intrusion
-            intrusion.forget_signal(fp, intrusion.actor_of(e)[0])
+            who = intrusion.forget_signal(fp)
         except Exception:  # noqa: BLE001 - la historia no impide aceptar
-            pass
+            who = None
+        if who:   # nunca en silencio: el paso que deja de contar, y en qué cuenta (pista D, HZ#14b)
+            record({"kind": "story_step_accepted", "sev": "info", "fp": fp, "account": who, "by": by,
+                    "detail": tr("{fp} accepted by {by}: it no longer counts in the attack story of {user}",
+                                 fp=fp, by=by, user=who)})
     if e["set"] == "untrusted_update":  # el preventivo y el veredicto de esa versión: los dos se levantan
         for other, oe in list(load_findings().items()):
             if oe.get("set") == "untrusted_update" and oe.get("item") == e["item"]:

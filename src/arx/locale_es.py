@@ -7044,4 +7044,6 @@ ES = {
         'parar al guardián es lo primero que hace un intruso; para pararlo a propósito: arx protect unlock (con una cuenta)',
     "Arx's self-protection opened by the account {a} until {t} UTC":
         'La autoprotección de Arx la abrió la cuenta {a} hasta las {t} UTC',
+    '{fp} accepted by {by}: it no longer counts in the attack story of {user}':
+        '{fp} aceptado por {by}: deja de contar en la historia de ataque de {user}',
 }

@@ -520,36 +520,38 @@ class TheStory(Base):
         self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 1)
         a = intrusion.load()["actors"]["test"]
         fp = next(sg["fp"] for sg in a["signals"] if sg.get("cls") == intrusion.PERSIST)
-        # otra cuenta (una intrusa contenida) con la MISMA huella en su historial: no se toca (pista D, HZ#14)
+        # una intrusa contenida con esa huella en su HISTORIAL, y otra con una huella viva: no se tocan (pista D,
+        # HZ#14, HZ#17: la cuenta sale de la propia historia, porque la entrada de findings no la guarda)
         with intrusion._lock, intrusion.config.locked("intrusion"):
             d = intrusion.load()
-            d["actors"]["mala"] = {"signals": [{"cls": intrusion.PERSIST, "sev": 3, "fp": fp, "kind": "integrity", "at": "2026-12-12T00:00:00"}],
-                                   "history": [{"cls": intrusion.EXEC, "sev": 4, "fp": "r1", "kind": "reverse_shell", "at": "2026-12-11T00:00:00"}],
+            d["actors"]["mala"] = {"signals": [{"cls": intrusion.PERSIST, "sev": 3, "fp": "viva", "kind": "integrity", "at": "2026-12-12T00:00:00"}],
+                                   "history": [{"cls": intrusion.EXEC, "sev": 4, "fp": fp, "kind": "reverse_shell", "at": "2026-12-11T00:00:00"}],
                                    "ips": [], "contained_at": "2026-12-11T00:00:00"}
             intrusion.config.write_json(intrusion._path(), d)
-        self.assertFalse(intrusion.forget_signal(fp, None), "sin cuenta atribuida, nada")
-        self.assertTrue(intrusion.forget_signal(fp, "test"))
+        self.assertIsNone(intrusion.forget_signal("viva"), "una cuenta contenida no olvida nada")
+        self.assertIsNone(intrusion.forget_signal("nadie-la-tiene"))
+        self.assertEqual(intrusion.forget_signal(fp), "test")
         d = intrusion.load()["actors"]
         self.assertNotIn(fp, [sg.get("fp") for sg in d["test"]["signals"]])
         self.assertIn(fp, d["test"]["cleared"])
         self.assertEqual(d["test"]["story_recorded"][0], len(d["test"]["signals"]), "la foto, al día y sin avisar")
-        self.assertEqual([sg["fp"] for sg in d["mala"]["signals"]], [fp], "la intrusa conserva su señal")
-        self.assertEqual(len(d["mala"]["history"]), 1)
+        self.assertEqual([sg["fp"] for sg in d["mala"]["signals"]], ["viva"], "la intrusa conserva su señal")
+        self.assertEqual([sg["fp"] for sg in d["mala"]["history"]], [fp], "y su historial")
         self.assertNotIn("cleared", d["mala"])
         self.step([login(), weak], at=30)
         self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 1,
                          "menguar no es noticia")
-        # arx accept por una persona llama a forget_signal con la cuenta a la que se atribuye; la IA, nunca (HZ#15)
-        finding = {"kind": "integrity", "set": "integrity", "item": "/etc/cron.d/x", "detail": "d",
-                   "target": {"path": "/etc/cron.d/x"}, "by": [{"auid": "1000"}]}
+        # arx accept por una persona llama a forget_signal y apunta qué cuenta perdió el paso; la IA, nunca (HZ#15)
+        finding = {"kind": "integrity", "set": "integrity", "item": "/etc/cron.d/x", "detail": "d"}   # como en findings.json
         with mock.patch.object(response, "load_findings", lambda: {"abc": finding}), \
                 mock.patch("arx.modules.baseline.accept", lambda s, i: True), \
                 mock.patch.object(response, "_active_block", lambda fp: False), \
                 mock.patch.object(response, "forget", lambda fp: None), \
-                mock.patch.object(intrusion, "_name_of_uid", lambda uid: "ana"), \
-                mock.patch.object(intrusion, "forget_signal") as fs:
-            self.assertIn("✓", response.accept("abc") or "")
-            fs.assert_called_once_with("abc", "ana")
+                mock.patch.object(intrusion, "forget_signal", return_value="ana") as fs:
+            self.assertIn("✓", response.accept("abc", by="mperez") or "")
+            fs.assert_called_once_with("abc")
+            noted = [r for r in self.records if r.get("kind") == "story_step_accepted"]
+            self.assertEqual((noted[-1]["account"], noted[-1]["by"]), ("ana", "mperez"))
             fs.reset_mock()
             self.assertIn("✓", response.accept("abc", by="ai") or "")
             fs.assert_not_called()

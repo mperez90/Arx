@@ -1312,31 +1312,33 @@ def _judge(actor: dict, now: datetime) -> None:
     actor["judged"] = judged
 
 
-def forget_signal(fp: str, user: str | None, now: datetime | None = None) -> bool:
-    """`arx accept` por una PERSONA: lo aceptado deja de ser una señal viva en la historia de la cuenta a la que se
-    atribuye ese hallazgo, y solo en ella (señuelo, rc14: el sudoers de la supervisión, ya aceptado, seguía en la
-    historia de `administrador` hasta que caducara la ventana). Otra cuenta con la misma huella (una intrusa contenida
-    que la tenga en su historial) no se toca, y el historial nunca (revisión de pista D, HZ#14). Queda juzgada en esa
-    cuenta (`cleared`). La foto de la historia se pone al día sin avisar. Nunca la llama la IA (HZ#15). Se llama FUERA
-    del bloqueo del estado de response (orden: intrusión → estado)."""
-    if not user:
-        return False
+def forget_signal(fp: str, now: datetime | None = None) -> str | None:
+    """`arx accept` por una PERSONA: lo aceptado deja de ser una señal viva en la historia de la cuenta que la tiene
+    (señuelo, rc14: el sudoers de la supervisión, ya aceptado, seguía en la historia de `administrador` hasta que
+    caducara la ventana). Una huella viva está en las señales de UNA sola cuenta (`note` no la repite), y de ahí sale
+    la cuenta: la entrada de findings no guarda a quién se atribuyó (revisión de pista D, HZ#17). Nunca se olvida en
+    una cuenta contenida ni con historia confirmada (eso lo juzga la contención, no una aceptación), y el historial no
+    se toca (HZ#14). Queda juzgada en esa cuenta (`cleared`); la foto de la historia se pone al día sin avisar. Nunca la
+    llama la IA (HZ#15). Devuelve la cuenta que perdió el paso, para apuntarlo. Se llama FUERA del bloqueo del estado
+    de response (orden: intrusión → estado)."""
     now = now or _now()
     with _lock, config.locked("intrusion"):
         d = load()
-        a = d["actors"].get(user)
-        if not a:
-            return False
-        sigs = [sg for sg in a.get("signals") or [] if not (isinstance(sg, dict) and sg.get("fp") == fp)]
-        if len(sigs) == len(a.get("signals") or []):
-            return False
-        cleared = dict(a.get("cleared") or {})
-        cleared[fp] = now.isoformat()
-        a.update(signals=sigs, cleared=cleared)
-        if a.get("story_recorded"):
-            a["story_recorded"] = _stamp(sigs)
-        config.write_json(_path(), d)
-    return True
+        for user, a in d["actors"].items():
+            sigs = a.get("signals") or []
+            if not any(isinstance(sg, dict) and sg.get("fp") == fp for sg in sigs):
+                continue
+            if a.get("contained_at") or confirmed(sigs, a.get("privilege") or privilege(user)):
+                return None
+            rest = [sg for sg in sigs if not (isinstance(sg, dict) and sg.get("fp") == fp)]
+            cleared = dict(a.get("cleared") or {})
+            cleared[fp] = now.isoformat()
+            a.update(signals=rest, cleared=cleared)
+            if a.get("story_recorded"):
+                a["story_recorded"] = _stamp(rest)
+            config.write_json(_path(), d)
+            return user
+    return None
 
 
 def human_cleared(user: str, now: datetime | None = None) -> None:
