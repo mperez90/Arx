@@ -231,8 +231,10 @@ def sweep(now: float | None = None) -> list[dict]:
             else counters
         if counters is None:
             return []
+    from arx.modules.selfprofile import section
     try:
-        exposed = set(noexec.exposed_units())
+        with section("exfil.exposed_units"):
+            exposed = set(noexec.exposed_units())
     except Exception:  # noqa: BLE001
         exposed = set()
     findings = step(subjects, counters, st, now, datetime.now().hour, exposed)

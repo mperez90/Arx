@@ -132,10 +132,12 @@ class Keeper:
         from arx.modules.selfprofile import section
         if cfg is not None:
             self.cfg = cfg
+        with section("keeper.arx_procs"):
+            procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
         with section("keeper.binds"):
             self._sync_binds()
         with section("keeper.modules"):
-            self._sync_modules()
+            self._sync_modules(procs)
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -165,7 +167,7 @@ class Keeper:
                 return
         try:
             with section("keeper.procs"):
-                self.sg.protect(arx_procs())
+                self.sg.protect(procs)
             with section("keeper.cgfiles"):
                 self.sg.protect_files(arx_cgfiles())
             with section("keeper.allow_systemd"):
@@ -213,7 +215,7 @@ class Keeper:
         rec["user"] = _user(rec["session_uid"] if rec.get("session_uid") is not None else rec.get("uid"))
         return {"ok": True, "owner": rec}
 
-    def _sync_modules(self) -> None:
+    def _sync_modules(self, procs: dict[int, int] | None = None) -> None:
         """El guardián de módulos: nadie mete código en el kernel desde una sesión sin tu palabra, y nadie fuera de Arx
         pide los programas de Arx por su id. Independiente de `protect` (es defensa, no autoprotección)."""
         from arx.modules import bpflsm, modguard
@@ -247,20 +249,26 @@ class Keeper:
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
                 print(tr("⚠ gate: the module guard could not load ({e})", e=self.mg_why), flush=True)
                 return
+        from arx.modules.selfprofile import section
         try:
             until = self.mod_unlocked_until
-            self.mg.set(mode == "enforce", modguard.user_slice_id(),
-                        time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
-            self.mg.protect(arx_procs())
-            fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else []) + \
-                (self.bt.own_fds() if self.bt is not None else [])
-            if self.extra_fds is not None:
-                try:
-                    fds += list(self.extra_fds() or [])
-                except Exception:  # noqa: BLE001
-                    pass
-            self.mg.protect_ids(fds)
-            _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
+            with section("modules.set"):
+                self.mg.set(mode == "enforce", modguard.user_slice_id(),
+                            time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
+            with section("modules.procs"):
+                self.mg.protect(arx_procs() if procs is None else procs)
+            with section("modules.fds"):
+                fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else []) + \
+                    (self.bt.own_fds() if self.bt is not None else [])
+                if self.extra_fds is not None:
+                    try:
+                        fds += list(self.extra_fds() or [])
+                    except Exception:  # noqa: BLE001
+                        pass
+            with section("modules.ids"):
+                self.mg.protect_ids(fds)
+            with section("modules.publish"):
+                _publish_ids(self.mg.prog_ids)     # solo los de programas: check_bpf enumera programas
         except OSError as e:
             self.mg_why = f"{type(e).__name__}: {str(e)[:200]}"
 

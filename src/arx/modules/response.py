@@ -5326,8 +5326,10 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         # el porqué viaja con el incidente: quien lee una alerta tiene que poder decidir con él
         "why": finding.get("why"),
     }
+    from arx.modules.selfprofile import section
     with config.locked():
-        st = config.read_json(_findings_path())  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
+        with section("handle.read_findings"):
+            st = config.read_json(_findings_path())  # lo de disco; lo pendiente se suma al guardar (`_merge_pending`)
         entry = st.get(fp)
         back = isinstance(entry, dict) and bool(entry.get("gone_at"))  # se fue y vuelve: otra vez (reinfección)
         # W12: un SUID/SGID puesto OTRA vez (otro acto de auditd sobre la misma ruta) es otra vez, aunque el barrido de

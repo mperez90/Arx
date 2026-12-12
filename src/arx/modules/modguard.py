@@ -299,6 +299,9 @@ def add_reg(dst: int, src: int) -> bytes:
     return b.insn(0x0F, dst, src)
 
 
+IDS_REFRESH_S = 60.0
+
+
 def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
     """(clase, id) de un programa, mapa o enlace BPF por su descriptor, de su fdinfo (prog_id / map_id / link_id)."""
     try:
@@ -376,7 +379,15 @@ class ModGuard:
             b.map_update(self.procs_fd, struct.pack("<I", p), struct.pack("<I", 1))
         self.procs = want
 
-    def protect_ids(self, fds) -> None:
+    def protect_ids(self, fds, now: float | None = None) -> None:
+        """Los ids de los objetos BPF de Arx, en el mapa que niega pedirlos a cualquier otro. rc12: leer el fdinfo de
+        cada descriptor costaba 1,8 ms cada 2 s (31 descriptores). El id de un objeto no cambia mientras su descriptor
+        sigue abierto: se relee si cambian los descriptores, si este proceso creó otro objeto BPF (un número
+        reutilizado) o cada IDS_REFRESH_S."""
+        now = time.monotonic() if now is None else now
+        key = (tuple(sorted(fds)), b.created[0])
+        if key == getattr(self, "_ids_key", None) and 0 <= now - getattr(self, "_ids_at", 0.0) < IDS_REFRESH_S:
+            return
         want = {i for i in (obj_id(fd) for fd in fds) if i}
         want = set(list(want)[:MAX_IDS])
         for cls, i in self.ids - want:
@@ -384,6 +395,7 @@ class ModGuard:
         for cls, i in want - self.ids:
             b.map_update(self.ids_fd, struct.pack("<II", cls, i), struct.pack("<I", 1))
         self.ids = want
+        self._ids_key, self._ids_at = key, now
 
     @property
     def prog_ids(self) -> set[int]:

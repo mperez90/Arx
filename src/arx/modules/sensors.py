@@ -624,7 +624,8 @@ def _audit_poll(now: float | None = None) -> None:
             del queue[:-AUDIT_QUEUE_MAX]
         if changed:
             _writers_save()
-    _audit_save(*state)
+    if state != saved:   # rc12: el mismo cursor no se reescribe (en reposo, cada barrido despertaba al gate)
+        _audit_save(*state)
 
 
 # ── quién escribió cada fichero vigilado (B77) ───────────────────────────────

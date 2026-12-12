@@ -312,6 +312,12 @@ class BpfError(OSError):
 _libc = None
 
 
+# rc12: cuántos objetos BPF (mapas, programas, enlaces) ha creado este proceso. Un número de descriptor reutilizado
+# por otro objeto pasa por aquí: quien guarda ids por descriptor (modguard.protect_ids) sabe que debe releerlos.
+created = [0]
+_CREATES = (0, 5, 17)   # BPF_MAP_CREATE, BPF_PROG_LOAD, BPF_RAW_TRACEPOINT_OPEN
+
+
 def _sys(cmd: int, attr: bytes) -> int:
     global _libc
     nr = SYS_BPF.get(platform.machine())
@@ -325,6 +331,8 @@ def _sys(cmd: int, attr: bytes) -> int:
     if r < 0:
         e = ctypes.get_errno()
         raise BpfError(e, os.strerror(e))
+    if cmd in _CREATES:
+        created[0] += 1
     return int(r)
 
 

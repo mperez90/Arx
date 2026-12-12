@@ -191,11 +191,13 @@ def kprobes(text: str | None = None) -> list[dict]:
 
 def check_hooks(sys_root: str = SYS, enabled: str | None = None, probes: str | None = None,
                 proc_root: str = PROC) -> list[dict]:
-    visible = set(module_taints(sys_root)) | set(_modules_listed(proc_root))
+    visible: set | None = None   # rc12: los módulos que se ven, solo si hay un gancho que juzgar (~10 ms por barrido)
     out = []
     for h in ftrace_hooks(enabled):
         if not HIDING_FUNCS.search(h["func"]):
             continue
+        if visible is None:
+            visible = set(module_taints(sys_root)) | set(_modules_listed(proc_root))
         # un módulo que no está en la lista, o un dueño que el kernel no sabe nombrar (una dirección sin símbolo: el
         # código de un módulo que se borró de la lista): crítico. Sin módulo y con nombre: perf, bpftrace o un kprobe
         # del administrador
@@ -1038,8 +1040,12 @@ def check_files(dirs=None, raw_fn=None, list_fn=os.listdir, pause: float = 0.5) 
 # ── ritmos ───────────────────────────────────────────────────────────────────
 def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
     """Lo que toca en este barrido. `force`: light/medium/deep (arx triage y las pruebas)."""
+    from arx.modules.selfprofile import section
     now = time.monotonic() if now is None else now
-    out = check_taint() + check_hooks()
+    with section("rootcheck.taint"):
+        out = check_taint()
+    with section("rootcheck.hooks"):
+        out += check_hooks()
     _state["runs"]["light"] += 1
     medium = force in ("medium", "deep") or now - _state["medium_at"] >= MEDIUM_EVERY_S
     if medium:
@@ -1047,9 +1053,11 @@ def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
         _state["runs"]["medium"] += 1
         from arx.modules import response
         own = {p for p in _pids() if response._is_own_process(p)}
-        out += check_processes() + check_bpf(own_pids=own) + check_listeners() + check_born_hidden()
+        with section("rootcheck.medium"):
+            out += check_processes() + check_bpf(own_pids=own) + check_listeners() + check_born_hidden()
     else:
-        out += check_bpf(held=False)
+        with section("rootcheck.bpf"):
+            out += check_bpf(held=False)
     if not _state["deep_next"]:
         _state["deep_next"] = now + random.uniform(DEEP_MIN_S / 3, DEEP_MAX_S / 3)   # el primero, antes
     if force == "deep" or now >= _state["deep_next"]:

@@ -159,11 +159,13 @@ def write_json(path: Path, data) -> None:
 
 @contextlib.contextmanager
 def locked(name: str = "state"):
-    """Bloqueo exclusivo entre procesos sobre un fichero de estado (`flock`)."""
+    """Bloqueo exclusivo entre procesos sobre un fichero de estado (`flock`). rc12: abierto solo para leer (`flock` no
+    necesita más): abierto para escribir, cada cierre era un «cerrado tras escribir» que despertaba al gate, que vigila
+    los discos de datos contra ransomware (la mitad de lo que Arx escribía en reposo)."""
     if fcntl is None:
         yield
         return
-    fd = os.open(state_dir() / f".{name}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(state_dir() / f".{name}.lock", os.O_RDONLY | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield

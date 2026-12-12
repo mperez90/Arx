@@ -1401,11 +1401,14 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                 if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"
                 for u in b["revert"].get("units") or []}
     findings, pinned = [], False
+    from arx.modules.selfprofile import section as _sec
     with config.locked("profiles"):
-        st = load()
+        with _sec("profile.load"):
+            st = load()
         subjects = st.setdefault("subjects", {})
         reported = st.setdefault("reported", {})
-        running = running_services()
+        with _sec("profile.running"):
+            running = running_services()
         fresh = [p for p in running if p not in subjects and p not in confined and _PATH_RE.match(p)]
         if len(fresh) > 1:  # varios servicios nuevos a la vez (el primer arranque): sus unidades, en una consulta
             try:
@@ -1425,10 +1428,14 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         if incomplete:  # dpkg no contestó a todo: el cambio no se da por visto y el barrido siguiente lo repite
             st.pop("dpkg_gen", None)
             st.pop("dpkg_mtime", None)
-        findings += _exec_events(subjects, now, cfg, st)
-        findings += _dns_events(subjects, now, cfg)
-        findings += _library_events(subjects, now, cfg)
-        findings += _read_events(subjects, now, cfg)
+        with _sec("profile.exec_events"):
+            findings += _exec_events(subjects, now, cfg, st)
+        with _sec("profile.dns_events"):
+            findings += _dns_events(subjects, now, cfg)
+        with _sec("profile.library_events"):
+            findings += _library_events(subjects, now, cfg)
+        with _sec("profile.read_events"):
+            findings += _read_events(subjects, now, cfg)
         active = vaccines._active()
         # lo aprendido (seen) es lo caro de leer: cada SEEN_EVERY_S, o ya si hay un servicio nuevo o hubo un corte
         learn_now = bool(fresh) or _cadence.pop("seen_now", None) is not None

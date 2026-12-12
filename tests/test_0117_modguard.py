@@ -152,6 +152,68 @@ class Loosening(unittest.TestCase):
         f = selfprotect.findings([{"action": "self_modules_config_refused", "want": "off", "at": 1}])
         self.assertEqual(f[0]["sev"], "high")
 
+class ProtectIdsCost(unittest.TestCase):
+    """rc12 (CPU en reposo): cada 2 s el gate leía el fdinfo de sus 31 descriptores BPF para saber sus ids (1,8 ms; el
+    guardián de módulos entero, 4,2 ms: el 65 % de la CPU del gate). El id de un objeto no cambia mientras su
+    descriptor sigue abierto: se vuelve a leer si cambian los descriptores, si Arx creó otro objeto BPF (un número
+    reutilizado) o cada IDS_REFRESH_S."""
+    def setUp(self):
+        from arx.modules import bpflsm
+        self.b = bpflsm
+        self.reads = []
+        p = mock.patch.object(modguard, "obj_id", lambda fd: self.reads.append(fd) or (modguard.OBJ_PROG, 100 + fd))
+        p.start()
+        self.addCleanup(p.stop)
+        for name in ("map_update", "map_delete"):
+            q = mock.patch.object(bpflsm, name, lambda *a: None)
+            q.start()
+            self.addCleanup(q.stop)
+        self.mg = modguard.ModGuard.__new__(modguard.ModGuard)
+        self.mg.ids, self.mg.ids_fd = set(), 9
+
+    def test_unchanged_descriptors_are_not_read_again(self):
+        self.mg.protect_ids([3, 4, 5], now=1000.0)
+        self.assertEqual(len(self.reads), 3)
+        for t in range(1, 20):
+            self.mg.protect_ids([5, 4, 3], now=1000.0 + 2 * t)
+        self.assertEqual(len(self.reads), 3)
+        self.assertEqual(self.mg.prog_ids, {103, 104, 105})
+
+    def test_another_descriptor_reads_them_again(self):
+        self.mg.protect_ids([3, 4], now=1000.0)
+        self.mg.protect_ids([3, 4, 6], now=1002.0)
+        self.assertEqual(self.mg.prog_ids, {103, 104, 106})
+
+    def test_a_new_bpf_object_reads_them_again_even_with_the_same_numbers(self):
+        self.mg.protect_ids([3, 4], now=1000.0)
+        n = len(self.reads)
+        with mock.patch.object(self.b, "_libc", mock.Mock(syscall=lambda *a: 7)), \
+                mock.patch.dict(self.b.SYS_BPF, {self.b.platform.machine(): 321}):
+            self.b._sys(self.b.BPF_PROG_LOAD, b"\0" * 8)      # un programa nuevo (otro objeto tras el mismo número)
+        self.mg.protect_ids([3, 4], now=1002.0)
+        self.assertGreater(len(self.reads), n)
+
+    def test_and_at_most_a_minute_without_reading(self):
+        self.mg.protect_ids([3], now=1000.0)
+        n = len(self.reads)
+        self.mg.protect_ids([3], now=1000.0 + modguard.IDS_REFRESH_S + 1)
+        self.assertGreater(len(self.reads), n)
+
+    def test_arx_processes_are_listed_once_per_sync(self):
+        k = selfprotect.Keeper({"modules": {"guard": "enforce"}, "protect": {"enabled": True}})
+        k.mg = mock.Mock(own_fds=lambda: [], prog_ids=set())
+        k.sg = mock.Mock(fds=[])
+        k.mg_mode = "enforce"
+        calls = []
+        with mock.patch.object(selfprotect, "arx_procs", lambda: calls.append(1) or {1: 1}), \
+                mock.patch.object(selfprotect, "arx_cgfiles", lambda: {}), \
+                mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \
+                mock.patch.object(modguard, "user_slice_id", lambda: 1), \
+                mock.patch("arx.modules.bindtrace.settings", return_value={"enabled": False}), \
+                mock.patch.object(selfprotect, "settings", return_value={"enabled": True}):
+            k.sync()
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

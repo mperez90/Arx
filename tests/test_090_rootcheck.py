@@ -124,6 +124,20 @@ class Hooks(Base):
         self.assertEqual(got, [("__x64_sys_getdents64", "crit"), ("filldir64", "high"), ("proc_pid_readdir", "crit"),
                                ("tcp4_seq_show", "high")])   # proc_pid_readdir: un dueño sin nombre (escondido)
 
+    def test_without_a_hook_on_a_hiding_function_the_modules_are_not_read(self):
+        """rc12 (CPU en reposo): check_hooks leía la marca de cada módulo en cada barrido para saber cuáles se ven; solo
+        hace falta para juzgar un gancho en una función que esconde."""
+        reads = []
+        real = rootcheck.module_taints
+        with mock.patch.object(rootcheck, "module_taints", lambda *a: reads.append(1) or real(*a)):
+            self.assertEqual(rootcheck.check_hooks(self.sys, enabled="", probes="", proc_root=self.proc), [])
+            harmless = "tcp_v4_connect (1) R I \ttramp: 0xffffffffc0a01000 (hook+0x0/0x20 [tracer])\n"
+            self.assertEqual(rootcheck.check_hooks(self.sys, enabled=harmless, probes="", proc_root=self.proc), [])
+            self.assertEqual(reads, [])
+            out = rootcheck.check_hooks(self.sys, enabled=self.ENABLED, probes="", proc_root=self.proc)
+            self.assertEqual(len(reads), 1)                 # con uno que esconde, sí (una vez)
+            self.assertEqual(next(f["sev"] for f in out if f["target"]["module"] == "kovid"), "crit")
+
     def test_kprobes_on_hiding_functions(self):
         probes = ("ffffffff81234567  k  __x64_sys_kill+0x0    [FTRACE]\n"
                   "ffffffff81234999  k  tcp_v4_connect+0x0    [FTRACE]\n")
