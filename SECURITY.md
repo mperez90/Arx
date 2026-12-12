@@ -43,7 +43,10 @@ Anything that lets someone:
 - get the Arx network channel applied on a host for an address that the jury drawn for it did not confirm with its own
   evidence and signed votes; choose, predict or capture a jury beyond what the manual's honest limits (11.4.1) say;
   forge or replay a report, a vote or a heartbeat; make a juror contact the reported address; or read a sample
-  encrypted for another juror.
+  encrypted for another juror;
+- get a node shown as verified (11.4.1, "Verified node") without a valid signature from Google or AWS for that very
+  node, or with one instance verifying more than one node; or read the instance proof a node sends sealed for the
+  authority.
 
 These are **not** vulnerabilities in Arx:
 

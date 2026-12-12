@@ -2852,6 +2852,18 @@ ES = {
         'el gate (arx-gate.service) no está en marcha: no hay nada que medir',
     'profile requested for {s} s: the gate starts it within 2 s':
         'perfilado pedido para {s} s: el gate lo empieza en 2 s como mucho',
+    ' · {v} from verified nodes': ' · {v} de nodos verificados',
+    '  verified node  {v}': '  nodo verificado {v}',
+    'off (network.attest = off)': 'apagada (network.attest = off)',
+    'waiting for the authority key (it comes with the signed panels)':
+        'esperando la llave de la autoridad (llega con los paneles firmados)',
+    '{p} signs this instance; the proof goes sealed for the authority with each beat':
+        '{p} firma esta instancia; la prueba va cifrada para la autoridad en cada latido',
+    'no: its provider does not sign its identity (only Google Cloud and AWS do); it takes part the same, with the '
+    'same weight':
+        'no: su proveedor no firma su identidad (solo lo hacen Google Cloud y AWS); participa igual y con el mismo '
+        'peso',
+    'not checked yet (next beat)': 'aún sin mirar (en el próximo latido)',
     'the profile failed: {e}': 'el perfilado falló: {e}',
     'saved in {path}': 'guardado en {path}',
     'no report yet: look later with  arx profile --last': 'aún no hay informe: míralo luego con  arx profile --last',

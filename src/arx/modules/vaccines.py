@@ -423,13 +423,17 @@ def network_settings(cfg: dict | None) -> dict:
             "url": str(n.get("feed_url") or NETWORK_FEED_URL), "net": net, "lab_master": lab_master}
 
 
-def _network_vaccine(item: dict, ip: str, issued: datetime, key: str, now: datetime) -> tuple[str, dict]:
+def _network_vaccine(item: dict, ip: str, issued: datetime, key: str, now: datetime,
+                     vconf: int = 0) -> tuple[str, dict]:
     kind = item["kind"]
     exp = min(datetime.fromtimestamp(item["expires"], timezone.utc), issued + timedelta(seconds=NETWORK_MAX_TTL_S))
     confirms = sum(1 for v in item["votes"] if isinstance(v, dict))
     vid = f"net.{item['case_id'][:16]}"
-    return vid, {"version": 1, "description": tr("Arx network: {kind} confirmed by a jury of {n} peers "
-                                                 "({k} signed votes)", kind=kind, n=len(item["panel"]), k=confirms),
+    text = tr("Arx network: {kind} confirmed by a jury of {n} peers ({k} signed votes)", kind=kind,
+              n=len(item["panel"]), k=confirms)
+    if vconf:   # rc12: de ellas, cuántas de nodos verificados (solo se muestra; no cuenta más)
+        text += tr(" · {v} from verified nodes", v=vconf)
+    return vid, {"version": 1, "description": text,
                  "attack": _NETWORK_ATTACK.get(kind, []), "iocs": {"ips": [ip]}, "rules": [], "expires": _iso(exp),
                  "applied_at": _iso(now), "channel": "network", "key": key, "case": item["case_id"]}
 
@@ -488,18 +492,23 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
         items = feed.get("items") if isinstance(feed.get("items"), list) else []
         for item in items[:NETWORK_MAX_ITEMS]:
             ih = hashlib.sha256(jury.canonical(item)).hexdigest() if isinstance(item, dict) else ""
+            vconf = 0
             if ih and ih in cache:
-                ip, why = cache[ih], ""
+                hit = cache[ih]   # rc12: [ip, confirmaciones de verificados]; antes, solo la ip
+                ip, why = (hit[0], "") if isinstance(hit, list) and hit else (hit, "")
+                vconf = int(hit[1]) if isinstance(hit, list) and len(hit) > 1 and type(hit[1]) is int else 0
             else:
-                ip, why = jury.verify_item(item, s["net"], int(issued.timestamp()), consensus.unseal)
+                bodies: dict = {}
+                ip, why = jury.verify_item(item, s["net"], int(issued.timestamp()), consensus.unseal, bodies=bodies)
+                vconf = jury.verified_confirms(item, bodies) if ip else 0
             if not ip:
                 out["rejected"].append({"id": printable(str((item or {}).get("case_id", "?")))[:16] if
                                         isinstance(item, dict) else "?", "status": "hostile", "reason": why})
                 response.record({"kind": "vaccine_rejected", "sev": "high",
                                  "detail": tr("network channel item rejected: {why}", why=why)})
                 continue
-            fresh[ih] = ip
-            vid, v = _network_vaccine(item, ip, issued, d["network_key"], now)
+            fresh[ih] = [ip, vconf]
+            vid, v = _network_vaccine(item, ip, issued, d["network_key"], now, vconf)
             keep.add(vid)
             addr = ipaddress.ip_address(ip)
             if ip in legit_ips or any(addr.version == n.version and addr in n for n in legit_nets):

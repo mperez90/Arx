@@ -136,10 +136,16 @@ def bucket(key: str, buckets: int) -> int:
 
 # ── la piscina y el sorteo ───────────────────────────────────────────────────
 POOL_FIELDS = ("node", "x25519", "asn", "country", "prefix_h")
+VERIFIED = ("aws", "gcp")   # rc12: nodo verificado por la firma de su proveedor (attest.py); no da peso en el sorteo
 
 
 def pool_entry(node: dict) -> dict:
-    return {k: node.get(k) for k in POOL_FIELDS}
+    """La entrada de un nodo en la foto. «v» (el proveedor que firmó su identidad) solo si está verificado: una foto sin
+    nodos verificados conserva su raíz de siempre."""
+    out = {k: node.get(k) for k in POOL_FIELDS}
+    if node.get("v") in VERIFIED:
+        out["v"] = node["v"]
+    return out
 
 
 def pool_root(pool: list[dict]) -> str:
@@ -307,7 +313,16 @@ def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod") -
 ITEM_FIELDS = {"ctx", "net", "case_id", "target", "kind", "expires", "reporter", "draw", "panel", "votes"}
 
 
-def verify_item(item, net: str, issued: int, unseal) -> tuple[str | None, str]:
+def verified_confirms(item: dict, bodies: dict) -> int:
+    """Cuántas confirmaciones de un ítem vienen de jurados que la autoridad dio por verificados (rc12; solo se
+    muestra, no cuenta para nada): `bodies`, los votos que abrió `verify_item`."""
+    d = item.get("draw") if isinstance(item, dict) else None
+    marked = set(d.get("verified") or []) if isinstance(d, dict) and isinstance(d.get("verified"), list) else set()
+    return sum(1 for juror, body in (bodies or {}).items()
+               if juror in marked and isinstance(body, dict) and body.get("verdict") == "confirm")
+
+
+def verify_item(item, net: str, issued: int, unseal, bodies: dict | None = None) -> tuple[str | None, str]:
     """(IP, "") si el ítem trae un jurado que de verdad aprobó; (None, por qué) si no.
 
     `unseal(sealed, public_hex)` abre un sobre firmado (consensus.unseal). Esto no repite el sorteo (para eso, la
@@ -353,4 +368,6 @@ def verify_item(item, net: str, issued: int, unseal) -> tuple[str | None, str]:
         return None, "vetoed"
     if not res["approved"]:
         return None, "not enough confirmations"
+    if bodies is not None:
+        bodies.update(votes)
     return ip, ""

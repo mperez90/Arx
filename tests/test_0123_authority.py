@@ -1985,7 +1985,8 @@ class PagedPublishing(unittest.TestCase):
     def test_the_index_is_signed_and_every_page_is_checked_by_its_hash(self):
         self.w.cycle()
         index, pages = self.w.pages("panels")
-        self.assertEqual(set(index), {"ctx", "kind", "net", "serial", "issued", "buckets", "pages"})
+        self.assertEqual(set(index), {"ctx", "kind", "net", "serial", "issued", "buckets", "pages",
+                                      "attest_x25519"})   # rc12: la llave para la prueba de instancia
         self.assertEqual((index["ctx"], index["kind"], index["net"]), ("arx-panels-v1", "network-panels", "prod"))
         self.assertGreater(index["buckets"], 1)
         self.assertIn(index["buckets"], jury.BUCKETS)

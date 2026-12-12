@@ -50,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "src"))
 
-from arx import consensus, ed25519, jury  # noqa: E402
+from arx import attest, attest_aws, consensus, ed25519, jury, sealbox  # noqa: E402
 
 HOUR, DAY = 3600, 86400
 CYCLE_S = 600
@@ -104,7 +104,8 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS nodes(node TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
   beat_at INTEGER NOT NULL, x25519 TEXT NOT NULL, ai INTEGER NOT NULL, participate INTEGER NOT NULL, version TEXT,
   asn INTEGER, country TEXT, prefix_h TEXT, admitted INTEGER, suspended_until INTEGER NOT NULL DEFAULT 0,
-  net_since INTEGER NOT NULL DEFAULT 0);
+  net_since INTEGER NOT NULL DEFAULT 0, att_state TEXT NOT NULL DEFAULT 'unverified', att_provider TEXT,
+  att_country TEXT, att_inst TEXT, att_why TEXT);
 CREATE TABLE IF NOT EXISTS seen_days(node TEXT NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(node, day));
 CREATE TABLE IF NOT EXISTS pools(h INTEGER PRIMARY KEY, root TEXT NOT NULL, prev TEXT NOT NULL, size INTEGER NOT NULL,
   asns INTEGER NOT NULL, entries TEXT NOT NULL);
@@ -179,7 +180,8 @@ def pool_entry_problem(entry, limit: int | None = None) -> str | None:
     (ASN, país de hasta 8 caracteres, prefijo de hasta 128) y que quepa sola en una página: una foto nunca lleva una
     página fuera de tope, y lo que no vale se queda fuera de la foto (con registro) en vez de romperla."""
     limit = PAGE_MAX if limit is None else limit
-    if not isinstance(entry, dict) or set(entry) != set(jury.POOL_FIELDS):
+    if not isinstance(entry, dict) or set(entry) - {"v"} != set(jury.POOL_FIELDS) \
+            or ("v" in entry and entry["v"] not in jury.VERIFIED):
         return "fields"
     if not (_hex64(entry["node"]) and _hex64(entry["x25519"])):
         return "key"
@@ -383,6 +385,11 @@ class Store:
             # un estado anterior a la red estable (rc11): nadie pierde lo que ya tenía, su red cuenta desde su alta
             self.db.execute("ALTER TABLE nodes ADD COLUMN net_since INTEGER NOT NULL DEFAULT 0")
             self.db.execute("UPDATE nodes SET net_since = first_seen")
+        have = {c["name"] for c in self.db.execute("PRAGMA table_info(nodes)")}
+        for column, kind in (("att_state", "TEXT NOT NULL DEFAULT 'unverified'"), ("att_provider", "TEXT"),
+                             ("att_country", "TEXT"), ("att_inst", "TEXT"), ("att_why", "TEXT")):
+            if column not in have:   # rc12: nodo verificado (antes de él, todos «sin verificar»)
+                self.db.execute(f"ALTER TABLE nodes ADD COLUMN {column} {kind}")
 
     def close(self) -> None:
         self.db.close()
@@ -418,7 +425,7 @@ class Authority:
     def __init__(self, state: str, net: str | None = None, *, worker: str = "", secret: bytes | None = None,
                  delegation: str = "", out: str = "", master: str = MASTER_PUBKEY,
                  never_block: str = NEVER_BLOCK_FILE, relay_publish: bool = True, clock=time.time, post=None, get=None,
-                 resolve=socket.getaddrinfo, log=_log):
+                 resolve=socket.getaddrinfo, log=_log, attest_secret: bytes | None = None, attest_judge=None):
         self.worker = worker.rstrip("/")
         self.store = Store(state)
         try:
@@ -444,6 +451,11 @@ class Authority:
         self.post = post or (lambda url, body: http(url, body))
         self.get = get or (lambda url: http(url, timeout=15))
         self._never: NeverBlock | None = None
+        # rc12: la llave X25519 con la que los nodos cifran su prueba de instancia (solo la autoridad la abre)
+        self.attest_secret = attest_secret if attest_secret is not None else load_or_create_attest_key(
+            os.path.join(state, ATTEST_KEY_FILE))
+        self.attest_pub = sealbox.x25519(self.attest_secret, sealbox.BASE).hex()
+        self.attest_judge = attest_judge or attest.assess
 
     def close(self) -> None:
         self.store.close()
@@ -451,6 +463,7 @@ class Authority:
     # ── un ciclo ─────────────────────────────────────────────────────────────
     def cycle(self) -> None:
         self.load_never_block()
+        self.refresh_jwks()      # fuera de toda transacción: la red nunca va dentro de una
         try:
             self.pull()
         except (OSError, ValueError, KeyError, TypeError) as e:  # el relevo caído no detiene lo que ya está en marcha
@@ -553,11 +566,53 @@ class Authority:
             "country = excluded.country, prefix_h = excluded.prefix_h, net_since = excluded.net_since",
             (node, now, now, at, *values, old["net_since"] if same else now))
         self.store.db.execute("INSERT OR IGNORE INTO seen_days(node, day) VALUES(?, ?)", (node, now // DAY))
+        r = self._attest(beat, node, at, values[4], values[5])
+        self.store.db.execute("UPDATE nodes SET att_state = ?, att_provider = ?, att_country = ?, att_inst = ?, "
+                              "att_why = ? WHERE node = ?", (r["state"], r.get("provider"), r.get("country"),
+                                                             r.get("inst_h"), str(r.get("why") or "")[:64], node))
         return None
+
+    # ── nodo verificado (rc12) ───────────────────────────────────────────────
+    def refresh_jwks(self) -> None:
+        """Las llaves públicas de Google para los tokens de identidad de sus VMs, como mucho cada JWKS_EVERY_S. Sin
+        poder bajarlas se usan las guardadas; sin ninguna, un token de Google queda «sin verificar» (no se juzga)."""
+        now = int(self.clock())
+        cached = self.store.meta("google_jwks") or {}
+        if now - int(cached.get("at") or 0) < JWKS_EVERY_S:
+            return
+        try:
+            data = json.loads(self.get(attest.GOOGLE_JWKS_URL))
+            keys = [k for k in data.get("keys") or [] if isinstance(k, dict) and k.get("kty") == "RSA"
+                    and isinstance(k.get("kid"), str) and isinstance(k.get("n"), str) and isinstance(k.get("e"), str)]
+        except (OSError, ValueError, AttributeError, TypeError):
+            keys = []
+        if keys:
+            with self.store.tx():
+                self.store.set_meta("google_jwks", {"at": now, "keys": keys[:16]})
+
+    def _attest(self, beat: dict, node: str, at: int, asn, country) -> dict:
+        """El juicio de la prueba de instancia de un latido (attest.assess). Solo se guarda lo derivado: el token, la
+        cuenta o el proyecto nunca llegan al disco. Un sobre que no abre con esta llave (una llave anterior de la
+        autoridad) no prueba nada: «sin verificar», no «mentira»."""
+        sealed = beat.get("attest")
+        if sealed is None:
+            return {"state": "unverified", "why": "none"}
+        try:
+            if not isinstance(sealed, str) or len(sealed) > ATTEST_MAX_B64:
+                raise ValueError("shape")
+            blob = base64.b64decode(sealed, validate=True)
+        except ValueError:
+            return {"state": "invalid", "why": "shape"}
+        try:
+            att = json.loads(sealbox.open_from(self.attest_secret, blob, attest.attest_aad(self.net, node, at)))
+        except ValueError:
+            return {"state": "unverified", "why": "sealed for another key"}
+        jwks = {"keys": (self.store.meta("google_jwks") or {}).get("keys") or []}
+        return self.attest_judge(att, self.net, node, at, asn, country, jwks=jwks, aws_certs=attest_aws.KEYS)
 
     def _reporter_ok(self, node: str, now: int) -> bool:
         row = self.store.one("SELECT * FROM nodes WHERE node = ?", node)
-        return bool(row and now - row["first_seen"] >= self.policy.reporter_age
+        return bool(row and row["att_state"] != "invalid" and now - row["first_seen"] >= self.policy.reporter_age
                     and now - row["net_since"] >= self.policy.reporter_age
                     and now - row["last_seen"] <= self.policy.seen_within and row["suspended_until"] <= now)
 
@@ -672,6 +727,8 @@ class Authority:
         policy = self.policy
         if not (row["ai"] and row["participate"] and row["asn"] is not None and row["country"] and row["prefix_h"]):
             return False
+        if row["att_state"] == "invalid":    # rc12: firmó como suya una prueba falsa (o la de otro nodo): mintió
+            return False
         if now - row["first_seen"] < policy.juror_age or now - row["net_since"] < policy.juror_age \
                 or now - row["last_seen"] > policy.seen_within or row["suspended_until"] > now:
             return False
@@ -704,8 +761,12 @@ class Authority:
                 self.store.db.execute("UPDATE nodes SET admitted = ? WHERE node = ?", (period, r["node"]))
             # la admisión (quiénes son miembros y cuántas altas caben) no depende de lo que se publique: solo se deja
             # fuera de la foto la entrada que no vale, y el nodo conserva su plaza
-            entries = sorted((jury.pool_entry(dict(r)) for r in members + newcomers[:room] if self._entry_ok(r)),
-                             key=lambda p: p["node"])
+            chosen = members + newcomers[:room]
+            # rc12: verificado solo si su instancia no la presenta otro nodo (una instancia, un nodo); sin más peso
+            checked = attest.unique({r["node"]: {"state": r["att_state"], "inst_h": r["att_inst"]} for r in chosen})
+            entries = sorted((jury.pool_entry({**dict(r), "v": r["att_provider"]
+                                               if checked[r["node"]]["state"] == "verified" else None})
+                              for r in chosen if self._entry_ok(r)), key=lambda p: p["node"])
             last = self.store.one("SELECT root FROM pools ORDER BY h DESC LIMIT 1")
             self.store.db.execute("INSERT INTO pools(h, root, prev, size, asns, entries) VALUES(?,?,?,?,?,?)",
                                   (h, jury.pool_root(entries), last["root"] if last else "0" * 64, len(entries),
@@ -992,7 +1053,9 @@ class Authority:
                         "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"], "round": c["round"],
                         "randomness": c["randomness"], "pool_root": c["pool_root"], "pool_size": c["pool_size"],
                         "n": c["n"], "need": jury.need(c["n"], self.net), "deadline": c["deadline"],
-                        "panel": [{"node": p["node"], "x25519": p["x25519"]} for p in json.loads(c["panel"])]})
+                        "panel": [{"node": p["node"], "x25519": p["x25519"],
+                                   **({"v": p["v"]} if p.get("v") in jury.VERIFIED else {})}
+                                  for p in json.loads(c["panel"])]})
         return out
 
     def items(self) -> list[dict]:
@@ -1003,7 +1066,9 @@ class Authority:
         for c in sorted(newest, key=lambda r: r["case_id"]):
             if c["target"] in self.never:
                 continue
-            keys = [p["node"] for p in json.loads(c["panel"])]
+            drawn = json.loads(c["panel"])
+            keys = [p["node"] for p in drawn]
+            verified = sorted(p["node"] for p in drawn if p.get("v") in jury.VERIFIED)
             votes = {r["juror"]: r for r in self.store.all("SELECT * FROM votes WHERE case_id = ?", c["case_id"])}
             item = {"ctx": "arx-network-item-v1", "net": self.net, "case_id": c["case_id"],
                     "target": {"type": "ip", "value": c["target"]}, "kind": c["kind"],
@@ -1011,7 +1076,9 @@ class Authority:
                     "reporter": {"node": c["node"], "report_hash": c["report_hash"]},
                     "draw": {"chain": jury.DRAND_CHAIN, "round": c["round"], "randomness": c["randomness"],
                              "pool_root": c["pool_root"], "pool_size": c["pool_size"], "n": c["n"],
-                             "need": jury.need(c["n"], self.net)},
+                             "need": jury.need(c["n"], self.net),
+                             # rc12: qué jurados eran nodos verificados (solo si alguno: lo de antes no cambia)
+                             **({"verified": verified} if verified else {})},
                     "panel": keys,
                     # un veto descartado por la revisión humana no viaja: quien lo dio cuenta como «no confirmó»
                     "votes": [json.loads(votes[k]["sealed"]) for k in keys
@@ -1069,7 +1136,8 @@ class Authority:
         """El índice firmado de los paneles, sus páginas y cuántos casos quedaron retenidos. Las páginas llevan el serial
         del índice, así que el serial se decide antes: no cambia mientras no cambien los casos, y entonces ni un byte."""
         panels = self.panels()
-        digest = hashlib.sha256(jury.canonical({"net": self.net, "panels": panels})).hexdigest()
+        digest = hashlib.sha256(jury.canonical({"net": self.net, "panels": panels,
+                                                "attest_x25519": self.attest_pub})).hexdigest()
         last = self.store.meta("signed:panels") or {}
         if last.get("digest") == digest:
             buckets, pages, held = panel_pages(panels, self.net, int(last["serial"]))
@@ -1083,7 +1151,7 @@ class Authority:
             serial = max(int(last.get("serial", 0)) + 1, now)
             buckets, pages, held = panel_pages(panels, self.net, serial)
             sealed = consensus.seal({"ctx": "arx-panels-v1", "kind": "network-panels", "net": self.net, "serial": serial,
-                                     "issued": _iso(now), "buckets": buckets,
+                                     "issued": _iso(now), "buckets": buckets, "attest_x25519": self.attest_pub,
                                      "pages": [hashlib.sha256(r).hexdigest() for r in pages]}, self.secret)
             self.store.set_meta("signed:panels", {"digest": digest, "serial": serial, "sealed": sealed})
         return sealed, pages, held
@@ -1138,9 +1206,25 @@ class Authority:
         counts = dict(self.store.all("SELECT status, COUNT(*) FROM cases GROUP BY status"))
         escalated = [{"why": r["reason"], **self.evidence(r["case_id"])}
                      for r in self.store.all("SELECT * FROM cases WHERE status = 'escalated' ORDER BY seen_at")]
+        attested = {f"{r['att_state']}:{r['att_provider'] or '-'}": r["n"] for r in self.store.all(
+            "SELECT att_state, att_provider, COUNT(*) AS n FROM nodes GROUP BY att_state, att_provider")}
         return {"net": self.net, "last_cycle": self.store.meta("last_cycle"),
-                "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0],
+                "nodes": self.store.one("SELECT COUNT(*) FROM nodes")[0], "attest": attested,
                 "pool": dict(pool) if pool else None, "cases": counts, "escalated": escalated}
+
+
+ATTEST_KEY_FILE = "attest.key"
+ATTEST_MAX_B64 = 24 * 1024
+JWKS_EVERY_S = 6 * HOUR
+
+
+def load_or_create_attest_key(path: str) -> bytes:
+    """La llave X25519 de la prueba de instancia (64 hex, solo su dueño). La primera vez se crea. Nunca se imprime."""
+    if not os.path.exists(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(os.urandom(32).hex() + "\n")
+    return load_key(path)
 
 
 def load_key(path: str) -> bytes:

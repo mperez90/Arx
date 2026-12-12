@@ -47,6 +47,21 @@ test("beat: forma del payload (x25519 hex, ai/participate booleanos, version ≤
   }
 });
 
+test("beat: la prueba de instancia (rc12) viaja cifrada y acotada; el relevo no la abre", async () => {
+  const env = makeEnv();
+  const kp = await keypair();
+  const sealed = "A".repeat(2000) + "==";
+  assert.equal((await post(env, "/network/v1/beat", bodies.beat(kp, NOW, { attest: sealed }), kp)).status, 200);
+  for (const attest of [7, "no base64!", ""]) {
+    const other = await keypair();
+    const r = await post(env, "/network/v1/beat", bodies.beat(other, NOW, { attest }), other);
+    assert.deepEqual([r.status, r.body.error], [400, "payload"], String(attest).slice(0, 20));
+  }
+  const big = await keypair();   // demasiado grande: lo para el tope del cuerpo (413) o el de la forma (400)
+  const r = await post(env, "/network/v1/beat", bodies.beat(big, NOW, { attest: "A".repeat(12004) }), big);
+  assert.ok([400, 413].includes(r.status), String(r.status));
+});
+
 test("report: case_id, duplicado idempotente, como mucho 20 por nodo en 24 h, objetivo ≤ 45 caracteres", async () => {
   const env = makeEnv();
   const kp = await keypair();

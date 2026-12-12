@@ -57,6 +57,7 @@ def settings(cfg: dict | None) -> dict:
     except (TypeError, ValueError):
         quota = MAX_REVIEWS_DAY
     return {"participate": n.get("participate") is True, "max_reviews_day": quota,
+            "attest": "off" if n.get("attest") == "off" else "auto",
             "share_samples": n.get("share_samples") if n.get("share_samples") in SHARE else "elf",
             "worker": str(n.get("worker_url") or WORKER_URL).rstrip("/"),
             "panels_url": str(n.get("panels_url") or PANELS_URL),
@@ -166,8 +167,51 @@ def _send(s: dict, ident: dict, path: str, obj: dict, post=None) -> tuple[int, d
     return (post or _http_post)(f"{s['worker']}/{path}", body)
 
 
+# ── nodo verificado (rc12) ───────────────────────────────────────────────────
+ATTEST_PROBE_S = 86400   # sin proveedor que firme (Hetzner, un servidor propio): se vuelve a mirar una vez al día
+
+
+def _note_attest_key(st: dict, doc: dict) -> None:
+    """La llave X25519 de la autoridad para la prueba de instancia: solo del índice firmado de los paneles."""
+    key = doc.get("attest_x25519") if isinstance(doc, dict) else None
+    if _is_hex64(key):
+        st["attest_key"] = key
+
+
+def _attestation(s: dict, ident: dict, at: int, fetch_att=None) -> str | None:
+    """La prueba de instancia de esta máquina (cloudid), cifrada para la autoridad y atada a este latido; None si no
+    hay llave de la autoridad, si está apagado o si el proveedor no firma. Nunca lanza."""
+    if s["attest"] == "off":
+        return None
+    st = _load()
+    key = st.get("attest_key")
+    if not _is_hex64(key):
+        return None
+    if st.get("attest_provider") == "none" and 0 <= at - float(st.get("attest_probe_at") or 0) < ATTEST_PROBE_S:
+        return None
+    try:
+        from arx.modules import cloudid
+        att = (fetch_att or cloudid.fetch)(s["net"], ident["node"], st.get("attest_provider"))
+    except Exception:  # noqa: BLE001 - la prueba suma; sin ella, el latido sale igual
+        att = None
+    with _lock:
+        cur = _load()
+        cur["attest_provider"] = att["p"] if isinstance(att, dict) and att.get("p") in jury.VERIFIED else "none"
+        cur["attest_probe_at"] = at
+        _save(cur)
+    if not isinstance(att, dict):
+        return None
+    from arx import attest
+    try:
+        blob = sealbox.seal_to(bytes.fromhex(key), json.dumps(att, separators=(",", ":")).encode(),
+                               attest.attest_aad(s["net"], ident["node"], at))
+    except ValueError:
+        return None
+    return base64.b64encode(blob).decode("ascii")
+
+
 # ── latido ───────────────────────────────────────────────────────────────────
-def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None = None) -> dict:
+def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None = None, fetch_att=None) -> dict:
     from arx.ai import peerreview
     s = settings(cfg)
     now = time.time() if now is None else now
@@ -175,6 +219,9 @@ def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None 
     has_ai = peerreview.ai_ready(cfg) if ai is None else ai
     obj = {"ctx": "arx-beat-v1", "net": s["net"], "at": int(now), "node": ident["node"], "x25519": ident["x25519"],
            "ai": bool(has_ai), "participate": s["participate"], "version": str(__version__)[:32]}
+    sealed = _attestation(s, ident, int(now), fetch_att)
+    if sealed:
+        obj["attest"] = sealed
     status, out = _send(s, ident, "beat", obj, post)
     with _lock:
         st = _load()
@@ -696,7 +743,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
     if force or now - float(st.get("last_beat_try") or 0) >= BEAT_EVERY_S:
         out["beat"] = beat(cfg, post, now, ai=has_ai)
         fresh = _load()   # beat() apuntó su hora en el fichero: que el volcado final no la pise con la vieja
-        for k in ("last_beat", "last_beat_try", "clock_skew_s"):
+        for k in ("last_beat", "last_beat_try", "clock_skew_s", "attest_provider", "attest_probe_at"):
             if k in fresh:
                 st[k] = fresh[k]
     # informes pendientes (la IA de este host decide si salen)
@@ -744,6 +791,7 @@ def participate(cfg: dict | None, post=None, fetch=None, now: float | None = Non
                 st["last_panels"] = now - PANELS_EVERY_S + PAGES_RETRY_S
         if panels is not None:
             st["panels_serial"], st["panels_delegation_serial"] = doc["serial"], doc["_delegation_serial"]
+            _note_attest_key(st, doc)
             voted = st.setdefault("voted", {})
             for p in panels:
                 if not _panel_ok(p) or now > p["deadline"]:
@@ -815,6 +863,7 @@ def status_text(cfg: dict | None, net_stats: dict | None = None) -> str:
         n = jury.jury_size(online, s["net"])
         lines.append(tr("  network        {o} online (24 h) · jury in force {n} (needs {k})", o=online, n=n,
                         k=jury.need(n, s["net"])))
+    lines.append(tr("  verified node  {v}", v=_attest_text(s, st)))
     if st.get("last_beat"):
         lines.append(tr("  last beat      {t}", t=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(st["last_beat"]))))
     box = st.get("outbox") or {}
@@ -826,6 +875,25 @@ def status_text(cfg: dict | None, net_stats: dict | None = None) -> str:
     if voted:
         lines.append(tr("  reviews (30 d) {n}", n=len(voted)))
     return "\n".join(lines)
+
+
+_PROVIDER_NAMES = {"gcp": "Google Cloud", "aws": "AWS"}
+
+
+def _attest_text(s: dict, st: dict) -> str:
+    """Qué prueba de instancia manda este nodo (rc12). Lo que decide la autoridad se ve en su foto de elegibles."""
+    if s["attest"] == "off":
+        return tr("off (network.attest = off)")
+    if not _is_hex64(st.get("attest_key")):
+        return tr("waiting for the authority key (it comes with the signed panels)")
+    p = st.get("attest_provider")
+    if p in _PROVIDER_NAMES:
+        return tr("{p} signs this instance; the proof goes sealed for the authority with each beat",
+                  p=_PROVIDER_NAMES[p])
+    if p == "none":
+        return tr("no: its provider does not sign its identity (only Google Cloud and AWS do); it takes part the same, "
+                  "with the same weight")
+    return tr("not checked yet (next beat)")
 
 
 def preview_text(cfg: dict | None, blocks: list[dict]) -> str:

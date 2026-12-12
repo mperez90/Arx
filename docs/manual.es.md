@@ -1784,6 +1784,22 @@ personales según el RGPD; se tratan por interés legítimo en la seguridad de l
 jurados sean diversos, el relevo (un Worker de Cloudflare) guarda el proveedor de red de tu host, su país y un hash
 con llave de su rango /16, nunca la dirección entera. Oposición y retirada: el contacto de `SECURITY.md`.
 
+**Nodo verificado.** Lo que un host dice de sí mismo no prueba nada: quien monta una red ficticia es root en esas
+máquinas y Arx es código abierto. Una firma de un tercero, sí. En Google Cloud y AWS el proveedor firma la identidad
+de cada instancia (Google: un token de identidad para el destinatario `arx-network:<red>:<llave del nodo>`, válido una
+hora; AWS: el documento de identidad de la instancia y su firma RSA, comprobada con el certificado de AWS de su
+región). Con `network.attest` en `"auto"` (por defecto), un host que participa pide esa prueba a su propio servidor de
+metadatos en cada latido y la manda **cifrada para la autoridad de la red** (el relevo solo ve texto cifrado). La
+autoridad guarda solo lo que concluye: el proveedor, el país y un resumen del id de la instancia; nunca el token, la
+cuenta, el proyecto ni el nombre de la máquina. Un nodo está *verificado* cuando la firma es buena, el proveedor es
+aquel desde el que Cloudflare lo ve conectarse y la región está en el país que ve Cloudflare; una instancia verifica
+un solo nodo. Un nodo verificado **no tiene más peso** en el sorteo: el peso premiaría alquilar máquinas en la nube
+(la forma más barata de falsificar muchos hosts) y concentraría los jurados en dos proveedores. Se muestra en cada
+jurado de un panel, así cada host ve cuántos de los que confirmaron estaban verificados. Un nodo que presenta una
+prueba falsificada, o hecha para otro nodo, no puede informar ni juzgar. Los hosts de otros sitios (Hetzner, OVH, tu
+propio hardware) no se pueden verificar y participan exactamente igual que antes. `arx network status` dice qué
+manda tu host.
+
 **Límites honestos.** Que un host «tiene IA» lo dice el propio host. El proveedor y el país son lo que ve Cloudflare.
 Un host informa desde el proveedor y el país desde los que lleva 7 días o más enviando latidos (un informe desde
 otro sitio se rechaza); uno que pase siempre por una VPN parece de la red de la VPN, y entonces solo los topes por
@@ -1792,7 +1808,7 @@ retirarla, y los límites de tu host siguen valiendo (direcciones sueltas, 7 dí
 host).
 
 ```json
-"network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true}
+"network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true, "attest": "auto"}
 ```
 
 ### 11.5 `arx proposals`

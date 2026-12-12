@@ -1759,6 +1759,21 @@ processed on the basis of legitimate interest in network security (Recital 49). 
 (a Cloudflare Worker) keeps your host's network provider, country and a keyed hash of its /16 range, never the full
 address. Objections and removals: the contact in `SECURITY.md`.
 
+**Verified node.** A host's own word proves nothing: whoever builds a fake network is root on those machines and Arx
+is open source. A signature from a third party does. On Google Cloud and AWS the provider signs the identity of each
+instance (Google: an identity token for the audience `arx-network:<net>:<node key>`, valid for one hour; AWS: the
+instance identity document and its RSA signature, checked against AWS's certificate for its region). With
+`network.attest` set to `"auto"` (the default) a joined host asks its own metadata server for that proof once per
+beat and sends it **encrypted for the network authority** (the relay only sees ciphertext). The authority keeps only
+what it concludes: the provider, the country and a hash of the instance id; never the token, the account, the project
+or the machine name. A node is *verified* when the signature is good, the provider is the one Cloudflare sees it
+connecting from, and the region is in the country Cloudflare sees; one instance can verify one node only. A
+verified node gets **no extra weight** in the draw: weighting would reward renting cloud machines (the cheapest way
+to fake many hosts) and concentrate juries in two providers. It is shown on each juror of a panel, so every host can
+see how many of the jurors who confirmed were verified. A node that presents a forged proof, or one made for another
+node, is not eligible to report or to judge. Hosts elsewhere (Hetzner, OVH, your own hardware) cannot be verified
+and take part exactly as before. `arx network status` says what your host sends.
+
 **Honest limits.** That a host "has AI" is the host's own word. The provider and country are what Cloudflare sees.
 A host reports from the provider and country it has sent heartbeats from for 7 days or more (a report from anywhere
 else is refused); one that always goes through a VPN looks like the VPN's network, and then only the caps per
@@ -1767,7 +1782,7 @@ authority's key could invent jurors; its delegation lasts 30 days at most, ASL c
 still apply (single addresses, 7 days, never against what is legitimate on your host).
 
 ```json
-"network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true}
+"network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true, "attest": "auto"}
 ```
 
 ### 11.5 `arx proposals`

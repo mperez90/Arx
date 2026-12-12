@@ -18,6 +18,7 @@ const EXPORT_MAX = 500;
 const STATS_TTL_S = 60;
 const DAY = 86400;
 const VERDICTS = ["confirm", "insufficient", "veto", "recuse"];
+const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
 const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30 };
 const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300 };
@@ -100,6 +101,8 @@ async function beat({ env, now, e, a }) {
   const o = e.obj;
   if (!HEX64.test(o.x25519 || "") || typeof o.ai !== "boolean" || typeof o.participate !== "boolean" ||
       typeof o.version !== "string" || o.version.length > 32) throw bad("payload");
+  // rc12: la prueba de instancia del nodo, cifrada para la autoridad (el relevo no la abre): solo su forma y su tamaño
+  if (o.attest !== undefined && (typeof o.attest !== "string" || !ATTEST_B64.test(o.attest))) throw bad("payload");
   const prev = await env.DB.prepare("SELECT last_at, rx_at FROM nodes WHERE node = ?1").bind(e.node).first();
   if (prev) {
     if (o.at <= prev.last_at) throw new HttpError(409, { error: "replay" });

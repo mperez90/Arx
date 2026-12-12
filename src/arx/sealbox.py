@@ -242,3 +242,28 @@ def decrypt_sample(key: bytes, blob: bytes, net: str, case_id: str, sha: str) ->
     if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), sha):
         raise ValueError("sample hash mismatch")
     return data
+
+
+# ── a una llave pública (rc12: la prueba de instancia, solo para la autoridad) ──
+# Llave efímera X25519 → secreto compartido → HKDF (sal: las dos públicas; info: el contexto) → ChaCha20-Poly1305 con
+# nonce cero (la llave es de un solo uso). Formato: efímera (32) ‖ cifrado ‖ etiqueta (16). `aad` ata el sobre a su
+# contexto (red, nodo, latido): pegado en otro, no abre.
+SEAL_MAX = 16 * 1024
+
+
+def seal_to(public: bytes, data: bytes, aad: bytes) -> bytes:
+    if len(public) != 32 or len(data) > SEAL_MAX:
+        raise ValueError("bad key or too large")
+    eph_secret, eph_public = x25519_keypair()
+    key = hkdf(shared(eph_secret, public), eph_public + public, b"arx-seal-to-v1|" + aad)
+    return eph_public + aead_encrypt(key, _NONCE0, data, aad)
+
+
+def open_from(secret: bytes, blob: bytes, aad: bytes) -> bytes:
+    """El claro, o ValueError (sobre corto, punto de orden pequeño, otra llave u otro contexto)."""
+    if len(blob) < 32 + 16 or len(blob) > 32 + SEAL_MAX + 16:
+        raise ValueError("bad sealed blob")
+    eph_public = blob[:32]
+    public = x25519(secret, BASE)
+    key = hkdf(shared(secret, eph_public), eph_public + public, b"arx-seal-to-v1|" + aad)
+    return aead_decrypt(key, _NONCE0, blob[32:], aad)
