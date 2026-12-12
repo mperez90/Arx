@@ -575,7 +575,8 @@ def schedule(argv: list[str], did: str, dev: dict, origin: str, cfg: dict, now: 
     except (TypeError, ValueError):
         delay = DELAY_DEFAULT_MIN
     op = {"id": hashlib.sha256(f"{did}|{now}|{argv}".encode()).hexdigest()[:8], "device": did,
-          "device_name": dev.get("name"), "argv": list(argv), "origin": origin, "requested_at": now,
+          "device_name": dev.get("name"), "account": dev.get("account"), "argv": list(argv), "origin": origin,
+          "requested_at": now,
           "execute_at": now + delay * 60, "delay_min": delay, "state": "scheduled"}
     with config.locked("remote-queue"):
         q = _load_queue()
@@ -634,6 +635,21 @@ def _execute(argv: list[str]) -> tuple[bool, str]:
     return False, tr("not allowed with break-glass")
 
 
+def _still_allowed(o: dict) -> str | None:
+    """Al vencer la espera, se vuelve a mirar (revisión rc14, pista D, B8): el equipo sigue dado de alta y activo y,
+    con cuentas, su cuenta sigue activa con el permiso. Si en esos minutos borraste la cuenta o el equipo, no corre."""
+    from arx import accounts
+    dev = (load().get("devices") or {}).get(o.get("device") or "")
+    if not dev or dev.get("disabled"):
+        return tr("the device was removed or disabled meanwhile")
+    if accounts.exist():
+        a = accounts.load()["accounts"].get(o.get("account") or dev.get("account") or "")
+        level, name = classify(list(o.get("argv") or []))
+        if not a or a.get("status") != "active" or level is None or perm_for(level, name) not in accounts.perms_of(a):
+            return tr("its account no longer exists, is not active or lost the permission meanwhile")
+    return None
+
+
 def run_due(cfg: dict, now: float | None = None) -> list[dict]:
     """En el bucle del guardián: lo programado cuyo plazo venció, si nadie lo canceló."""
     now = time.time() if now is None else now
@@ -646,10 +662,14 @@ def run_due(cfg: dict, now: float | None = None) -> list[dict]:
             config.write_json(_queue_path(), q)
     done = []
     for o in due:
-        try:
-            ok, msg = _execute(o["argv"])
-        except Exception as e:  # noqa: BLE001
-            ok, msg = False, type(e).__name__
+        why = _still_allowed(o)
+        if why:
+            ok, msg = False, tr("not run: {why}", why=why)
+        else:
+            try:
+                ok, msg = _execute(o["argv"])
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, type(e).__name__
         with config.locked("remote-queue"):
             q = _load_queue()
             for x in q:

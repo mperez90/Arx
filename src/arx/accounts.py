@@ -418,6 +418,10 @@ def enroll(name: str, code: str, pw: str, language: str | None = None,
         _set_secret(name, secret)
         _save(d)
     _record("account_enrolled", "med", tr("account {name} completed its enrollment", name=name), account=name)
+    # revisión rc14 (pista D, B7): quien invita ve el código de alta; que todos sepan cuándo se completó, por si no fue
+    # la persona invitada (entonces no puede entrar y debe pedir otra invitación)
+    _notify(tr("👤 Arx: the account {name} completed its enrollment. If {name} did not do it just now, remove the account "
+               "and invite again.", name=name))
     return True, "", secret, seed
 
 

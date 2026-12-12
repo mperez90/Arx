@@ -29,7 +29,7 @@ MAX_FAILS = 5
 LOCKOUT_S = 900
 MAX_MUTE_H = 72
 HELP = (tr("Commands:\n/status · /findings · /pending · /report\n"
-           "/mute <hours>: silence non-critical alerts\n/resume: end a maintenance pause\n"
+           "/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
            "/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n"
@@ -331,10 +331,19 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     if cmd == "/report":
         return _informe()
     if cmd == "/mute":
+        from arx import accounts
         hours = args[0].rstrip("h") if args else ""
         if not (hours.isdigit() and 0 <= int(hours) <= MAX_MUTE_H):
             return tr("Usage: /mute <hours>, up to {MAX_MUTE_H}. /mute 0 turns them back on.",
                       MAX_MUTE_H=MAX_MUTE_H)
+        if int(hours) and accounts.exist():   # rc14 (pista D, A2): silenciar debilita: «maintain» y el código
+            if len(args) < 2:
+                return tr("Usage: /mute <hours> <6-digit code> (silencing alerts needs the code). /mute 0 turns them "
+                          "back on.")
+            problem = _check_code(args[1], now, "maintain")
+            if problem:
+                return problem
+            response.record({"kind": "telegram_command", "detail": f"/mute {hours}", "by": _by()})
         notify.mute(int(hours), now)
         return tr("Non-critical alerts silenced for {hours} h. Critical ones still arrive.",
                   hours=hours) if int(hours) else tr("Alerts on.")

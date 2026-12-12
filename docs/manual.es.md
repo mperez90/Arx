@@ -1151,7 +1151,8 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
   Telegram. Hay nombres reservados, como `root`, `arx` o `admin`. Aparte hay un nombre visible de hasta 64 caracteres
   («Mauricio Pérez»).
 - **Una clave de seguridad.** De 12 a 128 caracteres, los que quieras, espacios incluidos, así que una frase va muy
-  bien. Se rechazan las claves comunes y las que contienen el nombre de la cuenta. Arx guarda solo un hash scrypt,
+  bien. Se rechazan las de una lista corta de claves comunes, las hechas de un solo carácter repetido y las que contienen el
+  nombre de la cuenta. Arx guarda solo un hash scrypt,
   nunca la clave.
 - **Un código de autenticador (TOTP). Es un requisito estricto.** Sirve Google Authenticator, Microsoft Authenticator
   o cualquier aplicación que siga el RFC 6238.
@@ -1191,14 +1192,18 @@ Los grupos de permisos:
 - cambiar o borrar la clave de la IA (se escribe como `***` y nunca se vuelve a mostrar a nadie);
 - pausar (`arx pause`), parar o quitar el servicio, volver a una versión anterior o desinstalar
   (`arx authorize-upgrade`, más abajo);
-- `arx config` y volver a pasar `arx setup`;
+- `arx config` (salvo un valor que solo endurece) y volver a pasar `arx setup`;
 - todo lo que debilita la defensa: alertas, autoprotección, gate, testigos, exportaciones, la red de Arx, la consola
   central, las reglas YARA, la telemetría, la licencia;
 - todo lo que afloja: desbloquear, levantar, deshacer, restaurar, autorizar, `arx accept`, quitar una vacuna y
   `arx learn` sobre una base ya sellada (volver a aprender absorbe lo que haya cambiado, así que cuenta como
   aceptarlo).
 
-Lo que solo endurece no pide nada en la terminal. Por `arx remote` y Telegram pide el código de la cuenta.
+**Dónde se pide la clave y dónde solo el código.** En la terminal y por `arx remote`, una acción crítica pide la clave de la
+cuenta y un código nuevo. En Telegram y en la consola web pide solo el código de la cuenta, junto con la sesión de ese
+chat o de esa consola, porque la clave de seguridad nunca viaja por un chat. Lo que solo endurece no pide nada en la
+terminal; por `arx remote` y Telegram pide el código de la cuenta. El proceso de protección aplica el mismo bloqueo que
+la terminal: cinco intentos fallidos y esa cuenta no puede volver a probar en 15 minutos.
 
 **Comandos**
 
@@ -1216,7 +1221,9 @@ sudo arx account channel telegram ana              # el chat de Telegram actúa 
 sudo arx account channel console                   # como qué cuenta actúa la consola web
 ```
 
-Quien crea una cuenta nunca conoce su clave: la elige la persona con `enroll`.
+Quien invita nunca elige la clave de la otra persona: la elige ella con `enroll`. Quien invita sí ve el código de alta,
+así que entrégalo en privado. Se avisa por todos los canales cuando una cuenta completa su alta; si no fue esa persona,
+borra la cuenta e invita de nuevo.
 
 **Telegram y la consola web actúan como una cuenta.** Cada canal habla como una cuenta, por defecto el superadmin;
 `arx account channel telegram|console <nombre>` (con `configure`) la cambia. Los códigos de 6 dígitos que pide el chat
@@ -1270,7 +1277,12 @@ cuenta, y que todo lo demás deje rastro y aviso.
   palabras, nadie podrá gobernar Arx aquí. Invita a un admin.
 
 **Dejar la palabra de autorización.** En un servidor instalado antes de rc14, la palabra sigue valiendo hasta que
-exista el superadmin. `sudo arx account init <nombre>` pide la palabra una vez y después la deja sin efecto.
+exista el superadmin. `sudo arx account init <nombre>` pide la palabra una vez y después la quita de la configuración:
+nunca vuelve a valer. Si más adelante se pierde o se daña el fichero de cuentas (`/etc/arx/accounts.json`), Arx no
+vuelve a la palabra: no se puede autorizar nada hasta que devuelvas el fichero desde una copia, o vuelvas a crear el
+superadmin con `arx account init`, de lo que se avisa como crítico por todos los canales. Si la autoprotección ya
+estaba encendida, crear el superadmin le entrega la palabra una vez para que tome las cuentas; si eso no pudo hacerse,
+el primer `arx protect unlock` pide la palabra anterior una vez.
 
 **Un límite honesto.** Las cuentas gobiernan todo lo que se hace con Arx: la terminal, Telegram, la consola,
 `arx remote` y la autoprotección. Root en el servidor sigue pudiendo leer los ficheros de Arx, incluida la clave de la
@@ -1597,11 +1609,12 @@ Si no hay nada: «Nada espera tu decisión.»
 marcaste como falso positivo, cuántas no revisó nadie, cuántas acciones automáticas, qué está contenido
 y qué está en cuarentena. El informe completo y sellado es `arx forensics`, en el servidor.
 
-**`/callar <horas>`** (`/mute`): silencia las alertas no críticas durante esas horas (hasta 72). Las
-críticas siguen llegando. `/callar 0` las vuelve a activar.
+**`/callar <horas> <código>`** (`/mute`): silencia las alertas no críticas durante esas horas (hasta 72). Las
+críticas siguen llegando. Con cuentas de Arx, silenciar pide el código y el permiso `maintain` (en un servidor sin
+cuentas, basta `/callar <horas>`). `/callar 0` las vuelve a activar y no pide nada.
 
 ```
-/callar 8
+/callar 8 482913
 → Alertas no críticas silenciadas 8 h. Las críticas siguen llegando.
 ```
 
@@ -3097,7 +3110,7 @@ unidades de systemd y la actualización del paquete. No son para uso manual.
 | `/hallazgos` | `/findings` | los 12 hallazgos más recientes |
 | `/pendientes` | `/pending` | lo que espera tu decisión |
 | `/informe` | `/report` | los últimos 7 días |
-| `/callar <horas>` | `/mute` | silenciar las alertas no críticas (0–72 h; `0` = activarlas) |
+| `/callar <horas> <código>` | `/mute` | silenciar las alertas no críticas (0–72 h; `0` = activarlas, sin código) |
 | `/autorizar <id> <código>` | `/authorize` | ejecutar una acción Tier 2 |
 | `/aceptar <id> <código>` | `/accept` | aceptar un hallazgo como normal |
 | `/desbloquear <cuenta> <código>` | `/unlock` | desbloquear una cuenta |

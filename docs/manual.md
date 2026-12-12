@@ -1140,8 +1140,8 @@ right permission, its security key and a fresh code from its authenticator app.
   same rules as Linux user names. They avoid look-alike letters and are safe in logs, terminals and Telegram. Names
   such as `root`, `arx` or `admin` are reserved. There is also a display name of up to 64 characters
   ("Mauricio Pérez").
-- **A security key.** 12 to 128 characters, any you like, spaces included, so a phrase works well. Common keys and keys
-  that contain the account name are refused. Arx keeps only a scrypt hash, never the key itself.
+- **A security key.** 12 to 128 characters, any you like, spaces included, so a phrase works well. Keys on a short
+  built-in list of common ones, keys made of one repeated character and keys that contain the account name are refused. Arx keeps only a scrypt hash, never the key itself.
 - **An authenticator code (TOTP). This is a strict requirement.** Use Google Authenticator, Microsoft Authenticator or
   any app that follows RFC 6238.
   - When the account is created, Arx shows a QR code (with `qrencode` installed) or the key in groups of four to type
@@ -1179,13 +1179,17 @@ The permission groups:
 - changing or removing the AI key (typed as `***`, never shown again to anyone);
 - pausing (`arx pause`), stopping or removing the service, going back to an older version or uninstalling
   (`arx authorize-upgrade`, below);
-- `arx config` and running `arx setup` again;
+- `arx config` (except a value that only hardens) and running `arx setup` again;
 - anything that weakens the defense: alerts, self-protection, the gate, witnesses, exports, the Arx network,
   the central console, YARA rules, telemetry, the license;
 - anything that loosens: unlock, lift, undo, restore, authorize, `arx accept`, removing a vaccine, and `arx learn`
   on a baseline that is already sealed (learning again absorbs whatever changed, so it counts as accepting it).
 
-What only hardens asks nothing at the terminal. Over `arx remote` and Telegram it asks for the account's code.
+**Where the key is asked, and where only the code.** At the terminal and over `arx remote`, a critical action asks for the
+account's key and a fresh code. In Telegram and the web console it asks for the account's code only, together with
+that chat or console session, because the security key never travels through a chat. What only hardens asks
+nothing at the terminal; over `arx remote` and Telegram it asks for the account's code. The protection process applies
+the same lock as the terminal: five wrong attempts and that account cannot try again for 15 minutes.
 
 **Commands**
 
@@ -1203,7 +1207,9 @@ sudo arx account channel telegram ana              # the Telegram chat acts as A
 sudo arx account channel console                   # which account the web console acts as
 ```
 
-Whoever creates an account never knows its key: the person chooses it with `enroll`.
+Whoever invites never chooses the other person's key: the person chooses it with `enroll`. The one who invites does
+see the enrollment code, so hand it over privately. Every channel is told when an account completes its enrollment;
+if that person did not do it, remove the account and invite again.
 
 **Telegram and the web console act as one account.** Each channel speaks as one account, by default the
 superadmin; `arx account channel telegram|console <name>` (with `configure`) changes it. The 6-digit codes
@@ -1258,7 +1264,12 @@ everything else leave a trace and an alert.
   their words, nobody can govern Arx here. Invite an admin.
 
 **Moving on from the authorization word.** On a server installed before rc14, the word keeps working until the
-superadmin exists. `sudo arx account init <name>` asks for the word once and then turns it off.
+superadmin exists. `sudo arx account init <name>` asks for the word once and then removes it from the configuration:
+it never works again. If the accounts file (`/etc/arx/accounts.json`) is later lost or damaged, Arx does not go back
+to the word: nothing can be authorized until you put the file back from a backup, or create the superadmin again with
+`arx account init`, which every channel is told about as critical. If self-protection was already on, creating the
+superadmin hands the word to it once so that it takes the accounts; if that could not happen, the first
+`arx protect unlock` asks for the previous word once.
 
 **An honest limit.** Accounts govern everything done with Arx: the terminal, Telegram, the console, `arx remote` and
 self-protection. Root on the server can still read Arx's files, including the stored AI key. With self-protection on,
@@ -1580,11 +1591,12 @@ If there is nothing: "Nothing is waiting on your decision."
 marked as false positives, how many nobody reviewed, how many automatic actions, what is contained
 and what is in quarantine. The full sealed report is `arx forensics`, on the server.
 
-**`/mute <hours>`** (`/callar`): silence non-critical alerts for that many hours (up to 72).
-Critical alerts still arrive. `/mute 0` turns alerts back on.
+**`/mute <hours> <code>`** (`/callar`): silence non-critical alerts for that many hours (up to 72).
+Critical alerts still arrive. With Arx accounts, silencing asks for the code and the `maintain` permission (on a
+server without accounts, `/mute <hours>` alone). `/mute 0` turns alerts back on and asks for nothing.
 
 ```
-/mute 8
+/mute 8 482913
 → Non-critical alerts silenced for 8 h. Critical ones still arrive.
 ```
 
@@ -3051,7 +3063,7 @@ systemd units and the package upgrade. Not for manual use.
 | `/findings` | `/hallazgos` | the 12 most recent findings |
 | `/pending` | `/pendientes` | what waits for your decision |
 | `/report` | `/informe` | the last 7 days |
-| `/mute <hours>` | `/callar` | silence non-critical alerts (0–72 h; `0` = on) |
+| `/mute <hours> <code>` | `/callar` | silence non-critical alerts (0–72 h; `0` = on, no code) |
 | `/authorize <id> <code>` | `/autorizar` | carry out a Tier 2 action |
 | `/accept <id> <code>` | `/aceptar` | accept a finding as normal |
 | `/unlock <account> <code>` | `/desbloquear` | unlock an account |

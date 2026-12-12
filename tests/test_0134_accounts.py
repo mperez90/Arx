@@ -306,6 +306,20 @@ class Channels(_Base):
             self.assertIn("decide", self.telegram.handle_text("/unlock ana 123456", {}, later))
         self.assertIsNotNone(self.telegram._may("operate"))
 
+    def test_silencing_alerts_from_the_chat_needs_maintain_and_the_code(self):
+        """Revisión rc14 (pista D, A2): /mute salía con solo «read» y sin código."""
+        from arx import notify
+        with mock.patch("arx.modules.response.record"):
+            self.assertIn("código", self.telegram.handle_text("/mute 4", {}))
+            self.assertFalse(notify.muted())
+            later = time.time() + 31
+            self.telegram.handle_text(f"/mute 4 {code_for(self.sup_secret, later)}", {}, later)
+            self.assertTrue(notify.muted(later))
+            accounts.bind_channel("telegram", "luis")
+            self.assertIn("maintain", self.telegram.handle_text("/mute 2 123456", {}, later))
+            self.telegram.handle_text("/mute 0", {}, later)
+            self.assertFalse(notify.muted(later), "volver a encenderlas no pide nada")
+
     def test_removing_the_bound_account_gives_the_channel_back_to_the_superadmin(self):
         accounts.bind_channel("console", "luis")
         self.assertEqual(accounts.channel_account("console"), "luis")

@@ -293,6 +293,7 @@ class Handle(_Base):
         glass = {"name": "yubikey", "trusted": True, "breakglass": True}
         self._h(["blocks", "lift", "intrusion:test"], origin="8.8.8.8", dev=glass, cfg={
             "auth_word": {"hash": "x"}, "remote": {"breakglass_delay_min": 5}})
+        remote._save({"devices": {"d1": glass}})
         done = []
         with mock.patch.object(remote, "_execute", lambda argv: done.append(argv) or (True, "levantado")):
             out = remote.run_due({}, now=1000.0 + 5 * 60)
@@ -300,6 +301,16 @@ class Handle(_Base):
         self.assertTrue(out[0]["ok"])
         self.assertEqual(remote._load_queue()[0]["state"], "done")
         self.assertEqual(remote.run_due({}, now=1000.0 + 9999), [], "una sola vez")
+
+    def test_breakglass_does_not_run_if_the_device_went_away_meanwhile(self):
+        """Revisión rc14 (pista D, B8): lo programado corría aunque en esos 15 min quitaras el equipo o la cuenta."""
+        glass = {"name": "yubikey", "trusted": True, "breakglass": True}
+        self._h(["unlock", "test"], origin="8.8.8.8", dev=glass)
+        remote._save({"devices": {}})
+        with mock.patch.object(remote, "_execute", side_effect=AssertionError("no debe ejecutarse")):
+            out = remote.run_due({}, now=1000.0 + 16 * 60)
+        self.assertFalse(out[0]["ok"])
+        self.assertIn("no se ejecutó", out[0]["result"])
 
 
 class Serve(_Base):

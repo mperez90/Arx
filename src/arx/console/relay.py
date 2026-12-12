@@ -267,7 +267,8 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
             results.append({"id": aid, "ok": False, "msg": tr("Unknown action.")})
             continue
         if action in NEEDS_CODE:
-            why = _check_code(code, "decide") if _CODE_RE.fullmatch(code) else tr("This needs your 6-digit code.")
+            why = _check_code(code, "maintain" if action == "mute" else "decide") if _CODE_RE.fullmatch(code) \
+                else tr("This needs your 6-digit code.")
         else:
             why = _check_code(None, "operate")
         if why:

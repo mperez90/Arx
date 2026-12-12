@@ -955,8 +955,8 @@ ES = {
         "no enrolado o sin Business",
     "could not reach the console: {e}":
         "no se pudo contactar la consola: {e}",
-    "Commands:\n/status · /findings · /pending · /report\n/mute <hours>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nAny other text goes to the model, if there is one. It cannot act.":
-        "Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.",
+    "Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nAny other text goes to the model, if there is one. It cannot act.":
+        "Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.",
     "Too many failed codes: none accepted for another {v} min.":
         "Demasiados códigos fallidos: no acepto ninguno hasta dentro de {v} min.",
     "Wrong or already used code. Nothing was done.":
@@ -7028,4 +7028,14 @@ ES = {
         'paquete: una versión que Arx no puede leer ({to}): denegado',
     'arx: the package version cannot be read ({to}): refused':
         'arx: no se puede leer la versión del paquete ({to}): denegado',
+    'the device was removed or disabled meanwhile':
+        'el equipo se quitó o se desactivó mientras tanto',
+    'its account no longer exists, is not active or lost the permission meanwhile':
+        'su cuenta ya no existe, no está activa o perdió el permiso mientras tanto',
+    'not run: {why}':
+        'no se ejecutó: {why}',
+    'Usage: /mute <hours> <6-digit code> (silencing alerts needs the code). /mute 0 turns them back on.':
+        'Uso: /callar <horas> <código de 6 dígitos> (silenciar las alertas pide el código). /callar 0 las vuelve a activar.',
+    '👤 Arx: the account {name} completed its enrollment. If {name} did not do it just now, remove the account and invite again.':
+        '👤 Arx: la cuenta {name} completó su alta. Si {name} no la hizo hace un momento, borra la cuenta e invita de nuevo.',
 }
