@@ -244,6 +244,29 @@ class GateSocket(Base):
                             "code": self._code(sec["accounts_totp"]["intruso"])})
         self.assertEqual((r["ok"], r["why"]), (False, "account"))
 
+    def test_a_revoked_account_stops_opening_at_once_and_changes_are_adopted_by_who_made_them(self):
+        """Revisión rc14 (pista D, B1 y B2): borrar una cuenta o cambiar su clave no llegaba al gate, y el gate no tenía
+        el bloqueo de 5 fallos."""
+        from arx import accounts
+        secret = self._accounts()
+        k = selfprotect.Keeper(self.cfg)
+        creds = {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad"}
+        with mock.patch.object(accounts, "_record", lambda *a, **kw: None), \
+                mock.patch.object(accounts, "_notify", lambda *a: None):
+            accounts.passwd("mperez", "otra clave nueva y bastante larga")
+        self.assertEqual(self.handle(k, {**creds, "code": self._code(secret)})["why"], "account",
+                         "la clave de antes ya no abre: se cambió tras un robo")
+        self.assertEqual(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
+                                         "code": self._code(secret, 30)})["why"], "account", "la nueva, aún no")
+        r = self.handle(k, {**creds, "op": "refresh", "code": self._code(secret)})
+        self.assertTrue(r["ok"], "quien la cambió, con la de su foto, hace que la adopte")
+        self.assertTrue(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
+                                        "code": self._code(secret, 30)})["ok"])
+        for _ in range(5):
+            self.handle(k, {**creds, "key": "mala", "code": "000000"})
+        self.assertEqual(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
+                                         "code": "000000"})["why"], "locked", "5 fallos: 15 min sin probar")
+
     def test_migrating_from_the_word_the_gate_adopts_the_accounts_only_with_its_word(self):
         """Revisión rc14: el gate arrancó con la palabra; tras crear el superadmin, `protect unlock` mandaba la cuenta
         y el gate (sin cuentas) la tomaba por una palabra vacía: nadie podía abrir la ventana hasta reiniciarlo."""

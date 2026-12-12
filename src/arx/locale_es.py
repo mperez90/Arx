@@ -7004,4 +7004,8 @@ ES = {
         'Palabra de autorización anterior: ',
     "Arx's self-protection now works with the Arx accounts ({names}); the authorization word no longer opens it":
         'La autoprotección de Arx ya funciona con las cuentas de Arx ({names}); la palabra de autorización ya no la abre',
+    '  ⚠ self-protection did not take the change yet ({why}): the next valid  arx protect unlock  will.':
+        '  ⚠ la autoprotección aún no tomó el cambio ({why}): lo tomará la siguiente apertura válida de  arx protect unlock.',
+    "Arx's self-protection took the account changes made by {by} (accounts: {names})":
+        'La autoprotección de Arx tomó los cambios de cuentas que hizo {by} (cuentas: {names})',
 }

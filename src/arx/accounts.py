@@ -717,18 +717,45 @@ def snapshot_print(snap: dict | None) -> str | None:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+GATE_FAILS_MAX = 5
+
+
+def revoked(snap: dict, disk: dict | None, name: str, perm: str) -> bool:
+    """¿Lo de ahora en disco le quita a esa cuenta lo que la foto le daba? (borrada, deshabilitada, sin el permiso, o
+    con otra clave u otro TOTP). Quitar se respeta en el acto: lo peor que logra un root editando el disco es negar,
+    nunca abrir. Revisión rc14 (pista D, B1): borrar una cuenta o cambiar su clave tras un robo no llegaba al gate."""
+    if disk is None:
+        return False
+    a, d = (snap.get("accounts") or {}).get(name) or {}, (disk.get("accounts") or {}).get(name)
+    if not d or d.get("status") == "disabled" or perm not in perms_of(d):
+        return True
+    return d.get("pw") != a.get("pw") or (disk.get("secrets") or {}).get(name) != (snap.get("secrets") or {}).get(name)
+
+
 def check_against(snap: dict, name: str, key: str, code: str, perm: str, counters: dict,
-                  now: float | None = None) -> str | None:
-    """La comprobación del gate, contra SU foto y SU contador de códigos. None si vale."""
+                  now: float | None = None, disk: dict | None = None, fails: dict | None = None) -> str | None:
+    """La comprobación del gate, contra SU foto y SU contador de códigos; `disk` (lo de ahora) solo puede quitar.
+    `fails`: el bloqueo del gate, como el de la terminal: 5 fallos, 15 min sin probar esa cuenta. None si vale."""
+    now = _now() if now is None else now
+    fails = {} if fails is None else fails
+    f = fails.get(name) or [0, 0.0]
+    if now < f[1]:
+        return "locked"
     a = (snap.get("accounts") or {}).get(name)
-    if not a or a.get("status") == "disabled" or perm not in perms_of(a):
+    if not a or a.get("status") == "disabled" or perm not in perms_of(a) or revoked(snap, disk, name, perm):
         return "account"
+
+    def fail(why: str) -> str:
+        n = f[0] + 1
+        fails[name] = [0, now + LOCK_S] if n >= GATE_FAILS_MAX else [n, 0.0]
+        return why
     if not verify_pw(key, a.get("pw")):
-        return "key"
+        return fail("key")
     counter = totp.counter_for(str(code or ""), (snap.get("secrets") or {}).get(name, ""), now)
     if counter is None or counter <= int(counters.get(name, -1)):
-        return "code"
+        return fail("code")
     counters[name] = counter
+    fails.pop(name, None)
     return None
 
 

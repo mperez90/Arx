@@ -175,6 +175,7 @@ class Keeper:
         except Exception:  # noqa: BLE001
             self.accts = {"accounts": {}, "secrets": {}}
         self.acct_counters: dict = {}
+        self.acct_fails: dict = {}   # rc14: 5 fallos, 15 min sin probar esa cuenta (como en la terminal)
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -428,6 +429,8 @@ class Keeper:
             self.mod_unlocked_until = 0.0
             self._sync_modules()
             reply = {"ok": True}
+        elif op == "refresh" and self.accts.get("accounts"):   # rc14: adoptar un cambio de cuentas
+            reply = self._refresh_accounts(req, pid)
         elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "bind_owner":
@@ -472,6 +475,25 @@ class Keeper:
                                 "accounts": sorted(snap["accounts"])})
         return {"ok": True}
 
+    def _refresh_accounts(self, req: dict, pid) -> dict:
+        """rc14 (B1): tras cambiar cuentas (una clave nueva, un permiso, una cuenta borrada), quien lo hizo, con las
+        credenciales de la foto de antes, hace que el gate adopte la de ahora. Sin eso, una clave cambiada no abriría
+        hasta la siguiente apertura válida de otra cuenta. No abre ninguna ventana."""
+        from arx import accounts
+        name = str(req.get("account") or "")[:32]
+        problem = accounts.check_against(self.accts, name, str(req.get("key") or ""), str(req.get("code") or ""),
+                                         "maintain", self.acct_counters, fails=self.acct_fails)
+        if problem:
+            return {"ok": False, "why": problem}
+        try:
+            self.accts = accounts.snapshot()
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "why": "snapshot"}
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_accounts_adopted", "peer": pid,
+                                "accounts": sorted(self.accts.get("accounts") or {}), "by": name})
+        return {"ok": True}
+
     def _unlock_account(self, req: dict, pid) -> dict:
         """rc14: la ventana (o la de módulos) con una cuenta: el gate comprueba su clave y su código contra la foto de
         su arranque, con su propio contador; y solo entonces adopta las cuentas de ahora (las cambiaste con una de
@@ -479,7 +501,8 @@ class Keeper:
         from arx import accounts
         name = str(req.get("account") or "")[:32]
         problem = accounts.check_against(self.accts, name, str(req.get("key") or ""), str(req.get("code") or ""),
-                                         "maintain", self.acct_counters)
+                                         "maintain", self.acct_counters, disk=accounts.snapshot(),
+                                         fails=self.acct_fails)
         if problem:
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
@@ -918,10 +941,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("kernel modules can be loaded from a session with your word until {t} UTC",
                                      t=time.strftime("%H:%M", time.gmtime(float(e.get("until") or 0)))),
                         "fp_key": f"modules_unlocked|{int(float(e.get('at') or 0))}"})
-        elif a == "self_accounts_adopted":   # rc14: la migración de la palabra a cuentas, con la palabra
-            out.append({"sev": "med", "kind": "self_accounts",
-                        "detail": tr("Arx's self-protection now works with the Arx accounts ({names}); the "
-                                     "authorization word no longer opens it", names=", ".join(e.get("accounts") or [])),
+        elif a == "self_accounts_adopted":   # rc14: la migración de la palabra a cuentas, o un cambio de cuentas
+            names = ", ".join(e.get("accounts") or [])
+            out.append({"sev": "info" if e.get("by") else "med", "kind": "self_accounts",
+                        "detail": tr("Arx's self-protection took the account changes made by {by} (accounts: {names})",
+                                     by=e["by"], names=names) if e.get("by") else
+                        tr("Arx's self-protection now works with the Arx accounts ({names}); the authorization word "
+                           "no longer opens it", names=names),
                         "fp_key": f"self_accounts|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",

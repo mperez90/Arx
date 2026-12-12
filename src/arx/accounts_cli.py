@@ -78,14 +78,31 @@ def _new_key(name: str) -> str | None:
     return None
 
 
+_LAST: list = []   # las credenciales de quien actúa, para que la autoprotección adopte el cambio (rc14, B1)
+
+
 def _actor(prompt_name: str | None = None) -> str | None:
     """Quién actúa: su cuenta, su clave y su código (no se mira ningún permiso: eso lo decide cada operación)."""
     name = prompt_name or os.environ.get("ARX_ACCOUNT") or _ask(tr("Arx account: "))
-    problem = accounts.authenticate(name, config.read_word(tr("Security key: ")), _ask(tr("Authenticator code: ")))
+    key, code = config.read_word(tr("Security key: ")), _ask(tr("Authenticator code: "))
+    problem = accounts.authenticate(name, key, code)
     if problem:
         print("⛔ " + problem)
         return None
+    _LAST[:] = [name, key, code]
     return name
+
+
+def _refresh_gate() -> None:
+    """Tras cambiar cuentas: la autoprotección en marcha adopta el cambio con las credenciales de quien lo hizo (las de
+    su foto). Lo que se quita ya lo respeta en el acto; esto es para lo que se añade o cambia de clave."""
+    from arx.modules import selfprotect
+    if len(_LAST) != 3 or not selfprotect.settings(config.load_config())["enabled"]:
+        return
+    r = selfprotect.ask_gate({"op": "refresh", "account": _LAST[0], "key": _LAST[1], "code": _LAST[2]})
+    if r is not None and not r.get("ok") and r.get("why") not in ("account",):
+        print(tr("  ⚠ self-protection did not take the change yet ({why}): the next valid  arx protect unlock  will.",
+                 why=r.get("why")))
 
 
 def show_totp(name: str, secret: str) -> None:
@@ -225,6 +242,8 @@ def run(args: argparse.Namespace) -> int:
             return 1
         ok, msg = accounts.transfer_accept(actor)
         print(("✓ " if ok else "⚠ ") + msg)
+        if ok:
+            _refresh_gate()
         return 0 if ok else 1
     actor = _actor()
     if not actor:
@@ -256,4 +275,6 @@ def run(args: argparse.Namespace) -> int:
     else:
         return 1
     print(("✓ " if ok else "⚠ ") + msg)
+    if ok and cmd in ("remove", "perms", "passwd", "transfer"):
+        _refresh_gate()
     return 0 if ok else 1
