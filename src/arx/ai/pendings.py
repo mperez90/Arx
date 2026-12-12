@@ -697,7 +697,7 @@ def _apply_option(opt: str, c: dict, by: str) -> tuple[bool, str, dict | None]:
     if opt == "accept":
         path = str(c.get("item") or (c.get("target") or {}).get("path") or "")
         snap = _integrity_snapshot(path) if c.get("set") == "integrity" and path.startswith("/") else None
-        msg = response.accept(str(c.get("fp") or ""))
+        msg = response.accept(str(c.get("fp") or ""), by=by)
         ok = bool(msg) and msg.startswith("✓")
         return ok, msg or tr("no acceptable finding"), ({"kind": "accept", "path": path, "snap": snap}
                                                         if ok and snap else None)

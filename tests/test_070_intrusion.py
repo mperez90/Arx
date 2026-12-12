@@ -520,23 +520,55 @@ class TheStory(Base):
         self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 1)
         a = intrusion.load()["actors"]["test"]
         fp = next(sg["fp"] for sg in a["signals"] if sg.get("cls") == intrusion.PERSIST)
-        self.assertEqual(intrusion.forget_signal(fp), ["test"])
-        a = intrusion.load()["actors"]["test"]
-        self.assertNotIn(fp, [sg.get("fp") for sg in a["signals"]])
-        self.assertIn(fp, a["cleared"])
-        self.assertEqual(a["story_recorded"][0], len(a["signals"]), "la foto de la historia, al día y sin avisar")
+        # otra cuenta (una intrusa contenida) con la MISMA huella en su historial: no se toca (pista D, HZ#14)
+        with intrusion._lock, intrusion.config.locked("intrusion"):
+            d = intrusion.load()
+            d["actors"]["mala"] = {"signals": [{"cls": intrusion.PERSIST, "sev": 3, "fp": fp, "kind": "integrity", "at": "2026-12-12T00:00:00"}],
+                                   "history": [{"cls": intrusion.EXEC, "sev": 4, "fp": "r1", "kind": "reverse_shell", "at": "2026-12-11T00:00:00"}],
+                                   "ips": [], "contained_at": "2026-12-11T00:00:00"}
+            intrusion.config.write_json(intrusion._path(), d)
+        self.assertFalse(intrusion.forget_signal(fp, None), "sin cuenta atribuida, nada")
+        self.assertTrue(intrusion.forget_signal(fp, "test"))
+        d = intrusion.load()["actors"]
+        self.assertNotIn(fp, [sg.get("fp") for sg in d["test"]["signals"]])
+        self.assertIn(fp, d["test"]["cleared"])
+        self.assertEqual(d["test"]["story_recorded"][0], len(d["test"]["signals"]), "la foto, al día y sin avisar")
+        self.assertEqual([sg["fp"] for sg in d["mala"]["signals"]], [fp], "la intrusa conserva su señal")
+        self.assertEqual(len(d["mala"]["history"]), 1)
+        self.assertNotIn("cleared", d["mala"])
         self.step([login(), weak], at=30)
         self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 1,
                          "menguar no es noticia")
-        # arx accept llama a forget_signal con el id del hallazgo
-        with mock.patch.object(response, "load_findings", lambda: {"abc": {"set": "executables", "item": "/x",
-                                                                            "detail": "d"}}), \
+        # arx accept por una persona llama a forget_signal con la cuenta a la que se atribuye; la IA, nunca (HZ#15)
+        finding = {"kind": "integrity", "set": "integrity", "item": "/etc/cron.d/x", "detail": "d",
+                   "target": {"path": "/etc/cron.d/x"}, "by": [{"auid": "1000"}]}
+        with mock.patch.object(response, "load_findings", lambda: {"abc": finding}), \
                 mock.patch("arx.modules.baseline.accept", lambda s, i: True), \
                 mock.patch.object(response, "_active_block", lambda fp: False), \
                 mock.patch.object(response, "forget", lambda fp: None), \
+                mock.patch.object(intrusion, "_name_of_uid", lambda uid: "ana"), \
                 mock.patch.object(intrusion, "forget_signal") as fs:
             self.assertIn("✓", response.accept("abc") or "")
-        fs.assert_called_once_with("abc")
+            fs.assert_called_once_with("abc", "ana")
+            fs.reset_mock()
+            self.assertIn("✓", response.accept("abc", by="ai") or "")
+            fs.assert_not_called()
+
+    def test_a_new_step_that_arrives_as_another_expires_is_still_a_revision(self):
+        """Revisión de pista D (HZ#16): con solo el número y el total en la foto, un paso nuevo con menos puntos que el
+        que caducó salía por «solo menguó»."""
+        actor = {"signals": [{"cls": intrusion.EXEC, "sev": 4, "fp": "a", "kind": "reverse_shell", "at": "x", "detail": "a"},
+                             {"cls": intrusion.PERSIST, "sev": 3, "fp": "b", "kind": "integrity", "at": "x", "detail": "b"}], "ips": []}
+        intrusion._record_story("test", actor, "user")
+        n = len([r for r in self.records if r.get("finding_kind") == "story"])
+        self.assertEqual(n, 1)
+        actor["signals"] = [{"cls": intrusion.EXEC, "sev": 4, "fp": "a", "kind": "reverse_shell", "at": "x", "detail": "a"},
+                            {"cls": intrusion.ACCESS, "sev": 2, "fp": "c", "kind": "login_users", "at": "x", "detail": "c"}]   # b caducó, c es nueva
+        intrusion._record_story("test", actor, "user")
+        self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 2, "un paso nuevo")
+        actor["signals"] = [{"cls": intrusion.EXEC, "sev": 4, "fp": "a", "kind": "reverse_shell", "at": "x", "detail": "a"}]   # solo caducó c
+        intrusion._record_story("test", actor, "user")
+        self.assertEqual(len([r for r in self.records if r.get("finding_kind") == "story"]), 2, "menguar no es noticia")
 
     def test_explain_and_the_ai_dossier_get_the_whole_story(self):
         from arx.ai import operator

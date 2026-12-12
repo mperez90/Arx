@@ -470,14 +470,23 @@ def story_for_fp(fp: str) -> tuple[str, dict] | None:
 STORY_OPEN = 35   # desde aquí la historia se registra como UN incidente que crece (sin avisar: avisa la contención)
 
 
+def _stamp(signals: list) -> list:
+    """La foto de una historia: cuántas señales, cuántos puntos y QUÉ huellas (revisión de pista D, HZ#16: con solo el
+    número y el total, un paso nuevo que entra cuando otro caduca no se veía)."""
+    return [len(signals), score(signals)[0], ",".join(sorted(str(sg.get("fp") or "") for sg in signals if isinstance(sg, dict)))]
+
+
 def _record_story(user: str, actor: dict, priv: str) -> None:
     from arx.modules import response
-    total, by = score(actor.get("signals") or [])
-    stamp = [len(actor.get("signals") or []), total]
+    sigs = actor.get("signals") or []
+    total, by = score(sigs)
+    stamp = _stamp(sigs)
     prev = actor.get("story_recorded")
-    if total < STORY_OPEN or prev == stamp:
+    if total < STORY_OPEN or prev == stamp or (prev and len(prev) == 2 and prev == stamp[:2]):
+        actor["story_recorded"] = stamp   # nada nuevo (o una foto de antes de 0.1.0, que no llevaba huellas)
         return
-    if prev and stamp[0] <= prev[0] and total <= prev[1]:
+    prev_fps = set((prev[2] if prev and len(prev) > 2 else "").split(",")) - {""}
+    if prev and set(stamp[2].split(",")) - {""} <= prev_fps and total <= prev[1]:
         actor["story_recorded"] = stamp   # la historia solo menguó (caducó la ventana, se aceptó algo): no es noticia
         return
     actor["story_recorded"] = stamp
@@ -1303,29 +1312,31 @@ def _judge(actor: dict, now: datetime) -> None:
     actor["judged"] = judged
 
 
-def forget_signal(fp: str, now: datetime | None = None) -> list[str]:
-    """`arx accept`: lo aceptado como normal deja de ser una señal en la historia de quien lo hizo (señuelo, rc14: el
-    sudoers de la supervisión, ya aceptado, seguía en la historia de `administrador` hasta que caducara la ventana).
-    Queda como juzgado (`cleared`): si vuelve, no cuenta. La foto de la historia se pone al día sin avisar. Devuelve
-    las cuentas tocadas. Se llama FUERA del bloqueo del estado de response (orden: intrusión → estado)."""
+def forget_signal(fp: str, user: str | None, now: datetime | None = None) -> bool:
+    """`arx accept` por una PERSONA: lo aceptado deja de ser una señal viva en la historia de la cuenta a la que se
+    atribuye ese hallazgo, y solo en ella (señuelo, rc14: el sudoers de la supervisión, ya aceptado, seguía en la
+    historia de `administrador` hasta que caducara la ventana). Otra cuenta con la misma huella (una intrusa contenida
+    que la tenga en su historial) no se toca, y el historial nunca (revisión de pista D, HZ#14). Queda juzgada en esa
+    cuenta (`cleared`). La foto de la historia se pone al día sin avisar. Nunca la llama la IA (HZ#15). Se llama FUERA
+    del bloqueo del estado de response (orden: intrusión → estado)."""
+    if not user:
+        return False
     now = now or _now()
-    touched = []
     with _lock, config.locked("intrusion"):
         d = load()
-        for user, a in d["actors"].items():
-            sigs = [sg for sg in a.get("signals") or [] if not (isinstance(sg, dict) and sg.get("fp") == fp)]
-            hist = [sg for sg in a.get("history") or [] if not (isinstance(sg, dict) and sg.get("fp") == fp)]
-            if len(sigs) == len(a.get("signals") or []) and len(hist) == len(a.get("history") or []):
-                continue
-            cleared = dict(a.get("cleared") or {})
-            cleared[fp] = now.isoformat()
-            a.update(signals=sigs, history=hist, cleared=cleared)
-            if a.get("story_recorded"):
-                a["story_recorded"] = [len(sigs), score(sigs)[0]]
-            touched.append(user)
-        if touched:
-            config.write_json(_path(), d)
-    return touched
+        a = d["actors"].get(user)
+        if not a:
+            return False
+        sigs = [sg for sg in a.get("signals") or [] if not (isinstance(sg, dict) and sg.get("fp") == fp)]
+        if len(sigs) == len(a.get("signals") or []):
+            return False
+        cleared = dict(a.get("cleared") or {})
+        cleared[fp] = now.isoformat()
+        a.update(signals=sigs, cleared=cleared)
+        if a.get("story_recorded"):
+            a["story_recorded"] = _stamp(sigs)
+        config.write_json(_path(), d)
+    return True
 
 
 def human_cleared(user: str, now: datetime | None = None) -> None:

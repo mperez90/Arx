@@ -3467,9 +3467,10 @@ def authorize_pending(pid: str) -> dict | None:
     return item
 
 
-def accept(fp: str, scope: str | None = None) -> str | None:
+def accept(fp: str, scope: str | None = None, by: str = "human") -> str | None:
     """Incorpora a la base un cambio legítimo y levanta lo que lo contenía. Devuelve qué pasó, o
-    None si no hay un hallazgo aceptable con ese id. La autorización, si hace falta, es del llamador."""
+    None si no hay un hallazgo aceptable con ese id. La autorización, si hace falta, es del llamador. `by`: quién
+    acepta; si es la IA («ai»), el paso sigue en la historia de ataque de su autor (revisión de pista D, HZ#15)."""
     from arx.modules import baseline, vaccines  # perezoso: ambos importan este módulo
 
     from arx.modules import profile
@@ -3492,11 +3493,12 @@ def accept(fp: str, scope: str | None = None) -> str | None:
     if e["set"] == "login_users":
         _mark_cleared(fp)  # una persona lo decidió: si vuelve, nace decidido, y el modelo no lo contradice (como `unlock`)
     forget(fp)
-    try:   # rc14 (señuelo): lo aceptado deja de contar en la historia de ataque de quien lo hizo
-        from arx.modules import intrusion
-        intrusion.forget_signal(fp)
-    except Exception:  # noqa: BLE001 - la historia no impide aceptar
-        pass
+    if by != "ai":   # rc14 (señuelo): lo que acepta una persona deja de contar en la historia de ataque de su autor
+        try:
+            from arx.modules import intrusion
+            intrusion.forget_signal(fp, intrusion.actor_of(e)[0])
+        except Exception:  # noqa: BLE001 - la historia no impide aceptar
+            pass
     if e["set"] == "untrusted_update":  # el preventivo y el veredicto de esa versión: los dos se levantan
         for other, oe in list(load_findings().items()):
             if oe.get("set") == "untrusted_update" and oe.get("item") == e["item"]:
