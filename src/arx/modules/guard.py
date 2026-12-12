@@ -2404,6 +2404,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             threading.Thread(target=_pending_safely, args=(cfg, base), name="arx-pending", daemon=True).start()
         if not once:   # lo que la IA decidió sobre los pendientes se ejecuta aquí, en el hilo del guardián
             _quietly(lambda: _pending_apply(cfg, enforce), None)
+        if not once and response._is_linux_root():   # rc13: lo sensible pedido desde fuera, cuando vence su espera
+            from arx.modules import remote
+            _quietly(lambda: remote.run_due(config.load_config() or cfg), [])
         expired = response.expire_blocks()  # auto-expira bloqueos Tier 1 vencidos
         if expired:
             print(tr("  ⏱ {n} Tier 1 block(s) expired and were reverted.", n=len(expired)))

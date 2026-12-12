@@ -496,9 +496,11 @@ echo "$ARX_WORD" | sudo arx setup --answers answers.json --word-stdin
 ```
 
 Keys: `lang`, `openai_key`/`anthropic_key`/`kimi_key` and their `*_model`, `word`, `scope`, `out_of_bounds`,
-`baseline_days`, `llm_daily_budget`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
-`telegram_interactive`, `webhook_url`, `min_sev`, `ip_response`, `llm_actions`, `telemetry`, `start_now`
-(triage and the service, right away). A value
+`baseline_days`, `ai_soft_budget_tokens`, `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `ip_response`,
+`llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
+(the security review with your model), `start_now` (triage and the service, right away). The daily budget of model
+queries is not asked: `arx config set llm_daily_budget 48`. A value
 `env:NAME` is read from that environment variable. A file that holds a secret written out (not `env:`)
 must be readable only by its owner (`chmod 600`), or Arx refuses it. Telegram does not wait for your
 message here: give `telegram_chat_id`.
@@ -1031,6 +1033,75 @@ only runs with the encryptor stopped (frozen or gone) and it needs your word or 
 
 Limits: what was written after the last version (up to an hour) cannot come back; a data root too big for the copies
 budget is not covered (it says so); and root can delete the versions: keep backups off the server too.
+
+### 7.11 `arx config`: every setting from the console
+
+Everything Arx does can be set with a command: you never need to edit `/etc/arx/config.json` by hand.
+
+```bash
+sudo arx config                        # what you changed from the defaults
+sudo arx config keys                   # every key: its type, its default and what it does
+sudo arx config get ai.pending         # the value in force (yours or the default)
+sudo arx config set ai.pending shadow  # change it (your word, unless the new value only hardens)
+sudo arx config unset ai.pending       # back to the default
+sudo arx config show --all --json      # everything, for scripts
+```
+
+- **How to write a value.** `true` or `false` (also `on`/`off`, `yes`/`no`), a number, one of the listed words, or a
+  comma-separated list: networks as CIDR (`10.0.0.0/8, 192.168.1.7`) and folders as absolute paths. Arx checks the type
+  and the limits before saving; a wrong value changes nothing and says why.
+- **Your word.** A setting can weaken the protection, so changing one asks for your authorization word. Values that only
+  harden do not ask (for example `observe_only false` or `flood.enabled true`).
+- **The record.** Every change goes to the sealed incident log with the old value, the new one and who made it.
+- **When it applies.** The service reads most settings when it starts: `sudo systemctl restart arx` (with
+  self-protection on, first `sudo arx protect unlock`).
+- **What has its own command.** These keep their own checks: model keys (`arx ai key`), the word and the alerts
+  (`arx setup`), the AI levels (`arx ai level`), shadow mode (`arx ai shadow`), self-protection (`arx protect`), joining
+  the Arx network (`arx network join|leave`), the improvement program (`arx telemetry`), the console, witnesses and
+  exports. `arx config keys` lists them with their command.
+- **Secrets** (tokens, keys) never go through `arx config`.
+
+The keys:
+
+| Key | Values | Default | What it does |
+|---|---|---|---|
+| `ai.anonymize` | true / false | false | account names, host name and internal IPs go to the model as tokens |
+| `ai.deliberation` | true / false | false | high and critical incidents also go to a second model; if they disagree, you are asked |
+| `ai.max_actions_per_hour` | 0–100 | 10 | at most this many automatic actions of the AI operator per hour |
+| `ai.pending` | auto / shadow / off | auto | the AI decides what has waited hours for you (auto), only reports (shadow) or nothing (off) |
+| `ai.pending_after_h` | 1–168 | 6 | hours something waits for you before the AI looks at it |
+| `ai.shadow_auto` | true / false | true | the AI operator may leave the shadow by itself when its measured precision earns it |
+| `ai.soft_budget_tokens` | 0–10000000000 | — | the same soft cap, in tokens a day |
+| `ai.soft_budget_usd` | 0–100000 | — | daily soft cap in USD: above it, low and medium incidents do not go to the model |
+| `autonomy.decide_after_s` | 0–3600 | 60 | seconds Arx waits for you before deciding a held process on its own |
+| `autonomy.mode` | autonomous / assisted | autonomous | a confirmed intrusion: contained at once (autonomous) or after asking you (assisted) |
+| `crowdsec.lapi` | text | http://127.0.0.1:8080 | address of the CrowdSec API whose decisions Arx applies |
+| `crowdsec.off` | true / false | false | stop applying CrowdSec decisions (the key stays saved) |
+| `crowdsec.poll_s` | 5–3600 | 10.0 | seconds between two reads of the CrowdSec decisions |
+| `flood.allow` | CIDR, CIDR… | — | networks the flood protection never limits (comma-separated CIDRs) |
+| `flood.burst` | 10–200000 | 200 | flood protection threshold: burst |
+| `flood.concurrent` | 20–100000 | 300 | flood protection threshold: concurrent |
+| `flood.enabled` | true / false | true | protection against connection floods |
+| `flood.http_rps` | 2–100000 | 20 | flood protection threshold: http_rps |
+| `flood.new_per_s` | 10–100000 | 100 | flood protection threshold: new_per_s |
+| `flood.throttle_per_s` | 1–1000 | 5 | flood protection threshold: throttle_per_s |
+| `llm_daily_budget` | 0–10000 | 48 | at most this many incident queries to the model a day |
+| `llm_lock_min_confidence` | 0–100 | 70 | confidence the model needs before Arx locks an account on its word |
+| `llm_min_interval_s` | 0–3600 | 300 | what is new within this many seconds goes to the model in one query |
+| `network.attest` | auto / off | auto | send the cloud's signed proof of this instance (verified node) when there is one |
+| `network.max_reviews_day` | 0–100 | 10 | at most this many reviews a day for the Arx network (as a juror) |
+| `network.share_samples` | off / elf / all | elf | which quarantined samples a report shares, encrypted, with its jurors |
+| `observe_only` | true / false | false | test mode: nothing automatic at all, not even what is unequivocal |
+| `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
+| `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
+| `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
+| `ransomware.kernel_brake` | auto / off | auto | the kernel brake that denies an encryptor any write (bpf-lsm) |
+| `ransomware.roots` | /path, /path… | — | extra data folders to watch against ransomware (comma-separated) |
+| `recovery.copies` | true / false | true | protected copies where the filesystem has no snapshots |
+| `recovery.copies_max_gb` | 0–100000 | 20 | disk budget for those copies, in GB (never more than 10 % of the disk) |
+| `recovery.enabled` | true / false | true | hourly versions of the data folders, to recover what ransomware encrypted |
+| `remote.breakglass_delay_min` | 5–240 | 15 | minutes a sensitive change requested from outside waits, so you can cancel it |
+| `remote.local_nets` | CIDR, CIDR… | — | networks that count as inside the server's network for arx remote (besides its own) |
 
 ## 8. When an alert arrives
 
@@ -2006,7 +2077,8 @@ sudo arx gate allow --learned                # everything observed so far (word)
 sudo arx gate prevent                        # deny for real (word; guard with --enforce, after 7 days observing)
 sudo arx gate immutable <image>              # containers of that image: only what the image brought may run
 sudo arx gate deny-hash <sha256>             # always deny that file in the marked places
-sudo arx gate observe | off                  # back to observing, or off (word)
+sudo arx gate observe                        # back to observing
+sudo arx gate off                            # turn it off (word)
 sudo arx gate backend bpf-lsm | fanotify     # who denies in prevent mode (word; bpf-lsm is experimental)
 ```
 
@@ -2429,6 +2501,83 @@ to the rescue system, `apt-get install -y python3` if missing, copy Arx (`arx.py
 manifest, and run `python3 arx.pyz verify-disk /dev/sda --manifest arx-manifest.json`. Reboot normally when done.
 Other providers have the same (a rescue boot, or attaching the disk to another server).
 
+### 11.19 `arx remote`: manage Arx from another terminal, safely
+
+Telegram is the easy way to act from your phone, but not everyone can or wants to use it. `arx remote` lets the Arx
+administrator manage the server from a terminal on another machine, even from outside the server's network, without
+opening a shell on it. What you send is never run by a shell: it is only compared with a closed list of Arx commands.
+
+**How it works.** It rides on SSH, the most tested secure channel there is; Arx adds no cryptography of its own.
+
+- `sudo arx remote init` creates a system account, `arx-admin`, with no password and no usable shell. Its
+  `authorized_keys` belongs to root, so the account cannot change its own keys.
+- Each enrolled device gets one line there with `restrict` (no port forwarding, agent, X11 or user rc) and a **forced
+  command**. Whatever the device asks, SSH runs `sudo -n /usr/bin/arx remote serve --device <id>`, and Arx reads the
+  request (`SSH_ORIGINAL_COMMAND`) as data, split into words.
+- A `sudoers` rule (`/etc/sudoers.d/arx-remote`) lets `arx-admin` run that gateway and nothing else. An `sshd` block
+  (`/etc/ssh/sshd_config.d/10-arx-remote.conf`) only lets that account in with a key, never a password.
+- `init` also makes sure the server has its 6-digit code (TOTP), the same one as Telegram and the console, and shows it
+  once if it is new, for your authenticator app.
+
+**Three levels, decided per command.**
+
+| Level | Examples | From where | What it asks |
+|---|---|---|---|
+| Read | `status`, `doctor`, `metrics`, `explain`, what the AI decided (`ai pending`), `config show`/`get`, `log verify` | anywhere | the device's key |
+| Operate: it hardens, or puts something back to waiting | keep a block, have the AI analyze now, back to the shadow, `protect on`/`lock`, a test alert, cancel a break-glass change | anywhere | key + your 6-digit code |
+| Sensitive: it loosens or changes the configuration | unlock an account, lift or share a block, accept, authorize, undo, unblock, AI levels, shadow off, `protect unlock`, `config set`/`unset` | a **trusted** device connected from **inside** the server's network | key + code + your word |
+
+**What "inside" means.** The server's private networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, IPv6 ULA) and its VPN
+interfaces (100.64.0.0/10: WireGuard, Tailscale), plus any network you add with
+`arx config set remote.local_nets 198.51.100.0/24`. The server's own public address never makes the internet "inside".
+Arx learns where you connect from in `SSH_CONNECTION`, which the SSH server sets and the client cannot change.
+
+**Sensitive changes from outside: break-glass.** It is off by default and works like this:
+
+- The device is enrolled with `--breakglass` and must be a FIDO2 hardware key: `sk-ssh-ed25519`, created with
+  `ssh-keygen -t ed25519-sk -O verify-required`. It asks for the key's PIN and a touch.
+- From outside the network, a sensitive change then asks for your code and your word, and it does not run at once. It
+  is scheduled `remote.breakglass_delay_min` minutes later (15 by default).
+- Every alert channel is told, with a **✋ Cancel it** button (or `arx remote cancel <id>`). Someone who stole the key,
+  its PIN, your code and your word still has to hope you do not notice.
+- Break-glass only covers what can be undone: unlock, lift, accept, authorize, undo, unblock and the AI's pending
+  decisions. The configuration and the AI levels can only be changed from inside the network.
+
+**Never over this channel:** managing `arx remote` itself (enrolling devices), `setup`, `shell`, `guard`, `service`,
+model keys, and anything not on the list.
+
+**Records and limits.** Every request, allowed or refused, goes to the sealed log with the device, where it came from,
+the level and the result (`arx remote log`). What operates or is sensitive is also announced on your alert channels.
+Five wrong codes and no code is accepted for 15 minutes (the same lock as Telegram). Every wrong word is announced at
+once, and three in an hour disable that device until you enable it again on the server (`arx remote enable <id>`, with
+your word).
+
+**Setting it up, on the server:**
+
+```bash
+sudo arx remote init                                                        # your word
+sudo arx remote add laptop --key-file laptop.pub --trusted                  # sensitive only from inside
+sudo arx remote add yubikey --key-file yubikey.pub --trusted --breakglass   # also from outside, delayed
+sudo arx remote                                                             # the channel, its devices, what is scheduled
+sudo arx remote queue | log                                                 # break-glass changes · what was done
+sudo arx remote remove <id>                                                 # no word: it only hardens
+sudo arx remote enable <id>                                                 # after three wrong words (your word)
+sudo arx remote off                                                         # remove the channel entirely
+```
+
+A device without `--trusted` can read and operate, never make sensitive changes.
+
+**Using it, from your computer:**
+
+```bash
+ssh -t arx-admin@server                  # a restricted console: «help» lists what you can do here
+ssh arx-admin@server status              # one command
+ssh -t arx-admin@server unlock ana       # asks for your code and your word
+```
+
+If `sshd` has `AllowUsers` or `AllowGroups`, `init` tells you to add `arx-admin`. If `sshd_config` does not include
+`sshd_config.d/`, the key's own options (`restrict` and the forced command) still hold the account.
+
 ## 12. The improvement program
 
 Arx can send an anonymous usage report every few days, **only if you say yes**. Nothing is sent by
@@ -2633,6 +2782,12 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx restore` | `[<id>]` | put a quarantined file back (word) |
 | `arx recover` | `[<id>]` | bring back what ransomware encrypted (word); no id: the versions kept |
 | `arx explain` | `[<id>] [--json]` | the whole story of an incident |
+| `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | what an intrusion left blocked with no time limit: keep, make permanent, share with the network, lift (word) |
+| `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
+| `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
+| `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `--json` | every setting from the console (section 7.11) |
+| `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
+| `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `baits [place\|remove]` | decoys; ransomware baits |
 | `arx scan` | `<path>` | static analysis, never runs the file |
 | `arx forensics` | `--since <iso>`, `--verify <path>`, `--indicators` | sealed report |
@@ -2640,25 +2795,29 @@ tree, behavior watching does not work. LXC containers work like a machine, with 
 | `arx network` | `status`, `join`, `leave`, `sync`, `reviews`, `preview <ref>` | the Arx network (peer jury) |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (word) |
 | `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <file>`, `--from <file>`, `--title <text>` | noise on this host; what Arx did here, in public (section 11.6) |
-| `arx profile` | `--seconds <n>`, `--no-wait`, `--last` | where the running guard spends its CPU |
+| `arx profile` | `--seconds <n>`, `--no-wait`, `--last`, `--gate` | where the running guard spends its CPU |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
 | `arx license` | `activate <KEY>`, `status`, `deactivate` | license |
 | `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --code <code>`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
+| `arx witness` | `add <URL> --pin <sha256> --code <code> [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | self-protection: nobody stops Arx without the word (section 11.16) |
 | `arx gate` | `status`, `on`, `prevent [--force]`, `observe`, `off`, `allow <pattern> [--unit U] [--sha256 H] \| --learned`, `immutable <image> [--remove]`, `deny-hash <sha256>`, `log [--n N]` | prevention before exec (section 11.11) |
-| `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
+| `arx export` | `list`, `add <type> <name> [--min-sev S] [--kinds K] [--exclude-kinds K] [--host H] [--port P] [--transport udp\|tcp\|tls] [--format json\|cef] [--rfc 5424\|3164] [--facility F] [--pen N] [--ca F] [--cert F] [--key F] [--pin H] [--path P] [--url-stdin] [--hmac] [--from A] [--to A] [--user U] [--security starttls\|tls\|none] [--digest S] [--evidence] [--backfill] [--server-name N] [--password-stdin] [--no-test]`, `test <name>`, `rm <name>`, `wazuh-rules [--agent]` | SIEM, chats, webhooks, email, Prometheus, Wazuh (section 11.12) |
 | `arx intel` | `status`, `abuseipdb [--key \| --key-stdin] [--report on\|off] [--off]`, `check <ip>`, `crowdsec [--lapi URL] [--key \| --key-stdin] [--ca F] [--off]` | IP reputation; CrowdSec decisions; reporting only if you turn it on (section 11.13) |
 | `arx sigma` | `import <file\|folder>`, `list`, `test <rule> <event.json>`, `rm <id>` | imported Sigma rules: they warn, never act (section 11.14) |
 | `arx yara` | `import <file\|folder>`, `list`, `rm <file>` | your YARA rules for `arx scan` (section 11.2) |
-| `arx console` | `init`, `serve`, `pair`, `sessions`, `code --reset`, `actions on\|off`, `status` | the light web console (section 11.15) |
+| `arx console` | `init [--ui …]`, `serve [--ui …]`, `pair`, `sessions`, `code --reset`, `actions on\|off`, `status` | the light web console (section 11.15) |
 | `arx shell` | | interactive console |
 
-**Internal:** `service stopped`, `service down` and `service refresh-maintenance` are run by the
+**Without a subcommand**, `status` or `list` is the default (`arx ai`, `arx gate`, `arx protect`, `arx vulns`,
+`arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
+
+**Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
+the forced command of `arx remote`. `service stopped`, `service down` and `service refresh-maintenance` are run by the
 systemd units and the package upgrade. Not for manual use.
 
 **Telegram commands** (section 9.7; `<code>` = 6-digit one-time code):

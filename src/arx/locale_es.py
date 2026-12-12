@@ -6312,4 +6312,317 @@ ES = {
         'dejada para ti',
     'The AI decided nothing about pending items in the last day.':
         'La IA no decidió nada sobre pendientes en el último día.',
+    'the change involves the account {user}, part of an intrusion':
+        'el cambio afecta a la cuenta {user}, que es parte de una intrusión',
+    'Close it: Arx no longer sees it':
+        'Cerrarlo: Arx ya no lo ve',
+    'nothing changes on the server; if it shows up again, Arx handles it again':
+        'no cambia nada en el servidor; si vuelve a aparecer, Arx lo atiende otra vez',
+    # rc13 · arx config y arx remote
+    '✓ {key} = {v}. It applies when the service restarts:  sudo systemctl restart arx':
+        '✓ {key} = {v}. Se aplica al reiniciar el servicio:  sudo systemctl restart arx',
+    'test mode: nothing automatic at all, not even what is unequivocal':
+        'modo de prueba: nada automático, ni siquiera lo inequívoco',
+    'a confirmed intrusion: contained at once (autonomous) or after asking you (assisted)':
+        'una intrusión confirmada: se contiene en el acto (autonomous) o después de preguntarte (assisted)',
+    'seconds Arx waits for you before deciding a held process on its own':
+        'segundos que Arx te espera antes de decidir solo sobre un proceso retenido',
+    'protection against connection floods':
+        'protección contra avalanchas de conexiones',
+    'networks the flood protection never limits (comma-separated CIDRs)':
+        'redes que la protección contra avalanchas nunca limita (CIDR separados por comas)',
+    'the kernel brake that denies an encryptor any write (bpf-lsm)':
+        'el freno del núcleo que le niega toda escritura a un cifrador (bpf-lsm)',
+    'bait files an encryptor finds first':
+        'ficheros cebo que un cifrador encuentra primero',
+    'at most this many directories get a bait file':
+        'como mucho, cuántos directorios reciben un cebo',
+    'extra data folders to watch against ransomware (comma-separated)':
+        'carpetas de datos adicionales que vigilar contra ransomware (separadas por comas)',
+    'hourly versions of the data folders, to recover what ransomware encrypted':
+        'versiones cada hora de las carpetas de datos, para recuperar lo que cifre un ransomware',
+    'protected copies where the filesystem has no snapshots':
+        'copias protegidas donde el sistema de ficheros no tiene instantáneas',
+    'disk budget for those copies, in GB (never more than 10 % of the disk)':
+        'espacio para esas copias, en GB (nunca más del 10 % del disco)',
+    'see in the kernel which program opens each listening port':
+        'ver en el núcleo qué programa abre cada puerto en escucha',
+    'address of the CrowdSec API whose decisions Arx applies':
+        'dirección de la API de CrowdSec cuyas decisiones aplica Arx',
+    'seconds between two reads of the CrowdSec decisions':
+        'segundos entre dos lecturas de las decisiones de CrowdSec',
+    'stop applying CrowdSec decisions (the key stays saved)':
+        'dejar de aplicar las decisiones de CrowdSec (la clave sigue guardada)',
+    'the AI decides what has waited hours for you (auto), only reports (shadow) or nothing (off)':
+        'la IA decide lo que lleva horas esperándote (auto), solo informa (shadow) o nada (off)',
+    'hours something waits for you before the AI looks at it':
+        'horas que algo te espera antes de que la IA lo mire',
+    'the AI operator may leave the shadow by itself when its measured precision earns it':
+        'el operador IA puede salir de la sombra por su cuenta cuando su precisión medida lo justifica',
+    'high and critical incidents also go to a second model; if they disagree, you are asked':
+        'lo alto y crítico va también a un segundo modelo; si no coinciden, se te pregunta',
+    'account names, host name and internal IPs go to the model as tokens':
+        'los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores',
+    'daily soft cap in USD: above it, low and medium incidents do not go to the model':
+        'tope blando diario en USD: por encima, lo bajo y medio no va al modelo',
+    'the same soft cap, in tokens a day':
+        'el mismo tope blando, en tokens al día',
+    'at most this many automatic actions of the AI operator per hour':
+        'como mucho, cuántas acciones automáticas del operador IA por hora',
+    'at most this many incident queries to the model a day':
+        'como mucho, cuántas consultas de incidentes al modelo al día',
+    'what is new within this many seconds goes to the model in one query':
+        'lo nuevo dentro de estos segundos va al modelo en una sola consulta',
+    'confidence the model needs before Arx locks an account on its word':
+        'confianza que necesita el modelo para que Arx bloquee una cuenta por su juicio',
+    'at most this many reviews a day for the Arx network (as a juror)':
+        'como mucho, cuántas revisiones al día para la red de Arx (como jurado)',
+    'which quarantined samples a report shares, encrypted, with its jurors':
+        'qué muestras en cuarentena comparte un informe, cifradas, con sus jurados',
+    "send the cloud's signed proof of this instance (verified node) when there is one":
+        'enviar la prueba firmada por la nube de esta instancia (nodo verificado) cuando la haya',
+    "networks that count as inside the server's network for arx remote (besides its own)":
+        'redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas)',
+    'minutes a sensitive change requested from outside waits, so you can cancel it':
+        'minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo',
+    'flood protection threshold: {k}':
+        'umbral de la protección contra avalanchas: {k}',
+    'say true or false (on/off, yes/no)':
+        'di true o false (on/off, yes/no)',
+    'too long or with control characters':
+        'demasiado largo o con caracteres de control',
+    '{key} was already {v}':
+        '{key} ya era {v}',
+    'nothing was changed':
+        'no se cambió nada',
+    'setting {key}: {old} → {new} (by {by})':
+        'ajuste {key}: {old} → {new} (por {by})',
+    'every setting from the console: show, keys, get, set, unset':
+        'toda la configuración desde la consola: show, keys, get, set, unset',
+    'every key, with its type, default and what it does':
+        'todas las claves, con su tipo, su valor por defecto y qué hacen',
+    'the value in force':
+        'el valor en vigor',
+    'change a setting (your word, unless it only hardens)':
+        'cambiar un ajuste (tu palabra, salvo que solo endurezca)',
+    'back to the default value':
+        'volver al valor por defecto',
+    'one of: {c}':
+        'uno de: {c}',
+    'between {lo} and {hi}':
+        'entre {lo} y {hi}',
+    'absolute paths only: {p}':
+        'solo rutas absolutas: {p}',
+    '{key} is changed with its own command: {cmd}':
+        '{key} se cambia con su propio comando: {cmd}',
+    'unknown key {key}: list them with  arx config keys':
+        'clave desconocida {key}: lístalas con  arx config keys',
+    '{key}: {why}':
+        '{key}: {why}',
+    '\nWith their own command:':
+        '\nCon su propio comando:',
+    'Everything is at its default value. See every key:  arx config keys':
+        'Todo está en su valor por defecto. Ver todas las claves:  arx config keys',
+    'a number':
+        'un número',
+    'what you changed from the defaults (--all: every key)':
+        'lo que cambiaste respecto a los valores por defecto (--all: todas las claves)',
+    '{p} is not a network (CIDR)':
+        '{p} no es una red (CIDR)',
+    'default':
+        'por defecto',
+    'read and operate (with your code); never sensitive':
+        'leer y operar (con tu código); nunca lo sensible',
+    'Read (from anywhere): status · doctor · metrics · explain <id> · log verify · blocks · unlock · authorize · accept · undo · vaccines · proposals · protect · network status · config show|keys|get <key> · ai [status|history|spend|decisions|learned] · ai pending [list|show <id>] · remote queue|log\nOperate (your 6-digit code): blocks keep|permanent <ref> · ai pending run · ai pending undo|choose (when it does not loosen) · ai shadow on · protect on|lock · notify · remote cancel <id>\nSensitive (code + word; a trusted device inside the network, or break-glass from outside): unlock <account> · blocks lift|share <ref> · accept <id> · authorize <id> · undo <id> · unblock <ip> · ai shadow off · ai level … · protect unlock · config set|unset …':
+        'Leer (desde cualquier sitio): status · doctor · metrics · explain <id> · log verify · blocks · unlock · authorize · accept · undo · vaccines · proposals · protect · network status · config show|keys|get <clave> · ai [status|history|spend|decisions|learned] · ai pending [list|show <id>] · remote queue|log\nOperar (tu código de 6 dígitos): blocks keep|permanent <ref> · ai pending run · ai pending undo|choose (si no afloja) · ai shadow on · protect on|lock · notify · remote cancel <id>\nSensible (código + palabra; un equipo de confianza dentro de la red, o rompecristales desde fuera): unlock <cuenta> · blocks lift|share <ref> · accept <id> · authorize <id> · undo <id> · unblock <ip> · ai shadow off · ai level … · protect unlock · config set|unset …',
+    'arx remote: device {name} ({id}) enrolled: {lvl}':
+        'arx remote: equipo {name} ({id}) dado de alta: {lvl}',
+    'arx remote: device {id} removed':
+        'arx remote: equipo {id} retirado',
+    'read and operate from anywhere; sensitive inside the network, or from outside with break-glass':
+        'leer y operar desde cualquier sitio; lo sensible dentro de la red, o desde fuera con rompecristales',
+    'read and operate from anywhere; sensitive only inside the network':
+        'leer y operar desde cualquier sitio; lo sensible solo dentro de la red',
+    'not available remotely: do it on the server':
+        'no disponible a distancia: hazlo en el servidor',
+    'this device is not trusted for sensitive changes (arx remote add … --trusted)':
+        'este equipo no es de confianza para cambios sensibles (arx remote add … --trusted)',
+    'this server has no 6-digit code configured: run  arx remote init  on it':
+        'este servidor no tiene código de 6 dígitos: ejecuta en él  arx remote init',
+    'arx remote ({name}, {origin}, {where}): «{cmd}» ({level})':
+        'arx remote ({name}, {origin}, {where}): «{cmd}» ({level})',
+    'Arx remote · {name} · from {origin} ({where}) · {lvl}':
+        'Arx remote · {name} · desde {origin} ({where}) · {lvl}',
+    '«help» lists what you can do here · «exit» to leave':
+        '«help» lista lo que puedes hacer aquí · «exit» para salir',
+    'arx remote break-glass: {name} from {origin} asked «{cmd}»; it runs in {m} min unless cancelled (id {id})':
+        'arx remote rompecristales: {name} desde {origin} pidió «{cmd}»; se ejecuta en {m} min si nadie lo cancela (id {id})',
+    '🚨 Sensitive change requested from OUTSIDE the network with break-glass: «{cmd}» by {name} from {origin}. It runs at {at} UTC unless you cancel it:  arx remote cancel {id}':
+        '🚨 Cambio sensible pedido desde FUERA de la red con rompecristales: «{cmd}» por {name} desde {origin}. Se ejecuta a las {at} UTC si no lo cancelas:  arx remote cancel {id}',
+    'arx remote break-glass {id} cancelled by {by}':
+        'arx remote rompecristales {id} cancelado por {by}',
+    'cancelled: «{cmd}» will not run':
+        'cancelado: «{cmd}» no se ejecutará',
+    'not allowed with break-glass':
+        'no permitido con rompecristales',
+    'sudoers: {f}':
+        'sudoers: {f}',
+    'arx remote: initialized ({a})':
+        'arx remote: iniciado ({a})',
+    'arx remote: turned off':
+        'arx remote: apagado',
+    'not an accepted public key (ed25519, ecdsa, a FIDO2 sk- key, or RSA of {n} bits or more)':
+        'no es una llave pública aceptada (ed25519, ecdsa, una llave FIDO2 sk- o RSA de {n} bits o más)',
+    'the key does not match its type':
+        'la llave no coincide con su tipo',
+    'RSA keys need at least {n} bits':
+        'las llaves RSA necesitan al menos {n} bits',
+    'break-glass needs a FIDO2 hardware key (ssh-keygen -t ed25519-sk -O verify-required)':
+        'el rompecristales exige una llave física FIDO2 (ssh-keygen -t ed25519-sk -O verify-required)',
+    'that key is already enrolled as {name} ({id})':
+        'esa llave ya está dada de alta como {name} ({id})',
+    'no command':
+        'sin comando',
+    'command too long or with control characters':
+        'comando demasiado largo o con caracteres de control',
+    'from outside, break-glass only covers what can be undone: {ops}':
+        'desde fuera, el rompecristales solo cubre lo que se puede deshacer: {ops}',
+    "sensitive changes need this device connected from inside the server's network":
+        'los cambios sensibles exigen este equipo conectado desde dentro de la red del servidor',
+    'arx remote ({name}, {origin}): refused «{cmd}»: {why}':
+        'arx remote ({name}, {origin}): rechazado «{cmd}»: {why}',
+    '⏳ Scheduled for {at} UTC (in {m} min). Every alert channel was told; cancel it with:  arx remote cancel {id}':
+        '⏳ Programado para las {at} UTC (dentro de {m} min). Se avisó por todos los canales; cancélalo con:  arx remote cancel {id}',
+    '🔐 arx remote: {name} ran «{cmd}» from {origin} ({where}).':
+        '🔐 arx remote: {name} ejecutó «{cmd}» desde {origin} ({where}).',
+    'arx remote: unknown or disabled device {id} from {origin}':
+        'arx remote: equipo desconocido o desactivado {id} desde {origin}',
+    'arx remote break-glass {id} ran «{cmd}»: {msg}':
+        'arx remote rompecristales {id} ejecutó «{cmd}»: {msg}',
+    '🔐 Break-glass {id} ran «{cmd}» (asked by {name} from {origin}): {msg}':
+        '🔐 El rompecristales {id} ejecutó «{cmd}» (lo pidió {name} desde {origin}): {msg}',
+    'No break-glass changes.':
+        'No hay cambios de rompecristales.',
+    'Nothing from arx remote yet.':
+        'Todavía nada por arx remote.',
+    'account {a}: already there':
+        'cuenta {a}: ya existía',
+    '⚠ sshd_config does not include sshd_config.d/: the key options (restrict, forced command) still apply':
+        '⚠ sshd_config no incluye sshd_config.d/: siguen valiendo las opciones de la llave (restrict, orden forzada)',
+    '⚠ sshd has {d}: add {a} to it or it will not be able to log in':
+        '⚠ sshd tiene {d}: añade {a} o no podrá entrar',
+    '6-digit code: new. Add it to your authenticator (it is also the Telegram one):':
+        'código de 6 dígitos: nuevo. Añádelo a tu autenticador (es también el de Telegram):',
+    'account {a} removed':
+        'cuenta {a} eliminada',
+    'manage Arx from another terminal over SSH, safely: init, add, remove, status':
+        'administrar Arx desde otra terminal por SSH, con seguridad: init, add, remove, status',
+    'the channel, its devices and what is scheduled':
+        'el canal, sus equipos y lo programado',
+    'create the arx-admin account, its sudoers rule and its sshd block (your word)':
+        'crear la cuenta arx-admin, su regla de sudoers y su bloque de sshd (tu palabra)',
+    'enroll a device by its SSH public key (your word)':
+        'dar de alta un equipo por su llave pública SSH (tu palabra)',
+    'the public key line (ssh-ed25519 AAAA… comment)':
+        'la línea de la llave pública (ssh-ed25519 AAAA… comentario)',
+    'a .pub file':
+        'un fichero .pub',
+    "it may make sensitive changes, but only when connected from inside the server's network":
+        'puede hacer cambios sensibles, pero solo conectado desde dentro de la red del servidor',
+    'from outside too, delayed and announced (needs a FIDO2 sk- key with a PIN)':
+        'también desde fuera, con espera y aviso (exige una llave FIDO2 sk- con PIN)',
+    'remove a device (no word: it only hardens)':
+        'retirar un equipo (sin palabra: solo endurece)',
+    'cancel a scheduled break-glass change':
+        'cancelar un cambio de rompecristales programado',
+    'break-glass changes: scheduled, done, cancelled':
+        'cambios de rompecristales: programados, hechos, cancelados',
+    'what was done over arx remote':
+        'lo que se hizo por arx remote',
+    'remove the channel: keys, sudoers, sshd block and the account':
+        'quitar el canal: llaves, sudoers, bloque de sshd y la cuenta',
+    'This needs root:  sudo arx remote …':
+        'Hace falta root:  sudo arx remote …',
+    'arx remote: {v}':
+        'arx remote: {v}',
+    '  inside the network: {v}':
+        '  dentro de la red: {v}',
+    '✓ {name} enrolled as {id}: {lvl}':
+        '✓ {name} dado de alta como {id}: {lvl}',
+    'the key is not valid base64':
+        'la llave no es base64 válido',
+    '⚠ the command failed ({name})':
+        '⚠ el comando falló ({name})',
+    'arx remote ({name}, {origin}): wrong code for «{cmd}»':
+        'arx remote ({name}, {origin}): código incorrecto para «{cmd}»',
+    'arx remote ({name}, {origin}): wrong word for «{cmd}»':
+        'arx remote ({name}, {origin}): palabra incorrecta para «{cmd}»',
+    'unknown device':
+        'equipo desconocido',
+    'no scheduled change with id {id}':
+        'no hay ningún cambio programado con id {id}',
+    'account {a}: created (no password, key only)':
+        'cuenta {a}: creada (sin contraseña, solo llave)',
+    '⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)':
+        '⚠ sshd -t rechazó el bloque de {a}: queda fuera (las opciones de la llave la siguen restringiendo)',
+    'sshd: {f}':
+        'sshd: {f}',
+    'removed {f}':
+        'eliminado {f}',
+    '  devices: none (sudo arx remote add <name> --key-file ~/.ssh/id_ed25519.pub [--trusted])':
+        '  equipos: ninguno (sudo arx remote add <nombre> --key-file ~/.ssh/id_ed25519.pub [--trusted])',
+    '  ⏳ {n} break-glass change(s) scheduled: arx remote queue':
+        '  ⏳ {n} cambio(s) de rompecristales programado(s): arx remote queue',
+    '  connect:  ssh -t {a}@{h}   (a console)   ·   ssh {a}@{h} status   (one command)':
+        '  conectar:  ssh -t {a}@{h}   (una consola)   ·   ssh {a}@{h} status   (un comando)',
+    '✓ Ready. Enroll a device:  sudo arx remote add laptop --key-file ~/.ssh/id_ed25519.pub --trusted':
+        '✓ Listo. Da de alta un equipo:  sudo arx remote add portatil --key-file ~/.ssh/id_ed25519.pub --trusted',
+    '✓ removed':
+        '✓ retirado',
+    'no device {id}':
+        'no hay ningún equipo {id}',
+    'nothing to remove':
+        'nada que quitar',
+    'Your 6-digit code: ':
+        'Tu código de 6 dígitos: ',
+    'inside':
+        'dentro',
+    'outside':
+        'fuera',
+    'inside the network':
+        'dentro de la red',
+    'outside the network':
+        'fuera de la red',
+    '⚠ {f} already had changes waiting for your decision: the new account will show up there too':
+        '⚠ {f} ya tenía cambios esperando tu decisión: la cuenta nueva también saldrá ahí',
+    'visudo rejected the sudoers rule: nothing installed':
+        'visudo rechazó la regla de sudoers: no se instaló nada',
+    'could not read the command':
+        'no se pudo leer el comando',
+    'ready (account {a})':
+        'listo (cuenta {a})',
+    'not set up: sudo arx remote init':
+        'sin configurar: sudo arx remote init',
+    'none detected (remote.local_nets)':
+        'ninguna detectada (remote.local_nets)',
+    'cannot read {f}: {e}':
+        'no se puede leer {f}: {e}',
+    'could not create {a}: {e}':
+        'no se pudo crear {a}: {e}',
+    '✋ Cancel it':
+        '✋ Cancelarlo',
+    'cancel the remote change {ref}':
+        'cancelar el cambio remoto {ref}',
+    '⚠ arx remote: wrong authorization word from {name} ({origin}) for «{cmd}».':
+        '⚠ arx remote: palabra de autorización incorrecta desde {name} ({origin}) para «{cmd}».',
+    'The device is now disabled: re-enable it on the server with  arx remote enable {id}':
+        'El equipo queda desactivado: reactívalo en el servidor con  arx remote enable {id}',
+    'arx remote: device {id} disabled after {n} wrong words':
+        'arx remote: equipo {id} desactivado tras {n} palabras incorrectas',
+    'arx remote: device {id} enabled again':
+        'arx remote: equipo {id} reactivado',
+    'enable again a device disabled after wrong words (your word)':
+        'reactivar un equipo desactivado por palabras incorrectas (tu palabra)',
+    '✓ enabled':
+        '✓ reactivado',
 }

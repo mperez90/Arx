@@ -97,6 +97,14 @@ class Options(_Base):
         live = t2("port_scan", sev="high", last_seen=(NOW - timedelta(minutes=10)).isoformat())
         self.assertNotIn("dismiss", [o["id"] for o in pendings.options_for(live, NOW)[0]])
 
+    def test_what_arx_no_longer_sees_can_be_closed(self):
+        """f-u24: el SUID de /var/tmp/.helper y el .dpkg-new de fakeroot ya no existían; la IA no tenía cómo cerrarlos."""
+        gone = {**t2("suid_new", sev="high"), "gone_at": (NOW - timedelta(hours=40)).isoformat()}
+        self.assertIn("dismiss", [o["id"] for o in pendings.options_for(gone, NOW)[0]])
+        just = {**gone, "gone_at": (NOW - timedelta(minutes=5)).isoformat()}
+        self.assertNotIn("dismiss", [o["id"] for o in pendings.options_for(just, NOW)[0]], "una hora de margen")
+        self.assertNotIn("dismiss", [o["id"] for o in pendings.options_for(t2(), NOW)[0]], "lo que sigue ahí, no")
+
     def test_the_ai_can_never_unlock_lift_or_tell_the_network(self):
         blk = {"cid": "blk:intrusion:test", "source": "blocks", "ref": "intrusion:test", "sev": "high",
                "kind": "block_decisions", "detail": "C2", "target": {}}
@@ -224,6 +232,23 @@ class Provenance(_Base):
         self.assertFalse(self._prov(self.W, {**self.L, "at": self.W["at"] - 8 * 86400})["ok"])
         self.assertFalse(self._prov(self.W, self.L, locked=("administrador",))["ok"], "cuenta bloqueada por Arx")
         self.assertFalse(self._prov(self.W, self.L, actors={"administrador": {"signals": [{"kind": "x"}]}})["ok"])
+
+    def test_a_change_that_names_an_account_in_an_intrusion_is_never_verified(self):
+        """f-u24: root, desde un origen conocido, dio de alta «test» (luego intrusa) y escribió /home/test/.bashrc."""
+        with mock.patch.object(sensors, "authors_of", lambda path, since=None: [self.W]), \
+                mock.patch.object(response, "locked_accounts", lambda: [{"user": "test"}]), \
+                mock.patch.object(intrusion, "load", lambda: {"actors": {}}), \
+                mock.patch.object(pendings.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="administrador")):
+            base = {"sets": {"login_users": {"administrador@203.0.113.7": 1}}}
+            home = {**t2(path="/home/test/.bashrc"), "detail": "/home/test/.bashrc: new line"}
+            passwd = {**t2(path="/etc/passwd"), "detail": "/etc/passwd: accounts changed: test:x:1000:1000"}
+            for c in (home, passwd):
+                p = pendings.provenance(c, base, login_of=lambda auid, ses, before=None: self.L)
+                self.assertFalse(p["ok"], c["detail"])
+                self.assertIn("test", p["why"])
+            ok = pendings.provenance(t2(path="/etc/sudoers.d/90-ops"), base,
+                                     login_of=lambda auid, ses, before=None: self.L)
+            self.assertTrue(ok["ok"], ok["why"])
 
     def test_the_console_counts_as_a_trusted_login(self):
         self.assertTrue(self._prov(self.W, {**self.L, "exe": "/usr/bin/login", "addr": "?"})["ok"])

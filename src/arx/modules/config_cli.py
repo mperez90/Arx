@@ -1,0 +1,337 @@
+"""Arx · `arx config` — toda la configuración por consola, con su esquema (rc13)
+
+Hasta rc12, una docena de ajustes (flood.*, recovery.*, ransomware.kernel_brake, el tope de gasto de la IA…) solo se
+cambiaban editando /etc/arx/config.json a mano, y algunos ni estaban documentados (auditoría HZ#5/HZ#6 del 12-dic). Aquí
+están todos, con su tipo, sus límites, su valor por defecto y una línea de qué hacen:
+
+    arx config                     lo que cambiaste respecto a los valores por defecto
+    arx config keys                todas las claves, con su tipo, su valor por defecto y qué hacen
+    arx config get <clave>         el valor en vigor (el tuyo o el de por defecto)
+    arx config set <clave> <valor> cambiarlo (tu palabra, salvo lo que solo endurece)
+    arx config unset <clave>       volver al valor por defecto (tu palabra, salvo que eso endurezca)
+
+Reglas:
+  · Solo claves conocidas. Lo que tiene su propio comando (proveedores y claves de IA, la palabra, las alertas, los
+    niveles de la IA, la autoprotección, la red de Arx, la consola, los testigos, las exportaciones) se enseña aquí, pero
+    se cambia con su comando: así no se salta ninguna de sus comprobaciones.
+  · Cambiar la configuración pide tu palabra, salvo los valores que solo endurecen (p. ej. observe_only=false).
+  · Cada cambio queda en el registro sellado con el valor anterior y el nuevo.
+  · El servicio lee la mayoría de ajustes al arrancar: tras cambiar algo, `sudo systemctl restart arx` (con la
+    autoprotección encendida, abre antes la ventana con `arx protect unlock`).
+Los secretos (tokens, claves) nunca pasan por aquí.
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+
+from arx import config
+from arx.i18n import tr
+
+_BOOL_TRUE = ("true", "on", "yes", "1", "si", "sí")
+_BOOL_FALSE = ("false", "off", "no", "0")
+
+
+def _d(module: str, name: str, fallback):
+    """Un valor por defecto de su módulo (una sola fuente de verdad); si no se puede importar, el de respaldo."""
+    try:
+        mod = __import__(f"arx.modules.{module}", fromlist=[name])
+        return getattr(mod, name)
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
+def _schema() -> dict[str, dict]:
+    """clave → {type, default, choices|min|max, harden (valores que solo endurecen), doc}."""
+    flood = _d("flood", "DEFAULTS", {})
+    limits = _d("flood", "LIMITS", {})
+    s: dict[str, dict] = {
+        "observe_only": {"type": "bool", "default": False, "harden": [False],
+                         "doc": tr("test mode: nothing automatic at all, not even what is unequivocal")},
+        "autonomy.mode": {"type": "choice", "choices": ["autonomous", "assisted"], "default": "autonomous",
+                          "harden": ["autonomous"],
+                          "doc": tr("a confirmed intrusion: contained at once (autonomous) or after asking you (assisted)")},
+        "autonomy.decide_after_s": {"type": "int", "min": 0, "max": 3600, "default": _d("intrusion", "DECIDE_AFTER_S", 60),
+                                    "doc": tr("seconds Arx waits for you before deciding a held process on its own")},
+        "flood.enabled": {"type": "bool", "default": True, "harden": [True],
+                          "doc": tr("protection against connection floods")},
+        "flood.allow": {"type": "cidrs", "default": [], "harden": [],
+                        "doc": tr("networks the flood protection never limits (comma-separated CIDRs)")},
+        "ransomware.kernel_brake": {"type": "choice", "choices": ["auto", "off"], "default": "auto", "harden": ["auto"],
+                                    "doc": tr("the kernel brake that denies an encryptor any write (bpf-lsm)")},
+        "ransomware.canaries": {"type": "bool", "default": True, "harden": [True],
+                                "doc": tr("bait files an encryptor finds first")},
+        "ransomware.canary_max_dirs": {"type": "int", "min": 10, "max": 5000,
+                                       "default": _d("ransomcanary", "MAX_DIRS", 500),
+                                       "doc": tr("at most this many directories get a bait file")},
+        "ransomware.roots": {"type": "paths", "default": [],
+                             "doc": tr("extra data folders to watch against ransomware (comma-separated)")},
+        "recovery.enabled": {"type": "bool", "default": True, "harden": [True],
+                             "doc": tr("hourly versions of the data folders, to recover what ransomware encrypted")},
+        "recovery.copies": {"type": "bool", "default": True, "harden": [True],
+                            "doc": tr("protected copies where the filesystem has no snapshots")},
+        "recovery.copies_max_gb": {"type": "float", "min": 0, "max": 100000,
+                                   "default": _d("recovery", "COPIES_MAX_GB", 20),
+                                   "doc": tr("disk budget for those copies, in GB (never more than 10 % of the disk)")},
+        "ports.bind_trace": {"type": "choice", "choices": ["on", "off"], "default": "on", "harden": ["on"],
+                             "doc": tr("see in the kernel which program opens each listening port")},
+        "crowdsec.lapi": {"type": "str", "default": _d("crowdsec", "DEFAULT_LAPI", "http://127.0.0.1:8080"),
+                          "doc": tr("address of the CrowdSec API whose decisions Arx applies")},
+        "crowdsec.poll_s": {"type": "float", "min": 5, "max": 3600, "default": _d("crowdsec", "POLL_S", 10.0),
+                            "doc": tr("seconds between two reads of the CrowdSec decisions")},
+        "crowdsec.off": {"type": "bool", "default": False, "harden": [],
+                         "doc": tr("stop applying CrowdSec decisions (the key stays saved)")},
+        "ai.pending": {"type": "choice", "choices": ["auto", "shadow", "off"], "default": "auto",
+                       "doc": tr("the AI decides what has waited hours for you (auto), only reports (shadow) or nothing (off)")},
+        "ai.pending_after_h": {"type": "float", "min": 1, "max": 168, "default": 6,
+                               "doc": tr("hours something waits for you before the AI looks at it")},
+        "ai.shadow_auto": {"type": "bool", "default": True, "harden": [False],
+                           "doc": tr("the AI operator may leave the shadow by itself when its measured precision earns it")},
+        "ai.deliberation": {"type": "bool", "default": False, "harden": [True],
+                            "doc": tr("high and critical incidents also go to a second model; if they disagree, you are asked")},
+        "ai.anonymize": {"type": "bool", "default": False, "harden": [True],
+                         "doc": tr("account names, host name and internal IPs go to the model as tokens")},
+        "ai.soft_budget_usd": {"type": "float", "min": 0, "max": 100000, "default": None,
+                               "doc": tr("daily soft cap in USD: above it, low and medium incidents do not go to the model")},
+        "ai.soft_budget_tokens": {"type": "int", "min": 0, "max": 10 ** 10, "default": None,
+                                  "doc": tr("the same soft cap, in tokens a day")},
+        "ai.max_actions_per_hour": {"type": "int", "min": 0, "max": 100,
+                                    "default": _ai_default("MAX_ACTIONS_PER_HOUR", 10),
+                                    "doc": tr("at most this many automatic actions of the AI operator per hour")},
+        "llm_daily_budget": {"type": "int", "min": 0, "max": 10000, "default": _d("guard", "LLM_DAILY_BUDGET", 48),
+                             "doc": tr("at most this many incident queries to the model a day")},
+        "llm_min_interval_s": {"type": "int", "min": 0, "max": 3600, "default": _d("guard", "LLM_MIN_INTERVAL_S", 300),
+                               "doc": tr("what is new within this many seconds goes to the model in one query")},
+        "llm_lock_min_confidence": {"type": "int", "min": 0, "max": 100,
+                                    "default": _d("response", "LLM_LOCK_MIN_CONFIDENCE", 70),
+                                    "doc": tr("confidence the model needs before Arx locks an account on its word")},
+        "network.max_reviews_day": {"type": "int", "min": 0, "max": 100, "default": _d("peers", "MAX_REVIEWS_DAY", 10),
+                                    "doc": tr("at most this many reviews a day for the Arx network (as a juror)")},
+        "network.share_samples": {"type": "choice", "choices": list(_d("peers", "SHARE", ("off", "elf", "all"))),
+                                  "default": "elf", "harden": ["off"],
+                                  "doc": tr("which quarantined samples a report shares, encrypted, with its jurors")},
+        "network.attest": {"type": "choice", "choices": ["auto", "off"], "default": "auto",
+                           "doc": tr("send the cloud's signed proof of this instance (verified node) when there is one")},
+        "remote.local_nets": {"type": "cidrs", "default": [],
+                              "doc": tr("networks that count as inside the server's network for arx remote (besides its own)")},
+        "remote.breakglass_delay_min": {"type": "int", "min": 5, "max": 240, "default": 15,
+                                        "doc": tr("minutes a sensitive change requested from outside waits, so you can cancel it")},
+    }
+    for k, (lo, hi) in limits.items():
+        s[f"flood.{k}"] = {"type": "int", "min": lo, "max": hi, "default": flood.get(k),
+                           "doc": tr("flood protection threshold: {k}", k=k)}
+    return dict(sorted(s.items()))
+
+
+def _ai_default(name: str, fallback):
+    try:
+        from arx.ai import autonomy
+        return getattr(autonomy, name)
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
+# Lo que tiene su propio comando: aquí se enseña, pero se cambia con él
+OWN_COMMAND = {
+    "providers": "arx ai key set|remove <provider>",
+    "auth_word": "arx setup",
+    "alerts": "arx setup",
+    "telegram": "arx setup",
+    "ai.level": "arx ai level high=3 …",
+    "ai.shadow": "arx ai shadow on|off",
+    "ai.models": "arx setup (or arx ai key set <provider> --model …)",
+    "protect": "arx protect on|unlock|lock",
+    "network.participate": "arx network join|leave",
+    "telemetry": "arx telemetry enable|disable",
+    "console": "arx console …",
+    "witness": "arx witness add|remove",
+    "export": "arx export add|remove",
+}
+
+
+def _get(cfg: dict, key: str):
+    o = cfg
+    for part in key.split("."):
+        if not isinstance(o, dict) or part not in o:
+            return None, False
+        o = o[part]
+    return o, True
+
+
+def _set(cfg: dict, key: str, value) -> None:
+    *path, last = key.split(".")
+    o = cfg
+    for part in path:
+        if not isinstance(o.get(part), dict):
+            o[part] = {}
+        o = o[part]
+    o[last] = value
+
+
+def _unset(cfg: dict, key: str) -> None:
+    *path, last = key.split(".")
+    o = cfg
+    for part in path:
+        o = o.get(part)
+        if not isinstance(o, dict):
+            return
+    o.pop(last, None)
+
+
+def parse(spec: dict, raw: str):
+    """El valor escrito, con el tipo de la clave; ValueError con el motivo si no vale."""
+    t, v = spec["type"], str(raw).strip()
+    if t == "bool":
+        if v.lower() in _BOOL_TRUE:
+            return True
+        if v.lower() in _BOOL_FALSE:
+            return False
+        raise ValueError(tr("say true or false (on/off, yes/no)"))
+    if t == "choice":
+        if v not in spec["choices"]:
+            raise ValueError(tr("one of: {c}", c=", ".join(spec["choices"])))
+        return v
+    if t in ("int", "float"):
+        try:
+            n = int(v) if t == "int" else float(v.replace(",", "."))
+        except ValueError:
+            raise ValueError(tr("a number")) from None
+        if ("min" in spec and n < spec["min"]) or ("max" in spec and n > spec["max"]):
+            raise ValueError(tr("between {lo} and {hi}", lo=spec.get("min"), hi=spec.get("max")))
+        return n
+    if t == "cidrs":
+        out = []
+        for part in [p.strip() for p in v.split(",") if p.strip()]:
+            try:
+                out.append(str(ipaddress.ip_network(part, strict=False)))
+            except ValueError:
+                raise ValueError(tr("{p} is not a network (CIDR)", p=part)) from None
+        return out
+    if t == "paths":
+        out = [p.strip() for p in v.split(",") if p.strip()]
+        bad = [p for p in out if not p.startswith("/")]
+        if bad:
+            raise ValueError(tr("absolute paths only: {p}", p=bad[0]))
+        return out
+    if len(v) > 300 or any(ord(ch) < 32 for ch in v):
+        raise ValueError(tr("too long or with control characters"))
+    return v
+
+
+def _show(v) -> str:
+    if v is None:
+        return "—"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, list):
+        return ", ".join(str(x) for x in v) or "—"
+    return str(v)
+
+
+def _hardens(spec: dict, new) -> bool:
+    return new in (spec.get("harden") or [])
+
+
+def _word_ok(cfg: dict) -> bool:
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return False
+    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing was changed."))
+        return False
+    return True
+
+
+def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bool, str]:
+    """Cambia (o con `raw` None, vuelve al valor por defecto) una clave conocida. Pide la palabra si afloja. La usan la
+    CLI y `arx remote`."""
+    from arx.modules import response
+    schema = _schema()
+    if key not in schema:
+        own = next((cmd for k, cmd in OWN_COMMAND.items() if key == k or key.startswith(k + ".")), None)
+        return False, tr("{key} is changed with its own command: {cmd}", key=key, cmd=own) if own else \
+            tr("unknown key {key}: list them with  arx config keys", key=key)
+    spec = schema[key]
+    try:
+        new = spec["default"] if raw is None else parse(spec, raw)
+    except ValueError as e:
+        return False, tr("{key}: {why}", key=key, why=str(e))
+    cfg = config.load_config()
+    old, present = _get(cfg, key)
+    if present and old == new and raw is not None:
+        return True, tr("{key} was already {v}", key=key, v=_show(new))
+    if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg)))():
+        return False, tr("nothing was changed")
+    cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto
+    if raw is None:
+        _unset(cfg, key)
+    else:
+        _set(cfg, key, new)
+    config.save_config(cfg)
+    response.record({"kind": "config_changed", "sev": "info" if _hardens(spec, new) else "med", "key": key,
+                     "old": old if present else None, "new": new if raw is not None else None, "by": str(by)[:40],
+                     "detail": tr("setting {key}: {old} → {new} (by {by})", key=key,
+                                  old=_show(old if present else spec["default"]), new=_show(new), by=str(by)[:40])})
+    return True, tr("✓ {key} = {v}. It applies when the service restarts:  sudo systemctl restart arx", key=key,
+                    v=_show(new))
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+def register(sub) -> None:
+    p = sub.add_parser("config", help=tr("every setting from the console: show, keys, get, set, unset"))
+    s = p.add_subparsers(dest="config_cmd")
+    s.add_parser("show", help=tr("what you changed from the defaults (--all: every key)")).add_argument(
+        "--all", action="store_true")
+    s.add_parser("keys", help=tr("every key, with its type, default and what it does"))
+    g = s.add_parser("get", help=tr("the value in force"))
+    g.add_argument("key")
+    st = s.add_parser("set", help=tr("change a setting (your word, unless it only hardens)"))
+    st.add_argument("key")
+    st.add_argument("value")
+    un = s.add_parser("unset", help=tr("back to the default value"))
+    un.add_argument("key")
+    p.add_argument("--json", action="store_true", help=tr("machine-readable output"))
+
+
+def run(args: argparse.Namespace) -> int:
+    cmd = getattr(args, "config_cmd", None) or "show"
+    schema = _schema()
+    cfg = config.load_config()
+    if cmd in ("show", "keys"):
+        rows = []
+        for key, spec in schema.items():
+            v, present = _get(cfg, key)
+            rows.append({"key": key, "value": v if present else spec["default"], "default": spec["default"],
+                         "changed": present and v != spec["default"], "type": spec["type"], "doc": spec["doc"]})
+        if getattr(args, "json", False):
+            print(json.dumps(rows, ensure_ascii=False, indent=1, default=str))
+            return 0
+        if cmd == "keys":
+            for r in rows:
+                extra = schema[r["key"]].get("choices") or (
+                    f"{schema[r['key']]['min']}–{schema[r['key']]['max']}" if "min" in schema[r["key"]] else "")
+                print(f"  {r['key']:<30} {r['type']:<6} {tr('default')} {_show(r['default']):<12} {extra}")
+                print(f"      {r['doc']}")
+            print(tr("\nWith their own command:"))
+            for k, c in OWN_COMMAND.items():
+                print(f"  {k:<30} {c}")
+            return 0
+        shown = [r for r in rows if r["changed"] or getattr(args, "all", False)]
+        if not shown:
+            print(tr("Everything is at its default value. See every key:  arx config keys"))
+        for r in shown:
+            print(f"  {r['key']:<30} {_show(r['value'])}" + (f"   ({tr('default')} {_show(r['default'])})"
+                                                            if r["changed"] else ""))
+        return 0
+    if cmd == "get":
+        spec = schema.get(args.key)
+        if spec is None:   # desconocida o con comando propio: change() lo explica sin pedir nada
+            print(change(args.key, None)[1])
+            return 1
+        v, present = _get(cfg, args.key)
+        print(_show(v if present else spec["default"]))
+        return 0
+    ok, msg = change(args.key, args.value if cmd == "set" else None)
+    print(msg)
+    return 0 if ok else 1

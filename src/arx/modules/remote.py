@@ -1,0 +1,939 @@
+"""Arx · `arx remote` — administrar Arx desde otra terminal, fuera de la red del servidor, sin abrirle una shell (rc13)
+
+Pedido de Mauricio (12-dic): un canal muy seguro para que el administrador de Arx gestione desde fuera de la red lo que
+no es destructivo, y que lo verdaderamente importante solo se pueda hacer desde un equipo conocido dentro de la red del
+servidor; y, si hay una forma segura, cambios delicados desde fuera.
+
+Cómo (sin inventar criptografía: SSH, que ya está ahí y es lo más probado):
+  · Una cuenta de sistema sin contraseña ni shell útil, `arx-admin`. Cada equipo autorizado tiene su llave en su
+    authorized_keys (propiedad de root: la cuenta no puede cambiarla), con `restrict` (sin reenvíos, sin agente, sin
+    X11) y una orden forzada: `sudo -n /usr/bin/arx remote serve --device <id>`. Lo que pida el equipo
+    (SSH_ORIGINAL_COMMAND) nunca se ejecuta en una shell: se parte en palabras y se compara con una lista cerrada.
+  · Tres niveles por comando:
+      lectura      estado, pendientes, informes, historia de la IA, métricas…           desde cualquier sitio
+      operación    lo que endurece o vuelve a «pendiente» (mantener un bloqueo, que la IA analice ya, volver a la
+                   sombra, encender la autoprotección…)                                 + tu código de 6 dígitos
+      sensible     lo que afloja o cambia la configuración (desbloquear, levantar, aceptar, autorizar, `config set`…)
+                   solo desde un equipo marcado como de confianza CONECTADO DESDE DENTRO de la red del servidor
+                   (sus redes privadas, su VPN y `remote.local_nets`)                  + tu código + tu palabra
+  · Desde fuera, lo sensible solo con «rompecristales» (`--breakglass`, apagado por defecto). Pide una llave de
+    hardware FIDO2 (sk-…, con PIN: `verify-required`), tu código y tu palabra. No se ejecuta en el acto: se programa
+    para dentro de `remote.breakglass_delay_min` minutos (15) y se avisa por todos los canales con un botón para
+    cancelarlo. Quien robe la llave, el código y la palabra todavía tiene que esperar a que no te enteres. Solo vale
+    para lo que se deshace: desbloquear, levantar, aceptar, autorizar, deshacer.
+  · Nunca por aquí: gestionar los propios equipos de `arx remote`, `setup`, `shell`, `guard`, `service`, las claves de
+    la IA ni nada que no esté en la lista.
+  · Todo queda en el registro sellado (equipo, origen, nivel, qué y el resultado). Lo de operación y lo sensible,
+    además, se avisa. 5 códigos mal y no se acepta ninguno en 15 min (el mismo bloqueo que Telegram).
+"""
+from __future__ import annotations
+
+import base64
+import getpass
+import hashlib
+import ipaddress
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+from arx import config
+from arx.i18n import tr
+
+ACCOUNT = "arx-admin"
+HOME = "/var/lib/arx-remote"
+AUTH_KEYS = f"{HOME}/.ssh/authorized_keys"
+SUDOERS = "/etc/sudoers.d/arx-remote"
+SSHD_DROPIN = "/etc/ssh/sshd_config.d/10-arx-remote.conf"
+KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+             "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "ssh-rsa")
+HARDWARE_TYPES = ("sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")
+RSA_MIN_BITS = 3072
+MAX_ARGS = 12
+WRONG_WORDS_MAX = 3            # tres palabras mal en una hora: el equipo queda desactivado (se reactiva en el servidor)
+WRONG_WORDS_WINDOW_S = 3600
+MAX_ARG_LEN = 200
+DELAY_DEFAULT_MIN = 15
+# Lo que cuenta como red interna: RFC 1918, ULA de IPv6 y CGNAT (WireGuard/Tailscale y similares: la VPN de tu red
+# cuenta). Lista explícita: `is_private` de Python también da por privados los rangos de documentación y otros reservados.
+INTERNAL_NETS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                                         "100.64.0.0/10", "fc00::/7"))
+IDENTITY_FILES = ("/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow")
+
+
+# ── equipos ──────────────────────────────────────────────────────────────────
+def _registry_path():
+    return config.config_dir() / "remote.json"
+
+
+def _queue_path():
+    return config.state_dir() / "remote-queue.json"
+
+
+def load() -> dict:
+    d = config.read_json(_registry_path(), {}) or {}
+    d = d if isinstance(d, dict) else {}
+    d.setdefault("devices", {})
+    return d
+
+
+def _save(d: dict) -> None:
+    config.write_json(_registry_path(), d)
+
+
+def parse_key(line: str) -> dict:
+    """{type, blob, comment, fp} de una llave pública OpenSSH; ValueError con el motivo si no vale."""
+    parts = str(line or "").strip().split()
+    if len(parts) < 2 or parts[0] not in KEY_TYPES:
+        raise ValueError(tr("not an accepted public key (ed25519, ecdsa, a FIDO2 sk- key, or RSA of {n} bits or more)",
+                            n=RSA_MIN_BITS))
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        raise ValueError(tr("the key is not valid base64")) from None
+    # el blob empieza por su tipo (string SSH): si no cuadra, no es esa llave
+    if len(blob) < 4 or blob[4:4 + int.from_bytes(blob[:4], "big")].decode("ascii", "replace") != parts[0]:
+        raise ValueError(tr("the key does not match its type"))
+    if parts[0] == "ssh-rsa" and _rsa_bits(blob) < RSA_MIN_BITS:
+        raise ValueError(tr("RSA keys need at least {n} bits", n=RSA_MIN_BITS))
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    comment = " ".join(parts[2:])[:60]
+    return {"type": parts[0], "blob": parts[1], "comment": comment, "fp": fp}
+
+
+def _rsa_bits(blob: bytes) -> int:
+    def take(b, i):
+        n = int.from_bytes(b[i:i + 4], "big")
+        return b[i + 4:i + 4 + n], i + 4 + n
+    try:
+        _t, i = take(blob, 0)
+        _e, i = take(blob, i)
+        n, _ = take(blob, i)
+        return len(n.lstrip(b"\0")) * 8
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def render_keys(d: dict, arx_path: str = "/usr/bin/arx") -> str:
+    """El authorized_keys de `arx-admin`, entero, desde el registro (la única fuente de verdad)."""
+    lines = ["# Arx · arx remote: generated from /etc/arx/remote.json; do not edit (arx remote add|remove)"]
+    for did, dev in sorted(d["devices"].items()):
+        if dev.get("disabled"):
+            continue
+        opts = ["restrict", "pty", f'command="sudo -n {arx_path} remote serve --device {did}"']
+        if dev.get("type") in HARDWARE_TYPES:
+            opts.append("verify-required" if dev.get("breakglass") else "")
+        opts = [o for o in opts if o]
+        lines.append(f"{','.join(opts)} {dev['type']} {dev['blob']} arx-remote:{did}")
+    return "\n".join(lines) + "\n"
+
+
+def add_device(name: str, key_line: str, trusted: bool = False, breakglass: bool = False) -> tuple[bool, str]:
+    try:
+        k = parse_key(key_line)
+    except ValueError as e:
+        return False, str(e)
+    if breakglass and k["type"] not in HARDWARE_TYPES:
+        return False, tr("break-glass needs a FIDO2 hardware key (ssh-keygen -t ed25519-sk -O verify-required)")
+    did = hashlib.sha256(k["blob"].encode()).hexdigest()[:8]
+    d = load()
+    if did in d["devices"]:
+        return False, tr("that key is already enrolled as {name} ({id})", name=d["devices"][did].get("name"), id=did)
+    d["devices"][did] = {"name": str(name)[:40], "type": k["type"], "blob": k["blob"], "fp": k["fp"],
+                         "trusted": bool(trusted), "breakglass": bool(breakglass),
+                         "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    _save(d)
+    _write_keys(d)
+    _record("remote_device_added", "med", tr("arx remote: device {name} ({id}) enrolled: {lvl}", name=name, id=did,
+                                               lvl=_level_text(d["devices"][did])))
+    return True, did
+
+
+def _wrong_word(did: str, now: float | None = None) -> bool:
+    """Apunta una palabra incorrecta de ese equipo; True si con esta queda desactivado."""
+    now = time.time() if now is None else now
+    with config.locked("remote"):
+        d = load()
+        dev = d["devices"].get(did)
+        if not dev:
+            return False
+        recent = [t for t in dev.get("wrong_words") or [] if now - float(t) < WRONG_WORDS_WINDOW_S] + [now]
+        dev["wrong_words"] = recent[-10:]
+        disabled = len(recent) >= WRONG_WORDS_MAX
+        if disabled:
+            dev["disabled"] = True
+        _save(d)
+    if disabled:
+        _write_keys(d)
+        _record("remote_device_disabled", "high", tr("arx remote: device {id} disabled after {n} wrong words", id=did,
+                                                       n=WRONG_WORDS_MAX))
+    return disabled
+
+
+def enable_device(did: str) -> bool:
+    with config.locked("remote"):
+        d = load()
+        dev = d["devices"].get(did)
+        if not dev:
+            return False
+        dev.pop("disabled", None)
+        dev["wrong_words"] = []
+        _save(d)
+    _write_keys(d)
+    _record("remote_device_enabled", "med", tr("arx remote: device {id} enabled again", id=did))
+    return True
+
+
+def remove_device(did: str) -> bool:
+    d = load()
+    if d["devices"].pop(did, None) is None:
+        return False
+    _save(d)
+    _write_keys(d)
+    _record("remote_device_removed", "info", tr("arx remote: device {id} removed", id=did))
+    return True
+
+
+def _level_text(dev: dict) -> str:
+    if dev.get("breakglass"):
+        return tr("read and operate from anywhere; sensitive inside the network, or from outside with break-glass")
+    if dev.get("trusted"):
+        return tr("read and operate from anywhere; sensitive only inside the network")
+    return tr("read and operate (with your code); never sensitive")
+
+
+def _write_keys(d: dict) -> None:
+    from arx.modules import integrity
+    if not os.path.isdir(os.path.dirname(AUTH_KEYS)):
+        return   # sin `arx remote init`: el registro queda listo para cuando se inicie
+    text = render_keys(d, _arx_path())
+    fd = os.open(AUTH_KEYS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    integrity.register_own(AUTH_KEYS, text)
+
+
+def _arx_path() -> str:
+    p = shutil.which("arx") or "/usr/bin/arx"
+    return os.path.realpath(p) if os.path.basename(os.path.realpath(p)) == "arx" else p
+
+
+# ── dentro o fuera de la red ─────────────────────────────────────────────────
+def local_nets(cfg: dict | None, run=subprocess.run) -> list:
+    """Las redes que cuentan como «dentro»: las privadas (y de VPN) de las interfaces del servidor y `remote.local_nets`.
+    Una IP pública del propio servidor no convierte a internet en «dentro»."""
+    nets = []
+    try:
+        r = run(["ip", "-j", "addr"], capture_output=True, text=True, timeout=10)
+        ifaces = json.loads(r.stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        ifaces = []
+    for it in ifaces:
+        if it.get("ifname") == "lo":
+            continue
+        for a in it.get("addr_info") or []:
+            try:
+                net = ipaddress.ip_interface(f"{a.get('local')}/{a.get('prefixlen')}").network
+            except ValueError:
+                continue
+            if any(net.version == v.version and net.subnet_of(v) for v in INTERNAL_NETS):
+                nets.append(net)
+    for raw in ((cfg or {}).get("remote") or {}).get("local_nets") or []:
+        try:
+            nets.append(ipaddress.ip_network(str(raw), strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def inside(ip: str, nets: list) -> bool:
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return False
+    return any(a.version == n.version and a in n for n in nets)
+
+
+# ── qué es cada comando ──────────────────────────────────────────────────────
+READ, OPERATE, SENSITIVE = "read", "operate", "sensitive"
+BREAKGLASS_OK = ("unlock", "blocks lift", "accept", "authorize", "undo", "unblock", "ai pending undo",
+                 "ai pending choose")
+
+
+def classify(argv: list[str]) -> tuple[str | None, str]:
+    """(nivel, nombre) del comando, o (None, motivo) si no se puede por aquí. Lista cerrada: lo que no está, no."""
+    from arx.ai import pendings
+    if not argv:
+        return None, tr("no command")
+    if len(argv) > MAX_ARGS or any(len(a) > MAX_ARG_LEN or any(ord(ch) < 32 for ch in a) for a in argv):
+        return None, tr("command too long or with control characters")
+    a, n, h = argv, len(argv), argv[0]
+    if a in (["status"], ["doctor"], ["log", "verify"], ["network", "status"], ["vaccines"], ["proposals"],
+             ["protect"], ["blocks"], ["unlock"], ["authorize"], ["accept"], ["undo"]):
+        return READ, " ".join(a)
+    if h == "metrics" and all(x in ("--json", "--public") or x.isdigit() or x == "--days" for x in a[1:]):
+        return READ, "metrics"
+    if h == "explain" and n == 2:
+        return READ, "explain"
+    if h == "ai":
+        sub = a[1] if n > 1 else "status"
+        if a[1:] in ([], ["status"], ["spend"], ["decisions"], ["learned"]) or (
+                sub == "history" and (n == 2 or (n == 4 and a[2] == "-n" and a[3].isdigit()))):
+            return READ, f"ai {sub}"
+        if sub == "pending":
+            ps = a[2] if n > 2 else "list"
+            if ps == "list" and n <= 3 or ps == "show" and n <= 4:
+                return READ, f"ai pending {ps}"
+            if ps == "run" and n == 3:
+                return OPERATE, "ai pending run"
+            if ps == "undo" and n == 4:
+                return (SENSITIVE if pendings.needs_code(a[3]) else OPERATE), "ai pending undo"
+            if ps == "choose" and n == 5:
+                return (SENSITIVE if pendings.needs_code(a[3], a[4]) else OPERATE), "ai pending choose"
+        if a[1:] == ["shadow", "on"]:
+            return OPERATE, "ai shadow on"
+        if a[1:] == ["shadow", "off"] or (sub == "level" and n >= 3):
+            return SENSITIVE, f"ai {sub}"
+        return None, tr("not available remotely: do it on the server")
+    if h == "blocks" and n == 3 and a[1] in ("keep", "permanent"):
+        return OPERATE, f"blocks {a[1]}"
+    if h == "blocks" and n == 3 and a[1] in ("lift", "share"):
+        return SENSITIVE, f"blocks {a[1]}"
+    if h in ("unlock", "authorize", "accept", "undo", "unblock") and n == 2:
+        return SENSITIVE, h
+    if h == "protect" and a[1:] in (["on"], ["lock"]):
+        return OPERATE, f"protect {a[1]}"
+    if h == "protect" and n >= 2 and a[1] == "unlock" and (n == 2 or (n == 4 and a[2] == "--minutes" and a[3].isdigit())):
+        return SENSITIVE, "protect unlock"
+    if h == "notify" and n == 1:
+        return OPERATE, "notify"
+    if h == "config":
+        sub = a[1] if n > 1 else "show"
+        if sub in ("show", "keys") and n <= 3 or sub == "get" and n == 3:
+            return READ, f"config {sub}"
+        if sub == "set" and n == 4 or sub == "unset" and n == 3:
+            return SENSITIVE, f"config {sub}"
+    if h == "remote" and n == 3 and a[1] == "cancel":
+        return OPERATE, "remote cancel"
+    if h == "remote" and a[1:] in (["queue"], ["log"]):
+        return READ, f"remote {a[1]}"
+    return None, tr("not available remotely: do it on the server")
+
+
+def decide(dev: dict, level: str, name: str, is_inside: bool) -> tuple[str, str]:
+    """("run"|"schedule"|"deny", motivo)."""
+    if level == READ or level == OPERATE:
+        return "run", ""
+    if dev.get("trusted") and is_inside:
+        return "run", ""
+    if dev.get("breakglass") and not is_inside:
+        if name in BREAKGLASS_OK:
+            return "schedule", ""
+        return "deny", tr("from outside, break-glass only covers what can be undone: {ops}", ops=", ".join(BREAKGLASS_OK))
+    if dev.get("trusted"):
+        return "deny", tr("sensitive changes need this device connected from inside the server's network")
+    return "deny", tr("this device is not trusted for sensitive changes (arx remote add … --trusted)")
+
+
+# ── el servicio (la orden forzada) ───────────────────────────────────────────
+def _record(kind: str, sev: str, detail: str, **extra) -> None:
+    from arx.modules import response
+    response.record({"kind": kind, "sev": sev, "detail": detail[:400], **extra})
+
+
+def _notify(text: str, cfg: dict, offers: list | None = None) -> None:
+    try:
+        from arx import notify
+        notify.send(text, cfg, actions=offers)
+    except Exception:  # noqa: BLE001 - el aviso no para la orden
+        pass
+
+
+def _ask(prompt: str, secret: bool, stdin=None) -> str:
+    stdin = stdin or sys.stdin
+    try:
+        if stdin.isatty():
+            return (getpass.getpass(prompt) if secret else input(prompt)).strip()
+        print(prompt, end="", flush=True, file=sys.stderr)
+        return (stdin.readline() or "").strip()
+    except (EOFError, KeyboardInterrupt, OSError):
+        return ""
+
+
+def _code_ok(code: str) -> str | None:
+    from arx.modules import telegram
+    if not config.load_secrets().get("telegram_totp"):
+        return tr("this server has no 6-digit code configured: run  arx remote init  on it")
+    return telegram._check_code(code)
+
+
+def _run_cli(argv: list[str], word: str | None) -> int:
+    """El comando, como en la terminal del servidor; la palabra (ya comprobada) le llega por su entrada estándar."""
+    import io
+
+    from arx import cli
+    old = sys.stdin
+    sys.stdin = io.StringIO((word + "\n") if word else "")
+    try:
+        return int(cli.main(argv) or 0)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 1
+    except Exception as e:  # noqa: BLE001 - un comando roto no tumba el canal
+        print(tr("⚠ the command failed ({name})", name=type(e).__name__))
+        return 1
+    finally:
+        sys.stdin = old
+
+
+def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: str | None = None,
+           nets: list | None = None, stdin=None, now: float | None = None) -> int:
+    """Un comando de un equipo: clasificar, decidir, pedir lo que haga falta, ejecutar o programar, registrar."""
+    level, name = classify(argv)
+    shown = " ".join(shlex.quote(x) for x in argv)[:200]
+    where = inside(origin, nets if nets is not None else local_nets(cfg))
+    base = {"device": did, "device_name": dev.get("name"), "origin": origin, "inside": where, "command": shown}
+    if level is None:
+        _record("remote_command", "info", tr("arx remote ({name}, {origin}): refused «{cmd}»: {why}",
+                                             name=dev.get("name"), origin=origin, cmd=shown, why=name),
+                allowed=False, **base)
+        print("⛔ " + name)
+        return 2
+    action, why = decide(dev, level, name, where)
+    if action == "deny":
+        _record("remote_command", "med", tr("arx remote ({name}, {origin}): refused «{cmd}»: {why}",
+                                            name=dev.get("name"), origin=origin, cmd=shown, why=why),
+                allowed=False, level=level, **base)
+        print("⛔ " + why)
+        return 2
+    word = None
+    if level in (OPERATE, SENSITIVE):
+        problem = _code_ok(code or _ask(tr("Your 6-digit code: "), False, stdin))
+        if problem:
+            _record("remote_command", "med", tr("arx remote ({name}, {origin}): wrong code for «{cmd}»",
+                                                name=dev.get("name"), origin=origin, cmd=shown),
+                    allowed=False, level=level, **base)
+            print("⛔ " + problem)
+            return 2
+    if level == SENSITIVE:
+        word = _ask(tr("Authorization word: "), True, stdin)
+        if not cfg.get("auth_word") or not config.verify_word(word, cfg.get("auth_word", {})):
+            _record("remote_command", "high", tr("arx remote ({name}, {origin}): wrong word for «{cmd}»",
+                                                 name=dev.get("name"), origin=origin, cmd=shown),
+                    allowed=False, level=level, **base)
+            disabled = _wrong_word(did, now)
+            _notify(tr("⚠ arx remote: wrong authorization word from {name} ({origin}) for «{cmd}».", name=dev.get("name"),
+                       origin=origin, cmd=shown) + ("\n" + tr("The device is now disabled: re-enable it on the server "
+                                                               "with  arx remote enable {id}", id=did) if disabled else ""),
+                    cfg)
+            print("⛔ " + tr("Wrong word. Nothing was done."))
+            return 2
+    if action == "schedule":
+        op = schedule(argv, did, dev, origin, cfg, now)
+        print(tr("⏳ Scheduled for {at} UTC (in {m} min). Every alert channel was told; cancel it with:  "
+                 "arx remote cancel {id}", at=time.strftime("%H:%M", time.gmtime(op["execute_at"])),
+                 m=op["delay_min"], id=op["id"]))
+        return 0
+    _record("remote_command", "info" if level == READ else "med",
+            tr("arx remote ({name}, {origin}, {where}): «{cmd}» ({level})", name=dev.get("name"), origin=origin,
+               where=tr("inside") if where else tr("outside"), cmd=shown, level=level),
+            allowed=True, level=level, **base)
+    if level != READ:
+        _notify(tr("🔐 arx remote: {name} ran «{cmd}» from {origin} ({where}).", name=dev.get("name"), cmd=shown,
+                   origin=origin, where=tr("inside the network") if where else tr("outside the network")), cfg)
+    if argv[:2] == ["remote", "cancel"]:
+        ok, msg = cancel(argv[2], by=f"remote:{dev.get('name')}")
+        print(("✓ " if ok else "⚠ ") + msg)
+        return 0 if ok else 1
+    if argv[:2] in (["remote", "queue"], ["remote", "log"]):
+        return print_queue() if argv[1] == "queue" else print_log()
+    return _run_cli(argv, word)
+
+
+def serve(did: str, env: dict | None = None, stdin=None) -> int:
+    """La orden forzada de cada llave. Sin orden: una consola restringida (con `ssh -t`)."""
+    env = env if env is not None else os.environ
+    cfg = config.load_config()
+    dev = load()["devices"].get(did)
+    origin = (env.get("SSH_CONNECTION") or env.get("SSH_CLIENT") or "?").split()[0]
+    if not dev or dev.get("disabled"):
+        _record("remote_command", "high", tr("arx remote: unknown or disabled device {id} from {origin}", id=did,
+                                             origin=origin), allowed=False, device=did, origin=origin)
+        print("⛔ " + tr("unknown device"))
+        return 2
+    nets = local_nets(cfg)
+    raw = env.get("SSH_ORIGINAL_COMMAND") or ""
+    if raw.strip():
+        try:
+            argv = shlex.split(raw)
+        except ValueError:
+            print("⛔ " + tr("could not read the command"))
+            return 2
+        code = None
+        if len(argv) >= 2 and argv[0] == "--code":
+            code, argv = argv[1], argv[2:]
+        if argv and argv[0] == "arx":
+            argv = argv[1:]
+        return handle(argv, dev, did, origin, cfg, code, nets, stdin)
+    return _console(dev, did, origin, cfg, nets, stdin)
+
+
+def _console(dev: dict, did: str, origin: str, cfg: dict, nets: list, stdin=None) -> int:
+    stdin = stdin or sys.stdin
+    where = inside(origin, nets)
+    print(tr("Arx remote · {name} · from {origin} ({where}) · {lvl}", name=dev.get("name"), origin=origin,
+             where=tr("inside the network") if where else tr("outside the network"), lvl=_level_text(dev)))
+    print(tr("«help» lists what you can do here · «exit» to leave"))
+    while True:
+        try:
+            line = input("arx-remote› ") if stdin.isatty() else stdin.readline()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            return 0
+        line = line.strip()
+        if line in ("exit", "quit"):
+            return 0
+        if line in ("help", "?"):
+            print(help_text())
+            continue
+        if not line:
+            continue
+        try:
+            argv = shlex.split(line)
+        except ValueError:
+            print("⛔ " + tr("could not read the command"))
+            continue
+        if argv and argv[0] == "arx":
+            argv = argv[1:]
+        handle(argv, dev, did, origin, cfg, None, nets, stdin)
+
+
+def help_text() -> str:
+    return tr(
+        "Read (from anywhere): status · doctor · metrics · explain <id> · log verify · blocks · unlock · authorize · "
+        "accept · undo · vaccines · proposals · protect · network status · config show|keys|get <key> · "
+        "ai [status|history|spend|decisions|learned] · ai pending [list|show <id>] · remote queue|log\n"
+        "Operate (your 6-digit code): blocks keep|permanent <ref> · ai pending run · ai pending undo|choose (when it "
+        "does not loosen) · ai shadow on · protect on|lock · notify · remote cancel <id>\n"
+        "Sensitive (code + word; a trusted device inside the network, or break-glass from outside): unlock <account> · "
+        "blocks lift|share <ref> · accept <id> · authorize <id> · undo <id> · unblock <ip> · ai shadow off · "
+        "ai level … · protect unlock · config set|unset …")
+
+
+# ── rompecristales: lo sensible desde fuera, con espera y aviso ──────────────
+def _load_queue() -> list:
+    q = config.read_json(_queue_path(), [])
+    return q if isinstance(q, list) else []
+
+
+def schedule(argv: list[str], did: str, dev: dict, origin: str, cfg: dict, now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    try:
+        delay = max(5, min(240, int(((cfg.get("remote") or {}).get("breakglass_delay_min")) or DELAY_DEFAULT_MIN)))
+    except (TypeError, ValueError):
+        delay = DELAY_DEFAULT_MIN
+    op = {"id": hashlib.sha256(f"{did}|{now}|{argv}".encode()).hexdigest()[:8], "device": did,
+          "device_name": dev.get("name"), "argv": list(argv), "origin": origin, "requested_at": now,
+          "execute_at": now + delay * 60, "delay_min": delay, "state": "scheduled"}
+    with config.locked("remote-queue"):
+        q = _load_queue()
+        q.append(op)
+        config.write_json(_queue_path(), q[-200:])
+    shown = " ".join(argv)
+    _record("remote_breakglass", "high", tr("arx remote break-glass: {name} from {origin} asked «{cmd}»; it runs in {m} "
+                                            "min unless cancelled (id {id})", name=dev.get("name"), origin=origin,
+                                            cmd=shown, m=delay, id=op["id"]), op=op["id"], device=did, origin=origin)
+    _notify(tr("🚨 Sensitive change requested from OUTSIDE the network with break-glass: «{cmd}» by {name} from {origin}. "
+               "It runs at {at} UTC unless you cancel it:  arx remote cancel {id}", cmd=shown, name=dev.get("name"),
+               origin=origin, at=time.strftime("%H:%M", time.gmtime(op["execute_at"])), id=op["id"]), cfg,
+            [{"action": "remote_cancel", "ref": op["id"], "fp": f"remote:{op['id']}", "sev": "high",
+              "kind": "remote_breakglass", "detail": shown[:200], "ttl_s": delay * 60 + 300}])
+    return op
+
+
+def cancel(op_id: str, by: str) -> tuple[bool, str]:
+    with config.locked("remote-queue"):
+        q = _load_queue()
+        op = next((o for o in q if o.get("id") == op_id), None)
+        if not op or op.get("state") != "scheduled":
+            return False, tr("no scheduled change with id {id}", id=op_id)
+        op.update(state="cancelled", cancelled_by=str(by)[:40], cancelled_at=time.time())
+        config.write_json(_queue_path(), q)
+    _record("remote_breakglass_cancelled", "med", tr("arx remote break-glass {id} cancelled by {by}", id=op_id,
+                                                     by=str(by)[:40]), op=op_id)
+    return True, tr("cancelled: «{cmd}» will not run", cmd=" ".join(op["argv"]))
+
+
+def _execute(argv: list[str]) -> tuple[bool, str]:
+    """Lo que el rompecristales puede ejecutar, sin la palabra (ya se comprobó al pedirlo): las funciones de siempre."""
+    from arx.ai import pendings
+    from arx.modules import response
+    h = argv[0]
+    if h == "unlock":
+        msg = response.unlock_account(argv[1])
+        return bool(msg) and not response.revert_failed(msg), msg or tr("the account {user} was not locked by Arx",
+                                                                       user=argv[1])
+    if argv[:2] == ["blocks", "lift"]:
+        return response.lift_blocks(argv[2], "remote-breakglass")
+    if h == "accept":
+        msg = response.accept(argv[1])
+        return bool(msg) and msg.startswith("✓"), msg or tr("no acceptable finding")
+    if h == "authorize":
+        item = response.authorize_pending(argv[1])
+        return bool(item), str((item or {}).get("executed") or tr("no pending action with id {id}", id=argv[1]))
+    if h == "undo":
+        return response.undo(argv[1])
+    if h == "unblock":
+        return response.unblock(argv[1], by="remote-breakglass")
+    if argv[:3] == ["ai", "pending", "undo"]:
+        return pendings.undo(argv[3], "remote-breakglass")
+    if argv[:3] == ["ai", "pending", "choose"]:
+        return pendings.choose(argv[3], argv[4], "remote-breakglass")
+    return False, tr("not allowed with break-glass")
+
+
+def run_due(cfg: dict, now: float | None = None) -> list[dict]:
+    """En el bucle del guardián: lo programado cuyo plazo venció, si nadie lo canceló."""
+    now = time.time() if now is None else now
+    with config.locked("remote-queue"):
+        q = _load_queue()
+        due = [o for o in q if o.get("state") == "scheduled" and float(o.get("execute_at") or 0) <= now]
+        for o in due:
+            o["state"] = "running"
+        if due:
+            config.write_json(_queue_path(), q)
+    done = []
+    for o in due:
+        try:
+            ok, msg = _execute(o["argv"])
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, type(e).__name__
+        with config.locked("remote-queue"):
+            q = _load_queue()
+            for x in q:
+                if x.get("id") == o["id"]:
+                    x.update(state="done" if ok else "failed", result=str(msg)[:300], done_at=now)
+            config.write_json(_queue_path(), q)
+        _record("remote_breakglass_done", "high", tr("arx remote break-glass {id} ran «{cmd}»: {msg}", id=o["id"],
+                                                     cmd=" ".join(o["argv"]), msg=str(msg)[:200]), op=o["id"], ok=ok)
+        _notify(tr("🔐 Break-glass {id} ran «{cmd}» (asked by {name} from {origin}): {msg}", id=o["id"],
+                   cmd=" ".join(o["argv"]), name=o.get("device_name"), origin=o.get("origin"), msg=str(msg)[:200]), cfg)
+        done.append({**o, "ok": ok, "result": msg})
+    return done
+
+
+def print_queue() -> int:
+    q = _load_queue()[-20:]
+    if not q:
+        print(tr("No break-glass changes."))
+    for o in q:
+        print(f"  {o['id']}  {time.strftime('%Y-%m-%d %H:%M', time.gmtime(o['requested_at']))}  {o['state']:<10} "
+              f"{o.get('device_name')} ({o.get('origin')})  «{' '.join(o['argv'])}»")
+    return 0
+
+
+def print_log(n: int = 30) -> int:
+    try:
+        lines = (config.state_dir() / "incidents.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    from arx.redact import printable
+    out = []
+    for line in lines[-3000:]:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if str(e.get("kind", "")).startswith("remote_"):
+            out.append(f"  {str(e.get('at', ''))[:19]}  {printable(e.get('detail') or e.get('kind'))}")
+    print("\n".join(out[-n:]) if out else tr("Nothing from arx remote yet."))
+    return 0
+
+
+# ── instalar y quitar ────────────────────────────────────────────────────────
+def _open_identity_findings() -> set[str]:
+    from arx.modules import response
+    return {str(e.get("item")) for e in response.load_findings().values()
+            if isinstance(e, dict) and e.get("set") == "integrity" and e.get("item") in IDENTITY_FILES
+            and not e.get("gone_at")}
+
+
+def sudoers_text(arx_path: str) -> str:
+    return ("# Arx · arx remote: arx-admin can only run the remote gateway (its keys force this exact command)\n"
+            f'Defaults:{ACCOUNT} !requiretty, env_keep += "SSH_CONNECTION SSH_CLIENT SSH_ORIGINAL_COMMAND"\n'
+            f"{ACCOUNT} ALL=(root) NOPASSWD: {arx_path} remote serve --device *\n")
+
+
+def sshd_text() -> str:
+    return (f"# Arx · arx remote: {ACCOUNT} only with a key, and nothing but its forced command\n"
+            f"Match User {ACCOUNT}\n"
+            "    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n    AuthenticationMethods publickey\n"
+            "    AllowTcpForwarding no\n    AllowStreamLocalForwarding no\n    X11Forwarding no\n"
+            "    AllowAgentForwarding no\n    PermitTunnel no\n    PermitUserRC no\n")
+
+
+def _write_root_file(path: str, text: str, mode: int) -> None:
+    from arx.modules import integrity
+    tmp = f"{path}.arx-tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    integrity.register_own(path, text)
+
+
+def init(cfg: dict, run=subprocess.run) -> tuple[bool, list[str]]:
+    """Crea la cuenta, su sudoers, su bloque de sshd y el código de 6 dígitos si no hay. Idempotente."""
+    from arx import totp
+    from arx.modules import baseline, proposals, response
+    out: list[str] = []
+    arx_path = _arx_path()
+    # 1) la cuenta: sin contraseña válida («*», ni siquiera bloqueada con «!», para que sshd acepte su llave)
+    try:
+        import pwd
+        pwd.getpwnam(ACCOUNT)
+        out.append(tr("account {a}: already there", a=ACCOUNT))
+    except KeyError:
+        before = _open_identity_findings()
+        response.note_own_write("useradd")
+        r = run(["useradd", "--system", "--home-dir", HOME, "--no-create-home", "--shell", "/bin/sh",
+                 "--comment", "Arx remote admin (forced commands only)", ACCOUNT], capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, out + [tr("could not create {a}: {e}", a=ACCOUNT, e=(r.stderr or "").strip()[:200])]
+        response.note_own_write("usermod")
+        run(["usermod", "-p", "*", ACCOUNT], capture_output=True, text=True)
+        # la cuenta nueva es de Arx: a la base, salvo si esos ficheros ya tenían un cambio sin decidir (no se blanquea)
+        for path in IDENTITY_FILES:
+            if path not in before:
+                baseline.accept("integrity", path)
+        out.append(tr("account {a}: created (no password, key only)", a=ACCOUNT))
+        if before:
+            out.append(tr("⚠ {f} already had changes waiting for your decision: the new account will show up there too",
+                          f=", ".join(sorted(before))))
+    os.makedirs(os.path.dirname(AUTH_KEYS), mode=0o755, exist_ok=True)
+    for p in (HOME, os.path.dirname(AUTH_KEYS)):
+        os.chown(p, 0, 0)
+        os.chmod(p, 0o755)
+    _write_keys(load())
+    # 2) sudoers: solo la pasarela
+    text = sudoers_text(arx_path)
+    tmp = "/etc/sudoers.d/.arx-remote-check"
+    with open(tmp, "w") as f:
+        f.write(text)
+    ok = shutil.which("visudo") is None or run(["visudo", "-cf", tmp], capture_output=True).returncode == 0
+    os.unlink(tmp)
+    if not ok:
+        return False, out + [tr("visudo rejected the sudoers rule: nothing installed")]
+    _write_root_file(SUDOERS, text, 0o440)
+    out.append(tr("sudoers: {f}", f=SUDOERS))
+    # 3) sshd: solo llave, sin reenvíos (si sshd_config incluye su directorio)
+    if proposals._includes_dropins():
+        prev = None
+        if os.path.exists(SSHD_DROPIN):
+            with open(SSHD_DROPIN) as f:
+                prev = f.read()
+        _write_root_file(SSHD_DROPIN, sshd_text(), 0o644)
+        if shutil.which("sshd") and run(["sshd", "-t"], capture_output=True).returncode != 0:
+            if prev is None:
+                os.unlink(SSHD_DROPIN)
+            else:
+                _write_root_file(SSHD_DROPIN, prev, 0o644)
+            out.append(tr("⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)", a=ACCOUNT))
+        else:
+            proposals._reload_sshd()
+            out.append(tr("sshd: {f}", f=SSHD_DROPIN))
+    else:
+        out.append(tr("⚠ sshd_config does not include sshd_config.d/: the key options (restrict, forced command) "
+                      "still apply"))
+    allow = _sshd_allowed(run)
+    if allow:
+        out.append(tr("⚠ sshd has {d}: add {a} to it or it will not be able to log in", d=allow, a=ACCOUNT))
+    # 4) el código de 6 dígitos (el mismo de Telegram y de la consola)
+    sec = config.load_secrets()
+    if not sec.get("telegram_totp"):
+        import socket
+        sec["telegram_totp"] = totp.new_secret()
+        config.save_secrets(sec)
+        out.append(tr("6-digit code: new. Add it to your authenticator (it is also the Telegram one):"))
+        out.append("  " + totp.uri(sec["telegram_totp"], f"arx@{socket.gethostname()}"))
+    _record("remote_init", "med", tr("arx remote: initialized ({a})", a=ACCOUNT))
+    return True, out
+
+
+def _sshd_allowed(run=subprocess.run) -> str | None:
+    if not shutil.which("sshd"):
+        return None
+    try:
+        r = run(["sshd", "-T"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in (r.stdout or "").splitlines():
+        k, _, v = line.partition(" ")
+        if k in ("allowusers", "allowgroups") and ACCOUNT not in v.split():
+            return f"{k} {v}"
+    return None
+
+
+def off(run=subprocess.run) -> list[str]:
+    """Quita el canal: llaves, sudoers, bloque de sshd y la cuenta. El registro de equipos se conserva."""
+    from arx.modules import integrity, proposals, response
+    out = []
+    for path in (AUTH_KEYS, SUDOERS, SSHD_DROPIN):
+        if os.path.exists(path):
+            integrity.retire_own(path)
+            os.unlink(path)
+            out.append(tr("removed {f}", f=path))
+    proposals._reload_sshd()
+    try:
+        import pwd
+        pwd.getpwnam(ACCOUNT)
+        from arx.modules import baseline
+        before = _open_identity_findings()
+        response.note_own_write("userdel")
+        run(["userdel", ACCOUNT], capture_output=True, text=True)
+        for path in IDENTITY_FILES:
+            if path not in before:
+                baseline.accept("integrity", path)
+        out.append(tr("account {a} removed", a=ACCOUNT))
+    except KeyError:
+        pass
+    _record("remote_off", "info", tr("arx remote: turned off"))
+    return out
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+def register(sub) -> None:
+    p = sub.add_parser("remote", help=tr("manage Arx from another terminal over SSH, safely: init, add, remove, status"))
+    s = p.add_subparsers(dest="remote_cmd")
+    s.add_parser("status", help=tr("the channel, its devices and what is scheduled"))
+    s.add_parser("init", help=tr("create the arx-admin account, its sudoers rule and its sshd block (your word)"))
+    a = s.add_parser("add", help=tr("enroll a device by its SSH public key (your word)"))
+    a.add_argument("name")
+    g = a.add_mutually_exclusive_group(required=True)
+    g.add_argument("--key", help=tr("the public key line (ssh-ed25519 AAAA… comment)"))
+    g.add_argument("--key-file", help=tr("a .pub file"))
+    a.add_argument("--trusted", action="store_true",
+                   help=tr("it may make sensitive changes, but only when connected from inside the server's network"))
+    a.add_argument("--breakglass", action="store_true",
+                   help=tr("from outside too, delayed and announced (needs a FIDO2 sk- key with a PIN)"))
+    r = s.add_parser("remove", help=tr("remove a device (no word: it only hardens)"))
+    r.add_argument("device")
+    en = s.add_parser("enable", help=tr("enable again a device disabled after wrong words (your word)"))
+    en.add_argument("device")
+    c = s.add_parser("cancel", help=tr("cancel a scheduled break-glass change"))
+    c.add_argument("id")
+    s.add_parser("queue", help=tr("break-glass changes: scheduled, done, cancelled"))
+    s.add_parser("log", help=tr("what was done over arx remote"))
+    s.add_parser("off", help=tr("remove the channel: keys, sudoers, sshd block and the account"))
+    sv = s.add_parser("serve", help=argparse_suppress())
+    sv.add_argument("--device", required=True)
+
+
+def argparse_suppress():
+    import argparse
+    return argparse.SUPPRESS
+
+
+def _root() -> bool:
+    from arx.modules import response
+    if not response._is_linux_root():
+        print(tr("This needs root:  sudo arx remote …"))
+        return False
+    return True
+
+
+def _word(cfg: dict) -> bool:
+    if not cfg.get("auth_word"):
+        print(tr("No authorization word configured. Run:  arx setup"))
+        return False
+    if not config.verify_word(config.read_word(tr("Authorization word: ")), cfg.get("auth_word", {})):
+        print(tr("Wrong word. Nothing was done."))
+        return False
+    return True
+
+
+def run(args) -> int:
+    cmd = getattr(args, "remote_cmd", None) or "status"
+    cfg = config.load_config()
+    if cmd == "serve":
+        return serve(args.device)
+    if cmd == "queue":
+        return print_queue()
+    if cmd == "log":
+        return print_log()
+    if cmd == "status":
+        import pwd
+        try:
+            pwd.getpwnam(ACCOUNT)
+            have = True
+        except KeyError:
+            have = False
+        print(tr("arx remote: {v}", v=tr("ready (account {a})", a=ACCOUNT) if have and os.path.exists(SUDOERS)
+                 else tr("not set up: sudo arx remote init")))
+        nets = local_nets(cfg)
+        print(tr("  inside the network: {v}", v=", ".join(str(n) for n in nets) or tr("none detected (remote.local_nets)")))
+        devs = load()["devices"]
+        if not devs:
+            print(tr("  devices: none (sudo arx remote add <name> --key-file ~/.ssh/id_ed25519.pub [--trusted])"))
+        for did, dev in sorted(devs.items()):
+            print(f"  {did}  {dev.get('name'):<16} {dev.get('type')}  {dev.get('fp')}"
+                  + (f"   ⛔ {tr('disabled')}" if dev.get("disabled") else ""))
+            print(f"            {_level_text(dev)}")
+        sched = [o for o in _load_queue() if o.get("state") == "scheduled"]
+        if sched:
+            print(tr("  ⏳ {n} break-glass change(s) scheduled: arx remote queue", n=len(sched)))
+        if have:
+            import socket
+            print(tr("  connect:  ssh -t {a}@{h}   (a console)   ·   ssh {a}@{h} status   (one command)",
+                     a=ACCOUNT, h=socket.getfqdn()))
+        return 0
+    if not _root():
+        return 1
+    if cmd == "init":
+        if not _word(cfg):
+            return 1
+        ok, lines = init(cfg)
+        print("\n".join(lines))
+        if ok:
+            print(tr("✓ Ready. Enroll a device:  sudo arx remote add laptop --key-file ~/.ssh/id_ed25519.pub --trusted"))
+        return 0 if ok else 1
+    if cmd == "add":
+        key = args.key
+        if args.key_file:
+            try:
+                with open(args.key_file, encoding="utf-8") as f:
+                    key = f.readline()
+            except OSError as e:
+                print(tr("cannot read {f}: {e}", f=args.key_file, e=type(e).__name__))
+                return 1
+        if not _word(cfg):
+            return 1
+        ok, res = add_device(args.name, key, args.trusted, args.breakglass)
+        if not ok:
+            print("⚠ " + res)
+            return 1
+        print(tr("✓ {name} enrolled as {id}: {lvl}", name=args.name, id=res, lvl=_level_text(load()["devices"][res])))
+        return 0
+    if cmd == "remove":
+        ok = remove_device(args.device)
+        print(tr("✓ removed") if ok else tr("no device {id}", id=args.device))
+        return 0 if ok else 1
+    if cmd == "enable":
+        if not _word(cfg):
+            return 1
+        ok = enable_device(args.device)
+        print(tr("✓ enabled") if ok else tr("no device {id}", id=args.device))
+        return 0 if ok else 1
+    if cmd == "cancel":
+        ok, msg = cancel(args.id, by="cli")
+        print(("✓ " if ok else "⚠ ") + msg)
+        return 0 if ok else 1
+    if cmd == "off":
+        print("\n".join(off()) or tr("nothing to remove"))
+        return 0
+    return 1

@@ -43,7 +43,7 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift"}
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
-           "lift", "pending_undo", "pending_choose")
+           "lift", "pending_undo", "pending_choose", "remote_cancel")
 MAX_TTL_S = 7 * 86400   # rc13: lo que decidió la IA se puede deshacer una semana (el resto, TOKEN_TTL_S)
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
@@ -67,7 +67,7 @@ def label(action: str) -> str:
             "hold": tr("⏸ Keep it blocked"), "permanent": tr("🔒 Make it permanent"),
             "share": tr("📣 Ban and warn the network"),
             "lift": tr("↩ Lift the block"), "pending_undo": tr("↩ Undo the AI's decision"),
-            "pending_choose": tr("Choose another option")}[action]
+            "pending_choose": tr("Choose another option"), "remote_cancel": tr("✋ Cancel it")}[action]
 
 
 def _blockable_ip(ip) -> str | None:
@@ -191,6 +191,7 @@ def describe(entry: dict) -> str:
             "share": tr("make the blocks of {ref} permanent and warn the Arx network", ref=entry.get("ref")),
             "lift": tr("lift the blocks of {ref}", ref=entry.get("ref")),
             "pending_undo": tr("undo the AI decision {ref}", ref=entry.get("ref")),
+            "remote_cancel": tr("cancel the remote change {ref}", ref=entry.get("ref")),
             "pending_choose": tr("choose «{opt}» instead", opt=str(entry.get("text") or entry.get("ref")))}.get(
                 entry.get("action"),
                                                                              str(entry.get("action") or "?"))
@@ -270,6 +271,9 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         return response.decide_blocks(ref, "shared", by)
     if action == "lift":
         return response.lift_blocks(ref, by)
+    if action == "remote_cancel":   # cancelar endurece: sin código
+        from arx.modules import remote
+        return remote.cancel(ref, by)
     if action == "pending_undo":
         from arx.ai import pendings
         return pendings.undo(ref, by)

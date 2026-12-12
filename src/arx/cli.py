@@ -126,6 +126,16 @@ def cmd_accept(args: argparse.Namespace) -> int:
     return 0 if msg.startswith("✓") else 1
 
 
+def cmd_config(args: argparse.Namespace) -> int:
+    from arx.modules import config_cli
+    return config_cli.run(args)
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    from arx.modules import remote
+    return remote.run(args)
+
+
 def cmd_notify(args: argparse.Namespace) -> int:
     from arx import notify
 
@@ -851,6 +861,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("pending_id", nargs="?", help=tr("id to authorize (no id: list pending)"))
     from arx.ai import cli as ai_cli  # 0.1.0 (fase 2): el operador IA
     ai_cli.register(sub)
+    from arx.modules import config_cli, remote
+    config_cli.register(sub)
+    remote.register(sub)
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
     witness_cli.register(sub)
     from arx.modules import gate_cli  # 0.1.0 (fase 3): bloqueo previo
@@ -1037,7 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
                 "accept": cmd_accept, "notify": cmd_notify, "shell": cmd_shell,
                 "telemetry": cmd_telemetry, "explain": cmd_explain, "ai": cmd_ai,
                 "witness": cmd_witness, "log": cmd_log, "gate": cmd_gate, "protect": cmd_protect, "vulns": cmd_vulns, "export": cmd_export, "intel": cmd_intel, "sigma": cmd_sigma, "yara": cmd_yara,
-                "console": cmd_console}
+                "console": cmd_console, "config": cmd_config, "remote": cmd_remote}
     if args.cmd not in handlers:
         # Puerta 5 de D2: el arsenal vive en un paquete privado fuera del repo Core.
         # Este gancho solo lo DESCUBRE si está instalado; no contiene nada suyo.
