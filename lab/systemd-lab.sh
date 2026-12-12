@@ -186,9 +186,7 @@ v systemctl start arx
 wait_for 15 v systemctl is-active -q arx
 inject() { a curl -s -X POST -d "{\"chat\": $1, \"text\": \"$2\"}" http://localhost:8081/inject >/dev/null; }
 said() { a curl -s http://localhost:8081/sent | grep -q "$1"; }
-code() { vpy "import base64, time
-from arx import config, totp
-print(totp._code(base64.b32decode(config.load_secrets()['telegram_totp']), int(time.time() // 30)))"; }
+code() { acode; }   # rc14: el chat actúa como el superadmin: sus códigos
 inject 666 "/status"
 sleep 5
 if said "Waiting on your"; then fail "a un desconocido no se le contesta"; else pass "a un desconocido no se le contesta"; fi
@@ -202,7 +200,7 @@ if wait_for 70 find_cron; then pass "la persistencia queda pendiente ($PEND)"; e
 # no el grupo («cron changed»); se busca por el fichero, que no depende de la redacción ni del idioma
 if wait_for 15 said "cron.d/persistencia"; then pass "la alerta llega al chat"; else fail "la alerta llega al chat"; fi
 inject 4242 "/authorize $PEND 000000"
-if wait_for 15 said "Wrong or already used"; then pass "con un código falso no se hace nada"; else fail "con un código falso no se hace nada"; fi
+if wait_for 15 said "already used"; then pass "con un código falso no se hace nada"; else fail "con un código falso no se hace nada"; fi
 if v test -f /etc/cron.d/persistencia; then pass "el fichero sigue ahí tras el código falso"; else fail "el fichero sigue ahí tras el código falso"; fi
 inject 4242 "/authorize $PEND $(code)"
 if wait_for 15 said "Authorized"; then pass "con el código bueno, se ejecuta"; else fail "con el código bueno, se ejecuta"; fi
@@ -216,15 +214,18 @@ fi
 v bash -c 'echo "ssh-ed25519 AAAAC3Nza intruso" >> /root/.ssh/authorized_keys'
 find_key() { PEND=$(docker exec "$VIC" arx authorize 2>/dev/null | grep -E '^\s+[0-9a-f]{6}\s' | grep "/root/.ssh/authorized_keys" | awk '{print $1}' | head -1); [ -n "$PEND" ]; }
 if wait_for 70 find_key; then pass "la llave plantada queda pendiente ($PEND)"; else fail "la llave plantada queda pendiente"; fi
-sleep 31  # un código por paso de reloj: el anterior ya está usado
-inject 4242 "/authorize $PEND $(code)"
+inject 4242 "/authorize $PEND $(code)"   # code espera a la ventana siguiente: el anterior ya está usado
 gone() { ! docker exec "$VIC" grep -q intruso /root/.ssh/authorized_keys; }
 if wait_for 15 gone; then pass "autorizado desde el chat, la llave plantada ya no está"; else fail "autorizado desde el chat, la llave plantada ya no está"; fi
 check "la legítima sigue" v grep -q legitima /root/.ssh/authorized_keys
 v systemctl stop arx
 
-step "desinstalación"
-v arx service uninstall | tail -1
+step "desinstalación (rc14: solo con el permiso de una cuenta)"
+check "sin permiso, apt no puede quitar Arx" bash -c "! docker exec $VIC apt-get remove -y -qq arx >/dev/null 2>&1"
+check "y Arx sigue instalado" v which arx
+check "el intento queda en el registro" v bash -c "grep -q upgrade_refused /var/lib/arx/incidents.jsonl"
+acct authorize-upgrade --remove | tail -1
+check "con el permiso, quitar el servicio no vuelve a preguntar" bash -c "docker exec -i $VIC arx service uninstall </dev/null >/dev/null"
 check "sin unit" bash -c "! docker exec $VIC test -e /etc/systemd/system/arx.service"
 v apt-get remove -y -qq arx >/dev/null 2>&1
 check "paquete retirado" bash -c "! docker exec $VIC which arx >/dev/null"

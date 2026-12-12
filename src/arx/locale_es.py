@@ -6988,4 +6988,10 @@ ES = {
         'Arx se está quitando con el permiso de {by}',
     'Arx is going back to {to} with the permit of {by}':
         'Arx vuelve a {to} con el permiso de {by}',
+    '   The chat acts as the account {a}: the codes are the ones of its authenticator, and it can do only what that account may (change it with  arx account channel telegram <account>).':
+        '   El chat actúa como la cuenta {a}: los códigos son los de su autenticador y solo puede hacer lo que esa cuenta puede (cámbialo con  arx account channel telegram <cuenta>).',
+    '  accounts       {n} · superadmin {o}  (arx account)':
+        '  cuentas        {n} · superadmin {o}  (arx account)',
+    'This server still uses the authorization word: put it in the answers ("word") to create the superadmin.':
+        'Este servidor todavía usa la palabra de autorización: ponla en las respuestas ("word") para crear el superadmin.',
 }

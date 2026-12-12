@@ -343,12 +343,14 @@ sudo arx setup
 ```
 
 Ejecútalo con `sudo`: sin root, la configuración iría a tu propio `~/.arx` y el servicio no la vería.
-Cada pregunta muestra entre corchetes lo que conserva Enter (`[7]`). Los secretos (claves de API, la
-palabra de autorización, el token del bot, una clave de licencia) se escriben **sin eco**: no aparece
-nada en pantalla mientras los escribes o los pegas; es normal.
+Cada pregunta muestra entre corchetes lo que conserva Enter (`[7]`). Los secretos (claves de API, tu
+clave de seguridad, el token del bot, una clave de licencia) se escriben **sin eco**: no aparece nada en
+pantalla mientras los escribes o los pegas (una clave de IA muestra un `*` por carácter); es normal.
 
-Puedes volver a ejecutar `arx setup` cuando quieras para cambiar algo. Cada vez se te pide de nuevo la
-palabra de autorización (dos veces) y tienes que escribirla entera.
+Puedes volver a ejecutar `arx setup` cuando quieras para cambiar algo. Cuando ya existe el superadmin, lo
+primero que pide es una cuenta de Arx con el permiso `configure`: su nombre, su clave de seguridad y un
+código nuevo de su autenticador (sección 7.12). Sin eso no pregunta nada y no cambia nada. Para un solo
+ajuste, `arx config` (sección 7.11) es más rápido.
 
 **Primero, el idioma.**
 
@@ -377,18 +379,33 @@ modelo te esperan a ti.
 Las claves también pueden venir del entorno en vez del fichero: `ARX_OPENAI_API_KEY`,
 `ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY`.
 
-**Paso 2: palabra de autorización (obligatoria).**
+**Paso 2: la cuenta de superadmin (obligatoria).**
 
 ```
-2) Palabra de autorización  (para acciones irreversibles · Tier 2)
-   Palabra:
-   Repite la palabra:
+2) Cuenta de superadmin  (obligatoria: la persona responsable de Arx en este servidor)
+   Nombre de la cuenta (3-32: minúsculas, dígitos, . - _) [mperez]:
+   Tu nombre tal como debe aparecer [mperez]:
+   Nueva clave de seguridad (12-128 caracteres; una frase va bien):
+   Repítela:
 ```
 
-Una palabra o frase que escribirás para aprobar las acciones Tier 2 que te esperan (restaurar un
-fichero, bloquear una cuenta, poner en cuarentena) y para aflojar cualquier cosa. Elige algo largo que solo sepas tú. Se pide dos
-veces; solo se guarda su hash scrypt, nunca la palabra. Arx nunca la muestra y nunca viaja por un chat.
-Si la pierdes, vuelve a ejecutar `arx setup` y pon otra. El asistente no termina sin ella.
+Arx se gobierna con **cuentas** personales, nunca con una contraseña compartida (la sección 7.12 las explica
+todas). Este paso crea la primera, la del **superadmin**: la persona responsable de Arx en este servidor.
+
+1. **El nombre** (de 3 a 32 caracteres: minúsculas, dígitos, `.`, `-`, `_`, empezando por letra). Por defecto,
+   tu usuario de Linux.
+2. **La clave de seguridad**: de 12 a 128 caracteres, los que quieras; una frase va muy bien. Solo se guarda su
+   hash scrypt.
+3. **El autenticador.** Arx muestra un código QR (o una clave para escribirla a mano) para Google Authenticator,
+   Microsoft Authenticator o cualquier aplicación TOTP, y pide el código que muestra la aplicación. Es un requisito
+   estricto: la cuenta no funciona hasta que un código es correcto.
+4. **Las 12 palabras de recuperación.** Arx las muestra una sola vez, numeradas, y después pide dos de ellas al azar
+   para comprobar que las apuntaste. Guárdalas en papel, fuera del servidor. Con ellas (y root en este servidor)
+   puedes volver a entrar si pierdes el teléfono o el ordenador.
+
+El asistente no termina sin el superadmin. En un servidor que ya tiene cuentas, este paso solo dice quién es el
+superadmin. En un servidor instalado antes de rc14 que todavía usa la palabra de autorización, la palabra se pide una
+vez y después el superadmin la sustituye.
 
 **Paso 3: alcance.**
 
@@ -1117,7 +1134,8 @@ Las claves:
 ### 7.12 `arx account`: quién gobierna Arx en este servidor
 
 Arx no usa una contraseña compartida. Cada persona que gobierna Arx tiene su propia **cuenta**. Cada acción del
-registro sellado dice qué cuenta la hizo.
+registro sellado dice qué cuenta la hizo. En todo este manual, «pide tu cuenta» quiere decir: el nombre de una cuenta
+con el permiso necesario, su clave de seguridad y un código nuevo de su aplicación de autenticación.
 
 **Lo que tiene cada cuenta**
 
@@ -1156,7 +1174,7 @@ Los grupos de permisos:
 - `read` — estado, informes, historia y lo que decidió la IA;
 - `operate` — endurecer, como mantener un bloqueo o volver a la sombra;
 - `decide` — aflojar: desbloquear, levantar, aceptar, autorizar, deshacer, restaurar;
-- `maintain` — ventanas de mantenimiento: `protect unlock`, `gate observe`, `witness pause`;
+- `maintain` — ventanas de mantenimiento: `arx pause` (sección 7.13), `protect unlock`, `gate observe`, `witness pause`;
 - `configure` — `arx config`, los niveles y las claves de la IA, las alertas, la red de Arx, las exportaciones, los
   testigos, el gate y la autoprotección.
 
@@ -1164,10 +1182,14 @@ Los grupos de permisos:
 
 - los cambios de cuentas;
 - cambiar o borrar la clave de la IA (se escribe como `***` y nunca se vuelve a mostrar a nadie);
-- pausar, apagar o quitar Arx;
-- `arx config`;
-- todo lo que debilita la defensa: alertas, autoprotección, gate, testigos, exportaciones, la red;
-- todo lo que afloja.
+- pausar (`arx pause`), parar o quitar el servicio, volver a una versión anterior o desinstalar
+  (`arx authorize-upgrade`, más abajo);
+- `arx config` y volver a pasar `arx setup`;
+- todo lo que debilita la defensa: alertas, autoprotección, gate, testigos, exportaciones, la red de Arx, la consola
+  central, las reglas YARA, la telemetría, la licencia;
+- todo lo que afloja: desbloquear, levantar, deshacer, restaurar, autorizar, `arx accept`, quitar una vacuna y
+  `arx learn` sobre una base ya sellada (volver a aprender absorbe lo que haya cambiado, así que cuenta como
+  aceptarlo).
 
 Lo que solo endurece no pide nada en la terminal. Por `arx remote` y Telegram pide el código de la cuenta.
 
@@ -1183,9 +1205,51 @@ sudo arx account perms luis read,maintain,decide   # cambiar los permisos de un 
 sudo arx account remove luis                       # borrar una cuenta por debajo de la tuya
 sudo arx account passwd                            # cambiar tu clave
 sudo arx account recover <nombre>                  # con las 12 palabras y root en el servidor
+sudo arx account channel telegram ana              # el chat de Telegram actúa como Ana (por defecto, el superadmin)
+sudo arx account channel console                   # como qué cuenta actúa la consola web
 ```
 
 Quien crea una cuenta nunca conoce su clave: la elige la persona con `enroll`.
+
+**Telegram y la consola web actúan como una cuenta.** Cada canal habla como una cuenta, por defecto el superadmin;
+`arx account channel telegram|console <nombre>` (con `configure`) la cambia. Los códigos de 6 dígitos que pide el chat
+son los de esa cuenta, y el chat solo puede hacer lo que esa cuenta puede: un subadmin con `read` puede preguntar cómo
+va todo, pero `/desbloquear` contesta «la cuenta luis no tiene el permiso «decide»» y no se gasta ningún código. Si se
+borra la cuenta, el canal vuelve al superadmin.
+
+**Lo que la IA puede hacer por ti: exactamente lo que tú puedes, nunca más.** Cuando escribes a la IA por el chat, sabe
+qué cuenta pregunta, con qué rol y qué permisos. El chat nunca actúa: cuando hay que hacer algo, te dice el comando, y
+ese comando pide tu propia clave y tu código como cualquier otro. Nunca te propone un rodeo a un permiso (otra cuenta,
+editar los ficheros de Arx, parar Arx). Esto es también lo que deja sin efecto una «inyección de instrucciones»: lo que
+un atacante siembra en un nombre de fichero o en una línea de registro llega a la IA solo como datos, etiquetados como
+tales, e incluso una IA convencida no tiene forma de actuar. Las instrucciones de la IA nombran además a los
+**huéspedes**: las personas que trabajan en este servidor cada día. Sus datos nunca se borran (solo una cuarentena
+reversible), un servicio que usan nunca se corta sin una intrusión confirmada, y nunca se bloquea una cuenta con una
+sesión legítima verificada.
+
+**Volver a una versión anterior, o quitar Arx.** Actualizar a una versión nueva no pide nada. Volver atrás, o
+desinstalar, es la forma de librarse de Arx sin pararlo a mano, así que necesita un permiso:
+
+```bash
+sudo arx authorize-upgrade --to 0.1.0rc13     # permite volver exactamente a esa versión, durante 15 minutos
+sudo arx authorize-upgrade --remove           # permite quitar Arx, durante 15 minutos
+```
+
+Pide una cuenta con `configure`, su clave y un código nuevo. El permiso sirve para eso y nada más (esa versión exacta,
+o la desinstalación) durante 15 minutos, y se avisa por todos los canales, con la cuenta que lo dio. Con la
+autoprotección encendida, `--remove` abre además su ventana con la misma cuenta. Después usa tu gestor de paquetes
+como siempre (`apt`, `dnf`).
+
+Sin permiso:
+
+- los scripts del paquete (`.deb` y `.rpm`, desde 0.1.0) se niegan a volver atrás o a desinstalar, dicen por qué, y el
+  intento queda en el registro sellado con un aviso;
+- con la autoprotección encendida, el guardián no se deja parar por un paquete que instala un Arx anterior, aunque sea
+  un paquete viejo que no sabe nada de permisos. La versión se lee de dentro del paquete, no del nombre del fichero.
+
+Un límite honesto: root tiene la última palabra en su propio servidor (puede leer los ficheros de Arx, arrancar otro
+sistema o forzar al gestor de paquetes a saltarse sus scripts). El permiso hace que el camino normal necesite una
+cuenta, y que todo lo demás deje rastro y aviso.
 
 **Sucesión, para cuando cambian las personas**
 
@@ -1205,6 +1269,33 @@ exista el superadmin. `sudo arx account init <nombre>` pide la palabra una vez y
 `arx remote` y la autoprotección. Root en el servidor sigue pudiendo leer los ficheros de Arx, incluida la clave de la
 IA guardada. Con la autoprotección encendida, root no puede parar Arx sin una cuenta, porque el proceso de protección
 comprueba cada cuenta con lo que vio al arrancar.
+
+### 7.13 `arx pause`: una pausa de mantenimiento con final
+
+Para trabajar en el servidor (actualizar paquetes, cambiar configuraciones, reiniciar servicios) sin que Arx congele
+lo que haces:
+
+```bash
+sudo arx pause 2h --reason "actualizar nginx"   # de 5 minutos a 4 horas
+sudo arx pause                                  # ¿está Arx en pausa, hasta cuándo y quién la puso?
+sudo arx resume                                 # terminarla ya
+```
+
+Durante la pausa, Arx:
+
+- **sigue mirando** y lo apunta todo en el registro sellado, y sigue enviando su latido a sus testigos;
+- **sigue conteniendo lo inequívoco**: una intrusión confirmada, un ransomware, una shell inversa, la fuerza bruta;
+- **no actúa sobre lo que solo es nuevo o ambiguo** (se comporta como en modo observar), y el operador IA no decide
+  pendientes;
+- avisa por todos los canales cuando empieza y cuando termina.
+
+Siempre tiene final: como mucho 4 horas, y después Arx vuelve solo al modo que tenía; nadie tiene que acordarse.
+Empezar una pausa pide una cuenta con `maintain` (clave y código); terminarla antes solo endurece, así que no pide
+nada. Desde Telegram: `/pausa 2h <código>` y `/reanudar`. `arx status` y el resumen diario muestran la pausa mientras
+dura.
+
+Una pausa no es lo mismo que parar Arx. Para pararlo de verdad (por ejemplo, para reiniciar en mantenimiento) están
+`arx protect unlock` y la parada del servicio (sección 11.16).
 
 ## 8. Cuando llega una alerta
 

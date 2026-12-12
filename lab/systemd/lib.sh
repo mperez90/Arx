@@ -4,9 +4,13 @@ SUF=$$
 NET=arxsd-$SUF
 VIC=arxsdv-$SUF
 ATT=arxsda-$SUF
-WORD=palabra-lab
+# rc14: el superadmin del lab (lo crea `arx setup` desde un fichero de respuestas, como una instalación desatendida)
+ACCT=labadmin
+KEY="una clave larga del laboratorio"
+LASTWIN=$(mktemp)
 FAILED=0
 cleanup() {
+  rm -f "$LASTWIN"
   docker stop -t 2 "$VIC" "$ATT" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
@@ -25,8 +29,19 @@ a() { docker exec "$ATT" "$@"; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 # wait_for <segundos> <comando...>
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
-# Las autorizaciones reciben la palabra por stdin: es lo que hace getpass sin terminal.
-word() { echo "$WORD" | docker exec -i "$VIC" arx "$@" 2>/dev/null; }
+# rc14: un código NUEVO de la cuenta del lab. Cada código vale una sola vez (también entre la terminal y el chat, que
+# es esa misma cuenta): si ya se usó el de esta ventana de 30 s, se espera a la siguiente.
+acode() {
+  local w; w=$(( $(date +%s) / 30 ))
+  if [ "$w" = "$(cat "$LASTWIN" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
+  echo "$w" > "$LASTWIN"
+  vpy "import base64, time
+from arx import config, totp
+print(totp._code(base64.b32decode(config.load_secrets()['accounts_totp']['$ACCT']), int(time.time() // 30)))"
+}
+# Lo que pide una cuenta: su nombre (ARX_ACCOUNT), su clave y su código por stdin, como cualquier script sin terminal.
+acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | docker exec -i -e ARX_ACCOUNT="$ACCT" "$VIC" arx "$@" 2>/dev/null; }
+word() { acct "$@"; }   # los labs de antes de rc14 lo llamaban así
 
 reaches() { a nc -z -w 3 victim "$1" 2>/dev/null; }
 # Arx corre como root con el .deb: un trozo de Python con su mismo código
@@ -83,10 +98,16 @@ v systemctl start nftables
 docker_dns_restore
 v bash -c 'rm -rf /build && mkdir /build && cp -r /src/src /src/packaging /build/ && cd /build && packaging/build-deb.sh 2>&1 | tail -1 && dpkg -i dist/arx_all.deb >/dev/null'
 check "el paquete instala arx" v arx --version
-# Sin proveedores LLM: claves vacías. Respuestas en el orden del asistente.
-printf '%s\n' "en" "" "" "" "$WORD" "$WORD" "" "" "1" "" "core" "" "" "high" "block" \
-  | docker exec -i "$VIC" arx setup >/dev/null 2>&1
+# Sin proveedores LLM. rc14: desatendido, desde un fichero de respuestas 0600 con el superadmin; su autenticador y sus
+# palabras quedan en un fichero 0600 que la persona recoge y borra (aquí lo lee el lab para calcular los códigos).
+v bash -c "umask 077; cat > /root/answers.json" <<JSON
+{"lang": "en", "admin_name": "$ACCT", "admin_key": "$KEY", "baseline_days": 1, "tier": "core",
+ "min_sev": "high", "ip_response": "block"}
+JSON
+v arx setup --answers /root/answers.json >/dev/null 2>&1
 check "arx setup deja la configuración" v test -s /etc/arx/config.json
+check "y el superadmin, con su alta en un fichero 0600" v bash -c "test \"\$(stat -c %a /etc/arx/enroll-$ACCT.txt)\" = 600"
+v rm -f /root/answers.json
 # una llave legítima de root: lo que una autorización deberá poder restaurar si la alteran
 v bash -c 'install -d -m 700 /root/.ssh; ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_lab -C legitima; cat /root/.ssh/id_lab.pub > /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys'
 v arx recon >/dev/null; v arx learn >/dev/null; v arx learn >/dev/null

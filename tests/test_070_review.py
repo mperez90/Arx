@@ -475,6 +475,10 @@ class SetupOffer(Tmp):
         self.patch(vulns, "_review_cli", lambda cfg: self.reviewed.append(cfg) or 0)
 
     def run_setup(self, data):
+        """rc14: un fichero de respuestas es para una primera instalación (con su superadmin); para repetirla, como
+        quien reinstala conservando la configuración, se quitan las cuentas."""
+        (config.config_dir() / "accounts.json").unlink(missing_ok=True)
+        data = {"admin_name": "mperez", "admin_key": data.pop("word"), **data}
         path = os.path.join(self.d, "r.json")
         with open(path, "w") as f:
             json.dump(data, f)
@@ -508,7 +512,8 @@ class SetupOffer(Tmp):
         rc, out = self.run_setup({"word": self.WORD, "kimi_key": "env:ARX_TEST_KIMI", "review_now": True})
         self.assertEqual(rc, 0)
         self.assertIn("arx vulns review", out)
-        self.assertTrue(config.load_config()["auth_word"])
+        from arx import accounts
+        self.assertEqual(accounts.owner(), "mperez", "el superadmin se creó aunque la revisión fallara")
 
 
 if __name__ == "__main__":

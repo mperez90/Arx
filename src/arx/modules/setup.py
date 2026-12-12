@@ -89,9 +89,13 @@ def load_answers(path: str, word_stdin: bool = False) -> dict:
     if accounts.exist():
         raise SystemExit(tr("There are Arx accounts already: change settings with  arx config  (it asks an account "
                             "for its key and code). An answers file is for a first install."))
-    if not (out.get("admin_name") and out.get("admin_key")) and not out.get("word"):
+    if not (out.get("admin_name") and out.get("admin_key")):
         raise SystemExit(tr("The answers need the superadmin account (\"admin_name\" and \"admin_key\", which can be "
                             "\"env:NAME\")"))
+    stored = (config.load_config() or {}).get("auth_word")
+    if stored and not config.verify_word(str(out.get("word") or ""), stored):   # migrar: quien sabe la palabra
+        raise SystemExit(tr("This server still uses the authorization word: put it in the answers (\"word\") to "
+                            "create the superadmin."))
     return out
 
 
@@ -341,11 +345,16 @@ def _run() -> int:
                            tr("y") if notify_cfg.get("telegram_interactive") else "n",
                            key="telegram_interactive").lower() in ("y", "s")
         notify_cfg["telegram_interactive"] = interactive
+        from arx import accounts as _acc
+        if interactive and _acc.exist():   # rc14: el chat actúa como una cuenta, con SUS códigos
+            print(tr("   The chat acts as the account {a}: the codes are the ones of its authenticator, and it can do "
+                     "only what that account may (change it with  arx account channel telegram <account>).",
+                     a=_acc.channel_account("telegram")))
         # si perdiste el móvil (o el autenticador), «n» aquí te da una clave nueva: la anterior deja de valer
-        renew = interactive and bool(store.get("telegram_totp")) and _ask(
+        renew = interactive and not _acc.exist() and bool(store.get("telegram_totp")) and _ask(
             tr("   Keep the key already in your authenticator app? (n = a new one, if you lost it) (y/n)"),
             tr("y"), key="telegram_keep_key").lower() == "n"
-        if interactive and (renew or not store.get("telegram_totp")):
+        if interactive and not _acc.exist() and (renew or not store.get("telegram_totp")):
             store["telegram_totp"] = totp.new_secret()
             print(tr("   Add this key to your authenticator app (Google Authenticator, Aegis, "
                      "1Password…):"))

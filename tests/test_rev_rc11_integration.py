@@ -132,7 +132,7 @@ class SetupNetworkQuestion(_Isolated):
     def _setup(self, **answers):
         path = os.path.join(self.tmp, "respuestas.json")
         with open(path, "w") as f:
-            json.dump({"lang": "es", "word": self.WORD, "telemetry": False, **answers}, f)
+            json.dump({"lang": "es", "admin_name": "mperez", "admin_key": self.WORD, "telemetry": False, **answers}, f)
         os.chmod(path, 0o600)
         with redirect_stdout(io.StringIO()):
             rc = setup.run(answers=path)

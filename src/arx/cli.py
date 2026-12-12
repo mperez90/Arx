@@ -303,7 +303,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(tr("  configured     {v}", v=tr("yes") if cfg else tr("no  (arx setup)")))
     if cfg:
         print(tr("  providers      {v}", v=', '.join(cfg.get('providers', {})) or tr("none")))
-        print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
+        from arx import accounts as _acc
+        n_acc = len(_acc.load()["accounts"])
+        if n_acc:   # rc14: quién gobierna Arx aquí
+            print(tr("  accounts       {n} · superadmin {o}  (arx account)", n=n_acc, o=_acc.owner() or "?"))
+        else:
+            print(tr("  auth word      {v}", v=tr("configured") if cfg.get('auth_word') else 'NO'))
     base = baseline.load()
     if not base:
         print(tr("  baseline       missing  (arx learn)"))

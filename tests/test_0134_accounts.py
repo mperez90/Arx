@@ -213,6 +213,25 @@ class SetupAgain(_Base):
         self.assertEqual(len(asked), 1, "solo el idioma")
 
 
+    def test_answers_on_a_server_that_still_uses_the_word_must_bring_it(self):
+        """Revisión rc14: con respuestas, en un servidor con la palabra, cualquiera con root creaba el superadmin."""
+        import json
+        from arx.modules import setup
+        config.save_config({"auth_word": config.hash_word("la palabra de antes, larga")})
+        path = os.path.join(self.tmp, "r.json")
+
+        def answers(**extra):
+            with open(path, "w") as f:
+                json.dump({"admin_name": "mperez", "admin_key": KEY, **extra}, f)
+            os.chmod(path, 0o600)
+            return path
+        with self.assertRaises(SystemExit):
+            setup.load_answers(answers())
+        with self.assertRaises(SystemExit):
+            setup.load_answers(answers(word="otra"))
+        self.assertEqual(setup.load_answers(answers(word="la palabra de antes, larga"))["admin_name"], "mperez")
+
+
 class Channels(_Base):
     """Telegram y la consola hablan como UNA cuenta: sus códigos y sus permisos (por defecto, el superadmin)."""
 
