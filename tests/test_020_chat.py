@@ -48,7 +48,18 @@ class Chat(unittest.TestCase):
         self.assertTrue(msg.startswith("<telemetry>"))
         self.assertEqual(msg.count("</telemetry>"), 1)          # nadie lo cierra desde dentro
         self.assertIn("attacker_writable", msg)
-        self.assertTrue(msg.rstrip().endswith("The owner asks: ¿qué tal?"))
+        self.assertTrue(msg.rstrip().endswith("The question: ¿qué tal?"))
+
+    def test_the_ai_inherits_the_askers_permissions_and_knows_the_guests(self):
+        """rc14 (§8): sabe qué cuenta pregunta y con qué permisos; nunca ofrece un rodeo; nombra a los huéspedes."""
+        luis = chat.system_prompt({"name": "luis", "role": "subadmin", "perms": ["read"]})
+        self.assertIn("account luis (role subadmin; permissions: read)", luis)
+        self.assertIn("never suggest a way around", luis)
+        self.assertIn("guests", luis)
+        self.assertIn("own terminal", chat.system_prompt())
+        from arx.ai import operator, pendings
+        self.assertIn("guests", operator.system_prompt())
+        self.assertIn("guests", pendings.system_prompt())
 
     def test_a_quiet_server_still_has_arx_own_status(self):
         """CI 2026-12-08: sin hallazgos ni incidentes el chat iba sin un solo hecho («¿todo bien?» sin datos)."""

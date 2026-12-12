@@ -59,7 +59,7 @@ from datetime import datetime, timedelta, timezone
 from arx import config, redact
 from arx.ai import dossier as dos
 from arx.ai import privacy as priv
-from arx.ai import tools, usage
+from arx.ai import GUESTS_RULE, tools, usage
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
 
@@ -382,7 +382,7 @@ def system_prompt() -> str:
         "Verdicts: threat, suspicion, benign, unknown. Write pending_plain (what was waiting, in one or two sentences "
         "for a person who is not a security expert), analysis (what you checked and what you found, up to four "
         "sentences) and reason (why this option) in " + ("Spanish" if lang() == "es" else "English") +
-        ", short and plain. Never invent data.")
+        ", short and plain. Never invent data. " + GUESTS_RULE)
 
 
 def _schema(ids: list[str]) -> dict:

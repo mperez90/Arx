@@ -292,7 +292,9 @@ def _ask_model(text: str, cfg: dict) -> str:
     # 0.1.0: el chat conoce el estado del servidor (en <telemetry>, como datos) y mira con herramientas de solo
     # lectura; tu texto va fuera del bloque. Lo pide el dueño: no hay tope diario, cuenta en el gasto (arx ai spend)
     try:
-        return chat.answer(text, cfg) or tr("No model provider responded.")
+        from arx import accounts
+        asker = chat.asker_of(accounts.channel_account("telegram"))
+        return chat.answer(text, cfg, asker=asker) or tr("No model provider responded.")
     except engine.ProviderError:
         return tr("No model provider responded.")
 

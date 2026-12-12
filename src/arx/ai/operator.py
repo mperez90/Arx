@@ -21,7 +21,7 @@ import signal
 import time
 
 from arx import config, redact
-from arx.ai import autonomy, corpus, decisions, dossier, fingerprint, tools, usage
+from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprint, tools, usage
 from arx.ai import privacy as priv
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
@@ -56,7 +56,8 @@ def system_prompt() -> str:
         "give your final verdict (next=final). Verdicts: threat, suspicion, benign, unknown (say unknown when the "
         "evidence is not enough). Actions: none, keep (leave what Arx did), contain, block_origin, quarantine, "
         "restore, lock_account, release (undo what Arx did: only for a benign verdict with trustworthy evidence), "
-        "end_process (irreversible), escalate (ask the owner). Prefer reversible actions. Never invent data."
+        "end_process (irreversible), escalate (ask the owner). Prefer reversible actions. Never invent data. "
+        + GUESTS_RULE
     )
 
 
