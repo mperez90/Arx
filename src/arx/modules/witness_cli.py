@@ -314,12 +314,15 @@ def run_log(args: argparse.Namespace) -> int:
                  "seal written from now on; whoever takes this server later cannot forge them. Anyone who reads it "
                  "can forge the current hour's lines: do not paste it in a chat."))
         return 0
+    # `arx log` a secas es `arx log verify`: sin el subcomando, argparse no define --anchor ni --file (B103, 0.1.0).
+    anchor_arg = getattr(args, "anchor", None)
+    file_arg = getattr(args, "file", None)
     anchor = None
-    if args.anchor:
-        anchor = logchain.parse_anchor(args.anchor)
+    if anchor_arg:
+        anchor = logchain.parse_anchor(anchor_arg)
         if anchor is None:
             print(tr("The anchor is ID:EPOCH:KEY (as printed by arx log anchor)."))
             return 1
-    path = Path(args.file) if args.file else response._incidents_path()
-    rep = logchain.verify(path, anchor_key=anchor, local=not args.file)
+    path = Path(file_arg) if file_arg else response._incidents_path()
+    rep = logchain.verify(path, anchor_key=anchor, local=not file_arg)
     return _print_verify(rep)
