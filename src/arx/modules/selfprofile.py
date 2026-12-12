@@ -6,9 +6,11 @@ N segundos, mide:
   · la CPU de cada hilo (utime+stime de /proc/self/task/<tid>/stat, por el nombre del hilo de Python),
   · la de los procesos que lanza (cutime+cstime: nft, auditctl, ss… cuentan en la CPU del servicio) y cuántos lanza de
     cada orden,
-  · y, a SAMPLE_HZ, la pila de cada hilo (sys._current_frames): lo que no es una espera de Python (wait, sleep…) dice
-    dónde se va esa CPU, función a función. Una espera dentro de C (recv, poll) aparece como la función de Python que
-    la hace: por eso manda la CPU por hilo, y las pilas de un hilo que casi no gasta se leen como esperas.
+  · y, a SAMPLE_HZ, la pila de cada hilo (sys._current_frames). rc12: con el reloj de CPU de cada hilo
+    (pthread_getcpuclockid, Linux), cada muestra reparte los nanosegundos de CPU que ese hilo gastó desde la anterior
+    entre las funciones de su pila: el informe dice milisegundos de CPU por función, no «muestras ocupadas» (que
+    contaban igual una espera dentro de C que un cálculo). Un hilo que no gastó nada no se recorre: el perfilado
+    cuesta mucho menos. Sin ese reloj (macOS, pruebas), como antes: muestras que no son una espera de Python.
 
 Escribe el informe en el estado de Arx (profile-<hora>.txt, solo root) y borra la petición. Solo nombres de funciones y
 ficheros del propio Arx: ningún dato del host. El muestreo cuesta algo de CPU; el informe la descuenta (hilo
@@ -29,6 +31,7 @@ SAMPLE_HZ = 50
 MAX_SECONDS = 3600
 REQUEST = "profile.request"
 TOP = 25
+TOP_CUMULATIVE = 60
 # hojas que son esperas: un hilo parado ahí no gasta CPU
 _IDLE_LEAVES = {"wait", "poll", "select", "recv", "recv_into", "recvfrom", "read", "readline", "sleep", "accept",
                 "_wait_for_tstate_lock", "acquire", "get", "readinto", "epoll", "communicate", "_try_wait", "waitpid",
@@ -109,9 +112,32 @@ def _frames_key(frame) -> list[str]:
     stack = []
     while frame is not None and len(stack) < 40:
         code = frame.f_code
-        stack.append(f"{os.path.basename(code.co_filename)}:{code.co_name}")
+        name = code.co_name
+        if name.startswith("<"):   # <lambda>, <listcomp>…: sin la línea, todas las de un fichero serían una sola
+            name = f"{name}@{code.co_firstlineno}"
+        stack.append(f"{os.path.basename(code.co_filename)}:{name}")
         frame = frame.f_back
     return stack[::-1]  # de fuera hacia dentro
+
+
+def _thread_cpu_ns(ident: int) -> int | None:
+    """CPU (ns) que ha gastado el hilo de Python `ident`; None sin reloj por hilo (no Linux) o si ya terminó."""
+    try:
+        return time.clock_gettime_ns(time.pthread_getcpuclockid(ident))
+    except (AttributeError, OSError, OverflowError, ValueError):
+        return None
+
+
+def _idle(stack: list[str]) -> bool:
+    return not stack or stack[-1].rsplit(":", 1)[-1] in _IDLE_LEAVES
+
+
+def _charged(cur: list[str], prev: list[str] | None) -> list[str] | None:
+    """A qué pila se carga la CPU gastada entre dos muestras: la de ahora si está trabajando; si ya espera, la de la
+    muestra anterior (lo que estaba haciendo terminó entre medias); si tampoco, nadie la vio (ráfagas cortas)."""
+    if not _idle(cur):
+        return cur
+    return prev
 
 
 _WRAPPERS = {"subprocess.py", "maintenance.py"}  # quien lanza de verdad está por encima de estos
@@ -163,8 +189,8 @@ def _run(seconds: int) -> None:
         _running.clear()
 
 
-def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
-    """Mide `seconds` y devuelve el informe de texto."""
+def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
+    """Mide `seconds` y devuelve el informe de texto. `cpu_ns(ident)`: el reloj de CPU de un hilo (las pruebas)."""
     me = threading.get_ident()
     names = {t.native_id: t.name for t in threading.enumerate() if getattr(t, "native_id", None)}
     spawns: collections.Counter = collections.Counter()
@@ -177,7 +203,11 @@ def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
     leaves: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     busy_samples: collections.Counter = collections.Counter()
     total_samples: collections.Counter = collections.Counter()
+    unseen: collections.Counter = collections.Counter()      # ns de ráfagas entre dos muestras de espera
     idents = {t.ident: t.name for t in threading.enumerate()}
+    clocked = cpu_ns(me) is not None
+    last_ns: dict[int, int] = {}
+    last_stack: dict[int, list[str] | None] = {}
     period = 1.0 / max(1, hz)
     try:
         end = t0 + seconds
@@ -189,14 +219,32 @@ def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
                 if name is None:
                     idents = {t.ident: t.name for t in threading.enumerate()}
                     name = idents.get(ident, f"thread-{ident}")
-                stack = _frames_key(frame)
                 total_samples[name] += 1
-                if not stack or stack[-1].rsplit(":", 1)[-1] in _IDLE_LEAVES:
-                    continue
-                busy_samples[name] += 1
-                leaves[name][stack[-1]] += 1
-                for fn in dict.fromkeys(stack):
-                    samples[name][fn] += 1
+                if clocked:
+                    ns = cpu_ns(ident)
+                    if ns is None:
+                        continue
+                    delta = ns - last_ns.get(ident, ns)
+                    last_ns[ident] = ns
+                    if delta <= 0:
+                        last_stack[ident] = None   # no gastó: ni se recorre su pila
+                        continue
+                    stack = _frames_key(frame)
+                    target = _charged(stack, last_stack.get(ident))
+                    last_stack[ident] = None if _idle(stack) else stack
+                    if target is None:
+                        unseen[name] += delta
+                        continue
+                    weight = delta
+                else:
+                    target = _frames_key(frame)
+                    if _idle(target):
+                        continue
+                    weight = 1
+                busy_samples[name] += weight
+                leaves[name][target[-1]] += weight
+                for fn in dict.fromkeys(target):
+                    samples[name][fn] += weight
             time.sleep(period)
     finally:
         subprocess.Popen.__init__ = original
@@ -209,8 +257,9 @@ def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
     per_thread = sorted(((names.get(tid, f"tid-{tid}"), tc1[tid] - tc0.get(tid, 0)) for tid in tc1),
                         key=lambda x: -x[1])
     prof_ticks = sum(t for n, t in per_thread if n == "arx-profile")
+    mode = "CPU clock per thread" if clocked else "busy samples"
     lines = [f"# Arx self-profile · {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC · {wall:.0f} s",
-             f"# python {sys.version.split()[0]} · pid {os.getpid()} · sampling {hz} Hz",
+             f"# python {sys.version.split()[0]} · pid {os.getpid()} · sampling {hz} Hz · {mode}",
              "",
              f"process CPU      {pct(own):6.3f} % of one core (the profiler itself: {pct(prof_ticks):.3f} %;"
              f" without it: {pct(own - prof_ticks):.3f} %)",
@@ -226,17 +275,29 @@ def measure(seconds: int, hz: int = SAMPLE_HZ) -> str:
         for (cname, where), m in callers.most_common():
             if cname == name:
                 lines.append(f"           {m:4d}  from {where}")
-    for name in sorted(busy_samples, key=lambda n: -busy_samples[n]):
-        if not busy_samples[name]:
-            continue
-        share = 100.0 * busy_samples[name] / max(1, total_samples[name])
-        lines += ["", f"## thread {name}: {busy_samples[name]} busy samples of {total_samples[name]} ({share:.1f} %)",
-                  "  where it was (innermost function):"]
-        for fn, n in leaves[name].most_common(12):
-            lines.append(f"    {n:5d}  {fn}")
+    order = sorted(set(busy_samples) | set(unseen), key=lambda n: -(busy_samples[n] + unseen[n]))
+    for name in order:
+        if clocked:
+            seen_ms, unseen_ms = busy_samples[name] / 1e6, unseen[name] / 1e6
+            if seen_ms + unseen_ms < 0.5:
+                continue
+            lines += ["", f"## thread {name}: {seen_ms + unseen_ms:.1f} ms of CPU in {wall:.0f} s "
+                          f"({100.0 * (seen_ms + unseen_ms) / 1e3 / max(wall, 1e-9):.3f} % of one core; "
+                          f"{unseen_ms:.1f} ms in bursts shorter than a sample)",
+                      "  where the CPU went (innermost function, ms):"]
+            fmt = lambda v: f"{v / 1e6:9.1f}"  # noqa: E731
+        else:
+            if not busy_samples[name]:
+                continue
+            share = 100.0 * busy_samples[name] / max(1, total_samples[name])
+            lines += ["", f"## thread {name}: {busy_samples[name]} busy samples of {total_samples[name]} "
+                          f"({share:.1f} %)", "  where it was (innermost function):"]
+            fmt = lambda v: f"{v:5d}"  # noqa: E731
+        for fn, n in leaves[name].most_common(TOP):
+            lines.append(f"    {fmt(n)}  {fn}")
         lines.append("  inside (cumulative, outermost first):")
-        for fn, n in samples[name].most_common(TOP):
-            lines.append(f"    {n:5d}  {fn}")
+        for fn, n in samples[name].most_common(TOP_CUMULATIVE):
+            lines.append(f"    {fmt(n)}  {fn}")
     return "\n".join(lines) + "\n"
 
 
