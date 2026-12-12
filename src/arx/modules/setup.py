@@ -57,7 +57,7 @@ def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None
 # M02: respuestas desde un fichero (`arx setup --answers`), para instalar sin terminal. Cada pregunta tiene un id
 # estable; lo que falte toma el valor por defecto, como en el asistente.
 _ANSWERS: dict | None = None
-SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token")
+SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
 def load_answers(path: str, word_stdin: bool = False) -> dict:
@@ -83,10 +83,15 @@ def load_answers(path: str, word_stdin: bool = False) -> dict:
         if isinstance(v, str) and v.startswith("env:"):
             v = os.environ.get(v[4:], "")
         out[k] = v
-    if word_stdin:
-        out["word"] = sys.stdin.readline().strip()
-    if not out.get("word"):
-        raise SystemExit(tr("The answers need an authorization word (\"word\", \"env:NAME\" or --word-stdin)"))
+    if word_stdin:   # rc14: la clave del superadmin (antes, la palabra)
+        out["admin_key"] = sys.stdin.readline().strip()
+    from arx import accounts
+    if accounts.exist():
+        raise SystemExit(tr("There are Arx accounts already: change settings with  arx config  (it asks an account "
+                            "for its key and code). An answers file is for a first install."))
+    if not (out.get("admin_name") and out.get("admin_key")) and not out.get("word"):
+        raise SystemExit(tr("The answers need the superadmin account (\"admin_name\" and \"admin_key\", which can be "
+                            "\"env:NAME\")"))
     return out
 
 
@@ -173,6 +178,62 @@ def run(show_only: bool = False, answers: str | None = None, word_stdin: bool = 
         _ANSWERS = None
 
 
+def _superadmin_step(cfg: dict):
+    """rc14 · paso 2: el superadmin de Arx (obligatorio). Devuelve la palabra de antes si ya había cuentas o se migra
+    (None: no se toca), o False si no se pudo crear. Con cuentas ya creadas, no se pregunta nada."""
+    from arx import accounts, accounts_cli
+    if accounts.exist():
+        print(tr("\n2) Arx accounts: superadmin {o} (manage them with  arx account)", o=accounts.owner() or "?"))
+        return None
+    print(tr("\n2) Superadmin account  (required: the person responsible for Arx on this server)"))
+    print(tr("   Each person who governs Arx has an account with their own security key, an authenticator code "
+             "(Google or Microsoft Authenticator) and 12 recovery words. This is the first one."))
+    if cfg.get("auth_word") and _ANSWERS is None and accounts.authorize("configure", "account init") is None:
+        return False   # migrar desde la palabra: quien la sabe crea el superadmin
+    default = os.environ.get("SUDO_USER") or ""
+    default = default if accounts.name_problem(default) is None else ""
+    for _ in range(5):
+        name = _ask(tr("   Account name (3-32: lowercase letters, digits, . - _)"), default, key="admin_name").strip()
+        problem = accounts.name_problem(name)
+        if not problem:
+            break
+        print("   ⚠ " + problem)
+    else:
+        return False
+    display = _ask(tr("   Your name as it should appear"), name, key="admin_display")
+    if _ANSWERS is not None:
+        key = str(_ANSWERS.get("admin_key") or "")
+    else:
+        key = accounts_cli._new_key(name)
+    if not key:
+        return False
+    ok, why, secret, seed = accounts.init_superadmin(name, display, key, by="setup")
+    if not ok:
+        print("   ⚠ " + why)
+        return False
+    if _ANSWERS is None:
+        accounts_cli._finish_enrollment(name, secret, seed)
+    else:
+        _write_enrollment(name, secret, seed)
+    return None
+
+
+def _write_enrollment(name: str, secret: str, seed: list) -> None:
+    """Instalación desatendida: el alta del autenticador y la semilla, en un fichero 0600 que la persona recoge y borra.
+    La cuenta queda «pendiente» hasta su primer código válido."""
+    import socket
+    path = str((_ANSWERS or {}).get("admin_enroll_file") or (config.config_dir() / f"enroll-{name}.txt"))
+    text = (tr("Arx · enrollment of the superadmin {name}. Add the key to your authenticator, keep the 12 words on "
+               "paper off the server, then DELETE this file.", name=name) + "\n\n"
+            + tr("Authenticator key: {k}", k=secret) + "\n" + totp.uri(secret, f"{name}@{socket.gethostname()}")
+            + "\n\n" + tr("Recovery words: {w}", w=" ".join(seed)) + "\n")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    print(tr("   ✓ Superadmin {name} created. Their authenticator key and recovery words are in {path} (0600): hand it "
+             "over and delete it.", name=name, path=path))
+
+
 def _run() -> int:
 
     cfg = config.load_config()
@@ -195,19 +256,9 @@ def _run() -> int:
         print(tr("   ⚠ No providers: Arx cannot reason until you configure at least one."))
     order = [p for p, _ in PROVIDERS if p in providers]
 
-    print(tr("\n2) Authorization word  (for irreversible actions · Tier 2)"))
-    for _ in range(5):  # sin terminal (entrada cerrada) las respuestas vacías no se acaban nunca
-        w1 = _ask_secret(tr("   Word"), key="word")
-        if not w1:
-            print(tr("   It cannot be empty."))
-            continue
-        if w1 != _ask_secret(tr("   Repeat the word"), key="word"):
-            print(tr("   They do not match, try again."))
-            continue
-        break
-    else:
-        raise SystemExit(tr("No authorization word: setup cancelled, nothing was saved."))
-    auth = config.hash_word(w1)
+    auth = _superadmin_step(cfg)
+    if auth is False:
+        raise SystemExit(tr("No superadmin: setup cancelled, nothing was saved."))
 
     print(tr("\n3) Scope"))
     scope = _ask(tr("   What Arx defends"), tr("the whole host"), key="scope")
@@ -367,7 +418,7 @@ def _run() -> int:
             "llm_identity_actions": llm_acts,
             "providers": providers,
             "fallback_order": order,
-            "auth_word": auth,
+            **({"auth_word": auth} if auth else {}),
             "scope": scope,
             "out_of_bounds": oob,
             "baseline_days": int(days) if days.isdigit() and 1 <= int(days) <= 60 else baseline_defaults.AUTO_DAYS_DEFAULT,

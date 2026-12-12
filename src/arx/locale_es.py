@@ -6850,4 +6850,28 @@ ES = {
         'Clave de la API de AbuseIPDB (se ve como ***): ',
     'CrowdSec bouncer key (shown as ***): ':
         'Clave del bouncer de CrowdSec (se ve como ***): ',
+    '\n2) Superadmin account  (required: the person responsible for Arx on this server)':
+        '\n2) Cuenta de superadmin  (obligatoria: la persona responsable de Arx en este servidor)',
+    '   Each person who governs Arx has an account with their own security key, an authenticator code (Google or Microsoft Authenticator) and 12 recovery words. This is the first one.':
+        '   Cada persona que gobierna Arx tiene una cuenta con su propia clave de seguridad, un código de autenticador (Google o Microsoft Authenticator) y 12 palabras de recuperación. Esta es la primera.',
+    '   Your name as it should appear':
+        '   Tu nombre tal como debe aparecer',
+    '   ✓ Superadmin {name} created. Their authenticator key and recovery words are in {path} (0600): hand it over and delete it.':
+        '   ✓ Superadmin {name} creado. Su clave del autenticador y sus palabras de recuperación están en {path} (0600): entrégalo y bórralo.',
+    'There are Arx accounts already: change settings with  arx config  (it asks an account for its key and code). An answers file is for a first install.':
+        'Ya hay cuentas de Arx: cambia la configuración con  arx config  (pide una cuenta, su clave y su código). Un fichero de respuestas es para una primera instalación.',
+    'The answers need the superadmin account ("admin_name" and "admin_key", which can be "env:NAME")':
+        'Las respuestas necesitan la cuenta del superadmin («admin_name» y «admin_key», que puede ser «env:NOMBRE»)',
+    '\n2) Arx accounts: superadmin {o} (manage them with  arx account)':
+        '\n2) Cuentas de Arx: superadmin {o} (se gestionan con  arx account)',
+    'Recovery words: {w}':
+        'Palabras de recuperación: {w}',
+    'No superadmin: setup cancelled, nothing was saved.':
+        'Sin superadmin: configuración cancelada, no se guardó nada.',
+    '   Account name (3-32: lowercase letters, digits, . - _)':
+        '   Nombre de la cuenta (3-32: minúsculas, dígitos, . - _)',
+    'Authenticator key: {k}':
+        'Clave del autenticador: {k}',
+    'Arx · enrollment of the superadmin {name}. Add the key to your authenticator, keep the 12 words on paper off the server, then DELETE this file.':
+        'Arx · alta del superadmin {name}. Añade la clave a tu autenticador, guarda las 12 palabras en papel fuera del servidor y después BORRA este fichero.',
 }

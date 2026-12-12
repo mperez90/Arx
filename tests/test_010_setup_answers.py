@@ -20,10 +20,11 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import config  # noqa: E402
+from arx import accounts, config  # noqa: E402
 from arx.modules import setup, telegram  # noqa: E402
 
-WORD = "una-palabra-larga-y-segura-2026"
+KEY = "una-clave-larga-y-segura-2026"
+ADMIN = {"admin_name": "mperez", "admin_key": KEY}
 
 
 class Answers(unittest.TestCase):
@@ -56,7 +57,7 @@ class Answers(unittest.TestCase):
     def test_a_full_unattended_setup_saves_what_was_asked(self):
         os.environ["ARX_TEST_OPENAI"] = "sk-test-0123456789"
         self.addCleanup(os.environ.pop, "ARX_TEST_OPENAI", None)
-        path = self.answers({"lang": "es", "word": WORD, "openai_key": "env:ARX_TEST_OPENAI",
+        path = self.answers({"lang": "es", **ADMIN, "openai_key": "env:ARX_TEST_OPENAI",
                              "baseline_days": 4, "webhook_url": "https://hooks.example/arx", "min_sev": "med",
                              "ip_response": "tarpit", "llm_actions": False, "telemetry": False})
         rc, out = self.run_setup(path)
@@ -64,17 +65,23 @@ class Answers(unittest.TestCase):
         cfg, store = config.load_config(), config.load_secrets()
         self.assertEqual(cfg["providers"], {"openai": "gpt-5.4-mini"})
         self.assertEqual(store["openai"], "sk-test-0123456789")
-        self.assertTrue(config.verify_word(WORD, cfg["auth_word"]))
+        self.assertEqual(accounts.owner(), "mperez")
+        enroll = os.path.join(os.environ["ARX_CONFIG_DIR"], "enroll-mperez.txt")
+        self.assertEqual(os.stat(enroll).st_mode & 0o777, 0o600)
+        seed = open(enroll).read().split(":")[-1].split()
+        self.assertEqual(len(seed), 12)
+        self.assertNotIn(" ".join(seed), out, "la semilla va al fichero, nunca a la pantalla")
+        self.assertNotIn("auth_word", cfg, "con cuentas ya no hay palabra")
         self.assertEqual(cfg["baseline_days"], 4)
         self.assertEqual(cfg["notify"]["webhook_url"], "https://hooks.example/arx")
         self.assertEqual(cfg["notify"]["min_sev"], "med")
         self.assertEqual(cfg["ip_response"], "tarpit")
         self.assertFalse(cfg["llm_identity_actions"])
-        self.assertNotIn(WORD, out)
+        self.assertNotIn(KEY, out)
         self.assertNotIn("sk-test-0123456789", out)
 
     def test_missing_answers_take_the_wizard_defaults(self):
-        rc, _ = self.run_setup(self.answers({"word": WORD}))
+        rc, _ = self.run_setup(self.answers(dict(ADMIN)))
         self.assertEqual(rc, 0)
         cfg = config.load_config()
         self.assertEqual(cfg["baseline_days"], 3)
@@ -82,39 +89,39 @@ class Answers(unittest.TestCase):
         self.assertEqual(cfg["providers"], {})
 
     def test_a_file_with_secrets_that_others_can_read_is_refused(self):
-        path = self.answers({"word": WORD}, mode=0o644)
+        path = self.answers(dict(ADMIN), mode=0o644)
         with self.assertRaises(SystemExit) as cm:
             setup.run(answers=path)
         self.assertIn("chmod 600", str(cm.exception))
         self.assertFalse(config.load_config())
 
     def test_env_references_need_no_private_file(self):
-        os.environ["ARX_TEST_WORD"] = WORD
+        os.environ["ARX_TEST_WORD"] = KEY
         self.addCleanup(os.environ.pop, "ARX_TEST_WORD", None)
-        rc, _ = self.run_setup(self.answers({"word": "env:ARX_TEST_WORD"}, mode=0o644))
+        rc, _ = self.run_setup(self.answers({"admin_name": "mperez", "admin_key": "env:ARX_TEST_WORD"}, mode=0o644))
         self.assertEqual(rc, 0)
-        self.assertTrue(config.verify_word(WORD, config.load_config()["auth_word"]))
+        self.assertIsNone(accounts.authenticate("mperez", KEY, None, need_code=False))
 
-    def test_the_word_can_come_from_standard_input(self):
-        rc, _ = self.run_setup(self.answers({"lang": "es"}, mode=0o644), stdin=WORD + "\n")
+    def test_the_superadmin_key_can_come_from_standard_input(self):
+        rc, _ = self.run_setup(self.answers({"lang": "es", "admin_name": "mperez"}, mode=0o644), stdin=KEY + "\n")
         self.assertEqual(rc, 0)
-        self.assertTrue(config.verify_word(WORD, config.load_config()["auth_word"]))
+        self.assertIsNone(accounts.authenticate("mperez", KEY, None, need_code=False))
 
-    def test_without_a_word_nothing_is_saved(self):
+    def test_without_the_superadmin_nothing_is_saved(self):
         with self.assertRaises(SystemExit) as cm:
             setup.run(answers=self.answers({"lang": "es"}))
-        self.assertIn("palabra de autorización", str(cm.exception))
+        self.assertIn("superadmin", str(cm.exception))
         self.assertFalse(config.load_config())
 
     def test_telegram_needs_no_wait_when_the_chat_is_given(self):
-        rc, _ = self.run_setup(self.answers({"word": WORD, "telegram_token": "123:abc", "telegram_chat_id": "424242",
+        rc, _ = self.run_setup(self.answers({**ADMIN, "telegram_token": "123:abc", "telegram_chat_id": "424242",
                                              "telegram_interactive": False}))
         self.assertEqual(rc, 0)
         self.assertEqual(config.load_secrets()["telegram_bot_token"], "123:abc")
         self.assertEqual(config.load_config()["notify"]["telegram_chat_id"], "424242")
 
     def test_after_an_unattended_run_the_wizard_asks_again(self):
-        self.run_setup(self.answers({"word": WORD}))
+        self.run_setup(self.answers(dict(ADMIN)))
         self.assertIsNone(setup._ANSWERS)
 
 
