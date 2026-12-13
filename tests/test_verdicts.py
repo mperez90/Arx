@@ -143,7 +143,8 @@ class NativeStructuredOutputTests(_Base):
             self.assertEqual(rf("kimi", "kimi-k3.1-pro", role, {}), effort, role)
         self.assertIsNone(rf("kimi", "kimi-k3.1-pro", "triage", {"ai": {"reasoning": {"triage": "off"}}}))
         self.assertEqual(rf("openai", "gpt-5.4-mini", "critical", {}), "high")
-        self.assertIsNone(rf("anthropic", "claude-sonnet-5-5", "critical", {}))
+        self.assertEqual(rf("anthropic", "claude-sonnet-5-5", "critical", {}), "max")   # 0.1.1.1: output_config.effort
+        self.assertEqual(rf("anthropic", "claude-opus-5-5", "triage", {}), "low")
         self.assertIsNone(rf("kimi", "kimi-k2.6", "critical", {}))
         cfg = {"ai": {"models": {"triage": {"kimi": "kimi-k3.1-pro-highspeed"}, "decision": {"kimi": "kimi-k3.1-pro"}}},
                "providers": {"kimi": "kimi-k3"}}
@@ -151,12 +152,14 @@ class NativeStructuredOutputTests(_Base):
         self.assertEqual(self.engine.Engine(cfg, role="critical").model_for("kimi"), "kimi-k3.1-pro")   # a decision
         self.assertEqual(self.engine.Engine(cfg, role="chat").model_for("kimi"), "kimi-k3")
 
-    def test_anthropic_forces_a_tool_and_reads_its_input_past_the_thinking_block(self):
+    def test_anthropic_asks_for_a_tool_and_reads_its_input_past_the_thinking_block(self):
+        """0.1.1.1: pedida, no forzada (`tool_choice: tool` devuelve 400 en Claude Opus 5.5 y posteriores)."""
         wire = Wire(self.engine, anthropic=[anthropic_tool({"verdicts": [GOOD]})])
         obj, prov, how = self.ask(wire, "anthropic")
         self.assertEqual((obj, prov, how), ({"verdicts": [GOOD]}, "anthropic", "native"))
         payload = wire.payloads()[0]
-        self.assertEqual(payload["tool_choice"], {"type": "tool", "name": "verdicts"})
+        self.assertEqual(payload["tool_choice"], {"type": "auto", "disable_parallel_tool_use": True})
+        self.assertIn("Use the verdicts tool to report the result.", payload["messages"][-1]["content"])
         self.assertEqual(payload["tools"][0]["name"], "verdicts")
         self.assertEqual(payload["tools"][0]["input_schema"]["required"], ["verdicts"])
         self.assertEqual(payload["system"], "sistema")

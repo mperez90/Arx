@@ -8,7 +8,7 @@ from your phone.
 
 <sub>Real output of [`lab/demo.sh`](lab/demo.sh), with long waits shortened.</sub>
 
-> **Status:** v0.1.1 (Core) is the stable release (`install.sh` installs it). **Arx Core is free and available
+> **Status:** v0.1.1.1 (Core) is the stable release (`install.sh` installs it). **Arx Core is free and available
 > now.** The paid
 > tiers open after Core completes its public testing phase, **Pro first, Business last**.
 > Founding pricing (half price, first 500 purchases of each plan) is reserved for that
@@ -65,7 +65,7 @@ shown above. Both only need Docker.
 | Attack | Arx's response | Verified by |
 |---|---|---|
 | Port scan (`nmap -sS`) | Blocks the source IP | Lab |
-| SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects) | Blocks the source IP | Lab |
+| SSH brute force, also on key-only servers (invalid users, rejected keys, pre-auth disconnects), in bursts and slow (a patient attacker over 24 hours: rejected credentials, connections that never log in, invented account names) | Blocks the source IP, longer each time it comes back | Lab, decoy |
 | Brute force on web basic auth (401), FTP, Samba or PostgreSQL; a success right after failures (a guessed credential) | Blocks the source IP; a guessed credential is critical. A first login from a new origin is reported | Lab |
 | New service from a signed package (`apt install nginx`, `dnf install nginx`) | Alerts only: it proves it comes from a signed repository, intact, started by its own unit | VM |
 | New listening port, TCP or UDP, from software that can't prove that | Blocks the port within about 2 seconds | VM |

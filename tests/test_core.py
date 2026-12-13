@@ -876,7 +876,7 @@ class NftActuatorTests(unittest.TestCase):
         o = self.r.handle(self._port(4444), enforce=True, cfg={})
         flat = self._flat()
         self.assertTrue(any("nft add table inet arx" in c for c in flat))
-        self.assertTrue(any("add element inet arx block_tcp { 4444 timeout 60m }" in c
+        self.assertTrue(any("add element inet arx block_tcp { 4444 timeout 61m }" in c
                             for c in flat))
         self.assertIn("nftables", o["status"])
         self.assertEqual(self.r._load_blocks()[0]["revert"],
@@ -1160,7 +1160,7 @@ class BlockIpActuatorTests(unittest.TestCase):
 
     def test_blocks_ip_via_nft_with_native_timeout(self):
         o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg={})
-        self.assertTrue(any("add element inet arx block_ipv4 { 203.0.113.7 timeout 60m }"
+        self.assertTrue(any("add element inet arx block_ipv4 { 203.0.113.7 timeout 61m }"
                             in c for c in self._flat()))
         self.assertIn("nftables", o["status"])
         self.assertEqual(self.r._load_blocks()[0]["revert"],
@@ -1279,7 +1279,7 @@ class TarpitActuatorTests(unittest.TestCase):
 
     def test_tarpit_mode_throttles_not_blocks(self):
         o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg=self.tarpit)
-        self.assertTrue(any("add element inet arx tarpit4 { 203.0.113.7 timeout 60m }"
+        self.assertTrue(any("add element inet arx tarpit4 { 203.0.113.7 timeout 61m }"
                             in c for c in self._flat()))
         # el set block_ipv4 lo crea _nft_setup, pero NO debe añadirse el elemento (bloqueo)
         self.assertFalse(any("add element inet arx block_ipv4" in c for c in self._flat()))
@@ -2342,8 +2342,9 @@ class FirewallResetTests(unittest.TestCase):
         self.r.register_block({"detail": "t"}, {"tool": "nft_tarpit", "ip": "198.51.100.2"}, ttl_min=30, now=now)
         reset = self.r.restore_kernel_blocks(now=now + timedelta(minutes=10))
         self.assertEqual(len(self._added()), 4)
-        self.assertTrue(any("block_ipv4 { 203.0.113.7 timeout 21m }" in c for c in self._added()))
-        self.assertTrue(any("c2_out4 { 198.51.100.1 . 4444 timeout 21m }" in c for c in self._added()))
+        # B104: el kernel va NATIVE_MARGIN_MIN por detrás de Arx, que es quien levanta el bloqueo a su hora
+        self.assertTrue(any("block_ipv4 { 203.0.113.7 timeout 22m }" in c for c in self._added()))
+        self.assertTrue(any("c2_out4 { 198.51.100.1 . 4444 timeout 22m }" in c for c in self._added()))
         self.assertEqual(reset["kind"], "firewall_reset")
         self.assertIn("4 de 4", reset["detail"])
 

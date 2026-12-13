@@ -307,6 +307,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(tr("  configured     {v}", v=tr("yes") if cfg else tr("no  (arx setup)")))
     if cfg:
         print(tr("  providers      {v}", v=', '.join(cfg.get('providers', {})) or tr("none")))
+        from arx.ai import health   # B106: un proveedor que no contesta se ve aquí, no solo en el doctor
+        for prov, st in health.failing(cfg):
+            print(tr("  AI provider    ✗ {v}", v=health.describe(prov, st)))
+        if health.down(cfg):
+            print(tr("  AI             ✗ no provider answers: no hunts, verdicts or pending decisions (rules go on)  "
+                     "⚠ arx doctor"))
         from arx import accounts as _acc
         n_acc = len(_acc.load()["accounts"])
         if n_acc:   # rc14: quién gobierna Arx aquí

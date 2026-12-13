@@ -1371,6 +1371,28 @@ AUTH_PREAUTH_RES = (
 AUTH_CONNS_MAX = 64     # conexiones recordadas por IP (para no contar dos veces la misma)
 AUTH_WINDOW_S = 600     # 10 min de memoria
 AUTH_THRESHOLD = 6      # fallos desde una misma IP dentro de la ventana
+# B105 (señuelo HTV-FS01, 2026-12-13): los tres mayores atacantes de SSH del día probaban 2-3 contraseñas por conexión,
+# una conexión cada 45-90 min, durante un día entero (85, 48 y 15 fallos; 17, 8 y 1 nombres de cuenta) y nunca llegaron
+# a 6 fallos en 10 min: la ventana corta ve ráfagas, no paciencia. Esta memoria de 24 h por IP, en cubos de una hora,
+# cuenta tres cosas que una persona que se equivoca no acumula: credenciales rechazadas, conexiones que acaban sin
+# entrar y nombres de cuenta que NO EXISTEN aquí (quien prueba «admin», «oracle» y «test» no está escribiendo mal su
+# contraseña). Cualquiera de las tres por encima de su umbral es fuerza bruta lenta: alta, y el bloqueo dura más que su
+# cadencia (response.SLOW_TTL_MIN). Si desde esa dirección alguien entró de verdad, se avisa y no se bloquea sola.
+SLOW_WINDOW_S = 24 * 3600
+SLOW_FAILS = 20           # credenciales rechazadas en 24 h
+SLOW_CONNS = 8            # conexiones que acabaron sin entrar en 24 h
+SLOW_INVALID_USERS = 4    # nombres de cuenta inexistentes, distintos, en 24 h (3 compañeros con un error cada uno, no)
+SLOW_REFIRE_S = 3600      # como mucho un aviso por IP y hora (si no se la pudo bloquear, sigue fallando)
+# Memoria acotada. Se olvida primero lo que menos pesa (un fallo suelto), nunca por recencia: con 4.096 direcciones de
+# un intento cada una, una botnet vaciaría la memoria del atacante paciente, y la marca de acceso del administrador
+# (revisión de seguridad de 0.1.1.1). Lo que tiene acceso aceptado o ya avisó se conserva antes que nada.
+SLOW_MAX_IPS = 4096
+SLOW_NAMES_MAX = 8        # nombres de cuenta recordados por IP (el umbral de inexistentes es 3); 32 caracteres cada uno
+SLOW_NAME_LEN = 32
+_INVALID_USER_RE = re.compile(r"\binvalid user\b", re.I)
+_KEY_FAIL_RE = re.compile(r"^Failed publickey\b")   # una llave rechazada: si esa conexión acaba entrando, no era un intento
+AUTH_KEYFAILS_MAX = 64
+KEY_LATE_S = 15   # el «Accepted» de esa misma conexión llega 1-2 s después: si cayó en el lote siguiente, se le espera UNA vez
 
 # ── escaneo de puertos por conexiones (procfs) — GAP L1 ──────────────────────
 SCAN_WINDOW_S = 600
@@ -1383,6 +1405,128 @@ def _window_path(name: str):
 
 def _prune(win: dict, now: float, ttl: int) -> dict:
     return {k: v for k, v in win.items() if now - v.get("t", 0) <= ttl}
+
+
+# ── B105: memoria de 24 h por origen (fuerza bruta lenta) ─────────────────────
+def _slow_hour(now: float) -> str:
+    return str(int(now // 3600))
+
+
+def _slow_prune(slow: dict, now: float) -> dict:
+    """Lo de las últimas 24 h, por IP: cubos de una hora `h[hora] = [fallos, conexiones]`, nombres con su última vez.
+    Una IP sin nada en 24 h se olvida; con más de SLOW_MAX_IPS, las que llevan más tiempo calladas."""
+    floor = int(now // 3600) - 24
+    out = {}
+    for ip, s in (slow or {}).items():
+        if not isinstance(s, dict) or now - float(s.get("t") or 0) > SLOW_WINDOW_S:
+            continue
+        s = dict(s)
+        s["h"] = {k: v for k, v in (s.get("h") or {}).items() if str(k).isdigit() and int(k) > floor}
+        s["users"] = {u: v for u, v in (s.get("users") or {}).items()
+                      if isinstance(v, list) and len(v) == 2 and now - float(v[1] or 0) <= SLOW_WINDOW_S}
+        s["invalid"] = {u: t for u, t in (s.get("invalid") or {}).items() if now - float(t or 0) <= SLOW_WINDOW_S}
+        if s.get("k"):
+            s["k"] = {p: v for p, v in s["k"].items() if isinstance(v, list) and len(v) == 3 and str(v[1]) in s["h"]}
+            if not s["k"]:
+                s.pop("k")
+        if s.get("ok") and now - float(s["ok"]) > SLOW_WINDOW_S:
+            s.pop("ok")
+        if s["h"] or s.get("ok"):
+            out[ip] = s
+    if len(out) > SLOW_MAX_IPS:
+        def weight(kv):
+            s = kv[1]
+            fails, conns, _span = _slow_totals(s)
+            return (bool(s.get("ok") or s.get("fired")), fails + conns + len(s.get("invalid") or {}), float(s.get("t") or 0))
+        out = dict(sorted(out.items(), key=weight)[-SLOW_MAX_IPS:])
+    return out
+
+
+def _slow_note(slow: dict, ip: str, user: str, invalid: bool, now: float, new_conn: bool,
+               key_port: str | None = None) -> None:
+    """Una credencial rechazada más desde `ip` (y una conexión más si `new_conn`). `key_port`: era una llave rechazada
+    de esa conexión; si acaba entrando, se descuenta."""
+    s = slow.setdefault(ip, {"t": now, "h": {}, "users": {}, "invalid": {}})
+    s["t"], s["new"], s["touched"] = now, True, True
+    hour = _slow_hour(now)
+    cell = s.setdefault("h", {}).setdefault(hour, [0, 0])
+    cell[0] += 1
+    cell[1] += int(bool(new_conn))
+    if key_port is not None:
+        k = s.setdefault("k", {})
+        prev = k.get(key_port) if isinstance(k.get(key_port), list) else [0, hour, 0]
+        k[key_port] = [int(prev[0]) + 1, hour, int(prev[2]) or int(bool(new_conn))]
+        while len(k) > AUTH_KEYFAILS_MAX:
+            k.pop(next(iter(k)))
+    user = str(user)[:SLOW_NAME_LEN]   # sshd ya recorta a 100; aquí lo justo para reconocerlo
+    users = s.setdefault("users", {})
+    if user in users:
+        users[user] = [int(users[user][0]) + 1, now]
+    elif len(users) < SLOW_NAMES_MAX:
+        users[user] = [1, now]
+    if invalid:
+        names = s.setdefault("invalid", {})
+        if user in names or len(names) < SLOW_NAMES_MAX:
+            names[user] = now
+
+
+def _discount_key_fails(win: dict, slow: dict, ip: str, port: str, now: float) -> None:
+    """Esa conexión entró: las llaves que probó antes y sshd rechazó dejan de contar en las dos memorias."""
+    e = win.get(ip)
+    if isinstance(e, dict):
+        n = int((e.get("keyfails") or {}).pop(port, 0) or 0)
+        if n:
+            e["fails"] = max(0, int(e.get("fails") or 0) - n)
+    s = slow.get(ip)
+    if isinstance(s, dict) and isinstance(s.get("k"), dict) and port in s["k"]:
+        n, hour, counted_conn = s["k"].pop(port)
+        cell = (s.get("h") or {}).get(str(hour))
+        if isinstance(cell, list) and len(cell) == 2:
+            cell[0] = max(0, int(cell[0]) - int(n))
+            cell[1] = max(0, int(cell[1]) - int(counted_conn))
+        s["touched"] = True
+
+
+def _slow_totals(s: dict) -> tuple[int, int, float]:
+    """(fallos, conexiones, horas que abarca) de lo que esta IP acumula en su memoria."""
+    cells = list((s.get("h") or {}).values())
+    fails = sum(int(c[0]) for c in cells if isinstance(c, list) and c)
+    conns = sum(int(c[1]) for c in cells if isinstance(c, list) and len(c) > 1)
+    hours = sorted(int(k) for k in (s.get("h") or {}) if str(k).isdigit())
+    span = (hours[-1] - hours[0] + 1) if hours else 0
+    return fails, conns, float(span)
+
+
+def _slow_reasons(s: dict) -> list[str]:
+    fails, conns, _span = _slow_totals(s)
+    out = []
+    if fails >= SLOW_FAILS:
+        out.append(tr("{n} rejected credentials in 24 h", n=fails))
+    if conns >= SLOW_CONNS:
+        out.append(tr("{n} connections that ended without logging in", n=conns))
+    if len(s.get("invalid") or {}) >= SLOW_INVALID_USERS:
+        out.append(tr("{n} account names that do not exist here", n=len(s["invalid"])))
+    return out
+
+
+def _slow_finding(ip: str, s: dict, reasons: list[str], now: float) -> dict:
+    fails, conns, span = _slow_totals(s)
+    users = s.get("users") or {}
+    user = max(users, key=lambda u: int(users[u][0])) if users else "?"   # el más probado, no el último
+    known = bool(s.get("ok"))
+    return {
+        "sev": "high", "kind": "auth_bruteforce",
+        "detail": tr("slow brute force from {ip}: {fails} rejected credentials in {conns} connections over {hours} h "
+                     "({reasons}; most tried user: {user})", ip=ip, fails=fails, conns=conns, hours=int(span),
+                     reasons="; ".join(reasons), user=user),
+        "fp_key": f"auth_bruteforce|lenta|{ip}",
+        "why": tr("an attacker that spreads its attempts over the day: far too many rejected credentials, connections "
+                  "without a login or invented account names in 24 hours for anyone who is not guessing · if this address "
+                  "is yours: arx unblock {ip}", ip=ip)
+        + (tr(" · someone logged in from this address in the last 24 h") if known else ""),
+        "target": {"ip": ip, "user": user, "slow": True, "fails": fails, "conns": conns, "hours": int(span),
+                   "invalid_users": sorted(s.get("invalid") or {})[:8], **({"known": True} if known else {})},
+    }
 
 
 def login_finding(item: str, access: dict | None = None) -> dict:
@@ -1944,6 +2088,9 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             "why": tr("emptying the authentication log is anti-forensic: someone is wiping traces"),
         })
     win = _prune(config.read_json(_window_path("auth"), {}), now, AUTH_WINDOW_S)
+    slow_raw = config.read_json(_window_path("auth_slow"), {})
+    slow = _slow_prune(slow_raw, now)   # B105: la memoria de 24 h
+    slow_changed = len(slow) != len(slow_raw or {})
     for line in lines:
         ok = AUTH_OK_RE.match(line)
         if ok:
@@ -1951,6 +2098,19 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
+            # B105: la dirección queda como «conocida» para el detector lento si la base SELLADA conoce ese
+            # cuenta@origen, o si entró con LLAVE (una llave no se adivina; una oficina nueva entra con llave desde el
+            # primer día). Una contraseña aceptada desde un origen que la base no conoce no basta: el atacante que entra
+            # una vez con una contraseña débil (el bot del señuelo) no se gana con eso que su fuerza bruta lenta desde
+            # ahí quede en aviso (revisión de seguridad de 0.1.1.1)
+            if f"{ok.group(1)}@{ok.group(2)}" in _baseline_logins() or access.get("method") == "publickey":
+                s_ok = slow.setdefault(ok.group(2), {"t": now, "h": {}, "users": {}, "invalid": {}})
+                s_ok["ok"], s_ok["t"], s_ok["touched"] = now, now, True
+            # Las llaves que esa misma conexión probó y sshd rechazó antes de aceptar una (un agente con varias llaves,
+            # LogLevel VERBOSE) no son intentos: se descuentan de las dos memorias (revisión de 0.1.1.1: con cuatro
+            # llaves, tres entradas en diez minutos bloqueaban al propio administrador)
+            if access.get("port"):
+                _discount_key_fails(win, slow, ok.group(2), str(access["port"]), now)
             # Una contraseña que entra justo después de una ráfaga de fallos desde el mismo sitio es una contraseña
             # adivinada (señuelo HTV-FS01: `test` desde 77.239.124.217 tras 6 fallos; `backup` desde la IP del propio
             # servidor tras ~40). Con llave no: una llave no se adivina.
@@ -1973,6 +2133,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         port = (m or pre).group(3) if (m or pre).re.groups >= 3 else None
         e = win.setdefault(ip, {"t": now, "fails": 0, "users": {}})
         conns = e.setdefault("conns", {})
+        new_conn = port is not None and port not in conns   # la primera línea de esa conexión
         if pre is not None:
             if port in conns:
                 continue  # esa conexión ya contó
@@ -1986,6 +2147,17 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             conns.pop(next(iter(conns)))
         e["t"], e["fails"] = now, e["fails"] + 1
         e["users"][user] = e["users"].get(user, 0) + 1
+        keyfail = bool(_KEY_FAIL_RE.match(line)) and port is not None
+        if keyfail:
+            kf = e.setdefault("keyfails", {})
+            kf[port] = int(kf.get(port) or 0) + 1
+            while len(kf) > AUTH_KEYFAILS_MAX:
+                kf.pop(next(iter(kf)))
+            if not _INVALID_USER_RE.search(line):
+                e["key_at"] = now   # una llave de una cuenta que existe: puede ser el administrador a punto de entrar
+        else:
+            e.pop("key_at", None)
+        _slow_note(slow, ip, user, bool(_INVALID_USER_RE.search(line)), now, new_conn, port if keyfail else None)
     fired = []
     own = None
     for ip, e in win.items():   # los fallos de la ventana: los de antes y los que llegan justo después (retardo de sshd)
@@ -1997,6 +2169,13 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             if now - at > GUESSED_LATE_S:
                 e["ok"].pop(user, None)
     for ip, e in win.items():
+        if e["fails"] >= AUTH_THRESHOLD and not e.get("fired") and e.get("key_at") and not e.get("key_waited") \
+                and now - float(e["key_at"]) <= KEY_LATE_S \
+                and e["fails"] - sum(int(n) for n in (e.get("keyfails") or {}).values()) < AUTH_THRESHOLD:
+            # la ráfaga son llaves rechazadas de cuentas que existen y la última acaba de llegar: el «Accepted» de esa
+            # conexión puede estar en el lote siguiente (revisión de corrección). Se espera un lote, y solo uno
+            e["key_waited"] = True
+            continue
         if e["fails"] >= AUTH_THRESHOLD and not e.get("fired"):
             e["fired"] = True  # una alerta por IP y ventana; la dedup de response hace el resto
             user = max(e["users"], key=e["users"].get)
@@ -2013,7 +2192,31 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 "why": tr("brute force against the remote access service"),
                 "target": {"ip": ip, "user": user},
             })
+    # B105: lo lento. Solo las IP de las que llegó algo en este lote, y como mucho una vez por hora cada una; la
+    # ráfaga de arriba, si la hubo, ya se avisó y se bloqueó (el mismo origen con la huella de la ráfaga)
+    for ip, s in slow.items():
+        if not s.pop("new", False):
+            continue
+        if (win.get(ip) or {}).get("fired"):
+            continue   # su ráfaga ya se avisó y se bloqueó en los últimos 10 min: el mismo origen no se avisa dos veces
+        reasons = _slow_reasons(s)
+        if not reasons or (s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S):
+            continue
+        s["fired"] = now
+        own = own if own is not None else _own_addresses()
+        if ip in own:   # desde este mismo servidor: lo que hay que parar es el programa, no la dirección
+            users = s.get("users") or {}
+            fails, _conns, _span = _slow_totals(s)
+            e = {"fails": fails, "users": {u: int(v[0]) for u, v in users.items()},
+                 "conns": (win.get(ip) or {}).get("conns") or {}, "accepted": (win.get(ip) or {}).get("accepted") or []}
+            fired += internal_bruteforce(ip, e, max(users, key=lambda u: int(users[u][0])) if users else "?")
+            continue
+        fired.append(_slow_finding(ip, s, reasons, now))
     config.write_json(_window_path("auth"), win)
+    if slow_changed or any(s.get("touched") for s in slow.values()):
+        for s in slow.values():
+            s.pop("touched", None)
+        config.write_json(_window_path("auth_slow"), _slow_prune(slow, now))   # acotada también con lo de este lote
     return events + fired + local_auth_findings(now)
 
 
@@ -2047,6 +2250,18 @@ def _known_services() -> set:
 def _own_addresses() -> set[str]:
     from arx.modules import recon
     return {a.removeprefix("::ffff:") for a in recon.local_ips()} | {"127.0.0.1", "::1"}
+
+
+def _baseline_logins() -> set[str]:
+    """Los `cuenta@origen` que la base SELLADA conoce; vacío mientras aprende o sin base."""
+    try:
+        from arx.modules import baseline
+        b = baseline.load() or {}
+        if not (b.get("meta") or {}).get("sealed"):
+            return set()
+        return {str(x) for x in (b.get("sets") or {}).get("login_users") or []}
+    except Exception:  # noqa: BLE001
+        return set()
 
 
 def self_ssh_clients() -> dict[int, set[int]]:
