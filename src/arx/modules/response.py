@@ -3879,6 +3879,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
     if not active:
         if gen is not None and not report["failed"]:
             _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
+        v["epoch"] = _tracking["epoch"]   # B104: la tabla que haya ahora es la que se conoce (revisión de corrección)
         return None
     epoch = _tracking["epoch"]
     if not _nft_setup():

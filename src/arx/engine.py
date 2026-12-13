@@ -79,6 +79,9 @@ REASONING_DEFAULT = {"triage": "low", "decision": "high", "critical": "max", "se
                      "peer": "low"}
 _KIMI_REASONING = re.compile(r"^kimi-k3")
 _OPENAI_REASONING = re.compile(r"^(?:gpt-5|o\d)")
+# `output_config.effort` lo admiten los Claude 4.6 en adelante (4.6: hasta «high»); en los anteriores es un 400
+_ANTHROPIC_EFFORT = re.compile(r"^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:[5-9]|4-[6-9])")
+_ANTHROPIC_46 = re.compile(r"^claude-(?:opus|sonnet|haiku)-4-6")
 
 
 def reasoning_for(prov: str, model: str, role: str | None, cfg: dict | None) -> str | None:
@@ -89,7 +92,10 @@ def reasoning_for(prov: str, model: str, role: str | None, cfg: dict | None) -> 
         return wanted if wanted in ("low", "high", "max") else "high"
     if prov == "openai" and _OPENAI_REASONING.match(model or ""):
         return {"max": "high", "low": "low", "high": "high", "medium": "medium"}.get(wanted)
-    if prov == "anthropic":   # 0.1.1.1: `output_config.effort` (los modelos actuales piensan siempre; esto gradúa cuánto)
+    if prov == "anthropic" and _ANTHROPIC_EFFORT.match(model or ""):
+        # 0.1.1.1: `output_config.effort` (los modelos actuales piensan siempre; esto gradúa cuánto)
+        if _ANTHROPIC_46.match(model or ""):
+            return {"max": "max", "xhigh": "high", "high": "high", "medium": "medium", "low": "low"}.get(wanted, "high")
         return wanted if wanted in ("low", "medium", "high", "xhigh", "max") else "high"
     return None
 

@@ -7111,4 +7111,8 @@ ES = {
         "el operador IA vuelve a tener un proveedor que contesta (no tenía ninguno desde el {since} UTC)",
     "no provider is answering: the AI does not hunt, judge or resolve; the rules go on":
         "ningún proveedor contesta: la IA no caza, no juzga ni resuelve; las reglas siguen",
+    "rejects every request (model name or parameters)":
+        "rechaza todas las peticiones (nombre del modelo o parámetros)",
+    "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
+        "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
 }

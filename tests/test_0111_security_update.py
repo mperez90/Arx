@@ -139,6 +139,16 @@ class KernelCheckTests(unittest.TestCase):
         reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=2))
         self.assertIn("reinicio o flush", reset["detail"])
 
+    def test_a_table_recreated_while_nothing_was_blocked_is_not_a_reboot_later(self):
+        """Revisión de corrección: sin bloqueos activos la época no se sincronizaba; un flush de entonces convertía en
+        «reinicio» el borrado de un solo elemento horas después."""
+        self.assertIsNone(response.restore_kernel_blocks(now=self.now))            # nada que reponer: época 0 vista
+        response._tracking["epoch"] += 1                                             # ensure_nft_tracking recreó la tabla
+        self.assertIsNone(response.restore_kernel_blocks(now=self.now + timedelta(minutes=1)))   # sigue sin bloqueos
+        response.register_block({"detail": "ip"}, {"tool": "nft_ip", "ip": IP}, ttl_min=60, now=self.now + timedelta(minutes=2))
+        reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=3))
+        self.assertIn("tabla de Arx en pie", reset["detail"])
+
     def test_the_first_look_after_a_start_with_blocks_missing_is_a_reboot(self):
         response.register_block({"detail": "ip"}, {"tool": "nft_ip", "ip": IP}, ttl_min=60, now=self.now)
         reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=2))
@@ -379,6 +389,32 @@ class SlowBruteForceTests(unittest.TestCase):
         self.assertEqual((fails, conns), (0, 0))
         self.assertTrue(slow[IP].get("ok"))
 
+    def test_rejected_keys_whose_login_lands_in_the_next_batch_wait_one_batch(self):
+        """Revisión de corrección: sshd escribe el «Accepted» 1-2 s después de las llaves rechazadas; si el lote se
+        cierra entre medias, la ráfaga disparaba igual."""
+        with mock.patch.object(sensors, "_baseline_logins", lambda: set()):
+            for _ in range(3):   # tres entradas con cuatro llaves: 9 rechazadas, los «Accepted» aún no escritos
+                self.port += 1
+                for i in range(3):
+                    self.lines.append(f"Failed publickey for mperez from {IP} port {self.port} ssh2: RSA SHA256:bad{i}bad{i}")
+            ports = [self.port - 2, self.port - 1, self.port]
+            self.assertEqual(self._read(T0), [])                 # 9 ≥ 6, pero espera un lote
+            for p in ports:
+                self.lines.append(f"Accepted publickey for mperez from {IP} port {p} ssh2: ED25519 SHA256:goodgoodgood")
+            self.assertEqual(self._read(T0 + 30), [])            # entraron: descontadas
+            win = config.read_json(sensors._window_path("auth"), {})
+            self.assertEqual(win[IP]["fails"], 0)
+
+    def test_the_wait_is_one_batch_only(self):
+        for _ in range(3):
+            self.port += 1
+            for i in range(3):
+                self.lines.append(f"Failed publickey for root from {IP} port {self.port} ssh2: RSA SHA256:bad{i}bad{i}")
+        self.assertEqual(self._read(T0), [])
+        found = self._read(T0 + 30)                               # nadie entró: la ráfaga se avisa en el lote siguiente
+        self.assertEqual(len(found), 1)
+        self.assertNotIn("slow", found[0]["target"])
+
     def test_a_rejected_key_of_a_connection_that_never_logs_in_still_counts(self):
         for i in range(8):
             self.port += 1
@@ -475,10 +511,42 @@ class HealthTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, "ARX_KIMI_API_KEY", None)
 
     def test_the_decoy_error_is_a_billing_problem(self):
-        cls, code, text = self.h.classify(_http(429, '{"error":{"message":"Your account org-1 is suspended due to '
-                                                        'insufficient balance","type":"rate_limit_reached_error"}}'))
+        cls, code, text = self.h.classify(_http(429, '{"error":{"message":"Your account org-aaaaaaaaaaaaaaaa '
+                                                        '<ak-zzzzzzzzzzzz> is suspended due to insufficient balance",'
+                                                        '"type":"rate_limit_reached_error"}}'))
         self.assertEqual((cls, code), ("billing", 429))
-        self.assertIn("insufficient balance", text)
+        # el mensaje, no el JSON entero; sin el id de la organización ni el de la clave (lab de campo, f-u24)
+        self.assertEqual(text, "Your account [id] <[id]> is suspended due to insufficient balance")
+        self.assertEqual(self.h.classify(_http(400, '{"type":"error","error":{"type":"invalid_request_error",'
+                                                    '"message":"Your credit balance is too low"}}'))[2],
+                         "Your credit balance is too low")
+
+    def test_a_retired_model_or_a_rejected_parameter_is_not_hidden_as_format(self):
+        """Revisión de corrección: un 404 permanente (modelo retirado) o un 400 en los dos formatos dejaba la IA parada
+        con el doctor en verde, exactamente el punto ciego de B106."""
+        from arx.modules import doctor
+        self.assertEqual(self.h.classify(_http(404, "model not found"))[0], "http")
+        for i in range(self.h.FORMAT_STREAK - 1):
+            self.h.note_error("kimi", "m", _http(400, "Unsupported parameter: response_format"), now=T0 + i)
+        self.assertFalse(self.h.provider_state("kimi")["failing"])
+        self.h.note_error("kimi", "m", _http(400, "Unsupported parameter: response_format"), now=T0 + 5)
+        st = self.h.provider_state("kimi")
+        self.assertEqual((st["failing"], st["class"], st["code"]), (True, "format", 400))
+        self.assertIsNotNone(self.h.down(self.cfg))
+        c = doctor.check_model({"cfg": self.cfg, "opts": {}})
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("rechaza todas las peticiones", c["detail"])
+        self.assertIn("--model", c["fix"])
+        self.h.note_ok("kimi", "m", now=T0 + 10)
+        self.assertFalse(self.h.provider_state("kimi")["failing"])
+        self.h.note_error("kimi", "m", _http(400, "x"), now=T0 + 11)   # la racha empieza de cero tras una buena
+        self.assertFalse(self.h.provider_state("kimi")["failing"])
+
+    def test_since_is_the_first_failure_after_the_last_good_answer_whatever_the_class(self):
+        self.h.note_error("kimi", "m", _http(429, "slow down"), now=T0)
+        self.h.note_error("kimi", "m", _http(503), now=T0 + 300)
+        self.h.note_error("kimi", "m", _http(429, "slow down"), now=T0 + 600)
+        self.assertEqual(self.h.provider_state("kimi")["since"], T0)
 
     def test_the_classes(self):
         self.assertEqual(self.h.classify(_http(429, "slow down"))[0], "rate")
@@ -494,7 +562,7 @@ class HealthTests(unittest.TestCase):
         """El motor reintenta un 400/404/415/422 con otro formato: no es el proveedor el que falla, aunque el texto
         hable de «quota» o «payment» (revisión de seguridad)."""
         for code, body in ((400, "Unsupported parameter: tool_choice"), (400, "payment of the quota param is invalid"),
-                           (422, "response_format unknown"), (404, "")):
+                           (422, "response_format unknown"), (415, "")):
             self.assertEqual(self.h.classify(_http(code, body))[0], "format", (code, body))
         self.h.note_error("kimi", "m", _http(400, "Unsupported parameter"), now=T0)
         self.assertFalse(self.h.provider_state("kimi")["failing"])
@@ -661,6 +729,17 @@ class AnthropicRequestTests(unittest.TestCase):
         self.assertEqual(payload["tool_choice"], {"type": "auto", "disable_parallel_tool_use": True})
         self.assertEqual(payload["tools"][0]["name"], "verdicts")
         self.assertIn("Use the verdicts tool to report the result.", payload["messages"][-1]["content"])
+
+    def test_effort_only_goes_to_models_that_take_it(self):
+        from arx.engine import _build, reasoning_for
+        self.assertIsNone(reasoning_for("anthropic", "claude-sonnet-4-5", "critical", {}))
+        self.assertIsNone(reasoning_for("anthropic", "claude-haiku-4-5", "triage", {}))
+        self.assertEqual(reasoning_for("anthropic", "claude-opus-4-6", "critical", {}), "max")
+        self.assertEqual(reasoning_for("anthropic", "claude-opus-4-6", "x", {"ai": {"reasoning": {"x": "xhigh"}}}), "high")
+        self.assertEqual(reasoning_for("anthropic", "claude-opus-5-5", "x", {"ai": {"reasoning": {"x": "xhigh"}}}), "xhigh")
+        _, _, payload = _build("anthropic", "k", "claude-sonnet-4-5", None, [{"role": "user", "content": "hi"}], 16000,
+                               {}, role="critical")
+        self.assertNotIn("output_config", payload)
 
     def test_kimi_and_openai_are_untouched(self):
         from arx.engine import _build, _build_json

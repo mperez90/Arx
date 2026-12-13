@@ -20,6 +20,7 @@ real; nunca una excepción de aquí tumba una respuesta.
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -38,7 +39,8 @@ _BILLING_RE = re.compile(r"balance|billing|quota|suspend|insufficient|credit|pay
 # Un 400 es casi siempre «no entiendo este parámetro» (el motor prueba entonces otro formato: no es un proveedor caído);
 # solo cuenta como saldo si lo dice sin ambigüedad (Anthropic: «Your credit balance is too low»)
 _BILLING_400_RE = re.compile(r"balance|insufficient funds|billing", re.I)
-_FORMAT_CODES = (400, 404, 415, 422)   # como engine._REJECTING_STATUS
+_FORMAT_CODES = (400, 415, 422)   # como engine._REJECTING_STATUS, menos el 404: un modelo retirado no es un formato
+FORMAT_STREAK = 3   # tres rechazos seguidos sin una respuesta buena: el proveedor rechaza todo (modelo, parámetros)
 # Lo que el código HTTP dice por sí solo cuando el texto no habla de saldo
 _BY_CODE = {401: "key", 402: "billing", 403: "key", 429: "rate"}
 
@@ -62,10 +64,31 @@ def _body(exc: urllib.error.HTTPError) -> str:
         return ""
 
 
+_ID_RE = re.compile(r"\b(?:org|ak|sk|key|acct|user|proj|req)[-_][A-Za-z0-9][A-Za-z0-9_-]{5,}")
+
+
+def _message(body: str) -> str:
+    """El mensaje del error, no el JSON entero: `{"error":{"message":…}}` (OpenAI, Moonshot, Anthropic) o `message`."""
+    try:
+        d = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(d, dict):
+        return body
+    err = d.get("error")
+    if isinstance(err, dict) and err.get("message"):
+        return str(err["message"])
+    if isinstance(err, str) and err:
+        return err
+    return str(d.get("message") or body)
+
+
 def _clean(text: str) -> str:
-    """Sin secretos y sin bytes de control: el texto lo escribe el proveedor (o quien se haga pasar por él en una red
-    local con `local_url` http) y acaba en el registro, en Telegram y en la terminal."""
-    return redact.printable(redact.scrub(text))[:DETAIL_MAX]
+    """Sin secretos, sin identificadores de cuenta o de clave (el mensaje de Moonshot trae el id de la organización y el
+    de la clave) y sin bytes de control: el texto lo escribe el proveedor (o quien se haga pasar por él en una red local
+    con `local_url` http) y acaba en el registro, en Telegram y en la terminal."""
+    text = _ID_RE.sub("[id]", redact.scrub(" ".join(str(text).split())))
+    return redact.printable(text)[:DETAIL_MAX]
 
 
 def classify(exc: BaseException) -> tuple[str, int | None, str]:
@@ -74,7 +97,7 @@ def classify(exc: BaseException) -> tuple[str, int | None, str]:
     if isinstance(exc, urllib.error.HTTPError):
         code = int(getattr(exc, "code", 0) or 0)
         body = _body(exc)
-        text = " ".join((body or str(exc)).split())
+        text = _message(body) if body else str(exc)
         if code == 400 and _BILLING_400_RE.search(body):
             cls = "billing"
         elif code in (402, 403, 429) and _BILLING_RE.search(body):
@@ -103,12 +126,13 @@ def load() -> dict:
 
 
 def _update(prov: str, change) -> None:
-    with _lock:
+    with _lock:   # los hilos del guardián; y entre procesos (`arx ai key test`, el doctor --model), el cerrojo de fichero
         try:
-            data = load()
-            st = data.get(prov) if isinstance(data.get(prov), dict) else {}
-            data[prov] = change(dict(st))
-            config.write_json(_path(), data)
+            with config.locked("ai_health"):
+                data = load()
+                st = data.get(prov) if isinstance(data.get(prov), dict) else {}
+                data[prov] = change(dict(st))
+                config.write_json(_path(), data)
         except Exception:  # noqa: BLE001 - apuntar la salud nunca tumba una respuesta
             pass
 
@@ -117,7 +141,7 @@ def note_ok(prov: str, model: str | None, now: float | None = None) -> None:
     t = time.time() if now is None else now
 
     def change(st: dict) -> dict:
-        return {**st, "last_ok": t, "model": model, "fails": 0, "last_error": None}
+        return {**st, "last_ok": t, "model": model, "fails": 0, "last_error": None, "bad_streak": 0}
     _update(prov, change)
 
 
@@ -127,9 +151,14 @@ def note_error(prov: str, model: str | None, exc: BaseException, now: float | No
 
     def change(st: dict) -> dict:
         if cls == "format":
-            return {**st, "model": model, "bad_answers": int(st.get("bad_answers") or 0) + 1, "last_bad": t}
+            # una respuesta que no se entendió, o un formato que el proveedor rechaza: aparte. Pero una RACHA de rechazos
+            # HTTP sin una sola respuesta buena entre medias es el proveedor rechazando todo (un modelo retirado, un
+            # parámetro que ya no admite), y eso sí tiene que verse (revisión de corrección)
+            streak = int(st.get("bad_streak") or 0) + 1 if code else int(st.get("bad_streak") or 0)
+            return {**st, "model": model, "bad_answers": int(st.get("bad_answers") or 0) + 1, "bad_streak": streak,
+                    "last_bad": {"at": t, "code": code, "detail": text}}
         prev = st.get("last_error") if isinstance(st.get("last_error"), dict) else None
-        since = float(prev.get("since") or t) if prev and prev.get("class") == cls else t
+        since = float(prev.get("since") or t) if prev else t   # desde el primer fallo tras la última buena, sea la clase que sea
         return {**st, "model": model, "fails": int(st.get("fails") or 0) + 1,
                 "last_error": {"at": t, "since": since, "class": cls, "code": code, "detail": text}}
     _update(prov, change)
@@ -144,6 +173,13 @@ def provider_state(prov: str, data: dict | None = None) -> dict | None:
     err = st.get("last_error") if isinstance(st.get("last_error"), dict) else None
     last_ok = st.get("last_ok")
     failing = bool(err) and (last_ok is None or float(err.get("at") or 0) > float(last_ok or 0))
+    bad = st.get("last_bad") if isinstance(st.get("last_bad"), dict) else None
+    streak = int(st.get("bad_streak") or 0)
+    if not failing and bad and streak >= FORMAT_STREAK and (last_ok is None or float(bad.get("at") or 0) > float(last_ok or 0)):
+        # el proveedor rechaza todas las peticiones: cuenta como caído, con su propia clase
+        return {"failing": True, "fails": streak, "last_ok": last_ok, "model": st.get("model"), "class": "format",
+                "code": bad.get("code"), "detail": bad.get("detail"), "since": bad.get("at"),
+                "bad_answers": int(st.get("bad_answers") or 0)}
     return {"failing": failing, "fails": int(st.get("fails") or 0), "last_ok": last_ok, "model": st.get("model"),
             "class": err.get("class") if failing else None, "code": err.get("code") if failing else None,
             "detail": err.get("detail") if failing else None, "since": err.get("since") if failing else None,
@@ -152,7 +188,7 @@ def provider_state(prov: str, data: dict | None = None) -> dict | None:
 
 def _counts(st: dict) -> bool:
     """¿Este fallo ya cuenta como proveedor caído? El saldo y la clave, a la primera; lo transitorio, repetido."""
-    return st["failing"] and (st["class"] in ("billing", "key") or st["fails"] >= TRANSIENT_FAILS)
+    return st["failing"] and (st["class"] in ("billing", "key", "format") or st["fails"] >= TRANSIENT_FAILS)
 
 
 def failing(cfg: dict | None) -> list[tuple[str, dict]]:
@@ -167,7 +203,7 @@ def failing(cfg: dict | None) -> list[tuple[str, dict]]:
     return out
 
 
-def down(cfg: dict | None, now: float | None = None) -> dict | None:
+def down(cfg: dict | None, now: float | None = None) -> dict | None:   # `now`: por simetría con el guardián
     """Cuando NINGÚN proveedor configurado contesta: {"since": hora, "providers": [(prov, estado)…]}. Si alguno nunca
     se ha probado, no se afirma nada (None): no se da por caído lo que no se ha visto fallar."""
     cfg = cfg if cfg is not None else (config.load_config() or {})
@@ -189,7 +225,8 @@ def down(cfg: dict | None, now: float | None = None) -> dict | None:
 def class_text(cls: str | None) -> str:
     return {"billing": tr("account suspended or out of balance"), "key": tr("the key was rejected"),
             "rate": tr("rate limited by the provider"), "server": tr("the provider is failing"),
-            "network": tr("could not be reached"), "http": tr("unexpected answer")}.get(cls or "", tr("failed"))
+            "network": tr("could not be reached"), "http": tr("unexpected answer"),
+            "format": tr("rejects every request (model name or parameters)")}.get(cls or "", tr("failed"))
 
 
 def describe(prov: str, st: dict) -> str:
@@ -211,5 +248,8 @@ def fix_for(prov: str, st: dict) -> str:
         return tr("the {prov} key is not accepted:  arx ai key set {prov}", prov=prov)
     if cls == "rate":
         return tr("wait, or lower ai.pending_after_h and the hunt cadence; then:  arx ai key test {prov}", prov=prov)
+    if cls == "format":
+        return tr("check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} "
+                  "--model <model>", prov=prov)
     return tr("check the network from this host and the provider status page; then:  arx ai key test {prov}",
               prov=prov)

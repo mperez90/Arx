@@ -1392,6 +1392,7 @@ SLOW_NAME_LEN = 32
 _INVALID_USER_RE = re.compile(r"\binvalid user\b", re.I)
 _KEY_FAIL_RE = re.compile(r"^Failed publickey\b")   # una llave rechazada: si esa conexión acaba entrando, no era un intento
 AUTH_KEYFAILS_MAX = 64
+KEY_LATE_S = 15   # el «Accepted» de esa misma conexión llega 1-2 s después: si cayó en el lote siguiente, se le espera UNA vez
 
 # ── escaneo de puertos por conexiones (procfs) — GAP L1 ──────────────────────
 SCAN_WINDOW_S = 600
@@ -2152,6 +2153,10 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             kf[port] = int(kf.get(port) or 0) + 1
             while len(kf) > AUTH_KEYFAILS_MAX:
                 kf.pop(next(iter(kf)))
+            if not _INVALID_USER_RE.search(line):
+                e["key_at"] = now   # una llave de una cuenta que existe: puede ser el administrador a punto de entrar
+        else:
+            e.pop("key_at", None)
         _slow_note(slow, ip, user, bool(_INVALID_USER_RE.search(line)), now, new_conn, port if keyfail else None)
     fired = []
     own = None
@@ -2164,6 +2169,13 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             if now - at > GUESSED_LATE_S:
                 e["ok"].pop(user, None)
     for ip, e in win.items():
+        if e["fails"] >= AUTH_THRESHOLD and not e.get("fired") and e.get("key_at") and not e.get("key_waited") \
+                and now - float(e["key_at"]) <= KEY_LATE_S \
+                and e["fails"] - sum(int(n) for n in (e.get("keyfails") or {}).values()) < AUTH_THRESHOLD:
+            # la ráfaga son llaves rechazadas de cuentas que existen y la última acaba de llegar: el «Accepted» de esa
+            # conexión puede estar en el lote siguiente (revisión de corrección). Se espera un lote, y solo uno
+            e["key_waited"] = True
+            continue
         if e["fails"] >= AUTH_THRESHOLD and not e.get("fired"):
             e["fired"] = True  # una alerta por IP y ventana; la dedup de response hace el resto
             user = max(e["users"], key=e["users"].get)

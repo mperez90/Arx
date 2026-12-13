@@ -428,15 +428,11 @@ def check_model(c: dict) -> dict:
     # B106: lo que el proveedor contestó de verdad en la última llamada (señuelo: Kimi suspendida por saldo 36 h con
     # el doctor en verde). El saldo y la clave son un fallo a la primera; lo transitorio, a partir de dos seguidos
     from arx.ai import health
-    for prov, st in health.failing(cfg):
+    for prov, st in health.failing(cfg):   # ya filtrado: saldo o clave a la primera, lo transitorio repetido
         parts.append(health.describe(prov, st))
-        if st["class"] in ("billing", "key") or st["fails"] >= health.TRANSIENT_FAILS:
-            status = _worst(status, FAIL)
-            fix = health.fix_for(prov, st) if status == FAIL and (not fix or fix.startswith("sudo arx setup  (step")) \
-                else fix
-        else:
-            status = _worst(status, WARN)
-            fix = fix or health.fix_for(prov, st)
+        status = _worst(status, FAIL)
+        if not fix or fix.startswith("sudo arx setup  (step"):
+            fix = health.fix_for(prov, st)
     if health.down(cfg):
         parts.append(tr("no provider is answering: the AI does not hunt, judge or resolve; the rules go on"))
         status = FAIL
