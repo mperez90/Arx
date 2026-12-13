@@ -1,6 +1,6 @@
 # Arx Core manual
 
-Version 0.1.1 · [Versión en español](manual.es.md) · `man arx` once installed
+Version 0.1.1.1 · [Versión en español](manual.es.md) · `man arx` once installed
 
 Arx is used from the terminal. The agent has no web interface, on purpose: an agent that defends a server
 should not add another login page to it. From your phone, you follow it and answer it through a
@@ -1335,6 +1335,8 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… sent N MB in the last 10 min; at this hour it never sent more than …" (high) | A network-facing service: limited its outbound traffic to 1 MB/s for an hour (it keeps working, slowly). Others (a backup, a timer): alert only | A dump of your database or files leaving: find what it sent and where. A legitimate big transfer: `sudo arx undo <id>` and «It is normal» |
 | "… logged into HTTP/FTP/SMB/PG from a new place" (medium): a known account, from a network it never used for that service | Logged and alerted (the networks are learned while the baseline matures) | Travel or a new office: «It is normal» or `arx accept <id>`. Otherwise change that password |
 | "… logged in right after N failed attempts from there" (critical): a guessed password | Blocked that IP (temporary) and alerted | Change that password now and check what the account did; PostgreSQL needs `log_connections = on` to be watched |
+| "N authentication failures from IP" (high): a burst, 6 or more in 10 minutes | Blocked that IP (1 h the first time; longer each time it comes back: 6 h, 24 h, 7 days), also without `--enforce` | Nothing, unless it is yours: `sudo arx unblock <ip>` |
+| "Slow brute force from IP: N rejected credentials in M connections over H h" (high): a patient attacker, never 6 in 10 minutes but 20 credentials, 8 connections that ended without logging in, or 3 account names that do not exist here, in 24 hours (since 0.1.1.1) | Blocked that IP for 6 h the first time (an hour would end before its next try), then the same ladder. From an address someone this server knows logs in from: alert only, no block | A script of yours with a stale password, or a colleague's compromised machine: fix it there. An attacker: nothing to do |
 | Login from an unknown origin | Recorded it and started that account's story; closed the account if what it did next confirmed an intrusion, or on your decision or the operator's (never root or the last admin account) | `sudo arx unlock <account>` only once you know it was legitimate. For root or the last admin account: `sudo arx authorize <id>` blocks that origin and closes that session |
 | Planted cron job, SUID bit, second root account, changed critical file (a SUID or SGID bit is seen the moment it is set, even if the file is deleted right after) | Alerted and asked for your decision | `sudo arx authorize <id>`, or `sudo arx accept <id>` if it was you |
 | A denied attempt to open a sensitive file | Alerted (from auditd), with user, program and process | Find out why that service tried |
@@ -2199,6 +2201,14 @@ It only reads, except what `--model` and `--send-test` do on purpose, and one th
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs
 `true` and is collected at once). The checks run together with a total time limit (4.5 s without the
 network options): one that does not answer in time is reported as a warning, never as ok.
+
+**The model check tells you when the provider stopped answering** (since 0.1.1.1). Every real call Arx makes (a
+verdict, the hunt, a pending decision) leaves what the provider answered: `✓` or the class of the failure (account
+suspended or out of balance, key rejected, rate limited, provider failing, unreachable), when it started and the
+last good answer. An account out of balance or a rejected key is a `✗` at once; transient trouble, from the second
+time in a row. When no configured provider answers, `arx doctor`, `arx status` and `arx ai status` say so, the
+guard writes one `ai_provider_down` notice (high) and sends it to your alert channels, and one `ai_provider_back`
+when a call works again. `arx ai key test <provider>` is the quickest way to try again after fixing it.
 
 ---
 

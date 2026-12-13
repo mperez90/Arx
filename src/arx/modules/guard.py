@@ -1936,6 +1936,43 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     return sent
 
 
+def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
+    """B106: cuando NINGÚN proveedor del modelo contesta, se dice una vez (incidente alto en el registro, y por los
+    canales si los hay) y otra cuando vuelven. Señuelo HTV-FS01: Kimi suspendida por saldo 36 h sin que nada lo
+    dijera. Barato: un JSON pequeño por barrido; la llamada real la hacen la caza, los veredictos y los pendientes."""
+    from arx.ai import health
+    if not (cfg or {}).get("providers"):
+        return None
+    t = time.time() if now is None else now
+    path = config.state_dir() / "ai_health_notice.json"
+    seen = config.read_json(path, {}) or {}
+    d = health.down(cfg, t)
+    if d and not seen.get("down_since"):
+        prov, st = d["providers"][0]
+        why = health.describe(prov, st)
+        fix = health.fix_for(prov, st)
+        response.record({"kind": "ai_provider_down", "sev": "high", "provider": prov, "class": st.get("class"),
+                         "detail": tr("the AI operator has no working provider: {why}", why=why), "fix": fix})
+        text = tr("⚠ The AI operator has had no working provider since {since} UTC: {why}. Hunts, verdicts and "
+                  "pending decisions are paused; the deterministic defense goes on. Fix: {fix}",
+                  since=d["since"][:16].replace("T", " "), why=why, fix=fix)
+        if notify.channels(cfg):
+            notify.send(text, cfg)
+        config.write_json(path, {"down_since": d["since"], "provider": prov})
+        return text
+    if not d and seen.get("down_since"):
+        response.record({"kind": "ai_provider_back", "sev": "info",
+                         "detail": tr("the AI operator has a working provider again (it had none since {since} UTC)",
+                                      since=str(seen["down_since"])[:16].replace("T", " "))})
+        text = tr("✓ The AI operator has a working provider again (it had none since {since} UTC).",
+                  since=str(seen["down_since"])[:16].replace("T", " "))
+        if notify.channels(cfg):
+            notify.send(text, cfg)
+        config.write_json(path, {})
+        return text
+    return None
+
+
 def _daily_report(cfg: dict, now: float | None = None) -> bool:
     """Una vez al día, lo que espera tu decisión y cómo va el ruido. Sin canales, nada."""
     if not notify.channels(cfg) or (cfg.get("notify") or {}).get("daily_report") is False:
@@ -2425,6 +2462,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             _quietly(persist_watch_status, None)
         _quietly(lambda: _daily_report(cfg), None)
         _quietly(lambda: _ai_notices(cfg), None)
+        _quietly(lambda: _ai_health_notices(config.load_config() or cfg), None)   # B106: proveedor caído o de vuelta
         full = _needs_full(woken, last_full)
         if full:
             last_full = time.monotonic()

@@ -425,6 +425,21 @@ def check_model(c: dict) -> dict:
     if keyless:
         parts.append(tr("no key for {names}", names=", ".join(keyless)))
         status, fix = WARN, tr("sudo arx setup  (step: model keys)")
+    # B106: lo que el proveedor contestó de verdad en la última llamada (señuelo: Kimi suspendida por saldo 36 h con
+    # el doctor en verde). El saldo y la clave son un fallo a la primera; lo transitorio, a partir de dos seguidos
+    from arx.ai import health
+    for prov, st in health.failing(cfg):
+        parts.append(health.describe(prov, st))
+        if st["class"] in ("billing", "key") or st["fails"] >= health.TRANSIENT_FAILS:
+            status = _worst(status, FAIL)
+            fix = health.fix_for(prov, st) if status == FAIL and (not fix or fix.startswith("sudo arx setup  (step")) \
+                else fix
+        else:
+            status = _worst(status, WARN)
+            fix = fix or health.fix_for(prov, st)
+    if health.down(cfg):
+        parts.append(tr("no provider is answering: the AI does not hunt, judge or resolve; the rules go on"))
+        status = FAIL
     m = metrics.compute(7)
     if m["model_verdicts_asked"]:
         rate = m["model_verdict_valid_rate"]

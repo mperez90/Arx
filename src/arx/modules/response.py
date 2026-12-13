@@ -55,6 +55,18 @@ from arx.modules import procsig, recon
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
+# B104 (señuelo HTV-FS01, 2026-12-13): el plazo nativo de nftables se contaba desde el `nft add` y el de Arx desde el
+# `register_block` de después: el kernel soltaba el elemento unos segundos ANTES que Arx, y un barrido que caía en ese
+# hueco lo daba por borrado («el firewall se vació», alto, falso), lo reponía 1 min y Arx lo expiraba a continuación.
+# Quien levanta cada bloqueo a su hora es Arx (expire_blocks); el plazo del kernel es la red de seguridad por si Arx
+# muere, y va NATIVE_MARGIN_MIN por detrás. Y un bloqueo a menos de KERNEL_GRACE_S de caducar no cuenta como «falta»:
+# está a punto de irse por las dos vías (también los que puso una versión anterior, con los dos plazos iguales).
+NATIVE_MARGIN_MIN = 1
+KERNEL_GRACE_S = 120
+# B105 (señuelo HTV-FS01, 2026-12-13): tres atacantes probaban 2-3 contraseñas por conexión cada 45-90 min durante un
+# día entero y nunca llegaron a 6 fallos en 10 min. A quien ataca despacio, un bloqueo de 60 min no le hace nada: vuelve
+# a los 88 y ni lo nota. El primer bloqueo de un origen lento dura SLOW_TTL_MIN; después, la escalera de reincidencia.
+SLOW_TTL_MIN = 360
 # Reincidencia de un origen de red (señuelo HTV-FS01, 2026-12-10: 176.53.159.197 y .198 volvían cada 2 h y, al caducar
 # su bloqueo, quedaban como Tier 2 pendiente SIN bloqueo; 29 pendientes, inacción). Quien vuelve se bloquea otra vez y
 # más tiempo, sin preguntar: 1 h, 6 h, 24 h, 7 días. Techo de 7 días: una IP cambia de manos. Se cuenta por IP (la
@@ -797,6 +809,12 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("IP marked out-of-bounds")
         if kind == "port_scan" and ip in _known_origins():   # un SYN se falsifica: nunca a quien entra de verdad
             return tr("someone this server knows logged in from that IP, and a scan can be forged: alert only")
+        if kind == "auth_bruteforce" and target.get("slow") and (target.get("known") or ip in _known_origins()):
+            # B105: la fuerza bruta lenta desde una dirección por la que alguien entra de verdad es, casi siempre, un
+            # programa suyo con una contraseña vieja (o su equipo tomado): se avisa, no se le cierra la puerta sola.
+            # Una ráfaga desde esa misma dirección sí se bloquea, como siempre
+            return tr("someone this server knows logs in from that IP: a slow stream of failures there is usually a "
+                      "stale password in a script, or their machine compromised; alert only, check that machine")
     if kind == "reverse_shell":
         ip = str(target.get("ip") or "")
         if ip and ip in _never_block_ips():
@@ -1111,6 +1129,8 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
     ip = str((finding.get("target") or {}).get("ip") or "")
     if finding.get("kind") not in ESCALATE_KINDS:
         return _execute_tier1(finding, cfg, ttl_min=DEFAULT_TTL_MIN)
+    if (finding.get("target") or {}).get("slow") and ttl_min:
+        ttl_min = max(int(ttl_min), SLOW_TTL_MIN)   # B105: a quien prueba cada hora, 60 min no le hacen nada
     status, revert = _execute_tier1(finding, cfg, ttl_min=ttl_min)
     if revert and ip:
         st = _strike(ip, now)
@@ -3709,14 +3729,20 @@ def _flood_set(r: dict) -> str:
     return str(r["set"])
 
 
+def _native_timeout(ttl_min: int | None) -> str:
+    """El plazo que se le da al kernel por un bloqueo que Arx levanta a los `ttl_min`: NATIVE_MARGIN_MIN más (B104). Es
+    la red de seguridad por si Arx muere, nunca quien lo levanta primero. Vacío sin plazo."""
+    return f" timeout {int(ttl_min) + NATIVE_MARGIN_MIN}m" if ttl_min else ""
+
+
 def _nft_put(name: str, element: str, timeout_min: int | None):
     """Añade un elemento a un set de Arx con su plazo (o sin él). Si ya estaba, `nft add` no le cambia el plazo: se
     quita y se vuelve a poner (un bloqueo sin plazo sobre uno de 60 min caducaría a los 60 min con el viejo)."""
     if _nft_has(name, element):
         subprocess.run(["nft", "delete", "element", "inet", "arx", name, f"{{ {element} }}"],
                        capture_output=True, text=True, timeout=15)
-    timeout = f" timeout {timeout_min}m" if timeout_min else ""
-    return subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
+    return subprocess.run(["nft", "add", "element", "inet", "arx", name,
+                           f"{{ {element}{_native_timeout(timeout_min)} }}"],
                           capture_output=True, text=True, timeout=15)
 
 
@@ -3744,7 +3770,7 @@ def _nft_has(name: str, element: str) -> bool:
         return True  # sin saberlo, no se anuncia que desapareció
 
 
-_kernel_verified: dict = {"gen": None, "sig": None, "at": 0.0}  # M5.3: la última vez que todo estaba
+_kernel_verified: dict = {"gen": None, "sig": None, "at": 0.0, "epoch": None}  # M5.3: la última vez que todo estaba
 
 
 def _confined_cgroups(confines: list[dict]) -> list:
@@ -3798,8 +3824,15 @@ def restore_kernel_blocks(now=None) -> dict | None:
     for b in blocks:
         if not (isinstance(b.get("revert"), dict) and b["revert"].get("tool") in _NFT_ELEMENT):
             continue
+        if b["revert"].get("tool") == "nft_flood":
+            # la marca de una inundación la gobierna el kernel: cae FLAG_MIN después de que PARE (su set es dinámico y
+            # cada exceso la renueva), y el registro de Arx solo guarda un máximo. Que ya no esté significa que paró:
+            # reponerla volvería a estrangular a quien ya no hace nada, con un aviso falso de firewall vaciado (B104)
+            continue
         exp = _parse_dt(b.get("expires_at"))
-        if (exp and exp > now) or (exp is None and b.get("decision") in BLOCK_DECISIONS):
+        # B104: lo que está a punto de caducar no se repone ni cuenta como «falta»: el kernel pudo soltarlo ya (su plazo
+        # iba a la par en versiones anteriores) y Arx lo expira en el próximo paso; reponerlo sería alargarlo
+        if (exp and (exp - now).total_seconds() > KERNEL_GRACE_S) or (exp is None and b.get("decision") in BLOCK_DECISIONS):
             active.append((b, exp))
     # M5.3: un bloqueo solo sale del kernel por una transacción de nftables (un flush, un `delete element`), y cada
     # transacción sube la generación. Con la misma generación y los mismos bloqueos que la última vez que todo
@@ -3824,8 +3857,14 @@ def restore_kernel_blocks(now=None) -> dict | None:
         if gen is not None and not report["failed"]:
             _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
         return None
+    epoch = _tracking["epoch"]
     if not _nft_setup():
         return None
+    # B104: la tabla de Arx no existía (la acaba de crear `_nft_setup`, aquí o en otro camino desde la última vez que se
+    # miró, o es la primera mirada desde que Arx arrancó): un reinicio o un flush del firewall entero. Si seguía en pie
+    # y faltan elementos con tiempo por delante, no fue un reinicio
+    flushed = _tracking["epoch"] != epoch or v.get("epoch") != _tracking["epoch"]
+    v["epoch"] = _tracking["epoch"]
     if any(b["revert"].get("tool") == "nft_net" for b, _exp in active):
         _nft_setup_net()
     missing, restored = 0, 0
@@ -3845,7 +3884,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
             if _nft_has(name, element):
                 continue
             missing += 1
-            timeout = f" timeout {max(1, int((exp - now).total_seconds() // 60) + 1)}m" if exp else ""
+            timeout = _native_timeout(max(1, int((exp - now).total_seconds() // 60) + 1)) if exp else ""
             try:
                 r = subprocess.run(["nft", "add", "element", "inet", "arx", name, f"{{ {element}{timeout} }}"],
                                    capture_output=True, text=True, timeout=15)
@@ -3856,12 +3895,19 @@ def restore_kernel_blocks(now=None) -> dict | None:
         _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
     if not missing:
         return None
+    if flushed:
+        return {"sev": "high", "kind": "firewall_reset",
+                "fp_key": f"firewall_reset|el firewall se vació (reinicio o flush): {restored} de {missing} bloqueos repuestos",
+                "detail": tr("the firewall was emptied (reboot or flush): {restored} of {missing} "
+                             "blocks put back", restored=restored, missing=missing),
+                "why": tr("a reboot explains it; if you did not reboot, someone with root deleted "
+                          "Arx's rules")}
+    # B104: la tabla seguía ahí y faltaban elementos con tiempo por delante: no es un reinicio
     return {"sev": "high", "kind": "firewall_reset",
-            "fp_key": f"firewall_reset|el firewall se vació (reinicio o flush): {restored} de {missing} bloqueos repuestos",
-            "detail": tr("the firewall was emptied (reboot or flush): {restored} of {missing} "
-                         "blocks put back", restored=restored, missing=missing),
-            "why": tr("a reboot explains it; if you did not reboot, someone with root deleted "
-                      "Arx's rules")}
+            "fp_key": f"firewall_reset|faltaban bloqueos en el kernel con la tabla de Arx en pie: {restored} de {missing} repuestos",
+            "detail": tr("{missing} block(s) were missing from the kernel while Arx's table was still there: {restored} "
+                         "put back", restored=restored, missing=missing),
+            "why": tr("not a reboot: someone with root deleted elements of Arx's sets, or nftables dropped them")}
 
 
 def _nft_chain(listing: str, name: str) -> str:
@@ -4953,7 +4999,8 @@ def _isolate_container(pid: int, finding: dict) -> list[str]:
             continue
         try:
             r = subprocess.run(["nft", "add", "element", "inet", "arx", f"ctr_iso{fam}",
-                                f"{{ {ip} timeout {DEFAULT_TTL_MIN}m }}"], capture_output=True, text=True, timeout=15)
+                                f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
+                               timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             continue
         if r.returncode == 0:
@@ -5137,7 +5184,8 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
         if not _nft_setup():
             return tr("nftables present but the arx table could not be prepared"), None
         r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
-                            f"{{ {ip} timeout {DEFAULT_TTL_MIN}m }}"], capture_output=True, text=True, timeout=15)
+                            f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"], capture_output=True, text=True,
+                           timeout=15)
         if r.returncode != 0:
             return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
         revert = {"tool": "nft_tarpit", "ip": ip}
@@ -5175,7 +5223,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             if not _nft_setup():
                 return tr("nftables present but the arx table could not be prepared"), None
             r = subprocess.run(["nft", "add", "element", "inet", "arx", f"block_{proto}",
-                                f"{{ {port} timeout {DEFAULT_TTL_MIN}m }}"],
+                                f"{{ {port}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
                                capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
                 revert = {"tool": "nft", "port": port, "proto": proto}
@@ -5286,7 +5334,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                 if not _nft_setup():
                     return tr("nftables present but the arx table could not be prepared"), None
                 r = subprocess.run(["nft", "add", "element", "inet", "arx", f"tarpit{fam}",
-                                    f"{{ {ip} timeout {DEFAULT_TTL_MIN}m }}"],
+                                    f"{{ {ip}{_native_timeout(DEFAULT_TTL_MIN)} }}"],
                                    capture_output=True, text=True, timeout=15)
                 if r.returncode == 0:
                     revert = {"tool": "nft_tarpit", "ip": ip}

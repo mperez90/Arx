@@ -1,0 +1,200 @@
+"""Arx · ai.health: si el proveedor del modelo contesta (B106, 0.1.1.1).
+
+Señuelo HTV-FS01, 12-dic: Moonshot suspendió la cuenta por falta de saldo a las 16:34 UTC. Desde entonces cada caza,
+cada veredicto y cada pendiente fallaban con un 429, y `arx doctor` seguía diciendo «✓ model»: solo miraba la
+configuración y el presupuesto, no lo que el proveedor contestaba. La IA del servidor llevó 36 horas parada sin que
+ningún indicador lo dijera.
+
+Aquí queda lo que de verdad pasó en la última llamada a cada proveedor: la hora, si contestó y, si no, por qué, en
+clases que el código reconoce por el código HTTP y el texto del error:
+  · «billing»: saldo agotado o cuenta suspendida (402; 429/400/403 con «balance», «quota», «suspended»…);
+  · «key»: la clave rechazada (401, 403);
+  · «rate»: límite de peticiones (429 sin señas de saldo);
+  · «server»: caída del proveedor (5xx);
+  · «network»: no se llegó a él (DNS, conexión, tiempo).
+Una respuesta vacía, cortada o sin JSON NO es un proveedor caído: se cuenta aparte (`bad_answers`) y no cambia el estado.
+
+Lo leen el doctor (`check_model`), `arx status`, `arx ai status` y el guardián, que avisa UNA vez cuando ningún
+proveedor contesta y otra cuando vuelven (`ai_provider_down`, `ai_provider_back`). Lo escribe el motor en cada llamada
+real; nunca una excepción de aquí tumba una respuesta.
+"""
+from __future__ import annotations
+
+import re
+import threading
+import time
+import urllib.error
+from datetime import datetime, timezone
+
+from arx import config, redact
+from arx.i18n import tr
+
+_lock = threading.Lock()
+DETAIL_MAX = 200
+# Lo transitorio (límite, caída, red) solo cuenta como caído a partir de dos seguidos; el saldo y la clave, a la primera
+TRANSIENT_FAILS = 2
+_BILLING_RE = re.compile(r"balance|billing|quota|suspend|insufficient|credit|payment|top up|recharge|arrears|overdue",
+                         re.I)
+# Lo que el código HTTP dice por sí solo cuando el texto no habla de saldo
+_BY_CODE = {401: "key", 402: "billing", 403: "key", 429: "rate"}
+
+
+def _path():
+    return config.state_dir() / "ai_health.json"
+
+
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+
+
+def _body(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read()
+    except Exception:  # noqa: BLE001 - un cuerpo que no se puede leer no cambia la clase
+        return ""
+    try:
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def classify(exc: BaseException) -> tuple[str, int | None, str]:
+    """(clase, código HTTP o None, texto corto sin secretos) de lo que lanzó la llamada al proveedor. La clase «format»
+    es una respuesta que no se entendió, no un proveedor que no contesta."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        body = _body(exc)
+        text = " ".join((body or str(exc)).split())
+        if code in (400, 402, 403, 429) and _BILLING_RE.search(body):
+            cls = "billing"
+        elif code in _BY_CODE:
+            cls = _BY_CODE[code]
+        elif 500 <= code <= 599:
+            cls = "server"
+        else:
+            cls = "http"
+        return cls, code, redact.scrub(text)[:DETAIL_MAX]
+    if isinstance(exc, urllib.error.URLError):
+        return "network", None, redact.scrub(str(getattr(exc, "reason", None) or exc))[:DETAIL_MAX]
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return "network", None, redact.scrub(f"{type(exc).__name__}: {exc}")[:DETAIL_MAX]
+    if isinstance(exc, (ValueError, KeyError, IndexError, TypeError)):
+        return "format", None, redact.scrub(f"{type(exc).__name__}: {exc}")[:DETAIL_MAX]
+    return "http", None, redact.scrub(f"{type(exc).__name__}: {exc}")[:DETAIL_MAX]
+
+
+def load() -> dict:
+    data = config.read_json(_path(), {}) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _update(prov: str, change) -> None:
+    with _lock:
+        try:
+            data = load()
+            st = data.get(prov) if isinstance(data.get(prov), dict) else {}
+            data[prov] = change(dict(st))
+            config.write_json(_path(), data)
+        except Exception:  # noqa: BLE001 - apuntar la salud nunca tumba una respuesta
+            pass
+
+
+def note_ok(prov: str, model: str | None, now: float | None = None) -> None:
+    t = time.time() if now is None else now
+
+    def change(st: dict) -> dict:
+        return {**st, "last_ok": t, "model": model, "fails": 0, "last_error": None}
+    _update(prov, change)
+
+
+def note_error(prov: str, model: str | None, exc: BaseException, now: float | None = None) -> None:
+    t = time.time() if now is None else now
+    cls, code, text = classify(exc)
+
+    def change(st: dict) -> dict:
+        if cls == "format":
+            return {**st, "model": model, "bad_answers": int(st.get("bad_answers") or 0) + 1, "last_bad": t}
+        prev = st.get("last_error") if isinstance(st.get("last_error"), dict) else None
+        since = float(prev.get("since") or t) if prev and prev.get("class") == cls else t
+        return {**st, "model": model, "fails": int(st.get("fails") or 0) + 1,
+                "last_error": {"at": t, "since": since, "class": cls, "code": code, "detail": text}}
+    _update(prov, change)
+
+
+def provider_state(prov: str, data: dict | None = None) -> dict | None:
+    """Lo que se sabe de este proveedor, o None si nunca se le llamó: `failing` cuando su última llamada falló por algo
+    que no fue el formato de la respuesta."""
+    st = (data if data is not None else load()).get(prov)
+    if not isinstance(st, dict):
+        return None
+    err = st.get("last_error") if isinstance(st.get("last_error"), dict) else None
+    last_ok = st.get("last_ok")
+    failing = bool(err) and (last_ok is None or float(err.get("at") or 0) > float(last_ok or 0))
+    return {"failing": failing, "fails": int(st.get("fails") or 0), "last_ok": last_ok, "model": st.get("model"),
+            "class": err.get("class") if failing else None, "code": err.get("code") if failing else None,
+            "detail": err.get("detail") if failing else None, "since": err.get("since") if failing else None,
+            "bad_answers": int(st.get("bad_answers") or 0)}
+
+
+def _counts(st: dict) -> bool:
+    """¿Este fallo ya cuenta como proveedor caído? El saldo y la clave, a la primera; lo transitorio, repetido."""
+    return st["failing"] and (st["class"] in ("billing", "key") or st["fails"] >= TRANSIENT_FAILS)
+
+
+def failing(cfg: dict | None) -> list[tuple[str, dict]]:
+    """Los proveedores configurados cuya última llamada falló, en el orden en que Arx los prueba."""
+    cfg = cfg if cfg is not None else (config.load_config() or {})
+    data = load()
+    out = []
+    for prov in (cfg.get("fallback_order") or list(cfg.get("providers") or {})):
+        st = provider_state(prov, data)
+        if st and st["failing"]:
+            out.append((prov, st))
+    return out
+
+
+def down(cfg: dict | None, now: float | None = None) -> dict | None:
+    """Cuando NINGÚN proveedor configurado contesta: {"since": hora, "providers": [(prov, estado)…]}. Si alguno nunca
+    se ha probado, no se afirma nada (None): no se da por caído lo que no se ha visto fallar."""
+    cfg = cfg if cfg is not None else (config.load_config() or {})
+    provs = list(cfg.get("fallback_order") or list(cfg.get("providers") or {}))
+    if not provs:
+        return None
+    data = load()
+    states = []
+    for prov in provs:
+        st = provider_state(prov, data)
+        if st is None or not _counts(st):
+            return None
+        states.append((prov, st))
+    since = min(float(st["since"] or st.get("last_ok") or 0) for _p, st in states)
+    return {"since": _iso(since), "since_t": since, "providers": states}
+
+
+def class_text(cls: str | None) -> str:
+    return {"billing": tr("account suspended or out of balance"), "key": tr("the key was rejected"),
+            "rate": tr("rate limited by the provider"), "server": tr("the provider is failing"),
+            "network": tr("could not be reached"), "http": tr("unexpected answer")}.get(cls or "", tr("failed"))
+
+
+def describe(prov: str, st: dict) -> str:
+    """Una línea: «kimi: cuenta suspendida o sin saldo desde el 12-12 16:34 UTC (HTTP 429: …) · última buena: …»."""
+    since = _iso(float(st["since"])) if st.get("since") else "?"
+    code = tr(" (HTTP {code}: {msg})", code=st["code"], msg=(st.get("detail") or "")[:90]) if st.get("code") \
+        else (tr(" ({msg})", msg=(st.get("detail") or "")[:90]) if st.get("detail") else "")
+    good = _iso(float(st["last_ok"])) if st.get("last_ok") else tr("never")
+    return tr("{prov}: {what} since {since} UTC{code} · last good answer: {good}", prov=prov,
+              what=class_text(st.get("class")), since=since[:16].replace("T", " "), code=code,
+              good=good[:16].replace("T", " ") if st.get("last_ok") else good)
+
+
+def fix_for(prov: str, st: dict) -> str:
+    cls = st.get("class")
+    if cls == "billing":
+        return tr("top up the {prov} account (its console), then:  arx ai key test {prov}", prov=prov)
+    if cls == "key":
+        return tr("the {prov} key is not accepted:  arx ai key set {prov}", prov=prov)
+    if cls == "rate":
+        return tr("wait, or lower ai.pending_after_h and the hunt cadence; then:  arx ai key test {prov}", prov=prov)
+    return tr("check the network from this host and the provider status page; then:  arx ai key test {prov}",
+              prov=prov)

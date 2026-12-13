@@ -1,6 +1,6 @@
 # Manual de Arx Core
 
-Versión 0.1.1 · [English version](manual.md) · `man arx` una vez instalado
+Versión 0.1.1.1 · [English version](manual.md) · `man arx` una vez instalado
 
 Arx se usa desde la terminal. El agente no tiene interfaz web, a propósito: un agente que defiende un servidor
 no debería añadirle otra página de inicio de sesión. Desde el móvil lo sigues y le respondes a través
@@ -1350,6 +1350,8 @@ resumen:
 | «… envió N MB en los últimos 10 min; a esta hora nunca envió más de …» (alto) | Un servicio que atiende la red: limitó su salida a 1 MB/s durante una hora (sigue funcionando, despacio). Los demás (una copia, un temporizador): solo el aviso | Un volcado de tu base de datos o de ficheros saliendo: averigua qué envió y adónde. Una transferencia grande legítima: `sudo arx undo <id>` y «Es normal» |
 | «… entró en HTTP/FTP/SMB/PG desde un sitio nuevo» (medio): una cuenta conocida, desde una red que nunca usó para ese servicio | Lo registró y avisó (las redes se aprenden mientras madura la base) | Un viaje o una oficina nueva: «Es normal» o `arx accept <id>`. Si no, cambia esa contraseña |
 | «… entró justo después de N intentos fallidos desde allí» (crítico): una contraseña adivinada | Bloqueó esa IP (temporal) y avisó | Cambia esa contraseña ya y revisa qué hizo la cuenta; PostgreSQL necesita `log_connections = on` para vigilarse |
+| «N fallos de autenticación desde IP» (alto): una ráfaga, 6 o más en 10 minutos | Bloqueó esa IP (1 h la primera vez; más cada vez que vuelve: 6 h, 24 h, 7 días), también sin `--enforce` | Nada, salvo que sea tuya: `sudo arx unblock <ip>` |
+| «Fuerza bruta lenta desde IP: N credenciales rechazadas en M conexiones a lo largo de H h» (alto): un atacante paciente, nunca 6 en 10 minutos pero 20 credenciales, 8 conexiones que acabaron sin entrar o 3 nombres de cuenta que no existen aquí, en 24 horas (desde 0.1.1.1) | Bloqueó esa IP 6 h la primera vez (una hora acabaría antes de su siguiente intento), después la misma escalera. Desde una dirección por la que alguien que este servidor conoce entra: solo aviso, sin bloqueo | Un script tuyo con una contraseña vieja, o el equipo tomado de un compañero: arréglalo allí. Un atacante: nada que hacer |
 | Acceso desde un origen desconocido | Lo anotó y empezó la historia de esa cuenta; cerró la cuenta si lo que hizo después confirmó una intrusión, o con tu decisión o la del operador (nunca root ni la última cuenta de administración) | `sudo arx unlock <cuenta>` solo cuando sepas que era legítimo. Para root o la última cuenta de administración: `sudo arx authorize <id>` bloquea ese origen y cierra esa sesión |
 | Una tarea de cron plantada, un bit SUID, una segunda cuenta root, un fichero crítico cambiado (un bit SUID o SGID se ve en el momento en que se pone, aunque el fichero se borre enseguida) | Avisó y pidió tu decisión | `sudo arx authorize <id>`, o `sudo arx accept <id>` si fuiste tú |
 | Un intento denegado de abrir un fichero sensible | Avisó (desde auditd), con usuario, programa y proceso | Averigua por qué lo intentó ese servicio |
@@ -2232,6 +2234,14 @@ Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa:
 aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-maintenance.slice` (ejecuta
 `true` y se recoge al momento). Las comprobaciones corren a la vez con un límite total (4,5 s sin las
 opciones de red): una que no contesta a tiempo sale como aviso, nunca como bien.
+
+**La comprobación del modelo te dice cuándo el proveedor dejó de contestar** (desde 0.1.1.1). Cada llamada real que
+hace Arx (un veredicto, la caza, un pendiente) deja lo que el proveedor contestó: `✓` o la clase del fallo (cuenta
+suspendida o sin saldo, clave rechazada, límite de peticiones, proveedor caído, no se pudo llegar), desde cuándo y la
+última respuesta buena. Una cuenta sin saldo o una clave rechazada es `✗` a la primera; lo transitorio, a partir de
+la segunda vez seguida. Cuando ningún proveedor configurado contesta, `arx doctor`, `arx status` y `arx ai status` lo
+dicen, el guardián escribe un aviso `ai_provider_down` (alto) y lo manda a tus canales, y uno `ai_provider_back`
+cuando una llamada vuelve a funcionar. `arx ai key test <proveedor>` es la forma más rápida de probar tras arreglarlo.
 
 ---
 

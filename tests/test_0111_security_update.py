@@ -1,0 +1,514 @@
+"""v0.1.1.1 · actualización de seguridad: B104, B105 y B106 (señuelo HTV-FS01, 2026-12-13).
+
+B104: el plazo nativo de nftables vencía unos segundos antes que el de Arx y un barrido en ese hueco daba el bloqueo
+por borrado («el firewall se vació», alto, falso). Ahora el kernel va un minuto por detrás, lo que está a punto de
+caducar no cuenta como «falta», la marca de una inundación la gobierna el kernel, y «la tabla seguía en pie» no se
+llama reinicio.
+B105: tres atacantes probaban 2-3 contraseñas cada 45-90 min durante un día (85, 48 y 15 fallos) y nunca llegaron a 6
+en 10 min. La memoria de 24 h por IP cuenta credenciales, conexiones sin entrar y nombres de cuenta inexistentes; el
+bloqueo dura más que su cadencia; desde una dirección por la que alguien entra, solo aviso.
+B106: Kimi suspendida por saldo 36 h con el doctor en verde. El motor apunta lo que el proveedor contestó de verdad;
+el doctor, `arx status` y `arx ai status` lo dicen; el guardián avisa una vez al caer y otra al volver.
+Corre con:  python -m unittest discover -s tests
+"""
+import io
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import json  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+import urllib.error  # noqa: E402
+from contextlib import redirect_stdout  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import config  # noqa: E402
+from arx.modules import response, sensors  # noqa: E402
+
+IP = "203.0.113.7"
+T0 = 1_800_000_000.0   # un instante cualquiera, en el minuto 0 de una hora
+
+
+def _isolate():
+    d = tempfile.mkdtemp()
+    os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
+    os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
+    os.environ["ARX_POLAR_ENV"] = "sandbox"
+    response._tracking.update(ok_until=0.0, epoch=0)
+    response._kernel_verified.update(gen=None, sig=None, at=0.0, epoch=None)
+    return d
+
+
+# ── B104 ──────────────────────────────────────────────────────────────────────
+class NativeTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        _isolate()
+
+    def test_the_kernel_runs_one_minute_behind_arx(self):
+        self.assertEqual(response._native_timeout(60), " timeout 61m")
+        self.assertEqual(response._native_timeout(response.SLOW_TTL_MIN), f" timeout {response.SLOW_TTL_MIN + 1}m")
+        self.assertEqual(response._native_timeout(None), "")
+
+    def test_every_element_arx_puts_in_a_set_carries_the_margin(self):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(" ".join(argv))
+
+            class R:
+                returncode, stdout, stderr = 0, "", ""
+            return R()
+        with mock.patch.object(response.subprocess, "run", run), mock.patch.object(response, "_nft_has", lambda *a: False):
+            response._nft_put("block_ipv4", IP, 60)
+        self.assertIn(f"nft add element inet arx block_ipv4 {{ {IP} timeout 61m }}", calls)
+
+
+class KernelCheckTests(unittest.TestCase):
+    """`restore_kernel_blocks` con la caducidad nativa a la vista."""
+
+    def setUp(self):
+        _isolate()
+        self.calls, self.present, self.create_table = [], False, False
+        test = self
+
+        def run(argv, **kw):
+            test.calls.append(" ".join(argv))
+
+            class R:
+                stdout, stderr = "", ""
+                returncode = (0 if test.present else 1) if argv[:2] == ["nft", "get"] else 0
+            return R()
+
+        def setup():
+            if test.create_table:
+                response._tracking["epoch"] += 1
+            return True
+        for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_nft_setup", setup),
+                                 (response.subprocess, "run", run),
+                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}")):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def _added(self):
+        return [c for c in self.calls if c.startswith("nft add element")]
+
+    def test_a_block_about_to_expire_is_neither_missing_nor_put_back(self):
+        """El caso del señuelo: 60 min de bloqueo, el barrido cae en el último segundo."""
+        response.register_block({"detail": "scan"}, {"tool": "nft_ip", "ip": IP}, ttl_min=60, now=self.now)
+        reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=59, seconds=58))
+        self.assertIsNone(reset)
+        self.assertEqual(self._added(), [])
+
+    def test_the_grace_is_two_minutes(self):
+        response.register_block({"detail": "scan"}, {"tool": "nft_ip", "ip": IP}, ttl_min=60, now=self.now)
+        self.assertIsNone(response.restore_kernel_blocks(now=self.now + timedelta(minutes=58, seconds=30)))
+        reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=57))
+        self.assertIsNotNone(reset)
+        self.assertEqual(len(self._added()), 1)
+        self.assertIn("timeout 5m", self._added()[0])   # 3 min que quedan, redondeados arriba, más el margen
+
+    def test_a_flood_mark_is_the_kernels_to_drop(self):
+        """Cae FLAG_MIN después de que PARE la inundación: que ya no esté significa que paró, no que se vació nada."""
+        response.register_block({"detail": "flood"}, {"tool": "nft_flood", "ip": IP, "set": "flood_r"}, now=self.now)
+        self.assertIsNone(response.restore_kernel_blocks(now=self.now + timedelta(minutes=15)))
+        self.assertEqual(self._added(), [])
+
+    def test_missing_with_the_table_up_is_not_called_a_reboot(self):
+        response.register_block({"detail": "ip"}, {"tool": "nft_ip", "ip": IP}, ttl_min=60, now=self.now)
+        self.present = True
+        self.assertIsNone(response.restore_kernel_blocks(now=self.now + timedelta(minutes=1)))   # todo en su sitio
+        self.present = False
+        reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=2))
+        self.assertEqual(reset["kind"], "firewall_reset")
+        self.assertIn("tabla de Arx en pie", reset["detail"])
+        self.assertIn("1 de 1", reset["detail"])
+        self.assertNotIn("reinicio o flush", reset["detail"])
+
+    def test_a_recreated_table_is_a_reboot_or_a_flush(self):
+        response.register_block({"detail": "ip"}, {"tool": "nft_ip", "ip": IP}, ttl_min=60, now=self.now)
+        self.present = True
+        response.restore_kernel_blocks(now=self.now + timedelta(minutes=1))
+        self.present, self.create_table = False, True
+        reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=2))
+        self.assertIn("reinicio o flush", reset["detail"])
+
+    def test_the_first_look_after_a_start_with_blocks_missing_is_a_reboot(self):
+        response.register_block({"detail": "ip"}, {"tool": "nft_ip", "ip": IP}, ttl_min=60, now=self.now)
+        reset = response.restore_kernel_blocks(now=self.now + timedelta(minutes=2))
+        self.assertIn("reinicio o flush", reset["detail"])
+        self.assertIn("timeout 60m", self._added()[0])   # 58 min + 1 de redondeo + 1 de margen
+
+
+# ── B105 ──────────────────────────────────────────────────────────────────────
+class SlowBruteForceTests(unittest.TestCase):
+    def setUp(self):
+        _isolate()
+        self.lines = []
+        for p in (mock.patch.object(sensors, "_journal_sshd_lines", lambda: self._take()),
+                  mock.patch.object(sensors, "_tail_new", lambda path, key: ([], False)),
+                  mock.patch.object(sensors, "_log_vanished", lambda path: None),
+                  mock.patch.object(sensors, "AUTH_LOGS", []),
+                  mock.patch.object(sensors, "local_auth_findings", lambda now=None: [])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.port = 40000
+
+    def _take(self):
+        out, self.lines = self.lines, []
+        return out
+
+    def _connection(self, user: str, tries: int, invalid: bool, ip: str = IP) -> None:
+        """Lo que sshd escribe por una conexión que prueba `tries` contraseñas y no entra."""
+        self.port += 1
+        inv = "invalid user " if invalid else ""
+        if invalid:
+            self.lines.append(f"Invalid user {user} from {ip} port {self.port}")
+        for _ in range(tries):
+            self.lines.append(f"Failed password for {inv}{user} from {ip} port {self.port} ssh2")
+        self.lines.append(f"Connection closed by {'invalid' if invalid else 'authenticating'} user {user} {ip} "
+                          f"port {self.port} [preauth]")
+
+    def _read(self, now: float) -> list[dict]:
+        return [e for e in sensors.read_auth_log(now=now) if e.get("kind") == "auth_bruteforce"]
+
+    def test_the_decoy_attacker_is_caught_by_its_invented_account_names(self):
+        """2.57.121.112: 3 contraseñas por conexión, una conexión cada 45 min, 17 usuarios que no existen."""
+        users = ["admin", "oracle", "test", "ubuntu"]
+        found = []
+        for i, u in enumerate(users):
+            self._connection(u, 3, invalid=True)
+            found += self._read(T0 + i * 45 * 60)
+        self.assertEqual(len(found), 1)   # al tercer nombre inventado; el cuarto, 45 min después, no repite el aviso
+        f = found[0]
+        self.assertTrue(f["target"]["slow"])
+        self.assertEqual(f["fp_key"], f"auth_bruteforce|lenta|{IP}")
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("nombres de cuenta que no existen aquí", f["detail"])
+        self.assertIn("fuerza bruta lenta", f["detail"])
+        self.assertEqual(f["target"]["invalid_users"], ["admin", "oracle", "test"])
+        self.assertNotIn("known", f["target"])
+
+    def test_it_never_looks_like_a_burst(self):
+        """Ninguna de esas conexiones llega a 6 fallos en 10 min: la ventana corta no dice nada."""
+        for i, u in enumerate(["admin", "oracle"]):
+            self._connection(u, 3, invalid=True)
+            self.assertEqual(self._read(T0 + i * 45 * 60), [])
+
+    def test_too_many_connections_without_logging_in(self):
+        """193.46.255.86: siempre `admin`, que aquí no existe pero es un solo nombre; 16 conexiones en 19 h."""
+        found, at = [], []
+        for i in range(10):
+            self._connection("admin", 2, invalid=True)
+            got = self._read(T0 + i * 70 * 60)
+            found += got
+            at += [i] * len(got)
+        self.assertEqual(at, [7, 8, 9])   # a la octava conexión; y mientras siga, un aviso por hora
+        self.assertIn("conexiones que acabaron sin entrar", found[0]["detail"])
+        self.assertNotIn("credenciales rechazadas en 24 h", found[0]["detail"])   # 16 fallos: aún no
+        self.assertEqual(found[0]["target"]["conns"], sensors.SLOW_CONNS)
+
+    def test_too_many_rejected_credentials(self):
+        """Un nombre que existe (root), tres contraseñas por conexión (MaxAuthTries), una conexión cada 15 min: a la
+        séptima van 21 credenciales y solo 7 conexiones."""
+        found, at = [], []
+        for i in range(8):
+            self._connection("root", 3, invalid=False)
+            got = self._read(T0 + i * 15 * 60)
+            found += got
+            at += [i] * len(got)
+        self.assertEqual(at, [6])
+        self.assertIn("credenciales rechazadas en 24 h", found[0]["detail"])
+        self.assertNotIn("conexiones que acabaron sin entrar", found[0]["detail"])
+        self.assertEqual((found[0]["target"]["fails"], found[0]["target"]["conns"]), (21, 7))
+        self.assertEqual((found[0]["target"]["user"], found[0]["target"]["invalid_users"]), ("root", []))
+
+    def test_one_notice_per_hour_at_most_while_it_goes_on(self):
+        for i, u in enumerate(["admin", "oracle", "test"]):
+            self._connection(u, 3, invalid=True)
+            self._read(T0 + i * 20 * 60)                        # avisa a los 40 min (tercer nombre)
+        self._connection("guest", 3, invalid=True)
+        self.assertEqual(self._read(T0 + 70 * 60), [])          # dentro de la hora: ya avisado
+        self._connection("backup", 3, invalid=True)
+        again = self._read(T0 + 105 * 60)                       # pasada la hora y sigue: otra vez
+        self.assertEqual(len(again), 1)
+        self.assertEqual(again[0]["target"]["invalid_users"], ["admin", "backup", "guest", "oracle", "test"])
+
+    def test_a_burst_in_the_same_batch_is_told_once(self):
+        """Seis nombres inventados de golpe: la ráfaga avisa y bloquea; lo lento no repite el mismo origen."""
+        for u in ("a", "b", "c", "d", "e", "f"):
+            self._connection(u, 1, invalid=True)
+        found = self._read(T0)
+        self.assertEqual(len(found), 1)
+        self.assertNotIn("slow", found[0]["target"])
+
+    def test_someone_who_logged_in_from_there_marks_it_known(self):
+        self.lines.append(f"Accepted publickey for mperez from {IP} port 39000 ssh2: ED25519 SHA256:abcdefghijklmnopq")
+        self._read(T0)
+        found = []
+        for i, u in enumerate(["admin", "oracle", "test"]):
+            self._connection(u, 3, invalid=True)
+            found += self._read(T0 + (i + 1) * 30 * 60)
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0]["target"]["known"])
+        self.assertIn("alguien entró desde esta dirección", found[0]["why"])
+
+    def test_the_memory_forgets_what_is_older_than_a_day(self):
+        self._connection("admin", 3, invalid=True)
+        self._read(T0)
+        self._connection("oracle", 3, invalid=True)
+        self._read(T0 + 25 * 3600)
+        self._connection("test", 3, invalid=True)
+        self.assertEqual(self._read(T0 + 25 * 3600 + 1200), [])   # «admin» ya no cuenta: solo dos nombres en 24 h
+        slow = config.read_json(sensors._window_path("auth_slow"), {})
+        self.assertEqual(sorted(slow[IP]["invalid"]), ["oracle", "test"])
+
+    def test_the_memory_is_bounded(self):
+        for i in range(sensors.SLOW_MAX_IPS + 50):
+            self.lines.append(f"Failed password for root from 198.51.{i // 256}.{i % 256} port 5 ssh2")
+        self._read(T0)
+        slow = config.read_json(sensors._window_path("auth_slow"), {})
+        self.assertLessEqual(len(slow), sensors.SLOW_MAX_IPS)
+
+    def test_the_fast_detector_is_untouched(self):
+        for _ in range(6):
+            self.lines.append(f"Failed password for root from {IP} port 5 ssh2")
+        found = self._read(T0)
+        self.assertEqual(len(found), 1)
+        self.assertNotIn("slow", found[0]["target"])
+        self.assertIn("6 fallos de autenticación", found[0]["detail"])
+
+
+class SlowResponseTests(unittest.TestCase):
+    def setUp(self):
+        _isolate()
+        self.now = datetime.now(timezone.utc)
+
+    def _finding(self, **target):
+        return {"sev": "high", "kind": "auth_bruteforce", "detail": "lenta", "fp_key": f"auth_bruteforce|lenta|{IP}",
+                "target": {"ip": IP, "user": "admin", "slow": True, **target}}
+
+    def test_the_first_block_of_a_slow_source_outlasts_its_cadence(self):
+        seen = []
+        with mock.patch.object(response, "_execute_tier1", lambda f, cfg, ttl_min=None: (seen.append(ttl_min), None)[1]
+                               and None or ("ok", {"tool": "nft_ip", "ip": IP})), \
+                mock.patch.object(response, "_net_offender", lambda *a: None):
+            response._net_block(self._finding(), {}, self.now, response.DEFAULT_TTL_MIN)
+        self.assertEqual(seen, [response.SLOW_TTL_MIN])
+
+    def test_a_repeat_offender_keeps_the_longer_of_the_two(self):
+        seen = []
+        with mock.patch.object(response, "_execute_tier1", lambda f, cfg, ttl_min=None: (seen.append(ttl_min), None)[1]
+                               and None or ("ok", {"tool": "nft_ip", "ip": IP})), \
+                mock.patch.object(response, "_net_offender", lambda *a: None):
+            response._net_block(self._finding(), {}, self.now, 1440)
+        self.assertEqual(seen, [1440])
+
+    def test_a_burst_keeps_its_hour(self):
+        seen = []
+        f = self._finding()
+        del f["target"]["slow"]
+        with mock.patch.object(response, "_execute_tier1", lambda f, cfg, ttl_min=None: (seen.append(ttl_min), None)[1]
+                               and None or ("ok", {"tool": "nft_ip", "ip": IP})), \
+                mock.patch.object(response, "_net_offender", lambda *a: None):
+            response._net_block(f, {}, self.now, response.DEFAULT_TTL_MIN)
+        self.assertEqual(seen, [response.DEFAULT_TTL_MIN])
+
+    def test_a_known_origin_is_alert_only(self):
+        with mock.patch.object(response, "_never_block_ips", lambda: set()), \
+                mock.patch.object(response, "_known_origins", lambda: {IP}):
+            reason = response.protected_reason(self._finding(), {})
+        self.assertIn("alguien que este servidor conoce entra desde esa IP", reason)
+        with mock.patch.object(response, "_never_block_ips", lambda: set()), \
+                mock.patch.object(response, "_known_origins", lambda: set()):
+            self.assertIn("revisa esa máquina", response.protected_reason(self._finding(known=True), {}))
+            self.assertIsNone(response.protected_reason(self._finding(), {}))
+
+    def test_a_burst_from_a_known_origin_is_still_blocked(self):
+        f = self._finding()
+        del f["target"]["slow"]
+        with mock.patch.object(response, "_never_block_ips", lambda: set()), \
+                mock.patch.object(response, "_known_origins", lambda: {IP}):
+            self.assertIsNone(response.protected_reason(f, {}))
+
+
+# ── B106 ──────────────────────────────────────────────────────────────────────
+def _http(code: int, body: str = "") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://api.example/v1", code, "x", {}, io.BytesIO(body.encode()))
+
+
+class HealthTests(unittest.TestCase):
+    def setUp(self):
+        _isolate()
+        from arx.ai import health
+        self.h = health
+        self.cfg = {"providers": {"kimi": "kimi-k3.1-pro"}, "fallback_order": ["kimi"]}
+
+    def test_the_decoy_error_is_a_billing_problem(self):
+        cls, code, text = self.h.classify(_http(429, '{"error":{"message":"Your account org-1 is suspended due to '
+                                                        'insufficient balance","type":"rate_limit_reached_error"}}'))
+        self.assertEqual((cls, code), ("billing", 429))
+        self.assertIn("insufficient balance", text)
+
+    def test_the_classes(self):
+        self.assertEqual(self.h.classify(_http(429, "slow down"))[0], "rate")
+        self.assertEqual(self.h.classify(_http(401, "bad key"))[0], "key")
+        self.assertEqual(self.h.classify(_http(402, ""))[0], "billing")
+        self.assertEqual(self.h.classify(_http(400, "Your credit balance is too low"))[0], "billing")
+        self.assertEqual(self.h.classify(_http(503, ""))[0], "server")
+        self.assertEqual(self.h.classify(urllib.error.URLError("dns"))[0], "network")
+        self.assertEqual(self.h.classify(TimeoutError())[0], "network")
+        self.assertEqual(self.h.classify(ValueError("not json"))[0], "format")
+
+    def test_a_secret_in_the_error_text_never_lands_on_disk(self):
+        from arx import redact
+        with mock.patch.object(redact, "known_secrets", lambda: ["sk-SECRET-123"]):
+            self.h.note_error("kimi", "m", _http(401, "key sk-SECRET-123 rejected"), now=T0)
+        self.assertNotIn("sk-SECRET-123", json.dumps(self.h.load()))
+
+    def test_the_engine_records_what_the_provider_answered(self):
+        from arx import engine
+        os.environ["ARX_KIMI_API_KEY"] = "x"
+        self.addCleanup(os.environ.pop, "ARX_KIMI_API_KEY", None)
+        down = {"on": True}
+
+        def post(url, headers, payload):
+            if down["on"]:
+                raise _http(429, "account suspended due to insufficient balance")
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+        eng = engine.Engine(self.cfg, post=post)
+        with self.assertRaises(engine.ProviderError):
+            eng.ask([{"role": "user", "content": "hi"}])
+        st = self.h.provider_state("kimi")
+        self.assertTrue(st["failing"])
+        self.assertEqual((st["class"], st["code"], st["fails"]), ("billing", 429, 1))
+        self.assertIsNotNone(self.h.down(self.cfg))
+        down["on"] = False
+        eng.ask([{"role": "user", "content": "hi"}])
+        st = self.h.provider_state("kimi")
+        self.assertFalse(st["failing"])
+        self.assertIsNone(self.h.down(self.cfg))
+
+    def test_a_bad_answer_is_not_a_provider_down(self):
+        self.h.note_error("kimi", "m", ValueError("not json"), now=T0)
+        st = self.h.provider_state("kimi")
+        self.assertFalse(st["failing"])
+        self.assertEqual(st["bad_answers"], 1)
+        self.assertIsNone(self.h.down(self.cfg))
+
+    def test_transient_trouble_counts_from_the_second_time(self):
+        self.h.note_error("kimi", "m", _http(503), now=T0)
+        self.assertIsNone(self.h.down(self.cfg))
+        self.h.note_error("kimi", "m", _http(503), now=T0 + 60)
+        d = self.h.down(self.cfg)
+        self.assertIsNotNone(d)
+        self.assertEqual(d["since_t"], T0)   # desde el primero de la racha
+
+    def test_a_working_fallback_means_the_ai_is_not_down(self):
+        cfg = {"providers": {"kimi": "m", "openai": "m"}, "fallback_order": ["kimi", "openai"]}
+        self.h.note_error("kimi", "m", _http(402), now=T0)
+        self.assertIsNone(self.h.down(cfg))          # openai nunca se probó: no se afirma nada
+        self.h.note_ok("openai", "m", now=T0)
+        self.assertIsNone(self.h.down(cfg))
+        self.assertEqual([p for p, _ in self.h.failing(cfg)], ["kimi"])
+
+    def test_the_doctor_fails_the_model_check_with_a_suspended_account(self):
+        from arx.modules import doctor
+        self.h.note_error("kimi", "kimi-k3.1-pro", _http(429, "suspended due to insufficient balance"), now=T0)
+        os.environ["ARX_KIMI_API_KEY"] = "x"
+        self.addCleanup(os.environ.pop, "ARX_KIMI_API_KEY", None)
+        c = doctor.check_model({"cfg": self.cfg, "opts": {}})
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("cuenta suspendida o sin saldo", c["detail"])
+        self.assertIn("ningún proveedor contesta", c["detail"])
+        self.assertIn("arx ai key test kimi", c["fix"])
+
+    def test_the_doctor_is_green_again_after_a_good_answer(self):
+        from arx.modules import doctor
+        os.environ["ARX_KIMI_API_KEY"] = "x"
+        self.addCleanup(os.environ.pop, "ARX_KIMI_API_KEY", None)
+        self.h.note_error("kimi", "m", _http(429, "insufficient balance"), now=T0)
+        self.h.note_ok("kimi", "m", now=T0 + 10)
+        self.assertEqual(doctor.check_model({"cfg": self.cfg, "opts": {}})["status"], "ok")
+
+    def test_ai_status_shows_the_provider_and_the_fix(self):
+        from arx.ai import cli as ai_cli
+        self.h.note_error("kimi", "m", _http(429, "insufficient balance"), now=T0)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ai_cli.status(self.cfg)
+        self.assertIn("proveedor      ✗ kimi: cuenta suspendida o sin saldo", out.getvalue())
+        self.assertIn("arreglo: recarga la cuenta de kimi", out.getvalue())
+
+    def test_the_guard_says_it_once_and_says_when_it_is_back(self):
+        from arx.modules import guard
+        sent = []
+        with mock.patch.object(guard.notify, "channels", lambda cfg=None: ["telegram"]), \
+                mock.patch.object(guard.notify, "send", lambda text, cfg=None, **k: sent.append(text)):
+            self.assertIsNone(guard._ai_health_notices(self.cfg, now=T0))        # nunca se probó: nada que decir
+            self.h.note_error("kimi", "m", _http(429, "insufficient balance"), now=T0)
+            first = guard._ai_health_notices(self.cfg, now=T0 + 1)
+            self.assertIn("no tiene ningún proveedor que conteste", first)
+            self.assertIn("recarga la cuenta de kimi", first)
+            self.assertIsNone(guard._ai_health_notices(self.cfg, now=T0 + 3600))   # una vez
+            self.h.note_ok("kimi", "m", now=T0 + 7200)
+            back = guard._ai_health_notices(self.cfg, now=T0 + 7201)
+            self.assertIn("vuelve a tener un proveedor", back)
+            self.assertIsNone(guard._ai_health_notices(self.cfg, now=T0 + 7300))
+        self.assertEqual(len(sent), 2)
+        kinds = [json.loads(line).get("kind") for line in
+                 (config.state_dir() / "incidents.jsonl").read_text().splitlines()]
+        self.assertEqual([k for k in kinds if str(k).startswith("ai_provider")], ["ai_provider_down", "ai_provider_back"])
+
+    def test_without_channels_the_record_is_still_written(self):
+        from arx.modules import guard
+        self.h.note_error("kimi", "m", _http(402), now=T0)
+        with mock.patch.object(guard.notify, "channels", lambda cfg=None: []), \
+                mock.patch.object(guard.notify, "send", side_effect=AssertionError("sin canal no se envía")):
+            self.assertIsNotNone(guard._ai_health_notices(self.cfg, now=T0 + 1))
+        text = (config.state_dir() / "incidents.jsonl").read_text()
+        self.assertIn("ai_provider_down", text)
+        self.assertNotIn('"kind": "incident"', text)   # un aviso propio: no cuenta como ataque en las métricas públicas
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class AnthropicRequestTests(unittest.TestCase):
+    """0.1.1.1: lo que cambia en la petición a Anthropic para los modelos actuales (Claude Opus 5.5 y familia)."""
+
+    def test_effort_travels_in_output_config(self):
+        from arx.engine import _build
+        _, _, payload = _build("anthropic", "k", "claude-opus-5-5", "sys", [{"role": "user", "content": "hi"}], 16000,
+                               {}, role="triage")
+        self.assertEqual(payload["output_config"], {"effort": "low"})
+        _, _, payload = _build("anthropic", "k", "claude-opus-5-5", None, [{"role": "user", "content": "hi"}], 16000,
+                               {}, role="critical")
+        self.assertEqual(payload["output_config"], {"effort": "max"})
+        self.assertNotIn("reasoning_effort", payload)
+
+    def test_the_result_tool_is_asked_for_not_forced(self):
+        from arx.engine import _build_json
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+        _, _, payload = _build_json("anthropic", "k", "claude-opus-5-5", None, [{"role": "user", "content": "judge"}],
+                                    16000, {}, schema, "verdicts")
+        self.assertEqual(payload["tool_choice"], {"type": "auto", "disable_parallel_tool_use": True})
+        self.assertEqual(payload["tools"][0]["name"], "verdicts")
+        self.assertIn("Use the verdicts tool to report the result.", payload["messages"][-1]["content"])
+
+    def test_kimi_and_openai_are_untouched(self):
+        from arx.engine import _build, _build_json
+        _, _, payload = _build("kimi", "k", "kimi-k3.1-pro", None, [{"role": "user", "content": "hi"}], 16000, {},
+                               role="triage")
+        self.assertEqual(payload["reasoning_effort"], "low")
+        self.assertNotIn("output_config", payload)
+        _, _, payload = _build_json("openai", "k", "gpt-5", None, [{"role": "user", "content": "hi"}], 16000, {},
+                                    {"type": "object", "properties": {}}, "r")
+        self.assertEqual(payload["response_format"]["type"], "json_schema")

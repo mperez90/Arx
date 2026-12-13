@@ -111,6 +111,13 @@ def status(cfg: dict) -> int:
                  d=", ".join(f"{p}/{dec.model_for(p)}" for p in provs)))
     print(tr("  keys           {v}  (arx ai key set <provider>)",
              v=" · ".join(f"{p} {'✓' if config.get_api_key(p) else '—'}" for p, _ in KEY_PROVIDERS)))
+    from arx.ai import health   # B106
+    for prov, st in health.failing(cfg):
+        print(tr("  provider       ✗ {v}", v=health.describe(prov, st)))
+        print(tr("                 fix: {v}", v=health.fix_for(prov, st)))
+    if health.down(cfg):
+        print(tr("  AI             ✗ no provider answers: hunts, verdicts and pending decisions are paused; the "
+                 "deterministic defense goes on"))
     print(tr("  mode           {m}", m=tr("SHADOW: it decides and records what it would do; Arx acts as always")
                                        if s["shadow"] else tr("ACTING within its levels")))
     names = {0: tr("explain"), 1: tr("ask"), 2: tr("reversible"), 3: tr("operator")}

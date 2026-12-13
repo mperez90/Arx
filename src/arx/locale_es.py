@@ -7046,4 +7046,69 @@ ES = {
         'La autoprotección de Arx la abrió la cuenta {a} hasta las {t} UTC',
     '{fp} accepted by {by}: it no longer counts in the attack story of {user}':
         '{fp} aceptado por {by}: deja de contar en la historia de ataque de {user}',
+    # 0.1.1.1 · B104, B105 y B106 (señuelo HTV-FS01, 2026-12-13)
+    "  AI provider    ✗ {v}":
+        "  proveedor IA   ✗ {v}",
+    "  AI             ✗ no provider answers: no hunts, verdicts or pending decisions (rules go on)  ⚠ arx doctor":
+        "  IA             ✗ ningún proveedor contesta: sin cazas, veredictos ni pendientes (las reglas siguen)  ⚠ arx doctor",
+    "{prov}: {what} since {since} UTC{code} · last good answer: {good}":
+        "{prov}: {what} desde el {since} UTC{code} · última respuesta buena: {good}",
+    "check the network from this host and the provider status page; then:  arx ai key test {prov}":
+        "revisa la red desde este servidor y la página de estado del proveedor; después:  arx ai key test {prov}",
+    " (HTTP {code}: {msg})":
+        " (HTTP {code}: {msg})",
+    "top up the {prov} account (its console), then:  arx ai key test {prov}":
+        "recarga la cuenta de {prov} (en su consola); después:  arx ai key test {prov}",
+    "the {prov} key is not accepted:  arx ai key set {prov}":
+        "la clave de {prov} no se acepta:  arx ai key set {prov}",
+    "wait, or lower ai.pending_after_h and the hunt cadence; then:  arx ai key test {prov}":
+        "espera, o baja ai.pending_after_h y la cadencia de la caza; después:  arx ai key test {prov}",
+    " ({msg})":
+        " ({msg})",
+    "account suspended or out of balance":
+        "cuenta suspendida o sin saldo",
+    "the key was rejected":
+        "la clave fue rechazada",
+    "rate limited by the provider":
+        "límite de peticiones del proveedor",
+    "the provider is failing":
+        "el proveedor falla",
+    "could not be reached":
+        "no se pudo llegar a él",
+    "unexpected answer":
+        "respuesta inesperada",
+    "  provider       ✗ {v}":
+        "  proveedor      ✗ {v}",
+    "                 fix: {v}":
+        "                 arreglo: {v}",
+    "  AI             ✗ no provider answers: hunts, verdicts and pending decisions are paused; the deterministic defense goes on":
+        "  IA             ✗ ningún proveedor contesta: cazas, veredictos y pendientes en pausa; la defensa determinista sigue",
+    "slow brute force from {ip}: {fails} rejected credentials in {conns} connections over {hours} h ({reasons}; most tried user: {user})":
+        "fuerza bruta lenta desde {ip}: {fails} credenciales rechazadas en {conns} conexiones a lo largo de {hours} h ({reasons}; usuario más probado: {user})",
+    "{n} rejected credentials in 24 h":
+        "{n} credenciales rechazadas en 24 h",
+    "{n} connections that ended without logging in":
+        "{n} conexiones que acabaron sin entrar",
+    "{n} account names that do not exist here":
+        "{n} nombres de cuenta que no existen aquí",
+    "a patient attacker: never enough attempts in ten minutes to look like a burst, far too many over the day":
+        "un atacante paciente: nunca tantos intentos en diez minutos como para parecer una ráfaga, demasiados a lo largo del día",
+    " · someone logged in from this address in the last 24 h":
+        " · alguien entró desde esta dirección en las últimas 24 h",
+    "{missing} block(s) were missing from the kernel while Arx's table was still there: {restored} put back":
+        "faltaban bloqueos en el kernel con la tabla de Arx en pie: {restored} de {missing} repuestos",
+    "not a reboot: someone with root deleted elements of Arx's sets, or nftables dropped them":
+        "no fue un reinicio: alguien con root borró elementos de los sets de Arx, o nftables los descartó",
+    "someone this server knows logs in from that IP: a slow stream of failures there is usually a stale password in a script, or their machine compromised; alert only, check that machine":
+        "alguien que este servidor conoce entra desde esa IP: un goteo de fallos ahí suele ser una contraseña vieja en un script, o su equipo tomado; solo aviso, revisa esa máquina",
+    "⚠ The AI operator has had no working provider since {since} UTC: {why}. Hunts, verdicts and pending decisions are paused; the deterministic defense goes on. Fix: {fix}":
+        "⚠ El operador IA no tiene ningún proveedor que conteste desde el {since} UTC: {why}. Cazas, veredictos y pendientes quedan en pausa; la defensa determinista sigue. Arreglo: {fix}",
+    "✓ The AI operator has a working provider again (it had none since {since} UTC).":
+        "✓ El operador IA vuelve a tener un proveedor que contesta (no tenía ninguno desde el {since} UTC).",
+    "the AI operator has no working provider: {why}":
+        "el operador IA no tiene ningún proveedor que conteste: {why}",
+    "the AI operator has a working provider again (it had none since {since} UTC)":
+        "el operador IA vuelve a tener un proveedor que contesta (no tenía ninguno desde el {since} UTC)",
+    "no provider is answering: the AI does not hunt, judge or resolve; the rules go on":
+        "ningún proveedor contesta: la IA no caza, no juzga ni resuelve; las reglas siguen",
 }

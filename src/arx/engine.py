@@ -89,6 +89,8 @@ def reasoning_for(prov: str, model: str, role: str | None, cfg: dict | None) -> 
         return wanted if wanted in ("low", "high", "max") else "high"
     if prov == "openai" and _OPENAI_REASONING.match(model or ""):
         return {"max": "high", "low": "low", "high": "high", "medium": "medium"}.get(wanted)
+    if prov == "anthropic":   # 0.1.1.1: `output_config.effort` (los modelos actuales piensan siempre; esto gradúa cuánto)
+        return wanted if wanted in ("low", "medium", "high", "xhigh", "max") else "high"
     return None
 
 
@@ -99,6 +101,9 @@ def _build(prov: str, key: str, model: str, system: str | None,
         payload = {"model": model, "max_tokens": max_tokens, "messages": messages}
         if system:
             payload["system"] = system
+        effort = reasoning_for(prov, model, role, cfg)
+        if effort:
+            payload["output_config"] = {"effort": effort}
         return ANTHROPIC_URL, {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}, payload
     base = _local_url(cfg or {}) if prov == "local" else OPENAI_LIKE.get(prov)
     if not base:
@@ -167,10 +172,15 @@ def _with_instruction(messages: list[dict], text: str) -> list[dict]:
 def _build_json(prov: str, key: str, model: str, system: str | None, messages: list[dict], max_tokens: int,
                 cfg: dict, schema: dict, name: str, role: str | None = None) -> tuple[str, dict, dict]:
     """La petición con el formato estructurado NATIVO de cada proveedor."""
-    if prov == "anthropic":  # una herramienta obligada: el resultado llega como `input`, ya decodificado
-        url, headers, payload = _build(prov, key, model, system, messages, max_tokens, cfg, role)
+    if prov == "anthropic":
+        # Una herramienta cuyo `input` es el objeto, ya decodificado. 0.1.1.1: sin forzarla (`tool_choice: tool` devuelve
+        # 400 en Claude Opus 5.5, Sonnet 5.5 y Fable 5.1+); se le pide en el mensaje, y si no la llama, `_parse_json` lo
+        # dice y la segunda llamada pide solo el JSON
+        url, headers, payload = _build(prov, key, model, system,
+                                       _with_instruction(messages, f"Use the {name} tool to report the result."),
+                                       max_tokens, cfg, role)
         payload["tools"] = [{"name": name, "description": "Report the result.", "input_schema": schema}]
-        payload["tool_choice"] = {"type": "tool", "name": name}
+        payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         return url, headers, payload
     if prov == "openai" or (prov == "kimi" and _KIMI_REASONING.match(model or "")):
         # Kimi K3 hace salida estructurada estricta (su documentación la da por fiable; el modo JSON solo la pide)
@@ -259,7 +269,13 @@ class Engine:
         return self.cfg.get("providers", {}).get(prov)
 
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
-        resp = self._post(url, headers, payload)
+        from arx.ai import health   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
+        try:
+            resp = self._post(url, headers, payload)
+        except Exception as e:
+            health.note_error(prov, model, e)
+            raise
+        health.note_ok(prov, model)
         inp, out = usage_of(prov, resp)
         cached = min(cached_of(prov, resp), inp)
         self.last = {"provider": prov, "model": model, "input": inp, "output": out, "cached": cached}

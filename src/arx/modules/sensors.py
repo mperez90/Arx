@@ -1371,6 +1371,21 @@ AUTH_PREAUTH_RES = (
 AUTH_CONNS_MAX = 64     # conexiones recordadas por IP (para no contar dos veces la misma)
 AUTH_WINDOW_S = 600     # 10 min de memoria
 AUTH_THRESHOLD = 6      # fallos desde una misma IP dentro de la ventana
+# B105 (señuelo HTV-FS01, 2026-12-13): los tres mayores atacantes de SSH del día probaban 2-3 contraseñas por conexión,
+# una conexión cada 45-90 min, durante un día entero (85, 48 y 15 fallos; 17, 8 y 1 nombres de cuenta) y nunca llegaron
+# a 6 fallos en 10 min: la ventana corta ve ráfagas, no paciencia. Esta memoria de 24 h por IP, en cubos de una hora,
+# cuenta tres cosas que una persona que se equivoca no acumula: credenciales rechazadas, conexiones que acaban sin
+# entrar y nombres de cuenta que NO EXISTEN aquí (quien prueba «admin», «oracle» y «test» no está escribiendo mal su
+# contraseña). Cualquiera de las tres por encima de su umbral es fuerza bruta lenta: alta, y el bloqueo dura más que su
+# cadencia (response.SLOW_TTL_MIN). Si desde esa dirección alguien entró de verdad, se avisa y no se bloquea sola.
+SLOW_WINDOW_S = 24 * 3600
+SLOW_FAILS = 20           # credenciales rechazadas en 24 h
+SLOW_CONNS = 8            # conexiones que acabaron sin entrar en 24 h
+SLOW_INVALID_USERS = 3    # nombres de cuenta inexistentes, distintos, en 24 h
+SLOW_REFIRE_S = 3600      # como mucho un aviso por IP y hora (si no se la pudo bloquear, sigue fallando)
+SLOW_MAX_IPS = 4096       # memoria acotada: lo que lleva más tiempo callado se olvida primero
+SLOW_NAMES_MAX = 32       # nombres de cuenta recordados por IP
+_INVALID_USER_RE = re.compile(r"\binvalid user\b", re.I)
 
 # ── escaneo de puertos por conexiones (procfs) — GAP L1 ──────────────────────
 SCAN_WINDOW_S = 600
@@ -1383,6 +1398,87 @@ def _window_path(name: str):
 
 def _prune(win: dict, now: float, ttl: int) -> dict:
     return {k: v for k, v in win.items() if now - v.get("t", 0) <= ttl}
+
+
+# ── B105: memoria de 24 h por origen (fuerza bruta lenta) ─────────────────────
+def _slow_hour(now: float) -> str:
+    return str(int(now // 3600))
+
+
+def _slow_prune(slow: dict, now: float) -> dict:
+    """Lo de las últimas 24 h, por IP: cubos de una hora `h[hora] = [fallos, conexiones]`, nombres con su última vez.
+    Una IP sin nada en 24 h se olvida; con más de SLOW_MAX_IPS, las que llevan más tiempo calladas."""
+    floor = int(now // 3600) - 24
+    out = {}
+    for ip, s in (slow or {}).items():
+        if not isinstance(s, dict) or now - float(s.get("t") or 0) > SLOW_WINDOW_S:
+            continue
+        s = dict(s)
+        s["h"] = {k: v for k, v in (s.get("h") or {}).items() if str(k).isdigit() and int(k) > floor}
+        s["users"] = {u: t for u, t in (s.get("users") or {}).items() if now - float(t or 0) <= SLOW_WINDOW_S}
+        s["invalid"] = {u: t for u, t in (s.get("invalid") or {}).items() if now - float(t or 0) <= SLOW_WINDOW_S}
+        if s.get("ok") and now - float(s["ok"]) > SLOW_WINDOW_S:
+            s.pop("ok")
+        if s["h"] or s.get("ok"):
+            out[ip] = s
+    if len(out) > SLOW_MAX_IPS:
+        out = dict(sorted(out.items(), key=lambda kv: float(kv[1].get("t") or 0))[-SLOW_MAX_IPS:])
+    return out
+
+
+def _slow_note(slow: dict, ip: str, user: str, invalid: bool, now: float, new_conn: bool) -> None:
+    """Una credencial rechazada más desde `ip` (y una conexión más si `new_conn`)."""
+    s = slow.setdefault(ip, {"t": now, "h": {}, "users": {}, "invalid": {}})
+    s["t"], s["new"] = now, True
+    cell = s.setdefault("h", {}).setdefault(_slow_hour(now), [0, 0])
+    cell[0] += 1
+    cell[1] += int(bool(new_conn))
+    for key, keep in (("users", True), ("invalid", invalid)):
+        if not keep:
+            continue
+        names = s.setdefault(key, {})
+        if user in names or len(names) < SLOW_NAMES_MAX:
+            names[user] = now
+
+
+def _slow_totals(s: dict) -> tuple[int, int, float]:
+    """(fallos, conexiones, horas que abarca) de lo que esta IP acumula en su memoria."""
+    cells = list((s.get("h") or {}).values())
+    fails = sum(int(c[0]) for c in cells if isinstance(c, list) and c)
+    conns = sum(int(c[1]) for c in cells if isinstance(c, list) and len(c) > 1)
+    hours = sorted(int(k) for k in (s.get("h") or {}) if str(k).isdigit())
+    span = (hours[-1] - hours[0] + 1) if hours else 0
+    return fails, conns, float(span)
+
+
+def _slow_reasons(s: dict) -> list[str]:
+    fails, conns, _span = _slow_totals(s)
+    out = []
+    if fails >= SLOW_FAILS:
+        out.append(tr("{n} rejected credentials in 24 h", n=fails))
+    if conns >= SLOW_CONNS:
+        out.append(tr("{n} connections that ended without logging in", n=conns))
+    if len(s.get("invalid") or {}) >= SLOW_INVALID_USERS:
+        out.append(tr("{n} account names that do not exist here", n=len(s["invalid"])))
+    return out
+
+
+def _slow_finding(ip: str, s: dict, reasons: list[str], now: float) -> dict:
+    fails, conns, span = _slow_totals(s)
+    users = s.get("users") or {}
+    user = max(users, key=users.get) if users else "?"
+    known = bool(s.get("ok"))
+    return {
+        "sev": "high", "kind": "auth_bruteforce",
+        "detail": tr("slow brute force from {ip}: {fails} rejected credentials in {conns} connections over {hours} h "
+                     "({reasons}; most tried user: {user})", ip=ip, fails=fails, conns=conns, hours=int(span),
+                     reasons="; ".join(reasons), user=user),
+        "fp_key": f"auth_bruteforce|lenta|{ip}",
+        "why": tr("a patient attacker: never enough attempts in ten minutes to look like a burst, far too many over "
+                  "the day") + (tr(" · someone logged in from this address in the last 24 h") if known else ""),
+        "target": {"ip": ip, "user": user, "slow": True, "fails": fails, "conns": conns, "hours": int(span),
+                   "invalid_users": sorted(s.get("invalid") or {})[:8], **({"known": True} if known else {})},
+    }
 
 
 def login_finding(item: str, access: dict | None = None) -> dict:
@@ -1944,6 +2040,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             "why": tr("emptying the authentication log is anti-forensic: someone is wiping traces"),
         })
     win = _prune(config.read_json(_window_path("auth"), {}), now, AUTH_WINDOW_S)
+    slow = _slow_prune(config.read_json(_window_path("auth_slow"), {}), now)   # B105: la memoria de 24 h
     for line in lines:
         ok = AUTH_OK_RE.match(line)
         if ok:
@@ -1951,6 +2048,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             if not access or (access["user"], access["origin"]) != (ok.group(1), ok.group(2)):
                 access = {}  # casó con «Accepted» pero no es la línea entera de sshd de esa cuenta: sin identidad
             events.append(login_finding(f"{ok.group(1)}@{ok.group(2)}", access=access))
+            slow.setdefault(ok.group(2), {"t": now, "h": {}, "users": {}, "invalid": {}})["ok"] = now
             # Una contraseña que entra justo después de una ráfaga de fallos desde el mismo sitio es una contraseña
             # adivinada (señuelo HTV-FS01: `test` desde 77.239.124.217 tras 6 fallos; `backup` desde la IP del propio
             # servidor tras ~40). Con llave no: una llave no se adivina.
@@ -1973,6 +2071,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         port = (m or pre).group(3) if (m or pre).re.groups >= 3 else None
         e = win.setdefault(ip, {"t": now, "fails": 0, "users": {}})
         conns = e.setdefault("conns", {})
+        new_conn = port is not None and port not in conns   # la primera línea de esa conexión
         if pre is not None:
             if port in conns:
                 continue  # esa conexión ya contó
@@ -1986,6 +2085,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             conns.pop(next(iter(conns)))
         e["t"], e["fails"] = now, e["fails"] + 1
         e["users"][user] = e["users"].get(user, 0) + 1
+        _slow_note(slow, ip, user, bool(_INVALID_USER_RE.search(line)), now, new_conn)   # lo mismo, a 24 h
     fired = []
     own = None
     for ip, e in win.items():   # los fallos de la ventana: los de antes y los que llegan justo después (retardo de sshd)
@@ -2013,7 +2113,28 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 "why": tr("brute force against the remote access service"),
                 "target": {"ip": ip, "user": user},
             })
+    # B105: lo lento. Solo las IP de las que llegó algo en este lote, y como mucho una vez por hora cada una; la
+    # ráfaga de arriba, si la hubo, ya se avisó y se bloqueó (el mismo origen con la huella de la ráfaga)
+    for ip, s in slow.items():
+        if not s.pop("new", False):
+            continue
+        if (win.get(ip) or {}).get("fired"):
+            continue   # su ráfaga ya se avisó y se bloqueó en los últimos 10 min: el mismo origen no se avisa dos veces
+        reasons = _slow_reasons(s)
+        if not reasons or (s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S):
+            continue
+        s["fired"] = now
+        own = own if own is not None else _own_addresses()
+        if ip in own:   # desde este mismo servidor: lo que hay que parar es el programa, no la dirección
+            users = s.get("users") or {}
+            fails, _conns, _span = _slow_totals(s)
+            e = {"fails": fails, "users": {u: 1 for u in users}, "conns": (win.get(ip) or {}).get("conns") or {},
+                 "accepted": (win.get(ip) or {}).get("accepted") or []}
+            fired += internal_bruteforce(ip, e, max(users, key=users.get) if users else "?")
+            continue
+        fired.append(_slow_finding(ip, s, reasons, now))
     config.write_json(_window_path("auth"), win)
+    config.write_json(_window_path("auth_slow"), _slow_prune(slow, now))   # acotada también con lo de este lote
     return events + fired + local_auth_findings(now)
 
 

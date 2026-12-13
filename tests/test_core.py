@@ -2342,8 +2342,9 @@ class FirewallResetTests(unittest.TestCase):
         self.r.register_block({"detail": "t"}, {"tool": "nft_tarpit", "ip": "198.51.100.2"}, ttl_min=30, now=now)
         reset = self.r.restore_kernel_blocks(now=now + timedelta(minutes=10))
         self.assertEqual(len(self._added()), 4)
-        self.assertTrue(any("block_ipv4 { 203.0.113.7 timeout 21m }" in c for c in self._added()))
-        self.assertTrue(any("c2_out4 { 198.51.100.1 . 4444 timeout 21m }" in c for c in self._added()))
+        # B104: el kernel va NATIVE_MARGIN_MIN por detrás de Arx, que es quien levanta el bloqueo a su hora
+        self.assertTrue(any("block_ipv4 { 203.0.113.7 timeout 22m }" in c for c in self._added()))
+        self.assertTrue(any("c2_out4 { 198.51.100.1 . 4444 timeout 22m }" in c for c in self._added()))
         self.assertEqual(reset["kind"], "firewall_reset")
         self.assertIn("4 de 4", reset["detail"])
 
