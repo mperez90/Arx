@@ -85,14 +85,14 @@ class RepeatOffenders(Isolated):
         f = brute("176.53.159.198")
         first = response.handle(f, enforce=True, cfg={}, now=now)
         self.assertTrue(first.get("revert"))
-        self.assertIn("timeout 60m", self.nft_adds()[-1])
+        self.assertIn("timeout 61m", self.nft_adds()[-1])   # 60 min de Arx + 1 del kernel (B104)
         # caduca: el registro del hallazgo queda marcado
         later = now + timedelta(minutes=61)
         response.expire_blocks(later)
         again = response.handle(f, enforce=True, cfg={}, now=later)
         self.assertTrue(again.get("revert"), again.get("status"))
         self.assertNotIn("pending_id", again)
-        self.assertIn("timeout 360m", self.nft_adds()[-1])
+        self.assertIn("timeout 361m", self.nft_adds()[-1])
         self.assertEqual(response.list_pending(), [])
 
     def test_the_same_ip_with_another_count_is_also_a_repeat(self):
@@ -103,7 +103,7 @@ class RepeatOffenders(Isolated):
         response.expire_blocks(later)
         out = response.handle(brute("176.53.159.197", 13), enforce=True, cfg={}, now=later)
         self.assertEqual(out.get("repeat_ttl_min"), 360)
-        self.assertIn("timeout 360m", self.nft_adds()[-1])
+        self.assertIn("timeout 361m", self.nft_adds()[-1])
 
     def test_observe_only_still_waits_for_a_person(self):
         now = datetime.now(timezone.utc)
@@ -123,7 +123,7 @@ class WholeNetworks(Isolated):
         self.assertIn("77.239.124.0/24", out["status"])
         net = [c for c in self.nft_adds() if "block_net4" in c]
         self.assertEqual(len(net), 1, self.nft_adds())
-        self.assertIn("77.239.124.0/24 timeout 1440m", net[0])
+        self.assertIn("77.239.124.0/24 timeout 1441m", net[0])
         blk = [b for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "nft_net"]
         self.assertEqual(blk[0]["revert"], {"tool": "nft_net", "net": "77.239.124.0/24"})
         # y se levanta con su reversión validada
@@ -643,7 +643,7 @@ class SecurityReviewFixes(Isolated):
             response.handle({**scan, "target": {"ip": ip}, "fp_key": f"port_scan|{ip}"}, enforce=True, cfg={},
                             now=now)
         self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
-        self.assertTrue(all("timeout 60m" in c for c in self.nft_adds()))
+        self.assertTrue(all("timeout 61m" in c for c in self.nft_adds()))
         self.assertEqual(response.repeat_ttl("77.239.124.75", now), 60)
 
     def test_a_scan_from_a_known_origin_is_only_reported(self):
