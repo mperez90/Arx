@@ -204,7 +204,7 @@ internet with gaps left on purpose. A bot got in through one of them, a weak pas
 left a cron entry to bring it back. Arx tied its steps into one story and contained all of it: the account locked, its
 command-and-control cut, its programs kept as evidence and everything it left quarantined, the SSH key it planted
 included. Then the AI hunter, reading the server's history, found on its own a second account the bot had taken. In
-the lab, against a real attacker server, an intrusion like this is contained 3 seconds after the login.
+the lab, against a real attacker server, an intrusion like this is contained in 3 seconds.
 
 **Your AI, your key, in the shadow only for what is ambiguous.** A model is optional: everything above works without
 one. With one configured (your provider, your key, ideally one with a spending limit), every incident gets a verdict:
