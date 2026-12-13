@@ -809,7 +809,7 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("IP marked out-of-bounds")
         if kind == "port_scan" and ip in _known_origins():   # un SYN se falsifica: nunca a quien entra de verdad
             return tr("someone this server knows logged in from that IP, and a scan can be forged: alert only")
-        if kind == "auth_bruteforce" and target.get("slow") and (target.get("known") or ip in _known_origins()):
+        if kind == "auth_bruteforce" and target.get("slow") and (target.get("known") or ip in _baseline_origins()):
             # B105: la fuerza bruta lenta desde una dirección por la que alguien entra de verdad es, casi siempre, un
             # programa suyo con una contraseña vieja (o su equipo tomado): se avisa, no se le cierra la puerta sola.
             # Una ráfaga desde esa misma dirección sí se bloquea, como siempre
@@ -1033,6 +1033,14 @@ def repeat_ttl(ip: str, now=None) -> int:
     return REPEAT_TTL_MIN[min(int(e.get("n") or 0), len(REPEAT_TTL_MIN) - 1)]
 
 
+def slow_ttl(ip: str, now=None) -> int:
+    """El plazo de un origen LENTO: empieza un peldaño más arriba que la escalera normal (6 h, 24 h, 7 días), porque a
+    quien vuelve cada hora un bloqueo de 60 min no le hace nada, y cada vuelta tiene que costarle más que la anterior."""
+    t = (now or _now()).timestamp()
+    e = _fresh((config.read_json(_strikes_path(), {}) or {}).get("ip"), t, REPEAT_MEMORY_S).get(str(ip)) or {}
+    return REPEAT_TTL_MIN[min(int(e.get("n") or 0) + 1, len(REPEAT_TTL_MIN) - 1)]
+
+
 def _strike(ip: str, now) -> dict:
     """Anota un bloqueo más de esta IP; devuelve el estado podado ({"ip": …, "net": …})."""
     t = now.timestamp()
@@ -1056,6 +1064,21 @@ def _known_origins() -> set:
     except Exception:  # noqa: BLE001
         pass
     out.update((config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}).keys())
+    return out
+
+
+def _baseline_origins() -> set[str]:
+    """Solo las IP de los `cuenta@IP` de la base SELLADA: sin las sesiones vivas de ssh-peers (una sesión abierta por un
+    atacante con una credencial débil no lo convierte en alguien que este servidor conoce). Para la regla del lento."""
+    out = set()
+    try:
+        from arx.modules import baseline
+        b = baseline.load() or {}
+        if (b.get("meta") or {}).get("sealed"):
+            for item in (b.get("sets") or {}).get("login_users") or []:
+                out.add(str(item).rpartition("@")[2])
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -1130,7 +1153,7 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
     if finding.get("kind") not in ESCALATE_KINDS:
         return _execute_tier1(finding, cfg, ttl_min=DEFAULT_TTL_MIN)
     if (finding.get("target") or {}).get("slow") and ttl_min:
-        ttl_min = max(int(ttl_min), SLOW_TTL_MIN)   # B105: a quien prueba cada hora, 60 min no le hacen nada
+        ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
     status, revert = _execute_tier1(finding, cfg, ttl_min=ttl_min)
     if revert and ip:
         st = _strike(ip, now)
@@ -5228,9 +5251,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
             if r.returncode == 0:
                 revert = {"tool": "nft", "port": port, "proto": proto}
                 register_block(finding, revert)
-                return (tr("port {port}/{proto} blocked in nftables (native timeout "
-                           "{DEFAULT_TTL_MIN} min + Arx revert)",
-                           port=port, proto=proto, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
+                return (tr("port {port}/{proto} blocked in nftables for {n} min (the kernel holds it a minute "
+                           "longer, in case Arx is not running)", port=port, proto=proto, n=DEFAULT_TTL_MIN)), revert
             return tr("nft failed to block ({v})", v=r.stderr.strip()[:48]), None
         if shutil.which("ufw") and _ufw_active():
             # `ufw deny` sobre un puerto con regla la SOBRESCRIBE, y al revertir la borraría
@@ -5361,8 +5383,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                     return tr("IP {ip} blocked in nftables with no time limit, until you decide: keep it, make it "
                               "permanent or lift it (arx blocks)", ip=ip), revert
                 register_block(finding, revert, ttl_min=ttl_min)
-                return (tr("IP {ip} blocked in nftables (native timeout {DEFAULT_TTL_MIN} min + "
-                           "Arx revert)", ip=ip, DEFAULT_TTL_MIN=ttl_min)), revert
+                return (tr("IP {ip} blocked in nftables for {n} min (the kernel holds it a minute longer, in case "
+                           "Arx is not running)", ip=ip, n=ttl_min)), revert
             return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
         if shutil.which("ufw") and _ufw_active():
             # prepend: ufw aplica la primera regla que casa, y un `deny` añadido al final queda

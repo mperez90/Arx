@@ -180,19 +180,22 @@ class SlowBruteForceTests(unittest.TestCase):
 
     def test_the_decoy_attacker_is_caught_by_its_invented_account_names(self):
         """2.57.121.112: 3 contraseñas por conexión, una conexión cada 45 min, 17 usuarios que no existen."""
-        users = ["admin", "oracle", "test", "ubuntu"]
-        found = []
+        users = ["admin", "oracle", "test", "ubuntu", "postgres"]
+        found, at = [], []
         for i, u in enumerate(users):
             self._connection(u, 3, invalid=True)
-            found += self._read(T0 + i * 45 * 60)
-        self.assertEqual(len(found), 1)   # al tercer nombre inventado; el cuarto, 45 min después, no repite el aviso
+            got = self._read(T0 + i * 45 * 60)
+            found += got
+            at += [i] * len(got)
+        self.assertEqual(at, [3])   # al cuarto nombre inventado; el quinto, 45 min después, no repite el aviso
         f = found[0]
         self.assertTrue(f["target"]["slow"])
         self.assertEqual(f["fp_key"], f"auth_bruteforce|lenta|{IP}")
         self.assertEqual(f["sev"], "high")
         self.assertIn("nombres de cuenta que no existen aquí", f["detail"])
         self.assertIn("fuerza bruta lenta", f["detail"])
-        self.assertEqual(f["target"]["invalid_users"], ["admin", "oracle", "test"])
+        self.assertIn(f"arx unblock {IP}", f["why"])
+        self.assertEqual(f["target"]["invalid_users"], ["admin", "oracle", "test", "ubuntu"])
         self.assertNotIn("known", f["target"])
 
     def test_it_never_looks_like_a_burst(self):
@@ -230,15 +233,16 @@ class SlowBruteForceTests(unittest.TestCase):
         self.assertEqual((found[0]["target"]["user"], found[0]["target"]["invalid_users"]), ("root", []))
 
     def test_one_notice_per_hour_at_most_while_it_goes_on(self):
-        for i, u in enumerate(["admin", "oracle", "test"]):
+        for i, u in enumerate(["admin", "oracle", "test", "guest"]):
             self._connection(u, 3, invalid=True)
-            self._read(T0 + i * 20 * 60)                        # avisa a los 40 min (tercer nombre)
-        self._connection("guest", 3, invalid=True)
-        self.assertEqual(self._read(T0 + 70 * 60), [])          # dentro de la hora: ya avisado
+            got = self._read(T0 + i * 20 * 60)                  # avisa a los 60 min (cuarto nombre)
+            self.assertEqual(len(got), 1 if i == 3 else 0, u)
         self._connection("backup", 3, invalid=True)
-        again = self._read(T0 + 105 * 60)                       # pasada la hora y sigue: otra vez
+        self.assertEqual(self._read(T0 + 85 * 60), [])          # dentro de la hora: ya avisado
+        self._connection("ftp", 3, invalid=True)
+        again = self._read(T0 + 125 * 60)                       # pasada la hora y sigue: otra vez
         self.assertEqual(len(again), 1)
-        self.assertEqual(again[0]["target"]["invalid_users"], ["admin", "backup", "guest", "oracle", "test"])
+        self.assertEqual(again[0]["target"]["invalid_users"], ["admin", "backup", "ftp", "guest", "oracle", "test"])
 
     def test_a_burst_in_the_same_batch_is_told_once(self):
         """Seis nombres inventados de golpe: la ráfaga avisa y bloquea; lo lento no repite el mismo origen."""
@@ -248,16 +252,49 @@ class SlowBruteForceTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertNotIn("slow", found[0]["target"])
 
-    def test_someone_who_logged_in_from_there_marks_it_known(self):
-        self.lines.append(f"Accepted publickey for mperez from {IP} port 39000 ssh2: ED25519 SHA256:abcdefghijklmnopq")
-        self._read(T0)
-        found = []
-        for i, u in enumerate(["admin", "oracle", "test"]):
-            self._connection(u, 3, invalid=True)
-            found += self._read(T0 + (i + 1) * 30 * 60)
+    def _attack_after_login(self, login_line: str, baseline_logins: set) -> dict:
+        with mock.patch.object(sensors, "_baseline_logins", lambda: baseline_logins):
+            self.lines.append(login_line)
+            self._read(T0)
+            found = []
+            for i, u in enumerate(["admin", "oracle", "test", "guest"]):
+                self._connection(u, 3, invalid=True)
+                found += self._read(T0 + (i + 1) * 30 * 60)
         self.assertEqual(len(found), 1)
-        self.assertTrue(found[0]["target"]["known"])
-        self.assertIn("alguien entró desde esta dirección", found[0]["why"])
+        return found[0]
+
+    def test_someone_the_sealed_baseline_knows_marks_it_known(self):
+        f = self._attack_after_login(
+            f"Accepted publickey for mperez from {IP} port 39000 ssh2: ED25519 SHA256:abcdefghijklmnopq", {f"mperez@{IP}"})
+        self.assertTrue(f["target"]["known"])
+        self.assertIn("alguien entró desde esta dirección", f["why"])
+
+    def test_an_intruders_own_login_does_not_make_it_known(self):
+        """El bot del señuelo entró con una contraseña débil: ese acceso no le gana el aviso sin bloqueo (revisión)."""
+        f = self._attack_after_login(f"Accepted password for test from {IP} port 39000 ssh2", set())
+        self.assertNotIn("known", f["target"])
+        f = self._attack_after_login(f"Accepted keyboard-interactive/pam for test from {IP} port 39000 ssh2", set())
+        self.assertNotIn("known", f["target"])
+
+    def test_a_key_login_marks_it_known_even_from_a_new_place(self):
+        """Una oficina nueva entra con llave desde el primer día: sus errores de nombre quedan en aviso. Una llave no
+        se adivina; una llave plantada ya es, por sí sola, un hallazgo de autorized_keys (límite aceptado)."""
+        f = self._attack_after_login(
+            f"Accepted publickey for mperez from {IP} port 39001 ssh2: ED25519 SHA256:abcdefghijklmnopqrstuvwx", set())
+        self.assertTrue(f["target"]["known"])
+
+    def test_a_known_login_refreshes_the_memory_so_it_is_not_forgotten(self):
+        with mock.patch.object(sensors, "_baseline_logins", lambda: {f"mperez@{IP}"}):
+            self.lines.append(f"Accepted publickey for mperez from {IP} port 39000 ssh2: ED25519 SHA256:abcdefghijklmnopq")
+            self._read(T0)
+            self._connection("admin", 1, invalid=True)
+            self._read(T0 + 3600)
+            self.lines.append(f"Accepted publickey for mperez from {IP} port 39002 ssh2: ED25519 SHA256:abcdefghijklmnopq")
+            self._read(T0 + 20 * 3600)
+            self._read(T0 + 25 * 3600)
+        slow = config.read_json(sensors._window_path("auth_slow"), {})
+        self.assertIn(IP, slow)
+        self.assertEqual(slow[IP]["ok"], T0 + 20 * 3600)
 
     def test_the_memory_forgets_what_is_older_than_a_day(self):
         self._connection("admin", 3, invalid=True)
@@ -276,6 +313,41 @@ class SlowBruteForceTests(unittest.TestCase):
         slow = config.read_json(sensors._window_path("auth_slow"), {})
         self.assertLessEqual(len(slow), sensors.SLOW_MAX_IPS)
 
+    def test_a_botnet_of_single_tries_cannot_flush_the_patient_attacker_nor_the_admin(self):
+        """Revisión de seguridad: con 4.096 direcciones de un intento, el desalojo por recencia vaciaba la memoria."""
+        with mock.patch.object(sensors, "_baseline_logins", lambda: {"mperez@203.0.113.9"}):
+            self.lines.append("Accepted publickey for mperez from 203.0.113.9 port 39000 ssh2: ED25519 SHA256:abcdefghijk")
+            self._read(T0)
+        for i, u in enumerate(["admin", "oracle", "test"]):
+            self._connection(u, 3, invalid=True)
+            self._read(T0 + (i + 1) * 30 * 60)
+        for i in range(sensors.SLOW_MAX_IPS + 200):   # la botnet, después y más reciente que el paciente
+            self.lines.append(f"Failed password for root from 198.51.{(i // 256) % 256}.{i % 256} port {6000 + i % 50000} ssh2")
+        self._read(T0 + 130 * 60)
+        slow = config.read_json(sensors._window_path("auth_slow"), {})
+        self.assertIn(IP, slow)
+        self.assertIn("203.0.113.9", slow)
+        self._connection("guest", 3, invalid=True)
+        found = self._read(T0 + 165 * 60)
+        self.assertEqual([f["target"]["ip"] for f in found if f["target"].get("slow")], [IP])
+
+    def test_the_most_tried_user_is_reported_not_the_latest(self):
+        found = []
+        for i, batch in enumerate((("admin", "admin", "admin"), ("oracle",), ("test",), ("guest",))):
+            for u in batch:
+                self._connection(u, 1, invalid=True)
+            found += [f for f in self._read(T0 + i * 1200) if f["target"].get("slow")]
+        self.assertEqual(found[0]["target"]["user"], "admin")
+        self.assertLessEqual(max(len(u) for u in found[0]["target"]["invalid_users"]), sensors.SLOW_NAME_LEN)
+
+    def test_names_are_bounded_in_number_and_length(self):
+        for i in range(20):
+            self._connection("x" * 90 + str(i), 1, invalid=True)
+        self._read(T0)
+        slow = config.read_json(sensors._window_path("auth_slow"), {})
+        self.assertLessEqual(len(slow[IP]["invalid"]), sensors.SLOW_NAMES_MAX)
+        self.assertTrue(all(len(u) <= sensors.SLOW_NAME_LEN for u in slow[IP]["invalid"]))
+
     def test_the_fast_detector_is_untouched(self):
         for _ in range(6):
             self.lines.append(f"Failed password for root from {IP} port 5 ssh2")
@@ -283,6 +355,38 @@ class SlowBruteForceTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertNotIn("slow", found[0]["target"])
         self.assertIn("6 fallos de autenticación", found[0]["detail"])
+
+
+    def _login_with_keys(self, bad_keys: int, user: str = "mperez") -> None:
+        """Un agente con varias llaves: sshd rechaza las primeras y acepta la buena, en la misma conexión."""
+        self.port += 1
+        for i in range(bad_keys):
+            self.lines.append(f"Failed publickey for {user} from {IP} port {self.port} ssh2: RSA SHA256:bad{i}bad{i}bad{i}")
+        self.lines.append(f"Accepted publickey for {user} from {IP} port {self.port} ssh2: ED25519 SHA256:goodgoodgoodgood")
+
+    def test_rejected_keys_of_a_connection_that_logs_in_do_not_count(self):
+        """Revisión: con cuatro llaves en el agente, tres entradas en diez minutos bloqueaban al administrador (rápido) y
+        ocho al día pasaban por «conexiones que acabaron sin entrar» (lento)."""
+        with mock.patch.object(sensors, "_baseline_logins", lambda: set()):
+            for i in range(3):
+                self._login_with_keys(3)
+                self.assertEqual(self._read(T0 + i * 120), [])      # 9 llaves rechazadas en 6 min: nada
+            for i in range(10):
+                self._login_with_keys(3)
+                self.assertEqual(self._read(T0 + 3600 + i * 1800), [])   # 13 entradas al día: nada
+        slow = config.read_json(sensors._window_path("auth_slow"), {})
+        fails, conns, _span = sensors._slow_totals(slow[IP])
+        self.assertEqual((fails, conns), (0, 0))
+        self.assertTrue(slow[IP].get("ok"))
+
+    def test_a_rejected_key_of_a_connection_that_never_logs_in_still_counts(self):
+        for i in range(8):
+            self.port += 1
+            self.lines.append(f"Failed publickey for root from {IP} port {self.port} ssh2: RSA SHA256:badbadbadbad")
+            self.lines.append(f"Connection closed by authenticating user root {IP} port {self.port} [preauth]")
+            got = self._read(T0 + i * 1800)
+        self.assertEqual(len(got), 1)
+        self.assertIn("conexiones que acabaron sin entrar", got[0]["detail"])
 
 
 class SlowResponseTests(unittest.TestCase):
@@ -301,6 +405,16 @@ class SlowResponseTests(unittest.TestCase):
                 mock.patch.object(response, "_net_offender", lambda *a: None):
             response._net_block(self._finding(), {}, self.now, response.DEFAULT_TTL_MIN)
         self.assertEqual(seen, [response.SLOW_TTL_MIN])
+
+    def test_the_slow_ladder_starts_one_step_up(self):
+        """6 h, 24 h, 7 días: cada vuelta le cuesta más (revisión: con la escalera normal, la segunda repetía 6 h)."""
+        self.assertEqual(response.slow_ttl(IP, self.now), 360)
+        response._strike(IP, self.now)
+        self.assertEqual(response.slow_ttl(IP, self.now), 1440)
+        response._strike(IP, self.now)
+        self.assertEqual(response.slow_ttl(IP, self.now), 10080)
+        response._strike(IP, self.now)
+        self.assertEqual(response.slow_ttl(IP, self.now), 10080)
 
     def test_a_repeat_offender_keeps_the_longer_of_the_two(self):
         seen = []
@@ -322,12 +436,20 @@ class SlowResponseTests(unittest.TestCase):
 
     def test_a_known_origin_is_alert_only(self):
         with mock.patch.object(response, "_never_block_ips", lambda: set()), \
-                mock.patch.object(response, "_known_origins", lambda: {IP}):
+                mock.patch.object(response, "_baseline_origins", lambda: {IP}):
             reason = response.protected_reason(self._finding(), {})
         self.assertIn("alguien que este servidor conoce entra desde esa IP", reason)
         with mock.patch.object(response, "_never_block_ips", lambda: set()), \
-                mock.patch.object(response, "_known_origins", lambda: set()):
+                mock.patch.object(response, "_baseline_origins", lambda: set()):
             self.assertIn("revisa esa máquina", response.protected_reason(self._finding(known=True), {}))
+            self.assertIsNone(response.protected_reason(self._finding(), {}))
+
+    def test_a_live_session_of_the_attacker_is_not_a_known_origin(self):
+        """`_known_origins` incluye las sesiones vivas (ssh-peers): un intruso con una credencial débil tiene una.
+        Para el lento solo cuenta la base sellada (revisión de seguridad)."""
+        with mock.patch.object(response, "_never_block_ips", lambda: set()), \
+                mock.patch.object(response, "_known_origins", lambda: {IP}), \
+                mock.patch.object(response, "_baseline_origins", lambda: set()):
             self.assertIsNone(response.protected_reason(self._finding(), {}))
 
     def test_a_burst_from_a_known_origin_is_still_blocked(self):
@@ -349,6 +471,8 @@ class HealthTests(unittest.TestCase):
         from arx.ai import health
         self.h = health
         self.cfg = {"providers": {"kimi": "kimi-k3.1-pro"}, "fallback_order": ["kimi"]}
+        os.environ["ARX_KIMI_API_KEY"] = "x"
+        self.addCleanup(os.environ.pop, "ARX_KIMI_API_KEY", None)
 
     def test_the_decoy_error_is_a_billing_problem(self):
         cls, code, text = self.h.classify(_http(429, '{"error":{"message":"Your account org-1 is suspended due to '
@@ -365,6 +489,23 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(self.h.classify(urllib.error.URLError("dns"))[0], "network")
         self.assertEqual(self.h.classify(TimeoutError())[0], "network")
         self.assertEqual(self.h.classify(ValueError("not json"))[0], "format")
+
+    def test_a_rejected_request_format_is_not_a_provider_down(self):
+        """El motor reintenta un 400/404/415/422 con otro formato: no es el proveedor el que falla, aunque el texto
+        hable de «quota» o «payment» (revisión de seguridad)."""
+        for code, body in ((400, "Unsupported parameter: tool_choice"), (400, "payment of the quota param is invalid"),
+                           (422, "response_format unknown"), (404, "")):
+            self.assertEqual(self.h.classify(_http(code, body))[0], "format", (code, body))
+        self.h.note_error("kimi", "m", _http(400, "Unsupported parameter"), now=T0)
+        self.assertFalse(self.h.provider_state("kimi")["failing"])
+
+    def test_control_bytes_from_the_provider_never_reach_the_terminal_or_the_log(self):
+        cls, _code, text = self.h.classify(_http(429, "\x1b[2J\x1b[31mPWNED\x07 insufficient balance"))
+        self.assertEqual(cls, "billing")
+        self.assertTrue(text.isprintable(), text)
+        self.assertNotIn("\x1b", text)
+        big = _http(503, "x" * 300000)
+        self.assertLessEqual(len(self.h.classify(big)[2]), self.h.DETAIL_MAX)
 
     def test_a_secret_in_the_error_text_never_lands_on_disk(self):
         from arx import redact
@@ -402,16 +543,34 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(st["bad_answers"], 1)
         self.assertIsNone(self.h.down(self.cfg))
 
-    def test_transient_trouble_counts_from_the_second_time(self):
+    def test_transient_trouble_counts_from_the_third_time(self):
         self.h.note_error("kimi", "m", _http(503), now=T0)
-        self.assertIsNone(self.h.down(self.cfg))
         self.h.note_error("kimi", "m", _http(503), now=T0 + 60)
+        self.assertIsNone(self.h.down(self.cfg))
+        self.assertEqual(self.h.failing(self.cfg), [])   # ni el estado lo pinta todavía
+        self.h.note_error("kimi", "m", _http(503), now=T0 + 120)
         d = self.h.down(self.cfg)
         self.assertIsNotNone(d)
         self.assertEqual(d["since_t"], T0)   # desde el primero de la racha
+        self.assertEqual([p for p, _ in self.h.failing(self.cfg)], ["kimi"])
+
+    def test_a_provider_without_a_key_does_not_hide_the_outage(self):
+        cfg = {"providers": {"kimi": "m", "openai": "m"}, "fallback_order": ["kimi", "openai"]}
+        self.h.note_error("kimi", "m", _http(402), now=T0)
+        self.assertIsNotNone(self.h.down(cfg))   # openai no tiene clave: nunca se le llamará
+
+    def test_the_guard_waits_ten_minutes_for_transient_trouble_and_not_for_billing(self):
+        from arx.modules import guard
+        for i in range(3):
+            self.h.note_error("kimi", "m", _http(503), now=T0 + i * 60)
+        with mock.patch.object(guard.notify, "channels", lambda cfg=None: []):
+            self.assertIsNone(guard._ai_health_notices(self.cfg, now=T0 + 200))
+            self.assertIsNotNone(guard._ai_health_notices(self.cfg, now=T0 + 601))
 
     def test_a_working_fallback_means_the_ai_is_not_down(self):
         cfg = {"providers": {"kimi": "m", "openai": "m"}, "fallback_order": ["kimi", "openai"]}
+        os.environ["ARX_OPENAI_API_KEY"] = "y"
+        self.addCleanup(os.environ.pop, "ARX_OPENAI_API_KEY", None)
         self.h.note_error("kimi", "m", _http(402), now=T0)
         self.assertIsNone(self.h.down(cfg))          # openai nunca se probó: no se afirma nada
         self.h.note_ok("openai", "m", now=T0)

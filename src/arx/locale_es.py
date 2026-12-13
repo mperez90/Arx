@@ -1428,8 +1428,8 @@ ES = {
         "un reinicio lo explica; si no reiniciaste, alguien con root borró las reglas de Arx",
     "nftables present but the arx table could not be prepared":
         "nftables presente pero no se pudo preparar la tabla arx",
-    "port {port}/{proto} blocked in nftables (native timeout {DEFAULT_TTL_MIN} min + Arx revert)":
-        "puerto {port}/{proto} bloqueado en nftables (timeout nativo {DEFAULT_TTL_MIN} min + reversión de Arx)",
+    "port {port}/{proto} blocked in nftables for {n} min (the kernel holds it a minute longer, in case Arx is not running)":
+        "puerto {port}/{proto} bloqueado en nftables {n} min (el kernel lo retiene un minuto más, por si Arx no está corriendo)",
     "nft failed to block ({v})":
         "nft falló al bloquear ({v})",
     "ufw already has a rule for port {port}: not touched (blocking would destroy it). Install nftables to cut it without touching your rules":
@@ -1460,8 +1460,8 @@ ES = {
         "IP {ip} ESTRANGULADA en nftables (rate-limit per-IP ~2 conx/s y ~50 paq/s; auto-expira en {DEFAULT_TTL_MIN} min)",
     "nft failed to throttle the IP ({v})":
         "nft falló al estrangular la IP ({v})",
-    "IP {ip} blocked in nftables (native timeout {DEFAULT_TTL_MIN} min + Arx revert)":
-        "IP {ip} bloqueada en nftables (timeout nativo {DEFAULT_TTL_MIN} min + reversión de Arx)",
+    "IP {ip} blocked in nftables for {n} min (the kernel holds it a minute longer, in case Arx is not running)":
+        "IP {ip} bloqueada en nftables {n} min (el kernel la retiene un minuto más, por si Arx no está corriendo)",
     "nft failed to block the IP ({v})":
         "nft falló al bloquear la IP ({v})",
     "IP {ip} blocked in ufw, for new connections only: those already open stay up (install nftables to cut them). Auto-expires in {DEFAULT_TTL_MIN} min":
@@ -7091,8 +7091,8 @@ ES = {
         "{n} conexiones que acabaron sin entrar",
     "{n} account names that do not exist here":
         "{n} nombres de cuenta que no existen aquí",
-    "a patient attacker: never enough attempts in ten minutes to look like a burst, far too many over the day":
-        "un atacante paciente: nunca tantos intentos en diez minutos como para parecer una ráfaga, demasiados a lo largo del día",
+    "an attacker that spreads its attempts over the day: far too many rejected credentials, connections without a login or invented account names in 24 hours for anyone who is not guessing · if this address is yours: arx unblock {ip}":
+        "un atacante que reparte sus intentos a lo largo del día: demasiadas credenciales rechazadas, conexiones sin entrar o nombres de cuenta inventados en 24 horas para alguien que no esté adivinando · si esta dirección es tuya: arx unblock {ip}",
     " · someone logged in from this address in the last 24 h":
         " · alguien entró desde esta dirección en las últimas 24 h",
     "{missing} block(s) were missing from the kernel while Arx's table was still there: {restored} put back":

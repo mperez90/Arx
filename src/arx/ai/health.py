@@ -32,9 +32,13 @@ from arx.i18n import tr
 _lock = threading.Lock()
 DETAIL_MAX = 200
 # Lo transitorio (límite, caída, red) solo cuenta como caído a partir de dos seguidos; el saldo y la clave, a la primera
-TRANSIENT_FAILS = 2
+TRANSIENT_FAILS = 3
 _BILLING_RE = re.compile(r"balance|billing|quota|suspend|insufficient|credit|payment|top up|recharge|arrears|overdue",
                          re.I)
+# Un 400 es casi siempre «no entiendo este parámetro» (el motor prueba entonces otro formato: no es un proveedor caído);
+# solo cuenta como saldo si lo dice sin ambigüedad (Anthropic: «Your credit balance is too low»)
+_BILLING_400_RE = re.compile(r"balance|insufficient funds|billing", re.I)
+_FORMAT_CODES = (400, 404, 415, 422)   # como engine._REJECTING_STATUS
 # Lo que el código HTTP dice por sí solo cuando el texto no habla de saldo
 _BY_CODE = {401: "key", 402: "billing", 403: "key", 429: "rate"}
 
@@ -49,13 +53,19 @@ def _iso(t: float) -> str:
 
 def _body(exc: urllib.error.HTTPError) -> str:
     try:
-        raw = exc.read()
+        raw = exc.read(65536)   # lo justo para leer el motivo; un servidor que gotea bytes no retiene al motor
     except Exception:  # noqa: BLE001 - un cuerpo que no se puede leer no cambia la clase
         return ""
     try:
         return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _clean(text: str) -> str:
+    """Sin secretos y sin bytes de control: el texto lo escribe el proveedor (o quien se haga pasar por él en una red
+    local con `local_url` http) y acaba en el registro, en Telegram y en la terminal."""
+    return redact.printable(redact.scrub(text))[:DETAIL_MAX]
 
 
 def classify(exc: BaseException) -> tuple[str, int | None, str]:
@@ -65,22 +75,26 @@ def classify(exc: BaseException) -> tuple[str, int | None, str]:
         code = int(getattr(exc, "code", 0) or 0)
         body = _body(exc)
         text = " ".join((body or str(exc)).split())
-        if code in (400, 402, 403, 429) and _BILLING_RE.search(body):
+        if code == 400 and _BILLING_400_RE.search(body):
             cls = "billing"
+        elif code in (402, 403, 429) and _BILLING_RE.search(body):
+            cls = "billing"
+        elif code in _FORMAT_CODES:
+            cls = "format"   # el motor lo reintenta con otro formato: no es el proveedor el que falla
         elif code in _BY_CODE:
             cls = _BY_CODE[code]
         elif 500 <= code <= 599:
             cls = "server"
         else:
             cls = "http"
-        return cls, code, redact.scrub(text)[:DETAIL_MAX]
+        return cls, code, _clean(text)
     if isinstance(exc, urllib.error.URLError):
-        return "network", None, redact.scrub(str(getattr(exc, "reason", None) or exc))[:DETAIL_MAX]
+        return "network", None, _clean(str(getattr(exc, "reason", None) or exc))
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
-        return "network", None, redact.scrub(f"{type(exc).__name__}: {exc}")[:DETAIL_MAX]
+        return "network", None, _clean(f"{type(exc).__name__}: {exc}")
     if isinstance(exc, (ValueError, KeyError, IndexError, TypeError)):
-        return "format", None, redact.scrub(f"{type(exc).__name__}: {exc}")[:DETAIL_MAX]
-    return "http", None, redact.scrub(f"{type(exc).__name__}: {exc}")[:DETAIL_MAX]
+        return "format", None, _clean(f"{type(exc).__name__}: {exc}")
+    return "http", None, _clean(f"{type(exc).__name__}: {exc}")
 
 
 def load() -> dict:
@@ -148,7 +162,7 @@ def failing(cfg: dict | None) -> list[tuple[str, dict]]:
     out = []
     for prov in (cfg.get("fallback_order") or list(cfg.get("providers") or {})):
         st = provider_state(prov, data)
-        if st and st["failing"]:
+        if st and _counts(st):   # lo mismo que el doctor y el guardián: un fallo transitorio suelto no se pinta
             out.append((prov, st))
     return out
 
@@ -157,7 +171,8 @@ def down(cfg: dict | None, now: float | None = None) -> dict | None:
     """Cuando NINGÚN proveedor configurado contesta: {"since": hora, "providers": [(prov, estado)…]}. Si alguno nunca
     se ha probado, no se afirma nada (None): no se da por caído lo que no se ha visto fallar."""
     cfg = cfg if cfg is not None else (config.load_config() or {})
-    provs = list(cfg.get("fallback_order") or list(cfg.get("providers") or {}))
+    provs = [p for p in (cfg.get("fallback_order") or list(cfg.get("providers") or {}))
+             if p == "local" or config.get_api_key(p)]   # sin clave no se le llama nunca: no cuenta ni a favor ni en contra
     if not provs:
         return None
     data = load()

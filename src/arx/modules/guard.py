@@ -1903,6 +1903,7 @@ def persist_watch_status() -> dict:
 
 
 AI_NOTICES_EVERY_S = 3600
+AI_DOWN_MIN_S = 600   # B106: lo transitorio solo se avisa tras 10 min seguidos sin que ningún proveedor conteste
 _ai_checked = [-AI_NOTICES_EVERY_S]
 
 
@@ -1949,6 +1950,10 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
     d = health.down(cfg, t)
     if d and not seen.get("down_since"):
         prov, st = d["providers"][0]
+        # lo transitorio (límite, caída, red) tiene que durar: dos 429 de una caza que roza el límite por minuto no son
+        # un proveedor caído, y avisar y desavisar a cada llamada llenaría los canales (revisión de 0.1.1.1)
+        if st.get("class") not in ("billing", "key") and t - float(d.get("since_t") or t) < AI_DOWN_MIN_S:
+            return None
         why = health.describe(prov, st)
         fix = health.fix_for(prov, st)
         response.record({"kind": "ai_provider_down", "sev": "high", "provider": prov, "class": st.get("class"),
