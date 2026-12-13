@@ -76,7 +76,7 @@ shown above. Both only need Docker.
 | Program running only from memory (`memfd`) or from a deleted file; `ptrace` on another process | Critical; keeps a copy and suspends it | Lab, VM |
 | Webshell: a new script the web server writes into its own document root | Moves it to quarantine; with a webshell signature it is critical | Lab |
 | Cryptominer by name or command line | Suspends it; CPU alone from a packaged program is never treated as one | Lab, VM |
-| Ransomware: one process rewriting many of your data files with encrypted content | Freezes it within about 2 seconds of the first burst (lab: 249 of 300 files intact), and **♻ Recover** brings back what it encrypted from the hourly version (btrfs, ZFS or LVM-thin snapshots, or protected copies): 240 of 240 files in the lab | VM, Hetzner |
+| Ransomware: one process rewriting many of your data files with encrypted content | Bait files the kernel watches, and where the bpf LSM is active a kernel brake: the encryptor cannot write a byte more (lab, ext4: no document lost, even when an accomplice resumes it; XFS: 1 to 6 before the stop). Elsewhere it is frozen within about 2 seconds of the first burst (lab: 249 of 300 files intact). **♻ Recover** brings back what it encrypted from the hourly version (btrfs, ZFS or LVM-thin snapshots, or protected copies): 240 of 240 files in the lab | VM, Hetzner |
 | A service sending out five times more than it learned, for 10 minutes | Limits that service's outbound rate for an hour (it keeps working, slowly) and tells you | VM |
 | A container running a program that wasn't in its image (drift) | Reported; from a temporary directory or a known miner it is critical and the container is frozen, like `docker pause` | Lab |
 | A signed update whose install script plants an SSH key | Confines the service: it keeps serving, without network. The key raises its own critical alert | VM |
@@ -100,8 +100,9 @@ shown above. Both only need Docker.
 | A package repository added or changed to skip signature checks (`gpgcheck=0`, `trusted=yes`) | Critical alert | VM |
 | A known vulnerability in an installed package that is exploited in the wild (CISA KEV) or likely (EPSS) and serves something on the network | `arx vulns`: compared locally with OSV (Ubuntu: its OVAL) for your release, nothing sent. Critical or high alert, and **Update** (your word) from your distribution's repository when the fix is there, checking the service and going back if it fails | Hetzner |
 | Someone stops Arx, edits its unit, freezes it or rewrites its incident log | Alert through your channels; a witness on another host notices silence and a broken log chain | VM |
-| Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel where the `bpf` LSM is active), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only your word opens it | Hetzner |
+| Root tries to kill, stop, trace or freeze Arx (`kill -9`, `systemctl stop`/`kill`, `cgroup.kill`, `ptrace`) or remove its package | With `arx protect on`: refused (in the kernel where the `bpf` LSM is active), Arx keeps its pid, and each attempt is a critical alert naming who tried. Only an authorized Arx account opens it | Hetzner |
 | Decoy (canary) file read | High-severity alert | Lab |
+| Rootkits and malware with root: what the kernel announces, what `/proc` says, what the disk blocks say and what the kernel's own memory says, compared against each other; `arx verify-disk` checks the disk from outside the server | Critical alert naming what is hidden and where | Lab, VM |
 
 Measured against [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team): every Linux test we ran, what Arx
 did and what it missed, in [docs/attack-coverage.md](docs/attack-coverage.md).
@@ -138,7 +139,8 @@ most; `arx --help` lists them all:
 | `arx metrics` | How much noise it makes on this host. `--json` has only numbers, safe to share |
 | `arx scan <file>` | Static verdict on a file, without ever running it |
 | `arx forensics` | A sealed report of what happened |
-| `arx ai` | The AI operator: its record, its autonomy, its spending |
+| `arx verify-disk` | Check the disk from outside the server, against what the running kernel claims |
+| `arx ai` | The AI operator: its record, its autonomy, its spending, its hunt every 6 hours and what it resolved for you (`arx ai pending`) |
 | `arx gate` | Stop programs before they run from writable places |
 | `arx witness` | Another host that notices if this one goes silent |
 | `arx log verify` | Check the sealed incident log |
@@ -146,7 +148,8 @@ most; `arx --help` lists them all:
 | `arx intel` | IP reputation (AbuseIPDB, your key) and CrowdSec, both ways |
 | `arx sigma`, `arx yara` | Your own Sigma and YARA rules |
 | `arx console` | Up to 5 servers on one screen, on a host you choose, reachable only through an SSH tunnel |
-| `arx vaccines` | Signed updates with what other Arx hosts learned (the channel isn't open yet) |
+| `arx vaccines` | Signed vaccines (attacker addresses and malware hashes) from ASL's review, our decoys and the Arx network, checked again on this host before anything is applied |
+| `arx network` | The Arx network: what its members detect, validated by a jury of peers and sent to every Arx as a vaccine. Joining (to report and to judge) is optional and needs an AI provider |
 | `arx shell` | An interactive console: colored prompt, history, Tab completion |
 | `arx telemetry` | The opt-in improvement program. `arx telemetry show` prints exactly what would be sent |
 
@@ -167,7 +170,7 @@ Reports hold numbers only, never host names, IPs, paths, users or secrets:
 
 | Speed | When | What | Needs a model |
 |---|---|---|---|
-| **Reflex** | milliseconds | What is plainly harm is stopped where it happens: a reverse shell's channel cut, mass encryption frozen, sshd running something before authentication, a program from a writable place stopped by `arx-gate` | No |
+| **Reflex** | milliseconds to about a second | What is plainly harm is stopped where it happens: a reverse shell's channel cut, mass encryption frozen, sshd running something before authentication, a program from a writable place stopped by `arx-gate` | No |
 | **Instinct** | seconds | Every step is tied to the account behind it and scored by ATT&CK tactic; past the threshold, the whole story is contained | No |
 | **Judgment** | seconds | The AI operator reads the whole story, investigates with read-only tools, decides what to contain, release or learn, and tells you in three lines | Yes (yours, or a local one) |
 
@@ -175,7 +178,7 @@ Reports hold numbers only, never host names, IPs, paths, users or secrets:
 |------|---------|-----------|
 | **0** | Record evidence and alert | Automatic, always |
 | **1** | Block an IP, a port or a reverse-shell channel; suspend a suspicious process or freeze a container; confine a program of unproven origin; quarantine a new webshell; limit a service's outbound rate | Automatic for what is unequivocal, from the first minute; for what is only new, with `--enforce`. Each action undoes itself after 60 minutes, except confinement, the suspension of a program with clear signs of harm, a reverse shell's channel and, after a confirmed intrusion, its command-and-control server and its origin: those wait for you (`arx blocks`). `arx undo` undoes any of them now |
-| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | Arx itself when the rules confirm an intrusion, or when a strong pending action waited 60 seconds without an answer; the AI operator within its levels; or **you**, with your word or a one-time code |
+| **2** | Restore critical files, quarantine what was planted, lock an account and close its sessions, end a process that came back | Arx itself when the rules confirm an intrusion, or when a strong pending action waited 60 seconds without an answer; the AI operator within its levels; or **you**, from your Arx account (your key and your authenticator code) |
 
 **The story of an attack, contained as one.** Each finding is tied to an account: the one that logged in, the one that
 owns the process, the one whose crontab changed, the login account behind a write auditd saw or behind a session (it
@@ -196,9 +199,12 @@ with its audit session) and two buttons: Unlock (with your one-time code) and We
 failed `sudo` and a session running something from `/tmp` or `/var/tmp` wake Arx at once, so the story is judged in
 seconds, not at the next sweep. What still waits for a word with strong signals from a normal or service account
 runs on its own after 60 seconds. At most 3 containments an hour. `"autonomy": {"mode": "assisted"}` brings back
-waiting for you, and `"observe_only": true` makes Arx only say what it would do. This comes from a real decoy: a bot that
-logged in with a weak password ran for 19 hours because each step was seen separately and the serious ones waited for
-a person who wasn't there. Replayed against a server with nobody answering, it is now contained in 11 to 13 seconds.
+waiting for you, and `"observe_only": true` makes Arx only say what it would do. This comes from our decoys: servers we open to the
+internet with gaps left on purpose. A bot got in through one of them, a weak password, hid a program in `/var/tmp` and
+left a cron entry to bring it back. Arx tied its steps into one story and contained all of it: the account locked, its
+command-and-control cut, its programs kept as evidence and everything it left quarantined, the SSH key it planted
+included. Then the AI hunter, reading the server's history, found on its own a second account the bot had taken. In
+the lab, against a real attacker server, an intrusion like this is contained 3 seconds after the login.
 
 **Your AI, your key, in the shadow only for what is ambiguous.** A model is optional: everything above works without
 one. With one configured (your provider, your key, ideally one with a spending limit), every incident gets a verdict:
@@ -210,8 +216,11 @@ signs that hold a process, or an account story past its threshold) it decides on
 is ambiguous and particular to your server it decides in **shadow mode**: it records what it would have done, and
 `arx ai` shows its record. The shadow lifts by itself when its measured precision earns it (95 % or more in at least
 30 cases you labeled, or 14 days without a single disagreement and at least 10 you confirmed), and Arx tells you,
-with a button to send it back. If its precision then drops, it goes back to the shadow on its own and tells you.
-What it may do on its own, per severity:
+with a button to send it back. If its precision then drops, it goes back to the shadow on its own and tells you. Every 6 hours it hunts through
+the server's history for attack stories the rules did not connect; on our decoy it found, on its own, a second account
+a bot had taken. And nothing waits for a person forever: what has waited hours for you it investigates and resolves
+within rules code enforces, with a five-part report you can undo; it never unlocks an account, lifts a block or warns
+the Arx network on its own. What it may do on its own, per severity:
 
 | Level | What the operator may do on its own |
 |---|---|
@@ -263,7 +272,7 @@ Read these before you rely on it.
   locked until you run `arx unlock`, and a confined program stays without network until you run `arx accept`. A
   program suspended with clear signs of harm (running from memory, a miner, `ptrace`, a reverse shell, or a dropper in
   a temporary or hidden place that static analysis flagged or that an unknown login started) stays suspended until you
-  decide: on a real decoy, a bot left free after 60 minutes ran for 19 hours because nobody was there to decide.
+  decide: a containment that expired on its own would set an intruder free exactly when nobody is watching.
 - **Software that can't prove its origin is contained under `--enforce`.** A package from a signed repository only
   raises an alert. Your own app in `/opt` keeps running, but without network, and a port it exposes is blocked, until
   you run `arx accept`. That's deliberate: a planted program looks exactly the same.
@@ -275,8 +284,9 @@ Read these before you rely on it.
 - **Intruder tools are recognized by name and by the shape of their command line.** A renamed chisel with its usual
   arguments is still chisel; a tool rewritten with arguments of its own isn't recognized as one, and is judged by
   what it does (its origin, a reverse shell, its connections). An administrator running these is only told about it.
-- **Ransomware is caught by its writing, not prevented.** It takes a burst (40 files in 3 directories in 20 seconds,
-  mostly encrypted content) before Arx freezes the process. What it rewrote comes back from the hourly version Arx
+- **Ransomware is caught by its writing, not prevented.** Where the bpf LSM is active, the kernel brake stops it at
+  its first writes; elsewhere it takes a burst (40 files in 3 directories in 20 seconds, mostly encrypted content)
+  before Arx freezes the process. What it rewrote comes back from the hourly version Arx
   keeps of each data root, except what was written after that version (up to an hour) or what did not fit the copies
   budget on a disk without snapshots; and root can delete the versions. Keep backups off the server too.
   An encrypting backup (restic, borg) is spared once you confirm it, or if the baseline learned it.
@@ -355,13 +365,12 @@ takes it away if nothing else needs it.
 
 | Edition | For | Availability |
 |---------|-----|--------------|
-| **Core** | The full defense above, on your own servers, and a console for up to 5 of them | **Free, available now** |
+| **Core** | The full defense above, on your own servers, the AI operator with your key, the Arx network's vaccines, and a console for up to 5 of them | **Free, available now** |
 | **Pro** | Managed threat intelligence, advanced detections, curated self-testing of your own host | Planned, after Core's testing phase |
-| **Business** | The console for any number of servers, hosts that defend each other, compliance reports, authorized assessment of your own fleet | Planned, after Pro |
+| **Business** | The console for any number of servers, collective defense (an Arx that is overwhelmed, or needs an action outside its own server, calls other Arx hosts and they respond), compliance reports, authorized assessment of your own fleet | Planned, after Pro |
 
 **Core is defensive only. Paid tiers add authorized assessment of your own assets, with
-scope enforced in code and human approval per exercise.** Arx never attacks third parties.
-That rules out hack-back, including against whoever is attacking you.
+scope enforced in code and human approval per exercise.**
 
 ## Reporting a vulnerability
 

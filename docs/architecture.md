@@ -185,7 +185,7 @@ YARA rules are optional.
 
 **Core is defense only.** It includes no offensive tools of any kind. Authorized assessment, paid and only on your own
 assets, is planned for the paid tiers, with scope enforced in code and human approval per exercise; its code doesn't
-live in this repository. **Never against third parties:** no hack-back in any tier.
+live in this repository.
 
 ## 9. Config and secrets on the host
 

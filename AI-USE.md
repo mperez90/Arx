@@ -8,7 +8,7 @@ how it was made, and how to check it yourself.
 
 **The maintainer**
 - Decides what Arx is and how it behaves: what it defends, the doctrine (observe first, every automatic action
-  reversible, loosening only on the owner's word, no hack-back), the editions, and every product and security decision
+  reversible, loosening only on the owner's word, defensive only), the editions, and every product and security decision
   along the way.
 - Sets the requirements and the acceptance criteria of every release: for example, no false high or critical alert in
   the real-server pilots, the CPU and memory budget, which threats must be detected and how fast.
