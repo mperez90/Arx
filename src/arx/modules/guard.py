@@ -2135,7 +2135,11 @@ def _wait(interval: float, last_start: float) -> list[str]:
         gap = (MIN_GAP_BUSY_S if busy else MIN_GAP_S) - (time.monotonic() - last_start)
         if gap <= 0:
             break
-        _wake.wait(gap)
+        if not busy:   # la pausa corta: nada la acorta
+            time.sleep(gap)
+            break
+        if not _wake.wait(gap):
+            break      # se cumplió la pausa larga sin que llegara nada
     _wake.clear()
     with _woken_lock:
         why, _woken[:] = list(_woken), []
