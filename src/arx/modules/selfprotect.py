@@ -1556,6 +1556,15 @@ def run(args) -> int:
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
         if st["unlocked_until"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))
+        from arx import accounts   # 0.1.2: quién comprueba las cuentas, y las que aún no tienen llave
+        names = (ask_gate({"op": "names"}) or {}).get("names") or []
+        if names:
+            print(tr("  accounts       checked by the gate against what it holds ({n}): what is written by hand in "
+                     "/etc/arx authorizes nothing", n=len(names)))
+        elif accounts.exist():
+            print(tr("  accounts       checked on this side, against the files (the gate is not running or holds none)"))
+        if (kw := accounts.key_warning()):
+            print("  " + kw)
         return 0
     if cmd == "on":
         cfg.setdefault("protect", {})["enabled"] = True
@@ -1610,9 +1619,42 @@ def run(args) -> int:
     return 0
 
 
+_gate_seen: dict = {"started": None, "accounts": None}
+
+
+def gate_restart_findings(st: dict | None) -> list[dict]:
+    """El guardián recuerda con qué cuentas vio al gate. La foto del gate solo cambia con cambios autenticados… salvo
+    que alguien lo reinicie: root puede (`systemctl restart arx-gate`: pid 1 puede con el gate, que falla abierto) y
+    entonces arranca con lo que haya en disco. Eso es un límite declarado; lo que no puede ser es silencioso: si el gate
+    vuelve con OTRAS cuentas que las que tenía, es un aviso crítico (revisión 0.1.2, 01-H2)."""
+    if not st or not st.get("started"):
+        return []
+    before = dict(_gate_seen)
+    _gate_seen.update(started=st.get("started"), accounts=st.get("accounts"))
+    if before["started"] is None or before["started"] == st.get("started") or before["accounts"] == st.get("accounts"):
+        return []
+    return [{"sev": "crit", "kind": "self_tamper",
+             "detail": tr("Arx's gate was restarted and came back with different Arx accounts than it held (it takes "
+                          "them from /etc/arx when it starts)"),
+             "why": tr("restarting the gate after writing the accounts file by hand is how someone with root would "
+                       "give themselves an account. If you restarted it after recreating the accounts, this is that."),
+             "fp_key": f"self_tamper|gate_accounts|{st.get('accounts')}"}]
+
+
 def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     """En cada barrido del guardián: con la protección puesta (según la configuración con la que ARRANCÓ: cambiarla en
-    disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa."""
+    disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa. 0.1.2: y si el
+    gate se reinició con otras cuentas, también se avisa."""
+    extra = []
+    if settings(cfg_at_start)["enabled"]:
+        try:
+            extra = gate_restart_findings(ask_gate({"op": "status"}))
+        except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
+            extra = []
+    return extra + _keep_dropin(cfg_at_start)
+
+
+def _keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     if not settings(cfg_at_start)["enabled"] or os.path.exists(DROPIN):
         return []
     st = ask_gate({"op": "status"}) or {}

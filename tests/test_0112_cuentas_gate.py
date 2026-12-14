@@ -578,6 +578,45 @@ class FilesWrittenByHand(_Gate):
         self.assertEqual(self.tampered(), [])
 
 
+class TheGateRestarted(_Gate):
+    """El límite declarado (root puede reiniciar el gate, que arranca con lo que haya en disco) deja de ser silencioso."""
+
+    def setUp(self):
+        super().setUp()
+        selfprotect._gate_seen.update(started=None, accounts=None)
+        self.addCleanup(selfprotect._gate_seen.update, started=None, accounts=None)
+        self.cfg = config.load_config()
+        self.dropin = mock.patch.object(selfprotect.os.path, "exists", lambda p: True)
+        self.dropin.start()
+        self.addCleanup(self.dropin.stop)
+
+    def sweep(self):
+        return selfprotect.keep_dropin(self.cfg)
+
+    def test_with_other_accounts_it_is_a_critical_alert(self):
+        self.start()
+        self.assertEqual(self.sweep(), [])
+        self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
+        self.assertEqual(self.sweep(), [], "el gate en marcha no la toma: nada que decir aquí (lo dice él)")
+        self.start().started += 5                       # systemctl restart arx-gate: foto nueva, la del disco
+        f = self.sweep()
+        self.assertEqual((f[0]["sev"], f[0]["kind"]), ("crit", "self_tamper"))
+        self.assertEqual(self.sweep(), [], "una vez")
+
+    def test_a_restart_with_the_same_accounts_says_nothing(self):
+        self.start()
+        self.sweep()
+        self.start().started += 5
+        self.assertEqual(self.sweep(), [])
+
+    def test_changes_made_with_an_account_say_nothing(self):
+        self.start()
+        self.sweep()
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
+        self.assertTrue(accounts.passwd("mperez", "una clave nueva y bien larga")[0])
+        self.assertEqual(self.sweep(), [])
+
+
 class RemovingArx(_Gate):
     """01-H3."""
 

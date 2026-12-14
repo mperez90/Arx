@@ -4770,10 +4770,6 @@ ES = {
         'las acciones desde la consola están apagadas en este host (arx console actions on, allí)',
     'the console asked to {a} {r}: {why}':
         'la consola pidió {a} {r}: {why}',
-    "🖥 Arx console: 5 wrong codes, login locked for 15 min. If it wasn't you, someone is trying to get into the console.":
-        '🖥 Consola de Arx: 5 códigos equivocados, acceso bloqueado 15 min. Si no fuiste tú, alguien intenta entrar en la consola.',
-    'Add this to your authenticator app (it is the ONLY way into the screen; shown once):':
-        'Añade esto a tu app de autenticación (es la ÚNICA forma de entrar en la pantalla; se muestra una vez):',
     '  secret: {s}':
         '  secreto: {s}',
     '  screen: http://{ui}  (only on this host: ssh -L 8446:127.0.0.1:8446 <this host>)':
@@ -7346,4 +7342,12 @@ ES = {
         'añadida el {a} · {label}',
     'the console key needs 12 to 128 characters and cannot be one character repeated':
         'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
+    "Arx's gate was restarted and came back with different Arx accounts than it held (it takes them from /etc/arx when it starts)":
+        'El gate de Arx se reinició y volvió con otras cuentas de Arx que las que tenía (las toma de /etc/arx al arrancar)',
+    'restarting the gate after writing the accounts file by hand is how someone with root would give themselves an account. If you restarted it after recreating the accounts, this is that.':
+        'reiniciar el gate después de escribir a mano el fichero de cuentas es como alguien con root se daría una cuenta. Si lo reiniciaste tú tras recrear las cuentas, es eso.',
+    '  accounts       checked by the gate against what it holds ({n}): what is written by hand in /etc/arx authorizes nothing':
+        '  cuentas        las comprueba el gate contra lo que él tiene ({n}): lo que se escriba a mano en /etc/arx no autoriza nada',
+    '  accounts       checked on this side, against the files (the gate is not running or holds none)':
+        '  cuentas        se comprueban aquí, contra los ficheros (el gate no corre o no tiene ninguna)',
 }
