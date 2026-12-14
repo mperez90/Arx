@@ -154,6 +154,20 @@ class Ceremony(unittest.TestCase):
         self.assertIn("already holds a key", r.stderr)
 
 
+class VaultSecrets(unittest.TestCase):
+    """S-H15: la contraseña de la bóveda nunca va en la línea de órdenes (se vería en `ps`)."""
+
+    def test_no_password_on_a_command_line(self):
+        with open(TOOL, encoding="utf-8") as f:
+            text = f.read()
+        vault = text.split("  vault-create)", 1)[1].split("  status)", 1)[0] if "  status)" in text.split(
+            "  vault-create)", 1)[1] else text.split("  vault-create)", 1)[1]
+        self.assertNotIn('-w "$pw"', vault)
+        self.assertIn("| security -i", vault)                 # macOS: por la entrada de `security`
+        self.assertIn("--key-file=-", vault)                   # Linux (el NAS): por la entrada de cryptsetup
+        self.assertIn("-stdinpass", vault)
+
+
 @unittest.skipUnless(ck.have("gpg", "gpgconf", "bash"), "hace falta gpg")
 class LegacyEscrow(unittest.TestCase):
     """S-H8: la llave heredada sale del secreto de GitHub cifrada al mantenedor, con su revocación (también cifrada)."""

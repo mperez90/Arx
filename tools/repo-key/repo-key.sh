@@ -32,15 +32,16 @@
 #   status HOME                  qué hay, cuál usa la CI y la política (pgp.py check)
 #   throwaway CI_HOME PUB_OUT    para la CI sin publicar: una llave desechable con la misma forma (primaria borrada
 #                                al acabar, solo la subclave en CI_HOME); nunca se publica
-#   vault-create IMAGE | vault-open IMAGE | vault-close   (macOS) la imagen cifrada; su contraseña, en el Llavero
-#                                (servicio arx-repo-key, cuenta vault; cada lectura pide permiso)
+#   vault-create IMAGE | vault-open IMAGE | vault-close   la bóveda cifrada con el GNUPGHOME de la primaria: en macOS una
+#                                imagen APFS con la contraseña en el Llavero (arx-repo-key/vault); en Linux (el NAS) un
+#                                contenedor LUKS con la contraseña por la entrada estándar. Nunca en la línea de órdenes
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PGP="$HERE/../../packaging/pgp.py"
 UID_TEXT="${ARX_REPO_KEY_UID:-Arx repository signing key (github.com/mperez90/Arx)}"
 KC_SERVICE=arx-repo-key
 ALGO="${ARX_REPO_KEY_ALGO:-rsa4096}"   # rsa4096 (rpm 4.16, gpgv y sqv lo verifican todos); las pruebas usan rsa3072
-MNT=/Volumes/ArxRepoKey
+MNT=${ARX_VAULT_MNT:-$([ "$(uname)" = Darwin ] && echo /Volumes/ArxRepoKey || echo /mnt/arx-repo-key)}
 
 die() { echo "repo-key: $*" >&2; exit 1; }
 g() {  # gpg sobre HOME ($1), con la contraseña de ARX_KEY_PASSPHRASE_FILE si la hay
@@ -202,25 +203,56 @@ case "$cmd" in
     echo "throwaway key: $(python3 "$PGP" fingerprints "$PUB_OUT" | head -n 1) (its primary was deleted)"
     ;;
   vault-create)
+    # La bóveda: una imagen cifrada con el GNUPGHOME de la primaria. La contraseña nunca va en la línea de órdenes (se
+    # vería en `ps`, revisión 0.1.2 S-H15).
+    #   macOS: imagen APFS cifrada; la contraseña, aleatoria, al Llavero (arx-repo-key/vault) por la entrada de
+    #          `security -i`.
+    #   Linux (el NAS): contenedor LUKS en un fichero (cryptsetup, como root); la contraseña llega por la entrada
+    #          estándar (de un gestor de contraseñas: nunca un argumento) y se guarda donde decida Mauricio.
     IMAGE=${1:?usage: vault-create IMAGE}
-    [ "$(uname)" = Darwin ] || die "the vault is a macOS encrypted disk image"
     [ ! -e "$IMAGE" ] || die "$IMAGE exists: nothing changed"
-    security find-generic-password -s "$KC_SERVICE" -a vault >/dev/null 2>&1 && die "there is already a vault password in the keychain"
-    pw=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 48)
-    security add-generic-password -s "$KC_SERVICE" -a vault -l "Arx · repository key vault" \
-      -j "Opens the encrypted image with Arx's repository primary key. Copy of the image kept offline." -T "" -w "$pw"
-    printf '%s' "$pw" | hdiutil create -size 64m -fs APFS -volname ArxRepoKey -encryption AES-256 -stdinpass "$IMAGE" >/dev/null
-    unset pw
-    echo "OK: $IMAGE (password in the keychain: $KC_SERVICE/vault)"
+    case "$(uname)" in
+      Darwin)
+        security find-generic-password -s "$KC_SERVICE" -a vault >/dev/null 2>&1 && die "there is already a vault password in the keychain"
+        pw=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 48)
+        # -T "": ninguna aplicación autorizada, cada lectura pide permiso (como la maestra de las vacunas)
+        printf 'add-generic-password -s %s -a vault -l ArxRepositoryKeyVault -T "" -w %s\n' "$KC_SERVICE" "$pw" | security -i \
+          || die "the keychain refused the vault password"
+        security find-generic-password -s "$KC_SERVICE" -a vault >/dev/null 2>&1 || die "the vault password is not in the keychain"
+        printf '%s' "$pw" | hdiutil create -size 64m -fs APFS -volname ArxRepoKey -encryption AES-256 -stdinpass "$IMAGE" >/dev/null
+        unset pw
+        echo "OK: $IMAGE (password in the keychain: $KC_SERVICE/vault)" ;;
+      Linux)
+        [ "$(id -u)" = 0 ] || die "the LUKS vault needs root"
+        command -v cryptsetup >/dev/null || die "cryptsetup is needed"
+        [ ! -t 0 ] || die "give the vault passphrase on standard input (from a password manager), never as an argument"
+        truncate -s 64M "$IMAGE" && chmod 600 "$IMAGE"
+        cryptsetup luksFormat --batch-mode --type luks2 --key-file=- "$IMAGE"
+        echo "OK: $IMAGE (LUKS2). Open it with: <passphrase> | $0 vault-open $IMAGE" ;;
+      *) die "the vault is for macOS or Linux" ;;
+    esac
     ;;
   vault-open)
     IMAGE=${1:?usage: vault-open IMAGE}
-    security find-generic-password -s "$KC_SERVICE" -a vault -w | hdiutil attach -stdinpass -nobrowse -mountpoint "$MNT" "$IMAGE" >/dev/null
+    case "$(uname)" in
+      Darwin)
+        security find-generic-password -s "$KC_SERVICE" -a vault -w | hdiutil attach -stdinpass -nobrowse -mountpoint "$MNT" "$IMAGE" >/dev/null ;;
+      Linux)
+        [ "$(id -u)" = 0 ] || die "the LUKS vault needs root"
+        cryptsetup open --key-file=- "$IMAGE" arx-repo-key
+        [ -n "$(blkid -o value -s TYPE /dev/mapper/arx-repo-key 2>/dev/null)" ] || mkfs.ext4 -q /dev/mapper/arx-repo-key
+        mkdir -p "$MNT" && mount /dev/mapper/arx-repo-key "$MNT" && chmod 700 "$MNT" ;;
+      *) die "the vault is for macOS or Linux" ;;
+    esac
     echo "$MNT (GNUPGHOME of the primary: $MNT/gnupg)"
     ;;
   vault-close)
     gpgconf --homedir "$MNT/gnupg" --kill gpg-agent >/dev/null 2>&1 || true
-    hdiutil detach "$MNT" >/dev/null && echo "closed"
+    case "$(uname)" in
+      Darwin) hdiutil detach "$MNT" >/dev/null ;;
+      Linux) umount "$MNT" && cryptsetup close arx-repo-key ;;
+    esac
+    echo "closed"
     ;;
   *)
     sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
