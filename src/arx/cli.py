@@ -581,7 +581,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
                 what = tr("no full hash (too large)")
             print(tr("  {v}\n      from {v2}  ·  {v3} UTC  ·  {what}",
                      v=printable(q['id']), v2=printable(q['origin']), v3=str(q['at'])[:16], what=what))
-            if q.get("neutralized"):   # 0.1.2: no cupo y había que retirarlo: sin permisos y de root, en su sitio
+            if q.get("renamed_to"):   # 0.1.2: no cupo: apartado en su sitio con un nombre que su lector ignora
+                print(tr("      did not fit in the vault: renamed in place to {v}, with no permissions and owned by "
+                         "root (restore puts it back)", v=printable(str(q["renamed_to"]).rsplit("/", 1)[-1])))
+            elif q.get("neutralized"):   # 0.1.2: no cupo y había que retirarlo: sin permisos y de root, en su sitio
                 print(tr("      did not fit in the vault: left where it is with no permissions and owned by root "
                          "(restore gives them back)"))
             elif q.get("hash_only"):   # 0.1.2 (03-H11): no cupo en el vault; el fichero sigue donde estaba

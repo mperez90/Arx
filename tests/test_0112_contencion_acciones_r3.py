@@ -166,5 +166,68 @@ class HardLinks(Isolated):
         self.assertTrue(any(r.get("kind") == "evidence_not_neutralized" for r in self.records))
 
 
+# ── 3 · O-N1: la persistencia de root con el vault lleno ─────────────────────────────────────────────────────────
+class RootPersistence(Isolated):
+
+    def test_small_persistence_is_always_copied_even_with_the_vault_full(self):
+        self.cfg(quota_mb=64)
+        p = self.file("etc/cron.d/evil2", b"* * * * * root /tmp/x\n")
+        with mock.patch.object(response, "vault_usage", lambda fresh=False: 64 << 20):
+            out = response._restore_from_vault("cron", only=p)
+        self.assertFalse(os.path.exists(p), out)                        # fuera, con su copia
+        self.assertEqual([i["origin"] for i in response.list_quarantine() if not i.get("copy")], [p])
+
+    def test_what_does_not_fit_is_renamed_to_a_name_its_reader_ignores_and_restore_puts_it_back(self):
+        import stat
+        self.cfg(max_file_mb=1)
+        p = self.file("etc/systemd/system/evil2.service", b"[Service]\nExecStart=/bin/true\n" + os.urandom(2 << 20))
+        out = response._restore_from_vault("systemd", only=p)
+        self.assertFalse(os.path.exists(p), out)
+        item = response.list_quarantine()[0]
+        hidden = os.path.basename(item["renamed_to"])
+        self.assertTrue(hidden.startswith(".evil2.service.arx-") and hidden.endswith("~"), hidden)
+        self.assertEqual(stat.S_IMODE(os.stat(item["renamed_to"]).st_mode), 0)
+        self.assertTrue(response.restore_quarantined(item["id"]).startswith("restaurado"))
+        self.assertTrue(os.path.exists(p))
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o644)
+
+    def test_the_effect_is_checked_and_a_still_loaded_unit_is_said(self):
+        unitdir = os.path.join(self.d, "etc", "systemd", "system")
+        os.makedirs(unitdir)
+        p = os.path.join(unitdir, "evil2.service")
+
+        class R:
+            stdout = "loaded\n"
+        with mock.patch.object(response, "_SYSTEMD_UNIT_DIRS", (unitdir + "/",)), \
+                mock.patch.object(response.shutil, "which", lambda n: "/bin/" + n), \
+                mock.patch.object(response.subprocess, "run", lambda *a, **k: R()):
+            self.assertEqual(response._check_removed(p), "loaded")
+        self.assertEqual(response._check_removed(os.path.join(self.d, "nada")), "gone")
+        q = self.file("x/present")
+        self.assertEqual(response._check_removed(q), "still-there")
+
+    def test_big_non_persistence_leaves_the_reserve_free(self):
+        self.cfg(quota_mb=64)
+        p = self.file("tmp/.x/d", b"\x7fELF" + os.urandom(4000), 0o755)
+        reserve = (64 << 20) // response.VAULT_RESERVE_FRACTION
+        with mock.patch.object(response, "vault_usage", lambda fresh=False: (64 << 20) - reserve + 1024):
+            self.assertEqual(response.quarantine_file(p).how, "neutralized")   # no se come la reserva
+            small = self.file("etc/cron.d/x", b"* * * * * root /tmp/x\n")
+            self.assertEqual(response.quarantine_file(small, persistence=True).how, "moved")
+
+    def test_the_intrusion_sweep_stops_copying_at_half_the_quota(self):
+        import pwd
+        from arx.modules import intrusion
+        self.cfg(quota_mb=64)
+        tmp = os.path.join(self.d, "tmp")
+        d = self.file("tmp/d0", b"#!/bin/sh\necho hola\n", 0o755)
+        with mock.patch.object(intrusion, "_WRITABLE_PLACES", (tmp + "/",)), \
+                mock.patch.object(intrusion, "_actor_owns_dropper", lambda path, user: True), \
+                mock.patch.object(response, "vault_usage", lambda fresh=False: 32 << 20):
+            intrusion._sweep_drops(pwd.getpwuid(os.getuid()).pw_name)
+        self.assertEqual([i.get("neutralized") for i in response.list_quarantine()], [True])
+        self.assertTrue(os.path.exists(d))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -853,14 +853,16 @@ def _sweep_drops(user: str, ran=()) -> list[str]:
                 found.append(path)
     ran = set(ran or ())
     found.sort(key=lambda p: (p not in ran, p))
+    half = response._vault_limits()[0] // 2
     moved, neutralized, failed, copies = [], [], [], 0
     for path in found:
-        q = response.quarantine_file(path, no_copy=copies >= SWEEP_KEEP_MAX)
+        # el barrido, como mucho hasta la mitad de la cuota: lo demás queda para la persistencia (tercera ronda, O-N1)
+        q = response.quarantine_file(path, no_copy=copies >= SWEEP_KEEP_MAX or response.vault_usage() >= half)
         how = getattr(q, "how", "moved") if q else None
         if how in ("moved", "link"):
             moved.append(path)
             copies += 1
-        elif how == "neutralized":
+        elif how in ("neutralized", "renamed"):
             neutralized.append(path)
         else:
             failed.append(path)
@@ -901,7 +903,7 @@ def _drop_jobs(user: str) -> list[str]:
             st = os.lstat(path)
         except OSError:
             continue
-        q = response.quarantine_file(path) if _stat.S_ISREG(st.st_mode) else None
+        q = response.quarantine_file(path, persistence=True) if _stat.S_ISREG(st.st_mode) else None
         if q and getattr(q, "how", "moved") != "copy":
             out.append(tr("its crontab ({p}) moved to quarantine", p=path) if getattr(q, "how", "moved") == "moved"
                        else response.kept_text(q, path))
@@ -918,7 +920,8 @@ def _drop_jobs(user: str) -> list[str]:
             except OSError:
                 continue
             if _stat.S_ISREG(st.st_mode) and st.st_uid == uid and not name.startswith(".") \
-                    and (q := response.quarantine_file(path)) and getattr(q, "how", "moved") in ("moved", "neutralized"):
+                    and (q := response.quarantine_file(path, persistence=True)) \
+                    and getattr(q, "how", "moved") in ("moved", "neutralized", "renamed"):
                 n += 1
         if n:
             out.append(tr("{n} at job(s) moved to quarantine", n=n))

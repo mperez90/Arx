@@ -7116,6 +7116,18 @@ ES = {
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
     # 0.1.2 · contención-acciones
+    '      did not fit in the vault: renamed in place to {v}, with no permissions and owned by root (restore puts it back)':
+        '      no cabía en el vault: apartado en su sitio como {v}, sin permisos y de root (restore lo devuelve)',
+    '{path} could not be kept in the vault: left where it is with no permissions and owned by root, so its account can neither run nor read it (arx restore {q} gives them back)':
+        '{path} no cabía en el vault: se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer (arx restore {q} se los devuelve)',
+    '{path} could not be kept in the vault: renamed in place to a name its reader ignores, with no permissions and owned by root (arx restore {q} puts it back)':
+        '{path} no cabía en el vault: apartado en su sitio con un nombre que su lector ignora, sin permisos y de root (arx restore {q} lo devuelve)',
+    'it did not fit in the vault ({why}): left where it is with no permissions and owned by root, so its account can neither run nor read it; arx restore {q} gives them back':
+        'no cabía en el vault ({why}): se quedó en su sitio sin permisos y de root, así que su cuenta ya no lo puede ejecutar ni leer; arx restore {q} se los devuelve',
+    'it did not fit in the vault ({why}): renamed in place to {name}, a name its reader ignores, with no permissions and owned by root; arx restore {q} puts it back':
+        'no cabía en el vault ({why}): apartado en su sitio como {name}, un nombre que su lector ignora, sin permisos y de root; arx restore {q} lo devuelve',
+    ' · CHECK IT: its reader still has it loaded ({effect})':
+        ' · REVÍSALO: su lector todavía lo tiene cargado ({effect})',
     '{dest}: its other names are gone, so it cannot be given back':
         '{dest}: sus otros nombres ya no están, así que no se puede devolver',
     'it did not fit in the vault ({why}) and it is owned by root with other names (hard links): not touched, review it':

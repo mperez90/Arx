@@ -98,6 +98,11 @@ BLOCK_DECISIONS = ("pending", "kept", "permanent")
 VAULT_QUOTA_MB = 2048
 VAULT_FILE_MAX_MB = 64
 VAULT_MEM_MAX = 64 << 20   # lo más que se lee de una vez en memoria (lo demás, por bloques)
+# Tercera ronda (O-N1): la persistencia pequeña (≤ 1 MiB: un cron, una unidad, un sudoers) siempre se copia, y lo
+# demás solo llena la cuota hasta dejarle una reserva: con el vault lleno de droppers, lo «neutralizado» de root
+# seguía leyéndolo root (cron, systemd, profile.d).
+PERSIST_SMALL = 1 << 20
+VAULT_RESERVE_FRACTION = 8   # una octava parte de la cuota, para lo pequeño
 # W0 (0.1.0): el freno es por clase y por origen, con un techo total. Antes era uno solo de 5 por hora y un atacante lo
 # agotaba a propósito con cinco acciones baratas (cinco IP escaneando) para que lo siguiente ya no se contuviera.
 MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde venga
@@ -2402,8 +2407,12 @@ def kept_text(q, path: str) -> str:
     how = getattr(q, "how", "moved")
     name = os.path.basename(str(q))
     if how == "neutralized":
-        return tr("{path} could not be kept in the vault: left where it is with no permissions and owned by root, it "
-                  "can no longer run or be read (arx restore {q} gives them back)", path=printable(path), q=name)
+        return tr("{path} could not be kept in the vault: left where it is with no permissions and owned by root, so "
+                  "its account can neither run nor read it (arx restore {q} gives them back)", path=printable(path),
+                  q=name)
+    if how == "renamed":
+        return tr("{path} could not be kept in the vault: renamed in place to a name its reader ignores, with no "
+                  "permissions and owned by root (arx restore {q} puts it back)", path=printable(path), q=name)
     if how == "copy":
         return tr("copy kept in quarantine: {q}; the file could not be removed from {path}", q=name,
                   path=printable(path))
@@ -2412,7 +2421,7 @@ def kept_text(q, path: str) -> str:
 
 def quarantine_file(path: str, source: str | None = None, remove: bool = True,
                     restorable: bool | None = None, bfp: str | None = None,
-                    fd: int | None = None, no_copy: bool = False) -> Kept | None:
+                    fd: int | None = None, no_copy: bool = False, persistence: bool = False) -> Kept | None:
     """Mueve un fichero al vault en cuarentena (evidencia preservada). Devuelve su entrada (`Kept`).
 
     `source` es de dónde leerlo si ya no está en `path`: un dropper que se borró a sí mismo solo
@@ -2424,7 +2433,9 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
     mismo: su destino se anota y nunca se abre (revisión de la pista: 0.1.2 lo rechazaba y la persistencia se quedaba).
     Lo que no cabe en el vault (tope por fichero contado en bloques de verdad, o la cuota aun liberando copias de solo
     evidencia) deja su hash; si había que retirarlo, se neutraliza en su sitio (`Kept.how`); si no, None.
-    `no_copy`: el barrido de una intrusión ya copió su cupo."""
+    `no_copy`: el barrido de una intrusión ya copió su cupo. `persistence`: lo plantado en un sitio que lee root (cron,
+    systemd, sudoers.d, profile.d): si es pequeño se copia siempre; si no cabe, se aparta con un nombre que su lector
+    ignora (tercera ronda, O-N1)."""
     if fd is None and source is None:
         from arx.modules import safepath
         link = safepath.read_link(path)
@@ -2445,7 +2456,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
         if not stat.S_ISREG(st.st_mode):
             return None
     try:
-        return _keep(fd, st, path, remove, restorable, bfp, no_copy)
+        return _keep(fd, st, path, remove, restorable, bfp, no_copy, persistence)
     except OSError:
         return None
     finally:
@@ -2480,7 +2491,7 @@ def _keep_link(path: str, target: str, lst: os.stat_result, remove: bool, restor
     return Kept(str(q), how)
 
 
-def _make_room(need: int, quota: int) -> int:
+def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
     """Para retirar algo que no cabe: las copias de SOLO evidencia más antiguas (lo que corría desde memoria, un minero
     copiado sin quitar nada) se quedan en su hash y salen del vault, hasta que quepa. Nunca un respaldo de lo vigilado
     ni lo que `arx restore` tiene que devolver. Devuelve cuántas se rotaron."""
@@ -2507,7 +2518,7 @@ def _make_room(need: int, quota: int) -> int:
 
 
 def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool | None,
-          bfp: str | None, no_copy: bool = False) -> Kept | None:
+          bfp: str | None, no_copy: bool = False, persistence: bool = False) -> Kept | None:
     from arx.modules import safepath, selinux
     quota, cap = _vault_limits()
     stamp = _stamp(path)
@@ -2519,15 +2530,18 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     # Revisión de la pista: el tope era por tamaño lógico y `truncate -s 65M` (4 KiB de verdad) dejaba en su sitio una
     # webshell o un dropper. Ahora cuenta lo que ocupa (bloques); el hash, aparte y acotado.
     alloc = st.st_blocks * 512
+    # lo pequeño de persistencia se copia siempre; lo demás deja libre la reserva (O-N1)
+    small = persistence and alloc <= PERSIST_SMALL and st.st_size <= PERSIST_SMALL
+    limit = quota if small else quota - quota // VAULT_RESERVE_FRACTION
     why = None
-    if no_copy:
+    if no_copy and not small:
         why = tr("the copy limit of this containment was reached")
     elif alloc > cap:
         why = tr("larger than the per-file limit of the vault ({n} MiB)", n=cap >> 20)
-    elif vault_usage() + alloc > quota:
+    elif not small and vault_usage() + alloc > limit:
         if remove:
-            _make_room(alloc, quota)
-        if vault_usage(fresh=True) + alloc > quota:
+            _make_room(alloc, limit, bfp)
+        if vault_usage(fresh=True) + alloc > limit:
             why = tr("the vault is at its quota ({n} MiB)", n=quota >> 20)
     if why is None:
         q = _vault_dir() / f"q-{stamp}"
@@ -2545,7 +2559,7 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
             os.unlink(q)
             raise
     if why is not None:
-        return _keep_without_copy(fd, st, path, meta, remove, cap, why, stamp)
+        return _keep_without_copy(fd, st, path, meta, remove, cap, why, stamp, persistence)
     if full:
         meta.update(sha256=digest.hexdigest(), size=size)
     else:
@@ -2584,7 +2598,7 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
 
 
 def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remove: bool, cap: int, why: str,
-                       stamp: str) -> Kept | None:
+                       stamp: str, persistence: bool = False) -> Kept | None:
     """Lo que no cabe: su hash (acotado) y sus metadatos. Si había que retirarlo, se neutraliza por su descriptor:
     sin permisos y de root (su modo y dueño quedan anotados: `arx restore` se los devuelve). Nunca queda en su sitio
     vivo y ejecutable para su cuenta.
@@ -2612,6 +2626,14 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
             neutralized = False
         if neutralized and st.st_nlink > 1 and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
             entry["unlinked"] = True
+        elif neutralized and (persistence or st.st_uid == 0):
+            # Tercera ronda (O-N1): el modo 0 no detiene a root, y root es quien lee cron, systemd, sudoers.d o
+            # profile.d. Se aparta en su mismo directorio a un nombre que esos lectores ignoran (empieza por «.»,
+            # lleva «.» y acaba en «~»: cron, sudo, *.sh y los sufijos de systemd lo descartan) y se comprueba
+            hidden = safepath.hide_in_place(path, (st.st_dev, st.st_ino))
+            if hidden:
+                entry["renamed_to"] = hidden
+                entry["effect"] = _check_removed(path)
     elif remove:
         record({"kind": "evidence_not_neutralized", "sev": "high", "detail": path,
                 "result": tr("it did not fit in the vault ({why}) and it is owned by root with other names (hard "
@@ -2623,14 +2645,48 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
         q = _vault_dir() / f"h-{stamp}"
         entry["copy"] = True
     _manifest_put(q, entry)
+    if neutralized and entry.get("renamed_to"):
+        ok = entry.get("effect") in (None, "gone", "not-found")
+        record({"kind": "evidence_neutralized", "sev": "high" if ok else "crit", "detail": path,
+                "result": tr("it did not fit in the vault ({why}): renamed in place to {name}, a name its reader "
+                             "ignores, with no permissions and owned by root; arx restore {q} puts it back",
+                             why=why, name=os.path.basename(entry["renamed_to"]), q=os.path.basename(str(q)))
+                + ("" if ok else tr(" · CHECK IT: its reader still has it loaded ({effect})",
+                                    effect=str(entry.get("effect"))))})
+        return Kept(str(q), "renamed")
     if neutralized:
         record({"kind": "evidence_neutralized", "sev": "high", "detail": path,
                 "result": tr("it did not fit in the vault ({why}): left where it is with no permissions and owned by "
-                             "root; arx restore {q} gives them back", why=why, q=os.path.basename(str(q)))})
+                             "root, so its account can neither run nor read it; arx restore {q} gives them back",
+                             why=why, q=os.path.basename(str(q)))})
         return Kept(str(q), "neutralized")
     record({"kind": "evidence_hash_only", "sev": "high" if remove else "med", "detail": path,
             "result": tr("only its hash and metadata were kept ({why}); the file was not moved", why=why)})
     return None
+
+
+_SYSTEMD_UNIT_DIRS = ("/etc/systemd/system/", "/run/systemd/system/", "/usr/lib/systemd/system/",
+                      "/lib/systemd/system/", "/usr/local/lib/systemd/system/", "/etc/systemd/user/")
+
+
+def _check_removed(path: str) -> str:
+    """Después de apartar algo: ¿su lector lo ha dejado? Una unidad de systemd: se recarga y su LoadState tiene que ser
+    «not-found» (si sigue «loaded», se dice). Lo demás: que el nombre ya no exista."""
+    if os.path.lexists(path):
+        return "still-there"
+    if os.path.dirname(path) + "/" in _SYSTEMD_UNIT_DIRS and shutil.which("systemctl"):   # una unidad, no un drop-in
+        unit = os.path.basename(path)
+        if not re.fullmatch(r"[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|timer|socket|path|mount|automount|target|"
+                            r"slice|scope|swap|device)", unit):
+            return "gone"
+        try:
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+            r = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", unit], capture_output=True,
+                               text=True, timeout=15)
+            return (r.stdout or "").strip() or "?"
+        except (OSError, subprocess.TimeoutExpired):
+            return "?"
+    return "gone"
 
 
 def _other_names(path: str, st: os.stat_result, limit: int = 4096) -> list[str]:
@@ -2665,6 +2721,8 @@ def list_quarantine() -> list[dict]:
             item["link"] = m["link"]
         if m.get("neutralized"):
             item["neutralized"] = True
+            if m.get("renamed_to"):
+                item["renamed_to"] = m["renamed_to"]
         elif m.get("hash_only"):
             item.update(hash_only=True, size=m.get("size"))
         out.append(item)
@@ -2756,6 +2814,10 @@ def _unneutralize(dest: str, meta: dict) -> str | None:
         owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
     except (KeyError, TypeError, ValueError):
         return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+    if meta.get("renamed_to") and not os.path.lexists(dest):
+        # apartado con un nombre que su lector ignora: vuelve a su nombre (si nadie lo ha ocupado y sigue siendo él)
+        if not safepath.rename_back(str(meta["renamed_to"]), dest, expect):
+            return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
     if meta.get("unlinked") and not os.path.lexists(dest):
         # se quitó ese nombre (tenía otros enlaces duros): vuelve a tenerlo, desde uno de sus otros nombres
         if not any(safepath.link_existing(str(o), dest, expect) for o in meta.get("other_names") or []):
@@ -2814,7 +2876,7 @@ def _kill_and_quarantine(finding: dict) -> str:
             parts.append(tr("the file could not be quarantined"))
         elif getattr(q, "how", "moved") in ("moved", "link"):
             parts.append(tr("file quarantined (recover it with: arx restore {q})", q=os.path.basename(q)))
-        elif getattr(q, "how", "moved") == "neutralized":
+        elif getattr(q, "how", "moved") in ("neutralized", "renamed"):
             parts.append(kept_text(q, exe))
         else:
             parts.append(tr("copy kept in quarantine: {q}", q=os.path.basename(q)))
@@ -2961,7 +3023,7 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
         if state == "changed":
             # la versión hostil no se pierde: es evidencia (un enlace, como enlace). Se copia y la buena la sustituye de
             # golpe (W9): antes se quitaba primero y había un instante sin /etc/shadow
-            q = quarantine_file(path, remove=False, restorable=True)
+            q = quarantine_file(path, remove=False, restorable=True, persistence=True)
             if q:
                 quarantined.append(q)
         # revisión de seguridad de la fase 1: los grupos nuevos vigilan rutas de usuarios (~/.bashrc, sus unidades de
@@ -2997,7 +3059,7 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
                 continue
         elif not known and only is None:
             continue
-        q = quarantine_file(path)
+        q = quarantine_file(path, persistence=True)   # lo plantado: lo lee root (cron, systemd, sudoers.d…)
         if q:
             quarantined.append(q)
     if not restored and not quarantined:
@@ -5955,7 +6017,7 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
     if getattr(q, "how", "moved") == "copy":
         return tr("copy kept in quarantine: {q}", q=os.path.basename(q)), None
     _note_action(finding={"kind": "webshell_file", "target": target})  # el freno cuenta también lo que se mueve
-    if getattr(q, "how", "moved") == "neutralized":
+    if getattr(q, "how", "moved") in ("neutralized", "renamed"):
         return kept_text(q, path), None
     return tr("script moved to quarantine: {q} (arx restore puts it back)", q=os.path.basename(q)), None
 

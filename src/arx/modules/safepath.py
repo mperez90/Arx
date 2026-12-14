@@ -633,6 +633,54 @@ def make_link(path: str, target: str, owner: tuple[int, int] | None = None) -> b
         os.close(dfd)
 
 
+def hide_in_place(path: str, expect: tuple[int, int]) -> str | None:
+    """Aparta `path` en su mismo directorio con un nombre que sus lectores ignoran, si sigue siendo el inodo `expect`.
+    El nombre empieza por «.», lleva «.» y acaba en «~»: cron de Debian ignora los que llevan «.» y cronie los que
+    empiezan por «.» (cron.d), sudo los que llevan «.» o acaban en «~» (sudoers.d), /etc/profile solo lee *.sh, y
+    systemd, udev o modprobe solo sus sufijos. Devuelve la ruta nueva, o None."""
+    import secrets
+    hit = open_parent(path)
+    if hit is None:
+        return None
+    dfd, name = hit
+    hidden = f".{name[:180]}.arx-{secrets.token_hex(4)}~"
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return None
+        os.rename(name, hidden, src_dir_fd=dfd, dst_dir_fd=dfd)
+        return os.path.join(os.path.dirname(path), hidden)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+
+
+def rename_back(hidden: str, path: str, expect: tuple[int, int]) -> bool:
+    """Devuelve a su nombre lo que `hide_in_place` apartó: si `path` no existe y `hidden` sigue siendo ese inodo."""
+    if os.path.dirname(hidden) != os.path.dirname(path):
+        return False
+    hit = open_parent(path)
+    if hit is None:
+        return False
+    dfd, name = hit
+    try:
+        st = os.stat(os.path.basename(hidden), dir_fd=dfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        try:
+            os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            return False   # alguien ocupó ese nombre: no se pisa
+        except FileNotFoundError:
+            pass
+        os.rename(os.path.basename(hidden), name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dfd)
+
+
 def link_existing(src: str, dst: str, expect: tuple[int, int]) -> bool:
     """Un nombre nuevo `dst` para el inodo que hoy es `src`, solo si `src` sigue siendo ese inodo `expect` y `dst` no
     existe; los dos sin enlaces de usuario por el camino. Lo que devuelve a su sitio un nombre que Arx quitó."""
