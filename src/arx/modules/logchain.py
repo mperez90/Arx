@@ -966,7 +966,7 @@ def _trim_rotated(path: Path, now: float | None = None) -> list[str]:
         except OSError:
             continue
     if early:
-        _early_removals.append({"at": now, "files": early})
+        _early_removals.append({"at": now, "files": early, "dir": str(Path(path).parent)})
         del _early_removals[:-16]
     with config.locked("logchain"):
         st = _load_state()
@@ -1002,7 +1002,9 @@ def _check_rotated(st: dict, path: Path) -> list[dict]:
 
 
 def take_early_removals() -> list[dict]:
-    out, _early_removals[:] = list(_early_removals), []
+    """Los borrados tempranos de la retención en el registro de este directorio de estado (en la suite cambia)."""
+    here = str(config.state_dir())
+    out, _early_removals[:] = [e for e in _early_removals if e.get("dir") == here], []
     return out
 
 
