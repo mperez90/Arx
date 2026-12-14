@@ -42,6 +42,10 @@ NFTA_SET_ELEM_KEY = 1
 NFTA_SET_ELEM_TIMEOUT = 4
 NFTA_SET_ELEM_EXPIRATION = 5
 NFTA_SET_ELEM_KEY_END = 10
+NFTA_SET_ELEM_EXPR = 7          # 0.1.2 · cobertura-red: el contador de cada elemento (5.4: una expresión)
+NFTA_SET_ELEM_EXPRESSIONS = 11  # (5.11+: una lista de expresiones)
+NFTA_EXPR_NAME = 1
+NFTA_EXPR_DATA = 2
 NFTA_DATA_VALUE = 1
 
 RECV_BYTES = 1 << 20
@@ -93,6 +97,11 @@ def _elements_of(blob: bytes) -> list[dict]:
             continue
         elem = {"key": None, "key_end": None, "timeout_ms": None, "expires_ms": None}
         for k, v in _attrs(payload):
+            if k in (NFTA_SET_ELEM_EXPR, NFTA_SET_ELEM_EXPRESSIONS):
+                got = _counter_of(v, k == NFTA_SET_ELEM_EXPRESSIONS)
+                if got is not None:
+                    elem["counter"] = got
+                continue
             if k == NFTA_SET_ELEM_KEY:
                 elem["key"] = _value(v)
             elif k == NFTA_SET_ELEM_KEY_END:
@@ -104,6 +113,30 @@ def _elements_of(blob: bytes) -> list[dict]:
         if elem["key"] is not None:
             out.append(elem)
     return out
+
+
+def _counter_of(blob: bytes, listed: bool) -> tuple[int, int] | None:
+    """(bytes, paquetes) del contador de un elemento (`update @set { … counter }`): NFTA_SET_ELEM_EXPR es UNA expresión
+    (nombre y datos); NFTA_SET_ELEM_EXPRESSIONS, una lista de ellas (NFTA_LIST_ELEM). Lo que no es un contador, None."""
+    exprs = [v for k, v in _attrs(blob) if k == NFTA_LIST_ELEM] if listed else [blob]
+    for e in exprs:
+        name, data = None, None
+        for k, v in _attrs(e):
+            if k == NFTA_EXPR_NAME:
+                name = v.rstrip(b"\0")
+            elif k == NFTA_EXPR_DATA:
+                data = v
+        if name != b"counter" or data is None:
+            continue
+        nbytes = npackets = None
+        for k, v in _attrs(data):
+            if k == NFTA_COUNTER_BYTES and len(v) == 8:
+                nbytes = struct.unpack("!Q", v)[0]
+            elif k == NFTA_COUNTER_PACKETS and len(v) == 8:
+                npackets = struct.unpack("!Q", v)[0]
+        if nbytes is not None and npackets is not None:
+            return nbytes, npackets
+    return None
 
 
 def parse(reply: bytes) -> tuple[list[dict], str]:

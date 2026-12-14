@@ -36,14 +36,27 @@ REPORT_MIN_CONFIDENCE = 80   # quien informa solo manda lo que su código da por
 BOOTSTRAP_MIN_POOL = 200
 BOOTSTRAP_MIN_ASNS = 15
 
-KINDS = ("c2", "origin", "repeat")
+KINDS = ("c2", "origin", "repeat", "beacon")
 VERDICTS = ("confirm", "insufficient", "veto", "recuse")
 LLM_VERDICTS = ("confirm", "insufficient", "none")
 # Lo que un jurado puede aportar de SU host. Solo lo que no se falsifica con la IP de otro (TCP establecido, su propio
 # sandbox) confirma; los escaneos, SYN sueltos, UDP o ICMP nunca cuentan.
 SIGNALS = ("auth_attempts", "intrusion_actor", "blocked_here", "sample_malicious", "sample_known_here",
-           "legit_established_login")
+           "legit_established_login", "beacon_corroborated", "beacon_here", "legit_service_dest")
 CONFIRMING = frozenset({"auth_attempts", "intrusion_actor", "blocked_here", "sample_malicious"})
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-idea C): el jurado de latidos. Un latido periódico es débil en un host (un
+# agente legítimo también late); el mismo IP:puerto con el mismo ritmo en BEACON_MIN_REPORTERS hosts de redes, países y
+# proveedores distintos, que no se conocen, no lo es. Un caso «beacon» solo lo abre la autoridad cuando tiene esos
+# informes (cada uno firmado por su host, sin nada del host: IP, puerto, periodo, latidos y pruebas). Cada jurado
+# vuelve a abrir esas firmas (`beacon_quorum`): eso es su `beacon_corroborated`, lo único que confirma un caso así; si
+# este host late también, `beacon_here`; si un servicio suyo tiene ese destino aprendido, `legit_service_dest` veta.
+BEACON_CONFIRMING = frozenset({"beacon_corroborated"})
+BEACON_VETO = frozenset({"legit_service_dest", "legit_established_login"})
+BEACON_MIN_REPORTERS = 3
+BEACON_PERIOD_TOL = 0.25       # periodos compatibles: a ±25 % del de quien abre el caso
+BEACON_WINDOW_S = 72 * 3600    # los informes de un mismo latido, en tres días
+BEACON_ITEM_TTL_S = 72 * 3600  # lo aprobado se corta tres días (un C2 que cambia de IP no merece una semana)
+BEACON_FIELDS = {"port", "period", "beats", "tests"}
 TACTICS = frozenset({"TA0001", "TA0002", "TA0003", "TA0004", "TA0005", "TA0006", "TA0007", "TA0010", "TA0011",
                      "TA0040", "TA0112"})
 TECHNIQUES = frozenset({"T1003", "T1021", "T1046", "T1053", "T1059", "T1071", "T1078", "T1098", "T1105", "T1110",
@@ -259,9 +272,44 @@ def report_problem(obj, net: str) -> str | None:
     if not isinstance(ai, dict) or set(ai) != {"verdict", "confidence"} or ai["verdict"] != "confirm" \
             or not _int(ai["confidence"], REPORT_MIN_CONFIDENCE, 100):
         return "ai"
-    if set(obj) != {"ctx", "net", "node", "at", "target", "kind", "tactics", "timeline", "samples", "ai"}:
+    base = {"ctx", "net", "node", "at", "target", "kind", "tactics", "timeline", "samples", "ai"}
+    if obj["kind"] == "beacon":
+        b = obj.get("beacon")
+        if not isinstance(b, dict) or set(b) != BEACON_FIELDS or not _int(b["port"], 1, 65535) \
+                or not _int(b["period"], 60, 86400) or not _int(b["beats"], 12, 1_000_000) \
+                or not _int(b["tests"], 2, 3) or obj["samples"]:
+            return "beacon"
+        base = base | {"beacon"}
+    if set(obj) != base:
         return "fields"
     return None
+
+
+def beacon_compatible(lead: dict, other: dict) -> bool:
+    """¿Son dos informes «beacon» válidos el mismo latido? Mismo objetivo y puerto, periodo a ±BEACON_PERIOD_TOL, en
+    BEACON_WINDOW_S y de nodos distintos."""
+    a, b = lead.get("beacon") or {}, other.get("beacon") or {}
+    return (other.get("kind") == "beacon" and lead.get("kind") == "beacon" and other.get("node") != lead.get("node")
+            and other.get("target") == lead.get("target") and b.get("port") == a.get("port")
+            and abs(int(b.get("period") or 0) - int(a.get("period") or 0)) <= BEACON_PERIOD_TOL * int(a.get("period") or 0)
+            and abs(int(other.get("at") or 0) - int(lead.get("at") or 0)) <= BEACON_WINDOW_S)
+
+
+def beacon_quorum(lead: dict, sealed: list, net: str, unseal) -> int:
+    """Cuántos hosts distintos (contando a quien abre el caso) informan del mismo latido: cada sobre de `sealed` se
+    abre con la llave de su nodo y tiene que ser un informe válido y compatible (`beacon_compatible`). Lo que la
+    autoridad mira además (redes, países y proveedores distintos, antigüedad) lo firma ella en el panel."""
+    if report_problem(lead, net) or lead.get("kind") != "beacon":
+        return 0
+    nodes = {lead["node"]}
+    for env in sealed or []:
+        node = env.get("node") if isinstance(env, dict) else None
+        body = unseal(env, node) if isinstance(node, str) and _hex64(node) else None
+        if not isinstance(body, dict) or body.get("node") != node or report_problem(body, net) \
+                or not beacon_compatible(lead, body):
+            continue
+        nodes.add(node)
+    return len(nodes)
 
 
 # ── el voto ──────────────────────────────────────────────────────────────────
@@ -272,8 +320,10 @@ def vote_body(net: str, cid: str, round_: int, root: str, target: dict, juror: s
             "sandbox": sandbox, "llm": llm, "at": int(at)}
 
 
-def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict, juror: str) -> str | None:
-    """Por qué un voto (abierto con la llave de `juror`) no vale para ESTE caso; None si vale."""
+def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict, juror: str,
+                 kind: str | None = None) -> str | None:
+    """Por qué un voto (abierto con la llave de `juror`) no vale para ESTE caso; None si vale. `kind`: el del caso (un
+    caso «beacon» se confirma y se veta con sus propias señales)."""
     if not isinstance(body, dict) or body.get("ctx") != "arx-vote-v1" or body.get("net") != net:
         return "context"
     if body.get("case_id") != cid or body.get("round") != round_ or body.get("pool_root") != root \
@@ -289,11 +339,13 @@ def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict,
             not isinstance(x, dict) or set(x) != {"sha256", "verdict"} or not _hex64(x["sha256"])
             or x["verdict"] not in SAMPLE_VERDICTS for x in sb):
         return "sandbox"
-    if body["verdict"] == "confirm" and not (set(sig) & CONFIRMING):
+    confirming, veto = (BEACON_CONFIRMING, BEACON_VETO) if kind == "beacon" else \
+        (CONFIRMING, frozenset({"legit_established_login"}))
+    if body["verdict"] == "confirm" and not (set(sig) & confirming):
         return "confirm without own evidence"   # un modelo nunca aprueba solo
     if body["verdict"] == "confirm" and body["llm"] != "confirm":
         return "confirm without the model's agreement"   # y sin su modelo tampoco: el modelo solo puede frenar
-    if body["verdict"] == "veto" and "legit_established_login" not in sig:
+    if body["verdict"] == "veto" and not (set(sig) & veto):
         return "veto without evidence"
     if not _int(body.get("at"), 1_600_000_000, 4_000_000_000):
         return "time"
@@ -337,7 +389,8 @@ def verify_item(item, net: str, issued: int, unseal, bodies: dict | None = None)
         return None, "target"
     if item.get("kind") not in KINDS or not _hex64(item.get("case_id")):
         return None, "malformed item"
-    if not _int(item.get("expires"), 0, int(issued) + ITEM_MAX_TTL_S):
+    ttl = BEACON_ITEM_TTL_S if item.get("kind") == "beacon" else ITEM_MAX_TTL_S
+    if not _int(item.get("expires"), 0, int(issued) + ttl):
         return None, "expiry beyond the channel limit"
     if not isinstance(d, dict) or d.get("chain") != DRAND_CHAIN or not _int(d.get("round"), 1, 10**12) \
             or not _hex64(d.get("randomness")) or not _hex64(d.get("pool_root")) \
@@ -359,7 +412,8 @@ def verify_item(item, net: str, issued: int, unseal, bodies: dict | None = None)
         if juror not in panel or juror in votes:
             return None, "vote from outside the panel or repeated"
         body = unseal(sealed, juror)
-        why = vote_problem(body, net, item["case_id"], d["round"], d["pool_root"], t, juror) if body else "signature"
+        why = vote_problem(body, net, item["case_id"], d["round"], d["pool_root"], t, juror,
+                           item.get("kind")) if body else "signature"
         if why:
             return None, f"vote: {why}"
         votes[juror] = body

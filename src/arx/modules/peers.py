@@ -45,7 +45,7 @@ MAX_RESPONSE = 6 * 1024 * 1024
 AUTH_KINDS = frozenset({"auth_bruteforce", "credential_guessed"})
 BLOCK_KINDS = frozenset({"auth_bruteforce", "credential_guessed", "intrusion"})   # fuerza bruta o intrusión
 _CLS_CODE = {"access": "access", "exec": "exec", "persist": "persist", "privesc": "privesc", "evasion": "evasion",
-             "impact": "impact", "discovery": "discovery"}
+             "impact": "impact", "discovery": "discovery", "c2": "c2_contact"}   # c2: 0.1.2 · cobertura-red
 _lock = threading.Lock()
 
 
@@ -448,6 +448,9 @@ def review(cfg: dict | None, panel: dict, ident: dict, post=None, now: float | N
     if body is None or jury.report_problem(body, s["net"]) or body.get("target") != panel["target"] \
             or body.get("node") == ident["node"]:
         return None
+    if body.get("kind") == "beacon":   # 0.1.2 · cobertura-red (06-idea C): el jurado de latidos
+        from arx.modules import beacon
+        return beacon.review(s, ident, panel, body, post, now, judge)
     ip = body["target"]["value"]
     know = local_knowledge(ip, now)
     signals, sandbox_out = set(), []
@@ -633,6 +636,9 @@ def prepare(cfg: dict | None, entry: dict, ident: dict, now: float | None = None
     s = settings(cfg)
     now = time.time() if now is None else now
     judge = judge or (lambda facts: peerreview.judge(cfg, "reporter", facts))
+    if entry.get("beacon"):   # 0.1.2 · cobertura-red (06-idea C): un latido, sin bloqueo detrás
+        from arx.modules import beacon
+        return beacon.prepare_report(cfg, entry, ident, now, judge)
     block = entry.get("block") or {}
     rep = netreport.build(block)
     if not rep or not rep.get("ip"):
