@@ -2157,6 +2157,7 @@ def persist_watch_status() -> dict:
              # revisión 0.1.2 (04-A2): los vigías que antes no salían aquí, y la salud del guardián (vitals)
              "ports_watch": {k: v for k, v in portwatch.status().items() if k != "beat"},
              "conn_watch": {k: v for k, v in netnew.status().items() if k not in ("beat", "last")},
+             "dns_watch": dnswatch.status(),
              "journal": sensors.follow_status(),
              "vitals": vitals.status(),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -2572,12 +2573,14 @@ def _register_sensors(wake) -> None:
     from arx.modules import netnew
     if execwatch.status().get("mode") == "netlink":
         vitals.register_sensor("exec", execwatch.health, execwatch.restart, label=tr("process (exec) watch"))
-    if dnswatch._state.get("running"):
+    # G-N1: también si su suscripción falló al arrancar (ENOBUFS, sin ACK, el grupo de otro programa): así vitals la
+    # reintenta y doctor la ve, en vez de quedar apagada en silencio hasta reiniciar Arx
+    if dnswatch._state.get("running") or dnswatch._state.get("wanted"):
         vitals.register_sensor("dns", dnswatch.health, dnswatch.restart, label=tr("DNS watch"))
     if portwatch.status().get("mode") == "on":
         vitals.register_sensor("ports", portwatch.health, lambda: portwatch.restart(wake),
                                label=tr("new listeners watch"))
-    if netnew.status().get("mode") == "on":
+    if netnew.status().get("mode") in ("on", "failed"):
         vitals.register_sensor("conn", netnew.health, lambda: netnew.restart(wake),
                                label=tr("new outbound connections watch"))
     if sensors.follow_status().get("on"):

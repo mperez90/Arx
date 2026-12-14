@@ -271,6 +271,12 @@ def check_vitals(c: dict) -> dict:
     if not v:
         return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
     bad, warn = vitals.problems(v)
+    net = _net_watch_problems(w)
+    if net and not bad:
+        return _check("vitals", FAIL, " · ".join(net + warn),
+                      tr("another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on "
+                         "its own; if it persists:  sudo systemctl restart arx"))
+    bad += net
     if bad:
         disk = (v.get("disk") or {})
         fix = tr("free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and "
@@ -281,6 +287,23 @@ def check_vitals(c: dict) -> dict:
         return _check("vitals", WARN, " · ".join(warn),
                       tr("usually passing; if it repeats:  journalctl -u arx -n 100"))
     return _check("vitals", OK, vitals.summary(v))
+
+
+# ── 4c. DNS y conexiones nuevas en vivo (NFLOG) — verificación G-N1 ──────────
+def _net_watch_problems(w: dict) -> list[str]:
+    """Los dos vigías de red por NFLOG. Si su suscripción falló al arrancar (ENOBUFS, sin respuesta del kernel, el grupo
+    de otro programa como ulogd) antes quedaban apagados hasta reiniciar Arx, sin aviso y sin línea en doctor. Ahora
+    son parte de la salud del guardián: lo que no escucha y debería, es ✗."""
+    dns = w.get("dns_watch") or {}
+    conn = w.get("conn_watch") or {}
+    bad = []
+    if dns.get("wanted") and not dns.get("on"):
+        bad.append(tr("DNS watch is not listening (NFLOG group {g}: {error})", g=dns.get("group") or 7,
+                      error=dns.get("error") or "?"))
+    if conn.get("mode") in ("failed", "restarting"):
+        bad.append(tr("new connections watch is not listening (NFLOG group {g}: {error})", g=8,
+                      error=conn.get("error") or "?"))
+    return bad
 
 
 # ── 5. auditd ────────────────────────────────────────────────────────────────

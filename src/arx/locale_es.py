@@ -7297,4 +7297,10 @@ ES = {
         'La copia es del {date} y coincide con las cuentas tal como Arx las escribió por última vez ({known}).',
     'The copy is from {date}; compared with the accounts as Arx last wrote them ({known}): {diff}.':
         'La copia es del {date}; comparada con las cuentas tal como Arx las escribió por última vez ({known}): {diff}.',
+    'DNS watch is not listening (NFLOG group {g}: {error})':
+        'el vigía de DNS no escucha (grupo NFLOG {g}: {error})',
+    'new connections watch is not listening (NFLOG group {g}: {error})':
+        'el vigía de conexiones nuevas no escucha (grupo NFLOG {g}: {error})',
+    'another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on its own; if it persists:  sudo systemctl restart arx':
+        'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  sudo systemctl restart arx',
 }

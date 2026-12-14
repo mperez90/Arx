@@ -336,25 +336,18 @@ def parse(data: bytes) -> int:
 def _subscribe() -> socket.socket:
     """Revisión G1, como dnswatch: el enlace del grupo y el modo piden ACK (un EPERM porque otro socket ya lo tiene
     lanza, en vez de dejar este sordo)."""
-    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, dnswatch.NETLINK_NETFILTER)
+    sock = dnswatch._new_socket(1024 * 1024)   # G-N1: el buffer grande, antes de enlazar el grupo
     try:
         sock.bind((0, 0))
         attr = dnswatch._attr
         # el manejador de NFLOG por familia ya lo enlaza dnswatch (y enlazarlo otra vez no cambia nada)
         for fam in (socket.AF_INET, socket.AF_INET6):
             dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
-        dnswatch._config(sock, socket.AF_UNSPEC, GROUP,
-                         attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)), ack=True)
         # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
-        dnswatch._config(sock, socket.AF_UNSPEC, GROUP,
-                         attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE, 2, 0)), ack=True)
+        dnswatch.bind_and_mode(sock, GROUP, struct.pack("!IBB", COPY_RANGE, 2, 0))
     except BaseException:
         sock.close()
         raise
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
-    except OSError:
-        pass
     sock.settimeout(1.0)
     return sock
 
@@ -481,7 +474,11 @@ def start(wake) -> bool:
             return False
         sock = _subscribe()
     except (OSError, AttributeError) as e:
-        _state.update(mode="unavailable", error=type(e).__name__)
+        # G-N1: las reglas están puestas y lo que falla es la suscripción (ENOBUFS, sin ACK, el grupo de otro programa):
+        # queda pedido, vitals lo reintenta y doctor lo dice
+        failed = isinstance(e, OSError) and dnswatch._is_root()
+        _state.update(mode="failed" if failed else "unavailable", error=f"{type(e).__name__}: {e}"[:120],
+                      deaf=failed)
         return False
     _sock[0] = sock
     _stop.clear()

@@ -141,6 +141,42 @@ ACK_WAIT_S = 2.0
 _seq = [0]
 
 
+class AckLost(OSError):
+    """G-N1: el kernel tiró mensajes (ENOBUFS) mientras se esperaba la respuesta: puede que el ACK fuera uno de ellos.
+    No es un fallo de la suscripción: se comprueba con el siguiente mensaje con ACK (el MODE solo vale si el grupo es
+    de este socket: EPERM si es de otro, ENODEV si no hay nadie)."""
+
+
+RCVBUF = 2 * 1024 * 1024
+
+
+def _new_socket(rcvbuf: int = RCVBUF) -> socket.socket:
+    """Un socket de NETLINK_NETFILTER con el buffer de recepción ya grande ANTES de enlazar el grupo (G-N1: subirlo
+    después dejaba que una ráfaga de paquetes llenara el de por defecto mientras se esperaba el ACK). Como root se
+    fuerza (SO_RCVBUFFORCE pasa por encima de net.core.rmem_max); si no, lo que permita el sistema."""
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
+    for opt in (getattr(socket, "SO_RCVBUFFORCE", 33), socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, rcvbuf)
+            break
+        except OSError:
+            continue
+    return sock
+
+
+def _config_checked(sock: socket.socket, family: int, res_id: int, attrs: bytes, tries: int = 3) -> bool:
+    """Un mensaje con ACK; si el ACK se perdió por ENOBUFS, se reintenta (los de NFLOG son idempotentes). Devuelve
+    True si el kernel dijo que sí, False si las respuestas se perdieron todas (quien llama verifica con el siguiente).
+    Un error del kernel (EPERM, EBUSY…) lanza."""
+    for _ in range(tries):
+        try:
+            _config(sock, family, res_id, attrs, ack=True)
+            return True
+        except AckLost:
+            continue
+    return False
+
+
 def _config(sock: socket.socket, family: int, res_id: int, attrs: bytes, ack: bool = False) -> None:
     """Un mensaje de configuración de NFLOG. Con `ack` (revisión G1), se pide y se lee la respuesta del kernel: un
     fallo (EPERM porque otro socket ya tiene ese grupo, EBUSY…) lanza OSError en vez de quedar sin leer."""
@@ -165,7 +201,12 @@ def _read_ack(sock: socket.socket, seq: int) -> None:
             if left <= 0:
                 raise OSError(errno.ETIMEDOUT, "NFLOG: no answer from the kernel")
             sock.settimeout(left)
-            data = sock.recv(1 << 16)
+            try:
+                data = sock.recv(1 << 16)
+            except OSError as e:
+                if e.errno in (errno.ENOBUFS, 105):   # 105: ENOBUFS de Linux (las pruebas lo usan literal)
+                    raise AckLost(errno.ENOBUFS, "NFLOG: messages dropped while waiting for the answer") from None
+                raise
             off = 0
             while off + 16 <= len(data):
                 length, mtype, _flags, mseq, _pid = struct.unpack_from("=IHHII", data, off)
@@ -195,23 +236,26 @@ def _subscribe() -> socket.socket:
     """Un socket suscrito al grupo de NFLOG de DNS. Revisión G1: el kernel rechaza (EPERM) enlazar un grupo que ya tiene
     otro socket, y sin ACK nadie lo leía: el socket nuevo quedaba sordo y, al cerrarse el viejo, el grupo sin nadie.
     Ahora el enlace del grupo y el modo piden ACK y un fallo lanza (quien llama cierra el viejo ANTES y reintenta)."""
-    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
+    sock = _new_socket()
     try:
         sock.bind((0, 0))
         for fam in (socket.AF_INET, socket.AF_INET6):   # sin efecto desde Linux 3.17: su respuesta no importa
             _config(sock, fam, 0, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_PF_UNBIND)))
             _config(sock, fam, 0, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_PF_BIND)))
-        _config(sock, socket.AF_UNSPEC, GROUP, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_BIND)), ack=True)
-        _config(sock, socket.AF_UNSPEC, GROUP, _attr(NFULA_CFG_MODE, struct.pack("!IBB", 512, COPY_PACKET, 0)),
-                ack=True)
+        bind_and_mode(sock, GROUP, struct.pack("!IBB", 512, COPY_PACKET, 0))
     except BaseException:
         sock.close()
         raise
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
-    except OSError:
-        pass
     return sock
+
+
+def bind_and_mode(sock: socket.socket, group: int, mode: bytes) -> None:
+    """El enlace del grupo y su modo, con ACK (G1). G-N1: un ENOBUFS mientras se espera el ACK del enlace no lo da por
+    fallido: el MODE con ACK lo verifica (solo vale si el grupo es de este socket); si tampoco hay respuesta del MODE en
+    varios intentos, ETIMEDOUT (quien llama queda «sordo» y vitals lo reintenta)."""
+    _config_checked(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_BIND)))
+    if not _config_checked(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_MODE, mode)):
+        raise OSError(errno.ETIMEDOUT, "NFLOG: the kernel's answers were dropped (ENOBUFS) every time")
 
 
 # Revisión 0.1.2, 04-A2: `except OSError: continue` sin pausa. Un socket que falla siempre (EBADF tras un cierre, un
@@ -293,6 +337,18 @@ def _listen(sock: socket.socket, gen: int | None = None) -> None:
         _close(sock)   # el de una generación vieja (el de ahora es de otro hilo y lo cierra restart)
 
 
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def status() -> dict:
+    """Para watch.json y doctor (G-N1)."""
+    t = _thread[0]
+    return {"on": bool(_state.get("running") and t is not None and t.is_alive() and not _state.get("deaf")),
+            "wanted": bool(_state.get("wanted")), "deaf": bool(_state.get("deaf")), "error": _state.get("error"),
+            "lost": int(_state.get("lost") or 0), "group": GROUP}
+
+
 def health() -> dict:
     t = _thread[0]
     beat = _state.get("beat")
@@ -317,10 +373,13 @@ def start() -> bool:
     try:
         sock = _subscribe()
     except (OSError, AttributeError) as e:
-        _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
+        # G-N1: siendo root con netlink, un fallo de la suscripción (ENOBUFS, sin ACK, el grupo de otro programa como
+        # ulogd) no es «aquí no hay»: queda pedido, vitals lo reintenta y doctor lo dice
+        _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120],
+                      wanted=isinstance(e, OSError) and _is_root())   # sin netlink es AttributeError
         return False
     _sock[0] = sock
-    _state.update(deaf=False)
+    _state.update(deaf=False, wanted=True)
     _state["beat"] = time.monotonic()
     t = threading.Thread(target=_listen, args=(sock, _gen[0]), name="arx-dns", daemon=True)
     _thread[0] = t

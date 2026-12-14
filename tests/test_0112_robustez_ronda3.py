@@ -581,5 +581,151 @@ class AccountsBackup(Base):
         self.assertIn("coincide con las cuentas", got[0]["detail"])
 
 
+# ── G-N1: ENOBUFS mientras se espera el ACK de NFLOG; un vigía que no arrancó se reintenta y doctor lo dice ────
+class FakeNetlink:
+    """Lo que contestaría el kernel a los mensajes de configuración de NFLOG: un NLMSG_ERROR por cada uno con ACK. Con
+    `drops`, los primeros recv con ACK pendiente dan ENOBUFS (los mensajes de una ráfaga llenaron el buffer)."""
+    def __init__(self, drops=0, code=0):
+        self.drops, self.code, self.pending, self.sent, self.t = drops, code, [], [], None
+
+    def send(self, data):
+        import struct
+        _l, mtype, flags, seq, _pid = struct.unpack_from("=IHHII", data)
+        self.sent.append((mtype, flags))
+        if flags & 4:
+            self.pending.append(seq)
+        return len(data)
+
+    def recv(self, n):
+        import struct
+        if self.drops:
+            self.drops -= 1
+            self.pending.clear()   # el ACK fue uno de los tirados
+            raise OSError(105, "No buffer space available")
+        if not self.pending:
+            raise TimeoutError()
+        seq = self.pending.pop(0)
+        return struct.pack("=IHHII", 36, 2, 0, seq, 0) + struct.pack("=i", -self.code) + b"\0" * 16
+
+    def gettimeout(self):
+        return self.t
+
+    def settimeout(self, t):
+        self.t = t
+
+
+class NflogAck(Base):
+    def setUp(self):
+        super().setUp()
+        from arx.modules import dnswatch
+        self.dw = dnswatch
+
+    def test_gn1_enobufs_while_waiting_for_the_bind_ack_is_verified_with_the_mode(self):
+        """Antes: un ENOBUFS durante la espera del ACK hacía fallar la suscripción (1 de 60 con lotes normales, 42 de
+        60 con un mensaje por paquete) y el vigía quedaba apagado hasta reiniciar Arx."""
+        sock = FakeNetlink(drops=1)
+        self.dw.bind_and_mode(sock, self.dw.GROUP, b"\0" * 6)   # no lanza
+        acks = [f for _m, f in sock.sent if f & 4]
+        self.assertGreaterEqual(len(acks), 3)   # el enlace (perdido, repetido) y el modo, con ACK
+
+    def test_gn1_answers_lost_every_time_is_a_timeout_not_a_silent_success(self):
+        sock = FakeNetlink(drops=100)
+        with self.assertRaises(OSError) as cm:
+            self.dw.bind_and_mode(sock, self.dw.GROUP, b"\0" * 6)
+        self.assertEqual(cm.exception.errno, __import__("errno").ETIMEDOUT)
+
+    def test_gn1_a_group_held_by_another_program_still_fails_loudly(self):
+        with self.assertRaises(OSError) as cm:
+            self.dw.bind_and_mode(FakeNetlink(code=1), self.dw.GROUP, b"\0" * 6)   # EPERM: ulogd lo tiene
+        self.assertEqual(cm.exception.errno, 1)
+
+
+class SensorThatDidNotStart(Base):
+    def setUp(self):
+        super().setUp()
+        from arx.modules import dnswatch, netnew
+        self.dw, self.nn = dnswatch, netnew
+        self._saved = (dict(dnswatch._state), dict(netnew._state), dnswatch._thread[0], netnew._thread[0])
+        self.addCleanup(self._restore)
+        dnswatch._state.update(running=False, wanted=False, deaf=False, error=None)
+        netnew._state.update(mode="off", deaf=False, error=None)
+        dnswatch._thread[0] = netnew._thread[0] = None
+
+    def _restore(self):
+        self.dw._gen[0] += 1
+        self.nn._gen[0] += 1
+        self.dw._state.clear()
+        self.dw._state.update(self._saved[0])
+        self.nn._state.clear()
+        self.nn._state.update(self._saved[1])
+        self.dw._thread[0], self.nn._thread[0] = self._saved[2], self._saved[3]
+
+    def test_gn1_a_dns_watch_that_failed_to_subscribe_is_retried_by_vitals(self):
+        from arx.modules import guard
+        enobufs = OSError(105, "No buffer space available")
+        with mock.patch.object(self.dw, "_subscribe", side_effect=enobufs), \
+                mock.patch.object(self.dw, "_is_root", return_value=True):
+            self.assertFalse(self.dw.start())
+        self.assertTrue(self.dw._state["wanted"])
+        with mock.patch.object(guard.execwatch, "status", return_value={}), \
+                mock.patch.object(guard.portwatch, "status", return_value={}), \
+                mock.patch.object(guard.sensors, "follow_status", return_value={}):
+            guard._register_sensors(lambda *a: None)
+        self.assertIn("dns", vitals.sensors_status())
+        tries = []
+
+        class Quiet:
+            def recv(self, n):
+                import time as _t
+                _t.sleep(0.05)
+                raise TimeoutError()
+
+            def settimeout(self, t):
+                pass
+
+            def close(self):
+                pass
+        with mock.patch.object(self.dw, "_subscribe", lambda: tries.append(1) or Quiet()):
+            vitals.check_sensors()
+        self.assertEqual(tries, [1])
+        self.assertTrue(self.dw.status()["on"])
+
+    def test_gn1_new_connections_that_failed_to_subscribe_are_retried_too(self):
+        from arx.modules import guard
+        with mock.patch.object(self.nn, "install", return_value=True), \
+                mock.patch.object(self.nn, "_subscribe", side_effect=OSError(110, "NFLOG: no answer")), \
+                mock.patch.object(self.nn.dnswatch, "_is_root", return_value=True):
+            self.assertFalse(self.nn.start(None))
+        self.assertEqual(self.nn.status()["mode"], "failed")
+        self.assertFalse(self.nn.health()["alive"])
+        with mock.patch.object(guard.execwatch, "status", return_value={}), \
+                mock.patch.object(guard.portwatch, "status", return_value={}), \
+                mock.patch.object(guard.sensors, "follow_status", return_value={}):
+            guard._register_sensors(lambda *a: None)
+        self.assertIn("conn", vitals.sensors_status())
+
+    def test_gn1_without_root_or_netlink_it_is_not_wanted(self):
+        with mock.patch.object(self.dw, "_subscribe", side_effect=AttributeError("AF_NETLINK")):
+            self.assertFalse(self.dw.start())
+        self.assertFalse(self.dw._state["wanted"])
+
+    def test_gn1_doctor_says_when_dns_or_new_connections_are_not_listening(self):
+        from arx.modules import doctor, guard
+        base = {"vitals": {"sensors": {}}, "conn_watch": {"mode": "on"}}
+        config.write_json(guard._watch_path(), {**base, "dns_watch": {"on": False, "wanted": True, "group": 7,
+                                                                      "error": "OSError: [Errno 1] EPERM"}})
+        got = doctor.check_vitals({})
+        self.assertEqual(got["status"], "fail")
+        self.assertIn("el vigía de DNS no escucha", got["detail"])
+        self.assertIn("ulogd", got["fix"])
+        config.write_json(guard._watch_path(), {**base, "dns_watch": {"on": True, "wanted": True}})
+        self.assertEqual(doctor.check_vitals({})["status"], "ok")
+        config.write_json(guard._watch_path(), {**base, "dns_watch": {"on": True}, "conn_watch": {"mode": "failed",
+                                                                                                    "error": "x"}})
+        got = doctor.check_vitals({})
+        self.assertEqual(got["status"], "fail")
+        self.assertIn("conexiones nuevas no escucha", got["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
