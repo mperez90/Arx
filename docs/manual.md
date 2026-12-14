@@ -417,7 +417,7 @@ listing it.
 4) Learning and engine
    Minimum days of learning before Arx seals the baseline by itself [3]:
    Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model) [0]:
-   Daily HARD cap for the AI operator, in USD (models with a known price; it also stops at 2000000 tokens; the last 20% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on) [2]:
+   Daily HARD cap for the AI operator, in USD (it also stops at 2000000 tokens; the last 20% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on) [2]:
    Shadow mode for what is ambiguous: the AI operator records what it would do until its measured precision earns acting (what is plainly harm it decides from the start) (y/n) [y]:
 ```
 
@@ -426,8 +426,10 @@ until the baseline is mature, section 5.3); `--days` overrides it for one run. T
 something new appears. The soft budget keeps low and medium incidents away from the model once it is reached. The
 **hard cap** (2 USD a day by default, and also 2 million tokens and 400 queries) is a ceiling for every query to the
 model: once it is reached nothing more goes out that day, and the deterministic defense carries on the same. Its last
-20% is kept for critical incidents. It cannot be removed, only raised (`arx config set ai.daily_usd 5`). A key
-dedicated to Arx with a spending limit at your provider is still a good idea. Shadow mode is explained in section 7.9.
+20% is kept for critical incidents. It cannot be removed, only raised (`arx config set ai.daily_usd 5`). The question
+is asked in USD only when Arx knows the price of your models (Kimi, or yours in `ai.prices`); otherwise it is asked in
+tokens, because then the tokens cap is the one in force. A key dedicated to Arx with a spending limit at your provider
+is still a good idea. Shadow mode is explained in section 7.9.
 
 **Step 5: license.**
 
@@ -518,7 +520,7 @@ echo "$ARX_KEY" | sudo arx setup --answers answers.json --word-stdin   # or its 
 
 Keys: `lang`, `admin_name`, `admin_display`, `admin_key`, `admin_enroll_file`, `openai_key`/`anthropic_key`/`kimi_key` and
 their `*_model`, `scope`, `out_of_bounds`,
-`baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd`, `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (or `ai_daily_tokens` without a known price), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
 (the security review with your model), `start_now` (triage and the service, right away). The daily budget of model
@@ -942,11 +944,24 @@ keeps going first; the rest are the fallback, in the order you added them. Use a
 spending limit at the provider. Without any key Arx defends exactly the same: the model adds judgement on top, it is
 never what stops an attack.
 
+A model of your own (Ollama, LM Studio, llama.cpp: provider `local`, its address in `local_url`) is used over plain
+http only on this same server (loopback, or one of the server's own addresses, such as Docker's bridge). On another
+machine it needs https; plain http there only with `ai.local_insecure_http: true`, because whoever is in between reads
+what the model sees and can write its verdicts. Since 0.1.2, Arx does not use it otherwise, and says so (`arx doctor`
+and the «no working provider» notice, with the fix). Answers are capped at 8 MiB and a total time, and a redirect is
+never followed.
+
 With a model configured, the operator investigates each new incident with read-only checks (process tree,
 connections, file and package, sessions, logins, history) and gives a verdict. The **certainty is computed by
 code** from what the detection proves and the trustworthy facts the model cites; the model's own confidence
-weighs little, and text an attacker could write (names, paths, log lines) never raises it. Loosening anything
-needs trustworthy evidence.
+weighs 10%, and text an attacker could write (names, paths, log lines) never raises it. A fact only counts if it is
+about the incident's own process, program, file, account or address, and if its value points the way of the verdict:
+harm signals, no package or a modified one, a suspicious static analysis of that same file, its own connections, an
+attack story the rules confirmed, the rule the sensor caught it with. Knowing who something is (its process id, user
+id or address) proves nothing; each kind of evidence counts once, and evidence against the verdict lowers the
+certainty even if the model does not cite it. Loosening anything needs trustworthy evidence. On a high new login, the
+operator can at most block the origin on its own; locking the account is for a critical login, or for the attack
+story, which contains the account itself when the rules confirm it.
 
 Levels, per severity: **0** explain · **1** ask (it proposes, you authorize) · **2** reversible (contain,
 block the origin, release what it contained) · **3** operator (also quarantine, restore and lock an account in
@@ -994,10 +1009,15 @@ optionally, cached input). For other models, set them in `ai.prices` to see mone
 counts against one daily hard cap: `ai.daily_usd` (2 by default, for models with a known price), `ai.daily_tokens`
 (2 million) and `ai.daily_calls` (400). The last `ai.critical_reserve` (20%) of each is kept for critical incidents.
 Once reached, the query does not go out and the defense goes on; Arx says so once a day (alert and incident
-`ai_budget_exhausted`), and `arx ai spend`, `arx ai` and `arx doctor` show today's spend against the cap. On top of
-that, at most `ai.serious_per_batch` (3) high or critical incidents of one batch go to the operator (the most severe
-first; the rest are alerted without it, with Arx's usual response) and at most `ai.steps_per_hour` (60) operator
-queries an hour. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
+`ai_budget_exhausted`), says which measure ran out and which setting raises it, and says it again when the reserve
+for critical incidents is spent too; `arx ai spend`, `arx ai` and `arx doctor` show today's spend against the cap.
+Without a known price for your models, the cap in force is the tokens one, and they say so. What classifies low and
+medium incidents may use at most 30% of the day; a pending item, however old and critical, never uses the reserve; a
+critical incident's second opinion may. On top of that, at most `ai.serious_per_batch` (3) high or critical incidents
+of one batch go to the operator (the most severe first; verdicts it can reuse do not count; the rest are alerted
+without it, with Arx's usual response, and the alert says which cap it was), at most `ai.steps_per_hour` (60) operator
+queries an hour (30% for low and medium) and one judgement per kind of critical incident and account per hour (the
+next ones reuse it). With a cap reached, a verdict already given is still reused. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
 Use a key dedicated to Arx with a spending limit at your provider as well. Optional:
 `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and `ai.anonymize`
 (account names, host name and internal IPs go out as tokens). With `ai.deliberation: true`, high and critical
@@ -1017,10 +1037,11 @@ The rules are enforced by code, whatever the model says:
   says which login session wrote it, sshd (or the console) opened that session, the account is in no intrusion, and
   the origin is one your baseline already knows. Then it still needs a benign verdict, the model's confidence ≥ 80 and
   three trustworthy facts cited (one about the author). A new login or a new program is never accepted by the AI.
-  **Nor is any file that grants access, privilege or persistence**: sudoers, PAM, the SSH configuration and every
-  `authorized_keys`, passwd/shadow/group, cron, systemd units, `ld.so.preload`, profile scripts and root's shell
-  files, package sources and keys, audit rules and the like. Those are only yours to accept, and the report says who
-  made the change, as code verified it (account, origin, audit session).
+  **Nor is any file that grants access, privilege or persistence**: the AI may only accept changes to `/etc/hosts`;
+  every other watched group (sudoers, PAM, the SSH configuration and every `authorized_keys`, passwd/shadow/group,
+  cron, systemd units, `ld.so.preload`, shell start-up files of any account, package sources, keys and plugins, audit
+  rules…) is only yours to accept. The report says so, and who made the change as code verified it (account, origin,
+  audit session); when the AI could do nothing but leave it for you, the model is not even asked.
 - **Harden** (run a pending block, make a block permanent): needs a threat or suspicion verdict, certainty ≥ 70 and
   nothing protected.
 - **Amputate** (run a pending action that can affect the server: restore a file, quarantine, lock an account): only

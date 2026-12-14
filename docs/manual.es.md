@@ -425,7 +425,7 @@ sin necesidad de ponerlo.
 4) Aprendizaje y motor
    Días mínimos de aprendizaje antes de que Arx selle la línea base por sí solo [3]:
    Tope blando diario del operador IA, en tokens (0 = sin tope; por encima solo lo alto y crítico va al modelo) [0]:
-   Tope DURO diario del operador IA, en USD (modelos con precio conocido; también se para en 2000000 tokens; el último 20 % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue) [2]:
+   Tope DURO diario del operador IA, en USD (también se para en 2000000 tokens; el último 20 % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue) [2]:
    Modo sombra para lo ambiguo: el operador IA anota lo que haría hasta que su precisión medida le permita actuar (lo que es claramente daño lo decide desde el principio) (s/n) [y]:
 ```
 
@@ -434,8 +434,10 @@ la línea base madure, sección 5.3); `--days` lo cambia para una vez. Al modelo
 algo nuevo. El tope blando deja lo bajo y lo medio fuera del modelo cuando se alcanza. El **tope duro** (2 USD al día
 por defecto, y también 2 millones de tokens y 400 consultas) es un techo para cada consulta al modelo: al alcanzarlo,
 ese día no sale nada más y la defensa determinista sigue igual. Su último 20 % se guarda para los incidentes
-críticos. No se puede quitar, solo subir (`arx config set ai.daily_usd 5`). Una clave solo para Arx con límite de
-gasto en tu proveedor sigue siendo buena idea. El modo sombra se explica en la sección 7.9.
+críticos. No se puede quitar, solo subir (`arx config set ai.daily_usd 5`). La pregunta va en USD solo si Arx conoce
+el precio de tus modelos (Kimi, o los tuyos en `ai.prices`); si no, va en tokens, porque entonces el que manda es el de
+tokens. Una clave solo para Arx con límite de gasto en tu proveedor sigue siendo buena idea. El modo sombra se explica
+en la sección 7.9.
 
 **Paso 5: licencia.**
 
@@ -526,7 +528,7 @@ echo "$ARX_KEY" | sudo arx setup --answers respuestas.json --word-stdin   # o su
 
 Claves: `lang`, `admin_name`, `admin_display`, `admin_key`, `admin_enroll_file`, `openai_key`/`anthropic_key`/`kimi_key`
 y sus `*_model`, `scope`, `out_of_bounds`,
-`baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd`, `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd` (o `ai_daily_tokens` sin precio conocido), `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = una clave nueva de 6 dígitos), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (unirse a la red de Arx), `vulns` (la revisión diaria de vulnerabilidades),
 `review_now` (la revisión de seguridad con tu modelo), `start_now` (el triaje y el servicio, ya). El tope diario de
@@ -949,11 +951,25 @@ añades sigue yendo primero; los demás son el respaldo, en el orden en que los 
 con un límite de gasto mensual en el proveedor. Sin ninguna clave Arx defiende exactamente igual: el modelo suma
 criterio por encima, nunca es lo que para un ataque.
 
+Un modelo tuyo (Ollama, LM Studio, llama.cpp: el proveedor `local`, con su dirección en `local_url`) se usa por http en
+claro solo en este mismo servidor (loopback, o una de las direcciones del propio servidor, como el puente de Docker).
+En otra máquina necesita https; por http en claro allí, solo con `ai.local_insecure_http: true`, porque quien esté en
+medio lee lo que ve el modelo y puede escribir sus veredictos. Desde 0.1.2, si no, Arx no lo usa, y lo dice (`arx
+doctor` y el aviso de «sin proveedor que conteste», con el arreglo). Las respuestas tienen un tope de 8 MiB y de tiempo
+total, y nunca se sigue una redirección.
+
 Con un modelo configurado, el operador investiga cada incidente nuevo con comprobaciones de solo lectura (árbol de
 procesos, conexiones, fichero y paquete, sesiones, accesos, historial) y da un veredicto. La **certeza la calcula el
 código** con lo que prueba la detección y los hechos de fiar que cita el modelo; la confianza del propio modelo pesa
-poco, y lo que un atacante puede escribir (nombres, rutas, líneas de registro) nunca la sube. Aflojar cualquier cosa
-exige evidencia de fiar.
+un 10 %, y lo que un atacante puede escribir (nombres, rutas, líneas de registro) nunca la sube. Un hecho solo cuenta
+si trata del propio proceso, programa, fichero, cuenta o dirección del incidente, y si su valor apunta en la dirección
+del veredicto: señales de daño, sin paquete o con el paquete alterado, un análisis estático sospechoso de ese mismo
+fichero, sus propias conexiones, una historia de ataque que confirmaron las reglas, la regla con que lo vio el
+sensor. Saber quién es algo (su pid, su uid o su dirección) no prueba nada; cada clase de prueba cuenta una vez, y la
+que va en contra del veredicto baja la certeza aunque el modelo no la cite. Aflojar cualquier cosa exige evidencia de
+fiar. Ante un acceso nuevo de gravedad alta, el operador puede como mucho bloquear el origen por su cuenta; bloquear la
+cuenta queda para un acceso crítico, o para la historia de ataque, que la contiene ella misma cuando las reglas la
+confirman.
 
 Niveles, por gravedad: **0** explica · **1** consulta (propone y tú autorizas) · **2** reversible (contener,
 bloquear el origen, soltar lo que contuvo) · **3** operador (además cuarentena, restaurar y bloquear una cuenta en
@@ -1001,10 +1017,15 @@ blando diario en `ai.soft_budget_usd` o `ai.soft_budget_tokens`: por encima, lo 
 revisiones), cuenta contra un único tope duro diario: `ai.daily_usd` (2 por defecto, para los modelos con precio
 conocido), `ai.daily_tokens` (2 millones) y `ai.daily_calls` (400). El último `ai.critical_reserve` (20 %) de cada uno
 queda para los incidentes críticos. Al alcanzarlo, la consulta no sale y la defensa sigue; Arx lo dice una vez al día
-(aviso e incidente `ai_budget_exhausted`), y `arx ai spend`, `arx ai` y `arx doctor` enseñan lo gastado hoy frente al
-tope. Además, como mucho `ai.serious_per_batch` (3) incidentes altos o críticos de un lote van al operador (los más
-graves primero; el resto se avisan sin él, con la respuesta de siempre de Arx) y como mucho `ai.steps_per_hour` (60)
-consultas del operador por hora. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
+(aviso e incidente `ai_budget_exhausted`), dice qué medida se agotó y qué ajuste la sube, y lo vuelve a decir cuando
+se gasta también la reserva de lo crítico; `arx ai spend`, `arx ai` y `arx doctor` enseñan lo gastado hoy frente al
+tope. Sin precio conocido de tus modelos, el tope que manda es el de tokens, y lo dicen. Lo que clasifica lo bajo y lo
+medio puede usar como mucho el 30 % del día; un pendiente, por antiguo y crítico que sea, nunca usa la reserva; la
+segunda opinión de un incidente crítico, sí. Además, como mucho `ai.serious_per_batch` (3) incidentes altos o críticos
+de un lote van al operador (los más graves primero; los veredictos que puede reutilizar no cuentan; el resto se avisan
+sin él, con la respuesta de siempre de Arx, y el aviso dice qué tope saltó), como mucho `ai.steps_per_hour` (60)
+consultas del operador por hora (el 30 % para lo bajo y lo medio) y un juicio por tipo de incidente crítico y cuenta
+por hora (los siguientes lo reutilizan). Con un tope alcanzado se sigue reutilizando un veredicto ya dado. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
 gasto inusual lo dice. Usa también una clave solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage`
 y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y `ai.anonymize` (las cuentas, el
 nombre del servidor y las IP internas salen como fichas). Con `ai.deliberation: true`, lo alto y lo crítico pasa
@@ -1024,10 +1045,12 @@ código; el modelo solo elige. Las reglas las impone el código, diga lo que dig
   código. auditd dice qué sesión lo escribió, esa sesión la abrió sshd (o la consola), la cuenta no está en ninguna
   intrusión y el origen ya está en tu línea base. Aun así pide un veredicto benigno, confianza del modelo ≥ 80 y tres
   hechos de fiar citados (uno sobre el autor). Un acceso nuevo o un programa nuevo nunca los acepta la IA. **Tampoco un
-  fichero que da acceso, privilegios o persistencia**: sudoers, PAM, la configuración de SSH y cualquier
-  `authorized_keys`, passwd/shadow/group, cron, unidades de systemd, `ld.so.preload`, los scripts de perfil y los de
-  la shell de root, las fuentes y llaves de paquetes, las reglas de auditoría y lo equivalente. Esos solo los aceptas
-  tú, y el informe dice quién hizo el cambio, tal como lo verificó el código (cuenta, origen, sesión de auditoría).
+  fichero que da acceso, privilegios o persistencia**: la IA solo puede aceptar cambios en `/etc/hosts`; cualquier otro
+  grupo vigilado (sudoers, PAM, la configuración de SSH y cualquier `authorized_keys`, passwd/shadow/group, cron,
+  unidades de systemd, `ld.so.preload`, los ficheros de arranque de la shell de cualquier cuenta, fuentes, llaves y
+  plugins de paquetes, reglas de auditoría…) solo lo aceptas tú. El informe lo dice, y quién hizo el cambio tal como lo
+  verificó el código (cuenta, origen, sesión de auditoría); cuando la IA no podría hacer otra cosa que dejártelo, ni
+  se consulta al modelo.
 - **Endurecer** (ejecutar un bloqueo pendiente, hacer permanente un bloqueo): pide amenaza o sospecha, certeza ≥ 70 y
   que no sea nada protegido.
 - **Amputar** (ejecutar un pendiente que puede afectar al servidor: restaurar un fichero, cuarentena, bloquear una
