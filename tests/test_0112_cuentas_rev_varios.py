@@ -188,5 +188,53 @@ class O16_NobodyNotNone(_Local):
         self.assertNotIn("None", out.getvalue())
 
 
+class DecisionA_TheChangeIsExplainedOnUpgrade(_Local):
+    """Decisión a): aflojar desde un canal = pedir + confirmar, explicado en setup Y al actualizar (una vez, por los
+    canales, si hay cuentas y un canal que manda órdenes)."""
+
+    def notice(self, cfg):
+        from arx.modules import confirm
+        sent = []
+        with mock.patch("arx.notify.send", lambda text, cfg=None, **k: sent.append(text)), \
+                mock.patch("arx.notify.channels", lambda cfg=None: ["telegram"]):
+            out = confirm.upgrade_notice(cfg)
+        return out, sent
+
+    def test_once_with_accounts_and_an_interactive_channel(self):
+        self.superadmin()
+        cfg = {"notify": {"telegram_interactive": True}}
+        out, sent = self.notice(cfg)
+        self.assertIsNotNone(out)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("arx confirm", sent[0])
+        self.assertIn("channels.loosen code", sent[0])
+        self.assertEqual(self.notice(cfg), (None, []))          # una vez
+
+    def test_not_without_accounts_nor_without_a_channel_that_gives_orders(self):
+        self.assertEqual(self.notice({"notify": {"telegram_interactive": True}}), (None, []))
+        self.superadmin()
+        self.assertEqual(self.notice({"notify": {}}), (None, []))
+
+    def test_not_if_the_owner_chose_code(self):
+        self.superadmin()
+        from arx.modules import confirm
+        with mock.patch.object(accounts, "attested", lambda what: True):
+            self.assertEqual(self.notice({"notify": {"telegram_interactive": True}, "channels": {"loosen": "code"}}),
+                             (None, []))
+        self.assertTrue(confirm.TTL_S)
+
+    def test_setup_explaining_it_counts_as_told(self):
+        self.superadmin()
+        from arx.modules import confirm
+        confirm.mark_told()
+        self.assertEqual(self.notice({"notify": {"telegram_interactive": True}}), (None, []))
+
+    def test_the_guard_asks_for_it_on_every_sweep(self):
+        import inspect
+
+        from arx.modules import guard
+        self.assertIn("confirm.upgrade_notice", inspect.getsource(guard.run))
+
+
 if __name__ == "__main__":
     unittest.main()

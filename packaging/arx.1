@@ -114,12 +114,30 @@ Who governs Arx on this server: one superadmin, admins and subadmins with permis
 maintain, configure). Each account has its own security key, a mandatory authenticator code (TOTP) and 12 recovery
 words (BIP\-39), shown once; with them and root on the server,
 .B recover
-gives a new key, code and words. Critical actions ask for the account's key and a fresh code ("asks for an account"
-below). Succession: a handover accepted by the receiving admin, or an emergency claim by two admins that passes after
+gives a new key, code and words (and removes the account's keys). Critical actions ask for the account's key and a
+fresh code ("asks for an account" below); the gate (arx\-gate) checks them against the accounts it holds in memory,
+and what is written by hand into /etc/arx authorizes nothing. Wrong codes count per account and per channel, with a
+wait that doubles after three; a remote channel closes after 100 failures in 30 days until
+.BR "reopen \fIname\fP" " [\fIchannel\fP]" .
+.BR "key add" " [" \-\-label " \fItext\fP] [" \-\-pin ]
+enrolls an SSH key or, better, a FIDO2 hardware key (only its public half, with a proof signature): from then on what
+is critical for that account asks for the security key and a signature over a one\-time challenge
+.RB ( "ssh\-keygen \-Y sign \-n arx" ,
+run on your own computer; an SSH agent holding a FIDO2 key signs after a touch, kept through sudo with
+.BR "sudo \-\-preserve\-env=SSH_AUTH_SOCK" ;
+a software key is never signed by the agent).
+.B key
+lists the keys and
+.B "key remove \fIid\fP"
+removes one of yours.
+.B "accounts.require_key true"
+(arx config; it hardens) makes a key mandatory for what is critical, for every account.
+Succession: a handover accepted by the receiving admin, or an emergency claim by two admins that passes after
 72 h unless vetoed.
 .B "channel telegram|console"
-\fIname\fP makes the Telegram chat or the web console act as that account (by default the superadmin): its codes and
-only its permissions. The AI in the chat knows who asks and never offers a way around a permission.
+\fIname\fP makes the Telegram chat or the web console act as that account, a dedicated subadmin (never the
+superadmin or an admin); with none linked, the channel only reads and hardens. Its codes and only its permissions. The
+AI in the chat knows who asks and never offers a way around a permission.
 .TP
 .BR "pause " [ \fI30m\-4h\fP ] " [" \-\-reason " \fItext\fP]"
 A maintenance pause with an end (at most 4 h): Arx keeps watching and containing what is unequivocal, does not act on
@@ -210,6 +228,11 @@ change one of them, checking the service and undoing it if it fails. off, apply 
 .BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | modules ]"
 Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or a window opened with an account, and
 where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for an account.
+A change to the accounts, the configuration, the mode or the pause with no account behind it is a critical alert, and
+a pause or observe mode nobody with an account set is ignored;
+.B adopt
+shows what was changed by hand in Arx's files and, with an account with configure (and, for the accounts, one with
+the accounts permission), makes it yours.
 .B "protect modules"
 [ status | unlock | lock | signed " auto|on|off" | guard " enforce|observe|off" ]
 is the module guard: only signed kernel modules (switched on at runtime when nothing needs unsigned ones; Docker and
@@ -259,11 +282,18 @@ installs it as a service (beats on 8445, the screen only on 127.0.0.1:8446, its 
 .B pair
 gives a one-time code for
 .BR "arx witness add" .
-Login with the console's TOTP code, a device cookie and CSRF; everything a server sends is shown as text. On a
-protected server,
+Login with a passkey
+.RB ( "console passkey" )
+or the console key
+.RB ( "console password" )
+together with the screen's TOTP code, never the code alone; then a device cookie and CSRF. Behind a TLS reverse proxy
+.RB ( "init \-\-host \fIname\fP \-\-behind\-tls" )
+the proxy must pass Host, X\-Forwarded\-Proto: https and X\-Forwarded\-For. Everything a server sends is shown as text.
+On a protected server,
 .B actions on
-(with your account) lets that console relay undo, authorize and mute, each with the 6\-digit code of the account the console acts as, checked
-by the server. Core: up to 5 servers per console.
+(with your account) lets that console relay undo, authorize, lift and mute. With Arx accounts they send no code and
+become a request that is confirmed from somewhere else; Confirm in the console confirms what Telegram asked, with the
+6\-digit code of the account the console acts as, checked by the server. Core: up to 5 servers per console.
 .TP
 .BR "remote " [ status | init | add | remove | enable | cancel | queue | log | off ]
 Manage Arx from another terminal over SSH without a shell: an account,
@@ -360,11 +390,21 @@ chat is answered. With control from the chat enabled, the bot also answers:
 .BR /status ", " /findings ", " /pending ", " /report ", " /resume ,
 and, with a 6\-digit one\-time code from an authenticator app,
 .BR "/authorize \fIid code\fP" ", " "/accept \fIid code\fP" ", " "/unlock \fIaccount code\fP" ", " "/mode observe|protect \fIcode\fP" ", " "/pause \fI30m\-4h code\fP" ", " "/mute \fIhours code\fP" .
+.BR "/confirm \fIid code\fP"
+confirms what was asked from the web console.
 Spanish names work too
-.RB ( /estado ", " /hallazgos ", " /pendientes ", " /informe ", " /callar ", " /autorizar ", " /aceptar ", " /desbloquear ", " /modo ", " /pausa ", " /reanudar ).
-With Arx accounts the chat acts as one account (by default the superadmin): the codes are that account's, and it can
-do only what that account may. Each code works once; five wrong codes block codes for 15 minutes. The security key never travels
-through the chat. Step by step, for someone new to Telegram: the manual, section 9.
+.RB ( /estado ", " /hallazgos ", " /pendientes ", " /informe ", " /callar ", " /autorizar ", " /aceptar ", " /desbloquear ", " /modo ", " /pausa ", " /reanudar ", " /confirmar ).
+With Arx accounts the chat acts as its own account, a dedicated subadmin linked with
+.BR "arx account channel telegram" ;
+with none, it only reads and hardens. The codes are that account's, and it can do only what that account may. What
+loosens (/unlock, /accept, /mode observe, /pause, /mute, and /authorize unless it only blocks or removes privileges)
+is a request, done when someone confirms it from somewhere else
+.RB ( "arx confirm" ,
+arx remote or the console);
+.B "channels.loosen code"
+goes back to "the code is enough". Each code works once; wrong codes count for the chat only, with a wait that
+doubles after three. The security key never travels through the chat. Step by step, for someone new to Telegram: the
+manual, section 9.
 .SH COLORS
 On a terminal Arx colors user names blue, commands yellow and paths green. Only its own output, and
 never when writing to a pipe, a file, the journal, Telegram or a webhook. The shell's configuration

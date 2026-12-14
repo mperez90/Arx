@@ -178,6 +178,40 @@ def request(via: str, account: str | None, perm: str, op: list, what: str | None
     return e
 
 
+def _told_path():
+    return config.state_dir() / "confirm_told.json"
+
+
+def mark_told() -> None:
+    """Ya se le explicó al dueño (setup lo dice al configurar el chat): el aviso de la actualización no se repite."""
+    try:
+        config.write_json(_told_path(), {"at": _now()})
+    except OSError:
+        pass
+
+
+def upgrade_notice(cfg: dict | None = None) -> str | None:
+    """Decisión a) de la revisión 0.1.2: quien actualiza se entera UNA vez, por sus canales, de que lo que afloja desde
+    Telegram o la consola ya no se hace con el código solo, y de cómo volver a eso. Solo con cuentas, con un canal que
+    da órdenes (el chat interactivo o una consola con acciones) y con el modo «confirm» en vigor."""
+    from arx import accounts, notify
+    cfg = cfg if cfg is not None else (config.load_config() or {})
+    used = ((cfg.get("notify") or {}).get("telegram_interactive") or (cfg.get("console") or {}).get("actions_from"))
+    if not used or not accounts.exist() or not needed(cfg) or _told_path().exists():
+        return None
+    text = tr("ℹ Arx, from this version: what loosens asked from Telegram or the web console (unlock, accept, observe, "
+              "pause, mute, undo, lift, and authorize unless it only blocks) is no longer done with the channel's code "
+              "alone. It becomes a request you confirm from somewhere else within 10 min: on the server  sudo arx "
+              "confirm <id>  · with arx remote · or from your other channel. Whoever steals the chat and sees a code "
+              "can ask, not act. Each channel acts as its own subadmin account (sudo arx account channel). To go back "
+              "to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code")
+    if not notify.channels(cfg):
+        return None
+    notify.send(text, cfg)
+    mark_told()
+    return text
+
+
 def not_noted() -> str:
     return tr("The request could not be noted (Arx's gate is not answering, or the disk is full): nothing was done.")
 

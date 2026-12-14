@@ -362,6 +362,8 @@ def _run() -> int:
                      "(unlock, accept, observe, pause, mute) is a request you confirm from somewhere else (sudo arx "
                      "confirm <id>); to make the chat's code enough:  sudo arx config set channels.loosen code",
                      a=_acc.channel_account("telegram") or tr("nobody yet: arx account channel telegram <account>")))
+            from arx.modules import confirm as _confirm
+            _confirm.mark_told()   # ya se le dijo: el aviso de la actualización no se repite
         # si perdiste el móvil (o el autenticador), «n» aquí te da una clave nueva: la anterior deja de valer
         renew = interactive and not _acc.exist() and bool(store.get("telegram_totp")) and _ask(
             tr("   Keep the key already in your authenticator app? (n = a new one, if you lost it) (y/n)"),

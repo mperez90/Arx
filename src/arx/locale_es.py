@@ -6870,8 +6870,8 @@ ES = {
         'no hay cuenta',
     'no active account {name}':
         'no hay ninguna cuenta activa {name}',
-    'which account Telegram or the web console act as (by default, the superadmin)':
-        'como qué cuenta actúan Telegram o la consola web (por defecto, el superadmin)',
+    'which account Telegram or the web console act as (a dedicated subadmin; with none, the channel only reads and hardens)':
+        'como qué cuenta actúan Telegram o la consola web (un subadmin dedicado; sin ninguno, el canal solo lee y endurece)',
     'the account; without it, shows the current one':
         'la cuenta; sin ella, muestra la actual',
     'No Arx accounts yet: create the superadmin first (sudo arx account init <name>).':
@@ -7420,4 +7420,6 @@ ES = {
         'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico)',
     "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back (sudo systemctl start arx-gate)":
         'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva (sudo systemctl start arx-gate)',
+    "ℹ Arx, from this version: what loosens asked from Telegram or the web console (unlock, accept, observe, pause, mute, undo, lift, and authorize unless it only blocks) is no longer done with the channel's code alone. It becomes a request you confirm from somewhere else within 10 min: on the server  sudo arx confirm <id>  · with arx remote · or from your other channel. Whoever steals the chat and sees a code can ask, not act. Each channel acts as its own subadmin account (sudo arx account channel). To go back to «the channel's code is enough» (a step down):  sudo arx config set channels.loosen code":
+        'ℹ Arx, desde esta versión: lo que afloja pedido desde Telegram o la consola web (desbloquear, aceptar, observar, pausar, silenciar, deshacer, levantar, y autorizar salvo que solo bloquee) ya no se hace solo con el código del canal. Pasa a ser una petición que confirmas desde otro sitio en 10 min: en el servidor  sudo arx confirm <id>  · con arx remote · o desde tu otro canal. Quien robe el chat y vea un código puede pedir, no actuar. Cada canal actúa como su propia cuenta de subadmin (sudo arx account channel). Para volver a «basta el código del canal» (un paso atrás):  sudo arx config set channels.loosen code',
 }

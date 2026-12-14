@@ -2468,6 +2468,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(lambda: _daily_report(cfg), None)
         _quietly(lambda: _ai_notices(cfg), None)
         _quietly(lambda: _ai_health_notices(config.load_config() or cfg), None)   # B106: proveedor caído o de vuelta
+        from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
+        _quietly(lambda: confirm.upgrade_notice(config.load_config() or cfg), None)
         full = _needs_full(woken, last_full)
         if full:
             last_full = time.monotonic()

@@ -892,7 +892,7 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
             return False, tr("{actor} cannot remove {name}", actor=actor_name, name=name)
         d["accounts"].pop(name)
         for c in [c for c, n in (d.get("channels") or {}).items() if n == name]:
-            d["channels"].pop(c)          # el canal vuelve al superadmin
+            d["channels"].pop(c)          # el canal vuelve a solo leer y endurecer (revisión 0.1.2, 01-M2)
         _save(d)
     _set_secret(name, None)
     if (bad := _took([name])):

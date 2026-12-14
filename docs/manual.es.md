@@ -1169,9 +1169,16 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
   que la tienes. Desde entonces, lo crítico para esa cuenta (abrir la autoprotección, la configuración, gestionar
   cuentas, quitar o bajar Arx) pide la clave de seguridad y una **firma sobre un desafío de un solo uso** en vez del
   código: Arx escribe la orden (`printf %s '…' | ssh-keygen -Y sign -n arx -f …`) para ejecutarla en tu propio equipo, y
-  pegas la firma; si tu agente SSH tiene la llave, firma él solo (una llave de hardware pide que la toques). `--pin`,
-  con una llave creada con `-O verify-required`, hace que cada firma lleve su PIN. Da de alta una segunda llave de
-  repuesto; `arx account key` las lista. Recuperar una cuenta con sus palabras le quita las llaves.
+  pegas la firma. Si tu agente SSH tiene una llave de hardware FIDO2 de esa cuenta, firma él solo cuando la tocas (a
+  través de `sudo`, conserva el agente: `sudo --preserve-env=SSH_AUTH_SOCK arx …`). Arx nunca pide a un agente que
+  firme con una llave de software: un agente reenviado al servidor dejaría firmar también a su root, así que con una
+  llave de software siempre pegas la firma. `--pin`, con una llave creada con `-O verify-required`, hace que cada firma
+  lleve su PIN. Da de alta una segunda llave de repuesto; `arx account key` las lista. Recuperar una cuenta con sus
+  palabras le quita las llaves.
+- **Una llave para todos (opcional).** `sudo arx config set accounts.require_key true` hace que lo crítico pida la
+  firma de una llave a todas las cuentas: una sin llave no puede hacer nada crítico hasta que dé de alta una. Endurece,
+  así que activarlo no pide nada; desactivarlo pide una cuenta con configure. Mientras está activo, `arx status` avisa de
+  cada cuenta sin llave, o con una sola llave y nada más que sus palabras para volver a entrar.
 - **12 palabras de recuperación.** Salen de la lista BIP-39, como en una billetera de bitcoin, en español o en inglés,
   e incluyen una suma de comprobación que detecta la mayoría de los errores al copiarlas.
   - Se muestran **una sola vez**. Escríbelas en papel y guárdalas fuera del servidor.
@@ -1222,7 +1229,21 @@ nada a nadie: una cuenta añadida ahí no abre nada, y una borrada ahí sigue va
 (`arx account …`) se lo pasa la propia orden, y él toma solo lo que esa cuenta puede cambiar. Un cambio en las cuentas,
 la configuración, el modo o la pausa de mantenimiento sin una cuenta detrás es un aviso **crítico**, y Arx no hace caso
 de una pausa ni de un modo «observar» que no puso nadie con cuenta. Si editaste tú un fichero a mano,
-`sudo arx protect adopt` enseña qué cambió y, con tu cuenta, lo hace tuyo.
+`sudo arx protect adopt` enseña qué cambió y, con tu cuenta, lo hace tuyo (un cambio en las cuentas pide, además, una
+cuenta con el permiso `accounts`).
+
+Lo que el gate devuelve por una credencial buena es un pase de un solo uso que solo vive en su memoria: vale 120
+segundos, para ese proceso y para esa acción (con una llave, la acción que se firmó). El gate no se va mientras las
+cuentas gobiernan este servidor, aunque sus otras tareas estén apagadas. Si deja de contestar después de haber mandado,
+toda orden que afloja se niega («El gate de Arx no contesta…») en vez de volver a los ficheros, una pausa o un modo
+«observar» nuevos no se aplican hasta que vuelve, y Arx avisa. Si se reinicia y vuelve con otras cuentas que las que
+tenía, es un aviso **crítico**, y los testigos también lo ven (sección 11.9). En el primer arranque tras actualizar a
+esta versión, Arx enumera las cuentas que el gate tomó de `/etc/arx`: si alguna no es tuya, quítala.
+
+**Memoria.** Cada clave se comprueba con scrypt a 128 MiB por intento (el mínimo de OWASP), en el gate, al que systemd
+aparta del OOM killer (`OOMScoreAdjust=-1000`). Da a un servidor con cuentas al menos **1 GB de RAM**: en un VPS de
+512 MB cada comprobación empuja al OOM killer hacia otros procesos, `sshd` incluido. Una unidad del gate que hayas
+personalizado a mano conserva su propio `MemoryMax` (256M, suficiente).
 
 **Comandos**
 
@@ -1261,14 +1282,18 @@ dígitos que pide el chat son los de esa cuenta, y el chat solo puede hacer lo q
 una cuenta sin `decide` contesta «la cuenta … no tiene el permiso «decide»» y no se gasta ningún código. Si se borra la
 cuenta, el canal vuelve a solo leer y endurecer.
 
-**Lo que afloja desde un canal es una petición.** `/desbloquear`, `/aceptar`, `/modo observar`, `/pausa`, `/callar`, los
-botones que deshacen o levantan, y Deshacer, Levantar y Silenciar en la consola no se hacen en el acto: Arx apunta la
-petición, avisa por todos los canales y la hace cuando alguien con ese permiso **la confirma desde otro sitio** en 10
-minutos: en el servidor con `sudo arx confirm <id>` (o `sudo arx confirm` para ver lo que espera), por `arx remote`, o
-desde el otro canal (el botón del aviso, `/confirm <id> <código>` en Telegram, Confirmar en la consola). El canal que la
-pidió no puede confirmarla. Quien se haga con el chat y vea un código puede pedir, pero necesita otra forma de entrar
-para que pase. Lo que endurece sigue siendo un toque. Para volver a «basta el código del canal»:
-`sudo arx config set channels.loosen code` (una cuenta con configure; es un paso atrás).
+**Lo que afloja desde un canal es una petición.** `/desbloquear`, `/aceptar`, `/modo observar`, `/pausa`, `/callar`,
+`/autorizar` (salvo que lo único que haga la acción pendiente sea bloquear una IP o un puerto nuevo, o quitar
+SUID/SGID/capacidades a un fichero nuevo), los botones que deshacen, aceptan, levantan o autorizan, y Deshacer,
+Autorizar, Levantar y Silenciar en la consola no se hacen en el acto: Arx apunta la petición, avisa por todos los canales
+y la hace cuando alguien con ese permiso **la confirma desde otro sitio** en 10 minutos: en el servidor con
+`sudo arx confirm <id>` (o `sudo arx confirm` para ver lo que espera), por `arx remote`, o desde el otro canal (el botón
+del aviso, `/confirm <id> <código>` en Telegram, Confirmar en la consola, cada uno con el código de la cuenta ligada a
+ese canal). El canal que la pidió no puede confirmarla. Lo que se enseña y se hace al confirmar es la acción que apuntó
+este servidor, nunca un texto que mande una consola. Quien se haga con el chat y vea un código puede pedir, pero
+necesita otra forma de entrar para que pase. Lo que endurece sigue siendo un toque. Para volver a «basta el código del
+canal»: `sudo arx config set channels.loosen code` (una cuenta con configure; es un paso atrás, y solo cuenta cuando el
+gate ha visto que lo puso una cuenta).
 
 **Lo que la IA puede hacer por ti: exactamente lo que tú puedes, nunca más.** Cuando escribes a la IA por el chat, sabe
 qué cuenta pregunta, con qué rol y qué permisos. El chat nunca actúa: cuando hay que hacer algo, te dice el comando, y
@@ -1606,6 +1631,8 @@ Los secretos (tokens, claves, contraseñas) se tapan en todos los mensajes.
   puerto nuevo, o quita SUID/SGID/capacidades a un fichero nuevo: restaurar un fichero desde el vault, bloquear una
   cuenta, matar o congelar un proceso pueden deshacer un cambio tuyo (una llave que retiraste, una regla de sudo que
   endureciste) o dejarte fuera, así que quien te robe el chat no lo hace de un toque.
+- Con cuentas de Arx, un botón que afloja se convierte, una vez comprobado tu código, en una **petición** que alguien
+  confirma desde otro sitio (sección 7.12, «Lo que afloja desde un canal es una petición»).
 - **⛔ Bloquear el origen** (con caducidad, nunca tu IP de gestión) · **👍 Bien hecho** (actuar fue lo correcto: cuenta
   para la precisión del operador IA). Estos **endurecen**: se ejecutan al momento.
 
@@ -1670,7 +1697,9 @@ Las alertas silenciadas no se envían después. Para retenerlas y recibirlas jun
 silencio (sección 9.9).
 
 **`/autorizar <id> <código>`** (`/authorize`): ejecuta una acción Tier 2 de `/pendientes`, igual que
-`sudo arx authorize <id>` en el servidor, pero con el código de un solo uso de tu cuenta en vez de su clave.
+`sudo arx authorize <id>` en el servidor, pero con el código de un solo uso de tu cuenta en vez de su clave. Con
+cuentas de Arx es una petición (más abajo), salvo que lo único que haga la acción sea bloquear una IP o un puerto
+nuevo, o quitar SUID/SGID/capacidades a un fichero nuevo.
 
 ```
 /autorizar a904ad 492817
@@ -1699,6 +1728,10 @@ conteniendo lo inequívoco, no actúa sobre lo que solo es nuevo y se reanuda so
 
 **`/reanudar`** (`/resume`): terminar ya la pausa. Solo endurece, así que no pide código.
 
+**`/confirmar <id> <código>`** (`/confirm`): confirmar aquí lo que se pidió desde la consola web (sección 11.15), con
+el código de la cuenta del chat y su permiso para esa acción. Lo que hace es lo que este servidor apuntó para esa
+petición.
+
 **`/ayuda`** (`/help`, también `/start`): la lista de comandos.
 
 **Qué cuenta actúa.** Con cuentas de Arx, todo lo que hace el chat lo hace la cuenta a la que está ligado (un
@@ -1709,14 +1742,24 @@ los botones que mantienen o bloquean) pide `operate`; aflojar (`/autorizar`, `/a
 `/modo observar`) pide `decide`; `/pausa` pide `maintain`. El permiso se mira antes que el código, así que una orden
 denegada nunca gasta tu código.
 
+**Con cuentas de Arx, lo que afloja es una petición.** `/desbloquear`, `/aceptar`, `/modo observar`, `/pausa`, `/callar`
+y `/autorizar` (salvo una acción que solo bloquea o quita privilegios, arriba) no actúan en el acto: el bot contesta con
+el id de la petición, se avisa por todos los canales y se hace cuando alguien con ese permiso la confirma desde otro
+sitio en 10 minutos (`sudo arx confirm <id>` en el servidor, por `arx remote`, o Confirmar en la consola). El chat que
+la pidió no puede confirmarla. La sección 7.12 explica por qué y cómo volver a «basta el código».
+
 **Sobre los códigos:**
 
 - Un código vale durante sus 30 segundos (y un paso antes o después, por pequeñas diferencias de
   reloj).
 - **Cada código sirve una sola vez.** Si necesitas hacer dos cosas, espera al código siguiente.
-- Tras **5 códigos incorrectos**, el bot no acepta ninguno durante **15 minutos**.
+- Los códigos incorrectos cuentan por cuenta y por canal: lo que cuente el chat nunca bloquea la terminal, la consola
+  ni `arx remote`. Los 3 primeros seguidos no cuestan nada; a partir de ahí cada uno dobla la espera (30 s, 1, 2,
+  4 min… hasta 15). Tras 100 códigos incorrectos en 30 días, el chat se cierra para esa cuenta hasta
+  `sudo arx account reopen <cuenta> telegram`.
 - Un código incorrecto no hace nada: «Código incorrecto o ya usado. No se ha hecho nada.» (con cuentas: «No se hizo
-  nada: código incorrecto o ya usado.»).
+  nada: código incorrecto o ya usado.»). Con cuentas, un código correcto pero ya usado lo dice («ese código ya se usó:
+  espera al siguiente…») y no cuenta como fallo.
 - Si fallan todos los códigos, comprueba que el reloj del móvil está en automático.
 
 Cada comando que cambia algo queda registrado en el servidor (`telegram_command` en el registro de
@@ -2622,15 +2665,38 @@ ssh -L 8446:127.0.0.1:8446 host-consola       # y abre http://localhost:8446 (po
 ```
 
 La pantalla **solo escucha en 127.0.0.1**. Detrás de un proxy inverso con TLS: `arx console init --host
-consola.ejemplo.com --behind-tls` (la cookie pasa a ser `Secure` y ese nombre queda permitido).
+consola.ejemplo.com --behind-tls` (la cookie pasa a ser `Secure` y ese nombre queda permitido). El proxy, en el mismo
+host, tiene que pasar tres cabeceras: el nombre real en `Host` (las passkeys van atadas a él), `X-Forwarded-Proto:
+https` (una petición por ese nombre sin ella se rechaza) y `X-Forwarded-For` (los intentos fallidos cuentan por
+visitante, no para todos a la vez):
+
+```
+# Caddy (pasa las tres él solo)
+consola.ejemplo.com {
+    reverse_proxy 127.0.0.1:8446
+}
+
+# nginx, dentro del bloque server { listen 443 ssl; server_name consola.ejemplo.com; … }
+location / {
+    proxy_pass http://127.0.0.1:8446;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+}
+```
+
+Un proxy que manda `Host: 127.0.0.1` hace que cada visitante parezca tú por el túnel SSH y estropea las passkeys; la
+pantalla de entrada lo dice.
 
 **Entrar.** Nunca con el código de 6 dígitos solo. O una **passkey** (tu teléfono, el llavero de tu ordenador o una
 llave FIDO2, con su PIN, tu huella o tu cara): en el host de la consola ejecuta `sudo arx console passkey`, abre la
 pantalla por su nombre y elige «Añadir una passkey» con el código de un solo uso que imprime; o la **clave de la
 consola** junto con el código de 6 dígitos de la pantalla (`sudo arx console password` la pone). La pantalla guarda solo
-la mitad pública de la passkey. Los intentos fallidos cuentan por dirección, con una espera que se dobla cada vez, así
-que los fallos de un visitante no te dejan fuera; la entrada con clave y código se cierra tras 100 fallos en 30 días
-(una passkey sigue entrando, y una clave nueva la reabre) y Arx avisa si este host tiene canales. Una consola de
+la mitad pública de la passkey. Los intentos fallidos cuentan por dirección (por /64 en IPv6), con una espera que se
+dobla cada vez, así que los fallos de un visitante no te dejan fuera; pasado un límite global, las entradas desde fuera
+se frenan un rato, nunca por el túnel SSH. La entrada con clave y código se cierra tras 100 fallos en 30 días (una
+passkey sigue entrando, y una clave nueva la reabre) y Arx avisa si este host tiene canales. Cada clave se comprueba
+con scrypt a 128 MiB, de una en una. Una consola de
 antes de esta versión solo tiene el código: enseña cómo añadir una de las dos. Después, una cookie de dispositivo
 (HttpOnly, SameSite=Strict; en disco solo su hash; 12 h sin uso, 7 días como mucho, 24 horas detrás de un proxy con
 TLS). Cada cambio pide el token CSRF de la
@@ -2645,11 +2711,17 @@ sudo arx console actions on                  # en ese servidor, con tu cuenta (a
 sudo arx console status                      # sus consolas y si pueden actuar
 ```
 
-Deshacer, autorizar un pendiente y silenciar avisos piden el **código de 6 dígitos de ese servidor** (el mismo de
-Telegram; `actions on` lo crea si el servidor no tiene). La consola solo lo transmite con la petición; el servidor
-lo comprueba con su propio secreto, una vez (un código usado se rechaza y queda anotado). Una consola robada o
-comprometida no puede actuar sin un código fresco de cada servidor. Bloquear una IP endurece y no pide código. Una
-petición que nadie recoge en 10 minutos caduca.
+Con cuentas de Arx, la consola actúa como la cuenta ligada a ella en cada servidor (`sudo arx account channel console
+<cuenta>`, un subadmin dedicado; sin ninguna, solo lee y endurece). Deshacer, Autorizar, Levantar y Silenciar **no
+mandan código**: en el servidor se convierten en una petición (sección 7.12) que alguien confirma desde otro sitio
+(`sudo arx confirm <id>`, `arx remote`, `/confirmar` en Telegram). Lo que se confirma es lo que apuntó el servidor, no
+lo que diga la consola. Al revés, **Confirmar** en la consola confirma una petición hecha desde Telegram y sí lleva un
+código de 6 dígitos: el de la cuenta de la consola en ese servidor, que el servidor comprueba una vez, con el permiso
+de esa cuenta para la acción. Una consola robada o comprometida puede pedir, pero no puede hacer que pase por sí sola
+nada que afloje. Bloquear una IP endurece y no pide código. Con `channels.loosen code`, Deshacer, Autorizar, Levantar y
+Silenciar llevan en su lugar el código de la cuenta de la consola y actúan en el acto. En un servidor sin cuentas
+llevan el código de 6 dígitos de ese servidor (`actions on` lo crea si no tiene), que el servidor comprueba con su
+propio secreto, una vez. Una petición que nadie recoge en 10 minutos caduca.
 
 **Ediciones.** Core: hasta 5 servidores por consola. Más: una licencia Arx Business en el host de la consola.
 (`arx fleet`, sección 13, es otra cosa: la consola central gestionada de la edición Business.)
@@ -2891,9 +2963,11 @@ las claves de los modelos ni nada que no esté en la lista.
 
 **Registro y límites.** Cada petición, permitida o rechazada, queda en el registro sellado con el equipo, desde dónde
 llegó, el nivel y el resultado (`arx remote log`). Lo que opera o es sensible se avisa además por tus canales de alerta.
-Cinco códigos mal y esa cuenta no acepta ninguno en 15 minutos. Cada clave de seguridad incorrecta se avisa al momento,
-y tres en una hora desactivan ese equipo hasta que lo reactives en el servidor (`arx remote enable <id>`, con tu
-cuenta).
+Los códigos y claves de seguridad incorrectos cuentan por cuenta y por equipo: tres intentos libres, luego una espera
+que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15), y tras 100 fallos en 30 días ese equipo se cierra para esa cuenta
+hasta `sudo arx account reopen <nombre> remote:<id>`. Cada autenticación fallida para algo sensible se avisa al
+momento. En un servidor todavía sin cuentas, tres palabras de autorización incorrectas en una hora desactivan ese
+equipo hasta que lo reactives en el servidor (`arx remote enable <id>`).
 
 **Ponerlo en marcha, en el servidor:**
 
@@ -3068,8 +3142,8 @@ escribir desde el chat que detectó Arx. Si el journal dice «Otro programa lee 
 bot», otro programa usa el mismo token: crea un bot solo para Arx (sección 9.2).
 
 **Me rechaza todos los códigos.** Pon en automático el reloj del móvil, y el del servidor también
-(`timedatectl`). Cada código sirve una vez: espera al siguiente. Tras 5 códigos incorrectos, espera 15
-minutos.
+(`timedatectl`). Cada código sirve una vez: espera al siguiente. Tras 3 códigos incorrectos seguidos, Arx te hace
+esperar (30 s, y el doble cada vez, hasta 15 minutos); el mensaje dice cuánto. Cada canal lleva su propia cuenta.
 
 **Perdí el móvil o la app de autenticación.** Sección 9.11.
 
@@ -3172,7 +3246,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 la orden forzada de `arx remote`. `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las
 unidades de systemd y la actualización del paquete. No son para uso manual.
 
-**Comandos de Telegram** (sección 9.7; `<código>` = código de un solo uso de 6 dígitos):
+**Comandos de Telegram** (sección 9.7; `<código>` = código de un solo uso de 6 dígitos; con cuentas de Arx, lo que afloja es una petición que se confirma desde otro sitio):
 
 | Comando | En inglés | Qué |
 |---|---|---|
@@ -3187,6 +3261,7 @@ unidades de systemd y la actualización del paquete. No son para uso manual.
 | `/modo observar\|proteger <código>` | `/mode observe\|protect` | cambiar de modo |
 | `/pausa <30m-4h> <código>` | `/pause` | una pausa de mantenimiento (sección 7.13) |
 | `/reanudar` | `/resume` | terminar ya la pausa |
+| `/confirmar <id> <código>` | `/confirm` | confirmar lo que se pidió desde la consola |
 | `/ayuda` | `/help` | la lista |
 
 **Códigos de salida.** 0 cuando el comando hizo lo que se le pidió; 1 cuando no pudo, o la respuesta es

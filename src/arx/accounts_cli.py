@@ -65,7 +65,8 @@ def register(sub) -> None:
     ro = s.add_parser("reopen", help=tr("reopen a channel closed for an account after too many failed attempts"))
     ro.add_argument("name")
     ro.add_argument("channel", nargs="?", help=tr("telegram, console or remote; without it, every channel"))
-    ch = s.add_parser("channel", help=tr("which account Telegram or the web console act as (by default, the superadmin)"))
+    ch = s.add_parser("channel", help=tr("which account Telegram or the web console act as (a dedicated subadmin; "
+                                         "with none, the channel only reads and hardens)"))
     ch.add_argument("channel", choices=list(accounts.CHANNELS))
     ch.add_argument("name", nargs="?", help=tr("the account; without it, shows the current one"))
 
