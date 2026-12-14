@@ -11003,7 +11003,7 @@ class IntegrityFileTests(unittest.TestCase):
         intruder = self._file("systemd", "systemd/evil.service", "[Service]\nExecStart=/tmp/x\n")
         self.r.config.write_json(self.r.config.state_dir() / "self.json", {unit: "x"})
         quarantined = []
-        with mock.patch.object(self.r, "quarantine_file", lambda p, source=None: quarantined.append(p) or "q"):
+        with mock.patch.object(self.r, "quarantine_file", lambda p, source=None, **k: quarantined.append(p) or "q"):
             self.r._restore_from_vault("systemd_units", current_files=[web, unit, intruder])
             self.assertEqual(quarantined, [intruder])
             self.assertIn("Arx", self.r._restore_from_vault("systemd", only=unit))
