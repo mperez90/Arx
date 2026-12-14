@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -39,6 +40,7 @@ class Web(unittest.TestCase):
         webrce._hits.clear()
         webrce._events.clear()
         webrce._state.update(told={})
+        self.trusted_log = os.path.join(self.tmp, "access.log")
 
     def _write(self, rel, data):
         path = os.path.join(self.root, rel)
@@ -58,9 +60,12 @@ class Web(unittest.TestCase):
         self.assertTrue(self._handle(path)["signature"])
         found = webrce.sweep(False, {}, now=NOW)
         self.assertEqual([(f["kind"], f["sev"]) for f in found], [("webshell_file", "crit")])
-        webrce.http_line(line("203.0.113.66", "/wp-content/uploads/x.php?c=id"), NOW + 30, roots=[self.root])
-        webrce.http_line(line("203.0.113.66", "/index.php"), NOW + 31, roots=[self.root])
-        found = webrce.sweep(False, {}, now=NOW + 40)
+        webrce.http_line(line("203.0.113.66", "/wp-content/uploads/x.php?c=id"), NOW + 30, roots=[self.root],
+                         log=self.trusted_log)
+        webrce.http_line(line("203.0.113.66", "/index.php"), NOW + 31, roots=[self.root], log=self.trusted_log)
+        with mock.patch.object(webrce, "kernel_saw", lambda ip: True), \
+                mock.patch.object(webrce, "log_writable_by_web", lambda path: False):
+            found = webrce.sweep(False, {}, now=NOW + 40)
         (f,) = [f for f in found if f["kind"] == "webshell_invoked"]
         self.assertEqual((f["sev"], f["target"]["ip"], f["target"]["path"]), ("crit", "203.0.113.66", path))
         self.assertEqual(response.classify(f)["tier"], 1)
@@ -98,10 +103,17 @@ class Web(unittest.TestCase):
         old = self._write("old.php", b"<?php echo 1;")
         webrce.note_fresh(old, None, NOW - 2 * 86400)
         webrce.http_line(line("203.0.113.66", "/old.php"), NOW, roots=[self.root])
-        fresh = self._write("new.php", b"<?php echo 1;")
-        webrce.note_fresh(fresh, None, NOW)
-        webrce.http_line(line("203.0.113.66", "/new.php", status=404), NOW, roots=[self.root])
         self.assertEqual([f for f in webrce.sweep(False, {}, now=NOW + 1) if f["kind"] == "webshell_invoked"], [])
+
+    def test_a_webshell_answering_404_is_still_reported_but_its_caller_is_not_blocked(self):
+        fresh = self._write("new.php", SHELL)
+        webrce.note_fresh(fresh, None, NOW, risky=True)
+        webrce.http_line(line("203.0.113.66", "/new.php", status=404), NOW, roots=[self.root], log=self.trusted_log)
+        with mock.patch.object(webrce, "kernel_saw", lambda ip: True), \
+                mock.patch.object(webrce, "log_writable_by_web", lambda path: False):
+            (f,) = [f for f in webrce.sweep(False, {}, now=NOW + 1) if f["kind"] == "webshell_invoked"]
+        self.assertEqual((f["sev"], f["target"]["not_blocked"]), ("crit", "not 2xx"))
+        self.assertNotIn("ip", f["target"])
 
     def test_injected_code_in_an_existing_page_is_critical_but_quarantine_is_your_call(self):
         path = self._write("index.php", b"<?php require 'wp-blog-header.php';")

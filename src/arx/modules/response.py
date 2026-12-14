@@ -835,6 +835,13 @@ def _is_ssh_session(pid: int) -> bool:
     return _SSH_SESSION_RE.match(_proc_title(pid)) is not None
 
 
+def _link_local(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(str(ip).removeprefix("::ffff:")).is_link_local
+    except ValueError:
+        return False
+
+
 def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
     """Por qué este objetivo NO admite acción automática (None = sí la admite)."""
     cfg = cfg if cfg is not None else config.load_config()
@@ -850,6 +857,8 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
         ip = str(target["ip"])
         if ip in _never_block_ips():
             return tr("untouchable IP (the host's own or with an active operator session)")
+        if _link_local(ip):   # 0.1.2 · cobertura-red (S4): 169.254/16 (los metadatos, su DNS y NTP en GCP) y fe80::/10
+            return tr("link-local address (the cloud metadata service lives there): never blocked")
         if ip in oob:
             return tr("IP marked out-of-bounds")
         if kind == "port_scan" and ip in _known_origins():   # un SYN se falsifica: nunca a quien entra de verdad
@@ -5062,7 +5071,8 @@ def _contain_webshell_invoked(target: dict, finding: dict, cfg: dict | None,
     lo llama, bloqueado como una IP de fuerza bruta (temporal). Una IP propia o interna nunca llega aquí (webrce)."""
     status, revert = _quarantine_webshell({**target, "bfp": _bfp(finding)})
     ip = str(target.get("ip") or "")
-    if ip and not protected_reason({"kind": "intel_ip", "target": {"ip": ip}}, cfg or {}):
+    cfg = cfg if cfg is not None else config.load_config()   # sin cfg, también cuentan los out_of_bounds (S14)
+    if ip and not protected_reason({"kind": "intel_ip", "target": {"ip": ip}}, cfg):
         blocked, _r = _execute_tier1({**finding, "kind": "intel_ip", "target": {"ip": ip}}, cfg, ttl_min)
         status += " · " + blocked
     return status, revert

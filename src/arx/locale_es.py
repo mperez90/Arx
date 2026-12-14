@@ -7362,4 +7362,10 @@ ES = {
         '{unit}, confinado por Landlock, está fallando ({state}, {result}) sin nada que muestre que lo causó Landlock: el confinamiento se queda',
     'killed by a signal, failing after running fine, or failing without a Landlock denial in its journal: that can also be an intruder trying to get the confinement removed. If it is Landlock:  arx proposals revert landlock:{unit}':
         'muerto por una señal, fallando tras funcionar bien, o fallando sin una negación de Landlock en su diario: también puede ser un intruso intentando que se le quite el confinamiento. Si es Landlock:  arx proposals revert landlock:{unit}',
+    'link-local address (the cloud metadata service lives there): never blocked':
+        'dirección de enlace local (ahí vive el servicio de metadatos de la nube): nunca se bloquea',
+    'a script the web server wrote and someone then calls: a web shell in use, or a plugin just installed from the panel (it carries no webshell signature): look at it':
+        'un script que escribió el servidor web y que alguien llama después: un webshell en uso, o un plugin recién instalado desde el panel (no lleva firma de webshell): míralo',
+    'the caller is not blocked ({why}): only a 2xx answer, an address the kernel saw talking to the web, and a log the web server cannot write are trusted for that':
+        'no se bloquea a quien llama ({why}): para eso solo valen una respuesta 2xx, una dirección que el núcleo vio hablar con la web y un registro que el servidor web no puede escribir',
 }

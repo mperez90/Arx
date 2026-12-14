@@ -30,8 +30,14 @@ ROOTS_MAX = 16
 DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
 READ_MAX = 256 * 1024     # lo que se lee de un script para buscar firmas
 NEW_PER_SWEEP_MAX = 50    # hallazgos por barrido como mucho (una restauración masiva no inunda)
-SCRIPT_EXT = re.compile(r"\.(?:php\d?|phtml|pht|phar|inc|jspx?|aspx?|ashx|cgi|pl)$", re.I)
-UPLOAD_DIRS = re.compile(r"/(?:uploads?|images?|img|media|files|attachments)(?:/|$)", re.I)
+# 0.1.2 · cobertura-red (revisión 0.1.2, S7): también los PHP de Drupal (.module, .theme, .install) y lo que hace que
+# PHP cargue otro fichero en cada petición (.user.ini y .htaccess con auto_prepend_file, o un manejador PHP para .jpg)
+SCRIPT_EXT = re.compile(r"(?:\.(?:php\d?|phtml|pht|phar|inc|jspx?|aspx?|ashx|cgi|pl|module|theme|install)|"
+                        r"(?:^|/)\.user\.ini|(?:^|/)\.htaccess)$", re.I)
+# Revisión 0.1.2 (S5): «subidas» solo donde un CMS guarda lo que suben sus usuarios, nunca dentro de un plugin, un tema o
+# vendor (vendor/intervention/image/… o core/media/… son código del plugin, no subidas)
+UPLOAD_DIRS = re.compile(r"^/(?:wp-content/uploads|sites/[^/]+/files|storage/app/public|pub/media|images|uploads|"
+                         r"media/uploads|files|attachments)/(?!.*/(?:plugins|themes|vendor|node_modules)/)", re.I)
 # Cachés de frameworks que el propio servidor web regenera con código PHP (Laravel bootstrap/cache y storage/framework,
 # Symfony var/cache, Twig de Drupal en files/php/twig, Smarty templates_c): ahí solo cuenta un fichero con firma.
 CACHE_DIRS = re.compile(r"/(?:cache|caches|tmp|temp|templates_c|compiled|twig|storage/framework|var/cache)(?:/|$)",
@@ -46,6 +52,9 @@ SIGNATURES = (
     re.compile(rb"preg_replace\s*\(\s*['\"].{0,40}/e['\"]", re.I),
     re.compile(rb"Runtime\s*\.\s*getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(\s*request\.getParameter", re.I),
     re.compile(rb"eval\s*\(\s*Request(?:\.Form|\.QueryString|\.Item)?\s*[\(\[]", re.I),
+    # .user.ini / .htaccess: PHP que se carga en cada petición o un .jpg que se ejecuta como PHP (S7)
+    re.compile(rb"^\s*(?:php_value\s+)?auto_(?:prepend|append)_file\s*[=\s]", re.I | re.M),
+    re.compile(rb"^\s*(?:AddHandler|SetHandler|AddType)\s+[^\n]*(?:php|x-httpd)", re.I | re.M),
 )
 _CONF_GLOBS = {
     "nginx": ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"),
@@ -208,11 +217,17 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 present.add(e.path)
-                if e.path in files:
-                    continue
-                files[e.path] = st.st_uid
+                known = files.get(e.path)
+                if known is not None:
+                    # renombrar encima (index.txt → index.php: otro inodo en la misma ruta) es escribir un script nuevo
+                    # (S7); antes, una ruta conocida no se miraba más
+                    if not isinstance(known, list) or len(known) < 2 or known[1] == st.st_ino or \
+                            st.st_uid not in uids:
+                        files[e.path] = [st.st_uid, st.st_ino]
+                        continue
+                files[e.path] = [st.st_uid, st.st_ino]
                 if seeded and st.st_uid in uids:   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h
-                    _fresh(e.path, signature(e.path) or bool(UPLOAD_DIRS.search(e.path[len(root):])))
+                    _fresh(e.path, signature(e.path))   # sin firma de webshell no se actúa (S5)
                 if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
                     if (f := _finding(e.path, root)) is not None:
                         out.append(f)

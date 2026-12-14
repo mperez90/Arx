@@ -539,6 +539,7 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
             user_uid = pwd.getpwnam(show["User"]).pw_uid
         for s in state.values():
             for f, uid in (s.get("files") or {}).items() if isinstance(s, dict) else ():
+                uid = uid[0] if isinstance(uid, list) and uid else uid   # [uid, inodo] desde 0.1.2
                 if uid in web and (user_uid is None or uid == user_uid):
                     writes.add(os.path.dirname(f))
     except Exception:  # noqa: BLE001 - sin la web, lo demás

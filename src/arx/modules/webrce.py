@@ -54,6 +54,9 @@ BULK_WINDOW_S = 300
 IPS_MAX = 4096
 TELL_EVERY_S = 3600
 
+PROXY_MIN_LINES = 50          # con tantas líneas en el minuto, una IP que trae…
+PROXY_SHARE = 0.3             # …esta parte del tráfico es un proxy, un balanceador o una CDN: nunca se bloquea
+_traffic = {"t0": 0.0, "n": 0}
 _events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
 _fresh: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()  # ruta → (cuándo, cuenta, ¿sospechoso?)
 _ips: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
@@ -113,41 +116,60 @@ def _decode(text: str) -> str:
     return out
 
 
-def _candidates(url: str, roots: list[str]) -> list[tuple[str, str]]:
-    """(raíz, fichero) que puede servir esa URL: la ruta sin la consulta, normalizada, dentro de cada raíz."""
+def script_path(url: str) -> str | None:
+    """La ruta del script que sirve esa URL: decodificada (/x%2ephp es /x.php) y sin PATH_INFO (/x.php/a la sirve
+    /x.php, como el fastcgi-php.conf de Debian): la primera parte que es un script (revisión 0.1.2, S7)."""
     path = _decode(url.split("?", 1)[0].split("#", 1)[0])
     if not path.startswith("/") or "\0" in path:
-        return []
+        return None
     norm = os.path.normpath(path)
     if norm.startswith("/.."):
-        return []
-    return [(r, r.rstrip("/") + norm) for r in roots]
+        return None
+    parts = norm.split("/")
+    for i in range(1, len(parts)):
+        if webroots.SCRIPT_EXT.search(parts[i]):
+            return "/".join(parts[:i + 1])
+    return None
 
 
-def http_line(line: str, now: float | None = None, roots: list[str] | None = None) -> None:
-    """Una línea del registro de acceso (formato común o combinado): lo urgente se anota para el barrido."""
+def _candidates(url: str, roots: list[str]) -> list[tuple[str, str]]:
+    """(raíz, fichero) que puede servir esa URL dentro de cada raíz."""
+    norm = script_path(url)
+    return [(r, r.rstrip("/") + norm) for r in roots] if norm else []
+
+
+def http_line(line: str, now: float | None = None, roots: list[str] | None = None, log: str | None = None) -> None:
+    """Una línea del registro de acceso (formato común o combinado): lo urgente se anota para el barrido. Cualquier
+    estado cuenta para avisar (un webshell puede contestar 404 o 500); bloquear exigirá un 2xx (S3). `log`: el fichero
+    de donde sale (su dueño decide si de él se puede fiar un bloqueo)."""
     m = _LINE.match(line)
     if not m:
         return
     now = time.time() if now is None else now
     ip, method, url, status, ua = m.group(1), m.group(3), m.group(4), int(m.group(5)), m.group(6) or ""
-    if _fresh and 200 <= status < 400 and webroots.SCRIPT_EXT.search(url.split("?", 1)[0]):
+    if _fresh:
         roots = roots if roots is not None else _roots()
         for root, path in _candidates(url, roots):
             hit = fresh(path, now)
             if hit:
                 _hits.append({"ip": ip, "url": url[:300], "status": status, "path": path, "root": root,
                               "written": hit[0], "user": hit[1], "risky": hit[2] if len(hit) > 2 else True,
-                              "at": now, "method": method})
+                              "at": now, "method": method, "log": log})
                 break
     with _lock:
+        _traffic["n"] = _traffic["n"] + 1 if now - _traffic["t0"] <= 60 else 1
+        if now - _traffic["t0"] > 60:
+            _traffic["t0"] = now
         w = _ips.get(ip)
         if w is None or now - w["t0"] > 60:
             if w is None and len(_ips) >= IPS_MAX:
                 _ips.popitem(last=False)
             keep = (w or {}).get("attacks") or {}
-            w = _ips[ip] = {"t0": now, "n404": 0, "attacks": keep}
+            w = _ips[ip] = {"t0": now, "n404": 0, "n": 0, "attacks": keep, "share": (w or {}).get("share", 0.0)}
             _ips.move_to_end(ip)
+        w["n"] = w.get("n", 0) + 1
+        if _traffic["n"] >= PROXY_MIN_LINES:
+            w["share"] = max(w.get("share", 0.0), w["n"] / _traffic["n"])
         if status == 404:
             w["n404"] += 1
             w["peak404"] = max(w.get("peak404", 0), w["n404"])
@@ -335,7 +357,90 @@ def _internal_ip(ip: str) -> bool:
         own = recon.local_ips()
     except Exception:  # noqa: BLE001
         own = set()
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
+        if a.is_link_local:   # 169.254/16 (los metadatos de la nube) y fe80::/10: nunca se bloquean (S4)
+            return True
+    except ValueError:
+        return True
     return authsvc._internal(ip, set(own))
+
+
+def log_writable_by_web(path: str | None, uids=None) -> bool:
+    """¿Puede escribir ese registro la cuenta del servidor web? (Debian/Ubuntu con nginx: www-data:adm 0640, el contexto
+    de CVE-2016-1247). Entonces una línea falsa puede decir cualquier IP: de él no sale ningún bloqueo (S3)."""
+    import grp
+    import pwd
+    if not path:
+        return True   # sin saber de dónde, no se fía
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    uids = webroots._web_uids() if uids is None else set(uids)
+    if st.st_uid in uids or st.st_mode & 0o002:
+        return True
+    if st.st_mode & 0o020:
+        gids = set()
+        for uid in uids:
+            try:
+                pw = pwd.getpwuid(uid)
+            except KeyError:
+                continue
+            gids.add(pw.pw_gid)
+            gids |= {g.gr_gid for g in grp.getgrall() if pw.pw_name in g.gr_mem}
+        if st.st_gid in gids:
+            return True
+    return False
+
+
+WEB_PORTS = (80, 443, 8080, 8443)
+
+
+def kernel_saw(ip: str, sets=None, conns=None) -> bool:
+    """¿Vio el núcleo a esa IP hablar con la web de este servidor? El set de SYN entrantes de Arx (`scan4`/`scan6`,
+    10 min) con 80/443, o una conexión TCP (TIME_WAIT incluido). Lo que no, lo puso alguien en el registro (S3)."""
+    import ipaddress
+
+    from arx.modules import nftnl
+    try:
+        fam = ipaddress.ip_address(ip.removeprefix("::ffff:")).version
+    except ValueError:
+        return False
+    want = ip.removeprefix("::ffff:")
+    if sets is None:
+        elems = nftnl.set_elements(f"scan{fam}")
+        sets = [nftnl.scan_key(e["key"], fam == 6) for e in elems] if isinstance(elems, list) else []
+    if any(k and k[0] == want and k[1] in WEB_PORTS for k in sets):
+        return True
+    if conns is None:
+        from arx.modules import recon
+        try:
+            conns = recon.collect_connections()
+        except Exception:  # noqa: BLE001
+            conns = []
+    return any(str(c.get("remote_ip") or "").removeprefix("::ffff:") == want and c.get("local_port") in WEB_PORTS
+               for c in conns)
+
+
+def block_reason(ip: str, log: str | None, status: int | None = 200, share: float = 0.0, saw=None) -> str | None:
+    """Por qué NO se puede bloquear la IP que dice una línea del registro web (None: se puede). Lo usan webrce y la
+    fuerza bruta 401 de authsvc."""
+    from arx.modules import cdn
+    if _internal_ip(ip):
+        return "internal"
+    if status is not None and not 200 <= int(status) < 300:
+        return "not 2xx"
+    if cdn.is_cdn(ip):
+        return "cdn"
+    if share >= PROXY_SHARE:
+        return "proxy"
+    if log_writable_by_web(log):
+        return "log writable by the web server"
+    if not (saw or kernel_saw)(ip):
+        return "not seen by the kernel"
+    return None
 
 
 def _user_of(uid) -> str | None:
@@ -374,7 +479,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         rel = ev["path"][len(ev["root"]):]
         existed = ev["path"] in known_files and fresh(ev["path"], now) is None
         if not existed:   # nuevo: si alguien lo llama por HTTP en 24 h, es un webshell en uso
-            note_fresh(ev["path"], user, now, risky=ev["signature"] or bool(webroots.UPLOAD_DIRS.search(rel)))
+            note_fresh(ev["path"], user, now, risky=ev["signature"])   # sin firma de webshell no se actúa (S5)
         if ev["signature"]:
             kind = "web_script_modified" if existed else "webshell_file"
             out.append({
@@ -423,8 +528,10 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         if key in told or h["path"] in accepted:
             continue
         told[key] = now
-        internal = _internal_ip(h["ip"])
         risky = h.get("risky", True)
+        why_not = block_reason(h["ip"], h.get("log"), h.get("status"),
+                               (_ips.get(h["ip"]) or {}).get("share", 0.0)) if risky else "no signature"
+        internal = why_not is not None
         out.append({
             # sin firma y fuera de las subidas puede ser un plugin recién instalado desde el panel: alto, sin actuar
             "sev": "crit" if risky else "high", "kind": "webshell_invoked",
@@ -433,11 +540,13 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
             "why": (tr("a page that the web server wrote and someone then calls is a webshell being used: code chosen by "
                        "the caller runs inside the server") if risky else
                     tr("a script the web server wrote and someone then calls: a web shell in use, or a plugin just "
-                       "installed from the panel (no webshell signature, not in an upload directory): look at it")) +
-            (" · " + tr("the caller's address is internal or this server's own (a reverse proxy?): it is not "
-                        "blocked") if internal else ""),
+                       "installed from the panel (it carries no webshell signature): look at it")) +
+            (" · " + tr("the caller is not blocked ({why}): only a 2xx answer, an address the kernel saw talking to "
+                        "the web, and a log the web server cannot write are trusted for that", why=why_not)
+             if internal and risky else ""),
             "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
-                       **({"ip": h["ip"]} if not internal else {"via": h["ip"]})},
+                       "status": h.get("status"),
+                       **({"ip": h["ip"]} if not internal else {"via": h["ip"], "not_blocked": why_not})},
             **({} if risky else {"set": "webshell_invoked", "item": h["path"]}),   # un plugin tuyo: arx accept
             "fp_key": f"webshell_invoked|{h['path']}"})
     # ráfagas de 404 y patrones de ataque, por IP
