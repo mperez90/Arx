@@ -351,6 +351,7 @@ class GuardCaps(_State):
 class _Handler(http.server.BaseHTTPRequestHandler):
     seen: list = []
     big = b""
+    drip = 0.0
 
     def log_message(self, *a):
         pass
@@ -368,6 +369,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if type(self).drip:   # un servidor que gotea: un byte cada `drip` segundos
+            import time as _t
+            for b in body:
+                try:
+                    self.wfile.write(bytes([b]))
+                    self.wfile.flush()
+                except OSError:
+                    return
+                _t.sleep(type(self).drip)
+            return
         self.wfile.write(body)
 
     do_GET = do_POST
@@ -376,8 +387,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 class Transport(_State):
     def setUp(self):
         super().setUp()
-        _Handler.seen, _Handler.big = [], b""
-        self.srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        _Handler.seen, _Handler.big, _Handler.drip = [], b"", 0.0
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
@@ -411,6 +422,48 @@ class Transport(_State):
         lan = {"local_url": "http://10.0.0.5:11434/v1/chat/completions", "ai": {"local_insecure_http": True}}
         self.assertIsNone(engine.local_url_problem(lan))
         self.assertTrue(engine.local_url_insecure(lan))
+
+    def test_a_dripping_provider_hits_the_total_deadline(self):
+        """Revisor de seguridad: sin plazo total, un byte cada pocos segundos retenía el hilo del modelo sin fin."""
+        import time as _t
+        _Handler.drip = 0.4
+        started = _t.monotonic()
+        with self.assertRaises(engine.ProviderError):
+            engine._http_post(self.base + "/ok", {}, {"a": 1}, timeout=2)
+        self.assertLess(_t.monotonic() - started, 6)
+
+    def test_invalid_json_is_a_provider_error_and_local_ignores_the_proxy(self):
+        _Handler.big = b"<html>not json</html>"
+        with self.assertRaises(engine.ProviderError):
+            engine._http_post(self.base + "/ok", {}, {"a": 1})
+        _Handler.big = b""
+        with mock.patch.dict(os.environ, {"http_proxy": "http://203.0.113.250:9", "HTTP_PROXY": "http://203.0.113.250:9",
+                                          "no_proxy": "", "NO_PROXY": ""}):
+            self.assertEqual(engine._http_post(self.base + "/ok", {}, {"a": 1})["usage"]["prompt_tokens"], 1000)
+
+    def test_the_hosts_own_addresses_count_as_local(self):
+        from arx.ai import privacy as pv
+        with mock.patch.object(pv, "_own_ips", lambda: {"172.17.0.1"}):
+            self.assertIsNone(engine.local_url_problem({"local_url": "http://172.17.0.1:11434/v1/chat/completions"}))
+            self.assertIsNotNone(engine.local_url_problem({"local_url": "http://172.17.0.2:11434/v1/x"}))
+
+    def test_a_refused_local_url_is_not_silent(self):
+        """Revisor de operación: el rechazo saltaba antes de la llamada y la salud no se enteraba: ni aviso de «sin
+        proveedor» ni pista de cómo arreglarlo."""
+        from arx.ai import health
+        rec = []
+        cfg = {"providers": {"local": "llama"}, "local_url": "http://10.0.0.5:11434/v1/chat/completions"}
+        with mock.patch.object(response, "record", lambda e: rec.append(e)):
+            for _ in range(2):
+                with self.assertRaises(engine.ProviderError):
+                    engine.Engine(cfg, role="triage").ask([{"role": "user", "content": "x"}])
+        self.assertEqual([e["kind"] for e in rec], ["ai_local_url_refused"], "una vez al día")
+        down = health.down(cfg)
+        self.assertIsNotNone(down)
+        self.assertIn("ai.local_insecure_http", health.fix_for("local", down["providers"][0][1]))
+        from arx.modules import doctor
+        res = doctor.check_model({"cfg": cfg, "opts": {}})
+        self.assertIn("ai.local_insecure_http", res["fix"])
 
     def test_doctor_warns_about_a_lan_model_over_http(self):
         from arx.modules import doctor

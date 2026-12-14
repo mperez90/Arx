@@ -93,7 +93,9 @@ def _clean(text: str) -> str:
 
 def classify(exc: BaseException) -> tuple[str, int | None, str]:
     """(clase, código HTTP o None, texto corto sin secretos) de lo que lanzó la llamada al proveedor. La clase «format»
-    es una respuesta que no se entendió, no un proveedor que no contesta."""
+    es una respuesta que no se entendió, no un proveedor que no contesta; «config», un `local_url` que Arx no usa."""
+    if type(exc).__name__ == "LocalURLRefused":
+        return "config", None, _clean(str(exc))
     if isinstance(exc, urllib.error.HTTPError):
         code = int(getattr(exc, "code", 0) or 0)
         body = _body(exc)
@@ -188,7 +190,7 @@ def provider_state(prov: str, data: dict | None = None) -> dict | None:
 
 def _counts(st: dict) -> bool:
     """¿Este fallo ya cuenta como proveedor caído? El saldo y la clave, a la primera; lo transitorio, repetido."""
-    return st["failing"] and (st["class"] in ("billing", "key", "format") or st["fails"] >= TRANSIENT_FAILS)
+    return st["failing"] and (st["class"] in ("billing", "key", "format", "config") or st["fails"] >= TRANSIENT_FAILS)
 
 
 def failing(cfg: dict | None) -> list[tuple[str, dict]]:
@@ -226,7 +228,8 @@ def class_text(cls: str | None) -> str:
     return {"billing": tr("account suspended or out of balance"), "key": tr("the key was rejected"),
             "rate": tr("rate limited by the provider"), "server": tr("the provider is failing"),
             "network": tr("could not be reached"), "http": tr("unexpected answer"),
-            "format": tr("rejects every request (model name or parameters)")}.get(cls or "", tr("failed"))
+            "format": tr("rejects every request (model name or parameters)"),
+            "config": tr("its local_url is not used (plain http to another machine)")}.get(cls or "", tr("failed"))
 
 
 def describe(prov: str, st: dict) -> str:
@@ -251,5 +254,8 @@ def fix_for(prov: str, st: dict) -> str:
     if cls == "format":
         return tr("check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} "
                   "--model <model>", prov=prov)
+    if cls == "config":
+        return tr("serve the local model over https or on this server; or, knowing the risk:  arx config set "
+                  "ai.local_insecure_http true")
     return tr("check the network from this host and the provider status page; then:  arx ai key test {prov}",
               prov=prov)

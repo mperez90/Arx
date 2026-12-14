@@ -444,7 +444,9 @@ def check_model(c: dict) -> dict:
         if problem:
             parts.append(problem)
             status = _worst(status, FAIL)
-            fix = fix or tr("set local_url to https, or to http://127.0.0.1:<port> on this server")
+            fix = fix or tr("set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk "
+                            "(whoever is in between reads and writes what the model sees and says):  arx config set "
+                            "ai.local_insecure_http true")
         elif engine.local_url_insecure(cfg):
             parts.append(tr("the local model is reached over plain http on the network (ai.local_insecure_http): "
                             "whoever is in between reads the dossier and can write the verdicts"))

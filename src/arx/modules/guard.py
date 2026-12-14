@@ -1972,7 +1972,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
         prov, st = d["providers"][0]
         # lo transitorio (límite, caída, red) tiene que durar: dos 429 de una caza que roza el límite por minuto no son
         # un proveedor caído, y avisar y desavisar a cada llamada llenaría los canales (revisión de 0.1.1.1)
-        if st.get("class") not in ("billing", "key") and t - float(d.get("since_t") or t) < AI_DOWN_MIN_S:
+        if st.get("class") not in ("billing", "key", "config") and t - float(d.get("since_t") or t) < AI_DOWN_MIN_S:
             return None
         why = health.describe(prov, st)
         fix = health.fix_for(prov, st)

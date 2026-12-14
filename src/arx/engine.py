@@ -74,20 +74,50 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# al modelo de este mismo servidor, nunca por el proxy del entorno (revisor de seguridad: `http_proxy` se llevaba
+# también lo de loopback, con el expediente y la clave)
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+READ_CHUNK = 64 * 1024
 
 
 def _http_post(url: str, headers: dict, payload: dict, timeout: int = 180) -> dict:
+    """POST con un plazo TOTAL (reloj monotónico: un servidor que gotea un byte cada pocos segundos no retiene al hilo
+    del modelo horas), lectura acotada, sin redirecciones y sin proxy hacia el propio servidor."""
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
         url, data=data, method="POST",
         headers={**headers, "Content-Type": "application/json", "User-Agent": f"arx/{__version__}"},
     )
-    with _OPENER.open(req, timeout=timeout) as r:  # noqa: S310 (URL fija o local_url validada; sin redirecciones)
-        raw = r.read(MAX_RESPONSE_BYTES + 1)
-    if len(raw) > MAX_RESPONSE_BYTES:
-        raise ProviderError(tr("the provider's answer is larger than {n} MiB: discarded",
-                               n=MAX_RESPONSE_BYTES // (1024 * 1024)))
-    return json.loads(raw.decode())
+    deadline = time.monotonic() + timeout
+    try:
+        local = _is_local(urllib.parse.urlsplit(url).hostname)
+    except ValueError:
+        local = False
+    opener = _LOCAL_OPENER if local else _OPENER
+    chunks, size = [], 0
+    with opener.open(req, timeout=timeout) as r:  # noqa: S310 (URL fija o local_url validada; sin redirecciones)
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ProviderError(tr("the provider took longer than {s} s to answer: discarded", s=timeout))
+            try:   # el plazo de cada lectura, lo que quede del total
+                r.fp.raw._sock.settimeout(max(0.5, left))
+            except AttributeError:
+                pass
+            # read1: lo que haya, con UNA lectura del socket (read(n) esperaría a reunir n bytes, goteo incluido)
+            want = min(READ_CHUNK, MAX_RESPONSE_BYTES + 1 - size)
+            chunk = r.read1(want) if hasattr(r, "read1") else r.read(want)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > MAX_RESPONSE_BYTES:
+                raise ProviderError(tr("the provider's answer is larger than {n} MiB: discarded",
+                                       n=MAX_RESPONSE_BYTES // (1024 * 1024)))
+    try:
+        return json.loads(b"".join(chunks).decode())
+    except (ValueError, UnicodeDecodeError):
+        raise ProviderError(tr("the provider's answer is not JSON")) from None
 
 
 def _loopback(host: str | None) -> bool:
@@ -99,6 +129,26 @@ def _loopback(host: str | None) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _is_local(host: str | None) -> bool:
+    """Loopback, o una dirección de ESTE servidor (el puente de Docker 172.17.0.1, su IP de la LAN): lo que va ahí no
+    sale de la máquina (revisor de operación)."""
+    if _loopback(host):
+        return True
+    try:
+        addr = str(ipaddress.ip_address(str(host).strip("[]")))
+    except ValueError:
+        return False
+    try:
+        from arx.ai import privacy
+        return addr in privacy._own_ips()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class LocalURLRefused(ProviderError):
+    """02-H2: el `local_url` configurado no se usa (http en claro a otra máquina, credenciales en la URL…)."""
 
 
 def local_url_problem(cfg: dict) -> str | None:
@@ -116,7 +166,7 @@ def local_url_problem(cfg: dict) -> str | None:
         return tr("local_url must be http(s)")
     if u.username is not None or u.password is not None:
         return tr("local_url must not carry credentials")
-    if u.scheme == "http" and not _loopback(host) and ((cfg.get("ai") or {}).get("local_insecure_http") is not True):
+    if u.scheme == "http" and not _is_local(host) and ((cfg.get("ai") or {}).get("local_insecure_http") is not True):
         return tr("local_url over plain http only to this server (127.0.0.1); for another machine use https or set "
                   "ai.local_insecure_http")
     return None
@@ -126,7 +176,7 @@ def local_url_insecure(cfg: dict) -> bool:
     """¿El modelo local va por http en claro a otra máquina (permitido a propósito)? Para el aviso del doctor."""
     try:
         u = urllib.parse.urlsplit(str(cfg.get("local_url") or LOCAL_DEFAULT_URL))
-        return u.scheme == "http" and not _loopback(u.hostname)
+        return u.scheme == "http" and not _is_local(u.hostname)
     except ValueError:
         return False
 
@@ -134,8 +184,29 @@ def local_url_insecure(cfg: dict) -> bool:
 def _local_url(cfg: dict) -> str:
     problem = local_url_problem(cfg)
     if problem:
-        raise ProviderError(problem)
+        raise LocalURLRefused(problem)
     return str(cfg.get("local_url") or LOCAL_DEFAULT_URL)
+
+
+def _refused(prov: str, model: str | None, e: LocalURLRefused) -> None:
+    """02-H2 (revisor de operación): el rechazo del `local_url` falla cerrado pero no en silencio: va a la salud del
+    proveedor (salta el aviso de «sin proveedor» del guardián, con su arreglo) y a un incidente, una vez al día."""
+    from arx.ai import health
+    health.note_error(prov, model, e)
+    try:
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        path = config.state_dir() / "ai_budget_notice.json"
+        with config.locked("ai_budget_notice"):
+            seen = config.read_json(path, {}) or {}
+            if seen.get("local_url") == today:
+                return
+            seen["local_url"] = today
+            config.write_json(path, seen)
+        from arx.modules import response
+        response.record({"kind": "ai_local_url_refused", "sev": "high", "detail": str(e)})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # Cuánto razona el modelo según lo que está en juego (0.1.0): clasificar lo leve no necesita pensar mucho; lo crítico,
@@ -420,6 +491,10 @@ class Engine:
                 return _parse(prov, self._post_counted(prov, model, url, headers, payload)), prov
             except BudgetExhausted:
                 raise   # otro proveedor no cambia el tope de hoy
+            except LocalURLRefused as e:
+                _refused(prov, model, e)
+                errors.append(f"{prov}: {e}")
+                continue
             except (urllib.error.URLError, KeyError, IndexError, ProviderError, TimeoutError, OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")  # una URL con credenciales no sale en el error
                 continue
@@ -447,6 +522,10 @@ class Engine:
                 return obj, prov, how
             except BudgetExhausted:
                 raise
+            except LocalURLRefused as e:
+                _refused(prov, model, e)
+                errors.append(f"{prov}: {e}")
+                continue
             except (urllib.error.URLError, KeyError, IndexError, TypeError, ProviderError, TimeoutError,
                     OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")

@@ -7170,8 +7170,6 @@ ES = {
         'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; el tope diario lo para en {usd} USD o {tok} tokens; detalle:  arx ai spend',
     'daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries':
         'tope diario: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} consultas',
-    'set local_url to https, or to http://127.0.0.1:<port> on this server':
-        'pon local_url en https, o en http://127.0.0.1:<puerto> de este servidor',
     'the local model is reached over plain http on the network (ai.local_insecure_http): whoever is in between reads the dossier and can write the verdicts':
         'al modelo local se llega por http en claro por la red (ai.local_insecure_http): quien esté en medio lee el expediente y puede escribir los veredictos',
     'serve the local model over https, or run it on this server (127.0.0.1)':
@@ -7226,4 +7224,14 @@ ES = {
         'lista de revocaciones rechazada: mal formada o mayor de lo permitido',
     'decoy channel package issued in the future: rejected':
         'paquete del canal de señuelos emitido en el futuro: rechazado',
+    'the provider took longer than {s} s to answer: discarded':
+        'el proveedor tardó más de {s} s en contestar: descartado',
+    "the provider's answer is not JSON":
+        'la respuesta del proveedor no es JSON',
+    'its local_url is not used (plain http to another machine)':
+        'su local_url no se usa (http en claro a otra máquina)',
+    'serve the local model over https or on this server; or, knowing the risk:  arx config set ai.local_insecure_http true':
+        'sirve el modelo local por https o en este servidor; o, sabiendo el riesgo:  arx config set ai.local_insecure_http true',
+    'set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk (whoever is in between reads and writes what the model sees and says):  arx config set ai.local_insecure_http true':
+        'pon local_url en https, o en http://127.0.0.1:<puerto> de este servidor; o, sabiendo el riesgo (quien esté en medio lee y escribe lo que el modelo ve y dice):  arx config set ai.local_insecure_http true',
 }
