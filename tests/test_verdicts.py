@@ -351,7 +351,7 @@ class GuardFlowTests(_Base):
         """Motor real con la grabación inyectada, sin presupuesto ni red, y el análisis de la persona fijo."""
         cfg = self.cfg(*providers)
         real = self.engine.Engine
-        patches = [mock.patch.object(self.g.engine, "Engine", lambda c: real(c, post=wire)),
+        patches = [mock.patch.object(self.g.engine, "Engine", lambda c, **k: real(c, post=wire, **k)),
                    mock.patch.object(self.g, "build_dossier", lambda new, base: {"new_findings": [
                        {"id": o.get("fp"), "type": f.get("kind"), "detail": f.get("detail")} for f, o in new]})]
         for p in patches:

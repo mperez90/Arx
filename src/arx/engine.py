@@ -403,8 +403,9 @@ def _note_exhausted(st: dict, role: str | None) -> None:
             seen[tier] = today
             config.write_json(path, seen)
         from arx.modules import response
-        response.record({"kind": "ai_budget_exhausted", "sev": "high", "dim": st.get("dim"), "tier": tier,
-                         "detail": usage.hard_text(st)})
+        # el tramo de lo leve agotado no deja sin modelo a nada grave: gravedad baja (tercera ronda, O-C)
+        response.record({"kind": "ai_budget_exhausted", "sev": "low" if tier == "triage" else "high",
+                         "dim": st.get("dim"), "tier": tier, "detail": usage.hard_text(st)})
     except Exception:  # noqa: BLE001 - avisar nunca cambia que la petición no sale
         pass
 

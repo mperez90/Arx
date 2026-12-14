@@ -7,6 +7,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -459,6 +460,55 @@ class EscalationShowsTheProposal(_State):
         _executed, done = operator.execute(j, f, o, {"ai": {"shadow": True}})
         self.assertNotIn("arx authorize", operator.lines(j, done, o["status"]))
         self.assertFalse([x for x in actions.offers(f, o) if x["action"] == "authorize"])
+
+
+# ── 6 · lo leve gasta de su tramo, también en el análisis de texto ────────────
+class TriageTier(_State):
+    """C-3, O-C: con el tramo leve agotado, el lote leve caía al análisis de texto, que gastaba del 80 %; y el aviso
+    decía «solo lo crítico sigue yendo al modelo», gravedad alta, cuando lo alto sigue yendo."""
+
+    CFG = {"providers": {"anthropic": "m"}, "ai": {"daily_calls": 10, "daily_usd": 100, "daily_tokens": 10 ** 9}}
+
+    def spend(self, calls):
+        usage._mem.update(day=usage._mem_key(), calls=calls, tokens=0, usd=0.0, inflight=0)
+
+    def ask_roles(self, batch):
+        from arx import engine
+        roles = []
+
+        def ask(eng, messages, system=None):
+            roles.append(eng.budget_role)
+            eng._budget_check()
+            return "análisis", "anthropic"
+        with mock.patch.object(engine.Engine, "ask", ask), \
+                mock.patch.object(response, "_load_blocks", lambda: []), \
+                mock.patch.object(response, "list_pending", lambda: []):
+            out = guard._assess_with_engine(batch, {"meta": {}, "sets": {}}, self.CFG)
+        return roles, out
+
+    def test_a_minor_batch_spends_from_the_triage_tier(self):
+        low = [({"kind": "port_scan", "sev": "low", "detail": "x", "target": {"ip": "198.51.100.1"}}, {"fp": "aa"})]
+        high = [({"kind": "executables", "sev": "high", "detail": "y", "target": {"exe": "/tmp/y"}}, {"fp": "bb"})]
+        self.spend(3)   # el 30 % de 10: el tramo leve, gastado; el general (80 %), no
+        roles, out = self.ask_roles(low)
+        self.assertEqual(roles, ["triage"])
+        self.assertIsNone(out, "con su tramo agotado, lo leve no va al modelo por el análisis de texto")
+        roles, out = self.ask_roles(high)
+        self.assertEqual(roles, [None])
+        self.assertEqual(out, "análisis")
+
+    def test_the_triage_tier_has_its_own_text_and_a_low_severity(self):
+        from arx import engine
+        self.spend(3)
+        st = usage.hard_state(self.CFG, "triage")
+        self.assertFalse(st["allowed"])
+        text = usage.hard_text(st)
+        self.assertNotIn(usage.hard_text({**st, "role": None}), text)
+        self.assertIn("lo grave y lo crítico siguen", text)
+        engine._note_exhausted(st, "triage")
+        with open(response._incidents_path()) as fh:
+            rec = [e for e in map(json.loads, fh.read().splitlines()) if e.get("kind") == "ai_budget_exhausted"]
+        self.assertEqual([(e["sev"], e["tier"]) for e in rec], [("low", "triage")])
 
 
 if __name__ == "__main__":

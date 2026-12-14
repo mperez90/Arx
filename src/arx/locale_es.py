@@ -7240,4 +7240,6 @@ ES = {
         'míralo:  arx explain {id}',
     'verdict reused from the same behavior judged before ({ref})':
         'veredicto reutilizado del mismo comportamiento, ya juzgado ({ref})',
+    "the AI operator's share for minor incidents is used up today ({used} of {limit}, {pct}% of the daily cap); serious and critical incidents still go to the model (to raise it: arx config set {key} …)":
+        'el operador IA gastó hoy su parte para lo leve ({used} de {limit}, el {pct} % del tope diario); lo grave y lo crítico siguen yendo al modelo (para subirlo: arx config set {key} …)',
 }

@@ -270,6 +270,13 @@ def hard_text(st: dict) -> str:
     shown = {"usd": lambda v: f"{money(v)} USD", "tokens": lambda v: tr("{n} tokens", n=int(v)),
              "calls": lambda v: tr("{n} queries", n=int(v))}.get(dim, str)
     hint = _HINT.get(dim, "ai.daily_usd")
+    if st.get("role") in TRIAGE_ROLES and not st.get("reserve_spent"):
+        # tercera ronda (O-C): el tramo de lo leve tiene su propio texto; lo alto y lo crítico siguen yendo al modelo
+        limit = st.get("limit") if isinstance(st.get("limit"), (int, float)) else cap
+        return tr("the AI operator's share for minor incidents is used up today ({used} of {limit}, {pct}% of the daily "
+                  "cap); serious and critical incidents still go to the model (to raise it: arx config set {key} …)",
+                  used=shown(used), limit=shown(limit), pct=round(100 * float(limit) / float(cap)) if cap else 0,
+                  key=hint)
     if st.get("role") not in RESERVED_ROLES and not st.get("reserve_spent"):
         return tr("the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the "
                   "model, from the reserve (to raise it: arx config set {key} …)", used=shown(used), cap=shown(cap),

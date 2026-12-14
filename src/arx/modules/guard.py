@@ -1732,9 +1732,15 @@ def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str) -
     return redact.untrusted("telemetry", data) + f"\n\n{request}"
 
 
+def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
+    """De qué tramo del tope duro gasta el análisis de texto (0.1.2, ia, C-3): un lote sin nada grave, del de lo leve;
+    si no, con el tramo leve agotado, lo leve caía aquí y gastaba del general."""
+    return None if any(f.get("sev") in ("crit", "high") for f, _o in new) else "triage"
+
+
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:
     try:
-        eng = engine.Engine(cfg)
+        eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
         if not eng.providers_in_order():
             return None
         content = _request_for_model(new, base, ANALYSIS_REQUEST)
@@ -1755,7 +1761,7 @@ def _verdicts_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -
     ids = [o["fp"] for f, o in new if f.get("kind") == "login_users" and isinstance(o.get("fp"), str) and o["fp"]]
     if not ids:
         return []
-    eng = engine.Engine(cfg)
+    eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
     if not eng.providers_in_order():
         return []
     if _budget_left(cfg) <= 0:  # la segunda llamada también cuesta una consulta del presupuesto diario
