@@ -667,7 +667,9 @@ def collect_packages() -> dict:
 # abiertas. Ahora manda lo que sshd aplica de verdad (`sshd -T`, con sus Include y sus valores por defecto) y, si no se
 # puede preguntar (sin root, sin /run/sshd en la activación por socket), los ficheros con sus Include y la regla del
 # primer valor hasta el primer `Match`. Se guarda mientras ningún fichero de la configuración cambie.
-SSHD_DEFAULTS = {"permitrootlogin": "prohibit-password", "passwordauthentication": "yes"}
+SSHD_DEFAULTS = {"permitrootlogin": "prohibit-password", "passwordauthentication": "yes",
+                 "kbdinteractiveauthentication": "yes"}
+_SSHD_KEYS = ("permitrootlogin", "passwordauthentication", "kbdinteractiveauthentication")
 SSHD_CHECK_S = 10.0     # entre dos lecturas de la firma de los ficheros (la piden muchas decisiones seguidas)
 _sshd_cache: dict = {"gen": None, "v": None, "checked": None}
 
@@ -694,31 +696,73 @@ def _sshd_from_effective(text: str) -> dict:
             d["ports"].append(int(val))
         elif kw == "listenaddress" and (p := _ssh_port_of(val)):
             d["ports"].append(p)
-        elif kw in ("permitrootlogin", "passwordauthentication") and kw not in d:
+        elif kw == "challengeresponseauthentication":   # el nombre de antes (OpenSSH < 8.7)
+            d.setdefault("kbdinteractiveauthentication", val.lower())
+        elif kw in _SSHD_KEYS and kw not in d:
             d[kw] = val.lower()
     return d
 
 
+def _sshd_walk(path: str, depth: int = 0, seen: set | None = None, unreadable: list | None = None,
+               conditional: bool = False):
+    """(palabra, valor, ¿condicional?) de sshd_config con sus `Include` en su sitio. Revisión O8: como sshd, un `Match`
+    vale hasta el siguiente `Match` o el FINAL DE SU FICHERO (un Match dentro de un drop-in no se come lo que sigue
+    del fichero principal); lo que se incluye dentro de un Match es condicional entero. Lo que no se puede leer va a
+    `unreadable`."""
+    from arx.modules import integrity
+    seen = set() if seen is None else seen
+    if path in seen or depth > 4 or len(seen) >= 64:
+        return
+    seen.add(path)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except FileNotFoundError:
+        return
+    except OSError:
+        if unreadable is not None:
+            unreadable.append(path)
+        return
+    in_match = conditional
+    for line in lines:
+        m = integrity._DIRECTIVE.match(line)
+        if not m or line.lstrip().startswith("#"):
+            continue
+        kw, val = m.group(1).lower(), m.group(2).strip().strip('"')
+        if kw == "match":
+            in_match = True
+            continue
+        if kw == "include":
+            for pat in val.split():
+                pat = pat if os.path.isabs(pat) else os.path.join(integrity.SSHD_DIR, pat)
+                for inc in sorted(glob.glob(pat)):
+                    yield from _sshd_walk(inc, depth + 1, seen, unreadable, in_match)
+            continue
+        yield kw, val, in_match
+
+
 def _sshd_from_files() -> dict | None:
     from arx.modules import integrity
-    seen: set = set()
     d: dict = {"source": "sshd_config", "ports": []}
     listen: list[int] = []
-    any_line = False
-    for kw, val in integrity._directives(integrity.SSHD_CONFIG, 0, seen):
-        any_line = True
-        if kw == "match":
-            break   # lo que sigue es condicional: los ajustes globales acaban aquí
+    unreadable: list[str] = []
+    if not os.path.exists(integrity.SSHD_CONFIG):
+        return None
+    for kw, val, conditional in _sshd_walk(integrity.SSHD_CONFIG, unreadable=unreadable):
+        if conditional:
+            continue   # dentro de un Match: no es global
         if kw == "port":
             for v in val.split():
                 if v.isdigit() and 0 < int(v) < 65536:
                     d["ports"].append(int(v))   # Port se acumula: cada línea es un puerto más
         elif kw == "listenaddress" and (p := _ssh_port_of(val)):
             listen.append(p)
-        elif kw in ("permitrootlogin", "passwordauthentication") and kw not in d:
+        elif kw == "challengeresponseauthentication" and val.split():
+            d.setdefault("kbdinteractiveauthentication", val.split()[0].lower())
+        elif kw in _SSHD_KEYS and kw not in d:
             d[kw] = val.split()[0].lower() if val.split() else ""   # como sshd: vale el primer valor
-    if not any_line and not os.path.exists(integrity.SSHD_CONFIG):
-        return None
+    if unreadable:
+        return None   # revisión O8: sin poder leerlo entero (sin root; en RHEL es 0600), no se inventan valores
     d["ports"] = (d["ports"] or [22]) + listen
     for kw, default in SSHD_DEFAULTS.items():
         d.setdefault(kw, default)
@@ -760,6 +804,8 @@ def collect_ssh() -> dict | None:
         d["permit_root_login"] = v["permitrootlogin"]
     if v.get("passwordauthentication"):
         d["password_auth"] = v["passwordauthentication"]
+    if v.get("kbdinteractiveauthentication"):
+        d["kbd_interactive"] = v["kbdinteractiveauthentication"]
     d["source"] = v.get("source")
     return d
 
@@ -1017,10 +1063,13 @@ def analyze_surface(inv: dict) -> list[dict]:
     # 07-#1: ahora es la configuración EFECTIVA (con sus valores por defecto), no solo lo escrito en sshd_config. root
     # con contraseña es lo grave; solo con llave (el valor por defecto de OpenSSH) se dice, sin alarmar
     root_login = str(ssh.get("permit_root_login", "")).lower()
+    # revisión D5: alto solo si root entra con contraseña (yes y contraseña o teclado activos); medio, yes solo con
+    # llave; bajo, solo con llave por diseño (prohibit-password, el valor por defecto de OpenSSH)
+    with_password = "yes" in (str(ssh.get("password_auth", "")).lower(), str(ssh.get("kbd_interactive", "")).lower())
     if root_login in ("yes", "prohibit-password", "without-password", "forced-commands-only"):
         f.append(
             {
-                "sev": "high" if root_login == "yes" else "low",
+                "sev": ("high" if with_password else "med") if root_login == "yes" else "low",
                 "area": "ssh",
                 "detail": f"PermitRootLogin = {ssh['permit_root_login']}",
                 "why": tr("Direct root login widens the impact of leaked credentials or brute "

@@ -416,7 +416,8 @@ class EffectiveSshPort(unittest.TestCase):
         for obj, name, value in [(integrity, "SSHD_CONFIG", self.conf), (integrity, "SSHD_DIR", self.d),
                                  (integrity, "_sshd_T", lambda: self.effective),
                                  (recon, "SSHD_CHECK_S", 0.0),
-                                 (response, "_sshd_listen_ports", lambda: set())]:
+                                 (response, "_sshd_listen_ports", lambda: set()),
+                                 (response, "_ssh_socket_ports", lambda: set())]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -481,6 +482,41 @@ class EffectiveSshPort(unittest.TestCase):
             self.assertEqual(response.ssh_ports(), {22, 2200})
 
 
+class SshdReadLikeSshd(EffectiveSshPort):
+    """Revisión S9, O8 y D5."""
+
+    def test_the_port_of_ssh_socket(self):
+        out = "Listen=[::]:2022 (Stream)\nListen=0.0.0.0:2023 (Stream)\nListen=/run/x.sock (Stream)\n\nListen=\n"
+        response._ssh_socket_cache.update(at=None)
+        self.addCleanup(response._ssh_socket_cache.update, at=None)
+        with mock.patch.object(response.recon, "_run", lambda argv, **k: out if argv[:2] == ["systemctl", "show"]
+                               else None):
+            self.assertEqual(_SOCKET(), {2022, 2023})
+
+    def test_an_unreadable_config_is_unknown_not_the_defaults(self):
+        os.makedirs(self.conf)                         # existe y no se puede leer como fichero (sin root: 0600)
+        self.assertIsNone(recon.collect_ssh())
+        self.assertEqual(response.ssh_ports(), {22})   # lo que queda: el kernel o el de siempre
+        self.assertEqual([f for f in recon.analyze_surface({"ssh": recon.collect_ssh()}) if f.get("area") == "ssh"], [])
+
+    def test_a_match_in_a_drop_in_ends_with_its_file(self):
+        self.write("Include @D/sshd_config.d/*.conf\nPort 2222\nPermitRootLogin no\n",
+                   "Match User backup\n  PasswordAuthentication no\n")
+        self.assertEqual(response.ssh_ports(), {2222})
+        self.assertEqual(recon.collect_ssh()["permit_root_login"], "no")
+        self.write("Match User x\n  Include @D/sshd_config.d/*.conf\n", "Port 2200\n")   # incluido dentro de Match
+        self.assertEqual(response.ssh_ports(), {22})
+
+    def test_root_login_severity(self):
+        def sev(**ssh):
+            return [f["sev"] for f in recon.analyze_surface({"ssh": ssh}) if "PermitRootLogin" in f["detail"]]
+        self.assertEqual(sev(permit_root_login="yes", password_auth="yes"), ["high"])
+        self.assertEqual(sev(permit_root_login="yes", password_auth="no", kbd_interactive="yes"), ["high"])
+        self.assertEqual(sev(permit_root_login="yes", password_auth="no", kbd_interactive="no"), ["med"])
+        self.assertEqual(sev(permit_root_login="prohibit-password", password_auth="yes"), ["low"])
+
+
+_SOCKET = response._ssh_socket_ports
 _LISTEN = response._sshd_listen_ports
 
 

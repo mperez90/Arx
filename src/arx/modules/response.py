@@ -741,7 +741,25 @@ def ssh_ports() -> set[int]:
     from arx.modules import recon
 
     ports = {int(p) for p in ((recon.collect_ssh() or {}).get("ports") or []) if str(p).isdigit()}
-    return ports | _sshd_listen_ports() or {22}
+    return ports | _sshd_listen_ports() | _ssh_socket_ports() or {22}
+
+
+_LISTEN_RE = re.compile(r"^Listen=(?:\S*:)?(\d{1,5}) \(Stream\)\s*$", re.M)
+_ssh_socket_cache: dict = {"at": None, "v": frozenset()}
+
+
+def _ssh_socket_ports() -> set[int]:
+    """Revisión S9: con ssh.socket (Ubuntu ≥ 22.10) quien escucha es el PID 1 y el puerto lo dice la unidad de socket
+    (`ListenStream=`), que puede no coincidir con sshd_config. Lo que systemd dice que escucha para ssh.socket o
+    sshd.socket."""
+    now = time.monotonic()
+    at = _ssh_socket_cache["at"]
+    if at is not None and 0 <= now - at < SSHD_LISTEN_TTL_S:
+        return set(_ssh_socket_cache["v"])
+    out = recon._run(["systemctl", "show", "-p", "Listen", "ssh.socket", "sshd.socket"]) or ""
+    ports = {int(p) for p in _LISTEN_RE.findall(out) if 0 < int(p) < 65536}
+    _ssh_socket_cache.update(at=now, v=frozenset(ports))
+    return ports
 
 
 _SSHD_LISTENER_RE = re.compile(r'\("(sshd|sshd-session)",pid=(\d+),')
