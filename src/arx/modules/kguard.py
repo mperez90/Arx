@@ -117,14 +117,17 @@ def offsets(btf: b.BTF) -> dict:
                  "cred_sgid": m("cred", "sgid"), "cred_fsgid": m("cred", "fsgid"),
                  "f_mode": m("file", "f_mode"), "f_inode": m("file", "f_inode"), "i_mode": m("inode", "i_mode"),
                  "i_rdev": m("inode", "i_rdev"), "i_ino": m("inode", "i_ino"), "d_inode": m("dentry", "d_inode"),
-                 "unix_path": m("unix_sock", "path"), "path_dentry": m("path", "dentry")}
+                 "unix_path": m("unix_sock", "path"), "path_dentry": m("path", "dentry"),
+                 "d_name": m("dentry", "d_name"), "d_parent": m("dentry", "d_parent"), "qstr_name": m("qstr", "name"),
+                 "i_uid": m("inode", "i_uid")}
     uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
     need = {"setuid": (("new", "old"), uids),
             "setgid": (("new", "old"), uids + ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid")),
             "setgroups": (("new", "old"), uids),
             "ptrace": (("child", "mode"), ("tgid", "comm")),
             "blk": (("file",), ("f_mode", "f_inode", "i_mode", "i_rdev")),
-            "agent": (("other",), ("unix_path", "path_dentry", "d_inode", "i_ino")),
+            "agent": (("other",), ("unix_path", "path_dentry", "d_inode", "i_ino", "d_name", "d_parent",
+                                   "qstr_name", "i_uid")),
             "userns": ((), ())}
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
@@ -143,10 +146,16 @@ O_N, O_KT, O_UG, O_LU, O_CG, O_A, O_B, O_DEC, O_BIRTH, O_COMM, O_COMM2 = 0, 8, 1
 KEY = -8
 SCRATCH = -128
 SC3 = -136
+AG_TMP, AG_NAME, AG_PARENT = -144, -168, -176      # punteros y nombres del agente (bloque 4)
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A,), "ptrace": (O_A, O_COMM2, O_COMM2 + 8),
           "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A,)}
+# Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
+#   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
+#   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
+AGENT_NAMES = ((b"S.gpg-agent.ssh\0", None), (b"ssh-agent.socket\0", None), (b"ssh\0", b"keyring\0"),
+               (b"ssh\0", b"gcr\0"), (b"s.", b"agent\0"))
 
 
 def _lsh(dst: int, imm: int) -> bytes:
@@ -171,6 +180,54 @@ def _zero(hook: str | None = None) -> list:
     keep = set(WRITES.get(hook, ())) if hook else set()
     return [b.st_dw(10, V + i, 0) for i in range(0, VALUE, 8) if i not in keep] + \
         [b.st_dw(10, KEY, 0), b.st_dw(10, SCRATCH, 0), b.st_dw(10, SC3, 0)]
+
+
+def is_agent_name(name: bytes, parent: bytes) -> bool:
+    """Lo mismo que decide el programa (para las pruebas y para quien lea esto): ¿es el socket de un agente de SSH?"""
+    if parent.startswith(b"ssh-") and name.startswith(b"agent.") and name[6:7].isdigit():
+        return True
+    for n, par in AGENT_NAMES:
+        nm = name + b"\0" if not name.endswith(b"\0") else name
+        if (nm.startswith(n) if n.endswith(b"\0") else name.startswith(n)) and \
+                (par is None or (parent + b"\0").startswith(par)):
+            return True
+    return False
+
+
+def _ld_imm64(dst: int, value: int) -> bytes:
+    return b.insn(0x18, dst, 0, 0, struct.unpack("<i", struct.pack("<I", value & 0xFFFFFFFF))[0]) + \
+        b.insn(0, 0, 0, 0, struct.unpack("<i", struct.pack("<I", (value >> 32) & 0xFFFFFFFF))[0])
+
+
+def _and_reg(dst: int, src: int) -> bytes:
+    return b.insn(0x5F, dst, src)
+
+
+def _match(base: int, data: bytes, fail: str) -> list:
+    """Los bytes de la pila en [base, base+len) son `data` (de 8 en 8, con máscara en el último); si no, a `fail`."""
+    out = []
+    for i in range(0, len(data), 8):
+        chunk = data[i:i + 8]
+        val = int.from_bytes(chunk.ljust(8, b"\0"), "little")
+        out += [b.ldx_dw(2, 10, base + i)]
+        if len(chunk) < 8:
+            out += [_ld_imm64(3, (1 << (8 * len(chunk))) - 1), _and_reg(2, 3)]
+        out += [_ld_imm64(3, val), ("jne_reg", 2, 3, fail)]
+    return out
+
+
+def _agent_names() -> list:
+    """Las reglas de AGENT_NAMES sobre el nombre (AG_NAME) y el del directorio (AG_PARENT); si ninguna, «allow»."""
+    out = []
+    # ssh-*/agent.<dígito>…
+    out += [*_match(AG_PARENT, b"ssh-", "an1"), *_match(AG_NAME, b"agent.", "an1"),
+            b.insn(0x71, 2, 10, AG_NAME + 6), b.add_imm(2, -48), ("jgt_imm", 2, 9, "an1"), ("ja", "is_agent"), "an1"]
+    for i, (name, parent) in enumerate(AGENT_NAMES, 2):
+        out += _match(AG_NAME, name, f"an{i}")
+        if parent:
+            out += _match(AG_PARENT, parent, f"an{i}")
+        out += [("ja", "is_agent"), f"an{i}"]
+    return out + [("ja", "allow")]
 
 
 def _filter(hook: str, off: dict, fds: dict) -> list:
@@ -226,19 +283,36 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
         ]
     if hook == "agent":
-        # unix_sock(other)->path.dentry->d_inode->i_ino: `other` es un struct sock*, y path vive después de él (en
-        # unix_sock): fuera del tipo, por eso con bpf_probe_read_kernel y no con una carga directa
+        # Revisión de operación 0.1.2 (O2, S13): ya no por el número de inodo (cada tmpfs numera desde 1: chocaba con el
+        # socket del journal, de D-Bus o de php-fpm) ni por una lista que tarda 10 s en ver un socket nuevo. El propio
+        # programa reconoce un agente de SSH por su nombre, en el momento de conectar: unix_sock(other)->path.dentry, su
+        # nombre y el de su directorio; y su dueño es el del fichero del socket (d_inode->i_uid). `other` es un
+        # struct sock* y path vive después de él (en unix_sock): fuera del tipo, por eso con bpf_probe_read_kernel.
         return [
             b.ldx_dw(7, 6, 8 * arg["other"]), ("jeq_imm", 7, 0, "allow"),
             b.add_imm(7, off["unix_path"] + off["path_dentry"]),
-            *_probe(V + O_B, 8, 7), ("jne_imm", 0, 0, "allow"),
-            b.ldx_dw(7, 10, V + O_B), ("jeq_imm", 7, 0, "allow"), b.add_imm(7, off["d_inode"]),
-            *_probe(V + O_B, 8, 7), ("jne_imm", 0, 0, "allow"),
-            b.ldx_dw(7, 10, V + O_B), ("jeq_imm", 7, 0, "allow"), b.add_imm(7, off["i_ino"]),
-            *_probe(V + O_B, 8, 7), ("jne_imm", 0, 0, "allow"),            # b = el inodo del socket del agente
-            b.ld_map_fd(1, fds["agents"]), b.mov_reg(2, 10), b.add_imm(2, V + O_B),
-            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
-            b.ldx_w(8, 0, 0), b.stx_dw(10, 8, V + O_A),                     # a = el dueño del agente
+            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
+            b.ldx_dw(8, 10, AG_TMP), ("jeq_imm", 8, 0, "allow"),                  # r8 = la dentry del socket
+            b.mov_reg(7, 8), b.add_imm(7, off["d_name"] + off["qstr_name"]),
+            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
+            b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"),
+            *_probe(AG_NAME, 24, 7), ("jne_imm", 0, 0, "allow"),                 # su nombre (24 bytes)
+            b.mov_reg(7, 8), b.add_imm(7, off["d_parent"]),
+            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
+            b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"), b.add_imm(7, off["d_name"] + off["qstr_name"]),
+            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
+            b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"),
+            *_probe(AG_PARENT, 8, 7), ("jne_imm", 0, 0, "allow"),                # el de su directorio (8 bytes)
+            *_agent_names(),
+            "is_agent",
+            b.mov_reg(7, 8), b.add_imm(7, off["d_inode"]),
+            *_probe(AG_TMP, 8, 7), ("jne_imm", 0, 0, "allow"),
+            b.ldx_dw(7, 10, AG_TMP), ("jeq_imm", 7, 0, "allow"),
+            b.st_dw(10, V + O_A, 0), b.st_dw(10, V + O_B, 0),
+            b.mov_reg(8, 7), b.add_imm(7, off["i_uid"]),
+            *_probe(V + O_A, 4, 7), ("jne_imm", 0, 0, "allow"),                  # a = el dueño del agente
+            b.add_imm(8, off["i_ino"]),
+            *_probe(V + O_B, 8, 8),                                               # b = el inodo (para el aviso)
         ]
     if hook == "userns":
         return [b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_A)]
@@ -537,10 +611,9 @@ class KernelCover:
             self.seq_fd = self._map(4, 8, 1, b"arx_kc_seq", b.BPF_MAP_TYPE_ARRAY)
             self.victims_fd = self._map(16, 4, 64, b"arx_kc_victims")
             self.mounted_fd = self._map(4, 4, MAX_MOUNTED, b"arx_kc_mounted")
-            self.agents_fd = self._map(8, 4, MAX_AGENTS, b"arx_kc_agents")
             self.log_fd = self._map(8, VALUE, MAX_LOG, b"arx_kc_log", 9)   # LRU: nunca se llena (se vacía al leer)
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
-                   "mounted": self.mounted_fd, "agents": self.agents_fd, "log": self.log_fd, **self.maps.fds_dict()}
+                   "mounted": self.mounted_fd, "log": self.log_fd, **self.maps.fds_dict()}
             for hook in HOOKS:
                 if hooks is not None and hook not in hooks:
                     continue
@@ -576,7 +649,6 @@ class KernelCover:
             raise
         self.flags = None
         self.mounted: set[int] = set()
-        self.agents: dict[int, int] = {}
         self.last_seq = 0
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
@@ -604,15 +676,6 @@ class KernelCover:
         for d in want - self.mounted:
             b.map_update(self.mounted_fd, struct.pack("<I", d), struct.pack("<I", 1))
         self.mounted = want
-
-    def set_agents(self, agents: dict[int, int]) -> None:
-        want = dict(list(agents.items())[:MAX_AGENTS])
-        for ino in [i for i in self.agents if i not in want]:
-            b.map_delete(self.agents_fd, struct.pack("<Q", ino))
-        for ino, uid in want.items():
-            if self.agents.get(ino) != uid:
-                b.map_update(self.agents_fd, struct.pack("<Q", ino), struct.pack("<I", uid))
-        self.agents = want
 
     def seq(self) -> int:
         try:
@@ -690,29 +753,6 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
                     todo.append(tuple(int(x) for x in dev.split(":", 1)))
         except OSError:
             pass
-    return out
-
-
-def agent_sockets(unix: str | None = None, root: str = "/proc/1/root") -> dict[int, int]:
-    """{inodo del socket del agente: su dueño} de lo que hay ligado ahora (/proc/net/unix). El inodo es el del fichero
-    del socket, el que el programa lee de unix_sock->path."""
-    if unix is None:
-        unix = _read("/proc/1/net/unix", 1 << 21) or _read("/proc/net/unix", 1 << 21)
-    out: dict[int, int] = {}
-    for line in unix.splitlines()[1:]:
-        f = line.split()
-        if len(f) < 8:
-            continue
-        path = f[7]
-        if not AGENT_RE.match(path):
-            continue
-        try:
-            st = os.stat(f"{root}{path}" if root else path)
-        except OSError:
-            continue
-        out[st.st_ino] = st.st_uid
-        if len(out) >= MAX_AGENTS:
-            break
     return out
 
 

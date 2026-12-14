@@ -474,7 +474,7 @@ class KernelPrograms(unittest.TestCase):
            "cred_uid": 4, "cred_euid": 20, "cred_suid": 12, "cred_fsuid": 32, "cred_gid": 12, "cred_egid": 28,
            "cred_sgid": 20, "cred_fsgid": 36, "f_mode": 20, "f_inode": 32, "i_mode": 0, "i_rdev": 60,
            "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440,
-           "start_boottime": 1728,
+           "start_boottime": 1728, "d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
                    "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0},
                    "agent": {"other": 1}, "userns": {}}}
@@ -588,17 +588,19 @@ class KernelPrograms(unittest.TestCase):
         self.assertEqual(got, {kguard.kernel_dev(8, 1), kguard.kernel_dev(8, 0), kguard.kernel_dev(253, 0),
                                kguard.kernel_dev(8, 2)})
 
-    def test_agent_sockets(self):
-        root = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, root, True)
-        os.makedirs(os.path.join(root, "tmp", "ssh-AbC123"))
-        sock = os.path.join(root, "tmp", "ssh-AbC123", "agent.4242")
-        open(sock, "w").close()
-        unix = ("Num RefCount Protocol Flags Type St Inode Path\n"
-                "0000: 00000002 00000000 00010000 0001 01 18 /tmp/ssh-AbC123/agent.4242\n"
-                "0000: 00000002 00000000 00010000 0001 01 19 /run/systemd/private\n")
-        got = kguard.agent_sockets(unix, root=root)
-        self.assertEqual(got, {os.stat(sock).st_ino: os.stat(sock).st_uid})
+    def test_agent_sockets_are_recognised_by_name(self):
+        """O2/S13: por su nombre y el de su directorio, no por un número de inodo que cada tmpfs repite."""
+        yes = [(b"agent.4242", b"ssh-AbC123"), (b"S.gpg-agent.ssh", b"gnupg"), (b"ssh-agent.socket", b"1000"),
+               (b"ssh", b"keyring"), (b"s.dfe12.agent.x", b"agent")]
+        no = [(b"agent.sock", b"ssh-x"), (b"stdout", b"journal"), (b"system_bus_socket", b"dbus"),
+              (b"php-fpm.sock", b"php"), (b"agent.1", b"tmp"), (b"ssh-agent.socket.bak", b"1000"), (b"ssh", b"run")]
+        for name, parent in yes:
+            self.assertTrue(kguard.is_agent_name(name, parent), name)
+        for name, parent in no:
+            self.assertFalse(kguard.is_agent_name(name, parent), name)
+        code = kguard.program("agent", self.OFF | {"d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4},
+                              self.FDS)
+        self.assertEqual(len(code) % 8, 0)
 
 
 class BpfLoads(unittest.TestCase):
@@ -836,11 +838,13 @@ class Wipers(unittest.TestCase):
             self.assertIsNone(w.judge_deletes(5, only, proc=lambda pid: dict(info), admins={0}))
 
     def test_system_files_turned_into_random_bytes(self):
-        self.assertTrue(ransomware.destroyed_system("/etc/x", os.urandom(4096)))
+        import random
+        noise = random.Random(7).randbytes(4096)
+        self.assertTrue(ransomware.destroyed_system("/etc/x", noise))
         self.assertFalse(ransomware.destroyed_system("/etc/x", b"# config\nkey = value\n" * 300))
-        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", b"\x7fELF" + os.urandom(4092)))
-        self.assertFalse(ransomware.destroyed_system("/boot/initrd", b"\x28\xb5\x2f\xfd" + os.urandom(4092)))
-        self.assertIsNone(ransomware.destroyed_system("/etc/x", os.urandom(100)))
+        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", b"\x7fELF" + noise[4:]))
+        self.assertFalse(ransomware.destroyed_system("/boot/initrd", b"\x28\xb5\x2f\xfd" + noise[4:]))
+        self.assertIsNone(ransomware.destroyed_system("/etc/x", noise[:100]))
         self.assertTrue(ransomware.under_system("/usr/lib/systemd/system/sshd.service"))
         self.assertFalse(ransomware.under_system("/etcetera/x"))
 

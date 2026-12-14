@@ -154,7 +154,6 @@ class KernelCover(unittest.TestCase):
         sh(f"su {USER} -s /bin/sh -c 'ssh-agent -a {path} >/dev/null'")
         self.addCleanup(sh, f"pkill -u {USER} ssh-agent")
         time.sleep(0.3)
-        self.kc.set_agents(self.kguard.agent_sockets())
         self.as_admin(False)
         s = socket.socket(socket.AF_UNIX)
         with self.assertRaises(OSError):
@@ -166,6 +165,17 @@ class KernelCover(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         ev = [e for e in self.events() if e["hook"] == "agent"]
         self.assertTrue(ev and ev[0]["denied"])
+        # O2: otro socket de esa cuenta, con un nombre que no es de agente (aunque su inodo coincida), no se toca
+        other = f"{d}/bus"
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(other)
+        srv.listen()
+        self.addCleanup(srv.close)
+        shutil.chown(other, USER)
+        s2 = socket.socket(socket.AF_UNIX)
+        s2.connect(other)
+        s2.close()
+        self.assertEqual([e for e in self.events() if e["hook"] == "agent"], [])
 
     def test_user_namespaces_are_recorded(self):
         if "userns" not in self.kc.loaded:

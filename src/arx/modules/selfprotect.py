@@ -292,7 +292,7 @@ class Keeper:
 
     def _start_fast(self) -> None:
         if getattr(self, "kc_thread", None) is None:
-            self._kc_at = {"accounts": 0.0, "mounted": 0.0, "agents": 0.0}
+            self._kc_at = {"accounts": 0.0, "mounted": 0.0}
             self.kc_thread = threading.Thread(target=self._kc_loop, name="arx-kcover", daemon=True)
             self.kc_thread.start()
 
@@ -384,9 +384,6 @@ class Keeper:
                     if now - at["mounted"] >= 30.0:
                         at["mounted"] = now
                         kc.set_mounted(kguard.mounted_devs())
-                    if now - at["agents"] >= 10.0:
-                        at["agents"] = now
-                        kc.set_agents(kguard.agent_sockets())
                     seq = kc.seq()
                     if seq != kc.last_seq:
                         kc.last_seq = seq
