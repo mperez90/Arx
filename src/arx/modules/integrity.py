@@ -131,7 +131,13 @@ def _systemd_user_paths() -> list[str]:
     for d in dirs:
         for ext in _UNIT_EXT:
             out += glob.glob(f"{d}/*{ext}")
-        out += glob.glob(f"{d}/*.d/*.conf") + glob.glob(f"{d}/*.wants/*")
+        # revisión de la pista (TOCTOU/kernel, 4): `glob` recorría un `x.wants` que es un enlace del usuario (a /proc,
+        # a /etc): sus «unidades» eran /proc/sysrq-trigger o /etc/shadow. Un .wants/.d que es un enlace no se recorre
+        for sub in glob.glob(f"{d}/*.d") + glob.glob(f"{d}/*.wants"):
+            if os.path.islink(sub):
+                out.append(sub)   # el enlace en sí se vigila (su destino cambia = la persistencia cambia)
+                continue
+            out += glob.glob(f"{sub}/*.conf") if sub.endswith(".d") else glob.glob(f"{sub}/*")
     return out
 
 
@@ -352,10 +358,16 @@ def _read_safely(path: str) -> tuple[dict | None, bytes | None]:
     if not stat.S_ISREG(st.st_mode):
         meta["special"] = stat.S_IFMT(st.st_mode)  # un FIFO o un dispositivo donde va configuración
         return meta, None
+    from arx.modules import safepath
+    if safepath.virtual_fs(st):
+        # revisión de la pista (TOCTOU/kernel, 4): `~/.config/systemd/user/x.wants → /proc` hacía leer como root
+        # /proc/sysrq-trigger (EIO: el barrido entero caía) o /proc/kmsg (se consume). Un fichero de /proc o /sys donde
+        # va configuración no se abre: es «especial»
+        meta["special"] = "virtual"
+        return meta, None
     # Revisión 0.1.2, 03-H4: entre el lstat y el open, un directorio del camino (`~/.config/systemd/user/x.wants`) se
     # puede cambiar por un enlace a /dev, y el open de `…/x.wants/watchdog` abría el dispositivo del servidor (abrirlo
     # arma el watchdog). Se abre con O_PATH, se mira que sea un fichero regular y ESE inodo, y solo entonces se lee.
-    from arx.modules import safepath
     got = safepath.open_regular(path, expect=(st.st_dev, st.st_ino), strict=False)
     if got is None:
         return meta, None
@@ -363,11 +375,15 @@ def _read_safely(path: str) -> tuple[dict | None, bytes | None]:
         fst = os.fstat(f.fileno())
         if not stat.S_ISREG(fst.st_mode):
             return meta, None
-        data = f.read(cfgsem.MAX_TEXT + 1)
-        h, seen = hashlib.sha256(data), len(data)
-        while seen < MAX_HASH and (chunk := f.read(min(1 << 20, MAX_HASH - seen))):
-            h.update(chunk)
-            seen += len(chunk)
+        try:   # un error de lectura de UN fichero no deja sin integridad a todos los demás
+            data = f.read(cfgsem.MAX_TEXT + 1)
+            h, seen = hashlib.sha256(data), len(data)
+            while seen < MAX_HASH and (chunk := f.read(min(1 << 20, MAX_HASH - seen))):
+                h.update(chunk)
+                seen += len(chunk)
+        except OSError:
+            meta["unreadable"] = True
+            return meta, None
     meta["size"] = fst.st_size
     meta["full_sha"] = h.hexdigest()
     return meta, data

@@ -310,28 +310,20 @@ def _keep_script(path: str, pid=None) -> str:
     """Copia de evidencia (sin moverlo: lo ve quien investiga) del script que leyó un intérprete. La ruta la eligió el
     atacante: se abre UNA vez, sin seguir un enlace en el último tramo, vista desde la raíz de ese proceso (su espacio
     de montajes, si vive), y se copia de ese mismo descriptor: cambiarla por un enlace a /etc/shadow entre la
-    comprobación y la copia no sirve (revisión de la fase 7)."""
-    where = f"/proc/{pid}/root{path}" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") \
-        else path
-    # Primero sin abrir de verdad (O_PATH): abrir un dispositivo ya tiene efecto (el esclavo de un pty sin O_NOCTTY
-    # pasaría a ser el terminal de control de Arx), y un directorio intermedio puede ser un enlace a /dev (revisión de
-    # seguridad de la fase 7). Solo un fichero regular se reabre para leer, desde ese mismo descriptor.
-    o_path = getattr(os, "O_PATH", 0)
+    comprobación y la copia no sirve (revisión de la fase 7). Primero sin abrir de verdad (O_PATH): abrir un dispositivo
+    ya tiene efecto (el esclavo de un pty sin O_NOCTTY pasaría a ser el terminal de control de Arx).
+
+    Revisión de la pista 0.1.2: dentro de un contenedor, un enlace ABSOLUTO del camino (`/tmp/x → /etc`) se seguía
+    hasta el / del HOST (se copiaba su /etc al vault). Ahora se resuelve con openat2 y RESOLVE_IN_ROOT sobre la raíz del
+    proceso (como la ve él); sin openat2, no se sigue ningún enlace."""
+    from arx.modules import safepath
+    root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") else None
+    got = safepath.open_in_root(root, path) if root else safepath.open_regular(path)
+    if got is None:
+        gone = not os.path.lexists(f"{root}{path}" if root else path)
+        return tr("the script is already gone: no copy") if gone else tr("not a regular file: no copy")
+    fd, _st = got
     try:
-        probe = os.open(where, (o_path or os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY) | getattr(os, "O_NOFOLLOW", 0))
-    except OSError as e:
-        return tr("the script is already gone: no copy") if e.errno == errno.ENOENT else tr("not a regular file: no copy")
-    try:
-        if not stat.S_ISREG(os.fstat(probe).st_mode):
-            return tr("not a regular file: no copy")
-        fd = os.open(f"/proc/self/fd/{probe}", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY) if o_path else os.dup(probe)
-    except OSError:
-        return tr("no copy could be kept")
-    finally:
-        os.close(probe)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return tr("not a regular file: no copy")
         q = quarantine_file(path, fd=fd, remove=False)   # ese mismo descriptor (03-H4)
     finally:
         os.close(fd)

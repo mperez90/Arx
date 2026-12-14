@@ -293,8 +293,10 @@ def _h(text: str) -> str:
 
 # Revisión 0.1.2, 03-H15: la huella leía cada fichero vigilado con `Path.read_text()` (recon._read), también los de los
 # homes: un FIFO en ~/.ssh/authorized_keys colgaba `arx learn --auto-tick` para siempre, un enlace a /dev/zero lo
-# dejaba sin memoria y uno a /dev/watchdog lo armaba. Ahora lo que no es un fichero regular no se abre (O_PATH y fstat
-# antes), la lectura tiene tope y el texto es el mismo de antes (la huella de una base ya sellada no cambia por esto).
+# dejaba sin memoria y uno a /dev/watchdog lo armaba. Ahora lo que no es un fichero regular (ni uno de /proc o /sys)
+# no se abre (O_PATH y fstat antes), la lectura tiene tope y el texto es el de antes. Un enlace del último tramo solo
+# se sigue si es de root en un directorio de root: el de una cuenta (`ln -sf /proc/kmsg ~/.ssh/authorized_keys`) no
+# (revisión de la pista); esa huella cambia una vez si alguien tenía su authorized_keys enlazado.
 WATCHED_READ_MAX = 16 << 20
 
 
@@ -302,7 +304,7 @@ def _read_watched(path: str) -> str | None:
     import io
 
     from arx.modules import safepath
-    got = safepath.read_regular(path, WATCHED_READ_MAX, strict=False, follow=True)
+    got = safepath.read_regular(path, WATCHED_READ_MAX, strict=False, trusted_link=True)
     if got is None:
         return None
     return io.TextIOWrapper(io.BytesIO(got[0]), errors="replace").read()   # lo que daba Path.read_text(errors=…)

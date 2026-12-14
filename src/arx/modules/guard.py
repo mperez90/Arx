@@ -1274,7 +1274,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings = novel + _quietly(lambda: _closed_listeners(portwatch.take(),
                                                           set((snap.get("sets") or {}).get("listen_ports") or ())), [])
     with sec("sweep.integrity"):
-        findings += _integrity_drift(base, include_suid) if full else []
+        # 0.1.2 (contención-acciones): una lectura de integridad que falla no tumba el barrido entero
+        findings += _quietly(lambda: _integrity_drift(base, include_suid), []) if full else []
     with sec("sweep.canaries"):
         findings += canaries.check()
     with sec("sweep.collect_events"):
