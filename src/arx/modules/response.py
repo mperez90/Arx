@@ -552,10 +552,10 @@ def record(entry: dict) -> None:
     from arx.modules import logchain
 
     entry = {"at": _iso(_now()), **{k: _without_secrets(v) for k, v in entry.items()}}
-    try:  # W8: sellada y encadenada (logchain); si la cadena falla, el incidente se escribe igual y la siguiente lo ata
-        info = logchain.append(_incidents_path(), entry)
-    except Exception as e:
-        logchain.append_unsealed(_incidents_path(), entry, f"{type(e).__name__}: {e}")
+    # W8: sellada y encadenada (logchain); si la cadena falla, el incidente se escribe igual y la siguiente lo ata; con
+    # el disco lleno, espera en memoria y se escribe al volver el sitio (revisión 0.1.2, 04-A1)
+    info = logchain.record(_incidents_path(), entry)
+    if "seq" not in info:   # sin sellar o en la cola: lo grave lo despierta quien la vuelque
         return
     if entry.get("sev") in ("high", "crit") or info.get("tamper"):
         logchain.written.set()  # el latido no espera a su minuto: lo grave sale del host en segundos

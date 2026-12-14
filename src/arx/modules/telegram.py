@@ -190,32 +190,19 @@ def _informe() -> str:
 
 def _m7_day() -> str:
     """M7: lo del día — grupos, adopciones (M3/B77), madurez (M3), salud y recordatorios. Compacto."""
-    import json
     from datetime import datetime, timedelta, timezone
 
     from arx import config, notify
     from arx.modules import baseline, guard, metrics, sensors
 
+    from arx.modules import logcursor   # 0.1.2 (04-M9): las 24 h desde el final, no el fichero entero
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     groups = adopted_mat = adopted_pkg = 0
-    try:
-        for line in (config.state_dir() / "incidents.jsonl").read_text().splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            at = e.get("at")
-            try:
-                if at and datetime.fromisoformat(at) < since:
-                    continue
-            except (ValueError, TypeError):
-                pass
-            k = e.get("kind")
-            groups += k == "incident_group"
-            adopted_mat += k == "adopted_while_maturing"
-            adopted_pkg += k == "package_update_adopted"
-    except OSError:
-        pass
+    for e in logcursor.recent(config.state_dir() / "incidents.jsonl", since=since.isoformat()):
+        k = e.get("kind")
+        groups += k == "incident_group"
+        adopted_mat += k == "adopted_while_maturing"
+        adopted_pkg += k == "package_update_adopted"
     out = [tr("Today: {groups} grouped incident(s); adopted {mat} while maturing, {pkg} by package update.",
               groups=groups, mat=adopted_mat, pkg=adopted_pkg)]
     base = baseline.load()

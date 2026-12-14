@@ -414,7 +414,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
     for _ in range(MAX_BATCHES):
         with config.locked("logchain"):   # lote y cabeza a la vez: una línea escrita entre medias no parece un salto
             cur = _cursor(url, path)
-            lines, new_off, last_seq, waiting = read_batch(path, cur["offset"])
+            # 04-M9: lo pendiente puede estar aún en el fichero apartado por la rotación
+            lines, new_off, last_seq, waiting = read_batch(cur.get("path") or path, cur["offset"])
             head = logchain.head()
         extra = {"unsealed_waiting": waiting} if waiting else {}
         if _target_state(url).get("gap_ok"):

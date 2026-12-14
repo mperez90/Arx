@@ -7,11 +7,18 @@ leer, lo revisa contra el fichero: si se recortó, se sustituyó o lo que hay an
 
 Las líneas sin sellar (la cadena falló al escribirlas) viajan con la sellada que las ata: un lote nunca termina en una
 línea sin sellar, que la siguiente aún puede reescribir en su lugar.
+
+Rotación (revisión 0.1.2, 04-M9): si el fichero cambió porque se apartó (logchain.rotated_files), el cursor sigue en el
+apartado hasta su final (`revalidate` devuelve su ruta en "path") y luego pasa al principio del actual, que continúa la
+cadena: ni se pierde ni se repite nada. Los que solo quieren lo último (`recent`) leen desde el final con `pread`, sin
+cargar el fichero entero (con 100.000 líneas eran ~140 MB por lectura con MemoryMax=512M).
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+from pathlib import Path
 
 from arx.modules import logchain
 
@@ -122,14 +129,175 @@ def end_position(path) -> dict:
     return {"offset": off, "seq": seq, "id": cid, "ino": st.st_ino, "tail": tail_hash(raw)}
 
 
+def _rotated_with(path, ino) -> Path | None:
+    for p in logchain.rotated_files(path):
+        try:
+            if os.stat(p).st_ino == ino:
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def _continues(path, rotated: Path) -> bool:
+    """¿La primera línea de `path` continúa la cadena desde ese apartado?"""
+    try:
+        with open(path, "rb") as f:
+            first = f.readline(logchain.MAX_LINE).rstrip(b"\n")
+    except OSError:
+        return False
+    chain = (logchain.parse(first) or {}).get(logchain.FIELD)
+    cont = chain.get("cont") if isinstance(chain, dict) else None
+    return isinstance(cont, dict) and cont.get("file") == rotated.name
+
+
+def _next_of(path, rotated: Path) -> Path | None:
+    """El fichero que sigue a un apartado: otro apartado más nuevo o el actual, el que empiece continuándolo."""
+    for p in [*logchain.rotated_files(path), Path(path)]:
+        if p.name > rotated.name or p == Path(path):
+            if _continues(p, rotated):
+                return p
+    return None
+
+
 def revalidate(saved: dict, path) -> dict:
-    """El cursor guardado, revisado contra el fichero. Devuelve {offset, seq, id, ino}."""
+    """El cursor guardado, revisado contra el fichero. Devuelve {offset, seq, id, ino} y, si lo que falta por leer está
+    en un fichero apartado por la rotación, "path" con su ruta (quien lee lo usa en vez del actual)."""
     try:
         st = os.stat(path)
     except FileNotFoundError:
         return {"offset": 0, "seq": saved.get("seq"), "id": saved.get("id")}
     off = int(saved.get("offset") or 0)
+    if saved.get("ino") not in (None, st.st_ino):
+        rotated = _rotated_with(path, saved["ino"])
+        if rotated is not None:
+            try:
+                rsize = os.stat(rotated).st_size
+            except OSError:
+                rsize = -1
+            same = not saved.get("tail") or tail_hash(line_before(rotated, off)) == saved["tail"]
+            if 0 <= off < rsize and same:
+                return {"offset": off, "seq": saved.get("seq"), "id": saved.get("id"), "ino": saved["ino"],
+                        "path": str(rotated)}
+            nxt = _next_of(path, rotated) if off >= rsize >= 0 and same else None
+            if nxt is not None and Path(nxt) == Path(path):
+                return {"offset": 0, "seq": saved.get("seq"), "id": saved.get("id"), "ino": st.st_ino}
+            if nxt is not None:   # acabado ese apartado: el siguiente apartado, desde su principio
+                try:
+                    nino = os.stat(nxt).st_ino
+                except OSError:
+                    nino = None
+                if nino is not None:
+                    return {"offset": 0, "seq": saved.get("seq"), "id": saved.get("id"), "ino": nino,
+                            "path": str(nxt)}
     if off > st.st_size or saved.get("ino") not in (None, st.st_ino) or (
             saved.get("tail") and tail_hash(line_before(path, off)) != saved["tail"]):
         off = locate(path, saved.get("id"), saved.get("seq"))[0]
     return {"offset": off, "seq": saved.get("seq"), "id": saved.get("id"), "ino": st.st_ino}
+
+
+# ── lo último, desde el final (04-M9) ────────────────────────────────────────
+READ_BLOCK = 64 * 1024
+
+
+def iter_back(path, block: int = READ_BLOCK):
+    """Las líneas completas de `path`, de la última a la primera (sin el salto), leyendo hacia atrás con `pread`. Lo que
+    hay tras el último salto (una línea a medio escribir) no sale; una línea de más de logchain.MAX_LINE se salta."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return
+    try:
+        pos = os.fstat(fd).st_size
+        left = b""          # el trozo de la izquierda que aún no tiene su salto delante
+        drop_right = True   # lo que queda tras el salto más a la derecha no es una línea entera
+        while pos > 0:
+            n = min(block, pos)
+            pos -= n
+            data = os.pread(fd, n, pos) + left
+            parts = data.split(b"\n")
+            left = parts[0]
+            rest = parts[1:]
+            if drop_right:
+                if not rest:
+                    if len(left) > logchain.MAX_LINE:
+                        left = b""   # una línea enorme: se salta entera (memoria acotada)
+                    continue
+                rest = rest[:-1]
+                drop_right = False
+            for raw in reversed(rest):
+                yield raw
+            if len(left) > logchain.MAX_LINE:
+                left, drop_right = b"", True
+        if left and not drop_right:
+            yield left
+    finally:
+        os.close(fd)
+
+
+def iter_back_all(path):
+    """Como `iter_back`, y al acabar el actual, los apartados por la rotación, del más nuevo al más viejo."""
+    yield from iter_back(path)
+    for p in reversed(logchain.rotated_files(path)):
+        yield from iter_back(p)
+
+
+def recent(path, n: int | None = None, since: str | None = None, history: bool = True) -> list[dict]:
+    """Los incidentes del final del registro, del más viejo al más nuevo: los `n` últimos y/o los de `at` ≥ `since`
+    (texto ISO: se compara como fecha). Se para en cuanto tiene lo pedido; una línea escrita tarde por el disco lleno
+    (`late`) no corta la búsqueda por su fecha."""
+    from datetime import datetime, timezone
+    cut = None
+    if since is not None:
+        try:
+            cut = datetime.fromisoformat(str(since))
+            cut = cut if cut.tzinfo else cut.replace(tzinfo=timezone.utc)
+        except ValueError:
+            cut = None
+    out: list[dict] = []
+    for raw in (iter_back_all(path) if history else iter_back(path)):
+        if n is not None and len(out) >= n:
+            break
+        try:
+            e = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        if cut is not None:
+            try:
+                at = datetime.fromisoformat(str(e.get("at")))
+                at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+            except ValueError:
+                at = None
+            if at is not None and at < cut:
+                if e.get("late"):
+                    continue
+                break
+        out.append(e)
+    out.reverse()
+    return out
+
+
+def older_than(path, since: str) -> bool:
+    """¿Hay algún incidente anterior a `since` (en el actual o en lo apartado)? Para «cuántos días cubre el registro»."""
+    from datetime import datetime, timezone
+    try:
+        cut = datetime.fromisoformat(str(since))
+        cut = cut if cut.tzinfo else cut.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    for p in [*logchain.rotated_files(path), Path(path)]:
+        try:
+            with open(p, "rb") as f:
+                for raw in f:
+                    try:
+                        e = json.loads(raw)
+                        at = datetime.fromisoformat(str(e.get("at")))
+                    except (ValueError, AttributeError):
+                        continue
+                    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+                    return at < cut
+        except OSError:
+            continue
+    return False

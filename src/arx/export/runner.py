@@ -144,7 +144,9 @@ class Worker(threading.Thread):
         path = _log_path()
         with config.locked("logchain"):
             cur = self._cursor()
-            lines, new_off, last_seq, _waiting = logcursor.read_batch(path, cur["offset"], MAX_LINES)
+            # 04-M9: lo pendiente puede estar aún en el fichero apartado por la rotación
+            lines, new_off, last_seq, _waiting = logcursor.read_batch(cur.get("path") or path, cur["offset"],
+                                                                      MAX_LINES)
         if not lines:
             return False
         events, bad = _events_of(lines, self.spec, cur.get("id"))
