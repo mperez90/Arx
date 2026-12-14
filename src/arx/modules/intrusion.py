@@ -126,6 +126,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return str(t["user"]), []
     if kind in ("gate_denied", "gate_would_deny") and t.get("user"):   # B2: la sesión de una cuenta sin administración
         return str(t["user"]), []
+    if kind in KERNEL_COVER_KINDS and t.get("user"):   # 0.1.2 (idea B): la cuenta de ORIGEN, aunque ahora sea root
+        return str(t["user"]), []
     if kind in ("suid_new", "sgid_new", "sensitive_denied", "ptrace_attach") and t.get("uid") not in (None, ""):
         name = _name_of_uid(t.get("uid"))
         if name:
@@ -148,6 +150,16 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return None, []
     for pid in _pids_of(t):
         owner = _owner_of_pid(pid)
+        if owner == "root":
+            # 0.1.2 (idea B, revisión 0.1.2 anexo 06): un root que desciende de una escalada sin razón sigue siendo de la
+            # cuenta que la hizo (`test` que se hizo root sigue siendo `test`): lo que haga cuenta en su historia
+            try:
+                from arx.modules import privwatch
+                origin = privwatch.origin_of(pid)
+            except Exception:  # noqa: BLE001
+                origin = None
+            if origin:
+                return origin, []
         if owner:
             return owner, []
     return None, []
@@ -207,6 +219,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return (cls if cls in (ACCESS, EXEC, PERSIST, PRIVESC, EVASION, IMPACT, DISCOVERY) else DISCOVERY), min(sev, 3)
     if kind == "kernel_code_denied":   # rc10: meter código en el kernel desde una sesión (negado): un rootkit
         return EVASION, 4
+    if kind in KERNEL_COVER_KINDS:     # 0.1.2 · cobertura-kernel
+        return _KERNEL_COVER_CLASS[kind], sev
     if kind == "kernel_code_load" and sev >= 3:
         return EVASION, 3
     if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia);
@@ -237,6 +251,17 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
     return None
 
 
+# 0.1.2 · cobertura-kernel (anexo 06): la clase de cada señal nueva. Hacerse root sin razón es escalada (y, crítica,
+# inequívoca); leer la memoria de sshd o usar el agente de otro, credenciales; destruir, impacto; esconder, evasión.
+KERNEL_COVER_KINDS = frozenset({"uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe",
+                                "data_destruction", "service_stop", "timestomp", "hidden_mount",
+                                "system_binary_modified", "bpf_load"})
+_KERNEL_COVER_CLASS = {"uid_elevation": PRIVESC, "gid_elevation": PRIVESC, "memory_access": PRIVESC,
+                       "agent_hijack": PRIVESC, "disk_wipe": IMPACT, "data_destruction": IMPACT, "service_stop": IMPACT,
+                       "timestomp": EVASION, "hidden_mount": EVASION, "system_binary_modified": PERSIST,
+                       "bpf_load": EVASION}
+
+
 def _strong_harm(finding: dict) -> bool:
     from arx.modules import response
     strong = {tr(x) for x in response._STRONG_HARM} | set(response._STRONG_HARM)
@@ -251,7 +276,9 @@ def _unambiguous(sig: dict) -> bool:
     return (sig["kind"] in ("reverse_shell", "ransomware") and sig["sev"] >= 3) or \
         (sig["kind"] == "attack_tool" and sig["sev"] >= 3 and bool(sig.get("u"))) or \
         (sig["kind"] in ("cryptominer", "fileless_exec") and sig["sev"] >= 4) or \
-        (sig["kind"] == "integrity" and sig["cls"] == PERSIST and sig["sev"] >= 4)   # descargar y ejecutar, plantado
+        (sig["kind"] == "integrity" and sig["cls"] == PERSIST and sig["sev"] >= 4) or \
+        (sig["kind"] in ("uid_elevation", "gid_elevation", "disk_wipe", "data_destruction", "memory_access",
+                         "agent_hijack") and sig["sev"] >= 4)   # 0.1.2: root sin razón, la memoria de sshd…
 
 
 # ── P0-2: la puntuación de la historia, por tácticas de ATT&CK, sin modelo ───
@@ -288,8 +315,10 @@ def tactic_of(sig: dict) -> str:
         return _TOOL_TACTIC.get(str(sig.get("category") or ""), TA_EXEC)
     if kind in ("reverse_shell",):
         return TA_C2
-    if kind in ("sensitive_denied",):
+    if kind in ("sensitive_denied", "memory_access", "agent_hijack"):   # 0.1.2: memoria y agentes, credenciales
         return TA_CRED
+    if kind in ("timestomp", "hidden_mount"):
+        return TA_STEALTH
     if kind == "outbound_sweep":
         return TA_DISCOVERY
     if kind in ("exfiltration",):
@@ -926,7 +955,8 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
                               "and its persistence removed"))
         rep["summary"] = _summary(rep)
         return rep
-    rep["evidence"] = _evidence([s for s in actor["signals"] if s["cls"] in (EXEC, IMPACT)], user)
+    rep["evidence"] = _evidence([s for s in actor["signals"] if s["cls"] in (EXEC, IMPACT)
+                                 or s.get("kind") in ("uid_elevation", "gid_elevation")], user)
     if rep["evidence"]:
         rep["done"].append(tr("programs kept as evidence: {q}", q=", ".join(rep["evidence"])))
     # la cuenta: si puede entrar al sistema y no es la última de administración
@@ -945,7 +975,8 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
     # sus procesos implicados: los de una cuenta de servicio (bloquearla tumbaría el servicio), y los que aún vivan de
     # una cuenta ya bloqueada (lo lanzado como root desde su sesión no lo cierra el bloqueo de la cuenta)
     for s in actor["signals"]:
-        if s["cls"] in (EXEC, IMPACT):
+        # 0.1.2 (idea B): el proceso que se hizo root sin razón también (lo dejó congelado privwatch o el gate)
+        if s["cls"] in (EXEC, IMPACT) or s.get("kind") in ("uid_elevation", "gid_elevation"):
             done = _end(s.get("finding") or {}, user)
             if done:
                 rep["done"].append(done)
