@@ -36,6 +36,7 @@ class Base(unittest.TestCase):
         logchain._queue.clear()
         logchain._queue_dropped[0] = 0
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config.degrade_when_unwritable(False)   # como la CLI, salvo donde la prueba lo pida
         self.addCleanup(config.degrade_when_unwritable, False)
         self.addCleanup(logchain._queue.clear)
 

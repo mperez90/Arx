@@ -35,6 +35,7 @@ class Base(unittest.TestCase):
         self.state = str(config.state_dir())
         config.take_corrupt_events()
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config.degrade_when_unwritable(False)   # como la CLI, salvo donde la prueba lo pida
         self.addCleanup(config.degrade_when_unwritable, False)
 
     def p(self, name):
