@@ -72,10 +72,14 @@ def queries() -> int:
 
 # 02-H1 (segunda vuelta, revisor de seguridad): lo crítico lo puede provocar un usuario sin privilegios a voluntad (una
 # herramienta de ataque contra el sshd propio, un minero con su nombre) y gastar con ello la reserva. Dentro de lo
-# crítico, un juicio por (tipo, cuenta) y hora: los siguientes reutilizan ese veredicto.
+# crítico, como mucho CRIT_PER_KEY_HOUR juicios por (tipo, cuenta) y hora. Tercera ronda (los tres revisores): el que
+# pasa del cupo NO hereda el veredicto ni la certeza de otro incidente (terminaba otro proceso, bloqueaba otro origen; y
+# un «unknown» señuelo dejaba sin juicio al ataque de verdad): se escala a la persona citando el último juzgado, y la
+# capa determinista actúa como siempre. Solo se reutiliza un veredicto del MISMO comportamiento (`_cached`).
 CRIT_REJUDGE_S = 3600
+CRIT_PER_KEY_HOUR = 3
 _crit_lock = threading.Lock()
-_crit_seen: dict = {}
+_crit_seen: dict = {}   # (estado, tipo, cuenta) → [(monotónico, id del incidente juzgado)]
 
 
 def _who(lead: dict) -> str:
@@ -204,15 +208,16 @@ def _cache_path():
 
 
 def _cached(bfp: str, key: str, now: float):
+    """La entrada guardada del MISMO comportamiento con los mismos hechos de fiar ({verdict, t, id}), o None."""
     hit = (config.read_json(_cache_path(), {}) or {}).get(bfp)
     if hit and hit.get("key") == key and now - float(hit.get("t", 0)) < REUSE_S:
-        return hit.get("verdict")
+        return hit
     return None
 
 
-def _remember(bfp: str, key: str, v: dict, now: float) -> None:
+def _remember(bfp: str, key: str, v: dict, now: float, incident: str | None = None) -> None:
     data = config.read_json(_cache_path(), {}) or {}
-    data[bfp] = {"key": key, "t": now, "verdict": v}
+    data[bfp] = {"key": key, "t": now, "verdict": v, **({"id": incident} if incident else {})}
     if len(data) > 2000:
         for old in sorted(data, key=lambda k: data[k].get("t", 0))[:len(data) - 2000]:
             data.pop(old, None)
@@ -341,21 +346,23 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     bfp = fingerprint.of(lead)
     d = dossier.build(incident, base, extra={**_story_extra(lead), **_login_extra(lead, base)})
     key = _trusted_key(bfp, d)
-    hit, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
+    entry, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
+    hit = (entry or {}).get("verdict")
     second = None   # E9: la segunda opinión, solo si se consultó al modelo ahora (no al reutilizar un veredicto)
     v, cert = (hit.get("verdict"), hit.get("cert")) if isinstance(hit, dict) and "cert" in hit else (None, None)
     crit_key = (str(config.state_dir()), kind, _who(lead)) if sev == "crit" else None
-    if v is None and crit_key:
-        with _crit_lock:
-            seen = _crit_seen.get(crit_key)
-        if seen and time.monotonic() - seen[0] < CRIT_REJUDGE_S:
-            v, cert = seen[1], seen[2]
     if v is not None:
         usage.note_reuse()
         reused = True
     else:
         if not model_ok:
             return None
+        if crit_key:
+            with _crit_lock:
+                seen = [x for x in _crit_seen.get(crit_key, []) if time.monotonic() - x[0] < CRIT_REJUDGE_S]
+                _crit_seen[crit_key] = seen
+            if len(seen) >= CRIT_PER_KEY_HOUR:
+                return _skipped(lead, outcome, bfp, kind, sev, seen[-1][1])
         if sev in ("low", "med", "info") and usage.over_soft_budget(cfg):
             return None
         # lo crítico, con el modelo y el razonamiento más fuertes; lo alto, para decidir; lo demás, para clasificar
@@ -404,11 +411,12 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         # la certeza se calcula con ESTE expediente (sus ids F…) y se guarda con el veredicto: al reutilizarlo no se
         # vuelven a resolver ids de otro expediente (revisión de la fase 2)
         cert = ver.certainty(v, kind, sev, d)
-        _remember(bfp, key, {"verdict": v, "cert": cert}, now)
+        _remember(bfp, key, {"verdict": v, "cert": cert}, now, outcome.get("fp"))
         if crit_key:
             with _crit_lock:
-                _crit_seen[crit_key] = (time.monotonic(), v, cert)
-                for k in [k for k, x in _crit_seen.items() if time.monotonic() - x[0] >= CRIT_REJUDGE_S]:
+                _crit_seen.setdefault(crit_key, []).append((time.monotonic(), outcome.get("fp")))
+                for k in [k for k, xs in _crit_seen.items() if all(time.monotonic() - x[0] >= CRIT_REJUDGE_S
+                                                                    for x in xs)]:
                     _crit_seen.pop(k, None)
     ctx = _context(lead, outcome, base, cfg)
     dec = autonomy.decide(v, cert, kind, sev, ctx, cfg)
@@ -419,11 +427,26 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
          "would_execute": dec["would_execute"], "shadow": dec["shadow"], "why_not": dec["why_not"],
          "evident": bool(dec.get("evident")), "impact": autonomy.impact(dec["action"], lead), "summary": v["summary"], "reason": v["reason"],
          "next_step": v["next_step"], "evidence_used": v["evidence_used"], "model": v.get("model"),
-         "steps": steps_used, "reused": reused, **({"deliberation": deliberation} if deliberation else {})}
+         "steps": steps_used, "reused": reused, **({"deliberation": deliberation} if deliberation else {}),
+         **({"reused_from": entry.get("id"), "reused_at": entry.get("t")} if reused and entry else {})}
     corpus.record({**{k: j[k] for k in ("id", "bfp", "kind", "sev", "verdict", "certainty", "proposed", "decided",
                                         "would_execute", "shadow", "evident", "model", "steps", "reused")},
                    "dossier": d.to_dict()})
     return j
+
+
+def _skipped(lead: dict, outcome: dict, bfp: str, kind: str, sev: str | None, related: str | None) -> dict:
+    """El juicio de un incidente crítico que pasó del cupo de su (tipo, cuenta): no hay veredicto ni certeza (nunca los
+    de otro incidente); se escala a la persona citando el último que sí se juzgó."""
+    ref = str(related or "?")[:10]
+    why = tr("not sent to the model: {n} incidents of this kind from this account were judged in the last hour (the "
+             "last one: {ref}); it is up to you, and Arx's usual response applies", n=CRIT_PER_KEY_HOUR, ref=ref)
+    return {"id": outcome.get("fp"), "bfp": bfp, "kind": kind, "sev": sev, "verdict": "unknown",
+            "model_confidence": 0, "certainty": 0, "certainty_parts": {}, "proposed": "escalate", "decided": "escalate",
+            "tier": 0, "execute": False, "would_execute": False, "shadow": False, "why_not": why, "evident": False,
+            "impact": "", "summary": redact.printable(str(lead.get("detail") or ""))[:300],
+            "reason": "", "next_step": tr("look at it:  arx explain {id}", id=str(outcome.get("fp") or "?")[:10]),
+            "evidence_used": [], "model": None, "steps": 0, "reused": False, "related": related, "skipped": True}
 
 
 # ── ejecutar (en el hilo del guardián) ───────────────────────────────────────
@@ -607,6 +630,9 @@ def lines(j: dict, done: str, arx_status: str | None) -> str:
         did = tr("I did not act on my own: {why}", why=j["why_not"])
     else:
         did = arx_status or tr("nothing more than Arx's usual response")
+    if j.get("reused"):   # tercera ronda: si la alerta usa un veredicto reutilizado, lo dice
+        did += " · " + tr("verdict reused from the same behavior judged before ({ref})",
+                          ref=str(j.get("reused_from") or "?")[:10])
     need = j.get("next_step") or tr("nothing")
     return tr("{what}\n→ {did}\n→ {need} · certainty {c}%", what=what, did=did, need=need, c=j.get("certainty"))
 

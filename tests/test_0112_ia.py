@@ -248,9 +248,10 @@ class BudgetSecondRound(_State):
                                      sev="high")
         self.assertEqual(made, [("second", "critical"), ("second", "second")])
 
-    def test_one_critical_judgement_per_kind_and_account_an_hour(self):
-        """Lo crítico lo provoca a voluntad un usuario sin privilegios: un juicio por (tipo, cuenta) y hora."""
-        eng = FakeEng([final(), final()])
+    def test_critical_judgements_per_kind_and_account_are_capped_an_hour(self):
+        """Lo crítico lo provoca a voluntad un usuario sin privilegios: como mucho CRIT_PER_KEY_HOUR juicios por (tipo,
+        cuenta) y hora; el siguiente se escala sin veredicto (tercera ronda: nunca hereda el de otro incidente)."""
+        eng = FakeEng([final()] * 10)
 
         def inc(i):
             f = {"kind": "attack_tool", "sev": "crit", "detail": f"t{i}", "fp_key": f"attack_tool|/tmp/t{i}",
@@ -259,11 +260,11 @@ class BudgetSecondRound(_State):
                     "sev": "crit"}
         with mock.patch.object(response, "protected_reason", lambda f, cfg=None: None), \
                 mock.patch.object(operator, "_evident", lambda lead: False):
-            j1 = operator.judge(inc(1), {"sets": {}}, {"ai": {}}, eng_factory=lambda r: eng)
-            j2 = operator.judge(inc(2), {"sets": {}}, {"ai": {}}, eng_factory=lambda r: eng)
-        self.assertEqual(len(eng.calls), 1)
-        self.assertFalse(j1["reused"])
-        self.assertTrue(j2["reused"])
+            js = [operator.judge(inc(i), {"sets": {}}, {"ai": {}}, eng_factory=lambda r: eng)
+                  for i in range(operator.CRIT_PER_KEY_HOUR + 1)]
+        self.assertEqual(len(eng.calls), operator.CRIT_PER_KEY_HOUR)
+        self.assertFalse(any(j["reused"] for j in js))
+        self.assertEqual((js[-1]["verdict"], js[-1]["decided"]), ("unknown", "escalate"))
 
     def test_a_query_refused_by_the_cap_does_not_spend_an_hourly_step(self):
         class Broke(FakeEng):

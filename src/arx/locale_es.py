@@ -7234,4 +7234,10 @@ ES = {
         'sirve el modelo local por https o en este servidor; o, sabiendo el riesgo:  arx config set ai.local_insecure_http true',
     'set local_url to https, or to http://127.0.0.1:<port> on this server; or, knowing the risk (whoever is in between reads and writes what the model sees and says):  arx config set ai.local_insecure_http true':
         'pon local_url en https, o en http://127.0.0.1:<puerto> de este servidor; o, sabiendo el riesgo (quien esté en medio lee y escribe lo que el modelo ve y dice):  arx config set ai.local_insecure_http true',
+    "not sent to the model: {n} incidents of this kind from this account were judged in the last hour (the last one: {ref}); it is up to you, and Arx's usual response applies":
+        'no se consultó al modelo: en la última hora ya se juzgaron {n} incidentes de este tipo de esta cuenta (el último: {ref}); te toca a ti, y Arx aplica su respuesta de siempre',
+    'look at it:  arx explain {id}':
+        'míralo:  arx explain {id}',
+    'verdict reused from the same behavior judged before ({ref})':
+        'veredicto reutilizado del mismo comportamiento, ya juzgado ({ref})',
 }
