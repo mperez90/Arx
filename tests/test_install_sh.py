@@ -260,9 +260,11 @@ esac
 echo "Setting up arx (0.1.2) ..."
 exit 0
 """
+# apt-cache traduce su salida al idioma del sistema: sin LC_ALL=C, en un servidor en español dice «Candidato:»
 APT_CACHE = '#!/bin/sh\necho "apt-cache $*" >> "$FAKE_LOG"\n' \
-            'if [ -n "${FAKE_NO_CANDIDATE:-}" ]; then printf "arx:\\n  Installed: (none)\\n  Candidate: (none)\\n"; ' \
-            'else printf "arx:\\n  Installed: (none)\\n  Candidate: 0.1.2\\n"; fi\n'
+            'w=Candidate; [ "${LC_ALL:-}" = C ] || w=Candidato\n' \
+            'if [ -n "${FAKE_NO_CANDIDATE:-}" ]; then printf "arx:\\n  $w: (none)\\n"; ' \
+            'else printf "arx:\\n  $w: 0.1.2\\n"; fi\n'
 
 
 @unittest.skipUnless(ck.have("gpg", "gpgv", "gpgconf"), "hacen falta gpg y gpgv para firmar y verificar de verdad")
@@ -446,7 +448,7 @@ class RepoModeTests(unittest.TestCase):
 
     def run_install(self, installed="python3 auditd", **env):
         full = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log, "FAKE_INSTALLED": installed,
-                "HOME": self.dir, "TMPDIR": self.dir, "ARX_SYSROOT": self.root, **env}
+                "HOME": self.dir, "TMPDIR": self.dir, "ARX_SYSROOT": self.root, "LANG": "es_ES.UTF-8", **env}
         return subprocess.run(["sh", self.script], capture_output=True, text=True, env=full, cwd=self.dir)
 
     def calls(self):

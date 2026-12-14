@@ -272,13 +272,14 @@ EOF
     put "$TMP/arx.pref" "$PREF"
     # Solo la fuente de Arx: su resultado no se mezcla con el de otros repositorios. apt no siempre sale con error si
     # una firma no verifica (con listas de antes, avisa y sigue: comprobado), así que cuenta también cualquier E:/W:/Err.
+    # LC_ALL=C: lo que se lee de apt no puede depender del idioma del servidor («Candidate:» es «Candidato:» en español).
     rc=0
-    apt-get update -o DPkg::Lock::Timeout=120 -o Dir::Etc::SourceList="$SOURCES" -o Dir::Etc::SourceParts=/nonexistent \
+    LC_ALL=C apt-get update -o DPkg::Lock::Timeout=120 -o Dir::Etc::SourceList="$SOURCES" -o Dir::Etc::SourceParts=/nonexistent \
       -o APT::Get::List-Cleanup=0 >>"$LOG" 2>&1 || rc=$?
     if [ "$rc" != 0 ] || grep -qE '^(E|W|Err):' "$LOG"; then
       fail_repo "apt could not verify Arx's repository with Arx's key (the output of apt is above)."
     fi
-    apt-cache policy arx 2>/dev/null | grep -q 'Candidate: [0-9]' \
+    LC_ALL=C apt-cache policy arx 2>/dev/null | grep -q 'Candidate: [0-9]' \
       || fail_repo "Arx's repository answered, but it has no arx package for this system."
     DEB=arx
   else

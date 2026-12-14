@@ -90,6 +90,7 @@ def build(out: str, src: str = os.path.join(ROOT, "src"), epoch: int | None = No
             zi.compress_type = zipfile.ZIP_DEFLATED
         return zi
 
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     tmp = out + ".tmp"
     with open(tmp, "wb") as f:
         f.write(b"#!" + INTERPRETER.encode() + b"\n")
