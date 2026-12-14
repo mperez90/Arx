@@ -879,9 +879,10 @@ class Watch:
         marked = []
         for m in watch_mounts(self.roots):
             ctypes.set_errno(0)
+            # sin FAN_CREATE: en el sistema de ficheros raíz (journald, apt, Docker) son la inmensa mayoría de los
+            # eventos y cada uno cuesta leerlo; lo que un proceso escribe ya lo cuenta el grupo de FAN_CLOSE_WRITE
             if libc.fanotify_mark(self.del_fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
-                                  FAN_DELETE | FAN_MOVED_FROM | FAN_CREATE | FAN_MOVED_TO, AT_FDCWD,
-                                  os.fsencode(m)) == 0:
+                                  FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO, AT_FDCWD, os.fsencode(m)) == 0:
                 marked.append(m)
                 if m not in self._mount_fds:
                     try:
@@ -930,6 +931,10 @@ class Watch:
         se congela (salvo sesión de administración: aviso). El `rm -rf` de lo propio, nada."""
         from arx.modules import procring, response
         proc = proc or _proc
+        q = self.tracker.by.get(f"pid:{pid}")
+        t = self.tracker.now()
+        if q and sum(1 for at, _p in q if t - at <= DELETE_WINDOW_S) * 10 >= len(dels):
+            return None   # también escribe: no es «borrar sin crear» (lo que reescribe lo juzga la vía del cifrado)
         dirs = []
         for key in list(dict.fromkeys(k for k, _n in dels))[:32]:
             p = self.dir_path(key)

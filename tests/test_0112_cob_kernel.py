@@ -592,6 +592,11 @@ class Wipers(unittest.TestCase):
             f = w.judge_deletes(5, dels, proc=lambda pid: dict(info), admins={0})
         self.assertIsNotNone(f)    # dos árboles (/home/ana y /home/luis)
         self.assertEqual((f["kind"], f["sev"], f["item"]), ("data_destruction", "crit", "-|/tmp/wiper"))
+        # el que además escribe (reescribe y borra el original): eso lo juzga la vía del cifrado, no esta
+        import collections
+        w.tracker.by["pid:6"] = collections.deque((w.tracker.now(), f"/home/ana/docs/n{i}") for i in range(8))
+        with mock.patch.object(response, "_is_own_process", return_value=False):
+            self.assertIsNone(w.judge_deletes(6, dels, proc=lambda pid: {**info, "pid": 6}, admins={0}))
         # lo propio en un solo árbol: el `rm -rf` de tu proyecto
         only = [(keys[i % 2 * 2], b"g%d" % i) for i in range(40)]
         with mock.patch.object(response, "_is_own_process", return_value=False):
