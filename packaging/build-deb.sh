@@ -8,13 +8,19 @@
 #   packaging/build-deb.sh [version]
 #
 # Instala:
-#   /usr/lib/arx/arx.pyz      el agente (zipapp de un fichero)
+#   /usr/lib/arx/arx.pyz      el agente (zipapp de un fichero; packaging/build-pyz.py, o ARX_PYZ si ya está hecho)
 #   /usr/bin/arx              wrapper de consola
+#   /usr/lib/arx/keys/        la llave de los repositorios (para renovar la de /usr/share/keyrings en una rotación)
+#
+# Reproducible (revisión 0.1.2, 05-A7): mismo código y mismo SOURCE_DATE_EPOCH (por defecto, la fecha del último
+# commit) → el mismo .deb byte a byte: fechas fijadas, permisos y propietarios fijos, compresión explícita.
 # El unit de systemd NO va en el paquete: lo gestiona `arx service install`
 # (única fuente de verdad), tras setup + baseline sellada.
 set -euo pipefail
+umask 022
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 315532800)}"
 VERSION="${1:-$(python3 -c "import sys; sys.path.insert(0, '$ROOT/src'); import arx; print(arx.__version__)" 2>/dev/null || echo 0.0.1)}"
 # 0.0.9rc1 (Python) → 0.0.9~rc1 (Debian): una candidata se ordena antes que su versión final
 VERSION="$(printf '%s' "$VERSION" | sed -E 's/(a|b|rc)([0-9]+)$/~\1\2/')"
@@ -23,18 +29,24 @@ STAGE="$(mktemp -d)"
 PKG="$STAGE/pkg"
 trap 'rm -rf "$STAGE"' EXIT
 
-# 1) zipapp
-# sin __pycache__ (de quien construye) y comprimido
-python3 - "$ROOT/src" "$STAGE/arx.pyz" <<'PYEOF'
-import sys, zipapp
-zipapp.create_archive(sys.argv[1], sys.argv[2], interpreter="/usr/bin/env python3", main="arx.cli:entry",
-                      filter=lambda p: "__pycache__" not in p.parts and p.suffix != ".pyc", compressed=True)
-PYEOF
+# 1) zipapp: el mismo arx.pyz en el .deb, el .rpm, el snap y la release (05-A7)
+if [ -n "${ARX_PYZ:-}" ]; then
+  cp "$ARX_PYZ" "$STAGE/arx.pyz"
+else
+  python3 "$ROOT/packaging/build-pyz.py" "$STAGE/arx.pyz"
+fi
 
 # 2) árbol del paquete
 mkdir -p "$PKG/DEBIAN" "$PKG/usr/lib/arx" "$PKG/usr/bin" "$PKG/usr/share/man/man1"
 cp "$STAGE/arx.pyz" "$PKG/usr/lib/arx/arx.pyz"
+chmod 0644 "$PKG/usr/lib/arx/arx.pyz"
 gzip -9n -c "$ROOT/packaging/arx.1" > "$PKG/usr/share/man/man1/arx.1.gz"  # `man arx`
+# 05-A2: la llave de los repositorios viaja con el paquete (como debian-archive-keyring): el postinst renueva con ella
+# la de /usr/share/keyrings si install.sh configuró el repositorio, y así una rotación llega a los clientes con una
+# actualización firmada por la llave que ya tienen.
+mkdir -p "$PKG/usr/lib/arx/keys"
+python3 "$ROOT/packaging/pgp.py" dearmor "$ROOT/packaging/arx-archive-keyring.asc" "$PKG/usr/lib/arx/keys/arx-archive-keyring.gpg"
+install -m 0644 "$ROOT/packaging/arx-archive-keyring.asc" "$PKG/usr/lib/arx/keys/arx-archive-keyring.asc"
 
 cat > "$PKG/usr/bin/arx" <<'EOF'
 #!/bin/sh
@@ -50,7 +62,8 @@ printf '%s\n' "# Arx: no instalar un Arx anterior sin el permiso de una cuenta (
   "pre-invoke=test ! -x /usr/lib/arx/dpkg-guard || /usr/lib/arx/dpkg-guard" > "$PKG/etc/dpkg/dpkg.cfg.d/arx"
 chmod 0644 "$PKG/etc/dpkg/dpkg.cfg.d/arx"
 
-INSTALLED_KB="$(du -sk "$PKG" | cut -f1)"
+# lo que ocupa en KiB, sin depender del sistema de ficheros de quien construye (du cuenta bloques: 05-A7)
+INSTALLED_KB="$(python3 -c 'import os,sys; print(sum((os.lstat(os.path.join(d, f)).st_size + 1023) // 1024 for d, _, fs in os.walk(sys.argv[1]) for f in fs) + 1)' "$PKG")"
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: arx
 Version: $VERSION
@@ -71,8 +84,11 @@ cat > "$PKG/DEBIAN/preinst" <<'EOF'
 set -e
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
-if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
-  rc=0; /usr/bin/arx authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@" || rc=$?
+# 05-A10: con un tope de 20 s; si no contesta (124), no estorba, como el resto de fallos que no son «negado».
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && $T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
+  rc=0; $T /usr/bin/arx authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@" || rc=$?
+  [ "$rc" = 124 ] && echo "arx: the upgrade permit check did not answer in 20 s; not blocking" >&2
   [ "$rc" = 3 ] && exit 1
 fi
 # Un zipapp no es un ELF: zipimport vuelve a abrir /usr/lib/arx/arx.pyz en cada import perezoso, así que el
@@ -127,6 +143,13 @@ chmod 0755 "$PKG/DEBIAN/preinst"
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# 05-A2: si el repositorio firmado de Arx está configurado con el llavero de /usr/share/keyrings (install.sh), se
+# renueva con el que trae este paquete: una rotación de la llave llega con una actualización que verificó la anterior.
+# Solo si el fichero ya existe (nadie lo pide sin repositorio) y es distinto; atómico.
+KR=/usr/share/keyrings/arx-archive-keyring.gpg
+if [ -f "$KR" ] && [ -f /usr/lib/arx/keys/arx-archive-keyring.gpg ] && ! cmp -s /usr/lib/arx/keys/arx-archive-keyring.gpg "$KR"; then
+  cp /usr/lib/arx/keys/arx-archive-keyring.gpg "$KR.arx-new" && chmod 0644 "$KR.arx-new" && mv -f "$KR.arx-new" "$KR"
+fi
 MARK=/run/arx/package-upgrade-active
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
@@ -163,12 +186,14 @@ set -e
 # Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus units, drop-ins y tabla nft se van.
 # rc14: bajar de versión o quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade). Solo «negado»
 # (3) aborta: un Arx roto se puede quitar.
+# 05-A10: la consulta del permiso, con un tope de 20 s (si no contesta, no estorba)
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
 if [ "$1" = "upgrade" ] && [ -n "$2" ]; then
-  rc=0; arx authorize-upgrade --check upgrade --to "$2" || rc=$?
+  rc=0; $T arx authorize-upgrade --check upgrade --to "$2" || rc=$?
   [ "$rc" = 3 ] && exit 1
 fi
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
-  rc=0; arx authorize-upgrade --check remove || rc=$?
+  rc=0; $T arx authorize-upgrade --check remove || rc=$?
   [ "$rc" = 3 ] && exit 1
   if [ -d /run/systemd/system ]; then
     rc=0; arx service uninstall >/dev/null 2>&1 || rc=$?
@@ -204,9 +229,16 @@ if [ "$1" = "abort-upgrade" ] && [ -f /run/arx/package-upgrade-active ] && [ -d 
   fi
   [ -f /etc/systemd/system/arx-gate.service ] && systemctl start arx-gate.service 2>/dev/null || true
 fi
-# purge: también la configuración (claves de API, la palabra) y el estado
+# purge: también la configuración (claves de API, la palabra) y el estado, y el repositorio que puso install.sh
+# (05-A1: solo si es el suyo, con su marca; quitado Arx, una fuente sin su llavero haría fallar apt update)
 if [ "$1" = "purge" ]; then
   rm -rf /etc/arx /var/lib/arx
+  if head -n 1 /etc/apt/sources.list.d/arx.sources 2>/dev/null | grep -q '^# Arx: signed repository'; then
+    rm -f /etc/apt/sources.list.d/arx.sources /usr/share/keyrings/arx-archive-keyring.gpg
+  fi
+  if head -n 1 /etc/apt/preferences.d/arx.pref 2>/dev/null | grep -q '^# Arx:'; then
+    rm -f /etc/apt/preferences.d/arx.pref
+  fi
 fi
 exit 0
 EOF
@@ -223,7 +255,10 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   echo "  packaging/build-deb.sh $VERSION"
   exit 1
 fi
-dpkg-deb --root-owner-group --build "$PKG" "$DEB"
+# 05-A7: fechas fijas en todo el árbol (dpkg-deb usa SOURCE_DATE_EPOCH para el contenedor ar y recorta las del tar),
+# permisos explícitos y la misma compresión para control y datos
+find "$PKG" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+dpkg-deb --root-owner-group -Zxz -z6 --uniform-compression --build "$PKG" "$DEB"
 # Copia con nombre estable: es la que descarga install.sh desde .../releases/latest/download/
 cp "$DEB" "$ROOT/dist/arx_all.deb"
 echo "OK: $DEB (+ dist/arx_all.deb)"
