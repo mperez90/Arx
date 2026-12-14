@@ -255,6 +255,89 @@ def sweeps(now: float | None = None) -> list[dict]:
     return out
 
 
+# ── 0.1.2 · cobertura-red (revisión 0.1.2, 06-H12): SSH saliente ──────────────
+# Dos formas de saltar que el barrido de arriba no ve porque son pocas máquinas: una cuenta de persona que en 10 min abre
+# SSH a 3 o más máquinas INTERNAS distintas (prueba llaves o contraseñas robadas en la red privada) y una cuenta de
+# servicio (www-data, postgres…) que abre SSH a cualquier sitio: un servidor web no hace SSH, quien lo hace es el
+# intruso que ya ejecuta como él. Lo que se vio mientras Arx aprendía (un jenkins que despliega por SSH, un backup) es lo
+# normal y no se avisa; lo demás se acepta con `arx accept` (conjuntos `ssh_out` y `ssh_lateral`). Root nunca: su SSH es
+# de administración y su historia no se contiene.
+SSH_PORTS = frozenset({22, 2222})
+SSH_WINDOW_S = 600
+SSH_INTERNAL_HOSTS = 3
+_ssh_told: dict[str, float] = {}   # «uid|regla» → cuándo se avisó (una vez por cuenta y ventana)
+
+
+def _account(uid: int) -> tuple[str, str] | None:
+    """(nombre, «service» | «person») de una cuenta que no es root, o None."""
+    import pwd
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return None
+    if uid == 0:
+        return None
+    nologin = not pw.pw_shell or pw.pw_shell.endswith(("nologin", "false", "/sync"))
+    return pw.pw_name, ("service" if uid < 1000 or nologin else "person")
+
+
+def ssh_lateral(learning: bool, known_out=(), known_lateral=(), now: float | None = None,
+                admins=None) -> tuple[list[dict], list[str], list[str]]:
+    """(hallazgos, cuentas de servicio que se aprenden, cuentas de persona que se aprenden). `learning`: la base aún
+    madura (se aprende sin avisar). `admins`: las cuentas de administración (no se miran para la regla de personas)."""
+    from arx.i18n import tr
+    now = time.time() if now is None else now
+    known_out, known_lateral = set(known_out or ()), set(known_lateral or ())
+    with _recent_lock:
+        snap = {u: [(d, p) for (d, p), t in per.items() if p in SSH_PORTS and now - t <= SSH_WINDOW_S]
+                for u, per in _recent.items()}
+    out, learn_out, learn_lat = [], [], []
+    for uid, dests in snap.items():
+        acct = _account(uid) if dests else None
+        if not acct:
+            continue
+        user, kind = acct
+        hosts = sorted({d for d, _p in dests})
+        if kind == "service":
+            if user in known_out:
+                continue
+            if learning:
+                learn_out.append(user)
+                continue
+            if now - _ssh_told.get(f"{uid}|out", 0) < SSH_WINDOW_S:
+                continue
+            _ssh_told[f"{uid}|out"] = now
+            out.append({
+                "sev": "high", "kind": "ssh_lateral", "set": "ssh_out", "item": user,
+                "detail": tr("service account {user} opened SSH connections to {hosts}", user=user,
+                             hosts=", ".join(hosts[:6])),
+                "why": tr("a service account (a web server, a database) does not log into other machines: whoever does "
+                          "it is running as that service. If it is a deployment or a backup of yours: arx accept"),
+                "target": {"user": user, "uid": uid, "hosts": hosts[:16], "rule": "service"},
+                "fp_key": f"ssh_lateral|out|{user}"})
+            continue
+        inside = [h for h in hosts if _internal(h)]
+        if len(inside) < SSH_INTERNAL_HOSTS or user in known_lateral or user in set(admins or ()):
+            continue
+        if learning:
+            learn_lat.append(user)
+            continue
+        if now - _ssh_told.get(f"{uid}|lat", 0) < SSH_WINDOW_S:
+            continue
+        _ssh_told[f"{uid}|lat"] = now
+        out.append({
+            "sev": "med", "kind": "ssh_lateral", "set": "ssh_lateral", "item": user,
+            "detail": tr("account {user} opened SSH to {n} internal machines in {m} min: {hosts}", user=user,
+                         n=len(inside), m=SSH_WINDOW_S // 60, hosts=", ".join(inside[:6])),
+            "why": tr("jumping from machine to machine inside the network is how an intruder spreads; an administrator "
+                      "does it too, so it counts in that account's story and contains nothing by itself"),
+            "target": {"user": user, "uid": uid, "hosts": inside[:16], "rule": "internal"},
+            "fp_key": f"ssh_lateral|internal|{user}"})
+    for k in [k for k, t in _ssh_told.items() if now - t > 4 * SSH_WINDOW_S]:
+        _ssh_told.pop(k, None)
+    return out, sorted(set(learn_out)), sorted(set(learn_lat))
+
+
 def destinations(uid: int, since: float) -> list[tuple[str, int]]:
     """Los destinos (dirección, puerto) a los que habló la cuenta `uid` desde `since`."""
     cut = max(since, time.time() - KEEP_S)

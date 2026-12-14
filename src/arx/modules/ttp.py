@@ -87,6 +87,68 @@ _BY_ARGS: tuple[tuple[str, re.Pattern, bool], ...] = (
     ("implant", re.compile(r"\s-u\s+(?:tcp|tls|http|https)://\S+:\d+\b.*\bmettle\b|\bGS_SECRET=", re.I), False),
 )
 
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H12): SSH como túnel y los proxies que usan los intrusos en 2025 (AhnLab Q2
+# 2025: tras entrar, `ssh -R` hacia su servidor y sing-box/xray/mihomo para volver y moverse sin abrir puertos).
+_BY_NAME += (
+    ("tunnel", _names(r"sing-box", r"xray", r"v2ray", r"v2ctl", r"trojan(?:-go)?", r"mihomo", r"clash(?:-meta)?",
+                      r"hysteria2?", r"tuic-(?:client|server)", r"naive(?:proxy)?", r"brook", r"juicity-(?:client|server)",
+                      r"ss-(?:local|server|redir|tunnel)", r"ssserver", r"sslocal"), False),
+    # tinyproxy viene en los repositorios y alguien puede usarlo a propósito: solo con otra señal
+    ("tunnel", _names(r"tinyproxy"), True),
+)
+# ssh no se lee con una expresión: en «ssh host rsync --server -R» la -R es de la orden remota, y en «-fNR 8080:…» o
+# «-i ~/.ssh/-Rx» decide qué opción lleva argumento. Se recorre como lo hace OpenSSH: opciones, el destino, más
+# opciones, y desde la primera palabra que no es opción, la orden remota (que ya no se mira).
+_SSH_ARG_OPTS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
+_SSH_PROXY_TOOLS = re.compile(r"(?:^|[\s/=])(?:corkscrew|proxytunnel|connect-proxy)\b|\bncat\s.*--proxy\b|"
+                              r"\bnc\s.*-X\s*(?:connect|5|4)\b")
+
+
+def _ssh_options(args: list[str]) -> tuple[set[str], list[str]]:
+    """(opciones sin argumento, [«X valor»…] con argumento) de una línea de ssh, sin la orden remota."""
+    flags, valued, host, i = set(), [], False, 1
+    while i < len(args):
+        a = str(args[i])
+        if a == "--":
+            break
+        if not a.startswith("-") or a == "-":
+            if host:
+                break   # la orden remota
+            host, i = True, i + 1
+            continue
+        j = 1
+        while j < len(a):
+            c = a[j]
+            if c in _SSH_ARG_OPTS:
+                val = a[j + 1:] or (str(args[i + 1]) if i + 1 < len(args) else "")
+                if not a[j + 1:]:
+                    i += 1
+                valued.append(f"{c} {val}")
+                break
+            flags.add(c)
+            j += 1
+        i += 1
+    return flags, valued
+
+
+def _ssh_tunnel(names: list[str], args: list[str]) -> tuple[bool, str] | None:
+    """(¿débil?, por qué) si esa línea de ssh/autossh es un túnel; None si no."""
+    prog = names[0] if names else ""
+    if prog not in ("ssh", "autossh") or len(args) < 2:
+        return None
+    flags, valued = _ssh_options(args)
+    opts = [v[2:].strip().strip("'\"") for v in valued if v[0] == "o"]
+    fwd = any(v[0] in "RDw" for v in valued) or any(
+        re.match(r"(?i)(?:RemoteForward|DynamicForward|Tunnel)\s*[= ]\s*(?!no\b)\S", o) for o in opts)
+    proxy = any(re.match(r"(?i)ProxyCommand\s*[= ]", o) and _SSH_PROXY_TOOLS.search(o) for o in opts)
+    if fwd and (prog == "autossh" or flags & {"N", "f"}):
+        return False, tr("a reverse, SOCKS or device tunnel over SSH with no remote command: only the tunnel is left")
+    if fwd:
+        return True, tr("an SSH session that forwards a port or opens a SOCKS proxy")
+    if {"N", "f"} <= flags or proxy:
+        return True, tr("a background SSH tunnel, or SSH going out through an HTTP proxy")
+    return None
+
 INTERPRETERS = re.compile(r"^(?:ba|da|z|k|mk|a)?sh$|^python[0-9.]*$|^perl[0-9.]*$|^ruby[0-9.]*$|^php[0-9.]*$|^node$")
 MAX_CMD = 4096
 
@@ -106,6 +168,9 @@ def classify(exe: str, argv: list[str] | str) -> dict | None:
         for name in names:
             if name and rx.match(name):
                 return _hit(cat, name, weak, tr("it is {what} ({name})", what=tr(CATEGORIES[cat][3]), name=name))
+    ssh = _ssh_tunnel(names, args)   # 0.1.2 · cobertura-red (06-H12)
+    if ssh:
+        return _hit("tunnel", names[0], ssh[0], ssh[1])
     for cat, rx, weak in _BY_ARGS:
         if rx.search(" " + cmd):
             return _hit(cat, names[0], weak, tr("its command line is that of {what}", what=tr(CATEGORIES[cat][3])))
