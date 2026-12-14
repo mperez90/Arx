@@ -2506,11 +2506,11 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
     se rotan las del incidente en curso (`bfp`), cada incidente conserva sus ROTATE_KEEP_PER_INCIDENT copias más
     recientes, y lo rotado se avisa (alto) con qué era."""
     manifest = config.read_json(_vault_manifest_path(), {})
-    groups: dict[str, list[tuple[str, str]]] = {}
-    for q, m in manifest.items():
+    groups: dict[str, list[tuple[str, int, str]]] = {}
+    for i, (q, m) in enumerate(manifest.items()):   # el orden del manifiesto desempata (la hora va por segundos)
         if isinstance(m, dict) and m.get("quarantined_from") and m.get("copy") and not m.get("hash_only") \
                 and m.get("link") is None and not m.get("neutralized"):
-            groups.setdefault(str(m.get("bfp") or m.get("quarantined_from")), []).append((str(m.get("at") or ""), q))
+            groups.setdefault(str(m.get("bfp") or m.get("quarantined_from")), []).append((str(m.get("at") or ""), i, q))
     olds = []
     for key, items in groups.items():
         if bfp and key == bfp:
@@ -2519,7 +2519,7 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
         olds += items[:-ROTATE_KEEP_PER_INCIDENT] if len(items) > ROTATE_KEEP_PER_INCIDENT else []
     olds.sort()
     rotated = []
-    for _at, q in olds:
+    for _at, _i, q in olds:
         if vault_usage(fresh=True) + need <= quota:
             break
         try:
