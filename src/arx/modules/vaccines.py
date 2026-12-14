@@ -83,8 +83,10 @@ DECOY_MAX_LIVE_IPS = 500
 MAX_PREFIX_V4 = 24
 MAX_PREFIX_V6 = 48
 # 02-H10 (CWE-1333): coste máximo de una regla (producto de las repeticiones posibles y de las alternativas: el
-# retroceso por posición de arranque en el peor caso) y como mucho dos cuantificadores grandes por regla
-RULE_COST_MAX = 1 << 16
+# retroceso por posición de arranque en el peor caso) y como mucho dos cuantificadores grandes por regla. Tercera ronda
+# (revisor de seguridad): con 65 536, `\w{0,15}` cuatro veces seguido de `Q` tardaba 6 s sobre 20 KB; con 1024, lo
+# peor que pasa (dos `\w{0,31}`, diez `(?:a|a)`) son décimas sobre 20 KB, y el presupuesto de CPU frena el resto
+RULE_COST_MAX = 1 << 10
 RULE_BIG_QUANT = 16
 RULE_MAX_BIG = 2
 RULES_CPU_S = 20          # la comprobación de las reglas, en un subproceso con este CPU como mucho
@@ -265,10 +267,16 @@ sys.stdout.write(json.dumps(out))
 BUDGET = "budget"   # lo que devuelve `match_isolated` cuando el subproceso agotó su CPU
 
 
+class RulesUnchecked(Exception):
+    """Las reglas de las vacunas no se pudieron comprobar sobre este fichero (su presupuesto se agotó, o el subproceso
+    no terminó): el análisis queda sin veredicto. Tercera ronda (S-H10, C-7): una regla de la maestra mal hecha que se
+    come el presupuesto no puede marcar «posible fichero trampa» a un fichero legítimo; ni puede salir «limpio»."""
+
+
 def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_CPU_S):
-    """Para cada regla, los índices de los textos donde casa. BUDGET si el subproceso agotó su CPU (SIGXCPU, o SIGKILL
-    al pasar el límite duro): eso, y solo eso, es «posible fichero trampa». None si no terminó por otra cosa (no
-    arrancó, memoria, una salida rara): «sin veredicto», nunca «no casa» ni «trampa» (revisor de corrección)."""
+    """Para cada regla, los índices de los textos donde casa. BUDGET si el subproceso agotó SU límite de CPU (SIGXCPU:
+    el hijo no atiende esa señal, así que muere con ella al llegar al límite blando). None si no terminó por otra cosa
+    (no arrancó, memoria, un SIGKILL del OOM killer o de otro, una salida rara): «sin veredicto», nunca «no casa»."""
     if not patterns:
         return []
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
@@ -278,7 +286,7 @@ def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_C
                            capture_output=True, timeout=cpu_s * 5 + 10, cwd="/", env={}, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode in (-signal.SIGXCPU, -signal.SIGKILL):
+    if r.returncode == -signal.SIGXCPU:
         return BUDGET
     if r.returncode != 0:
         return None
@@ -1059,6 +1067,8 @@ def _active() -> dict:
                 else:
                     v_nets.append((net, vid))
             for r in v.get("rules") or []:
+                if _unsafe_regex(r["regex"]):
+                    continue   # aplicada con la cota de antes (65 536): al actualizar, esa regla ya no cuenta
                 v_rules.append((re.compile(r["regex"]), r, vid))
         except (TypeError, ValueError, AttributeError, KeyError, re.error):
             continue
@@ -1093,15 +1103,18 @@ def static_hits(text: str, sha256: str) -> list[dict]:
     if not active["rules"]:
         return hits
     if _budgeted_here():
-        matched = [i for i, (pattern, _r, _v) in enumerate(active["rules"]) if pattern.search(text)]
+        from arx.modules import sandbox
+        try:
+            matched = [i for i, (pattern, _r, _v) in enumerate(active["rules"]) if pattern.search(text)]
+        except sandbox._BudgetExceeded:   # el presupuesto se agotó DENTRO de una regla de vacuna: sin veredicto
+            raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file")) from None
     else:   # 02-H10: fuera del hilo principal, con presupuesto de verdad
         got = match_isolated([r["regex"] for _p, r, _v in active["rules"]], [text.encode("latin-1", "replace")],
                              cpu_s=RULES_HIT_CPU_S)
         if got == BUDGET:
-            why = tr("the vaccine rules ran out of their time budget on this file (possible trap file)")
-            return hits + [{"rule": "vaccine-budget", "sev": "suspicious", "why": why}]
+            raise RulesUnchecked(tr("the vaccine rules ran out of their time budget on this file"))
         if got is None:
-            return hits   # sin veredicto de las reglas: nada que decir (nunca «trampa» por un fallo del subproceso)
+            raise RulesUnchecked(tr("the vaccine rules could not be checked on this file"))
         matched = [i for i, x in enumerate(got) if x]
     for i in matched:
         _pattern, rule, vid = active["rules"][i]

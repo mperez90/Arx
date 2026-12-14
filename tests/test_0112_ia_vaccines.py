@@ -298,18 +298,19 @@ class Regex(_Base):
 
     def test_the_budget_inside_a_vaccine_rule_stops_the_whole_analysis(self):
         """Revisor de seguridad: `_BudgetExceeded` lanzado dentro de la regla de una vacuna lo tragaba un
-        `except Exception` de `sandbox._analyze` y el análisis seguía sin límite."""
+        `except Exception` de `sandbox._analyze` y el análisis seguía sin límite. Tercera ronda (S-H10, C-7): se para,
+        y queda sin veredicto (una regla de la maestra lenta no hace «trampa» de un fichero legítimo)."""
         from arx.modules import sandbox
         config.write_json(vaccines._path(), {"applied": {"v.slow": {"version": 1, "iocs": {}, "rules": [
-            {"id": "slow", "verdict": "malicious", "regex": "(a+)+$"}]}}})
-        path = os.path.join(self.d, "trap.txt")
+            {"id": "slow", "verdict": "malicious", "regex": "\\w{0,31}\\w{0,31}Q"}]}}})
+        path = os.path.join(self.d, "big.txt")
         with open(path, "w") as f:
-            f.write("a" * 40 + "!")
+            f.write("a" * (1024 * 1024))
         started = time.monotonic()
         rep = sandbox.analyze(path, budget=1.0)
         self.assertLess(time.monotonic() - started, 30)
-        self.assertEqual(rep["verdict"], "suspicious")
-        self.assertEqual([h["rule"] for h in rep["hits"]], ["analysis-budget"])
+        self.assertEqual(rep["verdict"], "unknown")
+        self.assertEqual(rep["hits"], [])
 
     def test_a_failed_subprocess_is_unknown_not_a_trap(self):
         import subprocess
@@ -318,7 +319,10 @@ class Regex(_Base):
         out = {}
 
         def worker():
-            out["hits"] = vaccines.static_hits("xx marker", "0" * 64)
+            try:
+                out["hits"] = vaccines.static_hits("xx marker", "0" * 64)
+            except vaccines.RulesUnchecked:   # tercera ronda: el análisis queda «unknown», nunca «limpio»
+                out["hits"] = []
         with mock.patch.object(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"boom")):
             t = threading.Thread(target=worker)
             t.start()
@@ -335,7 +339,7 @@ class Regex(_Base):
         for rx in (".{0,1024}.{0,1024}", "a.{0,600}b.{0,600}c", "x.{0,16}y.{0,16}z.{0,16}w",
                    "(?:ab|cd)" * 17):   # (`a|b` lo convierte `re` en una clase: lineal, y se admite)
             self.assertIsNotNone(vaccines._unsafe_regex(rx), rx)
-        for rx in ("curl.{0,40}\\|\\s{0,3}bash", "wget.{0,64}chmod.{0,64}\\./", "eval\\(base64_decode\\(",
+        for rx in ("curl.{0,40}\\|\\s{0,3}bash", "wget.{0,30}chmod.{0,30}\\./", "eval\\(base64_decode\\(",
                    "[A-Za-z0-9+/]{40}"):
             self.assertIsNone(vaccines._unsafe_regex(rx), rx)
 
@@ -348,13 +352,17 @@ class Regex(_Base):
 
     def test_static_hits_off_the_main_thread_use_the_budget(self):
         config.write_json(vaccines._path(), {"applied": {"v.slow": {"version": 1, "iocs": {}, "rules": [
-            {"id": "slow", "verdict": "malicious", "regex": "(a+)+$"}]}, "v.ok": {"version": 1, "iocs": {}, "rules": [
+            {"id": "slow", "verdict": "malicious", "regex": "\\w{0,31}\\w{0,31}Q"}]}, "v.ok": {"version": 1,
+                                                                                         "iocs": {}, "rules": [
                 {"id": "ok", "verdict": "suspicious", "regex": "evil-marker"}]}}})
         out = {}
 
         def worker():
             with mock.patch.object(vaccines, "RULES_HIT_CPU_S", 1):
-                out["slow"] = vaccines.static_hits("a" * 40 + "!", "0" * 64)
+                try:
+                    out["slow"] = vaccines.static_hits("a" * (1024 * 1024), "0" * 64)
+                except vaccines.RulesUnchecked:   # tercera ronda: sin veredicto, no «trampa»
+                    out["slow"] = "unchecked"
                 out["fast"] = None
             config.write_json(vaccines._path(), {"applied": {"v.ok": {"version": 1, "iocs": {}, "rules": [
                 {"id": "ok", "verdict": "suspicious", "regex": "evil-marker"}]}}})
@@ -364,7 +372,7 @@ class Regex(_Base):
         t.start()
         t.join(60)
         self.assertFalse(t.is_alive(), "un hilo no puede quedarse colgado en una regla")
-        self.assertEqual([h["rule"] for h in out["slow"]], ["vaccine-budget"])
+        self.assertEqual(out["slow"], "unchecked")
         self.assertEqual([h["rule"] for h in out["fast"]], ["vaccine-v.ok-ok"])
 
     def test_validate_checks_rules_in_the_isolated_process(self):

@@ -511,5 +511,73 @@ class TriageTier(_State):
         self.assertEqual([(e["sev"], e["tier"]) for e in rec], [("low", "triage")])
 
 
+# ── 8 · reglas de vacuna: cota de 1024 y su presupuesto agotado no es «trampa» ─
+class VaccineRules(_State):
+    """S-H10, C-7: lo polinómico dentro de la cota de 65 536 seguía pasando (6 s sobre 20 KB), y agotar el presupuesto
+    por una regla de la maestra marcaba «posible fichero trampa» a ficheros legítimos. Un SIGKILL del OOM killer
+    también contaba como trampa."""
+
+    SLOW = r"\w{0,31}\w{0,31}Q"   # coste 1024: pasa la cota nueva y aún es lenta sobre 1 MB
+
+    def setUp(self):
+        super().setUp()
+        from arx.modules import vaccines
+        self.v = vaccines
+        self.addCleanup(vaccines._reset_index)
+
+    def apply(self, *rules):
+        self.v._reset_index()
+        config.write_json(self.v._path(), {"applied": {f"v.{i}": {"version": 1, "iocs": {}, "rules": [
+            {"id": f"r{i}", "verdict": "malicious", "regex": rx}]} for i, rx in enumerate(rules)}})
+
+    def test_the_reviewer_polynomial_rules_are_rejected(self):
+        self.assertLessEqual(self.v.RULE_COST_MAX, 1024)
+        for rx in (r"\w{0,15}\w{0,15}\w{0,15}\w{0,15}Q", r".{0,255}.{0,255}Q", "(?:a|a)" * 16 + "Q",
+                   r"[\s\S]{0,255}[\s\S]{0,255}Q", r".{0,1024}Q", r"wget.{0,64}chmod.{0,64}\./"):
+            self.assertIsNotNone(self.v._unsafe_regex(rx), rx)
+        for rx in (r"curl.{0,40}\|\s{0,3}bash", r"wget.{0,30}chmod.{0,30}\./", r"[A-Za-z0-9+/]{40}", self.SLOW):
+            self.assertIsNone(self.v._unsafe_regex(rx), rx)
+
+    def test_an_applied_rule_over_the_new_bound_no_longer_counts(self):
+        self.apply(r".{0,255}.{0,255}Q", "evil-marker")
+        self.assertEqual([r["regex"] for _p, r, _v in self.v._active()["rules"]], ["evil-marker"])
+
+    def big(self):
+        path = os.path.join(self.tmp, "legit.bin")
+        with open(path, "w") as fh:
+            fh.write("a" * (1024 * 1024))   # las reglas de Arx tardan ~0,2 s; la de la vacuna, segundos
+        return path
+
+    def test_a_vaccine_rule_out_of_budget_gives_no_verdict_off_the_main_thread(self):
+        import threading
+        from arx.modules import sandbox
+        self.apply(self.SLOW)
+        path, out = self.big(), {}
+
+        def worker():
+            with mock.patch.object(self.v, "RULES_HIT_CPU_S", 1):
+                out["r"] = sandbox.analyze(path, budget=sandbox.ENRICH_BUDGET_S)
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(60)
+        self.assertEqual(out["r"]["verdict"], "unknown", out["r"])
+        self.assertFalse([h for h in out["r"]["hits"] if h["sev"] == "suspicious"], out["r"]["hits"])
+
+    def test_a_vaccine_rule_out_of_budget_gives_no_verdict_on_the_main_thread(self):
+        from arx.modules import sandbox
+        self.apply(self.SLOW)
+        r = sandbox.analyze(self.big(), budget=1.0)
+        self.assertEqual(r["verdict"], "unknown", r)
+        self.assertFalse([h for h in r["hits"] if h["sev"] == "suspicious"], r["hits"])
+
+    def test_only_the_cpu_limit_is_a_budget_not_any_sigkill(self):
+        import signal
+        import subprocess
+        for code, want in ((-signal.SIGKILL, None), (-signal.SIGXCPU, self.v.BUDGET)):
+            done = subprocess.CompletedProcess([], code, b"", b"")
+            with mock.patch.object(self.v.subprocess, "run", lambda *a, d=done, **k: d):
+                self.assertEqual(self.v.match_isolated(["x"], [b"x"]), want, code)
+
+
 if __name__ == "__main__":
     unittest.main()
