@@ -217,9 +217,14 @@ def _account_summary(d) -> dict:
 
 
 def _remember_accounts(data) -> None:
+    """Solo si cambió algo de lo que resume (un código TOTP aceptado también escribe accounts.json: no reescribe esto)."""
     try:
-        write_json(state_dir() / ACCOUNTS_SUMMARY, {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                                    "accounts": _account_summary(data)})
+        path = state_dir() / ACCOUNTS_SUMMARY
+        summary = _account_summary(data)
+        old = read_json(path, {})
+        if isinstance(old, dict) and old.get("accounts") == summary:
+            return
+        write_json(path, {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "accounts": summary})
     except (OSError, SystemExit, TypeError, ValueError):
         pass   # sin resumen, el aviso dice que no hay con qué comparar
 
