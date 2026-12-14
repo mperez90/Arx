@@ -153,6 +153,36 @@ KIND_EVIDENCE: dict[str, tuple[str, ...]] = {
 }
 _SUBJECT = re.compile(r"^(process|file|package|logins|baseline)\[(.*)\]\.[a-z_0-9]+$")
 
+# Tercera ronda (C-2, C-4): investigar no puede bajar la certeza con lo que no prueba nada.
+#   · Lo que solo dice «no encontré nada» apoya «benigno» si el modelo lo cita, pero nunca resta a «amenaza»: un
+#     análisis estático «clean» (no hay indicadores conocidos: el malware nuevo no los tiene) o «la cuenta no está en
+#     una intrusión» (la que no se detectó tampoco lo está).
+#   · En un hallazgo de COMPORTAMIENTO (una reverse shell, un ptrace, un minero…) el paquete intacto es lo normal: los
+#     LOLBin (python3, bash, nc) vienen de un paquete. Ahí la procedencia solo puede sumar (un programa sin paquete).
+#   · En un fichero de configuración (/etc, cron, los ficheros ocultos de una casa) el paquete no dice nada en ningún
+#     sentido: lo normal es que nadie lo haya instalado, y uno verificado puede seguir llevando una línea nueva.
+_SUPPORT_ONLY = re.compile(r"^(?:file\[.+\]\.static_analysis|author\.account_in_an_intrusion|"
+                           r"change\.names_an_account_in_an_intrusion)$")
+BEHAVIOR_KINDS = frozenset({"reverse_shell", "ptrace_attach", "fileless_exec", "cryptominer", "attack_tool",
+                            "injected_library", "sensitive_read"})
+_CONFIG_PATH = re.compile(r"^(?:/etc/|/usr/local/etc/|/var/spool/cron/)|/\.[^/]+(?:/|$)")
+
+
+def config_subject(d: dos.Dossier | None) -> bool:
+    """¿El objetivo es un fichero de configuración?"""
+    paths = (getattr(d, "subject", None) or {}).get("paths") or ()
+    return bool(paths) and all(_CONFIG_PATH.search(p) for p in paths)
+
+
+def weigh(name: str, value, kind: str, d: dos.Dossier | None = None) -> tuple[str | None, int, bool]:
+    """(familia, dirección, ¿puede ir EN CONTRA?) de un hecho para este tipo de hallazgo y este objetivo."""
+    fam, dirn = judge_fact(name, value)
+    if fam is None or dirn == 0:
+        return fam, 0, False
+    if fam == "provenance" and (kind in BEHAVIOR_KINDS and dirn < 0 or config_subject(d)):
+        return fam, 0, False
+    return fam, dirn, not (dirn < 0 and _SUPPORT_ONLY.match(str(name or "")))
+
 
 def judge_fact(name: str, value) -> tuple[str | None, int]:
     """(familia, dirección) de un hecho por su nombre y su VALOR; (None, 0) si no prueba nada (identidad, contexto)."""
@@ -209,21 +239,21 @@ def evidence(v: dict, kind: str, d: dos.Dossier) -> dict:
     for f in d.facts:
         if f["id"] not in good:
             continue
-        fam, dirn = judge_fact(f["name"], f["value"])
+        fam, dirn, opposes = weigh(f["name"], f["value"], kind, d)
         if fam is None or dirn == 0 or fam not in allowed or not about_target(f["name"], d, packages):
             identity += f["id"] in cited
             continue
         fam = fam.split(":")[0]   # «baseline:access» se admite solo en los tipos de acceso, y cuenta como «baseline»
         if want and dirn == want and f["id"] in cited:
             support.add(fam)
-        elif want and dirn == -want:
+        elif want and dirn == -want and opposes:
             against.add(fam)
     return {"support": sorted(support), "against": sorted(against), "identity": identity}
 
 
 def probative(kind: str, name: str, value=True) -> bool:
     """¿Este hecho, con este valor, puede ser prueba (a favor de algo) para este tipo de hallazgo?"""
-    fam, dirn = judge_fact(name, value)
+    fam, dirn, _ = weigh(name, value, kind)
     return fam is not None and dirn != 0 and fam in KIND_EVIDENCE.get(kind, _ALL_FAMILIES)
 
 

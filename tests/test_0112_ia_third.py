@@ -335,5 +335,90 @@ class H3Residual(_State):
         self.assertIn("harm", c["families"])
 
 
+# ── 4 · investigar no baja la certeza con lo que no prueba nada ───────────────
+class CertaintySideEffects(_State):
+    """C-2 (MEDIA): «clean» y `package_intact`/`verified=True` restaban 10 aunque nadie los citara: un malware nuevo sin
+    firma bajaba de 74 a 64, y un sudoers.d sin paquete de 85 a 75. C-4: en un fichero de configuración, «sin paquete»
+    no prueba nada; y el expediente del operador no traía la autoría que ya calcula `pendings.provenance`."""
+
+    def cert(self, f, extra, kind, sev, cite, verdict="threat"):
+        o = {"fp": "f" * 10, "tier": 1, "status": "x"}
+        d = dossier.build({"lead": (f, o), "members": [(f, o)], "title": "t", "sev": sev}, {"sets": {}})
+        for n, v, t in extra:
+            d.add(n, v, t)
+        cited = [x["id"] for x in d.facts if any(x["name"].endswith(c) or x["name"] == c for c in cite)]
+        return ver.certainty({"verdict": verdict, "confidence": 100, "evidence_used": cited}, kind, sev, d)
+
+    EX = {"kind": "executables", "sev": "high", "detail": "nuevo /tmp/x", "target": {"exe": "/tmp/x", "pids": [77]},
+          "harm": ["escribe en /etc"]}
+    RS = {"kind": "reverse_shell", "sev": "high", "detail": "python3 stdio → 203.0.113.5:4444",
+          "target": {"ip": "203.0.113.5", "port": 4444, "exe": "/usr/bin/python3.12", "pids": [4242], "rule": "stdio"}}
+    SD = {"kind": "integrity", "sev": "crit", "detail": "/etc/sudoers.d/x: nueva línea NOPASSWD",
+          "target": {"file": "sudoers_d", "path": "/etc/sudoers.d/x"}, "item": "/etc/sudoers.d/x", "set": "integrity"}
+
+    def test_a_clean_static_analysis_never_lowers_a_threat(self):
+        pkg = [("process[77].package", "none", "package_db")]
+        before = self.cert(self.EX, pkg, "executables", "high", ["harm_signals", ".package"])
+        after = self.cert(self.EX, pkg + [("file[/tmp/x].static_analysis", {"verdict": "clean"}, "arx")],
+                          "executables", "high", ["harm_signals", ".package", ".static_analysis"])
+        self.assertEqual(after["value"], before["value"], (before, after))
+        self.assertEqual(after["against"], 0)
+
+    def test_a_clean_static_analysis_supports_benign_only_when_cited(self):
+        extra = [("file[/tmp/x].static_analysis", {"verdict": "clean"}, "arx")]
+        cited = self.cert(self.EX, extra, "executables", "high", [".static_analysis"], verdict="benign")
+        quiet = self.cert(self.EX, extra, "executables", "high", [], verdict="benign")
+        self.assertIn("content", cited["families"])
+        self.assertNotIn("content", quiet["families"])
+
+    def test_an_intact_package_never_lowers_a_behavior(self):
+        for kind in ("reverse_shell", "ptrace_attach", "fileless_exec", "cryptominer", "attack_tool"):
+            f = {**self.RS, "kind": kind}
+            before = self.cert(f, [], kind, "high", ["target.rule"])
+            after = self.cert(f, [("process[4242].package", "python3.12", "package_db"),
+                                  ("process[4242].package_intact", True, "package_db")], kind, "high", ["target.rule"])
+            self.assertEqual(after["value"], before["value"], kind)
+            verified = self.cert({**f, "provenance": {"verified": True, "reason": "dpkg ok"}}, [], kind, "high",
+                                 ["target.rule"])
+            self.assertEqual(verified["value"], before["value"], kind)
+
+    def test_in_a_configuration_file_the_package_proves_nothing(self):
+        base = self.cert(self.SD, [], "integrity", "crit", [])
+        none = self.cert(self.SD, [("file[/etc/sudoers.d/x].package", "none", "package_db")], "integrity", "crit",
+                         [".package"])
+        self.assertNotIn("provenance", none["families"])
+        self.assertEqual(none["value"], base["value"])
+        ok = self.cert(self.SD, [("file[/etc/sudoers.d/x].package_verified", True, "repo")], "integrity", "crit", [])
+        self.assertEqual(ok["value"], base["value"])
+        clean = self.cert(self.SD, [("file[/etc/sudoers.d/x].static_analysis", {"verdict": "clean"}, "arx")],
+                          "integrity", "crit", [])
+        self.assertEqual(clean["value"], base["value"])
+
+    def test_not_being_in_an_intrusion_does_not_lower_a_threat(self):
+        base = self.cert(self.SD, [], "integrity", "crit", [])
+        out = self.cert(self.SD, [("author.account_in_an_intrusion", False, "arx"),
+                                  ("change.names_an_account_in_an_intrusion", False, "arx")], "integrity", "crit", [])
+        self.assertEqual(out["value"], base["value"])
+
+    def test_the_operator_dossier_carries_who_made_an_integrity_change(self):
+        from arx.modules import sensors
+        cfg = {"ai": {"shadow": False}}
+        eng = FakeEng([final("threat", 90, "restore_file")])
+        writer = {"exe": "/usr/bin/tee", "auid": "0", "ses": "7", "at": 1765700000.0}
+        login = {"exe": "/usr/sbin/sshd", "addr": "198.51.100.70", "acct": "root", "at": 1765699000.0}
+        with mock.patch.object(sensors, "authors_of", lambda path, since=None: [writer]), \
+                mock.patch.object(pendings, "session_login", lambda auid, ses, before=None: login):
+            operator.judge({"lead": (self.SD, {"fp": "cd" * 5}), "members": [(self.SD, {"fp": "cd" * 5})],
+                            "title": "t", "sev": "crit"}, {"sets": {"login_users": {}}}, cfg,
+                           eng_factory=lambda r: eng)
+        sent = eng.calls[0][-1]["content"]
+        self.assertIn("author.login_known_origin", sent)
+        self.assertIn("author.account_in_an_intrusion", sent)
+        # el origen desconocido, citado, es prueba de «amenaza» (familia author)
+        c = self.cert(self.SD, [("author.login_known_origin", False, "baseline")], "integrity", "crit",
+                      ["author.login_known_origin"])
+        self.assertIn("author", c["families"])
+
+
 if __name__ == "__main__":
     unittest.main()

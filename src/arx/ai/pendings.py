@@ -657,7 +657,7 @@ def legit_certainty(v: dict, d: dos.Dossier | None, kind: str = "integrity") -> 
     for f in d.facts:
         if f["id"] not in good:
             continue
-        fam, dirn = ver.judge_fact(f["name"], f["value"])
+        fam, dirn, _ = ver.weigh(f["name"], f["value"], kind, d)
         if fam is None or dirn == 0 or fam not in allowed or not ver.about_target(f["name"], d):
             continue
         fam = fam.split(":")[0]

@@ -316,6 +316,20 @@ def _login_extra(lead: dict, base: dict | None) -> dict:
     return out
 
 
+def _author_extra(lead: dict, base: dict | None) -> dict:
+    """Tercera ronda (C-4): en un cambio de integridad, quién lo escribió (auditd, sshd y la base), lo mismo que ya
+    calcula `pendings.provenance` para aceptar un cambio: el programa, la cuenta y la sesión, si la cuenta está en una
+    intrusión y si el origen de esa sesión es conocido. Un cambio desde un origen desconocido es prueba (familia
+    «author»); uno desde un origen conocido va en contra de «amenaza»."""
+    from arx.ai import pendings
+    if str(lead.get("kind") or "") not in pendings.ACCEPTABLE:
+        return {}
+    try:
+        return dict(pendings.provenance(lead, base, login_of=pendings.session_login).get("facts") or {})
+    except Exception:  # noqa: BLE001 - sin autoría, el expediente sigue sin ella
+        return {}
+
+
 # Lo que la capa determinista ya resolvió del todo: una fuerza bruta, un escaneo o una IP de mala reputación con su
 # bloqueo puesto. El modelo no añade nada (en el señuelo, rc9: 37 consultas en hora y media, casi todas «amenaza 93 %,
 # mantener» sobre una IP ya bloqueada). Si el mismo incidente trae otra cosa (un acceso, un programa), sí se juzga.
@@ -342,7 +356,8 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
     lead, outcome = incident["lead"]
     sev, kind = lead.get("sev"), str(lead.get("kind") or "")
     bfp = fingerprint.of(lead)
-    d = dossier.build(incident, base, extra={**_story_extra(lead), **_login_extra(lead, base)})
+    d = dossier.build(incident, base, extra={**_story_extra(lead), **_login_extra(lead, base),
+                                             **_author_extra(lead, base)})
     key = _trusted_key(bfp, d)
     entry, prov, model, steps_used, reused = _cached(bfp, key, now), None, None, 0, False
     hit = (entry or {}).get("verdict")

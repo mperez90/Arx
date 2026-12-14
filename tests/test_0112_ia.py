@@ -543,8 +543,8 @@ class Evidence(unittest.TestCase):
         self.assertEqual(_threat(many)["trusted_cited"], 1)
 
     def test_a_fact_against_the_verdict_subtracts_even_if_not_cited(self):
-        d = _exe_dossier([("file[/usr/local/bin/app].static_analysis", {"verdict": "clean"}, "arx")],
-                         harm=["hidden path"])
+        # (tercera ronda, C-2: un estático «clean» ya no resta; el paquete verificado de un ejecutable, sí)
+        d = _exe_dossier([("file[/usr/local/bin/app].package_verified", True, "repo")], harm=["hidden path"])
         harm_only = [f["id"] for f in d.facts if f["name"] == "harm_signals"]
         c = ver.certainty({"verdict": "threat", "confidence": 100, "evidence_used": harm_only}, "executables",
                           "high", d)
