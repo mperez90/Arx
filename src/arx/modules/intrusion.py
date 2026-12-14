@@ -711,6 +711,7 @@ SWEEP_DEPTH = 5
 # SWEEP_KEEP_MAX por contención y lo que quepa en su cuota: lo demás se queda en su sitio y se dice cuál (la cuenta ya
 # está bloqueada y sus procesos terminados; moverlo sin copia sería irreversible).
 SWEEP_KEEP_MAX = 256
+SWEEP_HASH_CPU_S = 60.0   # tercera ronda (O-N8): el sha256 entero de lo barrido, como mucho esto de CPU en total
 
 
 def _since(actor: dict) -> float:
@@ -854,10 +855,14 @@ def _sweep_drops(user: str, ran=()) -> list[str]:
     ran = set(ran or ())
     found.sort(key=lambda p: (p not in ran, p))
     half = response._vault_limits()[0] // 2
+    t0 = time.process_time()
     moved, neutralized, failed, copies = [], [], [], 0
     for path in found:
         # el barrido, como mucho hasta la mitad de la cuota: lo demás queda para la persistencia (tercera ronda, O-N1)
-        q = response.quarantine_file(path, no_copy=copies >= SWEEP_KEEP_MAX or response.vault_usage() >= half)
+        # y el sha256 entero de todo lo barrido, con su propio tope de CPU (tercera ronda, O-N8)
+        left = max(0.0, SWEEP_HASH_CPU_S - (time.process_time() - t0))
+        q = response.quarantine_file(path, no_copy=copies >= SWEEP_KEEP_MAX or response.vault_usage() >= half,
+                                     hash_budget=min(response.HASH_CPU_S, left))
         how = getattr(q, "how", "moved") if q else None
         if how in ("moved", "link"):
             moved.append(path)

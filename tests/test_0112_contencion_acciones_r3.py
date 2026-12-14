@@ -503,5 +503,32 @@ class ScriptOfAnEndedProcess(Isolated):
         self.assertIn("desconocida", response._keep_script("/etc/marca", pid, hint))
 
 
+# ── 12 · O-N8: el sha256 entero también de lo grande en tamaño lógico ────────────────────────────────────────────
+class FullHashOfLogicallyBig(Isolated):
+
+    def test_a_dropper_fattened_past_the_limit_gets_its_real_sha256_for_the_report_and_vaccines(self):
+        import hashlib
+        p = os.path.join(self.d, "tmp", "xmrig")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            f.write(b"\x7fELF" + b"A" * 4092)
+        os.truncate(p, 80 << 20)                                         # 80 MiB lógicos, 4 KiB de verdad
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+        q = response.quarantine_file(p)
+        self.assertEqual(q.how, "moved")
+        self.assertEqual(self.manifest()[str(q)]["sha256"], h.hexdigest())   # llega al informe, a las vacunas, al dedup
+
+    def test_past_its_cpu_budget_it_keeps_the_data_hash_and_says_so(self):
+        p = self.file("tmp/y", b"\x7fELF" + b"B" * 4092)
+        os.truncate(p, 80 << 20)
+        q = response.quarantine_file(p, hash_budget=0.0)
+        m = self.manifest()[str(q)]
+        self.assertIsNone(m["sha256"])
+        self.assertTrue(m["sparse_sha256"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2292,12 +2292,48 @@ class _TooBig(Exception):
     datos, o un fichero que crece mientras se copia)."""
 
 
+HASH_CPU_S = 5.0   # tercera ronda (O-N8): lo más que se gasta en el sha256 entero de UN fichero (CPU)
+
+
+class _Hashes:
+    """El sha256 del contenido entero (huecos incluidos, como ceros) mientras quepa en su presupuesto de CPU, y el de
+    los tramos con datos y su posición, siempre (por si el entero no llega). `full` es None si se pasó del tope."""
+
+    def __init__(self, budget: float | None = HASH_CPU_S):
+        self.full, self.sparse = hashlib.sha256(), hashlib.sha256()
+        self.deadline = None if budget is None else time.process_time() + budget
+
+    def _check(self):
+        if self.full is not None and self.deadline is not None and time.process_time() > self.deadline:
+            self.full = None
+
+    def zeros(self, n: int) -> None:
+        if self.full is not None:
+            while n > 0 and self.full is not None:
+                k = min(len(_ZEROS), n)
+                self.full.update(memoryview(_ZEROS)[:k])
+                n -= k
+                self._check()
+
+    def data(self, off: int, chunk: bytes) -> None:
+        if self.full is not None:
+            self.full.update(chunk)
+            self._check()
+        if chunk.count(0) != len(chunk):
+            self.sparse.update(off.to_bytes(8, "little") + chunk)
+
+    def result(self) -> dict:
+        return {"sha256": self.full.hexdigest() if self.full is not None else None,
+                "sparse_sha256": self.sparse.hexdigest()}
+
+
 def _copy_sparse(src: int, dst: int, size: int, digest, full_hash: bool = True, limit: int | None = None) -> int:
     """Copia `size` bytes de `src` a `dst` sin escribir los huecos (SEEK_DATA/SEEK_HOLE, y un trozo que es todo ceros
-    tampoco se escribe: 03-H11, un fichero disperso de 256 MiB con 4 KiB de datos ocupa 4 KiB en el vault). Con
-    `full_hash`, el hash es el del contenido entero, huecos incluidos (son ceros); sin él (un fichero lógicamente
-    enorme), solo de los tramos con datos y su posición, para que la CPU sea la de los datos. Lee por pread. `limit`:
-    lo escrito no pasa de ahí (`_TooBig`). Devuelve los bytes copiados (si el fichero menguó mientras, menos)."""
+    tampoco se escribe: 03-H11, un fichero disperso de 256 MiB con 4 KiB de datos ocupa 4 KiB en el vault). `digest`:
+    un hashlib (el contenido entero, huecos como ceros) o un `_Hashes` (el entero con tope de CPU, y el de los datos).
+    Lee por pread. `limit`: lo escrito no pasa de ahí (`_TooBig`). Devuelve los bytes copiados (si el fichero menguó
+    mientras, menos)."""
+    hashes = digest if isinstance(digest, _Hashes) else None
     seek_data, seek_hole = getattr(os, "SEEK_DATA", None), getattr(os, "SEEK_HOLE", None)
     off, written = 0, 0
     while off < size:
@@ -2307,11 +2343,16 @@ def _copy_sparse(src: int, dst: int, size: int, digest, full_hash: bool = True, 
                 data_at = min(os.lseek(src, off, seek_data), size)
             except OSError as e:
                 data_at = size if e.errno == errno.ENXIO else off   # ENXIO: de aquí al final, hueco
-        while off < data_at:   # el hueco: ceros en el hash, nada en el disco
-            n = min(len(_ZEROS), data_at - off)
-            if full_hash:
-                digest.update(memoryview(_ZEROS)[:n])
-            off += n
+        if data_at > off:   # el hueco: ceros en el hash, nada en el disco
+            if hashes is not None:
+                hashes.zeros(data_at - off)
+            elif full_hash:
+                n = data_at - off
+                while n > 0:
+                    k = min(len(_ZEROS), n)
+                    digest.update(memoryview(_ZEROS)[:k])
+                    n -= k
+            off = data_at
         if off >= size:
             break
         hole_at = size
@@ -2325,10 +2366,10 @@ def _copy_sparse(src: int, dst: int, size: int, digest, full_hash: bool = True, 
             if not chunk:
                 os.ftruncate(dst, off)
                 return off
-            if full_hash:
+            if hashes is not None:
+                hashes.data(off, chunk)
+            elif full_hash:
                 digest.update(chunk)
-            elif chunk.count(0) != len(chunk):
-                digest.update(off.to_bytes(8, "little") + chunk)
             if chunk.count(0) != len(chunk):   # lo que es todo ceros se queda en hueco también en la copia
                 written += len(chunk)
                 if limit is not None and written > limit:
@@ -2356,12 +2397,41 @@ def _sha_fd(fd: int, size: int) -> tuple[str, bool]:
     return h.hexdigest(), False
 
 
-def _hash_only(fd: int, size: int, full_limit: int) -> dict:
-    """El hash de lo que no se copia: entero hasta `full_limit` (el tope por fichero); por encima, el del primer MiB y el
-    tamaño (un fichero de 1 TB disperso no puede tener a Arx hasheando ceros una hora)."""
-    if size <= full_limit:
-        return {"sha256": _sha_fd(fd, size)[0]}
-    return {"sha256": None, "head_sha256": hashlib.sha256(os.pread(fd, 1 << 20, 0)).hexdigest()}
+def _hash_only(fd: int, size: int, budget: float | None = HASH_CPU_S) -> dict:
+    """El hash de lo que no se copia, en streaming y saltando los huecos (tercera ronda, O-N8): el sha256 entero si cabe
+    en su presupuesto de CPU (un fichero lógicamente enorme y disperso no puede tener a Arx hasheando ceros una hora);
+    el de los tramos con datos, siempre; y el del primer MiB."""
+    hashes = _Hashes(budget)
+    seek_data, seek_hole = getattr(os, "SEEK_DATA", None), getattr(os, "SEEK_HOLE", None)
+    off = 0
+    while off < size:
+        data_at = off
+        if seek_data is not None:
+            try:
+                data_at = min(os.lseek(fd, off, seek_data), size)
+            except OSError as e:
+                data_at = size if e.errno == errno.ENXIO else off
+        if data_at > off:
+            hashes.zeros(data_at - off)
+            off = data_at
+        if off >= size:
+            break
+        hole_at = size
+        if seek_hole is not None:
+            try:
+                hole_at = min(max(os.lseek(fd, off, seek_hole), off + 1), size)
+            except OSError:
+                hole_at = size
+        while off < hole_at:
+            chunk = os.pread(fd, min(1 << 20, hole_at - off), off)
+            if not chunk:
+                break
+            hashes.data(off, chunk)
+            off += len(chunk)
+        else:
+            continue
+        break
+    return {**hashes.result(), "head_sha256": hashlib.sha256(os.pread(fd, 1 << 20, 0)).hexdigest()}
 
 
 def _same_blob(manifest: dict, digest: str, size: int, exclude: str) -> str | None:
@@ -2428,7 +2498,8 @@ def kept_text(q, path: str) -> str:
 
 def quarantine_file(path: str, source: str | None = None, remove: bool = True,
                     restorable: bool | None = None, bfp: str | None = None,
-                    fd: int | None = None, no_copy: bool = False, persistence: bool = False) -> Kept | None:
+                    fd: int | None = None, no_copy: bool = False, persistence: bool = False,
+                    hash_budget: float | None = HASH_CPU_S) -> Kept | None:
     """Mueve un fichero al vault en cuarentena (evidencia preservada). Devuelve su entrada (`Kept`).
 
     `source` es de dónde leerlo si ya no está en `path`: un dropper que se borró a sí mismo solo
@@ -2463,7 +2534,7 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
         if not stat.S_ISREG(st.st_mode):
             return None
     try:
-        return _keep(fd, st, path, remove, restorable, bfp, no_copy, persistence)
+        return _keep(fd, st, path, remove, restorable, bfp, no_copy, persistence, hash_budget)
     except OSError:
         return None
     finally:
@@ -2542,7 +2613,8 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
 
 
 def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool | None,
-          bfp: str | None, no_copy: bool = False, persistence: bool = False) -> Kept | None:
+          bfp: str | None, no_copy: bool = False, persistence: bool = False,
+          hash_budget: float | None = HASH_CPU_S) -> Kept | None:
     from arx.modules import safepath, selinux
     quota, cap = _vault_limits()
     stamp = _stamp(path)
@@ -2572,11 +2644,10 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
             why = tr("the vault is at its quota ({n} MiB)", n=quota >> 20)
     if why is None:
         q = _vault_dir() / f"q-{stamp}"
-        full = st.st_size <= cap
-        digest = hashlib.sha256()
+        digest = _Hashes(hash_budget)   # el sha256 entero en streaming, con tope de CPU (tercera ronda, O-N8)
         out = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            size = _copy_sparse(fd, out, st.st_size, digest, full_hash=full, limit=cap)
+            size = _copy_sparse(fd, out, st.st_size, digest, limit=cap)
         except _TooBig:
             os.close(out)
             os.unlink(q)
@@ -2586,11 +2657,8 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
             os.unlink(q)
             raise
     if why is not None:
-        return _keep_without_copy(fd, st, path, meta, remove, cap, why, stamp, persistence)
-    if full:
-        meta.update(sha256=digest.hexdigest(), size=size)
-    else:
-        meta.update(sha256=None, sparse_sha256=digest.hexdigest(), size=size)
+        return _keep_without_copy(fd, st, path, meta, remove, cap, why, stamp, persistence, hash_budget)
+    meta.update(**digest.result(), size=size)
     manifest = config.read_json(_vault_manifest_path(), {})
     same = _same_blob(manifest, meta["sha256"], size, str(q)) if meta["sha256"] else None
     if same:   # el mismo contenido ya está: un enlace duro en vez de otra copia (cada entrada sigue con su id)
@@ -2625,7 +2693,7 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
 
 
 def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remove: bool, cap: int, why: str,
-                       stamp: str, persistence: bool = False) -> Kept | None:
+                       stamp: str, persistence: bool = False, hash_budget: float | None = HASH_CPU_S) -> Kept | None:
     """Lo que no cabe: su hash (acotado) y sus metadatos. Si había que retirarlo, se neutraliza por su descriptor:
     sin permisos y de root (su modo y dueño quedan anotados: `arx restore` se los devuelve). Nunca queda en su sitio
     vivo y ejecutable para su cuenta.
@@ -2635,7 +2703,7 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
     quita ESTE nombre (unlink del mismo inodo); los otros nombres del mismo directorio quedan anotados para que
     `arx restore` lo devuelva. Uno de root con otros nombres no se toca (puede ser de otro): se avisa."""
     from arx.modules import safepath
-    entry = {**meta, **_hash_only(fd, st.st_size, cap), "hash_only": True, "why": why,
+    entry = {**meta, **_hash_only(fd, st.st_size, hash_budget), "hash_only": True, "why": why,
              "dev": st.st_dev, "ino": st.st_ino}
     neutralized = False
     if remove and (st.st_nlink == 1 or st.st_uid != 0):

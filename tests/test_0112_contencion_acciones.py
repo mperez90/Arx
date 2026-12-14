@@ -366,9 +366,9 @@ class VaultLimits(Isolated):
         self.assertEqual(q.how, "neutralized")
         self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0)           # ni se ejecuta ni se lee
         item = next(i for i in response.list_quarantine() if i.get("neutralized"))
-        m = self.manifest()[str(q)]                     # el hash, acotado: entero hasta el tope; por encima, su cabeza
+        m = self.manifest()[str(q)]                     # el hash entero (en streaming, con tope de CPU) y su cabeza
         self.assertEqual(m["head_sha256"], hashlib.sha256(data[:1 << 20]).hexdigest())
-        self.assertIsNone(item["sha256"])
+        self.assertEqual(item["sha256"], hashlib.sha256(data).hexdigest())
         self.assertEqual([u["kind"] for u in response.undoable()], ["quarantine"])
         self.assertTrue(response.restore_quarantined(item["id"]).startswith("restaurado"))
         self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755)       # arx restore le devuelve su modo
