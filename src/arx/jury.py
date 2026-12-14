@@ -52,7 +52,14 @@ CONFIRMING = frozenset({"auth_attempts", "intrusion_actor", "blocked_here", "sam
 # este host late también, `beacon_here`; si un servicio suyo tiene ese destino aprendido, `legit_service_dest` veta.
 BEACON_CONFIRMING = frozenset({"beacon_corroborated"})
 BEACON_VETO = frozenset({"legit_service_dest", "legit_established_login"})
+# revisión 0.1.2 (S2): re-verificar las firmas de los informantes no es evidencia propia (ya lo hizo la autoridad). Un
+# caso «beacon» solo se aprueba si, además, BEACON_MIN_OWN jurados traen algo de su host: el mismo latido o lo que
+# confirma un caso normal (intentos de acceso, un bloqueo, una intrusión desde esa IP).
+BEACON_OWN = frozenset({"beacon_here"}) | CONFIRMING
+BEACON_MIN_OWN = 2
+# quórum de informantes (decisión para Mauricio): 3 de sistemas autónomos distintos, o 5 de prefijos distintos
 BEACON_MIN_REPORTERS = 3
+BEACON_MIN_REPORTERS_ANY_ASN = 5
 BEACON_PERIOD_TOL = 0.25       # periodos compatibles: a ±25 % del de quien abre el caso
 BEACON_WINDOW_S = 72 * 3600    # los informes de un mismo latido, en tres días
 BEACON_ITEM_TTL_S = 72 * 3600  # lo aprobado se corta tres días (un C2 que cambia de IP no merece una semana)
@@ -181,7 +188,8 @@ def caps(n: int) -> dict:
 
 
 def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dict, n: int | None = None,
-         recused: set | frozenset = frozenset(), net: str = "prod", keep: list | None = None) -> list[dict] | None:
+         recused: set | frozenset = frozenset(), net: str = "prod", keep: list | None = None,
+         others: list | tuple = ()) -> list[dict] | None:
     """El jurado de un caso (n entradas de la piscina, en orden de sorteo) o None si la piscina no da para tanto.
 
     `reporter`: {node, asn, country, prefix_h} de quien informa. `recused`: llaves que se recusaron firmando. `keep`:
@@ -196,7 +204,7 @@ def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dic
     # el jurado a conservar es el de ANTES de esta recusación (keep explícito, o el que saldría sin recusar nada): así
     # una recusación nunca reordena a los demás ni abre la puerta a quien los topes dejaban fuera
     if keep is None and recused:
-        base = draw(cid, round_, randomness, pool, reporter, n, net=net)
+        base = draw(cid, round_, randomness, pool, reporter, n, net=net, others=others)
         keep = [p["node"] for p in base] if base else []
     used = {"asn": {}, "prefix": {}, "country": {}}
     panel = []
@@ -209,6 +217,11 @@ def draw(cid: str, round_: int, randomness: str, pool: list[dict], reporter: dic
         if p["node"] == reporter.get("node") or p["node"] in recused:
             continue
         if net != "lab" and any(p.get(k) is None or p.get(k) == reporter.get(k) for k in ("asn", "country", "prefix_h")):
+            continue
+        # 0.1.2 (S2): en un caso con corroboración, tampoco quien corrobora ni su red: votaría su propio informe
+        if any(p["node"] == o.get("node") or (net != "lab" and any(p.get(k) == o.get(k) for k in
+                                                                   ("asn", "country", "prefix_h")))
+               for o in others or () if isinstance(o, dict)):
             continue
         keys = {"asn": p["asn"], "prefix": p["prefix_h"], "country": p["country"]}
         if any(used[k].get(v, 0) >= lim[k] for k, v in keys.items()):
@@ -352,13 +365,21 @@ def vote_problem(body, net: str, cid: str, round_: int, root: str, target: dict,
     return None
 
 
-def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod") -> dict:
+def tally(panel: list[str], votes: dict[str, dict], n: int, net: str = "prod", kind: str | None = None) -> dict:
     """El recuento de un caso. `panel`: las llaves del jurado (sin recusados); `votes`: llave → cuerpo de voto ya
-    abierto y comprobado (vote_problem). Quien no votó no confirma."""
+    abierto y comprobado (vote_problem). Quien no votó no confirma. Un caso «beacon» además necesita BEACON_MIN_OWN
+    confirmaciones con evidencia del propio host del jurado (S2)."""
     confirms = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm")
     vetoes = [k for k in panel if (votes.get(k) or {}).get("verdict") == "veto"]
-    return {"confirms": confirms, "vetoes": vetoes, "voted": sum(1 for k in panel if k in votes),
-            "need": need(n, net), "approved": confirms >= need(n, net) and not vetoes}
+    approved = confirms >= need(n, net) and not vetoes
+    out = {"confirms": confirms, "vetoes": vetoes, "voted": sum(1 for k in panel if k in votes), "need": need(n, net)}
+    if kind == "beacon":
+        own = sum(1 for k in panel if (votes.get(k) or {}).get("verdict") == "confirm"
+                  and set((votes.get(k) or {}).get("signals") or ()) & BEACON_OWN)
+        out["own"] = own
+        approved = approved and own >= (1 if net == "lab" else BEACON_MIN_OWN)
+    out["approved"] = approved
+    return out
 
 
 # ── lo que comprueba cada Arx antes de aplicar un ítem del canal «red» ───────
@@ -417,11 +438,11 @@ def verify_item(item, net: str, issued: int, unseal, bodies: dict | None = None)
         if why:
             return None, f"vote: {why}"
         votes[juror] = body
-    res = tally(panel, votes, n, net)
+    res = tally(panel, votes, n, net, item.get("kind"))
     if res["vetoes"]:
         return None, "vetoed"
     if not res["approved"]:
-        return None, "not enough confirmations"
+        return None, "not enough confirmations" if res["confirms"] < res["need"] else "no juror saw it from its own host"
     if bodies is not None:
         bodies.update(votes)
     return ip, ""

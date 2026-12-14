@@ -508,7 +508,14 @@ def report_entry(finding: dict) -> dict | None:
         return None
     if not (t.get("literal_ip") or t.get("reputation")):
         return None
+    # revisión 0.1.2 (O8): las DNS de un contenedor con su red no se ven (salen por FORWARD), así que todo destino suyo
+    # parecería «sin DNS»: tres hosts con la misma imagen popular llevarían a la red una IP legítima. No se informa.
+    if t.get("container") or str(t.get("principal") or "").startswith(("image:", "container:")) or t.get("src"):
+        return None
     from arx import jury
+    from arx.modules import cdn
+    if cdn.is_cdn(str(t.get("ip") or "")):
+        return None   # una IP de CDN la comparten miles de sitios: nunca se lleva a la red por un latido
     ip = jury.target_ip(t.get("ip"))
     port, period, beats = t.get("port"), t.get("period_s"), t.get("beats")
     if not ip or type(port) is not int or type(period) is not int or type(beats) is not int:
@@ -629,15 +636,29 @@ def review(s: dict, ident: dict, panel: dict, body: dict, post, now: float, judg
             continue   # el relevo no puede cambiar un informe: lo atan el case_id y el hash que firmó la autoridad
         sealed.append(rep)
     signals = juror_signals(body, sealed, s["net"], consensus.unseal)
+    # lo que sabe ESTE host de esa IP, como en cualquier caso (S2): su propia evidencia, y el veto de quien entra de
+    # verdad desde ahí hace tiempo
+    ip = body["target"]["value"]
+    know = peers.local_knowledge(ip, now)
+    for sig in ("auth_attempts", "intrusion_actor", "blocked_here"):
+        if know.get(sig):
+            signals.add(sig)
+    legit_login = bool(know.get("legit_since") and know["legit_since"] <= int(body["at"]) - peers.VETO_MIN_AGE_S
+                       and not know.get("flagged"))
     llm = "none"
-    if "legit_service_dest" in signals:
+    if legit_login:
+        verdict, signals = "veto", {"legit_established_login"}
+    elif "legit_service_dest" in signals:
         verdict, signals = "veto", {"legit_service_dest"}
     elif signals & jury.BEACON_CONFIRMING:
         b = body.get("beacon") or {}
         res = judge({"target_kind": "beacon", "tactics": ["TA0011", "T1071"],
                      "beacon": {"period_s": b.get("period"), "beats": b.get("beats"), "tests": b.get("tests"),
                                 "reporters": jury.beacon_quorum(body, sealed, s["net"], consensus.unseal)},
-                     "this_server": {"beats_to_it_too": "beacon_here" in signals}}) or {}
+                     "this_server": {"beats_to_it_too": "beacon_here" in signals,
+                                     "auth_attempts_30d": know.get("auth_attempts", 0),
+                                     "blocked_here_30d": know.get("blocked_here", 0),
+                                     "intrusion_from_it": bool(know.get("intrusion_actor"))}}) or {}
         llm = res.get("verdict") if res.get("verdict") in jury.LLM_VERDICTS else "none"
         verdict = "confirm" if llm == "confirm" else "insufficient"
     else:

@@ -727,8 +727,9 @@ class Authority:
         recused = set(json.loads(case["recused"] or "[]")) | {juror}
         entries = json.loads(self.store.one("SELECT entries FROM pools WHERE h = ?", case["pool_h"])["entries"])
         prior = [p["node"] for p in json.loads(case["panel"] or "[]")]   # conservar a los demás en su sitio
+        corr = [c["case_id"] for c in json.loads(case["corroboration"] or "[]")] if case["corroboration"] else []
         panel = jury.draw(case["case_id"], case["round"], case["randomness"], entries, json.loads(case["reporter"]),
-                          case["n"], recused=recused, net=self.net, keep=prior)
+                          case["n"], recused=recused, net=self.net, keep=prior, others=self._corroborators(corr))
         if panel is None:
             self._close(case["case_id"], "rejected", "no_jury")
             return
@@ -832,25 +833,27 @@ class Authority:
     # puede elegir jurado), y los demás quedan unidos a él («merged») como su corroboración, que va en el panel.
     def _beacon_group(self, target: str) -> tuple | None:
         """(caso que se sortea, miembros) del primer quórum de ese objetivo, en orden de case_id: cada caso en espera,
-        por turno, reúne los compatibles con él (jury.beacon_compatible) de redes, países y prefijos que aún no estén;
-        el primero que llega a BEACON_MIN_REPORTERS es el caso. Así todo nodo honesto llega al mismo, y uno raro (otro
-        periodo, otro puerto) no bloquea a los demás."""
+        por turno, reúne los compatibles con él (jury.beacon_compatible), uno por prefijo de red. Hay quórum con
+        BEACON_MIN_REPORTERS de sistemas autónomos distintos o BEACON_MIN_REPORTERS_ANY_ASN de prefijos distintos (en el
+        laboratorio, nodos distintos). Así todo nodo honesto llega al mismo, y uno raro no bloquea a los demás."""
         rows = self.store.all("SELECT * FROM cases WHERE target = ? AND kind = 'beacon' AND status = 'waiting' "
                               "AND report IS NOT NULL ORDER BY case_id", target)
         for lead in rows:
             report = json.loads(lead["report"] or "{}")
-            used: dict[str, set] = {"asn": set(), "country": set(), "prefix_h": set()}
-            members = []
+            prefixes, members = set(), []
             for r in [lead] + [r for r in rows if r["case_id"] != lead["case_id"]]:
                 if r is not lead and not jury.beacon_compatible(report, json.loads(r["report"] or "{}")):
                     continue
                 who = json.loads(r["reporter"] or "{}")
-                if self.net != "lab" and any(who.get(k) in (None, "") or who.get(k) in used[k] for k in used):
-                    continue   # dos informes desde la misma red, país o prefijo cuentan como uno
-                for k in used:
-                    used[k].add(who.get(k))
+                key = who.get("node") if self.net == "lab" else who.get("prefix_h")
+                if key in (None, "") or key in prefixes:
+                    continue   # dos informes desde el mismo prefijo cuentan como uno
+                prefixes.add(key)
                 members.append(r)
-            if len(members) >= jury.BEACON_MIN_REPORTERS:
+            asns = {json.loads(m["reporter"] or "{}").get("asn") for m in members}
+            if (self.net == "lab" and len(members) >= jury.BEACON_MIN_REPORTERS) or \
+                    len(asns - {None, ""}) >= jury.BEACON_MIN_REPORTERS or \
+                    len(members) >= jury.BEACON_MIN_REPORTERS_ANY_ASN:
                 return lead, members
         return None
 
@@ -912,7 +915,8 @@ class Authority:
                 if why:
                     self._close(case["case_id"], "rejected", why)
                     continue
-                self._draw(case, round_, randomness, now)
+                self._draw(case, round_, randomness, now,
+                           others=self._corroborators([m["case_id"] for m in beacon[1]]) if beacon else ())
                 if beacon and self.store.one("SELECT 1 FROM cases WHERE case_id = ? AND status = 'drawn'",
                                              case["case_id"]):
                     self.store.db.execute("UPDATE cases SET corroboration = ? WHERE case_id = ?",
@@ -921,11 +925,21 @@ class Authority:
                         self.store.db.execute("UPDATE cases SET status = 'merged', reason = ? WHERE case_id = ?",
                                               (case["case_id"], m["case_id"]))
 
-    def _draw(self, case, round_: int, randomness: str, now: int) -> None:
+    def _corroborators(self, ids) -> list:
+        """Las redes (node, asn, country, prefix_h) de quienes corroboran un caso «beacon»: fuera del jurado (S2)."""
+        out = []
+        for cid in ids or ():
+            row = self.store.one("SELECT reporter FROM cases WHERE case_id = ?", cid)
+            if row and row["reporter"]:
+                out.append(json.loads(row["reporter"]))
+        return out
+
+    def _draw(self, case, round_: int, randomness: str, now: int, others=()) -> None:
         pool = self.store.one("SELECT * FROM pools WHERE h = ?", jury.pool_hour(case["at"]))
         entries = json.loads(pool["entries"])
         n = jury.jury_size(len(entries), self.net)
-        panel = jury.draw(case["case_id"], round_, randomness, entries, json.loads(case["reporter"]), n, net=self.net)
+        panel = jury.draw(case["case_id"], round_, randomness, entries, json.loads(case["reporter"]), n, net=self.net,
+                          others=others)
         if panel is None:
             self._close(case["case_id"], "rejected", "no_jury")
             return
@@ -961,7 +975,7 @@ class Authority:
                 votes = {k: v for k, v in self._votes(case["case_id"]).items() if k in keys}
                 if int(self.clock()) < case["deadline"] and len(votes) < len(keys):
                     continue
-                result = jury.tally(keys, votes, case["n"], self.net)
+                result = jury.tally(keys, votes, case["n"], self.net, case["kind"])
                 veto_networks = {p["asn"] for p in panel if p["node"] in result["vetoes"]}
                 if len(veto_networks) >= 2:
                     self._close(case["case_id"], "rejected", "veto")
@@ -1015,7 +1029,7 @@ class Authority:
                 raise ValueError("no escalated case with that id")
             keys = [p["node"] for p in json.loads(case["panel"])]
             votes = {k: v for k, v in self._votes(case_id).items() if k in keys}
-            result = jury.tally(keys, votes, case["n"], self.net)
+            result = jury.tally(keys, votes, case["n"], self.net, case["kind"])
             if result["confirms"] < result["need"]:
                 raise ValueError(f"only {result['confirms']} of {result['need']} confirmations: every Arx would reject it")
             self._close(case_id, "approved", f"review: {case['reason']}")

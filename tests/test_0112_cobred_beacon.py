@@ -1,5 +1,6 @@
 """0.1.2 · cobertura-red, 06-H4 e idea C: latidos de un C2 por su periodicidad (beacon) y el jurado de latidos (un caso
 «beacon» que solo se abre con varios hosts de redes distintas, y lo que comprueba cada jurado)."""
+import json
 import os
 import random
 import shutil
@@ -277,6 +278,38 @@ class BeaconJury(unittest.TestCase):
                          "veto without evidence")
 
 
+class OwnEvidence(unittest.TestCase):
+    def test_a_beacon_case_needs_two_jurors_with_evidence_of_their_own(self):
+        panel = [f"{i:064x}" for i in range(7)]
+        corr = {"verdict": "confirm", "signals": ["beacon_corroborated"]}
+        own = {"verdict": "confirm", "signals": ["beacon_corroborated", "beacon_here"]}
+        votes = {k: corr for k in panel}
+        self.assertFalse(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
+        votes[panel[0]] = own
+        self.assertFalse(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
+        votes[panel[1]] = {"verdict": "confirm", "signals": ["beacon_corroborated", "blocked_here"]}
+        self.assertTrue(jury.tally(panel, votes, 7, "prod", "beacon")["approved"])
+        self.assertTrue(jury.tally(panel, {k: corr for k in panel}, 7, "prod", "c2")["approved"])
+
+    def test_corroborators_and_their_networks_are_never_jurors(self):
+        pool = [{"node": f"{i:064x}", "x25519": "0" * 64, "asn": 100 + i, "country": f"C{i}", "prefix_h": f"p{i}"}
+                for i in range(40)]
+        reporter = dict(pool[0])
+        others = [dict(pool[1]), {**pool[2], "node": "f" * 64}]   # un nodo y una red (el ASN de pool[2])
+        panel = jury.draw("a" * 64, 1, "b" * 64, pool, reporter, 7, others=others)
+        nodes = {p["node"] for p in panel}
+        self.assertNotIn(pool[1]["node"], nodes)
+        self.assertNotIn(pool[2]["node"], nodes)
+
+    def test_a_container_or_a_cdn_is_never_reported(self):
+        base = {"kind": "beacon", "target": {"ip": C2, "port": 443, "period_s": 300, "beats": 40, "tests": 2,
+                                             "literal_ip": True}}
+        self.assertIsNotNone(beacon.report_entry(base))
+        self.assertIsNone(beacon.report_entry({**base, "target": {**base["target"], "container": "image:x"}}))
+        self.assertIsNone(beacon.report_entry({**base, "target": {**base["target"], "src": "172.17.0.2"}}))
+        self.assertIsNone(beacon.report_entry({**base, "target": {**base["target"], "ip": "104.16.248.249"}}))
+
+
 class AuthorityQuorum(unittest.TestCase):
     """De punta a punta con la autoridad de verdad (sus pruebas traen el relevo, drand y el reloj de mentira)."""
 
@@ -284,23 +317,28 @@ class AuthorityQuorum(unittest.TestCase):
         import test_0123_authority as ta
         w = ta.mature(self)
         w.ready_for_a_report()
-        r0, r1, r2, r12 = w.nodes[0], w.nodes[1], w.nodes[2], w.nodes[12]   # 12 comparte país con 0
+        r0, r1, r2 = w.nodes[0], w.nodes[1], w.nodes[2]
+        same_asn = w.nodes[3]
+        same_asn.asn = r0.asn                       # otro prefijo, el mismo sistema autónomo que r0
+        w.relay.beat(same_asn)
         extra = {"kind": "beacon", "tactics": ["T1071", "TA0011"], "ai": {"verdict": "confirm", "confidence": 80},
                  "beacon": {"port": 443, "period": 300, "beats": 40, "tests": 2}}
         lead = w.report(r0, target=C2, **extra)
         w.cycle()
         w.t = jury.draw_time(w.case(lead)["at"]) + 1
         w.beat_all()
+        w.relay.beat(same_asn)
         w.cycle()
         self.assertEqual(w.case(lead)["status"], "waiting")                 # solo, no hay caso
-        w.report(r12, target=C2, **extra)                                     # mismo país: no suma
+        w.report(same_asn, target=C2, relay={"asn": r0.asn}, **extra)         # mismo ASN que r0: no suma un ASN
+        w.cycle()
+        w.report(r1, target=C2, **extra)
         w.cycle()
         w.t += 600
         w.beat_all()
+        w.relay.beat(same_asn)
         w.cycle()
-        self.assertEqual(w.case(lead)["status"], "waiting")
-        w.report(r1, target=C2, **extra)
-        w.cycle()
+        self.assertEqual(w.case(lead)["status"], "waiting")                 # dos ASN: aún no
         w.t += 3600
         w.ready_for_a_report()
         third = w.report(r2, target=C2, **extra)
@@ -314,21 +352,43 @@ class AuthorityQuorum(unittest.TestCase):
         self.assertEqual(len(drawn), 1)
         drawn = drawn[0]
         merged = sorted(c["case_id"] for c in cases.values() if c["status"] == "merged")
-        self.assertEqual(len(merged), 2)
         self.assertTrue(all(cases[m]["reason"] == drawn["case_id"] for m in merged))
-        waiting = [c for c in cases.values() if c["status"] == "waiting"]
-        self.assertEqual(len(waiting), 1)                                     # el de la misma red que otro, aparte
         group = [cases[m] for m in merged] + [drawn]
         self.assertEqual(drawn["round"], jury.drand_round(max(c["at"] for c in group)))
         self.assertIn(third, {c["case_id"] for c in group})
         ids = [drawn["case_id"]]
         panel = w.panel(ids[0])
         self.assertEqual(sorted(c["case_id"] for c in panel["corroboration"]), merged)
-        for member in panel["panel"]:
-            w.vote(ids[0], member["node"], "confirm", signals=["beacon_corroborated"], panel=panel)
+        reporters = {json.loads(c["reporter"])["node"] for c in group}
+        self.assertFalse(reporters & {m["node"] for m in panel["panel"]})   # quien corrobora no es jurado (S2)
+        members = [m["node"] for m in panel["panel"]]
+        # todos confirman por la corroboración, pero ninguno con evidencia de su host: no basta (S2)
+        for node in members:
+            w.vote(ids[0], node, "confirm", signals=["beacon_corroborated"], panel=panel)
         w.cycle()
-        self.assertEqual(w.case(ids[0])["status"], "escalated")             # arranque: revisión humana
-        w.authority.approve(ids[0])
+        self.assertEqual((w.case(ids[0])["status"], w.case(ids[0])["reason"]), ("rejected", "confirmations"))
+
+    def test_with_own_evidence_from_two_jurors_it_goes_to_review_and_then_the_channel(self):
+        import test_0123_authority as ta
+        w = ta.mature(self)
+        w.ready_for_a_report()
+        extra = {"kind": "beacon", "tactics": ["T1071", "TA0011"], "ai": {"verdict": "confirm", "confidence": 80},
+                 "beacon": {"port": 443, "period": 300, "beats": 40, "tests": 2}}
+        ids = []
+        for node in w.nodes[:3]:
+            ids.append(w.report(node, target=C2, **extra))
+            w.cycle()
+        w.t = jury.draw_time(max(w.case(c)["at"] for c in ids)) + 1
+        w.beat_all()
+        w.cycle()
+        lead = min(ids)
+        panel = w.panel(lead)
+        for i, member in enumerate(panel["panel"]):
+            w.vote(lead, member["node"], "confirm", panel=panel,
+                   signals=["beacon_corroborated", "beacon_here"] if i < 2 else ["beacon_corroborated"])
+        w.cycle()
+        self.assertEqual(w.case(lead)["status"], "escalated")             # arranque: revisión humana
+        w.authority.approve(lead)
         w.cycle()
         feed = w.published("network.json", "feed")
         (item,) = feed["items"]
