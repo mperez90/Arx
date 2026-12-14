@@ -20,7 +20,8 @@ const DAY = 86400;
 const VERDICTS = ["confirm", "insufficient", "veto", "recuse"];
 const ATTEST_B64 = /^[A-Za-z0-9+/]{4,11996}={0,2}$/;
 // Topes por prefijo y día (una red no da de alta un enjambre de llaves ni llena D1) y globales por día (vars)
-const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30 };
+// 0.1.2 (02-H12, OWASP API4): también los votos, por prefijo y día; un voto exige además un latido previo del jurado
+const PER_PREFIX_DAY = { nodes: 20, reports: 40, samples: 30, votes: 100 };
 const GLOBAL_DAY = { MAX_NEW_NODES_DAY: 500, MAX_REPORTS_DAY: 2000, MAX_SAMPLES_DAY: 300 };
 const TABLES = {
   nodes: "node, x25519, env, last_at, rx_at, asn, country, prefix_h, born_at, born_prefix, seq",
@@ -240,23 +241,36 @@ async function getCase({ env, e }) {
 }
 
 // ── POST /network/v1/vote ────────────────────────────────────────────────────
-async function vote({ env, now, e }) {
+// 0.1.2 (02-H12): llaves de jurado sin coste ni latido votaban sin más tope que 50 por llave: un prefijo con mil llaves
+// eran 50 000 votos al día en D1. Ahora el jurado tiene que haber latido antes (es un nodo de la red, con su prefijo
+// de alta y su antigüedad, que la autoridad ya mira) y cada prefijo vota como mucho 100 veces al día. Los topes van
+// en la misma sentencia que la escritura, como los demás.
+async function vote({ env, now, e, a }) {
   const o = e.obj;
   if (!HEX64.test(o.case_id || "") || !VERDICTS.includes(o.verdict)) throw bad("payload");
+  const counts = [
+    ["juror", "(SELECT COUNT(*) FROM votes WHERE juror = ?2 AND rx_at > ?5)", MAX_VOTES_PER_DAY],
+    ["prefix", "(SELECT COUNT(*) FROM votes WHERE prefix_h IS ?6 AND rx_at > ?5)", PER_PREFIX_DAY.votes],
+  ];
+  const args = [o.case_id, e.node, e.text, now, now - DAY, a.prefix_h];
   const r = await env.DB.prepare(
-    "INSERT INTO votes (case_id, juror, sealed, rx_at, seq) " +
-    `SELECT ?1, ?2, ?3, ?4, ${nextSeq("votes")} ` +
+    "INSERT INTO votes (case_id, juror, sealed, rx_at, prefix_h, seq) " +
+    `SELECT ?1, ?2, ?3, ?4, ?6, ${nextSeq("votes")} ` +
     "WHERE EXISTS (SELECT 1 FROM reports WHERE case_id = ?1) " +
-    `AND (SELECT COUNT(*) FROM votes WHERE juror = ?2 AND rx_at > ?5) < ${MAX_VOTES_PER_DAY} ` +
+    "AND EXISTS (SELECT 1 FROM nodes WHERE node = ?2) " +
+    `AND ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ` +
     "ON CONFLICT(case_id, juror) DO NOTHING",
-  ).bind(o.case_id, e.node, e.text, now, now - DAY).run();
+  ).bind(...args).run();
   if (r.meta.changes) return json(200, { ok: true });
   if (await env.DB.prepare("SELECT 1 AS x FROM votes WHERE case_id = ?1 AND juror = ?2").bind(o.case_id, e.node)
     .first()) return json(200, { ok: true, dup: true });
   if (!(await env.DB.prepare("SELECT 1 AS x FROM reports WHERE case_id = ?1").bind(o.case_id).first())) {
     throw new HttpError(404, { error: "case" });
   }
-  throw new HttpError(429, { error: "quota" });
+  if (!(await env.DB.prepare("SELECT 1 AS x FROM nodes WHERE node = ?1").bind(e.node).first())) {
+    throw new HttpError(403, { error: "unknown node" }); // al menos un latido antes de votar
+  }
+  throw quota(await whichCap(env, counts, args));
 }
 
 // ── POST /network/v1/export (solo el NAS) ────────────────────────────────────

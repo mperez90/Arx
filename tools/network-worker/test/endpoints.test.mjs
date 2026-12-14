@@ -172,12 +172,17 @@ test("case: informe y muestras, con la envoltura de quien pide o null; nodo sin 
   assert.deepEqual([none.status, none.body.error], [404, "case"]);
 });
 
-test("vote: si el caso existe; único por (caso, jurado); ≤ 50 por jurado al día", async () => {
+test("vote: si el caso existe y el jurado latió; único por (caso, jurado); ≤ 50 por jurado al día", async () => {
   const env = makeEnv();
   const { caseId } = await withCase(env);
   const juror = await keypair();
   const missing = await post(env, "/network/v1/vote", bodies.vote(juror, "ee".repeat(32)), juror);
   assert.deepEqual([missing.status, missing.body.error], [404, "case"]);
+  // 0.1.2 (02-H12): sin un latido antes, el voto no entra
+  const stranger = await post(env, "/network/v1/vote", bodies.vote(juror, caseId), juror);
+  assert.deepEqual([stranger.status, stranger.body.error], [403, "unknown node"]);
+  assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM votes").get().n, 0);
+  assert.equal((await post(env, "/network/v1/beat", bodies.beat(juror), juror, { ip: "198.18.9.9" })).status, 200);
   assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId), juror)).body, { ok: true });
   assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId, NOW + 1), juror)).body,
     { ok: true, dup: true });

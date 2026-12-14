@@ -202,6 +202,52 @@ test("recuentos por rx_at con índice: el planificador usa los índices de cada 
     ["SELECT COUNT(*) FROM samples WHERE prefix_h IS 'x' AND rx_at > 1", "samples_prefix"],
     ["SELECT COUNT(*) FROM samples WHERE rx_at > 1", "samples_rx"],
     ["SELECT COUNT(*) FROM votes WHERE juror = 'x' AND rx_at > 1", "votes_juror"],
+    ["SELECT COUNT(*) FROM votes WHERE prefix_h IS 'x' AND rx_at > 1", "votes_prefix"],
   ];
   for (const [sql, index] of cases) assert.match(plan(sql), new RegExp(index), sql);
+});
+
+test("votos (0.1.2, 02-H12): ≤ 100 por prefijo y día aunque cada llave esté bajo su tope; otro prefijo sí vota", async () => {
+  const env = makeEnv();
+  const reporter = await keypair();
+  await post(env, "/network/v1/beat", bodies.beat(reporter), reporter, { ip: "198.18.0.1" });
+  const ins = env.DB.db.prepare("INSERT INTO reports (case_id, node, payload, sig, rx_at, seq) VALUES (?, 'n', 'p', 's', ?, ?)");
+  for (let i = 0; i < 120; i++) ins.run(i.toString(16).padStart(64, "0"), NOW, 5000 + i);
+  // tres jurados del mismo prefijo (cada uno bajo sus 50 diarios): 50 + 50 entran, el voto 101 no
+  const jurors = [];
+  for (let k = 0; k < 3; k++) {
+    const j = await keypair();
+    jurors.push(j);
+    assert.equal((await post(env, "/network/v1/beat", bodies.beat(j), j, { ip: "203.0.113.5" })).status, 200);
+  }
+  let n = 0;
+  for (const j of jurors.slice(0, 2)) {
+    for (let i = 0; i < 50; i++, n++) {
+      const r = await post(env, "/network/v1/vote", bodies.vote(j, n.toString(16).padStart(64, "0")), j,
+        { ip: "203.0.113.5" });
+      assert.equal(r.status, 200, `#${n}`);
+    }
+  }
+  const over = await post(env, "/network/v1/vote", bodies.vote(jurors[2], (100).toString(16).padStart(64, "0")),
+    jurors[2], { ip: "203.0.77.7" });
+  assert.deepEqual([over.status, over.body], [429, { error: "quota", scope: "prefix" }]);
+  // el mismo jurado desde otro prefijo sí vota (el tope es del prefijo que llama)
+  const other = await post(env, "/network/v1/vote", bodies.vote(jurors[2], (100).toString(16).padStart(64, "0")),
+    jurors[2], { ip: "198.51.100.9" });
+  assert.equal(other.status, 200);
+  // 24 h después el prefijo vuelve a tener cupo
+  const later = await post(env, "/network/v1/vote", bodies.vote(jurors[2], (101).toString(16).padStart(64, "0"),
+    NOW + D + 1), jurors[2], { ip: "203.0.113.5", now: NOW + D + 1 });
+  assert.equal(later.status, 200);
+});
+
+test("votos (0.1.2, 02-H12): una llave que nunca latió no vota, aunque el caso exista", async () => {
+  const env = makeEnv();
+  const reporter = await keypair();
+  await post(env, "/network/v1/beat", bodies.beat(reporter), reporter);
+  const caseId = (await post(env, "/network/v1/report", bodies.report(reporter), reporter)).body.case_id;
+  const ghost = await keypair();
+  const r = await post(env, "/network/v1/vote", bodies.vote(ghost, caseId), ghost);
+  assert.deepEqual([r.status, r.body.error], [403, "unknown node"]);
+  assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM votes").get().n, 0);
 });
