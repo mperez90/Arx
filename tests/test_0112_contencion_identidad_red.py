@@ -17,6 +17,7 @@ os.environ["ARX_LANG"] = "es"
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from datetime import timedelta  # noqa: E402
@@ -217,6 +218,19 @@ class UntouchableAfterTheFact(Isolated):
         self.patch(selfnet, "_resolve", lambda h: calls.append(h) or ["149.154.167.220"])
         self.assertIn("149.154.167.220", selfnet.destinations())       # sin esperar a un hilo
         self.assertEqual(calls, ["api.telegram.org"])
+
+    def test_a_dead_resolver_does_not_hold_the_first_decision(self):
+        """Verificación O-N5: getaddrinfo no tiene plazo; la primera resolución va en un hilo y se espera solo su
+        presupuesto. Un DNS colgado no retiene la decisión (ni el arranque) más que eso."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.patch(selfnet, "_may_resolve", lambda: True)
+        self.patch(selfnet, "FIRST_BUDGET_S", 0.3)
+        self.patch(selfnet, "hosts", lambda cfg=None: {"api.telegram.org": "Telegram"})
+        self.patch(selfnet, "_resolve", lambda h: gate.wait(30) and [])
+        t0 = time.monotonic()
+        selfnet.destinations()
+        self.assertLess(time.monotonic() - t0, 3.0)
 
 
 class CloudMirrors(Isolated):

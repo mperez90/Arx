@@ -238,7 +238,7 @@ def _decide(name: str, uid: int | None) -> bool | None:
     return False
 
 
-def account_is_admin(name: str, uid: int | None = None, *, block: bool = True) -> bool | None:
+def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, sig: tuple | None = None) -> bool | None:
     """¿Administra esta cuenta? True/False si se sabe; None si no se puede decidir (desconocida, sin red de
     directorio, un error). Con `block=False` (la ruta caliente) nunca espera a `sudo`: contesta lo guardado y, si no
     hay nada, lo pregunta en segundo plano y devuelve None mientras tanto."""
@@ -246,7 +246,9 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True) -
         return None
     if uid == 0:
         return True
-    sig, now = signature(), time.monotonic()
+    # `sig`: la firma ya calculada por quien pregunta por muchas cuentas seguidas (verificación O-N6: un bastión con
+    # cientos de sesiones hacía cientos de veces los stat de sudoers.d en cada decisión)
+    sig, now = (signature() if sig is None else sig), time.monotonic()
     with _lock:
         hit = _cache.get(name)
         if hit and hit[0] == sig and 0 <= now - hit[1] < ADMIN_TTL_S:

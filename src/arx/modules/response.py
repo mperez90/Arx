@@ -841,9 +841,17 @@ def _sshd_session_conns(ssh: set[int] | None = None) -> list[dict]:
                 or (c.get("exe") or "").rsplit("/", 1)[-1] not in _SSHD_EXES or not _is_ssh_session(pid):
             continue
         ip = selfnet.canon(c.get("remote_ip"))
-        if ip and _verified_sshd(pid, c.get("exe")):
+        if ip and _verified_sshd_memo(pid, c.get("exe")):
             out.append({**c, "remote_ip": ip, "uid": _proc_uid(pid)})
     return out
+
+
+def _verified_sshd_memo(pid: int, exe: str | None) -> bool:
+    """`_verified_sshd` una vez por (pid, arranque) dentro de un barrido (verificación O-N6: leer los maps de cada
+    sesión y de su padre en cada decisión eran cientos de ms en un bastión con 200 sesiones)."""
+    from arx.modules import sweepcache
+    return bool(sweepcache.memo(("verified_sshd", pid, procid.started_at(pid), exe),
+                                lambda: _verified_sshd(pid, exe)))
 
 
 def _verified_sshd(pid: int, exe: str | None = None) -> bool:
@@ -867,6 +875,7 @@ def ssh_session_peers() -> set[str]:
         return set()
     import pwd
     out = set()
+    sig = admins.signature()   # una sola firma por llamada (O-N6)
     for c in conns:
         uid = c.get("uid")
         try:
@@ -875,7 +884,7 @@ def ssh_session_peers() -> set[str]:
             name = None
         # revisión O2: por la cuenta de ESA sesión (también de directorio: sssd, FreeIPA, AD), sin esperar a sudo en
         # esta ruta caliente: lo que aún no se sabe se pregunta en segundo plano y cuenta en la siguiente decisión
-        if uid == 0 or (name and admins.account_is_admin(name, uid, block=False)):
+        if uid == 0 or (name and admins.account_is_admin(name, uid, block=False, sig=sig)):
             out.add(c["remote_ip"])
     return out
 

@@ -379,7 +379,12 @@ def destinations(kick: bool = True, now: float | None = None) -> dict[str, str]:
         # que Arx necesita sea intocable desde la primera decisión y no desde la primera hora
         if kick and not _worker.get("first") and _may_resolve():
             _worker["first"] = True
-            refresh(wait=True, budget=FIRST_BUDGET_S)
+            # en un hilo con plazo: getaddrinfo no tiene timeout, y un DNS caído no puede retener la primera decisión
+            # ni el arranque del servicio (verificación O-N5)
+            if refresh(budget=FIRST_BUDGET_S):
+                th = _worker.get("thread")
+                if th is not None:
+                    th.join(FIRST_BUDGET_S)
             try:
                 sig = os.stat(_state_path()).st_mtime_ns
             except OSError:

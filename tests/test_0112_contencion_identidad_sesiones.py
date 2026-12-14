@@ -228,7 +228,7 @@ class OperatorIsAnAdministrator(Host):
         with mock.patch("pwd.getpwuid", lambda uid: ME if uid == ME.pw_uid else
                         pwd.struct_passwd(("backup", "x", 34, 34, "", "/var/backups", "/bin/bash"))), \
                 mock.patch.object(admins, "account_is_admin",
-                                  lambda name, uid=None, block=True: name == ME.pw_name):
+                                  lambda name, uid=None, block=True, sig=None: name == ME.pw_name):
             self.assertEqual(response.ssh_session_peers(), {ADMIN_IP})
             for _ in range(3):
                 never = response._never_block_ips()
@@ -237,6 +237,42 @@ class OperatorIsAnAdministrator(Host):
             self.assertIsNone(response.protected_reason({"kind": "auth_bruteforce", "target": {"ip": BOT_IP}}, {}))
             self.assertNotIn(BOT_IP, response._known_origins())
             self.assertNotIn(BOT_IP, config.read_json(config.state_dir() / "ssh-peers.json", {}))
+
+    def test_a_bastion_pays_the_verification_once_per_sweep(self):
+        """Verificación O-N6: dentro de un barrido, cada sesión se verifica una vez (por pid y arranque) y la firma de
+        sudoers/doas se calcula una sola vez por llamada, no una por sesión."""
+        from arx.modules import admins, sweepcache
+        for i in range(20):
+            self.ssh_conn(self.process(5000 + i, self.sshd, ME.pw_uid, f"sshd: {ME.pw_name}@pts/{i + 1}"),
+                          f"198.51.100.{i + 1}")
+        verified, sigs, real_verify, real_sig = [], [], response._verified_sshd, admins.signature
+        sweepcache.begin_sweep()
+        self.addCleanup(sweepcache.end_sweep)
+        with mock.patch("pwd.getpwuid", lambda uid: ME if uid == ME.pw_uid else
+                        pwd.struct_passwd(("backup", "x", 34, 34, "", "/var/backups", "/bin/bash"))), \
+                mock.patch.object(response, "_verified_sshd",
+                                  lambda pid, exe: verified.append(pid) or real_verify(pid, exe)), \
+                mock.patch.object(admins, "signature", lambda: sigs.append(1) or real_sig()), \
+                mock.patch.object(admins, "account_is_admin",
+                                  lambda name, uid=None, block=True, sig=None: sig is not None and name == ME.pw_name):
+            for _ in range(5):
+                peers = response.ssh_session_peers()
+        self.assertEqual(len(peers), 21)                                  # las 20 del bastión y la del admin
+        self.assertEqual(len(verified), len(set(verified)))               # cada sesión, una sola vez
+        self.assertEqual(len(sigs), 5)                                    # una firma por llamada, no 22
+
+
+class AdminSignatureIsReused(unittest.TestCase):
+    def test_the_signature_given_is_not_recomputed(self):
+        from arx.modules import admins
+        admins.invalidate()
+        self.addCleanup(admins.invalidate)
+        calls = []
+        with mock.patch.object(admins, "signature", lambda: calls.append(1) or ("x",)), \
+                mock.patch.object(admins, "_decide", lambda name, uid: False):
+            for _ in range(10):
+                admins.account_is_admin("nadie", 4321, sig=("x",))
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
