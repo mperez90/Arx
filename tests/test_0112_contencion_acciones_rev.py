@@ -294,12 +294,12 @@ class Quota(Isolated):
 
     def test_evidence_only_copies_rotate_out_to_make_room_for_a_removal(self):
         self.cfg(quota_mb=64, max_file_mb=64)
-        olds = [self.file(f"mem/{i}", os.urandom(1 << 20)) for i in range(3)]
-        for p in olds:
-            self.assertEqual(response.quarantine_file(p, remove=False).how, "copy")
+        olds = [self.file(f"mem/{i}", os.urandom(1 << 20)) for i in range(5)]
+        for p in olds:   # (tercera ronda: de un mismo incidente, que conserva sus 2 más recientes)
+            self.assertEqual(response.quarantine_file(p, remove=False, bfp="intrusion:viejo").how, "copy")
         used = response.vault_usage(fresh=True)
         dropper = self.file("tmp/dropper", b"\x7fELF" + os.urandom(1 << 20), 0o755)
-        with mock.patch.object(response, "_vault_limits", lambda cfg=None: (used + (512 << 10), 64 << 20)):
+        with mock.patch.object(response, "_vault_limits", lambda cfg=None: ((used + (512 << 10)) * 8 // 7 + 8, 64 << 20)):
             q = response.quarantine_file(dropper)
         self.assertEqual(q.how, "moved")
         self.assertFalse(os.path.exists(dropper))

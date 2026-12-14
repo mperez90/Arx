@@ -436,5 +436,30 @@ class VirtualByType(Isolated):
             self.assertIsNone(safepath.open_in_root(f"/proc/{inner}/root", f"/proc/{name}"), name)
 
 
+# ── 10 · S-D: la rotación no borra pruebas a demanda ────────────────────────────────────────────────────────────
+class Rotation(Isolated):
+
+    def copies(self, bfp, n):
+        out = []
+        for i in range(n):
+            p = self.file(f"mem/{bfp}/{i}", os.urandom(256 << 10))
+            out.append(response.quarantine_file(p, remove=False, bfp=bfp))
+            time.sleep(0.002)
+        return out
+
+    def test_never_the_current_incident_and_each_keeps_its_newest_copies(self):
+        old = self.copies("intrusion:a", 4)
+        mine = self.copies("intrusion:b", 3)
+        used = response.vault_usage(fresh=True)
+        n = response._make_room(used, used, bfp="intrusion:b")          # «hace falta todo»: rota lo que puede
+        self.assertEqual(n, 2)                                          # de «a», las 2 más antiguas; de «b», nada
+        m = self.manifest()
+        self.assertEqual([bool(m[str(q)].get("rotated")) for q in old], [True, True, False, False])
+        self.assertFalse(any(m[str(q)].get("rotated") for q in mine))
+        rec = next(r for r in self.records if r.get("kind") == "vault_rotated")
+        self.assertEqual(rec["sev"], "high")
+        self.assertEqual(len(rec["result"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

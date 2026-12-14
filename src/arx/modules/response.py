@@ -2494,15 +2494,31 @@ def _keep_link(path: str, target: str, lst: os.stat_result, remove: bool, restor
     return Kept(str(q), how)
 
 
+ROTATE_KEEP_PER_INCIDENT = 2   # las copias más recientes de cada incidente nunca se rotan
+
+
 def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
     """Para retirar algo que no cabe: las copias de SOLO evidencia más antiguas (lo que corría desde memoria, un minero
     copiado sin quitar nada) se quedan en su hash y salen del vault, hasta que quepa. Nunca un respaldo de lo vigilado
-    ni lo que `arx restore` tiene que devolver. Devuelve cuántas se rotaron."""
+    ni lo que `arx restore` tiene que devolver. Devuelve cuántas se rotaron.
+
+    Tercera ronda (S-D): la cuenta podía provocarlo a demanda para borrar las pruebas de otros incidentes. Ahora nunca
+    se rotan las del incidente en curso (`bfp`), cada incidente conserva sus ROTATE_KEEP_PER_INCIDENT copias más
+    recientes, y lo rotado se avisa (alto) con qué era."""
     manifest = config.read_json(_vault_manifest_path(), {})
-    olds = sorted((str(m.get("at") or ""), q) for q, m in manifest.items()
-                  if isinstance(m, dict) and m.get("quarantined_from") and m.get("copy") and not m.get("hash_only")
-                  and m.get("link") is None and not m.get("neutralized"))
-    n = 0
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for q, m in manifest.items():
+        if isinstance(m, dict) and m.get("quarantined_from") and m.get("copy") and not m.get("hash_only") \
+                and m.get("link") is None and not m.get("neutralized"):
+            groups.setdefault(str(m.get("bfp") or m.get("quarantined_from")), []).append((str(m.get("at") or ""), q))
+    olds = []
+    for key, items in groups.items():
+        if bfp and key == bfp:
+            continue   # las pruebas del incidente que se está conteniendo, nunca
+        items.sort()
+        olds += items[:-ROTATE_KEEP_PER_INCIDENT] if len(items) > ROTATE_KEEP_PER_INCIDENT else []
+    olds.sort()
+    rotated = []
     for _at, q in olds:
         if vault_usage(fresh=True) + need <= quota:
             break
@@ -2512,12 +2528,13 @@ def _make_room(need: int, quota: int, bfp: str | None = None) -> int:
             continue
         manifest[q] = {**manifest[q], "hash_only": True, "rotated": _iso(_now()),
                        "why": tr("rotated out of the vault to make room for something that had to be removed")}
-        n += 1
-    if n:
+        rotated.append(str(manifest[q].get("quarantined_from")))
+    if rotated:
         config.write_json(_vault_manifest_path(), manifest)
-        record({"kind": "vault_rotated", "sev": "med", "detail": tr("{n} evidence-only copies rotated out of the "
-                                                                    "vault", n=n)})
-    return n
+        record({"kind": "vault_rotated", "sev": "high",
+                "detail": tr("{n} evidence-only copies rotated out of the vault", n=len(rotated)),
+                "result": rotated[:20]})
+    return len(rotated)
 
 
 def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool | None,
