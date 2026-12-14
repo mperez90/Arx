@@ -579,5 +579,194 @@ class VaccineRules(_State):
                 self.assertEqual(self.v.match_isolated(["x"], [b"x"]), want, code)
 
 
+# ── 9 · pendientes antiguos, dismiss por huella y la lista de revocaciones ─────
+class PendingsAndRevocations(_State):
+    """C-10, S-H9, S-H6: un pendiente antiguo con prefijo ambiguo casaba por `id == fp[:6]`; la migración escribía
+    desde `_load_pending` sin el candado y releía `findings` en cada carga; `dismiss` buscaba solo por id; y una lista
+    de revocaciones de más de 64 llaves o 2000 ids se rechazaba entera (ninguna revocación nueva se aplicaba)."""
+
+    A, B = "abcdef" + "1" * 58, "abcdef" + "2" * 58
+
+    def legacy(self):
+        config.write_json(response._findings_path(), {self.A: {"kind": "suid_new"}, self.B: {"kind": "suid_new"},
+                                                      "9" * 64: {"kind": "integrity"}})
+        config.write_json(response._pending_path(), [
+            {"id": "abcdef", "kind": "suid_new", "detail": "x", "remediation": "r", "target": {"path": "/tmp/x"}},
+            {"id": "999999", "kind": "integrity", "detail": "y", "remediation": "r", "target": {"path": "/etc/y"}}])
+        response._findings_cache.clear() if hasattr(response, "_findings_cache") else None
+
+    def test_an_ambiguous_prefix_never_matches_by_id(self):
+        self.legacy()
+        pend = response._load_pending()
+        amb = next(p for p in pend if p["id"] == "abcdef")
+        self.assertFalse(amb.get("fp"))
+        self.assertFalse(response.pending_is(amb, self.A))
+        self.assertFalse(response.pending_is(amb, self.B))
+        self.assertIsNone(response.authorize_pending("abcdef", fp=self.A))
+        self.assertIsNone(response.authorize_pending("abcdef", fp=self.B))
+        self.assertTrue(any(p["id"] == "abcdef" for p in response._load_pending()), "sigue ahí, para ti")
+        self.assertEqual(next(p for p in pend if p["id"] == "999999").get("fp"), "9" * 64)
+
+    def test_the_migration_does_not_write_on_load_nor_reread_findings_each_time(self):
+        self.legacy()
+        before = open(response._pending_path()).read()
+        import time as _t
+        from arx.modules import statsig
+        real, calls = response.load_findings, []
+        later = _t.time_ns() + 3 * 10 ** 9   # el fichero ya lleva rato escrito (statsig no se fía de lo recién escrito)
+        with mock.patch.object(response, "load_findings", lambda: calls.append(1) or real()), \
+                mock.patch.object(statsig, "_clock", lambda: later):
+            for _ in range(5):
+                response._load_pending()
+        self.assertEqual(open(response._pending_path()).read(), before, "cargar no escribe")
+        self.assertEqual(len(calls), 1, "findings se lee una vez, no en cada carga")
+        with config.locked():   # lo migrado se guarda con lo siguiente que se guarde, bajo el candado
+            response._save_pending(response._load_pending())
+        saved = config.read_json(response._pending_path(), [])
+        self.assertEqual(next(p for p in saved if p["id"] == "999999")["fp"], "9" * 64)
+        self.assertTrue(next(p for p in saved if p["id"] == "abcdef").get("fp_unknown"))
+
+    def test_dismiss_goes_by_the_exact_fingerprint(self):
+        config.write_json(response._pending_path(), [
+            {"id": "abcdef1", "fp": self.A, "kind": "suid_new", "detail": "x", "remediation": "r"}])
+        ok, _msg, _undo = pendings._apply_option("dismiss", {"ref": "abcdef1", "pfp": self.B}, "ai")
+        self.assertFalse(ok)
+        self.assertEqual(len(response._load_pending()), 1)
+        ok, _msg, _undo = pendings._apply_option("dismiss", {"ref": "abcdef1", "pfp": None}, "ai")
+        self.assertFalse(ok, "sin huella no se cierra nada")
+        ok, _msg, _undo = pendings._apply_option("dismiss", {"ref": "abcdef1", "pfp": self.A}, "ai")
+        self.assertTrue(ok)
+        self.assertEqual(response._load_pending(), [])
+
+    def feed(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "feed_tool", os.path.join(os.path.dirname(__file__), "..", "tools", "vaccines", "feed.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_the_producer_compacts_what_can_no_longer_matter(self):
+        from datetime import datetime, timedelta, timezone
+        from arx import consensus
+        feed = self.feed()
+        master = bytes(range(32))
+        pub = feed.ed25519.public_key(master).hex()
+        t0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        first = feed.revocations(master, decoy_revoked=["aa" * 32], revoked=["net.0123456789abcdef",
+                                                                             "decoy.htv.20261201", "asl.rule.1"],
+                                 now=t0)
+        later = feed.revocations(master, first, network_revoked=["bb" * 32], now=t0 + timedelta(days=36))
+        body = consensus.unseal(later, pub)
+        self.assertEqual(body["decoy_revoked"], [], "una delegación dura ≤ 30 días: su llave ya no hace falta")
+        self.assertEqual(body["network_revoked"], ["bb" * 32])
+        self.assertEqual(body["revoked"], ["asl.rule.1"], "lo del canal revisado no caduca: se queda")
+        self.assertEqual(body["since"]["bb" * 32], "2027-01-06")
+        # nunca firma una lista que un host rechazaría
+        many = ["%064x" % i for i in range(feed.REVOCATIONS_MAX_KEYS + 1)]
+        with self.assertRaises(ValueError):
+            feed.revocations(master, decoy_revoked=many, now=t0)
+
+    def test_a_host_still_applies_a_list_longer_than_the_producer_cap(self):
+        from datetime import datetime, timezone
+        from arx import consensus
+        from arx.modules import vaccines
+        feed = self.feed()
+        master = bytes(range(32))
+        pub = feed.ed25519.public_key(master).hex()
+        now = datetime(2026, 12, 14, tzinfo=timezone.utc)
+        keys = ["%064x" % i for i in range(feed.REVOCATIONS_MAX_KEYS * 2)]
+        body = {"kind": "revocations", "serial": 1, "issued": now.isoformat(), "decoy_revoked": keys,
+                "network_revoked": [], "revoked": ["net.%016x" % i for i in range(feed.REVOCATIONS_MAX_IDS + 10)]}
+        st = {"applied": {"net.0000000000000001": {"channel": "network", "key": "cc" * 32}}}
+        gone = vaccines.apply_revocations(consensus.seal(body, master), pub, st, now)
+        self.assertEqual(gone, ["net.0000000000000001"])
+        self.assertIn(keys[-1], st["decoy_revoked"])
+
+
+# ── 10 · menores ──────────────────────────────────────────────────────────────
+class Minor(_State):
+    """C-5, 02-H6 (cifras), 02-H2 (resto), O-E."""
+
+    def test_scrub_keeps_an_sri_hash_and_a_passwd_line(self):
+        sri = 'integrity="sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=="'
+        self.assertEqual(redact.scrub_free(sri), sri)
+        for s in ("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "/etc/passwd: backdoor:x:0:0::/root:/bin/bash"):
+            self.assertEqual(redact.scrub_free(s), s)
+        # lo de siempre se sigue tapando
+        self.assertNotIn("hunter22", redact.scrub("passwd: hunter22-x9"))
+        self.assertNotIn("Tr0ub4dor", redact.scrub("DB_PASSWORD=Tr0ub4dor&3"))
+
+    def test_scrub_has_an_input_cap(self):
+        import time as _t
+        big = "password" * 40000 + " password=hunter2secret"   # 320 KB adversarios
+        started = _t.process_time()
+        out = redact.scrub(big)
+        self.assertLess(_t.process_time() - started, 0.25)
+        self.assertLessEqual(len(out), redact.SCRUB_MAX_CHARS + 200)
+        self.assertNotIn("hunter2secret", out, "lo que pasa del tope no sale sin mirar: no sale")
+        # y el bloque de datos del prompt se filtra entero, por trozos (lo construye Arx)
+        data = "\n".join(f'"detail": "line {i} password=hunter{i}x"' for i in range(6000))
+        wrapped = redact.untrusted("telemetry", data)
+        self.assertIn("line 5999", wrapped)
+        self.assertNotIn("hunter5999x", wrapped)
+
+    def test_the_total_deadline_covers_the_headers(self):
+        import socket
+        import threading
+        import time as _t
+        from arx import engine
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        stop = threading.Event()
+
+        def drip():
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(5)
+                try:
+                    conn.recv(65536)
+                    for b in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 200:
+                        if stop.is_set():
+                            return
+                        conn.sendall(bytes([b]))
+                        _t.sleep(0.2)
+                except OSError:
+                    return
+        threading.Thread(target=drip, daemon=True).start()
+        self.addCleanup(stop.set)
+        started = _t.monotonic()
+        with self.assertRaises(engine.ProviderError):
+            engine._http_post(f"http://127.0.0.1:{srv.getsockname()[1]}/v1", {}, {"a": 1}, timeout=2)
+        self.assertLess(_t.monotonic() - started, 5)
+
+    def test_a_long_reason_is_cut_at_a_word(self):
+        from arx.ai import health
+        st = {"class": "config", "since": 1765700000, "detail": "plain http to another machine is refused: use "
+              "https or set ai.local_insecure_http true if you really trust the network between both hosts"}
+        text = health.describe("local", st)
+        cut = text.split("(", 1)[1].split(")", 1)[0]
+        self.assertTrue(cut.endswith("…"), cut)
+        self.assertTrue(cut[:-1].endswith(tuple("abcdefghijklmnopqrstuvwxyz:")) and not cut[:-1].endswith(" "))
+        self.assertIn(cut[:-1].rsplit(" ", 1)[-1], st["detail"].split())
+
+    def test_leaving_it_for_you_does_not_say_i_recommend_leaving_it(self):
+        c = {"cid": "t2:x", "source": "tier2", "kind": "integrity", "detail": "x", "target": {}}
+        rec = {"case": c, "options": [{"id": "leave", "label": pendings.tr("Leave it for you"), "effect": "-"}],
+               "human_options": [], "decision": "leave", "recommended": "leave", "why_not": "solo el dueño",
+               "verdict": {"analysis": "-"}, "certainty": 0}
+        with mock.patch.object(pendings, "_fresh", lambda r: (r["options"], r["human_options"])):
+            text = pendings.report_text(rec)
+        self.assertNotIn("Recomiendo", text)
+        self.assertIn("solo el dueño", text)
+
+    def test_tokens_carry_a_thousands_separator(self):
+        self.assertEqual(usage.number(2000000), "2.000.000")
+        st = {"allowed": False, "dim": "tokens", "used": 2000000, "cap": 2000000, "role": None}
+        self.assertIn("2.000.000", usage.hard_text(st))
+
+
 if __name__ == "__main__":
     unittest.main()

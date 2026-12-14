@@ -3374,43 +3374,54 @@ def _pending_path():
     return config.state_dir() / "pending_tier2.json"
 
 
+_migrated: dict = {"sig": None, "data": None}   # lo migrado, por la firma del fichero de pendientes
+
+
 def _load_pending() -> list[dict]:
     pend = config.read_json(_pending_path(), [])
-    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp") for p in pend):
+    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp") and not p.get("fp_unknown")
+                                      for p in pend):
+        # tercera ronda (C-10): cargar no escribe (lo hace sin el candado de estado); lo migrado se guarda con el
+        # siguiente `_save_pending`, que va bajo el candado. Mientras el fichero no cambie, no se migra otra vez (ni se
+        # relee `findings`)
+        from arx.modules import statsig
+        try:
+            sig = statsig.sig(os.stat(_pending_path()))
+        except OSError:
+            sig = None
+        if sig is not None and _migrated["sig"] == sig:
+            return [dict(p) for p in _migrated["data"]]
         pend = _migrate_pending(pend)
+        _migrated.update(sig=sig, data=[dict(p) for p in pend])
     return pend
 
 
 def _migrate_pending(pend: list[dict]) -> list[dict]:
     """0.1.2 (02-H9, revisor de corrección): los pendientes de antes no llevan la huella completa. Se les pone (la
     propuesta de la IA la tenía en `ai_incident`; uno determinista, por su prefijo si solo casa con UN hallazgo) y un
-    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. Se guarda una vez."""
+    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. Con un prefijo ambiguo (o sin
+    hallazgo), `fp_unknown`: ese pendiente ya nunca casa con una huella por su id; sigue ahí para ti (`arx authorize`
+    con su id). No escribe: lo devuelve (tercera ronda, C-10)."""
     keys = None
-    out, used, changed = [], set(), False
+    out, used = [], set()
     for p in pend:
         if not isinstance(p, dict):
             continue
         p = dict(p)
-        if not p.get("fp"):
+        if not p.get("fp") and not p.get("fp_unknown"):
             if p.get("ai_action") and isinstance(p.get("ai_incident"), str) and p["ai_incident"]:
                 p["fp"] = p["ai_incident"]
-                changed = True
             elif isinstance(p.get("id"), str) and len(p["id"]) >= 6:
                 keys = list(load_findings()) if keys is None else keys
                 hits = [k for k in keys if k.startswith(p["id"])]
                 if len(hits) == 1:
                     p["fp"] = hits[0]
-                    changed = True
+            if not p.get("fp"):
+                p["fp_unknown"] = True
         if str(p.get("id")) in used and p.get("fp"):
             p["id"] = pending_id_for(p["fp"], out, prefix="ai" if p.get("ai_action") else "")
-            changed = True
         used.add(str(p.get("id")))
         out.append(p)
-    if changed:
-        try:
-            config.write_json(_pending_path(), out)
-        except OSError:
-            pass
     return out
 
 
@@ -3431,11 +3442,12 @@ def pending_id_for(fp: str, pend: list[dict], prefix: str = "") -> str:
 
 
 def pending_is(p: dict, fp: str) -> bool:
-    """¿Este pendiente es el de esa huella? Por igualdad con la huella completa; los de antes de 0.1.2 (sin `fp`), por su
-    id de 6 caracteres."""
+    """¿Este pendiente es el de esa huella? Solo por igualdad con la huella completa. Los de antes de 0.1.2 la reciben
+    al cargarse (`_migrate_pending`) si su prefijo es de UN hallazgo; con un prefijo ambiguo, nunca casan por su id
+    (tercera ronda, C-10: `id == fp[:6]` casaba con otro hallazgo que empezara igual)."""
     if not isinstance(p, dict) or not fp:
         return False
-    return p.get("fp") == fp if p.get("fp") else (not p.get("ai_action") and p.get("id") == fp[:6])
+    return bool(p.get("fp")) and p.get("fp") == fp
 
 
 def pending_id_of(fp: str) -> str:
@@ -3558,7 +3570,7 @@ def authorize_pending(pid: str, fp: str | None = None) -> dict | None:
         item = next((p for p in pend if p["id"] == pid), None)
         if item is None:
             return None
-        if fp and item.get("fp") and item["fp"] != fp:
+        if fp and item.get("fp") != fp:   # sin huella (prefijo ambiguo), tampoco: solo tú, por su id (C-10)
             return None
         _save_pending([p for p in pend if p["id"] != pid])
     record({"kind": "tier2_authorized", "detail": item["detail"], "remediation": item["remediation"]})

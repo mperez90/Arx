@@ -596,8 +596,11 @@ def _delegated(outer: dict, master: str, st: dict, now: datetime, kind: str, key
     return d, ""
 
 
-REVOCATIONS_MAX_KEYS = 64
-REVOCATIONS_MAX_IDS = 2000
+# 0.1.2, tercera ronda (02-H6): estos topes solo acotan la memoria. El productor compacta la lista (lo que ya no puede
+# volver a valer sale de ella, tools/vaccines/feed.py) y nunca firma más de 64 llaves o 2000 ids; aquí se admite mucho
+# más, para que una lista algo más larga nunca deje sin aplicar una revocación nueva (rechazarla entera falla abierto)
+REVOCATIONS_MAX_KEYS = 1024
+REVOCATIONS_MAX_IDS = 20000
 
 
 def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]:

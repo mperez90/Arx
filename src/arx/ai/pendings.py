@@ -200,7 +200,7 @@ def collect(cfg: dict | None, now: datetime | None = None, every: bool = False) 
         # 02-H9: el hallazgo por su huella completa; los pendientes de antes de 0.1.2 (sin ella), por su prefijo solo si
         # es de UNO (con dos, la IA podía aceptar otro hallazgo que empezaba igual)
         fp = p.get("fp") if p.get("fp") in findings else None
-        if fp is None and pid and not p.get("fp") and not p.get("ai_action"):
+        if fp is None and pid and not p.get("fp") and not p.get("fp_unknown") and not p.get("ai_action"):
             hits = [k for k in findings if k.startswith(pid)]
             fp = hits[0] if len(hits) == 1 else None
         e = findings.get(fp) or {}
@@ -814,9 +814,11 @@ def _apply_option(opt: str, c: dict, by: str) -> tuple[bool, str, dict | None]:
         if not item:
             return False, tr("no pending action with id {id}", id=c["ref"]), None
         return True, str(item.get("executed") or "—"), {"kind": "authorize", "fp": c.get("fp")}
-    if opt == "dismiss":
-        saved = next((p for p in response.list_pending() if p.get("id") == c["ref"]), None)
-        gone = response.drop_pending(lambda p: p.get("id") == c["ref"], tr("closed by the AI: that attack is over"))
+    if opt == "dismiss":   # tercera ronda (S-H9): por la huella exacta, nunca por el id solo
+        def mine(p):
+            return p.get("id") == c["ref"] and bool(c.get("pfp")) and p.get("fp") == c.get("pfp")
+        saved = next((p for p in response.list_pending() if mine(p)), None)
+        gone = response.drop_pending(mine, tr("closed by the AI: that attack is over"))
         return bool(gone), tr("closed") if gone else tr("it was no longer pending"), \
             ({"kind": "dismiss", "item": saved} if gone and saved else None)
     if opt in ("hold", "permanent"):

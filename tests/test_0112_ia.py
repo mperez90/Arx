@@ -1014,7 +1014,12 @@ class PendingIdsSecondRound(_State):
             {"id": "fedcba", "kind": "integrity", "detail": "4"}])
         pend = response._load_pending()
         self.assertEqual([p.get("fp") for p in pend], ["12345aaaaa", "12345bbbbb", "abcdef1111", None])
+        self.assertTrue(pend[3].get("fp_unknown"), "prefijo ambiguo: nunca casa por su id (tercera ronda, C-10)")
         self.assertEqual(len({p["id"] for p in pend}), 4, "ids únicos")
+        # tercera ronda (C-10): cargar no escribe; lo migrado se guarda con lo siguiente que se guarde, bajo el candado
+        self.assertNotIn("fp", config.read_json(response._pending_path(), [])[1])
+        with config.locked():
+            response._save_pending(response._load_pending())
         self.assertEqual(config.read_json(response._pending_path(), [])[1]["fp"], "12345bbbbb", "se guardó")
 
     def test_the_operator_releases_by_the_whole_print(self):

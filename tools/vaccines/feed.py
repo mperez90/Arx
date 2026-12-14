@@ -241,13 +241,30 @@ def build(vaccines: list[dict], secret: bytes, previous: dict | None = None, pub
     return consensus.seal(feed, secret)
 
 
+# 0.1.2, tercera ronda (revisor de seguridad, 02-H6): la lista viaja en cada paquete delegado y es acumulativa; sin
+# compactar, llegaría a los topes y ya no se podría retirar nada. Lo que ya no puede volver a valer sale de ella:
+#   · una llave delegada (señuelos, red) vale como mucho MAX_TTL_DAYS desde su delegación, así que REVOCATION_RETAIN_DAYS
+#     después de retirarla su delegación ya caducó en todos los hosts (con 5 días de margen para relojes y apagados);
+#   · una vacuna de esos canales caduca antes (señuelos 72 h, red 7 días): `decoy.*` y `net.*`, lo mismo;
+#   · un id de vacuna del canal revisado se queda: esas no caducan solas.
+# Cada entrada lleva su fecha (`since`). El productor nunca firma una lista que un host rechazaría (los topes de aquí
+# son los nominales; los hosts admiten bastante más, `vaccines.REVOCATIONS_HOST_*`, por si llega una más larga).
+REVOCATION_RETAIN_DAYS = MAX_TTL_DAYS + 5
+REVOCATIONS_MAX_KEYS = 64
+REVOCATIONS_MAX_IDS = 2000
+_EXPIRING_IDS = ("decoy.", "net.")
+
+
 def revocations(secret: bytes, previous: dict | None = None, pubkey: str | None = None,
                 decoy_revoked: list[str] | None = None, network_revoked: list[str] | None = None,
-                revoked: list[str] | None = None, now: datetime | None = None) -> dict:
+                revoked: list[str] | None = None, now: datetime | None = None,
+                retain_days: int = REVOCATION_RETAIN_DAYS) -> dict:
     """02-H6: la lista firmada de todo lo retirado. Acumulativa (incluye lo de la anterior: una llave retirada no
-    vuelve) y con serial = anterior + 1. ValueError si algo no tiene forma o la anterior no es de esta llave."""
+    vuelve) y con serial = anterior + 1; sin lo que ya no puede volver a valer (`REVOCATION_RETAIN_DAYS`). ValueError
+    si algo no tiene forma, la anterior no es de esta llave o la lista pasaría de los topes."""
     now = now or _now()
     serial, keep = 1, {"decoy_revoked": set(), "network_revoked": set(), "revoked": set()}
+    since: dict = {}
     if previous is not None:
         old = consensus.unseal(previous, pubkey or ed25519.public_key(secret).hex())
         if old is None or old.get("kind") != "revocations" or type(old.get("serial")) is not int:
@@ -255,16 +272,32 @@ def revocations(secret: bytes, previous: dict | None = None, pubkey: str | None 
         serial = old["serial"] + 1
         for k in keep:
             keep[k] |= {x for x in old.get(k) or [] if isinstance(x, str)}
+        old_since = old.get("since") if isinstance(old.get("since"), dict) else {}
+        # lo de antes de las fechas cuenta desde la lista anterior (nunca se pierde antes de tiempo)
+        first = str(old.get("issued") or _iso(now))[:10]
+        since = {x: str(old_since.get(x) or first)[:10] for v in keep.values() for x in v}
     for k in (decoy_revoked or []) + (network_revoked or []):
         if not re.fullmatch(r"[0-9a-f]{64}", k):
             raise ValueError("a key to revoke must be 64 hex")
     for vid in revoked or []:
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", vid):
             raise ValueError("a vaccine id to revoke")
-    keep["decoy_revoked"] |= set(decoy_revoked or [])
-    keep["network_revoked"] |= set(network_revoked or [])
-    keep["revoked"] |= set(revoked or [])
-    body = {"kind": "revocations", "serial": serial, "issued": _iso(now), **{k: sorted(v) for k, v in keep.items()}}
+    today = now.strftime("%Y-%m-%d")
+    for field, new in (("decoy_revoked", decoy_revoked), ("network_revoked", network_revoked), ("revoked", revoked)):
+        for x in new or []:
+            keep[field].add(x)
+            since.setdefault(x, today)
+    cut = (now - timedelta(days=retain_days)).strftime("%Y-%m-%d")
+    for field in keep:
+        keep[field] = {x for x in keep[field]
+                       if since.get(x, today) >= cut or (field == "revoked" and not x.startswith(_EXPIRING_IDS))}
+    if len(keep["decoy_revoked"]) > REVOCATIONS_MAX_KEYS or len(keep["network_revoked"]) > REVOCATIONS_MAX_KEYS \
+            or len(keep["revoked"]) > REVOCATIONS_MAX_IDS:
+        raise ValueError(f"revocations: more than {REVOCATIONS_MAX_KEYS} keys or {REVOCATIONS_MAX_IDS} ids even after "
+                         f"compacting: retire the reviewed vaccines in the reviewed package instead (build --revoke)")
+    live = set().union(*keep.values())
+    body = {"kind": "revocations", "serial": serial, "issued": _iso(now), **{k: sorted(v) for k, v in keep.items()},
+            "since": {x: since.get(x, today) for x in sorted(live)}}
     return consensus.seal(body, secret)
 
 
