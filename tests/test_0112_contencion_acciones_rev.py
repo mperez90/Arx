@@ -138,12 +138,14 @@ class RealBlocks(Isolated):
         self.assertTrue(response.restore_quarantined(item["id"]).startswith("restaurado"))
         self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755)
 
-    def test_a_file_with_other_hard_links_is_never_neutralized(self):
+    def test_a_file_of_the_account_with_other_hard_links_is_still_neutralized(self):
+        """Tercera ronda (S-B): un `ln` ya no lo deja vivo (el modo es del inodo; este nombre, fuera)."""
         self.cfg(max_file_mb=1)
         p = self.file("tmp/big", os.urandom(2 << 20), 0o755)
         os.link(p, p + ".otro")
-        self.assertIsNone(response.quarantine_file(p))
-        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755)
+        self.assertEqual(response.quarantine_file(p).how, "neutralized")
+        self.assertFalse(os.path.exists(p))
+        self.assertEqual(stat.S_IMODE(os.stat(p + ".otro").st_mode), 0)
 
     def test_backups_are_streamed_and_intact_is_checked_past_64_mib(self):
         """Con `vault.max_file_mb` alto, el respaldo ya no se carga entero en memoria; y «intacto» mira todo el fichero,

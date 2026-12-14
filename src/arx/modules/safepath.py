@@ -633,6 +633,27 @@ def make_link(path: str, target: str, owner: tuple[int, int] | None = None) -> b
         os.close(dfd)
 
 
+def link_existing(src: str, dst: str, expect: tuple[int, int]) -> bool:
+    """Un nombre nuevo `dst` para el inodo que hoy es `src`, solo si `src` sigue siendo ese inodo `expect` y `dst` no
+    existe; los dos sin enlaces de usuario por el camino. Lo que devuelve a su sitio un nombre que Arx quitó."""
+    hs, hd = open_parent(src), open_parent(dst)
+    try:
+        if hs is None or hd is None:
+            return False
+        (sfd, sname), (dfd, dname) = hs, hd
+        st = os.stat(sname, dir_fd=sfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):
+            return False
+        os.link(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
+        return True
+    except OSError:
+        return False
+    finally:
+        for h in (hs, hd):
+            if h is not None:
+                os.close(h[0])
+
+
 def chmod_inode(path: str, expect: tuple[int, int], mode: int, owner: tuple[int, int] | None = None) -> bool:
     """Dueño y modo de `path` solo si sigue siendo el inodo `expect` (dev, ino) y un fichero regular, sin seguir enlaces
     y sin abrirlo para leer (un fichero sin permisos: lo que `arx restore` devuelve a uno neutralizado). El dueño va

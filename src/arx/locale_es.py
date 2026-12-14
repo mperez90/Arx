@@ -7116,6 +7116,10 @@ ES = {
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
     # 0.1.2 · contención-acciones
+    '{dest}: its other names are gone, so it cannot be given back':
+        '{dest}: sus otros nombres ya no están, así que no se puede devolver',
+    'it did not fit in the vault ({why}) and it is owned by root with other names (hard links): not touched, review it':
+        'no cabía en el vault ({why}) y es de root con otros nombres (enlaces duros): no se toca, revísalo',
     '\nPut one back with:  arx restore <id>   ·   free its space:  arx restore <id> --forget':
         '\nDevuelve uno con:  arx restore <id>   ·   libera su sitio:  arx restore <id> --forget',
     'remove that entry and its copy from the vault (frees space; it can no longer be put back)':

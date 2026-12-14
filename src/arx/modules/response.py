@@ -2587,12 +2587,19 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
                        stamp: str) -> Kept | None:
     """Lo que no cabe: su hash (acotado) y sus metadatos. Si había que retirarlo, se neutraliza por su descriptor:
     sin permisos y de root (su modo y dueño quedan anotados: `arx restore` se los devuelve). Nunca queda en su sitio
-    vivo y ejecutable. Un fichero con más de un enlace duro no se toca (el mismo inodo con otro nombre puede ser de
-    otro)."""
+    vivo y ejecutable para su cuenta.
+
+    Revisión de la pista (S-B): con un `ln` la cuenta subía nlink a 2 y ya nada se neutralizaba. Un inodo de la cuenta
+    (no de root) con otros nombres se neutraliza igual (el modo es del inodo: vale para todos sus nombres) y además se
+    quita ESTE nombre (unlink del mismo inodo); los otros nombres del mismo directorio quedan anotados para que
+    `arx restore` lo devuelva. Uno de root con otros nombres no se toca (puede ser de otro): se avisa."""
+    from arx.modules import safepath
     entry = {**meta, **_hash_only(fd, st.st_size, cap), "hash_only": True, "why": why,
              "dev": st.st_dev, "ino": st.st_ino}
     neutralized = False
-    if remove and st.st_nlink == 1:
+    if remove and (st.st_nlink == 1 or st.st_uid != 0):
+        if st.st_nlink > 1:
+            entry["other_names"] = _other_names(path, st)
         try:
             try:
                 os.fchown(fd, 0, 0)
@@ -2603,6 +2610,12 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
             neutralized = True
         except OSError:
             neutralized = False
+        if neutralized and st.st_nlink > 1 and safepath.unlink(path, expect=(st.st_dev, st.st_ino)):
+            entry["unlinked"] = True
+    elif remove:
+        record({"kind": "evidence_not_neutralized", "sev": "high", "detail": path,
+                "result": tr("it did not fit in the vault ({why}) and it is owned by root with other names (hard "
+                             "links): not touched, review it", why=why)})
     if neutralized:
         q = _vault_dir() / f"n-{stamp}"
         entry["neutralized"] = True
@@ -2618,6 +2631,26 @@ def _keep_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, remov
     record({"kind": "evidence_hash_only", "sev": "high" if remove else "med", "detail": path,
             "result": tr("only its hash and metadata were kept ({why}); the file was not moved", why=why)})
     return None
+
+
+def _other_names(path: str, st: os.stat_result, limit: int = 4096) -> list[str]:
+    """Los otros nombres de ese mismo inodo en su directorio (lo habitual de un `ln` del atacante), para devolverlo."""
+    d, base = os.path.dirname(path), os.path.basename(path)
+    out = []
+    try:
+        with os.scandir(d) as it:
+            for n, e in enumerate(it):
+                if n >= limit or len(out) >= 16:
+                    break
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if e.name != base and (est.st_dev, est.st_ino) == (st.st_dev, st.st_ino):
+                    out.append(os.path.join(d, e.name))
+    except OSError:
+        pass
+    return out
 
 
 def list_quarantine() -> list[dict]:
@@ -2723,6 +2756,10 @@ def _unneutralize(dest: str, meta: dict) -> str | None:
         owner, mode = (int(meta.get("uid", 0)), int(meta.get("gid", 0))), int(meta.get("mode", 0o600))
     except (KeyError, TypeError, ValueError):
         return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
+    if meta.get("unlinked") and not os.path.lexists(dest):
+        # se quitó ese nombre (tenía otros enlaces duros): vuelve a tenerlo, desde uno de sus otros nombres
+        if not any(safepath.link_existing(str(o), dest, expect) for o in meta.get("other_names") or []):
+            return tr("{dest}: its other names are gone, so it cannot be given back", dest=printable(dest))
     if not safepath.chmod_inode(dest, expect, mode, owner=owner):
         return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
     return None

@@ -133,5 +133,38 @@ class ZombieLeader(Isolated):
         response._apply_revert(revert)
 
 
+# ── 2 · S-B: un enlace duro ya no deja vivo lo que no cabe ──────────────────────────────────────────────────────
+class HardLinks(Isolated):
+
+    def test_an_account_file_with_a_hard_link_is_neutralized_and_this_name_removed_and_restore_brings_it_back(self):
+        import stat
+        self.cfg(max_file_mb=1)
+        p = self.file("tmp/.n/b", os.urandom(2 << 20), 0o755)
+        os.link(p, os.path.join(self.d, "tmp", ".n", "b2"))
+        q = response.quarantine_file(p)
+        self.assertEqual(q.how, "neutralized")
+        self.assertFalse(os.path.exists(p))                              # este nombre, fuera
+        other = os.path.join(self.d, "tmp", ".n", "b2")
+        self.assertEqual(stat.S_IMODE(os.stat(other).st_mode), 0)       # el otro nombre, inerte (mismo inodo)
+        self.assertTrue(response.restore_quarantined(os.path.basename(q)).startswith("restaurado"))
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755)       # vuelve su nombre y su modo
+        self.assertEqual(os.stat(p).st_ino, os.stat(other).st_ino)
+
+    def test_a_root_file_with_other_names_is_not_touched_and_it_is_said(self):
+        import stat
+        from types import SimpleNamespace
+        p = self.file("etc/big", b"x" * 4096, 0o755)
+        os.link(p, p + ".otro")
+        real = os.stat(p)
+        st = SimpleNamespace(st_dev=real.st_dev, st_ino=real.st_ino, st_nlink=2, st_uid=0, st_gid=0,
+                             st_size=real.st_size, st_mode=real.st_mode)   # el inodo, de root
+        fd = os.open(p, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        meta = {"quarantined_from": p, "mode": 0o755, "uid": 0, "gid": 0, "size": real.st_size, "at": "x"}
+        self.assertIsNone(response._keep_without_copy(fd, st, p, meta, True, 1 << 20, "w", "s"))
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755)
+        self.assertTrue(any(r.get("kind") == "evidence_not_neutralized" for r in self.records))
+
+
 if __name__ == "__main__":
     unittest.main()
