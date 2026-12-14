@@ -21,3 +21,22 @@ def system_binaries(test) -> None:
         p = mock.patch.object(procid, name, value)
         p.start()
         test.addCleanup(p.stop)
+
+
+def host_network(test, own=("127.0.0.1", "::1"), gateways=(), resolvers=()) -> None:
+    """La red del host de la prueba, no la del equipo que la corre: sus pasarelas y resolutores (0.1.2, selfnet: son
+    intocables) podrían ser justo la IP que una prueba usa de atacante (un runner de la CI con su DNS en 10.0.0.2)."""
+    from arx.modules import recon, selfnet
+    import tempfile
+    d = tempfile.mkdtemp()
+    test.addCleanup(__import__("shutil").rmtree, d, True)
+    path = os.path.join(d, "resolv.conf")
+    with open(path, "w") as f:
+        f.write("".join(f"nameserver {r}\n" for r in resolvers))
+    for obj, name, value in ((recon, "local_ips", lambda: set(own)), (recon, "default_gateways", lambda: set(gateways)),
+                             (selfnet, "RESOLV_FILES", (path,))):
+        p = mock.patch.object(obj, name, value)
+        p.start()
+        test.addCleanup(p.stop)
+    selfnet.clear_cache()
+    test.addCleanup(selfnet.clear_cache)

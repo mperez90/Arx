@@ -110,22 +110,29 @@ def _static_now() -> dict[str, str]:
     return out
 
 
+def _sources() -> tuple:
+    from arx.modules import recon
+    return recon.local_ips, recon.default_gateways, RESOLV_FILES
+
+
 def static() -> dict[str, str]:
-    """{ip: «own» | «gateway» | «resolver»}, releído como mucho cada STATIC_TTL_S."""
-    now = time.monotonic()
+    """{ip: «own» | «gateway» | «resolver»}, releído como mucho cada STATIC_TTL_S (y siempre que cambien las fuentes:
+    quien las sustituye, como las pruebas, no hereda lo leído con las anteriores)."""
+    now, src = time.monotonic(), _sources()
     with _lock:
-        at = _static["at"]
-        if at is not None and 0 <= now - at < STATIC_TTL_S:
+        at, old = _static["at"], _static.get("src")
+        if at is not None and 0 <= now - at < STATIC_TTL_S and old is not None \
+                and all(a is b for a, b in zip(old, src)):
             return dict(_static["v"])
     v = _static_now()
     with _lock:
-        _static.update(at=now, v=v)
+        _static.update(at=now, v=v, src=src)
     return dict(v)
 
 
 def clear_cache() -> None:
     with _lock:
-        _static.update(at=None, v={})
+        _static.update(at=None, v={}, src=None)
         _dynamic.update(sig=None, v={})
         _worker["kicked"] = None
 

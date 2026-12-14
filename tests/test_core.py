@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from pidfd_shim import legacy_signals, strict  # noqa: E402,F401
-from _system_fake import system_binaries  # noqa: E402
+from _system_fake import host_network, system_binaries  # noqa: E402
 
 PRO = "e03995ef-5765-4fd7-abb9-2350f275aed8"
 
@@ -1844,6 +1844,8 @@ class RevShellActuatorTests(unittest.TestCase):
         self._patch(response.recon, "collect_connections", lambda: [])
         self._patch(response.os, "kill", lambda pid, sig: self.kills.append((pid, sig)))
         self._patch(response.os, "readlink", lambda p: "/bin/bash")  # exe estable (anti-reuso)
+        # 0.1.2: pasarelas y resolutores son intocables; los del runner de la CI (su DNS puede ser 10.0.0.2) no cuentan
+        host_network(self, own=("127.0.0.1", "::1", "10.0.0.9"))
 
     def _patch(self, obj, name, value):
         p = mock.patch.object(obj, name, value)
