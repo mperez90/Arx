@@ -5696,21 +5696,25 @@ def _confine_unit(unit: str, cgroup: str, finding: dict) -> tuple[str, dict | No
 # Revisión de la pista: la primera versión movía con systemd (por número de pid) a un scope que congelaba DESPUÉS, y
 # esperaba solo al primer pid. Un zombi entre los pids (su cuenta mata a uno parado y no lo recoge: en cgroup v2 conserva
 # su cgroup y systemd no lo mueve) hacía esperar 2 s y no congelar nada; y entre el SIGSTOP y el congelado, un
-# `kill -CONT` + fork escapaba. Ahora hay UNA zona de retención delegada (`arxhold.scope`, Delegate=yes, creada una vez
-# con un proceso guardián) y cada retención es una celda propia dentro (`h-<pid>-<nacimiento>-…`) que se congela ANTES
+# `kill -CONT` + fork escapaba. Ahora hay UNA zona de retención delegada (`arxhold.service`, Delegate=yes, creada una vez
+# por systemd con un `sleep infinity` guardián) y cada retención es una celda propia dentro (`h-<pid>-<nacimiento>-…`) que se congela ANTES
 # de que entre nadie; cada pid se mueve escribiendo en su `cgroup.procs` (microsegundos, la regla de delegación de
 # systemd) con su pidfd y su nacimiento comprobados antes y después, nunca un zombi; lo que ya hubiera lanzado se para y
 # entra también. Cada bloqueo tiene su celda (deshacer uno no descongela otro) y al soltarlo (`arx undo`) cada proceso
 # vuelve a su cgroup de origen si sigue existiendo y es el mismo proceso. Sin systemd o en un contenedor, el SIGSTOP de
 # siempre (re-suspendido en cada barrido una vez retenido).
-_HOLD_SCOPE = "arxhold.scope"
-_hold_guard: list = []   # el proceso guardián de la zona de retención (que no lo recoja el recolector de basura)
+_HOLD_UNIT = "arxhold.service"
 _ORIGIN_RE = re.compile(r"[A-Za-z0-9@_.:\\-]{1,200}(?:/[A-Za-z0-9@_.:\\-]{1,200}){0,15}")
 
 
 def _can_freeze() -> bool:
-    return (_is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(shutil.which("busctl"))
-            and os.path.isdir("/run/systemd/system") and os.path.exists(f"{CGROUP_FS}/cgroup.controllers"))
+    """Linux + root + systemd + cgroup v2 con congelador (cgroup.freeze llegó en Linux 5.2: con un 4.18 de cgroup v2 se
+    creaba la zona para nada; tercera ronda, O-N5)."""
+    if not (_is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(shutil.which("busctl"))
+            and os.path.isdir("/run/systemd/system") and os.path.exists(f"{CGROUP_FS}/cgroup.controllers")):
+        return False
+    own = _cgroup_of(os.getpid()) or "init.scope"
+    return any(os.path.exists(f"{CGROUP_FS}/{c}/cgroup.freeze") for c in (own, "init.scope") if c)
 
 
 def _ours_frozen_path(path: str) -> bool:
@@ -5734,9 +5738,15 @@ def _cgroup_frozen(path: str) -> bool:
 
 
 def _hold_area() -> str | None:
-    """La zona de retención (`<raíz>/arxconfine.slice/arxhold.scope`, delegada a root), creándola si no está: un scope
-    transitorio con un `sleep infinity` que vive en su subgrupo `keep`. None si aquí no se puede."""
-    path = _confine_root() + _HOLD_SCOPE
+    """La zona de retención (`<raíz>/arxconfine.slice/arxhold.service`, delegada a root), creándola si no está. None si
+    aquí no se puede.
+
+    Tercera ronda (O-N5): el guardián lo arranca systemd, no Arx. Antes era un `sleep` hijo de Arx: nacía dentro del
+    sandbox de arx.service (mantenía vivo su espacio de montajes) y, si moría con Arx en marcha, quedaba de zombi. Ahora
+    es un servicio transitorio (`ExecStart=sleep infinity`, Delegate=yes, RemainAfterExit=yes: si el guardián muere, la
+    zona y lo retenido siguen), y su `sleep` pasa al subgrupo `keep` para que las celdas cuelguen limpias. Parar
+    arxhold.service (o arxconfine.slice) termina todo lo retenido."""
+    path = _confine_root() + _HOLD_UNIT
     try:
         if os.stat(f"{CGROUP_FS}/{path}/cgroup.procs").st_uid == 0:
             return path
@@ -5745,35 +5755,38 @@ def _hold_area() -> str | None:
     sleep = shutil.which("sleep")
     if not sleep:
         return None
+    start = ["busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", _HOLD_UNIT, "fail", "5",
+             "Description", "s", "Arx holding area: held processes (stopping it ends them)",
+             "Slice", "s", _CONFINE_SLICE, "Delegate", "b", "true", "RemainAfterExit", "b", "true",
+             "ExecStart", "a(sasb)", "1", sleep, "2", sleep, "infinity", "false", "0"]
     try:
-        guard = subprocess.Popen([sleep, "infinity"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
-    except OSError:
-        return None
-    try:
-        r = subprocess.run(["busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
-                            "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
-                            _HOLD_SCOPE, "fail", "3", "PIDs", "au", "1", str(guard.pid),
-                            "Slice", "s", _CONFINE_SLICE, "Delegate", "b", "true", "0"],
-                           capture_output=True, text=True, timeout=15)
-        ok = r.returncode == 0
-        for _ in range(30 if ok else 0):
-            if _cgroup_of(guard.pid) == path:
+        r = subprocess.run(start, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            # una zona anterior que se quedó «activa (exited)» sin cgroup (ya sin nada retenido): fuera y otra vez
+            subprocess.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True, timeout=30)
+            subprocess.run(["systemctl", "reset-failed", _HOLD_UNIT], capture_output=True, timeout=15)
+            r = subprocess.run(start, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return None
+        procs: list[str] = []
+        for _ in range(30):
+            try:
+                with open(f"{CGROUP_FS}/{path}/cgroup.procs", encoding="ascii") as f:
+                    procs = f.read().split()
+            except OSError:
+                procs = []
+            if procs:
                 break
             time.sleep(0.1)
-        else:
-            ok = False
-        if ok:
-            os.makedirs(f"{CGROUP_FS}/{path}/keep", exist_ok=True)
+        if not procs:
+            return None
+        os.makedirs(f"{CGROUP_FS}/{path}/keep", exist_ok=True)
+        for pid in procs:   # el guardián, a su subgrupo (Delegate: la zona es nuestra)
             with open(f"{CGROUP_FS}/{path}/keep/cgroup.procs", "w") as f:
-                f.write(str(guard.pid))
+                f.write(pid)
     except (OSError, subprocess.TimeoutExpired):
-        ok = False
-    if not ok:
-        guard.kill()
-        guard.wait()
         return None
-    _hold_guard.append(guard)
     return path
 
 
@@ -5887,7 +5900,7 @@ def _freeze_held(revert: dict) -> list[str]:
 
 def _drop_cell(cell: str) -> None:
     """Una celda vacía se quita (rmdir de un cgroup sin procesos)."""
-    if isinstance(cell, str) and cell.startswith(_confine_root() + _HOLD_SCOPE + "/"):
+    if isinstance(cell, str) and cell.startswith(_confine_root() + _HOLD_UNIT + "/"):
         try:
             os.rmdir(f"{CGROUP_FS}/{cell}")
         except OSError:

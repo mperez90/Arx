@@ -286,5 +286,50 @@ class UndoWithoutOrigin(Isolated):
         self.assertEqual(self.sent, [])
 
 
+# ── 7 · O-N5: el guardián lo arranca systemd ────────────────────────────────────────────────────────────────────
+class HoldAreaBySystemd(Isolated):
+
+    def test_the_holding_area_is_a_delegated_transient_service_started_by_systemd(self):
+        cg = os.path.join(self.d, "cgroup")
+        calls = []
+
+        class R:
+            returncode, stdout, stderr = 0, "", ""
+
+        def run(argv, **k):
+            calls.append(argv)
+            area = os.path.join(cg, "arxconfine.slice", "arxhold.service")
+            os.makedirs(area, exist_ok=True)
+            with open(os.path.join(area, "cgroup.procs"), "w") as f:
+                f.write("777\n")
+            return R()
+        with mock.patch.object(response, "CGROUP_FS", cg), \
+                mock.patch.object(response, "_confine_root", lambda: "arxconfine.slice/"), \
+                mock.patch.object(response.subprocess, "run", run), \
+                mock.patch.object(response.subprocess, "Popen", side_effect=AssertionError("un hijo de Arx")):
+            self.assertEqual(response._hold_area(), "arxconfine.slice/arxhold.service")
+        argv = calls[0]
+        self.assertIn("arxhold.service", argv)
+        for prop in ("Delegate", "RemainAfterExit", "ExecStart"):
+            self.assertIn(prop, argv)
+        self.assertIn("infinity", argv)
+        with open(os.path.join(cg, "arxconfine.slice", "arxhold.service", "keep", "cgroup.procs")) as f:
+            self.assertEqual(f.read(), "777")                          # el guardián, a su subgrupo
+
+    def test_no_freezer_no_holding_area(self):
+        cg = os.path.join(self.d, "cgroup")
+        os.makedirs(os.path.join(cg, "init.scope"))
+        open(os.path.join(cg, "cgroup.controllers"), "w").close()
+        with mock.patch.object(response, "CGROUP_FS", cg), \
+                mock.patch.object(response, "_is_linux_root", lambda: True), \
+                mock.patch.object(response.os, "geteuid", lambda: 0, create=True), \
+                mock.patch.object(response.shutil, "which", lambda n: "/bin/" + n), \
+                mock.patch.object(response.os.path, "isdir", lambda p: True), \
+                mock.patch.object(response, "_cgroup_of", lambda pid: "init.scope"):
+            self.assertFalse(response._can_freeze())                   # cgroup v2 sin cgroup.freeze (Linux < 5.2)
+            open(os.path.join(cg, "init.scope", "cgroup.freeze"), "w").close()
+            self.assertTrue(response._can_freeze())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -419,7 +419,7 @@ class VaultLimits(Isolated):
 class HeldInTheFreezer(Isolated):
     """El congelador con un árbol de cgroups de mentira (un directorio): la zona de retención, sus celdas y sus
     ficheros `cgroup.freeze`/`cgroup.procs`. Lo que de verdad hace el núcleo, en `FreezerForReal`."""
-    AREA = "arxconfine.slice/arxhold.scope"
+    AREA = "arxconfine.slice/arxhold.service"
 
     def setUp(self):
         super().setUp()
