@@ -126,7 +126,7 @@ def status(cfg: dict) -> int:
     u = usage.summary(7)
     money = (f" · {u['usd']:.2f} USD" + ("" if u["priced"] else tr(" (some models without a price)"))) \
         if u["usd"] else ""
-    print(tr("  last 7 days    {c} queries · {t} tokens · {r} reused{m}", c=u["calls"], t=u["in"] + u["out"],
+    print(tr("  last 7 days    {c} queries · {t} tokens · {r} reused{m}", c=u["calls"], t=usage.number(u["in"] + u["out"]),
              r=u["reused"], m=money))
     print(_hard_line(cfg))
     for model, m in sorted(corpus.precision().items()):
@@ -280,8 +280,8 @@ def _hard_line(cfg: dict) -> str:
     st = usage.hard_state(cfg, None)
     caps, spent = st["caps"], st["spent"]
     line = tr("  daily cap      {u} of {cu} USD · {t} of {ct} tokens · {c} of {cc} queries · the last {r}% only for "
-              "critical incidents", u=usage.money(spent["usd"]), cu=usage.money(caps["usd"]), t=spent["tokens"],
-              ct=caps["tokens"], c=spent["calls"], cc=caps["calls"], r=round(caps["reserve"] * 100))
+              "critical incidents", u=usage.money(spent["usd"]), cu=usage.money(caps["usd"]), t=usage.number(spent["tokens"]),
+              ct=usage.number(caps["tokens"]), c=spent["calls"], cc=caps["calls"], r=round(caps["reserve"] * 100))
     if cfg.get("providers") and not usage.priced(cfg):
         line += "\n" + tr("                 no price known for your models: the cap in force is the tokens one "
                           "(ai.daily_tokens); set ai.prices to cap it in USD")
@@ -304,7 +304,7 @@ def spend() -> int:
         d = days[day]
         money = f" · {d['usd']:.4f} USD" + ("" if d.get("priced", True) else "+") if d.get("usd") else ""
         print(tr("  {day}  {c} queries · {i} in / {o} out tokens · {r} reused{m}", day=day, c=d.get("calls", 0),
-                 i=d.get("in", 0), o=d.get("out", 0), r=d.get("reused", 0), m=money))
+                 i=usage.number(d.get("in", 0)), o=usage.number(d.get("out", 0)), r=d.get("reused", 0), m=money))
         total += float(d.get("usd") or 0)
         priced = priced and bool(d.get("priced", True))
         for name, m in (d.get("by_model") or {}).items():
@@ -322,8 +322,8 @@ def spend() -> int:
         p = usage.price_full(name.split("/", 1)[-1], cfg)
         src = tr("no price: tokens only") if not p else (tr("your price (ai.prices)") if p[3] == "config" else
                                                           tr("price measured on {d}", d=usage.MEASURED_ON))
-        print(tr("    {name}  {c} queries · {i}/{o} tokens · {usd} USD · {src}", name=name, c=m["calls"], i=m["in"],
-                 o=m["out"], usd=f"{m['usd']:.4f}", src=src))
+        print(tr("    {name}  {c} queries · {i}/{o} tokens · {usd} USD · {src}", name=name, c=m["calls"],
+                 i=usage.number(m["in"]), o=usage.number(m["out"]), usd=f"{m['usd']:.4f}", src=src))
     return 0
 
 

@@ -744,17 +744,18 @@ class Minor(_State):
 
     def test_a_long_reason_is_cut_at_a_word(self):
         from arx.ai import health
-        st = {"class": "config", "since": 1765700000, "detail": "plain http to another machine is refused: use "
-              "https or set ai.local_insecure_http true if you really trust the network between both hosts"}
+        st = {"class": "server", "code": 500, "since": 1765700000, "detail": "plain http to another machine is "
+              "refused: use https or set ai.local_insecure_http true if you really trust the network between hosts"}
         text = health.describe("local", st)
-        cut = text.split("(", 1)[1].split(")", 1)[0]
+        cut = text.split("HTTP 500: ", 1)[1].split(")", 1)[0]
         self.assertTrue(cut.endswith("…"), cut)
         self.assertTrue(cut[:-1].endswith(tuple("abcdefghijklmnopqrstuvwxyz:")) and not cut[:-1].endswith(" "))
         self.assertIn(cut[:-1].rsplit(" ", 1)[-1], st["detail"].split())
 
     def test_leaving_it_for_you_does_not_say_i_recommend_leaving_it(self):
         c = {"cid": "t2:x", "source": "tier2", "kind": "integrity", "detail": "x", "target": {}}
-        rec = {"case": c, "options": [{"id": "leave", "label": pendings.tr("Leave it for you"), "effect": "-"}],
+        rec = {"rid": "r1", "case": c,
+               "options": [{"id": "leave", "label": pendings.tr("Leave it for you"), "effect": "-"}],
                "human_options": [], "decision": "leave", "recommended": "leave", "why_not": "solo el dueño",
                "verdict": {"analysis": "-"}, "certainty": 0}
         with mock.patch.object(pendings, "_fresh", lambda r: (r["options"], r["human_options"])):

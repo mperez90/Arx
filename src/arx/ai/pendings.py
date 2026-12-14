@@ -989,7 +989,9 @@ def report_text(rec: dict) -> str:
     else:
         lines.append(tr("{n}. {label}  ·  certainty {c}/100", n=n_of.get(dec, "?"), label=chosen.get("label", dec),
                         c=rec.get("certainty")))
-    if rec.get("why_not"):
+    if rec.get("why_not") and rec.get("recommended") in (None, dec):   # O-E: no «recomiendo dejarlo, pero lo dejé»
+        lines.append(tr("I left it for you: {why}", why=rec["why_not"]))
+    elif rec.get("why_not"):
         rec_opt = label.get(rec.get("recommended")) or {}
         lines.append(tr("I recommend «{label}», but I left it for you: {why}", label=rec_opt.get("label", "?"),
                         why=rec["why_not"]))

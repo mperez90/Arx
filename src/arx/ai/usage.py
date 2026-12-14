@@ -241,6 +241,13 @@ def over_hard_budget(cfg: dict | None, role: str | None = None, now: float | Non
     return not hard_state(cfg, role, now)["allowed"]
 
 
+def number(v) -> str:
+    """Un entero con separador de miles: «2.000.000» en español, «2,000,000» en inglés (tercera ronda, O-E)."""
+    from arx.i18n import lang
+    text = f"{int(v):,}"
+    return text.replace(",", ".") if lang() == "es" else text
+
+
 def money(v) -> str:
     """Un importe en USD con dos decimales, con la coma decimal en español."""
     from arx.i18n import lang
@@ -267,8 +274,8 @@ def hard_text(st: dict) -> str:
     reserva de lo crítico o ya no, y qué ajuste lo sube (revisor de operación)."""
     from arx.i18n import tr
     dim, used, cap = st.get("dim"), st.get("used"), st.get("cap")
-    shown = {"usd": lambda v: f"{money(v)} USD", "tokens": lambda v: tr("{n} tokens", n=int(v)),
-             "calls": lambda v: tr("{n} queries", n=int(v))}.get(dim, str)
+    shown = {"usd": lambda v: f"{money(v)} USD", "tokens": lambda v: tr("{n} tokens", n=number(v)),
+             "calls": lambda v: tr("{n} queries", n=number(v))}.get(dim, str)
     hint = _HINT.get(dim, "ai.daily_usd")
     if st.get("role") in TRIAGE_ROLES and not st.get("reserve_spent"):
         # tercera ronda (O-C): el tramo de lo leve tiene su propio texto; lo alto y lo crítico siguen yendo al modelo

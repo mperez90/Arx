@@ -7244,4 +7244,6 @@ ES = {
         'las reglas de las vacunas agotaron su presupuesto de tiempo con este fichero: sin veredicto',
     'the vaccine rules could not be checked on this file':
         'las reglas de las vacunas no se pudieron comprobar con este fichero: sin veredicto',
+    'I left it for you: {why}':
+        'Lo dejé para ti: {why}',
 }

@@ -125,6 +125,8 @@ BLOB_MIN_ENTROPY = 4.2   # bits por carácter: un hex (un hash) no pasa de 4; un
 # SRI (sha384-…), go.sum (h1:…), y el cuerpo de una llave pública SSH (empieza siempre por AAAA)
 _EVIDENCE_BEFORE = re.compile(r"(?i)(?:sha(?:1|256|384|512)[:-]|md5:|h1:|ssh-(?:rsa|ed25519|dss)\s+|"
                               r"ecdsa-sha2-nistp\d+\s+|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com\s+)$")
+# un hash SRI («sha512-…» de un package-lock o de un <script integrity>): el blob lleva el prefijo dentro (C-5)
+_SRI = re.compile(r"(?i)^sha(?:1|256|384|512)-[A-Za-z0-9+/]{20,}={0,2}$")
 # una cartera de Monero o de Bitcoin (base58): la del minero es evidencia
 _WALLET = re.compile(r"^(?:[48][1-9A-HJ-NP-Za-km-z]{94}(?:[1-9A-HJ-NP-Za-km-z]{11})?|[13][1-9A-HJ-NP-Za-km-z]{25,34})$")
 # los comandos cuyas opciones de clave son conocidas: el primero de cada trozo de una línea de órdenes
@@ -349,6 +351,8 @@ def _assign_all(text: str) -> str:
             st -= 1
         if st > 0 and text[st - 1] in _NAMECH:
             continue   # un nombre más largo de lo que se mira: no es una asignación de secreto
+        if st > 0 and text[st - 1] == "/":
+            continue   # una ruta («/etc/passwd: backdoor:x:0:0…» de una diferencia): no es «passwd: <clave>» (C-5)
         m = _ASSIGN.match(text, st)
         if not m:
             continue
@@ -412,13 +416,45 @@ def structural(text: str) -> str:
     return _structural(text) if text else text
 
 
+# Tercera ronda (revisor de corrección): el filtro es lineal, pero con 160 KB adversarios tardaba 150 ms, y `record` lo
+# pasa por cada texto de cada incidente. Lo que pasa de SCRUB_MAX_CHARS no se mira, así que no sale: se sustituye por
+# una marca. El bloque de datos del prompt (lo construye Arx, con cada valor ya acotado) se filtra entero, por trozos.
+SCRUB_MAX_CHARS = 64 * 1024
+
+
 def scrub(text: str) -> str:
     if not text:
         return text
+    cut = ""
+    if len(text) > SCRUB_MAX_CHARS:
+        cut = f" «… {len(text) - SCRUB_MAX_CHARS} more characters not shown»"
+        text = text[:SCRUB_MAX_CHARS]
     for sec in known_secrets():
         if sec in text:
             text = text.replace(sec, redacted())
-    return structural(text)
+    return structural(text) + cut
+
+
+def _scrub_pieces(text: str) -> str:
+    """`scrub` de un texto largo que construye Arx, por trozos de hasta SCRUB_MAX_CHARS cortados en un salto de línea
+    (nunca dentro de una llave privada «-----BEGIN … -----END»)."""
+    if len(text) <= SCRUB_MAX_CHARS:
+        return scrub(text)
+    out, pos = [], 0
+    while pos < len(text):
+        end = min(len(text), pos + SCRUB_MAX_CHARS)
+        if end < len(text):
+            nl = text.rfind("\n", pos, end)
+            end = nl + 1 if nl > pos else end
+            begin = text.rfind("-----BEGIN", pos, end)
+            if begin != -1 and text.find("-----END", begin, end) == -1:   # la llave sigue en el trozo siguiente
+                close = text.find("-----END", end)
+                stop = text.find("\n", close) if close != -1 else -1
+                end = (stop + 1) if stop != -1 and stop - pos < 2 * SCRUB_MAX_CHARS else end
+        out.append(scrub(text[pos:end]) if end - pos <= SCRUB_MAX_CHARS else
+                   "\n".join(scrub(line) for line in text[pos:end].split("\n")))
+        pos = end
+    return "".join(out)
 
 
 def entropy(s: str) -> float:
@@ -451,7 +487,7 @@ def _blob(m: re.Match) -> str:
             any(c.isupper() for c in core) and any(c.islower() for c in core) and any(c.isdigit() for c in core)):
         return tok   # una ruta (también relativa: tmp/…), o algo sin la mezcla de una llave aleatoria
     before = m.string[max(0, m.start() - 40):m.start()]
-    if _EVIDENCE_BEFORE.search(before) or core.startswith("AAAA") or _WALLET.match(core):
+    if _EVIDENCE_BEFORE.search(before) or _SRI.match(tok) or core.startswith("AAAA") or _WALLET.match(core):
         return tok   # una huella, una llave pública o una cartera: evidencia, no secreto
     text = _decoded(tok)
     if text is not None:
@@ -513,4 +549,4 @@ def neutralize_tags(text: str) -> str:
 
 def untrusted(tag: str, text: str) -> str:
     """El bloque `<tag>…</tag>` con datos que no son de fiar: primero sin secretos, después sin forma de cerrarlo."""
-    return f"<{tag}>\n{neutralize_tags(scrub(str(text)))}\n</{tag}>"
+    return f"<{tag}>\n{neutralize_tags(_scrub_pieces(str(text)))}\n</{tag}>"

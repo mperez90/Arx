@@ -16,9 +16,12 @@ por la salida estructurada nativa de cada proveedor y, si falla, una segunda lla
 """
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import re
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -73,10 +76,82 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+class _Watch:
+    """El plazo TOTAL de una petición, también para conectar, el TLS y las cabeceras (tercera ronda, 02-H2: el plazo de
+    cada operación del socket se reiniciaba con cada byte, y un servidor que goteaba las cabeceras retenía el hilo del
+    modelo). Al vencer, cierra el socket desde otro hilo: lo que esté esperando en él falla en el acto."""
+
+    def __init__(self, seconds: float):
+        self.expired, self.sock = False, None
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(max(0.1, seconds), self._fire)
+        self._timer.daemon = True
+
+    def start(self) -> None:
+        self._timer.start()
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+
+    def _fire(self) -> None:
+        with self._lock:
+            self.expired = True
+            sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def attach(self, sock) -> None:
+        with self._lock:
+            self.sock = sock
+            late = self.expired
+        if late:
+            self._fire()
+
+
+_watch = threading.local()
+
+
+def _watched_create(*a, **k):
+    sock = socket.create_connection(*a, **k)
+    w = getattr(_watch, "current", None)
+    if w is not None:
+        w.attach(sock)
+    return sock
+
+
+class _WatchedHTTP(http.client.HTTPConnection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = _watched_create
+
+
+class _WatchedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._create_connection = _watched_create   # el socket crudo: el TLS también queda dentro del plazo
+
+
+class _WatchedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_WatchedHTTP, req)
+
+
+class _WatchedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        kw = {"context": self._context}
+        if hasattr(self, "_check_hostname"):   # Python < 3.12
+            kw["check_hostname"] = self._check_hostname
+        return self.do_open(_WatchedHTTPS, req, **kw)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect, _WatchedHTTPHandler, _WatchedHTTPSHandler)
 # al modelo de este mismo servidor, nunca por el proxy del entorno (revisor de seguridad: `http_proxy` se llevaba
 # también lo de loopback, con el expediente y la clave)
-_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _WatchedHTTPHandler,
+                                            _WatchedHTTPSHandler)
 READ_CHUNK = 64 * 1024
 
 
@@ -95,25 +170,36 @@ def _http_post(url: str, headers: dict, payload: dict, timeout: int = 180) -> di
         local = False
     opener = _LOCAL_OPENER if local else _OPENER
     chunks, size = [], 0
-    with opener.open(req, timeout=timeout) as r:  # noqa: S310 (URL fija o local_url validada; sin redirecciones)
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise ProviderError(tr("the provider took longer than {s} s to answer: discarded", s=timeout))
-            try:   # el plazo de cada lectura, lo que quede del total
-                r.fp.raw._sock.settimeout(max(0.5, left))
-            except AttributeError:
-                pass
-            # read1: lo que haya, con UNA lectura del socket (read(n) esperaría a reunir n bytes, goteo incluido)
-            want = min(READ_CHUNK, MAX_RESPONSE_BYTES + 1 - size)
-            chunk = r.read1(want) if hasattr(r, "read1") else r.read(want)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-            if size > MAX_RESPONSE_BYTES:
-                raise ProviderError(tr("the provider's answer is larger than {n} MiB: discarded",
-                                       n=MAX_RESPONSE_BYTES // (1024 * 1024)))
+    watch = _Watch(timeout)
+    _watch.current = watch
+    watch.start()
+    try:
+        with opener.open(req, timeout=timeout) as r:  # noqa: S310 (URL fija o local_url validada; sin redirecciones)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or watch.expired:
+                    raise ProviderError(tr("the provider took longer than {s} s to answer: discarded", s=timeout))
+                try:   # el plazo de cada lectura, lo que quede del total
+                    r.fp.raw._sock.settimeout(max(0.5, left))
+                except AttributeError:
+                    pass
+                # read1: lo que haya, con UNA lectura del socket (read(n) esperaría a reunir n bytes, goteo incluido)
+                want = min(READ_CHUNK, MAX_RESPONSE_BYTES + 1 - size)
+                chunk = r.read1(want) if hasattr(r, "read1") else r.read(want)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    raise ProviderError(tr("the provider's answer is larger than {n} MiB: discarded",
+                                           n=MAX_RESPONSE_BYTES // (1024 * 1024)))
+    except (OSError, http.client.HTTPException):
+        if watch.expired:   # el socket lo cerró el plazo total: conectar, TLS, cabeceras o cuerpo
+            raise ProviderError(tr("the provider took longer than {s} s to answer: discarded", s=timeout)) from None
+        raise
+    finally:
+        watch.cancel()
+        _watch.current = None
     try:
         return json.loads(b"".join(chunks).decode())
     except (ValueError, UnicodeDecodeError):

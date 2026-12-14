@@ -1940,8 +1940,9 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
         hard = usage.hard_caps(cfg)
         sent.append(tr("Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing "
                        "explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; "
-                       "the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend", t=a["today"],
-                       m=a["mean"], usd=usage.money(hard["usd"]), tok=hard["tokens"]))
+                       "the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend",
+                       t=usage.number(a["today"]), m=usage.number(a["mean"]), usd=usage.money(hard["usd"]),
+                       tok=usage.number(hard["tokens"])))
         seen["anomaly_day"] = today
     # 02-H1: el tope duro agotado, una vez al día (el registro ya lo tiene: `ai_budget_exhausted`), y otra cuando se
     # vacía también la reserva de lo crítico (revisor de operación)

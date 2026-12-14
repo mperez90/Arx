@@ -232,11 +232,20 @@ def class_text(cls: str | None) -> str:
             "config": tr("its local_url is not used (plain http to another machine)")}.get(cls or "", tr("failed"))
 
 
+def _cut(text: str, n: int) -> str:
+    """Corta en un límite de palabra, con «…» (tercera ronda, O-E: «…use https o)»)."""
+    text = str(text or "")
+    if len(text) <= n:
+        return text
+    head = text[:n + 1].rsplit(" ", 1)[0] if " " in text[:n + 1] else text[:n]
+    return head.rstrip(" ,;:.") + "…"
+
+
 def describe(prov: str, st: dict) -> str:
     """Una línea: «kimi: cuenta suspendida o sin saldo desde el 12-12 16:34 UTC (HTTP 429: …) · última buena: …»."""
     since = _iso(float(st["since"])) if st.get("since") else "?"
-    code = tr(" (HTTP {code}: {msg})", code=st["code"], msg=(st.get("detail") or "")[:90]) if st.get("code") \
-        else (tr(" ({msg})", msg=(st.get("detail") or "")[:90]) if st.get("detail") else "")
+    code = tr(" (HTTP {code}: {msg})", code=st["code"], msg=_cut(st.get("detail"), 90)) if st.get("code") \
+        else (tr(" ({msg})", msg=_cut(st.get("detail"), 90)) if st.get("detail") else "")
     good = _iso(float(st["last_ok"])) if st.get("last_ok") else tr("never")
     return tr("{prov}: {what} since {since} UTC{code} · last good answer: {good}", prov=prov,
               what=class_text(st.get("class")), since=since[:16].replace("T", " "), code=code,
