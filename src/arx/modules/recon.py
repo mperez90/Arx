@@ -392,7 +392,12 @@ _TCP_STATES = {"01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV",
 
 
 def _procfs_ip(hexaddr: str) -> str:
-    """Hex de /proc/net/* → IP legible. v4 es little-endian; v6, 4 palabras LE."""
+    """Hex de /proc/net/* → IP legible. v4 es little-endian; v6, 4 palabras LE.
+
+    Revisión 0.1.2, 03-H6: una IPv4 que llega a un socket AF_INET6 de doble pila (sshd activado por socket en Ubuntu
+    ≥ 22.10, cualquier servicio que escucha en `[::]`) sale en /proc/net/tcp6 como `::ffff:a.b.c.d`. Se devuelve aquí,
+    en el único punto por el que entra, como la IPv4 que es: así la comparan bien la sesión del administrador, lo
+    propio del host, los cortes de C2 (al set `…4` de nftables, el que casa en el cable) y todo lo demás."""
     import ipaddress
     try:
         if len(hexaddr) == 8:
@@ -400,7 +405,8 @@ def _procfs_ip(hexaddr: str) -> str:
         if len(hexaddr) == 32:
             raw = bytes.fromhex(hexaddr)
             words = [raw[i:i + 4][::-1] for i in range(0, 16, 4)]
-            return str(ipaddress.IPv6Address(b"".join(words)))
+            a = ipaddress.IPv6Address(b"".join(words))
+            return str(a.ipv4_mapped) if a.ipv4_mapped is not None else str(a)
     except ValueError:
         pass
     return hexaddr
@@ -603,17 +609,19 @@ def default_gateways(route: str = "/proc/net/route", route6: str = "/proc/net/ip
     return out
 
 
-def local_ips() -> set[str]:
-    """IPs propias del host (fib_trie, entradas /32 host LOCAL) + loopback.
+def local_ips(fib_trie: str = "/proc/net/fib_trie", if_inet6: str = "/proc/net/if_inet6") -> set[str]:
+    """IPs propias del host: IPv4 (fib_trie, entradas /32 host LOCAL), IPv6 (if_inet6) y loopback.
 
     Sin esto Arx podría autodenunciarse (healthchecks locales, proxies) o peor:
-    bloquear su propia IP de interfaz.
+    bloquear su propia IP de interfaz. Revisión 0.1.2 (07-#4, 03-H14): antes solo IPv4; con una IPv6 global, un proceso
+    local que hablaba con la propia dirección salía como reverse shell o escaneo, la IP propia era bloqueable y
+    `arx forensics --indicators` podía publicarla como «atacante».
     """
     out = {"127.0.0.1", "::1"}
     try:
-        lines = Path("/proc/net/fib_trie").read_text().splitlines()
+        lines = Path(fib_trie).read_text().splitlines()
     except OSError:
-        return out
+        lines = []
     candidate = None
     for line in lines:
         s = line.strip()
@@ -622,6 +630,20 @@ def local_ips() -> set[str]:
         elif "32 host LOCAL" in s and candidate:
             out.add(candidate)
             candidate = None
+    # «dirección índice prefijo ámbito flags interfaz», la dirección en 32 hex sin separadores; todas son propias
+    # (también las de enlace local y las que aún están en DAD: son de este host)
+    try:
+        lines6 = Path(if_inet6).read_text().splitlines()
+    except OSError:
+        lines6 = []
+    for line in lines6:
+        f = line.split()
+        if not f or len(f[0]) != 32:
+            continue
+        try:
+            out.add(str(ipaddress.IPv6Address(bytes.fromhex(f[0]))))
+        except ValueError:
+            continue
     return out
 
 
@@ -638,23 +660,108 @@ def collect_packages() -> dict:
     return d
 
 
-def collect_ssh() -> dict | None:
-    cfg = _read("/etc/ssh/sshd_config")  # puede requerir root → degrada a None
-    if not cfg:
+# Revisión 0.1.2, 07-#1: se leía solo /etc/ssh/sshd_config, línea a línea, sin `Include` ni la regla de sshd «vale el
+# primer valor». Ubuntu ≥ 22.04 y Debian 12/13 traen `Include /etc/ssh/sshd_config.d/*.conf` en la primera línea, y es
+# ahí donde se cambia el puerto: `ssh_ports()` devolvía {22} con sshd en el 2222, la sesión del operador no se
+# reconocía (su IP quedaba bloqueable), el puerto real no estaba protegido y confinar ssh.service cortaba las sesiones
+# abiertas. Ahora manda lo que sshd aplica de verdad (`sshd -T`, con sus Include y sus valores por defecto) y, si no se
+# puede preguntar (sin root, sin /run/sshd en la activación por socket), los ficheros con sus Include y la regla del
+# primer valor hasta el primer `Match`. Se guarda mientras ningún fichero de la configuración cambie.
+SSHD_DEFAULTS = {"permitrootlogin": "prohibit-password", "passwordauthentication": "yes"}
+SSHD_CHECK_S = 10.0     # entre dos lecturas de la firma de los ficheros (la piden muchas decisiones seguidas)
+_sshd_cache: dict = {"gen": None, "v": None, "checked": None}
+
+
+def _ssh_port_of(listen: str) -> int | None:
+    """El puerto de un `ListenAddress` (`0.0.0.0:22`, `[::]:2222`, `10.0.0.1:2200 rdomain x`); None sin puerto."""
+    addr = listen.split()[0] if listen.split() else ""
+    if addr.startswith("["):
+        host, _, rest = addr[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+    elif addr.count(":") == 1:
+        port = addr.partition(":")[2]
+    else:
+        port = ""
+    return int(port) if port.isdigit() and 0 < int(port) < 65536 else None
+
+
+def _sshd_from_effective(text: str) -> dict:
+    d: dict = {"source": "sshd -T", "ports": []}
+    for line in text.splitlines():
+        kw, _, val = line.strip().partition(" ")
+        kw, val = kw.lower(), val.strip()
+        if kw == "port" and val.isdigit():
+            d["ports"].append(int(val))
+        elif kw == "listenaddress" and (p := _ssh_port_of(val)):
+            d["ports"].append(p)
+        elif kw in ("permitrootlogin", "passwordauthentication") and kw not in d:
+            d[kw] = val.lower()
+    return d
+
+
+def _sshd_from_files() -> dict | None:
+    from arx.modules import integrity
+    seen: set = set()
+    d: dict = {"source": "sshd_config", "ports": []}
+    listen: list[int] = []
+    any_line = False
+    for kw, val in integrity._directives(integrity.SSHD_CONFIG, 0, seen):
+        any_line = True
+        if kw == "match":
+            break   # lo que sigue es condicional: los ajustes globales acaban aquí
+        if kw == "port":
+            for v in val.split():
+                if v.isdigit() and 0 < int(v) < 65536:
+                    d["ports"].append(int(v))   # Port se acumula: cada línea es un puerto más
+        elif kw == "listenaddress" and (p := _ssh_port_of(val)):
+            listen.append(p)
+        elif kw in ("permitrootlogin", "passwordauthentication") and kw not in d:
+            d[kw] = val.split()[0].lower() if val.split() else ""   # como sshd: vale el primer valor
+    if not any_line and not os.path.exists(integrity.SSHD_CONFIG):
         return None
-    d: dict = {}
-    for raw in cfg.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        low = line.lower()
-        if low.startswith("permitrootlogin"):
-            d["permit_root_login"] = line.split()[1]
-        elif low.startswith("passwordauthentication"):
-            d["password_auth"] = line.split()[1]
-        elif low.startswith("port "):
-            d.setdefault("ports", []).append(line.split()[1])
-    return d or None
+    d["ports"] = (d["ports"] or [22]) + listen
+    for kw, default in SSHD_DEFAULTS.items():
+        d.setdefault(kw, default)
+    return d
+
+
+def sshd_settings() -> dict | None:
+    """La configuración efectiva de sshd que le importa a Arx: {"ports": [...], "permitrootlogin", "passwordauthentication",
+    "source"}; None si no hay sshd configurado aquí."""
+    from arx.modules import integrity
+    now = time.monotonic()
+    checked = _sshd_cache["checked"]
+    if checked is not None and 0 <= now - checked < SSHD_CHECK_S and _sshd_cache["gen"] is not None:
+        return _sshd_cache["v"]
+    gen = integrity._generation()
+    if _sshd_cache["gen"] == gen:
+        _sshd_cache["checked"] = now
+        return _sshd_cache["v"]
+    text = integrity._sshd_T()
+    v = _sshd_from_effective(text) if text is not None else _sshd_from_files()
+    if v is not None:
+        v["ports"] = sorted(set(v["ports"]))
+        if v.get("permitrootlogin") == "without-password":   # el nombre antiguo con el que lo escribe `sshd -T`
+            v["permitrootlogin"] = "prohibit-password"
+    _sshd_cache.update(gen=gen, v=v, checked=now)
+    return v
+
+
+def clear_sshd_cache() -> None:
+    _sshd_cache.update(gen=None, v=None, checked=None)
+
+
+def collect_ssh() -> dict | None:
+    v = sshd_settings()
+    if not v:
+        return None
+    d: dict = {"ports": [str(p) for p in v.get("ports") or []]}
+    if v.get("permitrootlogin"):
+        d["permit_root_login"] = v["permitrootlogin"]
+    if v.get("passwordauthentication"):
+        d["password_auth"] = v["passwordauthentication"]
+    d["source"] = v.get("source")
+    return d
 
 
 # B49: sistemas de ficheros locales donde un bit SUID da privilegios. Fuera: overlay (contenedores, llenos de
@@ -907,10 +1014,13 @@ def analyze_surface(inv: dict) -> list[dict]:
         )
 
     ssh = inv.get("ssh") or {}
-    if str(ssh.get("permit_root_login", "")).lower() in ("yes", "prohibit-password"):
+    # 07-#1: ahora es la configuración EFECTIVA (con sus valores por defecto), no solo lo escrito en sshd_config. root
+    # con contraseña es lo grave; solo con llave (el valor por defecto de OpenSSH) se dice, sin alarmar
+    root_login = str(ssh.get("permit_root_login", "")).lower()
+    if root_login in ("yes", "prohibit-password", "without-password", "forced-commands-only"):
         f.append(
             {
-                "sev": "high",
+                "sev": "high" if root_login == "yes" else "low",
                 "area": "ssh",
                 "detail": f"PermitRootLogin = {ssh['permit_root_login']}",
                 "why": tr("Direct root login widens the impact of leaked credentials or brute "
