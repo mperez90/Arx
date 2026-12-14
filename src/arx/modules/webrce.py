@@ -416,10 +416,11 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                 "target": {"path": p, "root": root, "signature": False, "user": user},
                 "fp_key": f"web_script_modified|{p}"})
     # un webshell recién escrito, ya llamado por HTTP
+    accepted = set(sets.get("webshell_invoked") or ())
     while _hits:
         h = _hits.popleft()
         key = f"invoked|{h['path']}"
-        if key in told:
+        if key in told or h["path"] in accepted:
             continue
         told[key] = now
         internal = _internal_ip(h["ip"])
@@ -437,6 +438,7 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
                         "blocked") if internal else ""),
             "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
                        **({"ip": h["ip"]} if not internal else {"via": h["ip"]})},
+            **({} if risky else {"set": "webshell_invoked", "item": h["path"]}),   # un plugin tuyo: arx accept
             "fp_key": f"webshell_invoked|{h['path']}"})
     # ráfagas de 404 y patrones de ataque, por IP
     with _lock:

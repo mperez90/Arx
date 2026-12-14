@@ -80,6 +80,11 @@ class Web(unittest.TestCase):
         self.assertEqual(f["sev"], "high")
         self.assertEqual(response.classify(f)["tier"], 0)
         self.assertFalse(intrusion._unambiguous({"kind": "webshell_invoked", "sev": 3, "cls": "exec"}))
+        self.assertEqual(f["set"], "webshell_invoked")
+        webrce._state.update(told={})
+        webrce.http_line(line("198.51.100.20", "/wp-content/plugins/new/ajax.php"), NOW + 7, roots=[self.root])
+        self.assertEqual([f for f in webrce.sweep(False, {"webshell_invoked": {path: 1}}, now=NOW + 8)
+                          if f["kind"] == "webshell_invoked"], [])
 
     def test_through_a_reverse_proxy_the_caller_is_not_blocked(self):
         path = self._write("a.php", b"<?php echo 1;")
