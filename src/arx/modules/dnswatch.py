@@ -195,17 +195,21 @@ def _read_ack(sock: socket.socket, seq: int) -> None:
     suscripción aún no está en uso."""
     old = sock.gettimeout()
     deadline = time.monotonic() + ACK_WAIT_S
+    dropped = False
     try:
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
+                if dropped:   # G-N1: el ACK pudo ser uno de los tirados: quien llama lo verifica
+                    raise AckLost(errno.ENOBUFS, "NFLOG: messages dropped while waiting for the answer")
                 raise OSError(errno.ETIMEDOUT, "NFLOG: no answer from the kernel")
             sock.settimeout(left)
             try:
                 data = sock.recv(1 << 16)
             except OSError as e:
                 if e.errno in (errno.ENOBUFS, 105):   # 105: ENOBUFS de Linux (las pruebas lo usan literal)
-                    raise AckLost(errno.ENOBUFS, "NFLOG: messages dropped while waiting for the answer") from None
+                    dropped = True   # se siguen leyendo: el ACK puede estar aún en la cola, detrás de los paquetes
+                    continue
                 raise
             off = 0
             while off + 16 <= len(data):
@@ -219,6 +223,8 @@ def _read_ack(sock: socket.socket, seq: int) -> None:
                     return
                 off += (length + 3) & ~3
     except socket.timeout:
+        if dropped:
+            raise AckLost(errno.ENOBUFS, "NFLOG: messages dropped while waiting for the answer") from None
         raise OSError(errno.ETIMEDOUT, "NFLOG: no answer from the kernel") from None
     finally:
         try:
@@ -253,8 +259,15 @@ def bind_and_mode(sock: socket.socket, group: int, mode: bytes) -> None:
     """El enlace del grupo y su modo, con ACK (G1). G-N1: un ENOBUFS mientras se espera el ACK del enlace no lo da por
     fallido: el MODE con ACK lo verifica (solo vale si el grupo es de este socket); si tampoco hay respuesta del MODE en
     varios intentos, ETIMEDOUT (quien llama queda «sordo» y vitals lo reintenta)."""
-    _config_checked(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_BIND)))
-    if not _config_checked(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_MODE, mode)):
+    # el enlace y el modo en UN mensaje (el kernel crea la instancia y le aplica el modo en la misma llamada): su ACK
+    # llega con la cola aún vacía, antes de que la ráfaga la llene
+    try:
+        _config(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_BIND)) +
+                _attr(NFULA_CFG_MODE, mode), ack=True)
+        return
+    except AckLost:
+        pass
+    if not _config_checked(sock, socket.AF_UNSPEC, group, _attr(NFULA_CFG_MODE, mode), tries=5):
         raise OSError(errno.ETIMEDOUT, "NFLOG: the kernel's answers were dropped (ENOBUFS) every time")
 
 

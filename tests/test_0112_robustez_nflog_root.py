@@ -10,6 +10,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import errno  # noqa: E402
+import shutil  # noqa: E402
 import socket  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -88,6 +89,48 @@ class RealKernel(unittest.TestCase):
             holder.close()
             dnswatch._state["deaf"] = False
             vitals.reset()
+
+
+    def test_gn1_the_receive_buffer_is_big_before_the_group_is_bound(self):
+        for mod, want in ((dnswatch, dnswatch.RCVBUF), (netnew, 1024 * 1024)):
+            s_ = mod._subscribe()
+            try:   # el kernel informa el doble de lo pedido (su contabilidad)
+                self.assertGreaterEqual(s_.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF), want)
+            finally:
+                s_.close()
+
+    @unittest.skipUnless(shutil.which("nft"), "necesita nft para generar tráfico NFLOG")
+    def test_gn1_subscribing_during_a_dns_flood_never_fails(self):
+        """Verificación G-N1: con una inundación de DNS registrada en el grupo 7 fallaban 1 de 60 suscripciones (lotes
+        normales) y 42 de 60 con un mensaje por paquete: el ENOBUFS durante la espera del ACK se tomaba por fallo."""
+        import subprocess
+        import threading
+        import time
+        rules = ("table inet arxtest {\n chain o {\n type filter hook output priority 0;\n"
+                 f" udp dport 53 log group {dnswatch.GROUP}\n }}\n}}\n")
+        subprocess.run(["nft", "-f", "-"], input=rules, text=True, check=True)
+        self.addCleanup(subprocess.run, ["nft", "delete", "table", "inet", "arxtest"], capture_output=True)
+        stop = threading.Event()
+
+        def flood():
+            q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                while not stop.is_set():
+                    for _ in range(200):
+                        u.sendto(q, ("127.0.0.1", 53))
+        threads = [threading.Thread(target=flood, daemon=True) for _ in range(8)]
+        for t in threads:
+            t.start()
+        self.addCleanup(stop.set)
+        time.sleep(0.5)
+        fails = []
+        for _ in range(60):
+            try:
+                dnswatch._subscribe().close()
+            except OSError as e:
+                fails.append(repr(e)[:80])
+        stop.set()
+        self.assertEqual(fails, [])
 
 
 if __name__ == "__main__":

@@ -598,7 +598,7 @@ class FakeNetlink:
 
     def recv(self, n):
         import struct
-        if self.drops:
+        if self.pending and self.drops:
             self.drops -= 1
             self.pending.clear()   # el ACK fue uno de los tirados
             raise OSError(105, "No buffer space available")
@@ -626,7 +626,12 @@ class NflogAck(Base):
         sock = FakeNetlink(drops=1)
         self.dw.bind_and_mode(sock, self.dw.GROUP, b"\0" * 6)   # no lanza
         acks = [f for _m, f in sock.sent if f & 4]
-        self.assertGreaterEqual(len(acks), 3)   # el enlace (perdido, repetido) y el modo, con ACK
+        self.assertEqual(len(acks), 2)   # enlace+modo en un mensaje (su ACK se perdió) y el modo, que lo verifica
+
+    def test_gn1_bind_and_mode_go_in_one_message_when_nothing_is_lost(self):
+        sock = FakeNetlink()
+        self.dw.bind_and_mode(sock, self.dw.GROUP, b"\0" * 6)
+        self.assertEqual(len(sock.sent), 1)
 
     def test_gn1_answers_lost_every_time_is_a_timeout_not_a_silent_success(self):
         sock = FakeNetlink(drops=100)
