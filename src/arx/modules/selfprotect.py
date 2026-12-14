@@ -399,6 +399,7 @@ class Keeper:
         self.auth: dict = accounts.new_state()
         self._load_auth()
         self.state_lock = threading.RLock()    # el estado del verificador (varios clientes a la vez: revisión O5)
+        self.heavy = threading.BoundedSemaphore(self.HEAVY_MAX)
         self.grants: dict = {}
         self.permits: dict = {}
         self.started = time.time()
@@ -437,7 +438,7 @@ class Keeper:
             self._sync_binds()
         with section("keeper.modules"):
             self._sync_modules(procs)
-        with section("keeper.watch"):
+        with section("keeper.watch"), self.state_lock:
             try:
                 self.watch_files()
             except Exception:  # noqa: BLE001 - vigilar ficheros nunca tumba al gate
@@ -624,7 +625,7 @@ class Keeper:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind(SOCK)
             os.chmod(SOCK, 0o600)
-            s.listen(4)
+            s.listen(64)   # revisión 0.1.2 (O5): con 4, la quinta orden a la vez recibía «conexión rechazada»
         except OSError as e:
             self.why = self.why or f"socket: {type(e).__name__}"
             return False
@@ -632,19 +633,33 @@ class Keeper:
         threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True).start()
         return True
 
+    CLIENTS_MAX = 32
+    HEAVY_MAX = 3
+
     def _accept(self) -> None:
+        """Un hilo por cliente (revisión 0.1.2, O5): antes se atendía de uno en uno, y cada comprobación con scrypt 2^17
+        tarda 0,2-0,5 s; nueve órdenes a la vez dejaban sin respuesta a la consulta de estado más de 2 s y a varias
+        con «conexión rechazada». scrypt va además con un semáforo de HEAVY_MAX (128 MiB cada uno)."""
+        slots = threading.BoundedSemaphore(self.CLIENTS_MAX)
         while True:
             try:
                 c, _ = self._server.accept()
             except OSError:
                 return
-            try:
-                c.settimeout(5)
-                self._handle(c)
-            except Exception:  # noqa: BLE001 - un cliente roto no tumba al gate
-                pass
-            finally:
+            if not slots.acquire(blocking=False):
                 c.close()
+                continue
+            threading.Thread(target=self._serve_one, args=(c, slots), name="arx-gate-client", daemon=True).start()
+
+    def _serve_one(self, c: socket.socket, slots) -> None:
+        try:
+            c.settimeout(20)
+            self._handle(c)
+        except Exception:  # noqa: BLE001 - un cliente roto no tumba al gate
+            pass
+        finally:
+            c.close()
+            slots.release()
 
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
@@ -659,13 +674,20 @@ class Keeper:
         except ValueError:
             req = {}
         op = req.get("op")
+        if op in ("authorize", "code") and self.accts.get("accounts"):
+            with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
+                reply = self._authorize(req, pid, code_only=op == "code")
+        else:
+            with self.state_lock:
+                reply = self._dispatch(op, req, pid)
+        c.sendall((json.dumps(reply) + "\n").encode())
+
+    def _dispatch(self, op, req: dict, pid) -> dict:
         has_accounts = bool(self.accts.get("accounts"))
         if op == "auth_begin" and has_accounts:
             from arx import accounts
             reply = accounts.begin(self.accts, self.auth, str(req.get("account") or "")[:32],
                                    str(req.get("perm") or "")[:16], str(req.get("action") or "")[:120])
-        elif op in ("authorize", "code") and has_accounts:
-            reply = self._authorize(req, pid, code_only=op == "code")
         elif op == "grant_check":
             reply = self._grant_check(req, pid)
         elif op == "wrote":
@@ -714,7 +736,7 @@ class Keeper:
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
-        c.sendall((json.dumps(reply) + "\n").encode())
+        return reply
 
     # ── 0.1.2 (01-H2): el gate comprueba, da pases y adopta solo cambios autenticados ──
     def _event(self, action: str, **extra) -> None:

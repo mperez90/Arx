@@ -1761,6 +1761,38 @@ def _cfg_sig() -> tuple:
     return tuple(out)
 
 
+def keeps_verifier() -> bool:
+    """¿Este servidor se gobierna con cuentas? Entonces el gate es quien las comprueba y no puede irse aunque lo demás
+    esté apagado: la CLI no vuelve al disco si el gate mandaba (revisión 0.1.2, O5)."""
+    from arx import accounts
+    return accounts.exist() or accounts.governs_mark()
+
+
+def _verifier_only(cfg: dict | None) -> int:
+    """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
+    autoprotección (si el núcleo la admite), con su vigía de systemd."""
+    from arx.modules import selfprotect
+    keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    keeper.serve()
+    keeper.sync()
+    _sd_notify("READY=1")
+    print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
+          flush=True)
+    try:
+        while True:
+            time.sleep(2.0)
+            keeper.sync()
+            got = keeper.poll()
+            if got:
+                _append_events(_kernel_paths(got))
+            _sd_notify("WATCHDOG=1")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        keeper.close()
+    return 0
+
+
 def run_service(cfg: dict | None = None) -> int:
     """`arx gate run` (lo lanza arx-gate.service): siempre la identidad de quien abre ficheros sensibles; el bloqueo
     previo de exec, solo si lo activaste."""
@@ -1772,6 +1804,8 @@ def run_service(cfg: dict | None = None) -> int:
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
             and not ransomcanary.load():   # rc8: con cebos que vigilar, el gate corre aunque lo demás esté apagado
+        if keeps_verifier():
+            return _verifier_only(cfg)
         print(tr("The gate is off (arx gate on to start observing)."), flush=True)
         _sd_notify("READY=1")
         return 0
@@ -1787,6 +1821,8 @@ def run_service(cfg: dict | None = None) -> int:
         st = config.read_json(_state_path(), {}) or {}
         st.update(unavailable={"at": time.time(), "why": str(e)[:200]}, files={"mode": "unavailable"})
         config.write_json(_state_path(), st)
+        if keeps_verifier():
+            return _verifier_only(cfg)
         _sd_notify("READY=1")
         return 0
     g.root = provenance.system_root()

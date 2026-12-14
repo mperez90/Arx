@@ -364,7 +364,10 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
     canal en espera no afecta a los demás, y un código rechazado por la espera no se gasta."""
     now = _now() if now is None else now
     notes: list[tuple] = []
-    if gate_rules():   # 01-H2 y 01-L3: un solo verificador y un solo contador; el código vale una vez en total
+    state = gate_state()
+    if state == "silent":
+        return gate_silent_text()
+    if state == "rules":   # 01-H2 y 01-L3: un solo verificador y un solo contador; el código vale una vez en total
         r = _gate_code(name, code, perm or "activate", channel)   # un código solo, en la terminal: activar
         if not r or not r.get("ok"):
             return tr("wrong or already used code") if r and r.get("why") == "denied" else _gate_why(name, channel, r)
@@ -493,7 +496,8 @@ def key_remove(name: str, kid: str) -> tuple[bool, str]:
             return False, tr("the account {name} has no key {id}", name=name, id=kid)
         a["keys"] = keep
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+    if (bad := _took([name])):
+        return bad
     _record("account_key_removed", "high", tr("account {name}: key {id} removed ({n} left)", name=name, id=kid,
                                               n=len(keep)), account=name, key=kid)
     _notify(tr("🔑 Arx: a key of the account {name} was removed ({n} left).", name=name, n=len(keep))
@@ -786,7 +790,10 @@ def enroll(name: str, code: str, pw: str, language: str | None = None,
     problem = password_problem(pw, name)
     if problem:
         return False, problem, None, None
-    if gate_rules():   # 01-H2: el código de alta lo comprueba el gate con su foto y da el pase para completarla
+    state = gate_state()
+    if state == "silent":
+        return False, gate_silent_text(), None, None
+    if state == "rules":   # 01-H2: el código de alta lo comprueba el gate con su foto y da el pase para completarla
         r = _ask_gate({"op": "authorize", "account": name, "perm": "self", "invite": str(code or "")})
         if not r or not r.get("ok"):
             return False, tr("wrong or expired enrollment code"), None, None
@@ -859,7 +866,8 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
             d["channels"].pop(c)          # el canal vuelve al superadmin
         _save(d)
     _set_secret(name, None)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+    if (bad := _took([name])):
+        return bad
     _drop_devices_of(name)
     _record("account_removed", "med", tr("account {name} removed by {actor}", name=name, actor=actor_name),
             account=name, by=actor_name)
@@ -1020,7 +1028,10 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
     if problem:
         return False, problem, None, None
     ent = seed_entropy(seed_text)
-    if gate_rules():   # 01-H2: la semilla la comprueba el gate con el hash de su foto
+    state = gate_state()
+    if state == "silent":
+        return False, gate_silent_text(), None, None
+    if state == "rules":   # 01-H2: la semilla la comprueba el gate con el hash de su foto
         r = _ask_gate({"op": "authorize", "account": name, "perm": "self", "seed": str(seed_text or "")})
         if not r or not r.get("ok"):
             _record("account_recover_failed", "high", tr("account {name}: wrong recovery seed", name=name), account=name)
@@ -1046,7 +1057,8 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
             a.pop(k, None)
         _set_secret(name, secret)
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+    if (bad := _took([name])):
+        return bad + (None, None)
     _record("account_recovered", "high", tr("account {name} recovered with its seed: new key, new code, new seed",
                                             name=name), account=name)
     _notify(tr("🔑 Arx: the account {name} was recovered with its seed (new key, new authenticator code, new seed). "
@@ -1066,7 +1078,8 @@ def passwd(name: str, new_pw: str) -> tuple[bool, str]:
             return False, tr("no account {name}", name=name)
         d["accounts"][name]["pw"] = hash_pw(new_pw)
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+    if (bad := _took([name])):
+        return bad
     _record("account_passwd", "med", tr("account {name} changed its security key", name=name), account=name)
     return True, tr("security key changed")
 
@@ -1105,6 +1118,30 @@ def _forget_gate() -> None:
     _ATTEST.clear()
     if _on_write in config._write_observers:
         config._write_observers.remove(_on_write)
+
+
+GATE_SILENT_RETRY_S = (0.5, 1.5)
+
+
+def gate_state() -> str:
+    """«rules» (contesta un gate con cuentas), «silent» (mandaba —lo vio este proceso o lo dice su marca— y no contesta,
+    tras reintentar) o «none» (no hay gate con cuentas: se comprueba aquí, como siempre). Revisión 0.1.2 (O5): con el
+    gate atascado, `gate_rules()` daba False y la CLI comprobaba en silencio contra accounts.json; lo que escribía no se
+    le anunciaba y salía como manipulación."""
+    if gate_rules():
+        return "rules"
+    if _GATE["seen"] or governs_mark():
+        for wait in GATE_SILENT_RETRY_S:
+            time.sleep(wait)
+            if gate_rules():
+                return "rules"
+        return "silent"
+    return "none"
+
+
+def gate_silent_text() -> str:
+    return tr("Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Start "
+              "it:  sudo systemctl start arx-gate")
 
 
 def gate_was_ruling() -> bool:
@@ -1177,7 +1214,10 @@ def session_auth(name: str, perm: str, action: str, ask_code, ask_key, ask=None,
     manda). Primero se pide el código y después la clave, como siempre; con una cuenta con llaves y algo crítico, la
     clave y la firma. Devuelve (por qué no, o None; el pase del gate si lo hay)."""
     ask = ask or _input
-    if gate_rules():
+    state = gate_state()
+    if state == "silent":
+        return gate_silent_text(), None
+    if state == "rules":
         b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action})
         if not b or not b.get("ok"):
             return _gate_why(name, channel, None), None
@@ -1220,6 +1260,29 @@ def _on_write(path) -> None:
                 announce(key)
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass
+
+
+def _took(names: list) -> tuple | None:
+    """Con el gate mandando, tras un cambio que quita o cambia un secreto (borrar una cuenta, cambiar su clave, quitar
+    una llave, recuperarla): ¿lo tomó? None si sí (o no hay gate); si no, (False, por qué). Revisión 0.1.2 (S6): la CLI
+    decía «cuenta borrada» o «clave cambiada» aunque el gate no contestara o lo rechazara, y en el gate seguía valiendo
+    lo de antes. Si no contesta se reintenta; si lo rechaza, no."""
+    if not _GATE["seen"]:
+        return None
+    why = "?"
+    for i in range(3):
+        r = announce("accounts", names)
+        if r and r.get("ok") and not set(names) & set(r.get("refused") or []):
+            return None
+        if r is not None:
+            why = tr("it refused it")
+            break
+        why = tr("it did not answer")
+        time.sleep(0.5 * (i + 1))
+    detail = tr("the change to {names} is in the accounts file, but Arx's gate did not take it ({why}): there it is "
+                "still as it was", names=", ".join(names), why=why)
+    _record("account_change_untaken", "high", detail, accounts=names)
+    return False, detail + ". " + tr("Try again:  sudo arx protect adopt  (or the same command)")
 
 
 def _gate_why(name: str, channel: str, r: dict | None) -> str:
@@ -1442,7 +1505,11 @@ def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | 
     factor. 0.1.2 (01-H2): donde corre un gate con cuentas, lo comprueba él con su foto; lo que haya en accounts.json
     en ese momento no autoriza nada."""
     import os
-    ruled = gate_rules()
+    state = gate_state()
+    if state == "silent":
+        print("⛔ " + gate_silent_text())
+        return None
+    ruled = state == "rules"
     if _PRE:
         who, grant = _PRE[-1]
         if ruled:
@@ -1546,7 +1613,10 @@ def second_factor(name: str, a: dict | None, pw: str, perm: str, action: str, as
     código) y lo comprueba con la clave: el gate si manda, este proceso si no. Devuelve (por qué no, o None; lo que se
     le pasa después al gate: su pase, o lo escrito)."""
     ask = ask or _input
-    if gate_rules():
+    state = gate_state()
+    if state == "silent":
+        return gate_silent_text(), {}
+    if state == "rules":
         why, r = _gate_auth(name, perm, action, ask, None, channel, key=pw)
         return why, ({"account": name, "grant": r.get("grant")} if not why else {})
     if not a:
@@ -1945,7 +2015,11 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
     import os
     ask = ask or _input
     ask_secret = ask_secret or config.read_word
-    if gate_rules():
+    state = gate_state()
+    if state == "silent":
+        print("⛔ " + gate_silent_text())
+        return None
+    if state == "rules":
         name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
         why, r = _gate_auth(name, perm, action, ask, ask_secret)
         if why:

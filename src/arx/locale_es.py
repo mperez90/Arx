@@ -7376,4 +7376,16 @@ ES = {
         'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arráncalo (sudo systemctl start arx-gate) y vuelve a pedir el permiso',
     'its gate was restarted and came back with different Arx accounts: someone with root may have given themselves an account':
         'su gate se reinició y volvió con otras cuentas de Arx: puede que alguien con root se haya dado una cuenta',
+    "Arx's gate is not answering, and it is the one that checks the accounts: nothing was authorized. Start it:  sudo systemctl start arx-gate":
+        'El gate de Arx no contesta, y es él quien comprueba las cuentas: no se autorizó nada. Arráncalo:  sudo systemctl start arx-gate',
+    "the change to {names} is in the accounts file, but Arx's gate did not take it ({why}): there it is still as it was":
+        'el cambio de {names} está en el fichero de cuentas, pero el gate de Arx no lo tomó ({why}): para él sigue como estaba',
+    'it did not answer':
+        'no contestó',
+    'it refused it':
+        'lo rechazó',
+    'Try again:  sudo arx protect adopt  (or the same command)':
+        'Vuelve a intentarlo:  sudo arx protect adopt  (o la misma orden)',
+    '▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)':
+        '▸ Gate de Arx: solo la comprobación de las cuentas y la autoprotección (lo demás está apagado o no está disponible aquí)',
 }
