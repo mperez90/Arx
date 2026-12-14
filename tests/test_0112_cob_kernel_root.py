@@ -205,11 +205,13 @@ class Connector(unittest.TestCase):
     """privwatch con el conector de procesos de verdad: una escalada por una capacidad abusada, parada al momento."""
 
     def test_an_escalation_is_stopped_at_once(self):
+        import pwd
+
         from arx.modules import execwatch, privwatch
         privwatch.reset()
         self.addCleanup(privwatch.reset)
         privwatch.start()
-        privwatch.set_admins({0})
+        privwatch.set_admins({0}, nonadmins={pwd.getpwnam(USER).pw_uid})
         sock = execwatch._subscribe()
         self.addCleanup(sock.close)
         stop = threading.Event()
@@ -228,22 +230,31 @@ class Connector(unittest.TestCase):
         shutil.copy("/usr/bin/python3", pycap)
         self.addCleanup(os.unlink, pycap)
         sh(f"setcap cap_setuid+ep {pycap}")
-        p = subprocess.Popen(["su", USER, "-s", "/bin/sh", "-c",
-                              f"exec {pycap} -c 'import os, time; os.setuid(0); time.sleep(30)'"])
-        self.addCleanup(lambda: (os.kill(p.pid, 9) if p.poll() is None else None))
-        deadline = time.time() + 10
-        got = []
-        while time.time() < deadline and not got:
-            time.sleep(0.1)
-            got = [f for f in privwatch.take() if f["kind"] == "uid_elevation"]
-        self.assertTrue(got, "sin aviso de escalada")
-        f = got[0]
-        self.assertTrue(f["target"]["stopped"])
-        self.assertLess(f["target"]["latency_ms"], 10)
-        with open(f"/proc/{f['target']['pid']}/stat") as fh:
-            self.assertEqual(fh.read().rsplit(")", 1)[1].split()[0], "T")
-        self.assertEqual(f["target"]["user"], USER)
-        os.kill(f["target"]["pid"], 9)
+        # el directo; en dos pasos por el uid guardado (S1); setfsuid(0) (S1); en el hijo de un fork (S2)
+        for code in ("import os, time; os.setuid(0); time.sleep(30)",
+                     "import os, time; os.setresuid(-1, -1, 0); time.sleep(0.05); os.setuid(0); time.sleep(30)",
+                     "import ctypes, time; ctypes.CDLL(None).setfsuid(0); time.sleep(30)",
+                     "import os, time\nif os.fork() == 0: os.setuid(0)\ntime.sleep(30)"):
+            privwatch.take()
+            p = subprocess.Popen(["su", USER, "-s", "/bin/sh", "-c", f"exec {pycap} -c '{code}'"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.time() + 10
+            got = []
+            while time.time() < deadline and not got:
+                time.sleep(0.1)
+                got = [f for f in privwatch.take() if f["kind"] == "uid_elevation"]
+            try:
+                self.assertTrue(got, f"sin aviso de escalada: {code}")
+                f = got[0]
+                self.assertTrue(f["target"]["stopped"])
+                self.assertLess(f["target"]["latency_ms"], 10)
+                with open(f"/proc/{f['target']['pid']}/stat") as fh:
+                    self.assertEqual(fh.read().rsplit(")", 1)[1].split()[0], "T")
+                self.assertEqual(f["target"]["user"], USER)
+            finally:
+                sh(f"pkill -9 -f '{pycap} -c'")
+                p.kill()
+                p.wait()
 
 
 @unittest.skipUnless(_ready(), "root en Linux")

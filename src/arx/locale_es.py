@@ -7294,6 +7294,14 @@ ES = {
         "  cobertura del núcleo {v}",
     "{m}: {hooks}":
         "{m}: {hooks}",
+    "{who} asked for group {gid} with setgid() without being root: {verdict}":
+        "{who} pidió el grupo {gid} con setgid() sin ser root: {verdict}",
+    "{who} changed its supplementary groups with setgroups() without being root: {verdict}":
+        "{who} cambió sus grupos suplementarios con setgroups() sin ser root: {verdict}",
+    "without root only CAP_SETGID allows that: a capability given to the wrong program or stolen, and groups such as disk, docker or shadow are as good as root":
+        "sin ser root eso solo lo permite CAP_SETGID: una capacidad dada al programa equivocado o robada, y grupos como disk, docker o shadow valen lo que root",
+    "it tried to take a group with an abused capability":
+        "intentó tomar un grupo con una capacidad abusada",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":

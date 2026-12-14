@@ -42,15 +42,19 @@ from arx.i18n import tr
 from arx.modules import bpflsm as b
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
-         "agent": "bpf_lsm_unix_stream_connect", "userns": "bpf_lsm_userns_create"}
-KIND = {"setuid": 1, "ptrace": 2, "blk": 3, "agent": 4, "userns": 5}
+         "agent": "bpf_lsm_unix_stream_connect", "userns": "bpf_lsm_userns_create",
+         # revisión de seguridad 0.1.2 (S18): con CAP_SETGID, setgid() o setgroups() a disk/docker/shadow sin aviso
+         "setgid": "bpf_lsm_task_fix_setgid", "setgroups": "bpf_lsm_task_fix_setgroups"}
+KIND = {"setuid": 1, "ptrace": 2, "blk": 3, "agent": 4, "userns": 5, "setgid": 6, "setgroups": 7}
 KIND_NAME = {v: k for k, v in KIND.items()}
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
-DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, "userns": False}
-DENY_SESSIONS = {"setuid": True, "ptrace": True, "blk": True, "agent": True, "userns": False}
+DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, "userns": False, "setgid": True,
+                 "setgroups": True}
+DENY_SESSIONS = {"setuid": True, "ptrace": True, "blk": True, "agent": True, "userns": False, "setgid": True,
+                 "setgroups": True}
 F_ADMINS_KNOWN = 1
-F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0}
+F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2}
 PTRACE_MODE_ATTACH = 0x02
 FMODE_WRITE = 0x2
 S_IFMT, S_IFBLK = 0o170000, 0o060000
@@ -95,10 +99,15 @@ def offsets(btf: b.BTF) -> dict:
                  "loginuid": m("task_struct", "loginuid"), "tgid": m("task_struct", "tgid"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
+                 "cred_fsuid": m("cred", "fsuid"), "cred_gid": m("cred", "gid"), "cred_egid": m("cred", "egid"),
+                 "cred_sgid": m("cred", "sgid"), "cred_fsgid": m("cred", "fsgid"),
                  "f_mode": m("file", "f_mode"), "f_inode": m("file", "f_inode"), "i_mode": m("inode", "i_mode"),
                  "i_rdev": m("inode", "i_rdev"), "i_ino": m("inode", "i_ino"), "d_inode": m("dentry", "d_inode"),
                  "unix_path": m("unix_sock", "path"), "path_dentry": m("path", "dentry")}
-    need = {"setuid": (("new", "old"), ("cred_uid", "cred_euid", "cred_suid")),
+    uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
+    need = {"setuid": (("new", "old"), uids),
+            "setgid": (("new", "old"), uids + ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid")),
+            "setgroups": (("new", "old"), uids),
             "ptrace": (("child", "mode"), ("tgid", "comm")),
             "blk": (("file",), ("f_mode", "f_inode", "i_mode", "i_rdev")),
             "agent": (("other",), ("unix_path", "path_dentry", "d_inode", "i_ino")),
@@ -147,18 +156,29 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
     """Lo propio de cada gancho: decide si interesa (si no, a «allow») y deja `a`, `b` y comm2 en la pila.
     r6 = ctx al entrar."""
     arg = off["arg"][hook]
-    if hook == "setuid":
-        return [
-            b.ldx_dw(7, 6, 8 * arg["new"]), b.ldx_dw(8, 6, 8 * arg["old"]),
-            b.ldx_w(2, 7, off["cred_euid"]), ("jeq_imm", 2, 0, "cand"),
-            b.ldx_w(2, 7, off["cred_uid"]), ("jne_imm", 2, 0, "allow"),
-            "cand",
-            b.ldx_w(2, 8, off["cred_uid"]), ("jeq_imm", 2, 0, "allow"),     # ya tenía algún uid 0: vuelve a él
-            b.ldx_w(3, 8, off["cred_euid"]), ("jeq_imm", 3, 0, "allow"),
-            b.ldx_w(4, 8, off["cred_suid"]), ("jeq_imm", 4, 0, "allow"),
-            b.stx_dw(10, 2, V + O_A),                                       # a = el uid de antes
-            b.ldx_w(2, 7, off["cred_euid"]), b.stx_dw(10, 2, V + O_B),     # b = el euid pedido
-        ]
+    if hook in ("setuid", "setgid", "setgroups"):
+        # Revisión de seguridad 0.1.2 (S1): candidato si NINGUNO de los cuatro uid de antes (real, efectivo, guardado,
+        # de ficheros) era 0 (si no, vuelve a un 0 que ya tenía); en setuid, además, si alguno de los cuatro nuevos lo
+        # es (setresuid(-1,-1,0) y setfsuid(0) también). setgid: si gana un gid que no tenía en ninguno de los cuatro;
+        # setgroups: siempre (sin ser root solo se puede con CAP_SETGID).
+        uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
+        out = [b.ldx_dw(7, 6, 8 * arg["new"]), b.ldx_dw(8, 6, 8 * arg["old"])]
+        for f in uids:
+            out += [b.ldx_w(2, 8, off[f]), ("jeq_imm", 2, 0, "allow")]
+        out += [b.ldx_w(2, 8, off["cred_uid"]), b.stx_dw(10, 2, V + O_A)]   # a = el uid de antes
+        if hook == "setuid":
+            for f in uids:
+                out += [b.ldx_w(2, 7, off[f]), ("jeq_imm", 2, 0, "cand")]
+            out += [("ja", "allow"), "cand", b.mov_imm(2, 0), b.stx_dw(10, 2, V + O_B)]
+        elif hook == "setgid":
+            gids = ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid")
+            for i, f in enumerate(gids):
+                out += [b.ldx_w(2, 7, off[f])]
+                for g in gids:
+                    out += [b.ldx_w(3, 8, off[g]), ("jeq_reg", 2, 3, f"had{i}")]
+                out += [b.stx_dw(10, 2, V + O_B), ("ja", "cand"), f"had{i}"]
+            out += [("ja", "allow"), "cand"]                                 # b = el gid nuevo
+        return out
     if hook == "ptrace":
         return [
             b.ldx_dw(2, 6, 8 * arg["mode"]), b.and_imm(2, PTRACE_MODE_ATTACH), ("jeq_imm", 2, 0, "allow"),
@@ -617,6 +637,18 @@ def findings(events: list[dict]) -> list[dict]:
                         "harm": [tr("it tried to become root with an abused capability")],
                         "target": {**target, "old_uid": e.get("a")},
                         "fp_key": f"uid_elevation|setuid|{e.get('exe')}|{user}"})
+        elif hook in ("setgid", "setgroups"):
+            gid = e.get("b")
+            out.append({"kind": "gid_elevation", "sev": "high" if _admin_event(e) else "crit",
+                        "detail": (tr("{who} asked for group {gid} with setgid() without being root: {verdict}",
+                                      who=who, gid=gid, verdict=verdict) if hook == "setgid" else
+                                   tr("{who} changed its supplementary groups with setgroups() without being root: "
+                                      "{verdict}", who=who, verdict=verdict)),
+                        "why": tr("without root only CAP_SETGID allows that: a capability given to the wrong program "
+                                  "or stolen, and groups such as disk, docker or shadow are as good as root"),
+                        "harm": [tr("it tried to take a group with an abused capability")],
+                        "target": {**target, **({"gid": gid} if hook == "setgid" else {})},
+                        "fp_key": f"gid_elevation|{hook}|{e.get('exe')}|{user}"})
         elif hook == "ptrace":
             victim = e.get("comm2") or "?"
             out.append({"kind": "memory_access", "sev": "high" if _admin_event(e) else "crit",

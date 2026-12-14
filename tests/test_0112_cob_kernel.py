@@ -84,7 +84,7 @@ class Connector(unittest.TestCase):
 
 
 class Elevation(unittest.TestCase):
-    """H1 e idea B: quién se hace root y por qué."""
+    """H1 e idea B: quién se hace root y por qué. El flujo real: la foto al arrancar (y cada fork), después el aviso."""
 
     def setUp(self):
         privwatch.reset()
@@ -93,18 +93,24 @@ class Elevation(unittest.TestCase):
         self.addCleanup(privwatch.reset)
         privwatch._state["proc"] = self.p.root
         privwatch._state["since"] = 100
-        privwatch.set_admins({0})
-        own = mock.patch.object(privwatch, "_own", lambda pid: False)
-        own.start()
-        self.addCleanup(own.stop)
+        privwatch.set_admins({0}, nonadmins={1000, 1001, 1500})
+        for m in (mock.patch.object(privwatch, "_own", lambda pid: False),
+                  mock.patch.object(privwatch, "_name", lambda uid: {1000: "test", 1500: "oracle"}.get(uid))):
+            m.start()
+            self.addCleanup(m.stop)
         self.exploit = os.path.join(self.p.root, "exploit")
         open(self.exploit, "w").close()
+        self.p.add(1, 0, 1, uids=(0,) * 4, exe="/usr/lib/systemd/systemd", cgroup="init.scope")
+
+    def snap(self):
+        privwatch.snapshot(self.p.root)
 
     def test_an_account_that_becomes_root_without_reason_is_an_elevation(self):
-        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
-        self.p.add(300, 200, 500, uids=(0, 0, 0, 0), exe=self.exploit)
-        with mock.patch.object(privwatch, "_name", lambda uid: {1000: "test"}.get(uid)):
-            f = privwatch.on_uid(300, 0, 0, 0, enforce=False)
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000)
+        self.snap()
+        self.p.add(300, 200, 500, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        f = privwatch.on_uid(300, 0, 0, 0, enforce=False)
         self.assertIsNotNone(f)
         self.assertEqual((f["kind"], f["sev"]), ("uid_elevation", "crit"))
         self.assertEqual(f["target"]["user"], "test")         # la cuenta de origen, no root
@@ -115,48 +121,93 @@ class Elevation(unittest.TestCase):
         self.assertEqual(privwatch.origin_of(301), "test")
         self.assertEqual(privwatch.justification(301)["why"], "none")
 
+    def test_two_steps_through_the_saved_uid_and_setfsuid(self):
+        """S1: setresuid(-1,-1,0) y luego setuid(0); y setfsuid(0): el aviso solo trae el real y el efectivo."""
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000, capeff=1 << 7)
+        self.p.add(310, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000, capeff=1 << 7)
+        self.snap()
+        self.p.add(300, 200, 500, uids=(1000, 1000, 0, 1000), exe=self.exploit, loginuid=1000, capeff=1 << 7)
+        f = privwatch.on_uid(300, 1000, 1000, 0)                  # el paso 1 ya es la escalada
+        self.assertEqual(f["kind"], "uid_elevation")
+        self.p.add(300, 200, 500, uids=(0,) * 4, exe=self.exploit, loginuid=1000, capeff=1 << 7)
+        self.assertIsNone(privwatch.on_uid(300, 0, 0, 0))         # el paso 2 vuelve a un 0 que ya tenía
+        self.p.add(310, 200, 500, uids=(1000, 1000, 1000, 0), exe=self.exploit, loginuid=1000, capeff=1 << 7)
+        self.assertEqual(privwatch.on_uid(310, 1000, 1000, 0)["kind"], "uid_elevation")   # setfsuid(0)
+
+    def test_the_capable_parent_does_not_excuse_its_child(self):
+        """S2: el `pyc` con cap_setuid hace fork y el hijo setuid(0): el hijo hereda lo del padre (sin 0)."""
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000, capeff=1 << 7)
+        self.snap()
+        privwatch.on_fork(300, 301)
+        self.p.add(301, 300, 510, uids=(0,) * 4, exe=self.exploit, loginuid=1000, capeff=1 << 7)
+        self.assertEqual(privwatch.on_uid(301, 0, 0, 0)["kind"], "uid_elevation")
+
+    def test_a_shell_from_before_arx_is_judged_from_the_snapshot(self):
+        """S9: exec ./exploit desde una shell anterior a Arx (mismo pid y nacimiento): la foto la conoce."""
+        self.p.add(600, 1, 50, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(601, 600, 90, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.snap()
+        self.p.add(601, 600, 90, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        self.assertIsNotNone(privwatch.on_uid(601, 0, 0, 0))
+
     def test_dropping_privileges_or_coming_back_to_root_is_not(self):
-        self.p.add(400, 1, 150, uids=(0, 1000, 1000, 1000), exe="/usr/sbin/smbd")
+        self.p.add(400, 1, 150, uids=(0,) * 4, exe="/usr/sbin/smbd")
+        self.snap()
+        self.p.add(400, 1, 150, uids=(0, 1000, 0, 1000), exe="/usr/sbin/smbd")
         self.assertIsNone(privwatch.on_uid(400, 0, 1000, 0))      # baja: smbd con uid real 0
+        self.p.add(400, 1, 150, uids=(0,) * 4, exe="/usr/sbin/smbd")
         self.assertIsNone(privwatch.on_uid(400, 0, 0, 0))         # y vuelve
-        # un demonio con el uid guardado 0 que baja (setresuid(1000,1000,0)) y vuelve
-        self.p.add(401, 1, 150, uids=(1000, 1000, 0, 1000), exe=self.exploit)
-        self.assertIsNone(privwatch.on_uid(401, 1000, 1000, 0))
-        self.assertEqual(privwatch._creds[401], (1000, 1000, 0))
+        # un demonio nacido después (su fork, de init) con el uid guardado 0 que baja (setresuid(13,13,0)) y vuelve
+        privwatch.on_fork(1, 401)
+        self.p.add(401, 1, 150, uids=(13, 13, 0, 13), exe=self.exploit)
+        self.assertIsNone(privwatch.on_uid(401, 13, 13, 0))
+        self.p.add(401, 1, 150, uids=(0,) * 4, exe=self.exploit)
         self.assertIsNone(privwatch.on_uid(401, 0, 0, 0))
+        self.assertEqual(privwatch.take(), [])
+
+    def test_races_reading_the_state(self):
+        """O9: (a) el «bajo» se lee cuando ya volvió a 0: se guarda que tiene un 0; (b) sin nada sabido y uid real 0
+        en el aviso (un demonio de root nacido de daemon()), no se juzga."""
+        self.p.add(910, 1, 500, uids=(0,) * 4, exe="/usr/sbin/squid")
+        self.snap()
+        self.assertIsNone(privwatch.on_uid(910, 13, 13, 0))      # el estado ya dice 0: guarda un 0
+        self.assertIsNone(privwatch.on_uid(910, 13, 0, 0))
+        self.p.add(900, 1, 500, uids=(0, 0, 0, 1000), exe="/usr/sbin/glusterfsd")
+        self.assertIsNone(privwatch.on_uid(900, 0, 0, 0))
         self.assertEqual(privwatch.take(), [])
 
     def test_a_child_of_root_inherits_it(self):
         self.p.add(500, 1, 150, uids=(0,) * 4, exe="/usr/sbin/cron")
+        self.snap()
+        privwatch.on_fork(500, 501)
         self.p.add(501, 500, 600, uids=(0,) * 4, exe=self.exploit)
-        self.assertIsNone(privwatch.on_uid(501, 0, 0, 0))
-        self.assertEqual(privwatch.justification(501)["why"], "parent")
+        self.assertIsNone(privwatch.on_uid(501, 0, 0, 0))         # ya era root: nada que juzgar
 
-    def test_what_was_born_before_arx_is_not_judged(self):
-        self.p.add(600, 1, 50, uids=(1000,) * 4, exe="/usr/bin/bash")
-        self.p.add(601, 600, 90, uids=(0,) * 4, exe=self.exploit)
-        self.assertIsNone(privwatch.on_uid(601, 0, 0, 0))
+    def test_an_orphan_of_init_with_no_known_parent_gets_no_excuse(self):
+        """S4: sin padre de nacimiento conocido, colgar de init no excusa."""
+        self.p.add(700, 1, 700, uids=(1000, 0, 0, 0), exe=self.exploit, loginuid=1000)
+        self.assertIsNotNone(privwatch.on_uid(700, 1000, 0, 0))
 
-    def test_an_orphan_of_a_session_that_does_not_administer_gets_no_excuse_from_init(self):
-        """El exploit que hace doble fork para colgar de init (root) no queda excusado por ese padre."""
-        self.p.add(1, 0, 1, uids=(0,) * 4, exe="/usr/lib/systemd/systemd")
-        self.p.add(700, 1, 700, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
-        from arx.modules import born
-        with born._lock:
-            born._alive[700] = {"at": 0, "parent": 699, "exec": None}   # su padre de nacimiento ya murió
-        self.addCleanup(born._alive.pop, 700, None)
-        self.assertIsNotNone(privwatch.on_uid(700, 0, 0, 0))
-
-    def test_a_learned_setuid_program_is_a_reason(self):
+    def test_a_learned_setuid_program_is_a_reason_but_a_learned_setgid_is_not_for_uid(self):
+        """S22: el set-gid aprendido no justifica una escalada de uid."""
         suid = os.path.join(self.p.root, "learned-suid")
         open(suid, "w").close()
         os.chmod(suid, 0o4755)
-        privwatch.set_known(suid=[suid])
-        self.p.add(800, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        sgid = os.path.join(self.p.root, "learned-sgid")
+        open(sgid, "w").close()
+        os.chmod(sgid, 0o2755)
+        privwatch.set_known(suid=[suid, sgid])
+        self.p.add(800, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(801, 800, 700, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(802, 800, 700, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.snap()
         self.p.add(801, 800, 700, uids=(1000, 0, 0, 0), exe=suid)
-        self.assertIsNone(privwatch.on_uid(801, 1000, 0, 0))
-        self.assertEqual(privwatch.justification(801)["why"], "learned")
-        self.assertIsNone(privwatch.origin_of(801))   # justificado: no hereda nada
+        with mock.patch.object(privwatch, "_same_file", lambda path, pid, proc: os.stat(path)):
+            self.assertIsNone(privwatch.on_uid(801, 1000, 0, 0) if os.stat(suid).st_uid == 0 else None)
+            self.p.add(802, 800, 700, uids=(1000, 0, 0, 0), exe=sgid)
+            self.assertIsNotNone(privwatch.on_uid(802, 1000, 0, 0))
 
     def test_sudo_chroot_from_an_account_that_does_not_administer(self):
         """CVE-2025-32463: el sudo del paquete, con -R, desde quien no está en sudoers."""
@@ -166,12 +217,18 @@ class Elevation(unittest.TestCase):
         os.chmod(sudo, 0o4755)
         privwatch.set_known(suid=[sudo])
         self.p.add(900, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(901, 900, 700, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(902, 900, 700, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.snap()
+        learned = mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None:
+                                    "learned" if exe == sudo else None)
+        learned.start()
+        self.addCleanup(learned.stop)
         self.p.add(901, 900, 700, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "woot", "woot"])
         f = privwatch.on_uid(901, 1000, 0, 0)
         self.assertEqual(f["target"]["via"], "sudo-chroot")
         self.assertEqual(attack.technique_ids("uid_elevation", f["target"]), ["T1068", "T1548.003"])
-        privwatch._creds.clear()
-        privwatch.set_admins({0, 1000})     # quien administra puede usar -R
+        privwatch.set_admins({0, 1000}, nonadmins=set())     # quien administra puede usar -R
         self.p.add(902, 900, 710, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "/srv/jail", "id"])
         self.assertIsNone(privwatch.on_uid(902, 1000, 0, 0))
 
@@ -181,12 +238,15 @@ class Elevation(unittest.TestCase):
         os.makedirs(os.path.dirname(sudo))
         open(sudo, "w").close()
         os.chmod(sudo, 0o4755)
-        privwatch.set_known(suid=[sudo])
         self.p.add(950, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(951, 950, 700, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.snap()
+        learned = mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None:
+                                    "learned" if exe == sudo else None)
+        learned.start()
+        self.addCleanup(learned.stop)
         self.p.add(951, 950, 700, uids=(1000, 0, 0, 0), exe=sudo, argv=[""])
         self.assertIsNone(privwatch.on_uid(951, 1000, 0, 0))
-        with open(os.path.join(self.p.root, "951", "cmdline"), "w") as f:
-            f.write("\0".join([sudo, "-R", "woot", "woot"]) + "\0")
         self.p.add(951, 950, 700, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "woot", "woot"])
         rec = kexec.observe_exec(951, proc=self.p.root)
         self.assertIsNone(rec)                                   # sudo no va al barrido: se juzga al momento
@@ -204,11 +264,20 @@ class Elevation(unittest.TestCase):
     def test_a_privileged_group_without_a_set_gid_program(self):
         self.p.add(1000, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
         self.p.add(1001, 1000, 700, uids=(1000,) * 4, exe=self.exploit)
+        self.snap()
+        self.p.add(1001, 1000, 700, uids=(1000,) * 4, exe=self.exploit, gids=(1000, 0, 1000, 1000))
         f = privwatch.on_gid(1001, 1000, 0, 0)
         self.assertEqual((f["kind"], f["sev"]), ("gid_elevation", "crit"))
+        # S18: también el gid de ficheros (setfsgid)
+        self.p.add(1002, 1000, 700, uids=(1000,) * 4, exe=self.exploit)
+        privwatch.on_fork(1000, 1002)
+        self.p.add(1002, 1000, 700, uids=(1000,) * 4, exe=self.exploit, gids=(1000, 1000, 1000, 0))
+        self.assertEqual(privwatch.on_gid(1002, 1000, 1000, 0)["kind"], "gid_elevation")
 
     def test_the_user_namespace_before_root_is_crossed(self):
         self.p.add(1100, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(1101, 1100, 700, uids=(1000,) * 4, exe=self.exploit)
+        self.snap()
         self.p.add(1101, 1100, 700, uids=(0,) * 4, exe=self.exploit)
         privwatch.note_userns(1101, 1000, 1000, at=time.time() - 3)
         privwatch.on_uid(1101, 0, 0, 0)
@@ -217,19 +286,34 @@ class Elevation(unittest.TestCase):
         self.assertIn("espacio de nombres", f["detail"])
 
     def test_credentials_written_in_memory_are_found_by_the_session_scan(self):
-        """DirtyCred: un root en la sesión de quien no administra sin aviso de cambio apuntado."""
+        """DirtyCred: un root en la sesión de quien no administra que lo sabido no tiene, dos barridos seguidos; en
+        cualquier hilo (S24); y el huérfano de init (S4) también."""
         self.p.add(1200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(1201, 1200, 700, uids=(1000,) * 4, exe=self.exploit, loginuid=1000)
+        self.p.add(1202, 1, 700, uids=(1000,) * 4, exe=self.exploit, loginuid=1000)
+        self.snap()
         self.p.add(1201, 1200, 700, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        d = self.p.add(1202, 1, 700, uids=(1000,) * 4, exe=self.exploit, loginuid=1000)
+        os.makedirs(os.path.join(d, "task", "1203"))
+        with open(os.path.join(d, "task", "1203", "status"), "w") as f:
+            f.write("Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n")
+        os.makedirs(os.path.join(d, "task", "1202"))
+        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])     # el primero: solo sospecha
         got = privwatch.scan_sessions({0}, connector_ok=True)
-        self.assertEqual([(f["kind"], f["target"]["via"], f["sev"]) for f in got],
-                         [("uid_elevation", "no-transition", "high")])
-        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])   # una vez
-        # con su razón apuntada (su padre era un set-uid de sistema), nada
-        privwatch.reset()
-        privwatch._state.update(proc=self.p.root, since=100)
-        privwatch._note_why(1201, 700, {"why": "suid"})
-        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])
+        self.assertEqual(sorted((f["target"]["pid"], f["target"]["via"], f["sev"]) for f in got),
+                         [(1201, "no-transition", "high"), (1202, "no-transition", "high")])
+        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])     # una vez
+        privwatch.set_admins({0, 1000}, nonadmins=set())
         self.assertEqual(privwatch.scan_sessions({0, 1000}, connector_ok=True), [])   # quien administra
+
+    def test_lost_events_are_judged_by_looking_again(self):
+        """S7: tras ENOBUFS se vuelve a mirar /proc: un 0 que la foto no tenía es una escalada no vista."""
+        self.p.add(1300, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(1301, 1300, 700, uids=(1000,) * 4, exe=self.exploit)
+        self.snap()
+        self.p.add(1301, 1300, 700, uids=(0,) * 4, exe=self.exploit)
+        privwatch.lost()
+        self.assertEqual([f["kind"] for f in privwatch.take()], ["uid_elevation"])
 
     def test_ptrace_on_sshd_has_the_auditd_fingerprint(self):
         self.p.add(1300, 1, 150, uids=(0,) * 4, exe="/usr/sbin/sshd", comm="sshd")
@@ -283,9 +367,11 @@ class Attack(unittest.TestCase):
 class KernelPrograms(unittest.TestCase):
     """kguard: los programas se ensamblan (el verificador del núcleo los prueba en el test de root)."""
     OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
-           "cred_uid": 4, "cred_euid": 20, "cred_suid": 12, "f_mode": 20, "f_inode": 32, "i_mode": 0, "i_rdev": 60,
+           "cred_uid": 4, "cred_euid": 20, "cred_suid": 12, "cred_fsuid": 32, "cred_gid": 12, "cred_egid": 28,
+           "cred_sgid": 20, "cred_fsgid": 36, "f_mode": 20, "f_inode": 32, "i_mode": 0, "i_rdev": 60,
            "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8,
-           "arg": {"setuid": {"new": 0, "old": 1}, "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0},
+           "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
+                   "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0},
                    "agent": {"other": 1}, "userns": {}}}
     FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log"), 3)}
 

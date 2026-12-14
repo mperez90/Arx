@@ -50,7 +50,7 @@ PROC_EVENT_GID = 0x00000040
 PROC_EVENT_PTRACE = 0x00000100
 PROC_EVENT_EXIT = 0x80000000
 CAP_SETGID, CAP_SETUID = 6, 7
-CACHE_MAX = 8192
+CACHE_MAX = 65536      # una entrada por proceso vivo (la foto inicial y cada fork)
 WHY_MAX = 8192
 PENDING_MAX = 64
 NOTES_MAX = 256
@@ -69,13 +69,17 @@ SENSITIVE_VICTIMS = frozenset({"sshd", "sshd-session", "sshd-auth", "sudo", "su"
 _SUDO = ("sudo", "sudo-rs")
 
 _lock = threading.Lock()
-_creds: collections.OrderedDict = collections.OrderedDict()    # tgid → (ruid, euid, suid|None)
-_gcreds: collections.OrderedDict = collections.OrderedDict()   # tgid → (rgid, egid)
+# tgid → (real, efectivo, guardado, de ficheros) de uid y de gid; None donde no se sabe. Revisión de seguridad 0.1.2
+# (S1, S9): se guardan los cuatro y desde el arranque (foto de todos los procesos), y se heredan en cada fork: sin eso,
+# setresuid(-1,-1,0) seguido de setuid(0), o setfsuid(0), o un exec ./exploit desde una shell anterior a Arx, pasaban
+_creds: collections.OrderedDict = collections.OrderedDict()
+_gcreds: collections.OrderedDict = collections.OrderedDict()
 _why: collections.OrderedDict = collections.OrderedDict()      # (tgid, nacimiento) → por qué es root
 _pending: list = []
 _verify: dict = {}             # ruta de set-uid aceptado en caliente → primera vez (el barrido lo prueba)
 _userns: collections.deque = collections.deque(maxlen=NOTES_MAX)
 _reported: collections.OrderedDict = collections.OrderedDict()  # (pid, nacimiento) ya avisados por el barrido
+_marked: dict = {}             # tgid → la escalada sin razón de la que viene (se hereda en cada fork)
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
                 "lost": 0, "lost_at": 0.0, "known_suid": frozenset(), "known_fcaps": frozenset(), "admins": None,
                 "wake": None, "proc": "/proc", "latency_ms": None}
@@ -95,7 +99,8 @@ def parse(data: bytes) -> list[tuple[int, int, int, int, int, int]]:
         if len(body) >= 52 and struct.unpack_from("=I", body, 0)[0] == CN_IDX_PROC:
             what, _cpu, ts = struct.unpack_from("=IIQ", body, 20)   # cn_msg (20 bytes) y luego proc_event
             a, b, c, d = struct.unpack_from("=IIII", body, 36)
-            if what in (PROC_EVENT_UID, PROC_EVENT_GID, PROC_EVENT_PTRACE) or (what == PROC_EVENT_EXIT and a == b):
+            if what in (PROC_EVENT_UID, PROC_EVENT_GID, PROC_EVENT_PTRACE) or (what == PROC_EVENT_EXIT and a == b) \
+                    or (what == PROC_EVENT_FORK and c == d):
                 out.append((what, a, b, c, d, ts))
         off += (length + 3) & ~3
     return out
@@ -107,33 +112,97 @@ def feed(data: bytes, enforce=None) -> None:
         for what, a, b, c, d, ts in parse(data):
             _state["events"] += 1
             if what == PROC_EVENT_UID:
-                on_uid(b, c, d, ts, enforce)
+                on_uid(b, c, d, ts, enforce, tid=a)
             elif what == PROC_EVENT_GID:
-                on_gid(b, c, d, ts, enforce)
+                on_gid(b, c, d, ts, enforce, tid=a)
+            elif what == PROC_EVENT_FORK:
+                on_fork(b, d, enforce)
             elif what == PROC_EVENT_PTRACE:
                 if d:
                     on_ptrace(b, d)
             elif what == PROC_EVENT_EXIT:
                 _creds.pop(b, None)
                 _gcreds.pop(b, None)
+                _marked.pop(b, None)
     except Exception:  # noqa: BLE001 - el hilo del conector no se cae por un aviso raro
         return
 
 
-def lost() -> None:
-    """El kernel tiró avisos (ENOBUFS): lo que se sabía de «antes» de cada proceso ya no vale."""
-    with _lock:
-        _creds.clear()
-        _gcreds.clear()
+def lost(enforce=None) -> None:
+    """El kernel tiró avisos (ENOBUFS). Revisión de seguridad 0.1.2 (S7): antes se olvidaba todo y el barrido callaba
+    una hora; ahora se vuelve a mirar /proc entero y se juzga cada proceso que tiene un 0 que la foto no tenía (pudo
+    escalar en lo que se perdió)."""
     _state["lost"] += 1
     _state["lost_at"] = time.time()
+    try:
+        resync(enforce)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _uid_tuple(st: dict | None):
+    return tuple(st["uid"]) if st and len(st["uid"]) == 4 else None
+
+
+def _gid_tuple(st: dict | None):
+    return tuple(st.get("gid") or ()) if st and len(st.get("gid") or ()) == 4 else None
+
+
+def snapshot(proc: str | None = None) -> int:
+    """La foto de las credenciales de todos los procesos (al arrancar): sus transiciones se juzgan desde aquí, también
+    las de lo que ya corría antes de Arx (S9)."""
+    proc = proc or _state["proc"]
+    n = 0
+    try:
+        pids = [int(x) for x in os.listdir(proc) if x.isdigit()]
+    except OSError:
+        return 0
+    for pid in pids:
+        st = _status(pid, proc)
+        u = _uid_tuple(st)
+        if u is None:
+            continue
+        _remember(_creds, pid, u)
+        g = _gid_tuple(st)
+        if g is not None:
+            _remember(_gcreds, pid, g)
+        n += 1
+    return n
+
+
+def resync(enforce=None, proc: str | None = None) -> list[dict]:
+    """Tras perder avisos: cada proceso vivo frente a lo que se sabía de él. Un 0 nuevo es una transición que no se
+    vio, y se juzga como si se hubiera visto; lo que ya no existe se olvida."""
+    proc = proc or _state["proc"]
+    out = []
+    try:
+        pids = {int(x) for x in os.listdir(proc) if x.isdigit()}
+    except OSError:
+        return out
+    for gone in [p for p in list(_creds) if p not in pids]:
+        _creds.pop(gone, None)
+        _gcreds.pop(gone, None)
+    for pid in pids:
+        st = _status(pid, proc)
+        u = _uid_tuple(st)
+        if u is None:
+            continue
+        prev = _creds.get(pid)
+        _remember(_creds, pid, u)
+        if _has0(u) and prev is not None and not _has0(prev):
+            f = _judge(pid, prev, 0, enforce, "uid")
+            if f:
+                out.append(f)
+    return out
 
 
 def start(proc: str = "/proc") -> None:
-    """Desde cuándo se ve nacer a los procesos (en ticks de reloj desde el arranque, como /proc/<pid>/stat)."""
+    """Desde cuándo se ve nacer a los procesos (en ticks de reloj desde el arranque, como /proc/<pid>/stat), y la foto
+    de las credenciales de todos."""
     _state["proc"] = proc
     if _state["since"] is None:
         _state["since"] = _boot_ticks()
+        snapshot(proc)
     # lo que el camino caliente usa, importado ya: importar response la primera vez cuesta ~200 ms (medido en Debian
     # 13: la primera parada llegaba a 250 ms en vez de < 1 ms)
     from arx.modules import containers, execwatch, procsig, response  # noqa: F401
@@ -150,9 +219,12 @@ def set_known(suid=(), fcaps=()) -> None:
     _state["known_fcaps"] = frozenset(str(p) for p in fcaps or ())
 
 
-def set_admins(uids) -> None:
-    """Quién administra (uid). None: no se sabe, y entonces nada se decide por ello."""
+def set_admins(uids, nonadmins=None) -> None:
+    """Quién administra (uid) y, aparte, de quién se comprobó que NO administra. None: no se sabe, y entonces nada se
+    decide por ello."""
     _state["admins"] = None if uids is None else frozenset(int(u) for u in uids)
+    if nonadmins is not None:
+        _state["nonadmins"] = frozenset(int(u) for u in nonadmins)
 
 
 # ── /proc ────────────────────────────────────────────────────────────────────
@@ -202,6 +274,11 @@ def _status(pid: int, proc: str | None = None) -> dict | None:
                 out[key.lower()] = tuple(int(x) for x in value.split()[:4])
             except ValueError:
                 return None
+        elif key == "Groups":
+            try:
+                out["groups"] = tuple(int(x) for x in value.split())
+            except ValueError:
+                out["groups"] = ()
         elif key in ("CapEff", "CapPrm"):
             try:
                 out[key.lower()] = int(value.strip(), 16)
@@ -320,7 +397,9 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
     proc = proc or _state["proc"]
     if exe in _state["known_suid"]:
         st = _same_file(exe, pid, proc)
-        if st is not None and st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+        # revisión de seguridad 0.1.2 (S22): un set-gid aprendido no justifica una escalada de uid
+        if st is not None and ((want_gid is None and st.st_mode & stat.S_ISUID and st.st_uid == 0) or
+                               (want_gid is not None and st.st_mode & stat.S_ISGID and st.st_gid == want_gid)):
             return "learned"
     st = _same_file(exe, pid, proc) if exe.startswith(SYSTEM_DIRS) else None
     if st is not None and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
@@ -355,35 +434,97 @@ def _queue_verify(path: str) -> None:
 
 
 # ── el juicio ────────────────────────────────────────────────────────────────
-def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None) -> dict | None:
-    """Un cambio de uid del kernel. Devuelve el hallazgo si es una escalada (y ya está parada, si toca)."""
-    _state["uid"] += 1
-    if euid != 0:
-        saved = None
-        if ruid != 0:   # bajar a una cuenta: el uid guardado dice si podrá volver a root por las buenas
-            st = _status(tgid)
-            if st and st["uid"][1] == euid:   # leído antes de otro cambio: vale
-                saved = st["uid"][2]
-        _remember(_creds, tgid, (ruid, euid, saved))
+def _has0(u) -> bool:
+    return bool(u) and 0 in u
+
+
+def _thread_status(tgid: int, tid: int | None) -> dict | None:
+    """El estado del HILO que cambió (las credenciales son de cada hilo); el del proceso si es su líder."""
+    if tid and tid != tgid:
+        st = _status(f"{tgid}/task/{tid}")
+        if st:
+            return st
+    return _status(tgid)
+
+
+def _is_admin(uid) -> bool | None:
+    """¿Administra esa cuenta? True/False comprobado; None si no se sabe (entonces nada se decide por ello)."""
+    if uid is None:
         return None
+    if uid == 0:
+        return True
+    admins, nonadmins = _state["admins"], _state.get("nonadmins")
+    if admins is not None and uid in admins:
+        return True
+    if nonadmins is not None and uid in nonadmins:
+        return False
+    if nonadmins is None and admins is not None:
+        return False   # sin lista de «no administra» (pruebas, llamadas antiguas): lo que no está en la de sí
+    return None
+
+
+def on_fork(parent: int, child: int, enforce=None) -> None:
+    """PROC_EVENT_FORK de un proceso nuevo: hereda las credenciales que su padre tenía al nacer él (lo que el padre haga
+    después ya no es suyo) y, si su padre es fruto de una escalada sin razón, también la marca: se le para igual
+    (revisión de seguridad 0.1.2, S4: un doble fork justo tras escalar dejaba al nieto root libre colgado de init)."""
+    for cache in (_creds, _gcreds):
+        v = cache.get(parent)
+        if v is None:
+            st = _status(parent)
+            v = (_uid_tuple(st) if cache is _creds else _gid_tuple(st)) if st else None
+        if v is not None:
+            _remember(cache, child, v)
+    m = _marked.get(parent)
+    if m:
+        _inherit_mark(child, m, enforce)
+
+
+def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int | None = None) -> dict | None:
+    """Un cambio de uid del kernel. Revisión de seguridad 0.1.2 (S1, O9): se juzga el aviso en el que aparece el PRIMER
+    0 en cualquiera de los cuatro uid (real, efectivo, guardado o de ficheros), leído del estado del hilo; el aviso
+    solo trae el real y el efectivo, y setresuid(-1,-1,0) o setfsuid(0) no los tocan. Volver a un 0 que ya tenía no se
+    juzga. Devuelve el hallazgo si es una escalada (y ya está parada, si toca)."""
+    _state["uid"] += 1
+    st = _thread_status(tgid, tid)
+    u = _uid_tuple(st)
+    raced = u is not None and (u[0], u[1]) != (ruid, euid)
+    if raced:
+        # el hilo ya cambió otra vez: lo de ahora no es lo del aviso. Un 0 en lo de ahora es un 0 que tiene (O9a)
+        u = (ruid, euid, 0 if 0 in u else None, None)
+    new = u if u is not None else (ruid, euid, None, None)
     prev = _creds.get(tgid)
-    _remember(_creds, tgid, (ruid, 0, 0))
-    if prev and 0 in prev:   # vuelve a lo que ya era (smbd, un set-uid que suelta y recupera)
+    _remember(_creds, tgid, new)
+    if not _has0(new):
+        return None
+    if prev is not None and _has0(prev):
+        return None   # vuelve a un 0 que ya tenía (smbd, squid, un set-uid que suelta y recupera)
+    if prev is None and (ruid == 0 or raced):
+        # sin nada sabido de él: con uid real 0 es un demonio de root (O9b); con un estado que ya no es el del aviso
+        # no se sabe qué tenía. Con algo sabido (la foto, su fork) sí se juzga, también con carrera: un 0 nuevo es nuevo
         return None
     return _judge(tgid, prev, ts, enforce, "uid")
 
 
-def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None) -> dict | None:
+def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int | None = None) -> dict | None:
+    """Igual con los grupos que valen lo que root (shadow, disk, docker, el 0): en cualquiera de los cuatro gid (S18:
+    también el guardado y el de ficheros)."""
     _state["gid"] += 1
     sens = sensitive_gids()
+    st = _thread_status(tgid, tid)
+    g = _gid_tuple(st)
+    if g is not None and (g[0], g[1]) != (rgid, egid):
+        g = (rgid, egid, None, None)
+    new = g if g is not None else (rgid, egid, None, None)
     prev = _gcreds.get(tgid)
-    _remember(_gcreds, tgid, (rgid, egid))
-    if egid not in sens or (prev and egid in prev):
+    _remember(_gcreds, tgid, new)
+    gained = [x for x in new if x in sens and (prev is None or x not in prev)]
+    if not gained:
         return None
-    c = _creds.get(tgid)
-    if c and c[1] == 0:
+    if _has0(_creds.get(tgid)) or (st and 0 in (st.get("uid") or ())):
+        return None   # root (o quien puede volver a serlo) cambia de grupo cuando quiere
+    if prev is None and rgid in sens:
         return None
-    return _judge(tgid, None, ts, enforce, "gid", egid)
+    return _judge(tgid, prev if prev is not None else None, ts, enforce, "gid", gained[0])
 
 
 def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None) -> dict | None:
@@ -397,12 +538,9 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None)
     if ppid in (0, 2):
         return None   # un hilo del kernel o lo que lanza el propio kernel (usermode helper)
     since = _state["since"]
-    if since is not None and birth < since:
+    if prev is None and since is not None and birth < since:
         _note_why(tgid, birth, {"why": "before"})
-        return None
-    status = _status(tgid)
-    if what == "gid" and status and 0 in status["uid"][:3]:
-        return None   # root (o quien puede volver a serlo) cambia de grupo cuando quiere
+        return None   # sin foto ni historia: no se sabe qué era
     if prev is None and _parent_excuses(tgid, ppid, what):
         _note_why(tgid, birth, {"why": "parent", "ppid": ppid})
         return None
@@ -410,15 +548,14 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None)
     if _own(tgid) or _in_container(tgid, proc):
         return None
     exe = _exe(tgid)
-    origin = _origin_uid(tgid, prev, pstat)
+    origin = _origin_uid(tgid, prev if what == "uid" else _creds.get(tgid), pstat)
     reason = program_reason(tgid, exe, gid if what == "gid" else None)
     if reason:
         rec = {"why": reason, "exe": exe, "uid": origin}
         if what == "uid" and os.path.basename(exe) in _SUDO and _sudo_chroot(_argv(tgid)):
             # CVE-2025-32463: `sudo -R <dir>` carga la NSS del chroot del usuario COMO ROOT antes de mirar sudoers. Quien
             # no administra no usa -R nunca: es el exploit, aunque sudo sea el de tu paquete
-            admins = _state["admins"]
-            if admins is not None and origin is not None and origin not in admins:
+            if origin is not None and _is_admin(origin) is False:
                 return _elevation(tgid, birth, ppid, exe, origin, ts, enforce, "uid", via="sudo-chroot")
         _note_why(tgid, birth, rec)
         return None
@@ -437,29 +574,37 @@ def _born_parent(tgid: int) -> int | None:
         return None
 
 
+def _inherit_mark(child: int, m: dict, enforce=None) -> None:
+    """El hijo de un proceso que escaló sin razón es de la misma escalada (para la historia: su cuenta de origen)."""
+    st = _stat(child)
+    _marked[child] = {**m, "birth": st[1] if st else None, "parent": m.get("pid")}
+
+
 def _parent_excuses(tgid: int, ppid: int, what: str) -> bool:
-    """Sin nada visto de este proceso desde que nació, sus credenciales son las de su padre al nacer: si ese padre es
-    root (o tiene CAP_SETUID/CAP_SETGID), el proceso lo hereda y no sube a nada. Se mira el padre de NACIMIENTO; si murió
-    (el exploit que hace doble fork para colgar de init), no excusa. Y un huérfano colgado de init dentro de la sesión
-    de quien no administra (loginuid) tampoco: los servicios de init no tienen sesión."""
+    """Sin nada sabido de este proceso (ni foto ni fork visto), sus credenciales son las de su padre al nacer: si ese
+    padre es root, el proceso lo hereda y no sube a nada. Revisión de seguridad 0.1.2 (S2, S4): una capacidad del padre
+    solo excusa si viene de una capacidad de fichero aprendida (un `pyc` con cap_setuid que hace fork y setuid(0) en el
+    hijo no se excusa); el padre que cuenta es el de NACIMIENTO, y si murió (el doble fork para colgar de init) no
+    excusa; init solo excusa a quien de verdad nació de él."""
     proc = _state["proc"]
     orig = _born_parent(tgid)
-    if orig is not None and orig != ppid:
+    if orig is None:
+        if ppid == 1:
+            return False   # huérfano de init sin padre de nacimiento conocido
+        pp = ppid
+    elif orig != ppid:
         if not os.path.exists(f"{proc}/{orig}"):
             return False
         pp = orig
     else:
         pp = ppid
-    if pp == 1:
-        lu, admins = _loginuid(tgid), _state["admins"]
-        if lu not in (None, 0) and admins is not None and lu not in admins:
-            return False
     pstat = _status(pp)
     if not pstat:
         return False
     if 0 in pstat["uid"][:3]:
         return True
-    return bool((pstat.get("capeff") or 0) & (1 << (CAP_SETGID if what == "gid" else CAP_SETUID)))
+    cap = CAP_SETGID if what == "gid" else CAP_SETUID
+    return bool((pstat.get("capeff") or 0) & (1 << cap)) and _exe(pp) in _state["known_fcaps"]
 
 
 def sudo_exec(pid: int, argv: list[str], enforce=None) -> dict | None:
@@ -469,8 +614,7 @@ def sudo_exec(pid: int, argv: list[str], enforce=None) -> dict | None:
     if not _sudo_chroot(argv):
         return None
     st = _stat(pid)
-    admins = _state["admins"]
-    if not st or admins is None:
+    if not st:
         return None
     ppid, birth = st
     rec = _why.get((pid, birth))
@@ -478,7 +622,7 @@ def sudo_exec(pid: int, argv: list[str], enforce=None) -> dict | None:
         return None   # ya se vio en el aviso de cambio de uid
     status = _status(pid)
     origin = status["uid"][0] if status and status["uid"][0] != 0 else _loginuid(pid)
-    if origin in (None, 0) or origin in admins:
+    if origin in (None, 0) or _is_admin(origin) is not False:
         return None
     return _elevation(pid, birth, ppid, _exe(pid), origin, 0, enforce, "uid", via="sudo-chroot")
 
@@ -531,6 +675,7 @@ def _elevation(tgid: int, birth: int, ppid: int, exe: str, origin: int | None, t
             _state["stopped"] += 1
     _state["elevations"] += 1
     user = _name(origin) if origin is not None else None
+    _marked[tgid] = {"pid": tgid, "birth": birth, "uid": origin, "user": user, "root": (tgid, birth), "n": 0}
     _note_why(tgid, birth, {"why": "none", "exe": exe, "uid": origin, "user": user, "unjustified": True, "via": via,
                             **({"gid": gid} if gid is not None else {})})
     f = elevation_finding(tgid, birth, ppid, exe, origin, user, what, gid=gid, via=via, stopped=stopped,
@@ -676,8 +821,14 @@ def take(now: float | None = None) -> list[dict]:
 
 def origin_of(pid: int, proc: str | None = None, depth: int = 16) -> str | None:
     """Idea B: la cuenta de origen de un proceso root que desciende de una escalada sin razón (él mismo o un antepasado).
-    None si no viene de una (root de verdad, o justificado: sudo de quien administra, un servicio)."""
+    None si no viene de una (root de verdad, o justificado: sudo de quien administra, un servicio). La marca se hereda en
+    cada fork (aunque el hijo quede huérfano); si no, se sube por el padre de NACIMIENTO."""
     proc = proc or _state["proc"]
+    m = _marked.get(pid)
+    if m:
+        st = _stat(pid, proc)
+        if st and (m.get("birth") is None or st[1] == m["birth"]):
+            return m.get("user")
     p = pid
     for _ in range(depth):
         if not isinstance(p, int) or p <= 1:
@@ -688,7 +839,7 @@ def origin_of(pid: int, proc: str | None = None, depth: int = 16) -> str | None:
         rec = _why.get((p, st[1]))
         if rec is not None:
             return rec.get("user") if rec.get("unjustified") else None
-        p = st[0]
+        p = _born_parent(p) or st[0]
     return None
 
 
@@ -707,48 +858,78 @@ def justification(pid: int, proc: str | None = None) -> dict | None:
     return None
 
 
-def scan_sessions(admins, connector_ok: bool, proc: str | None = None, limit: int = 4096) -> list[dict]:
-    """Lo que el aviso no ve: credenciales escritas en memoria (DirtyCred) no pasan por commit_creds. Un proceso con euid
-    0 en la sesión de una cuenta que no administra (loginuid), nacido con Arx mirando, cuyo «paso a root» (el primer
-    antepasado root bajo uno que no lo es) no tiene razón apuntada, es eso. Barato: casi todo se descarta por su
-    loginuid (un fichero de 11 bytes); solo las sesiones de quien no administra leen su status."""
+def scan_sessions(admins, connector_ok: bool, proc: str | None = None) -> list[dict]:
+    """Lo que el aviso no ve: credenciales escritas en memoria (DirtyCred) no pasan por commit_creds. En las sesiones de
+    cuentas que NO administran (comprobado: lo desconocido no se juzga), cada hilo (S24: también los que no lideran) con
+    un uid 0 que lo sabido de su proceso (la foto inicial, sus forks y sus avisos) no tiene, y que sigue así en el
+    barrido siguiente (un aviso en vuelo no cuenta), es eso. Sin nada sabido de él, el paso a root se busca subiendo por
+    los padres de nacimiento. Barato: casi todo se descarta por su loginuid."""
     proc = proc or _state["proc"]
     since = _state["since"]
-    if not connector_ok or since is None or admins is None:
+    if not connector_ok or since is None:
         return []
     try:
-        pids = [int(n) for n in os.listdir(proc) if n.isdigit()][:limit]
+        pids = [int(n) for n in os.listdir(proc) if n.isdigit()]
     except OSError:
         return []
-    out = []
+    out, suspects = [], {}
     for pid in pids:
         lu = _loginuid(pid, proc)
-        if lu is None or lu == 0 or lu in admins:
+        if lu is None or lu == 0 or _is_admin(lu) is not False:
             continue
-        st = _status(pid, proc)
-        if not st or st["uid"][1] != 0:
+        try:
+            tids = [int(t) for t in os.listdir(f"{proc}/{pid}/task") if t.isdigit()]
+        except OSError:
+            tids = [pid]
+        root_tid = None
+        for tid in tids or [pid]:
+            st = _status(f"{pid}/task/{tid}", proc) if tid != pid else _status(pid, proc)
+            if st and 0 in st["uid"]:
+                root_tid = tid
+                break
+        if root_tid is None:
             continue
-        point = _elevation_point(pid, proc)
-        if point is None:
+        stp = _stat(pid, proc)
+        if not stp:
             continue
-        ppid, birth, root_pid = point
-        if (root_pid, birth) in _reported or birth < since:
+        ppid, birth = stp
+        if (pid, birth) in _reported or _own(pid) or _in_container(pid, proc):
             continue
-        if _state["lost_at"] and _state["lost_at"] > time.time() - 3600:
-            continue   # se perdieron avisos hace poco: el cambio pudo ser uno de ellos
-        if _own(root_pid) or _in_container(root_pid, proc):
-            continue
-        _remember(_reported, (root_pid, birth), True, 4096)
-        exe = _exe(root_pid, proc)
-        f = elevation_finding(root_pid, birth, ppid, exe, lu, _name(lu), "uid", via="no-transition", crit=False)
+        prev = _creds.get(pid)
+        if prev is not None:
+            if _has0(prev):
+                continue
+            key = (pid, birth)
+            suspects[key] = True
+            if key not in _scan_suspects:
+                continue   # que siga así en el barrido siguiente: un aviso en vuelo no es un hueco
+            point = (ppid, birth, pid)
+        else:
+            point = _elevation_point(pid, proc)
+            if point is None:
+                continue
+            ppid, birth, pid = point
+            if (pid, birth) in _reported or birth < since:
+                continue
+        _remember(_reported, (pid, birth), True, 4096)
+        exe = _exe(pid, proc)
+        f = elevation_finding(pid, birth, ppid, exe, lu, _name(lu), "uid", via="no-transition", crit=False)
+        if root_tid != pid:
+            f["target"]["tid"] = root_tid
         out.append(f)
+    _scan_suspects.clear()
+    _scan_suspects.update(suspects)
     return out
+
+
+_scan_suspects: dict = {}
 
 
 def _elevation_point(pid: int, proc: str) -> tuple[int, int, int] | None:
     """(ppid, nacimiento, pid) del proceso donde se entró en root, si no hay razón apuntada para él ni para ninguno de
-    sus antepasados root; None si la hay o no se puede saber."""
-    p, last = pid, None
+    sus antepasados root; None si la hay o no se puede saber. Por el padre de NACIMIENTO: un huérfano de init no queda
+    excusado por init (S4)."""
+    p = pid
     for _ in range(32):
         st = _stat(p, proc)
         if not st:
@@ -757,19 +938,24 @@ def _elevation_point(pid: int, proc: str) -> tuple[int, int, int] | None:
         if (p, birth) in _why:
             return None
         if _state["since"] is not None and birth < _state["since"]:
-            return None   # de antes de Arx: no se sabe por qué
+            return None   # de antes de Arx y sin foto: no se sabe por qué
         if p == 1 or ppid in (0, 2):
             return None
-        last = (ppid, birth, p)
-        pst = _status(ppid, proc)
+        orig = _born_parent(p)
+        parent = orig if orig is not None else ppid
+        if orig is not None and orig != ppid and not os.path.exists(f"{proc}/{orig}"):
+            return (ppid, birth, p)   # su padre de nacimiento ya no está: aquí se entró
+        if parent == 1 and orig is None:
+            return (ppid, birth, p)
+        pst = _status(parent, proc)
         if not pst:
             return None
         if pst["uid"][1] != 0:
-            return last
-        exe = _exe(ppid, proc)
-        if os.path.basename(exe) in ("systemd",) or _read(f"{proc}/{ppid}/comm", 64).strip() == "(sd-pam)":
+            return (parent, birth, p)
+        exe = _exe(parent, proc)
+        if os.path.basename(exe) in ("systemd",) or _read(f"{proc}/{parent}/comm", 64).strip() == "(sd-pam)":
             return None
-        p = ppid
+        p = parent
     return None
 
 
@@ -810,7 +996,7 @@ def status() -> dict:
 def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
-        for c in (_creds, _gcreds, _why, _reported):
+        for c in (_creds, _gcreds, _why, _reported, _marked):
             c.clear()
         _pending.clear()
         _verify.clear()
@@ -818,8 +1004,8 @@ def reset() -> None:
         _userns.clear()
     _sens_gids.clear()
     _state.update(since=None, events=0, uid=0, gid=0, ptrace=0, elevations=0, stopped=0, lost=0, lost_at=0.0,
-                  known_suid=frozenset(), known_fcaps=frozenset(), admins=None, wake=None, proc="/proc",
-                  latency_ms=None)
+                  known_suid=frozenset(), known_fcaps=frozenset(), admins=None, nonadmins=None, wake=None,
+                  proc="/proc", latency_ms=None)
 
 
 _ = re  # el módulo se importa en el hilo del conector: nada pesado aquí
