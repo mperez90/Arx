@@ -209,6 +209,45 @@ class Elevation(unittest.TestCase):
             self.p.add(802, 800, 700, uids=(1000, 0, 0, 0), exe=sgid)
             self.assertIsNotNone(privwatch.on_uid(802, 1000, 0, 0))
 
+    def test_a_setuid_root_program_outside_the_system_dirs_is_unverified_not_an_exploit(self):
+        """O8: Oracle oradism, SAP saposcol, PBS pbs_iff (en /opt, instalados después del sellado): el set-uid de root
+        que es el mismo fichero y nadie más puede escribir no se para; se prueba contra su paquete y se avisa (alto)."""
+        from arx.modules import provenance
+        ora = os.path.join(self.p.root, "opt", "oracle", "bin", "oradism")
+        os.makedirs(os.path.dirname(ora))
+        open(ora, "w").close()
+        os.chmod(ora, 0o4755)
+        real = os.stat(ora)
+        as_root = os.stat_result((real.st_mode, real.st_ino, real.st_dev, 1, 0, 0) + tuple(real)[6:])
+        self.p.add(900, 1, 150, uids=(1500,) * 4, exe="/usr/bin/bash", loginuid=1500)
+        self.p.add(901, 900, 700, uids=(1500,) * 4, exe="/usr/bin/bash", loginuid=1500)
+        self.snap()
+        self.p.add(901, 900, 700, uids=(1500, 0, 0, 0), exe=ora, loginuid=1500)
+        with mock.patch.object(privwatch, "_same_file", lambda path, pid, proc: as_root), \
+                mock.patch.object(privwatch, "_suid_applies", lambda pid, proc: True):
+            self.assertEqual(privwatch.program_reason(901, ora), "suid-unverified")
+            self.assertIsNone(privwatch.on_uid(901, 1500, 0, 0, enforce=True))      # ni parado ni crítico
+        self.assertNotIn(901, privwatch._marked)
+        with mock.patch.object(provenance, "package_of", return_value=None):
+            got = privwatch.verify_pending()
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["exe"]) for f in got], [("uid_elevation", "high", ora)])
+        # en un montaje nosuid (un FUSE de usuario que dice «de root, 4755») el bit no da nada: escalada
+        with mock.patch.object(privwatch, "_same_file", lambda path, pid, proc: as_root), \
+                mock.patch.object(privwatch, "_suid_applies", lambda pid, proc: False):
+            self.assertIsNone(privwatch.program_reason(901, ora))
+        # escribible por el grupo: tampoco
+        loose = os.stat_result((real.st_mode | 0o020,) + tuple(as_root)[1:])
+        with mock.patch.object(privwatch, "_same_file", lambda path, pid, proc: loose), \
+                mock.patch.object(privwatch, "_suid_applies", lambda pid, proc: True):
+            self.assertIsNone(privwatch.program_reason(901, ora))
+
+    def test_nosuid_mounts(self):
+        nosuid = mock.Mock(f_flag=getattr(os, "ST_NOSUID", 2))
+        with mock.patch.object(os, "statvfs", return_value=nosuid):
+            self.assertFalse(privwatch._suid_applies(1, self.p.root))
+        with mock.patch.object(os, "statvfs", return_value=mock.Mock(f_flag=0)):
+            self.assertTrue(privwatch._suid_applies(1, self.p.root))
+
     def test_sudo_chroot_from_an_account_that_does_not_administer(self):
         """CVE-2025-32463: el sudo del paquete, con -R, desde quien no está en sudoers."""
         sudo = os.path.join(self.p.root, "bin", "sudo")
@@ -322,9 +361,26 @@ class Elevation(unittest.TestCase):
         self.assertEqual((f["kind"], f["sev"], f["fp_key"]), ("ptrace_attach", "crit",
                                                               "ptrace_attach|/usr/bin/gdb|/usr/sbin/sshd"))
         privwatch.set_admins({0, 1000})
-        self.assertEqual(privwatch.on_ptrace(1300, 1301)["sev"], "high")
+        self.assertEqual(privwatch.on_ptrace(1300, 1301)["sev"], "info")   # O5: gdb de quien administra
         self.p.add(1302, 1, 150, uids=(0,) * 4, exe="/usr/bin/top", comm="top")
         self.assertIsNone(privwatch.on_ptrace(1302, 1301))          # no guarda secretos
+
+    def test_a_packaged_service_reading_sshd_is_an_alert_not_a_suspension(self):
+        """O10: un EDR, KernelCare/libcare o CRIU (servicio, programa de paquete) → alto y sin suspender; el mismo acto
+        desde /tmp o de un programa que no es de ningún paquete, crítico."""
+        from arx.modules import provenance
+        self.p.add(1300, 1, 150, uids=(0,) * 4, exe="/usr/sbin/sshd", comm="sshd")
+        self.p.add(1310, 1, 700, uids=(0,) * 4, exe="/usr/sbin/kcarectl")
+        self.p.add(1311, 1, 700, uids=(0,) * 4, exe="/opt/x/dumper")
+        with mock.patch.object(provenance, "package_of", lambda exe: "kernelcare" if exe.startswith("/usr/") else None):
+            f = privwatch.on_ptrace(1300, 1310)
+            g = privwatch.on_ptrace(1300, 1311)
+        self.assertEqual((f["sev"], f["target"].get("service_packaged")), ("high", True))
+        self.assertEqual((g["sev"], g["target"].get("service_packaged")), ("crit", None))
+        with mock.patch.object(response, "_is_linux_root", return_value=True):
+            status, revert = response._execute_tier1(f)
+        self.assertIsNone(revert)
+        self.assertIn("solo aviso", status)
 
 
 class Containment(unittest.TestCase):
@@ -475,11 +531,12 @@ class KernelPrograms(unittest.TestCase):
            "cred_sgid": 20, "cred_fsgid": 36, "f_mode": 20, "f_inode": 32, "i_mode": 0, "i_rdev": 60,
            "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440,
            "start_boottime": 1728, "d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4,
+           "mm": 2152, "exe_file": 952, "i_sb": 40, "s_dev": 16,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
                    "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
                    "agent": {"other": 1}, "userns": {}}}
     FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log", "marked",
-                                       "nonadmins", "sessions"), 3)}
+                                       "nonadmins", "sessions", "fcaps"), 3)}
 
     def test_they_assemble_with_and_without_loginuid(self):
         for hook in kguard.HOOKS:
@@ -505,6 +562,51 @@ class KernelPrograms(unittest.TestCase):
         loads = [code[i:i + 8] for i in range(0, len(code), 8) if code[i] == 0x18]
         fds = {struct.unpack("<i", op[4:])[0] for op in loads}
         self.assertTrue({self.FDS[k] for k in ("marked", "nonadmins", "admins", "sessions")} <= fds)
+
+    def test_learned_file_capabilities_are_let_through_and_recorded(self):
+        """O7: el selinux_child de SSSD ≥ 2.10 (`%caps(cap_setuid,cap_setgid=p)` en sssd.spec.in) hace setuid(0) desde
+        la cuenta sssd: el núcleo lo deja (DEC_FCAP) si su inodo está en el mapa; sin los campos, como antes."""
+        def fds_loaded(code):
+            return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x18}
+
+        def movs_r7(code):
+            return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8)
+                    if code[i] == 0xB7 and code[i + 1] & 0xF == 7}
+        for hook in kguard.CREDENTIAL_HOOKS:
+            code = kguard.program(hook, self.OFF, self.FDS)
+            self.assertIn(self.FDS["fcaps"], fds_loaded(code), hook)
+            self.assertIn(kguard.DEC_FCAP, movs_r7(code))
+        self.assertNotIn(self.FDS["fcaps"], fds_loaded(kguard.program("ptrace", self.OFF, self.FDS)))
+        self.assertNotIn(self.FDS["fcaps"], fds_loaded(kguard.program("setuid", self.OFF, self.FDS, False)))
+        off = {k: v for k, v in self.OFF.items() if k != "exe_file"}
+        self.assertNotIn(self.FDS["fcaps"], fds_loaded(kguard.program("setuid", off, self.FDS)))
+        # lo apuntado así: ni negado, ni parado, ni hallazgo (lo cruza privwatch, que ya lo justifica)
+        value = bytearray(104)
+        struct.pack_into("<Q", value, kguard.O_DEC, kguard.DEC_FCAP | kguard.CLS_SERVICE << 8)
+        ev = kguard.decode(struct.pack("<Q", 1 << 32 | 77), bytes(value))
+        self.assertEqual((ev["hook"], ev["denied"], ev.get("fcap"), ev["class"]), ("setuid", False, True, "service"))
+        self.assertFalse(kguard.should_stop(ev))
+        self.assertEqual(kguard.findings([{**ev, "action": "kcover", "exe": "/usr/libexec/sssd/selinux_child"}]), [])
+
+    def test_the_gate_checks_the_capability_itself(self):
+        v2 = struct.pack("<IIIII", 0x02000001, 1 << kguard.CAP_SETUID | 1 << kguard.CAP_SETGID, 0, 0, 0)
+        dac = struct.pack("<IIIII", 0x02000001, 1 << 2, 0, 0, 0)
+        self.assertTrue(kguard.fcap_setid(v2))
+        self.assertFalse(kguard.fcap_setid(dac))
+        self.assertFalse(kguard.fcap_setid(b"\x01\x00"))
+        mi = ("22 1 0:31 /@ / rw,relatime shared:1 - btrfs /dev/vda3 rw\n"
+              "23 22 0:45 /@home /home rw,relatime shared:2 - btrfs /dev/vda3 rw\n")
+        self.assertEqual(kguard.sb_dev("/usr/libexec/sssd/selinux_child", mi), 31)
+        self.assertEqual(kguard.sb_dev("/home/x", mi), 45)
+        true = shutil.which("true") or "/usr/bin/true"
+        st = os.stat(true)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            self.skipTest("sin un programa de root para probar")
+        caps = {true: v2}
+        keys = kguard.fcap_keys([true, "relative", os.path.realpath(__file__)],
+                                getxattr=lambda p, name: caps.get(p, dac), mountinfo="")
+        self.assertEqual({k[0] for k in keys}, {st.st_ino})               # el de la prueba no es de root: fuera
+        self.assertEqual(kguard.fcap_keys([true], getxattr=lambda p, name: dac), set())
 
     def test_disk_tools_and_package_transactions(self):
         """O6/S10: grub-install desde unattended-upgrades, dmeventd, mkfs.*: bajo y nunca parado."""
@@ -815,10 +917,15 @@ class Audit(unittest.TestCase):
                'a0=10000000 pid=4200 auid=1001 uid=1001 exe="/usr/bin/unshare" key="arx_userns"')
         privwatch.reset()
         self.addCleanup(privwatch.reset)
+        privwatch.set_admins({0}, nonadmins={1001})
         got = kcover.audit_events({0}, {"arx_procmem": [[line]], "arx_userns": [[uns]]}, proc=p.root)
         self.assertEqual([(f["kind"], f["sev"], f["target"]["victim_comm"]) for f in got],
                          [("memory_access", "crit", "sshd")])
         self.assertEqual(list(privwatch._userns)[0]["pid"], 4200)
+        # una cuenta que no se sabe si administra: medio (nunca crítico por no saber)
+        privwatch.set_admins({0}, nonadmins=set())
+        got = kcover.audit_events({0}, {"arx_procmem": [[line]], "arx_userns": []}, proc=p.root)
+        self.assertEqual([f["sev"] for f in got], ["med"])
 
     def test_the_rules_and_their_presence(self):
         rules = kcover.audit_rules("b64")

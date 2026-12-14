@@ -34,6 +34,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import stat
 import struct
 import time
 
@@ -131,7 +132,10 @@ def offsets(btf: b.BTF) -> dict:
                  "i_rdev": m("inode", "i_rdev"), "i_ino": m("inode", "i_ino"), "d_inode": m("dentry", "d_inode"),
                  "unix_path": m("unix_sock", "path"), "path_dentry": m("path", "dentry"),
                  "d_name": m("dentry", "d_name"), "d_parent": m("dentry", "d_parent"), "qstr_name": m("qstr", "name"),
-                 "i_uid": m("inode", "i_uid")}
+                 "i_uid": m("inode", "i_uid"),
+                 # bloque 7 (O7): el ejecutable de quien pide el cambio, por su inodo y su dispositivo
+                 "mm": m("task_struct", "mm"), "exe_file": m("mm_struct", "exe_file"), "i_sb": m("inode", "i_sb"),
+                 "s_dev": m("super_block", "s_dev")}
     uids = ("cred_uid", "cred_euid", "cred_suid", "cred_fsuid")
     need = {"setuid": (("new", "old"), uids),
             "setgid": (("new", "old"), uids + ("cred_gid", "cred_egid", "cred_sgid", "cred_fsgid")),
@@ -160,6 +164,9 @@ KEY = -8
 SCRATCH = -128
 SC3 = -136
 AG_TMP, AG_NAME, AG_PARENT = -144, -168, -176      # punteros y nombres del agente (bloque 4)
+FK = -192                                          # la clave (inodo, dispositivo) del ejecutable (bloque 7)
+FCAP_FIELDS = ("mm", "exe_file", "f_inode", "i_ino", "i_sb", "s_dev")
+DEC_ALLOW, DEC_DENY, DEC_FCAP = 0, 1, 2
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A,), "ptrace": (O_A, O_COMM2, O_COMM2 + 8),
@@ -404,6 +411,8 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         b.mov_reg(1, 10), b.add_imm(1, V + O_COMM), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
         b.mov_imm(7, 0),                                                   # r7 = la decisión (0 dejar, 1 negar)
     ]
+    if hook in CREDENTIAL_HOOKS and lu is not None:
+        out += _fcap_exempt(off, fds)
     if bit and lu is not None and (DENY_SESSIONS[hook] or DENY_SERVICES[hook]):
         out += [
             b.st_w(10, SCRATCH, 0),
@@ -414,7 +423,7 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         if DENY_SESSIONS[hook]:
             out += [("jne_imm", 9, CLS_NONADMIN, "notsess"), b.mov_imm(7, 1), ("ja", "record"), "notsess"]
         if DENY_SERVICES[hook]:
-            out += [("jne_imm", 9, CLS_SERVICE, "record"), *_fcap_exempt(hook, off, fds), b.mov_imm(7, 1)]
+            out += [("jne_imm", 9, CLS_SERVICE, "record"), b.mov_imm(7, 1)]
     out += [
         "record",
         b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC),   # decisión | clase << 8
@@ -431,7 +440,7 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
         ("jeq_imm", 0, 0, "done"),
         b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
         "done",
-        ("jeq_imm", 7, 0, "allow"),
+        ("jne_imm", 7, DEC_DENY, "allow"),                                  # solo 1 niega (2: fcap aprendida)
         b.mov_imm(0, -b.EPERM),
         b.exit_(),
         "allow",
@@ -441,9 +450,28 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
     return b.assemble(out)
 
 
-def _fcap_exempt(hook: str, off: dict, fds: dict) -> list:
-    """(Bloque 7) Las capacidades de fichero aprendidas no se niegan a un servicio. Aquí, nada aún."""
-    return []
+def _fcap_exempt(off: dict, fds: dict) -> list:
+    """Revisión 0.1.2, bloque 7 (O7): un programa con cap_setuid/cap_setgid de fichero APRENDIDO en la base (el
+    selinux_child de SSSD ≥ 2.10 sin root: `%caps(cap_setuid,cap_setgid=p)` en su sssd.spec) no se niega ni se para: se
+    apunta como DEC_FCAP y lo juzga privwatch (que ya lo da por justificado). Se reconoce por el inodo y el dispositivo
+    de su ejecutable (current->mm->exe_file->f_inode), que el gate pone en el mapa `fcaps` tras comprobar él mismo la
+    capacidad en el fichero; reescribirlo le quita la capacidad, y otro fichero es otro inodo. Sin los campos o sin el
+    mapa, nada (se niega como hasta ahora)."""
+    if "fcaps" not in fds or any(off.get(f) is None for f in FCAP_FIELDS):
+        return []
+    return [
+        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "nofcap"),
+        b.ldx_dw(1, 0, off["mm"]), ("jeq_imm", 1, 0, "nofcap"),
+        b.ldx_dw(1, 1, off["exe_file"]), ("jeq_imm", 1, 0, "nofcap"),
+        b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, "nofcap"),
+        b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, FK),
+        b.ldx_dw(1, 1, off["i_sb"]), ("jeq_imm", 1, 0, "nofcap"),
+        b.ldx_w(2, 1, off["s_dev"]), b.stx_dw(10, 2, FK + 8),
+        b.ld_map_fd(1, fds["fcaps"]), b.mov_reg(2, 10), b.add_imm(2, FK), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "nofcap"),
+        b.mov_imm(7, DEC_FCAP), ("ja", "record"),
+        "nofcap",
+    ]
 
 
 def _loginuid(lu: int | None, off: dict | None = None) -> list:
@@ -465,13 +493,82 @@ def decode(key: bytes, value: bytes) -> dict:
     n, kt, ug, lu, cg, a, bb, dec, birth = struct.unpack_from("<QQQQQQQQQ", value)
     return {"hook": KIND_NAME.get(k >> 32, "?"), "pid": int(k & 0xFFFFFFFF), "n": int(n), "ktime": int(kt),
             "uid": int(ug & 0xFFFFFFFF), "gid": int(ug >> 32), "loginuid": None if lu in (UNSET, 0xFFFFFFFFFFFFFFFF)
-            else int(lu), "cg2": int(cg), "a": int(a), "b": int(bb), "denied": bool(dec & 0xFF),
+            else int(lu), "cg2": int(cg), "a": int(a), "b": int(bb), "denied": (dec & 0xFF) == DEC_DENY,
+            **({"fcap": True} if (dec & 0xFF) == DEC_FCAP else {}),
             "class": CLASS_NAME.get((dec >> 8) & 0xFF, "unknown"), "birth_ns": int(birth),
             "comm": value[O_COMM:O_COMM + 16].split(b"\0", 1)[0].decode("utf-8", "replace"),
             "comm2": value[O_COMM2:O_COMM2 + 16].split(b"\0", 1)[0].decode("utf-8", "replace")}
 
 
 # ── el gestor (en arx-gate) ──────────────────────────────────────────────────
+FCAPS_MAX = 256
+CAP_SETGID, CAP_SETUID = 6, 7
+
+
+def fcap_setid(raw: bytes | None) -> bool:
+    """¿El atributo security.capability (vfs_cap_data v2/v3) da cap_setuid o cap_setgid en el conjunto permitido?"""
+    if not raw or len(raw) < 20:
+        return False
+    magic, perm_lo = struct.unpack_from("<II", raw)
+    if magic & 0xFF000000 not in (0x02000000, 0x03000000):
+        return False
+    return bool(perm_lo & ((1 << CAP_SETUID) | (1 << CAP_SETGID)))
+
+
+def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
+    """El s_dev del superbloque donde vive `path` (MKDEV del núcleo: mayor << 20 | menor), de /proc/self/mountinfo: en
+    btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
+    if mountinfo is None:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+                mountinfo = f.read()
+        except OSError:
+            mountinfo = ""
+    best, dev = -1, None
+    for line in mountinfo.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or ":" not in parts[2]:
+            continue
+        mp = parts[4].replace("\\040", " ")
+        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) > best:
+            try:
+                ma, mi = (int(x) for x in parts[2].split(":"))
+            except ValueError:
+                continue
+            best, dev = len(mp), kernel_dev(ma, mi)
+    if dev is None:
+        try:
+            st = os.stat(path)
+            dev = kernel_dev(os.major(st.st_dev), os.minor(st.st_dev))
+        except (OSError, AttributeError):
+            return None
+    return dev
+
+
+def fcap_keys(paths, getxattr=None, mountinfo: str | None = None) -> set[tuple[int, int]]:
+    """Las claves del mapa `fcaps`, comprobadas aquí (en el gate) y no creídas: ruta absoluta, fichero regular de root
+    que ni el grupo ni otros pueden escribir, y con cap_setuid o cap_setgid en su atributo ahora mismo."""
+    getxattr = getxattr or getattr(os, "getxattr", None)
+    out = set()
+    if getxattr is None:
+        return out
+    for p in list(paths or [])[:FCAPS_MAX]:
+        if not isinstance(p, str) or not p.startswith("/"):
+            continue
+        try:
+            st = os.stat(p)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                continue
+            if not fcap_setid(getxattr(p, "security.capability")):
+                continue
+        except OSError:
+            continue
+        dev = sb_dev(os.path.realpath(p), mountinfo)
+        if dev is not None:
+            out.add((st.st_ino, dev))
+    return out
+
+
 class SessionMaps:
     """Los mapas que dicen quién administra, compartidos por kguard y por la carga de BPF de modguard (revisión 0.1.2,
     bloque 3). Los mantiene el gate: él mismo comprueba cada cuenta en cuanto aparece su user-<uid>.slice (y cada
@@ -484,6 +581,7 @@ class SessionMaps:
             self.nonadmins_fd = self._map(4, 4, MAX_ADMINS, b"arx_kc_nonadm")
             self.admins_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_admins")
             self.sessions_fd = self._map(8, 4, 1024, b"arx_kc_sess")
+            self.fcaps_fd = self._map(16, 4, FCAPS_MAX, b"arx_kc_fcaps")
         except BaseException:
             self.close()
             raise
@@ -491,6 +589,7 @@ class SessionMaps:
         self.nonadmins: set[int] = set()
         self.sessions: set[int] = set()
         self.marked: set[int] = set()
+        self.fcaps: set[tuple[int, int]] = set()
 
     def _map(self, k: int, v: int, n: int, name: bytes) -> int:
         fd = b.map_create(k, v, n, name)
@@ -499,7 +598,16 @@ class SessionMaps:
 
     def fds_dict(self) -> dict:
         return {"marked": self.marked_fd, "nonadmins": self.nonadmins_fd, "admins": self.admins_fd,
-                "sessions": self.sessions_fd}
+                "sessions": self.sessions_fd, "fcaps": self.fcaps_fd}
+
+    def set_fcaps(self, keys) -> None:
+        """(inodo, dispositivo del núcleo) de los programas con capacidades de fichero aprendidas (bloque 7)."""
+        want = {(int(i), int(d)) for i, d in list(keys)[:FCAPS_MAX]}
+        for k in self.fcaps - want:
+            b.map_delete(self.fcaps_fd, struct.pack("<QQ", *k))
+        for k in want - self.fcaps:
+            b.map_update(self.fcaps_fd, struct.pack("<QQ", *k), struct.pack("<I", 1))
+        self.fcaps = want
 
     def set_accounts(self, admins: dict[int, int], nonadmins) -> None:
         """admins: uid → id del cgroup de su user-<uid>.slice (1 si no tiene sesión); nonadmins: los comprobados."""
@@ -918,8 +1026,9 @@ def should_stop(ev: dict) -> bool:
     hook, cls = ev.get("hook"), ev.get("class")
     if ev.get("pid") in (0, 1, os.getpid()) or hook == "userns" or cls in ("admin", "unknown"):
         return False
-    if ev.get("package_tx"):
-        return False   # lo de una transacción de paquetes nunca se para (un grub-install a medias: O6)
+    if ev.get("package_tx") or ev.get("fcap"):
+        return False   # lo de una transacción de paquetes nunca se para (un grub-install a medias: O6); ni una fcap
+        # aprendida (bloque 7, O7)
     if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "blkpg", "agent"):
         return False
     if ev.get("denied"):
@@ -1069,6 +1178,8 @@ def findings(events: list[dict]) -> list[dict]:
             from arx.modules import kcover
             kcover.note_userns_use(e.get("uid"))
             continue
+        if e.get("fcap"):
+            continue   # bloque 7 (O7): un programa con la capacidad de fichero aprendida; lo cruza privwatch
         sev = _sev(e, hook)
         if hook == "setuid":
             out.append({"kind": "uid_elevation", "sev": sev,

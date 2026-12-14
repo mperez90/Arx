@@ -123,11 +123,11 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     sets = sets or {}
     out: list[dict] = []
     admins = _quiet(lambda: _admins(now), None)
-    _quiet(lambda: _send_state(now), None)
-    out += _quiet(login_records, [])
     privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
                         fcaps=[str(it).partition("|")[0] for it in sets.get("file_caps") or ()
                                if re.search(r"cap_set[ug]id", str(it))])
+    _quiet(lambda: _send_state(now), None)   # después de lo aprendido: el gate pone las fcaps en el núcleo (bloque 7)
+    out += _quiet(login_records, [])
     out += _quiet(lambda: audit_events(admins), [])
     out += _quiet(privwatch.take, [])
     if _due("sessions_at", SESSIONS_EVERY_S, now):
@@ -201,7 +201,7 @@ def _send_state(now: float) -> None:
     escaló sin razón, cuando cambian o cada minuto."""
     from arx.modules import privwatch, selfprotect
     st = privwatch.kernel_state()
-    sig = (tuple(st["sessions"]), tuple(st["marked"]))
+    sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
@@ -289,9 +289,9 @@ def audit_events(admins, events=None, proc: str = "/proc") -> list[dict]:
         if comm not in privwatch.SENSITIVE_VICTIMS:
             continue
         auid = _auid(f)
-        admin = auid is not None and admins is not None and auid in admins
         exe = f.get("exe") or "?"
-        out.append({"kind": "memory_access", "sev": "high" if admin else "crit",
+        admin = auid is not None and privwatch._is_admin(auid) is True
+        out.append({"kind": "memory_access", "sev": privwatch.memory_sev(auid, f.get("exe")),
                     "detail": tr("{exe} (pid {pid}) read the memory of {victim} (pid {vpid}) with {call}",
                                  exe=exe, pid=f.get("pid"), victim=comm, vpid=victim,
                                  call=f.get("SYSCALL") or f.get("syscall") or "process_vm_readv")

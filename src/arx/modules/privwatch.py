@@ -479,9 +479,18 @@ def _host_root(pid: int, proc: str) -> bool:
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
+def _suid_applies(pid: int, proc: str) -> bool:
+    """¿El set-uid del programa que corre vale en su montaje? (no si es nosuid)"""
+    try:
+        return not os.statvfs(f"{proc}/{pid}/exe").f_flag & getattr(os, "ST_NOSUID", 2)
+    except (OSError, AttributeError):
+        return False
+
+
 def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | None = None) -> str | None:
     """Por qué el programa que corre da root (o ese grupo): «suid» (set-uid de root de sistema), «sgid» (set-gid de ese
-    grupo), «learned» (aprendido en la base), «fcap» (capacidad de fichero aprendida); None si nada lo justifica."""
+    grupo), «suid-unverified»/«sgid-unverified» (lo mismo fuera de los directorios del sistema: se prueba en el
+    barrido), «learned» (aprendido en la base), «fcap» (capacidad de fichero aprendida); None si nada lo justifica."""
     proc = proc or _state["proc"]
     if exe in _state["known_suid"]:
         st = _same_file(exe, pid, proc)
@@ -489,17 +498,24 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
         if st is not None and ((want_gid is None and st.st_mode & stat.S_ISUID and st.st_uid == 0) or
                                (want_gid is not None and st.st_mode & stat.S_ISGID and st.st_gid == want_gid)):
             return "learned"
-    st = _same_file(exe, pid, proc) if exe.startswith(SYSTEM_DIRS) else None
+    # revisión 0.1.2, bloque 7 (O8): fuera de los directorios del sistema (Oracle oradism/extjob, SAP saposcol, PBS
+    # pbs_iff, lo instalado en /opt después del sellado) un set-uid de root que es el mismo fichero y que ni el grupo
+    # ni otros pueden escribir también justifica: «sin verificar», se prueba contra su paquete en el barrido y, si no
+    # es de ninguno, se avisa (alto) sin parar a nadie. Un exploit del núcleo no corre desde un set-uid de root.
+    st = _same_file(exe, pid, proc)
+    tail = "" if exe.startswith(SYSTEM_DIRS) else "-unverified"
+    if tail and st is not None and not _suid_applies(pid, proc):
+        st = None   # en un montaje nosuid (un FUSE de usuario que dice «de root, 4755») el bit no da nada
     if st is not None and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         if want_gid is None and st.st_uid == 0 and st.st_mode & stat.S_ISUID:
             if _host_root(pid, proc):
                 _queue_verify(exe)
-            return "suid"
+            return "suid" + tail
         if want_gid is not None and ((st.st_uid == 0 and st.st_mode & stat.S_ISUID)
                                      or (st.st_gid == want_gid and st.st_mode & stat.S_ISGID)):
             if _host_root(pid, proc):
                 _queue_verify(exe)
-            return "sgid" if st.st_gid == want_gid and st.st_mode & stat.S_ISGID else "suid"
+            return ("sgid" if st.st_gid == want_gid and st.st_mode & stat.S_ISGID else "suid") + tail
     if exe in _state["known_fcaps"] and _same_file(exe, pid, proc) is not None:
         return "fcap"
     return None
@@ -645,7 +661,8 @@ def kernel_state() -> dict:
     """Lo que el gate necesita saber de aquí: las sesiones de administración por su/sudo y lo que escaló sin razón."""
     for path in [p for p in _admin_scopes if not os.path.isdir(f"/sys/fs/cgroup/{p}")]:
         _admin_scopes.pop(path, None)   # la sesión ya terminó
-    return {"sessions": sorted(_admin_scopes), "marked": sorted(_marked)[:4096]}
+    return {"sessions": sorted(_admin_scopes), "marked": sorted(_marked)[:4096],
+            "fcaps": sorted(_state["known_fcaps"])[:256]}
 
 
 def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int | None = None) -> dict | None:
@@ -924,6 +941,17 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
 
 
 # ── H5: alguien se engancha a quien guarda contraseñas o llaves ──────────────
+def memory_sev(loginuid: int | None, exe: str | None) -> str:
+    """La gravedad de abrir la memoria de sshd, sudo o un agente, por quién (revisión 0.1.2, bloque 7, O10; la misma
+    regla que kguard._sev): una sesión de administración, informativo (gdb, strace); una desconocida, medio; quien se
+    comprobó que no administra, crítico; un servicio, crítico solo si su programa no es de ningún paquete o corre desde
+    un sitio temporal: un EDR o un escáner de memoria, KernelCare/libcare o CRIU son de paquete (alto, sin suspender)."""
+    if loginuid is not None:
+        return {True: "info", False: "crit"}.get(_is_admin(loginuid), "med")
+    from arx.modules import kguard
+    return "crit" if kguard.temp_exe(exe) or kguard._packaged(exe) is False else "high"
+
+
 def on_ptrace(victim: int, tracer: int) -> dict | None:
     """PROC_EVENT_PTRACE (attach o seize, ya hecho). Solo víctimas sensibles; el hallazgo tiene la misma huella que el de
     auditd (sensors.read_ptrace_events): un mismo acto, un aviso. La respuesta (suspender al que se engancha, o
@@ -935,10 +963,10 @@ def on_ptrace(victim: int, tracer: int) -> dict | None:
         return None
     exe, vexe = _exe(tracer), _exe(victim)
     lu = _loginuid(tracer)
-    admins = _state["admins"]
-    admin = lu is not None and admins is not None and lu in admins
+    admin = lu is not None and _is_admin(lu) is True
     st = _status(tracer)
-    f = {"kind": "ptrace_attach", "sev": "high" if admin else "crit",
+    f_sev = memory_sev(lu, exe)
+    f = {"kind": "ptrace_attach", "sev": f_sev,
          "detail": tr("{exe} (pid {pid}) attached to {victim} (pid {vpid}) and can read its memory",
                       exe=exe or "?", pid=tracer, victim=vexe or comm, vpid=victim)
          + (tr(" · from an administrator's session") if admin else ""),
@@ -946,6 +974,7 @@ def on_ptrace(victim: int, tracer: int) -> dict | None:
                    "sshd or sudo and how code is injected into a service"),
          "target": {"pid": tracer, "exe": exe, "victim_pid": victim, "victim_exe": vexe,
                     "uid": str(st["uid"][0]) if st else None, "via": "connector",
+                    **({"service_packaged": True} if lu is None and f_sev == "high" else {}),
                     **({"user": _name(lu)} if lu is not None else {})},
          "fp_key": f"ptrace_attach|{exe}|{vexe or victim}"}
     _push(f)

@@ -344,9 +344,10 @@ class Keeper:
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
-    def set_kernel_state(self, sessions, marked) -> None:
+    def set_kernel_state(self, sessions, marked, fcaps=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
-        autenticado (rutas de su cgroup de sesión) y los procesos que escalaron sin razón."""
+        autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón y los programas con
+        cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno)."""
         maps = self._session_maps()
         if maps is None:
             return
@@ -360,6 +361,9 @@ class Keeper:
         try:
             maps.set_sessions(ids)
             maps.set_marked(int(p) for p in list(marked or [])[:4096] if isinstance(p, int))
+            if fcaps is not None:
+                from arx.modules import kguard
+                maps.set_fcaps(kguard.fcap_keys(fcaps))
         except OSError:
             pass
 
@@ -577,7 +581,7 @@ class Keeper:
         elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "kcover_state" and pid in _procs_of("arx.service"):   # 0.1.2: sesiones de su/sudo, escaladas
-            self.set_kernel_state(req.get("sessions"), req.get("marked"))
+            self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"))
             reply = {"ok": True}
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))

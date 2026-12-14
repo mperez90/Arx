@@ -5341,6 +5341,8 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
     if kind == "ptrace_attach":
         if finding.get("sev") in ("info", "low"):
             return tr("debugging in a login session: logged only"), None
+        if target.get("service_packaged"):   # 0.1.2 (O10): EDR, KernelCare, CRIU: aviso, sin suspender
+            return tr("a packaged service reading another process's memory: alert only"), None
         return _suspend_tracer(target, finding)
     if kind == "container_drift":
         return _contain_container_drift(target, finding)

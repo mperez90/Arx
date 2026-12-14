@@ -984,8 +984,13 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
         tname, vname = os.path.basename(exe), os.path.basename(target_exe)
         cg = _proc_cgroup(int(tracer)) if str(tracer).isdigit() else ""
         login = f.get("auid", "4294967295") not in ("4294967295", "-1")
+        quiet = False
         if _PTRACE_SENSITIVE.match(vname):
-            sev = "crit"
+            # 0.1.2 · cobertura-kernel, bloque 7 (O10): un servicio de paquete (EDR, KernelCare/libcare, CRIU) que lee
+            # la memoria de sshd es aviso alto, sin suspenderlo; lo de una sesión o de fuera de un paquete, crítico
+            from arx.modules import privwatch
+            sev = "crit" if login else privwatch.memory_sev(None, exe)
+            quiet = sev != "crit"
         elif (str(tracer).isdigit() and _in_a_container(cg, int(tracer))) or \
                 (cg.startswith("system.slice/") and cg.endswith(".service")):
             sev = "high"
@@ -1004,7 +1009,7 @@ def read_ptrace_events(lines: list[str] | None = None) -> list[dict]:
             "why": tr("attaching to another process reads or changes its memory: it is how passwords are stolen "
                       "from sshd or sudo and how code is injected into a service"),
             "target": {"pid": int(tracer) if str(tracer).isdigit() else None, "exe": exe, "victim_pid": victim,
-                       "victim_exe": target_exe, "uid": f.get("uid")},
+                       "victim_exe": target_exe, "uid": f.get("uid"), **({"service_packaged": True} if quiet else {})},
             "fp_key": f"ptrace_attach|{exe}|{target_exe or victim}"})
     return out[-MAX_EVENTS:]
 

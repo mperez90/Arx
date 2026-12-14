@@ -7320,6 +7320,8 @@ ES = {
         "{who} cambió las particiones de un disco montado ({major}:{minor}) con BLKPG: {verdict}",
     "{who} opened the pass-through device ({major}:{minor}) of a mounted disk for writing: {verdict}":
         "{who} abrió para escribir el dispositivo de paso directo ({major}:{minor}) de un disco montado: {verdict}",
+    "a packaged service reading another process's memory: alert only":
+        "un servicio de paquete leyendo la memoria de otro proceso: solo aviso",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":

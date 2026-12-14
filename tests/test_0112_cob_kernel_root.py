@@ -122,6 +122,25 @@ class KernelCover(unittest.TestCase):
         self.assertEqual(sh("python3 -c 'import os; os.setresuid(1000,1000,0); os.setresuid(0,0,0)'")[0], 0)
         self.assertEqual([e for e in self.events() if e["hook"] == "setuid"], [])
 
+    def test_a_learned_file_capability_is_let_through(self):
+        """Bloque 7 (O7): el mismo setuid(0) con cap_setuid, desde quien no administra, pasa si el gate puso ese
+        programa en el mapa de fcaps aprendidas (lo comprueba él mismo en el atributo); se apunta como fcap."""
+        cmd = f"su {USER} -s /bin/sh -c \"{self.pycap} -c 'import os; os.setuid(0)'\""
+        self.as_admin(False)
+        keys = self.kguard.fcap_keys([self.pycap])
+        self.assertEqual(len(keys), 1)
+        self.kc.maps.set_fcaps(keys)
+        try:
+            rc, out = sh(cmd)
+            self.assertEqual(rc, 0, out)
+            ev = [e for e in self.events() if e["hook"] == "setuid"]
+            self.assertTrue(ev and not ev[0]["denied"] and ev[0].get("fcap"), ev)
+            self.assertEqual(self.kguard.findings([{**ev[0], "action": "kcover"}]), [])
+        finally:
+            self.kc.maps.set_fcaps(())
+        self.assertNotEqual(sh(cmd)[0], 0)                       # fuera del mapa: negado otra vez
+        self.assertTrue([e for e in self.events() if e["hook"] == "setuid" and e["denied"]])
+
     def test_memory_of_sshd(self):
         rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
         if rc != 0:
