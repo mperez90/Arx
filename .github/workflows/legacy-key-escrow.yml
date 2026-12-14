@@ -1,0 +1,43 @@
+name: legacy-key-escrow
+
+# Revisión 0.1.2, S-H8: UN SOLO USO, a mano, dentro del environment github-pages (con su revisor). Saca la llave heredada
+# (P1, el secreto de repositorio ARX_REPO_SIGNING_KEY, sin contraseña) cifrada a la llave del mantenedor, con su
+# certificado de revocación también cifrado, como artefacto de un día (tools/repo-key/escrow-legacy.sh). Se ejecuta
+# ANTES de poner en el environment un secreto con el mismo nombre (lo taparía). Después: guardar el artefacto fuera de
+# línea (el NAS) y borrar el secreto de repositorio: gh secret delete ARX_REPO_SIGNING_KEY -R mperez90/Arx.
+# Procedimiento: DevelopDocs/coord/0.1.2-ceremonia-llave.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipient_fpr:
+        description: "Fingerprint (40 hex) of the maintainer's encryption key"
+        required: true
+      recipient_key:
+        description: "The maintainer's public key, armored (public: it is not a secret)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  escrow:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: The legacy key, encrypted to the maintainer, with its revocation certificate
+        env:
+          LEGACY_SECRET: ${{ secrets.ARX_REPO_SIGNING_KEY }}
+          RECIPIENT_FPR: ${{ inputs.recipient_fpr }}
+          RECIPIENT_KEY: ${{ inputs.recipient_key }}
+        run: tools/repo-key/escrow-legacy.sh "$RUNNER_TEMP/escrow"
+      - name: Keep it for one day (download it and store it offline)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: legacy-key-escrow
+          path: ${{ runner.temp }}/escrow
+          retention-days: 1

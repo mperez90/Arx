@@ -123,6 +123,7 @@ class Permissions(unittest.TestCase):
             ("ci.yml", "release"): {"contents": "write", "id-token": "write", "attestations": "write"},
             ("ci.yml", "repos"): {"contents": "read", "pages": "write", "id-token": "write"},
             ("repo-refresh.yml", "refresh"): {"contents": "read", "pages": "write", "id-token": "write"},
+            ("legacy-key-escrow.yml", "escrow"): {"contents": "read"},
         }
         d = os.path.join(ROOT, ".github", "workflows")
         for name in sorted(os.listdir(d)):
@@ -133,11 +134,16 @@ class Permissions(unittest.TestCase):
                 self.assertEqual(perms, allowed.get((name, job), {"contents": "read"}), (name, job))
 
     def test_the_signing_secret_is_only_read_in_the_pages_environment(self):
-        for name in ("ci.yml", "repo-refresh.yml"):
+        for name in ("ci.yml", "repo-refresh.yml", "legacy-key-escrow.yml"):
             for job, block in jobs(read(f".github/workflows/{name}")).items():
                 if "secrets.ARX_REPO_SIGNING_KEY" in block:
                     self.assertIn("github-pages", block, (name, job))
-                    self.assertIn("pgp.py ci-signers", block, (name, job))   # nunca una primaria moderna en la CI
+                    if name != "legacy-key-escrow.yml":                  # S-H8: allí solo se cifra y se guarda
+                        self.assertIn("pgp.py ci-signers", block, (name, job))   # nunca una primaria moderna en la CI
+        escrow = read(".github/workflows/legacy-key-escrow.yml")
+        self.assertIn("workflow_dispatch:", escrow)
+        self.assertNotIn("push:", escrow)
+        self.assertIn("retention-days: 1", escrow)
 
 
 class Pinning(unittest.TestCase):

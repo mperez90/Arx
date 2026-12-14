@@ -155,6 +155,56 @@ class Ceremony(unittest.TestCase):
 
 
 @unittest.skipUnless(ck.have("gpg", "gpgconf", "bash"), "hace falta gpg")
+class LegacyEscrow(unittest.TestCase):
+    """S-H8: la llave heredada sale del secreto de GitHub cifrada al mantenedor, con su revocación (también cifrada)."""
+
+    def test_the_legacy_key_and_its_revocation_leave_encrypted_to_the_maintainer(self):
+        legacy = ck.GPG("Arx release signing key (legacy test)", modern=False)
+        self.addCleanup(legacy.close)
+        maint = tempfile.mkdtemp(prefix="g")
+        os.chmod(maint, 0o700)
+        self.addCleanup(shutil.rmtree, maint, True)
+        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", maint, "--kill", "gpg-agent"], capture_output=True)
+        mg = ["gpg", "--homedir", maint, "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
+        subprocess.run(mg + ["--quick-gen-key", "Maintainer <m@arx.invalid>", "default", "default", "1y"],
+                       capture_output=True, check=True)
+        mfpr = [ln.split(":")[9] for ln in subprocess.run(mg + ["--with-colons", "--list-keys"], capture_output=True,
+                text=True, check=True).stdout.splitlines() if ln.startswith("fpr:")][0]
+        mpub = subprocess.run(mg + ["--armor", "--export", mfpr], capture_output=True, text=True, check=True).stdout
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out, True)
+        kr = os.path.join(out, "published.asc")
+        with open(kr, "w") as f:
+            f.write(legacy.armored())
+        env = {**os.environ, "LEGACY_SECRET": legacy.run("--armor", "--export-secret-keys", legacy.primary).stdout
+               .decode(), "RECIPIENT_KEY": mpub, "RECIPIENT_FPR": mfpr, "ARX_REPO_KEYRING": kr}
+        tool = os.path.join(ck.ROOT, "tools", "repo-key", "escrow-legacy.sh")
+        r = subprocess.run(["bash", tool, os.path.join(out, "escrow")], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        enc = os.path.join(out, "escrow")
+        for name in ("legacy-secret-key.asc.gpg", "legacy-revocation.asc.gpg"):
+            with open(os.path.join(enc, name)) as f:
+                self.assertIn("BEGIN PGP MESSAGE", f.read())                  # nada en claro
+        secret = subprocess.run(mg + ["--decrypt", os.path.join(enc, "legacy-secret-key.asc.gpg")],
+                                capture_output=True, text=True, check=True).stdout
+        self.assertIn("BEGIN PGP PRIVATE KEY BLOCK", secret)
+        rev = subprocess.run(mg + ["--decrypt", os.path.join(enc, "legacy-revocation.asc.gpg")],
+                             capture_output=True, text=True, check=True).stdout
+        (revoked,) = pgp.parse(pgp.dearmor(rev))          # la pública revocada: importada, revoca la llave
+        self.assertEqual(revoked.fpr, legacy.primary)
+        self.assertTrue(revoked.revoked)
+        # una llave del mantenedor que no es la dicha, o un secreto que no es la heredada publicada: nada
+        bad = subprocess.run(["bash", tool, os.path.join(out, "x")], capture_output=True, text=True,
+                             env={**env, "RECIPIENT_FPR": "0" * 40})
+        self.assertNotEqual(bad.returncode, 0)
+        with open(kr, "w") as f:
+            f.write(ck.GPG("Someone else", modern=False).armored())
+        bad = subprocess.run(["bash", tool, os.path.join(out, "y")], capture_output=True, text=True, env=env)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("not in the published keyring", bad.stdout)
+
+
+@unittest.skipUnless(ck.have("gpg", "gpgconf", "bash"), "hace falta gpg")
 class Throwaway(unittest.TestCase):
     """La llave desechable de la CI (comprobación sin publicar y lab de la cadena): misma forma que la de verdad."""
 
