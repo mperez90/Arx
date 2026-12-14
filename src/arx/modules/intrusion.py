@@ -363,8 +363,9 @@ def confirmed(signals: list[dict], priv: str) -> bool:
         return True
     if len({s["cls"] for s in det}) < 2:
         return False
-    # 02-H4: los puntos de la IA solo cuentan sobre una historia con una señal grave de las reglas
-    total, by = score(signals if _serious_deterministic(det) else det)
+    # 02-H4: los puntos de la IA solo cuentan sobre una historia con una señal grave de las reglas, y nunca para el
+    # umbral de una cuenta de administración (revisor de seguridad: acceso + grave + cazador = 95 ≥ 85)
+    total, by = score(signals if _serious_deterministic(det) and priv != "admin" else det)
     if priv == "admin":
         return total >= THRESHOLD["admin"] and any(by.get(t, 0) >= POINTS_SERIOUS for t in _ADMIN_NEEDS)
     return total >= THRESHOLD.get(priv, THRESHOLD["user"])
@@ -1420,7 +1421,9 @@ def _step(findings: list[dict], cfg: dict | None, enforce: bool, now: datetime |
                                  for s in actor.get("signals") or [])
                 if since < RECONTAIN_AFTER_S or not runs_again:
                     continue
-            if score(actor["signals"])[0] >= STORY_OPEN:   # la historia, como un incidente que crece
+            # la historia, como un incidente que crece; solo con lo de las reglas (02-H4: acceso + cazador ya pasaba
+            # de STORY_OPEN y abría una historia, que además para el aprendizaje de esa cuenta)
+            if score(_deterministic(actor["signals"]))[0] >= STORY_OPEN:
                 actor["privilege"] = privilege(user)
                 if actor["privilege"] not in ("root", "unknown"):   # de root nunca hay contención: sus hallazgos ya avisan
                     _record_story(user, actor, actor["privilege"])

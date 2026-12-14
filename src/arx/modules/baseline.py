@@ -424,8 +424,9 @@ def _attacker_marks() -> tuple[set, set, set]:
     try:
         from arx.modules import intrusion
         for user, actor in (intrusion.load().get("actors") or {}).items():
-            if actor.get("contained_at") or intrusion.score((actor.get("signals") or []) +
-                                                            (actor.get("history") or []))[0] >= intrusion.STORY_OPEN:
+            # 0.1.2 (02-H4): lo que diga el cazador con IA no marca una cuenta como de atacante
+            if actor.get("contained_at") or intrusion.score(intrusion._deterministic(
+                    (actor.get("signals") or []) + (actor.get("history") or [])))[0] >= intrusion.STORY_OPEN:
                 users.add(str(user))
     except Exception:  # noqa: BLE001 - sin el estado de intrusiones, se aprende como siempre
         pass

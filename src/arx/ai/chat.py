@@ -116,5 +116,6 @@ def answer(text: str, cfg: dict, eng=None, history: list[dict] | None = None, as
                              "<telemetry>\n" + json.dumps({"facts": shown}, ensure_ascii=False)
                              .replace("</telemetry", "<\\/telemetry") + "\n</telemetry>")}]
             continue
-        return redact.scrub(str(obj.get("answer") or "").strip())[:3500]
+        # 02-H11 (revisor de seguridad): lo que escribe el modelo, sin caracteres de control (salvo los saltos de línea)
+        return redact.printable_lines(redact.scrub(str(obj.get("answer") or "").strip()))[:3500]
     return ""

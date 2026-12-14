@@ -486,3 +486,9 @@ def printable(text) -> str:
                    else c.encode("unicode_escape", "backslashreplace").decode("ascii")
                    for c in text)
 
+
+
+def printable_lines(text) -> str:
+    """Como `printable`, pero respeta los saltos de línea y los tabuladores (la respuesta del chat va en varias líneas):
+    un ESC o un retorno de carro que el modelo copie del expediente no llegan tal cual a la terminal ni a Telegram."""
+    return "\n".join(printable(line).replace("\\t", "\t") for line in str(text).split("\n"))

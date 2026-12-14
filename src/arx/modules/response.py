@@ -1776,8 +1776,9 @@ def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
             "fp_key": f"block_decisions|{now:%Y-%W}"}
 
 
-def unblock(query: str, now=None, by: str = "unblock") -> tuple[bool, str]:
-    """Levanta YA un bloqueo temporal por IP exacta o por huella (prefijo, como accept).
+def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> tuple[bool, str]:
+    """Levanta YA un bloqueo temporal por IP exacta o por huella (prefijo, como accept; `exact`: la huella entera,
+    como la pide el operador IA, 02-H9).
     Lo decide una persona; si reaparece, ya no se re-bloquea solo: escala al humano (como al expirar)."""
     now = now or _now()
     with config.locked():
@@ -1788,7 +1789,8 @@ def unblock(query: str, now=None, by: str = "unblock") -> tuple[bool, str]:
                     and isinstance(b.get("revert"), dict) and str(b["revert"].get("ip") or "") == ip]
         except ValueError:
             hits = [b for b in blocks if _liftable(b)
-                    and str(b.get("fp") or "").startswith(str(query))]
+                    and (str(b.get("fp") or "") == str(query) if exact
+                         else str(b.get("fp") or "").startswith(str(query)))]
         if not hits:
             held = [b for b in blocks if not _liftable(b)
                     and (str(b.get("fp") or "").startswith(str(query))
@@ -3373,7 +3375,43 @@ def _pending_path():
 
 
 def _load_pending() -> list[dict]:
-    return config.read_json(_pending_path(), [])
+    pend = config.read_json(_pending_path(), [])
+    if isinstance(pend, list) and any(isinstance(p, dict) and not p.get("fp") for p in pend):
+        pend = _migrate_pending(pend)
+    return pend
+
+
+def _migrate_pending(pend: list[dict]) -> list[dict]:
+    """0.1.2 (02-H9, revisor de corrección): los pendientes de antes no llevan la huella completa. Se les pone (la
+    propuesta de la IA la tenía en `ai_incident`; uno determinista, por su prefijo si solo casa con UN hallazgo) y un
+    id repetido (las propuestas «a» + 5 hex podían duplicarse) se cambia por uno único. Se guarda una vez."""
+    keys = None
+    out, used, changed = [], set(), False
+    for p in pend:
+        if not isinstance(p, dict):
+            continue
+        p = dict(p)
+        if not p.get("fp"):
+            if p.get("ai_action") and isinstance(p.get("ai_incident"), str) and p["ai_incident"]:
+                p["fp"] = p["ai_incident"]
+                changed = True
+            elif isinstance(p.get("id"), str) and len(p["id"]) >= 6:
+                keys = list(load_findings()) if keys is None else keys
+                hits = [k for k in keys if k.startswith(p["id"])]
+                if len(hits) == 1:
+                    p["fp"] = hits[0]
+                    changed = True
+        if str(p.get("id")) in used and p.get("fp"):
+            p["id"] = pending_id_for(p["fp"], out, prefix="ai" if p.get("ai_action") else "")
+            changed = True
+        used.add(str(p.get("id")))
+        out.append(p)
+    if changed:
+        try:
+            config.write_json(_pending_path(), out)
+        except OSError:
+            pass
+    return out
 
 
 def _save_pending(pend: list[dict]) -> None:
@@ -3508,16 +3546,19 @@ def _arx_own_paths() -> set[str]:
     return own
 
 
-def authorize_pending(pid: str) -> dict | None:
+def authorize_pending(pid: str, fp: str | None = None) -> dict | None:
     """Quita el pendiente de la cola, lo registra como autorizado y lo EJECUTA.
 
     La autorización la verifica el llamador (CLI pide la palabra; Telegram pedirá TOTP).
-    La ejecución es siempre reversible o restauradora, y queda auditada.
+    La ejecución es siempre reversible o restauradora, y queda auditada. Con `fp` (la IA, que decidió sobre UN hallazgo),
+    solo si el pendiente con ese id es el de esa huella (02-H9, revisor de seguridad).
     """
     with config.locked():
         pend = _load_pending()
         item = next((p for p in pend if p["id"] == pid), None)
         if item is None:
+            return None
+        if fp and item.get("fp") and item["fp"] != fp:
             return None
         _save_pending([p for p in pend if p["id"] != pid])
     record({"kind": "tier2_authorized", "detail": item["detail"], "remediation": item["remediation"]})

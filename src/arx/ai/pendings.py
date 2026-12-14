@@ -204,7 +204,8 @@ def collect(cfg: dict | None, now: datetime | None = None, every: bool = False) 
             hits = [k for k in findings if k.startswith(pid)]
             fp = hits[0] if len(hits) == 1 else None
         e = findings.get(fp) or {}
-        out.append({"cid": f"t2:{pid}", "source": "tier2", "ref": pid, "since": p.get("at"), "sev": p.get("sev"),
+        out.append({"cid": f"t2:{pid}", "source": "tier2", "ref": pid, "pfp": p.get("fp"), "since": p.get("at"),
+                    "sev": p.get("sev"),
                     "kind": p.get("kind"), "detail": p.get("detail"), "target": p.get("target") or {},
                     "remediation": p.get("remediation"), "fp": fp, "fp_key": p.get("fp_key"), "set": e.get("set"),
                     "item": e.get("item"), "last_seen": e.get("last_seen"), "seen": e.get("seen"),
@@ -809,7 +810,7 @@ def _apply_option(opt: str, c: dict, by: str) -> tuple[bool, str, dict | None]:
         return ok, msg or tr("no acceptable finding"), ({"kind": "accept", "path": path, "snap": snap}
                                                         if ok and snap else None)
     if opt == "authorize":
-        item = response.authorize_pending(str(c["ref"]))
+        item = response.authorize_pending(str(c["ref"]), fp=c.get("pfp"))   # 02-H9: el de ESA huella
         if not item:
             return False, tr("no pending action with id {id}", id=c["ref"]), None
         return True, str(item.get("executed") or "—"), {"kind": "authorize", "fp": c.get("fp")}

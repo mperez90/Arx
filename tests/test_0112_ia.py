@@ -684,6 +684,40 @@ class Hunter(_State):
         self.assertIn("caza 2", sigs[-1]["detail"])
 
 
+class HunterSecondRound(_State):
+    """Revisor de seguridad: en una cuenta de administración, acceso + una grave + el cazador llegaban a 95 ≥ 85; y
+    acceso + cazador (60) pasaban de STORY_OPEN: abrían historia y marcaban la cuenta como de atacante."""
+
+    def sig(self, cls, sev, kind, fp):
+        return {"cls": cls, "sev": sev, "kind": kind, "fp": fp, "at": "2026-12-13T10:00"}
+
+    def test_the_hunter_does_not_count_for_an_admin_threshold(self):
+        sigs = [self.sig(intrusion.ACCESS, 3, "login_users", "a"), self.sig(intrusion.EXEC, 3, "executables", "e"),
+                self.sig(intrusion.AI, 3, "ai_hunt", "h")]
+        self.assertGreaterEqual(intrusion.score(sigs)[0], intrusion.THRESHOLD["admin"])
+        self.assertFalse(intrusion.confirmed(sigs, "admin"))
+
+    def test_access_and_the_hunter_do_not_mark_an_account_for_the_baseline(self):
+        from arx.modules import baseline
+        d = {"actors": {"ana": {"signals": [self.sig(intrusion.ACCESS, 3, "login_users", "a"),
+                                            self.sig(intrusion.AI, 3, "ai_hunt", "h")], "ips": []}}, "contained": []}
+        config.write_json(intrusion._path(), d)
+        with mock.patch.object(response, "_load_blocks", lambda: []), \
+                mock.patch.object(response, "list_quarantine", lambda: []):
+            users, _ips, _paths = baseline._attacker_marks()
+        self.assertNotIn("ana", users)
+        self.assertLess(intrusion.score(intrusion._deterministic(d["actors"]["ana"]["signals"]))[0],
+                        intrusion.STORY_OPEN)
+
+    def test_what_the_model_writes_is_printable_in_chat_and_hunt(self):
+        eng = FakeEng([{"next": "answer", "tool": "none", "args": {k: None for k in tools.ARGS_SCHEMA["required"]},
+                        "answer": "línea 1\nlínea 2\x1b[31m roja\r"}])
+        out = chat.answer("¿qué pasa?", {"ai": {}}, eng=eng)
+        self.assertIn("línea 1\nlínea 2", out)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+
+
 # ── 02-H5 · lo que solo acepta una persona ───────────────────────────────────
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
 
@@ -960,6 +994,39 @@ class PendingIds(_State):
         got = {c["ref"]: c["fp"] for c in pendings.collect({}, every=True) if c["source"] == "tier2"}
         self.assertEqual(got["abcdef22"], "abcdef" + "2" * 34)
         self.assertIsNone(got["abcdef"], "un prefijo que casa con dos hallazgos no se resuelve")
+
+
+class PendingIdsSecondRound(_State):
+    def test_authorizing_by_id_checks_the_print_when_given(self):
+        response._save_pending([{"id": "abc123", "fp": "abc1234567", "kind": "integrity", "sev": "crit", "detail": "x",
+                                 "target": {}, "remediation": "r", "at": "2026-12-13T10:00:00+00:00"}])
+        self.assertIsNone(response.authorize_pending("abc123", fp="abc123ffff"))
+        self.assertEqual(len(response._load_pending()), 1, "no se tocó")
+
+    def test_legacy_pending_items_are_migrated_on_load(self):
+        config.write_json(config.state_dir() / "findings.json", {"abcdef1111": {"set": "integrity"},
+                                                                 "fedcba2222": {}, "fedcba3333": {}})
+        config.write_json(response._pending_path(), [
+            {"id": "a12345", "ai_action": "contain", "ai_incident": "12345aaaaa", "kind": "executables", "detail": "1"},
+            {"id": "a12345", "ai_action": "contain", "ai_incident": "12345bbbbb", "kind": "executables", "detail": "2"},
+            {"id": "abcdef", "kind": "integrity", "detail": "3"},
+            {"id": "fedcba", "kind": "integrity", "detail": "4"}])
+        pend = response._load_pending()
+        self.assertEqual([p.get("fp") for p in pend], ["12345aaaaa", "12345bbbbb", "abcdef1111", None])
+        self.assertEqual(len({p["id"] for p in pend}), 4, "ids únicos")
+        self.assertEqual(config.read_json(response._pending_path(), [])[1]["fp"], "12345bbbbb", "se guardó")
+
+    def test_the_operator_releases_by_the_whole_print(self):
+        for fp in ("abcdef0001", "abcdef0002"):
+            response.register_block({"kind": "port_scan", "sev": "high", "fp_key": f"port_scan|{fp}", "detail": fp,
+                                     "target": {"ip": "198.51.100.1" if fp.endswith("1") else "198.51.100.2"}},
+                                    {"tool": "nft_ip", "ip": "198.51.100.1" if fp.endswith("1") else "198.51.100.2"})
+        blocks = response._load_blocks()
+        target = blocks[0]["fp"]
+        with mock.patch.object(response, "_is_linux_root", lambda: False), \
+                mock.patch.object(response, "record", lambda e: None):
+            self.assertFalse(response.unblock(target[:3], by="ai", exact=True)[0], "un prefijo no vale")
+            self.assertTrue(response.unblock(target, by="ai", exact=True)[0])
 
 
 # ── 02-H11 · anonimizar y salida imprimible ──────────────────────────────────

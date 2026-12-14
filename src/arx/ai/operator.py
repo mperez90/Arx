@@ -450,7 +450,7 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
                          "model": j.get("model")})
         return False, tr("not executed: {why}", why=refused)
     if a == "release":
-        ok, done = response.unblock(fp[:10], by="ai")
+        ok, done = response.unblock(fp, by="ai", exact=True)   # 02-H9: la huella entera, nunca un prefijo
         executed = ok
     elif a == "lock_account":
         executed, done = _lock_account(j, finding, outcome, cfg)
