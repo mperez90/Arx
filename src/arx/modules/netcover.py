@@ -233,17 +233,26 @@ def cgroup_path(cg_id: int | None, now: float | None = None) -> str | None:
     return out.get(cg_id)
 
 
-def _imds_cgroups() -> dict:
-    """uid → cgroup de nivel 2 del último socket que habló con los metadatos (del set de la regla)."""
+def _imds_cgroups(elems=None) -> dict:
+    """uid → cgroup de nivel 2 del último socket que habló con los metadatos (del set de la regla). Una cuenta puede
+    tener varios (root desde cloud-init y desde una sesión): vale el que la regla actualizó por última vez, el que más
+    tiempo de vida le queda (lo comprobado en un núcleo 6.12: el set da el «expires» de cada elemento)."""
     from arx.modules import imds, nftnl
     out: dict = {}
-    elems = nftnl.set_elements(imds.SEEN_SET)
+    if elems is None:
+        elems = nftnl.set_elements(imds.SEEN_SET)
     if not isinstance(elems, list):
         return out
+    best: dict = {}
     for e in elems:
         f = nftnl._fields(e.get("key") or b"", (4, 8))
-        if f:
-            out[struct.unpack("=I", f[0])[0]] = cgroup_path(struct.unpack("=Q", f[1])[0])
+        if not f:
+            continue
+        uid, left = struct.unpack("=I", f[0])[0], e.get("expires_ms") or 0
+        if uid not in best or left > best[uid][0]:
+            best[uid] = (left, struct.unpack("=Q", f[1])[0])
+    for uid, (_left, cg) in best.items():
+        out[uid] = cgroup_path(cg)
     return out
 
 

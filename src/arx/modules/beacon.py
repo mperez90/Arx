@@ -433,13 +433,15 @@ def rules_text(present: str, cgroup_key: bool = True) -> str:
 
 def read_kernel(now: float | None = None) -> bool:
     """Una lectura de los sets (por netlink). False si no se pudo."""
-    got_any = False
+    got_any, found = False, []
     for name in (*SETS_OUT, *SETS_FWD):
         elems = nftnl.set_elements(name)
         if elems is None or elems is nftnl.ABSENT:
             continue
         got_any = True
-        ingest([(decode(name, e["key"]), (e.get("counter") or (0, 0))[1]) for e in elems if e.get("counter")], now)
+        found += [(decode(name, e["key"]), (e.get("counter") or (0, 0))[1]) for e in elems if e.get("counter")]
+    if got_any:   # una sola vez con todo: lo que no está en NINGÚN set es lo que caducó
+        ingest(found, now)
     for name in SETS_BYTES:
         elems = nftnl.set_elements(name)
         if not isinstance(elems, list):

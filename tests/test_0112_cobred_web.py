@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 os.environ["ARX_LANG"] = "es"
@@ -136,6 +137,41 @@ class Web(unittest.TestCase):
         self.assertEqual(response.classify(found[("web_attack", "198.51.100.10")])["tier"], 0)
 
 
+class FanotifyKernel(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0 and shutil.which("runuser"),
+                         "fanotify con marcas de directorio: root en Linux (lo prueba el laboratorio de campo)")
+    def test_a_script_the_web_account_writes_is_seen_with_what_it_wrote(self):
+        """Validado en Debian 13 (6.12). Antes, fanotify_init con O_NOFOLLOW daba EINVAL y el vigía nunca arrancaba."""
+        import pwd
+        tmp = tempfile.mkdtemp()
+        os.environ["ARX_STATE_DIR"] = tmp
+        self.addCleanup(os.environ.pop, "ARX_STATE_DIR", None)
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = os.path.join(tmp, "www")
+        os.makedirs(os.path.join(root, "up"))
+        with open(os.path.join(root, "index.php"), "w") as f:
+            f.write("<?php echo 1;")
+        nobody = pwd.getpwnam("nobody").pw_uid
+        for p in (tmp, root, os.path.join(root, "up"), os.path.join(root, "index.php")):
+            os.chown(p, nobody, -1)
+        os.chmod(tmp, 0o755)
+        config.write_json(webroots._state_path(), {root: {"dirs": {root: None, os.path.join(root, "up"): None},
+                                                          "files": {os.path.join(root, "index.php"): nobody}}})
+        webrce._roots_cache.update(at=time.monotonic(), roots=[root])
+        webrce._events.clear()
+        self.assertTrue(webrce.start())
+        webrce.mark_new()
+        subprocess.run(["runuser", "-u", "nobody", "--", "sh", "-c",
+                        f"echo '<?php eval(base64_decode($_POST[x]));' > {root}/up/s.php; "
+                        f"echo '<?php system($_GET[c]);' >> {root}/index.php"], check=True, timeout=30)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(webrce._events) < 2:
+            time.sleep(0.05)
+        found = {f["kind"]: f for f in webrce.sweep(False, {}, now=time.time())}
+        self.assertEqual(found["webshell_file"]["target"]["path"], os.path.join(root, "up", "s.php"))
+        self.assertTrue(found["web_script_modified"]["target"]["modified"])
+
+
 def fake_elf(path: str, interp: bytes) -> None:
     """Un ELF64 mínimo con un PT_INTERP: lo que el kernel abre para ejecutar el programa."""
     ehdr = b"\x7fELF" + bytes([2, 1, 1]) + b"\0" * 9 + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 64, 0, 0, 64, 56,
@@ -205,14 +241,15 @@ class Landlock(unittest.TestCase):
         launcher = os.path.join(tmp, "arx-landlock.py")
         with open(launcher, "w") as f:
             f.write(landlock.launcher_text(pol))
-        cmd = f"echo a > {ok_dir}/a; echo b > {other}/b; /bin/echo c > {ok_dir}/c"
+        cmd = f"echo a > {ok_dir}/a; echo b > {other}/b; /usr/bin/id -u; echo done"
         r = subprocess.run([sys.executable, "-I", launcher, "--", sh, "-c", cmd], capture_output=True, text=True,
                            timeout=30)
         self.assertIn("confined by Landlock", r.stderr)
         self.assertTrue(os.path.exists(os.path.join(ok_dir, "a")))
         self.assertFalse(os.path.exists(os.path.join(other, "b")))          # fuera de lo suyo: no escribe
-        if os.path.realpath("/bin/echo") not in allowed:
-            self.assertFalse(os.path.exists(os.path.join(ok_dir, "c")))     # un programa no aprendido: no se ejecuta
+        self.assertNotIn(os.path.realpath("/usr/bin/id"), allowed)
+        self.assertEqual(r.stdout.split(), ["done"])                        # un programa no aprendido: no se ejecuta
+        self.assertIn("Permission denied", r.stderr)
 
     def test_without_landlock_the_launcher_starts_the_service_anyway(self):
         if sys.platform.startswith("linux") and landlock.available() >= 1:

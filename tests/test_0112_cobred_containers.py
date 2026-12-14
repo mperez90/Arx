@@ -179,6 +179,25 @@ class RuntimeSocket(Base):
         self.assertEqual(learned, {"container_risky": ["sha256:agent"], "ctr_runtime_socket": ["sha256:agent"]})
 
 
+class RuntimeSocketKernel(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sock_diag de UNIX: solo Linux")
+    def test_the_kernel_says_who_is_connected_to_a_socket_named_like_a_runtime(self):
+        """Validado en Debian 13 (6.12): el lado aceptado lleva el nombre del socket y el par es el cliente."""
+        import socket
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(os.path.join(d, "docker.sock"))
+        srv.listen(1)
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.connect(os.path.join(d, "docker.sock"))
+        conn, _ = srv.accept()
+        for s in (srv, cli, conn):
+            self.addCleanup(s.close)
+        peers = ctrescape.unix_peers()
+        self.assertEqual(peers.get(os.fstat(cli.fileno()).st_ino), ("docker.sock", os.fstat(conn.fileno()).st_ino))
+
+
 class Identify(unittest.TestCase):
     def test_kubernetes_and_podman_boxes_are_recognised_for_the_exec_hook(self):
         self.assertEqual(containers.identify(CG)["runtime"], "docker")

@@ -307,7 +307,7 @@ def start() -> bool:
         return True
     try:
         libc = _libc()
-        flags = os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC | os.O_NOFOLLOW
+        flags = os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC   # O_NOFOLLOW no vale aquí: EINVAL
         fd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_UNLIMITED_MARKS, flags)
     except (OSError, AttributeError):
         _state["mode"] = "unavailable"

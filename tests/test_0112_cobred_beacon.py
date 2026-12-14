@@ -84,6 +84,27 @@ class Statistics(unittest.TestCase):
         self.assertEqual((list(s["m"]), list(s["c"])), ([int(NOW // 60), int(NOW // 60) + 1, int(NOW // 60) + 2],
                                                         [3, 2, 1]))
 
+    def test_reading_several_sets_does_not_reset_each_others_counters(self):
+        """beacon4 y beacon6 se leen por separado: lo de uno no puede darse por caducado al leer el otro."""
+        v4 = ("out", 1001, None, C2, 443)
+        v6 = ("out", 1001, None, "2a01:4f8:1:2::7", 443)
+        sets = {"beacon4": [v4], "beacon6": [v6], "beaconf4": [], "beaconf6": []}
+        counts = {v4: 3, v6: 2}
+
+        def fake(name):
+            return [{"key": k, "counter": (0, counts[k])} for k in sets.get(name, [])] if name in sets else []
+        real_elems, real_decode = nftnl.set_elements, beacon.decode
+        nftnl.set_elements = fake
+        beacon.decode = lambda name, key: key
+        try:
+            beacon.read_kernel(NOW)
+            counts[v4], counts[v6] = 4, 3
+            beacon.read_kernel(NOW + 60)
+        finally:
+            nftnl.set_elements, beacon.decode = real_elems, real_decode
+        self.assertEqual(list(beacon._series[v4]["c"]), [3, 1])
+        self.assertEqual(list(beacon._series[v6]["c"]), [2, 1])
+
     def test_dns_ntp_private_and_loopback_are_never_stored(self):
         beacon.ingest([(("out", 1001, None, "8.8.8.8", 53), 1), (("out", 1001, None, "10.0.0.5", 443), 1),
                        (("out", 1001, None, "127.0.0.1", 8080), 1), (("out", 1001, None, "169.254.169.254", 80), 1)],

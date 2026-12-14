@@ -168,6 +168,21 @@ class Judge(unittest.TestCase):
         self.assertEqual(imds.rules_text(present, 9), "")
 
 
+class Attribution(unittest.TestCase):
+    def test_with_several_cgroups_for_one_account_the_freshest_wins(self):
+        def key(uid, cg):
+            return struct.pack("=I", uid) + struct.pack("=Q", cg)   # 12 bytes, como en el núcleo
+        paths = {11: "system.slice/cloud-init.service", 12: "user.slice/user-0.slice"}
+        real = netcover.cgroup_path
+        netcover.cgroup_path = lambda cg, now=None: paths.get(cg)
+        try:
+            got = netcover._imds_cgroups([{"key": key(0, 11), "expires_ms": 1200}, {"key": key(0, 12),
+                                                                                    "expires_ms": 3599000}])
+        finally:
+            netcover.cgroup_path = real
+        self.assertEqual(got, {0: "user.slice/user-0.slice"})
+
+
 class NotInternal(unittest.TestCase):
     def test_the_metadata_address_is_no_longer_internal_but_its_neighbours_are(self):
         self.assertFalse(sensors._private("169.254.169.254"))
