@@ -774,7 +774,8 @@ def status(cfg: dict | None) -> dict:
     return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
             "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),
-            "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why")}
+            "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why"),
+            "kcover_modes": st.get("kcover_modes") or {}, "kcover_enforcing": st.get("kcover_enforcing") or []}
 
 
 def state_path():

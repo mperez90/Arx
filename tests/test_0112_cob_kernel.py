@@ -1407,6 +1407,26 @@ class Cost(unittest.TestCase):
             self.assertEqual(sync.call_count, 1)                     # sin hilo: aquí (barato, dice por qué no)
 
 
+class NoLoginVariant(unittest.TestCase):
+    """S20: si el núcleo no deja leer la sesión de inicio, esos ganchos solo apuntan, y el estado lo dice."""
+
+    def test_the_policy_only_enforces_hooks_with_the_session(self):
+        kc = kguard.KernelCover.__new__(kguard.KernelCover)
+        kc.modes = {"setuid": "full", "ptrace": "nolu", "blk": "nolu", "agent": "full", "userns": "full"}
+        kc.flags, kc.state_fd = None, 99
+        with mock.patch("arx.modules.bpflsm.map_update") as upd:
+            kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.STRICT_HOOKS)
+        self.assertEqual(kc.enforcing, {"setuid", "agent"})
+        flags = struct.unpack("<Q", upd.call_args[0][2])[0]
+        self.assertEqual(flags, kguard.F_ENFORCE["setuid"] | kguard.F_ENFORCE["agent"])
+        line = kguard.describe(["agent", "blk", "setuid", "userns"], kc.modes, kc.enforcing)
+        self.assertEqual(line, "agent (niega), blk (solo apunta: este núcleo no da la sesión de inicio), "
+                               "setuid (niega), userns (apunta)")
+        for hook in ("ptrace", "blk", "blkpg", "agent"):
+            self.assertFalse(kguard.should_stop({"hook": hook, "pid": 50, "class": "service", "denied": False,
+                                                 "mode": "nolu", "exe": "/tmp/x"}))
+
+
 class Settings(unittest.TestCase):
     def test_kernel_guard_setting(self):
         self.assertEqual(kguard.settings({})["mode"], "enforce")

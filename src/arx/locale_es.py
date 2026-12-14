@@ -7324,6 +7324,14 @@ ES = {
         "{who} abrió para escribir el dispositivo de paso directo ({major}:{minor}) de un disco montado: {verdict}",
     "a packaged service reading another process's memory: alert only":
         "un servicio de paquete leyendo la memoria de otro proceso: solo aviso",
+    "{h} (records only: no login session on this kernel)":
+        "{h} (solo apunta: este núcleo no da la sesión de inicio)",
+    "{h} (refuses)":
+        "{h} (niega)",
+    "{h} (records)":
+        "{h} (apunta)",
+    "enforce configured, observe in effect":
+        "«enforce» en la configuración, «observe» en la práctica",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":

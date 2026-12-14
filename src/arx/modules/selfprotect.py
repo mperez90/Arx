@@ -647,6 +647,9 @@ class Keeper:
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
+                     "kcover_modes": dict(self.kc.modes) if self.kc is not None else {},
+                     "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
+                     else [],
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
 
@@ -1213,7 +1216,11 @@ def modules_cmd(cfg: dict, args) -> int:
                  else tr("not traced: {why}", why=st["binds_why"] or tr("the gate is not running"))))
         from arx.modules import kguard   # 0.1.2 · cobertura-kernel
         kc = st.get("kcover")
-        print(tr("  kernel cover   {v}", v=tr("{m}: {hooks}", m=kguard.settings(cfg)["mode"], hooks=", ".join(kc))
+        enf = st.get("kcover_enforcing") or []
+        want = kguard.settings(cfg)["mode"]
+        mode = want if want != "enforce" or enf else tr("enforce configured, observe in effect")
+        print(tr("  kernel cover   {v}", v=tr("{m}: {hooks}", m=mode,
+                                              hooks=kguard.describe(kc, st.get("kcover_modes"), enf))
                  if kc else tr("not active: {why}", why=st.get("kcover_why") or tr("the gate is not running"))))
         return 0
     if act == "lock":

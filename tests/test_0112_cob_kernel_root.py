@@ -141,6 +141,30 @@ class KernelCover(unittest.TestCase):
         self.assertNotEqual(sh(cmd)[0], 0)                       # fuera del mapa: negado otra vez
         self.assertTrue([e for e in self.events() if e["hook"] == "setuid" and e["denied"]])
 
+    def test_the_variant_without_the_login_session_only_records(self):
+        """S20: un núcleo sin bpf_get_current_task_btf (< 5.11), simulado quitando el campo: todo carga «nolu», nada
+        niega aunque la política diga «enforce», y lo apuntado lo dice."""
+        real = self.kguard.offsets
+
+        def no_loginuid(btf):
+            off = real(btf)
+            off["loginuid"] = None
+            return off
+        from unittest import mock
+        with mock.patch.object(self.kguard, "offsets", no_loginuid):
+            kc = self.kguard.KernelCover(hooks=["setuid", "ptrace"])
+        self.addCleanup(kc.close)
+        self.assertEqual(set(kc.modes.values()), {"nolu"})
+        kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.STRICT_HOOKS)
+        self.assertEqual(kc.enforcing, set())
+        self.kc.set_policy(())                     # el de la clase, que no niegue en esta prueba
+        cmd = f"su {USER} -s /bin/sh -c \"{self.pycap} -c 'import os; os.setuid(0)'\""
+        self.assertEqual(sh(cmd)[0], 0)
+        time.sleep(0.2)
+        ev = [e for e in kc.drain() if e["hook"] == "setuid"]
+        self.assertTrue(ev and not ev[0]["denied"] and ev[0]["mode"] == "nolu", ev)
+        self.assertFalse(self.kguard.should_stop(ev[0]))
+
     def test_memory_of_sshd(self):
         rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
         if rc != 0:

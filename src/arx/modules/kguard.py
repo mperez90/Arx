@@ -788,6 +788,7 @@ class KernelCover:
             self.close()
             raise
         self.flags = None
+        self.enforcing: set[str] = set()
         self.mounted: set[int] = set()
         self.last_seq = 0
 
@@ -802,9 +803,12 @@ class KernelCover:
     def set_policy(self, enforce_hooks) -> None:
         """Qué ganchos niegan («enforce»); el resto solo apunta. Quién administra va en los mapas de sesión."""
         flags = 0
+        enforcing = set()
         for hook in enforce_hooks or ():
-            if self.modes.get(hook) == "full":   # sin loginuid no se niega (bloque 10)
-                flags |= F_ENFORCE.get(hook, 0)
+            if self.modes.get(hook) == "full" and F_ENFORCE.get(hook):   # sin loginuid no se niega (bloque 10)
+                flags |= F_ENFORCE[hook]
+                enforcing.add(hook)
+        self.enforcing = enforcing   # lo que de verdad niega ahora, para el estado (S20)
         if flags != self.flags:
             b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", flags))
             self.flags = flags
@@ -1257,4 +1261,20 @@ def findings(events: list[dict]) -> list[dict]:
 def status() -> dict:
     from arx.modules import selfprotect
     st = selfprotect.ask_gate({"op": "status"}) or {}
-    return {"loaded": st.get("kcover"), "why": st.get("kcover_why")}
+    return {"loaded": st.get("kcover"), "why": st.get("kcover_why"), "modes": st.get("kcover_modes") or {},
+            "enforcing": st.get("kcover_enforcing") or []}
+
+
+def describe(loaded, modes: dict | None, enforcing) -> str:
+    """La línea de estado de verdad (revisión 0.1.2, S20): qué niega, qué solo apunta y qué carga sin la sesión de
+    inicio (en ese núcleo, solo apunta aunque la configuración diga «enforce»)."""
+    modes, enforcing = modes or {}, set(enforcing or ())
+    out = []
+    for h in loaded or ():
+        if modes.get(h) == "nolu":
+            out.append(tr("{h} (records only: no login session on this kernel)", h=h))
+        elif h in enforcing:
+            out.append(tr("{h} (refuses)", h=h))
+        else:
+            out.append(tr("{h} (records)", h=h))
+    return ", ".join(out)
