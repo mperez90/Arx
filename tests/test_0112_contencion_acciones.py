@@ -22,6 +22,7 @@ os.environ["ARX_LANG"] = "es"
 import hashlib  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
+import stat  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -201,13 +202,16 @@ class ValidatedOpen(Isolated):
     def test_openat2_is_used_where_the_kernel_has_it_and_the_walk_is_the_same(self):
         status = safepath.openat2_status()
         p = self.file("a/b/c", b"hola")
-        os.symlink(os.path.join(self.d, "a"), os.path.join(self.d, "lnk"))
+        shared = os.path.join(self.d, "shared")   # un directorio que escriben otros (como /tmp): su enlace no es de fiar
+        os.makedirs(shared)                         # ni para root (revisión de la pista: la prueba fallaba como root)
+        os.chmod(shared, 0o1777)
+        os.symlink(os.path.join(self.d, "a"), os.path.join(shared, "lnk"))
         for env in ("1", "0"):
             with mock.patch.dict(os.environ, {"ARX_OPENAT2": env}), \
                     mock.patch.dict(safepath._openat2, {"call": None, "why": None}):
                 got = safepath.read_regular(p, 100)
                 self.assertEqual(got[0], b"hola", env)
-                self.assertIsNone(safepath.open_regular(os.path.join(self.d, "lnk", "b", "c")), env)
+                self.assertIsNone(safepath.open_regular(os.path.join(shared, "lnk", "b", "c")), env)
                 self.assertEqual(safepath.openat2_status()["mode"], "walk" if env == "0" else status["mode"])
 
     @unittest.skipUnless(os.path.exists("/proc/self/exe"), "/proc")
@@ -225,14 +229,18 @@ class QuarantineByDescriptor(Isolated):
     def test_quarantine_of_a_fifo_or_a_device_link_neither_hangs_nor_copies(self):
         w = FifoWriter(os.path.join(self.d, "drop"))
         self.addCleanup(w.release)
-        os.symlink("/dev/zero", os.path.join(self.d, "zero"))
-        for name in ("drop", "zero"):
-            done, q = in_thread(lambda n=name: response.quarantine_file(os.path.join(self.d, n)))
-            self.assertTrue(done, name)
-            self.assertIsNone(q, name)
-            self.assertTrue(os.path.lexists(os.path.join(self.d, name)), name)
+        done, q = in_thread(lambda: response.quarantine_file(os.path.join(self.d, "drop")))
+        self.assertTrue(done)
+        self.assertIsNone(q)
+        self.assertTrue(os.path.lexists(os.path.join(self.d, "drop")))
         self.assertFalse(w.opened.wait(0.2))
-        self.assertEqual(response.list_quarantine(), [])
+        # un enlace (a /dev/zero) sale él mismo, como enlace: su destino nunca se abre (revisión de la pista)
+        os.symlink("/dev/zero", os.path.join(self.d, "zero"))
+        done, q = in_thread(lambda: response.quarantine_file(os.path.join(self.d, "zero")))
+        self.assertTrue(done)
+        self.assertEqual(q.how, "link")
+        self.assertFalse(os.path.lexists(os.path.join(self.d, "zero")))
+        self.assertEqual([i.get("link") for i in response.list_quarantine()], ["/dev/zero"])
 
     def test_what_leaves_its_place_is_the_inode_that_was_copied(self):
         p = self.file("dropper", b"v1")
@@ -348,23 +356,29 @@ class VaultLimits(Isolated):
         self.assertEqual(m["sha256"], whole)
         self.assertEqual(hashlib.sha256(Path(q).read_bytes()).hexdigest(), whole)
 
-    def test_above_the_per_file_limit_only_the_hash_and_it_is_not_moved(self):
+    def test_above_the_per_file_limit_only_the_hash_and_what_had_to_go_is_neutralized(self):
         self.set_cfg(max_file_mb=1)
-        p = self.file("grande", os.urandom(2 << 20))
-        want = hashlib.sha256(Path(p).read_bytes()).hexdigest()
-        self.assertIsNone(response.quarantine_file(p))
-        self.assertTrue(os.path.exists(p))                              # sin copia, no se mueve: sería irreversible
-        items = response.list_quarantine()
-        self.assertEqual((items[0]["sha256"], items[0]["hash_only"]), (want, True))
-        self.assertEqual(response.undoable(), [])
-        self.assertIn("solo se guardó su hash", response.restore_quarantined(items[0]["id"]))
-        self.assertTrue(any(r.get("kind") == "evidence_hash_only" for r in self.records))
+        data = os.urandom(2 << 20)
+        p = self.file("grande", data, 0o755)
+        self.assertIsNone(response.quarantine_file(p, remove=False))   # solo evidencia: su hash, nada se toca
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755)
+        q = response.quarantine_file(p)                                 # había que retirarlo: no cabe → neutralizado
+        self.assertEqual(q.how, "neutralized")
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0)           # ni se ejecuta ni se lee
+        item = next(i for i in response.list_quarantine() if i.get("neutralized"))
+        m = self.manifest()[str(q)]                     # el hash, acotado: entero hasta el tope; por encima, su cabeza
+        self.assertEqual(m["head_sha256"], hashlib.sha256(data[:1 << 20]).hexdigest())
+        self.assertIsNone(item["sha256"])
+        self.assertEqual([u["kind"] for u in response.undoable()], ["quarantine"])
+        self.assertTrue(response.restore_quarantined(item["id"]).startswith("restaurado"))
+        self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o755)       # arx restore le devuelve su modo
         self.assertFalse(any(n.startswith("q-") for n in os.listdir(response._vault_dir())))
 
     def test_the_quota_counts_and_stops_copies_but_never_the_backups(self):
         self.set_cfg(quota_mb=64)
         with mock.patch.object(response, "vault_usage", lambda fresh=False: 64 << 20):
-            self.assertIsNone(response.quarantine_file(self.file("otro", b"x" * 100)))
+            p = self.file("otro", b"x" * 100, 0o755)
+            self.assertEqual(response.quarantine_file(p).how, "neutralized")   # nada que rotar: en su sitio, inerte
             crit = self.file("etc/passwd", b"root:x:0:0\n")
             self.assertEqual(response.backup_critical({"passwd": [crit]}), 1)   # la copia buena siempre cabe
 
@@ -392,48 +406,103 @@ class VaultLimits(Isolated):
         with mock.patch.object(intrusion, "_WRITABLE_PLACES", (tmp + "/",)), \
                 mock.patch.object(intrusion, "_actor_owns_dropper", lambda path, user: True), \
                 mock.patch.object(intrusion, "SWEEP_KEEP_MAX", 2):
-            out = intrusion._sweep_drops(me)
-        self.assertEqual(sum(not os.path.exists(p) for p in small), 2)   # como mucho SWEEP_KEEP_MAX
-        self.assertTrue(os.path.exists(big))
-        self.assertTrue(any("NO se movieron" in x and "big" in x for x in out), out)
+            out = intrusion._sweep_drops(me, ran={small[2]})
+        self.assertFalse(os.path.exists(small[2]))                       # lo que se ejecutó, primero
+        self.assertEqual(sum(not os.path.exists(p) for p in small), 2)   # como mucho SWEEP_KEEP_MAX copias
+        for p in [big] + [p for p in small if os.path.exists(p)]:      # lo demás, inerte en su sitio y con su hash
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0, p)
+        self.assertTrue(any("neutralizaron" in x and "big" in x for x in out), out)
+        self.assertEqual(len([i for i in response.list_quarantine() if i.get("neutralized")]), 2)
 
 
 # ── 03-H10 · lo retenido no lo reanuda un kill -CONT ─────────────────────────────────────────────────────────────
 class HeldInTheFreezer(Isolated):
-    SCOPE = "arxconfine.slice/arxconfine-4242.scope"
+    """El congelador con un árbol de cgroups de mentira (un directorio): la zona de retención, sus celdas y sus
+    ficheros `cgroup.freeze`/`cgroup.procs`. Lo que de verdad hace el núcleo, en `FreezerForReal`."""
+    AREA = "arxconfine.slice/arxhold.scope"
 
     def setUp(self):
         super().setUp()
         self.events = []
+        self.cg = os.path.join(self.d, "cgroup")
+        os.makedirs(os.path.join(self.cg, self.AREA))
+        self.where = {}   # pid → cgroup (lo que leería /proc/<pid>/cgroup)
         for obj, name, value in (
+                (response, "CGROUP_FS", self.cg),
                 (response, "_is_linux_root", lambda: True),
                 (response, "_can_freeze", lambda: True),
                 (response, "_is_own_process", lambda pid: False),
-                (response, "_cgroup_of", lambda pid: "user.slice/user-1000.slice/session-3.scope"),
-                (response, "_move_to_scope", lambda pid, also=None: self.events.append(("move", pid, also))
-                 or {"scope": "arxconfine-4242.scope", "path": self.SCOPE, "pid": pid}),
-                (response, "_ours_frozen_path", lambda path: path == self.SCOPE),
-                (response, "_freeze_cgroup", lambda path, on: self.events.append(("freeze", path, on)) or True),
+                (response, "_hold_area", lambda: self.AREA),
+                (response, "_ours_frozen_path", lambda path: path.startswith(self.AREA + "/")),
+                (response, "_move_into", self.move_into),
+                (response, "_cgroup_of", lambda pid: self.where.get(pid, "user.slice/user-1000.slice/session-3.scope")),
                 (response, "_signal", lambda pid, sig, **k: self.events.append(("sig", pid, sig)) or True),
                 (response, "_brake_thaw", lambda pids: None),
                 (procsig, "birth_of", lambda pid: 777)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
+        from arx.modules import execwatch
+        p = mock.patch.object(execwatch, "freeze_family", lambda pid: [])
+        p.start()
+        self.addCleanup(p.stop)
 
-    def miner(self):
-        return {"kind": "cryptominer", "sev": "crit", "detail": "xmrig", "fp_key": "cryptominer|/tmp/x",
-                "target": {"exe": "/tmp/x", "pids": [4242], "births": {"4242": 777}}}
+    def move_into(self, cell, pid, birth):
+        if birth != 777:
+            return None
+        origin = self.where.get(pid, "user.slice/user-1000.slice/session-3.scope")
+        self.where[pid] = cell
+        self.events.append(("move", cell, pid))
+        return origin
 
-    def test_a_held_suspension_goes_to_the_frozen_scope_and_undo_thaws_it_first(self):
+    def frozen(self, cell):
+        return Path(self.cg, cell, "cgroup.freeze").read_text().strip()
+
+    def miner(self, pid=4242):
+        return {"kind": "cryptominer", "sev": "crit", "detail": "xmrig", "fp_key": f"cryptominer|/tmp/x|{pid}",
+                "target": {"exe": "/tmp/x", "pids": [pid], "births": {str(pid): 777}}}
+
+    def test_a_held_suspension_goes_to_a_frozen_cell_and_undo_thaws_it_first(self):
         with mock.patch.object(response, "quarantine_file", lambda *a, **k: None):
             status, revert = response._contain_fileless(self.miner()["target"], self.miner())
-        self.assertEqual(revert["frozen"], [self.SCOPE])
-        self.assertIn(("freeze", self.SCOPE, True), self.events)
+        cell = revert["frozen"][0]
+        self.assertTrue(cell.startswith(self.AREA + "/h-4242-777-"))
+        self.assertEqual(self.frozen(cell), "1")
+        self.assertEqual(revert["origins"], {"4242": "user.slice/user-1000.slice/session-3.scope"})
         self.assertIn("kill -CONT", status)
         self.events.clear()
         self.assertTrue(response._apply_revert(revert))
-        self.assertEqual(self.events, [("freeze", self.SCOPE, False), ("sig", 4242, signal.SIGCONT)])
+        self.assertEqual(self.frozen(cell), "0")
+        self.assertEqual(self.events, [("sig", 4242, signal.SIGCONT)])
+
+    def test_each_hold_has_its_own_cell(self):
+        with mock.patch.object(response, "quarantine_file", lambda *a, **k: None):
+            _s, r1 = response._contain_fileless(self.miner(4242)["target"], self.miner(4242))
+            _s, r2 = response._contain_fileless(self.miner(4343)["target"], self.miner(4343))
+        self.assertNotEqual(r1["frozen"], r2["frozen"])
+        response._apply_revert(r1)                                      # deshacer uno no descongela el otro
+        self.assertEqual(self.frozen(r2["frozen"][0]), "1")
+
+    def test_the_cell_is_frozen_before_anyone_enters(self):
+        seen = []
+        real = self.move_into
+        with mock.patch.object(response, "_move_into",
+                               lambda cell, pid, b: seen.append(self.frozen(cell)) or real(cell, pid, b)):
+            response._freeze_held({"tool": "sigstop", "pids": [4242], "births": {"4242": 777}})
+        self.assertEqual(seen, ["1"])
+
+    def test_only_the_pids_that_entered_are_held_and_a_wrong_birth_is_not(self):
+        revert = {"tool": "sigstop", "pids": [4242, 4343], "births": {"4242": 777, "4343": 1}}
+        self.assertTrue(response._freeze_held(revert))
+        self.assertEqual(sorted(revert["origins"]), ["4242"])            # 4343 era otro: ni entra ni se retiene
+
+    def test_nobody_entered_no_cell_is_kept(self):
+        dropped = []
+        revert = {"tool": "sigstop", "pids": [4242], "births": {"4242": 1}}
+        with mock.patch.object(response, "_drop_cell", dropped.append):
+            self.assertEqual(response._freeze_held(revert), [])
+        self.assertNotIn("frozen", revert)
+        self.assertEqual(len(dropped), 1)                                # la celda vacía se quita (rmdir)
 
     def test_a_suspension_that_is_not_held_is_not_frozen(self):
         f = {**self.miner(), "sev": "med", "target": {**self.miner()["target"], "heuristic": True}}
@@ -445,14 +514,11 @@ class HeldInTheFreezer(Isolated):
         """Tras un SIGCONT, un proceso congelado ya no sale como «T» (está en el congelador, «S»): 0.1.1.1 lo daba por
         reanudado en cada barrido."""
         from arx.modules import execwatch
-        revert = {"tool": "sigstop", "exe": "/tmp/x", "pids": [4242], "pid_only": True, "births": {"4242": 777},
-                  "frozen": [self.SCOPE]}
-        response.register_block(self.miner(), revert)
+        with mock.patch.object(response, "quarantine_file", lambda *a, **k: None):
+            _s, revert = response._contain_fileless(self.miner()["target"], self.miner())
         later = response._now() + timedelta(minutes=61)
         with mock.patch.object(execwatch, "_stat", lambda pid: (1, 777)), \
-                mock.patch.object(response, "_proc_state", lambda pid: "S"), \
-                mock.patch.object(response, "_cgroup_of", lambda pid: self.SCOPE), \
-                mock.patch.object(response, "_cgroup_frozen", lambda path: True):
+                mock.patch.object(response, "_proc_state", lambda pid: "S"):
             self.assertEqual(response.expire_blocks(now=later), [])        # retenido (y no «reanudado»)
             self.assertTrue(response._load_blocks()[0]["held_at"])
             self.events.clear()
@@ -468,12 +534,7 @@ class HeldInTheFreezer(Isolated):
         with mock.patch.object(execwatch, "_stat", lambda pid: (1, 777)), \
                 mock.patch.object(response, "_proc_state", lambda pid: "T"):
             response.expire_blocks(now=later)
-        self.assertEqual(response._load_blocks()[0]["revert"]["frozen"], [self.SCOPE])
-
-    def test_a_pid_reused_between_the_stop_and_the_move_is_not_frozen(self):
-        with mock.patch.object(procsig, "birth_of", lambda pid: 999):
-            self.assertEqual(response._freeze_held({"tool": "sigstop", "pids": [4242], "births": {"4242": 777}}), [])
-        self.assertFalse(any(e[0] == "freeze" for e in self.events))
+        self.assertTrue(response._load_blocks()[0]["revert"]["frozen"][0].startswith(self.AREA + "/h-4242-"))
 
     def test_only_an_arx_scope_of_the_system_root_is_ever_frozen_or_thawed(self):
         real = HeldInTheFreezer._real_ours
@@ -513,9 +574,45 @@ class FreezerForReal(Isolated):
         time.sleep(1.0)
         self.assertEqual(self.utime(busy.pid), before)     # congelado: ni un tick más
         self.assertTrue(response._pid_held(busy.pid, revert))
+        origin = revert["origins"][str(busy.pid)]
         self.assertTrue(response._apply_revert(revert))
         time.sleep(1.0)
         self.assertGreater(self.utime(busy.pid), before)
+        self.assertEqual(response._cgroup_of(busy.pid), origin)   # de vuelta a su cgroup (revisión de la pista)
+
+    def test_a_zombie_among_the_held_does_not_defeat_the_freezer(self):
+        """Revisión de la pista: la cuenta mata a uno de sus procesos parados y no lo recoge; el zombi conserva su cgroup
+        y systemd no lo movía: se esperaban 2 s y no se congelaba nada. El zombi no entra; los demás, sí y al momento."""
+        code = ("import os, sys, time\nkids = []\nfor _ in range(2):\n    p = os.fork()\n    if p == 0:\n"
+                "        while True: pass\n    kids.append(p)\nprint(*kids, flush=True)\ntime.sleep(60)\n")
+        parent = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(parent.kill)
+        m1, m2 = map(int, parent.stdout.readline().split())
+        self.addCleanup(lambda: [self._kill(p) for p in (m1, m2)])
+        births = {str(p): procsig.birth_of(p) for p in (m1, m2)}
+        for p in (m1, m2):
+            self.assertTrue(procsig.send(p, signal.SIGSTOP, birth=births[str(p)]))
+        os.kill(m1, signal.SIGKILL)                          # su padre no lo recoge: zombi
+        time.sleep(0.2)
+        self.assertEqual(response._proc_state(m1), "Z")
+        revert = {"tool": "sigstop", "exe": "x", "pids": [m1, m2], "pid_only": True, "births": births}
+        t0 = time.monotonic()
+        self.assertTrue(response._freeze_held(revert))
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(sorted(revert["origins"]), [str(m2)])
+        os.kill(m2, signal.SIGCONT)
+        time.sleep(0.3)
+        before = self.utime(m2)
+        time.sleep(1.0)
+        self.assertEqual(self.utime(m2), before)
+        response._apply_revert(revert)
+
+    @staticmethod
+    def _kill(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 # ── 03-H12 · nunca «todos los de un programa» compartido, del sistema o de Arx ──────────────────────────────────
@@ -554,11 +651,26 @@ class ConcreteProcesses(Isolated):
         self.assertEqual(revert["pids"], [100])
 
     def test_a_system_program_is_not_suspended_all_at_once(self):
-        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [100, 200]):
+        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [100, 200]), \
+                mock.patch.object(response, "_packaged", lambda exe: True):
             status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
         self.assertIsNone(revert)
         self.assertEqual(self.sent, [])
         self.assertIn("directorio del sistema", status)
+
+    def test_an_unpackaged_system_binary_with_strong_harm_and_no_confinement_is_suspended_by_pid(self):
+        """Revisión de la pista: sin confinamiento posible, solo avisar dejaba corriendo un binario de ningún paquete que
+        el análisis estático señaló. Se suspenden los procesos vistos (pid + nacimiento), no «todos a partir de ahora»."""
+        def pids(e, births=None):
+            births.update({100: 5, 200: 6})
+            return [100, 200]
+        with mock.patch.object(response, "_pids_for_exe", pids), \
+                mock.patch.object(response, "_packaged", lambda exe: False):
+            status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
+        self.assertEqual(sorted(p for p, _s, _k in self.sent), [100, 200])
+        self.assertEqual((revert["pids"], revert["births"], revert["pid_only"]), ([100, 200], {"100": 5, "200": 6},
+                                                                                  True))
+        self.assertIn("uno a uno", status)
 
     def test_the_processes_of_the_finding_and_only_those(self):
         f = self.exe("/usr/bin/python3.12", pids=[300], births={"300": 55})

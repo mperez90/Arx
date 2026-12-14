@@ -2521,11 +2521,22 @@ class Tier2ExecutorGapTests(unittest.TestCase):
         self.assertEqual(self.r.list_quarantine()[0]["origin"], exe)
 
     def test_a_system_binary_is_never_quarantined(self):
-        with mock.patch.object(self.r, "_pids_for_exe", lambda e, births=None: []), \
+        # 0.1.2: con sus procesos concretos (los del aviso), se terminan esos y su fichero no se toca
+        f = self._exe("/usr/bin/curl")
+        f["target"] = {**f["target"], "pids": [4242], "births": {"4242": 77}}
+        killed = []
+        with mock.patch.object(self.r, "_pids_for_exe", side_effect=AssertionError("por su nombre")), \
+             mock.patch.object(self.r, "_signal", lambda pid, sig, **k: killed.append((pid, sig)) or True), \
              mock.patch.object(self.r, "quarantine_file") as q:
+            out = self.r._execute_tier2(f)
+        q.assert_not_called()
+        self.assertEqual(killed, [(4242, self.r.signal.SIGKILL)])
+        self.assertIn("directorio del sistema", out)
+        # sin procesos concretos, nada por su nombre (03-H12)
+        with mock.patch.object(self.r, "quarantine_file") as q:
             out = self.r._execute_tier2(self._exe("/usr/bin/curl"))
         q.assert_not_called()
-        self.assertIn("del sistema", out)   # 0.1.2 (03-H12): y sin sus procesos concretos, no se termina ninguno
+        self.assertIn("del sistema", out)
 
     def test_critical_processes_are_never_killed(self):
         with mock.patch.object(self.r.os, "kill") as kill:
