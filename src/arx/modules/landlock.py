@@ -612,6 +612,10 @@ def revert(pid: str) -> str:
     return tr("undone: Landlock for {unit} (from its next restart)", unit=unit)
 
 
+CHECK_EVERY_S = 120
+_check = {"at": -CHECK_EVERY_S}
+
+
 def _state_path():
     from arx import config
     return config.state_dir() / "landlock.json"
@@ -624,13 +628,19 @@ def sweep(now: float | None = None) -> list[dict]:
     from arx import config
     from arx.i18n import tr
     from arx.modules import noexec, response
-    out = []
+    now = time.monotonic() if now is None else now
+    out: list[dict] = []
+    if now - _check["at"] < CHECK_EVERY_S:
+        return out
+    _check["at"] = now
+    units = [pid.removeprefix("landlock:") for pid in applied()]
+    if not units:
+        return out
+    r = noexec._systemctl("is-failed", *units)   # una llamada para todos: una línea por unidad, en orden
+    states = (r.stdout.split() if r else [])
+    failed = [u for u, s in zip(units, states) if s == "failed"]
     marks = config.read_json(_state_path(), {}) or {}
-    for pid in applied():
-        unit = pid.removeprefix("landlock:")
-        r = noexec._systemctl("is-failed", unit)
-        if not r or r.stdout.strip() != "failed":
-            continue
+    for unit in failed:
         current = _show(unit, ("InvocationID",)).get("InvocationID", "")
         if unit not in marks or current == marks[unit].get("invocation"):
             continue

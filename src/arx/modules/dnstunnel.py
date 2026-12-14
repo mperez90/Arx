@@ -68,6 +68,7 @@ DOH_RESOLVERS = frozenset({"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"
                            "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe",
                            "2620:fe::9", "2620:119:35::35", "2a10:50c0::ad1:ff", "2a07:a8c0::"})
 DOH_PORTS = frozenset({443, 853})
+DOH_EVERY_S = 300
 
 _lock = threading.Lock()
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
@@ -331,7 +332,10 @@ def doh(learning: bool, known=(), owners=None, package_of=None, recent=None, now
             recent = {(d, p) for per in netnew._recent.values() for (d, p), t in per.items() if now - t <= 600}
     if not any(d in DOH_RESOLVERS and p in DOH_PORTS for d, p in recent):
         return []
-    if owners is None:
+    if owners is None:   # recorrer /proc cuesta: como mucho cada DOH_EVERY_S (un resolutor con DoT habla sin parar)
+        if now - _state.get("doh_at", 0.0) < DOH_EVERY_S:
+            return []
+        _state["doh_at"] = now
         from arx.modules import recon
         owners = recon.connection_owners(all_netns=False)
     if package_of is None:

@@ -72,6 +72,9 @@ ATTACK_PATTERNS = (
     ("code_injection", re.compile(r"<\?php|\bphp://(?:input|filter)|\bdata://text|\bexpect://|"
                                   r"\b(?:system|passthru|shell_exec|exec)\s*\(|;\s*(?:wget|curl)\s+https?://", re.I)),
 )
+# lo que tiene que aparecer (en crudo o codificado) para que merezca decodificar y mirar los patrones
+_SUSPECT = re.compile(r"\$|%|\.\.|passwd|shadow|environ|win\.ini|/\.(?:env|git|aws|ssh)|union|select|sleep|benchmark|"
+                      r"<|php:|data:|expect:|system|exec|wget|curl|'", re.I)
 SCANNER_UA = re.compile(r"sqlmap|nikto|nuclei|wpscan|masscan|zgrab|nmap scripting engine|acunetix|dirbuster|gobuster|"
                         r"\bffuf\b|feroxbuster|fuzz faster|hydra|jaeles|whatweb|openvas|nessus|w3af|arachni|"
                         r"commix|xsstrike", re.I)
@@ -126,7 +129,7 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
         return
     now = time.time() if now is None else now
     ip, method, url, status, ua = m.group(1), m.group(3), m.group(4), int(m.group(5)), m.group(6) or ""
-    if 200 <= status < 400 and webroots.SCRIPT_EXT.search(url.split("?", 1)[0]):
+    if _fresh and 200 <= status < 400 and webroots.SCRIPT_EXT.search(url.split("?", 1)[0]):
         roots = roots if roots is not None else _roots()
         for root, path in _candidates(url, roots):
             hit = fresh(path, now)
@@ -145,12 +148,13 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
         if status == 404:
             w["n404"] += 1
             w["peak404"] = max(w.get("peak404", 0), w["n404"])
-        text = _decode(url)
-        for name, rx in ATTACK_PATTERNS:
-            if rx.search(text):
-                w["attacks"][name] = w["attacks"].get(name, 0) + 1
-                w.setdefault("example", url[:160])
-        if SCANNER_UA.search(ua):
+        if _SUSPECT.search(url):   # una expresión sobre la línea cruda: casi ninguna petición pasa de aquí
+            text = _decode(url)
+            for name, rx in ATTACK_PATTERNS:
+                if rx.search(text):
+                    w["attacks"][name] = w["attacks"].get(name, 0) + 1
+                    w.setdefault("example", url[:160])
+        if ua and SCANNER_UA.search(ua):
             w["attacks"]["scanner"] = w["attacks"].get("scanner", 0) + 1
             w.setdefault("ua", ua[:120])
 

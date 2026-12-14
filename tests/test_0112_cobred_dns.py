@@ -142,6 +142,18 @@ class DoH(unittest.TestCase):
         self.assertEqual([(f["kind"], f["target"]["exe"]) for f in found], [("dns_over_https", "/tmp/.x/implant")])
         self.assertEqual(intrusion.signal_of({**found[0], "sev": "med"}), ("c2", 2))
 
+    def test_walking_proc_for_owners_happens_at_most_every_five_minutes(self):
+        """Un resolutor con DoT habla sin parar: buscar los dueños en /proc cada barrido costaría (como mucho cada 5 min)."""
+        from arx.modules import recon
+        calls = []
+        real = recon.connection_owners
+        recon.connection_owners = lambda all_netns=False: calls.append(1) or []
+        self.addCleanup(setattr, recon, "connection_owners", real)
+        dnstunnel._state.pop("doh_at", None)
+        for t in (0, 30, 60, dnstunnel.DOH_EVERY_S + 1):
+            dnstunnel.doh(False, package_of=lambda e: None, recent={("1.1.1.1", 853)}, now=NOW + t)
+        self.assertEqual(len(calls), 2)
+
     def test_nothing_is_walked_without_a_recent_contact(self):
         def boom():
             raise AssertionError("no debía buscar dueños")
