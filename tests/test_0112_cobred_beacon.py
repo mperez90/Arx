@@ -254,8 +254,8 @@ class Findings(unittest.TestCase):
         key = ("out", 1001, None, C2, 443)
         self._beacon(key)
         learn = beacon.analyze(True, now=NOW, force=True)[1]
-        self.assertEqual(learn, [f"uid:1001|{C2}|443"] if not learn[0].startswith("uid:test") else learn)
-        self.assertTrue(learn[0].endswith(f"|{C2}|443"))
+        (item,) = learn   # «uid:<cuenta>|destino|puerto» (el nombre de la cuenta 1001 depende de la máquina)
+        self.assertTrue(item.startswith("uid:") and item.endswith(f"|{C2}|443"), item)
         # otro destino de la misma cuenta por el mismo puerto ya no queda tapado por lo aprendido (cron:root|443)
         reset()
         other = ("out", 1001, None, "45.9.148.100", 443)
