@@ -16,11 +16,23 @@ def _trusted(path):
 
 
 def system_binaries(test) -> None:
+    """Además (0.1.2, revisión S-N1: con pid se juzga solo el proceso, que aquí no existe), el proceso que traiga la
+    prueba se da por el de la ruta que trae: se juzga esa ruta."""
     for name, value in (("trusted_file", _trusted), ("_same_inode", lambda pid, st: True),
                         ("package_state", lambda path: "intact"), ("running_exe", lambda pid: None)):
         p = mock.patch.object(procid, name, value)
         p.start()
         test.addCleanup(p.stop)
+
+    def by_path(exe=None, pid=None, interpreters=False, verify_package=True, _depth=0):
+        if pid == 1:
+            return os.path.basename(str(exe or "")) or "init"
+        if not exe:
+            return None
+        return procid._judge_path(exe, interpreters, verify_package)
+    p = mock.patch.object(procid, "protected", by_path)
+    p.start()
+    test.addCleanup(p.stop)
 
 
 def host_network(test, own=("127.0.0.1", "::1"), gateways=(), resolvers=()) -> None:

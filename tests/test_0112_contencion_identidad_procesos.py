@@ -183,9 +183,34 @@ class TheProcessNotJustTheBinary(FakeHost):
     def test_loaded_user_code_ptrace_or_another_uid_is_not_sshd(self):
         self.assertEqual(procid.protected(None, self.run_as(700, self.sshd, maps=[self.sshd, self.lib])), "sshd")
         self.assertIsNone(procid.protected(None, self.run_as(701, self.sshd, maps=[self.sshd, self.evil])))  # LD_PRELOAD
-        self.assertIsNone(procid.protected(None, self.run_as(702, self.sshd, maps=[self.sshd, None])))  # código anónimo
-        self.assertIsNone(procid.protected(None, self.run_as(703, self.sshd, tracer=4242)))           # bajo un depurador
+        self.run_as(4242, self.binary(self.tmp, "gdb"), uid=1000, ppid=4000)
+        self.assertIsNone(procid.protected(None, self.run_as(703, self.sshd, tracer=4242)))   # un depurador sin root
         self.assertIsNone(procid.protected(None, self.run_as(704, self.sshd, uid=1000, ppid=4000)))   # de un usuario
+        self.assertIsNone(procid.protected(None, self.run_as(705, self.sshd, maps=[self.sshd, "/memfd:x (deleted)"])))
+
+    def test_unusual_but_legit_in_a_root_daemon_is_accepted_and_reported(self):
+        """Revisión S-N3/O-N1: un sshd o un dbus de root con código anónimo (JIT, libffi), pila ejecutable (un módulo
+        PAM/NSS de proveedor sin noexecstack) o un agente de ld.so.preload en un directorio escribible por su grupo
+        dejaba sin verificar todas las sesiones del admin. Un usuario sin root no puede meter código en él."""
+        procid.MODIFIED_SEEN.clear()
+        self.addCleanup(procid.MODIFIED_SEEN.clear)
+        self.assertEqual(procid.protected(None, self.run_as(702, self.sshd, maps=[self.sshd, None])), "sshd")
+        agent_dir = os.path.join(self.d, "opt", "agent")
+        agent = self.binary(agent_dir, "liboneagent.so")
+        os.chmod(agent_dir, 0o775)
+        self.assertEqual(procid.protected(None, self.run_as(706, self.sshd, maps=[self.sshd, agent])), "sshd")
+        strace = self.binary(self.sys_dirs[1], "strace")
+        self.run_as(4300, strace, uid=0)
+        self.assertEqual(procid.protected(None, self.run_as(707, self.sshd, tracer=4300)), "sshd")   # strace del admin
+        whats = {e["what"] for e in procid.MODIFIED_SEEN.values()}
+        self.assertEqual(whats, {"anon_exec", "group_writable", "root_tracer"})
+        kinds = {(n["kind"], n["sev"]) for n in response.protected_notices()}
+        self.assertIn(("protected_unusual", "med"), kinds)
+
+    def test_a_fuse_mount_never_vouches_for_a_file(self):
+        st = os.stat(self.sshd)
+        with mock.patch.object(procid, "_fuse_devs", lambda: frozenset({st.st_dev})):
+            self.assertIsNone(procid.trusted_file(self.sshd))
 
     def test_a_session_of_a_user_is_sshd_only_through_its_chain_to_root(self):
         listener = self.run_as(700, self.sshd)
@@ -193,6 +218,11 @@ class TheProcessNotJustTheBinary(FakeHost):
         self.assertEqual(procid.protected(None, self.run_as(711, self.sshd, uid=1000, ppid=monitor)), "sshd")
         bash = self.run_as(720, self.binary(self.sys_dirs[1], "bash"), uid=1000, ppid=711)
         self.assertIsNone(procid.protected(None, self.run_as(721, self.sshd, uid=1000, ppid=bash)))
+        # solo el hijo DIRECTO del sshd de root (revisión S): un sshd de usuario bajo otro de usuario, no
+        self.assertIsNone(procid.protected(None, self.run_as(712, self.sshd, uid=1000, ppid=711)))
+        # y con la cuenta del usuario, lo estricto: nada anónimo
+        self.assertIsNone(procid.protected(None, self.run_as(713, self.sshd, uid=1000, ppid=monitor,
+                                                             maps=[self.sshd, None])))
 
     def test_systemd_user_is_not_systemd_and_dbus_runs_as_its_account(self):
         systemd = self.binary(self.sys_dirs[2], "systemd")
@@ -263,8 +293,10 @@ class PathAndProcess(FakeHost):
         sshd = self.binary(self.sys_dirs[0], "sshd")
         other = self.binary(self.sys_dirs[1], "cron")
         pid = self.run_as(4242, other)
-        self.assertEqual(response.protected_program(sshd, [pid]), "sshd")
-        self.assertEqual(procid.protected(sshd, pid), "sshd")
+        self.assertEqual(response.protected_program(sshd, [pid]), "sshd")   # el programa entero: por su ruta
+        # …pero sobre ESE proceso (una acción por pid), no: ya no corre lo que se observó (revisión S-N1)
+        self.assertIsNone(procid.protected(sshd, pid))
+        self.assertIsNone(response.protected_daemon(sshd, pid))
 
     def test_an_attack_tool_in_the_system_python_is_contained(self):
         """Revisión S4: sobre sus procesos, un intérprete no protege por llamarse python3."""

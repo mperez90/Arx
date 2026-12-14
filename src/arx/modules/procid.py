@@ -65,6 +65,8 @@ def trusted_file(path: str) -> os.stat_result | None:
         return None
     if not stat.S_ISREG(st.st_mode) or st.st_uid not in TRUSTED_UIDS or st.st_mode & 0o022:
         return None
+    if st.st_dev in _fuse_devs():
+        return None   # revisión (S, FUSE): un FUSE de un usuario (user_allow_other) puede declarar uid 0
     # y el directorio que lo contiene, tampoco escribible por otros (un fichero de root en un directorio ajeno se cambia)
     try:
         dst = os.stat(os.path.dirname(path))
@@ -73,6 +75,35 @@ def trusted_file(path: str) -> os.stat_result | None:
     if dst.st_uid not in TRUSTED_UIDS or (dst.st_mode & 0o022 and not dst.st_mode & stat.S_ISVTX):
         return None
     return st
+
+
+_fuse_cache: dict = {"at": None, "v": frozenset()}
+FUSE_TTL_S = 30.0
+
+
+def _fuse_devs() -> frozenset:
+    """Los dispositivos (st_dev) de los montajes FUSE (fuse, fuseblk, fuse.*), de /proc/self/mountinfo."""
+    import time
+    now = time.monotonic()
+    at = _fuse_cache["at"]
+    if at is not None and 0 <= now - at < FUSE_TTL_S:
+        return _fuse_cache["v"]
+    devs = set()
+    try:
+        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            for line in f.read(1 << 20).splitlines():
+                fields = line.split()
+                try:
+                    sep = fields.index("-")
+                    major, minor = (int(x) for x in fields[2].split(":"))
+                except (ValueError, IndexError):
+                    continue
+                if fields[sep + 1].startswith("fuse"):
+                    devs.add(os.makedev(major, minor))
+    except OSError:
+        pass
+    _fuse_cache.update(at=now, v=frozenset(devs))
+    return _fuse_cache["v"]
 
 
 def system_file(path: str) -> os.stat_result | None:
@@ -206,15 +237,35 @@ def _replaced_ok(link: str, path: str, started: float | None, in_sysdir: bool = 
     return started is not None and started < new.st_ctime
 
 
-def _maps_ok(pid: int, started: float | None) -> bool:
-    """Revisión S2: todo lo ejecutable del proceso es un fichero de fiar (un cargador con LD_PRELOAD, una biblioteca de
-    un usuario o código anónimo, no). Lo que el kernel pone (vdso) vale; lo «(deleted)» tras una actualización, con el
-    mismo criterio que el ejecutable (O1)."""
+def _user_place(path: str) -> bool:
+    """¿Un fichero que puede haber puesto o cambiado un usuario sin privilegios? En sus sitios (/tmp, /home…), suyo o
+    escribible por cualquiera (o su directorio), o en un FUSE."""
+    if path.startswith(UNTRUSTED_DIRS) or any(part.startswith(".") for part in path.split("/") if part):
+        return True
+    try:
+        st, dst = os.lstat(path), os.stat(os.path.dirname(path))
+    except OSError:
+        return False   # se juzga aparte (borrada tras una actualización)
+    if st.st_uid not in TRUSTED_UIDS or st.st_mode & 0o002 or st.st_dev in _fuse_devs():
+        return True
+    return dst.st_uid not in TRUSTED_UIDS or bool(dst.st_mode & 0o002 and not dst.st_mode & stat.S_ISVTX)
+
+
+def _maps_check(pid: int, started: float | None, strict: bool) -> tuple[bool, set[str]]:
+    """(¿vale?, rarezas que se aceptan) de lo ejecutable del proceso.
+
+    Estricto (una sesión de sshd con la cuenta de un usuario, revisión S2): todo fichero de fiar y nada anónimo.
+    Tolerante (un demonio que corre como root o su cuenta de sistema, revisión S-N3/O-N1): un usuario sin root no puede
+    meter código en él, y exigir lo estricto dejaba sin verificar a un sshd o un dbus legítimos con código anónimo
+    (JIT, libffi), pila ejecutable (un módulo PAM o NSS de proveedor sin noexecstack: Ubuntu 22.04, RHEL 9, Debian 12)
+    o un agente de ld.so.preload en un directorio escribible por su grupo, y con ellos todas las sesiones del admin. Se
+    aceptan y se avisa; solo se rechaza lo que pudo poner un usuario sin privilegios y lo que viene de un memfd."""
     try:
         with open(f"{PROC}/{pid}/maps", encoding="utf-8", errors="replace") as f:
             lines = f.read(1 << 20).splitlines()
     except OSError:
-        return False
+        return False, set()
+    notes: set[str] = set()
     judged: dict[str, bool] = {}
     for line in lines:
         parts = line.split(None, 5)
@@ -223,17 +274,28 @@ def _maps_ok(pid: int, started: float | None) -> bool:
         path = parts[5].strip() if len(parts) > 5 else ""
         if path in _KERNEL_MAPS:
             continue
+        if path.startswith("/memfd:") or "memfd:" in path:
+            return False, notes   # código cargado desde un memfd: inyectado, se mire como se mire
         if not path.startswith("/"):
-            return False   # código ejecutable anónimo o de un memfd: inyectado
+            if strict:
+                return False, notes
+            notes.add("anon_exec")   # JIT, trampolines, `[stack]` ejecutable
+            continue
         if path not in judged:
-            if path.endswith(" (deleted)"):
-                judged[path] = _replaced_ok(f"{PROC}/{pid}/map_files/{parts[0]}", path.removesuffix(" (deleted)"),
-                                            started, in_sysdir=False)
-            else:
+            deleted = path.endswith(" (deleted)")
+            real = path.removesuffix(" (deleted)")
+            if deleted:
+                ok = _replaced_ok(f"{PROC}/{pid}/map_files/{parts[0]}", real, started, in_sysdir=False)
+                judged[path] = ok or (not strict and not _user_place(real))
+            elif strict:
                 judged[path] = trusted_file(path) is not None
+            else:
+                judged[path] = not _user_place(path)
+                if judged[path] and trusted_file(path) is None:
+                    notes.add("group_writable")   # p. ej. un agente con su directorio escribible por su grupo
         if not judged[path]:
-            return False
-    return True
+            return False, notes
+    return True, notes
 
 
 def _allowed_uids(base: str) -> set[int]:
@@ -249,24 +311,56 @@ def _allowed_uids(base: str) -> set[int]:
     return out
 
 
-def _process_ok(pid: int, base: str, started: float | None, depth: int) -> bool:
-    """Revisión S2: el PROCESO, no solo su binario. Sin depurador encima, con todo lo ejecutable de fiar, y con uid
-    real y efectivo de root o de la cuenta de sistema del demonio (`systemd --user` no es systemd). Una sesión de sshd
-    que corre con la cuenta del usuario vale si su cadena de padres llega al sshd de root verificado."""
+def _tracer_uid(st: dict) -> int | None:
+    tracer = st.get("tracerpid") or 0
+    if not tracer:
+        return None
+    t = _status(tracer)
+    return t["uid"][1] if t else -1
+
+
+def _process_ok(pid: int, base: str, started: float | None, depth: int, path: str = "") -> bool:
+    """Revisión S2 y S-N3/O-N1: el PROCESO, no solo su binario.
+
+    · Con uid real y efectivo de root o de la cuenta de sistema del demonio (`systemd --user` no es systemd): vale,
+      salvo un depurador que no sea root (un `strace` del admin, root, no le quita la protección: O-N7) o código que
+      pudo poner un usuario sin privilegios; lo raro pero legítimo (código anónimo, pila ejecutable, una biblioteca de
+      un directorio escribible por su grupo) se acepta y se avisa.
+    · Una sesión de sshd con la cuenta de un usuario: solo como hijo DIRECTO del sshd de root verificado, sin depurador
+      y con todo lo ejecutable de fiar (lo estricto)."""
     st = _status(pid)
-    if st is None or st["tracerpid"] != 0 or not _maps_ok(pid, started):
+    if st is None:
         return False
     allowed = _allowed_uids(base)
     if st["uid"][0] in allowed and st["uid"][1] in allowed:
+        tracer = _tracer_uid(st)
+        if tracer is not None and tracer != 0:
+            return False
+        ok, notes = _maps_check(pid, started, strict=False)
+        if not ok:
+            return False
+        for what in sorted(notes | ({"root_tracer"} if tracer == 0 else set())):
+            _note(path or base, base, what)
         return True
-    if base in SSHD_FAMILY and depth < MAX_CHAIN and st["ppid"] > 1:
-        return protected(None, st["ppid"], verify_package=False, _depth=depth + 1) in SSHD_FAMILY
+    if base in SSHD_FAMILY and depth == 0 and st["ppid"] > 1 and st["tracerpid"] == 0:
+        parent = _status(st["ppid"])
+        if parent is None or parent["uid"][0] != 0 or parent["uid"][1] != 0:
+            return False
+        ok, _notes = _maps_check(pid, started, strict=True)
+        return ok and protected(None, st["ppid"], verify_package=False, _depth=depth + 1) in SSHD_FAMILY
     return False
 
 
 def _note_modified(path: str, base: str) -> None:
+    _note(path, base, "modified")
+
+
+def _note(path: str, base: str, what: str) -> None:
+    """Lo que se acepta en un demonio protegido pero hay que contarle a una persona: binario modificado (alto), código
+    anónimo, una biblioteca de un directorio escribible por su grupo, un depurador de root (medio)."""
     import time
-    MODIFIED_SEEN[path] = {"name": base, "seen": time.time()}
+    key = path if what == "modified" else f"{path}|{what}"
+    MODIFIED_SEEN[key] = {"name": base, "seen": time.time(), "what": what, "path": path}
     while len(MODIFIED_SEEN) > 64:
         MODIFIED_SEEN.pop(next(iter(MODIFIED_SEEN)))
 
@@ -299,7 +393,7 @@ def _judge_pid(pid: int, interpreters: bool, verify_package: bool, depth: int) -
                 _note_modified(path, base)   # en su unidad: protegido igual (nunca dejar fuera) y aviso alto
             elif state == "foreign" and not own_unit:
                 return None   # de ningún paquete: solo si corre en la unidad del sistema que le toca
-    if not _process_ok(pid, base, started, depth):
+    if not _process_ok(pid, base, started, depth, path):
         return None
     return base
 
@@ -324,25 +418,27 @@ def protected(exe: str | None = None, pid=None, interpreters: bool = False, veri
     """El nombre del demonio protegido si este proceso (o este ejecutable, sin pid) lo es por una identidad
     verificable; None si no lo es, se llame como se llame.
 
-    Con pid se juzga el PROCESO (S2): su binario (de fiar, el mismo inodo, su paquete) y el propio proceso (uid, sin
-    depurador, todo lo ejecutable de fiar, la cadena hasta el sshd de root). Si la ruta pedida no es la del proceso (un
-    pid reutilizado, una sesión con su sshd «(deleted)»), se juzga también la ruta, y basta con una (O4): sobre esa ruta
-    se actuaría para todos sus procesos.
+    Con pid se juzga solo el PROCESO (S2, S-N1): su binario (de fiar, el mismo inodo, su paquete) y el propio proceso
+    (_process_ok). Sin pid, la ruta (la usa protected_program, para las acciones sobre un programa entero, O4).
 
     `interpreters`: también python3/python3.X (acciones sobre un programa entero: suspender todos sus procesos,
     terminarlo). `verify_package`: con la prueba del paquete (el gate, con 100 ms por decisión, va sin ella)."""
     pid_ok = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
     if pid_ok and pid == 1:
         return os.path.basename(str(exe or "").removesuffix(" (deleted)")) or "init"
-    if pid_ok and (found := _judge_pid(pid, interpreters, verify_package, _depth)):
-        return found
+    if pid_ok:
+        # revisión S-N1: con pid se juzga SOLO el proceso. Si ya no corre lo que se observó (cambió de programa, el pid
+        # es de otro), no está protegido: la ruta se juzga solo para acciones sobre el programa entero
+        # (response.protected_program)
+        if isinstance(exe, str) and exe:
+            running = running_exe(pid)
+            asked = exe if exe.endswith(" (deleted)") else os.path.realpath(exe)
+            if running is None or running.removesuffix(" (deleted)") != asked.removesuffix(" (deleted)"):
+                return None
+        return _judge_pid(pid, interpreters, verify_package, _depth)
     if not isinstance(exe, str) or not exe:
         return None
-    asked = exe if exe.endswith(" (deleted)") else os.path.realpath(exe)
-    running = running_exe(pid) if pid_ok else None
-    if running is not None and running.removesuffix(" (deleted)") == asked.removesuffix(" (deleted)"):
-        return None   # la misma ruta: lo que dice el proceso es lo que vale
-    return _judge_path(asked, interpreters, verify_package)
+    return _judge_path(exe if exe.endswith(" (deleted)") else os.path.realpath(exe), interpreters, verify_package)
 
 
 def shared(exe: str | None, names) -> bool:

@@ -7169,4 +7169,14 @@ ES = {
         "{n} bloqueo(s) de ufw sin plazo: se quedan aunque Arx se pare ({ips})",
     "decide on them:  sudo arx blocks  (or install nftables: there they expire 7 days after Arx stops)":
         "decide sobre ellos:  sudo arx blocks  (o instala nftables: allí caducan 7 días después de que Arx se pare)",
+    # 0.1.2 · contención-identidad (verificación)
+    "something unusual in a protected root daemon: you decide": "algo raro en un demonio de root protegido: decides tú",
+    "{name} runs code that is not backed by a file (a JIT, an executable stack): it stays protected; if you do not expect it, look at it":
+        "{name} ejecuta código que no viene de ningún fichero (un JIT, una pila ejecutable): sigue protegido; si no lo esperas, míralo",
+    "{name} loads a library from a directory its group can write: it stays protected; check that agent":
+        "{name} carga una biblioteca de un directorio que su grupo puede escribir: sigue protegido; revisa ese agente",
+    "{name} is being traced by root (strace, gdb): it stays protected":
+        "{name} está siendo depurado por root (strace, gdb): sigue protegido",
+    "a root process that only root can change: accepted, so you are never locked out":
+        "un proceso de root que solo root puede cambiar: se acepta, para no dejarte nunca fuera",
 }

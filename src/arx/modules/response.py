@@ -264,6 +264,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                        tr("it may be a legitimate reboot: your call")),
     "protected_modified": (0, tr("log and alert: it stays protected"), True,
                            tr("a protected daemon whose binary differs from its package: you decide")),
+    "protected_unusual": (0, tr("log and alert: it stays protected"), True,
+                          tr("something unusual in a protected root daemon: you decide")),
     "block_decisions": (0, tr("remind you: they stay blocked until you decide"), True,
                         tr("an attacker's server cut for a week would be back after it: you decide when it ends")),
 }
@@ -316,16 +318,30 @@ def protected_notices(now: float | None = None) -> list[dict]:
     persona. Un aviso por binario y día mientras se siga viendo."""
     now = time.time() if now is None else now
     out = []
-    for path, e in list(procid.MODIFIED_SEEN.items()):
+    for key, e in list(procid.MODIFIED_SEEN.items()):
         if now - float(e.get("seen") or 0) > 24 * 3600:
-            procid.MODIFIED_SEEN.pop(path, None)
+            procid.MODIFIED_SEEN.pop(key, None)
             continue
-        out.append({"kind": "protected_modified", "sev": "high",
-                    "detail": tr("{name} runs a binary that differs from its package ({path}): it stays protected "
-                                 "so you are never locked out; check it", name=e.get("name"), path=printable(path)),
-                    "why": tr("a patched build or a trojan: only a person can tell (debsums / rpm -V)"),
-                    "target": {"path": path, "name": e.get("name")},
-                    "fp_key": f"protected_modified|{path}|{int(now // 86400)}"})
+        path, what = str(e.get("path") or key), e.get("what") or "modified"
+        if what == "modified":
+            out.append({"kind": "protected_modified", "sev": "high",
+                        "detail": tr("{name} runs a binary that differs from its package ({path}): it stays protected "
+                                     "so you are never locked out; check it", name=e.get("name"), path=printable(path)),
+                        "why": tr("a patched build or a trojan: only a person can tell (debsums / rpm -V)"),
+                        "target": {"path": path, "name": e.get("name")},
+                        "fp_key": f"protected_modified|{path}|{int(now // 86400)}"})
+            continue
+        # revisión S-N3/O-N1: lo raro pero legítimo en un demonio de root se acepta (no deja fuera a nadie) y se cuenta
+        texts = {"anon_exec": tr("{name} runs code that is not backed by a file (a JIT, an executable stack): it stays "
+                                 "protected; if you do not expect it, look at it", name=e.get("name")),
+                 "group_writable": tr("{name} loads a library from a directory its group can write: it stays protected; "
+                                      "check that agent", name=e.get("name")),
+                 "root_tracer": tr("{name} is being traced by root (strace, gdb): it stays protected", name=e.get("name"))}
+        out.append({"kind": "protected_unusual", "sev": "med" if what != "root_tracer" else "low",
+                    "detail": texts.get(what, str(what)),
+                    "why": tr("a root process that only root can change: accepted, so you are never locked out"),
+                    "target": {"path": path, "name": e.get("name"), "what": what},
+                    "fp_key": f"protected_unusual|{path}|{what}|{int(now // 86400)}"})
     return out
 # Solo las unidades del SISTEMA: sin anclar, `systemd-run --user --unit=arx-minero` (de cualquier usuario, sin root)
 # casaba y su proceso pasaba por el propio Arx (revisión de la fase 1). Relativo al contenedor del propio Arx.
