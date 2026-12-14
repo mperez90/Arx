@@ -146,7 +146,10 @@ case "$cmd" in
       /^sub/ {c = $6; e = ($7 == "" ? 9999999999 : $7)} /^fpr/ && $10 == s {print c, e}')
     [ -n "${CREATED:-}" ] || die "$S is not a subkey of $P"
     LOGF=$(mktemp)
-    printf 'key %s\nrevkey\ny\n2\n\ny\nsave\n' "$S" | g "$HOME_DIR" --batch --command-fd 0 --edit-key "$P" >"$LOGF" 2>&1 \
+    # Motivo «comprometida» (en el menú de gpg, la opción 1; en el paquete, el código 2): la revocación dura, que invalida
+    # también las firmas fechadas antes de ella. Con «sustituida», sqv (apt en Debian 13) y rpm 6 aceptan una firma
+    # antedatada por quien tiene la subclave filtrada (revisión 0.1.2, S-H2).
+    printf 'key %s\nrevkey\ny\n1\n\ny\nsave\n' "$S" | g "$HOME_DIR" --batch --command-fd 0 --edit-key "$P" >"$LOGF" 2>&1 \
       || { cat "$LOGF" >&2; rm -f "$LOGF"; die "gpg could not revoke $S"; }
     rm -f "$LOGF"
     g "$HOME_DIR" --batch --with-colons --list-keys "$P" | awk -F: -v s="$S" '/^sub/ {r = $2} /^fpr/ && $10 == s {exit !(r == "r")}' \

@@ -126,6 +126,9 @@ class Ceremony(unittest.TestCase):
         _, (k,) = self.published("revoked.asc", legacy=False)
         subs = {s.fpr: s for s in k.subkeys}
         self.assertTrue(subs[cur].revoked)
+        # S-H2: «comprometida» (código OpenPGP 2): con «sustituida», sqv y rpm 6 aceptan una firma antedatada a antes de
+        # la revocación, que es lo que haría quien tiene la subclave filtrada
+        self.assertEqual(subs[cur].revoked_reason, pgp.REASON_COMPROMISED)
         new = self.current()
         self.assertNotEqual(new, cur)
         self.assertGreater(subs[new].created, subs[cur].created - 1)
