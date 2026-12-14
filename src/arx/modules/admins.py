@@ -92,9 +92,25 @@ def pam_wheel_groups(paths=None) -> set[str]:
     return out
 
 
-def _doas_rules(paths=None) -> list[str]:
-    """Las identidades a las que doas.conf permite algo como root: «cuenta» o «:grupo»."""
-    out: list[str] = []
+# Lo que equivale a root (verificación S-N6): una concesión de sudo de TODO, o de una shell (con ella se hace todo). Un
+# comando acotado (reiniciar nginx, una copia de seguridad) no hace administradora a una cuenta: si no, su sesión
+# volvería a ser «operador» y protegería su IP y su /24 (03-H9).
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "busybox", "su",
+                    "sudo", "sudoedit", "env"})
+
+
+def _root_command(cmd: str) -> bool:
+    cmd = cmd.strip()
+    if not cmd:
+        return False
+    first = cmd.split()[0]
+    return first == "ALL" or os.path.basename(first) in SHELLS
+
+
+def _doas_rules(paths=None) -> list[tuple[str, str, bool]]:
+    """(«permit»|«deny», identidad «cuenta» o «:grupo», ¿equivale a root?) de doas.conf, en orden: en doas manda la
+    ÚLTIMA regla que casa."""
+    out: list[tuple[str, str, bool]] = []
     for p in DOAS_CONF if paths is None else paths:
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
@@ -103,7 +119,7 @@ def _doas_rules(paths=None) -> list[str]:
             continue
         for line in lines:
             words = line.split("#", 1)[0].split()
-            if not words or words[0] != "permit":
+            if not words or words[0] not in ("permit", "deny"):
                 continue
             i = 1
             while i < len(words) and words[i] in ("nopass", "nolog", "persist", "keepenv"):
@@ -114,12 +130,23 @@ def _doas_rules(paths=None) -> list[str]:
                 i += 1
             if i >= len(words):
                 continue
-            ident = words[i]
-            rest = words[i + 1:]
-            if "as" in rest and rest[rest.index("as") + 1:rest.index("as") + 2] not in (["root"], []):
-                continue   # como otra cuenta que no es root: no administra
-            out.append(ident)
+            ident, rest = words[i], words[i + 1:]
+            target = rest[rest.index("as") + 1] if "as" in rest and rest.index("as") + 1 < len(rest) else "root"
+            cmd = " ".join(rest[rest.index("cmd") + 1:]) if "cmd" in rest else "ALL"
+            if "args" in cmd.split():
+                cmd = cmd.split(" args")[0]
+            out.append((words[0], ident, target == "root" and _root_command(cmd)))
     return out
+
+
+def _by_doas(name: str, groups: set[str] | None) -> bool | None:
+    """Lo que dice doas de la cuenta: la última regla que la nombra (a ella o a uno de sus grupos) manda; True solo si
+    es un permit que equivale a root."""
+    verdict = None
+    for action, ident, root in _doas_rules():
+        if ident == name or (ident.startswith(":") and groups is not None and ident[1:] in groups):
+            verdict = action == "permit" and root
+    return verdict
 
 
 def _groups_of(name: str, gid: int) -> set[int] | None:
@@ -129,27 +156,48 @@ def _groups_of(name: str, gid: int) -> set[int] | None:
         return None
 
 
-def _by_groups(name: str, gid: int | None) -> bool | None:
-    """Sus grupos (sudo, wheel, admin, el de pam_wheel) y doas.conf. None si no se pueden saber sus grupos (y doas no
-    la nombra)."""
+def _group_names(name: str, gid: int | None) -> set[str] | None:
     groups = _groups_of(name, gid) if gid is not None else None
     if groups is None:
-        return True if name in _doas_rules() else None
-    wanted = {g for g in (_gid(n) for n in (*ADMIN_GROUPS, *pam_wheel_groups())) if g is not None}
-    if groups & wanted:
-        return True
-    names = set()
+        return None
     import grp
+    names = set()
     for g in groups:
         try:
             names.add(grp.getgrgid(g).gr_name)
         except KeyError:
             continue
-    return any(ident == name or (ident.startswith(":") and ident[1:] in names) for ident in _doas_rules())
+    return names
+
+
+def _by_groups(name: str, gid: int | None) -> bool | None:
+    """Sus grupos (sudo, wheel, admin, el de pam_wheel). None si no se pueden saber."""
+    groups = _groups_of(name, gid) if gid is not None else None
+    if groups is None:
+        return None
+    wanted = {g for g in (_gid(n) for n in (*ADMIN_GROUPS, *pam_wheel_groups())) if g is not None}
+    return bool(groups & wanted)
+
+
+def _sudo_root(output: str) -> bool:
+    """¿Le concede `sudo -l` algo equivalente a root? Una entrada «(ALL…|root) [ETIQUETAS:] ALL» o una shell."""
+    body = output.split("may run the following commands", 1)[-1] if "may run the following" in output else ""
+    for line in body.splitlines()[1:]:
+        m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
+        if not m:
+            continue
+        runas = m.group(1).split(":")[0].replace(" ", "").split(",")
+        if not ({"ALL", "root"} & set(runas)):
+            continue
+        cmds = re.sub(r"\b(?:NO)?(?:PASSWD|EXEC|SETENV|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT|NOINTERCEPT):\s*",
+                      "", m.group(2))
+        if any(_root_command(c.lstrip("!").strip()) for c in cmds.split(",") if not c.strip().startswith("!")):
+            return True
+    return False
 
 
 def _by_sudo(name: str) -> bool | None:
-    """`sudo -n -l -U`: True si le concede algo, False si no, None si no se pudo preguntar."""
+    """`sudo -n -l -U`: True si le concede algo equivalente a root (S-N6), False si no, None si no se pudo preguntar."""
     if not shutil.which("sudo"):
         return False
     try:
@@ -157,9 +205,10 @@ def _by_sudo(name: str) -> bool | None:
                            env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if "may run the following" in (r.stdout or ""):
-        return True
-    if r.returncode == 0 or "not allowed to run sudo" in (r.stdout or "") + (r.stderr or ""):
+    out = r.stdout or ""
+    if "may run the following" in out:
+        return _sudo_root(out)
+    if r.returncode == 0 or "not allowed to run sudo" in out + (r.stderr or ""):
         return False
     return None
 
@@ -179,6 +228,8 @@ def _decide(name: str, uid: int | None) -> bool | None:
     groups = _by_groups(name, gid)
     if groups:
         return True
+    if _by_doas(name, _group_names(name, gid)):
+        return True   # doas: su ÚLTIMA regla que la nombra es un permit que equivale a root (un deny después, no)
     sudo = _by_sudo(name)
     if sudo:
         return True

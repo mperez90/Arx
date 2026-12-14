@@ -63,7 +63,8 @@ class Accounts(unittest.TestCase):
         def run(argv, **kw):
             self.sudo_calls.append(argv[-1])
             ok = self.sudo_says.get(argv[-1])
-            out = f"User {argv[-1]} may run the following commands on h:\n    (ALL) NOPASSWD: ALL\n" if ok else \
+            grant = "(root) NOPASSWD: /usr/bin/systemctl restart nginx" if ok == "restricted" else "(ALL) NOPASSWD: ALL"
+            out = f"User {argv[-1]} may run the following commands on h:\n    {grant}\n" if ok else \
                 f"User {argv[-1]} is not allowed to run sudo on h.\n"
             return subprocess.CompletedProcess(argv, 0 if ok else 1, out, "")
         for obj, name, value in [
@@ -105,6 +106,25 @@ class Accounts(unittest.TestCase):
         self.assertTrue(admins.account_is_admin("jlopez@corp.example"))   # :ops
         self.assertTrue(admins.account_is_admin("dani"))
         self.assertFalse(admins.account_is_admin("bob"))                  # como otra cuenta, no como root
+
+    def test_only_a_root_equivalent_grant_makes_an_administrator(self):
+        """Verificación S-N6: un único comando NOPASSWD (la copia de seguridad, reiniciar nginx) o un permit de doas
+        acotado no hacen administradora a una cuenta; ALL o una shell, sí. Y en doas manda la última regla."""
+        self.assertTrue(admins._sudo_root("User x may run the following commands on h:\n    (ALL : ALL) ALL\n"))
+        self.assertTrue(admins._sudo_root("User x may run the following commands on h:\n    (root) NOPASSWD: /bin/bash\n"))
+        self.assertFalse(admins._sudo_root("User x may run the following commands on h:\n"
+                                           "    (root) NOPASSWD: /usr/bin/systemctl restart nginx, /usr/bin/rsync\n"))
+        self.assertFalse(admins._sudo_root("User x may run the following commands on h:\n    (postgres) ALL\n"))
+        with open(self.doas, "w") as f:
+            f.write("permit nopass bob cmd /usr/bin/systemctl args restart nginx\n"
+                    "permit :ops\ndeny dani\npermit dani\npermit carla\ndeny carla\n")
+        admins.invalidate()
+        self.assertFalse(admins._by_doas("bob", set()))                 # acotado
+        self.assertTrue(admins._by_doas("dani", set()))                 # el último que la nombra es un permit
+        self.assertFalse(admins._by_doas("carla", set()))               # un deny después
+        self.assertTrue(admins._by_doas("x", {"ops"}))
+        self.sudo_says["bob"] = "restricted"
+        self.assertFalse(admins.account_is_admin("bob"))
 
     def test_cached_per_account_and_invalidated_by_its_sources(self):
         admins.account_is_admin("bob")
