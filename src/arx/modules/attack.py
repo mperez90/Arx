@@ -215,6 +215,7 @@ BY_GROUP: dict[str, tuple[str, ...]] = {
     "boot_menu": ("T1542",),
     "fstab": ("T1564.013",),
     "gitconfig": ("T1546",),
+    "net_ifupdown": ("T1546",),
 }
 
 

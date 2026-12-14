@@ -47,7 +47,12 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
              "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron",
              # persistencias fuera de systemd y cron; en /root, ficheros sueltos (no el historial de la shell)
              "/etc/rc.local", "/etc/profile", "/etc/profile.d", "/etc/bash.bashrc", "/etc/environment",
-             "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/root/.bashrc", "/root/.profile", "/root/.bash_profile"]
+             "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/root/.bashrc", "/root/.profile", "/root/.bash_profile",
+             # 0.1.2 · cobertura-red (revisión O5): los grupos nuevos, para que lo que escribe dpkg se adopte
+             "/etc/logrotate.conf", "/etc/logrotate.d", "/etc/default/grub", "/etc/default/grub.d", "/etc/grub.d",
+             "/etc/kernel/cmdline", "/etc/polkit-1/rules.d", "/etc/NetworkManager/dispatcher.d", "/etc/dhcp",
+             "/etc/network", "/etc/ppp", "/etc/networkd-dispatcher", "/etc/security/pam_env.conf",
+             "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab"]
 WRITERS_STATE = "cfg-writers.json"
 WRITERS_PER_PATH = 8
 WRITERS_PATHS = 2000

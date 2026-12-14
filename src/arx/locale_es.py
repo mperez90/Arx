@@ -7384,4 +7384,14 @@ ES = {
         'registrar y avisar: ejecuta lo que traía su imagen y no se soltó nada, así que el contenedor no se congela',
     'storage and network drivers enter the host by design; with something dropped, it is frozen':
         'los drivers de almacenamiento y de red entran en el host por diseño; con algo soltado, se congela',
+    'the bpf LSM is not active (now: {l}); add it at boot, keeping the list: lsm={want}':
+        'el LSM bpf no está activo (ahora: {l}); añádelo al arrancar, conservando la lista: lsm={want}',
+    'git now also reads another file (it is watched too): {items}':
+        'git ahora lee también otro fichero (también se vigila): {items}',
+    'the network configuration now reads other files: {items}':
+        'la configuración de red ahora lee otros ficheros: {items}',
+    'network interfaces changed: {items}':
+        'cambiaron las interfaces de red: {items}',
+    'it is exactly what pip installed in that environment (its RECORD lists it), but the account that owns the environment could have written both':
+        'es exactamente lo que pip instaló en ese entorno (lo lista su RECORD), pero la cuenta dueña del entorno pudo escribir las dos cosas',
 }

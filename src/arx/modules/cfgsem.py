@@ -515,7 +515,7 @@ _ANALYZERS = {
     "audit_conf": lines,
     # 0.1.2 · cobertura-red (06-H9)
     "sshrc": lines, "python_startup": lines, "logrotate": lines, "net_hooks": lines, "pam_env": lines,
-    "polkit": lines, "fstab": lines, "gitconfig": lines,
+    "polkit": lines, "fstab": lines, "gitconfig": lines, "net_ifupdown": lines,
 }
 
 # auditd: lo que lo deja ciego (una regla «never», borrar o apagar, el registro a otra parte o sin escribir) o lo que
@@ -578,7 +578,9 @@ _UUID = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", re.I)
 _BOOT_DANGER = re.compile(r"(?:^|\s)(?:init|rdinit)=|(?:^|\s)lsm=(?![^\s]*landlock)|"
                           r"(?:^|\s)(?:apparmor=0|selinux=0|enforcing=0|security=none|module\.sig_enforce=0|lockdown=none|"
                           r"audit=0|ima_appraise=off|ima=off|systemd\.unit=emergency(?:\.target)?|single|rd\.break|"
-                          r"nokaslr|mitigations=off)(?=[\s\"']|$)", re.I)
+                          r"nokaslr|mitigations=off|"
+                          # revisión S12: una shell de root en tty9 sin contraseña, y otro LSM en lugar del de siempre
+                          r"systemd\.debug_shell(?:=\S+)?|security=(?!apparmor\b|selinux\b)\S+)(?=[\s\"']|$)", re.I)
 
 
 @_safe
@@ -630,6 +632,64 @@ _FSTAB_WEAK = re.compile(r"^\S+\s+(?:/tmp|/var/tmp|/dev/shm|/home|/run)\s+\S+\s+
                          r"\s(?:/proc(?:/\d+)?|/bin|/sbin|/usr\S*|/etc|/lib\S*|/boot)\s+\S+\s+\S*\bbind\b", re.I)
 _GIT_RISK = re.compile(r"^(?:hookspath|fsmonitor|sshcommand|askpass|pager|editor|gitproxy|sshcommand)\s*=|"
                        r"^\w[\w.-]*\s*=\s*!", re.I)
+# revisión S12: la configuración de git, sección a sección (`[core] pager = …` en una línea, `[credential] helper`,
+# `[gpg] program`, `[include] path`): «sección.clave=valor»
+_GIT_SECTION = re.compile(r'^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$')
+_GIT_EXEC = re.compile(r"^(?:core\.(?:hookspath|fsmonitor|sshcommand|askpass|pager|editor|gitproxy)|sequence\.editor|"
+                       r"diff\.external|pager\.[^=]+|uploadpack\.packobjectshook|filter\..+\.(?:clean|smudge|process)|"
+                       r"diff\..+\.(?:textconv|command)|merge\..+\.driver)=", re.I)
+_GIT_PROGRAM = re.compile(r"^(?:credential(?:\..+)?\.helper|gpg(?:\.[^.=]+)?\.program)=(.*)$", re.I)
+_GIT_INCLUDE = re.compile(r"^include(?:if\..+)?\.path=", re.I)
+
+
+@_safe
+def gitconfig_lines(text: str) -> Parsed:
+    out, section = [], ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        m = _GIT_SECTION.match(line)
+        if m:
+            section = m.group(1).lower() + (f".{m.group(2)}" if m.group(2) is not None else "")
+            line = m.group(3).strip()
+            if not line or line[0] in "#;":
+                continue
+        key, sep, value = line.partition("=")
+        out.append(f"{section}.{key.strip().lower()}={value.strip() if sep else 'true'}")
+    return Parsed(True, tuple(out))
+
+
+def git_runs(item: str) -> bool:
+    """¿Esta entrada hace que git ejecute algo? Un alias con «!», las claves que son una orden, y un ayudante de
+    credenciales o un programa de firma con una ruta propia (no un programa del sistema ni un nombre del PATH)."""
+    if _GIT_EXEC.match(item) or re.match(r"^alias\.[^=]+=\s*!", item, re.I) or _GIT_RISK.search(item):
+        return True
+    m = _GIT_PROGRAM.match(item)
+    if m:
+        v = m.group(1).strip().strip('"')
+        return v.startswith("!") or (v.startswith(("/", "~")) and not v.startswith(("/usr/", "/bin/", "/sbin/")))
+    return False
+
+
+_IFUPDOWN_HOOKS = ("up", "down", "pre-up", "post-up", "pre-down", "post-down")
+
+
+@_safe
+def ifupdown_lines(text: str) -> Parsed:
+    """/etc/network/interfaces: las órdenes de up/post-up… (corren como root al subir o bajar la red) marcadas «run: …»;
+    una dirección o una ruta, no."""
+    out = []
+    for raw in text.splitlines():
+        line = " ".join(raw.strip().split())
+        if not line or line.startswith("#"):
+            continue
+        word = line.split()[0].lower()
+        out.append(f"run: {line[len(word):].strip()}" if word in _IFUPDOWN_HOOKS else line)
+    return Parsed(True, tuple(out))
+
+
+_ANALYZERS.update({"gitconfig": gitconfig_lines, "net_ifupdown": ifupdown_lines})
 
 
 def _classify_0_1_2(group: str, added: tuple, removed: tuple) -> Change | None:
@@ -701,11 +761,29 @@ def _classify_0_1_2(group: str, added: tuple, removed: tuple) -> Change | None:
                                      "covers a system path: {items}", items=_short(weak or lost)), added, removed)
         return Change("med", tr("mounts changed: {items}", items=_short(added or removed)), added, removed)
     if group == "gitconfig":
-        risky = [i for i in added if _GIT_RISK.search(str(i))]
+        risky = [i for i in added if git_runs(str(i))]
         if risky:
             return Change("high", tr("git will run a command chosen in this file (hooks, fsmonitor, ssh, aliases with "
                                      "!): {items}", items=_short(risky)), added, removed)
+        inc = [i for i in added if _GIT_INCLUDE.match(str(i))]
+        if inc:
+            return Change("med", tr("git now also reads another file (it is watched too): {items}", items=_short(inc)),
+                          added, removed)
         return Change("low", tr("git configuration changed: {items}", items=_short(added or removed)), added, removed)
+    if group == "net_ifupdown":
+        cmds = [i for i in added if str(i).startswith("run: ")]
+        if cmds:
+            return Change("high", tr("new line in a file that {what}: {items}",
+                                     what=tr("runs as root at every network event"), items=_short(cmds)),
+                          added, removed)
+        src = [i for i in added if str(i).split()[:1] in (["source"], ["source-directory"])]
+        if src:
+            return Change("med", tr("the network configuration now reads other files: {items}", items=_short(src)),
+                          added, removed)
+        if added or removed:
+            return Change("low", tr("network interfaces changed: {items}", items=_short(added or removed)), added,
+                          removed)
+        return None
     return None
 
 

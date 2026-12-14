@@ -256,6 +256,25 @@ def intact(path: str, pkg: str) -> bool | None:
     return value
 
 
+def conffile_intact(path: str, pkg: str) -> bool | None:
+    """Revisión O5: ¿un fichero de configuración (conffile) es el que trajo el paquete? md5sums no los lista: dpkg guarda
+    su resumen en su estado (`dpkg-query -W -f='${Conffiles}'`). None si no es un conffile de ese paquete."""
+    import subprocess
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Conffiles}\n", pkg], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    wanted = set(_variants(path))
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 2 and f[0] in wanted:
+            if "obsolete" in f[2:]:
+                return None
+            current = _md5_file(path)
+            return None if current is None else current == f[1]
+    return None
+
+
 def _intact_uncached(path: str, pkg: str) -> bool | None:
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust

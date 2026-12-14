@@ -197,6 +197,25 @@ def _package_wrote(path: str) -> bool:
         return False
 
 
+def _package_content(path: str):
+    """Revisión O5: ¿el contenido es el que registró su paquete (de un repositorio firmado) o pip? Sin autoría de auditd
+    (los grupos de 0.1.2), lo que `apt install nginx`, actualizar grub2-common o `pip install -U setuptools` escriben no
+    es una persistencia. True: adoptar; «user»: el RECORD de un virtualenv de otra cuenta; None: no se sabe."""
+    try:
+        pkg = pkgtx.verified_owner(path)
+        if pkg:
+            ok = provenance.intact(path, pkg)
+            if ok is None and pkgdb.backend() != "rpm":
+                ok = provenance.conffile_intact(path, pkg)
+            return True if ok is True else None
+        if path.endswith((".pth", "sitecustomize.py", "usercustomize.py")):
+            got = integrity.pip_recorded(path)
+            return True if got == "root" else got
+    except Exception:  # noqa: BLE001 - ante cualquier duda, no
+        return None
+    return None
+
+
 _INSTALL_DIRS = {".wants": "wantedby", ".requires": "requiredby", ".upholds": "upheldby"}
 
 
@@ -377,7 +396,8 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     own, skip = _own_artifacts()
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
-                                   package_wrote=_package_wrote, package_enabled=_package_enabled)
+                                   package_wrote=_package_wrote, package_enabled=_package_enabled,
+                                   package_content=_package_content)
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)

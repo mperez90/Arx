@@ -42,7 +42,10 @@ PERSIST_GLOBS = ("/etc/cron.d/*", "/etc/cron.hourly/*", "/etc/cron.daily/*", "/e
                  # 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9): lo que corre solo y ningún paquete trajo
                  "/etc/logrotate.d/*", "/etc/NetworkManager/dispatcher.d/*", "/etc/dhcp/dhclient-enter-hooks.d/*",
                  "/etc/dhcp/dhclient-exit-hooks.d/*", "/etc/dhcp/dhclient.d/*", "/etc/network/if-up.d/*",
-                 "/etc/network/if-pre-up.d/*", "/etc/polkit-1/rules.d/*", "/etc/grub.d/*", "/etc/default/grub.d/*")
+                 "/etc/network/if-pre-up.d/*", "/etc/polkit-1/rules.d/*", "/etc/grub.d/*", "/etc/default/grub.d/*",
+                 # revisión O5 y S12: las reglas de polkit de los paquetes (solo aquí), ppp, interfaces.d, environment.d
+                 "/usr/share/polkit-1/rules.d/*", "/etc/ppp/ip-up.d/*", "/etc/ppp/ip-down.d/*",
+                 "/etc/network/interfaces.d/*", "/etc/environment.d/*")
 ALWAYS = ("/etc/ld.so.preload", "/etc/rc.local", "/etc/crontab", "/etc/environment", "/etc/ssh/sshrc",
           "/etc/security/pam_env.conf", "/etc/gitconfig")
 # 0.1.2 · cobertura-red (06-H9): ficheros de cada cuenta que ejecutan algo solos, y los de arranque de Python
