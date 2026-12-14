@@ -270,6 +270,12 @@ def build(state: str = "running", why: str | None = None, entries: list[str] | N
         "chain": logchain.head(), "pause": pause_info(now), "interval": settings()["interval_s"],
         "entries": entries or [], "source": _SOURCE[0],
     }
+    try:   # 0.1.2 (S3): el gate que el guardián sigue: un reinicio con otras cuentas lo ve también el testigo
+        from arx.modules import selfprotect
+        if _SOURCE[0] == "service" and selfprotect.gate_beat().get("started"):
+            beat["gate"] = selfprotect.gate_beat()
+    except Exception:  # noqa: BLE001 - el latido sale igual
+        pass
     if _SOURCE[0] == "service":
         from arx.modules import outscan
         try:

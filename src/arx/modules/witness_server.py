@@ -302,9 +302,10 @@ class Witness:
                 return status, out
             notes = self._transitions(a, p, now, was_silent, gone_for)
             status, out = self._entries(a, p, now)
+            self._gate_transition(a, p)
             a["last"] = {k: p.get(k) for k in ("boot_id", "pid", "started", "state", "why", "version", "enforce",
                                                "sensors", "watch", "guard", "pause", "at", "chain", "uptime_s",
-                                               "unsealed_waiting")}
+                                               "unsealed_waiting", "gate")}
             if isinstance(p.get("interval"), int):
                 a["interval"] = max(15, min(600, p["interval"]))
             if (decl := outscan.clean_declared(p.get("ports"))) is not None:
@@ -360,6 +361,17 @@ class Witness:
             q.append({"id": qid, "action": action, "ref": ref, "code": code, "t": self.now()})
             self._save()
             return True, qid
+
+    def _gate_transition(self, a: dict, p: dict) -> None:
+        """0.1.2 (S3): el gate de ese servidor volvió de un reinicio con OTRAS cuentas. En el servidor lo avisa el
+        guardián, pero root puede reiniciar los dos; aquí queda lo que se vio antes, y eso no lo borra nadie."""
+        old, new = (a.get("last") or {}).get("gate"), p.get("gate")
+        if not (isinstance(old, dict) and isinstance(new, dict)):
+            return
+        if old.get("started") and new.get("started") and old.get("started") != new.get("started") \
+                and old.get("accounts") != new.get("accounts"):
+            self.alert(a, "crit", None, tr("its gate was restarted and came back with different Arx accounts: someone "
+                                           "with root may have given themselves an account"))
 
     def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
         last = a.get("last") or {}

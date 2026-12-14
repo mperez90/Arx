@@ -165,6 +165,8 @@ def permitted(what: str, to: str | None = None, now: float | None = None) -> dic
     ruled, p = _gate_permit(what, to)
     if ruled:       # 01-H3: donde el gate conoce cuentas, él dice si hay permiso (aunque en disco ya no haya cuentas)
         return p
+    if accounts.gate_was_ruling() or accounts.governs_mark():
+        return None   # revisión S4: el gate mandaba y calla (lo pararon): sin él no hay permiso, se borre lo que se borre
     if not accounts.exist():
         return {}
     p = _file_permit(now)
@@ -213,6 +215,10 @@ def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
               tr("someone tried to take Arx back to {to} without a permit", to=to))
     _record("upgrade_refused", "high", detail, what=what, to=to)
     _notify("🚨 Arx: " + detail + ".")
+    from arx import accounts
+    if accounts.gate_silent():
+        return False, tr("arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: start it "
+                         "(sudo systemctl start arx-gate) and ask for the permit again", d=detail)
     how = "--remove" if what == "remove" else f"--to {to}"
     return False, tr("arx: {d}. An account with «configure» allows it for 15 min:  sudo arx authorize-upgrade {how}",
                      d=detail, how=how)

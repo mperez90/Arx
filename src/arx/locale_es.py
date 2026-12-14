@@ -7364,4 +7364,16 @@ ES = {
         'ese código ya se usó: espera al siguiente (cada 30 s) y vuelve a probar',
     'that signature is for another challenge or another action, or it came too late: run the command again and sign the new challenge':
         'esa firma es de otro desafío o de otra acción, o llegó tarde: vuelve a ejecutar la orden y firma el desafío nuevo',
+    "Arx's gate is not answering: the account checks and self-protection are down until it is back":
+        'El gate de Arx no contesta: la comprobación de las cuentas y la autoprotección están caídas hasta que vuelva',
+    'someone may have stopped it. Start it:  sudo systemctl start arx-gate  (meanwhile, what loosens is refused)':
+        'puede que alguien lo haya parado. Arráncalo:  sudo systemctl start arx-gate  (mientras tanto, lo que afloja se rechaza)',
+    "Arx's gate now checks the Arx accounts itself; it took these from /etc/arx: {names}":
+        'El gate de Arx comprueba ahora él mismo las cuentas de Arx; tomó estas de /etc/arx: {names}',
+    'anything written by hand before this version came in with them. If one of them is not yours, remove it:  sudo arx account remove <name>':
+        'lo que se escribiera a mano antes de esta versión entró con ellas. Si alguna no es tuya, bórrala:  sudo arx account remove <nombre>',
+    "arx: {d}. Arx's gate is not answering, and it is the one that holds the permits: start it (sudo systemctl start arx-gate) and ask for the permit again":
+        'arx: {d}. El gate de Arx no contesta, y es él quien guarda los permisos: arráncalo (sudo systemctl start arx-gate) y vuelve a pedir el permiso',
+    'its gate was restarted and came back with different Arx accounts: someone with root may have given themselves an account':
+        'su gate se reinició y volvió con otras cuentas de Arx: puede que alguien con root se haya dado una cuenta',
 }

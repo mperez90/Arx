@@ -583,8 +583,8 @@ class TheGateRestarted(_Gate):
 
     def setUp(self):
         super().setUp()
-        selfprotect._gate_seen.update(started=None, accounts=None)
-        self.addCleanup(selfprotect._gate_seen.update, started=None, accounts=None)
+        selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
+        self.addCleanup(selfprotect._gate_seen.update, started=None, accounts=None, tainted=False, down=False)
         self.cfg = config.load_config()
         self.dropin = mock.patch.object(selfprotect.os.path, "exists", lambda p: True)
         self.dropin.start()
@@ -595,6 +595,7 @@ class TheGateRestarted(_Gate):
 
     def test_with_other_accounts_it_is_a_critical_alert(self):
         self.start()
+        self.assertEqual([f["sev"] for f in self.sweep()], ["high"], "la primera vez: qué cuentas tomó (0.1.2, S3)")
         self.assertEqual(self.sweep(), [])
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
         self.assertEqual(self.sweep(), [], "el gate en marcha no la toma: nada que decir aquí (lo dice él)")

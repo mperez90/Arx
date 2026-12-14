@@ -1113,8 +1113,14 @@ def gate_was_ruling() -> bool:
 
 
 def governed() -> bool:
-    """¿Este servidor se gobierna con cuentas? Lo dice el disco o, si lo borraron, la foto del gate (01-H3)."""
-    return exist() or gate_rules()
+    """¿Este servidor se gobierna con cuentas? Lo dice el disco o, si lo borraron, la foto del gate (01-H3), o la marca
+    que el gate dejó (revisión S4: con el gate parado y las cuentas borradas, no es «sin cuentas»)."""
+    return exist() or gate_rules() or governs_mark()
+
+
+def gate_silent() -> bool:
+    """¿El gate mandaba (lo vio este proceso o lo dice su marca) y ahora no contesta, o volvió sin cuentas?"""
+    return (gate_was_ruling() or governs_mark()) and not gate_rules()
 
 
 def announce(file: str, targets=None) -> dict | None:
@@ -1587,13 +1593,25 @@ def snapshot() -> dict:
 
 
 def snapshot_print(snap: dict | None) -> str | None:
+    """La huella de la foto ENTERA: cada campo de cada cuenta (clave, papel, permisos, estado, llaves, semilla,
+    invitación), los secretos TOTP y lo que decide la sucesión y los canales. Revisión 0.1.2 (S3): antes solo cubría
+    clave, papel, permisos y llaves, y root cambiaba la semilla o volvía a poner al superadmin «invitado» con un código
+    de alta suyo, reiniciaba el gate y la huella no cambiaba."""
     import json
-    accts = (snap or {}).get("accounts") or {}
-    if not accts:
+    if not (snap or {}).get("accounts"):
         return None
-    raw = json.dumps({n: [a.get("pw"), a.get("role"), a.get("perms"), [k.get("blob") for k in keys_of(a)]]
-                      for n, a in sorted(accts.items())}, sort_keys=True)
+    raw = json.dumps({"accounts": snap.get("accounts"), "secrets": snap.get("secrets") or {},
+                      "doc": snap.get("doc") or {}}, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+GATE_STATE = "gate-auth.json"
+
+
+def governs_mark() -> bool:
+    """¿El gate dejó dicho en /var/lib/arx que gobierna con cuentas? (otro proceso, que nunca habló con él: el prerm)"""
+    d = config.read_json(config.state_dir() / GATE_STATE, {})
+    return isinstance(d, dict) and d.get("governs") is True
 
 
 def new_state() -> dict:
