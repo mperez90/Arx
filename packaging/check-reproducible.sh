@@ -33,6 +33,8 @@ for f in arx.pyz arx_all.deb arx.noarch.rpm; do
   else
     echo "✗ $f differs: published $a, rebuilt $b"
     fail=1
+    # lo reconstruido, junto al repositorio, para que diffoscope diga dónde (en la CI, fuera del constructor)
+    mkdir -p "$ROOT/dist-rebuild" && cp "$SRC/dist/$f" "$ROOT/dist-rebuild/$f"
     if command -v diffoscope >/dev/null 2>&1; then
       diffoscope --text - "$PUB/$f" "$SRC/dist/$f" 2>&1 | head -n 200 || true
     fi

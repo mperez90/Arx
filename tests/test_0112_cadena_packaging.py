@@ -99,8 +99,8 @@ class ReproduciblePyz(unittest.TestCase):
             self.assertNotIn("-m zipapp", text, rel)
         ci = read(".github/workflows/ci.yml")
         self.assertNotIn("python -m zipapp", ci)
-        self.assertIn("ARX_PYZ=dist/arx.pyz packaging/build-deb.sh", ci)
-        self.assertIn("ARX_PYZ=dist/arx.pyz packaging/build-rpm.sh", ci)
+        self.assertIn("ARX_PYZ=dist/arx.pyz bash packaging/build-deb.sh", ci)
+        self.assertIn("ARX_PYZ=dist/arx.pyz bash packaging/build-rpm.sh", ci)
 
 
 @unittest.skipUnless(shutil.which("dpkg-deb") and sys.platform.startswith("linux"), "hace falta dpkg-deb (Linux)")

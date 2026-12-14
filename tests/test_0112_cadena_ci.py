@@ -78,6 +78,37 @@ class ReleaseGates(unittest.TestCase):
     def test_the_tag_is_checked_before_anything_is_built(self):
         self.assertIn("Tag must match __version__", self.jobs["build-package"])
 
+    def test_candidates_never_wait_for_the_pages_reviewer(self):
+        """O-H9: una rc/a/b usa repo-check, no github-pages (con revisor obligatorio, cada candidata esperaría)."""
+        env = self.jobs["repos"].split("    environment:\n", 1)[1].split("\n    concurrency:", 1)[0]
+        for part in ("!contains(github.ref_name, 'rc')", "!contains(github.ref_name, 'a')",
+                     "!contains(github.ref_name, 'b')", "'repo-check'"):
+            self.assertIn(part, env)
+
+    def test_one_pages_deployment_at_a_time_and_only_the_highest_stable_tag(self):
+        """O-H8 y S-H7: repos y repo-refresh comparten el grupo «pages»; los dos comprueban la mayor etiqueta
+        estable antes de publicar, y el refresco también que sigue siendo «latest» y no es menor que lo publicado."""
+        refresh = jobs(read(".github/workflows/repo-refresh.yml"))
+        for block in (self.jobs["repos"], refresh["refresh"]):
+            self.assertIn("group: pages", block)
+            self.assertIn("packaging/latest-stable-tag.sh", block)
+        due = refresh["due"]
+        self.assertIn("dpkg --compare-versions", due)
+        self.assertIn("is not the highest stable tag", due)
+        self.assertIn("GITHUB_STEP_SUMMARY", due)
+        self.assertIn('name: "re-sign the repository of ${{ needs.due.outputs.tag }}"', refresh["refresh"])
+        self.assertIn("Still the latest stable release", refresh["refresh"])
+        wf = read(".github/workflows/repo-refresh.yml")
+        self.assertRegex(wf, r'(?m)^  VALID_DAYS: "\d+"')
+        self.assertRegex(wf, r'(?m)^  REFRESH_BELOW_DAYS: "\d+"')
+        self.assertIn('ARX_REPO_VALID_DAYS="$VALID_DAYS"', wf)
+
+    def test_both_builds_happen_in_the_same_pinned_builder(self):
+        """O-H10/S-H11: lo publicado y la comprobación se construyen en el mismo contenedor fijado por digest."""
+        self.assertIn("packaging/in-builder.sh", self.jobs["build-package"])
+        self.assertIn("packaging/in-builder.sh bash packaging/check-reproducible.sh", self.jobs["reproducible"])
+        self.assertIn("scripts/ci-image builder", read("packaging/in-builder.sh"))
+
 
 class Permissions(unittest.TestCase):
     """05-A4: GITHUB_TOKEN de solo lectura arriba en cada workflow; se eleva solo donde hace falta."""
@@ -148,15 +179,54 @@ class Pinning(unittest.TestCase):
         self.assertIn('"/.github/ci-images"', text)
         self.assertIn("package-ecosystem: github-actions", text)
 
-    def test_ruff_has_a_fixed_version(self):
-        self.assertRegex(read(".github/workflows/ci.yml"), r"pipx run --spec ruff==\d+\.\d+\.\d+ ruff check")
-        self.assertNotIn("pipx run ruff check", read(".github/workflows/ci.yml"))
+    def test_ruff_has_a_fixed_version_and_hashes(self):
+        req = read(".github/lint/requirements.txt")
+        self.assertRegex(req, r"(?m)^ruff==\d+\.\d+\.\d+ \\$")
+        self.assertGreaterEqual(len(re.findall(r"--hash=sha256:[0-9a-f]{64}", req)), 2)
+        ci = read(".github/workflows/ci.yml")
+        self.assertIn("--require-hashes", ci)
+        self.assertIn(".github/lint/requirements.txt", ci)
+        self.assertNotIn("pipx run", ci)
+
+    def test_dependabot_groups_and_watches_every_pinned_image(self):
+        text = read(".github/dependabot.yml")
+        self.assertIn('"/lab/systemd"', text)
+        self.assertEqual(text.count("groups:"), 2)                       # una PR semanal por ecosistema (O-H10)
+        self.assertIn("package-ecosystem: pip", text)
+
+    def test_the_labs_that_gate_the_release_use_pinned_images(self):
+        """S-H12: lab, el job que es puerta de la release, corre contenedores: por digest, como los demás."""
+        for rel in ("lab/lib.sh", "lab/docker-lab.sh", "lab/containers-lab.sh", "lab/stress-lab.sh"):
+            text = read(rel)
+            self.assertNotRegex(text, r"(?m)docker run[^\n]*\b(ubuntu|debian|alpine|nginx):[\w.-]+\s", rel)
+        self.assertRegex(read("lab/systemd/Dockerfile"), r"(?m)^FROM ubuntu:22\.04@sha256:[0-9a-f]{64}$")
 
     def test_actions_stay_pinned_by_sha(self):
         d = os.path.join(ROOT, ".github", "workflows")
         for name in sorted(os.listdir(d)):
             for use in re.findall(r"uses: (\S+)", read(f".github/workflows/{name}")):
                 self.assertRegex(use, r"@[0-9a-f]{40}$", (name, use))
+
+
+@unittest.skipUnless(shutil.which("git"), "hace falta git")
+class LatestStableTag(unittest.TestCase):
+    """S-H7: la mayor etiqueta estable, la única que repos publica y repo-refresh vuelve a firmar."""
+
+    def test_rc_and_lexicographic_traps(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        git = ["git", "-C", d, "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q", d], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        for t in ("v0.0.9", "v0.0.10", "v0.1.1", "v0.1.1.1", "v0.1.2rc1", "v0.1.10rc2", "v0.1.2", "v0.1.2a1"):
+            subprocess.run(git + ["tag", t], check=True)
+        r = subprocess.run(["sh", os.path.join(ROOT, "packaging", "latest-stable-tag.sh"), d], capture_output=True,
+                           text=True)
+        self.assertEqual(r.stdout.strip(), "v0.1.2", r.stderr)
+        subprocess.run(git + ["tag", "v0.1.10"], check=True)       # 10 > 2, no por orden alfabético
+        r = subprocess.run(["sh", os.path.join(ROOT, "packaging", "latest-stable-tag.sh"), d], capture_output=True,
+                           text=True)
+        self.assertEqual(r.stdout.strip(), "v0.1.10")
 
 
 class Snap(unittest.TestCase):

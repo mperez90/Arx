@@ -24,8 +24,11 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Lint (errores reales, no estilo; ruff con versión fija, 05-A8)
-        run: pipx run --spec ruff==0.17.7 ruff check src tests scripts/vaccine_tool.py --select F,E9
+      - name: Lint (errores reales, no estilo; ruff fijado por versión y hash, 05-A8 y S-H12)
+        run: |
+          python -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install -q --require-hashes --only-binary :all: -r .github/lint/requirements.txt
+          "$RUNNER_TEMP/lint/bin/ruff" check src tests scripts/vaccine_tool.py packaging/pgp.py packaging/build-pyz.py --select F,E9
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
@@ -122,11 +125,15 @@ jobs:
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != versión v$v"; exit 1; }
 
       # 05-A7: un único arx.pyz (packaging/build-pyz.py), el que llevan el .deb, el .rpm y la release, con las fechas del
-      # commit (SOURCE_DATE_EPOCH): el job reproducible lo reconstruye desde cero y tiene que salir idéntico.
-      - name: Build arx.pyz (reproducible)
+      # commit (SOURCE_DATE_EPOCH), construidos en el constructor fijado por digest (O-H10): el job reproducible los
+      # reconstruye desde cero en el mismo y tienen que salir idénticos.
+      - name: Build arx.pyz, .deb and .rpm in the pinned builder (reproducible)
         run: |
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python packaging/build-pyz.py dist/arx.pyz
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
+          packaging/in-builder.sh sh -c 'python3 packaging/build-pyz.py dist/arx.pyz &&
+            ARX_PYZ=dist/arx.pyz bash packaging/build-deb.sh >/dev/null && ARX_PYZ=dist/arx.pyz bash packaging/build-rpm.sh >/dev/null'
+          ls -l dist
 
       - name: Smoke test — CLI runs
         run: |
@@ -134,14 +141,6 @@ jobs:
           python dist/arx.pyz status
           python dist/arx.pyz license status
           python dist/arx.pyz service status
-
-      - name: Build .deb
-        run: ARX_PYZ=dist/arx.pyz packaging/build-deb.sh
-
-      - name: Build .rpm (W9; rpmbuild from Ubuntu's rpm package)
-        run: |
-          sudo apt-get install -y -qq rpm >/dev/null
-          ARX_PYZ=dist/arx.pyz packaging/build-rpm.sh
 
       - name: Install & verify the .rpm on Rocky 9 (python3.11) and Fedora, without systemd
         run: |
@@ -309,15 +308,13 @@ jobs:
         with:
           name: arx-packages
           path: published
-      - name: Tools
-        run: sudo apt-get -qq update && sudo apt-get -qq install -y rpm rpm2cpio cpio >/dev/null
-      - name: Rebuild from scratch and compare
-        run: packaging/check-reproducible.sh published
+      - name: Rebuild from scratch in the same pinned builder and compare
+        run: packaging/in-builder.sh bash packaging/check-reproducible.sh published
       - name: Where they differ (diffoscope)
         if: failure()
         run: |
-          sudo apt-get -qq install -y diffoscope-minimal >/dev/null 2>&1 || true
-          packaging/check-reproducible.sh published || true
+          sudo apt-get -qq update && sudo apt-get -qq install -y diffoscope-minimal >/dev/null 2>&1 || true
+          for f in dist-rebuild/*; do [ -f "$f" ] && diffoscope --text - "published/${f##*/}" "$f" | head -n 300; done || true
 
   # 05-A1/A2/A5: los pasos de repos y release con llaves de usar y tirar (la forma de la ceremonia: la llave heredada y
   # la nueva con solo su subclave en la «CI»), sin publicar nada, y después install.sh de punta a punta en un contenedor
@@ -374,8 +371,16 @@ jobs:
       contents: read
       pages: write
       id-token: write
+    # O-H9: solo una versión estable usa github-pages (y su revisor); una candidata (rc/a/b) o lanzado a mano, repo-check.
+    # Si esta expresión y el paso «kind» discreparan, sin el secreto del environment no se firma nada: falla cerrado.
     environment:
-      name: ${{ (startsWith(github.ref, 'refs/tags/v') && 'github-pages') || 'repo-check' }}
+      name: >-
+        ${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, 'rc') && !contains(github.ref_name, 'a')
+        && !contains(github.ref_name, 'b')) && 'github-pages' || 'repo-check' }}
+    # O-H8: un solo despliegue de Pages a la vez, compartido con repo-refresh
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -450,6 +455,11 @@ jobs:
         with:
           name: arx-repos
           path: site
+      - name: The highest stable tag (S-H7; relaunching an old tag never republishes an older Arx)
+        if: steps.kind.outputs.publish == 'true'
+        run: |
+          highest=$(packaging/latest-stable-tag.sh "https://github.com/${GITHUB_REPOSITORY}.git")
+          [ "$highest" = "$GITHUB_REF_NAME" ] || { echo "::error::$GITHUB_REF_NAME is not the highest stable tag ($highest)"; exit 1; }
       - name: Pages artifact
         if: steps.kind.outputs.publish == 'true'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

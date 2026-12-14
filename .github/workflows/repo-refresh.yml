@@ -1,13 +1,15 @@
 name: repo-refresh
 
-# Revisión 0.1.2, 05-A5: el Release del repositorio APT caduca (Valid-Until, 30 días) para que nadie (quien controle el
-# sitio, o alguien en medio) pueda seguir sirviendo uno viejo para siempre y dejar a los clientes sin actualizaciones.
-# Hay que volver a firmarlo antes: cada semana se mira cuánto le queda al publicado y, con menos de 14 días (o a mano),
-# se reconstruye el sitio desde los paquetes de la última versión estable, verificados con la llave publicada, y se
-# firma y publica otra vez. Cada versión nueva ya renueva el plazo. La firma usa el secreto del environment
-# github-pages (revisor obligatorio, 05-A2): sin versiones nuevas, una aprobación cada ~16 días.
-# Si nadie la aprueba, apt dice «Release file … is expired» y los clientes dejan de recibir versiones (siguen con la
-# que tienen): falla cerrado, y es visible.
+# Revisión 0.1.2, 05-A5: el Release del repositorio APT caduca (Valid-Until) para que nadie (quien controle el sitio, o
+# alguien en medio) pueda seguir sirviendo uno viejo para siempre y dejar a los clientes sin actualizaciones. Hay que
+# volver a firmarlo antes: cada semana se mira cuánto le queda al publicado y, con menos de REFRESH_BELOW_DAYS (o a
+# mano), se reconstruye el sitio desde los paquetes de la última versión estable, verificados con la llave publicada, y
+# se firma y publica otra vez. Cada versión nueva ya renueva el plazo. La firma usa el secreto del environment
+# github-pages (revisor obligatorio, 05-A2).
+# Si nadie la aprueba, `apt update` sale con 100 («Release file … is expired») y los clientes se quedan en la versión
+# que tienen: falla cerrado y se ve. Los dos plazos se deciden aquí (decisión de Mauricio: 30/14 o 60/30).
+# S-H7: solo se vuelve a firmar la MAYOR etiqueta estable, que tiene que seguir siendo «latest» y no puede ser menor que
+# la versión publicada; el nombre del job que se aprueba lleva la versión.
 
 on:
   schedule:
@@ -22,9 +24,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: repo-refresh
-  cancel-in-progress: false
+env:
+  VALID_DAYS: "30"            # ARX_REPO_VALID_DAYS de build-repos.sh
+  REFRESH_BELOW_DAYS: "14"
 
 jobs:
   due:
@@ -33,6 +35,7 @@ jobs:
       due: ${{ steps.check.outputs.due }}
       tag: ${{ steps.check.outputs.tag }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,20 +43,34 @@ jobs:
         run: |
           set -euo pipefail
           base="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
-          tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)   # la «latest»: nunca una candidata
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx 'SHA256SUMS.asc'; then
-            echo "$tag has no SHA256SUMS.asc (before 0.1.2): its repository has no Valid-Until, nothing to refresh"
+          latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)   # la «latest»: nunca una candidata
+          highest=$(packaging/latest-stable-tag.sh "https://github.com/${GITHUB_REPOSITORY}.git")
+          echo "tag=$latest" >> "$GITHUB_OUTPUT"
+          if [ "$latest" != "$highest" ]; then
+            echo "::error::the release marked latest ($latest) is not the highest stable tag ($highest): not signing it again"
+            echo "due=false" >> "$GITHUB_OUTPUT"; exit 1
+          fi
+          if ! gh release view "$latest" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx 'SHA256SUMS.asc'; then
+            echo "$latest has no SHA256SUMS.asc (before 0.1.2): its repository has no Valid-Until, nothing to refresh"
             echo "due=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          published=$(curl -fsSL "$base/apt/dists/stable/main/binary-all/Packages" | sed -n 's/^Version: //p' | head -n 1) || published=""
+          want=${latest#v}
+          if [ -n "$published" ] && dpkg --compare-versions "$want" lt "$published"; then
+            echo "::error::$latest is older than the published $published: not signing it again"
+            echo "due=false" >> "$GITHUB_OUTPUT"; exit 1
           fi
           left=-1
           until=$(curl -fsSL "$base/apt/dists/stable/InRelease" | sed -n 's/^Valid-Until: //p' | head -n 1) || until=""
           [ -n "$until" ] && left=$(( ( $(date -d "$until" +%s) - $(date +%s) ) / 86400 ))
-          echo "Valid-Until: ${until:-none} (${left} days left); latest stable release: $tag"
-          if [ "${FORCE:-false}" = true ] || [ "$left" -lt 14 ]; then echo "due=true" >> "$GITHUB_OUTPUT"
+          { echo "### Arx repository: $latest"
+            echo "- published: ${published:-?} · Valid-Until: ${until:-none} (${left} days left)"
+            echo "- re-sign when fewer than $REFRESH_BELOW_DAYS days are left; new validity: $VALID_DAYS days"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${FORCE:-false}" = true ] || [ "$left" -lt "$REFRESH_BELOW_DAYS" ]; then echo "due=true" >> "$GITHUB_OUTPUT"
           else echo "due=false" >> "$GITHUB_OUTPUT"; fi
 
   refresh:
+    name: "re-sign the repository of ${{ needs.due.outputs.tag }}"
     needs: due
     if: needs.due.outputs.due == 'true'
     runs-on: ubuntu-latest
@@ -63,6 +80,10 @@ jobs:
       id-token: write
     environment:
       name: github-pages
+    # O-H8: un solo despliegue de Pages a la vez, compartido con el job repos de ci.yml
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools
@@ -78,8 +99,9 @@ jobs:
           python3 packaging/pgp.py dearmor packaging/arx-archive-keyring.asc "$RUNNER_TEMP/keyring.gpg"
           gpgv --keyring "$RUNNER_TEMP/keyring.gpg" rel/SHA256SUMS.asc rel/SHA256SUMS
           (cd rel && sha256sum -c --ignore-missing SHA256SUMS)
+          python3 packaging/pgp.py rpm-key packaging/arx-archive-keyring.asc "$RUNNER_TEMP/RPM-GPG-KEY-arx"
           mkdir -p "$RUNNER_TEMP/rpmdb"
-          rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --import packaging/arx-archive-keyring.asc
+          rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --import "$RUNNER_TEMP/RPM-GPG-KEY-arx"
           rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --define '_pkgverify_level signature' --checksig rel/arx.noarch.rpm
           v=$(dpkg-deb -f rel/arx_all.deb Version | sed 's/~//')
           [ "v$v" = "$TAG" ] || { echo "::error::the .deb of $TAG says version $v"; exit 1; }
@@ -102,7 +124,7 @@ jobs:
           echo "ARX_REPO_KEYRING=$PWD/packaging/arx-archive-keyring.asc" >> "$GITHUB_ENV"
       - name: Build, sign and verify
         run: |
-          ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+          ARX_REPO_VALID_DAYS="$VALID_DAYS" ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
             packaging/build-repos.sh rel/arx_all.deb rel/arx.noarch.rpm site
           printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>' \
             '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.2.</p>' > site/index.html
@@ -113,6 +135,15 @@ jobs:
           docker run --rm -v "$PWD/site":/site:ro "$(scripts/ci-image rocky9)" bash -c 'd=$(mktemp -d) &&
             rpmkeys --dbpath "$d" --import /site/RPM-GPG-KEY-arx &&
             rpmkeys --dbpath "$d" --define "_pkgverify_level signature" --checksig /site/rpm/arx.noarch.rpm'
+      - name: Still the latest stable release (O-H8, S-H7)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.due.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [ "$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)" = "$TAG" ] \
+            && [ "$(packaging/latest-stable-tag.sh "https://github.com/${GITHUB_REPOSITORY}.git")" = "$TAG" ] \
+            || { echo "::error::a newer release appeared while this waited for approval: not publishing $TAG over it"; exit 1; }
       - name: Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

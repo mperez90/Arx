@@ -13,6 +13,7 @@
 # The pressures run as an unprivileged user ("intruder": what a CTF player has) or, for cpu and io, in Docker
 # containers (what the owner asked to see). Nothing leaves the host; everything stops at the end of the phase.
 set -uo pipefail
+ALPINE=$("$(dirname "$0")/../scripts/ci-image" alpine320)   # por digest (revisión 0.1.2, S-H12)
 KIND=${KIND:?KIND=baseline|cpu|mem|exec|pids|io|all}
 DUR=${DUR:-600}
 OUT=${OUT:-field-out}
@@ -73,7 +74,7 @@ pressure_on() {
     case $KIND in
         baseline) ;;
         cpu) for i in 1 2 3 4; do
-                 docker run -d --rm --name "stress-cpu-$i" alpine:3.20 sh -c \
+                 docker run -d --rm --name "stress-cpu-$i" "$ALPINE" sh -c \
                      "apk add -q --no-cache stress-ng >/dev/null && exec stress-ng --cpu $NPROC --timeout ${DUR}s" >/dev/null
              done ;;
         mem) # más de lo que hay: 4 procesos, cada uno un cuarto del 120 % de MemAvailable, escrito página a página (que
@@ -95,7 +96,7 @@ print("held", n, flush=True); time.sleep(10**6)' "$per" >>"$OUT/stress/mem-load.
         pids) $AS_INTRUDER timeout "$DUR" bash -c 'for i in $(seq 1 3000); do sleep 100000 & done; wait' \
                   >/dev/null 2>&1 & ;;
         io) for i in 1 2; do
-                docker run -d --rm --name "stress-io-$i" alpine:3.20 sh -c \
+                docker run -d --rm --name "stress-io-$i" "$ALPINE" sh -c \
                     "apk add -q --no-cache stress-ng >/dev/null && exec stress-ng --hdd 2 --hdd-bytes 1G --timeout ${DUR}s" >/dev/null
             done ;;
         all) KIND=cpu pressure_on; KIND=exec pressure_on; KIND=io pressure_on ;;
