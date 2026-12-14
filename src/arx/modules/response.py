@@ -1273,8 +1273,9 @@ def _pids_for_exe(exe: str, births: dict | None = None) -> list[int]:
         pid = int(name)
         try:
             before = procsig.birth_of(pid) if births is not None else None
-            # un dropper que se borra a sí mismo sigue vivo con exe "ruta (deleted)"
-            if os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)") != exe:
+            # un dropper que se borra a sí mismo sigue vivo con exe "ruta (deleted)"; uno cuyo hilo principal terminó
+            # (pthread_exit) se ve por sus hilos vivos (procsig.exe_of)
+            if procsig.exe_of(pid) != exe:
                 continue
             if _in_container(pid):
                 continue  # W2: la misma ruta dentro de un contenedor es OTRO fichero; un hallazgo del host no lo toca
@@ -5674,18 +5675,52 @@ def _hold_area() -> str | None:
     return path
 
 
+def _task_field(pid: int, tid: int, name: str) -> str:
+    try:
+        with open(f"/proc/{pid}/task/{tid}/{name}", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _live_tasks(pid: int) -> list[int]:
+    """Los hilos vivos de `pid` (los de /proc/<pid>/task que no son zombis). Revisión de la pista (S-A): un proceso cuyo
+    hilo principal hace pthread_exit sale «Z» en /proc/<pid>/stat pero sigue trabajando en otro hilo; tratarlo como un
+    zombi lo dejaba fuera del congelador. Sin /proc/<pid>/task legible, el propio pid si no es zombi."""
+    try:
+        tids = sorted(int(t) for t in os.listdir(f"/proc/{pid}/task") if t.isdigit())
+    except (OSError, ValueError):
+        return [pid] if _proc_state(pid) not in ("Z", "X", "") else []
+    live = []
+    for tid in tids[:4096]:
+        stat_ = _task_field(pid, tid, "stat")
+        state = stat_.rsplit(")", 1)[1].split()[0] if ")" in stat_ else ""
+        if state and state not in ("Z", "X"):
+            live.append(tid)
+    return live
+
+
+def _task_cgroup(pid: int, tid: int) -> str:
+    for line in _task_field(pid, tid, "cgroup").splitlines():
+        if line.startswith("0::"):
+            return line[3:].strip().strip("/")
+    return ""
+
+
 def _move_into(cell: str, pid: int, birth: int | None) -> str | None:
     """Mete ESE proceso (pid + nacimiento, por su pidfd) en `cell` escribiendo en su cgroup.procs, y comprueba después
-    que es el mismo y que está dentro. Devuelve su cgroup de origen, o None (zombi, recogido, otro, sin permiso)."""
+    que es el mismo y que TODOS sus hilos vivos están dentro. Devuelve su cgroup de origen, o None (zombi sin hilos
+    vivos, recogido, otro, sin permiso). Un líder zombi con hilos vivos entra: cgroup.procs mueve sus hilos."""
     if not isinstance(birth, int):
         return None
     proc = procsig.acquire(pid, birth=birth)
     if proc is None:
         return None
     try:
-        if _proc_state(pid) in ("Z", "X", ""):
-            return None   # un zombi conserva su cgroup: ni se mueve ni cuenta como retenido
-        origin = _cgroup_of(pid)
+        live = _live_tasks(pid)
+        if not live:
+            return None   # un zombi de verdad conserva su cgroup: ni se mueve ni cuenta como retenido
+        origin = _task_cgroup(pid, live[0]) or _cgroup_of(pid)
         if not origin or _in_container(pid):
             return None
         try:
@@ -5694,7 +5729,9 @@ def _move_into(cell: str, pid: int, birth: int | None) -> str | None:
         except OSError:
             return None
         alive = proc.fd is None or procsig._unreaped(proc.fd)
-        if not (alive and procsig.birth_of(pid) == birth and _cgroup_of(pid) == cell):
+        live = _live_tasks(pid)
+        if not (alive and procsig.birth_of(pid) == birth and live
+                and all(_task_cgroup(pid, t) == cell for t in live)):
             return None
         return origin
     finally:
@@ -5803,12 +5840,22 @@ def _prepare_hold(finding: dict) -> None:
 
 
 def _pid_held(pid: int, revert: dict) -> bool:
-    """¿Este proceso sigue retenido? Parado por SIGSTOP, o dentro de un cgroup de Arx congelado (un congelado que
-    recibió SIGCONT ya no sale como «T», pero sigue sin correr)."""
-    if _proc_state(pid) in ("T", "t"):
-        return True
-    cg = _cgroup_of(pid) or ""
-    return cg in (revert.get("frozen") or []) and _cgroup_frozen(cg)
+    """¿Este proceso sigue retenido? Cada hilo vivo, parado por SIGSTOP o dentro de un cgroup de Arx congelado (un
+    congelado que recibió SIGCONT ya no sale como «T», pero sigue sin correr). Se mira hilo a hilo: un líder zombi con
+    otro hilo trabajando no está retenido por estar «Z» (revisión de la pista, S-A)."""
+    frozen = [c for c in revert.get("frozen") or [] if isinstance(c, str)]
+    live = _live_tasks(pid)
+    if not live:
+        return False
+    for tid in live:
+        stat_ = _task_field(pid, tid, "stat")
+        state = stat_.rsplit(")", 1)[1].split()[0] if ")" in stat_ else _proc_state(pid)
+        if state in ("T", "t"):
+            continue
+        cg = _task_cgroup(pid, tid) or (_cgroup_of(pid) if tid == pid else "")
+        if not (cg in frozen and _cgroup_frozen(cg)):
+            return False
+    return True
 
 
 def _freeze_cgroup(path: str, on: bool) -> bool:
