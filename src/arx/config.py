@@ -330,6 +330,13 @@ UNWRITABLE_PATHS_MAX = 256
 # La capa en memoria de lo `soft` que no cupo: ruta → (bytes del JSON, firma del fichero cuando falló)
 OVERLAY_MAX_BYTES = 64 << 20
 _overlay: dict[str, tuple[bytes, tuple | None]] = {}
+# R-N3 (0.1.2): un cerrojo por fichero (por franjas: memoria fija) que comparten write_json y el volcado de la capa. Sin
+# él, una escritura de otro hilo entre la lectura de la capa y el volcado se perdía (el volcado escribía lo de antes)
+_WRITE_STRIPES = tuple(threading.RLock() for _ in range(64))
+
+
+def _write_lock(key: str) -> threading.RLock:
+    return _WRITE_STRIPES[hash(key) % len(_WRITE_STRIPES)]
 
 
 def degrade_when_unwritable(on: bool = True) -> None:
@@ -426,14 +433,24 @@ def flush_overlays() -> int:
         return 0
     done = 0
     for key in list(_overlay):
-        raw = _overlaid(Path(key))
-        if raw is None:
-            continue
-        try:
-            if write_json(Path(key), _parse(raw), soft=True):
-                done += 1
-        except (OSError, ValueError):
-            continue
+        wrote = False
+        with _write_lock(key):   # R-N3: nadie escribe ese fichero mientras; y solo si la capa sigue siendo la misma
+            hit = _overlay.get(key)
+            if hit is None or _overlaid(Path(key)) is None:
+                continue
+            try:
+                data = _parse(hit[0])
+            except ValueError:
+                continue
+            if _overlay.get(key) is not hit or hit[1] != _file_sig(Path(key)):
+                continue   # alguien escribió entre medias (este mismo hilo, desde un observador): manda lo suyo
+            try:
+                ok, wrote = _write_json_locked(Path(key), data, soft=True)
+            except OSError:
+                continue
+            done += ok
+        if wrote:
+            _notify_written(Path(key))
     return done
 
 
@@ -485,6 +502,23 @@ def write_json(path: Path, data, soft: bool = False) -> bool:
     que se rehacen, cachés. Lo que protege (un código de un solo uso, un offset que evita repetir una orden, un permiso
     que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir."""
     path = Path(path)
+    with _write_lock(str(path)):
+        ok, wrote = _write_json_locked(path, data, soft)
+    if wrote:
+        _notify_written(path)
+    return ok
+
+
+def _notify_written(path: Path) -> None:
+    for obs in list(_write_observers):
+        try:
+            obs(path)
+        except Exception:  # noqa: BLE001 - observar nunca rompe una escritura
+            pass
+
+
+def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
+    """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
@@ -499,7 +533,7 @@ def write_json(path: Path, data, soft: bool = False) -> bool:
         if _overlay:   # lo del disco vuelve a ser lo de ahora: lo que esperaba en memoria ya no vale
             with _events_lock:
                 _overlay.pop(key, None)
-        return True
+        return True, False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -517,7 +551,7 @@ def write_json(path: Path, data, soft: bool = False) -> bool:
     except OSError as e:
         if note_unwritable(path, e) and soft and _degrade[0]:
             _remember_unwritten(key, raw, path)
-            return False
+            return False, False
         raise
     _fsync_dir(path.parent)
     _note_written(path)
@@ -527,12 +561,7 @@ def write_json(path: Path, data, soft: bool = False) -> bool:
     if key not in _last_written and len(_last_written) >= WRITE_MEMORY_MAX:
         _last_written.pop(next(iter(_last_written)))  # acotado: lo más antiguo se olvida y se vuelve a escribir una vez
     _last_written[key] = (digest, _file_sig(path))
-    for obs in list(_write_observers):
-        try:
-            obs(path)
-        except Exception:  # noqa: BLE001 - observar nunca rompe una escritura
-            pass
-    return True
+    return True, True
 
 
 # ── el cerrojo de estado ─────────────────────────────────────────────────────

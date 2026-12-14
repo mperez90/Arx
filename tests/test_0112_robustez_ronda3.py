@@ -22,6 +22,8 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
+from _fulldisk import FullDisk  # noqa: E402
+
 from arx import config  # noqa: E402
 from arx.modules import logchain, response, vitals, witness  # noqa: E402
 from arx.modules import witness_cli as wcli  # noqa: E402
@@ -368,6 +370,59 @@ class WitnessBodySize(WitnessBase):
         witness.beat_once()
         self.assertEqual(self.w.agents[aid]["chain"]["seq"], logchain.head()["seq"])
         self.assertIsNone(witness.status()["targets"][0].get("last_error"))
+
+
+# ── R-N3: el volcado de la capa no pisa una escritura más nueva ──────────────────────────────────────────
+class OverlayFlush(Base):
+    def setUp(self):
+        super().setUp()
+        config.degrade_when_unwritable(True)
+        self.p = response._blocks_path()
+        config.write_json(self.p, [{"fp": "a"}], soft=True)
+        with FullDisk(os.environ["ARX_STATE_DIR"], free=0):
+            self.assertFalse(config.write_json(self.p, [{"fp": "a"}, {"fp": "b"}], soft=True))
+        self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["a", "b"])
+
+    def test_rn3_a_write_between_reading_the_overlay_and_flushing_it_is_not_lost(self):
+        """poc17: lo escrito entre la lectura de la capa y el volcado (el bloqueo «c») desaparecía."""
+        real_parse = config._parse
+        fired = []
+
+        def parse_and_interleave(raw):
+            if not fired:
+                fired.append(1)
+                with config.locked():
+                    blocks = config.read_json(self.p, [])
+                    config.write_json(self.p, blocks + [{"fp": "c"}], soft=True)
+            return real_parse(raw)
+        with mock.patch.object(config, "_parse", parse_and_interleave):
+            config.flush_overlays()
+        self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["a", "b", "c"])
+        self.assertFalse(config.has_overlay(self.p))
+
+    def test_rn3_another_thread_waits_for_the_flush_and_writes_after_it(self):
+        import threading
+        real_parse = config._parse
+        started, done = threading.Event(), threading.Event()
+
+        def writer():
+            started.set()
+            config.write_json(self.p, [{"fp": "a"}, {"fp": "b"}, {"fp": "c"}], soft=True)
+            done.set()
+
+        def parse_slow(raw):
+            t = threading.Thread(target=writer)
+            t.start()
+            started.wait(2)
+            self.assertFalse(done.wait(0.3))   # espera al cerrojo de ese fichero
+            self.threads.append(t)
+            return real_parse(raw)
+        self.threads = []
+        with mock.patch.object(config, "_parse", parse_slow):
+            self.assertEqual(config.flush_overlays(), 1)
+        for t in self.threads:
+            t.join(5)
+        self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["a", "b", "c"])
 
 
 if __name__ == "__main__":
