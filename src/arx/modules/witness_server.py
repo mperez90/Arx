@@ -514,6 +514,9 @@ class Witness:
             if not v.problems:
                 for g in accepted:
                     self._maybe_rootkit(a, g)
+            for g in accepted:   # R-N1: lo que el servidor dice que borró su retención, contra la copia de aquí
+                if '"log_rotated"' in g and '"removed_seq"' in g:
+                    self._check_removed(a, g, now)
             if v.kkey is not None:    # la llave avanza también aquí, por la misma cadena: el testigo guarda la de ahora
                 chain["key"], chain["key_ep"] = v.kkey.hex(), v.kep
             for prob in v.problems[:3]:
@@ -534,6 +537,67 @@ class Witness:
         if gap is not None:
             return 409, {"ok": False, "want_from": gap, "ack": ack}
         return 200, {"ok": True, "ack": ack}
+
+    def _check_removed(self, a: dict, text: str, now: float) -> None:
+        """Revisión R-N1: en el servidor, un borrado de root con la llave de ahora y la retención no se distinguen. El
+        testigo sí: tiene las líneas. Coteja el rango que dice el `log_rotated` (cuántas, su sha256, la cabeza de la
+        última) con su copia, y avisa también si lo borrado era reciente (alguien llenando el registro)."""
+        obj = logchain.parse(text.encode("utf-8", "surrogatepass")) or {}
+        rng = obj.get("removed_seq")
+        if not (isinstance(rng, list) and len(rng) == 2 and all(isinstance(x, int) for x in rng)):
+            return
+        lo, hi = rng
+        chain_id = obj.get("removed_chain")
+        want_n = obj.get("removed_lines")
+        # la copia, por tramos de cadena: un génesis (`id`) abre uno nuevo; una continuación (`cont`, primera línea de
+        # cada fichero apartado) pone nombre al tramo sin nombre del principio (lo de antes de la primera rotación)
+        segs: list[dict] = [{"id": None, "h": hashlib.sha256(), "n": 0, "head": None, "young": 0}]
+        try:
+            for _n, raw in logchain.lines_of(self._copy_path(a["id"])):
+                line = logchain.parse(raw) or {}
+                chain = line.get(logchain.FIELD)
+                if not isinstance(chain, dict):
+                    continue
+                cont = chain.get("cont") if isinstance(chain.get("cont"), dict) else {}
+                if chain.get("id"):
+                    segs.append({"id": chain["id"], "h": hashlib.sha256(), "n": 0, "head": None, "young": 0})
+                elif cont.get("id") and segs[-1]["id"] is None:
+                    segs[-1]["id"] = cont["id"]
+                elif cont.get("id") and cont["id"] != segs[-1]["id"]:
+                    segs.append({"id": cont["id"], "h": hashlib.sha256(), "n": 0, "head": None, "young": 0})
+                seq = chain.get("seq")
+                if not isinstance(seq, int) or not lo <= seq <= hi:
+                    continue
+                g = segs[-1]
+                g["h"].update(raw + b"\n")
+                g["n"] += 1
+                if seq == hi:
+                    g["head"] = logchain.head_of(line)
+                try:
+                    at = datetime.fromisoformat(str(line.get("at"))).timestamp()
+                    g["young"] += now - at < 30 * 86400
+                except (TypeError, ValueError):
+                    pass
+        except OSError:
+            return
+        mine = [g for g in segs if g["id"] == chain_id and g["n"]] or [g for g in segs[:1] if g["n"]]
+        if not mine:
+            return   # nada de ese rango llegó aquí (emparejado después): no hay con qué cotejar
+        g = mine[-1]
+        h, n, last_head, young = g["h"], g["n"], g["head"], g["young"]
+        if n and n == want_n and h.hexdigest() != obj.get("removed_sha256"):
+            self.alert(a, "crit", f"removed:{lo}-{hi}", tr("the history it says its retention removed (lines {a}-{b}) "
+                                                            "is NOT what the witness received: it was changed before "
+                                                            "being removed. The witness keeps the original.", a=lo, b=hi))
+        elif last_head is not None and obj.get("removed_last_head") and last_head != obj["removed_last_head"]:
+            self.alert(a, "crit", f"removed:{lo}-{hi}", tr("the last line it says its retention removed (line {b}) is "
+                                                            "NOT the one the witness received. The witness keeps the "
+                                                            "original.", b=hi))
+        if young:   # como en el servidor (log_flooded): medio, y una vez por hora aunque la retención siga
+            self.alert(a, "med", "removed-young", tr("its log retention removed {n} line(s) less than 30 "
+                                                                  "days old (lines {a}-{b}): something may be filling "
+                                                                  "its log to push evidence out. The witness keeps "
+                                                                  "them.", n=young, a=lo, b=hi))
 
     # silencio
     def check_silence(self) -> int:

@@ -151,7 +151,9 @@ class Retention(LogBase):
         self.assertTrue(rep["anchored"])
         self.assertEqual(rep["mac_ok"], rep["sealed"])
 
-    def test_r3_without_its_key_steps_the_anchor_is_said_to_be_older_never_forged(self):
+    def test_rn1_an_anchor_that_cannot_be_applied_is_not_ok_and_never_forged(self):
+        """Verificación R-N1: sin sus pasos de llave el ancla no se puede aplicar; antes salía ✓ con salida 0. Ahora
+        ok=False con el motivo, y nunca «esta línea se falsificó»."""
         self.add("a", T0)
         anchor = self.anchor()
         with mock.patch.object(logchain, "ROTATE_KEEP", 3), mock.patch.object(logchain, "_key_steps_of",
@@ -159,10 +161,11 @@ class Retention(LogBase):
             for i in range(60):
                 self.add(f"cosa {i:03d}", T0 + 1200 * (i + 1))
         rep = logchain.verify(self.log, anchor_key=anchor, history=True)
-        self.assertTrue(rep["ok"], rep["problems"][:3])
-        self.assertIn("anterior al fichero más viejo", rep["anchor_note"])
+        self.assertFalse(rep["ok"])
+        self.assertIn("no se pudo aplicar el ancla", rep["anchor_note"])
         self.assertFalse(rep["anchored"])
         self.assertFalse([p for p in rep["problems"] if "falsific" in p["what"]])
+        self.assertEqual(rep["missing"]["from"], 0)
 
     def test_r4_removing_the_oldest_files_is_seen_by_verify_and_by_the_minute_check(self):
         """Revisión R4 (poc1): borrar los apartados más viejos, o todos, no lo notaba nadie en el servidor."""

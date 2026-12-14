@@ -2320,11 +2320,24 @@ which reaches the witness in seconds. Lines from versions before 0.1.0 are ancho
 sealed line. Do not rotate or edit `incidents.jsonl` with other tools: Arx would report it as tampering.
 
 **Arx rotates it itself, sealed** (since 0.1.2). When the file passes 32 MB, or the month changes and it has more than
-1 MB, it is set aside as `incidents-<date>.jsonl` and the chain goes on in a new `incidents.jsonl`: its first line is
-the next line of the same chain and carries the name, size and SHA-256 of the file it continues. `arx log verify`
-checks the set-aside files and the current one as one chain, and that each file anchors exactly the one before; the
-witness sees one more line. The 12 newest set-aside files are kept (`log_keep_files` in the configuration); removing
-an older one is written in the log itself.
+1 MB, it is set aside as `incidents-<number>-<date>.jsonl` and the chain goes on in a new `incidents.jsonl`: its
+first line is the next line of the same chain and carries the name, size and SHA-256 of the file it continues.
+`arx log verify` checks the set-aside files and the current one as one chain, and that each file anchors exactly the
+one before; the witness sees one more line. The 12 newest set-aside files are kept (`log_keep_files` in the
+configuration). Before removing an older one, Arx writes a sealed `log_rotated` line with the files, the range of
+line numbers that goes with them, their SHA-256 and the hash of the last one; the witness compares that with its own
+copy and alerts (critical) if what the server says it removed is not what it received. A file with the same name
+pattern that Arx did not write (a copy of yours) is not verified as part of the log and is never removed: Arx tells
+you once (`log_foreign_file`).
+
+**What the log on the server can prove, and what it cannot.** On the server, `arx log verify` proves that the lines it
+still has are chained, in order, and sealed; with an anchor kept off the server it also proves that nobody rewrote
+them. It cannot tell a normal retention from a root user who deletes the oldest files with the current key: both look
+the same from inside. That is why `arx log verify` always says which line numbers are no longer on the server
+("lines 0-1234 of the chain are not on this server") and that only the witness that received them can prove what they
+said. If your anchor is older than the oldest file kept and the key steps in between are gone, the anchor cannot be
+applied: `arx log verify` says so and exits with an error; it never reports that as a forged line. The witness keeps
+its copy: for what the server deleted, `arx witness verify <server>` on the witness is the proof.
 
 **With the disk full** Arx keeps watching and acting: what it cannot write (up to 256 incidents) waits in memory and is
 written, in order, as soon as there is room; it tells you once (`disk_full`, high) and warns before that when little

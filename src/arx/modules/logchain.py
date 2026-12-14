@@ -735,9 +735,18 @@ def rotated_files(path: Path) -> list[Path]:
         seen.add(name)
         chain.insert(0, cands[name])
         cont = _first_cont(cands[name])
-    rest = sorted((p for n, p in cands.items() if n not in seen),
-                  key=lambda p: (_rot_number(p.name, path.stem) is None, _rot_number(p.name, path.stem) or 0, p.name))
+    # R-N5: fuera de la cadena solo cuentan los nombres con contador (de Arx); un fichero ajeno con el mismo patrón
+    # (una copia del administrador) no se verifica como parte del registro ni lo borra la retención: se avisa
+    rest = sorted((p for n, p in cands.items() if n not in seen and _rot_number(n, path.stem) is not None),
+                  key=lambda p: (_rot_number(p.name, path.stem) or 0, p.name))
     return rest + chain
+
+
+def foreign_files(path: Path) -> list[str]:
+    """Ficheros con el patrón de los apartados que no son de Arx (ni con contador ni en la cadena)."""
+    path = Path(path)
+    mine = {p.name for p in rotated_files(path)}
+    return sorted(p.name for p in _candidates(path) if p.name not in mine)
 
 
 def _sha_of(fd: int, size: int) -> str:
@@ -891,11 +900,29 @@ def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
     return st
 
 
+def _keysteps_path() -> Path:
+    return config.state_dir() / "logchain-keysteps.json"
+
+
+def _load_keysteps() -> tuple[list, str | None]:
+    """Los pasos de llave guardados aparte y el sha256 de lo leído (None si no hay fichero)."""
+    try:
+        raw = _keysteps_path().read_bytes()
+    except OSError:
+        return [], None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return [], hashlib.sha256(raw).hexdigest()
+    steps = data.get("steps") if isinstance(data, dict) else None
+    return ([s for s in steps if isinstance(s, list) and len(s) == 3] if isinstance(steps, list) else []), \
+        hashlib.sha256(raw).hexdigest()
+
+
 def _key_steps_of(files: list[Path], following: Path | None = None) -> list[list]:
     """Los pasos de la llave dentro de estos ficheros (del más viejo al más nuevo): [época desde, época hasta, cabeza]
-    = las llaves de esas épocas avanzaron con esa cabeza (la de la última línea escrita antes). Incluye los pasos que
-    ya traían los `log_rotated` de dentro (borrados anteriores), y el paso hasta la primera línea de `following` (el
-    fichero que queda): así son acumulativos y sin huecos entre un borrado y el siguiente."""
+    = las llaves de esas épocas avanzaron con esa cabeza (la de la última línea escrita antes), y el paso hasta la
+    primera línea de `following` (el fichero que queda): sin huecos entre un borrado y el siguiente."""
     steps: list[list] = []
     prev_ep, prev_head = None, None
     for f in [*files, *([following] if following is not None else [])]:
@@ -906,8 +933,6 @@ def _key_steps_of(files: list[Path], following: Path | None = None) -> list[list
                 chain = (obj or {}).get(FIELD)
                 if not isinstance(chain, dict) or not isinstance(chain.get("ep"), int) or "seq" not in chain:
                     continue
-                if obj.get("kind") == "log_rotated" and isinstance(obj.get("key_steps"), list) and not last_file:
-                    steps.extend(s for s in obj["key_steps"] if isinstance(s, list) and len(s) == 3)
                 ep = chain["ep"]
                 if prev_ep is not None and ep > prev_ep:
                     steps.append([prev_ep, ep, prev_head])
@@ -916,16 +941,83 @@ def _key_steps_of(files: list[Path], following: Path | None = None) -> list[list
                     break   # del que queda, solo su primera línea: el paso desde lo borrado
         except OSError:
             continue
+    return steps
+
+
+def _merge_steps(*lists) -> list[list]:
     out: list[list] = []
-    for st in sorted(steps, key=lambda s: (s[0], s[1])):
+    for st in sorted((s for lst in lists for s in lst), key=lambda s: (s[0], s[1])):
         if not out or st[0] >= out[-1][1]:
             out.append(st)
     return out[-KEY_STEPS_MAX:]
 
 
+def _removed_range(files: list[Path], chain_id: str | None, following: Path | None = None) -> dict:
+    """Qué líneas selladas de la cadena se van con estos ficheros: primer y último seq, cuántas, su sha256 (de los
+    bytes de cada línea con su salto, en orden: lo mismo que guarda el testigo) y la cabeza de la última. Con esto el
+    testigo coteja lo borrado con su copia (R-N1: en el servidor, un borrado de root y la retención no se distinguen).
+    Además se comprueba que siguen encadenadas (cada `prev` es la cabeza de la anterior, también con la primera línea
+    del fichero que queda): una cambiada a mano rompe la cadena aunque nadie pueda ya comprobar su sello, y la cabeza
+    de la última (que el testigo coteja aunque solo tenga parte del rango) responde por todas las de antes."""
+    h = hashlib.sha256()
+    first = last = last_head = broken = None
+    n = 0
+    cur = None
+    for f in files:
+        try:
+            for _n, raw in lines_of(f):
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD)
+                if not isinstance(chain, dict):
+                    continue
+                if chain.get("id"):
+                    cur = chain["id"]
+                elif isinstance(chain.get("cont"), dict) and chain["cont"].get("id"):
+                    cur = chain["cont"]["id"]
+                if not isinstance(chain.get("seq"), int) or cur != chain_id:
+                    continue
+                if last_head is not None and chain.get("prev") != last_head and broken is None:
+                    broken = chain["seq"]
+                h.update(raw + b"\n")
+                first = chain["seq"] if first is None else first
+                last, last_head = chain["seq"], head_of(obj)
+                n += 1
+        except OSError:
+            continue
+    if following is not None and last_head is not None and broken is None:
+        try:
+            for _n, raw in lines_of(following):
+                chain = (parse(raw) or {}).get(FIELD)
+                if isinstance(chain, dict) and isinstance(chain.get("seq"), int):
+                    if chain.get("seq") == last + 1 and chain.get("prev") != last_head:
+                        broken = chain["seq"]
+                    break
+        except OSError:
+            pass
+    return {"chain": chain_id, "from": first, "to": last, "lines": n, "sha256": h.hexdigest(), "last_head": last_head,
+            "broken": broken}
+
+
+_trimming = [False]   # la retención escribe en el registro (y eso puede rotar): una sola a la vez, sin anidarse
+
+
 def _trim_rotated(path: Path, now: float | None = None) -> list[str]:
-    """Lo que la retención quita, por la cadena (los más viejos). Antes de borrar se escribe `log_rotated` sellado
-    (qué se borra y los pasos de la llave que había dentro); si no se puede escribir, no se borra nada."""
+    if _trimming[0]:
+        return []   # una rotación dentro de la retención (su propia línea llenó el fichero): la de fuera sigue
+    _trimming[0] = True
+    try:
+        return _trim_rotated_once(path, now)
+    finally:
+        _trimming[0] = False
+
+
+def _trim_rotated_once(path: Path, now: float | None = None) -> list[str]:
+    """Lo que la retención quita, por la cadena (los más viejos). Antes de borrar:
+      · los pasos de la llave de lo que se va se suman a `logchain-keysteps.json` (aparte: en el registro hacían una
+        línea cada vez mayor que acababa por no caber en el latido del testigo, R-N2);
+      · se escribe `log_rotated` sellado con los nombres, el rango de seq borrado con su sha256 (el testigo lo coteja con
+        su copia) y el sha256 del fichero de pasos; si no se puede escribir, no se borra nada;
+      · el estado anota la intención (`removing`): un corte entre borrar y anotar no es un `log_tamper` falso (R-N4)."""
     now = time.time() if now is None else now
     files = rotated_files(path)
     keep = ROTATE_KEEP
@@ -945,8 +1037,30 @@ def _trim_rotated(path: Path, now: float | None = None) -> list[str]:
             continue
     names = [p.name for p in gone]
     following = files[len(gone)] if len(files) > len(gone) else Path(path)
+    st0 = _load_state()
+    old_steps, _sha = _load_keysteps()
+    steps = _merge_steps(old_steps, _key_steps_of(gone, following))
+    try:
+        config.write_json(_keysteps_path(), {"chain": st0.get("id"), "steps": steps})
+    except OSError:
+        return []   # sin los pasos guardados no se borra: un ancla vieja dejaría de poder comprobarse
+    _steps, steps_sha = _load_keysteps()
+    rng = _removed_range(gone, st0.get("id"), following)
+    if rng["broken"] is not None:
+        # R-N1: lo que la retención va a borrar se cambió después de escrito. Queda sellado antes de borrarlo (la copia
+        # del testigo tiene el original); la retención sigue: pararla por esto sería otra forma de llenar el disco
+        try:
+            append(path, _tamper(tr("a set-aside incident log file was changed before the retention removed it: the "
+                                    "chain breaks at line {seq} ({files}); the witness copy keeps the original",
+                                    seq=rng["broken"], files=", ".join(names)), st0,
+                                 {"files": names, "seq": rng["broken"]}))
+        except Exception:  # noqa: BLE001 - sin poder sellarlo no se borra nada
+            return []
     entry = {"at": _now_iso(), "kind": "log_rotated", "sev": "med" if early else "info", "removed": names,
-             "key_steps": _key_steps_of(gone, following), "fp_key": f"log_rotated|{names[-1]}",
+             "removed_seq": [rng["from"], rng["to"]], "removed_lines": rng["lines"],
+             "removed_sha256": rng["sha256"], "removed_last_head": rng["last_head"], "removed_chain": rng["chain"],
+             "removed_linked": rng["broken"] is None,
+             "key_steps_sha256": steps_sha, "fp_key": f"log_rotated|{names[-1]}",
              "detail": (tr("the incident log retention removed {removed} although it was less than {d} days old: "
                            "someone may be filling the log to push evidence out", removed=", ".join(early),
                            d=RETENTION_EARLY_DAYS) if early else
@@ -958,6 +1072,11 @@ def _trim_rotated(path: Path, now: float | None = None) -> list[str]:
         append(path, entry)
     except Exception:  # noqa: BLE001 - sin el registro sellado no se borra nada (se reintenta en la próxima rotación)
         return []
+    with config.locked("logchain"):   # la intención, antes de borrar (R-N4)
+        st = _load_state()
+        if st:
+            st["removing"] = names
+            _save_quietly(st)
     removed = []
     for p in gone:
         try:
@@ -973,6 +1092,7 @@ def _trim_rotated(path: Path, now: float | None = None) -> list[str]:
         if st:
             st["rotated"] = [e for e in (st.get("rotated") or []) if isinstance(e, dict)
                              and e.get("name") not in removed]
+            st.pop("removing", None)
             _save_quietly(st)
     return removed
 
@@ -985,10 +1105,13 @@ def _check_rotated(st: dict, path: Path) -> list[dict]:
         st["rotated"] = [i for i in (_file_ident(p) for p in rotated_files(path)) if i]
         return []
     out, keep = [], []
+    removing = set(st.get("removing") or [])
     for e in listed:
         if not isinstance(e, dict):
             continue
         now = _file_ident(Path(path).with_name(str(e.get("name"))))
+        if now is None and e.get("name") in removing:
+            continue   # la retención lo estaba borrando cuando se cortó (lo dice su log_rotated sellado)
         if now is None:
             out.append(_tamper(tr("a set-aside incident log file disappeared without Arx's retention: {name}",
                                   name=e.get("name")), st, {"file": e.get("name")}))
@@ -998,6 +1121,12 @@ def _check_rotated(st: dict, path: Path) -> list[dict]:
                                st, {"file": e.get("name"), "size": now["size"]}))
         keep.append(now)
     st["rotated"] = keep
+    if removing:   # lo ya borrado sale de la intención; lo que la retención aún no ha borrado sigue en ella
+        left = [n for n in removing if _file_ident(Path(path).with_name(str(n))) is not None]
+        if left:
+            st["removing"] = left
+        else:
+            st.pop("removing", None)
     return out
 
 
@@ -1258,24 +1387,26 @@ def _file_digest(path: Path) -> dict | None:
     return {"name": Path(path).name, "bytes": n, "sha256": h.hexdigest()}
 
 
-def _sealed_meta(opened: list[tuple[str, int]]) -> tuple[set, list, int | None]:
-    """Lo que los `log_rotated` sellados de los ficheros que quedan dicen: qué borró la retención y los pasos de la llave
-    de lo borrado; y la época de la primera línea sellada del fichero más viejo."""
+def _sealed_meta(opened: list[tuple[str, int]]) -> tuple[set, str | None, int | None, int | None]:
+    """Lo que los `log_rotated` sellados de los ficheros que quedan dicen: qué borró la retención y el sha256 de los pasos
+    de llave guardados aparte (el del último); y la época y el seq de la primera línea sellada del fichero más viejo."""
     removed: set = set()
-    steps: list = []
-    first_ep = None
+    steps_sha = None
+    first_ep = first_seq = None
     for _name, fd in opened:
         for _n, raw in _lines_of_fd(fd):
             if b'"log_rotated"' not in raw and first_ep is not None:
                 continue
             obj = parse(raw)
             chain = (obj or {}).get(FIELD)
-            if first_ep is None and isinstance(chain, dict) and isinstance(chain.get("ep"), int) and "seq" in chain:
-                first_ep = chain["ep"]
+            if first_ep is None and isinstance(chain, dict) and isinstance(chain.get("ep"), int) \
+                    and isinstance(chain.get("seq"), int):
+                first_ep, first_seq = chain["ep"], chain["seq"]
             if (obj or {}).get("kind") == "log_rotated" and isinstance(chain, dict) and "mac" in chain:
                 removed.update(str(x) for x in obj.get("removed") or [])
-                steps.extend(x for x in obj.get("key_steps") or [] if isinstance(x, list) and len(x) == 3)
-    return removed, steps, first_ep
+                if obj.get("key_steps_sha256"):
+                    steps_sha = str(obj["key_steps_sha256"])
+    return removed, steps_sha, first_ep, first_seq
 
 
 def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, history: bool = False) -> dict:
@@ -1313,18 +1444,26 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
             cur_fd = _open(path)
         if cur_fd is not None:
             opened.append((path.name, cur_fd))
-        removed, steps, first_ep = _sealed_meta(opened) if history else (set(), [], None)
+        removed, steps_sha, first_ep, first_seq = _sealed_meta(opened) if history else (set(), None, None, None)
+        steps: list = []
+        if history and steps_sha:
+            saved, sha_now = _load_keysteps()
+            if sha_now == steps_sha:   # los pasos guardados aparte son los que dice el último log_rotated sellado
+                steps = saved
+        mid = _starts_mid_chain(opened)
         keys: dict[int, bytes] = {}
         keys_for = None
         anchor_note = None
         if anchor_key:
             keys_for, ep, key = anchor_key
             covered = any(a <= ep for a, _b, _h in steps)
-            if first_ep is not None and ep < first_ep and not covered and _starts_mid_chain(opened):
-                # R3: el ancla es de un fichero que la retención ya borró y no quedan sus pasos de llave: no se puede
-                # comprobar con ella, y eso no es una falsificación. Se comprueba con la llave local.
-                anchor_note = tr("the anchor is older than the oldest log file kept: the seals are checked with the "
-                                 "local key only")
+            if first_ep is not None and ep < first_ep and not covered and mid:
+                # El ancla es de un fichero que ya no está y no quedan los pasos de su llave: NO se puede aplicar.
+                # Revisión R-N1: eso no es un «todo bien» (antes salía ✓ con salida 0): ok=False; los sellos de lo que
+                # queda se comprueban con la llave local, que root tiene.
+                anchor_note = tr("the anchor could not be applied: it is older than the oldest log file kept and the "
+                                 "key steps in between are not on this server; only the witness can vouch for this "
+                                 "history")
                 keys_for, keys = None, {}
             else:
                 keys[ep] = key
@@ -1351,6 +1490,12 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
             except OSError:
                 pass
     rep = v.report()
+    if history and mid and first_seq is not None and first_seq > 0:
+        # R-N1: lo que no está en el servidor se dice SIEMPRE. La retención y un root que borra con la llave de ahora no
+        # se distinguen aquí: solo el testigo (que recibió esas líneas) puede decir si lo borrado era lo que se envió
+        rep["missing"] = {"from": 0, "to": first_seq - 1, "chain": rep.get("id"),
+                          "note": tr("lines {a}-{b} of the chain are not on this server (retention, or someone): only "
+                                     "the witness that received them can prove what they said", a=0, b=first_seq - 1)}
     if history and v.continued and str(v.continued.get("file")) not in removed:
         # R4: el más viejo que queda continúa uno que ninguna retención sellada borró: lo borró otro
         rep["problems"].append({"line": 1, "seq": None, "file": opened[0][0] if opened else None,
@@ -1364,7 +1509,7 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
         elif limit is not None and (ino != st.get("ino") or limit != st.get("size")):
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log file is not the one Arx left (size or inode)")})
-    rep["ok"] = not rep["problems"] and not rep["tampers"]
+    rep["ok"] = not rep["problems"] and not rep["tampers"] and anchor_note is None
     rep["anchored"] = bool(anchor_key) and anchor_note is None
     if anchor_note:
         rep["anchor_note"] = anchor_note

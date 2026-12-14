@@ -411,6 +411,32 @@ def check_log_retention() -> None:
                 "why": tr("filling the incident log is a way to push the evidence of an attack out of this server; "
                           "what already reached the witness or an export is safe"),
                 "target": {"files": ev.get("files")}, "fp_key": f"log_flooded|{files}"})
+    _check_foreign_logs()
+
+
+_foreign_reported: set[str] = set()
+
+
+def _check_foreign_logs() -> None:
+    """R-N5: un fichero con el patrón de los apartados del registro que no es de Arx (una copia del administrador, algo
+    dejado ahí): ni se verifica como parte del registro ni lo borra la retención. Se dice una vez, por si no es de
+    nadie que conozcas."""
+    from arx.modules import logchain, response
+    try:
+        log = response._incidents_path()
+        names = logchain.foreign_files(log)
+    except (OSError, SystemExit):
+        return
+    for n in names:
+        key = f"{log.parent}/{n}"
+        if key in _foreign_reported:
+            continue
+        _foreign_reported.add(key)
+        _queue({"sev": "low", "kind": "log_foreign_file", "item": n,
+                "detail": tr("{name} in {dir} looks like a set-aside incident log but Arx did not write it: it is not "
+                             "verified as part of the log and the retention never removes it", name=n, dir=log.parent),
+                "why": tr("if you copied it there, move it elsewhere; if you did not, look at who did"),
+                "target": {"file": str(log.parent / n)}, "fp_key": f"log_foreign_file|{n}"})
 
 
 _corrupt_reported: set[str] = set()   # copias `*.corrupt-*` ya avisadas en este proceso (y su huella, en findings)
@@ -490,6 +516,7 @@ def reset() -> None:
                      checked=None, episode=None, episode_end=None, episode_last=None)
         _cycle.update(thread=None, seen={})
         _corrupt_reported.clear()
+        _foreign_reported.clear()
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────

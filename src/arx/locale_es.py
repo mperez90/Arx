@@ -7261,4 +7261,22 @@ ES = {
         '{name} estaba dañado y se apartó como {aside}',
     'its subscription was refused':
         'su suscripción fue rechazada',
+    'the anchor could not be applied: it is older than the oldest log file kept and the key steps in between are not on this server; only the witness can vouch for this history':
+        'no se pudo aplicar el ancla: es anterior al fichero más viejo que se guarda y los pasos de llave de entre medias no están en este servidor; solo el testigo puede responder de esta historia',
+    'lines {a}-{b} of the chain are not on this server (retention, or someone): only the witness that received them can prove what they said':
+        'las líneas {a}-{b} de la cadena no están en este servidor (la retención, o alguien): solo el testigo que las recibió puede probar lo que decían',
+    'the history it says its retention removed (lines {a}-{b}) is NOT what the witness received: it was changed before being removed. The witness keeps the original.':
+        'la historia que dice que borró su retención (líneas {a}-{b}) NO es la que recibió el testigo: se cambió antes de borrarla. El testigo guarda la original.',
+    'the last line it says its retention removed (line {b}) is NOT the one the witness received. The witness keeps the original.':
+        'la última línea que dice que borró su retención (la {b}) NO es la que recibió el testigo. El testigo guarda la original.',
+    'its log retention removed {n} line(s) less than 30 days old (lines {a}-{b}): something may be filling its log to push evidence out. The witness keeps them.':
+        'su retención del registro borró {n} línea(s) de menos de 30 días (líneas {a}-{b}): algo puede estar llenando su registro para sacar las pruebas. El testigo las guarda.',
+    'line {seq} of the incident log ({kb} KiB) does not fit in a heartbeat and was not sent to the witness {url}; it stays in the local log and the witness notes the gap':
+        'la línea {seq} del registro de incidentes ({kb} KiB) no cabe en un latido y no se envió al testigo {url}; sigue en el registro local y el testigo anota el hueco',
+    '{name} in {dir} looks like a set-aside incident log but Arx did not write it: it is not verified as part of the log and the retention never removes it':
+        '{name} en {dir} parece un apartado del registro de incidentes pero no lo escribió Arx: no se verifica como parte del registro y la retención nunca lo borra',
+    'if you copied it there, move it elsewhere; if you did not, look at who did':
+        'si lo copiaste tú, muévelo a otro sitio; si no, mira quién lo dejó ahí',
+    'a set-aside incident log file was changed before the retention removed it: the chain breaks at line {seq} ({files}); the witness copy keeps the original':
+        'un apartado del registro de incidentes se cambió antes de que lo borrara la retención: la cadena se rompe en la línea {seq} ({files}); la copia del testigo guarda el original',
 }

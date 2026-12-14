@@ -52,6 +52,10 @@ FINAL_TIMEOUT_S = 5           # el último latido (ExecStopPost) no retrasa la p
 MAX_BATCH_LINES = logcursor.MAX_BATCH_LINES
 MAX_BATCH_BYTES = logcursor.MAX_BATCH_BYTES
 MAX_BATCHES = 8               # por testigo y latido; lo que quede, en el siguiente (que llega en segundos)
+# R-N2 (0.1.2): lo que el latido sellado puede medir como mucho. El testigo corta en MAX_BODY = 2 MiB (413); con
+# margen para las cabeceras y lo que el testigo añada. Un lote que no cabe se parte; una línea sola que no cabe se
+# salta (hueco anotado en los dos lados), para que una línea enorme no atasque el testigo para siempre.
+SEND_MAX_BODY = 1536 * 1024
 MAX_RESPONSE = 1024 * 1024
 MAX_PAUSE_S = 24 * 3600
 STALL_S = 300                 # sin barrido en este tiempo, el latido dice «guardián parado»
@@ -411,11 +415,13 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             console = {"console": relay.summary(url), "console_results": relay.take_results(url)}
         except Exception:  # noqa: BLE001 - la consola nunca tumba el latido del testigo
             console = None
-    for _ in range(MAX_BATCHES):
+    max_bytes, fits, batches = MAX_BATCH_BYTES, 0, 0
+    while batches < MAX_BATCHES:
         with config.locked("logchain"):   # lote y cabeza a la vez: una línea escrita entre medias no parece un salto
             cur = _cursor(url, path)
             # 04-M9: lo pendiente puede estar aún en el fichero apartado por la rotación
-            lines, new_off, last_seq, waiting = read_batch(cur.get("path") or path, cur["offset"])
+            lines, new_off, last_seq, waiting = logcursor.read_batch(cur.get("path") or path, cur["offset"],
+                                                                     MAX_BATCH_LINES, max_bytes)
             head = logchain.head()
         extra = {"unsealed_waiting": waiting} if waiting else {}
         if cur.get("gap"):   # R9: lo que tocaba ya lo borró la retención: el testigo lo anota como hueco, no como recorte
@@ -425,6 +431,19 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
             extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
         beat = build(state, why, lines, {**extra, "chain": head, **(console or {})})
+        if lines and _body_size(beat) > SEND_MAX_BODY and fits < 2 * MAX_BATCHES:
+            # R-N2: no cabe. Se vuelve a leer solo lo que cabe (unidades enteras: una línea sellada con lo sin sellar
+            # que ata); si ni la primera cabe, se salta con su hueco anotado aquí y en el testigo. Sin gastar lotes
+            fits += 1
+            if _units(lines) > 1:
+                fit = _fit_bytes(beat, lines)
+                max_bytes = fit if 0 < fit < new_off - cur["offset"] else 1   # 1: solo la primera unidad
+            else:
+                _skip_unsendable(url, cur, head, lines, new_off, last_seq)
+                max_bytes = MAX_BATCH_BYTES
+            continue
+        max_bytes = MAX_BATCH_BYTES
+        batches += 1
         try:
             resp = post(url, pin, "/v1/beat", _sealed(beat, sec), timeout=timeout)
         except PinError as e:
@@ -458,6 +477,14 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             if not lines or new_off == cur["offset"]:
                 break
             continue
+        if resp.get("_status") == 413 and lines and fits < 2 * MAX_BATCHES:
+            # R-N2: un testigo con un tope menor que el nuestro: la mitad; una unidad sola que no cabe, se salta
+            fits += 1
+            if _units(lines) > 1:
+                max_bytes = max(1, (new_off - cur["offset"]) // 2)
+            else:
+                _skip_unsendable(url, cur, head, lines, new_off, last_seq)
+            continue
         if resp.get("want_from") is not None and want_retries < 2:
             # el testigo va por otro sitio (le falta algo o ya lo tiene): el cursor se recoloca donde dice
             want_retries += 1
@@ -478,6 +505,52 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],
                               last_try=now)
     return _update_target(url, shipped=int(_target_state(url).get("shipped") or 0) + sent_lines)
+
+
+def _body_size(beat: dict) -> int:
+    """Lo que medirá el cuerpo del POST de este latido una vez sellado (base64 del canónico, firma, agente), sin
+    sellarlo: sellar gasta un hseq."""
+    return 4 * ((len(consensus.canonical(beat)) + 2) // 3) + 512
+
+
+def _units(lines: list[str]) -> int:
+    """Cuántas líneas selladas trae el lote (cada una con lo sin sellar que ata delante es una unidad)."""
+    return sum(1 for t in lines if logcursor.seq_of(t.encode("utf-8", "surrogateescape"))[1] is not None)
+
+
+def _fit_bytes(beat: dict, lines: list[str]) -> int:
+    """Los bytes del fichero de las primeras unidades del lote (línea sellada + lo sin sellar que ata) que caben en
+    un latido; 0 si ni la primera cabe. Estimación: read_batch corta en el primer final de unidad tras esos bytes."""
+    room = (SEND_MAX_BODY - _body_size({**beat, "entries": []})) * 3 // 4
+    used = fit = unit = 0
+    for text in lines:
+        raw = text.encode("utf-8", "surrogateescape")
+        used += len(consensus.canonical(text)) + 1
+        unit += len(raw) + 1
+        if used > room:
+            break
+        if logcursor.seq_of(raw)[1] is not None:
+            fit, unit = fit + unit, 0
+    return fit
+
+
+def _skip_unsendable(url: str, cur: dict, head: dict, lines: list[str], new_off: int, last_seq) -> None:
+    """R-N2: una línea (con lo sin sellar que ata) que no cabe en ningún latido. El cursor la deja atrás con gap_ok
+    (el testigo anota un hueco, no un recorte) y queda dicho aquí con su seq y su sha256: lo que no llegó al testigo
+    sigue en el registro local y su huella, en la línea que lo cuenta."""
+    raw = "\n".join(lines).encode("utf-8", "surrogateescape")
+    _update_target(url, offset=new_off, seq=last_seq, id=head.get("id") or cur.get("id"), ino=cur.get("ino"),
+                   tail=_tail_hash(lines[-1].encode("utf-8", "surrogateescape")), gap_ok=True)
+    from arx.modules import response
+    try:
+        response.record({"kind": "witness_line_skipped", "sev": "high", "fp_key": f"witness_line_skipped:{last_seq}",
+                         "seq": last_seq, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                         "witness": url,
+                         "detail": tr("line {seq} of the incident log ({kb} KiB) does not fit in a heartbeat and was "
+                                      "not sent to the witness {url}; it stays in the local log and the witness "
+                                      "notes the gap", seq=last_seq, kb=len(raw) // 1024, url=url)})
+    except Exception:  # noqa: BLE001 - anotarlo nunca tumba el latido
+        pass
 
 
 def _console_back(url: str, console: dict | None) -> None:

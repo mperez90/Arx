@@ -2354,11 +2354,25 @@ segundos. Las líneas de versiones anteriores a 0.1.0 quedan ancladas por su has
 rotes ni edites `incidents.jsonl` con otras herramientas: Arx lo contaría como manipulación.
 
 **Arx lo rota él mismo, sellado** (desde 0.1.2). Cuando el fichero pasa de 32 MB, o cambia el mes y pesa más de 1 MB,
-se aparta como `incidents-<fecha>.jsonl` y la cadena sigue en un `incidents.jsonl` nuevo: su primera línea es la
-siguiente de la misma cadena y lleva el nombre, el tamaño y el SHA-256 del fichero al que continúa. `arx log verify`
-comprueba los apartados y el actual como una sola cadena, y que cada fichero ancla exactamente el anterior; el testigo
-ve una línea más. Se guardan los 12 apartados más nuevos (`log_keep_files` en la configuración); borrar uno más viejo
-queda escrito en el propio registro.
+se aparta como `incidents-<número>-<fecha>.jsonl` y la cadena sigue en un `incidents.jsonl` nuevo: su primera línea
+es la siguiente de la misma cadena y lleva el nombre, el tamaño y el SHA-256 del fichero al que continúa.
+`arx log verify` comprueba los apartados y el actual como una sola cadena, y que cada fichero ancla exactamente el
+anterior; el testigo ve una línea más. Se guardan los 12 apartados más nuevos (`log_keep_files` en la configuración).
+Antes de borrar uno más viejo, Arx escribe una línea sellada `log_rotated` con los ficheros, el rango de números de
+línea que se va con ellos, su SHA-256 y la huella de la última; el testigo lo coteja con su copia y avisa (crítico) si
+lo que el servidor dice que borró no es lo que recibió. Un fichero con el mismo patrón de nombre que no escribió Arx
+(una copia tuya) no se verifica como parte del registro y nunca se borra: Arx te lo dice una vez
+(`log_foreign_file`).
+
+**Lo que el registro del servidor puede probar y lo que no.** En el servidor, `arx log verify` prueba que las líneas
+que aún tiene están encadenadas, en orden y selladas; con un ancla guardada fuera del servidor prueba además que nadie
+las reescribió. No puede distinguir la retención normal de un root que borra los ficheros más viejos con la llave de
+ahora: desde dentro se ven igual. Por eso `arx log verify` dice siempre qué números de línea ya no están en el
+servidor («las líneas 0-1234 de la cadena no están en este servidor») y que solo el testigo que las recibió puede
+probar lo que decían. Si tu ancla es más vieja que el apartado más antiguo que se guarda y los pasos de la llave entre
+medias ya no están, el ancla no se puede aplicar: `arx log verify` lo dice y sale con error; nunca lo presenta como una
+línea falsificada. El testigo guarda su copia: para lo que el servidor borró, la prueba es `arx witness verify
+<servidor>` en el testigo.
 
 **Con el disco lleno** Arx sigue vigilando y actuando: lo que no puede escribir (hasta 256 incidentes) espera en
 memoria y se escribe, en orden, en cuanto hay sitio; te lo dice una vez (`disk_full`, alto) y avisa antes, cuando queda

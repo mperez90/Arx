@@ -290,10 +290,12 @@ def _print_verify(rep: dict) -> int:
     if len(files) > 1:
         print(tr("  files {n}: {first} … {last}", n=len(files), first=files[0], last=files[-1]))
     if rep.get("anchor_note"):
-        print("  ⚠ " + printable(rep["anchor_note"]))
+        print("  ✗ " + printable(rep["anchor_note"]))
     if rep.get("continued_from"):
         print(tr("  starts in the middle of the chain: it continues {name} (no longer on this server)",
                  name=printable((rep["continued_from"] or {}).get("file") or "?")))
+    if rep.get("missing"):   # R-N1: siempre, también con ✓: lo que el servidor ya no tiene solo lo prueba el testigo
+        print("  ⓘ " + printable(rep["missing"].get("note") or ""))
     for t in rep.get("tampers") or []:
         print(tr("  ⚠ line {line}: Arx noted: {d}", line=t.get("line"), d=printable(t.get("detail"))[:200]))
     for p in (rep.get("problems") or [])[:30]:
