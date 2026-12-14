@@ -3874,7 +3874,9 @@ class VaccineChannelTests(unittest.TestCase):
         for ip in ("10.0.0.1", "192.168.1.0/24", "127.0.0.1", "169.254.1.1", "0.0.0.0/0", "8.0.0.0/8", "::1", "2000::/8"):
             self.assertEqual(self._status(iocs={"ips": [ip]}), "hostile", ip)
         self.assertEqual(self._status(iocs={"ips": ["203.0.113.5"]}), "hostile")  # rango de documentación
-        self.assertEqual(self._status(iocs={"ips": ["8.8.8.8", "9.9.0.0/16"]}), "valid")
+        # 0.1.2 (02-H7): como mucho una /24 (IPv4) o una /48 (IPv6); una /16 ya es «demasiado ancha»
+        self.assertEqual(self._status(iocs={"ips": ["8.8.8.8", "9.9.9.0/24"]}), "valid")
+        self.assertEqual(self._status(iocs={"ips": ["9.9.0.0/16"]}), "hostile")
 
     def test_regexes_that_could_hang_arx_are_hostile(self):
         for rx in ("(a+)+$", "a*", "a{1,}", "(ab){1,9}", "(ab)?", "(a)\\1", "(?=a)", "a{1,9999}", "[abc", "(?P<x>a)"):
