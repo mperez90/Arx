@@ -908,10 +908,9 @@ def _doc_ask(s: dict, cfg: dict) -> dict | None:
     observed = [{"dest": k, "connections": d.get("n", 0)} for k, d in sorted(s["dest"].items())][:40]
     data = json.dumps({"service": s["unit"], "package": s["package"], "observed": observed}, ensure_ascii=False)
     docs = _package_docs(s["package"])
-    for tag in ("</telemetry", "</package-docs"):  # que nadie cierre el bloque desde dentro
-        data, docs = data.replace(tag, "<\\/" + tag[2:]), docs.replace(tag, "<\\/" + tag[2:])
-    content = redact.scrub(f"<telemetry>\n{data}\n</telemetry>\n<package-docs>\n{docs}\n</package-docs>\n\n"
-                           f"{DOC_REQUEST}")
+    # que nadie cierre un bloque desde dentro, después del filtro de secretos (0.1.2, S-N1)
+    content = (redact.untrusted("telemetry", data) + "\n" + redact.untrusted("package-docs", docs) + "\n\n"
+               + DOC_REQUEST)
     guard._spend_budget()
     try:
         ans, _ = eng.ask([{"role": "user", "content": content}], system=guard.SYSTEM_PROMPT)

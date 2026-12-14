@@ -65,7 +65,7 @@ def _facts_block(facts: dict) -> str:
     """Solo enumerados y números, pero con la misma defensa que el resto: sin secretos y sin cerrar el bloque."""
     from arx import redact
     data = json.dumps(facts, ensure_ascii=False, sort_keys=True, indent=1)
-    return redact.scrub(data).replace("</telemetry", "<\\/telemetry")
+    return redact.neutralize_tags(redact.scrub(data))
 
 
 def judge(cfg: dict | None, role: str, facts: dict, eng=None) -> dict:

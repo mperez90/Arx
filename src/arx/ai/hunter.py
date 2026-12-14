@@ -198,11 +198,11 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
             return []
         anon = privacy.Anonymizer(bool((cfg.get("ai") or {}).get("anonymize")))   # como el operador
         # cuentas e IP internas, con seudónimo (se deshace en la respuesta); sin secretos (02-H8: aquí no pasaba)
-        data = redact.scrub(anon.text(dos.render(d)))
+        data = redact.untrusted("telemetry", anon.text(dos.render(d)))   # sin secretos y sin cerrar el bloque
         make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
         try:
             obj, prov, _how = make("decision").ask_json(
-                [{"role": "user", "content": f"<telemetry>\n{data}\n</telemetry>\nFind the stories the rules missed."}],
+                [{"role": "user", "content": f"{data}\nFind the stories the rules missed."}],
                 system_prompt(), _SCHEMA, name="hunt")
         except Exception as e:  # noqa: BLE001 - sin modelo, las reglas siguen
             response.record({"kind": "ai_hunt_error", "sev": "info", "detail": f"{type(e).__name__}: {str(e)[:200]}"})

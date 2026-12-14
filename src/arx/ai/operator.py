@@ -186,11 +186,9 @@ def deliberate(dec: dict, first: dict, second: dict | None) -> tuple[dict, dict 
 
 def _request(d: dossier.Dossier, left: int, anon: priv.Anonymizer) -> str:
     tool_list = "; ".join(f"{k}: {v}" for k, v in tools.TOOLS.items())
-    data = anon.text(dossier.render(d))
-    return redact.scrub(
-        f"<telemetry>\n{data}\n</telemetry>\n\nTools: {tool_list}.\n"
-        + (f"Steps left: {left}. " if left > 1 else
-           "This is your last step: give your final verdict now (next=final). "))
+    # tercera ronda (S-N1): el bloque se escapa DESPUÉS del filtro de secretos (`redact.untrusted`)
+    return redact.untrusted("telemetry", anon.text(dossier.render(d))) + f"\n\nTools: {tool_list}.\n" + (
+        f"Steps left: {left}. " if left > 1 else "This is your last step: give your final verdict now (next=final). ")
 
 
 def _trusted_key(bfp: str, d: dossier.Dossier) -> str:
@@ -394,11 +392,10 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
                 ids = [fid for n, val, tr_ in facts if (fid := d.add(n, val, tr_))]
                 shown = [d.by_id[i_] for i_ in ids]
                 messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
-                             {"role": "user", "content": redact.scrub(
-                                 "<telemetry>\n" + anon.text(json.dumps({"facts": shown}, ensure_ascii=False))
-                                 .replace("</telemetry", "<\\/telemetry") + "\n</telemetry>\n"
+                             {"role": "user", "content": redact.untrusted(
+                                 "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False))) + "\n"
                                  + (f"Steps left: {steps - i - 1}." if steps - i - 1 > 1 else
-                                    "This is your last step: give your final verdict now (next=final)."))}]
+                                    "This is your last step: give your final verdict now (next=final).")}]
                 continue
             break
         v = ver.clean({k: anon.restore(obj.get(k)) if isinstance(obj.get(k), str) else obj.get(k)

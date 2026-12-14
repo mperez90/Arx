@@ -1728,8 +1728,8 @@ def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str) -
         dossier[k] = redact.scrub_free(dossier.get(k))
     data = json.dumps(dossier, ensure_ascii=False, indent=1)
     data = data.encode("utf-8", "backslashreplace").decode("utf-8")  # rutas no UTF-8
-    data = data.replace("</telemetry", "<\\/telemetry")  # que nadie cierre el bloque desde dentro
-    return redact.scrub(f"<telemetry>\n{data}\n</telemetry>\n\n{request}")
+    # que nadie cierre el bloque desde dentro: se escapa DESPUÉS del filtro de secretos (tercera ronda, S-N1)
+    return redact.untrusted("telemetry", data) + f"\n\n{request}"
 
 
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:

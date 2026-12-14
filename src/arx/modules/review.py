@@ -352,9 +352,9 @@ def run(cfg: dict | None = None, eng=None, now: tuple | None = None) -> dict:
         return {"ok": False, "why": tr("no AI provider configured (arx setup)")}
     text, ids, cat = now or current()
     anon = privacy.Anonymizer(bool(((cfg.get("ai") or {}).get("anonymize"))))
-    data = redact.scrub(anon.text(text))
+    data = redact.untrusted("telemetry", anon.text(text))   # sin secretos y sin cerrar el bloque (0.1.2, S-N1)
     try:
-        obj, prov, _how = eng.ask_json([{"role": "user", "content": f"<telemetry>\n{data}\n</telemetry>"}],
+        obj, prov, _how = eng.ask_json([{"role": "user", "content": data}],
                                        SYSTEM.format(lang="Spanish" if lang() == "es" else "English"), SCHEMA,
                                        name="review", max_tokens=REVIEW_TOKENS)
     except engine.ProviderError as e:

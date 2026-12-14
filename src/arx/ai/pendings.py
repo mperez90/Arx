@@ -522,10 +522,10 @@ def _dossier(c: dict, opts: list[dict], human: list[dict], base: dict | None, pr
 
 def _request(d: dos.Dossier, steps_left: int, anon: priv.Anonymizer) -> str:
     tool_list = "; ".join(f"{k}: {v}" for k, v in tools.TOOLS.items())
-    return redact.scrub(
-        f"<telemetry>\n{anon.text(dos.render(d))}\n</telemetry>\n\nTools: {tool_list}.\n"
-        + (f"Steps left: {steps_left}. " if steps_left > 1 else
-           "This is your last step: give your final answer now (next=final). "))
+    # tercera ronda (S-N1): el bloque se escapa DESPUÉS del filtro de secretos (`redact.untrusted`)
+    return redact.untrusted("telemetry", anon.text(dos.render(d))) + f"\n\nTools: {tool_list}.\n" + (
+        f"Steps left: {steps_left}. " if steps_left > 1 else
+        "This is your last step: give your final answer now (next=final). ")
 
 
 def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: datetime | None = None,
@@ -570,11 +570,10 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
             ids_new = [fid for n, val, t in facts if (fid := d.add(n, val, t))]
             shown = [d.by_id[x] for x in ids_new]
             messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
-                         {"role": "user", "content": redact.scrub(
-                             "<telemetry>\n" + anon.text(json.dumps({"facts": shown}, ensure_ascii=False))
-                             .replace("</telemetry", "<\\/telemetry") + "\n</telemetry>\n"
+                         {"role": "user", "content": redact.untrusted(
+                             "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False))) + "\n"
                              + (f"Steps left: {STEPS - i - 1}." if STEPS - i - 1 > 1 else
-                                "This is your last step: give your final answer now (next=final)."))}]
+                                "This is your last step: give your final answer now (next=final).")}]
             continue
         break
     if isinstance(obj, dict):

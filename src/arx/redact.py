@@ -396,13 +396,15 @@ def _structural(text: str, decode_urls: bool = True) -> str:
 
 
 def _urlenc(m: re.Match) -> str:
+    """Un token URL-codificado que, decodificado, lleva un secreto: se tapa ENTERO. Nunca se devuelve decodificado
+    (tercera ronda, revisor de seguridad: lo decodificado salía en el filtro final, después de escapar el bloque de
+    datos, y un `</telemetry>` codificado dos veces cerraba el bloque desde dentro)."""
     raw = m.group(0)
     try:
         plain = urllib.parse.unquote_plus(raw)
     except Exception:  # noqa: BLE001
         return raw
-    clean = _structural(plain, decode_urls=False)
-    return clean if clean != plain else raw
+    return redacted() if _structural(plain, decode_urls=False) != plain else raw
 
 
 def structural(text: str) -> str:
@@ -492,3 +494,23 @@ def printable_lines(text) -> str:
     """Como `printable`, pero respeta los saltos de línea y los tabuladores (la respuesta del chat va en varias líneas):
     un ESC o un retorno de carro que el modelo copie del expediente no llegan tal cual a la terminal ni a Telegram."""
     return "\n".join(printable(line).replace("\\t", "\t") for line in str(text).split("\n"))
+
+
+# ── el bloque de datos del prompt (tercera ronda, S-N1) ──────────────────────
+# Lo que va al modelo entre <telemetry>…</telemetry> (o <evidence>, <package-docs>) lo pudo escribir un atacante; si
+# cierra el bloque, lo que escriba después parece una instrucción. Un cierre o una apertura de esas etiquetas, también
+# escritos como entidad HTML, escape unicode, URL-codificados o con mayúsculas y espacios, se neutraliza ("<\\/…"), y se
+# hace DESPUÉS de la última transformación del texto (el filtro de secretos y lo que decodifica).
+_TAGS = r"(?:telemetry|evidence|package-docs)"
+_LT = r"(?:<|&lt;?|&#0*60;?|&#x0*3c;?|\\+u003c|\\+x3c|%3c|\\+074|＜|﹤)"
+_SLASH = r"(?:/|&#0*47;?|&#x0*2f;?|\\+u002f|%2f|\\)?"
+_TAG_RE = re.compile(r"(?i)" + _LT + r"\s*(" + _SLASH + r")\s*(" + _TAGS + r")")
+
+
+def neutralize_tags(text: str) -> str:
+    return _TAG_RE.sub(lambda m: "<\\" + ("/" if m.group(1) else "") + m.group(2).lower(), text)
+
+
+def untrusted(tag: str, text: str) -> str:
+    """El bloque `<tag>…</tag>` con datos que no son de fiar: primero sin secretos, después sin forma de cerrarlo."""
+    return f"<{tag}>\n{neutralize_tags(scrub(str(text)))}\n</{tag}>"

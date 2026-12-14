@@ -849,7 +849,7 @@ def investigate(pkg: str, why: str, cfg: dict, ask=None) -> list[dict]:
     base = assess(pkg, deep=False)
     evidence = json.dumps({"package": f, "why_now": why, "checks": base["checks"], "tools": TOOLS},
                           ensure_ascii=False)
-    messages = [{"role": "user", "content": redact.scrub(_wrap("evidence", evidence) + "\n\n" + INVESTIGATE_REQUEST)}]
+    messages = [{"role": "user", "content": _wrap("evidence", evidence) + "\n\n" + INVESTIGATE_REQUEST}]
     for _ in range(INVESTIGATE_STEPS):
         if guard._budget_left(cfg) <= 0:
             return []
@@ -871,10 +871,12 @@ def investigate(pkg: str, why: str, cfg: dict, ask=None) -> list[dict]:
             return []  # ni herramienta ni veredicto con la forma pedida: no cuenta
         out = _tool(f, str(call.get("tool")), call.get("args") or {})
         messages += [{"role": "assistant", "content": ans},
-                     {"role": "user", "content": redact.scrub(_wrap("evidence", out[:12000]))}]
+                     {"role": "user", "content": _wrap("evidence", out[:12000])}]
     return []
 
 
 def _wrap(tag: str, text: str) -> str:
-    """Que nada de dentro pueda cerrar el bloque y hablarle al modelo desde fuera."""
-    return f"<{tag}>\n{text.replace('</' + tag, '<' + chr(92) + '/' + tag)}\n</{tag}>"
+    """Que nada de dentro pueda cerrar el bloque y hablarle al modelo desde fuera: sin secretos y escapado después
+    (0.1.2, S-N1: `redact.untrusted`)."""
+    from arx import redact
+    return redact.untrusted(tag, text)
