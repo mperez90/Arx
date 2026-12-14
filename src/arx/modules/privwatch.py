@@ -294,14 +294,24 @@ def _remember(cache: collections.OrderedDict, key, value, limit: int = CACHE_MAX
 
 # ── por qué es root este programa ────────────────────────────────────────────
 def _same_file(path: str, pid: int, proc: str) -> os.stat_result | None:
-    """El fichero que corre (por /proc/<pid>/exe) SI es el de esa ruta vista desde el host (mismo dispositivo e inodo).
-    Un set-uid que el atacante montó en su propio espacio de nombres sobre /usr/bin no lo es."""
+    """El fichero que corre (por /proc/<pid>/exe) SI es el de esa ruta vista desde la raíz del propio proceso (mismo
+    dispositivo e inodo): en un contenedor de sistema (LXC, nspawn) o un chroot, su /usr/bin/sudo es el suyo, no el del
+    host. Un set-uid escondido en otro sitio y mostrado con otra ruta no lo es."""
     try:
         running = os.stat(f"{proc}/{pid}/exe")
-        there = os.stat(path)
+        there = os.stat(f"{proc}/{pid}/root{path}") if os.path.isdir(f"{proc}/{pid}/root") else os.stat(path)
     except OSError:
         return None
     return running if (running.st_dev, running.st_ino) == (there.st_dev, there.st_ino) else None
+
+
+def _host_root(pid: int, proc: str) -> bool:
+    """¿Ve el proceso la misma raíz que el host? (sus rutas se pueden probar contra los paquetes de aquí)"""
+    try:
+        a, b = os.stat(f"{proc}/{pid}/root"), os.stat("/")
+    except OSError:
+        return True
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
 def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | None = None) -> str | None:
@@ -315,11 +325,13 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
     st = _same_file(exe, pid, proc) if exe.startswith(SYSTEM_DIRS) else None
     if st is not None and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         if want_gid is None and st.st_uid == 0 and st.st_mode & stat.S_ISUID:
-            _queue_verify(exe)
+            if _host_root(pid, proc):
+                _queue_verify(exe)
             return "suid"
         if want_gid is not None and ((st.st_uid == 0 and st.st_mode & stat.S_ISUID)
                                      or (st.st_gid == want_gid and st.st_mode & stat.S_ISGID)):
-            _queue_verify(exe)
+            if _host_root(pid, proc):
+                _queue_verify(exe)
             return "sgid" if st.st_gid == want_gid and st.st_mode & stat.S_ISGID else "suid"
     if exe in _state["known_fcaps"] and _same_file(exe, pid, proc) is not None:
         return "fcap"
