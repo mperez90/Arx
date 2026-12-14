@@ -103,6 +103,31 @@ class FifoWriter:
         shutil.rmtree(os.path.dirname(self.keep), True)
 
 
+def tiny_elf(path) -> bool:
+    """Un ejecutable ELF mínimo, estático, que espera para siempre (pause en x86_64, ppoll en aarch64). Copiar uno del
+    sistema no vale en todas partes: el coreutils de Rust es un binario multiuso, y un Python copiado no encuentra su
+    biblioteca. False si esta arquitectura no está aquí."""
+    import platform
+    import struct
+    machine = platform.machine()
+    if machine in ("x86_64", "amd64"):
+        em, code = 62, bytes.fromhex("b8220000000f05ebf7")                     # mov eax,34; syscall; jmp -9
+    elif machine in ("aarch64", "arm64"):
+        em, code = 183, b"".join(struct.pack("<I", w) for w in (
+            0xd2800000, 0xd2800001, 0xd2800002, 0xd2800003, 0xd2800928, 0xd4000001, 0x17fffffa))  # ppoll(0…); b loop
+    else:
+        return False
+    base, hdr = 0x400000, 64 + 56
+    size = hdr + len(code)
+    ehdr = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8) + struct.pack(
+        "<HHIQQQIHHHHHH", 2, em, 1, base + hdr, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, size, size, 0x10000)
+    with open(path, "wb") as f:
+        f.write(ehdr + phdr + code)
+    os.chmod(path, 0o755)
+    return True
+
+
 def in_thread(fn, timeout=10.0):
     """Ejecuta `fn` en un hilo; (terminó, resultado). Un `open()` colgado en un FIFO deja el hilo vivo."""
     box = {}
@@ -261,11 +286,10 @@ class QuarantineByDescriptor(Isolated):
         """03-H4 (TOCTOU entre readlink y open) + 03-H12: la evidencia es el inodo que corre; la ruta cambiada no se
         borra; y solo muere el proceso retenido (pid + nacimiento), no todos los de ese programa."""
         exe = os.path.join(self.d, "dropper")
-        shutil.copy(shutil.which("sleep"), exe)
-        os.chmod(exe, 0o755)
-        # argv[0] «sleep»: el coreutils de Rust (Ubuntu ≥ 25.10) es un binario multiuso que decide por su nombre
-        held = subprocess.Popen(["sleep", "60"], executable=exe)
-        other = subprocess.Popen(["sleep", "60"], executable=exe)
+        if not tiny_elf(exe):
+            self.skipTest("sin ELF de prueba para esta arquitectura")
+        held = subprocess.Popen([exe])
+        other = subprocess.Popen([exe])
         self.addCleanup(lambda: [p.kill() for p in (held, other)])
         time.sleep(0.2)
         self.assertIsNone(held.poll())
