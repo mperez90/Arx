@@ -808,6 +808,11 @@ def learn_container_exec(items) -> None:
         save(b)
 
 
+# 0.1.2 · cobertura-red: los conjuntos que se aprenden (o se aceptan) de la cobertura de red, contenedores y web
+COB_RED_SETS = ("imds_access", "imds_posture", "beacons", "dns_tunnel", "doh_clients", "ssh_out", "ssh_lateral",
+                "container_risky", "container_escape", "ctr_runtime_socket", "web_script_modified")
+
+
 def accept(key: str, item: str) -> bool:
     """Incorpora a la base un cambio legítimo (p. ej. instalaste nginx → 'tcp 80 all')."""
     with config.locked("baseline"):
@@ -835,7 +840,7 @@ def accept(key: str, item: str) -> bool:
             return True
         if key in ("uid0_accounts", "intel_allow", "container_exec", "container_drift", "fileless", "sgid_binaries",
                    "file_caps", "kernel_modules", "cpu_heavy", "remote_agents", "mac", "sysctl", "bulk_writers",
-                   "service_logins") and b:
+                   "service_logins", *COB_RED_SETS) and b:
             b.setdefault("sets", {}).setdefault(key, {})
         if not b or key not in b.get("sets", {}):
             return False

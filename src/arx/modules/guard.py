@@ -927,6 +927,12 @@ def _outbound_sweeps(sets: dict | None = None) -> list[dict]:
     return [f for f in netnew.sweeps() if f.get("item") not in known]
 
 
+def _coverage_012(base: dict, sets: dict) -> list[dict]:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12): lo de netcover y el confinamiento Landlock que no arrancó."""
+    from arx.modules import landlock, netcover
+    return netcover.sweep(base, sets) + _quietly(landlock.sweep, [])
+
+
 def _rootcheck(sets: dict) -> list[dict]:
     """rc9: lo que toca en este barrido (ligero siempre, medio cada 5 min, profundo al azar); lo aceptado no vuelve."""
     from arx.modules import rootcheck
@@ -1042,6 +1048,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
     out += _quietly(lambda: _outbound_sweeps(sets), [])           # rc9: una cuenta que explora la red desde dentro
+    out += _quietly(lambda: _coverage_012(base, sets), [])       # 0.1.2 · cobertura-red: IMDS, latidos, DNS, contenedores, web, SSH
     ransomware.set_known(sets.get("bulk_writers") or ())
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
@@ -2387,6 +2394,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import netnew   # W4: cada destino nuevo despierta el barrido (reverse shells, C2)
         print(tr("  new outbound connections: {mode}", mode=tr("seen as they open (NFLOG)")
                  if _quietly(lambda: netnew.start(_wakeup), False) else tr("each sweep")))
+        from arx.modules import netcover   # 0.1.2 · cobertura-red: metadatos, DNS de todas las cuentas, latidos, web
+        print(tr("  cloud metadata, DNS tunnels, beacons, web writes: {mode}",
+                 mode=_quietly(lambda: netcover.start(_wakeup), tr("not available here"))))
         from arx.modules import auditwake   # W12: SUID/SGID, ptrace y lecturas negadas, cuando auditd las escribe
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))

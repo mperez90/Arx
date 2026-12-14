@@ -1,0 +1,84 @@
+"""0.1.2 · cobertura-red: el barrido de la cobertura de red de punta a punta (lo que llega del hilo de NFLOG, lo que se
+aprende en la base mientras madura, lo que se acepta con `arx accept`) y su sitio en el barrido del guardián."""
+import os
+import pwd
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import unittest
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import baseline, guard, imds, netcover, netnew  # noqa: E402
+
+ME = os.getuid()
+CRED = b"GET /latest/meta-data/iam/security-credentials/role HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n"
+
+
+def packet(payload: bytes) -> bytes:
+    tcp = struct.pack("!HHIIBBHHH", 40000, 80, 1, 1, 5 << 4, 0x18, 65535, 0, 0)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40 + len(payload), 0, 0, 64, 6, 0, socket.inet_aton("10.0.0.4"),
+                     socket.inet_aton("169.254.169.254"))
+    return ip + tcp + payload
+
+
+class Wiring(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        os.environ["ARX_STATE_DIR"] = self.tmp
+        os.environ["ARX_CONFIG_DIR"] = self.tmp
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(os.environ.pop, "ARX_STATE_DIR", None)
+        self.addCleanup(os.environ.pop, "ARX_CONFIG_DIR", None)
+        imds._events.clear()
+        imds._state.update(told={}, v1=None)
+        netnew._recent.clear()
+        # el set del núcleo (un host con Arx ya corriendo) diría la sesión de quien prueba: aquí, sin cgroup
+        real = netcover._imds_cgroups
+        netcover._imds_cgroups = lambda elems=None: {}
+        self.addCleanup(setattr, netcover, "_imds_cgroups", real)
+
+    def _base(self, sealed: bool, maturing: bool = False) -> dict:
+        from datetime import datetime, timedelta, timezone
+        at = datetime.now(timezone.utc) - timedelta(days=1 if maturing else 30)
+        b = {"meta": {"sealed": sealed, "sealed_at": at.isoformat()}, "sets": {}}
+        baseline.save(b)
+        return b
+
+    def test_while_learning_it_learns_into_the_baseline_and_says_nothing(self):
+        base = self._base(sealed=True, maturing=True)
+        imds.note(imds.PREFIX_OUT, ME, packet(CRED))
+        self.assertEqual(netcover.sweep(base), [])
+        learned = (baseline.load() or {}).get("sets", {}).get("imds_access") or {}
+        self.assertEqual(list(learned), [f"uid:{pwd.getpwuid(ME).pw_name}"])
+
+    def test_after_learning_it_reports_and_accept_silences_it(self):
+        base = self._base(sealed=True)
+        imds.note(imds.PREFIX_OUT, ME, packet(CRED))
+        found = [f for f in netcover.sweep(base) if f["kind"] == "imds_access"]
+        self.assertEqual(len(found), 1)
+        self.assertTrue(baseline.accept("imds_access", found[0]["item"]))
+        imds._state.update(told={})
+        imds.note(imds.PREFIX_OUT, ME, packet(CRED))
+        base = baseline.load()
+        self.assertEqual([f for f in netcover.sweep(base) if f["kind"] == "imds_access"], [])
+
+    def test_every_new_set_can_be_accepted(self):
+        self._base(sealed=True)
+        for key in baseline.COB_RED_SETS:
+            self.assertTrue(baseline.accept(key, "x"), key)
+
+    def test_the_guard_runs_it_in_every_sweep(self):
+        base = self._base(sealed=True)
+        imds.note(imds.PREFIX_OUT, ME, packet(CRED))
+        found = guard._coverage_012(base, base.get("sets") or {})
+        self.assertTrue(any(f["kind"] == "imds_access" for f in found))
+        import inspect
+        self.assertIn("_coverage_012(base, sets)", inspect.getsource(guard._detectors_010))
+
+
+if __name__ == "__main__":
+    unittest.main()
