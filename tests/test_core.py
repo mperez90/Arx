@@ -732,7 +732,10 @@ class VersionTests(unittest.TestCase):
         import arx
         from pathlib import Path
         root = Path(__file__).resolve().parent.parent
-        self.assertIn(f'version: "{arx.__version__}"', (root / "snap" / "snapcraft.yaml").read_text())
+        # 0.1.2 (05-A9): el snap toma la versión de arx/__init__.py al construir (adopt-info + craftctl set version)
+        snap = (root / "snap" / "snapcraft.yaml").read_text()
+        self.assertIn("adopt-info: arx", snap)
+        self.assertNotRegex(snap, r"(?m)^version:")
         self.assertIn(f"v{arx.__version__}", (root / "README.md").read_text())
         self.assertFalse(re.search(r"^version\s*=", (root / "pyproject.toml").read_text(), re.M),
                          "pyproject debe leer la versión de arx/__init__.py (dynamic)")

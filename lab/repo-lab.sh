@@ -33,7 +33,7 @@ cleanup() {
     rm -rf "$WORK"
     bb "rm -rf /tmp/arxrepo /etc/apt/sources.list.d/arxlab.sources \
         /usr/share/keyrings/arxlab-keyring.gpg; apt-get update -qq >/dev/null 2>&1" >/dev/null 2>&1
-    eb "rm -f /etc/yum.repos.d/arxlab.repo; rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1
+    eb "rm -f /etc/yum.repos.d/arxlab.repo /etc/pki/rpm-gpg/RPM-GPG-KEY-arx; rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1
         for k in \$(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' | awk '/Arx lab repo/ {print \$1}'); do
           rpm -e \$k; done" >/dev/null 2>&1
 }
@@ -60,7 +60,10 @@ check "… también a la de construir" bb "curl -fsS -o /dev/null --max-time 5 $
 
 step "2. dnf (Rocky)"
 eb 'rpm -q arx >/dev/null 2>&1 && dnf -y -q remove arx >/dev/null 2>&1; true'  # lo que haya: se instala el del repositorio
-eb "curl -fsS $REPO/arx.repo | sed 's/^\\[arx\\]/[arxlab]/' > /etc/yum.repos.d/arxlab.repo"
+# 0.1.2 (05-A5): arx.repo toma la llave de un fichero local, nunca de donde vienen los paquetes (en producción la pone
+# install.sh, o el administrador tras comprobar la huella)
+eb "curl -fsS $REPO/arx-archive-keyring.asc > /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
+    curl -fsS $REPO/arx.repo | sed 's/^\\[arx\\]/[arxlab]/' > /etc/yum.repos.d/arxlab.repo"
 check "dnf install arx desde el repositorio (gpgcheck y repo_gpgcheck)" eb 'dnf -y -q --disablerepo="*" --enablerepo=arxlab \
     --setopt=arxlab.skip_if_unavailable=0 install arx >/dev/null 2>&1 && rpm -q arx >/dev/null'
 check "el rpm instalado lleva la firma de la llave del repositorio" eb "rpm -q --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}\n' arx | grep -qi '${FPR: -16}'"

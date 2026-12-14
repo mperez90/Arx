@@ -5,7 +5,7 @@
 # reconocimiento, o desplegar Arx contra un objetivo de laboratorio. Para que
 # defienda al host desde un contenedor haría falta acceso a los namespaces del
 # host y privilegios — despliegue avanzado, no el camino por defecto.
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 COPY dist/arx.pyz /usr/lib/arx/arx.pyz
 RUN printf '#!/bin/sh\nexec python3 /usr/lib/arx/arx.pyz "$@"\n' > /usr/bin/arx \

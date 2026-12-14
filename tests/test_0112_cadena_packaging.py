@@ -1,0 +1,263 @@
+"""0.1.2 · cadena: el arx.pyz reproducible y único (05-A7), el tope de dpkg-guard (05-A10) y la llave que viaja con el
+paquete para las rotaciones (05-A2). Se ejecutan los scripts de verdad; donde tocan rutas de sistema, sobre una copia
+con esas rutas en un directorio temporal. Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import hashlib  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+import zipfile  # noqa: E402
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+BUILD_PYZ = os.path.join(ROOT, "packaging", "build-pyz.py")
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def sha(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+class ReproduciblePyz(unittest.TestCase):
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def build(self, out, src=None, epoch="1797000000", **env):
+        e = {**os.environ, **env}
+        if epoch is None:
+            e.pop("SOURCE_DATE_EPOCH", None)
+        else:
+            e["SOURCE_DATE_EPOCH"] = epoch
+        args = [sys.executable, BUILD_PYZ, out] + (["--src", src] if src else [])
+        subprocess.run(args, check=True, env=e, capture_output=True)
+        return out
+
+    def test_same_code_same_bytes_whatever_the_mtimes_and_the_zone(self):
+        src = os.path.join(self.d, "src")
+        shutil.copytree(os.path.join(ROOT, "src"), src, ignore=shutil.ignore_patterns("__pycache__"))
+        a = self.build(os.path.join(self.d, "a.pyz"), src, TZ="UTC")
+        for dirpath, _, files in os.walk(src):                    # otras fechas en el disco de quien construye
+            for f in files:
+                os.utime(os.path.join(dirpath, f), (time.time() - 99999, time.time() - 99999))
+        os.makedirs(os.path.join(src, "arx", "__pycache__"), exist_ok=True)
+        with open(os.path.join(src, "arx", "__pycache__", "x.cpython-312.pyc"), "wb") as f:
+            f.write(b"junk")
+        with open(os.path.join(src, "arx", ".DS_Store"), "wb") as f:
+            f.write(b"junk")
+        b = self.build(os.path.join(self.d, "b.pyz"), src, TZ="Asia/Tokyo")
+        self.assertEqual(sha(a), sha(b))
+        c = self.build(os.path.join(self.d, "c.pyz"), src, epoch="1797000100")
+        self.assertNotEqual(sha(a), sha(c))                     # la fecha sí cuenta: sale del commit
+
+    def test_the_archive_is_a_working_zipapp_with_fixed_metadata(self):
+        out = self.build(os.path.join(self.d, "arx.pyz"))
+        with open(out, "rb") as f:
+            self.assertEqual(f.readline(), b"#!/usr/bin/env python3\n")
+        with zipfile.ZipFile(out) as z:
+            infos = z.infolist()
+            names = [i.filename for i in infos]
+            self.assertEqual(names[-1], "__main__.py")
+            self.assertEqual(names[:-1], sorted(names[:-1]))
+            self.assertIn("import arx.cli\narx.cli.entry()", z.read("__main__.py").decode())
+            self.assertFalse([n for n in names if "__pycache__" in n or n.endswith(".pyc")])
+            self.assertEqual({i.date_time for i in infos}, {time.gmtime(1797000000)[:6]})
+            self.assertEqual({i.create_system for i in infos}, {3})
+        r = subprocess.run([sys.executable, out, "--version"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Arx ", r.stdout)
+
+    def test_without_source_date_epoch_it_takes_the_date_of_the_last_commit(self):
+        if not shutil.which("git") or subprocess.run(["git", "-C", ROOT, "log", "-1", "--format=%ct"],
+                                                      capture_output=True).returncode != 0:
+            self.skipTest("sin git")
+        commit = int(subprocess.run(["git", "-C", ROOT, "log", "-1", "--format=%ct"], capture_output=True, text=True,
+                                    check=True).stdout)
+        out = self.build(os.path.join(self.d, "arx.pyz"), epoch=None)
+        with zipfile.ZipFile(out) as z:
+            when = z.infolist()[0].date_time
+        expect = time.gmtime(commit)[:6]
+        self.assertEqual(when[:5], expect[:5])                  # el zip guarda segundos pares
+
+    def test_every_package_takes_its_pyz_from_the_single_builder(self):
+        for rel in ("packaging/build-deb.sh", "packaging/build-rpm.sh", "snap/snapcraft.yaml"):
+            text = read(rel)
+            self.assertIn("packaging/build-pyz.py", text, rel)
+            self.assertNotIn("zipapp.create_archive", text, rel)
+            self.assertNotIn("-m zipapp", text, rel)
+        ci = read(".github/workflows/ci.yml")
+        self.assertNotIn("python -m zipapp", ci)
+        self.assertIn("ARX_PYZ=dist/arx.pyz packaging/build-deb.sh", ci)
+        self.assertIn("ARX_PYZ=dist/arx.pyz packaging/build-rpm.sh", ci)
+
+
+@unittest.skipUnless(shutil.which("dpkg-deb") and sys.platform.startswith("linux"), "hace falta dpkg-deb (Linux)")
+class ReproducibleDeb(unittest.TestCase):
+    def test_two_builds_in_different_places_give_the_same_deb(self):
+        outs = []
+        for umask, tz in (("022", "UTC"), ("077", "Pacific/Kiritimati")):
+            d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d, True)
+            src = os.path.join(d, "x", "arx")
+            shutil.copytree(ROOT, src, ignore=shutil.ignore_patterns(".git", "dist", "__pycache__", ".claude"))
+            env = {**os.environ, "SOURCE_DATE_EPOCH": "1797000000", "TZ": tz}
+            subprocess.run(["bash", "-c", f"umask {umask} && bash packaging/build-deb.sh >/dev/null"], cwd=src,
+                           env=env, check=True)
+            outs.append(sha(os.path.join(src, "dist", "arx_all.deb")))
+        self.assertEqual(outs[0], outs[1])
+
+
+GUARD_STUB = """#!/bin/sh
+case "$FAKE_ARX" in
+  slow) sleep 30 ;;
+  deny) exit 3 ;;
+esac
+exit 0
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("dpkg-deb") and shutil.which("timeout")
+                     and os.path.exists("/bin/bash"), "dpkg-guard lee /proc y dpkg-deb (Linux)")
+class DpkgGuardTimeout(unittest.TestCase):
+    """05-A10: dpkg-guard corre antes de cada dpkg. Un Arx que no contesta no puede colgar dpkg: pasado el tope, no
+    estorba (y lo dice). Un «negado» (3) sigue parando. La copia del guardián cambia solo la ruta de /usr/bin/arx y el
+    tope (20 s → 1 s); el padre «dpkg» es un bash con ese argv[0] y los argumentos de verdad."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        arx = os.path.join(self.d, "arx")
+        with open(arx, "w") as f:
+            f.write(GUARD_STUB)
+        os.chmod(arx, 0o755)
+        self.guard = os.path.join(self.d, "dpkg-guard")
+        with open(self.guard, "w") as f:
+            f.write(read("packaging/dpkg-guard").replace("/usr/bin/arx", arx)
+                    .replace("GUARD_TIMEOUT=20", "GUARD_TIMEOUT=1"))
+        pkg = os.path.join(self.d, "pkg")
+        os.makedirs(os.path.join(pkg, "DEBIAN"))
+        with open(os.path.join(pkg, "DEBIAN", "control"), "w") as f:
+            f.write("Package: arx\nVersion: 0.0.1\nArchitecture: all\nMaintainer: t <t@t>\nDescription: t\n")
+        self.deb = os.path.join(self.d, "old.deb")
+        subprocess.run(["dpkg-deb", "--root-owner-group", "--build", pkg, self.deb], check=True, capture_output=True)
+
+    def run_dpkg(self, mode):
+        env = {**os.environ, "FAKE_ARX": mode, "DPKG_HOOK_ACTION": "install"}
+        start = time.monotonic()
+        r = subprocess.run(["/usr/bin/dpkg", "-c", f"sh {self.guard}; echo GUARD=$?", "-i", self.deb],
+                           executable="/bin/bash", capture_output=True, text=True, env=env, timeout=60)
+        return r, time.monotonic() - start
+
+    def test_an_arx_that_does_not_answer_does_not_hang_dpkg(self):
+        r, took = self.run_dpkg("slow")
+        self.assertIn("GUARD=0", r.stdout, r.stderr)
+        self.assertIn("did not answer in 1 s; not blocking", r.stderr)
+        self.assertLess(took, 15)
+
+    def test_a_denial_still_stops_dpkg(self):
+        r, _ = self.run_dpkg("deny")
+        self.assertIn("GUARD=1", r.stdout, r.stderr)
+        self.assertIn("not installing an older Arx without a permit", r.stderr)
+
+    def test_a_permit_lets_it_through(self):
+        r, _ = self.run_dpkg("ok")
+        self.assertIn("GUARD=0", r.stdout, r.stderr)
+
+
+def deb_script(name):
+    text = read("packaging/build-deb.sh")
+    return text.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
+
+
+class PackageKeyring(unittest.TestCase):
+    """05-A2: el paquete trae la llave de los repositorios y, si install.sh configuró el repositorio, el postinst renueva
+    con ella la de /usr/share/keyrings (una rotación llega firmada por la llave que el cliente ya tiene). purge quita lo
+    que puso install.sh (con su marca) y nada más."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for sub in ("keyrings", "keys", "sources", "prefs", "etc-arx", "lib-arx"):
+            os.makedirs(os.path.join(self.d, sub))
+        with open(os.path.join(self.d, "keys", "arx-archive-keyring.gpg"), "wb") as f:
+            f.write(b"\x99new keyring")
+
+    def script(self, name):
+        s = deb_script(name)
+        for real, fake in (("/usr/share/keyrings/", "keyrings/"), ("/usr/lib/arx/keys/", "keys/"),
+                           ("/etc/apt/sources.list.d/", "sources/"), ("/etc/apt/preferences.d/", "prefs/"),
+                           ("/run/systemd/system", "no-systemd"), ("/run/arx", "run-arx"),
+                           ("/etc/arx", "etc-arx"), ("/var/lib/arx", "lib-arx")):
+            s = s.replace(real, os.path.join(self.d, fake))
+        path = os.path.join(self.d, name)
+        with open(path, "w") as f:
+            f.write(s)
+        return path
+
+    def k(self, *p):
+        return os.path.join(self.d, *p)
+
+    def test_postinst_refreshes_the_repository_keyring_only_if_it_is_there(self):
+        r = subprocess.run(["sh", self.script("postinst"), "configure"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.k("keyrings", "arx-archive-keyring.gpg")))   # sin repositorio, nada
+        with open(self.k("keyrings", "arx-archive-keyring.gpg"), "wb") as f:
+            f.write(b"\x99old keyring")
+        r = subprocess.run(["sh", self.script("postinst"), "configure"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.k("keyrings", "arx-archive-keyring.gpg"), "rb") as f:
+            self.assertEqual(f.read(), b"\x99new keyring")
+        self.assertEqual(os.stat(self.k("keyrings", "arx-archive-keyring.gpg")).st_mode & 0o777, 0o644)
+
+    def test_purge_removes_what_install_sh_wrote_and_nothing_else(self):
+        with open(self.k("sources", "arx.sources"), "w") as f:
+            f.write("# Arx: signed repository (written by install.sh). Signed-By: ...\nTypes: deb\n")
+        with open(self.k("prefs", "arx.pref"), "w") as f:
+            f.write("# Arx: nothing from this origin replaces a package of your distribution\n")
+        with open(self.k("keyrings", "arx-archive-keyring.gpg"), "wb") as f:
+            f.write(b"\x99")
+        with open(self.k("sources", "other.sources"), "w") as f:
+            f.write("Types: deb\n")
+        r = subprocess.run(["sh", self.script("postrm"), "purge"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for p in (("sources", "arx.sources"), ("prefs", "arx.pref"), ("keyrings", "arx-archive-keyring.gpg")):
+            self.assertFalse(os.path.exists(self.k(*p)), p)
+        self.assertTrue(os.path.exists(self.k("sources", "other.sources")))
+
+    def test_purge_keeps_a_source_the_administrator_wrote(self):
+        with open(self.k("sources", "arx.sources"), "w") as f:
+            f.write("Types: deb\nURIs: https://mirror.example/arx/apt\n")
+        r = subprocess.run(["sh", self.script("postrm"), "purge"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(self.k("sources", "arx.sources")))
+
+    def test_remove_keeps_the_repository(self):
+        with open(self.k("sources", "arx.sources"), "w") as f:
+            f.write("# Arx: signed repository (written by install.sh).\n")
+        subprocess.run(["sh", self.script("postrm"), "remove"], capture_output=True, check=True)
+        self.assertTrue(os.path.exists(self.k("sources", "arx.sources")))      # apt install arx sigue funcionando
+
+    def test_both_packages_carry_the_published_key_and_ask_with_a_time_limit(self):
+        deb, rpm = read("packaging/build-deb.sh"), read("packaging/build-rpm.sh")
+        self.assertIn('pgp.py" dearmor "$ROOT/packaging/arx-archive-keyring.asc"', deb)
+        self.assertIn("/usr/lib/arx/keys/arx-archive-keyring.asc", rpm)
+        self.assertIn("KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx", rpm)
+        self.assertIn("%postun", rpm)
+        for text in (deb, rpm, read("packaging/dpkg-guard")):
+            self.assertIn("timeout -k 5", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

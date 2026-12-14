@@ -1,0 +1,203 @@
+"""0.1.2 · cadena: la CI que publica (05-A3, A4, A8, A9). Se lee el YAML de verdad (sin PyYAML: la suite solo usa la
+biblioteca estándar) y se comprueban las puertas de la release, los permisos, el fijado de imágenes y herramientas y la
+versión del snap. Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import re  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def jobs(text):
+    """{job: su bloque de texto} de un workflow (los jobs van con dos espacios bajo `jobs:`)."""
+    body = text.split("\njobs:\n", 1)[1]
+    parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\n", body)
+    return {parts[i]: parts[i + 1] for i in range(1, len(parts), 2)}
+
+
+def needs(block):
+    m = re.search(r"(?m)^    needs: (.+)$", block)
+    if not m:
+        return []
+    v = m.group(1).strip()
+    return [x.strip() for x in v.strip("[]").split(",")] if v.startswith("[") else [v]
+
+
+def top_permissions(text):
+    head = text.split("\njobs:\n", 1)[0]
+    m = re.search(r"(?m)^permissions:\n((?:  .+\n)+)", head)
+    return dict(ln.strip().split(": ", 1) for ln in m.group(1).splitlines()) if m else None
+
+
+def job_permissions(block):
+    m = re.search(r"(?m)^    permissions:\n((?:      .+\n)+)", block)
+    return {k: v.split("#")[0].strip() for k, v in (ln.strip().split(": ", 1) for ln in m.group(1).splitlines())} \
+        if m else None
+
+
+class ReleaseGates(unittest.TestCase):
+    """05-A3: nada se publica sin la suite RHEL, el lab, la reproducibilidad y el lab de la cadena."""
+
+    def setUp(self):
+        self.ci = read(".github/workflows/ci.yml")
+        self.jobs = jobs(self.ci)
+
+    def test_release_and_repos_need_the_labs(self):
+        for job in ("release", "repos"):
+            for gate in ("build-package", "test-el", "lab", "reproducible", "chain"):
+                self.assertIn(gate, needs(self.jobs[job]), (job, gate))
+        self.assertIn("repos", needs(self.jobs["release"]))             # la release, después de firmar
+
+    def test_the_lab_runs_on_every_tag_so_a_tag_is_never_stuck(self):
+        self.assertIn("github.ref_type == 'tag'", self.jobs["lab"])
+        for job in ("test-el", "reproducible", "chain", "build-package"):
+            self.assertNotRegex(self.jobs[job], r"(?m)^    if:", job)     # corren siempre
+
+    def test_repos_does_not_skip_the_lab_on_a_tag(self):
+        cond = self.jobs["repos"].split("    if: >-\n", 1)[1].split("\n    runs-on", 1)[0]
+        self.assertIn("!cancelled()", cond)                                 # sin él, un «skipped» saltaría el job entero
+        self.assertIn("needs.lab.result == 'success'", cond)
+        self.assertIn("github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped'", cond)
+        for gate in ("build-package", "test-el", "reproducible", "chain"):
+            self.assertIn(f"needs.{gate}.result == 'success'", cond)
+
+    def test_the_tag_is_checked_before_anything_is_built(self):
+        self.assertIn("Tag must match __version__", self.jobs["build-package"])
+
+
+class Permissions(unittest.TestCase):
+    """05-A4: GITHUB_TOKEN de solo lectura arriba en cada workflow; se eleva solo donde hace falta."""
+
+    def test_every_workflow_is_read_only_by_default(self):
+        d = os.path.join(ROOT, ".github", "workflows")
+        for name in sorted(os.listdir(d)):
+            self.assertEqual(top_permissions(read(f".github/workflows/{name}")), {"contents": "read"}, name)
+
+    def test_only_release_and_the_pages_jobs_get_more(self):
+        allowed = {
+            ("ci.yml", "release"): {"contents": "write", "id-token": "write", "attestations": "write"},
+            ("ci.yml", "repos"): {"contents": "read", "pages": "write", "id-token": "write"},
+            ("repo-refresh.yml", "refresh"): {"contents": "read", "pages": "write", "id-token": "write"},
+        }
+        d = os.path.join(ROOT, ".github", "workflows")
+        for name in sorted(os.listdir(d)):
+            for job, block in jobs(read(f".github/workflows/{name}")).items():
+                perms = job_permissions(block)
+                if perms is None:
+                    continue
+                self.assertEqual(perms, allowed.get((name, job), {"contents": "read"}), (name, job))
+
+    def test_the_signing_secret_is_only_read_in_the_pages_environment(self):
+        for name in ("ci.yml", "repo-refresh.yml"):
+            for job, block in jobs(read(f".github/workflows/{name}")).items():
+                if "secrets.ARX_REPO_SIGNING_KEY" in block:
+                    self.assertIn("github-pages", block, (name, job))
+                    self.assertIn("pgp.py ci-signers", block, (name, job))   # nunca una primaria moderna en la CI
+
+
+class Pinning(unittest.TestCase):
+    """05-A8: imágenes por digest (con su etiqueta, para Dependabot) y herramientas con versión."""
+
+    def test_every_ci_image_is_pinned_by_tag_and_digest(self):
+        pins = re.findall(r"(?m)^FROM (\S+) AS (\S+)$", read(".github/ci-images/Dockerfile"))
+        self.assertGreaterEqual(len(pins), 10)
+        for ref, _name in pins:
+            self.assertRegex(ref, r"^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
+        names = {n for _, n in pins}
+        for wf in ("ci.yml",):
+            text = read(f".github/workflows/{wf}")
+            for used in re.findall(r"scripts/ci-image (\w+)", text):
+                self.assertIn(used, names, used)
+            for used in re.findall(r"image: \[([^\]]+)\]", text):
+                for n in used.split(","):
+                    self.assertIn(n.strip(), names)
+            for used in re.findall(r"(?m)^          - image: (\S+)$", text):
+                self.assertIn(used, names)
+            # ninguna imagen a pelo en un docker run
+            for line in text.splitlines():
+                if "docker run" in line and "ci-image" not in line and "$img" not in line:
+                    self.assertNotRegex(line, r"\b[a-z0-9./-]+:[A-Za-z0-9._-]+\s*(bash|sh|node|$)", line)
+
+    def test_ci_image_resolves_and_refuses_what_is_not_pinned(self):
+        tool = os.path.join(ROOT, "scripts", "ci-image")
+        r = subprocess.run(["sh", tool, "rocky9"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout.strip(), r"^rockylinux/rockylinux:9@sha256:[0-9a-f]{64}$")
+        self.assertNotEqual(subprocess.run(["sh", tool, "nope"], capture_output=True).returncode, 0)
+
+    def test_the_image_of_arx_is_pinned_too(self):
+        self.assertRegex(read("Dockerfile"), r"(?m)^FROM python:3\.12-slim@sha256:[0-9a-f]{64}$")
+
+    def test_dependabot_watches_images(self):
+        text = read(".github/dependabot.yml")
+        self.assertIn("package-ecosystem: docker", text)
+        self.assertIn('"/.github/ci-images"', text)
+        self.assertIn("package-ecosystem: github-actions", text)
+
+    def test_ruff_has_a_fixed_version(self):
+        self.assertRegex(read(".github/workflows/ci.yml"), r"pipx run --spec ruff==\d+\.\d+\.\d+ ruff check")
+        self.assertNotIn("pipx run ruff check", read(".github/workflows/ci.yml"))
+
+    def test_actions_stay_pinned_by_sha(self):
+        d = os.path.join(ROOT, ".github", "workflows")
+        for name in sorted(os.listdir(d)):
+            for use in re.findall(r"uses: (\S+)", read(f".github/workflows/{name}")):
+                self.assertRegex(use, r"@[0-9a-f]{40}$", (name, use))
+
+
+class Snap(unittest.TestCase):
+    """05-A9: la versión del snap sale de src/arx/__init__.py al construir (adopt-info + craftctl)."""
+
+    def test_no_hand_written_version(self):
+        text = read("snap/snapcraft.yaml")
+        self.assertIn("adopt-info: arx", text)
+        self.assertNotRegex(text, r"(?m)^version:")
+
+    def test_the_build_step_sets_the_real_version_and_builds_the_shared_pyz(self):
+        import arx
+        text = read("snap/snapcraft.yaml")
+        step = text.split("    override-build: |\n", 1)[1]
+        lines = []
+        for ln in step.splitlines():
+            if ln.strip() and not ln.startswith("      "):
+                break
+            lines.append(ln[6:])
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        build, install, bin_ = (os.path.join(d, x) for x in ("build", "install", "bin"))
+        shutil.copytree(os.path.join(ROOT, "src"), os.path.join(build, "src"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(os.path.join(ROOT, "packaging"), os.path.join(build, "packaging"))
+        os.makedirs(install)
+        os.makedirs(bin_)
+        with open(os.path.join(bin_, "craftctl"), "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "$CRAFTCTL_LOG"\n')
+        os.chmod(os.path.join(bin_, "craftctl"), 0o755)
+        log = os.path.join(d, "craftctl.log")
+        env = {**os.environ, "PATH": bin_ + os.pathsep + os.environ["PATH"], "CRAFT_PART_INSTALL": install,
+               "CRAFTCTL_LOG": log, "SOURCE_DATE_EPOCH": "1797000000"}
+        r = subprocess.run(["sh", "-e", "-c", "\n".join(lines)], cwd=build, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(log) as f:
+            self.assertEqual(f.read().strip(), f"set version={arx.__version__}")
+        out = subprocess.run([sys.executable, os.path.join(install, "arx.pyz"), "--version"], capture_output=True,
+                             text=True)
+        self.assertIn(arx.__version__, out.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
