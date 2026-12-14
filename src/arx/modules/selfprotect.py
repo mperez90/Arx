@@ -191,6 +191,9 @@ class Keeper:
         self.extra_fds = None                   # lo que el gate añade: los descriptores BPF del freno y del backend
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
+        self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
+        self.kc_why: str | None = None
+        self.kc_thread = None
 
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
@@ -204,6 +207,8 @@ class Keeper:
             self._sync_binds()
         with section("keeper.modules"):
             self._sync_modules(procs)
+        with section("keeper.kcover"):
+            self._sync_kcover()
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -266,6 +271,91 @@ class Keeper:
             self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
             print(tr("⚠ gate: the bind trace could not load ({e})", e=self.bt_why), flush=True)
 
+    def _sync_kcover(self) -> None:
+        """0.1.2 · cobertura-kernel (kguard): los cinco ganchos, la política, quién administra, los discos montados y los
+        agentes de SSH. Lo que apuntan lo lee un hilo cada 200 ms (en reposo, una consulta a un array) y para al momento
+        lo que toca; sus descriptores los protege el guardián de módulos como los demás de Arx."""
+        from arx.modules import bpflsm, kguard
+        mode = kguard.settings(self.cfg)["mode"]
+        rank = {"off": 0, "observe": 1, "enforce": 2}
+        prev = getattr(self, "kc_mode", None)
+        if prev is not None and rank[mode] < rank[prev] and self.mod_unlocked_until <= time.time():
+            # como el guardián de módulos: aflojarlo es abrir antes la ventana con una cuenta de Arx
+            # (`arx protect modules unlock`); editar config.json como root no lo quita
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_kcover_config_refused", "want": mode})
+            mode = prev
+        self.kc_mode = mode
+        if mode == "off":
+            if self.kc is not None:
+                kc, self.kc = self.kc, None
+                kc.close()
+            self.kc_why = tr("off in the configuration (kernel.guard)")
+            return
+        if self.kc is None:
+            ok, why = bpflsm.available()
+            if not ok:
+                self.kc_why = why
+                return
+            try:
+                self.kc = kguard.KernelCover()
+                self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
+                print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
+                      flush=True)
+            except (OSError, ValueError) as e:
+                self.kc_why = f"{type(e).__name__}: {str(e)[:300]}"
+                print(tr("⚠ gate: the kernel cover could not load ({e})", e=self.kc_why), flush=True)
+                return
+            self._kc_mode, self._kc_at = None, {"admins": 0.0, "mounted": 0.0, "agents": 0.0}
+            self.kc_thread = threading.Thread(target=self._kc_loop, name="arx-kcover", daemon=True)
+            self.kc_thread.start()
+        now = time.monotonic()
+        try:
+            at = self._kc_at
+            if now - at["admins"] >= 5.0 or mode != self._kc_mode:
+                at["admins"] = now
+                self._kc_admins = kguard.read_admins()
+                self.kc.set_policy(mode, self._kc_admins)
+                self._kc_mode = mode
+            if now - at["mounted"] >= 30.0:
+                at["mounted"] = now
+                self.kc.set_mounted(kguard.mounted_devs())
+            if now - at["agents"] >= 10.0:
+                at["agents"] = now
+                self.kc.set_agents(kguard.agent_sockets())
+        except OSError as e:
+            self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    def _kc_loop(self) -> None:
+        """Cada 200 ms, el contador del núcleo; si cambió, lo apuntado, parado si toca, como eventos del gate."""
+        from arx.modules import kguard
+        while self.kc is not None:
+            time.sleep(kguard.POLL_S)
+            kc = self.kc
+            if kc is None:
+                return
+            got, loads = [], []
+            try:
+                seq = kc.seq()
+                if seq != kc.last_seq:
+                    kc.last_seq = seq
+                    got = [kguard.act(ev, getattr(self, "_kc_admins", None)) for ev in kc.drain()]
+                mg = self.mg
+                if mg is not None and mg.bpf_loads:   # H11: una carga de BPF no espera a los 2 s del repaso
+                    mseq = mg.seq()
+                    if mseq != mg.last_seq:
+                        mg.last_seq = mseq
+                        loads = mg.loads()
+            except Exception:  # noqa: BLE001 - este hilo nunca tumba el gate
+                continue
+            if got or loads:
+                with self.lock:
+                    self.events += [{"at": time.time(), "action": "kcover", **ev} for ev in got]
+                    for a in loads:
+                        who = a.get("loginuid") if a.get("loginuid") is not None else a.get("uid")
+                        self.events.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
+                                            "user": _user(who)})
+
     def _bind_owner(self, proto, port, any_age: bool = False) -> dict:
         from arx.modules import bindtrace
         if self.bt is None:
@@ -318,6 +408,9 @@ class Keeper:
         from arx.modules.selfprofile import section
         try:
             until = self.mod_unlocked_until
+            if self.mg.bpf_loads:   # 0.1.2 (H11): quién administra, para las cargas de programas BPF
+                from arx.modules import kguard
+                self.mg.set_admins(kguard.read_admins())
             with section("modules.set"):
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
                             time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
@@ -325,7 +418,8 @@ class Keeper:
                 self.mg.protect(arx_procs() if procs is None else procs)
             with section("modules.fds"):
                 fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else []) + \
-                    (self.bt.own_fds() if self.bt is not None else [])
+                    (self.bt.own_fds() if self.bt is not None else []) + \
+                    (self.kc.own_fds() if self.kc is not None else [])
                 if self.extra_fds is not None:
                     try:
                         fds += list(self.extra_fds() or [])
@@ -452,6 +546,7 @@ class Keeper:
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
+                     "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0}
         c.sendall((json.dumps(reply) + "\n").encode())
 
@@ -585,6 +680,9 @@ class Keeper:
         return {"ok": True, "until": until}
 
     def close(self) -> None:
+        if self.kc is not None:
+            kc, self.kc = self.kc, None
+            kc.close()
         if self.bt is not None:
             self.bt.close()
             self.bt = None
@@ -943,6 +1041,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("editing the configuration is how an intruder would open the kernel; on purpose: "
                                   "arx protect modules guard … (with your word)"),
                         "fp_key": f"self_tamper|modules_config|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_kcover_config_refused":   # 0.1.2 · cobertura-kernel
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's configuration says the kernel cover «{m}», without an Arx account: it stays "
+                                     "as it was", m=e.get("want")),
+                        "why": tr("editing the configuration is how an intruder would stop the kernel from refusing "
+                                  "escalations; on purpose: open the window first (arx protect modules unlock)"),
+                        "fp_key": f"self_tamper|kcover_config|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_modules_unlock":
             out.append({"sev": "info", "kind": "self_unlocked",
                         "detail": tr("kernel modules can be loaded from a session with your word until {t} UTC",

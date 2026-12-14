@@ -2192,6 +2192,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             for f in modguard.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
+        if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)
+            from arx.modules import kguard
+            for f in kguard.findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect
             for f in selfprotect.findings([e]):

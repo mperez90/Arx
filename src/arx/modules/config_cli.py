@@ -76,6 +76,12 @@ def _schema() -> dict[str, dict]:
                                    "doc": tr("disk budget for those copies, in GB (never more than 10 % of the disk)")},
         "ports.bind_trace": {"type": "choice", "choices": ["on", "off"], "default": "on", "harden": ["on"],
                              "doc": tr("see in the kernel which program opens each listening port")},
+        # 0.1.2 · cobertura-kernel: aflojarlo, además, pide la ventana de una cuenta (arx protect modules unlock)
+        "kernel.guard": {"type": "choice", "choices": ["enforce", "observe", "off"], "default": "enforce",
+                         "harden": ["enforce"],
+                         "doc": tr("the kernel refuses escalations with an abused capability, reading the memory of sshd "
+                                   "or sudo, writing a mounted disk and using another person's SSH agent, from "
+                                   "sessions that do not administer (bpf-lsm)")},
         "crowdsec.lapi": {"type": "str", "default": _d("crowdsec", "DEFAULT_LAPI", "http://127.0.0.1:8080"),
                           "doc": tr("address of the CrowdSec API whose decisions Arx applies")},
         "crowdsec.poll_s": {"type": "float", "min": 5, "max": 3600, "default": _d("crowdsec", "POLL_S", 10.0),
