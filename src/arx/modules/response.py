@@ -631,7 +631,8 @@ _pruned_at = [-PRUNE_EVERY_S]
 def _prune_findings(st: dict, now: datetime) -> bool:
     cutoff = now - timedelta(days=FINDINGS_KEEP_DAYS)
     blocked = {b.get("fp") for b in _load_blocks() if isinstance(b, dict)}
-    pending = {p.get("id") for p in _load_pending() if isinstance(p, dict)}
+    pend = [p for p in _load_pending() if isinstance(p, dict)]
+    pending = {p.get("id") for p in pend} | {p.get("fp") for p in pend if p.get("fp")}
     drop = []
     for fp, e in st.items():
         if not isinstance(e, dict) or not e.get("ip") or e.get("human_cleared"):
@@ -642,7 +643,7 @@ def _prune_findings(st: dict, now: datetime) -> bool:
             continue
         if last.tzinfo is None:
             last = last.replace(tzinfo=timezone.utc)
-        if last >= cutoff or fp in blocked or fp[:6] in pending or fp in _pending_seen:
+        if last >= cutoff or fp in blocked or fp in pending or fp[:6] in pending or fp in _pending_seen:
             continue
         drop.append(fp)
     for fp in drop:
@@ -3180,7 +3181,7 @@ def apply_verdicts(pairs: list[tuple[dict, dict]], verdicts: list[dict], enforce
                        "verdict": v, "detail": finding.get("detail"), "lock": refusal,
                        "closed": [], "survivors": [], "origin_block": None}
                 rep["summary"] = _identity_summary(rep) + tr("\n  Still waiting on you:  arx "
-                                                             "authorize {v}", v=v['id'][:6])
+                                                             "authorize {v}", v=pending_id_of(v['id']))
                 record({"kind": "identity_refused", "sev": finding.get("sev"), "detail": finding.get("detail"),
                         "result": rep["summary"], "verdict": v})
                 reports.append(rep)
@@ -3190,10 +3191,10 @@ def apply_verdicts(pairs: list[tuple[dict, dict]], verdicts: list[dict], enforce
                 # el modelo nunca actúa sobre root ni la última cuenta de administración, ni con --enforce: eso
                 # solo lo hace una persona con su palabra (`arx authorize`), y se le dice cómo
                 rep["summary"] += tr("\n  To block its origin and close that session:  arx authorize {v}",
-                                     v=v["id"][:6])
+                                     v=pending_id_of(v["id"]))
             if rep["locked"]:
                 config.write_json(_llm_locks_path(), _recent_llm_locks(now) + [_iso(now)])
-                _save_pending([p for p in _load_pending() if p["id"] != v["id"][:6]])
+                _save_pending([p for p in _load_pending() if not pending_is(p, v["id"])])
                 if v["id"] in st:
                     st[v["id"]]["status"] = tr("locked by model verdict → your call: arx unlock "
                                                "{user}", user=user)
@@ -3379,29 +3380,56 @@ def _save_pending(pend: list[dict]) -> None:
     config.write_json(_pending_path(), pend)
 
 
+def pending_id_for(fp: str, pend: list[dict], prefix: str = "") -> str:
+    """Revisión 0.1.2, 02-H9 (CWE-694): el id corto de un pendiente, ÚNICO entre los que hay. Antes era `fp[:6]` (y el
+    del operador IA, «a» + 5 hex: también hex), y dos huellas con el mismo prefijo se pisaban: un pendiente humano
+    desaparecía y `arx authorize` ejecutaba otra cosa. Se alarga hasta no chocar; la huella completa va en `fp`."""
+    used = {str(p.get("id")) for p in pend if isinstance(p, dict)}
+    for n in range(6, len(fp) + 1):
+        pid = prefix + fp[:n]
+        if pid not in used:
+            return pid
+    return prefix + fp + "-" + str(len(pend))
+
+
+def pending_is(p: dict, fp: str) -> bool:
+    """¿Este pendiente es el de esa huella? Por igualdad con la huella completa; los de antes de 0.1.2 (sin `fp`), por su
+    id de 6 caracteres."""
+    if not isinstance(p, dict) or not fp:
+        return False
+    return p.get("fp") == fp if p.get("fp") else (not p.get("ai_action") and p.get("id") == fp[:6])
+
+
+def pending_id_of(fp: str) -> str:
+    """El id con el que se autoriza el pendiente de esa huella (02-H9: puede ser más largo que 6)."""
+    return next((str(p["id"]) for p in _load_pending() if pending_is(p, fp) and not p.get("ai_action")), fp[:6])
+
+
 def _add_pending(finding: dict, plan: dict) -> str:
-    pid = fingerprint(finding)[:6]  # estable por amenaza → dedup natural
+    fp = fingerprint(finding)   # estable por amenaza → dedup natural (por la huella completa, 02-H9)
     pend = _load_pending()
-    if finding.get("burst"):  # una ráfaga del mismo fichero: el pendiente cuenta el último estado (es el mismo incidente)
-        for p in pend:
-            if p["id"] == pid:
-                p.update(sev=finding.get("sev"), detail=finding.get("detail", ""), target=finding.get("target"))
-                _save_pending(pend)
-                return pid
-    if not any(p["id"] == pid for p in pend):
-        pend.append(
-            {
-                "id": pid,
-                "sev": finding.get("sev"),
-                "kind": finding.get("kind"),
-                "detail": finding.get("detail", ""),
-                "target": finding.get("target"),  # el ejecutor Tier 2 lo necesita
-                "fp_key": finding.get("fp_key"),  # sin ella, lo contenido no se reconocería después
-                "remediation": plan["action"],
-                "at": _iso(_now()),
-            }
-        )
-        _save_pending(pend)
+    mine = next((p for p in pend if pending_is(p, fp) and not p.get("ai_action")), None)
+    if mine is not None:
+        if finding.get("burst"):  # una ráfaga del mismo fichero: el pendiente cuenta el último estado (el mismo incidente)
+            mine.update(sev=finding.get("sev"), detail=finding.get("detail", ""), target=finding.get("target"))
+            mine.setdefault("fp", fp)
+            _save_pending(pend)
+        return mine["id"]
+    pid = pending_id_for(fp, pend)
+    pend.append(
+        {
+            "id": pid,
+            "fp": fp,
+            "sev": finding.get("sev"),
+            "kind": finding.get("kind"),
+            "detail": finding.get("detail", ""),
+            "target": finding.get("target"),  # el ejecutor Tier 2 lo necesita
+            "fp_key": finding.get("fp_key"),  # sin ella, lo contenido no se reconocería después
+            "remediation": plan["action"],
+            "at": _iso(_now()),
+        }
+    )
+    _save_pending(pend)
     return pid
 
 
@@ -3605,7 +3633,7 @@ def forget(fp: str) -> dict | None:
         entry = st.pop(fp, None)
         if entry is not None:
             _save_findings(st)
-            _save_pending([p for p in _load_pending() if p["id"] != fp[:6]])
+            _save_pending([p for p in _load_pending() if not pending_is(p, fp)])
         # lo que contiene se levanta aunque el hallazgo ya no esté (findings.json vacío o perdido): un bloqueo sin su
         # hallazgo no tenía otra salida y dejaba el servicio sin red para siempre (piloto B, u24, 39 h)
         blocks = _load_blocks()

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 
+from arx import redact
+
 TRUSTED = ("kernel", "daemon", "package_db", "repo", "hash", "baseline", "arx")
 ATTACKER = "attacker_writable"
 META = "meta"
@@ -80,6 +82,10 @@ class Dossier:
         if trust == META:  # lo que dice Arx de la propia consulta (un error, algo que no se enseña): no es evidencia
             trust, meta = "arx", True
         trust = trust if trust in TRUSTED or trust == ATTACKER else ATTACKER
+        if trust == ATTACKER:
+            # revisión 0.1.2, 02-H8: lo que escribió cualquiera (una línea de órdenes, un detalle, una sesión) sale sin
+            # contraseñas, llaves ni blobs de alta entropía, hacia el proveedor y hacia el chat
+            value = redact.scrub_free(value)
         fid = f"F{len(self.facts) + 1}"
         fact = {"id": fid, "name": name, "value": _clip(value), "trust": trust, **({"meta": True} if meta else {})}
         self.facts.append(fact)

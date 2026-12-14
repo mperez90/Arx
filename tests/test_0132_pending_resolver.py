@@ -54,9 +54,11 @@ class FakeEng:
         return (step(messages, schema) if callable(step) else step), "moonshot", "native"
 
 
-def t2(kind="integrity", at=OLD, sev="crit", last_seen=None, path="/etc/sudoers.d/80-supervision", fp="b9bbdd5a70"):
+# 0.1.2 (02-H5): el cambio que la IA aún puede aceptar es uno que no da acceso, privilegios ni persistencia (/etc/hosts);
+# el sudoers de la supervisión del señuelo (12-dic) ya solo lo acepta una persona (test_0112_ia: NEVER_AI_ACCEPT)
+def t2(kind="integrity", at=OLD, sev="crit", last_seen=None, path="/etc/hosts", fp="b9bbdd5a70"):
     return {"cid": f"t2:{fp[:6]}", "source": "tier2", "ref": fp[:6], "since": at, "sev": sev, "kind": kind,
-            "detail": f"{path}: sudoers_d concede algo nuevo", "target": {"file": "sudoers_d", "path": path},
+            "detail": f"{path}: cambió una línea", "target": {"file": "hosts", "path": path},
             "remediation": "revertir el fichero crítico a copia buena conocida", "fp": fp,
             "fp_key": f"integrity|{path}|abc", "set": "integrity" if kind == "integrity" else None, "item": path,
             "last_seen": last_seen or NEW, "seen": 880}

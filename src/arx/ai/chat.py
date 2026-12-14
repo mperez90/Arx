@@ -99,8 +99,7 @@ def asker_of(name: str | None) -> dict | None:
 def answer(text: str, cfg: dict, eng=None, history: list[dict] | None = None, asker: dict | None = None) -> str:
     """La respuesta a una pregunta de quien gobierna Arx, con el estado del servidor y herramientas de solo lectura."""
     from arx import engine
-    from arx.ai import usage
-    eng = eng or engine.Engine(cfg, role="decision", on_usage=lambda *a: usage.record(*a, cfg=cfg))
+    eng = eng or engine.Engine(cfg, role="decision")
     if not eng.providers_in_order():
         raise engine.ProviderError("no provider")
     d = state_facts()

@@ -48,6 +48,12 @@ MAX_SIGNALS = 40
 
 ACCESS, EXEC, PERSIST, PRIVESC, EVASION, IMPACT = "access", "exec", "persist", "privesc", "evasion", "impact"
 DISCOVERY = "discovery"   # rc9: explorar la red desde dentro (otra clase: con ejecutar algo de /tmp, ya son dos)
+# Revisión 0.1.2, 02-H4 (OWASP LLM06, NIST AI RMF GOVERN-1.3): la señal del cazador con IA (`ai_hunt`) tomaba la clase
+# de la táctica que ESCRIBÍA el modelo; dos cazas («persistence», «discovery») sobre una cuenta con un acceso adivinado
+# eran dos clases con una grave → intrusión confirmada → contención, decidida por el texto. Ahora es una clase propia,
+# AI, que no cuenta en la regla de las clases, vale una sola señal viva por cuenta (la nueva reemplaza a la vieja) y
+# solo suma puntos a una historia que ya tiene una señal grave determinista. «Sola nunca confirma» lo impone el código.
+AI = "ai"
 _PERSIST_GROUPS = {"cron", "cron_spool", "at_jobs", "anacron", "systemd", "systemd_user", "user_shell_init",
                    "shell_init", "shell_init_rhel", "authorized_keys_users", "authorized_keys_root", "rc_local",
                    "rc_local_rhel", "motd", "udev", "kmod_conf", "ld_preload", "pam", "pam_modules"}
@@ -202,9 +208,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EXEC, (sev if _strong_harm(finding) else min(sev, 2))
     if kind in ("fileless_exec", "reverse_shell", "unexpected_exec", "webshell_file", "attack_tool"):
         return EXEC, sev
-    if kind == "ai_hunt":   # rc10: lo que verificó el cazador con IA: su clase, nunca más que grave (35 puntos)
-        cls = str(t.get("cls") or DISCOVERY)
-        return (cls if cls in (ACCESS, EXEC, PERSIST, PRIVESC, EVASION, IMPACT, DISCOVERY) else DISCOVERY), min(sev, 3)
+    if kind == "ai_hunt":   # rc10: lo que verificó el cazador con IA; 02-H4: su clase propia, nunca más que grave
+        return AI, min(sev, 3)
     if kind == "kernel_code_denied":   # rc10: meter código en el kernel desde una sesión (negado): un rootkit
         return EVASION, 4
     if kind == "kernel_code_load" and sev >= 3:
@@ -271,9 +276,11 @@ TACTIC_NAMES = {TA_ACCESS: "initial access", TA_EXEC: "execution", TA_PERSIST: "
                 TA_EXFIL: "exfiltration", TA_IMPACT: "impact"}
 _TOOL_TACTIC = {"tunnel": TA_C2, "implant": TA_C2, "scanner": TA_DISCOVERY, "privesc_kit": TA_DISCOVERY,
                 "brute": TA_CRED, "cred_theft": TA_CRED, "log_wiper": TA_IMPAIR}
+TA_AI = "AI"   # 02-H4: no es una táctica de ATT&CK; cuenta aparte y nunca alarga la cadena
+TACTIC_NAMES[TA_AI] = "AI hunt"
 _CLS_TACTIC = {ACCESS: TA_ACCESS, EXEC: TA_EXEC, PERSIST: TA_PERSIST, PRIVESC: TA_PRIVESC, EVASION: TA_IMPAIR,
                DISCOVERY: TA_DISCOVERY,
-               IMPACT: TA_IMPACT}
+               IMPACT: TA_IMPACT, AI: TA_AI}
 POINTS_ACCESS, POINTS_WEAK, POINTS_SERIOUS, POINTS_CRIT, POINTS_UNAMBIGUOUS = 25, 10, 35, 45, 60
 CHAIN_BONUS = 10
 THRESHOLD = {"user": 60, "service": 60, "admin": 85}
@@ -282,6 +289,8 @@ _ADMIN_NEEDS = {TA_EXEC, TA_C2, TA_IMPACT}
 
 def tactic_of(sig: dict) -> str:
     kind = sig.get("kind")
+    if sig.get("cls") == AI or kind == "ai_hunt":
+        return TA_AI   # la táctica que escribió el modelo no manda (02-H4)
     if sig.get("tactic"):
         return str(sig["tactic"])
     if kind == "attack_tool":
@@ -314,13 +323,25 @@ def score(signals: list[dict]) -> tuple[int, dict[str, int]]:
     for sig in signals:
         t = tactic_of(sig)
         by[t] = max(by.get(t, 0), points(sig))
-    serious = [t for t, p in by.items() if p >= POINTS_SERIOUS and t != TA_ACCESS]
+    serious = [t for t, p in by.items() if p >= POINTS_SERIOUS and t not in (TA_ACCESS, TA_AI)]
     return sum(by.values()) + CHAIN_BONUS * max(0, len(serious) - 1), by
+
+
+def _deterministic(signals: list[dict]) -> list[dict]:
+    """Las señales de las reglas (sin la del cazador con IA)."""
+    return [s for s in signals if s.get("cls") != AI and s.get("kind") != "ai_hunt"]
+
+
+def _serious_deterministic(signals: list[dict]) -> bool:
+    """02-H4: ¿hay una señal grave de las reglas que no sea un acceso? Sin ella, lo que diga la IA no suma."""
+    return any(int(s.get("sev") or 0) >= 3 and s.get("cls") != ACCESS for s in _deterministic(signals))
 
 
 def _by_classes(signals: list[dict], priv: str) -> bool:
     """La regla de las clases (rc5): dos clases con una grave que no sea el acceso, o algo inequívoco; para quien
-    administra, tres clases con ejecución o impacto, o lo inequívoco y otra clase."""
+    administra, tres clases con ejecución o impacto, o lo inequívoco y otra clase. Solo con señales de las reglas:
+    la del cazador con IA no es una clase (02-H4)."""
+    signals = _deterministic(signals)
     classes = {s["cls"] for s in signals}
     serious = {s["cls"] for s in signals if s["sev"] >= 3 and s["cls"] != ACCESS}
     if priv == "admin":
@@ -335,11 +356,15 @@ def confirmed(signals: list[dict], priv: str) -> bool:
     escáneres, o un sudo fallido y una lectura denegada, no son una historia): para eso hace falta algo inequívoco."""
     if priv in ("root", "unknown") or not signals:
         return False
-    if _by_classes(signals, priv):
+    det = _deterministic(signals)
+    if not det:
+        return False   # 02-H4: el cazador solo nunca confirma
+    if _by_classes(det, priv):
         return True
-    if len({s["cls"] for s in signals}) < 2:
+    if len({s["cls"] for s in det}) < 2:
         return False
-    total, by = score(signals)
+    # 02-H4: los puntos de la IA solo cuentan sobre una historia con una señal grave de las reglas
+    total, by = score(signals if _serious_deterministic(det) else det)
     if priv == "admin":
         return total >= THRESHOLD["admin"] and any(by.get(t, 0) >= POINTS_SERIOUS for t in _ADMIN_NEEDS)
     return total >= THRESHOLD.get(priv, THRESHOLD["user"])
@@ -597,6 +622,8 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
         if (now - at).total_seconds() > WINDOW_S:
             continue
         a = d["actors"].setdefault(user, {"signals": [], "ips": []})
+        if sig[0] == AI:   # 02-H4: una sola señal viva del cazador por cuenta: la nueva reemplaza, no acumula
+            a["signals"] = [x for x in a["signals"] if x.get("cls") != AI and x.get("kind") != "ai_hunt"]
         chain = _proc_chain(_recorded_pids(t)) if sig[0] in (EXEC, IMPACT) or f.get("kind") in (
             "attack_tool", "reverse_shell", "fileless_exec", "sensitive_denied") else []
         a["signals"].append({"cls": sig[0], "sev": sig[1], "kind": f.get("kind"), "fp": fp, "at": at.isoformat(),
@@ -963,8 +990,8 @@ def contain(user: str, actor: dict, cfg: dict | None, enforce: bool) -> dict:
         elif fi.get("kind") in ("suid_new", "sgid_new", "file_caps_new") and (fi.get("target") or {}).get("path"):
             rep["done"].append(response._execute_tier2(fi))
     # lo que esperaba la palabra de alguien por este actor ya está decidido
-    fps = {s["fp"][:6] for s in actor["signals"]}
-    pend = [p for p in response._load_pending() if p.get("id") not in fps]
+    fps = [s["fp"] for s in actor["signals"] if s.get("fp")]   # 02-H9: por la huella completa, no por su prefijo
+    pend = [p for p in response._load_pending() if not any(response.pending_is(p, f) for f in fps)]
     response._save_pending(pend)
     rep["summary"] = _summary(rep)
     response.record({"kind": "incident", "finding_kind": "intrusion", "sev": "crit", "tier": 2,
@@ -1250,7 +1277,7 @@ def _origins_of_locked() -> dict[str, list[str]]:
 
 
 _CLASS_LABEL = {ACCESS: "access", EXEC: "execution", PERSIST: "persistence", PRIVESC: "privilege escalation",
-                EVASION: "evasion", IMPACT: "impact", DISCOVERY: "discovery"}
+                EVASION: "evasion", IMPACT: "impact", DISCOVERY: "discovery", AI: "AI hunt"}
 
 
 def classes_text(classes) -> str:

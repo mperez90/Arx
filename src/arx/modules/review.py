@@ -343,12 +343,11 @@ def facts_sha(text: str) -> str:
 def run(cfg: dict | None = None, eng=None, now: tuple | None = None) -> dict:
     """La revisión: {ok, summary, risks, catalog, model} o {ok: False, why}. Se guarda para `arx vulns review`."""
     from arx import engine, redact
-    from arx.ai import privacy, usage
+    from arx.ai import privacy
     from arx.i18n import lang
     cfg = config.load_config() if cfg is None else cfg
     eng = eng or engine.Engine(cfg, role="review", max_tokens=REVIEW_TOKENS,
-                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=REVIEW_TIMEOUT_S),
-                               on_usage=lambda *a: usage.record(*a, cfg=cfg))
+                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=REVIEW_TIMEOUT_S))
     if not eng.providers_in_order():
         return {"ok": False, "why": tr("no AI provider configured (arx setup)")}
     text, ids, cat = now or current()

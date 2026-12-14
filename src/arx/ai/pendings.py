@@ -77,6 +77,40 @@ AUDIT_DIR = "/var/log/audit"
 TRANSIENT = frozenset({"port_scan", "auth_bruteforce", "intel_ip", "flood"})
 ACCEPTABLE = frozenset({"integrity"})
 CONSOLE_EXES = ("/usr/bin/login", "/bin/login")
+# Revisión 0.1.2, 02-H5 (OWASP LLM06, CIS Benchmarks): con la credencial robada de un administrador, usada desde su
+# mismo origen, el atacante añade su llave a /root/.ssh/authorized_keys o una línea a /etc/sudoers.d/x; la autoría
+# sale «legítima» (sesión de sshd de una cuenta conocida, desde un origen conocido) y la IA aceptaba la puerta trasera
+# como lo normal. Lo que da acceso, privilegios o ejecución persistente no lo acepta NUNCA la IA: lista cerrada (por
+# patrón de ruta, sin resolver enlaces: la ruta vigilada es la que se juzga); la opción pasa a ser solo tuya.
+NEVER_AI_ACCEPT = tuple(re.compile(p) for p in (
+    r"^/etc/sudoers(?:$|\.d/)", r"^/etc/sudo(?:_logsrvd)?\.conf$", r"^/etc/doas\.conf$",            # privilegio
+    r"^/etc/pam\.(?:d/|conf$)", r"^/etc/security/", r"^/(?:usr/)?lib(?:64)?/(?:[^/]+/)?security/",  # PAM y módulos
+    r"^/etc/ssh/", r"(?:^|/)\.ssh/",                         # sshd_config(.d), llaves de host y authorized_keys
+    r"^/etc/(?:passwd|shadow|group|gshadow|subuid|subgid)-?$", r"^/etc/(?:login\.defs|securetty|nsswitch\.conf)$",
+    r"^/etc/(?:sssd|krb5\.conf\.d|polkit-1)/", r"^/etc/krb5\.conf$",                                  # identidad
+    r"^/etc/(?:cron\.[^/]+|crontab|anacrontab)(?:/|$)", r"^/var/spool/(?:cron|anacron|at|atjobs)/",   # tareas
+    r"^/etc/systemd/", r"^/(?:usr/)?(?:local/)?lib/systemd/", r"^/run/systemd/(?:system|generator)",
+    r"(?:^|/)\.config/systemd/",                                                                    # unidades
+    r"^/etc/ld\.so\.(?:preload|conf)(?:$|\.d/)",                                                     # cargador
+    r"^/etc/(?:profile|bash\.bashrc|bashrc|environment|zshenv|zprofile|zshrc|csh\.cshrc|csh\.login)$",
+    r"^/etc/profile\.d/", r"^/root/\.(?:bashrc|bash_profile|profile|bash_login|zshrc|zprofile|zshenv|bash_logout)$",
+    r"^/etc/rc\.local$", r"^/etc/rc\.d/", r"^/etc/init\.d/", r"^/etc/update-motd\.d/",           # arranque, motd
+    r"^/etc/udev/rules\.d/", r"^/etc/modules(?:-load\.d/|$)", r"^/etc/modprobe\.d/",               # dispositivos
+    r"^/etc/initramfs-tools/", r"^/etc/dracut\.conf(?:$|\.d/)",                                     # el arranque
+    r"^/etc/audit/", r"^/etc/audisp/",                                                              # la auditoría
+    r"^/etc/apt/(?:sources\.list|trusted\.gpg|keyrings/|apt\.conf)", r"^/etc/yum\.repos\.d/",
+    r"^/etc/pki/rpm-gpg/", r"^/etc/(?:dnf/|yum\.conf$)",                                             # paquetes
+))
+# OpenSSH ≥ 9.8 parte sshd en `sshd` (escucha) y `sshd-session` (la sesión): el USER_START de la sesión lo escribe
+# `sshd-session` (Debian/Ubuntu: /usr/lib/openssh; RHEL/Fedora: /usr/libexec/openssh; openSUSE: /usr/libexec/ssh)
+SSHD_SESSION_EXES = ("/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/libexec/openssh/sshd-session",
+                     "/usr/libexec/ssh/sshd-session", "/usr/lib/ssh/sshd-session", "/usr/sbin/sshd-session")
+
+
+def never_ai_accept(path: str) -> bool:
+    """¿Un cambio en esta ruta solo lo puede aceptar una persona (02-H5)?"""
+    path = str(path or "")
+    return any(rx.search(path) for rx in NEVER_AI_ACCEPT)
 _UNSET = ("", "?", "-1", "4294967295", "None")
 _FIELD = re.compile(r'(\w+)=("[^"]*"|[^\s\']+)')
 _TS = re.compile(r"msg=audit\((\d+)\.\d+:\d+\)")
@@ -170,7 +204,12 @@ def collect(cfg: dict | None, now: datetime | None = None, every: bool = False) 
     out = []
     for p in response.list_pending():
         pid = str(p.get("id") or "")
-        fp = next((k for k in findings if k.startswith(pid)), None) if pid else None
+        # 02-H9: el hallazgo por su huella completa; los pendientes de antes de 0.1.2 (sin ella), por su prefijo solo si
+        # es de UNO (con dos, la IA podía aceptar otro hallazgo que empezaba igual)
+        fp = p.get("fp") if p.get("fp") in findings else None
+        if fp is None and pid and not p.get("fp") and not p.get("ai_action"):
+            hits = [k for k in findings if k.startswith(pid)]
+            fp = hits[0] if len(hits) == 1 else None
         e = findings.get(fp) or {}
         out.append({"cid": f"t2:{pid}", "source": "tier2", "ref": pid, "since": p.get("at"), "sev": p.get("sev"),
                     "kind": p.get("kind"), "detail": p.get("detail"), "target": p.get("target") or {},
@@ -227,7 +266,8 @@ def options_for(c: dict, now: datetime | None = None) -> tuple[list[dict], list[
         human: list[dict] = []
         accept = {"id": "accept", "cls": "legit", "label": tr("Accept the change as legitimate"),
                   "effect": tr("it becomes part of what is normal here; Arx stops offering to revert it")}
-        if c.get("kind") in ACCEPTABLE and c.get("set") and c.get("fp"):
+        path = str(c.get("item") or (c.get("target") or {}).get("path") or "")
+        if c.get("kind") in ACCEPTABLE and c.get("set") and c.get("fp") and not never_ai_accept(path):
             ai.append(accept)
         elif c.get("set") and c.get("fp"):
             human.append({**accept, "cls": "human", "label": tr("Accept it as normal (only you, with your code)")})
@@ -363,7 +403,7 @@ def provenance(c: dict, base: dict | None, login_of=session_login) -> dict:
     if login.get("exe") in CONSOLE_EXES:
         facts["author.login_known_origin"] = ("console", "kernel")
         return {"ok": True, "why": "", "facts": facts}
-    if login.get("exe") != "/usr/sbin/sshd" or login.get("acct") != user:
+    if login.get("exe") not in SSHD_SESSION_EXES or login.get("acct") != user:
         return {"ok": False, "why": tr("that session was not opened by sshd for {user}", user=user), "facts": facts}
     known = ((base or {}).get("sets") or {}).get("login_users") or {}
     origin_known = f"{user}@{login.get('addr')}" in known
@@ -498,7 +538,7 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
     ids = [o["id"] for o in opts]
     prov = provenance(c, base, login_of) if any(o["cls"] == "legit" for o in opts) else None
     d = _dossier(c, opts, human, base, prov, now)
-    make = eng_factory or (lambda r: engine.Engine(cfg, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+    make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
     eng = make("critical" if c.get("sev") == "crit" else "decision")
     if not eng.providers_in_order():
         return None
@@ -535,6 +575,7 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
     return {"cid": c["cid"], "case": c, "verdict": v, "certainty": dec["certainty"], "certainty_parts": cert,
             "options": opts, "human_options": human, "decision": dec["option"], "recommended": dec["recommended"],
             "why_not": dec["why_not"], "provenance": {"ok": (prov or {}).get("ok"), "why": (prov or {}).get("why")},
+            "author": author_facts(prov),
             "model": f"{prov_name}/{model}" if prov_name else None, "steps": steps_used, "dossier": d.to_dict()}
 
 
@@ -555,15 +596,16 @@ LEGIT_MIN_TRUSTED = 3
 LEGIT_MIN_CONFIDENCE = 80
 
 
-def legit_certainty(v: dict, d: dos.Dossier | None) -> dict:
+def legit_certainty(v: dict, d: dos.Dossier | None, kind: str = "integrity") -> dict:
     """La certeza de «es un cambio legítimo»: el peso lo lleva la autoría que verificó el código (auditd, sshd y la
     base), no desmentir la detección. Cuenta los hechos de fiar que el modelo cita, y al menos uno de autoría.
     (La certeza del operador, `verdict.certainty`, está hecha para desmentir una detección: en un cambio crítico de
     integridad nunca pasaría de 30 y la IA no podría aceptar ni lo que el código verificó.)"""
     if d is None:
         return {"value": 0, "trusted_cited": 0, "author_cited": 0}
-    good = d.trusted_ids()
-    trusted = [e for e in dict.fromkeys(v.get("evidence_used") or []) if e in good]
+    # 02-H3: solo suma lo que es PRUEBA para este tipo (la autoría, la procedencia y el contenido del fichero, lo
+    # aprendido); un pid o un uid citados identifican, no prueban que el cambio sea legítimo
+    trusted, _identity = ver.probative_cited(v, kind, d)
     author = [e for e in trusted if str(d.by_id[e].get("name", "")).startswith("author.")]
     return {"value": min(95, 40 + 15 * len(trusted)) if author else min(40, 15 * len(trusted)),
             "trusted_cited": len(trusted), "author_cited": len(author)}
@@ -585,7 +627,7 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
         return leave(tr("that option does not exist for this pending item"))
     cls, verdict = chosen["cls"], v["verdict"]
     if cls == "legit":
-        value = legit_certainty(v, d)["value"]
+        value = legit_certainty(v, d, str(c.get("kind") or "integrity"))["value"]
     if chosen["id"] == "leave":
         return {"option": "leave", "recommended": "leave", "why_not": None, "certainty": value}
     if cls == "legit":
@@ -594,7 +636,11 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
         if verdict != "benign" or int(v.get("confidence") or 0) < LEGIT_MIN_CONFIDENCE:
             return leave(tr("accepting a change needs a benign verdict with confidence ≥ {n}",
                             n=LEGIT_MIN_CONFIDENCE))
-        if value < ver.RELEASE_MIN_CERTAINTY or legit_certainty(v, d)["trusted_cited"] < LEGIT_MIN_TRUSTED:
+        if never_ai_accept(str(c.get("item") or (c.get("target") or {}).get("path") or "")):
+            return leave(tr("a change to a file that grants access, privilege or persistence is only yours to "
+                            "accept"))
+        if value < ver.RELEASE_MIN_CERTAINTY or \
+                legit_certainty(v, d, str(c.get("kind") or "integrity"))["trusted_cited"] < LEGIT_MIN_TRUSTED:
             return leave(tr("accepting needs trustworthy evidence and certainty ≥ {n} (it was {v})",
                             n=ver.RELEASE_MIN_CERTAINTY, v=value))
     elif cls == "harden":
@@ -816,6 +862,26 @@ def choose(rid: str, opt: str, by: str) -> tuple[bool, str]:
     return ok, msg
 
 
+def author_facts(prov: dict | None) -> dict:
+    """02-H5: lo que el código verificó de quién hizo el cambio (auditd, sshd, la base), para el aviso: sin esto, quien
+    lee «aceptado» no ve desde qué cuenta y qué origen salió."""
+    out = {}
+    for name, val in ((prov or {}).get("facts") or {}).items():
+        if str(name).startswith("author.") and isinstance(val, (list, tuple)) and val:
+            out[str(name)[7:]] = redact.printable(str(val[0]))[:120]
+    return out
+
+
+def _author_text(a: dict) -> str:
+    if not a:
+        return ""
+    if a.get("login_account"):
+        return tr("account {user} · via {via} · from {origin} · audit session {ses} · program {prog}",
+                  user=a.get("login_account"), via=a.get("login_via") or "?", origin=a.get("login_origin") or "?",
+                  ses=a.get("session_id") or "?", prog=a.get("program") or "?")
+    return tr("program {prog} · {ses}", prog=a.get("program") or "?", ses=a.get("session") or "?")
+
+
 # ── el informe (cinco partes) ────────────────────────────────────────────────
 def _fresh(rec: dict) -> tuple[list[dict], list[dict]]:
     """Las opciones guardadas, con su texto en el idioma de quien lo lee (el guardián pudo decidir en otro)."""
@@ -842,8 +908,10 @@ def report_text(rec: dict) -> str:
     if rec.get("shadow"):
         head += "\n" + tr("(shadow: this is what it would have done; nothing was changed)")
     lines = [head + (f"  ·  {rec.get('model')}" if rec.get("model") else ""), "",
-             tr("What was pending"), v.get("pending_plain") or str(rec["case"].get("detail") or "")[:300], "",
-             tr("What I analyzed"), v.get("analysis") or "—", "", tr("Options I had")]
+             tr("What was pending"), v.get("pending_plain") or str(rec["case"].get("detail") or "")[:300], ""]
+    if rec.get("author"):   # 02-H5: quién lo hizo, según auditd y sshd (no según el modelo)
+        lines += [tr("Who made the change (checked by Arx)"), _author_text(rec["author"]), ""]
+    lines += [tr("What I analyzed"), v.get("analysis") or "—", "", tr("Options I had")]
     for i, o in enumerate(opts, 1):
         lines.append(f" {i}. {o['label']} — {o['effect']}")
     if rec.get("human_options"):
@@ -986,6 +1054,8 @@ def _finish(r: dict, cfg: dict, enforce: bool, notify_send=None) -> dict | None:
     shadow = settings(cfg)["mode"] == "shadow" or not enforce
     rec = {k: r[k] for k in ("cid", "case", "verdict", "certainty", "options", "human_options", "decision",
                              "recommended", "why_not", "provenance", "model", "steps")}
+    if r.get("author"):
+        rec["author"] = r["author"]
     rec.update(rid=_rid(r["cid"], at), at=at, shadow=shadow and r["decision"] != "leave", applied=False)
     if not rec["shadow"]:
         ok, msg, u = _apply_option(r["decision"], r["case"], "ai")

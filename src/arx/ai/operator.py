@@ -15,9 +15,11 @@ sigue igual. Nunca se inventa uno.
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import signal
+import threading
 import time
 
 from arx import config, redact
@@ -28,6 +30,33 @@ from arx.i18n import lang, tr
 
 STEPS = {"crit": 8, "high": 8, "med": 6, "low": 4, "info": 2}
 REUSE_S = 24 * 3600
+# Revisión 0.1.2, 02-H1: pasos del operador (consultas al modelo) por hora en este proceso. Sin tope, cientos de
+# incidentes graves distintos tenían el hilo del modelo horas ocupado y la clave gastando; el tope diario de
+# `ai.usage` frena el dinero, este frena la ráfaga. Lo crítico tiene su reserva (el último 20 %), como en el diario.
+STEPS_PER_HOUR = 60
+_steps_lock = threading.Lock()
+_steps: collections.deque = collections.deque()
+
+
+def _steps_cap(cfg: dict | None) -> int:
+    v = ((cfg or {}).get("ai") or {}).get("steps_per_hour")
+    return int(v) if isinstance(v, int) and not isinstance(v, bool) and v > 0 else STEPS_PER_HOUR
+
+
+def steps_left(cfg: dict | None, sev: str | None = None, now: float | None = None) -> int:
+    """Cuántos pasos quedan en la hora para un incidente de esta gravedad (lo no crítico, sin la reserva)."""
+    now = time.monotonic() if now is None else now
+    cap = _steps_cap(cfg)
+    limit = cap if sev == "crit" else int(cap * 0.8)
+    with _steps_lock:
+        while _steps and now - _steps[0] >= 3600:
+            _steps.popleft()
+        return max(0, limit - len(_steps))
+
+
+def _take_step(now: float | None = None) -> None:
+    with _steps_lock:
+        _steps.append(time.monotonic() if now is None else now)
 _STEP_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "required": ["next", "tool", "args", *ver.VERDICT_SCHEMA["required"]],
@@ -73,12 +102,13 @@ def _second_opinion(d: dossier.Dossier, cfg: dict, first_prov: str | None, anon:
     if first_prov in order and len(order) > 1:
         order = [p for p in order if p != first_prov] + [first_prov]
     cfg2 = {**cfg, "fallback_order": order}
-    make = eng_factory or (lambda r: engine.Engine(cfg2, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+    make = eng_factory or (lambda r: engine.Engine(cfg2, role=r))
     eng = make("second")
-    if not eng.providers_in_order():
+    if not eng.providers_in_order() or steps_left(cfg, "crit") <= 0:
         return None
     messages = [{"role": "user", "content": _request(d, 1, anon)}]
     try:
+        _take_step()
         obj, prov, _how = eng.ask_json(messages, system_prompt(), _STEP_SCHEMA, name="step")
     except engine.ProviderError:
         return None
@@ -108,12 +138,12 @@ def deliberate(dec: dict, first: dict, second: dict | None) -> tuple[dict, dict 
                           a=second["action"])}, info
 
 
-def _request(d: dossier.Dossier, steps_left: int, anon: priv.Anonymizer) -> str:
+def _request(d: dossier.Dossier, left: int, anon: priv.Anonymizer) -> str:
     tool_list = "; ".join(f"{k}: {v}" for k, v in tools.TOOLS.items())
     data = anon.text(dossier.render(d))
     return redact.scrub(
         f"<telemetry>\n{data}\n</telemetry>\n\nTools: {tool_list}.\n"
-        + (f"Steps left: {steps_left}. " if steps_left > 1 else
+        + (f"Steps left: {left}. " if left > 1 else
            "This is your last step: give your final verdict now (next=final). "))
 
 
@@ -244,17 +274,20 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
             return None
         # lo crítico, con el modelo y el razonamiento más fuertes; lo alto, para decidir; lo demás, para clasificar
         role = "critical" if sev == "crit" else "decision" if sev == "high" else "triage"
-        make = eng_factory or (lambda r: engine.Engine(cfg, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+        make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
         eng = make(role)
         if not eng.providers_in_order():
             return None
         anon = priv.Anonymizer(bool((cfg.get("ai") or {}).get("anonymize")))
         ctx = {"bfp": bfp}
-        steps = STEPS.get(sev or "", 4)
+        steps = min(STEPS.get(sev or "", 4), steps_left(cfg, sev))   # 02-H1: lo que queda de la hora
+        if steps <= 0:
+            return None
         messages = [{"role": "user", "content": _request(d, steps, anon)}]
         obj = None
         for i in range(steps):
             try:
+                _take_step()
                 obj, prov, _how = eng.ask_json(messages, system_prompt(), _STEP_SCHEMA, name="step")
             except engine.ProviderError:
                 return None
@@ -406,11 +439,16 @@ def _ask_you(j: dict, finding: dict, cfg: dict | None = None) -> str:
         return ""
     if refusal(prop, finding, cfg):
         return ""
-    pid = "a" + response.fingerprint(finding)[:5]
+    fp = response.fingerprint(finding)
     text = tr("the AI operator proposes: {a} ({impact})", a=tr(prop), impact=autonomy.impact(prop, finding))
     with config.locked():
-        pend = [p for p in response._load_pending() if p["id"] != pid]
-        pend.append({"id": pid, "sev": finding.get("sev"), "kind": finding.get("kind"),
+        pend = response._load_pending()
+        # 02-H9: su propio id («ai» + huella: nunca hex, nunca el de un pendiente de la capa determinista) y, si ya
+        # hay una propuesta de la IA para ESTA huella, se pone al día; nunca se pisa otro pendiente
+        mine = next((p for p in pend if p.get("ai_action") and p.get("fp") == fp), None)
+        pid = mine["id"] if mine else response.pending_id_for(fp, pend, prefix="ai")
+        pend = [p for p in pend if p is not mine]
+        pend.append({"id": pid, "fp": fp, "sev": finding.get("sev"), "kind": finding.get("kind"),
                      "detail": finding.get("detail", ""), "target": finding.get("target"),
                      "fp_key": finding.get("fp_key"), "remediation": text, "at": response._iso(response._now()),
                      "ai_action": prop, "ai_verdict": j.get("verdict"), "ai_certainty": j.get("certainty"),

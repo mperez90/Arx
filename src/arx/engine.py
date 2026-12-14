@@ -16,10 +16,12 @@ por la salida estructurada nativa de cada proveedor y, si falla, una segunda lla
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from arx import __version__, config, redact
@@ -51,21 +53,89 @@ class ModelDeclined(ProviderError):
     """El modelo se negó a contestar: repetir la pregunta con otro formato no lo cambia."""
 
 
+class BudgetExhausted(ProviderError):
+    """02-H1: el tope duro de hoy está agotado para este papel. La petición no sale (ni a este proveedor ni a otro)."""
+
+
+# Revisión 0.1.2, 02-H2: la respuesta del proveedor se leía entera (`r.read()` sin cota: un proveedor comprometido, o un
+# MITM sobre un `local_url` http, respondía gigas y el OOM tumbaba a `arx guard` entero, en bucle de reinicios) y
+# `urlopen` seguía las redirecciones 301/302/303 conservando las cabeceras de la petición: `Authorization`/`x-api-key`
+# viajaban al host de la redirección (urllib solo quita las de contenido; comprobado con un servidor de prueba). Como
+# `peers._http_post`: sin redirecciones y con la lectura acotada. 8 MiB sobra: la respuesta más larga de un modelo
+# (16 000 tokens de salida y su razonamiento) no llega a 1 MiB.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """La clave va al proveedor configurado y a nadie más: una redirección es un error (HTTPError 30x), no un salto."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _http_post(url: str, headers: dict, payload: dict, timeout: int = 180) -> dict:
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
         url, data=data, method="POST",
         headers={**headers, "Content-Type": "application/json", "User-Agent": f"arx/{__version__}"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (URL fija, no input externo)
-        return json.loads(r.read().decode())
+    with _OPENER.open(req, timeout=timeout) as r:  # noqa: S310 (URL fija o local_url validada; sin redirecciones)
+        raw = r.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ProviderError(tr("the provider's answer is larger than {n} MiB: discarded",
+                               n=MAX_RESPONSE_BYTES // (1024 * 1024)))
+    return json.loads(raw.decode())
+
+
+def _loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def local_url_problem(cfg: dict) -> str | None:
+    """Por qué el `local_url` configurado no se usa (02-H2), o None. https a cualquier sitio; http solo al propio
+    servidor (loopback): por http en la red, quien esté en medio lee el expediente, la clave si la hay, y escribe los
+    veredictos del modelo. Un servidor de la LAN por http solo con `ai.local_insecure_http: true` (doctor lo avisa).
+    Nunca credenciales en la URL (`http://user:clave@…`)."""
+    url = str(cfg.get("local_url") or LOCAL_DEFAULT_URL)
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname
+    except ValueError:
+        return tr("local_url must be http(s)")
+    if u.scheme not in ("http", "https") or not host:
+        return tr("local_url must be http(s)")
+    if u.username is not None or u.password is not None:
+        return tr("local_url must not carry credentials")
+    if u.scheme == "http" and not _loopback(host) and ((cfg.get("ai") or {}).get("local_insecure_http") is not True):
+        return tr("local_url over plain http only to this server (127.0.0.1); for another machine use https or set "
+                  "ai.local_insecure_http")
+    return None
+
+
+def local_url_insecure(cfg: dict) -> bool:
+    """¿El modelo local va por http en claro a otra máquina (permitido a propósito)? Para el aviso del doctor."""
+    try:
+        u = urllib.parse.urlsplit(str(cfg.get("local_url") or LOCAL_DEFAULT_URL))
+        return u.scheme == "http" and not _loopback(u.hostname)
+    except ValueError:
+        return False
 
 
 def _local_url(cfg: dict) -> str:
-    url = str(cfg.get("local_url") or LOCAL_DEFAULT_URL)
-    if not url.startswith(("http://", "https://")):
-        raise ProviderError(tr("local_url must be http(s)"))
-    return url
+    problem = local_url_problem(cfg)
+    if problem:
+        raise ProviderError(problem)
+    return str(cfg.get("local_url") or LOCAL_DEFAULT_URL)
 
 
 # Cuánto razona el modelo según lo que está en juego (0.1.0): clasificar lo leve no necesita pensar mucho; lo crítico,
@@ -246,6 +316,28 @@ def cached_of(prov: str, resp: dict) -> int:
     return int(details.get("cached_tokens") or u.get("cached_tokens") or 0)
 
 
+def _note_exhausted(st: dict, role: str | None) -> None:
+    """El tope duro agotado se registra una vez al día y por tramo (el de todos, y el de la reserva de lo crítico): un
+    incidente alto en el registro, que el guardián avisa por los canales (`guard._ai_notices`)."""
+    from arx.ai import usage
+    try:
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        tier = "reserve" if role in usage.RESERVED_ROLES else "general"
+        path = config.state_dir() / "ai_budget_notice.json"
+        with config.locked("ai_budget_notice"):
+            seen = config.read_json(path, {}) or {}
+            if seen.get(tier) == today:
+                return
+            seen[tier] = today
+            config.write_json(path, seen)
+        from arx.modules import response
+        response.record({"kind": "ai_budget_exhausted", "sev": "high", "dim": st.get("dim"), "tier": tier,
+                         "detail": usage.hard_text(st)})
+    except Exception:  # noqa: BLE001 - avisar nunca cambia que la petición no sale
+        pass
+
+
 class Engine:
     """`role` (0.1.0, E8): «triage» (barato, para clasificar) o «decision» (fuerte, para alto/crítico o duda). Cada
     proveedor puede tener un modelo por papel en `ai.models.<papel>.<proveedor>`; si no, el de `providers`.
@@ -274,8 +366,19 @@ class Engine:
                 return hit
         return self.cfg.get("providers", {}).get(prov)
 
+    def _budget_check(self) -> None:
+        """02-H1: ¿cabe otra llamada hoy? Si no, BudgetExhausted (y se dice una vez al día)."""
+        from arx.ai import usage
+        st = usage.hard_state(self.cfg, self.role)
+        if not st["allowed"]:
+            _note_exhausted(st, self.role)
+            raise BudgetExhausted(usage.hard_text(st))
+
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
-        from arx.ai import health   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
+        """La ÚNICA salida hacia un proveedor (02-H1): antes, el tope duro; después, la cuenta compartida (`ai.usage`),
+        la cuente o no quien llama. `on_usage` es solo un observador más."""
+        from arx.ai import health, usage   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
+        self._budget_check()
         try:
             resp = self._post(url, headers, payload)
         except Exception as e:
@@ -285,6 +388,10 @@ class Engine:
         inp, out = usage_of(prov, resp)
         cached = min(cached_of(prov, resp), inp)
         self.last = {"provider": prov, "model": model, "input": inp, "output": out, "cached": cached}
+        try:
+            usage.record(prov, model, inp, out, self.role, cached, cfg=self.cfg)
+        except Exception:  # noqa: BLE001 - la cuenta en memoria del proceso sigue valiendo para el tope
+            pass
         if self.on_usage:
             try:
                 self.on_usage(prov, model, inp, out, self.role, cached)
@@ -304,6 +411,8 @@ class Engine:
             try:
                 url, headers, payload = _build(prov, key, model, system, messages, self.max_tokens, self.cfg, self.role)
                 return _parse(prov, self._post_counted(prov, model, url, headers, payload)), prov
+            except BudgetExhausted:
+                raise   # otro proveedor no cambia el tope de hoy
             except (urllib.error.URLError, KeyError, IndexError, ProviderError, TimeoutError, OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")  # una URL con credenciales no sale en el error
                 continue
@@ -329,6 +438,8 @@ class Engine:
             try:
                 obj, how = self._json_from(prov, key, model, system, messages, schema, name, tokens)
                 return obj, prov, how
+            except BudgetExhausted:
+                raise
             except (urllib.error.URLError, KeyError, IndexError, TypeError, ProviderError, TimeoutError,
                     OSError) as e:
                 errors.append(f"{prov}: {redact.scrub(str(e))}")
@@ -342,8 +453,8 @@ class Engine:
                 url, headers, payload = _build_json(prov, key, model, system, messages, tokens, self.cfg, schema, name,
                                                     self.role)
                 return _parse_json(prov, self._post_counted(prov, model, url, headers, payload), name), "native"
-            except ModelDeclined:
-                raise  # otro formato no cambia una negativa
+            except (ModelDeclined, BudgetExhausted):
+                raise  # otro formato no cambia una negativa ni el tope
             except urllib.error.HTTPError as e:
                 if e.code not in _REJECTING_STATUS:
                     raise  # clave, límite de uso o caída: un fallo del proveedor, no del formato

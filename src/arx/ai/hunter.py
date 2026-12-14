@@ -23,7 +23,7 @@ import pwd
 import threading
 import time
 
-from arx import config
+from arx import config, redact
 from arx.ai import dossier as dos
 from arx.i18n import tr
 
@@ -197,8 +197,9 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
         if not d.facts:
             return []
         anon = privacy.Anonymizer(bool((cfg.get("ai") or {}).get("anonymize")))   # como el operador
-        data = anon.text(dos.render(d))   # cuentas e IP internas, con seudónimo; se deshace en la respuesta
-        make = eng_factory or (lambda r: engine.Engine(cfg, role=r, on_usage=lambda *a: usage.record(*a, cfg=cfg)))
+        # cuentas e IP internas, con seudónimo (se deshace en la respuesta); sin secretos (02-H8: aquí no pasaba)
+        data = redact.scrub(anon.text(dos.render(d)))
+        make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
         try:
             obj, prov, _how = make("decision").ask_json(
                 [{"role": "user", "content": f"<telemetry>\n{data}\n</telemetry>\nFind the stories the rules missed."}],

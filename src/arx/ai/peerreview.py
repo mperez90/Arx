@@ -79,8 +79,7 @@ def judge(cfg: dict | None, role: str, facts: dict, eng=None) -> dict:
     if usage.over_soft_budget(cfg):
         return {"verdict": "none", "reasons": [], "why": tr("AI daily budget reached")}
     eng = eng or engine.Engine(cfg, role="peer", max_tokens=MAX_TOKENS,
-                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=TIMEOUT_S),
-                               on_usage=lambda *a: usage.record(*a, cfg=cfg))
+                               post=lambda u, h, p: engine._http_post(u, h, p, timeout=TIMEOUT_S))
     if not eng.providers_in_order():
         return {"verdict": "none", "reasons": [], "why": tr("no AI provider configured (arx setup)")}
     try:
