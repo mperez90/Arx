@@ -1,0 +1,853 @@
+"""Arx · kcover — la cobertura del núcleo, en el barrido del guardián (0.1.2 · cobertura-kernel).
+
+Revisión 0.1.2, anexo 06 (huecos H1, H5, H7, H8, H11, idea B y la mejora de T1554). Lo que necesita tiempo real ya
+ocurrió en su sitio: privwatch (cambios de credenciales y ptrace, en el hilo del conector), kguard (ganchos LSM, en el
+gate), modguard (cargas de BPF), ransomware (borrados masivos y ficheros del sistema destruidos), kexec (`touch` y
+`systemctl`, apuntados en el exec). Aquí, en el barrido y con coste acotado:
+
+  · quién administra (para el gate y para privwatch): las cuentas de administración y las sesiones abiertas de quien
+    administra, en kguard-admins.json;
+  · lo que dejaron privwatch y auditd (procesos que leen la memoria de sshd/sudo sin el LSM, espacios de nombres de
+    usuario creados), y la vista cruzada de privwatch para credenciales escritas en memoria (cada minuto);
+  · H8: montajes sobre /proc/<pid> (T1564.013) y un `hidepid=` que aparece; `touch -r/-d/-t` desde un servicio, cron
+    o una sesión que no administra; y la marca «fechas falsificadas» (statx: modificado ANTES de existir) en los
+    hallazgos de fichero nuevo, que sube un nivel (hasta alto) y nunca decide sola;
+  · H7: `systemctl stop|disable|mask|kill` de cinco o más unidades en un minuto fuera de un paquete o de una sesión de
+    administración (T1489);
+  · H11: cada carga de BPF que el gate anota se mira al momento (helpers de rootkit) y, cada 5 minutos, ventanas de ids
+    BPF que GET_NEXT_ID no lista pero GET_FD_BY_ID abre (un bpf() enganchado para esconder); procesos que no son de un
+    paquete con io_uring abierto (cada 10 minutos, con presupuesto);
+  · T1554: cada hora, ~50 binarios y bibliotecas críticos (sshd, sudo, su, login, bash, ps, ls, ss, find, cron,
+    systemd, PAM, libc, libssl, liblzma, libkeyutils…) contra el resumen de su paquete, sin caché;
+  · lo observado para proponer (con tu palabra) `kernel.io_uring_disabled`, cerrar los espacios de nombres de usuario a
+    quien no es root y `AllowAgentForwarding no`, solo si nada lo usó en días.
+"""
+from __future__ import annotations
+
+import collections
+import ctypes
+import glob
+import os
+import platform
+import re
+import struct
+import time
+
+from arx import config
+from arx.i18n import tr
+
+AUDIT_PROCMEM, AUDIT_USERNS = "arx_procmem", "arx_userns"
+CLONE_NEWUSER = 0x10000000
+ADMINS_EVERY_S = 600
+SESSIONS_EVERY_S = 60
+BPF_WINDOW_EVERY_S = 300
+BPF_WINDOW = 1024
+URING_EVERY_S = 600
+URING_BUDGET_S = 0.05
+URING_RECHECK_S = 3600
+USERNS_EVERY_S = 600
+CRITICAL_EVERY_S = 3600
+CRITICAL_PER_SWEEP = 12
+STOP_WINDOW_S = 60
+STOP_MIN_UNITS = 5
+STOP_VERBS = ("stop", "disable", "mask", "kill")
+TIMESTOMP_SLACK_S = 60
+OBSERVE_DAYS = 3
+_PROC_MOUNT_RE = re.compile(r"^/proc/\d+(?:/|$)")
+_CRON_RE = re.compile(r"(?:^|/)(?:cron|crond|anacron|atd)\.service(?:/|$)")
+_SERVICE_RE = re.compile(r"(?:^|/)system\.slice/(?:[^/]+\.slice/)?[^/]+\.service(?:/|$)")
+_CRON_EXES = ("cron", "crond", "anacron", "atd")
+_INTERP_RE = re.compile(r"^(?:sh|dash|bash|zsh|ksh|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node)$")
+
+# T1554: lo que un intruso troyaniza para quedarse o esconderse (sus rutas en Debian/Ubuntu y RHEL; lo que no existe
+# aquí no cuenta). Ebury va en libkeyutils; la puerta trasera de xz, en liblzma.
+CRITICAL_BINS = ("/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/libexec/openssh/sshd-session",
+                 "/usr/lib/openssh/sshd-auth", "/usr/libexec/openssh/sshd-auth", "/usr/bin/sudo", "/usr/bin/su",
+                 "/usr/bin/login", "/usr/bin/passwd", "/usr/bin/bash", "/usr/bin/dash", "/usr/bin/ps", "/usr/bin/ls",
+                 "/usr/bin/ss", "/usr/sbin/ss", "/usr/bin/netstat", "/usr/bin/find", "/usr/bin/top", "/usr/bin/lsof",
+                 "/usr/sbin/lsof", "/usr/bin/crontab", "/usr/sbin/cron", "/usr/sbin/crond", "/usr/lib/systemd/systemd",
+                 "/usr/bin/systemctl", "/usr/bin/journalctl", "/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/curl",
+                 "/usr/bin/wget", "/usr/bin/id", "/usr/bin/w", "/usr/bin/who", "/usr/bin/last", "/usr/bin/kill",
+                 "/usr/bin/pgrep", "/usr/bin/mount", "/usr/bin/kmod", "/usr/sbin/ip", "/usr/bin/ip", "/usr/sbin/nft",
+                 "/usr/sbin/auditctl", "/usr/sbin/rsyslogd", "/usr/bin/chage", "/usr/sbin/unix_chkpwd")
+CRITICAL_LIBS = ("libc.so.6", "libpam.so.0", "security/pam_unix.so", "libssl.so.3", "libcrypto.so.3",
+                 "libsystemd.so.0", "libaudit.so.1", "libselinux.so.1", "libkeyutils.so.1", "liblzma.so.5",
+                 "libnss_files.so.2", "libproc2.so.0", "libprocps.so.8", "libcrypt.so.1", "libz.so.1",
+                 "libgssapi_krb5.so.2", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1")
+LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/lib/x86_64-linux-gnu",
+            "/lib/aarch64-linux-gnu")
+
+_state: dict = {"admins_at": None, "admins": None, "seen_admin": {}, "sessions_at": None, "bpf_due": False,
+                "bpf_window_at": None, "bpf_cursor": 1, "uring_at": None, "uring_seen": {}, "userns_at": None,
+                "critical_at": None, "critical_todo": [], "stops": collections.deque(maxlen=512),
+                "timestomp": {}, "reported": set()}
+
+
+def _path():
+    return config.state_dir() / "kcover.json"
+
+
+def _load() -> dict:
+    d = config.read_json(_path(), {}) or {}
+    return d if isinstance(d, dict) else {}
+
+
+def _save(d: dict) -> None:
+    try:
+        config.write_json(_path(), d)
+    except OSError:
+        pass
+
+
+def _read(path: str, limit: int = 1 << 20) -> str:
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _quiet(fn, default):
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - una parte rota no deja sin el resto
+        return default
+
+
+# ── el barrido ───────────────────────────────────────────────────────────────
+def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None = None,
+          connector: bool = True) -> list[dict]:
+    """Desde el barrido del guardián (guard._detectors_010), después de los eventos del gate."""
+    from arx.modules import privwatch
+    now = time.monotonic() if now is None else now
+    sets = sets or {}
+    out: list[dict] = []
+    admins = _quiet(lambda: _admins(now), None)
+    privwatch.set_admins(admins)
+    privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
+                        fcaps=[str(it).partition("|")[0] for it in sets.get("file_caps") or ()
+                               if re.search(r"cap_set[ug]id", str(it))])
+    out += _quiet(lambda: audit_events(admins), [])
+    out += _quiet(privwatch.take, [])
+    if _due("sessions_at", SESSIONS_EVERY_S, now):
+        out += _quiet(lambda: privwatch.scan_sessions(admins, connector), [])
+    out += _quiet(privwatch.verify_pending, [])
+    out += _quiet(lambda: judge_execs(admins, now=time.time()), [])
+    out += _quiet(hidden_mounts, [])
+    if _state["bpf_due"]:
+        _state["bpf_due"] = False
+        out += _quiet(_bpf_now, [])
+    if _due("bpf_window_at", BPF_WINDOW_EVERY_S, now):
+        out += _quiet(bpf_hidden, [])
+    if _due("uring_at", URING_EVERY_S, now):
+        out += _quiet(io_uring_scan, [])
+    if _due("userns_at", USERNS_EVERY_S, now):
+        _quiet(userns_scan, None)
+        _quiet(agent_scan, None)
+    out += _quiet(lambda: critical_check(now), [])
+    return out
+
+
+def _due(key: str, every: float, now: float) -> bool:
+    at = _state.get(key)
+    if at is None or now - at >= every or now < at:
+        _state[key] = now
+        return True
+    return False
+
+
+def inspect_bpf_soon() -> None:
+    """El gate anotó una carga de BPF: el siguiente barrido mira sus helpers sin esperar a los 5 minutos."""
+    _state["bpf_due"] = True
+
+
+def _bpf_now() -> list[dict]:
+    from arx.modules import rootcheck
+    return rootcheck.check_bpf(held=False)
+
+
+# ── quién administra ─────────────────────────────────────────────────────────
+def _admins(now: float) -> set[int] | None:
+    """uid de las cuentas que administran (y root), y de las sesiones abiertas de quien administra (LDAP/SSSD no sale
+    en la lista local); kguard-admins.json para el gate. En caché ADMINS_EVERY_S; None si no se pudo saber."""
+    import pwd
+    from arx.modules import guard, kguard, response
+    if _state["admins"] is not None and _state["admins_at"] is not None and 0 <= now - _state["admins_at"] < \
+            ADMINS_EVERY_S:
+        return _state["admins"]
+    try:
+        names = response._admin_accounts()
+    except Exception:  # noqa: BLE001
+        return _state["admins"]
+    uids = {0}
+    for n in names:
+        try:
+            uids.add(pwd.getpwnam(n).pw_uid)
+        except KeyError:
+            continue
+    try:
+        active = {int(m.group(1)) for e in os.listdir("/sys/fs/cgroup/user.slice")
+                  if (m := re.fullmatch(r"user-(\d+)\.slice", e))}
+    except OSError:
+        active = set()
+    seen = _state["seen_admin"]
+    for uid in active - uids:
+        hit = seen.get(uid)
+        if hit is None or now - hit[1] >= 3600:
+            seen[uid] = (guard._is_admin_uid(uid), now)
+        if seen[uid][0]:
+            uids.add(uid)
+    _state.update(admins=uids, admins_at=now)
+    _quiet(lambda: kguard.write_admins(uids), False)
+    return uids
+
+
+# ── auditd: sin el LSM, lo mismo con más retraso ─────────────────────────────
+def audit_rules(arch: str) -> list[list[str]]:
+    """Las reglas de auditd de esta pista (las pone sensors con las suyas). process_vm_readv/writev (H5: leer la memoria
+    de otro sin ptrace) y unshare/clone con CLONE_NEWUSER (H1: la antesala del exploit)."""
+    rules = [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", "success=1", "-k", AUDIT_PROCMEM]
+             for sc in ("process_vm_readv", "process_vm_writev")]
+    rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"a0&{CLONE_NEWUSER:#x}", "-F",
+               "success=1", "-k", AUDIT_USERNS] for sc in ("unshare", "clone")]
+    return rules
+
+
+def rule_present(rule: list[str], current: str) -> bool:
+    key = rule[-1]
+    arch = next(v for k, v in zip(rule, rule[1:]) if k == "-F" and v.startswith("arch="))
+    sc = rule[rule.index("-S") + 1]
+    return any(f"-S {sc} " in f"{line} " and f"key={key}" in line and arch in line for line in current.splitlines())
+
+
+def audit_events(admins, events=None, proc: str = "/proc") -> list[dict]:
+    """Los registros de auditd de esta pista: process_vm_readv/writev sobre una víctima sensible (crítico; alto si es la
+    sesión de quien administra) y los espacios de nombres de usuario (para privwatch)."""
+    from arx.modules import privwatch, sensors
+    out = []
+    mem = sensors._audit_new(AUDIT_PROCMEM) if events is None else events.get(AUDIT_PROCMEM, [])
+    users = sensors._audit_new(AUDIT_USERNS) if events is None else events.get(AUDIT_USERNS, [])
+    for ev in users:
+        f = _syscall_fields(ev)
+        if f:
+            privwatch.note_userns(_int(f.get("pid")), _int(f.get("uid")), _auid(f), _audit_time(ev))
+            note_userns_use(_int(f.get("uid")))
+    for ev in mem:
+        f = _syscall_fields(ev)
+        if not f:
+            continue
+        try:
+            victim = int(f.get("a0", ""), 16)
+        except ValueError:
+            continue
+        comm = _read(f"{proc}/{victim}/comm", 64).strip()
+        if comm not in privwatch.SENSITIVE_VICTIMS:
+            continue
+        auid = _auid(f)
+        admin = auid is not None and admins is not None and auid in admins
+        exe = f.get("exe") or "?"
+        out.append({"kind": "memory_access", "sev": "high" if admin else "crit",
+                    "detail": tr("{exe} (pid {pid}) read the memory of {victim} (pid {vpid}) with {call}",
+                                 exe=exe, pid=f.get("pid"), victim=comm, vpid=victim,
+                                 call=f.get("SYSCALL") or f.get("syscall") or "process_vm_readv")
+                    + (tr(" · from an administrator's session") if admin else ""),
+                    "why": tr("sshd, sudo and the key agents hold passwords and private keys in memory: reading "
+                              "them is how credentials are stolen without touching a file"),
+                    "target": {"pid": _int(f.get("pid")), "exe": exe, "uid": f.get("uid"), "victim_pid": victim,
+                               "victim_comm": comm, "via": "auditd",
+                               **({"user": privwatch._name(auid)} if auid is not None else {})},
+                    "fp_key": f"memory_access|{exe}|{comm}|{auid}"})
+    return out
+
+
+def _syscall_fields(ev: list[str]) -> dict | None:
+    from arx.modules import sensors
+    for line in ev:
+        if line.startswith("type=SYSCALL"):
+            return {k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(line)}
+    return None
+
+
+def _audit_time(ev: list[str]) -> float | None:
+    for line in ev:
+        m = re.search(r"msg=audit\((\d+\.\d+):", line)
+        if m:
+            return float(m.group(1))
+    return None
+
+
+def _int(v) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _auid(f: dict) -> int | None:
+    a = _int(f.get("auid"))
+    return None if a in (None, 4294967295, -1) else a
+
+
+# ── H8 y H7: lo que kexec apuntó en el exec ──────────────────────────────────
+def _touch_forges(argv: list[str]) -> str | None:
+    """La opción de `touch` que pone una fecha elegida (-r/--reference, -d/--date, -t), o None."""
+    for a in argv[1:]:
+        if a == "--":
+            return None
+        if a.startswith("--reference") or a.startswith("--date"):
+            return a.split("=", 1)[0]
+        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            hit = next((c for c in a[1:] if c in "rdt"), None)
+            if hit:
+                return f"-{hit}"
+    return None
+
+
+def _context(r: dict, admins) -> str | None:
+    """Desde dónde: «cron», «service», «session» (de quien no administra); None si es una sesión de administración o un
+    paquete (lo que no se juzga)."""
+    if r.get("package"):
+        return None
+    cg = str(r.get("cgroup") or "")
+    pbase = os.path.basename(str(r.get("parent_exe") or ""))
+    if _CRON_RE.search(cg) or pbase in _CRON_EXES:
+        return "cron"
+    lu = r.get("loginuid")
+    if lu is None:
+        return "service"   # sin sesión: lo lanzó un servicio (o init)
+    if admins is None:
+        return None   # sin saber quién administra, una sesión no se juzga
+    return None if lu in admins else "session"
+
+
+def _ctx_text(ctx: str, r: dict) -> str:
+    from arx.modules import privwatch
+    unit = next((p for p in reversed(str(r.get("cgroup") or "").split("/")) if p.endswith(".service")), None)
+    if ctx == "cron":
+        return tr("a cron job")
+    if ctx == "service":
+        return tr("the service {unit}", unit=unit or "?")
+    return tr("a session of {user}, who does not administer", user=privwatch._name(r.get("loginuid")) or
+              r.get("loginuid"))
+
+
+def judge_execs(admins, recs: list[dict] | None = None, now: float | None = None) -> list[dict]:
+    from arx.modules import kexec
+    recs = kexec.drain() if recs is None else recs
+    now = time.time() if now is None else now
+    out = []
+    for r in recs:
+        base = os.path.basename(str(r.get("exe") or ""))
+        if base == "touch":
+            opt = _touch_forges(r.get("argv") or [])
+            ctx = _context(r, admins) if opt else None
+            if not ctx:
+                continue
+            files = [a for a in (r.get("argv") or [])[1:] if not a.startswith("-")][-3:]
+            out.append({"kind": "timestomp", "sev": "med",
+                        "detail": tr("{who} set the dates of {files} by hand (touch {opt})", who=_ctx_text(ctx, r),
+                                     files=", ".join(files) or "?", opt=opt),
+                        "why": tr("giving a planted file the date of its neighbours hides it from ls -lt and from a "
+                                  "search by date: an administrator does it now and then, a service or a cron job "
+                                  "almost never"),
+                        "target": {"pid": r.get("pid"), "exe": r.get("exe"), "argv": (r.get("argv") or [])[:8],
+                                   "uid": r.get("uid"), "loginuid": r.get("loginuid"), "context": ctx,
+                                   "parent_exe": r.get("parent_exe")},
+                        "fp_key": f"timestomp|{ctx}|{r.get('parent_exe')}|{r.get('loginuid')}"})
+        elif base == "systemctl":
+            out += _stops(r, admins, now)
+    return out
+
+
+def _stop_units(argv: list[str]) -> tuple[str | None, list[str]]:
+    words = [a for a in argv[1:] if not a.startswith("-")]
+    if not words or words[0] not in STOP_VERBS:
+        return None, []
+    return words[0], words[1:]
+
+
+def _requester(r: dict) -> str:
+    """Quién pidió las paradas: el script de su padre si es un intérprete, o el programa de su padre."""
+    pargv = r.get("parent_argv") or []
+    pexe = str(r.get("parent_exe") or "")
+    if _INTERP_RE.match(os.path.basename(pexe)):
+        script = next((a for a in pargv[1:3] if a.startswith("/")), None)
+        if script:
+            return script
+    return pexe
+
+
+def _stops(r: dict, admins, now: float) -> list[dict]:
+    verb, units = _stop_units(r.get("argv") or [])
+    if not verb or not units:
+        return []
+    ctx = _context(r, admins)
+    if not ctx:
+        return []
+    key = (ctx, r.get("loginuid"), _requester(r))
+    q = _state["stops"]
+    for u in units:
+        q.append((now, key, u))
+    while q and now - q[0][0] > STOP_WINDOW_S:
+        q.popleft()
+    mine = sorted({u for t, k, u in q if k == key})
+    if len(mine) < STOP_MIN_UNITS or (key, len(mine) // STOP_MIN_UNITS) in _state["reported"]:
+        return []
+    req = key[2]
+    if ctx != "session" and req.startswith("/"):
+        from arx.modules import provenance
+        try:
+            if provenance.package_of(req):
+                return []   # needrestart, unattended-upgrades, un script de un paquete
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, se avisa igual
+            pass
+    _state["reported"].add((key, len(mine) // STOP_MIN_UNITS))
+    return [{"kind": "service_stop", "sev": "high",
+             "detail": tr("{who} stopped or disabled {n} services in a minute ({units}), from {req}",
+                          who=_ctx_text(ctx, r), n=len(mine), units=", ".join(mine[:8]), req=req or "?"),
+             "why": tr("before destroying or encrypting, malware stops the services that hold files open (databases, "
+                       "backups, the defenses); an update or an administrator does this from a package or a session "
+                       "of their own"),
+             "target": {"pid": r.get("pid"), "exe": r.get("exe"), "units": mine[:32], "requester": req,
+                        "loginuid": r.get("loginuid"), "context": ctx, "uid": r.get("uid")},
+             "fp_key": f"service_stop|{ctx}|{req}|{r.get('loginuid')}"}]
+
+
+# ── H8: montajes que esconden procesos ───────────────────────────────────────
+def _unescape(s: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def hidden_mounts(mountinfo: str | None = None) -> list[dict]:
+    """Un montaje sobre /proc/<pid> (T1564.013: `ps` ve otro proceso en su lugar) en el espacio de nombres del sistema,
+    y un `hidepid=` en /proc que no estaba (se apunta el primero que se ve)."""
+    text = mountinfo if mountinfo is not None else (_read("/proc/1/mountinfo") or _read("/proc/self/mountinfo"))
+    out = []
+    d = _load()
+    learned = d.get("hidepid")
+    first = learned is None
+    now_hide: dict[str, str] = {}
+    for line in text.splitlines():
+        pre, sep, post = line.partition(" - ")
+        f = pre.split()
+        if len(f) < 5 or not sep:
+            continue
+        mp, root = _unescape(f[4]), _unescape(f[3])
+        tail = post.split()
+        fstype = tail[0] if tail else ""
+        if _PROC_MOUNT_RE.match(mp):
+            pid = mp.split("/")[2]
+            out.append({"kind": "hidden_mount", "sev": "crit",
+                        "detail": tr("something is mounted over {mp} ({fs} from {root}): every tool that reads "
+                                     "/proc now shows another process in place of pid {pid}", mp=mp, fs=fstype,
+                                     root=root, pid=pid),
+                        "why": tr("mounting over a process's /proc entry hides it from ps, top and every scanner "
+                                  "(KV Botnet): nothing legitimate does that"),
+                        "target": {"mount_point": mp, "root": root, "fstype": fstype, "pid": _int(pid)},
+                        "fp_key": f"hidden_mount|{mp}|{root}"})
+        if fstype == "proc":
+            opts = tail[2] if len(tail) > 2 else ""
+            m = re.search(r"(?:^|,)hidepid=([^,]+)", opts)
+            if m:
+                now_hide[mp] = m.group(1)
+    if first:
+        d["hidepid"] = now_hide
+        _save(d)
+        return out
+    for mp, val in now_hide.items():
+        if learned.get(mp) != val:
+            out.append({"kind": "hidden_mount", "sev": "high",
+                        "detail": tr("/proc at {mp} now hides the processes of other accounts (hidepid={v})", mp=mp,
+                                     v=val),
+                        "why": tr("hidepid hides each account's processes from the others; turned on by someone who "
+                                  "is not you, it hides what an intruder runs from every account but root"),
+                        "target": {"mount_point": mp, "hidepid": val},
+                        "fp_key": f"hidden_mount|hidepid|{mp}|{val}"})
+    if now_hide != learned:
+        d["hidepid"] = now_hide   # avisado una vez: lo de ahora es lo normal (con `arx accept` o sin él)
+        _save(d)
+    return out
+
+
+# ── H8: fechas falsificadas (statx) ──────────────────────────────────────────
+STATX_MTIME, STATX_CTIME, STATX_BTIME = 0x40, 0x80, 0x800
+AT_FDCWD, AT_SYMLINK_NOFOLLOW = -100, 0x100
+SYS_STATX = {"x86_64": 332, "aarch64": 291, "arm64": 291, "riscv64": 291, "ppc64le": 383, "s390x": 379}
+_statx_fn: list = []
+
+
+def times(path: str) -> dict | None:
+    """{btime, mtime, ctime} (segundos) por statx; None si el sistema de ficheros no da la creación (o no es Linux)."""
+    if not _statx_fn:
+        fn = None
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if hasattr(libc, "statx"):
+                fn = libc.statx
+                fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+            elif platform.machine() in SYS_STATX:
+                nr = SYS_STATX[platform.machine()]
+
+                def fn(dirfd, p, flags, mask, buf, _libc=libc, _nr=nr):
+                    return _libc.syscall(ctypes.c_long(_nr), ctypes.c_int(dirfd), p, ctypes.c_int(flags),
+                                         ctypes.c_uint(mask), buf)
+        except OSError:
+            fn = None
+        _statx_fn.append(fn)
+    fn = _statx_fn[0]
+    if fn is None or not os.path.exists("/proc/self"):
+        return None
+    buf = ctypes.create_string_buffer(256)
+    if fn(AT_FDCWD, os.fsencode(path), AT_SYMLINK_NOFOLLOW, STATX_MTIME | STATX_CTIME | STATX_BTIME, buf) != 0:
+        return None
+    mask = struct.unpack_from("<I", buf, 0)[0]
+    if not mask & STATX_BTIME:
+        return None
+
+    def ts(off: int) -> float:
+        sec, nsec = struct.unpack_from("<qI", buf, off)
+        return sec + nsec / 1e9
+    return {"btime": ts(80), "ctime": ts(96), "mtime": ts(112)}
+
+
+def forged(path: str) -> dict | None:
+    """Las fechas, si su modificación es anterior a su creación (más de un minuto): alguien se la puso a mano (touch -d,
+    -r) o el fichero se copió conservándola (cp -p, tar, rsync)."""
+    t = times(path)
+    if t and t["mtime"] < t["btime"] - TIMESTOMP_SLACK_S:
+        return t
+    return None
+
+
+_FILE_KINDS = ("executables", "processes", "webshell_file", "suid_new", "sgid_new", "file_caps_new", "integrity",
+               "unexpected_exec")
+_UP = {"info": "low", "low": "med", "med": "high", "high": "high", "crit": "crit"}
+
+
+def _finding_path(f: dict) -> str | None:
+    t = f.get("target") if isinstance(f.get("target"), dict) else {}
+    for k in ("path", "script", "exe"):
+        p = t.get(k)
+        if isinstance(p, str) and p.startswith("/") and not p.startswith("|"):
+            return p
+    item = f.get("item")
+    return item if isinstance(item, str) and item.startswith("/") else None
+
+
+def mark_timestomp(findings: list[dict]) -> list[dict]:
+    """H8: en los hallazgos de un fichero nuevo o cambiado, la marca «fechas falsificadas» (T1070.006) si su
+    modificación es anterior a su creación; sube un nivel, hasta alto: nunca decide sola. Lo que instaló un paquete
+    (dpkg y rpm ponen la fecha del paquete) no se marca."""
+    from arx.modules import pkgdb, response
+    busy = None
+    for f in findings:
+        if f.get("kind") not in _FILE_KINDS or f.get("timestomp"):
+            continue
+        path = _finding_path(f)
+        if not path:
+            continue
+        t = forged(path)
+        if not t:
+            continue
+        if busy is None:
+            busy = _quiet(response._package_manager_running, True)
+        if busy:
+            return findings
+        try:
+            if pkgdb.owner(path):
+                continue
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, no se marca
+            continue
+        f["timestomp"] = True
+        f.setdefault("target", {})["timestomp"] = {"mtime": int(t["mtime"]), "btime": int(t["btime"])}
+        f["detail"] = str(f.get("detail") or "") + tr(" · its dates look forged: modified {m} but created {b} "
+                                                      "(touch -d/-r, or copied keeping its date)",
+                                                      m=time.strftime("%Y-%m-%d", time.gmtime(t["mtime"])),
+                                                      b=time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["btime"])))
+        f["sev"] = _UP.get(str(f.get("sev")), f.get("sev"))
+        f["harm"] = list(f.get("harm") or []) + [tr("its dates look forged")]
+    return findings
+
+
+# ── H11: BPF escondido y io_uring ────────────────────────────────────────────
+def bpf_hidden(probe=None, listed=None) -> list[dict]:
+    """GET_NEXT_ID (lo que el núcleo lista) frente a GET_FD_BY_ID (lo que de verdad existe), por ventanas de
+    BPF_WINDOW ids que avanzan en cada pasada, y siempre los 32 de después del último: un programa que abre pero no se
+    lista es que alguien enganchó bpf() para esconderlo (ebpfkit)."""
+    from arx.modules import rootcheck
+    probe = probe or _bpf_exists
+    ids = rootcheck.bpf_prog_ids() if listed is None else listed
+    if ids is None:
+        return []
+    have = set(ids)
+    top = max(have, default=0)
+    cur = _state["bpf_cursor"] if 1 <= _state["bpf_cursor"] <= top else 1
+    window = set(range(cur, min(top, cur + BPF_WINDOW - 1) + 1)) | set(range(top + 1, top + 33))
+    _state["bpf_cursor"] = cur + BPF_WINDOW if cur + BPF_WINDOW <= top else 1
+    found = [i for i in sorted(window - have) if probe(i)]
+    if found and listed is None:
+        again = set(rootcheck.bpf_prog_ids() or [])   # uno recién cargado entre las dos lecturas no está escondido
+        found = [i for i in found if i not in again]
+    return [{"kind": "rootkit_bpf", "sev": "crit",
+             "detail": tr("BPF program {id} exists (the kernel opens it by its id) but its own list skips it",
+                          id=i),
+             "why": tr("the kernel lists every loaded program; one that answers by its id and is missing from the "
+                       "list means the bpf() system call itself is hooked to hide it (ebpfkit)"),
+             "target": {"prog_id": i}, "fp_key": f"bpf-hidden|id|{i}"} for i in found]
+
+
+def _bpf_exists(prog_id: int) -> bool:
+    from arx.modules import rootcheck
+    a = bytearray(16)
+    struct.pack_into("<I", a, 0, prog_id)
+    try:
+        fd = rootcheck._bpf(rootcheck.BPF_PROG_GET_FD_BY_ID, a)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+def io_uring_scan(proc: str = "/proc", budget_s: float = URING_BUDGET_S, now: float | None = None) -> list[dict]:
+    """Procesos con io_uring abierto (un fd `anon_inode:[io_uring]`): su E/S no pasa por las llamadas al sistema que
+    miran casi todas las herramientas. Uno que no es de un paquete: medio, una vez por programa. Con presupuesto de
+    tiempo; lo que no dio tiempo, en la pasada siguiente. Lo visto alimenta la propuesta de kernel.io_uring_disabled."""
+    from arx.modules import provenance
+    now = time.time() if now is None else now
+    end = time.monotonic() + budget_s
+    seen = _state["uring_seen"]
+    for k in [k for k, t in seen.items() if now - t > URING_RECHECK_S]:
+        seen.pop(k, None)
+    out, users = [], []
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return []
+    for p in pids:
+        if time.monotonic() > end:
+            break
+        stat = _read(f"{proc}/{p}/stat", 4096)
+        try:
+            birth = int(stat.rsplit(")", 1)[1].split()[19])
+        except (IndexError, ValueError):
+            continue
+        if (p, birth) in seen:
+            continue
+        seen[(p, birth)] = now
+        try:
+            fds = os.listdir(f"{proc}/{p}/fd")
+        except OSError:
+            continue
+        if not any(_is_uring(f"{proc}/{p}/fd/{fd}") for fd in fds[:4096]):
+            continue
+        try:
+            exe = os.readlink(f"{proc}/{p}/exe").removesuffix(" (deleted)")
+            uid = os.stat(f"{proc}/{p}").st_uid
+        except OSError:
+            continue
+        users.append(uid)
+        try:
+            pkg = provenance.package_of(exe)
+        except Exception:  # noqa: BLE001
+            pkg = "?"
+        if not pkg:
+            out.append({"kind": "io_uring_use", "sev": "med",
+                        "detail": tr("{exe} (pid {pid}, uid {uid}) uses io_uring and is not from a package",
+                                     exe=exe, pid=p, uid=uid),
+                        "why": tr("io_uring reads, writes and connects without the system calls most security tools "
+                                  "watch (Curing, 2025): fine for a database you installed, odd for a program "
+                                  "dropped on the server"),
+                        "target": {"pid": int(p), "exe": exe, "uid": uid}, "fp_key": f"io_uring_use|{exe}"})
+    if users:
+        d = _load()
+        u = d.setdefault("io_uring", {})
+        u["root"] = bool(u.get("root")) or 0 in users
+        u["users"] = bool(u.get("users")) or any(x != 0 for x in users)
+        u["last"] = now
+        _save(d)
+    return out
+
+
+def _is_uring(link: str) -> bool:
+    try:
+        return os.readlink(link) == "anon_inode:[io_uring]"
+    except OSError:
+        return False
+
+
+def userns_scan(proc: str = "/proc", now: float | None = None) -> dict:
+    """¿Alguien usa espacios de nombres de usuario (podman sin root, Flatpak, navegadores, PrivateUsers= de systemd)?
+    Root y el resto por separado: la propuesta cierra solo lo que nadie usó."""
+    now = time.time() if now is None else now
+    try:
+        init = os.readlink(f"{proc}/1/ns/user")
+    except OSError:
+        return {}
+    root = users = False
+    for p in (x for x in os.listdir(proc) if x.isdigit()):
+        try:
+            if os.readlink(f"{proc}/{p}/ns/user") == init:
+                continue
+            uid = os.stat(f"{proc}/{p}").st_uid
+        except OSError:
+            continue
+        root, users = root or uid == 0, users or uid != 0
+    d = _load()
+    u = d.setdefault("userns", {})
+    u.setdefault("since", now)
+    if root or users:
+        u["root"] = bool(u.get("root")) or root
+        u["users"] = bool(u.get("users")) or users
+        u["last"] = now
+    d.setdefault("since", now)
+    _save(d)
+    return u
+
+
+def note_userns_use(uid: int | None) -> None:
+    """Lo que el gate o auditd vieron crear (un espacio de nombres de usuario), para la propuesta. Solo se escribe si
+    cambia algo (podman sin root crea uno por contenedor)."""
+    key = "root" if uid == 0 else "users"
+    if _state.get(f"userns_{key}"):
+        return
+    d = _load()
+    u = d.setdefault("userns", {})
+    _state[f"userns_{key}"] = True
+    if not u.get(key):
+        u[key] = True
+        u["last"] = time.time()
+        _save(d)
+
+
+# ── T1554: binarios del sistema troyanizados ─────────────────────────────────
+def critical_files() -> list[str]:
+    """Los ficheros críticos que existen aquí (sin repetir: con /usr fusionado, /bin/x y /usr/bin/x son el mismo)."""
+    out, seen = [], set()
+    paths = list(CRITICAL_BINS)
+    for d in LIB_DIRS:
+        paths += [os.path.join(d, n) for n in CRITICAL_LIBS]
+    for p in paths:
+        try:
+            real = os.path.realpath(p)
+            st = os.stat(real)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) in seen:
+            continue
+        seen.add((st.st_dev, st.st_ino))
+        out.append(p)
+    return out
+
+
+def critical_check(now: float, per_sweep: int = CRITICAL_PER_SWEEP) -> list[dict]:
+    """Cada hora, todos; repartidos de `per_sweep` en `per_sweep` por barrido. Sin caché: se calcula el resumen de cada
+    fichero otra vez (uno cambiado sin tocar su fecha, o escrito por debajo del sistema de ficheros, también cuenta)."""
+    from arx.modules import provenance, response
+    todo = _state["critical_todo"]
+    if not todo:
+        if not _due("critical_at", CRITICAL_EVERY_S, now):
+            return []
+        todo[:] = critical_files()
+    if _quiet(response._package_manager_running, True):
+        return []   # a medio actualizar, un fichero y su resumen pueden no casar aún: se espera
+    batch, todo[:] = todo[:per_sweep], todo[per_sweep:]
+    out = []
+    for path in batch:
+        real = os.path.realpath(path)
+        try:
+            pkg = provenance.package_of(path) or provenance.package_of(real)
+        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, en la siguiente vuelta
+            continue
+        if not pkg:
+            continue
+        ok = _quiet(lambda: provenance._intact_uncached(real, pkg), None)
+        if ok is None and real != path:
+            ok = _quiet(lambda: provenance._intact_uncached(path, pkg), None)
+        if ok is False:
+            out.append({"kind": "system_binary_modified", "sev": "crit",
+                        "detail": tr("{path} no longer matches what its package ({pkg}) installed", path=path, pkg=pkg),
+                        "why": tr("a trojanized sshd, sudo, ps or libc (Ebury, the xz backdoor) steals passwords or "
+                                  "hides the intruder; reinstall the package from your distribution and treat the "
+                                  "server as compromised"),
+                        "target": {"path": path, "package": pkg}, "fp_key": f"system_binary_modified|{path}"})
+    return out
+
+
+# ── propuestas (con tu palabra; Arx no las aplica solo) ──────────────────────
+def _observed_days(d: dict) -> float:
+    since = d.get("since") or ((d.get("userns") or {}).get("since"))
+    return (time.time() - float(since)) / 86400 if since else 0.0
+
+
+def conditional_sysctls() -> dict[str, tuple[str, str, str]]:
+    """{clave: (valor propuesto, título, por qué)} de lo que esta pista propone ahora (solo tras OBSERVE_DAYS días
+    mirando y si nada lo usó)."""
+    from arx.modules import hardening
+    d = _load()
+    if _observed_days(d) < OBSERVE_DAYS:
+        return {}
+    out = {}
+    u = d.get("io_uring") or {}
+    cur = hardening.sysctl("kernel.io_uring_disabled")
+    if cur is not None and not u.get("users"):
+        want = "1" if u.get("root") else "2"
+        if cur.strip() < want:
+            out["kernel.io_uring_disabled"] = (
+                (want, "io_uring off", "io_uring lets a program read, write and connect without the system calls "
+                 "security tools watch; nothing here used it") if want == "2" else
+                (want, "io_uring only for root", "io_uring lets a program read, write and connect without the system "
+                 "calls security tools watch; here only root used it"))
+    n = d.get("userns") or {}
+    if not n.get("users"):
+        if hardening.sysctl("kernel.unprivileged_userns_clone") == "1":
+            out["kernel.unprivileged_userns_clone"] = (
+                "0", "no user namespaces for normal accounts",
+                "most local kernel exploits of 2023-2025 start by creating a user namespace; no normal account here "
+                "used one")
+        elif hardening.sysctl("kernel.apparmor_restrict_unprivileged_userns") == "0":
+            out["kernel.apparmor_restrict_unprivileged_userns"] = (
+                "1", "user namespaces for normal accounts only through AppArmor",
+                "most local kernel exploits of 2023-2025 start by creating a user namespace; no normal account here "
+                "used one")
+        elif not n.get("root") and (hardening.sysctl("user.max_user_namespaces") or "0") != "0" and \
+                not _units_use_private_users():
+            out["user.max_user_namespaces"] = (
+                "0", "no user namespaces at all",
+                "most local kernel exploits of 2023-2025 start by creating a user namespace; nothing here used one "
+                "(not even a service with PrivateUsers=)")
+    return out
+
+
+def _units_use_private_users() -> bool:
+    for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/system"):
+        for path in glob.glob(f"{d}/*.service") + glob.glob(f"{d}/*.d/*.conf"):
+            if re.search(r"^\s*(?:PrivateUsers|DynamicUser)\s*=\s*(?:yes|true|1|self|identity)", _read(path, 65536),
+                         re.M | re.I):
+                return True
+    return False
+
+
+def agent_forwarding_used() -> bool:
+    """¿Alguien reenvió su agente de SSH a este servidor (un socket /tmp/ssh-*/agent.N de sshd)? Lo apunta el barrido."""
+    d = _load()
+    return bool((d.get("agent") or {}).get("forwarded")) or _observed_days(d) < OBSERVE_DAYS
+
+
+def agent_scan(unix: str | None = None) -> None:
+    from arx.modules import kguard
+    text = unix if unix is not None else (_read("/proc/net/unix", 1 << 21))
+    fwd = any(re.match(r"^/tmp/ssh-[A-Za-z0-9_.-]+/agent\.\d+$", ln.split()[7])
+              for ln in text.splitlines()[1:] if len(ln.split()) > 7 and kguard.AGENT_RE.match(ln.split()[7]))
+    if fwd:
+        d = _load()
+        a = d.setdefault("agent", {})
+        if not a.get("forwarded"):
+            a["forwarded"] = time.time()
+            _save(d)
+
+
+def status() -> dict:
+    from arx.modules import kexec, privwatch
+    d = _load()
+    return {"privwatch": privwatch.status(), "exec_tap": kexec.status(), "observed_days": round(_observed_days(d), 1),
+            "io_uring": d.get("io_uring") or {}, "userns": d.get("userns") or {}}

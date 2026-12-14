@@ -32,6 +32,10 @@ _SSH_FIXES = {
     "ssh-root-key-only": {"line": "PermitRootLogin prohibit-password", "key": "permitrootlogin",
                                 "value": "without-password", "bad": ("yes",),
                                 "title": tr("root can only log in over SSH with a key")},
+    # 0.1.2 · cobertura-kernel (H5, T1563.001): un agente reenviado a este servidor lo usa cualquiera que llegue a root
+    # aquí; solo se propone si en días nadie reenvió el suyo (kcover.agent_forwarding_used)
+    "ssh-no-agent-forwarding": {"line": "AllowAgentForwarding no", "key": "allowagentforwarding", "value": "no",
+                                "bad": ("yes",), "title": tr("no SSH agent forwarding into this server")},
 }
 
 
@@ -92,6 +96,14 @@ def _ssh_proposals() -> list[dict]:
     out = []
     for pid, fix in _SSH_FIXES.items():
         if effective.get(fix["key"]) not in fix["bad"] or pid in _applied():
+            continue
+        if pid == "ssh-no-agent-forwarding":
+            from arx.modules import kcover
+            if kcover.agent_forwarding_used():
+                continue
+            out.append({"id": pid, "kind": "posture", "title": fix["title"],
+                        "why": tr("nobody forwarded an SSH agent here in days; a forwarded agent can be used by "
+                                  "anyone who reaches root on this server to log into your other servers")})
             continue
         out.append({"id": pid, "kind": "posture", "title": fix["title"],
                     "why": (tr("you have had {attacks} brute-force attack(s): with this they could "

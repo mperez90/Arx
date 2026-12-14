@@ -206,6 +206,8 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
                   for req in PTRACE_REQUESTS]
         rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"{arg}&0xc00", "-F", "success=1",
                    "-k", PRIVBIT_KEY] for sc, arg in PRIVBIT_SYSCALLS]
+        from arx.modules import kcover   # 0.1.2 · cobertura-kernel: process_vm_readv/writev y CLONE_NEWUSER
+        rules += kcover.audit_rules(arch)
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         rules += [["-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall, "-F", f"path={path}",
@@ -223,6 +225,9 @@ def _rule_present(rule: list[str], current: str) -> bool:
         arch = next(v for v in fields if v.startswith("arch="))
         req = next(v for v in fields if v.startswith("a0="))
         return f"-S ptrace -F {req} " in f"{current} " and f"key={PTRACE_KEY}" in current and arch in current
+    if key in ("arx_procmem", "arx_userns"):   # 0.1.2 · cobertura-kernel: la llamada, la clave y la arquitectura
+        from arx.modules import kcover
+        return kcover.rule_present(rule, current)
     if key == PRIVBIT_KEY:   # auditctl -l reescribe la máscara a su manera: basta la llamada, la clave y la arquitectura
         arch = next(v for v in fields if v.startswith("arch="))
         sc = rule[rule.index("-S") + 1]
@@ -503,7 +508,8 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
 AUDIT_CONF = "/etc/audit/auditd.conf"
 AUDIT_LOG = "/var/log/audit/audit.log"
 AUDIT_TAIL_STATE = "audit-tail.json"
-AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY)
+AUDIT_KEYS = ("arx_ident", "arx_canary", DENIED_KEY, CFG_KEY, PTRACE_KEY, PRIVBIT_KEY,
+              "arx_procmem", "arx_userns")   # 0.1.2 · cobertura-kernel (kcover)
 _WRITER_KEYS = ("arx_ident", CFG_KEY)  # las que dicen quién escribió un fichero vigilado
 AUDIT_READ_MAX = 8 << 20   # por barrido: un atasco se drena en varios barridos, no se salta
 AUDIT_QUEUE_MAX = 200      # eventos pendientes por clave

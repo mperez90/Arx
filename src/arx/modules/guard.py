@@ -100,7 +100,10 @@ LEARNING_KINDS = frozenset({
     "self_stopped", "self_unlock_stale", "self_config_off_refused", "kernel_module_hidden", "injected_library",
     "uid0_account", "ptrace_attach", "gate_denied", "gate_avalanche", "sigma", "log_injection", "block_decisions",
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
-    "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port"})
+    "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
+    # 0.1.2 · cobertura-kernel: lo que es ataque sin mirar la base
+    "uid_elevation", "gid_elevation", "memory_access", "agent_hijack", "disk_wipe", "data_destruction",
+    "hidden_mount", "system_binary_modified", "bpf_load"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -1038,6 +1041,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: authsvc.scan(learning=learning, known=set(sets.get("service_logins") or ())), [])
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
+    out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
     out += _quietly(exfil.sweep, [])                              # W4: un servicio que saca muchos más datos
@@ -1048,6 +1052,13 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
     return out
+
+
+def _kcover(sets: dict) -> list[dict]:
+    """0.1.2 · cobertura-kernel: lo que no espera (escaladas, memoria de sshd, montajes, BPF, binarios troyanizados).
+    Después de los eventos del gate: de ahí salen las cargas de BPF y los espacios de nombres que cruza."""
+    from arx.modules import kcover
+    return kcover.sweep(None, sets, connector=execwatch.status().get("mode") == "netlink")
 
 
 def _mac(sets: dict, snap: dict) -> list[dict]:
@@ -1299,6 +1310,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings.append(reset)
     if remind:
         findings.append(remind)
+    from arx.modules import kcover   # 0.1.2 (H8): fechas falsificadas en lo nuevo (sube un nivel, nunca decide sola)
+    findings = _quietly(lambda: kcover.mark_timestomp(findings), findings)
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
     scopes = {"files", *(["suid"] if include_suid else [])} if full else set()
     if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):
