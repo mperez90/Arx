@@ -38,6 +38,7 @@ import os
 import secrets
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
@@ -446,6 +447,7 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 except OSError:
                     pass
                 raise OSError(errno.ENOSPC, tr("no room to note where the incident log ends"))
+            config._note_written(path)   # el registro vuelve a caber (para «disco lleno», por ruta)
             appended.notify()
             return {"seq": st["seq"], "head": st["head"], "ep": k[0], "id": st["id"],
                     "tamper": bool(tampers) or restarted}
@@ -471,55 +473,98 @@ def append_unsealed(path: Path, entry: dict, error: str) -> None:
         _write_all(fd, _line_bytes(entry))
     finally:
         os.close(fd)
+    config._note_written(path)
     appended.notify()
 
 
 # ── la cola en memoria (disco lleno) ─────────────────────────────────────────
-_queue: collections.deque = collections.deque()
+# Revisión de la pista (R2, R7, R8, R10):
+#   · solo en el servicio. Una CLI o un gancho de dpkg que encolara perdería el incidente al salir: fuera del servicio
+#     `record` lanza, como siempre (quien escribe a mano tiene que saber que no se anotó);
+#   · lo repetido se agrupa (misma `fp_key`, o mismo kind+detail) con un contador: un bloqueo que vence en cada barrido
+#     con el disco lleno era una línea más por barrido, y 300 barridos echaban de la cola el `reverse_shell` crítico;
+#   · llena, sale lo menos grave y más viejo; nunca un high/crit para meter un low/info (lo nuevo y leve se descarta y
+#     se cuenta);
+#   · un cerrojo vencido (LockTimeout) también encola: escribir sin sellar mientras otro escribe daba `log_tamper` falsos.
+_queue: collections.deque = collections.deque()   # [{"when", "entry", "n", "last", "key"}] en orden de llegada
+_qindex: dict = {}                                 # clave de agrupación → elemento de la cola
 _queue_dropped = [0]
 _queue_lock = threading.Lock()
+_SEV_ORDER = {"info": 0, "low": 1, "med": 2, "medium": 2, "high": 3, "crit": 4}
+
+
+def _rank(entry: dict) -> int:
+    return _SEV_ORDER.get(str(entry.get("sev") or "info"), 1)
+
+
+def _qkey(entry: dict):
+    return entry.get("fp_key") or (entry.get("kind"), entry.get("detail"))
 
 
 def record(path: Path, entry: dict) -> dict:
-    """Lo que usa `response.record`: sellada; si la cadena falla, sin sellar (la siguiente la ata); si no cabe en el
-    disco (04-A1), a una cola en memoria de QUEUE_MAX que se vuelca en orden en cuanto vuelve a caber. Devuelve la
-    información de la línea, {"queued": True} si espera, o {} si se escribió sin sellar."""
+    """Lo que usa `response.record`: sellada; si la cadena falla, sin sellar (la siguiente la ata); en el servicio, si no
+    cabe en el disco o el cerrojo no llega, a una cola en memoria de QUEUE_MAX que se vuelca en orden en cuanto se
+    puede. Devuelve la información de la línea, {"queued": True} si espera, o {} si se escribió sin sellar."""
     flush_queued(path)
-    if _queue:   # aún no cabe lo de antes: esto va detrás, para no desordenar
+    if _queue and config.in_service():   # aún no cabe lo de antes: esto va detrás, para no desordenar
         _enqueue(entry)
         return {"queued": True}
     return _record_one(path, entry)
 
 
 def _record_one(path: Path, entry: dict) -> dict:
+    service = config.in_service()
     try:
         return append(path, entry)
+    except config.LockTimeout:
+        if service:
+            _enqueue(entry)
+            return {"queued": True}
+        raise
     except Exception as e:  # noqa: BLE001 - la cadena puede fallar por cualquier cosa; el incidente no se pierde
         first = e
-    if isinstance(first, OSError) and config.note_unwritable(path, first):
+    if service and isinstance(first, OSError) and config.note_unwritable(path, first):
         _enqueue(entry)
         return {"queued": True}
     try:
         append_unsealed(path, entry, f"{type(first).__name__}: {first}")
         return {}
     except OSError as e:
-        if config.note_unwritable(path, e):
+        if service and config.note_unwritable(path, e):
             _enqueue(entry)
             return {"queued": True}
         raise
 
 
 def _enqueue(entry: dict) -> None:
+    now = time.time()
+    key = _qkey(entry)
     with _queue_lock:
+        hit = _qindex.get(key)
+        if hit is not None:
+            hit["n"] += 1
+            hit["last"] = now
+            if _rank(entry) > _rank(hit["entry"]):
+                hit["entry"] = dict(entry)   # la misma cosa, ahora más grave: se guarda la más grave
+            return
         if len(_queue) >= QUEUE_MAX:
-            _queue.popleft()   # lo más viejo se pierde (contado y dicho al volver): lo de ahora importa más
-            _queue_dropped[0] += 1
-        _queue.append((time.time(), dict(entry)))
+            low = min(range(len(_queue)), key=lambda i: (_rank(_queue[i]["entry"]), i))
+            if _rank(_queue[low]["entry"]) > _rank(entry):
+                _queue_dropped[0] += 1     # lo de la cola es más grave que lo nuevo: se pierde lo nuevo (y se dice)
+                return
+            gone = _queue[low]
+            del _queue[low]
+            _qindex.pop(gone["key"], None)
+            _queue_dropped[0] += gone["n"]
+        item = {"when": now, "entry": dict(entry), "n": 1, "last": now, "key": key}
+        _queue.append(item)
+        _qindex[key] = item
 
 
 def queued() -> dict:
     with _queue_lock:
-        return {"waiting": len(_queue), "dropped": _queue_dropped[0]}
+        return {"waiting": len(_queue), "dropped": _queue_dropped[0],
+                "repeats": sum(i["n"] - 1 for i in _queue)}
 
 
 _flush_lock = threading.Lock()
@@ -548,8 +593,8 @@ def _flush(path: Path) -> int:
             append(path, {"at": _now_iso(), "kind": "log_queue_overflow", "sev": "high", "dropped": dropped,
                           "fp_key": "log_queue_overflow",
                           "detail": tr("{n} incident(s) could not be kept while the disk was full: Arx kept the "
-                                       "newest {m} in memory and wrote them late", n=dropped, m=QUEUE_MAX)})
-        except OSError:
+                                       "most serious {m} in memory and wrote them late", n=dropped, m=QUEUE_MAX)})
+        except Exception:  # noqa: BLE001 - sin sitio o sin cerrojo todavía: en la vuelta siguiente
             return 0
         with _queue_lock:
             _queue_dropped[0] -= dropped
@@ -559,19 +604,44 @@ def _flush(path: Path) -> int:
         with _queue_lock:
             if not _queue:
                 break
-            when, entry = _queue[0]
+            item = _queue[0]
+        e = item["entry"]
+        line = {**e, "late": True, "late_s": int(max(0, time.time() - item["when"]))}
+        if item["n"] > 1:
+            line.update(repeats=item["n"],
+                        last_at=datetime.fromtimestamp(item["last"], timezone.utc).isoformat(timespec="seconds"))
         try:
-            append(path, {**entry, "late": True, "late_s": int(max(0, time.time() - when))})
-        except OSError:
+            append(path, line)
+        except config.LockTimeout:
             break
+        except OSError as err:
+            if config.note_unwritable(path, err):
+                break
+            if not _unsealed_or_stop(path, line, err):
+                break
+        except Exception as err:  # noqa: BLE001 - R8: un fallo de la cadena no deja la cola atascada para siempre
+            if not _unsealed_or_stop(path, line, err):
+                break
         with _queue_lock:
-            if _queue and _queue[0][1] is entry:
+            if _queue and _queue[0] is item:
                 _queue.popleft()
+                _qindex.pop(item["key"], None)
         written_n += 1
-        serious = serious or entry.get("sev") in ("high", "crit")
+        serious = serious or _rank(e) >= _SEV_ORDER["high"]
     if serious:
         written.set()
     return written_n
+
+
+def _unsealed_or_stop(path: Path, line: dict, err: Exception) -> bool:
+    """La cadena falla con esta entrada por algo que no es el disco: se escribe sin sellar (la siguiente sellada la ata),
+    como haría `_record_one`. False si tampoco así (se para y se reintenta luego)."""
+    try:
+        append_unsealed(path, line, f"{type(err).__name__}: {err}")
+        return True
+    except OSError as e2:
+        config.note_unwritable(path, e2)
+        return False
 
 
 # ── rotación sellada (04-M9) ─────────────────────────────────────────────────

@@ -578,7 +578,7 @@ def flush_touched() -> None:
             saved.pop(ref, None)
         for ref in [r for r, e in _touched.items() if time.time() - e["at"] > TOUCHED_FOR_S]:
             _touched.pop(ref, None)
-        config.write_json(_touched_path(), saved)
+        config.write_json(_touched_path(), saved, soft=True)
 
 
 def touched(ref: str) -> dict:

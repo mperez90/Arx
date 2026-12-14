@@ -7233,4 +7233,8 @@ ES = {
         '  empieza a mitad de la cadena: continúa {name} (ya no está en este servidor)',
     'set-aside incident log files kept (the log rotates itself, sealed)':
         'ficheros apartados del registro de incidentes que se guardan (el registro rota solo, sellado)',
+    '{n} incident(s) could not be kept while the disk was full: Arx kept the most serious {m} in memory and wrote them late':
+        '{n} incidente(s) no se pudieron guardar mientras el disco estaba lleno: Arx guardó en memoria los {m} más graves y los escribió después',
+    'license state not readable':
+        'estado de la licencia ilegible',
 }

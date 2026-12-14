@@ -52,10 +52,10 @@ class RepeatedFindingsAreCountedNotRewritten(unittest.TestCase):
         self.writes = []
         real = self.r.config.write_json
 
-        def counting(path, data):
+        def counting(path, data, **kw):   # 0.1.2: write_json acepta soft=
             if str(path) == str(self.r._findings_path()):
                 self.writes.append(json.loads(json.dumps(data)))
-            return real(path, data)
+            return real(path, data, **kw)
         for obj, name, value in ((self.r, "_mono", lambda: self.now[0]), (self.r.config, "write_json", counting)):
             patch = mock.patch.object(obj, name, value)
             patch.start()

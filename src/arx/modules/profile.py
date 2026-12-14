@@ -167,7 +167,7 @@ def load() -> dict:
 
 
 def _save(st: dict) -> None:
-    config.write_json(_state_path(), st)
+    config.write_json(_state_path(), st, soft=True)
 
 
 _cadence: dict[str, float] = {}  # cuándo se hizo cada cosa «de vez en cuando» (reloj monotónico)

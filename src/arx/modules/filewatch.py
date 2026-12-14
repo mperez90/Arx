@@ -384,7 +384,7 @@ def _gate_events(limit_bytes: int = 1 << 20) -> list[dict]:
             continue
         if isinstance(e, dict) and e.get("file") and e.get("unit") and e.get("pid") != os.getpid():
             out.append(e)
-    config.write_json(_gate_cursor_path(), {"ino": st.st_ino, "off": off + end + 1})
+    config.write_json(_gate_cursor_path(), {"ino": st.st_ino, "off": off + end + 1}, soft=True)
     return out
 
 

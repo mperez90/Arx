@@ -497,11 +497,15 @@ def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = PO
 
 
 def loop(cfg: dict) -> None:
-    """Para un hilo aparte: nada de lo que pase aquí puede afectar a la defensa local."""
+    """Para un hilo aparte: nada de lo que pase aquí puede afectar a la defensa local. Revisión 0.1.2 (R1): si el offset
+    no se puede guardar (disco lleno), `_save` lanza ANTES de atender el mensaje: no se atiende (atenderlo sin apuntarlo
+    lo repetía en cada ronda, en bucle) y se espera cada vez más, hasta que vuelva el sitio."""
     warned = False
+    fails = 0
     while True:
         try:
             poll_once(cfg)
+            fails = 0
         except Conflict:
             if not warned:
                 print(tr("  ⚠ Another program is reading this bot's messages: Telegram stays for "
@@ -509,7 +513,8 @@ def loop(cfg: dict) -> None:
                 warned = True
             time.sleep(60)
         except Exception:
-            time.sleep(15)
+            fails += 1
+            time.sleep(min(300, 15 * 2 ** min(fails - 1, 5)))
 
 
 # ── asistente de `arx setup` ─────────────────────────────────────────────────

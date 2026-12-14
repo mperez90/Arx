@@ -36,6 +36,8 @@ class Base(unittest.TestCase):
         logchain._queue.clear()
         logchain._queue_dropped[0] = 0
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config._unwritable_paths.clear()
+        config._overlay.clear()
         config.degrade_when_unwritable(False)   # como la CLI, salvo donde la prueba lo pida
         self.addCleanup(config.degrade_when_unwritable, False)
         self.addCleanup(logchain._queue.clear)
@@ -65,6 +67,7 @@ class DiskFull(Base):
         self.assertEqual([r["detail"] for r in self.rows()], ["a", "c"])
 
     def test_record_waits_in_memory_and_writes_in_order_when_there_is_room(self):
+        config.degrade_when_unwritable(True)   # el servicio
         self.add("antes")
         with FullDisk(self.state, free=0):
             for d in ("uno", "dos", "tres"):
@@ -81,11 +84,12 @@ class DiskFull(Base):
         self.assertTrue(logchain.verify(self.log)["ok"])
 
     def test_the_queue_is_bounded_and_what_was_lost_is_said(self):
+        config.degrade_when_unwritable(True)   # el servicio
         self.add("antes")
         with mock.patch.object(logchain, "QUEUE_MAX", 2), FullDisk(self.state, free=0):
             for i in range(5):
                 logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": f"n{i}"})
-            self.assertEqual(logchain.queued(), {"waiting": 2, "dropped": 3})
+            self.assertEqual(logchain.queued(), {"waiting": 2, "dropped": 3, "repeats": 0})
         self.assertEqual(logchain.flush_queued(self.log), 3)
         rows = self.rows()
         self.assertEqual(rows[1]["kind"], "log_queue_overflow")
@@ -96,6 +100,7 @@ class DiskFull(Base):
     def test_response_record_never_raises_with_the_disk_full(self):
         """El incidente de un bloqueo que vence (expire_blocks) lanzaba OSError fuera del try del bucle: muerte y bucle
         de reinicios cada 10 s."""
+        config.degrade_when_unwritable(True)   # el servicio
         self.add("antes")
         with FullDisk(self.state, free=0):
             response.record({"kind": "block_expired", "sev": "info", "detail": "1.2.3.4"})
@@ -150,6 +155,104 @@ class DiskFull(Base):
         info = self.add("c", now=T0 + 2 * logchain.EPOCH_S + 5)
         self.assertFalse(info["tamper"])
         self.assertTrue(logchain.verify(self.log)["ok"])
+
+
+class QueueOrder(Base):
+    def setUp(self):
+        super().setUp()
+        config.degrade_when_unwritable(True)
+        self.add("antes")
+        with config.locked():   # el fichero del cerrojo ya existe en un servidor (lo crea la primera vuelta)
+            pass
+
+    def test_r2_a_block_that_expires_every_sweep_never_pushes_out_the_real_attack(self):
+        """Revisión R2 (poc6): con el disco lleno, un bloqueo vencido que no se puede quitar de active_blocks.json
+        vencía otra vez en cada barrido; 300 barridos dejaban 256 `block_expired` y echaban el `reverse_shell` crítico."""
+        config.write_json(response._blocks_path(), [{"fp": "abc", "detail": "1.2.3.4 blocked",
+                                                     "expires_at": "2026-01-01T00:00:00+00:00",
+                                                     "revert": {"type": "ip", "ip": "1.2.3.4"}}])
+        with FullDisk(self.state, free=0):
+            response.record({"kind": "reverse_shell", "sev": "crit", "detail": "ataque real"})
+            for _ in range(300):
+                response.expire_blocks()
+        kinds = [i["entry"]["kind"] for i in logchain._queue]
+        self.assertIn("reverse_shell", kinds)
+        self.assertLessEqual(kinds.count("block_expired"), 1)
+
+    def test_r2_repeats_are_grouped_and_written_once_with_a_count(self):
+        with FullDisk(self.state, free=0):
+            for _ in range(50):
+                response.record({"kind": "auth_bruteforce", "sev": "high", "detail": "203.0.113.9",
+                                 "fp_key": "bf|203.0.113.9"})
+        self.assertEqual(logchain.queued()["waiting"], 1)
+        self.assertEqual(logchain.queued()["repeats"], 49)
+        logchain.flush_queued(self.log)
+        rows = self.rows()
+        self.assertEqual(rows[-1]["repeats"], 50)
+        self.assertTrue(rows[-1]["late"])
+
+    def test_r2_full_queue_never_drops_serious_for_minor(self):
+        with mock.patch.object(logchain, "QUEUE_MAX", 3), FullDisk(self.state, free=0):
+            for i in range(3):
+                logchain.record(self.log, {"kind": "x", "sev": "crit", "detail": f"grave {i}"})
+            logchain.record(self.log, {"kind": "y", "sev": "low", "detail": "leve"})
+            self.assertEqual([i["entry"]["detail"] for i in logchain._queue], ["grave 0", "grave 1", "grave 2"])
+            logchain.record(self.log, {"kind": "z", "sev": "crit", "detail": "otro grave"})
+        self.assertEqual(logchain.queued()["dropped"], 2)
+        details = [i["entry"]["detail"] for i in logchain._queue]
+        self.assertEqual(len(details), 3)
+        self.assertNotIn("leve", details)
+
+    def test_r2_a_finding_is_new_once_with_the_disk_full(self):
+        """Revisión R2/G2 (poc7, diskfull_repeat): findings.json no se guardaba y el mismo hallazgo salía «nuevo» en
+        cada barrido: aviso, registro y consulta al modelo cada vez."""
+        config.write_json(response._findings_path(), {})
+        f = {"kind": "executables", "sev": "high", "item": "/tmp/.x/miner", "detail": "new executable /tmp/.x/miner",
+             "target": {"exe": "/tmp/.x/miner"}}
+        g = {"sev": "high", "kind": "login_users", "item": "root@198.51.100.8", "detail": "acceso nuevo root",
+             "fp_key": "login|root@198.51.100.8"}
+        with FullDisk(self.state, free=0):
+            self.assertEqual([response.handle(dict(f))["new"] for _ in range(5)], [True, False, False, False, False])
+            self.assertEqual([response.handle(dict(g))["new"] for _ in range(4)], [True, False, False, False])
+        self.assertEqual([response.handle(dict(f))["new"] for _ in range(2)], [False, False])
+        config.flush_overlays()                       # el guardián lo hace en cada vuelta
+        on_disk = json.loads(open(response._findings_path()).read())
+        self.assertIn(response.fingerprint(f), on_disk)
+        self.assertIn(response.fingerprint(g), on_disk)
+
+    def test_r7_outside_the_service_record_fails_loudly(self):
+        """Revisión R7 (poc5): en la CLI o un gancho de dpkg el incidente se quedaba en una cola que moría con el
+        proceso; ahora lanza, como antes."""
+        config.degrade_when_unwritable(False)
+        with FullDisk(self.state, free=0):
+            with self.assertRaises(OSError):
+                response.record({"kind": "upgrade_permit_used", "sev": "high", "detail": "x"})
+        self.assertEqual(logchain.queued()["waiting"], 0)
+
+    def test_r8_a_chain_failure_does_not_block_the_queue(self):
+        """Revisión R8 (poc8): con cola pendiente, un fallo de la cadena que no es de disco hacía perder todo lo nuevo."""
+        with FullDisk(self.state, free=0):
+            response.record({"kind": "a", "sev": "high", "detail": "en cola"})
+        real = logchain.append
+        calls = {"n": 0}
+
+        def broken(path, entry, now=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ValueError("la cadena falla")
+            return real(path, entry, now)
+        with mock.patch.object(logchain, "append", broken):
+            response.record({"kind": "b", "sev": "high", "detail": "nuevo"})
+        kinds = [r["kind"] for r in self.rows()]
+        self.assertEqual(kinds[-2:], ["a", "b"])
+        self.assertEqual(logchain.queued()["waiting"], 0)
+
+    def test_r10_a_lock_that_does_not_come_queues_instead_of_writing_unsealed(self):
+        with mock.patch.object(logchain, "append", side_effect=config.LockTimeout(110, "cerrojo")):
+            self.assertEqual(logchain.record(self.log, {"kind": "a", "sev": "high", "detail": "x"}), {"queued": True})
+        self.assertNotIn('"error"', open(self.log).read())
+        logchain.flush_queued(self.log)
+        self.assertEqual(self.rows()[-1]["kind"], "a")
 
 
 class Rotation(Base):

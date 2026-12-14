@@ -239,7 +239,7 @@ def sweep(now: float | None = None) -> list[dict]:
         exposed = set()
     findings = step(subjects, counters, st, now, datetime.now().hour, exposed)
     st["read_at"] = now
-    config.write_json(_state_path(), st)
+    config.write_json(_state_path(), st, soft=True)
     return findings
 
 

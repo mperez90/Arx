@@ -151,7 +151,7 @@ def _update_target(url: str, **values) -> dict:
         t = dict((st.get("targets") or {}).get(url) or {})
         t.update(values)
         st.setdefault("targets", {})[url] = t
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
     return t
 
 
@@ -510,7 +510,7 @@ def beat_once(cfg: dict | None = None, state: str = "running", why: str | None =
             with config.locked("witness"):
                 st = _load()
                 st["deadman"] = {"at": time.time(), "ok": ok, "healthy": healthy}
-                config.write_json(_state_path(), st)
+                config.write_json(_state_path(), st, soft=True)
             out["deadman"] = {"ok": ok}
     return out
 

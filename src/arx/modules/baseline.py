@@ -886,7 +886,7 @@ def _maturation_hwm(now):
     # retrocede sigue sin poder encogerla, y lo que no se guardó son como mucho unos minutos de los 7 días
     if prev is None or hwm - prev >= timedelta(seconds=HWM_PERSIST_S):
         try:
-            config.write_json(path, {"hwm": hwm.isoformat()})
+            config.write_json(path, {"hwm": hwm.isoformat()}, soft=True)
         except OSError:
             pass
     return hwm
@@ -973,7 +973,7 @@ def configured_days() -> int:
 def auto_start(days: int | None = None) -> int:
     from arx.modules import service
     days = configured_days() if days is None else days
-    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)})
+    config.write_json(_auto_path(), {"started_at": _now(), "days": int(days)}, soft=True)
     run(samples=1)  # una primera muestra
     ok = service.install_auto_timer()
     print(tr("✓ Auto-learn started: a sample every hour; it seals by itself when mature and after {days} day(s).",

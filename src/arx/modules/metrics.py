@@ -46,7 +46,7 @@ def count_verdicts(provider: str | None, asked: int, valid: int, how: str | None
         by["valid"] += valid
         if how:
             day["paths"][how] = day["paths"].get(how, 0) + 1
-        config.write_json(verdict_stats_path(), stats)
+        config.write_json(verdict_stats_path(), stats, soft=True)
 
 
 def _verdict_numbers(days: int, now: datetime) -> dict:

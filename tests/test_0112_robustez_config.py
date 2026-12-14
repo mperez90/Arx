@@ -35,6 +35,8 @@ class Base(unittest.TestCase):
         self.state = str(config.state_dir())
         config.take_corrupt_events()
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config._unwritable_paths.clear()
+        config._overlay.clear()
         config.degrade_when_unwritable(False)   # como la CLI, salvo donde la prueba lo pida
         self.addCleanup(config.degrade_when_unwritable, False)
 
@@ -134,20 +136,53 @@ class DiskFull(Base):
                 config.write_json(self.p("a.json"), {"x": 1})
         self.assertIsNotNone(config.unwritable()["since"])
 
-    def test_the_service_gets_false_and_it_is_noted_until_a_write_works(self):
-        """04-A1: en el servicio, la primera escritura sin sitio lanzaba fuera del try del bucle y systemd entraba en un
-        bucle de reinicios. Ahora devuelve False, se anota, y se olvida al volver a escribir."""
+    def test_the_service_degrades_only_what_says_it_can_wait(self):
+        """04-A1 + revisión R1/R2: en el servicio, una escritura `soft` sin sitio devuelve False y queda en memoria; las
+        demás LANZAN (antes, todas devolvían False y el contador del TOTP o el offset de Telegram no se guardaban
+        mientras el llamador seguía como si nada)."""
         config.degrade_when_unwritable(True)
         with FullDisk(self.state, free=0):
-            self.assertFalse(config.write_json(self.p("a.json"), {"x": 1}))
-            self.assertFalse(config.write_json(self.p("b.json"), {"x": 1}))
+            self.assertFalse(config.write_json(self.p("a.json"), {"x": 1}, soft=True))
+            with self.assertRaises(OSError):
+                config.write_json(self.p("b.json"), {"x": 1})            # estricta por defecto, también aquí
         u = config.unwritable()
         self.assertEqual(u["fails"], 2)
         self.assertEqual(u["errno"], 28)
+        self.assertEqual(set(u["paths"]), {str(self.p("a.json")), str(self.p("b.json"))})
         self.assertFalse([n for n in os.listdir(self.state) if n.endswith(".tmp")])   # sin temporales a medias
         self.assertTrue(config.write_json(self.p("a.json"), {"x": 1}))
+        self.assertIsNotNone(config.unwritable()["since"])                 # b.json sigue sin poder escribirse
+        self.assertTrue(config.write_json(self.p("b.json"), {"x": 1}))
         self.assertIsNone(config.unwritable()["since"])
         self.assertIsNotNone(config.unwritable()["recovered"])
+
+    def test_what_did_not_fit_is_read_back_from_memory(self):
+        """Con el disco lleno, lo ya visto no se repite: quien relee lo que escribió (soft) ve su versión."""
+        config.degrade_when_unwritable(True)
+        f = self.p("findings.json")
+        config.write_json(f, {"viejo": 1})
+        with FullDisk(self.state, free=0):
+            self.assertFalse(config.write_json(f, {"viejo": 1, "nuevo": 2}, soft=True))
+            self.assertEqual(config.read_json(f, {}), {"viejo": 1, "nuevo": 2})
+            self.assertTrue(config.has_overlay(f))
+        self.assertTrue(config.write_json(f, {"viejo": 1, "nuevo": 2, "otro": 3}, soft=True))
+        self.assertFalse(config.has_overlay(f))
+        self.assertEqual(json.loads(f.read_text()), {"viejo": 1, "nuevo": 2, "otro": 3})
+
+    def test_if_someone_else_writes_the_file_the_disk_wins(self):
+        config.degrade_when_unwritable(True)
+        f = self.p("x.json")
+        config.write_json(f, {"a": 1})
+        with FullDisk(self.state, free=0):
+            config.write_json(f, {"a": 2}, soft=True)
+        time.sleep(0.01)
+        f.write_text('{"a": 3}')                       # la CLI lo cambió
+        self.assertEqual(config.read_json(f, {}), {"a": 3})
+
+    def test_soft_outside_the_service_still_raises(self):
+        with FullDisk(self.state, free=0):
+            with self.assertRaises(OSError):
+                config.write_json(self.p("a.json"), {"x": 1}, soft=True)
 
     def test_other_errors_still_raise_in_the_service(self):
         config.degrade_when_unwritable(True)

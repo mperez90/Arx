@@ -221,7 +221,7 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
         new_state[root] = {"dirs": dirs, "files": files, "truncated": budget[0] <= 0}
         dirty = dirty or bool(changed) or len(dirs) != len(prev.get("dirs") or {})
     if dirty:
-        config.write_json(_state_path(), new_state)
+        config.write_json(_state_path(), new_state, soft=True)
     return out
 
 

@@ -174,7 +174,7 @@ def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
         except OSError:
             pass
         cursors[name] = {"ino": st.st_ino, "off": st.st_size, "tail": proof, "tail_n": n}
-        config.write_json(_cursor_path(), cursors)
+        config.write_json(_cursor_path(), cursors, soft=True)
         return [], False
     tampered = cur.get("ino") == st.st_ino and st.st_size < cur.get("off", 0)
     if tampered and _rotated_copy(path, int(cur.get("off") or 0), cur.get("tail"), int(cur.get("tail_n") or 0)):
@@ -191,7 +191,7 @@ def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     except OSError:
         return [], False
     cursors[name] = {"ino": st.st_ino, "off": off + cut, "tail": proof, "tail_n": n}
-    config.write_json(_cursor_path(), cursors)
+    config.write_json(_cursor_path(), cursors, soft=True)
     return data[:cut].decode("utf-8", "replace").splitlines(), tampered
 
 
@@ -588,7 +588,7 @@ def _audit_save(dev: int, ino: int, off: int) -> None:
     """Revisión 0.1.2, 04-B8: con un `.tmp` de nombre fijo, dos escritores a la vez se pisaban el temporal, y sin fsync
     un corte podía dejar un fichero vacío (y releer el log de auditd desde el principio). Como el resto del estado."""
     try:
-        config.write_json(config.state_dir() / AUDIT_TAIL_STATE, {"dev": dev, "ino": ino, "off": off})
+        config.write_json(config.state_dir() / AUDIT_TAIL_STATE, {"dev": dev, "ino": ino, "off": off}, soft=True)
     except OSError:
         pass
 
@@ -710,7 +710,7 @@ def _writers_save() -> None:
         keep = sorted(data, key=lambda p: max(float(w.get("at", 0)) for w in data[p]))[-WRITERS_PATHS:]
         for p in set(data) - set(keep):
             del data[p]
-    config.write_json(config.state_dir() / WRITERS_STATE, data)
+    config.write_json(config.state_dir() / WRITERS_STATE, data, soft=True)
 
 
 def _note_writer(records: list[str]) -> bool:
@@ -1500,14 +1500,14 @@ def _win_read(name: str, default=None):
 def _win_write(name: str, data, force: bool = False) -> None:
     path = _window_path(name)
     if not _win_defer[0]:
-        config.write_json(path, data)
+        config.write_json(path, data, soft=True)
         return
     hit = _windows.get(name)
     now = time.monotonic()
     if not force and hit is not None and hit["path"] == str(path) and now - hit["flushed"] < WINDOW_FLUSH_S:
         hit.update(data=data, dirty=True)
         return
-    config.write_json(path, data)
+    config.write_json(path, data, soft=True)
     _windows[name] = {"path": str(path), "data": data, "sig": config._file_sig(path), "flushed": now,
                       "dirty": False}
 
@@ -1812,7 +1812,7 @@ def _log_vanished(path: str | None) -> dict | None:
     if "authlog" not in cursors:
         return None
     del cursors["authlog"]
-    config.write_json(_cursor_path(), cursors)
+    config.write_json(_cursor_path(), cursors, soft=True)
     return {"sev": "high", "kind": "log_tamper", "detail": tr("the authentication log disappeared"),
             "fp_key": "log_tamper|el log de autenticación desapareció",
             "why": tr("deleting the authentication log is anti-forensic: someone is wiping traces")}

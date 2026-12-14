@@ -40,6 +40,8 @@ class Base(unittest.TestCase):
         logchain._queue.clear()
         logchain._queue_dropped[0] = 0
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
+        config._unwritable_paths.clear()
+        config._overlay.clear()
         config.degrade_when_unwritable(False)   # como la CLI, salvo donde la prueba lo pida
         self.addCleanup(config.degrade_when_unwritable, False)
 
@@ -176,7 +178,7 @@ class DiskFull(Base):
         config.degrade_when_unwritable(True)
         response.record({"kind": "incident", "sev": "low", "detail": "antes"})
         with FullDisk(self.state, free=0):
-            self.assertFalse(config.write_json(config.state_dir() / "x.json", {"a": 1}))
+            self.assertFalse(config.write_json(config.state_dir() / "x.json", {"a": 1}, soft=True))
             response.record({"kind": "block_expired", "sev": "info", "detail": "203.0.113.5"})
             guard._vitals_tick()
             got = vitals.take_findings()

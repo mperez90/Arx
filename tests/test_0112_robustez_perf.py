@@ -77,7 +77,7 @@ class Windows(Base):
         sensors.defer_window_writes(True)
         writes = []
         real = config.write_json
-        with mock.patch.object(config, "write_json", lambda p, d: writes.append(str(p)) or real(p, d)):
+        with mock.patch.object(config, "write_json", lambda p, d, **k: writes.append(str(p)) or real(p, d, **k)):
             for i in range(5):
                 win = sensors._win_read("auth", {})
                 win[f"203.0.113.{i}"] = {"t": time.time(), "fails": i}

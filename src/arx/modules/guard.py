@@ -1822,7 +1822,7 @@ def _spend_budget() -> None:
     today = datetime.now(timezone.utc).date().isoformat()
     with _budget_lock:
         u = config.read_json(_usage_path())
-        config.write_json(_usage_path(), {today: u.get(today, 0) + 1})  # solo el día en curso
+        config.write_json(_usage_path(), {today: u.get(today, 0) + 1}, soft=True)  # solo el día en curso
 
 
 def _recent_incidents(n: int = 15) -> list[dict]:
@@ -2155,7 +2155,7 @@ def persist_watch_status() -> dict:
              "journal": sensors.follow_status(),
              "vitals": vitals.status(),
              "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    config.write_json(_watch_path(), state)
+    config.write_json(_watch_path(), state, soft=True)
     return state
 
 
@@ -2190,7 +2190,7 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     for text in sent:
         notify.send(text, cfg)
     if sent:
-        config.write_json(path, seen)
+        config.write_json(path, seen, soft=True)
     return sent
 
 
@@ -2220,7 +2220,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
                   since=d["since"][:16].replace("T", " "), why=why, fix=fix)
         if notify.channels(cfg):
             notify.send(text, cfg)
-        config.write_json(path, {"down_since": d["since"], "provider": prov})
+        config.write_json(path, {"down_since": d["since"], "provider": prov}, soft=True)
         return text
     if not d and seen.get("down_since"):
         response.record({"kind": "ai_provider_back", "sev": "info",
@@ -2230,7 +2230,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
                   since=str(seen["down_since"])[:16].replace("T", " "))
         if notify.channels(cfg):
             notify.send(text, cfg)
-        config.write_json(path, {})
+        config.write_json(path, {}, soft=True)
         return text
     return None
 
@@ -2243,7 +2243,7 @@ def _daily_report(cfg: dict, now: float | None = None) -> bool:
     path = config.state_dir() / "daily_report.json"
     last = config.read_json(path, {}).get("at")
     if last is None or now - last >= 86400:
-        config.write_json(path, {"at": now})
+        config.write_json(path, {"at": now}, soft=True)
         if last is not None:  # el primer día no hay nada que resumir
             notify.send(telegram.daily_text(), cfg)
             return True
@@ -2583,11 +2583,13 @@ def _register_sensors(wake) -> None:
 def _vitals_tick() -> None:
     """Cada vuelta, antes del barrido: sitio en disco, estado corrupto, hilos de sensores, y lo que esperaba en memoria
     por el disco lleno (al volver el sitio, se escribe en orden)."""
+    from arx.modules import logchain
+    # primero lo que esperaba en memoria (si ya cabe, el disco deja de contar como lleno en esta misma vuelta)
+    _quietly(lambda: logchain.flush_queued(response._incidents_path()), 0)
+    _quietly(config.flush_overlays, 0)
     _quietly(vitals.check_disk, None)
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
-    from arx.modules import logchain
-    _quietly(lambda: logchain.flush_queued(response._incidents_path()), 0)
     for rec in vitals.take_records():
         _quietly(lambda rec=rec: response.record(rec), None)
 
@@ -2630,7 +2632,7 @@ def _start_learning(base: dict | None) -> dict:
         base = baseline.load() or baseline.new_baseline()
     if not baseline.auto_state():
         _quietly(lambda: config.write_json(baseline._auto_path(), {"started_at": baseline._now(),
-                                                                   "days": baseline.configured_days()}), None)
+                                                                   "days": baseline.configured_days()}, soft=True), None)
     return base
 
 
@@ -2689,9 +2691,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("⚠ Baseline from an earlier version: executables are not watched until you "
                  "re-learn.\n  (arx learn several times and then arx learn --seal)"))
 
-    lic.validate()  # best-effort: refresca la caché; nunca bloquea el arranque (fallar-abierto)
+    # best-effort: refresca la caché; nunca bloquea el arranque (fallar-abierto). Con el disco lleno escribir la caché
+    # lanza (escritura estricta, 0.1.2): el arranque sigue, sin un bucle de reinicios
+    _quietly(lic.validate, None)
     _quietly(_publish_console_tier, False)
-    tier, why = lic.effective_tier()
+    tier, why = _quietly(lic.effective_tier, None) or ("core", tr("license state not readable"))
     enforce = telegram.effective_enforce(enforce)  # lo último que dijo el dueño desde el chat
     sens = sensors.available()
     audit_st = sensors.audit_status() if sens.get("auditd") else None
@@ -2701,7 +2705,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # solo si el núcleo no deja: sin daemon todavía (arranca después que Arx) las reglas se ponen cuando aparezca
     sensors._audit_watch["disabled"] = audit_st == "unreachable"
     active = [k for k, v in sens.items() if v] or [tr("base collectors (/proc)")]
-    sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])])
+    _quietly(lambda: sensors.ensure_audit_rules([c["path"] for c in canaries._load().get("canaries", [])]), None)
     chans = notify.channels(cfg)
     print(tr("▸ Arx on guard  ·  tier {tier} ({why})", tier=tier, why=why))
     print(tr("  sensors: {active}  ·  {v}  ·  {v2}",
@@ -2786,7 +2790,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once and response._is_linux_root():   # la historia de antes de esta versión, una vez y en su hilo
         threading.Thread(target=_retro_hunt, args=(cfg, protect), name="arx-retro", daemon=True).start()
     started_with = enforce
-    _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}), None)
+    _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
         from arx.modules import selfprotect
         _protect_cfg[0] = cfg
@@ -2839,7 +2843,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 learning, base = _quietly(lambda: _learning_step(base, cfg, once), (learning, base))
             slow.base = base
             enforce = slow.enforce = _quietly(lambda: telegram.effective_enforce(started_with), enforce)  # /modo
-            _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}), None)
+            _quietly(lambda: config.write_json(_mode_seen_path(), {"enforce": enforce}, soft=True), None)
             if not once:
                 _quietly(persist_watch_status, None)
             _quietly(lambda: _daily_report(cfg), None)

@@ -137,6 +137,10 @@ def read_json(path: Path, default=None):
     aparta, se devuelve su copia `.bak` (que vuelve a su sitio) y queda anotado para el guardián; si no hay copia sana,
     `default`, también anotado."""
     path = Path(path)
+    if _overlay:
+        raw = _overlaid(path)
+        if raw is not None:
+            return _parse(raw)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError:
@@ -240,45 +244,135 @@ def _file_sig(path: Path) -> tuple | None:
 _write_observers: list = []
 
 # Revisión 0.1.2, 04-A1: con /var/lib/arx lleno, la primera escritura fuera de un `try` mataba al servicio; systemd lo
-# rearrancaba, el arranque volvía a escribir y volvía a morir: un bucle cada 10 s, ciego y sin un aviso. En el servicio
-# (`degrade_when_unwritable(True)`, lo pone el guardián) una escritura que no cabe NO lanza: devuelve False, queda
-# anotado (`unwritable()`) y el guardián lo avisa una vez (`disk_full`). La CLI sigue fallando a la vista: quien escribe
-# a mano tiene que saber que no se guardó.
+# rearrancaba, el arranque volvía a escribir y volvía a morir: un bucle cada 10 s, ciego y sin un aviso.
+# Revisión de la pista (R1, R2, G2): degradar TODAS las escrituras en silencio fue peor: el contador de códigos TOTP,
+# los fallos de una cuenta, el offset de Telegram o los hallazgos ya vistos dejaban de guardarse y el llamador seguía
+# como si nada (un código reutilizable, un mensaje atendido en bucle, el mismo aviso en cada barrido). Ahora:
+#   · `write_json` LANZA por defecto, también en el servicio: si se olvida clasificar una llamada sale una excepción
+#     visible (`_quietly` la cuenta), nunca un fallo silencioso;
+#   · solo degrada quien lo declara (`soft=True`) y solo en el servicio (`degrade_when_unwritable`): devuelve False,
+#     y lo que no se pudo escribir queda en una capa en memoria que `read_json` devuelve mientras el fichero siga siendo
+#     el que había (así, con el disco lleno, lo ya visto no se repite y los contadores siguen contando);
+#   · el fallo se anota por ruta (`unwritable()`) y el guardián lo avisa (`disk_full`).
+# La CLI (sin el modo servicio) sigue fallando a la vista siempre.
 UNWRITABLE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS})
 _degrade = [False]
 _unwritable: dict = {"errno": None, "path": None, "since": None, "last": None, "fails": 0, "recovered": None}
+_unwritable_paths: dict[str, dict] = {}   # ruta → {"since", "last", "fails", "errno"}: lo que aún no se pudo escribir
+UNWRITABLE_PATHS_MAX = 256
+# La capa en memoria de lo `soft` que no cupo: ruta → (bytes del JSON, firma del fichero cuando falló)
+OVERLAY_MAX_BYTES = 64 << 20
+_overlay: dict[str, tuple[bytes, tuple | None]] = {}
 
 
 def degrade_when_unwritable(on: bool = True) -> None:
-    """El servicio: una escritura de estado que no cabe (disco lleno, cuota, sistema de ficheros de solo lectura)
-    devuelve False en vez de lanzar."""
+    """El servicio: una escritura `soft` que no cabe (disco lleno, cuota, sistema de ficheros de solo lectura) devuelve
+    False y queda en memoria, en vez de lanzar. Las demás lanzan siempre."""
     _degrade[0] = bool(on)
+
+
+def in_service() -> bool:
+    return _degrade[0]
 
 
 def note_unwritable(path, err: OSError) -> bool:
     """Anota un fallo de escritura por falta de sitio (lo usan también el registro y las ventanas). True si el fallo es
-    de los que se toleran en el servicio."""
+    de los que cuentan como «disco lleno»."""
     if getattr(err, "errno", None) not in UNWRITABLE_ERRNOS:
         return False
     now = time.time()
+    key = str(path)
     with _events_lock:
+        e = _unwritable_paths.get(key)
+        if e is None:
+            if len(_unwritable_paths) >= UNWRITABLE_PATHS_MAX:
+                _unwritable_paths.pop(next(iter(_unwritable_paths)))
+            e = _unwritable_paths[key] = {"since": now, "fails": 0}
+        e.update(last=now, errno=err.errno, fails=int(e["fails"]) + 1)
         if _unwritable["since"] is None:
             _unwritable.update(since=now, recovered=None)
-        _unwritable.update(errno=err.errno, path=str(path), last=now, fails=int(_unwritable["fails"]) + 1)
+        _unwritable.update(errno=err.errno, path=key, last=now, fails=int(_unwritable["fails"]) + 1)
     return True
 
 
-def _note_written() -> None:
-    if _unwritable["since"] is not None:
-        with _events_lock:
-            if _unwritable["since"] is not None:
-                _unwritable.update(since=None, recovered=time.time())
+def _note_written(path=None) -> None:
+    """Esa ruta ya se escribió: deja de contar como no escrita. «Disco lleno» acaba cuando no queda ninguna (vitals
+    añade la histéresis: sitio de sobra y nada nuevo que falle)."""
+    if _unwritable["since"] is None and not _unwritable_paths:
+        return
+    with _events_lock:
+        if path is not None:
+            _unwritable_paths.pop(str(path), None)
+        else:
+            _unwritable_paths.clear()
+        if not _unwritable_paths and _unwritable["since"] is not None:
+            _unwritable.update(since=None, recovered=time.time())
+
+
+def forget_unwritable(older_than_s: float, now: float | None = None) -> list[str]:
+    """Olvida las rutas que llevan `older_than_s` sin volver a fallar (nadie las ha vuelto a escribir: un fichero que
+    solo se escribe una vez). Lo decide vitals, con sitio de sobra. Devuelve las olvidadas."""
+    now = time.time() if now is None else now
+    with _events_lock:
+        gone = [k for k, e in _unwritable_paths.items() if now - float(e.get("last") or 0) >= older_than_s]
+        for k in gone:
+            _unwritable_paths.pop(k, None)
+        if not _unwritable_paths and _unwritable["since"] is not None:
+            _unwritable.update(since=None, recovered=now)
+    return gone
 
 
 def unwritable() -> dict:
-    """{"errno", "path", "since", "last", "fails", "recovered"}: `since` no es None mientras no se pueda escribir."""
+    """{"errno", "path", "since", "last", "fails", "recovered", "paths"}: `since` no es None mientras quede alguna ruta
+    sin poder escribirse."""
     with _events_lock:
-        return dict(_unwritable)
+        out = dict(_unwritable)
+        out["paths"] = {k: dict(v) for k, v in _unwritable_paths.items()}
+    return out
+
+
+def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
+    with _events_lock:
+        _overlay.pop(key, None)
+        _overlay[key] = (raw, _file_sig(path))
+        while sum(len(v[0]) for v in _overlay.values()) > OVERLAY_MAX_BYTES and len(_overlay) > 1:
+            _overlay.pop(next(iter(_overlay)))
+
+
+def _overlaid(path: Path):
+    """Lo que un `soft` no pudo escribir, si el fichero sigue siendo el de entonces (si otro lo cambió, manda el disco)."""
+    key = str(path)
+    hit = _overlay.get(key)
+    if hit is None:
+        return None
+    if hit[1] != _file_sig(path):
+        with _events_lock:
+            _overlay.pop(key, None)
+        return None
+    return hit[0]
+
+
+def flush_overlays() -> int:
+    """Lo que esperaba en memoria, a disco, cuando vuelve a caber (lo llama el guardián en cada vuelta). Solo lo que el
+    disco aún no ha cambiado; devuelve cuántos ficheros quedaron escritos."""
+    if not _overlay:
+        return 0
+    done = 0
+    for key in list(_overlay):
+        raw = _overlaid(Path(key))
+        if raw is None:
+            continue
+        try:
+            if write_json(Path(key), _parse(raw), soft=True):
+                done += 1
+        except (OSError, ValueError):
+            continue
+    return done
+
+
+def has_overlay(path) -> bool:
+    """¿Hay en memoria una versión de este fichero más nueva que la del disco? (para quien cachea por firma)"""
+    return _overlaid(Path(path)) is not None
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -313,13 +407,16 @@ def _keep_backup(path: Path) -> None:
             os.unlink(tmp)
 
 
-def write_json(path: Path, data) -> bool:
+def write_json(path: Path, data, soft: bool = False) -> bool:
     """Escritura atómica: temporal 0600 en el mismo dir → fsync → rename → fsync del directorio. Si el contenido es el
     que este proceso dejó y el fichero no ha cambiado desde entonces (otro proceso, la CLI, pudo tocarlo), no se
     escribe. Los ficheros críticos (BACKUP_NAMES) guardan antes la versión anterior como `.bak`.
 
-    Devuelve True si el fichero quedó con `data`. False solo en el servicio y solo si no cabía (ver
-    `degrade_when_unwritable`); cualquier otro error lanza, como siempre."""
+    Devuelve True si el fichero quedó con `data`. Si no cabe (disco lleno, cuota, solo lectura) LANZA, salvo con
+    `soft=True` en el servicio: entonces devuelve False y `data` queda en memoria (read_json la devuelve) hasta que una
+    escritura salga bien o el fichero cambie. `soft` es para lo que puede esperar: memoria de lo ya visto, contadores
+    que se rehacen, cachés. Lo que protege (un código de un solo uso, un offset que evita repetir una orden, un permiso
+    que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
@@ -332,6 +429,9 @@ def write_json(path: Path, data) -> bool:
     key, digest = str(path), hashlib.sha256(raw).digest()
     prev = _last_written.get(key)
     if prev is not None and prev[0] == digest and prev[1] is not None and prev[1] == _file_sig(path):
+        if _overlay:   # lo del disco vuelve a ser lo de ahora: lo que esperaba en memoria ya no vale
+            with _events_lock:
+                _overlay.pop(key, None)
         return True
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -348,11 +448,15 @@ def write_json(path: Path, data) -> bool:
                 os.unlink(tmp)
             raise
     except OSError as e:
-        if note_unwritable(path, e) and _degrade[0]:
+        if note_unwritable(path, e) and soft and _degrade[0]:
+            _remember_unwritten(key, raw, path)
             return False
         raise
     _fsync_dir(path.parent)
-    _note_written()
+    _note_written(path)
+    if _overlay:
+        with _events_lock:
+            _overlay.pop(key, None)
     if key not in _last_written and len(_last_written) >= WRITE_MEMORY_MAX:
         _last_written.pop(next(iter(_last_written)))  # acotado: lo más antiguo se olvida y se vuelve a escribir una vez
     _last_written[key] = (digest, _file_sig(path))

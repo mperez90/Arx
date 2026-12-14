@@ -46,7 +46,7 @@ def update_state(name: str, **values) -> dict:
         cur = dict(st.get(name) or {})
         cur.update(values)
         st[name] = cur
-        config.write_json(_state_path(), st)
+        config.write_json(_state_path(), st, soft=True)
     return cur
 
 

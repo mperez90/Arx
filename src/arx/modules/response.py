@@ -613,7 +613,8 @@ def _read_findings() -> dict:
     except OSError:
         sig = None
     c = _findings_cache
-    if sig is not None and c["data"] is not None and sig == c["sig"]:
+    # con el disco lleno (0.1.2, G2) lo nuevo está en la capa en memoria de config, no en el fichero: la firma no cambia
+    if sig is not None and c["data"] is not None and sig == c["sig"] and not config.has_overlay(path):
         return dict(c["data"])
     data = config.read_json(path)
     c["sig"], c["data"] = sig, data
@@ -652,7 +653,7 @@ def _prune_findings(st: dict, now: datetime) -> bool:
 
 def _save_findings(st: dict) -> None:
     """Quien guarda lo que cargó con `load_findings` ya lleva lo pendiente dentro: no se cuenta dos veces."""
-    config.write_json(_findings_path(), st)
+    config.write_json(_findings_path(), st, soft=True)
     _pending_seen.clear()
     _seen_flushed[0] = _mono()
 
@@ -664,7 +665,7 @@ def flush_seen() -> None:
     with config.locked():
         st = config.read_json(_findings_path())
         _merge_pending(st)
-        config.write_json(_findings_path(), st)
+        config.write_json(_findings_path(), st, soft=True)
         _pending_seen.clear()
         _seen_flushed[0] = _mono()
 
@@ -716,7 +717,7 @@ def _never_block_ips() -> set[str]:
         p = peers.setdefault(ip, {"seen": 0, "last": now})
         p["seen"] += 1
         p["last"] = now
-    config.write_json(path, peers)
+    config.write_json(path, peers, soft=True)
     return out | {ip for ip, p in peers.items() if ip in current and p["seen"] >= 2}
 
 
@@ -867,7 +868,7 @@ def _load_blocks() -> list[dict]:
 
 
 def _save_blocks(blocks: list[dict]) -> None:
-    config.write_json(_blocks_path(), blocks)
+    config.write_json(_blocks_path(), blocks, soft=True)
 
 
 def _reverted_by_you(finding: dict) -> dict | None:
@@ -1049,7 +1050,7 @@ def _strike(ip: str, now) -> dict:
     e = ips.pop(str(ip), None) or {"n": 0}
     ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t}   # al final: lo más antiguo es lo que se poda
     st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, REPEAT_MEMORY_S)}
-    config.write_json(_strikes_path(), st)
+    config.write_json(_strikes_path(), st, soft=True)
     return st
 
 
@@ -1133,7 +1134,7 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
                       ips=", ".join(members[:6]))}
     register_block(f, {"tool": "nft_net", "net": net}, ttl_min=ttl, now=now)
     st.setdefault("net", {})[net] = {"n": int(e.get("n") or 0) + 1, "last": t}
-    config.write_json(_strikes_path(), st)
+    config.write_json(_strikes_path(), st, soft=True)
     record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
     return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
               d=_span_text(ttl))
@@ -1383,7 +1384,7 @@ def note_own_write(tool: str, self_write: bool = False, at: float | None = None)
         items = [e for e in items if isinstance(e, dict) and at - float(e.get("at") or 0) < OWN_WRITES_TTL_S] \
             if isinstance(items, list) else []
         items.append({("pid" if self_write else "ppid"): os.getpid(), "tool": os.path.basename(tool), "at": at})
-        config.write_json(path, items[-64:])
+        config.write_json(path, items[-64:], soft=True)
 
 
 def own_write(pid, ppid, exe, at) -> bool:
@@ -1765,7 +1766,7 @@ def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
     last = _parse_dt(st.get("reminded_at")) if isinstance(st, dict) else None
     if last is not None and (now - last).total_seconds() < DECISION_REMIND_S:
         return None
-    config.write_json(path, {"reminded_at": _iso(now)})
+    config.write_json(path, {"reminded_at": _iso(now)}, soft=True)
     n = sum(e["n"] for e in pend)
     return {"sev": "med", "kind": "block_decisions",
             "detail": tr("{n} block(s) with no time limit are waiting for your decision (keep, make permanent or "
@@ -2003,7 +2004,7 @@ def _note_action(now=None, budget: str = "", finding: dict | None = None) -> Non
     now = now or _now()
     entry = {"at": _iso(now), "cls": brake_class(finding) if finding else "other",
              "origin": brake_origin(finding) if finding else ""}
-    config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry])
+    config.write_json(_actions_path(budget), _action_entries(now, budget) + [entry], soft=True)
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -3376,7 +3377,7 @@ def _load_pending() -> list[dict]:
 
 
 def _save_pending(pend: list[dict]) -> None:
-    config.write_json(_pending_path(), pend)
+    config.write_json(_pending_path(), pend, soft=True)
 
 
 def _add_pending(finding: dict, plan: dict) -> str:
