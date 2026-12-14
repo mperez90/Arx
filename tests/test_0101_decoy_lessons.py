@@ -435,7 +435,7 @@ class ReviewFixes(Isolated):
         g.cfg = {}
         with mock.patch.object(gate, "_sigstop", return_value=True) as stop:
             self.assertTrue(g._halt(1234))
-            stop.assert_called_once_with(1234)
+            stop.assert_called_once_with(1234, None)   # 0.1.2 (03-H15): con el nacimiento, si se conoce
 
     def test_indefinite_c2_blocks_are_in_force_for_indicators_and_metrics(self):
         response._save_blocks([{"fp": "c", "kind": "c2_contact", "decision": "pending", "expires_at": None,

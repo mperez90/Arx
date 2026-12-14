@@ -4516,7 +4516,7 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
     d = os.path.join(_SYSTEMD_DIR, f"{name}.d")
     text = ("# Arx: confined without outbound network until you decide (arx accept).\n"
             f"[Service]\nExecStartPre=-{shutil.which('nft') or '/usr/sbin/nft'} add element inet "
-            f"arx {set_name} '{{ \"{path}\" }}'\n")
+            f"arx {set_name} '{{ \"{_exec_escape(path)}\" }}'\n")
     target = os.path.join(d, _CONFINE_DROPIN)
     try:
         os.makedirs(d, exist_ok=True)
@@ -4529,6 +4529,15 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
         integrity.forget_own(target)
         return
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=30)
+
+
+def _exec_escape(arg: str) -> str:
+    """Un argumento tal cual dentro de una línea Exec*= de systemd (revisión 0.1.2, 03-H15). systemd des-escapa las
+    secuencias C en esas líneas (systemd.syntax(7): «any backslashes should be doubled») y expande los `%`: el cgroup de
+    una unidad con un guion escapado (`openvpn@mi\\x2dvpn.service`, como lo escribe `systemd-escape`) llegaba a nft como
+    `mi-vpn`, otro cgroup, y el confinamiento no se reponía al reiniciar el servicio. Desde systemd 254 se usa `NFTSet=`
+    (sin línea de órdenes)."""
+    return arg.replace("\\", "\\\\").replace("%", "%%")
 
 
 def _unpin_confinement(name: str) -> None:
@@ -5577,6 +5586,9 @@ def _throttle(cgroup: str, finding: dict) -> tuple[str, dict | None]:
               m=THROTTLE_TTL_MIN), revert
 
 
+SYNCOOKIES = "/proc/sys/net/ipv4/tcp_syncookies"
+
+
 def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str, dict | None]:
     """B1. Una fuente que inunda: el núcleo ya la frena (se asegura y se registra, para `arx unblock`); una inundación
     HTTP con forma de tal y confirmada por el núcleo, al tarpit; SYN con las cookies apagadas, se encienden."""
@@ -5613,11 +5625,16 @@ def _flood_response(finding: dict, target: dict, cfg: dict | None) -> tuple[str,
         return tr("IP {ip} THROTTLED in nftables (per-IP rate limit ~2 conn/s and ~50 pkt/s; auto-expires in "
                   "{DEFAULT_TTL_MIN} min)", ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN), revert
     if what == "syn" and target.get("syncookies") == 0:
+        # Revisión 0.1.2, 03-H15: la unidad monta /proc/sys de solo lectura (ReadOnlyPaths=, lo que haría
+        # ProtectKernelTunables=) y esto fallaba siempre. Desde 0.1.2 la unidad deja escribir ESTE fichero y nada más
+        # de /proc/sys (ReadWritePaths= anidado, como sig_enforce); con una unidad anterior, o si el núcleo lo niega, se
+        # dice como propuesta, con la orden.
         try:
-            with open("/proc/sys/net/ipv4/tcp_syncookies", "w") as f:
+            with open(SYNCOOKIES, "w") as f:
                 f.write("1\n")
         except OSError as e:
-            return tr("could not turn SYN cookies on ({e})", e=type(e).__name__), None
+            return tr("could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and "
+                      "net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)", e=type(e).__name__), None
         return tr("SYN cookies turned on (net.ipv4.tcp_syncookies=1); to turn them off again:  sysctl -w "
                   "net.ipv4.tcp_syncookies=0"), None
     return tr("log and alert"), None

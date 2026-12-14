@@ -329,7 +329,7 @@ class GateIntegration(unittest.TestCase):
             self.assertEqual(any(e.get("action") == "brake_denied" for e in self.g.queue), alerted, state)
 
     def test_reading_a_bait_resumes_and_unbrakes(self):
-        with mock.patch.object(self.gate, "_sigcont", lambda pid: None):
+        with mock.patch.object(self.gate, "_sigcont", lambda pid, birth=None: None):
             self.g._unhalt(4246)
         self.assertEqual(self.thawed, [4246])
 
