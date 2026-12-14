@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -96,7 +97,6 @@ HOST_BIN_DIRS = ("/usr/bin", "/usr/sbin")
 
 _ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
-_QUANT_RE = re.compile(r"\{(\d{1,4})(,(\d{1,4})?)?\}")
 
 
 def _path():
@@ -135,16 +135,73 @@ def open_feed(raw: bytes, pubkey: str) -> dict | None:
     return consensus.unseal(raw, pubkey)
 
 
+try:   # el analizador de `re` (3.11+: re._parser; 3.10: sre_parse)
+    from re import _constants as _sre_c
+    from re import _parser as _sre_parse
+except ImportError:   # pragma: no cover - Python 3.10
+    import sre_constants as _sre_c  # noqa: F401
+    import sre_parse as _sre_parse
+
+# lo que se puede repetir: UN carácter (literal, clase, «.»); repetir un grupo, una alternativa o otra repetición es lo
+# que da retroceso exponencial (`(a|ab){,30}`, `(?:a|a){,1024}`)
+_UNIT = {_sre_c.LITERAL, _sre_c.NOT_LITERAL, _sre_c.ANY, _sre_c.IN}
+_REPEATS = {_sre_c.MAX_REPEAT, _sre_c.MIN_REPEAT} | ({getattr(_sre_c, "POSSESSIVE_REPEAT")}
+                                                    if hasattr(_sre_c, "POSSESSIVE_REPEAT") else set())
+_FORBIDDEN = {_sre_c.GROUPREF, _sre_c.GROUPREF_EXISTS, _sre_c.ASSERT, _sre_c.ASSERT_NOT} | \
+    ({getattr(_sre_c, "ATOMIC_GROUP")} if hasattr(_sre_c, "ATOMIC_GROUP") else set())
+
+
+class _Unsafe(Exception):
+    pass
+
+
+def _walk(seq) -> tuple[int, int]:
+    """(coste, cuantificadores grandes) de un trozo del árbol: el producto de las repeticiones posibles de cada
+    repetición (de un solo carácter) y de las alternativas de cada rama. _Unsafe si algo no se puede acotar."""
+    cost, big = 1, 0
+    for op, av in seq:
+        if op in _REPEATS:
+            lo, hi, sub = av
+            if hi == _sre_c.MAXREPEAT:
+                raise _Unsafe(tr("unbounded quantifier"))
+            if hi > 1024:
+                raise _Unsafe(tr("quantifier too large"))
+            if not (len(sub) == 1 and sub[0][0] in _UNIT):
+                raise _Unsafe(tr("quantifier over a group"))
+            cost *= max(1, hi - lo + 1)
+            big += hi >= RULE_BIG_QUANT
+        elif op == _sre_c.SUBPATTERN:
+            c, b = _walk(av[-1])
+            cost, big = cost * c, big + b
+        elif op == _sre_c.BRANCH:
+            parts = [_walk(branch) for branch in av[1]]
+            cost, big = cost * sum(c for c, _b in parts), big + sum(b for _c, b in parts)
+        elif op in _FORBIDDEN:
+            raise _Unsafe(tr("construct not allowed"))
+        cost = min(cost, 1 << 62)
+    return cost, big
+
+
 def rule_cost(pattern: str) -> tuple[int, int]:
-    """(coste, cuantificadores grandes) de una regex ya admitida por la forma: el producto de las repeticiones posibles
-    de cada cuantificador acotado ({m,n} → n-m+1, ? → 2) y del número de alternativas de cada grupo. Es la cota del
-    retroceso por posición de arranque cuando no hay cuantificadores anidados (que `_unsafe_regex` no deja): `.{0,1024}`
-    dos veces seguidas son 1 050 625 caminos por posición, el ReDoS polinómico de 02-H10."""
-    cost, big, i, in_class = 1, 0, 0, False
-    alts = [1]   # alternativas del grupo abierto (la pila, por niveles)
+    """(coste, cuantificadores grandes) de una regex sobre su ÁRBOL (el de `re`), no sobre su texto: así `{,n}` y
+    `{,}` son lo que son (revisor de seguridad: el escáner de texto los tomaba por literales). El coste es la cota del
+    retroceso por posición de arranque: `.{0,1024}` dos veces seguidas son 1 050 625 caminos, el ReDoS polinómico de
+    02-H10. _Unsafe si no se puede acotar (repetición sin tope, repetición de un grupo, referencias, aserciones)."""
+    return _walk(_sre_parse.parse(pattern))
+
+
+def _unsafe_regex(pattern: str) -> str | None:
+    """Por qué esta regex podría colgar a Arx. Estas reglas corren en el bucle de guardia sobre ficheros que controla el
+    atacante: solo repeticiones acotadas de un solo carácter, sin referencias ni aserciones ni construcciones `(?…)`
+    (salvo `(?:`), y con un coste de retroceso acotado (`rule_cost`, sobre el árbol de `re`; 0.1.2, 02-H10)."""
+    if len(pattern) > 500:
+        return tr("too long")
+    i, in_class = 0, False
     while i < len(pattern):
         c = pattern[i]
         if c == "\\":
+            if pattern[i + 1:i + 2].isdigit():
+                return tr("backreference")
             i += 2
             continue
         if in_class:
@@ -155,73 +212,18 @@ def rule_cost(pattern: str) -> tuple[int, int]:
             in_class = True
             i += 2 if pattern[i + 1:i + 2] in ("]", "^") else 1
             continue
-        if c == "(":
-            alts.append(1)
-        elif c == ")" and len(alts) > 1:
-            cost *= alts.pop()
-        elif c == "|":
-            alts[-1] += 1
-        elif c == "?" and i > 0 and pattern[i - 1] not in "(":
-            cost *= 2
-        elif c == "{" and (m := _QUANT_RE.match(pattern, i)):
-            lo, hi = int(m.group(1)), int(m.group(3) or m.group(1)) if m.group(2) else int(m.group(1))
-            cost *= max(1, hi - lo + 1)
-            big += hi >= RULE_BIG_QUANT
-            i = m.end()
-            continue
-        cost = min(cost, 1 << 62)
-        i += 1
-    for a in alts:
-        cost *= a
-    return min(cost, 1 << 62), big
-
-
-def _unsafe_regex(pattern: str) -> str | None:
-    """Por qué esta regex podría colgar a Arx. Estas reglas corren en el bucle de guardia sobre
-    ficheros que controla el atacante: solo cuantificadores acotados y nunca sobre un grupo; y, desde 0.1.2 (02-H10),
-    con un coste de retroceso acotado (`rule_cost`)."""
-    if len(pattern) > 500:
-        return tr("too long")
-    i, in_class, after_group = 0, False, False
-    while i < len(pattern):
-        c = pattern[i]
-        if c == "\\":
-            if pattern[i + 1:i + 2].isdigit():
-                return tr("backreference")
-            i, after_group = i + 2, False
-            continue
-        if in_class:
-            in_class = c != "]"
-            i += 1
-            continue
-        if c == "[":
-            in_class, after_group = True, False
-            i += 2 if pattern[i + 1:i + 2] in ("]", "^") else 1
-            continue
-        if c in "*+":
-            return tr("unbounded quantifier")
         if c == "(" and pattern[i + 1:i + 2] == "?" and pattern[i + 2:i + 3] != ":":
             return tr("construct not allowed")
-        if c == "{" and (m := _QUANT_RE.match(pattern, i)):
-            if m.group(2) and not m.group(3):
-                return tr("unbounded quantifier")
-            if int(m.group(3) or m.group(1)) > 1024:
-                return tr("quantifier too large")
-            if after_group:
-                return tr("quantifier over a group")
-            i, after_group = m.end(), False
-            continue
-        if c == "?" and after_group:
-            return tr("quantifier over a group")
-        after_group = c == ")"
         i += 1
-    if in_class:
-        return tr("unclosed class")
     try:
         re.compile(pattern)
+        cost, big = rule_cost(pattern)
     except re.error as e:
         return tr("does not compile: {e}", e=e)
-    cost, big = rule_cost(pattern)
+    except _Unsafe as e:
+        return str(e)
+    except (RecursionError, OverflowError):
+        return tr("too long")
     if big > RULE_MAX_BIG:
         return tr("more than {n} large quantifiers (polynomial backtracking)", n=RULE_MAX_BIG)
     if cost > RULE_COST_MAX:
@@ -260,9 +262,13 @@ sys.stdout.write(json.dumps(out))
 """
 
 
-def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_CPU_S) -> list[list[int]] | None:
-    """Para cada regla, los índices de los textos donde casa; None si el subproceso no terminó (CPU agotado, memoria,
-    lo que sea): quien llama lo trata como «sin veredicto», nunca como «no casa»."""
+BUDGET = "budget"   # lo que devuelve `match_isolated` cuando el subproceso agotó su CPU
+
+
+def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_CPU_S):
+    """Para cada regla, los índices de los textos donde casa. BUDGET si el subproceso agotó su CPU (SIGXCPU, o SIGKILL
+    al pasar el límite duro): eso, y solo eso, es «posible fichero trampa». None si no terminó por otra cosa (no
+    arrancó, memoria, una salida rara): «sin veredicto», nunca «no casa» ni «trampa» (revisor de corrección)."""
     if not patterns:
         return []
     head = json.dumps({"rules": list(patterns), "sizes": [len(t) for t in texts]}).encode()
@@ -272,6 +278,8 @@ def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_C
                            capture_output=True, timeout=cpu_s * 5 + 10, cwd="/", env={}, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if r.returncode in (-signal.SIGXCPU, -signal.SIGKILL):
+        return BUDGET
     if r.returncode != 0:
         return None
     try:
@@ -286,7 +294,6 @@ def match_isolated(patterns: list[str], texts: list[bytes], cpu_s: int = RULES_C
 
 def _budgeted_here() -> bool:
     """¿Aquí actúa el presupuesto de `sandbox._time_budget` (el hilo principal, con SIGALRM)?"""
-    import signal
     return threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGALRM")
 
 
@@ -338,6 +345,20 @@ def _already_detected(sample: str) -> bool:
     return bool(sandbox._rule_hits(data, sample, sandbox.file_type(data), 0.0))
 
 
+# Los prefijos IPv6 que llevan una dirección IPv4 dentro (NAT64 64:ff9b::/96 y su uso local 64:ff9b:1::/48, IPv4
+# mapeada ::ffff:0:0/96): una /96 de ellos es TODO IPv4 en un host solo-IPv6 (revisor de seguridad). Ahí el límite es el
+# de IPv4: /24 de la dirección de dentro, es decir /120.
+_EMBEDS_V4 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "::ffff:0:0/96"))
+
+
+def _too_broad(net) -> bool:
+    if net.version == 4:
+        return net.prefixlen < MAX_PREFIX_V4
+    if any(net.overlaps(e) for e in _EMBEDS_V4):
+        return net.prefixlen < 96 + MAX_PREFIX_V4
+    return net.prefixlen < MAX_PREFIX_V6
+
+
 def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
     """(válida|insuficiente|hostil, razón). Nada de lo que dice la vacuna se ejecuta ni se obedece."""
     if not isinstance(v, dict) or not _ID_RE.fullmatch(str(v.get("id", ""))):
@@ -364,7 +385,7 @@ def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
             return "hostile", tr("invalid IP: {ip}", ip=printable(ip))
         if not net.is_global:
             return "hostile", tr("points to a non-public network: {net}", net=net)
-        if net.prefixlen < (MAX_PREFIX_V4 if net.version == 4 else MAX_PREFIX_V6):
+        if _too_broad(net):
             return "hostile", tr("network too broad: {net}", net=net)
     if not all(isinstance(h, str) and _SHA_RE.fullmatch(h) for h in hashes):
         return "hostile", tr("invalid sha256")
@@ -392,8 +413,10 @@ def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
         texts = [x.encode("latin-1", "replace") for r in rules for x in r["must_match"] + r["must_not_match"]]
         texts += [data for _p, data, _s in samples or []]
         hits = match_isolated([r["regex"] for r in rules], texts)
-        if hits is None:
+        if hits == BUDGET:
             return "insufficient", tr("its rules ran out of their time budget on this host")
+        if hits is None:
+            return "insufficient", tr("its rules could not be checked on this host")
         off = 0
         for rule, got in zip(rules, hits):
             got = set(got)
@@ -484,6 +507,8 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
         rejected = st.setdefault("rejected", {})
         out = {"ok": True, "serial": serial, "applied": [], "rejected": [], "revoked": [], "waiting": []}
         out["revoked"] += apply_revocations(feed.get("revocations"), key, st, now)   # 02-H6: la misma lista firmada
+        listed = [v for v in feed.get("revoked") or [] if isinstance(v, str) and _ID_RE.fullmatch(v)]
+        st["revoked_ids"] = sorted(set(st.get("revoked_ids") or []) | set(listed))   # también para los delegados
         for vid in feed.get("revoked") or []:
             if isinstance(vid, str) and applied.pop(vid, None) is not None:
                 out["revoked"].append(vid)
@@ -509,7 +534,7 @@ def update(fetch=None, pubkey: str | None = None, cfg: dict | None = None, now: 
             vid = str(v.get("id", "")) if isinstance(v, dict) else ""
             known = applied.get(vid) or {}
             version = v.get("version") if isinstance(v, dict) and type(v.get("version")) is int else 0
-            if vid in disabled or (known and known.get("version", 0) >= version):
+            if vid in disabled or vid in (st.get("revoked_ids") or []) or (known and known.get("version", 0) >= version):
                 continue
             if isinstance(v, dict) and type(v.get("rollout", 100)) is int and _host_bucket(vid) >= v.get("rollout", 100):
                 out["waiting"].append(vid)
@@ -584,16 +609,26 @@ def apply_revocations(sealed, master: str, st: dict, now: datetime) -> list[str]
             or r["serial"] <= st.get("revocations_serial", 0):
         return []
 
-    def keys(field):
-        v = r.get(field)
-        return [k for k in v[:REVOCATIONS_MAX_KEYS] if isinstance(k, str) and _SHA_RE.fullmatch(k)] \
-            if isinstance(v, list) else []
-    decoy, network = keys("decoy_revoked"), keys("network_revoked")
-    ids = [x for x in (r.get("revoked") or [])[:REVOCATIONS_MAX_IDS] if isinstance(x, str) and _ID_RE.fullmatch(x)] \
-        if isinstance(r.get("revoked"), list) else []
+    def items(field, rx, cap):
+        """La lista entera, o None si no tiene forma o pasa del tope: nunca se corta (revisor de seguridad: cortar
+        por orden alfabético dejaba fuera justo lo que el atacante ordenara al final)."""
+        v = r.get(field, [])
+        if not isinstance(v, list) or len(v) > cap or not all(isinstance(x, str) and rx.fullmatch(x) for x in v):
+            return None
+        return v
+    decoy, network = items("decoy_revoked", _SHA_RE, REVOCATIONS_MAX_KEYS), items("network_revoked", _SHA_RE,
+                                                                                  REVOCATIONS_MAX_KEYS)
+    ids = items("revoked", _ID_RE, REVOCATIONS_MAX_IDS)
+    if decoy is None or network is None or ids is None:
+        response.record({"kind": "vaccine_rejected", "sev": "high",
+                         "detail": tr("revocation list rejected: malformed or larger than allowed")})
+        return []
+    # lo retirado se guarda (llaves e ids): quien llama guarda el estado ANTES de cualquier otra comprobación, para que
+    # un paquete rechazado después no la deje sin efecto (revisor de corrección)
     st["revocations_serial"] = r["serial"]
     st["decoy_revoked"] = sorted(set(st.get("decoy_revoked") or []) | set(decoy))
     st["network_revoked"] = sorted(set(st.get("network_revoked") or []) | set(network))
+    st["revoked_ids"] = sorted(set(st.get("revoked_ids") or []) | set(ids))
     applied = st.setdefault("applied", {})
     gone = [vid for vid, a in applied.items()
             if vid in ids or (a.get("channel") == "decoy" and a.get("key") in decoy)
@@ -654,8 +689,9 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
     with config.locked("vaccines"):
         st = _load()
         outer = outer if isinstance(outer, dict) else {}
-        revoked_now = apply_revocations(outer.get("revocations"), master, st, now)   # 02-H6: antes que nada
-        if revoked_now:
+        before = st.get("revocations_serial")
+        apply_revocations(outer.get("revocations"), master, st, now)   # 02-H6: antes que nada
+        if st.get("revocations_serial") != before:
             _save(st)
             _reset_index()
         d, why = _delegated(outer, master, st, now, "network-delegation",
@@ -712,7 +748,8 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
                     out["withdrawn"].append(vid)
                 keep.discard(vid)
                 continue
-            if vid in disabled or (vid in applied and applied[vid].get("expires") == v["expires"]):
+            if vid in disabled or vid in (st.get("revoked_ids") or []) or \
+                    (vid in applied and applied[vid].get("expires") == v["expires"]):
                 continue
             if consensus._parse(v["expires"]) <= now:
                 continue
@@ -827,8 +864,9 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
     with config.locked("vaccines"):
         st = _load()
         outer = outer if isinstance(outer, dict) else {}
-        revoked_now = apply_revocations(outer.get("revocations"), master, st, now)   # 02-H6: antes que nada
-        if revoked_now:
+        before = st.get("revocations_serial")
+        apply_revocations(outer.get("revocations"), master, st, now)   # 02-H6: antes que nada
+        if st.get("revocations_serial") != before:   # se guarda YA: un rechazo después no la deshace
             _save(st)
             _reset_index()
         d, why = _decoy_delegation(outer, master, st, now)
@@ -840,6 +878,11 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
                              "detail": tr("decoy channel package rejected: {why}", why=why)})
             return {"ok": False, "reason": why}
         serial, issued = feed.get("serial"), consensus._parse(feed.get("issued"))
+        if issued is not None and issued > now + timedelta(seconds=consensus.CLOCK_SKEW_S):
+            # 02-H6 (revisor de seguridad): un paquete «del futuro» alargaba la cota de 72 h tanto como quisiera la llave
+            response.record({"kind": "vaccine_rejected", "sev": "high",
+                             "detail": tr("decoy channel package issued in the future: rejected")})
+            return {"ok": False, "reason": tr("decoy channel package issued in the future: rejected")}
         if type(serial) is not int or serial < st.get("decoy_serial", 0) or issued is None:
             response.record({"kind": "vaccine_rejected", "sev": "high",
                              "detail": tr("old package (serial {serial} < {serial2}): possible "
@@ -850,7 +893,7 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
             return out   # el mismo de antes, o uno viejo que nadie renovó: nada nuevo
         applied, disabled = st.setdefault("applied", {}), st.setdefault("disabled", {})
         legit_ips, legit_nets = _legit_sources()
-        limit = issued + timedelta(seconds=DECOY_MAX_TTL_S)
+        limit = min(issued, now) + timedelta(seconds=DECOY_MAX_TTL_S)
         samples = None
         offered = feed.get("vaccines") if isinstance(feed.get("vaccines"), list) else []
         if len(offered) > DECOY_MAX_PER_PACKAGE:   # 02-H6: un paquete trae como mucho 5; lo demás, ni se mira
@@ -860,8 +903,8 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
         for v in offered[:DECOY_MAX_PER_PACKAGE]:
             problem = _decoy_problem(v)
             vid = printable(str((v or {}).get("id", "?")))[:64] if isinstance(v, dict) else "?"
-            if not problem and vid in disabled:
-                continue
+            if not problem and (vid in disabled or vid in (st.get("revoked_ids") or [])):
+                continue   # retirada por la maestra: el mismo paquete no la vuelve a aplicar
             if not problem:
                 iocs = dict(v.get("iocs") or {})
                 keep = []
@@ -929,13 +972,14 @@ def decoy_due(now: datetime | None = None) -> bool:
 
 
 _running = threading.Event()
+_run_lock = threading.Lock()   # la guarda de verdad: tomar el cerrojo es atómico; comprobar y marcar el Event, no
 
 
 def update_safely() -> None:
     """Para el hilo de guardia: nada de esto puede tumbar la defensa local. Revisión 0.1.2, 04-M10: nunca dos a la vez
     (el guardián lanza un hilo por barrido mientras toque, y una red lenta los solapaba: descargas y escrituras
     concurrentes del mismo estado), y lo que falla queda marcado como comprobado (si no, se reintentaba cada barrido)."""
-    if _running.is_set():
+    if not _run_lock.acquire(blocking=False):
         return
     _running.set()
     try:
@@ -953,6 +997,7 @@ def update_safely() -> None:
                                                                        name=type(e).__name__)})
     finally:
         _running.clear()
+        _run_lock.release()
 
 
 def _mark_checked(key: str) -> None:
@@ -994,7 +1039,11 @@ def _active() -> dict:
         return _index["data"]
     ips, nets, sha, rules = {}, [], {}, []
     now = _now()
-    for vid, v in (_load().get("applied") or {}).items():
+    st = _load()
+    retired = set(st.get("revoked_ids") or [])
+    for vid, v in (st.get("applied") or {}).items():
+        if vid in retired:
+            continue
         try:   # 07-#10: una vacuna dañada se salta; no deja inertes a las demás
             exp = _parse(v.get("expires")) if v.get("expires") else None
             if exp and exp <= now:
@@ -1003,6 +1052,8 @@ def _active() -> dict:
             v_ips, v_nets, v_rules = {}, [], []
             for raw in iocs.get("ips") or []:
                 net = ipaddress.ip_network(str(raw), strict=False)
+                if _too_broad(net):
+                    continue   # aplicada con la versión de antes (/16, /32): al actualizar, ya no cuenta
                 if net.num_addresses == 1:
                     v_ips[str(net.network_address)] = vid
                 else:
@@ -1046,9 +1097,11 @@ def static_hits(text: str, sha256: str) -> list[dict]:
     else:   # 02-H10: fuera del hilo principal, con presupuesto de verdad
         got = match_isolated([r["regex"] for _p, r, _v in active["rules"]], [text.encode("latin-1", "replace")],
                              cpu_s=RULES_HIT_CPU_S)
-        if got is None:
+        if got == BUDGET:
             why = tr("the vaccine rules ran out of their time budget on this file (possible trap file)")
             return hits + [{"rule": "vaccine-budget", "sev": "suspicious", "why": why}]
+        if got is None:
+            return hits   # sin veredicto de las reglas: nada que decir (nunca «trampa» por un fallo del subproceso)
         matched = [i for i, x in enumerate(got) if x]
     for i in matched:
         _pattern, rule, vid = active["rules"][i]

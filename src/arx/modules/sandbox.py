@@ -253,6 +253,8 @@ def _analyze(path: str, with_yara: bool = False) -> dict:
     try:
         from arx.modules import vaccines  # perezoso: vaccines importa este módulo
         hits += vaccines.static_hits(text, digest.hexdigest())
+    except (_BudgetExceeded, _TooBusy):
+        raise   # 0.1.2 (02-H10): el presupuesto se agotó DENTRO de una regla de vacuna: es el del análisis entero
     except Exception:  # una vacuna rota no puede dejar a Arx sin análisis
         pass
     if with_yara:   # W11: tus reglas YARA (solo en `arx scan`: el guardián no espera a un yara externo)

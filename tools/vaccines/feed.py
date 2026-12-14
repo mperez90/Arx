@@ -121,6 +121,19 @@ def _parse_iso(value) -> datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+def _retired_ids(revoked: dict) -> set:
+    """Los ids que retira una lista de revocaciones, para OMITIR del paquete. Se lee sin comprobar la firma: omitir es
+    lo seguro (y el fichero es el del propio NAS); cada host la comprueba con la maestra antes de aplicar nada."""
+    import base64
+    try:
+        body = json.loads(base64.b64decode(revoked["payload"]))
+    except (KeyError, TypeError, ValueError):
+        return set()
+    if not isinstance(body, dict) or body.get("kind") != "revocations" or not isinstance(body.get("revoked"), list):
+        return set()
+    return {x for x in body["revoked"] if isinstance(x, str)}
+
+
 def decoy_feed(indicators: list[dict], source: str, secret: bytes, delegation: dict, serial: int,
                ttl_hours: int = DECOY_TTL_HOURS, now: datetime | None = None, revoked: dict | None = None) -> dict:
     """Lo que publica el NAS cada pocos minutos: la delegación (de la maestra), el paquete (de su llave) y, si la hay,
@@ -129,6 +142,8 @@ def decoy_feed(indicators: list[dict], source: str, secret: bytes, delegation: d
     now = now or _now()
     from arx.modules.vaccines import DECOY_MAX_IPS
     vs = candidates(indicators, source, now=now, ttl_hours=min(int(ttl_hours), 72), max_ips=DECOY_MAX_IPS)
+    if revoked:   # 02-H6: lo que la maestra retiró no se vuelve a publicar (los hosts lo ignorarían igualmente)
+        vs = [v for v in vs if v.get("id") not in _retired_ids(revoked)]
     for v in vs:
         problem = vac._decoy_problem(v)
         status, why = vac.validate(v, samples=[])
@@ -194,7 +209,7 @@ def candidates(indicators: list[dict], source: str, ttl_days: int = DEFAULT_TTL_
 
 def build(vaccines: list[dict], secret: bytes, previous: dict | None = None, pubkey: str | None = None,
           revoked: list[str] | None = None, now: datetime | None = None,
-          decoy_revoked: list[str] | None = None) -> dict:
+          decoy_revoked: list[str] | None = None, revocations: dict | None = None) -> dict:
     """El paquete firmado. ValueError si algo no valida o el anterior no es de esta llave."""
     from arx.modules import vaccines as vac
     now = now or _now()
@@ -218,6 +233,11 @@ def build(vaccines: list[dict], secret: bytes, previous: dict | None = None, pub
         if not all(re.fullmatch(r"[0-9a-f]{64}", k) for k in decoy_revoked):
             raise ValueError("decoy key to revoke")
         feed["decoy_revoked"] = sorted(set(decoy_revoked))
+    if revocations is not None:   # 02-H6: la lista firmada de revocaciones, también en el paquete revisado
+        body = consensus.unseal(revocations, ed25519.public_key(secret).hex())
+        if not body or body.get("kind") != "revocations":
+            raise ValueError("revocations: not signed by this master key")
+        feed["revocations"] = revocations
     return consensus.seal(feed, secret)
 
 
@@ -323,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--pubkey")
     b.add_argument("--revoke", action="append", default=[])
     b.add_argument("--revoke-decoy-key", action="append", default=[])
+    b.add_argument("--revocations", help="the master's signed revocations file, carried inside the reviewed package")
     b.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     b.add_argument("--out", required=True)
     v = sub.add_parser("verify")
@@ -434,8 +455,12 @@ def main(argv: list[str] | None = None) -> int:
             with open(a.previous, encoding="utf-8") as f:
                 prev = json.load(f)
         secret = keychain_secret() if a.keychain else _read_secret()
+        rev = None
+        if a.revocations:
+            with open(a.revocations, encoding="utf-8") as f:
+                rev = json.load(f)
         sealed = build(vs if isinstance(vs, list) else [vs], secret, prev, a.pubkey, a.revoke,
-                       decoy_revoked=a.revoke_decoy_key)
+                       decoy_revoked=a.revoke_decoy_key, revocations=rev)
         _write_json(a.out, sealed)
         print(f"signed: {a.out}")
         return 0

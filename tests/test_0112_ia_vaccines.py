@@ -168,10 +168,96 @@ class Revocations(_Base):
         self.assertIn("cd" * 32, vaccines._load()["decoy_revoked"])
 
 
+class RevocationsSecondRound(_Base):
+    """Revisores de corrección y seguridad: la revocación no persistía si el paquete se rechazaba, los ids retirados no
+    se recordaban, un `issued` del futuro alargaba las 72 h y las listas se cortaban en vez de rechazarse."""
+
+    def rev(self, serial=1, decoy=(), ids=(), network=()):
+        body = {"kind": "revocations", "serial": serial, "issued": NOW.isoformat(timespec="seconds"),
+                "decoy_revoked": list(decoy), "network_revoked": list(network), "revoked": list(ids)}
+        return consensus.seal(body, MASTER)
+
+    def test_a_revocation_is_kept_even_if_the_package_is_rejected(self):
+        with mock.patch.object(response, "record", lambda e: None):
+            out = self.receive(self.outer([decoy_v("decoy.a.20261213", ips(3))], revocations=self.rev(decoy=[NAS_PUB])))
+            self.assertFalse(out["ok"])
+            st = vaccines._load()
+            self.assertIn(NAS_PUB, st["decoy_revoked"])
+            self.assertEqual(st["revocations_serial"], 1)
+            again = self.receive(self.outer([decoy_v("decoy.a.20261213", ips(3))], serial=2))   # sin la revocación
+        self.assertFalse(again["ok"], "el paquete siguiente no deshace la revocación")
+        self.assertNotIn("decoy.a.20261213", vaccines._load().get("applied") or {})
+
+    def test_a_retired_id_stays_retired_in_every_channel(self):
+        with mock.patch.object(response, "record", lambda e: None):
+            self.receive(self.outer([decoy_v("decoy.a.20261213", ips(3)), decoy_v("decoy.b.20261213", ips(3, 10))],
+                                    revocations=self.rev(ids=["decoy.a.20261213"])))
+            self.receive(self.outer([decoy_v("decoy.a.20261213", ips(3)), decoy_v("decoy.b.20261213", ips(3, 10))],
+                                    serial=2))
+        applied = vaccines._load()["applied"]
+        self.assertNotIn("decoy.a.20261213", applied)
+        self.assertIn("decoy.b.20261213", applied)
+        self.assertIn("decoy.a.20261213", vaccines._load()["revoked_ids"])
+        st = vaccines._load()
+        st["applied"]["decoy.a.20261213"] = {"channel": "decoy", "iocs": {"ips": ["185.220.0.9"]}}
+        config.write_json(vaccines._path(), st)
+        vaccines._reset_index()
+        self.assertNotIn("185.220.0.9", vaccines._active()["ips"], "lo retirado no se aplica aunque esté guardado")
+
+    def test_an_oversized_or_malformed_list_is_rejected_whole(self):
+        st = {"applied": {}}
+        with mock.patch.object(response, "record", lambda e: None):
+            big = self.rev(decoy=["%064x" % i for i in range(vaccines.REVOCATIONS_MAX_KEYS + 1)])
+            self.assertEqual(vaccines.apply_revocations(big, MASTER_PUB, st, NOW), [])
+            bad = self.rev(ids=["ok.1", "no valid id!"])
+            self.assertEqual(vaccines.apply_revocations(bad, MASTER_PUB, st, NOW), [])
+        self.assertNotIn("revocations_serial", st)
+        self.assertNotIn("decoy_revoked", st)
+
+    def test_a_decoy_package_from_the_future_is_refused_and_the_ttl_counts_from_now(self):
+        deleg = feed.delegate(MASTER, NAS_PUB, 30, 1, now=NOW)
+        body = {"kind": "decoy-feed", "serial": 1, "issued": (NOW + timedelta(days=25)).isoformat(timespec="seconds"),
+                "vaccines": [decoy_v("decoy.f.20261213", ips(2), hours=72 * 9)]}
+        with mock.patch.object(response, "record", lambda e: None):
+            out = self.receive({"delegation": deleg, "feed": consensus.seal(body, NAS)})
+        self.assertFalse(out["ok"])
+        body["issued"] = (NOW + timedelta(seconds=60)).isoformat(timespec="seconds")   # dentro del margen de reloj
+        with mock.patch.object(response, "record", lambda e: None):
+            self.assertTrue(self.receive({"delegation": deleg, "feed": consensus.seal(body, NAS)})["ok"])
+        exp = vaccines._parse(vaccines._load()["applied"]["decoy.f.20261213"]["expires"])
+        self.assertLessEqual(exp, NOW + timedelta(hours=72))
+
+    def test_the_nas_omits_what_is_retired_and_the_reviewed_package_can_carry_the_list(self):
+        rev = feed.revocations(MASTER, revoked=["decoy.d1.20261213"], now=NOW)
+        out = feed.decoy_feed([{"arx_indicators": 1, "ips": ["185.220.101.4"], "sha256": []}], "d1", NAS,
+                              feed.delegate(MASTER, NAS_PUB, 30, 1, now=NOW), 1, now=NOW, revoked=rev)
+        self.assertEqual(consensus.unseal(out["feed"], NAS_PUB)["vaccines"], [])
+        sealed = feed.build([], MASTER, revocations=feed.revocations(MASTER, decoy_revoked=[NAS_PUB], now=NOW),
+                            now=NOW)
+        with mock.patch.object(response, "record", lambda e: None):
+            got = vaccines.update(fetch=lambda url: json.dumps(sealed).encode(), pubkey=MASTER_PUB, cfg={}, now=NOW)
+        self.assertTrue(got["ok"])
+        self.assertIn(NAS_PUB, vaccines._load()["decoy_revoked"])
+        with self.assertRaises(ValueError):
+            feed.build([], MASTER, revocations=feed.revocations(NAS, now=NOW))   # firmada por otra llave
+
+
 # ── 02-H7 ────────────────────────────────────────────────────────────────────
 class Prefixes(_Base):
     def vaccine(self, net):
         return {"id": "v.net", "version": 1, "description": "red", "iocs": {"ips": [net]}}
+
+    def test_nat64_and_mapped_ipv4_are_limited_like_ipv4(self):
+        """Revisor de seguridad: 64:ff9b::/96 pasaba el límite /48 y cubría todo IPv4 en un host solo-IPv6."""
+        for net in ("64:ff9b::/96", "64:ff9b::b9dc:6500/119", "64:ff9b:1::/48"):
+            self.assertEqual(vaccines.validate(self.vaccine(net), [])[0], "hostile", net)
+        self.assertEqual(vaccines.validate(self.vaccine("64:ff9b::b9dc:6500/120"), [])[0], "valid")
+
+    def test_wide_networks_applied_before_the_update_stop_counting(self):
+        config.write_json(vaccines._path(), {"applied": {"old.1": {"version": 1, "iocs": {"ips": [
+            "185.220.0.0/16", "185.221.7.0/24"]}}}})
+        active = vaccines._active()
+        self.assertEqual([str(n) for n, _v in active["nets"]], ["185.221.7.0/24"])
 
     def test_never_broader_than_a_slash_24_or_a_slash_48(self):
         for net in ("185.220.0.0/16", "185.220.100.0/23", "2a00:1450::/32", "2a00:1450:4000::/47"):
@@ -204,10 +290,50 @@ class NeverAgainstLegit(_Base):
 
 # ── 02-H10 ───────────────────────────────────────────────────────────────────
 class Regex(_Base):
+    def test_the_rules_are_checked_on_the_tree_of_re(self):
+        """Revisor de seguridad: `{,n}` y `{,}` pasaban por literales; `(?:a|ab){,1024}` es exponencial."""
+        for rx in ("a{,2000}", "a{,}", "(?:a|ab){,30}x", "(?:ab){0,9}", ".{,1024}.{,1024}", "x{,20}y{,20}z{,20}"):
+            self.assertIsNotNone(vaccines._unsafe_regex(rx), rx)
+        self.assertIsNone(vaccines._unsafe_regex("[a-f0-9]{,64}-x"))
+
+    def test_the_budget_inside_a_vaccine_rule_stops_the_whole_analysis(self):
+        """Revisor de seguridad: `_BudgetExceeded` lanzado dentro de la regla de una vacuna lo tragaba un
+        `except Exception` de `sandbox._analyze` y el análisis seguía sin límite."""
+        from arx.modules import sandbox
+        config.write_json(vaccines._path(), {"applied": {"v.slow": {"version": 1, "iocs": {}, "rules": [
+            {"id": "slow", "verdict": "malicious", "regex": "(a+)+$"}]}}})
+        path = os.path.join(self.d, "trap.txt")
+        with open(path, "w") as f:
+            f.write("a" * 40 + "!")
+        started = time.monotonic()
+        rep = sandbox.analyze(path, budget=1.0)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(rep["verdict"], "suspicious")
+        self.assertEqual([h["rule"] for h in rep["hits"]], ["analysis-budget"])
+
+    def test_a_failed_subprocess_is_unknown_not_a_trap(self):
+        import subprocess
+        config.write_json(vaccines._path(), {"applied": {"v.ok": {"version": 1, "iocs": {}, "rules": [
+            {"id": "ok", "verdict": "suspicious", "regex": "marker"}]}}})
+        out = {}
+
+        def worker():
+            out["hits"] = vaccines.static_hits("xx marker", "0" * 64)
+        with mock.patch.object(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", b"boom")):
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(20)
+            v = {"id": "r.1", "version": 1, "description": "regla", "iocs": {}, "rules": [
+                {"id": "m", "verdict": "malicious", "regex": "arx-test-[0-9]{4}", "must_match": ["arx-test-1234"],
+                 "must_not_match": ["nada"]}]}
+            status, why = vaccines.validate(v, [])
+        self.assertEqual(out["hits"], [], "ni «trampa» ni coincidencia: sin veredicto")
+        self.assertEqual(status, "insufficient")
+        self.assertIn("no se pudieron comprobar", why)
+
     def test_adjacent_large_quantifiers_are_rejected(self):
         for rx in (".{0,1024}.{0,1024}", "a.{0,600}b.{0,600}c", "x.{0,16}y.{0,16}z.{0,16}w",
-                   "(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)(?:a|b)"
-                   "(?:a|b)(?:a|b)(?:a|b)(?:a|b)"):
+                   "(?:ab|cd)" * 17):   # (`a|b` lo convierte `re` en una clase: lineal, y se admite)
             self.assertIsNotNone(vaccines._unsafe_regex(rx), rx)
         for rx in ("curl.{0,40}\\|\\s{0,3}bash", "wget.{0,64}chmod.{0,64}\\./", "eval\\(base64_decode\\(",
                    "[A-Za-z0-9+/]{40}"):
@@ -216,7 +342,7 @@ class Regex(_Base):
     def test_the_isolated_matcher_has_a_real_cpu_budget(self):
         """Fuera del hilo principal `_time_budget` no actúa; el subproceso con RLIMIT_CPU sí corta un retroceso."""
         started = time.monotonic()
-        self.assertIsNone(vaccines.match_isolated(["(a+)+$"], [b"a" * 40 + b"!"], cpu_s=1))
+        self.assertEqual(vaccines.match_isolated(["(a+)+$"], [b"a" * 40 + b"!"], cpu_s=1), vaccines.BUDGET)
         self.assertLess(time.monotonic() - started, 20)
         self.assertEqual(vaccines.match_isolated(["b.d", "zz"], [b"abcde", b"xx", b"bxd"]), [[0, 2], []])
 
@@ -280,6 +406,8 @@ class Reentrance(_Base):
             t.join(5)
         self.assertEqual(len(calls), 1)
         self.assertFalse(vaccines.running())
+        self.assertTrue(vaccines._run_lock.acquire(blocking=False), "el cerrojo queda libre")
+        vaccines._run_lock.release()
 
     def test_a_failure_is_marked_as_checked(self):
         def boom(*a, **k):

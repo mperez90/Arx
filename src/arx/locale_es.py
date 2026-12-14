@@ -7220,4 +7220,10 @@ ES = {
         'no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens)',
     'if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set {key} …':
         'si nada explica el gasto, mira  arx ai spend ; para subir el tope:  arx config set {key} …',
+    'its rules could not be checked on this host':
+        'sus reglas no se pudieron comprobar en este host',
+    'revocation list rejected: malformed or larger than allowed':
+        'lista de revocaciones rechazada: mal formada o mayor de lo permitido',
+    'decoy channel package issued in the future: rejected':
+        'paquete del canal de señuelos emitido en el futuro: rechazado',
 }
