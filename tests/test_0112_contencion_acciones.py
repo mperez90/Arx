@@ -263,10 +263,12 @@ class QuarantineByDescriptor(Isolated):
         exe = os.path.join(self.d, "dropper")
         shutil.copy(shutil.which("sleep"), exe)
         os.chmod(exe, 0o755)
-        held = subprocess.Popen([exe, "60"])
-        other = subprocess.Popen([exe, "60"])
+        # argv[0] «sleep»: el coreutils de Rust (Ubuntu ≥ 25.10) es un binario multiuso que decide por su nombre
+        held = subprocess.Popen(["sleep", "60"], executable=exe)
+        other = subprocess.Popen(["sleep", "60"], executable=exe)
         self.addCleanup(lambda: [p.kill() for p in (held, other)])
         time.sleep(0.2)
+        self.assertIsNone(held.poll())
         original = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
         os.unlink(exe)
         with open(exe, "wb") as f:
