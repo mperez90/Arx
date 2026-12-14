@@ -7394,4 +7394,6 @@ ES = {
         'cambiaron las interfaces de red: {items}',
     'it is exactly what pip installed in that environment (its RECORD lists it), but the account that owns the environment could have written both':
         'es exactamente lo que pip instaló en ese entorno (lo lista su RECORD), pero la cuenta dueña del entorno pudo escribir las dos cosas',
+    'a call home with a fixed rhythm that rotates among several bare IPs nobody looked up by DNS: what an implant with several redirectors does':
+        'una llamada a casa con un ritmo fijo que rota entre varias IP sin DNS que nadie resolvió: lo que hace un implante con varios redirectores',
 }

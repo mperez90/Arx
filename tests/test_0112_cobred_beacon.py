@@ -211,13 +211,123 @@ class Findings(unittest.TestCase):
 
     def test_rules_are_idempotent_and_fall_back_without_the_cgroup(self):
         text = beacon.rules_text("")
-        self.assertIn("update @beacon4 { meta skuid . socket cgroupv2 level 2 . ip daddr . tcp dport counter }", text)
-        self.assertIn("update @beaconf6 { ip6 saddr . ip6 daddr . tcp dport counter }", text)
+        self.assertIn("ct state new meta l4proto tcp ip daddr != @beacon_ng4 update @beacon4 { meta skuid . socket "
+                      "cgroupv2 level 2 . ip daddr . tcp dport counter }", text)
+        self.assertIn("forward ct state new meta l4proto tcp ip6 daddr != @beacon_ng6 update @beaconf6 { ip6 saddr . "
+                      "ip6 daddr . tcp dport counter }", text)
+        # S11 (QUIC/UDP), sin DNS, NTP ni lo de la red local
+        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport != { 53, 67, 68, 123,", text)
+        self.assertIn("add set inet arx beacon_ng4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, "
+                      "10.0.0.0/8,", text)
         self.assertNotIn("socket cgroupv2", beacon.rules_text("", cgroup_key=False))
+        rules = [r for r in text.splitlines() if r.startswith("add rule") and "@beaconb" not in r]
         present = "\n".join(f"set {s} {{" for s in (*beacon.SETS_OUT, *beacon.SETS_FWD, *beacon.SETS_WATCH,
-                                                    *beacon.SETS_BYTES))
-        present += "\n" + " ".join(f"@{s} " for s in (*beacon.SETS_OUT, *beacon.SETS_FWD, *beacon.SETS_BYTES))
+                                                    *beacon.SETS_BYTES, *beacon.NG_SETS))
+        present += "\ntable inet arx {\n\tchain output {\n" + "".join(
+            f"\t\t{r.split(' ', 5)[5]} # handle {i}\n" for i, r in enumerate(rules, 10))
+        present += " ".join(f"@{s} " for s in beacon.SETS_BYTES)
         self.assertEqual(beacon.rules_text(present), "")
+
+    def test_the_counting_rules_of_before_are_replaced_by_their_handle(self):
+        old = ("table inet arx {\n\tchain output {\n\t\tct state new meta l4proto tcp update @beacon4 { meta skuid . "
+               "socket cgroupv2 level 2 . ip daddr . tcp dport counter } # handle 31\n\t}\n\tchain forward {\n"
+               "\t\tct state new meta l4proto tcp update @beaconf4 { ip saddr . ip daddr . tcp dport counter } "
+               "# handle 32\n\t}\n}\nset beacon4 {\nset beaconf4 {\n")
+        text = beacon.rules_text(old)
+        self.assertIn("delete rule inet arx output handle 31", text)
+        self.assertIn("delete rule inet arx forward handle 32", text)
+        self.assertEqual(text.count("update @beaconf4 "), 2)   # tcp y udp
+
+    def test_a_slow_beacon_survives_the_churn_of_one_off_connections(self):
+        """O10: desalojar por «último latido más antiguo» echaba primero al latido lento de cada 30 min."""
+        slow = ("out", 1001, None, C2, 443)
+        feed(slow, range(0, 360, 30), start=NOW - 6 * 3600)
+        for i in range(beacon.KEYS_MAX + 300):
+            beacon.ingest([(("out", 1002, None, f"45.10.{i // 250}.{i % 250 + 1}", 443), 1)], NOW)
+        self.assertIn(slow, beacon._series)
+        self.assertLessEqual(len(beacon._series), beacon.KEYS_MAX)
+
+    def test_learned_and_accepted_by_who_destination_and_port_with_the_domain_when_resolved(self):
+        from arx.modules import dnstunnel
+        dnstunnel._resolved.clear()
+        self.addCleanup(dnstunnel._resolved.clear)
+        key = ("out", 1001, None, C2, 443)
+        self._beacon(key)
+        learn = beacon.analyze(True, now=NOW, force=True)[1]
+        self.assertEqual(learn, [f"uid:1001|{C2}|443"] if not learn[0].startswith("uid:test") else learn)
+        self.assertTrue(learn[0].endswith(f"|{C2}|443"))
+        # otro destino de la misma cuenta por el mismo puerto ya no queda tapado por lo aprendido (cron:root|443)
+        reset()
+        other = ("out", 1001, None, "45.9.148.100", 443)
+        self._beacon(other)
+        self.assertEqual(len(beacon.analyze(False, known=set(learn), now=NOW, force=True)[0]), 1)
+        # con DNS: por su dominio (las IP de una API rotan)
+        reset()
+        import time
+        dnstunnel._resolved["45.9.148.101"] = ("example.net", time.time())
+        self._beacon(("out", 1001, None, "45.9.148.101", 443))
+        learn = beacon.analyze(True, now=NOW, force=True)[1]
+        self.assertTrue(learn[0].endswith("|example.net|443"), learn)
+
+    def test_one_account_under_three_names_is_not_common_infrastructure_and_units_do_not_count(self):
+        paths = {1: "user.slice/user-1001.slice", 2: "system.slice/cron.service", 3: "system.slice/nginx.service",
+                 4: "system.slice/php-fpm.service"}
+        for cg in (1, 2):
+            self._beacon(("out", 1001, cg, C2, 443))
+        for cg in (3, 4):
+            self._beacon(("out", 33, cg, C2, 443))   # dos servicios (SSRF): no suman «quiénes»
+        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: paths.get(cg), now=NOW, force=True)
+        # antes: cuatro «quiénes» (sesión, cron y dos unidades) bastaban para darlo por infraestructura común
+        self.assertGreaterEqual(len(found), 1)
+        self.assertTrue(all(f["target"]["principal"].startswith(("session:", "cron:")) for f in found))
+
+    def test_a_beacon_with_fifty_percent_jitter(self):
+        rng = random.Random(11)
+        minutes, t = [], 0
+        while t < 340:
+            minutes.append(t)
+            t += max(2, int(round(10 * rng.uniform(0.5, 1.5))))
+        self.assertLess(beacon.periodicity(minutes)[0], beacon.COHERENCE_MIN)   # antes: no se veía
+        madm, skew, med = beacon.dispersion(minutes)
+        self.assertLessEqual(madm, beacon.MADM_MAX)
+        self.assertTrue(beacon.tests({"m": minutes, "c": [1] * len(minutes), "b": []}, 360)["timing"])
+        rng = random.Random(4)
+        human, t = [], 0
+        while t < 340:
+            human.append(t)
+            t += max(1, int(rng.expovariate(1 / 10)))
+        self.assertFalse(beacon.tests({"m": human, "c": [1] * len(human), "b": []}, 360)["timing"])
+
+    def test_an_implant_that_rotates_among_bare_ips(self):
+        from arx.modules import dnstunnel
+        dnstunnel._state["listening"] = True
+        self.addCleanup(dnstunnel._state.update, {"listening": False})
+        rng = random.Random(9)
+        ips = ["45.9.148.11", "45.9.148.12", "91.215.85.3"]
+        per_ip: dict = {ip: [] for ip in ips}
+        for m in range(0, 360, 5):
+            per_ip[rng.choice(ips)].append(m)
+        for ip, minutes in per_ip.items():
+            feed(("out", 1001, None, ip, 443), minutes)
+        found, _l, _w = beacon.analyze(False, now=NOW, force=True)
+        (f,) = found
+        self.assertEqual((f["sev"], sorted(f["target"]["rotating"])), ("high", sorted(ips)))
+        self.assertTrue(f["item"].endswith("|*|443"))
+
+    def test_without_the_cgroup_the_owner_of_the_connection_says_it_is_a_service(self):
+        proc = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, proc, True)
+        os.makedirs(os.path.join(proc, "77"))
+        with open(os.path.join(proc, "77", "cgroup"), "w") as f:
+            f.write("0::/system.slice/backup.service\n")
+        owners = [{"remote_ip": C2, "remote_port": 443, "uid": 0, "pid": 77}]
+        got = beacon._owner_cgroups([("out", 0, None, C2, 443)], owners=owners, proc=proc)
+        self.assertEqual(got, {(0, C2, 443): "system.slice/backup.service"})
+        real = beacon._owner_cgroups
+        beacon._owner_cgroups = lambda keys: got
+        self.addCleanup(setattr, beacon, "_owner_cgroups", real)
+        self._beacon(("out", 0, None, C2, 443))
+        self.assertEqual(beacon.analyze(False, now=NOW, force=True)[0], [])   # una unidad: la mira su perfil
 
 
 def _seal(secret_byte: int, body: dict) -> dict:

@@ -429,7 +429,8 @@ def _parse_procfs_conns(text: str, proto: str) -> list[dict]:
         inode = f[9] if len(f) > 9 else ""  # inode del socket: une la conexión a su proceso
         conns.append({"proto": proto, "local_port": lport, "remote_ip": rip,
                       "remote_port": rport,
-                      "state": _TCP_STATES.get(f[3], f[3]), "inode": inode})
+                      "state": _TCP_STATES.get(f[3], f[3]), "inode": inode,
+                      **({"uid": int(f[7])} if len(f) > 7 and f[7].isdigit() else {})})   # beacon sin cgroup (O10)
     return conns
 
 

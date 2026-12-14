@@ -54,8 +54,17 @@ SETS_WATCH = ("beaconw4", "beaconw6")
 SETS_BYTES = ("beaconb4", "beaconb6")
 SET_TIMEOUT = "20m"
 SET_SIZE = 16384
-SKIP_PORTS = frozenset({53, 123, 853, 5353})
+SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 853, 1900, 5353, 5355})
 KEYS_MAX = 1024
+EVICT_BATCH = 128             # revisión O10: se desaloja por tandas (no una clave por cada nueva) y primero lo suelto
+NG_SETS = ("beacon_ng4", "beacon_ng6")   # lo que no es Internet: ni se cuenta en el núcleo (revisión O10)
+NONGLOBAL4 = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+              "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+              "224.0.0.0/3")
+NONGLOBAL6 = ("::/127", "::ffff:0:0/96", "64:ff9b:1::/48", "100::/64", "2001:db8::/32", "fc00::/7", "fe80::/10",
+              "ff00::/8")
+MADM_MAX = 0.3                # dispersión de los intervalos (MAD / mediana): un latido con jitter del 50 % da 0,25
+SKEW_MAX = 0.3                # asimetría de Bowley de los intervalos (RITA)
 BEATS_MAX = 400               # latidos (minutos con conexiones) por clave; 24 h a lo sumo
 BYTES_MAX = 64
 WATCH_MAX = 32                # claves vigiladas de cerca (tamaño por conexión)
@@ -85,7 +94,20 @@ def _addr(raw: bytes) -> str:
     return str(ipaddress.IPv6Address(raw) if len(raw) == 16 else ipaddress.IPv4Address(raw))
 
 
+_decoded: dict = {}
+
+
 def decode(set_name: str, key: bytes) -> tuple | None:
+    """Con caché (revisión O10: decodificar con ipaddress cada clave en cada lectura era lo caro de `ingest`)."""
+    hit = _decoded.get((set_name, key))
+    if hit is None and (set_name, key) not in _decoded:
+        if len(_decoded) >= 4 * SET_SIZE:
+            _decoded.clear()
+        hit = _decoded[(set_name, key)] = _decode(set_name, key)
+    return hit
+
+
+def _decode(set_name: str, key: bytes) -> tuple | None:
     """La clave de un elemento como («out», uid, cgroup|None, destino, puerto) o («fwd», origen, destino, puerto)."""
     v6 = set_name.endswith("6")
     a = 16 if v6 else 4
@@ -101,14 +123,23 @@ def decode(set_name: str, key: bytes) -> tuple | None:
     return "out", uid, None, _addr(f[1]), struct.unpack("!H", f[2])[0]
 
 
+_skipped: dict = {}
+
+
 def _skip(dst: str, port: int) -> bool:
     if port in SKIP_PORTS:
         return True
-    try:
-        a = ipaddress.ip_address(dst)
-    except ValueError:
-        return True
-    return not a.is_global or a.is_multicast
+    hit = _skipped.get(dst)
+    if hit is None:
+        try:
+            a = ipaddress.ip_address(dst)
+            hit = not a.is_global or a.is_multicast
+        except ValueError:
+            hit = True
+        if len(_skipped) >= 4 * SET_SIZE:
+            _skipped.clear()
+        _skipped[dst] = hit
+    return hit
 
 
 # ── lo que se lee cada minuto ────────────────────────────────────────────────
@@ -174,9 +205,13 @@ def _trim(s: dict, minute: int) -> None:
 
 
 def _evict(minute: int) -> None:
-    """Fuera la clave más vieja (la de su último latido más antiguo)."""
-    oldest = min(_series, key=lambda k: _series[k]["m"][-1] if _series[k]["m"] else -1)
-    _series.pop(oldest, None)
+    """Revisión O10: una tanda fuera, primero lo suelto (pocos latidos: una conexión de una vez) y lo más viejo; un latido
+    lento (cada 30 min) tiene su último latido lejos pero muchos latidos: ya no lo desaloja la rotación de lo demás."""
+    def rank(k):
+        m = _series[k]["m"]
+        return (len(m) >= 3, m[-1] if m else -1)
+    for k in sorted(_series, key=rank)[:EVICT_BATCH]:
+        _series.pop(k, None)
 
 
 # ── las pruebas ──────────────────────────────────────────────────────────────
@@ -235,6 +270,22 @@ def periodicity(minutes: list[int]) -> tuple[float, int] | None:
     return coherent / len(deltas), period
 
 
+def dispersion(minutes: list[int]) -> tuple[float, float, int] | None:
+    """Revisión S11: (MAD/mediana, asimetría de Bowley, mediana en minutos) de los intervalos, como RITA. Un latido con
+    un jitter del 50 % (intervalos repartidos entre 0,5 y 1,5 periodos) da 0,25 y casi 0; lo humano o lo aleatorio
+    (intervalos exponenciales) da ~0,7. None con menos de MIN_BEATS latidos o una mediana de menos de 2 min."""
+    if len(minutes) < MIN_BEATS:
+        return None
+    deltas = sorted(b - a for a, b in zip(minutes, minutes[1:]))
+    med = _pct(deltas, 0.5)
+    if med < 2:
+        return None
+    mad = _pct(sorted(abs(d - med) for d in deltas), 0.5)
+    q1, q3 = _pct(deltas, 0.25), _pct(deltas, 0.75)
+    skew = 0.0 if q3 == q1 else (q3 + q1 - 2 * med) / (q3 - q1)
+    return mad / med, skew, int(round(med))
+
+
 def bytes_cv(samples) -> float | None:
     vals = [float(x) for x in samples if x > 0]
     if len(vals) < BYTES_MIN:
@@ -250,11 +301,16 @@ def tests(s: dict, now_min: int) -> dict:
     minutes, counts = list(s["m"]), list(s["c"])
     rv = count_rv(minutes, counts, now_min)
     per = periodicity(minutes)
+    disp = dispersion(minutes)
     cv = bytes_cv(s.get("b") or ())
-    timing = (rv is not None and rv < RV_MAX) or (per is not None and per[0] >= COHERENCE_MIN)
-    passed = int(rv is not None and rv < RV_MAX) + int(per is not None and per[0] >= COHERENCE_MIN) \
-        + int(cv is not None and cv < BYTES_CV_MAX)
-    return {"rv": rv, "coherence": per[0] if per else None, "period": (per[1] if per else 1) * 60,
+    rv_ok = rv is not None and rv < RV_MAX
+    per_ok = (per is not None and per[0] >= COHERENCE_MIN) or \
+        (disp is not None and disp[0] <= MADM_MAX and abs(disp[1]) <= SKEW_MAX)   # S11: también con jitter
+    timing = rv_ok or per_ok
+    passed = int(rv_ok) + int(per_ok) + int(cv is not None and cv < BYTES_CV_MAX)
+    period = per[1] if per and per[0] >= COHERENCE_MIN else disp[2] if disp and per_ok else (per[1] if per else 1)
+    return {"rv": rv, "coherence": per[0] if per else None, "period": period * 60,
+            "madm": None if disp is None else round(disp[0], 3),
             "cv": cv, "timing": timing, "passed": passed, "beats": len(minutes)}
 
 
@@ -314,10 +370,52 @@ def _own_destinations() -> set[str]:
     return out
 
 
+def _account(key: tuple, who: str, user: str | None) -> str:
+    """La cuenta (o la imagen) detrás de una clave: lo que cuenta para «lo comparten varios» (revisión S11: los «quién»
+    de una misma cuenta, sesión, cron y uid, los fabrica quien está en ella)."""
+    if key[0] == "fwd" or who.startswith(("image:", "container:")):
+        return who
+    return f"uid:{key[1]}"
+
+
+def _owner_cgroups(keys: list[tuple], owners=None, proc: str = "/proc") -> dict:
+    """Revisión O10: sin `socket cgroupv2` (antes de 5.13, o cgroup v1) la clave solo lleva la cuenta: para las pocas
+    que pasan la prueba de tiempo, el cgroup del proceso que tiene ahora una conexión a ese destino (de /proc)."""
+    want = {(k[1], k[-2], k[-1]) for k in keys if k[0] == "out" and k[2] is None}
+    if not want:
+        return {}
+    if owners is None:
+        try:
+            from arx.modules import recon
+            owners = recon.connection_owners(all_netns=False)
+        except Exception:  # noqa: BLE001
+            return {}
+    out = {}
+    for c in owners:
+        ip = str(c.get("remote_ip") or "").removeprefix("::ffff:")
+        k = (c.get("uid"), ip, c.get("remote_port"))
+        if k in want and k not in out and c.get("pid"):
+            try:
+                with open(f"{proc}/{int(c['pid'])}/cgroup", encoding="utf-8", errors="replace") as f:
+                    out[k] = f.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
+            except (OSError, ValueError, IndexError):
+                continue
+    return out
+
+
+def _dest_name(dst: str) -> str:
+    """El destino que se aprende: su dominio si salió de una respuesta DNS (una API cuyas IP rotan es la misma), su IP si
+    no (un C2 por IP)."""
+    try:
+        from arx.modules import dnstunnel
+        return dnstunnel.domain_of(dst) or dst
+    except Exception:  # noqa: BLE001
+        return dst
+
+
 def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: float | None = None,
             force: bool = False) -> tuple[list[dict], list[str], list[tuple]]:
     """(hallazgos, lo que se aprende, claves a vigilar de cerca). Cada ANALYZE_EVERY_S (o `force`)."""
-    from arx.i18n import tr
     now = time.time() if now is None else now
     if not force and now - _state["analyzed"] < ANALYZE_EVERY_S:
         return [], [], []
@@ -330,60 +428,112 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
     with _lock:
         snapshot = {k: {"m": array("I", s["m"]), "c": array("H", s["c"]), "b": array("f", s["b"])}
                     for k, s in _series.items() if len(s["m"]) >= MIN_BEATS or (len(s["m"]) and s["c"][-1] > 1)}
+    results = {k: tests(s, now_min) for k, s in snapshot.items()}
+    owners = _owner_cgroups([k for k, r in results.items() if r["timing"]])
     by_dest: dict[tuple, set] = {}
-    resolved_names: dict[tuple, tuple] = {}
+    names: dict[tuple, tuple] = {}
     for key in snapshot:
-        who = principal(key, cgroup_path, image_of)
-        resolved_names[key] = who
-        by_dest.setdefault((key[-2], key[-1]), set()).add(who[0])
+        own_cg = owners.get((key[1], key[-2], key[-1])) if key[0] == "out" and key[2] is None else None
+        if own_cg is not None:
+            from arx.modules import imds
+            p, label = imds.principal({"uid": key[1], "via": "host"}, own_cg, image_of)
+            who = (p, label, principal(key, cgroup_path, image_of)[2])
+        else:
+            who = principal(key, cgroup_path, image_of)
+        names[key] = who
+        if not who[0].startswith("unit:"):   # S11: una unidad no cuenta para «lo comparten varios» (se descarta antes)
+            by_dest.setdefault((key[-2], key[-1]), set()).add(_account(key, who[0], who[2]))
     own = _own_destinations()
     out, learn, watch = [], [], []
     for key, s in snapshot.items():
-        who, label, user = resolved_names[key]
+        who, label, user = names[key]
         dst, port = key[-2], key[-1]
         if who.startswith("unit:") or dst in own or len(by_dest.get((dst, port), ())) >= SHARED_PRINCIPALS:
             continue
-        r = tests(s, now_min)
+        r = results[key]
         if not r["timing"]:
-            continue
-        item = f"{who}|{port}"
-        if item in known:
             continue
         if key[0] == "out" and r["cv"] is None:
             watch.append((key[1], dst, port))   # pasó la prueba de tiempo: el tamaño se mide de cerca
         if r["passed"] < 2:
             continue
-        if learning:
-            learn.append(item)
+        f = _finding(learning, known, told, now, key, who, label, user, dst, port, r)
+        if f == "learn":
+            learn.append(_item(who, dst, port))
+        elif f:
+            out.append(f)
+    # S11: un implante que rota entre varias IP sin DNS: por separado ninguna serie es regular; juntas, sí
+    groups: dict[tuple, list] = {}
+    for key in snapshot:
+        who = names[key][0]
+        if who.startswith("unit:") or key[-2] in own or _resolved(key[-2]) is not False or \
+                len(by_dest.get((key[-2], key[-1]), ())) >= SHARED_PRINCIPALS:
             continue
-        fp = f"beacon|{who}|{dst}:{port}"
-        if fp in told:
+        groups.setdefault((who, key[-1]), []).append(key)
+    for (who, port), keys in groups.items():
+        if len(keys) < 2 or any(results[k]["passed"] >= 2 for k in keys):
             continue
-        told[fp] = now
-        literal = _resolved(dst) is False
-        bad = _bad_reputation(dst)
-        strong = literal or bad
-        period = r["period"]
-        out.append({
-            "sev": "high" if strong else "med", "kind": "beacon", "set": SET_KEY, "item": item,
-            "detail": tr("{who} connects to {ip}:{port} every {p} s or so ({n} times, {t} of 3 tests)", who=label,
-                         ip=dst, port=port, p=period, n=r["beats"], t=r["passed"]),
-            "why": (tr("a call home with a fixed rhythm and size is what an implant does; this destination was never "
-                       "looked up by DNS here (a bare IP)") if literal else
-                    tr("a call home with a fixed rhythm and size is what an implant does; this destination has a bad "
-                       "reputation") if bad else
-                    tr("a call home with a fixed rhythm and size is what an implant does; legitimate agents do it too, "
-                       "so it only counts in that account's story. If it is yours: arx accept")),
-            "target": {"principal": who, **({"user": user} if not who.startswith(("image:", "container:")) else
-                                            {"container": who}),
-                       **({"uid": key[1]} if key[0] == "out" else {"src": key[1]}),
-                       "ip": dst, "port": port, "period_s": period, "beats": r["beats"], "tests": r["passed"],
-                       "literal_ip": literal, **({"reputation": True} if bad else {}),
-                       "rv": None if r["rv"] is None else round(r["rv"], 3),
-                       "coherence": None if r["coherence"] is None else round(r["coherence"], 3),
-                       "bytes_cv": None if r["cv"] is None else round(r["cv"], 3)},
-            "fp_key": fp})
+        minutes = sorted({m for k in keys for m in snapshot[k]["m"]})
+        r = tests({"m": array("I", minutes), "c": array("H", [1] * len(minutes)), "b": array("f")}, now_min)
+        if not r["timing"]:
+            continue
+        r = {**r, "passed": r["passed"] + 1, "rotating": sorted({k[-2] for k in keys})[:8]}   # rotar entre IP sin DNS
+        key = keys[0]
+        f = _finding(learning, known, told, now, key, who, names[key][1], names[key][2], "*", port, r)
+        if f == "learn":
+            learn.append(_item(who, "*", port))
+        elif f:
+            out.append(f)
     return out, sorted(set(learn)), watch[:WATCH_MAX]
+
+
+def _item(who: str, dst: str, port: int) -> str:
+    """Revisión O10: se aprende y se acepta por quién, destino y puerto (por quién y puerto, «cron:root|443» dejaba ciego
+    a todo C2 de root por el 443)."""
+    return f"{who}|{_dest_name(dst) if dst != '*' else '*'}|{port}"
+
+
+def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
+    from arx.i18n import tr
+    item = _item(who, dst, port)
+    if item in known:
+        return None
+    if learning:
+        return "learn"
+    rotating = r.get("rotating")
+    fp = f"beacon|{who}|{dst}:{port}"
+    if fp in told:
+        return None
+    told[fp] = now
+    ip = rotating[0] if rotating else dst
+    literal = True if rotating else _resolved(ip) is False
+    bad = _bad_reputation(ip)
+    strong = literal or bad
+    period = r["period"]
+    shown = ", ".join(rotating) if rotating else dst
+    return {
+        "sev": "high" if strong else "med", "kind": "beacon", "set": SET_KEY, "item": item,
+        "detail": tr("{who} connects to {ip}:{port} every {p} s or so ({n} times, {t} of 3 tests)", who=label,
+                     ip=shown, port=port, p=period, n=r["beats"], t=min(3, r["passed"])),
+        "why": (tr("a call home with a fixed rhythm that rotates among several bare IPs nobody looked up by DNS: "
+                   "what an implant with several redirectors does") if rotating else
+                tr("a call home with a fixed rhythm and size is what an implant does; this destination was never "
+                   "looked up by DNS here (a bare IP)") if literal else
+                tr("a call home with a fixed rhythm and size is what an implant does; this destination has a bad "
+                   "reputation") if bad else
+                tr("a call home with a fixed rhythm and size is what an implant does; legitimate agents do it too, "
+                   "so it only counts in that account's story. If it is yours: arx accept")),
+        "target": {"principal": who, **({"user": user} if not who.startswith(("image:", "container:")) else
+                                        {"container": who}),
+                   **({"uid": key[1]} if key[0] == "out" else {"src": key[1]}),
+                   "ip": ip, "port": port, "period_s": period, "beats": r["beats"], "tests": min(3, r["passed"]),
+                   "literal_ip": literal, **({"reputation": True} if bad else {}),
+                   **({"rotating": rotating} if rotating else {}),
+                   "rv": None if r["rv"] is None else round(r["rv"], 3),
+                   "coherence": None if r["coherence"] is None else round(r["coherence"], 3),
+                   "madm": r.get("madm"),
+                   "bytes_cv": None if r["cv"] is None else round(r["cv"], 3)},
+        "fp_key": fp}
 
 
 def seen_here(ip: str, port: int, period: int, tolerance: float = 0.25) -> bool:
@@ -400,23 +550,38 @@ def seen_here(ip: str, port: int, period: int, tolerance: float = 0.25) -> bool:
 
 # ── las reglas ───────────────────────────────────────────────────────────────
 def rules_text(present: str, cgroup_key: bool = True) -> str:
-    """Los sets y reglas que faltan (idempotente). `cgroup_key`: la clave lleva el cgroup del socket (Linux 5.13+)."""
+    """Los sets y reglas que faltan (idempotente; `present` con handles). `cgroup_key`: la clave lleva el cgroup del
+    socket (Linux 5.13+). Revisión 0.1.2 (O10, S11): solo destinos de Internet (lo local, y en FORWARD el DNAT entrante a
+    un contenedor publicado, llenaba el set y dejaba de verse la salida), y también UDP (QUIC) menos DNS, NTP y los
+    descubrimientos de la red local. Las reglas de conteo de antes se quitan por su handle y se ponen enteras."""
+    from arx.modules.netcover import rule_handles
     lines = []
     cg = " . socket cgroupv2 level 2" if cgroup_key else ""
+    skip = "{ " + ", ".join(str(p) for p in sorted(SKIP_PORTS)) + " }"
+    counting = rule_handles(present, lambda t: any(f"@{n} " in t for n in (*SETS_OUT, *SETS_FWD)))
+    ok = len(counting) == 8 and all("@beacon_ng" in t for _c, _h, t in counting) and \
+        sum((" level 2 " in t) for _c, _h, t in counting if "update @beaconf" not in t) == (4 if cgroup_key else 0)
+    if not ok:
+        lines += [f"delete rule inet arx {c} handle {h}" for c, h, _t in counting]
+    for fam, ng, nets in (("ip", NG_SETS[0], NONGLOBAL4), ("ip6", NG_SETS[1], NONGLOBAL6)):
+        if f"set {ng} " not in present:
+            lines.append(f"add set inet arx {ng} {{ type {'ipv4_addr' if fam == 'ip' else 'ipv6_addr'}; flags interval; "
+                         f"elements = {{ {', '.join(nets)} }}; }}")
     for fam, out_set, fwd_set, w_set, b_set in (("ip", *[s[0] for s in (SETS_OUT, SETS_FWD, SETS_WATCH, SETS_BYTES)]),
                                                  ("ip6", *[s[1] for s in (SETS_OUT, SETS_FWD, SETS_WATCH, SETS_BYTES)])):
+        ng = NG_SETS[fam == "ip6"]
         if f"set {out_set} " not in present:
             lines.append(f"add set inet arx {out_set} {{ typeof meta skuid{cg} . {fam} daddr . tcp dport; "
                          f"flags dynamic, timeout; timeout {SET_TIMEOUT}; size {SET_SIZE}; }}")
-        if f"@{out_set} " not in present:
-            lines.append(f"add rule inet arx output ct state new meta l4proto tcp "
-                         f"update @{out_set} {{ meta skuid{cg} . {fam} daddr . tcp dport counter }}")
         if f"set {fwd_set} " not in present:
             lines.append(f"add set inet arx {fwd_set} {{ typeof {fam} saddr . {fam} daddr . tcp dport; "
                          f"flags dynamic, timeout; timeout {SET_TIMEOUT}; size {SET_SIZE}; }}")
-        if f"@{fwd_set} " not in present:
-            lines.append(f"add rule inet arx forward ct state new meta l4proto tcp "
-                         f"update @{fwd_set} {{ {fam} saddr . {fam} daddr . tcp dport counter }}")
+        if not ok:
+            for proto, extra in (("tcp", ""), ("udp", f"udp dport != {skip} ")):
+                lines.append(f"add rule inet arx output ct state new meta l4proto {proto} {fam} daddr != @{ng} {extra}"
+                             f"update @{out_set} {{ meta skuid{cg} . {fam} daddr . {proto} dport counter }}")
+                lines.append(f"add rule inet arx forward ct state new meta l4proto {proto} {fam} daddr != @{ng} "
+                             f"{extra}update @{fwd_set} {{ {fam} saddr . {fam} daddr . {proto} dport counter }}")
         if f"set {w_set} " not in present:
             lines.append(f"add set inet arx {w_set} {{ typeof meta skuid . {fam} daddr . tcp dport; "
                          f"flags timeout; timeout 2h; size {WATCH_MAX * 4}; }}")

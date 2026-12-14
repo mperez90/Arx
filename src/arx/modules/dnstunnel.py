@@ -364,6 +364,15 @@ def note_response(packet: bytes, now: float | None = None) -> tuple | None:
     return r
 
 
+def domain_of(ip: str, now: float | None = None) -> str | None:
+    """El dominio registrable del que salió esa IP en una respuesta DNS de las últimas 24 h (beacon aprende por él: una
+    API cuyas IP rotan es el mismo destino)."""
+    now = time.time() if now is None else now
+    with _lock:
+        hit = _resolved.get(ip)
+    return hit[0] if hit and now - hit[1] <= RESOLVED_TTL_S else None
+
+
 def resolved(ip: str, now: float | None = None) -> bool | None:
     """¿Salió esa IP de una respuesta DNS en 24 h? None si no se miran las respuestas (no se sabe)."""
     if not _state["listening"]:
