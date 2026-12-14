@@ -286,6 +286,28 @@ class UndoWithoutOrigin(Isolated):
         self.assertEqual(self.sent, [])
 
 
+# ── 5 · O-N3: desinstalar suelta lo retenido y para la zona ──────────────────────────────────────────────────────
+class Uninstall(Isolated):
+
+    def test_uninstall_releases_held_cells_and_stops_the_holding_area(self):
+        cg = os.path.join(self.d, "cgroup")
+        os.makedirs(os.path.join(cg, "arxconfine.slice", "arxhold.service"))
+        held = {"tool": "sigstop", "exe": "/tmp/x", "pids": [NOPID], "births": {str(NOPID): 7},
+                "frozen": [f"arxconfine.slice/arxhold.service/h-{NOPID}-7-ab"]}
+        response._save_blocks([{"fp": "a", "revert": held}, {"fp": "b", "revert": {"tool": "nft_ip", "ip": "1.2.3.4"}}])
+        reverted, ran = [], []
+        with mock.patch.object(response, "CGROUP_FS", cg), \
+                mock.patch.object(response, "_confine_root", lambda: "arxconfine.slice/"), \
+                mock.patch.object(response, "_apply_revert", lambda rv: reverted.append(rv) or "ok"), \
+                mock.patch.object(response, "_pinned_units", lambda: []), \
+                mock.patch.object(response, "_SYSTEMD_DIR", os.path.join(self.d, "systemd")), \
+                mock.patch.object(response.subprocess, "run", lambda argv, **k: ran.append(argv)):
+            self.assertEqual(response.release_all_confinements(), 1)
+        self.assertEqual(reverted, [held])
+        self.assertIn(["systemctl", "stop", "arxhold.service"], ran)
+        self.assertEqual([b["fp"] for b in response._load_blocks()], ["b"])   # lo demás, como estaba
+
+
 # ── 7 · O-N5: el guardián lo arranca systemd ────────────────────────────────────────────────────────────────────
 class HoldAreaBySystemd(Isolated):
 

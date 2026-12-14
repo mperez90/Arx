@@ -5264,9 +5264,16 @@ def release_all_confinements() -> int:
             if isinstance(revert, dict) and revert.get("tool") == "confine":
                 _release_confinement(revert)
                 n += 1
+            elif isinstance(revert, dict) and revert.get("tool") == "sigstop":
+                # tercera ronda (O-N3): lo retenido, igual: sin Arx nadie lo soltaría (las celdas solo se descongelan
+                # escribiendo a mano en cgroup.freeze, y parar la zona lo mata). Vuelve a su cgroup y sigue
+                _apply_revert(revert)
+                n += 1
             else:
                 keep.append(b)
         _save_blocks(keep)
+    if os.path.isdir(f"{CGROUP_FS}/{_confine_root()}{_HOLD_UNIT}"):
+        subprocess.run(["systemctl", "stop", _HOLD_UNIT], capture_output=True, timeout=30)   # y la zona, con su guardián
     for unit in _pinned_units():  # huérfanos: un estado borrado no puede dejar servicios sin red para siempre
         _unpin_confinement(unit)
         n += 1
