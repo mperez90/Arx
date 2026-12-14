@@ -1,0 +1,281 @@
+"""0.1.2 · cobertura-kernel: lo que solo se prueba como root en Linux con el LSM bpf activo y BTF.
+
+Se salta en la CI (no es root) y fuera de Linux. Lo corre el integrador en el lab de campo (Debian 13 y Rocky 9 traen
+`bpf` en `lsm=`; Ubuntu 24.04 necesita `lsm=…,bpf` en el arranque), uno a uno:
+
+    sudo useradd -m arxcobk || true            # una cuenta sin administración para las pruebas
+    sudo python3 -m unittest tests/test_0112_cob_kernel_root.py -v
+
+Lo que prueba, contra el núcleo de verdad (el verificador carga cada programa; nada simulado):
+  · kguard: los cinco ganchos cargan y se enganchan; con la sesión que lanza la prueba como «no administra», el núcleo
+    niega setuid(0) con cap_setuid (H1), abrir /proc/<sshd>/mem (H5), abrir un disco montado para escribir (H7) y
+    conectarse al agente de SSH de otra cuenta (H5); userns_create se apunta (si el núcleo tiene el gancho, ≥ 6.1). Como
+    administrador, todo pasa y queda apuntado. Leer un disco montado no se toca.
+  · modguard: una carga de BPF (un filtro de socket de dos instrucciones) se niega desde la sesión de quien no
+    administra y se apunta desde la de quien administra.
+  · privwatch: el conector de procesos de verdad; una copia de python con cap_setuid+ep que hace setuid(0) desde la
+    cuenta sin administración sale como escalada sin razón y queda PARADA (estado T) en menos de 10 ms.
+  · ransomware: el grupo de borrados con FID se crea (≥ 5.1) y parse_fid lee los eventos de un `rm` de verdad.
+Requisitos: root, Linux, /sys/kernel/btf/vmlinux, `bpf` en /sys/kernel/security/lsm, setcap (libcap2-bin / libcap),
+python3 en /usr/bin, una sesión con loginuid (ssh o consola: `cat /proc/self/loginuid` distinto de 4294967295).
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import socket  # noqa: E402
+import struct  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+USER = "arxcobk"
+
+
+def _ready() -> bool:
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    try:
+        with open("/sys/kernel/security/lsm") as f:
+            lsm = f.read()
+        with open("/proc/self/loginuid") as f:
+            lu = int(f.read())
+    except (OSError, ValueError):
+        return False
+    import pwd
+    try:
+        pwd.getpwnam(USER)
+    except KeyError:
+        return False
+    return "bpf" in lsm.split(",") and os.path.exists("/sys/kernel/btf/vmlinux") and lu != 4294967295 \
+        and bool(shutil.which("setcap"))
+
+
+def sh(cmd: str) -> tuple[int, str]:
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
+    return r.returncode, (r.stdout + r.stderr)
+
+
+def loginuid() -> int:
+    with open("/proc/self/loginuid") as f:
+        return int(f.read())
+
+
+@unittest.skipUnless(_ready(), "root en Linux con bpf en lsm=, BTF, setcap, una sesión con loginuid y la cuenta "
+                               f"{USER} (ver la cabecera)")
+class KernelCover(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from arx.modules import kguard
+        cls.kguard = kguard
+        cls.kc = kguard.KernelCover()
+        cls.kc.set_mounted(kguard.mounted_devs())
+        cls.pycap = "/usr/local/bin/arx-cobk-pycap"
+        shutil.copy("/usr/bin/python3", cls.pycap)
+        sh(f"setcap cap_setuid+ep {cls.pycap}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.kc.close()
+        for p in (cls.pycap,):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    def setUp(self):
+        self.kc.drain()
+
+    def as_admin(self, yes: bool):
+        self.kc.set_policy("enforce", {0, loginuid()} if yes else {0})
+
+    def events(self) -> list[dict]:
+        time.sleep(0.2)
+        return self.kc.drain()
+
+    def test_all_hooks_load(self):
+        self.assertTrue({"setuid", "ptrace", "blk", "agent"} <= set(self.kc.loaded), self.kc.why)
+
+    def test_setuid_with_an_abused_capability(self):
+        cmd = f"su {USER} -s /bin/sh -c \"{self.pycap} -c 'import os; os.setuid(0)'\""
+        self.as_admin(False)
+        rc, out = sh(cmd)
+        self.assertNotEqual(rc, 0, out)
+        ev = [e for e in self.events() if e["hook"] == "setuid"]
+        self.assertTrue(ev and ev[0]["denied"])
+        self.as_admin(True)
+        self.assertEqual(sh(cmd)[0], 0)
+        ev = [e for e in self.events() if e["hook"] == "setuid"]
+        self.assertTrue(ev and not ev[0]["denied"])
+        # volver a root con el uid guardado 0 ni se apunta
+        self.assertEqual(sh("python3 -c 'import os; os.setresuid(1000,1000,0); os.setresuid(0,0,0)'")[0], 0)
+        self.assertEqual([e for e in self.events() if e["hook"] == "setuid"], [])
+
+    def test_memory_of_sshd(self):
+        rc, pid = sh("pgrep -o -x sshd || pgrep -o sshd")
+        if rc != 0:
+            self.skipTest("sin sshd")
+        pid = pid.split()[0]
+        self.as_admin(False)
+        rc, out = sh(f"python3 -c \"open('/proc/{pid}/mem','rb')\"")
+        self.assertNotEqual(rc, 0, out)
+        ev = [e for e in self.events() if e["hook"] == "ptrace"]
+        self.assertTrue(ev and ev[0]["denied"] and ev[0]["comm2"].startswith("sshd"))
+        rc, out = sh(f"python3 -c \"open('/proc/{pid}/status','rb').read()\"")   # leer su estado no se toca
+        self.assertEqual(rc, 0, out)
+
+    def test_a_mounted_disk_for_writing(self):
+        dev = next((f"/dev/{d}" for d in ("vda", "sda", "nvme0n1", "xvda") if os.path.exists(f"/dev/{d}")), None)
+        if not dev:
+            self.skipTest("sin disco conocido")
+        self.as_admin(False)
+        rc, out = sh(f"python3 -c \"open('{dev}','r+b')\"")   # se abre sin escribir: nada se toca aunque pasara
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(sh(f"python3 -c \"open('{dev}','rb').read(512)\"")[0], 0)
+        ev = [e for e in self.events() if e["hook"] == "blk"]
+        self.assertTrue(ev and ev[0]["denied"])
+
+    def test_another_persons_ssh_agent(self):
+        d = tempfile.mkdtemp(prefix="ssh-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        shutil.chown(d, USER)
+        path = f"{d}/agent.4242"
+        sh(f"su {USER} -s /bin/sh -c 'ssh-agent -a {path} >/dev/null'")
+        self.addCleanup(sh, f"pkill -u {USER} ssh-agent")
+        time.sleep(0.3)
+        self.kc.set_agents(self.kguard.agent_sockets())
+        self.as_admin(False)
+        s = socket.socket(socket.AF_UNIX)
+        with self.assertRaises(OSError):
+            s.connect(path)
+        s.close()
+        # el propio dueño sí
+        rc, out = sh(f"su {USER} -s /bin/sh -c \"python3 -c 'import socket; socket.socket(socket.AF_UNIX)"
+                     f".connect(\\\"{path}\\\")'\"")
+        self.assertEqual(rc, 0, out)
+        ev = [e for e in self.events() if e["hook"] == "agent"]
+        self.assertTrue(ev and ev[0]["denied"])
+
+    def test_user_namespaces_are_recorded(self):
+        if "userns" not in self.kc.loaded:
+            self.skipTest("núcleo sin userns_create (< 6.1)")
+        sh(f"su {USER} -s /bin/sh -c 'unshare -U true'")
+        self.assertTrue([e for e in self.events() if e["hook"] == "userns" and not e["denied"]])
+
+
+@unittest.skipUnless(_ready(), "root en Linux con bpf en lsm= y BTF")
+class BpfLoads(unittest.TestCase):
+    def test_a_bpf_program_from_a_session_that_does_not_administer(self):
+        import ctypes
+
+        from arx.modules import bpflsm as b
+        from arx.modules import modguard
+        mg = modguard.ModGuard()
+        self.addCleanup(mg.close)
+        if not mg.bpf_loads:
+            self.skipTest("sin bpf_get_current_task_btf")
+
+        def load():
+            insns = b.mov_imm(0, 0) + b.exit_()
+            ibuf, lic = ctypes.create_string_buffer(insns, len(insns)), ctypes.create_string_buffer(b"GPL")
+            a = b._attr([(0, "I", 1), (4, "I", 2), (8, "Q", ctypes.addressof(ibuf)), (16, "Q", ctypes.addressof(lic))])
+            try:
+                os.close(b._sys(b.BPF_PROG_LOAD, a))
+                return True
+            except b.BpfError:
+                return False
+        mg.set_admins({0})
+        mg.set(True, modguard.user_slice_id(), 0)
+        self.assertFalse(load())
+        self.assertEqual(mg.loads()[0]["decision"], "denied")
+        mg.set_admins({0, loginuid()})
+        mg.set(True, modguard.user_slice_id(), 0)
+        self.assertTrue(load())
+        self.assertEqual(mg.loads()[0]["decision"], "admin")
+
+
+@unittest.skipUnless(_ready(), "root en Linux, setcap y la cuenta de pruebas")
+class Connector(unittest.TestCase):
+    """privwatch con el conector de procesos de verdad: una escalada por una capacidad abusada, parada al momento."""
+
+    def test_an_escalation_is_stopped_at_once(self):
+        from arx.modules import execwatch, privwatch
+        privwatch.reset()
+        self.addCleanup(privwatch.reset)
+        privwatch.start()
+        privwatch.set_admins({0})
+        sock = execwatch._subscribe()
+        self.addCleanup(sock.close)
+        stop = threading.Event()
+
+        def listen():
+            sock.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    privwatch.feed(sock.recv(1 << 16), enforce=True)
+                except OSError:
+                    continue
+        t = threading.Thread(target=listen, daemon=True)
+        t.start()
+        self.addCleanup(stop.set)
+        pycap = "/usr/local/bin/arx-cobk-pycap2"
+        shutil.copy("/usr/bin/python3", pycap)
+        self.addCleanup(os.unlink, pycap)
+        sh(f"setcap cap_setuid+ep {pycap}")
+        p = subprocess.Popen(["su", USER, "-s", "/bin/sh", "-c",
+                              f"exec {pycap} -c 'import os, time; os.setuid(0); time.sleep(30)'"])
+        self.addCleanup(lambda: (os.kill(p.pid, 9) if p.poll() is None else None))
+        deadline = time.time() + 10
+        got = []
+        while time.time() < deadline and not got:
+            time.sleep(0.1)
+            got = [f for f in privwatch.take() if f["kind"] == "uid_elevation"]
+        self.assertTrue(got, "sin aviso de escalada")
+        f = got[0]
+        self.assertTrue(f["target"]["stopped"])
+        self.assertLess(f["target"]["latency_ms"], 10)
+        with open(f"/proc/{f['target']['pid']}/stat") as fh:
+            self.assertEqual(fh.read().rsplit(")", 1)[1].split()[0], "T")
+        self.assertEqual(f["target"]["user"], USER)
+        os.kill(f["target"]["pid"], 9)
+
+
+@unittest.skipUnless(_ready(), "root en Linux")
+class DeleteGroup(unittest.TestCase):
+    def test_fid_events_of_a_real_rm(self):
+        import ctypes
+
+        from arx.modules import ransomware as r
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+        fd = libc.fanotify_init(r.FAN_CLASS_NOTIF | r.FAN_NONBLOCK | r.FAN_REPORT_DIR_FID | r.FAN_REPORT_NAME,
+                                os.O_RDONLY)
+        if fd < 0:
+            fd = libc.fanotify_init(r.FAN_CLASS_NOTIF | r.FAN_NONBLOCK | r.FAN_REPORT_FID, os.O_RDONLY)
+        self.assertGreaterEqual(fd, 0)
+        self.addCleanup(os.close, fd)
+        d = tempfile.mkdtemp(dir="/var/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertEqual(libc.fanotify_mark(fd, r.FAN_MARK_ADD | r.FAN_MARK_FILESYSTEM, r.FAN_DELETE, r.AT_FDCWD,
+                                            d.encode()), 0)
+        for i in range(5):
+            open(f"{d}/f{i}", "w").close()
+        p = subprocess.run(["rm", "-f"] + [f"{d}/f{i}" for i in range(5)])
+        self.assertEqual(p.returncode, 0)
+        time.sleep(0.2)
+        got = r.parse_fid(os.read(fd, 65536))
+        self.assertGreaterEqual(len(got), 5)
+        self.assertTrue(all(m & r.FAN_DELETE and k for m, _p, k, _n in got))
+        self.assertEqual(len({k for _m, _p, k, _n in got}), 1)   # el mismo directorio
+        _ = struct
+
+
+if __name__ == "__main__":
+    unittest.main()

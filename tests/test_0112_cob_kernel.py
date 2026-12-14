@@ -1,0 +1,675 @@
+"""0.1.2 · cobertura-kernel (revisión 0.1.2, anexo 06: H1, H5, H7, H8, H11, idea B y T1554): la lógica.
+
+Lo del núcleo (los programas eBPF con el verificador de verdad, el conector de procesos, fanotify con FID) se prueba
+como root en Linux en test_0112_cob_kernel_root.py; aquí, el juicio con un /proc de mentira en un directorio temporal
+(no se simula lo que se prueba: el juicio lee ficheros como los de /proc).
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+import tempfile
+
+os.environ["ARX_LANG"] = "es"
+_TMP = tempfile.mkdtemp(prefix="arx-cobk-")
+os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
+os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+
+import shutil  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import (attack, intrusion, kcover, kexec, kguard, modguard, privwatch, ransomware,  # noqa: E402
+                         response)
+
+
+def cn_msg(what: int, a: int, b: int, c: int, d: int, ts: int = 123) -> bytes:
+    """Un datagrama del conector de procesos: nlmsghdr (16) + cn_msg (20) + proc_event (what, cpu, ts, datos)."""
+    ev = struct.pack("=IIQ", what, 0, ts) + struct.pack("=IIII", a, b, c, d) + b"\0" * 8
+    body = struct.pack("=IIIIHH", 1, 1, 0, 0, len(ev), 0) + ev
+    return struct.pack("=IHHII", 16 + len(body), 3, 0, 0, 0) + body
+
+
+class FakeProc:
+    """Un /proc de mentira: un directorio por pid con stat, status, exe, cmdline, loginuid, cgroup y comm."""
+
+    def __init__(self):
+        self.root = tempfile.mkdtemp(prefix="arx-proc-")
+
+    def add(self, pid, ppid, birth, uids=(1000, 1000, 1000, 1000), exe="/tmp/x", argv=None, loginuid=None,
+            cgroup="user.slice/user-1000.slice/session-3.scope", comm=None, capeff=0, gids=(1000,) * 4):
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        fields = ["S", str(ppid)] + ["0"] * 17 + [str(birth)] + ["0"] * 10
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{pid} ({comm or os.path.basename(exe)}) " + " ".join(fields))
+        with open(os.path.join(d, "status"), "w") as f:
+            f.write(f"Name:\t{comm or os.path.basename(exe)}\nUid:\t" + "\t".join(map(str, uids)) +
+                    "\nGid:\t" + "\t".join(map(str, gids)) + f"\nCapEff:\t{capeff:016x}\nCapPrm:\t{capeff:016x}\n")
+        with open(os.path.join(d, "cmdline"), "w") as f:
+            f.write("\0".join(argv or [exe]) + "\0")
+        with open(os.path.join(d, "loginuid"), "w") as f:
+            f.write(str(4294967295 if loginuid is None else loginuid))
+        with open(os.path.join(d, "cgroup"), "w") as f:
+            f.write(f"0::/{cgroup}\n")
+        with open(os.path.join(d, "comm"), "w") as f:
+            f.write((comm or os.path.basename(exe))[:15] + "\n")
+        link = os.path.join(d, "exe")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(exe, link)
+        return d
+
+    def close(self):
+        shutil.rmtree(self.root, True)
+
+
+class Connector(unittest.TestCase):
+    def test_parse_reads_uid_gid_ptrace_and_process_exits(self):
+        data = (cn_msg(privwatch.PROC_EVENT_UID, 50, 50, 1000, 0) + cn_msg(privwatch.PROC_EVENT_GID, 51, 51, 7, 0)
+                + cn_msg(privwatch.PROC_EVENT_PTRACE, 60, 60, 70, 70) + cn_msg(privwatch.PROC_EVENT_EXIT, 80, 80, 0, 0)
+                + cn_msg(privwatch.PROC_EVENT_EXIT, 81, 80, 0, 0) + cn_msg(0x2, 90, 90, 0, 0))
+        got = privwatch.parse(data)
+        self.assertEqual([g[0] for g in got], [privwatch.PROC_EVENT_UID, privwatch.PROC_EVENT_GID,
+                                               privwatch.PROC_EVENT_PTRACE, privwatch.PROC_EVENT_EXIT])
+        self.assertEqual(got[0][1:5], (50, 50, 1000, 0))
+        self.assertEqual(got[2][3:5], (70, 70))   # quien se engancha
+
+    def test_a_broken_datagram_never_raises(self):
+        privwatch.feed(b"\x99" * 7)
+        privwatch.feed(cn_msg(privwatch.PROC_EVENT_UID, 1, 1, 0, 0)[:30])
+
+
+class Elevation(unittest.TestCase):
+    """H1 e idea B: quién se hace root y por qué."""
+
+    def setUp(self):
+        privwatch.reset()
+        self.p = FakeProc()
+        self.addCleanup(self.p.close)
+        self.addCleanup(privwatch.reset)
+        privwatch._state["proc"] = self.p.root
+        privwatch._state["since"] = 100
+        privwatch.set_admins({0})
+        own = mock.patch.object(privwatch, "_own", lambda pid: False)
+        own.start()
+        self.addCleanup(own.stop)
+        self.exploit = os.path.join(self.p.root, "exploit")
+        open(self.exploit, "w").close()
+
+    def test_an_account_that_becomes_root_without_reason_is_an_elevation(self):
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(300, 200, 500, uids=(0, 0, 0, 0), exe=self.exploit)
+        with mock.patch.object(privwatch, "_name", lambda uid: {1000: "test"}.get(uid)):
+            f = privwatch.on_uid(300, 0, 0, 0, enforce=False)
+        self.assertIsNotNone(f)
+        self.assertEqual((f["kind"], f["sev"]), ("uid_elevation", "crit"))
+        self.assertEqual(f["target"]["user"], "test")         # la cuenta de origen, no root
+        self.assertFalse(f["target"]["stopped"])               # sin enforce no se para
+        self.assertEqual(privwatch.take()[0]["kind"], "uid_elevation")
+        # idea B: lo que lanza ese root sigue siendo de `test`
+        self.p.add(301, 300, 510, uids=(0, 0, 0, 0), exe="/usr/bin/sh")
+        self.assertEqual(privwatch.origin_of(301), "test")
+        self.assertEqual(privwatch.justification(301)["why"], "none")
+
+    def test_dropping_privileges_or_coming_back_to_root_is_not(self):
+        self.p.add(400, 1, 150, uids=(0, 1000, 1000, 1000), exe="/usr/sbin/smbd")
+        self.assertIsNone(privwatch.on_uid(400, 0, 1000, 0))      # baja: smbd con uid real 0
+        self.assertIsNone(privwatch.on_uid(400, 0, 0, 0))         # y vuelve
+        # un demonio con el uid guardado 0 que baja (setresuid(1000,1000,0)) y vuelve
+        self.p.add(401, 1, 150, uids=(1000, 1000, 0, 1000), exe=self.exploit)
+        self.assertIsNone(privwatch.on_uid(401, 1000, 1000, 0))
+        self.assertEqual(privwatch._creds[401], (1000, 1000, 0))
+        self.assertIsNone(privwatch.on_uid(401, 0, 0, 0))
+        self.assertEqual(privwatch.take(), [])
+
+    def test_a_child_of_root_inherits_it(self):
+        self.p.add(500, 1, 150, uids=(0,) * 4, exe="/usr/sbin/cron")
+        self.p.add(501, 500, 600, uids=(0,) * 4, exe=self.exploit)
+        self.assertIsNone(privwatch.on_uid(501, 0, 0, 0))
+        self.assertEqual(privwatch.justification(501)["why"], "parent")
+
+    def test_what_was_born_before_arx_is_not_judged(self):
+        self.p.add(600, 1, 50, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(601, 600, 90, uids=(0,) * 4, exe=self.exploit)
+        self.assertIsNone(privwatch.on_uid(601, 0, 0, 0))
+
+    def test_an_orphan_of_a_session_that_does_not_administer_gets_no_excuse_from_init(self):
+        """El exploit que hace doble fork para colgar de init (root) no queda excusado por ese padre."""
+        self.p.add(1, 0, 1, uids=(0,) * 4, exe="/usr/lib/systemd/systemd")
+        self.p.add(700, 1, 700, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        from arx.modules import born
+        with born._lock:
+            born._alive[700] = {"at": 0, "parent": 699, "exec": None}   # su padre de nacimiento ya murió
+        self.addCleanup(born._alive.pop, 700, None)
+        self.assertIsNotNone(privwatch.on_uid(700, 0, 0, 0))
+
+    def test_a_learned_setuid_program_is_a_reason(self):
+        suid = os.path.join(self.p.root, "learned-suid")
+        open(suid, "w").close()
+        os.chmod(suid, 0o4755)
+        privwatch.set_known(suid=[suid])
+        self.p.add(800, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(801, 800, 700, uids=(1000, 0, 0, 0), exe=suid)
+        self.assertIsNone(privwatch.on_uid(801, 1000, 0, 0))
+        self.assertEqual(privwatch.justification(801)["why"], "learned")
+        self.assertIsNone(privwatch.origin_of(801))   # justificado: no hereda nada
+
+    def test_sudo_chroot_from_an_account_that_does_not_administer(self):
+        """CVE-2025-32463: el sudo del paquete, con -R, desde quien no está en sudoers."""
+        sudo = os.path.join(self.p.root, "bin", "sudo")
+        os.makedirs(os.path.dirname(sudo))
+        open(sudo, "w").close()
+        os.chmod(sudo, 0o4755)
+        privwatch.set_known(suid=[sudo])
+        self.p.add(900, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(901, 900, 700, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "woot", "woot"])
+        f = privwatch.on_uid(901, 1000, 0, 0)
+        self.assertEqual(f["target"]["via"], "sudo-chroot")
+        self.assertEqual(attack.technique_ids("uid_elevation", f["target"]), ["T1068", "T1548.003"])
+        privwatch._creds.clear()
+        privwatch.set_admins({0, 1000})     # quien administra puede usar -R
+        self.p.add(902, 900, 710, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "/srv/jail", "id"])
+        self.assertIsNone(privwatch.on_uid(902, 1000, 0, 0))
+
+    def test_sudo_chroot_option_parsing(self):
+        self.assertTrue(privwatch._sudo_chroot(["sudo", "-R", "x", "id"]))
+        self.assertTrue(privwatch._sudo_chroot(["sudo", "--chroot=/x", "id"]))
+        self.assertTrue(privwatch._sudo_chroot(["sudo", "-sR", "x"]))
+        self.assertFalse(privwatch._sudo_chroot(["sudo", "id", "-R"]))       # -R de la orden, no de sudo
+        self.assertFalse(privwatch._sudo_chroot(["sudo", "--", "-R"]))
+
+    def test_a_privileged_group_without_a_set_gid_program(self):
+        self.p.add(1000, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(1001, 1000, 700, uids=(1000,) * 4, exe=self.exploit)
+        f = privwatch.on_gid(1001, 1000, 0, 0)
+        self.assertEqual((f["kind"], f["sev"]), ("gid_elevation", "crit"))
+
+    def test_the_user_namespace_before_root_is_crossed(self):
+        self.p.add(1100, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(1101, 1100, 700, uids=(0,) * 4, exe=self.exploit)
+        privwatch.note_userns(1101, 1000, 1000, at=time.time() - 3)
+        privwatch.on_uid(1101, 0, 0, 0)
+        f = privwatch.take()[0]
+        self.assertGreaterEqual(f["target"]["userns_s"], 2.0)
+        self.assertIn("espacio de nombres", f["detail"])
+
+    def test_credentials_written_in_memory_are_found_by_the_session_scan(self):
+        """DirtyCred: un root en la sesión de quien no administra sin aviso de cambio apuntado."""
+        self.p.add(1200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(1201, 1200, 700, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+        got = privwatch.scan_sessions({0}, connector_ok=True)
+        self.assertEqual([(f["kind"], f["target"]["via"], f["sev"]) for f in got],
+                         [("uid_elevation", "no-transition", "high")])
+        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])   # una vez
+        # con su razón apuntada (su padre era un set-uid de sistema), nada
+        privwatch.reset()
+        privwatch._state.update(proc=self.p.root, since=100)
+        privwatch._note_why(1201, 700, {"why": "suid"})
+        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])
+        self.assertEqual(privwatch.scan_sessions({0, 1000}, connector_ok=True), [])   # quien administra
+
+    def test_ptrace_on_sshd_has_the_auditd_fingerprint(self):
+        self.p.add(1300, 1, 150, uids=(0,) * 4, exe="/usr/sbin/sshd", comm="sshd")
+        self.p.add(1301, 1, 700, uids=(0,) * 4, exe="/usr/bin/gdb", loginuid=1000)
+        f = privwatch.on_ptrace(1300, 1301)
+        self.assertEqual((f["kind"], f["sev"], f["fp_key"]), ("ptrace_attach", "crit",
+                                                              "ptrace_attach|/usr/bin/gdb|/usr/sbin/sshd"))
+        privwatch.set_admins({0, 1000})
+        self.assertEqual(privwatch.on_ptrace(1300, 1301)["sev"], "high")
+        self.p.add(1302, 1, 150, uids=(0,) * 4, exe="/usr/bin/top", comm="top")
+        self.assertIsNone(privwatch.on_ptrace(1302, 1301))          # no guarda secretos
+
+
+class Intrusion(unittest.TestCase):
+    def test_an_elevation_is_an_unequivocal_privilege_escalation_of_its_origin(self):
+        f = {"kind": "uid_elevation", "sev": "crit", "detail": "x", "target": {"user": "test", "pid": 5}}
+        self.assertEqual(intrusion.actor_of(f), ("test", []))
+        self.assertEqual(intrusion.signal_of(f), (intrusion.PRIVESC, 4))
+        sig = {"cls": intrusion.PRIVESC, "sev": 4, "kind": "uid_elevation"}
+        self.assertTrue(intrusion._unambiguous(sig))
+        self.assertTrue(intrusion.confirmed([sig], "user"))
+        self.assertFalse(intrusion.confirmed([sig], "admin"))       # quien administra necesita otra clase
+        self.assertEqual(intrusion.tactic_of({"kind": "memory_access", "cls": intrusion.PRIVESC}), intrusion.TA_CRED)
+        self.assertEqual(intrusion.signal_of({"kind": "data_destruction", "sev": "crit"}), (intrusion.IMPACT, 4))
+
+    def test_response_contains_only_what_is_critical(self):
+        for kind in response.KERNEL_COVER_CONTAIN:
+            self.assertTrue(response.unequivocal({"kind": kind, "sev": "crit"}), kind)
+            self.assertFalse(response.unequivocal({"kind": kind, "sev": "high"}), kind)
+            self.assertIn(kind, response._PLAN)
+        for kind in ("service_stop", "timestomp", "hidden_mount", "system_binary_modified", "bpf_load",
+                     "io_uring_use"):
+            self.assertEqual(response.classify({"kind": kind, "sev": "high"})["tier"], 0, kind)
+
+
+class Attack(unittest.TestCase):
+    def test_every_new_kind_has_its_technique(self):
+        want = {"uid_elevation": ["T1068"], "memory_access": ["T1003.007"], "agent_hijack": ["T1563.001"],
+                "disk_wipe": ["T1561"], "data_destruction": ["T1485"], "service_stop": ["T1489"],
+                "timestomp": ["T1070.006"], "system_binary_modified": ["T1554"]}
+        for kind, ids in want.items():
+            self.assertEqual(attack.technique_ids(kind), ids, kind)
+        self.assertEqual(attack.technique_ids("uid_elevation", {"via": "kernel"}), ["T1548"])
+        self.assertEqual(attack.technique_ids("hidden_mount", {"root": "/", "mount_point": "/proc/7"}), ["T1564.013"])
+        self.assertEqual(attack.technique_ids("executables", {"timestomp": {"mtime": 1}}), ["T1070.006"])
+        for ids in attack.BY_KIND.values():
+            for t in ids:
+                self.assertIn(t, attack.NAMES)
+
+
+class KernelPrograms(unittest.TestCase):
+    """kguard: los programas se ensamblan (el verificador del núcleo los prueba en el test de root)."""
+    OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
+           "cred_uid": 4, "cred_euid": 20, "cred_suid": 12, "f_mode": 20, "f_inode": 32, "i_mode": 0, "i_rdev": 60,
+           "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8,
+           "arg": {"setuid": {"new": 0, "old": 1}, "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0},
+                   "agent": {"other": 1}, "userns": {}}}
+    FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log"), 3)}
+
+    def test_they_assemble_with_and_without_loginuid(self):
+        for hook in kguard.HOOKS:
+            for task_btf in (True, False):
+                code = kguard.program(hook, self.OFF, self.FDS, task_btf)
+                self.assertEqual(len(code) % 8, 0, hook)
+                self.assertLess(len(code) // 8, 4096)
+
+    def test_only_unequivocal_hooks_can_deny(self):
+        """userns nunca niega; sin loginuid (núcleos < 5.11) ningún gancho niega."""
+        def denies(hook, task_btf=True):
+            code = kguard.program(hook, self.OFF, self.FDS, task_btf)
+            ops = [code[i:i + 8] for i in range(0, len(code), 8)]
+            # «mov r7, 1» es la decisión de negar
+            return any(op[0] == 0xB7 and op[1] & 0xF == 7 and struct.unpack("<i", op[4:])[0] == 1 for op in ops)
+        self.assertTrue(denies("setuid"))
+        self.assertTrue(denies("ptrace"))
+        self.assertFalse(denies("userns"))
+        self.assertFalse(denies("setuid", task_btf=False))
+
+    def test_decode_and_who_is_stopped(self):
+        value = struct.pack("<QQQQQQQQ", 2, 99, (1000 << 32) | 0, 501, 7, 722, 0, 1) + b"python3".ljust(16, b"\0") \
+            + b"sshd".ljust(16, b"\0")
+        ev = kguard.decode(struct.pack("<Q", (2 << 32) | 4803), value)
+        self.assertEqual((ev["hook"], ev["pid"], ev["uid"], ev["loginuid"], ev["denied"], ev["comm2"]),
+                         ("ptrace", 4803, 0, 501, True, "sshd"))
+        self.assertTrue(kguard.should_stop({**ev, "pid": 4803}, {0}))
+        self.assertFalse(kguard.should_stop({**ev, "pid": 4803}, {0, 501}))   # sesión de administración
+        blk = {"hook": "blk", "pid": 9, "loginuid": None, "denied": False}
+        self.assertTrue(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}, {0}))
+        self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/sbin/sgdisk"}, {0}))   # crecer una partición
+        self.assertFalse(kguard.should_stop({"hook": "ptrace", "pid": 9, "loginuid": None, "denied": False}, {0}))
+        self.assertFalse(kguard.should_stop({"hook": "userns", "pid": 9, "loginuid": 5, "denied": False}, {0}))
+
+    def test_findings_of_each_hook(self):
+        base = {"action": "kcover", "pid": 10, "uid": 0, "comm": "x", "exe": "/tmp/x", "n": 1}
+        got = kguard.findings([{**base, "hook": "setuid", "denied": True, "loginuid": 1000, "a": 1000},
+                               {**base, "hook": "ptrace", "denied": False, "loginuid": None, "a": 722,
+                                "comm2": "sshd"},
+                               {**base, "hook": "blk", "denied": True, "loginuid": 1000, "a": (254 << 20) | 0},
+                               {**base, "hook": "agent", "denied": False, "loginuid": 501, "admin": True, "a": 1000},
+                               {**base, "hook": "userns", "loginuid": 1000, "uid": 1000}])
+        self.assertEqual([(f["kind"], f["sev"]) for f in got],
+                         [("uid_elevation", "crit"), ("memory_access", "crit"), ("disk_wipe", "crit"),
+                          ("agent_hijack", "high")])
+        self.assertIn("254:0", got[2]["detail"])
+
+    def test_mounted_disks_include_the_whole_disk_and_what_is_below(self):
+        sysd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, sysd, True)
+        for dev, parent, slaves in (("8:1", "8:0", ()), ("253:0", None, ("8:2",)), ("8:2", "8:0", ())):
+            d = os.path.join(sysd, "dev", "block", dev)
+            os.makedirs(os.path.join(d, "slaves"), exist_ok=True)
+            if parent:
+                open(os.path.join(d, "partition"), "w").write("1")
+                os.makedirs(os.path.join(sysd, "dev", "block"), exist_ok=True)
+                with open(os.path.join(d, "..", "dev"), "w") as f:   # el «../dev» del disco entero
+                    f.write(parent + "\n")
+            for sl in slaves:
+                os.makedirs(os.path.join(d, "slaves", sl))
+                with open(os.path.join(d, "slaves", sl, "dev"), "w") as f:
+                    f.write(sl + "\n")
+        mi = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n23 22 253:0 / /srv rw - xfs /dev/mapper/vg-srv rw\n" \
+             "24 22 0:22 / /proc rw - proc proc rw\n"
+        got = kguard.mounted_devs(mi, sys_root=sysd, swaps="Filename\n")
+        self.assertEqual(got, {kguard.kernel_dev(8, 1), kguard.kernel_dev(8, 0), kguard.kernel_dev(253, 0),
+                               kguard.kernel_dev(8, 2)})
+
+    def test_agent_sockets(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "tmp", "ssh-AbC123"))
+        sock = os.path.join(root, "tmp", "ssh-AbC123", "agent.4242")
+        open(sock, "w").close()
+        unix = ("Num RefCount Protocol Flags Type St Inode Path\n"
+                "0000: 00000002 00000000 00010000 0001 01 18 /tmp/ssh-AbC123/agent.4242\n"
+                "0000: 00000002 00000000 00010000 0001 01 19 /run/systemd/private\n")
+        got = kguard.agent_sockets(unix, root=root)
+        self.assertEqual(got, {os.stat(sock).st_ino: os.stat(sock).st_uid})
+
+
+class BpfLoads(unittest.TestCase):
+    def test_the_bpf_program_assembles_with_and_without_loads(self):
+        off = {"hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {"read": 1, "load": 0, "bpf": 0, "attr": 1},
+               "loginuid": 2000}
+        plain = modguard.bpf_program(off, 5, 6, 7)
+        loads = modguard.bpf_program(off, 5, 6, 7, 8, 9, 10, 11)
+        self.assertGreater(len(loads), len(plain))
+        self.assertEqual(len(loads) % 8, 0)
+
+    def test_findings_by_decision(self):
+        ev = {"action": "kernel_code", "kind": "bpf_load", "pid": 3, "uid": 0, "comm": "loader", "prog_type": 2,
+              "insns": 40, "user": "test", "loginuid": 1000}
+        with mock.patch.object(kcover, "inspect_bpf_soon") as soon:
+            got = modguard.findings([{**ev, "decision": "denied"}, {**ev, "decision": "observed"},
+                                     {**ev, "decision": "admin"}, {**ev, "decision": "allowed"}])
+        self.assertEqual([(f["kind"], f["sev"]) for f in got], [("bpf_load", "crit"), ("bpf_load", "high")])
+        self.assertEqual(soon.call_count, 4)    # lo que hace el programa se mira siempre, al momento
+        self.assertIn("kprobe", got[0]["detail"])
+
+
+class ExecTap(unittest.TestCase):
+    def setUp(self):
+        self.p = FakeProc()
+        self.addCleanup(self.p.close)
+        kexec.drain()
+        kcover._state["stops"].clear()
+        kcover._state["reported"].clear()
+
+    def test_only_touch_and_systemctl_are_kept(self):
+        self.p.add(10, 1, 5, exe="/usr/bin/ls")
+        self.p.add(11, 1, 5, exe="/usr/bin/touch", argv=["touch", "-r", "/etc/hostname", "/tmp/x"])
+        self.assertIsNone(kexec.observe_exec(10, proc=self.p.root))
+        rec = kexec.observe_exec(11, proc=self.p.root)
+        self.assertEqual(rec["argv"][:2], ["touch", "-r"])
+        self.assertEqual(len(kexec.drain()), 1)
+
+    def test_touch_forging_dates_from_cron_a_service_or_a_session_that_does_not_administer(self):
+        self.assertEqual(kcover._touch_forges(["touch", "-d", "2019-01-01", "f"]), "-d")
+        self.assertEqual(kcover._touch_forges(["touch", "--reference=/bin/ls", "f"]), "--reference")
+        self.assertEqual(kcover._touch_forges(["touch", "-cr", "/bin/ls", "f"]), "-r")
+        self.assertIsNone(kcover._touch_forges(["touch", "-c", "f"]))
+        r = {"exe": "/usr/bin/touch", "argv": ["touch", "-r", "/bin/ls", "/usr/local/bin/x"], "package": False}
+        got = kcover.judge_execs({0, 1000}, [
+            {**r, "loginuid": None, "cgroup": "system.slice/nginx.service"},
+            {**r, "loginuid": 0, "cgroup": "system.slice/cron.service"},
+            {**r, "loginuid": 1001, "cgroup": "user.slice/user-1001.slice/session-4.scope"},
+            {**r, "loginuid": 1000, "cgroup": "user.slice/user-1000.slice/session-2.scope"},   # administra
+            {**r, "loginuid": None, "cgroup": "system.slice/x.service", "package": True}])      # un paquete
+        self.assertEqual([f["target"]["context"] for f in got], ["service", "cron", "session"])
+        self.assertEqual({f["kind"] for f in got}, {"timestomp"})
+
+    def test_a_burst_of_service_stops(self):
+        base = {"exe": "/usr/bin/systemctl", "loginuid": 1001, "cgroup": "user.slice/user-1001.slice/session-4.scope",
+                "parent_exe": "/usr/bin/bash", "parent_argv": ["bash", "/tmp/wipe.sh"], "package": False}
+        now = 1000.0
+        got = kcover.judge_execs({0}, [{**base, "argv": ["systemctl", "stop", "mysql", "postgresql"]}], now=now)
+        got += kcover.judge_execs({0}, [{**base, "argv": ["systemctl", "disable", "--now", "nginx", "cron", "arx"]}],
+                                  now=now + 10)
+        self.assertEqual([(f["kind"], f["sev"]) for f in got], [("service_stop", "high")])
+        self.assertEqual(got[0]["target"]["requester"], "/tmp/wipe.sh")
+        # quien administra, o reiniciar (restart), no
+        self.assertEqual(kcover.judge_execs({0, 1001}, [{**base, "argv": ["systemctl", "stop", "a", "b", "c", "d",
+                                                                          "e"]}], now=now + 20), [])
+
+
+class Mounts(unittest.TestCase):
+    def setUp(self):
+        try:
+            os.unlink(kcover._path())
+        except OSError:
+            pass
+
+    def test_a_mount_over_a_process_and_hidepid(self):
+        mi = ("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+              "24 22 0:22 / /proc rw - proc proc rw\n")
+        self.assertEqual(kcover.hidden_mounts(mi), [])            # lo primero que se ve, se aprende
+        hide = mi + "30 24 8:1 /tmp/empty /proc/4242 rw - ext4 /dev/sda1 rw\n"
+        got = kcover.hidden_mounts(hide.replace("proc proc rw", "proc proc rw,hidepid=invisible"))
+        self.assertEqual([(f["kind"], f["sev"]) for f in got], [("hidden_mount", "crit"), ("hidden_mount", "high")])
+        self.assertEqual(got[0]["target"]["pid"], 4242)
+        self.assertEqual(attack.technique_ids("hidden_mount", got[0]["target"]), ["T1564.013"])
+        self.assertEqual(kcover.hidden_mounts(mi.replace("proc proc rw", "proc proc rw,hidepid=invisible")), [])
+
+
+def _btime_here() -> bool:
+    probe = tempfile.NamedTemporaryFile(dir=_TMP)
+    try:
+        return kcover.times(probe.name) is not None
+    finally:
+        probe.close()
+
+
+@unittest.skipUnless(_btime_here(), "statx con fecha de creación (Linux, ext4/xfs/btrfs/tmpfs reciente)")
+class Timestomp(unittest.TestCase):
+    def test_modified_before_it_existed_raises_one_level_and_never_to_critical(self):
+        d = tempfile.mkdtemp(dir=_TMP)
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "implant")
+        open(path, "w").write("x")
+        os.utime(path, (time.time() - 86400 * 400, time.time() - 86400 * 400))
+        fine = os.path.join(d, "fine")
+        open(fine, "w").write("y")
+        fs = [{"kind": "executables", "sev": "med", "detail": "nuevo", "target": {"exe": path}},
+              {"kind": "suid_new", "sev": "high", "detail": "suid", "target": {"path": path}},
+              {"kind": "executables", "sev": "med", "detail": "otro", "target": {"exe": fine}},
+              {"kind": "listen_ports", "sev": "med", "detail": "puerto", "target": {"path": path}}]
+        from arx.modules import pkgdb
+        with mock.patch.object(pkgdb, "owner", return_value=None), \
+                mock.patch.object(response, "_package_manager_running", return_value=False):
+            kcover.mark_timestomp(fs)
+        self.assertEqual([f["sev"] for f in fs], ["high", "high", "med", "med"])
+        self.assertTrue(fs[0]["timestomp"] and "falsificadas" in fs[0]["detail"])
+        self.assertNotIn("timestomp", fs[2])
+        self.assertIn("T1070.006", attack.technique_ids("executables", fs[0]["target"]))
+
+
+class Bpf(unittest.TestCase):
+    def test_a_program_that_opens_but_is_not_listed_is_hidden(self):
+        kcover._state["bpf_cursor"] = 1
+        exists = {3, 5, 9, 4000}
+        got = kcover.bpf_hidden(probe=lambda i: i in exists, listed=[3, 5, 4000])
+        self.assertEqual([f["target"]["prog_id"] for f in got], [9])
+        self.assertEqual(got[0]["kind"], "rootkit_bpf")
+
+
+class IoUring(unittest.TestCase):
+    def test_a_process_with_io_uring_that_no_package_installed(self):
+        p = FakeProc()
+        self.addCleanup(p.close)
+        p.add(50, 1, 7, exe="/opt/x/agent")
+        os.makedirs(os.path.join(p.root, "50", "fd"))
+        os.symlink("anon_inode:[io_uring]", os.path.join(p.root, "50", "fd", "3"))
+        p.add(51, 1, 8, exe="/usr/sbin/mariadbd")
+        os.makedirs(os.path.join(p.root, "51", "fd"))
+        os.symlink("anon_inode:[io_uring]", os.path.join(p.root, "51", "fd", "4"))
+        kcover._state["uring_seen"].clear()
+        from arx.modules import provenance
+        with mock.patch.object(provenance, "package_of", lambda exe: "mariadb-server" if "mariadb" in exe else None):
+            got = kcover.io_uring_scan(proc=p.root, budget_s=5)
+        self.assertEqual([(f["kind"], f["target"]["exe"]) for f in got], [("io_uring_use", "/opt/x/agent")])
+        self.assertTrue((kcover._load().get("io_uring") or {}).get("users") is not None)
+
+
+class Audit(unittest.TestCase):
+    def test_process_vm_readv_on_sshd_and_user_namespaces(self):
+        p = FakeProc()
+        self.addCleanup(p.close)
+        p.add(722, 1, 7, exe="/usr/sbin/sshd", comm="sshd")
+        line = ('type=SYSCALL msg=audit(1700000000.123:42): arch=c000003e syscall=310 success=yes exit=64 a0=2d2 '
+                'a1=7ffc a2=1 a3=7ffd items=0 ppid=1 pid=4100 auid=1001 uid=0 exe="/tmp/dump" key="arx_procmem"')
+        uns = ('type=SYSCALL msg=audit(1700000001.000:43): arch=c000003e syscall=272 success=yes exit=0 '
+               'a0=10000000 pid=4200 auid=1001 uid=1001 exe="/usr/bin/unshare" key="arx_userns"')
+        privwatch.reset()
+        self.addCleanup(privwatch.reset)
+        got = kcover.audit_events({0}, {"arx_procmem": [[line]], "arx_userns": [[uns]]}, proc=p.root)
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["victim_comm"]) for f in got],
+                         [("memory_access", "crit", "sshd")])
+        self.assertEqual(list(privwatch._userns)[0]["pid"], 4200)
+
+    def test_the_rules_and_their_presence(self):
+        rules = kcover.audit_rules("b64")
+        self.assertEqual({r[-1] for r in rules}, {kcover.AUDIT_PROCMEM, kcover.AUDIT_USERNS})
+        listed = "-a always,exit -F arch=b64 -S process_vm_readv -F success=1 -F key=arx_procmem"
+        self.assertTrue(kcover.rule_present(rules[0], listed))
+        self.assertFalse(kcover.rule_present(rules[1], listed))
+        from arx.modules import sensors
+        self.assertIn(kcover.AUDIT_PROCMEM, sensors.AUDIT_KEYS)
+
+
+class Wipers(unittest.TestCase):
+    """H7: borrados masivos (FAN_DELETE con FID) y ficheros del sistema machacados."""
+
+    def fid_event(self, mask, pid, dirkey: bytes, name: bytes | None):
+        handle = struct.pack("=Ii", 8, 1) + dirkey.ljust(8, b"\0")
+        info = b"\0" * 8 + handle + ((name + b"\0") if name else b"")
+        itype = 2 if name else 1
+        rec = struct.pack("=BBH", itype, 0, 4 + len(info)) + info
+        rec += b"\0" * (-len(rec) % 4)
+        ev = struct.pack("=IBBHQii", 24 + len(rec), 3, 0, 24, mask, -1, pid) + rec
+        return ev
+
+    def test_parse_fid(self):
+        data = self.fid_event(ransomware.FAN_DELETE, 77, b"dirA", b"f1") + \
+            self.fid_event(ransomware.FAN_CREATE, 77, b"dirB", None)
+        got = ransomware.parse_fid(data)
+        self.assertEqual([(m, p, n) for m, p, _k, n in got], [(ransomware.FAN_DELETE, 77, b"f1"),
+                                                             (ransomware.FAN_CREATE, 77, None)])
+        self.assertNotEqual(got[0][2], got[1][2])
+
+    def test_mass_deletion_without_creating_crosses_the_threshold(self):
+        t = [0.0]
+        d = ransomware.Deletes(now=lambda: t[0])
+        hit = None
+        for i in range(ransomware.DELETE_MIN):
+            hit = d.add(9, ransomware.FAN_DELETE, b"dir%d" % (i % 3), b"f%d" % i) or hit
+        self.assertIsNotNone(hit)
+        # un `mv` que mueve dentro de las raíces (crea tanto como borra) no
+        d2 = ransomware.Deletes(now=lambda: t[0])
+        for i in range(ransomware.DELETE_MIN):
+            d2.add(9, ransomware.FAN_MOVED_FROM, b"dir%d" % (i % 3), b"f%d" % i)
+            self.assertIsNone(d2.add(9, ransomware.FAN_MOVED_TO, b"dst", b"f%d" % i))
+
+    def test_judging_whose_data_it_was(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        dirs = [os.path.join(root, "home", u, "docs") for u in ("ana", "luis")] + [os.path.join(root, "home", "ana",
+                                                                                                 "fotos")]
+        for d_ in dirs:
+            os.makedirs(d_)
+        w = ransomware.Watch([os.path.join(root, "home")], enforce=lambda: False)
+        keys = []
+        for i, d_ in enumerate(dirs):
+            k = b"k%d" % i
+            w._dir_paths[k] = d_
+            keys.append(k)
+        dels = [(keys[i % 3], b"f%d" % i) for i in range(40)]
+        me = os.getuid()
+        info = {"pid": 5, "exe": "/tmp/wiper", "uid": me, "uids": [me], "start": 1, "ppid": 1}
+        ransomware._pending.clear()
+        with mock.patch.object(response, "_is_own_process", return_value=False):
+            f = w.judge_deletes(5, dels, proc=lambda pid: dict(info), admins={0})
+        self.assertIsNotNone(f)    # dos árboles (/home/ana y /home/luis)
+        self.assertEqual((f["kind"], f["sev"], f["item"]), ("data_destruction", "crit", "-|/tmp/wiper"))
+        # lo propio en un solo árbol: el `rm -rf` de tu proyecto
+        only = [(keys[i % 2 * 2], b"g%d" % i) for i in range(40)]
+        with mock.patch.object(response, "_is_own_process", return_value=False):
+            self.assertIsNone(w.judge_deletes(5, only, proc=lambda pid: dict(info), admins={0}))
+
+    def test_system_files_turned_into_random_bytes(self):
+        self.assertTrue(ransomware.destroyed_system("/etc/x", os.urandom(4096)))
+        self.assertFalse(ransomware.destroyed_system("/etc/x", b"# config\nkey = value\n" * 300))
+        self.assertFalse(ransomware.destroyed_system("/usr/lib/systemd/x", b"\x7fELF" + os.urandom(4092)))
+        self.assertFalse(ransomware.destroyed_system("/boot/initrd", b"\x28\xb5\x2f\xfd" + os.urandom(4092)))
+        self.assertIsNone(ransomware.destroyed_system("/etc/x", os.urandom(100)))
+        self.assertTrue(ransomware.under_system("/usr/lib/systemd/system/sshd.service"))
+        self.assertFalse(ransomware.under_system("/etcetera/x"))
+
+    def test_tree_of(self):
+        roots = ["/home", "/var/www"]
+        self.assertEqual(ransomware.tree_of("/home/ana/docs/x", roots), "/home/ana")
+        self.assertEqual(ransomware.tree_of("/var/www/shop/img", roots), "/var/www/shop")
+
+
+class Critical(unittest.TestCase):
+    def test_a_critical_binary_that_no_longer_matches_its_package(self):
+        from arx.modules import provenance
+        kcover._state["critical_todo"] = ["/usr/sbin/sshd", "/usr/bin/sudo"]
+        with mock.patch.object(provenance, "package_of", lambda p: "openssh-server" if "sshd" in p else "sudo"), \
+                mock.patch.object(provenance, "_intact_uncached", lambda p, pkg: pkg != "openssh-server"), \
+                mock.patch.object(response, "_package_manager_running", return_value=False):
+            got = kcover.critical_check(0.0)
+        self.assertEqual([(f["kind"], f["target"]["path"]) for f in got],
+                         [("system_binary_modified", "/usr/sbin/sshd")])
+        self.assertEqual(attack.technique_ids("system_binary_modified"), ["T1554"])
+
+    def test_nothing_while_a_package_transaction_runs(self):
+        kcover._state["critical_todo"] = ["/usr/sbin/sshd"]
+        with mock.patch.object(response, "_package_manager_running", return_value=True):
+            self.assertEqual(kcover.critical_check(0.0), [])
+
+
+class Proposals(unittest.TestCase):
+    def setUp(self):
+        self.sys = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.sys, True)
+        from arx.modules import hardening
+        self.hardening = hardening
+        old = hardening.PROC_SYS
+        hardening.PROC_SYS = self.sys
+        self.addCleanup(setattr, hardening, "PROC_SYS", old)
+
+    def put(self, key, value):
+        path = os.path.join(self.sys, *key.split("."))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").write(value)
+
+    def test_only_after_days_of_watching_and_only_what_nothing_used(self):
+        self.put("kernel.io_uring_disabled", "0")
+        self.put("kernel.unprivileged_userns_clone", "1")
+        from arx import config
+        config.write_json(kcover._path(), {"since": time.time() - 3600, "io_uring": {}, "userns": {}})
+        self.assertEqual(kcover.conditional_sysctls(), {})                 # aún no lleva días mirando
+        config.write_json(kcover._path(), {"since": time.time() - 5 * 86400, "io_uring": {"root": True},
+                                           "userns": {"root": True}})
+        got = kcover.conditional_sysctls()
+        self.assertEqual(got["kernel.io_uring_disabled"][0], "1")         # solo root lo usó
+        self.assertEqual(got["kernel.unprivileged_userns_clone"][0], "0")
+        ids = {p["id"] for p in self.hardening.sysctl_proposals()}
+        self.assertIn("sysctl:kernel.io_uring_disabled", ids)
+        config.write_json(kcover._path(), {"since": time.time() - 5 * 86400, "io_uring": {"users": True},
+                                           "userns": {"users": True}})
+        self.assertEqual(kcover.conditional_sysctls(), {})
+
+    def test_agent_forwarding(self):
+        from arx import config
+        config.write_json(kcover._path(), {"since": time.time() - 5 * 86400})
+        self.assertFalse(kcover.agent_forwarding_used())
+        kcover.agent_scan("Num ...\n0000: 2 0 10000 1 1 18 /tmp/ssh-AbC/agent.99\n")
+        self.assertTrue(kcover.agent_forwarding_used())
+
+
+class Settings(unittest.TestCase):
+    def test_kernel_guard_setting(self):
+        self.assertEqual(kguard.settings({})["mode"], "enforce")
+        self.assertEqual(kguard.settings({"kernel": {"guard": "observe"}})["mode"], "observe")
+        self.assertEqual(kguard.settings({"kernel": {"guard": "nonsense"}})["mode"], "enforce")
+        from arx.modules import config_cli
+        self.assertEqual(config_cli._schema()["kernel.guard"]["default"], "enforce")
+
+    def test_weakening_it_through_the_configuration_is_refused(self):
+        from arx.modules import selfprotect
+        k = selfprotect.Keeper({"kernel": {"guard": "observe"}})
+        k.kc_mode = "enforce"
+        with mock.patch("arx.modules.bpflsm.available", return_value=(False, "test")):
+            k._sync_kcover()
+        self.assertEqual(k.kc_mode, "enforce")
+        self.assertEqual(k.events[-1]["action"], "self_kcover_config_refused")
+        got = selfprotect.findings(k.events)
+        self.assertEqual((got[0]["kind"], got[0]["sev"]), ("self_tamper", "high"))
+
+
+if __name__ == "__main__":
+    unittest.main()
