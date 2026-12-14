@@ -204,6 +204,28 @@ test("vote: si el caso existe y el jurado latió; único por (caso, jurado); ≤
   assert.deepEqual([over.status, over.body.error], [429, "quota"]);
 });
 
+test("vote: el Worker nuevo con la base aún sin la migración 0002 sigue aceptando votos (solo el tope por jurado)",
+  async () => {
+    const { D1 } = await import("./lib/d1.mjs");
+    const env = makeEnv({ DB: new D1({ upTo: "0001_init.sql" }) });
+    const { caseId } = await withCase(env);
+    const juror = await keypair();
+    assert.equal((await post(env, "/network/v1/beat", bodies.beat(juror), juror, { ip: "198.18.9.9" })).status, 200);
+    const cases = [caseId, ...Array.from({ length: 50 }, (_, i) => i.toString(16).padStart(64, "0"))];
+    publishPanels(env, Object.fromEntries(cases.map((c) => [c, [juror.pub]])));
+    assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId), juror)).body, { ok: true });
+    assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId, NOW + 1), juror)).body,
+      { ok: true, dup: true });
+    const ins = env.DB.db.prepare("INSERT INTO reports (case_id, node, payload, sig, rx_at, seq) VALUES (?, 'n', 'p', 's', ?, ?)");
+    for (let i = 0; i < 50; i++) ins.run(i.toString(16).padStart(64, "0"), NOW, 1000 + i);
+    for (let i = 0; i < 49; i++) {
+      assert.equal((await post(env, "/network/v1/vote", bodies.vote(juror, i.toString(16).padStart(64, "0")), juror))
+        .status, 200, `#${i}`);
+    }
+    const over = await post(env, "/network/v1/vote", bodies.vote(juror, (49).toString(16).padStart(64, "0")), juror);
+    assert.deepEqual([over.status, over.body.error, over.body.scope], [429, "quota", "juror"]);
+  });
+
 test("export: solo con la llave del NAS (y nunca con NAS_PUBKEY vacía); forma de la petición", async () => {
   const nas = await keypair();
   const cursor = { nodes: 0, reports: 0, votes: 0, samples: 0 };

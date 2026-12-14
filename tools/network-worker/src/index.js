@@ -291,19 +291,31 @@ async function vote({ env, now, e, a }) {
   let panel = await panelOf(env, o.case_id, now);
   if (!panel || !panel.has(e.node)) panel = await panelOf(env, o.case_id, now, true); // otro aislado pudo verlo ya
   if (!panel || !panel.has(e.node)) throw new HttpError(403, { error: "not on the panel" });
-  const counts = [
+  let counts = [
     ["juror", "(SELECT COUNT(*) FROM votes WHERE juror = ?2 AND rx_at > ?5)", MAX_VOTES_PER_DAY],
     ["prefix", "(SELECT COUNT(*) FROM votes WHERE prefix_h IS ?6 AND rx_at > ?5)", PER_PREFIX_DAY.votes],
   ];
-  const args = [o.case_id, e.node, e.text, now, now - DAY, a.prefix_h];
-  const r = await env.DB.prepare(
-    "INSERT INTO votes (case_id, juror, sealed, rx_at, prefix_h, seq) " +
-    `SELECT ?1, ?2, ?3, ?4, ?6, ${nextSeq("votes")} ` +
+  let args = [o.case_id, e.node, e.text, now, now - DAY, a.prefix_h];
+  const insert = (withPrefix) => env.DB.prepare(
+    `INSERT INTO votes (case_id, juror, sealed, rx_at, ${withPrefix ? "prefix_h, " : ""}seq) ` +
+    `SELECT ?1, ?2, ?3, ?4, ${withPrefix ? "?6, " : ""}${nextSeq("votes")} ` +
     "WHERE EXISTS (SELECT 1 FROM reports WHERE case_id = ?1) " +
     `AND EXISTS (SELECT 1 FROM nodes WHERE node = ?2 AND rx_at >= ?4 - ${BEAT_RECENT_S}) ` +
     `AND ${counts.map(([, q, max]) => `${q} < ${max}`).join(" AND ")} ` +
     "ON CONFLICT(case_id, juror) DO NOTHING",
   ).bind(...args).run();
+  let r;
+  try {
+    r = await insert(true);
+  } catch (err) {
+    // 0.1.2 (tercera ronda, O-D): el Worker nuevo desplegado antes que la migración 0002 (sin `votes.prefix_h`) no
+    // deja la red sin votos: entra con el tope por jurado, como en 0.1.1.1, hasta que se aplique la migración
+    // (SQLite: «table votes has no column named prefix_h» o «no such column: prefix_h»; D1 antepone D1_ERROR)
+    if (!/(?:no such column:?|has no column named)\s*prefix_h/i.test(String(err && err.message))) throw err;
+    counts = counts.slice(0, 1);
+    args = args.slice(0, 5);
+    r = await insert(false);
+  }
   if (r.meta.changes) return json(200, { ok: true });
   if (await env.DB.prepare("SELECT 1 AS x FROM votes WHERE case_id = ?1 AND juror = ?2").bind(o.case_id, e.node)
     .first()) return json(200, { ok: true, dup: true });

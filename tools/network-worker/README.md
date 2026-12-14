@@ -81,6 +81,24 @@ wrangler deploy
 Staging (`workers.dev`, `NET = "lab"`, its own D1, no routes): the same with `--env staging` and the
 `arx-network-staging` database.
 
+### Upgrade (an existing network)
+
+Apply the new migrations first, staging and then production, and deploy after them. `wrangler d1 migrations apply`
+only runs the files the database has not seen yet (it keeps its own list in `d1_migrations`).
+
+```sh
+cd tools/network-worker
+wrangler d1 migrations list  arx-network-staging --remote --env staging   # what is still to apply
+wrangler d1 migrations apply arx-network-staging --remote --env staging
+wrangler deploy --env staging                    # then check staging (a heartbeat and a vote)
+wrangler d1 migrations apply arx-network --remote
+wrangler deploy
+```
+
+From 0.1.1.1 to 0.1.2 the migration is `0002_votes_prefix.sql` (the per-prefix vote limit). If the new Worker goes
+out before it, votes still go in with the per-juror limit only, as in 0.1.1.1, until the migration is applied; nothing
+else depends on it.
+
 ## Tests
 
 ```sh
