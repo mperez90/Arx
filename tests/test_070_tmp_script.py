@@ -203,7 +203,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0][0], script)
         self.assertIs(kept[0][1]["remove"], False)                    # se copia, no se mueve
-        self.assertTrue(kept[0][1]["source"])                         # del descriptor ya abierto (sin seguir enlaces)
+        self.assertIsInstance(kept[0][1]["fd"], int)                  # del descriptor ya abierto (sin seguir enlaces)
 
 
 class EvidenceDevices(unittest.TestCase):

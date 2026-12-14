@@ -7115,4 +7115,33 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · contención-acciones
+    'larger than the per-file limit of the vault ({n} MiB)':
+        'mayor que el tope por fichero del vault ({n} MiB)',
+    'the vault is at its quota ({n} MiB)':
+        'el vault está en su cuota ({n} MiB)',
+    'only its hash and metadata were kept ({why}); the file was not moved':
+        'solo se guardaron su hash y sus metadatos ({why}); el fichero no se movió',
+    '{dest}: only its hash was kept ({why}); the file was never moved, so nothing goes back':
+        '{dest}: solo se guardó su hash ({why}); el fichero nunca se movió, así que no hay nada que devolver',
+    ' · frozen in its cgroup: a kill -CONT does not resume it':
+        ' · congelado en su cgroup: un kill -CONT no lo reanuda',
+    '{base} is a shared program (a shell, an interpreter, a system service): nothing is contained by its name, only a concrete process':
+        '{base} es un programa compartido (una shell, un intérprete, un servicio del sistema): no se contiene nada por su nombre, solo un proceso concreto',
+    '{exe} lives in a system directory: its processes are not all suspended at once (other services may use it); review it':
+        '{exe} está en un directorio del sistema: no se suspenden todos sus procesos a la vez (pueden usarlo otros servicios); revísalo',
+    '{base} is a shared or system program: nothing is ended by its name, only the concrete processes Arx held':
+        '{base} es un programa compartido o del sistema: no se termina nada por su nombre, solo los procesos concretos que Arx retuvo',
+    'could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)':
+        'no se pudieron encender las SYN cookies ({e}): hazlo con  sysctl -w net.ipv4.tcp_syncookies=1  (y net.ipv4.tcp_syncookies = 1 en /etc/sysctl.d/ para que dure)',
+    '{n} file(s) it left were NOT moved (too large for the vault, or the vault is full): {paths}':
+        '{n} fichero(s) que dejó NO se movieron (demasiado grandes para el vault, o el vault está lleno): {paths}',
+    'files left by {user}':
+        'ficheros que dejó {user}',
+    '      only its hash and metadata: too large or the vault was full; the file was not moved':
+        '      solo su hash y sus metadatos: demasiado grande o el vault estaba lleno; el fichero no se movió',
+    "space Arx's vault may use for evidence, in MB (copies of the watched files always fit)":
+        'espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados siempre caben)',
+    'largest file Arx keeps a copy of as evidence, in MB (above it: only its hash, and it is not moved)':
+        'fichero más grande del que Arx guarda copia como evidencia, en MB (por encima: solo su hash, y no se mueve)',
 }

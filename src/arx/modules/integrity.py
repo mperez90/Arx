@@ -352,11 +352,14 @@ def _read_safely(path: str) -> tuple[dict | None, bytes | None]:
     if not stat.S_ISREG(st.st_mode):
         meta["special"] = stat.S_IFMT(st.st_mode)  # un FIFO o un dispositivo donde va configuración
         return meta, None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
+    # Revisión 0.1.2, 03-H4: entre el lstat y el open, un directorio del camino (`~/.config/systemd/user/x.wants`) se
+    # puede cambiar por un enlace a /dev, y el open de `…/x.wants/watchdog` abría el dispositivo del servidor (abrirlo
+    # arma el watchdog). Se abre con O_PATH, se mira que sea un fichero regular y ESE inodo, y solo entonces se lee.
+    from arx.modules import safepath
+    got = safepath.open_regular(path, expect=(st.st_dev, st.st_ino), strict=False)
+    if got is None:
         return meta, None
-    with os.fdopen(fd, "rb") as f:
+    with os.fdopen(got[0], "rb") as f:
         fst = os.fstat(f.fileno())
         if not stat.S_ISREG(fst.st_mode):
             return meta, None

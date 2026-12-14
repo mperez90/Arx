@@ -117,6 +117,14 @@ def _schema() -> dict[str, dict]:
                               "doc": tr("networks that count as inside the server's network for arx remote (besides its own)")},
         "remote.breakglass_delay_min": {"type": "int", "min": 5, "max": 240, "default": 15,
                                         "doc": tr("minutes a sensitive change requested from outside waits, so you can cancel it")},
+        # 0.1.2 (03-H11): la evidencia no llena el disco
+        "vault.quota_mb": {"type": "int", "min": 64, "max": 1 << 20, "default": _d("response", "VAULT_QUOTA_MB", 2048),
+                           "doc": tr("space Arx's vault may use for evidence, in MB (copies of the watched files "
+                                     "always fit)")},
+        "vault.max_file_mb": {"type": "int", "min": 1, "max": 1024,
+                              "default": _d("response", "VAULT_FILE_MAX_MB", 64),
+                              "doc": tr("largest file Arx keeps a copy of as evidence, in MB (above it: only its hash, "
+                                        "and it is not moved)")},
     }
     for k, (lo, hi) in limits.items():
         s[f"flood.{k}"] = {"type": "int", "min": lo, "max": hi, "default": flood.get(k),

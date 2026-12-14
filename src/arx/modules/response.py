@@ -89,7 +89,15 @@ NET_TTL_MIN = (1440, 10080)
 # «kept» si lo mantiene (sin plazo, sin recordatorios); «permanent» si lo hace permanente (también se repone aunque
 # se pierda el registro de bloqueos). Levantarlo es deshacerlo (`arx blocks lift`, con la palabra o el código).
 BLOCK_DECISIONS = ("pending", "kept", "permanent")
-MAX_QUARANTINE_BYTES = 1024 * 1024 * 1024
+# Revisión 0.1.2, 03-H11: la evidencia llenaba el disco por su propio mecanismo (1 GiB por copia; el barrido de una
+# intrusión, hasta 4000 ficheros de 256 MiB: 4000 ficheros dispersos con +x en /tmp eran 1 TB en el vault). Ahora: un
+# tope por fichero (lo que supera el tope deja solo su hash y sus metadatos, y no se mueve de su sitio), una cuota de
+# todo el vault (contada en bloques de verdad; las copias de los ficheros vigilados tienen prioridad: no se les niega
+# sitio), copia que conserva los huecos de un fichero disperso y una sola copia por contenido (enlace duro). Los dos
+# topes se ajustan con `arx config set vault.quota_mb|vault.max_file_mb`.
+VAULT_QUOTA_MB = 2048
+VAULT_FILE_MAX_MB = 64
+VAULT_HASH_MAX = 256 * 1024 * 1024   # por encima, ni el hash entero: el del primer MiB y el tamaño (CPU acotada)
 # W0 (0.1.0): el freno es por clase y por origen, con un techo total. Antes era uno solo de 5 por hora y un atacante lo
 # agotaba a propósito con cinco acciones baratas (cinco IP escaneando) para que lo siguiente ya no se contuviera.
 MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde venga
@@ -321,8 +329,7 @@ def _keep_script(path: str, pid=None) -> str:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return tr("not a regular file: no copy")
-        q = quarantine_file(path, source=f"/proc/self/fd/{fd}" if os.path.isdir("/proc/self/fd") else where,
-                            remove=False)
+        q = quarantine_file(path, fd=fd, remove=False)   # ese mismo descriptor (03-H4)
     finally:
         os.close(fd)
     return tr("copy of the script kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
@@ -2072,35 +2079,23 @@ def _read_for_vault(path: str) -> tuple[bytes, os.stat_result, str | None] | Non
     """(contenido, stat, etiqueta) de un fichero a respaldar, todo del MISMO descriptor: leer por ruta y mirar sus
     metadatos por ruta otra vez dejaba a un usuario emparejar el contenido de un secreto con su propio dueño. Un enlace
     en el último tramo solo se sigue si es de root y vive en un directorio de root que nadie más puede escribir (la
-    regla de safepath): un ~/.ssh/authorized_keys → /etc/shadow no se respalda."""
-    from arx.modules import selinux
-    try:
-        lst = os.lstat(path)
-    except OSError:
+    regla de safepath): un ~/.ssh/authorized_keys → /etc/shadow no se respalda.
+
+    Revisión 0.1.2, 03-H4: el descriptor es el de `safepath.open_regular` (O_PATH y `fstat` antes de abrir de verdad;
+    los directorios del camino, sin enlaces de usuario): con `~/.config/systemd/user/x.wants` cambiado por un enlace a
+    /dev entre mirar y abrir, el `open()` de `…/x.wants/watchdog` armaba el watchdog del servidor. Y con tope (03-H11):
+    un ~/.bashrc de 600 MiB ya no se lee entero en la memoria de Arx (512 MiB)."""
+    from arx.modules import safepath, selinux
+    got = safepath.open_regular(path, trusted_link=True)
+    if got is None:
         return None
-    if stat.S_ISLNK(lst.st_mode):
-        try:
-            parent = os.stat(os.path.dirname(path) or "/")
-        except OSError:
-            return None
-        trusted = (0, os.geteuid())  # root, o quien corre Arx (en el servicio es lo mismo)
-        if lst.st_uid not in trusted or parent.st_uid not in trusted or parent.st_mode & 0o022:
-            return None
-        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
-    else:
-        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0)
+    fd, st = got
     try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_QUARANTINE_BYTES:
+        cap = _vault_limits()[1]
+        if st.st_size > cap:
             return None
-        chunks = []
-        while chunk := os.read(fd, 1 << 20):
-            chunks.append(chunk)
-        return b"".join(chunks), st, selinux.label_of(fd)
+        data = safepath.read_fd(fd, cap + 1)
+        return (data, st, selinux.label_of(fd)) if len(data) <= cap else None
     except OSError:
         return None
     finally:
@@ -2134,51 +2129,246 @@ def _restore_label(path: str, meta: dict, mode: int) -> str | None:
     return selinux.default_label(path, stat.S_IFREG | (mode & 0o777))
 
 
+def _vault_limits(cfg: dict | None = None) -> tuple[int, int]:
+    """(cuota del vault, tope por fichero) en bytes: los de `arx config` (vault.quota_mb, vault.max_file_mb) o los de
+    por defecto. Un valor raro no desactiva nada: se queda en sus límites."""
+    if cfg is None:
+        try:
+            cfg = config.load_config() or {}
+        except Exception:  # noqa: BLE001 - sin configuración legible, los de por defecto
+            cfg = {}
+    v = cfg.get("vault") if isinstance(cfg.get("vault"), dict) else {}
+
+    def mb(key, default, lo, hi):
+        try:
+            n = int(v.get(key, default))
+        except (TypeError, ValueError):
+            n = default
+        return min(max(n, lo), hi) << 20
+    return mb("quota_mb", VAULT_QUOTA_MB, 64, 1 << 20), mb("max_file_mb", VAULT_FILE_MAX_MB, 1, 1024)
+
+
+_usage: dict = {"t": None, "n": 0}
+USAGE_TTL_S = 30
+
+
+def vault_usage(fresh: bool = False) -> int:
+    """Lo que ocupa el vault en disco (bloques de verdad: un fichero disperso cuenta lo que tiene, y un contenido
+    repetido, enlazado, una vez). Se mide como mucho cada USAGE_TTL_S y se suma lo que Arx copia entre medias: el
+    barrido de una intrusión no recorre el vault una vez por fichero."""
+    if not fresh and _usage["t"] is not None and time.monotonic() - _usage["t"] < USAGE_TTL_S:
+        return _usage["n"]
+    seen, total = set(), 0
+    try:
+        with os.scandir(_vault_dir()) as it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) not in seen:
+                    seen.add((st.st_dev, st.st_ino))
+                    total += st.st_blocks * 512
+    except OSError:
+        pass
+    _usage.update(t=time.monotonic(), n=total)
+    return total
+
+
+_ZEROS = bytes(1 << 20)
+
+
+def _copy_sparse(src: int, dst: int, size: int, digest) -> int:
+    """Copia `size` bytes de `src` a `dst` sin escribir los huecos (SEEK_DATA/SEEK_HOLE: 03-H11, un fichero disperso de
+    256 MiB con 4 KiB de datos ocupa 4 KiB en el vault) y hashea el contenido entero, huecos incluidos (son ceros). Lee
+    por pread: nada que dependa de la posición del descriptor de quien lo abrió. Devuelve los bytes copiados (si el
+    fichero menguó mientras, menos)."""
+    seek_data, seek_hole = getattr(os, "SEEK_DATA", None), getattr(os, "SEEK_HOLE", None)
+    off = 0
+    while off < size:
+        data_at = off
+        if seek_data is not None:
+            try:
+                data_at = min(os.lseek(src, off, seek_data), size)
+            except OSError as e:
+                data_at = size if e.errno == errno.ENXIO else off   # ENXIO: de aquí al final, hueco
+        while off < data_at:   # el hueco: ceros en el hash, nada en el disco
+            n = min(len(_ZEROS), data_at - off)
+            digest.update(memoryview(_ZEROS)[:n])
+            off += n
+        if off >= size:
+            break
+        hole_at = size
+        if seek_hole is not None:
+            try:
+                hole_at = min(max(os.lseek(src, off, seek_hole), off + 1), size)
+            except OSError:
+                hole_at = size
+        while off < hole_at:
+            chunk = os.pread(src, min(1 << 20, hole_at - off), off)
+            if not chunk:
+                os.ftruncate(dst, off)
+                return off
+            digest.update(chunk)
+            view = memoryview(chunk)
+            pos = off
+            while view:
+                n = os.pwrite(dst, view, pos)
+                view, pos = view[n:], pos + n
+            off += len(chunk)
+    os.ftruncate(dst, size)   # el tamaño lógico (y el hueco del final, si lo hay)
+    return size
+
+
+def _hash_only(fd: int, size: int) -> dict:
+    """El hash de lo que no cabe: entero hasta VAULT_HASH_MAX; por encima, el del primer MiB (un fichero de 1 TB
+    disperso no puede tener a Arx hasheando ceros una hora)."""
+    if size <= VAULT_HASH_MAX:
+        h = hashlib.sha256()
+        off = 0
+        while off < size:
+            chunk = os.pread(fd, min(1 << 20, size - off), off)
+            if not chunk:
+                break
+            h.update(chunk)
+            off += len(chunk)
+        return {"sha256": h.hexdigest()}
+    return {"sha256": None, "head_sha256": hashlib.sha256(os.pread(fd, 1 << 20, 0)).hexdigest()}
+
+
+def _same_blob(manifest: dict, digest: str, size: int, exclude: str) -> str | None:
+    """Una copia que ya está en el vault con ese mismo contenido (para enlazarla en vez de copiarla otra vez)."""
+    for q, m in manifest.items():
+        if q == exclude or not isinstance(m, dict) or m.get("sha256") != digest or m.get("hash_only") \
+                or not m.get("quarantined_from"):
+            continue
+        try:
+            st = os.stat(q, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size == size and os.path.dirname(q) == str(_vault_dir()):
+            return q
+    return None
+
+
+_MAGIC_SOURCE = re.compile(r"/proc/\d+/exe|/proc/self/fd/\d+|/dev/fd/\d+")
+
+
+def _open_evidence(path: str, source: str | None) -> tuple[int, os.stat_result] | None:
+    """El descriptor de lo que se va a guardar (03-H4): nunca un `open()` crudo de una ruta que pueda tocar otro.
+    `/proc/<pid>/exe` o `/proc/self/fd/N`: el inodo exacto, por su enlace mágico; cualquier otra ruta, por
+    `safepath.open_regular` (sin enlaces de usuario, sin abrir lo que no sea un fichero regular)."""
+    from arx.modules import safepath
+    where = source or path
+    if isinstance(where, str) and _MAGIC_SOURCE.fullmatch(where):
+        return safepath.open_source(where)
+    return safepath.open_regular(where)
+
+
 def quarantine_file(path: str, source: str | None = None, remove: bool = True,
-                    restorable: bool | None = None, bfp: str | None = None) -> str | None:
+                    restorable: bool | None = None, bfp: str | None = None,
+                    fd: int | None = None) -> str | None:
     """Mueve un fichero al vault en cuarentena (evidencia preservada). Devuelve su ruta.
 
     `source` es de dónde leerlo si ya no está en `path`: un dropper que se borró a sí mismo solo
-    sigue en /proc/<pid>/exe. Lo que controla el atacante no debe colgar a Arx: un FIFO en la ruta
-    bloquearía `open()` para siempre, y un fichero enorme llenaría el disco de evidencia.
-    """
+    sigue en /proc/<pid>/exe. `fd`, un descriptor ya validado por quien llama (lo cierra él). Lo que
+    controla el atacante no debe colgar a Arx: un FIFO en la ruta bloquearía `open()` para siempre, un
+    enlace a un dispositivo lo abriría (03-H4), y un fichero enorme llenaría el disco de evidencia (03-H11).
+
+    Lo que supera el tope por fichero, o no cabe en la cuota del vault, deja solo su hash y sus metadatos
+    en el manifiesto y NO se mueve de su sitio (moverlo sin copia sería irreversible): devuelve None, como
+    cuando no se pudo guardar, y queda en el registro (`evidence_hash_only`)."""
+    own = None
+    if fd is None:
+        got = _open_evidence(path, source)
+        if got is None:
+            return None
+        own, st = got
+        fd = own
+    else:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
     try:
-        fd = os.open(source or path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        return _keep(fd, st, path, remove, restorable, bfp)
     except OSError:
         return None
+    finally:
+        if own is not None:
+            os.close(own)
+
+
+def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool | None,
+          bfp: str | None) -> str | None:
+    from arx.modules import safepath, selinux
+    quota, cap = _vault_limits()
+    stamp = f"{_now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}-{os.path.basename(path)[:100]}"
+    meta = {"quarantined_from": path, "mode": st.st_mode & 0o777, "uid": st.st_uid, "gid": st.st_gid,
+            "size": st.st_size, "at": _iso(_now()), **({"bfp": bfp} if bfp else {})}
+    label = selinux.label_of(fd)  # la del fichero que se leyó, para devolverlo como era
+    if label:
+        meta["selinux"] = label
+    why = None
+    if st.st_size > cap:
+        why = tr("larger than the per-file limit of the vault ({n} MiB)", n=cap >> 20)
+    elif vault_usage() + min(st.st_blocks * 512, st.st_size) > quota:
+        why = tr("the vault is at its quota ({n} MiB)", n=quota >> 20)
+    if why:
+        # solo el hash y los metadatos: nada sale de su sitio sin una copia que lo pueda devolver
+        q = _vault_dir() / f"h-{stamp}"
+        entry = {**meta, **_hash_only(fd, st.st_size), "hash_only": True, "copy": True, "why": why}
+        manifest = config.read_json(_vault_manifest_path(), {})
+        manifest[str(q)] = entry
+        config.write_json(_vault_manifest_path(), manifest)
+        record({"kind": "evidence_hash_only", "sev": "med", "detail": path,
+                "result": tr("only its hash and metadata were kept ({why}); the file was not moved", why=why)})
+        return None
+    q = _vault_dir() / f"q-{stamp}"
     digest = hashlib.sha256()
-    q = _vault_dir() / (f"q-{_now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}-"
-                        f"{os.path.basename(path)[:100]}")
-    from arx.modules import selinux
-    with os.fdopen(fd, "rb") as src:
-        st = os.fstat(src.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_QUARANTINE_BYTES:
-            return None
-        label = selinux.label_of(src.fileno())  # la del fichero que se leyó, para devolverlo como era
-        out = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(out, "wb") as dst:
-            while chunk := src.read(1024 * 1024):
-                digest.update(chunk)
-                dst.write(chunk)
+    out = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        size = _copy_sparse(fd, out, st.st_size, digest)
+    except OSError:
+        os.close(out)
+        os.unlink(q)
+        raise
+    meta.update(sha256=digest.hexdigest(), size=size)
     manifest = config.read_json(_vault_manifest_path(), {})
-    manifest[str(q)] = {"quarantined_from": path, "sha256": digest.hexdigest(),
-                        "mode": st.st_mode & 0o777, "uid": st.st_uid, "gid": st.st_gid,
-                        **({"selinux": label} if label else {}), "at": _iso(_now()),
-                        # solo una copia (memfd, contenedor, minero): nada salió de su sitio y nada vuelve a él. La
-                        # ruta puede ser la de dentro de un contenedor: «restaurarla» crearía el binario en el host
-                        **({} if (remove if restorable is None else restorable) else {"copy": True}),
-                        **({"bfp": bfp} if bfp else {})}
+    same = _same_blob(manifest, meta["sha256"], size, str(q))
+    if same:   # el mismo contenido ya está: un enlace duro en vez de otra copia (cada entrada sigue con su id)
+        os.close(out)
+        try:
+            os.unlink(q)
+            os.link(same, q)
+            meta["dedup"] = os.path.basename(same)
+        except OSError:
+            if not os.path.exists(q):
+                return None
+    else:
+        try:
+            _usage["n"] += os.fstat(out).st_blocks * 512
+        finally:
+            os.close(out)
+    # solo una copia (memfd, contenedor, minero): nada salió de su sitio y nada vuelve a él. La ruta puede ser la de
+    # dentro de un contenedor: «restaurarla» crearía el binario en el host
+    if not (remove if restorable is None else restorable):
+        meta["copy"] = True
+    manifest[str(q)] = meta
     config.write_json(_vault_manifest_path(), manifest)
     if remove:  # W3: la evidencia de lo que corre sin fichero solo se copia (la ruta del host puede ser otra cosa)
-        from arx.modules import safepath
-        safepath.unlink(path)  # el fichero hostil sale de su sitio, sin seguir enlaces por el camino
+        # sin seguir enlaces por el camino, y solo si ese nombre sigue siendo lo que se copió (03-H4)
+        safepath.unlink(path, expect=(st.st_dev, st.st_ino))
     return str(q)
 
 
 def list_quarantine() -> list[dict]:
     manifest = config.read_json(_vault_manifest_path(), {})
     return [{"id": os.path.basename(q), "origin": m.get("quarantined_from"), "sha256": m.get("sha256"),
-             "at": m.get("at"), "copy": bool(m.get("copy")), "bfp": m.get("bfp")}
+             "at": m.get("at"), "copy": bool(m.get("copy")), "bfp": m.get("bfp"),
+             **({"hash_only": True, "size": m.get("size")} if m.get("hash_only") else {})}
             for q, m in manifest.items() if m.get("quarantined_from")]
 
 
@@ -2195,6 +2385,9 @@ def restore_quarantined(qid: str) -> str | None:
             return None
         meta = manifest[q]
         dest = meta["quarantined_from"]
+        if meta.get("hash_only"):   # 03-H11: no cupo; nada se movió y no hay copia que devolver
+            return tr("{dest}: only its hash was kept ({why}); the file was never moved, so nothing goes back",
+                      dest=printable(dest), why=str(meta.get("why") or "?"))
         if meta.get("copy"):
             return tr("{dest}: this is only an evidence copy; nothing was removed, so nothing goes back",
                       dest=printable(dest))
@@ -2369,18 +2562,23 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
     known = {p: m for p, m in known.items() if p not in own}
     current_files = [p for p in current_files if p not in own]
     restored, quarantined = [], []
+    from arx.modules import integrity
     for path, meta in known.items():
         bak = _vault_dir() / f"{hashlib.sha1(path.encode()).hexdigest()[:12]}.bak"
         try:
-            good = open(bak, "rb").read()
+            with open(bak, "rb") as f:   # el vault: de root, 0700, y cada copia con su tope (03-H11)
+                good = f.read()
         except OSError:
             continue
-        try:
-            now = open(path, "rb").read()
-        except OSError:
-            now = None  # el fichero crítico fue BORRADO: también se restaura
-        if now == good:
-            continue  # intacto: no tocar
+        # Revisión 0.1.2, 03-H4: lo que hay ahora en una ruta que puede escribir su usuario (~/.bashrc,
+        # ~/.ssh/authorized_keys) se mira sin seguir enlaces ni quedarse esperando: antes, `open(path).read()` seguía un
+        # enlace a /dev/zero (memoria sin fin), se colgaba para siempre en un FIFO y abría /dev/watchdog (reinicio). Se
+        # compara por su sha256 (el de `integrity`, de todo el fichero hasta MAX_HASH) y su tamaño.
+        cur, _data = integrity._read_safely(path)
+        if cur is not None and cur.get("size") == len(good) and \
+                cur.get("full_sha") == hashlib.sha256(good[:integrity.MAX_HASH]).hexdigest():
+            continue  # intacto: no tocar (el sha de integrity cubre hasta MAX_HASH; el tamaño, todo)
+        now = cur   # None: el fichero crítico fue BORRADO: también se restaura
         if now is not None:
             # la versión hostil no se pierde: es evidencia. Se copia y la buena la sustituye de golpe (W9): antes se
             # quitaba primero y había un instante sin /etc/shadow
@@ -4980,26 +5178,29 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
         return tr("invalid path: nothing moved"), None
     # El servidor web puede escribir en esos directorios: entre comprobar y borrar podría cambiar uno por un enlace y
     # hacer que root borrase fuera de la raíz. Todo relativo a un directorio abierto sin seguir enlaces.
-    from arx.modules import containers
+    from arx.modules import containers, safepath
     hit = containers._beneath(root.rstrip("/"), path[len(root.rstrip("/")):])
     if hit is None:
         return tr("invalid path: nothing moved"), None
     dfd, name = hit
     try:
+        # 03-H4: lo que se copia es un fichero regular de dentro de la raíz (O_PATH + fstat; openat2 con
+        # RESOLVE_BENEATH donde existe), y lo que se borra después es ESE inodo, no lo que alguien puso en su lugar
+        got = safepath.open_regular(path, beneath=root.rstrip("/"))
+        if got is None:
+            return (tr("the file is no longer there") if not os.path.lexists(path)
+                    else tr("invalid path: nothing moved")), None
+        fd, st = got
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW, dir_fd=dfd)
-        except OSError:
-            return tr("the file is no longer there"), None
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return tr("invalid path: nothing moved"), None
-            q = quarantine_file(path, source=f"/dev/fd/{fd}", remove=False, restorable=True,
-                                bfp=target.get("bfp"))
+            q = quarantine_file(path, fd=fd, remove=False, restorable=True, bfp=target.get("bfp"))
         finally:
             os.close(fd)
         if not q:
             return tr("could not move it to quarantine"), None
         try:
+            now = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(errno.ESTALE, "replaced")
             os.unlink(name, dir_fd=dfd)
         except OSError:
             return tr("copy kept in quarantine: {q}", q=os.path.basename(q)), None
@@ -5041,7 +5242,7 @@ def _contain_ended_drift(exe: str, box: dict, target: dict, finding: dict,
     fd = None if q else containers.open_in_layer(target.get("upper"), exe)
     if fd is not None:
         try:
-            q = quarantine_file(exe, source=f"/dev/fd/{fd}", remove=False)
+            q = quarantine_file(exe, fd=fd, remove=False)
         finally:
             os.close(fd)
     evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")

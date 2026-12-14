@@ -291,9 +291,26 @@ def _h(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
+# Revisión 0.1.2, 03-H15: la huella leía cada fichero vigilado con `Path.read_text()` (recon._read), también los de los
+# homes: un FIFO en ~/.ssh/authorized_keys colgaba `arx learn --auto-tick` para siempre, un enlace a /dev/zero lo
+# dejaba sin memoria y uno a /dev/watchdog lo armaba. Ahora lo que no es un fichero regular no se abre (O_PATH y fstat
+# antes), la lectura tiene tope y el texto es el mismo de antes (la huella de una base ya sellada no cambia por esto).
+WATCHED_READ_MAX = 16 << 20
+
+
+def _read_watched(path: str) -> str | None:
+    import io
+
+    from arx.modules import safepath
+    got = safepath.read_regular(path, WATCHED_READ_MAX, strict=False, follow=True)
+    if got is None:
+        return None
+    return io.TextIOWrapper(io.BytesIO(got[0]), errors="replace").read()   # lo que daba Path.read_text(errors=…)
+
+
 def _hash_files(paths: list[str]) -> str | None:
     """Huella conjunta de varios ficheros (ruta + contenido). None si no hay ninguno legible."""
-    parts = [f"{p}\0{d}" for p in sorted(paths) if (d := recon._read(p)) is not None]
+    parts = [f"{p}\0{d}" for p in sorted(paths) if (d := _read_watched(p)) is not None]
     return _h("\0\0".join(parts)) if parts else None
 
 
@@ -386,7 +403,7 @@ def integrity_fingerprint(include_suid: bool = True) -> dict:
             if not paths:
                 continue
         if key in singles:
-            data = recon._read(paths[0])
+            data = _read_watched(paths[0])
             if data is not None:
                 fp[key] = _h(data)
         else:

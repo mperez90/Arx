@@ -707,7 +707,11 @@ C2_SKIP_PORTS = {53, 123, 853}       # DNS, NTP, DNS sobre TLS: los de todos
 C2_MAX = 16
 SWEEP_MAX = 4000
 SWEEP_DEPTH = 5
-SWEEP_FILE_MAX = 256 * 1024 * 1024
+# Revisión 0.1.2, 03-H11: el barrido de lo que dejó una cuenta contenida copiaba hasta SWEEP_MAX ficheros de hasta
+# 256 MiB (4000 dispersos con +x en /tmp eran 1 TB de evidencia). Ahora cada fichero con el tope del vault, y como mucho
+# SWEEP_KEEP_MAX por contención y lo que quepa en su cuota: lo demás se queda en su sitio y se dice cuál (la cuenta ya
+# está bloqueada y sus procesos terminados; moverlo sin copia sería irreversible).
+SWEEP_KEEP_MAX = 256
 
 
 def _since(actor: dict) -> float:
@@ -804,11 +808,13 @@ def _looks_executable(path: str, st) -> bool:
     import stat as _stat
     if st.st_mode & (_stat.S_IXUSR | _stat.S_IXGRP | _stat.S_IXOTH):
         return True
-    try:
-        with open(path, "rb") as f:
-            head = f.read(4)
-    except OSError:
+    # 03-H4: entre el lstat y la lectura, el atacante cambia el fichero por un FIFO (el `open()` esperaba para siempre)
+    # o un directorio del camino por un enlace a /dev: se lee sin abrir lo que no sea un fichero regular
+    from arx.modules import safepath
+    got = safepath.read_regular(path, 4, expect=(st.st_dev, st.st_ino))
+    if got is None:
         return False
+    head = got[0]
     return head == b"\x7fELF" or head[:2] == b"#!"
 
 
@@ -822,7 +828,8 @@ def _sweep_drops(user: str) -> list[str]:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         return []
-    moved, seen = [], 0
+    quota, cap = response._vault_limits()
+    moved, left, seen = [], [], 0
     for base in _WRITABLE_PLACES:
         base = base.rstrip("/")
         for dirpath, dirnames, files in os.walk(base, followlinks=False):
@@ -837,17 +844,27 @@ def _sweep_drops(user: str) -> list[str]:
                     st = os.lstat(path)
                 except OSError:
                     continue
-                if not _stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1 or st.st_size > SWEEP_FILE_MAX:
+                if not _stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
                     continue
                 if not _looks_executable(path, st) or response.shared_exe(path) or not _actor_owns_dropper(path, user):
+                    continue
+                if st.st_size > cap or len(moved) >= SWEEP_KEEP_MAX \
+                        or response.vault_usage() + min(st.st_blocks * 512, st.st_size) > quota:
+                    left.append(path)   # sin copia posible no se mueve: se dice
                     continue
                 q = response.quarantine_file(path)
                 if q:
                     moved.append(path)
-    if not moved:
-        return []
-    return [tr("{n} file(s) it left in shared places moved to quarantine: {paths}", n=len(moved),
-               paths=", ".join(moved[:6]) + (" …" if len(moved) > 6 else ""))]
+    out = []
+    if moved:
+        out.append(tr("{n} file(s) it left in shared places moved to quarantine: {paths}", n=len(moved),
+                      paths=", ".join(moved[:6]) + (" …" if len(moved) > 6 else "")))
+    if left:
+        out.append(tr("{n} file(s) it left were NOT moved (too large for the vault, or the vault is full): {paths}",
+                      n=len(left), paths=", ".join(left[:6]) + (" …" if len(left) > 6 else "")))
+        response.record({"kind": "evidence_hash_only", "sev": "high", "detail": tr("files left by {user}", user=user),
+                         "result": left[:50]})
+    return out
 
 
 _CRON_SPOOLS = ("/var/spool/cron/crontabs", "/var/spool/cron")
