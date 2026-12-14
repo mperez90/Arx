@@ -7290,6 +7290,10 @@ ES = {
         "la configuración de Arx dice la cobertura del núcleo «{m}», sin una cuenta de Arx: se queda como estaba",
     "editing the configuration is how an intruder would stop the kernel from refusing escalations; on purpose: open the window first (arx protect modules unlock)":
         "editar la configuración es como un intruso haría que el núcleo dejara de negar escaladas; si es a propósito: abre antes la ventana (arx protect modules unlock)",
+    "  kernel cover   {v}":
+        "  cobertura del núcleo {v}",
+    "{m}: {hooks}":
+        "{m}: {hooks}",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":

@@ -326,9 +326,20 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
     return None
 
 
+_verified: dict = {}
+
+
 def _queue_verify(path: str) -> None:
+    """Para probar contra su paquete en el barrido; lo ya probado (el mismo fichero, sin cambios) no se repite."""
+    try:
+        st = os.stat(path)
+        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        return
+    if _verified.get(path) == sig:
+        return
     if path not in _verify and len(_verify) < 256:
-        _verify[path] = time.time()
+        _verify[path] = sig
 
 
 # ── el juicio ────────────────────────────────────────────────────────────────
@@ -437,6 +448,27 @@ def _parent_excuses(tgid: int, ppid: int, what: str) -> bool:
     if 0 in pstat["uid"][:3]:
         return True
     return bool((pstat.get("capeff") or 0) & (1 << (CAP_SETGID if what == "gid" else CAP_SETUID)))
+
+
+def sudo_exec(pid: int, argv: list[str], enforce=None) -> dict | None:
+    """El exec de sudo (lo apunta kexec, ya con su línea de órdenes): en el aviso de cambio de uid, que llega ANTES, la
+    línea de órdenes puede no estar aún (el núcleo la pone al terminar de cargar el programa). Con -R desde quien no
+    administra, la misma escalada que si se hubiera visto entonces (CVE-2025-32463)."""
+    if not _sudo_chroot(argv):
+        return None
+    st = _stat(pid)
+    admins = _state["admins"]
+    if not st or admins is None:
+        return None
+    ppid, birth = st
+    rec = _why.get((pid, birth))
+    if rec and rec.get("unjustified"):
+        return None   # ya se vio en el aviso de cambio de uid
+    status = _status(pid)
+    origin = status["uid"][0] if status and status["uid"][0] != 0 else _loginuid(pid)
+    if origin in (None, 0) or origin in admins:
+        return None
+    return _elevation(pid, birth, ppid, _exe(pid), origin, 0, enforce, "uid", via="sudo-chroot")
 
 
 def _sudo_chroot(argv: list[str]) -> bool:
@@ -558,7 +590,8 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
         detail += tr(" · stopped in {ms} ms", ms=latency) if latency is not None else tr(" · stopped")
     return {"kind": "gid_elevation" if what == "gid" else "uid_elevation", "sev": "crit" if crit else "high",
             "detail": detail, "why": why, "harm": [tr("it became root (or took a privileged group) with no reason")],
-            "target": {"pid": tgid, "start": birth, "exe": exe, "ppid": ppid, "parent_exe": parent, "uid": origin,
+            "target": {"pid": tgid, "start": birth, "births": {str(tgid): birth}, "exe": exe, "ppid": ppid,
+                       "parent_exe": parent, "uid": origin,
                        "user": user, "via": via, "stopped": stopped, **({"gid": gid} if gid is not None else {}),
                        **({"latency_ms": latency} if latency is not None else {})},
             "fp_key": f"{'gid' if what == 'gid' else 'uid'}_elevation|{exe}|{who}|{tgid}|{birth}"}
@@ -734,15 +767,16 @@ def verify_pending(limit: int = 16) -> list[dict]:
     from arx.modules import provenance
     out = []
     for path in list(_verify)[:limit]:
-        _verify.pop(path, None)
+        sig = _verify.pop(path, None)
         if path in _state["known_suid"]:
             continue
         try:
             pkg = provenance.package_of(path)
         except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, otra vez en el siguiente barrido
-            _verify[path] = time.time()
+            _verify[path] = sig
             continue
         ok = pkg and provenance.intact(path, pkg) is not False
+        _verified[path] = sig
         if ok:
             continue
         out.append({"kind": "uid_elevation", "sev": "high",
@@ -768,6 +802,7 @@ def reset() -> None:
             c.clear()
         _pending.clear()
         _verify.clear()
+        _verified.clear()
         _userns.clear()
     _sens_gids.clear()
     _state.update(since=None, events=0, uid=0, gid=0, ptrace=0, elevations=0, stopped=0, lost=0, lost_at=0.0,

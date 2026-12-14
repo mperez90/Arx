@@ -1108,6 +1108,10 @@ def modules_cmd(cfg: dict, args) -> int:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["window"]))))
         print(tr("  port binds     {v}", v=tr("traced: a listener that closes at once still has an owner") if st["binds"]
                  else tr("not traced: {why}", why=st["binds_why"] or tr("the gate is not running"))))
+        from arx.modules import kguard   # 0.1.2 · cobertura-kernel
+        kc = st.get("kcover")
+        print(tr("  kernel cover   {v}", v=tr("{m}: {hooks}", m=kguard.settings(cfg)["mode"], hooks=", ".join(kc))
+                 if kc else tr("not active: {why}", why=st.get("kcover_why") or tr("the gate is not running"))))
         return 0
     if act == "lock":
         r = ask_gate({"op": "lock", "scope": "modules"})

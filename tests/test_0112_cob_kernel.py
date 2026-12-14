@@ -175,6 +175,25 @@ class Elevation(unittest.TestCase):
         self.p.add(902, 900, 710, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "/srv/jail", "id"])
         self.assertIsNone(privwatch.on_uid(902, 1000, 0, 0))
 
+    def test_sudo_chroot_seen_at_exec_when_the_uid_event_came_before_its_command_line(self):
+        """El aviso de uid llega en mitad del exec: la línea de órdenes puede no estar; el exec (kexec) la trae."""
+        sudo = os.path.join(self.p.root, "sbin", "sudo")
+        os.makedirs(os.path.dirname(sudo))
+        open(sudo, "w").close()
+        os.chmod(sudo, 0o4755)
+        privwatch.set_known(suid=[sudo])
+        self.p.add(950, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash")
+        self.p.add(951, 950, 700, uids=(1000, 0, 0, 0), exe=sudo, argv=[""])
+        self.assertIsNone(privwatch.on_uid(951, 1000, 0, 0))
+        with open(os.path.join(self.p.root, "951", "cmdline"), "w") as f:
+            f.write("\0".join([sudo, "-R", "woot", "woot"]) + "\0")
+        self.p.add(951, 950, 700, uids=(1000, 0, 0, 0), exe=sudo, argv=[sudo, "-R", "woot", "woot"])
+        rec = kexec.observe_exec(951, proc=self.p.root)
+        self.assertIsNone(rec)                                   # sudo no va al barrido: se juzga al momento
+        got = privwatch.take()
+        self.assertEqual([(f["kind"], f["target"]["via"]) for f in got], [("uid_elevation", "sudo-chroot")])
+        self.assertIsNone(privwatch.sudo_exec(951, [sudo, "-R", "woot", "woot"]))   # una vez
+
     def test_sudo_chroot_option_parsing(self):
         self.assertTrue(privwatch._sudo_chroot(["sudo", "-R", "x", "id"]))
         self.assertTrue(privwatch._sudo_chroot(["sudo", "--chroot=/x", "id"]))

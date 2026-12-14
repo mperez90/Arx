@@ -598,6 +598,7 @@ def findings(events: list[dict]) -> list[dict]:
         lu = e.get("loginuid")
         user = selfprotect._user(lu) if lu is not None else selfprotect._user(e.get("uid"))
         target = {"pid": e.get("pid"), "start": e.get("start"), "exe": e.get("exe"), "comm": e.get("comm"),
+                  **({"births": {str(e.get("pid")): e["start"]}} if isinstance(e.get("start"), int) else {}),
                   "uid": e.get("uid"), "loginuid": lu, "user": user, "stopped": bool(e.get("stopped")),
                   "denied": bool(e.get("denied")), "via": "kernel", "n": e.get("n")}
         verdict = tr("the kernel refused it") if e.get("denied") else tr("the kernel let it through (recorded)")

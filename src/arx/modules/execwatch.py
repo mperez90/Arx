@@ -1206,6 +1206,7 @@ def start(enforce) -> str:
     except Exception:
         pass
     privwatch.start()   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
+    kexec.set_enforce(enforce)
     try:
         threading.Thread(target=_listen, args=(sock, root, enforce), name="arx-exec", daemon=True).start()
     except (OSError, RuntimeError):

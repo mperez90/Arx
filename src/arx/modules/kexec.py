@@ -20,10 +20,16 @@ import threading
 import time
 
 WATCHED = ("touch", "systemctl")
+SUDO = ("sudo", "sudo-rs")
 MAX = 512
 _lock = threading.Lock()
 _seen: collections.deque = collections.deque(maxlen=MAX)
 _state = {"execs": 0, "kept": 0}
+_enforce: list = [None]   # si se puede actuar ahora (lo pone execwatch al arrancar)
+
+
+def set_enforce(fn) -> None:
+    _enforce[0] = fn
 
 
 def _read(path: str, limit: int = 4096) -> bytes:
@@ -46,9 +52,17 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
         exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return None
-    if os.path.basename(exe) not in WATCHED:
+    base = os.path.basename(exe)
+    if base not in WATCHED and base not in SUDO:
         return None
     argv = _read(f"{proc}/{pid}/cmdline", 2048).decode("utf-8", "replace").rstrip("\0").split("\0")[:24]
+    if base in SUDO:   # H1 (CVE-2025-32463): sudo -R, ya con su línea de órdenes; lo juzga privwatch al momento
+        from arx.modules import privwatch
+        try:
+            privwatch.sudo_exec(pid, argv, _enforce[0])
+        except Exception:  # noqa: BLE001 - el hilo del conector no se para por esto
+            pass
+        return None
     raw = _read(f"{proc}/{pid}/stat").decode("utf-8", "replace")
     try:
         fields = raw.rsplit(")", 1)[1].split()
