@@ -7156,4 +7156,8 @@ ES = {
         "{name} corre un binario distinto del de su paquete ({path}): sigue protegido para no dejarte nunca fuera; revísalo",
     "a patched build or a trojan: only a person can tell (debsums / rpm -V)":
         "una compilación con parches o un troyano: solo una persona puede saberlo (debsums / rpm -V)",
+    "an address this host trusts (its own networks, sessions or learned logins), and a scan can be forged: alert only":
+        "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos), y un escaneo se puede falsificar: solo se avisa",
+    "that address completed connections with this server before these SYN packets, and a scan can be forged: alert only":
+        "esa dirección completó conexiones con este servidor antes de estos SYN, y un escaneo se puede falsificar: solo se avisa",
 }

@@ -4080,7 +4080,7 @@ class VaccineChannelTests(unittest.TestCase):
             data = forensics.indicators()
         self.assertEqual(data["ips"], ["8.8.4.4"])  # ni el login ni la IP privada
         self.assertNotIn("alice", str(data))
-        self.assertEqual(data["attack_kinds"], ["auth_bruteforce", "port_scan"])
+        self.assertEqual(data["attack_kinds"], ["auth_bruteforce"])   # 0.1.2 (D2): un escaneo es falsificable
 
 
 class WatchStatusTests(unittest.TestCase):

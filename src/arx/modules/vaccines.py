@@ -781,16 +781,19 @@ def findings(known=()) -> list[dict]:
     active = _active()
     if not (active["ips"] or active["nets"]):
         return []
-    seen = {c.get("remote_ip") for c in recon.collect_connections() if c.get("state") == "ESTABLISHED"}
-    seen |= set(sensors._scan_from_nft() or {})
+    established = {c.get("remote_ip") for c in recon.collect_connections() if c.get("state") == "ESTABLISHED"}
+    seen = established | set(sensors._scan_from_nft() or {})
     own = recon.local_ips()
     out = []
     for ip in sorted(i for i in seen if i and i not in own and i not in known):
         vid = _vaccine_for_ip(ip, active)
         if vid:
+            # 0.1.2 (contención-identidad, revisión S7): visto solo en la pista de SYN (falsificable): lo trata la
+            # respuesta como un escaneo (solo conexiones nuevas) y no sale de este host
             out.append({"sev": "high", "kind": "intel_ip", "detail": tr("IP flagged by vaccine {vid}: {ip}",
                                                                         vid=vid, ip=ip),
-                        "why": tr("another Arx saw it attack and ASL reviewed it"), "target": {"ip": ip},
+                        "why": tr("another Arx saw it attack and ASL reviewed it"),
+                        "target": {"ip": ip, **({"syn_only": True} if ip not in established else {})},
                         "set": "intel_allow", "item": ip, "vaccine": vid, "fp_key": f"intel_ip|{ip}"})
     return out
 

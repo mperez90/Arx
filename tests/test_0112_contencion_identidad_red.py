@@ -252,6 +252,92 @@ class ScanOnlyCutsNewConnections(Isolated):
         self.assertFalse([c for c in self.nft if c[:3] == ["nft", "add", "element"]])
 
 
+class ForgeableEvidenceStaysHome(ScanOnlyCutsNewConnections):
+    """Revisión S6, S7 y D2: lo que solo tiene SYN (falsificable) no frena a quien el host conoce, no escala, y no
+    sale del host (AbuseIPDB, CrowdSec, indicadores)."""
+
+    def test_a_scan_from_a_legit_source_or_from_someone_who_talked_before_is_only_alerted(self):
+        from arx.modules import vaccines
+        self.patch(vaccines, "_legit_sources", lambda: (set(), [__import__("ipaddress").ip_network("192.0.2.0/24")]))
+        self.assertIn("confianza", response.protected_reason(self.scan("192.0.2.10"), {}))
+        # el balanceador: conexiones completas a un puerto en escucha desde hace más de diez minutos
+        self.patch(recon, "collect_ports", lambda: [{"proto": "tcp", "local": "0.0.0.0:443", "process": ""}])
+        self.patch(recon, "collect_connections", lambda: [{"remote_ip": "::ffff:198.51.100.80", "local_port": 443,
+                                                          "state": "ESTABLISHED"}])
+        response._inbound.clear()
+        self.addCleanup(response._inbound.clear)
+        t0 = time.time()
+        response.note_inbound_peers(now=t0 - 900)
+        self.assertIn("antes", response.protected_reason(self.scan("198.51.100.80"), {}))
+        self.assertIsNone(response.protected_reason(self.scan("198.51.100.81"), {}))
+        response._inbound["198.51.100.82"] = t0 - 30            # su primera conexión fue en el propio escaneo
+        self.assertIsNone(response.protected_reason(self.scan("198.51.100.82"), {}))
+
+    def test_a_vaccine_seen_only_by_syn_is_treated_as_a_scan_and_never_escalates(self):
+        f = {"kind": "intel_ip", "sev": "high", "target": {"ip": "185.220.101.50", "syn_only": True},
+             "fp_key": "intel_ip|185.220.101.50", "detail": "vacuna"}
+        out = response.handle(f, enforce=True, cfg={})
+        self.assertEqual(out["revert"], {"tool": "nft_scan", "ip": "185.220.101.50"})
+        self.assertFalse([c for c in self.nft if "block_ipv4" in " ".join(c)])
+        self.assertEqual(config.read_json(response._strikes_path(), {}), {})   # no sube la escalera
+
+    def test_the_vaccine_says_when_it_only_saw_syn(self):
+        from arx.modules import sensors, vaccines
+        self.patch(vaccines, "_active", lambda: {"ips": {"185.220.101.50", "185.220.101.51"}, "nets": []})
+        self.patch(vaccines, "_vaccine_for_ip", lambda ip, active: "v1" if ip in active["ips"] else None)
+        self.patch(recon, "collect_connections", lambda: [{"remote_ip": "185.220.101.51", "state": "ESTABLISHED"}])
+        self.patch(sensors, "_scan_from_nft", lambda: {"185.220.101.50": {22}})
+        got = {f["target"]["ip"]: f["target"].get("syn_only") for f in vaccines.findings()}
+        self.assertEqual(got, {"185.220.101.50": True, "185.220.101.51": None})
+
+    def test_tarpit_slows_only_what_is_new_and_old_rules_are_replaced(self):
+        listing = ("table inet arx {\n\tset tarpit4 {\n\t}\n\tchain input {\n"
+                   "\t\tip saddr @tarpit4 meter arx_tpp4 size 65535 { ip saddr limit rate over 50/second } drop\n"
+                   "\t}\n}\n")
+        self.patch(response, "_table_listing", lambda: listing)
+        handles = ("table inet arx {\n\tchain input {\n"
+                   "\t\tip saddr @tarpit4 meter arx_tpp4 size 65535 { ip saddr limit rate over 50/second } drop "
+                   "# handle 41\n\t\tip6 saddr @tarpit6 meter arx_tpp6 size 65535 { ip6 saddr limit rate over "
+                   "50/second } drop # handle 42\n\t}\n}\n")
+        real = response.subprocess.run
+
+        def run(argv, **kw):
+            if list(argv[:3]) == ["nft", "-a", "list"]:
+                self.nft.append(list(argv))
+                return _R(0, handles)
+            return real(argv, **kw)
+        self.patch(response.subprocess, "run", run)
+        self.assertTrue(_SETUP())   # la de verdad (la clase la sustituye por «lista»)
+        flat = [" ".join(c) for c in self.nft]
+        self.assertTrue(any("ct state new ip saddr @tarpit4 meter arx_tpq4" in c for c in flat))
+        self.assertTrue(any("ct state new ip6 saddr @tarpit6 meter arx_tpq6" in c for c in flat))
+        self.assertIn("nft delete rule inet arx input handle 41", flat)
+        self.assertIn("nft delete rule inet arx input handle 42", flat)
+
+    def test_what_only_has_syn_never_leaves_the_host(self):
+        from arx.export import sinks
+        from arx.modules import forensics, intel
+        queued = []
+        self.patch(intel, "queue_report", lambda f: queued.append(f["kind"]) or True)
+        response.handle(self.scan(), enforce=True, cfg={})
+        response.handle({"kind": "auth_bruteforce", "sev": "high", "target": {"ip": "198.51.100.90"},
+                         "fp_key": "auth_bruteforce|x", "detail": "8 fallos de autenticación desde 198.51.100.90"},
+                        enforce=True, cfg={})
+        self.assertEqual(queued, ["auth_bruteforce"])
+        cs = sinks.CrowdsecSink({"name": "cs", "type": "crowdsec", "machine_id": "m"})
+        self.assertIsNone(cs.alert({"kind": "port_scan", "at": "x", "target": {"ip": "185.220.101.5"}}))
+        self.assertIsNone(cs.alert({"kind": "intel_ip", "at": "x", "target": {"ip": "185.220.101.5",
+                                                                              "syn_only": True}}))
+        self.assertIsNotNone(cs.alert({"kind": "intel_ip", "at": "x", "target": {"ip": "185.220.101.5"}}))
+        self.patch(recon, "local_ips", lambda: set())
+        data = forensics.indicators()
+        self.assertNotIn("198.51.100.66", data["ips"])
+        self.assertNotIn("port_scan", data["attack_kinds"])
+
+
+_SETUP = response._nft_setup
+
+
 class VaccinesNeverAgainstLegit(Isolated):
     def test_intel_ip_spares_known_origins_and_legit_sources(self):
         from arx.modules import vaccines

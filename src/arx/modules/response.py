@@ -961,6 +961,16 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             return tr("IP marked out-of-bounds")
         if kind == "port_scan" and ip in _known_origins():   # un SYN se falsifica: nunca a quien entra de verdad
             return tr("someone this server knows logged in from that IP, and a scan can be forged: alert only")
+        if kind == "port_scan" or (kind == "intel_ip" and target.get("syn_only")):
+            # revisión S6: un SYN falsificado con la IP de un proxy inverso, un balanceador, un CDN, un healthcheck o
+            # un socio cortaría sus conexiones nuevas; lo legítimo de este host, y quien ya completó conexiones con
+            # él ANTES de esos SYN, solo se avisa
+            if _legit_source(ip):
+                return tr("an address this host trusts (its own networks, sessions or learned logins), and a scan "
+                          "can be forged: alert only")
+            if _handshaked_before(ip):
+                return tr("that address completed connections with this server before these SYN packets, and a "
+                          "scan can be forged: alert only")
         if kind == "intel_ip":
             # 02-H7: una vacuna también puede venir de un SYN falsificado (la pista de escaneo) o equivocarse: nunca
             # contra quien entra de verdad ni contra lo que este host tiene por legítimo
@@ -1276,6 +1286,51 @@ def _legit_source(ip: str) -> bool:
     return any(a.version == n.version and a in n for n in nets)
 
 
+def syn_only(finding: dict) -> bool:
+    """¿Su única evidencia son paquetes SYN (que cualquiera manda con la IP de otro)? Un escaneo, o una vacuna vista
+    solo en la pista de SYN. Eso se frena (conexiones nuevas) y nunca sale de este host (revisión D2/S7)."""
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    return finding.get("kind") == "port_scan" or (finding.get("kind") == "intel_ip" and bool(t.get("syn_only")))
+
+
+# Quién completó conexiones ENTRANTES con este servidor (un SYN falsificado no completa ninguna), y desde cuándo, en
+# memoria: lo anota cada barrido (note_inbound_peers). Revisión S6: lo que ya hablaba con el servidor antes de unos SYN
+# sueltos (un proxy, un balanceador, un healthcheck) no se frena por ellos.
+INBOUND_MAX, INBOUND_KEEP_S, HANDSHAKE_BEFORE_S = 4096, 24 * 3600, 600
+_COMPLETED = ("ESTABLISHED", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE_WAIT", "LAST_ACK", "CLOSING")
+_inbound: dict[str, float] = {}
+
+
+def note_inbound_peers(now: float | None = None) -> int:
+    """Anota las IP con conexiones entrantes ya completadas a un puerto en escucha (la primera vez que se ven)."""
+    now = time.time() if now is None else now
+    try:
+        listening = {int(str(p.get("local") or "").rsplit(":", 1)[-1]) for p in recon.collect_ports()
+                     if str(p.get("proto") or "").startswith("tcp")
+                     and str(p.get("local") or "").rsplit(":", 1)[-1].isdigit()}
+        conns = recon.collect_connections()
+    except Exception:  # noqa: BLE001
+        return 0
+    n = 0
+    for c in conns:
+        if c.get("state") in _COMPLETED and c.get("local_port") in listening:
+            ip = selfnet.canon(c.get("remote_ip"))
+            if ip and ip not in _inbound:
+                _inbound[ip] = now
+                n += 1
+    for ip in [k for k, t in _inbound.items() if now - t > INBOUND_KEEP_S]:
+        _inbound.pop(ip, None)
+    while len(_inbound) > INBOUND_MAX:
+        _inbound.pop(next(iter(_inbound)))
+    return n
+
+
+def _handshaked_before(ip: str, now: float | None = None) -> bool:
+    first = _inbound.get(selfnet.canon(ip) or ip)
+    now = time.time() if now is None else now
+    return first is not None and first <= now - HANDSHAKE_BEFORE_S
+
+
 def _baseline_origins() -> set[str]:
     """Solo las IP de los `cuenta@IP` de la base SELLADA: sin las sesiones vivas de ssh-peers (una sesión abierta por un
     atacante con una credencial débil no lo convierte en alguien que este servidor conoce). Para la regla del lento."""
@@ -1359,7 +1414,7 @@ def _span_text(minutes: int) -> str:
 def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tuple[str, dict | None]:
     """Bloquea un origen de red con el plazo que le toca por reincidencia, y su red si ataca desde varias direcciones."""
     ip = str((finding.get("target") or {}).get("ip") or "")
-    if finding.get("kind") not in ESCALATE_KINDS:
+    if finding.get("kind") not in ESCALATE_KINDS or syn_only(finding):
         return _execute_tier1(finding, cfg, ttl_min=DEFAULT_TTL_MIN)
     if (finding.get("target") or {}).get("slow") and ttl_min:
         ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
@@ -4631,14 +4686,33 @@ def _nft_setup() -> bool:
             ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6",
              "saddr", "@tarpit6", "meter", "arx_tpn6", "{", "ip6", "saddr", "limit", "rate",
              "over", "2/second", "burst", "2", "packets", "}", "drop"],
-            # caudal por IP: ~50 paquetes/s → throughput ahogado sin cortar del todo
-            ["nft", "add", "rule", "inet", "arx", "input", "ip", "saddr", "@tarpit4",
-             "meter", "arx_tpp4", "{", "ip", "saddr", "limit", "rate", "over", "50/second",
-             "}", "drop"],
-            ["nft", "add", "rule", "inet", "arx", "input", "ip6", "saddr", "@tarpit6",
-             "meter", "arx_tpp6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second",
-             "}", "drop"]]
+        ]
+    # Revisión S7: el caudal por IP (~50 paquetes/s) solo sobre lo NUEVO que llega de ella. Sin `ct state new` frenaba
+    # también las respuestas a lo que inicia este servidor: un SYN falsificado con la IP de un servicio que usa el
+    # servidor lo dejaba a 50 paquetes por segundo. Las reglas de antes (meter arx_tpp) se cambian por estas.
+    if "arx_tpq4" not in ruleset:
+        cmds += [["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip", "saddr", "@tarpit4",
+                  "meter", "arx_tpq4", "{", "ip", "saddr", "limit", "rate", "over", "50/second", "}", "drop"],
+                 ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6", "saddr", "@tarpit6",
+                  "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
+    if "arx_tpp4" in ruleset or "arx_tpp6" in ruleset:
+        cmds += _old_tarpit_rules()
     return _run_nft_cmds(cmds)
+
+
+def _old_tarpit_rules() -> list[list[str]]:
+    """Las órdenes que quitan el caudal de tarpit de antes (sin `ct state new`), por su handle."""
+    try:
+        out = subprocess.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True, text=True,
+                             timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    cmds = []
+    for line in out.splitlines():
+        m = re.search(r"# handle (\d+)\s*$", line)
+        if m and re.search(r"\barx_tpp[46]\b", line):
+            cmds.append(["nft", "delete", "rule", "inet", "arx", "input", "handle", m.group(1)])
+    return cmds
 
 
 def _run_nft_cmds(cmds: list[list[str]], own: bool = False) -> bool:
@@ -5924,7 +5998,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                                ip=ip, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)), revert
                 return tr("nft failed to throttle the IP ({v})", v=r.stderr.strip()[:48]), None
             # sin nft no hay tarpit posible → se sigue por la rama de bloqueo (honesto)
-        if kind == "port_scan" and _nft_available():
+        if syn_only(finding) and _nft_available():   # un escaneo, o una vacuna vista solo por SYN (S7)
             return _scan_block(finding, ip, fam, ttl_min or DEFAULT_TTL_MIN)
         cur = _ip_blocked_until(ip)
         if cur == "forever" or (cur is not None and ttl_min and cur >= _now() + timedelta(minutes=ttl_min)):
@@ -6243,7 +6317,8 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 outcome["revert"] = revert
                 try:   # W11: a AbuseIPDB, solo si lo activaste (en otro hilo; nunca espera)
                     from arx.modules import intel
-                    intel.queue_report(finding)
+                    if not syn_only(finding):   # revisión D2: lo que solo tiene SYN es falsificable: no sale
+                        intel.queue_report(finding)
                 except Exception:  # noqa: BLE001
                     pass
                 # lo que el vigilante ya congeló no gasta el freno: en una cadena de ataque, el cupo

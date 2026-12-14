@@ -213,7 +213,8 @@ class Watcher(unittest.TestCase):
             if len([c for c in calls if c.endswith("/alerts")]) == 1:
                 raise transports.Permanent("HTTP 401")
             return 201
-        ev = {"kind": "port_scan", "sev": "high", "at": "x", "target": {"ip": "185.220.101.5"}}
+        # 0.1.2: un escaneo (solo SYN, falsificable) ya no sale a CrowdSec; la fuerza bruta sí
+        ev = {"kind": "auth_bruteforce", "sev": "high", "at": "x", "target": {"ip": "185.220.101.5"}}
         with mock.patch.object(sinks, "post", post):
             s = sinks.build(self.spec)
             with self.assertRaises(transports.Permanent):
