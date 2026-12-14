@@ -52,6 +52,15 @@ _PERSIST_GROUPS = {"cron", "cron_spool", "at_jobs", "anacron", "systemd", "syste
                    "shell_init", "shell_init_rhel", "authorized_keys_users", "authorized_keys_root", "rc_local",
                    "rc_local_rhel", "motd", "udev", "kmod_conf", "ld_preload", "pam", "pam_modules"}
 _PRIVESC_GROUPS = {"sudoers", "sudoers_d", "passwd"}
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2…H12): las clases nuevas (credenciales y mando y control: hasta ahora
+# las tácticas se deducían de unos pocos tipos) y lo que aporta cada hallazgo nuevo a la historia de su cuenta.
+CRED, C2 = "cred", "c2"
+_PERSIST_GROUPS |= {"sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "boot", "boot_menu", "gitconfig"}
+_PRIVESC_GROUPS |= {"polkit"}
+# tipo → (clase, fuerza máxima, táctica)
+_COB_RED = {"imds_access": ("cred", 4, "TA0006"), "beacon": ("c2", 3, "TA0011"), "dns_tunnel": ("c2", 3, "TA0011"),
+            "dns_over_https": ("c2", 2, "TA0011"), "ssh_lateral": ("discovery", 3, "TA0008"),
+            "webshell_invoked": ("exec", 4, "TA0002"), "web_script_modified": ("exec", 4, "TA0003")}
 _EVASION_KINDS = {"log_tamper", "audit_blind", "mac_weakened", "firewall_reset", "self_tamper", "self_stopped",
                   "log_injection", "firewall_weakened", "sysctl_weakened"}
 _SEV = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
@@ -120,6 +129,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return (user or None), [i for i in ips if i]
     if kind in ("local_auth_failure", "outbound_sweep", "ai_hunt"):
         return (str(t.get("user") or "") or None), []
+    if kind in _COB_RED and t.get("user"):   # 0.1.2 · cobertura-red: la cuenta que hizo la petición o la conexión
+        return str(t["user"]), ([str(t["ip"])] if kind == "webshell_invoked" and t.get("ip") else [])
     if kind in ("kernel_code_denied", "kernel_code_load") and t.get("user"):   # rc10: la cuenta de la sesión
         return str(t["user"]), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
@@ -204,11 +215,15 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EXEC, sev
     if kind == "ai_hunt":   # rc10: lo que verificó el cazador con IA: su clase, nunca más que grave (35 puntos)
         cls = str(t.get("cls") or DISCOVERY)
-        return (cls if cls in (ACCESS, EXEC, PERSIST, PRIVESC, EVASION, IMPACT, DISCOVERY) else DISCOVERY), min(sev, 3)
+        return (cls if cls in (ACCESS, EXEC, PERSIST, PRIVESC, EVASION, IMPACT, DISCOVERY, CRED, C2) else DISCOVERY), \
+            min(sev, 3)
     if kind == "kernel_code_denied":   # rc10: meter código en el kernel desde una sesión (negado): un rootkit
         return EVASION, 4
     if kind == "kernel_code_load" and sev >= 3:
         return EVASION, 3
+    if kind in _COB_RED:   # 0.1.2 · cobertura-red
+        cls, cap, _tac = _COB_RED[kind]
+        return cls, min(sev, cap)
     if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia);
         return DISCOVERY, sev     # grave solo si fue contra la red interna desde una cuenta que no sirve nada
     if kind == "gate_denied" and t.get("user"):   # B2: intentó ejecutar desde /tmp y el gate se lo negó: es un intento
@@ -251,7 +266,8 @@ def _unambiguous(sig: dict) -> bool:
     return (sig["kind"] in ("reverse_shell", "ransomware") and sig["sev"] >= 3) or \
         (sig["kind"] == "attack_tool" and sig["sev"] >= 3 and bool(sig.get("u"))) or \
         (sig["kind"] in ("cryptominer", "fileless_exec") and sig["sev"] >= 4) or \
-        (sig["kind"] == "integrity" and sig["cls"] == PERSIST and sig["sev"] >= 4)   # descargar y ejecutar, plantado
+        (sig["kind"] == "integrity" and sig["cls"] == PERSIST and sig["sev"] >= 4) or \
+        (sig["kind"] == "webshell_invoked" and sig["sev"] >= 4)   # 0.1.2: un webshell recién escrito, ya en uso
 
 
 # ── P0-2: la puntuación de la historia, por tácticas de ATT&CK, sin modelo ───
@@ -265,15 +281,16 @@ def _unambiguous(sig: dict) -> bool:
 TA_ACCESS, TA_EXEC, TA_PERSIST, TA_PRIVESC, TA_STEALTH, TA_IMPAIR = \
     "TA0001", "TA0002", "TA0003", "TA0004", "TA0005", "TA0112"
 TA_CRED, TA_DISCOVERY, TA_C2, TA_EXFIL, TA_IMPACT = "TA0006", "TA0007", "TA0011", "TA0010", "TA0040"
+TA_LATERAL = "TA0008"   # 0.1.2 · cobertura-red: SSH hacia otras máquinas
 TACTIC_NAMES = {TA_ACCESS: "initial access", TA_EXEC: "execution", TA_PERSIST: "persistence",
                 TA_PRIVESC: "privilege escalation", TA_STEALTH: "stealth", TA_IMPAIR: "defense impairment",
                 TA_CRED: "credential access", TA_DISCOVERY: "discovery", TA_C2: "command and control",
-                TA_EXFIL: "exfiltration", TA_IMPACT: "impact"}
+                TA_EXFIL: "exfiltration", TA_IMPACT: "impact", TA_LATERAL: "lateral movement"}
 _TOOL_TACTIC = {"tunnel": TA_C2, "implant": TA_C2, "scanner": TA_DISCOVERY, "privesc_kit": TA_DISCOVERY,
                 "brute": TA_CRED, "cred_theft": TA_CRED, "log_wiper": TA_IMPAIR}
 _CLS_TACTIC = {ACCESS: TA_ACCESS, EXEC: TA_EXEC, PERSIST: TA_PERSIST, PRIVESC: TA_PRIVESC, EVASION: TA_IMPAIR,
                DISCOVERY: TA_DISCOVERY,
-               IMPACT: TA_IMPACT}
+               IMPACT: TA_IMPACT, CRED: TA_CRED, C2: TA_C2}
 POINTS_ACCESS, POINTS_WEAK, POINTS_SERIOUS, POINTS_CRIT, POINTS_UNAMBIGUOUS = 25, 10, 35, 45, 60
 CHAIN_BONUS = 10
 THRESHOLD = {"user": 60, "service": 60, "admin": 85}
@@ -286,6 +303,8 @@ def tactic_of(sig: dict) -> str:
         return str(sig["tactic"])
     if kind == "attack_tool":
         return _TOOL_TACTIC.get(str(sig.get("category") or ""), TA_EXEC)
+    if kind in _COB_RED:   # 0.1.2 · cobertura-red
+        return _COB_RED[kind][2]
     if kind in ("reverse_shell",):
         return TA_C2
     if kind in ("sensitive_denied",):
@@ -427,7 +446,7 @@ def graph(user: str, actor: dict) -> dict:
             rel = "tried to read" if fi.get("kind") == "sensitive_denied" else "changed"
             edges.append((prev or acc, node(f"file:{path}", "file", str(path), "kernel" if fi.get("kind") != "integrity"
                                            else "hash", tactics=[tac]), rel))
-        if t.get("ip") and fi.get("kind") in ("reverse_shell", "exfiltration", "attack_tool"):
+        if t.get("ip") and fi.get("kind") in ("reverse_shell", "exfiltration", "attack_tool", "beacon", "imds_access"):
             dest = f"{t.get('ip')}:{t.get('port')}" if t.get("port") else str(t.get("ip"))
             edges.append((prev or acc, node(f"conn:{dest}", "connection", dest, "kernel", tactics=[tac]), "connected to"))
     return {"nodes": list(nodes.values()), "edges": [{"from": a, "to": b, "rel": r} for a, b, r in edges]}
