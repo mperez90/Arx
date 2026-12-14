@@ -139,7 +139,8 @@ def _nft_text(text: str) -> bool:
 
 def _present() -> str | None:
     try:
-        r = subprocess.run(["nft", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
+                           timeout=15)   # con handles: hay reglas de antes que quitar (imds)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -234,23 +235,24 @@ def cgroup_path(cg_id: int | None, now: float | None = None) -> str | None:
 
 
 def _imds_cgroups(elems=None) -> dict:
-    """uid → cgroup de nivel 2 del último socket que habló con los metadatos (del set de la regla). Una cuenta puede
-    tener varios (root desde cloud-init y desde una sesión): vale el que la regla actualizó por última vez, el que más
-    tiempo de vida le queda (lo comprobado en un núcleo 6.12: el set da el «expires» de cada elemento)."""
+    """(uid, puerto de origen) → cgroup de nivel 2 del socket de cada flujo que habló con los metadatos (del set de la
+    regla), y uid → el más reciente de esa cuenta (el que más vida le queda) para lo que no case por flujo."""
     from arx.modules import imds, nftnl
     out: dict = {}
     if elems is None:
-        elems = nftnl.set_elements(imds.SEEN_SET)
+        elems = nftnl.set_elements(imds.FLOW_SET)
     if not isinstance(elems, list):
         return out
     best: dict = {}
     for e in elems:
-        f = nftnl._fields(e.get("key") or b"", (4, 8))
+        f = nftnl._fields(e.get("key") or b"", (4, 8, 2)) or nftnl._fields(e.get("key") or b"", (4, 8))
         if not f:
             continue
-        uid, left = struct.unpack("=I", f[0])[0], e.get("expires_ms") or 0
+        uid, cg, left = struct.unpack("=I", f[0])[0], struct.unpack("=Q", f[1])[0], e.get("expires_ms") or 0
+        if len(f) == 3:
+            out[(uid, struct.unpack("!H", f[2])[0])] = cgroup_path(cg)
         if uid not in best or left > best[uid][0]:
-            best[uid] = (left, struct.unpack("=Q", f[1])[0])
+            best[uid] = (left, cg)
     for uid, (_left, cg) in best.items():
         out[uid] = cgroup_path(cg)
     return out

@@ -39,7 +39,9 @@ ADDRS4 = ("169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200
 ADDRS6 = ("fd00:ec2::254", "fd00:ec2::23")
 PORT = 80
 PREFIX_OUT, PREFIX_FWD, PREFIX_RESP = "arximds:", "arximdf:", "arximdr:"
-SEEN_SET = "imds_seen"            # uid . cgroup de nivel 2 del socket (5.13+)
+FLOW_SET = "imds_flow"            # uid . cgroup de nivel 2 . puerto de origen de cada flujo (5.13+)
+RL_SET, RL_FWD4, RL_FWD6 = "imds_rl", "imds_rlf4", "imds_rlf6"   # el límite por cuenta (por IP de origen en FORWARD)
+RATE_EACH = "10/second burst 20 packets"
 RATE = "20/second burst 40 packets"
 EVENTS_MAX = 512
 TELL_EVERY_S = 24 * 3600         # un aviso por quién y qué al día
@@ -61,15 +63,19 @@ _SECRET = re.compile(
 _TOKEN = re.compile(r"^/latest/api/token\b", re.I)
 _SESSION_HEADERS = re.compile(rb"^(?:x-aws-ec2-metadata-token|metadata-flavor|metadata|authorization|"
                               rb"x-aliyun-ecs-metadata-token)\s*:", re.I | re.M)
-_REQ = re.compile(rb"^(GET|PUT|POST|HEAD) (/[\x21-\x7e]{0,512}) HTTP/1\.[01]\r?$", re.M)
+# también en absolute-form (`GET http://169.254.169.254/latest/… HTTP/1.1`, la de un proxy o un cliente a mano: S9)
+_REQ = re.compile(rb"^(GET|PUT|POST|HEAD) (?:https?://[\x21-\x2e\x30-\x7e]{1,255})?(/[\x21-\x7e]{0,512}) HTTP/1\.[01]\r?$",
+                  re.M | re.I)
 _RESP = re.compile(rb"^HTTP/1\.[01] (\d{3}) ")
+_EC2WS = re.compile(rb"^Server:\s*EC2ws\s*$", re.I | re.M)
 # los agentes del propio proveedor: hablan con los metadatos por diseño, siempre
 _PROVIDER_AGENTS = re.compile(
     r"^(?:cloud-init[\w-]*|cloud-config|cloud-final|amazon-ssm-agent|snap\.amazon-ssm-agent\.amazon-ssm-agent|"
     r"amazon-cloudwatch-agent|ec2-instance-connect[\w-]*|aws-[\w-]*agent|google-guest-agent|google-osconfig-agent|"
     r"google-startup-scripts|google-shutdown-scripts|gce-workload-cert-refresh|walinuxagent|waagent|"
     r"oracle-cloud-agent[\w-]*|droplet-agent|do-agent|hcloud[\w-]*|aliyun[\w-]*|cloudmonitor|"
-    r"qemu-guest-agent|systemd-networkd|NetworkManager|chronyd?|nm-cloud-setup)\.service$")
+    r"qemu-guest-agent|systemd-networkd|NetworkManager|chronyd?|nm-cloud-setup|"
+    r"arx|arx-[\w-]+)\.service$")   # Arx: cloudid pide su prueba de instancia (O7)
 
 _events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
 _pending_v1: dict[int, float] = {}     # puerto del cliente → cuándo pidió sin token
@@ -102,9 +108,20 @@ def _tcp(payload: bytes) -> tuple[str, str, int, int, bytes] | None:
         return None
 
 
+_AWS_VERSION = re.compile(r"^/(?:latest|\d{4}-\d{2}-\d{2})(?=/)")
+_ORACLE_USERDATA = re.compile(r"^/opc/v[12]/instance/(?:metadata/)?(?:user_data|ssh_authorized_keys)", re.I)
+
+
 def classify(path: str) -> str:
-    """«cred» (credenciales), «secret» (user-data, contraseñas, llaves), «token» (IMDSv2) o «meta» (lo demás)."""
-    p = path.split("?", 1)[0]
+    """«cred» (credenciales), «secret» (user-data, contraseñas, llaves), «token» (IMDSv2) o «meta» (lo demás).
+    Revisión 0.1.2 (S9): las versiones fechadas de AWS (/2021-07-15/…) valen lo mismo que /latest/; un `recursive=true`
+    de Google devuelve de golpe todo lo que cuelga (atributos con secretos incluidos); el user_data de Oracle."""
+    raw = path
+    p = _AWS_VERSION.sub("/latest", path.split("?", 1)[0], count=1)
+    if re.search(r"[?&]recursive=(?:true|1)\b", raw, re.I) and p.lower().startswith("/computemetadata/"):
+        return "cred" if "service-accounts" in p.lower() else "secret"
+    if _ORACLE_USERDATA.match(p):
+        return "secret"
     if _CRED.match(p):
         return "cred"
     if _SECRET.match(p):
@@ -131,8 +148,9 @@ def request_of(payload: bytes) -> dict | None:
             "token": bool(_SESSION_HEADERS.search(data[:2048])), "sport": sport, "src": src, "dst": dst}
 
 
-def response_of(payload: bytes) -> tuple[int, int] | None:
-    """(puerto del cliente, código HTTP) de una respuesta del servicio de metadatos."""
+def response_of(payload: bytes) -> tuple[int, int, bool] | None:
+    """(puerto del cliente, código HTTP, ¿es el IMDS de AWS?) de una respuesta del servicio de metadatos. Solo el de AWS
+    se presenta como «Server: EC2ws»: en Hetzner, DigitalOcean, OpenStack o Linode un 200 sin token no es IMDSv1 (O7)."""
     t = _tcp(payload)
     if not t:
         return None
@@ -140,7 +158,7 @@ def response_of(payload: bytes) -> tuple[int, int] | None:
     m = _RESP.match(data[:64])
     if sport != PORT or not m:
         return None
-    return dport, int(m.group(1))
+    return dport, int(m.group(1)), bool(_EC2WS.search(data[:1024]))
 
 
 # ── lo que llega del hilo de NFLOG ───────────────────────────────────────────
@@ -150,11 +168,11 @@ def note(prefix: str, uid: int | None, payload: bytes, now: float | None = None)
     if prefix == PREFIX_RESP:
         r = response_of(payload)
         if r:
-            port, code = r
+            port, code, aws = r
             with _lock:
                 asked = _pending_v1.pop(port, None)
-            if asked is not None and now - asked <= V1_WINDOW_S and code == 200:
-                _state["v1"] = now   # una petición sin token contestada: IMDSv1 sigue activo
+            if asked is not None and now - asked <= V1_WINDOW_S and code == 200 and aws:
+                _state["v1"] = now   # una petición sin token contestada por AWS: IMDSv1 sigue activo
         return None
     req = request_of(payload)
     if not req:
@@ -245,15 +263,20 @@ def judge(events: list[dict], known, learning: bool, cgroups: dict | None = None
         told.pop(k, None)
     out, learn = [], []
     for ev in events:
-        cg = (cgroups or {}).get(ev.get("uid")) if ev.get("via") == "host" else None
+        cg = None
+        if ev.get("via") == "host":   # el cgroup de ESE flujo (cuenta y puerto de origen); si no, el último de la cuenta
+            cg = (cgroups or {}).get((ev.get("uid"), ev.get("sport"))) or (cgroups or {}).get(ev.get("uid"))
         who, label = principal(ev, cg, image_of)
-        if provider_agent(who) or who in known or who in learn:
+        cat = ev.get("cat")
+        grp = "cred" if cat in ("cred", "secret", "token") else "meta"
+        key = f"{who}|{grp}"
+        # aprendido por quién Y qué (S9): leer el id de la instancia mientras se aprendía no autoriza pedir
+        # credenciales. Lo aprendido antes de 0.1.2 (solo «quién») vale para los datos de la instancia
+        if provider_agent(who) or key in known or (grp == "meta" and who in known) or key in learn:
             continue
         if learning or (image_fresh is not None and who.startswith("image:") and image_fresh(who)):
-            learn.append(who)
+            learn.append(key)
             continue
-        cat = ev.get("cat")
-        key = f"{who}|{'cred' if cat in ('cred', 'secret', 'token') else 'meta'}"
         if key in told:
             continue
         told[key] = now
@@ -265,7 +288,7 @@ def judge(events: list[dict], known, learning: bool, cgroups: dict | None = None
                 "token": tr("a metadata session token (the step before the credentials)"),
                 "meta": tr("instance data")}[cat]
         out.append({
-            "sev": sev, "kind": "imds_access", "set": SET_KEY, "item": who,
+            "sev": sev, "kind": "imds_access", "set": SET_KEY, "item": key,
             "detail": tr("{who} asked the cloud metadata service ({dst}) for {what}: {method} {path}", who=label,
                          dst=ev.get("dst"), what=what, method=ev.get("method"), path=ev.get("path")),
             "why": tr("the metadata service hands the machine's credentials to anyone on the host who asks: it is "
@@ -299,22 +322,46 @@ def posture(containers_use_it: bool, now: float | None = None) -> list[dict]:
 
 # ── las reglas ───────────────────────────────────────────────────────────────
 def rules_text(present: str, group: int, cgroup_key: bool = True) -> str:
-    """Lo que falta en la tabla de Arx (idempotente). `cgroup_key`: anotar también el cgroup del socket (5.13+)."""
-    lines = []
-    if cgroup_key and f"set {SEEN_SET} " not in present:
-        lines.append(f"add set inet arx {SEEN_SET} {{ typeof meta skuid . socket cgroupv2 level 2; "
-                     f"flags dynamic, timeout; timeout 1h; size 4096; }}")
+    """Lo que falta en la tabla de Arx (idempotente; `present` con handles: `nft -a -t list table`).
+
+    Revisión 0.1.2 (S9): un límite POR CUENTA en el núcleo (un set dinámico con `limit` por uid; en FORWARD, por IP de
+    origen), no uno común que cualquiera agota con ruido para esconder su petición; y el set de atribución lleva el
+    puerto de origen del flujo: cada petición se atribuye al cgroup de SU socket, no al último que usó la cuenta. Las
+    reglas de 0.1.2 previas (límite común, set `imds_seen`) se quitan por su handle."""
+    import re as _re
+    lines: list[str] = []
+    chain = None
+    for raw in present.splitlines():
+        m = _re.match(r"\s*chain (\w+) \{", raw)
+        if m:
+            chain = m.group(1)
+            continue
+        h = _re.search(r"# handle (\d+)", raw)
+        if h and chain and ("@imds_seen" in raw or ("daddr @imds_dst" in raw and "@imds_rl" not in raw)):
+            lines.append(f"delete rule inet arx {chain} handle {h.group(1)}")
+    if lines and "set imds_seen " in present:
+        lines.append("delete set inet arx imds_seen")
+    stale = bool(lines)
+    if cgroup_key and f"set {FLOW_SET} " not in present:
+        lines.append(f"add set inet arx {FLOW_SET} {{ typeof meta skuid . socket cgroupv2 level 2 . tcp sport; "
+                     f"flags dynamic, timeout; timeout 10m; size 8192; }}")
+    for name, typ in ((RL_SET, "meta skuid"), (RL_FWD4, "ip saddr"), (RL_FWD6, "ip6 saddr")):
+        if f"set {name} " not in present:
+            lines.append(f"add set inet arx {name} {{ typeof {typ}; flags dynamic, timeout; timeout 1m; size 4096; }}")
     for fam, addrs in (("ip", ADDRS4), ("ip6", ADDRS6)):
         dset = f"imds_dst{4 if fam == 'ip' else 6}"
+        fwd = RL_FWD4 if fam == "ip" else RL_FWD6
         if f"set {dset} " not in present:
             lines.append(f"add set inet arx {dset} {{ type {'ipv4_addr' if fam == 'ip' else 'ipv6_addr'}; "
                          f"elements = {{ {', '.join(addrs)} }}; }}")
-        if f"daddr @{dset} " not in present:
-            upd = f"update @{SEEN_SET} {{ meta skuid . socket cgroupv2 level 2 }} " if cgroup_key else ""
+        if stale or f"daddr @{dset} " not in present:
+            flow = f"update @{FLOW_SET} {{ meta skuid . socket cgroupv2 level 2 . tcp sport }} " if cgroup_key else ""
             lines.append(f"add rule inet arx output {fam} daddr @{dset} tcp dport {PORT} tcp flags & psh == psh "
-                         f"limit rate {RATE} {upd}log prefix \"{PREFIX_OUT}\" group {group}")
+                         f"update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }} {flow}"
+                         f"log prefix \"{PREFIX_OUT}\" group {group}")
             lines.append(f"add rule inet arx forward {fam} daddr @{dset} tcp dport {PORT} tcp flags & psh == psh "
-                         f"limit rate {RATE} log prefix \"{PREFIX_FWD}\" group {group}")
+                         f"update @{fwd} {{ {fam} saddr limit rate {RATE_EACH} }} "
+                         f"log prefix \"{PREFIX_FWD}\" group {group}")
         if f"saddr @{dset} " not in present:
             lines.append(f"add rule inet arx input {fam} saddr @{dset} tcp sport {PORT} tcp flags & psh == psh "
                          f"limit rate {RATE} log prefix \"{PREFIX_RESP}\" group {group}")

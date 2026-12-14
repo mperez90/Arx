@@ -53,7 +53,7 @@ class Wiring(unittest.TestCase):
         imds.note(imds.PREFIX_OUT, ME, packet(CRED))
         self.assertEqual(netcover.sweep(base), [])
         learned = (baseline.load() or {}).get("sets", {}).get("imds_access") or {}
-        self.assertEqual(list(learned), [f"uid:{pwd.getpwuid(ME).pw_name}"])
+        self.assertEqual(list(learned), [f"uid:{pwd.getpwuid(ME).pw_name}|cred"])
 
     def test_after_learning_it_reports_and_accept_silences_it(self):
         base = self._base(sealed=True)

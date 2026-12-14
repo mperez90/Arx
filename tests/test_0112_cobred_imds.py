@@ -113,16 +113,22 @@ class Judge(unittest.TestCase):
             found, learn = imds.judge([self.ev(33, cred)], known=(), learning=False,
                                       cgroups={33: "system.slice/php8.2-fpm.service"}, now=NOW)
         (f,) = found
-        self.assertEqual((f["kind"], f["sev"], f["item"], f["target"]["user"]), ("imds_access", "high",
-                                                                               "unit:php8.2-fpm.service", "www-data"))
+        self.assertEqual((f["kind"], f["sev"], f["item"], f["target"]["user"]),
+                         ("imds_access", "high", "unit:php8.2-fpm.service|cred", "www-data"))
         self.assertEqual(attack.technique_ids("imds_access"), ["T1552.005"])
-        self.assertEqual(intrusion.signal_of(f), ("cred", 3))
+        # desde una unidad de servicio (un SDK lo hace por diseño): fuerza 2 en la historia (O4)
+        self.assertEqual(intrusion.signal_of(f), ("cred", 2))
+        session = {**f, "target": {**f["target"], "principal": "session:www-data"}}
+        self.assertEqual(intrusion.signal_of(session), ("cred", 3))
         self.assertEqual(intrusion.actor_of(f)[0], "www-data")
         self.assertEqual(response.classify(f)["tier"], 0)
         # con un webshell en la misma historia: dos clases, una grave → intrusión
         web = {"cls": "exec", "sev": 3, "kind": "webshell_file"}
-        self.assertTrue(intrusion.confirmed([web, {"cls": "cred", "sev": 3, "kind": "imds_access"}], "service"))
+        self.assertTrue(intrusion.confirmed([web, {"cls": "cred", "sev": 2, "kind": "imds_access"}], "service"))
         self.assertFalse(intrusion.confirmed([{"cls": "cred", "sev": 3, "kind": "imds_access"}], "service"))
+        # un plugin que se actualiza (medio) y el SDK del servicio (débil): no es una intrusión (O4)
+        plugin = {"cls": "exec", "sev": 2, "kind": "web_script_modified"}
+        self.assertFalse(intrusion.confirmed([plugin, {"cls": "cred", "sev": 2, "kind": "imds_access"}], "service"))
 
     def test_instance_data_is_medium_admins_are_medium_and_once_a_day(self):
         with self._users():
@@ -141,16 +147,21 @@ class Judge(unittest.TestCase):
         with self._users():
             found, learn = imds.judge([self.ev(0, cred)], (), True, cgroups={0: "system.slice/backup.service"},
                                       now=NOW)
-            self.assertEqual((found, learn), ([], ["unit:backup.service"]))
-            found, _ = imds.judge([self.ev(0, cred)], {"unit:backup.service"}, False,
+            self.assertEqual((found, learn), ([], ["unit:backup.service|cred"]))
+            found, _ = imds.judge([self.ev(0, cred)], {"unit:backup.service|cred"}, False,
                                   cgroups={0: "system.slice/backup.service"}, now=NOW)
             self.assertEqual(found, [])
+            # lo aprendido para los datos de la instancia no autoriza pedir credenciales (S9)
+            imds._state.update(told={})
+            found, _ = imds.judge([self.ev(0, cred)], {"unit:backup.service|meta", "unit:backup.service"}, False,
+                                  cgroups={0: "system.slice/backup.service"}, now=NOW)
+            self.assertEqual(len(found), 1)
             found, _ = imds.judge([self.ev(0, cred)], (), False, cgroups={0: "system.slice/amazon-ssm-agent.service"},
                                   now=NOW)
             self.assertEqual(found, [])
             found, learn = imds.judge([self.ev(None, cred, via="container", src="172.17.0.9")], (), False,
                                       image_of=lambda ip: "acme/new:2", image_fresh=lambda who: True, now=NOW)
-            self.assertEqual((found, learn), ([], ["image:acme/new:2"]))
+            self.assertEqual((found, learn), ([], ["image:acme/new:2|cred"]))
             found, _ = imds.judge([self.ev(None, cred, via="container", src="172.17.0.9")], (), False,
                                   image_of=lambda ip: "acme/new:2", image_fresh=lambda who: False, now=NOW)
             self.assertTrue(found[0]["target"]["container"])
@@ -158,14 +169,29 @@ class Judge(unittest.TestCase):
 
     def test_rules(self):
         text = imds.rules_text("", 9)
-        self.assertIn("update @imds_seen { meta skuid . socket cgroupv2 level 2 }", text)
-        self.assertIn('ip daddr @imds_dst4 tcp dport 80 tcp flags & psh == psh limit rate', text)
+        self.assertIn("update @imds_rl { meta skuid limit rate 10/second burst 20 packets } "
+                      "update @imds_flow { meta skuid . socket cgroupv2 level 2 . tcp sport }", text)
+        self.assertIn("update @imds_rlf4 { ip saddr limit rate", text)
         self.assertIn('log prefix "arximdf:" group 9', text)
         self.assertIn('ip saddr @imds_dst4 tcp sport 80', text)
         self.assertNotIn("cgroupv2", imds.rules_text("", 9, cgroup_key=False))
-        present = "set imds_seen {\nset imds_dst4 {\nset imds_dst6 {\nip daddr @imds_dst4 x\nip6 daddr @imds_dst6 x\n" \
+        present = "set imds_flow {\nset imds_rl {\nset imds_rlf4 {\nset imds_rlf6 {\nset imds_dst4 {\nset imds_dst6 {\n" \
+                  "ip daddr @imds_dst4 update @imds_rl x\nip6 daddr @imds_dst6 update @imds_rl x\n" \
                   "ip saddr @imds_dst4 x\nip6 saddr @imds_dst6 x"
         self.assertEqual(imds.rules_text(present, 9), "")
+
+    def test_rules_of_before_are_removed_by_their_handle(self):
+        old = ("table inet arx {\n\tset imds_seen { # handle 30\n\t}\n\tchain output { # handle 2\n"
+               "\t\tip daddr @imds_dst4 tcp dport 80 tcp flags & psh == psh limit rate 20/second burst 40 packets "
+               "update @imds_seen { meta skuid . socket cgroupv2 level 2 } log prefix \"arximds:\" group 9 # handle 41\n"
+               "\t}\n\tchain forward { # handle 3\n\t\tip daddr @imds_dst4 tcp dport 80 tcp flags & psh == psh "
+               "limit rate 20/second burst 40 packets log prefix \"arximdf:\" group 9 # handle 42\n\t}\n}\n"
+               "set imds_dst4 {\nset imds_dst6 {\n")
+        text = imds.rules_text(old, 9)
+        self.assertIn("delete rule inet arx output handle 41", text)
+        self.assertIn("delete rule inet arx forward handle 42", text)
+        self.assertIn("delete set inet arx imds_seen", text)
+        self.assertIn("update @imds_rl { meta skuid", text)
 
 
 class Attribution(unittest.TestCase):
@@ -181,6 +207,49 @@ class Attribution(unittest.TestCase):
         finally:
             netcover.cgroup_path = real
         self.assertEqual(got, {0: "user.slice/user-0.slice"})
+
+    def test_each_flow_is_attributed_to_its_own_socket_not_the_last_one_of_the_account(self):
+        # S9: root en cloud-init y root en una sesión a la vez: cada petición, al cgroup de SU flujo
+        def key(uid, cg, sport):
+            return struct.pack("=I", uid) + struct.pack("=Q", cg) + struct.pack("!H", sport) + b"\0\0"
+        paths = {11: "system.slice/cloud-init.service", 12: "user.slice/user-0.slice"}
+        real = netcover.cgroup_path
+        netcover.cgroup_path = lambda cg, now=None: paths.get(cg)
+        try:
+            got = netcover._imds_cgroups([{"key": key(0, 11, 40001), "expires_ms": 500000},
+                                          {"key": key(0, 12, 40002), "expires_ms": 1000}])
+        finally:
+            netcover.cgroup_path = real
+        self.assertEqual((got[(0, 40001)], got[(0, 40002)]),
+                         ("system.slice/cloud-init.service", "user.slice/user-0.slice"))
+        ev = {"uid": 0, "sport": 40002, "via": "host", "cat": "cred", "dst": "169.254.169.254", "method": "GET",
+              "path": "/latest/meta-data/iam/security-credentials/r", "src": "10.0.0.4", "token": False}
+        found, _ = imds.judge([ev], (), False, cgroups=got, now=NOW)
+        self.assertEqual([f["item"] for f in found], ["session:root|cred"])
+
+
+class Review(unittest.TestCase):
+    def test_versioned_recursive_oracle_and_absolute_form_requests(self):
+        self.assertEqual(imds.classify("/2021-07-15/meta-data/iam/security-credentials/role"), "cred")
+        self.assertEqual(imds.classify("/2021-07-15/user-data"), "secret")
+        self.assertEqual(imds.classify("/computeMetadata/v1/instance/?recursive=true"), "secret")
+        self.assertEqual(imds.classify("/computeMetadata/v1/instance/service-accounts/?recursive=true"), "cred")
+        self.assertEqual(imds.classify("/opc/v1/instance/metadata/user_data"), "secret")
+        req = imds.request_of(packet(b"GET http://169.254.169.254/latest/meta-data/iam/security-credentials/r "
+                                     b"HTTP/1.1\r\nHost: x\r\n\r\n"))
+        self.assertEqual((req["cat"], req["path"]), ("cred", "/latest/meta-data/iam/security-credentials/r"))
+
+    def test_imdsv1_only_when_aws_answers(self):
+        imds._state.update(v1=None)
+        for server, want in ((b"", []), (b"Server: EC2ws\r\n", ["imds_v1"])):
+            imds._state.update(v1=None)
+            imds.note(imds.PREFIX_OUT, 0, packet(b"GET /latest/meta-data/ HTTP/1.1\r\n\r\n", sport=40200), NOW)
+            imds.note(imds.PREFIX_RESP, None, packet(b"HTTP/1.1 200 OK\r\n" + server + b"\r\n", dst="10.0.0.4",
+                                                     src="169.254.169.254", sport=80, dport=40200), NOW)
+            self.assertEqual([f["kind"] for f in imds.posture(False, NOW + 1)], want)
+
+    def test_arx_itself_and_its_proof_of_instance_are_never_reported(self):
+        self.assertTrue(imds.provider_agent("unit:arx.service"))
 
 
 class NotInternal(unittest.TestCase):

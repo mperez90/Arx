@@ -223,6 +223,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EVASION, 3
     if kind in _COB_RED:   # 0.1.2 · cobertura-red
         cls, cap, _tac = _COB_RED[kind]
+        if kind == "imds_access" and str(t.get("principal") or "").startswith("unit:"):
+            cap = 2   # un SDK de un servicio pide token y credenciales por diseño: débil; confirma solo con algo grave (O4)
         return cls, min(sev, cap)
     if kind == "outbound_sweep":   # rc9: explorar la red desde dentro (descubrimiento; con otra clase, una historia);
         return DISCOVERY, sev     # grave solo si fue contra la red interna desde una cuenta que no sirve nada
