@@ -232,7 +232,7 @@ class OneVerifier(_Gate):
         code = self.code("mperez")
         self.assertEqual(self.login("mperez", KEY, code=code), "mperez")
         r = self.ask({"op": "unlock", "account": "mperez", "key": KEY, "code": code})
-        self.assertEqual((r["ok"], r["why"]), (False, "denied"))
+        self.assertEqual((r["ok"], r["why"]), (False, "used"))
 
     def test_a_pass_belongs_to_the_process_that_got_it(self):
         self.start()
@@ -290,7 +290,7 @@ class KeysAtTheGate(_Gate):
 
     def test_the_window_needs_the_signature(self):
         r = self.ask({"op": "unlock", "account": "mperez", "key": KEY, "code": self.stolen()})
-        self.assertEqual((r["ok"], r["why"]), (False, "denied"))
+        self.assertEqual((r["ok"], r["why"]), (False, "challenge"), "pide la firma: sin ella no hay desafío que valga")
         creds = self.login("mperez", KEY, "maintain", "protect unlock", signer=self.key, creds=True)
         self.assertIsNotNone(creds, self.out.getvalue())
         self.assertTrue(self.ask({"op": "unlock", **creds.gate})["ok"])

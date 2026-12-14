@@ -365,7 +365,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
     now = _now() if now is None else now
     notes: list[tuple] = []
     if gate_rules():   # 01-H2 y 01-L3: un solo verificador y un solo contador; el código vale una vez en total
-        r = _gate_code(name, code, perm or "accounts", channel)
+        r = _gate_code(name, code, perm or "activate", channel)   # un código solo, en la terminal: activar
         if not r or not r.get("ok"):
             return tr("wrong or already used code") if r and r.get("why") == "denied" else _gate_why(name, channel, r)
         _activate_if_pending(name)
@@ -1225,6 +1225,11 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
                                                               int(r.get("wait") or 1)))
     if why == "account":
         return tr("unknown or disabled account, or it has no permission for this")
+    if why == "used":
+        return tr("that code was already used: wait for the next one (every 30 s) and try again")
+    if why == "challenge":
+        return tr("that signature is for another challenge or another action, or it came too late: run the command "
+                  "again and sign the new challenge")
     return tr("wrong security key or code")
 
 
@@ -1249,6 +1254,7 @@ def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str 
     _GATE.update(grant=r.get("grant"), account=name)
     if isinstance(r.get("rehash"), dict):
         _store_rehash(name, r["rehash"])
+    _activate_if_pending(name)
     return None, {**r, "key": pw}
 
 
@@ -1609,84 +1615,163 @@ def begin(snap: dict, state: dict, name: str, perm: str, action: str, now: float
         mine = [n for n, c in live.items() if c.get("account") == name]
         for n in mine[:max(0, len(mine) - CHALLENGES_PER_ACCOUNT + 1)]:
             live.pop(n, None)
-        live[ch["nonce"]] = ch
+        live[ch["nonce"]] = {**ch, "action": _slug(action)}
         return {"ok": True, "need": "sig", "challenge": {k: ch[k] for k in ("text", "nonce", "exp")},
                 "keys": [k["blob"] for k in keys_of(a)]}
     return {"ok": True, "need": "code"}
 
 
-def verify_request(snap: dict, state: dict, req: dict, now: float | None = None) -> tuple[str | None, dict]:
-    """La comprobación de una credencial contra la foto. `req`: account, perm, channel y lo escrito (key + code, o
-    key + sig + nonce; con mode «code», solo el código: un canal; con perm «self», el código de alta o la semilla).
-    Devuelve (None, {factor, …}) si vale; si no, («account» | «denied» | «locked» | «closed», {wait}).
+# Revisión 0.1.2 de los revisores (S1): un pase de SOLO código (sin la clave) se da en tres casos y nada más, y nunca
+# sirve para aflojar: lo que afloja desde un canal lo hace el guardián tras la confirmación, no ese pase.
+#   · un canal (Telegram, la consola) y su subadmin ligado en la foto del gate;
+#   · un equipo de `arx remote`, solo para leer o endurecer (lo sensible por ahí pide clave y segundo factor);
+#   · la terminal, solo para «activate»: el primer código de una cuenta recién creada o recuperada.
+CODE_ONLY_REMOTE = ("read", "operate")
+_REMOTE_CHANNEL = re.compile(r"remote:[0-9a-f]{8}")
+
+
+def _code_only_allowed(snap: dict, a: dict, name: str, perm: str, channel: str) -> bool:
+    if channel in CHANNELS:
+        return ((snap.get("doc") or {}).get("channels") or {}).get(channel) == name and a.get("role") == "subadmin" \
+            and a.get("status") == "active" and perm in perms_of(a) and not needs_key(a, perm)
+    if _REMOTE_CHANNEL.fullmatch(channel):
+        return perm in CODE_ONLY_REMOTE and a.get("status") == "active" and perm in perms_of(a)
+    if channel == LOCAL:
+        return perm == "activate" and a.get("status") == "pending"
+    return False
+
+
+def verify_request(snap: dict, state: dict, req: dict, now: float | None = None, lock=None,
+                   require_key: bool = False) -> tuple[str | None, dict]:
+    """La comprobación de una credencial contra la foto. `req`: account, perm, channel, action y lo escrito (key +
+    code, o key + sig + nonce; con mode «code», solo el código; con perm «self», el código de alta o la semilla).
+    Devuelve (None, {factor, pw, action, …}) si vale; si no, («account» | «denied» | «used» | «challenge» | «locked» |
+    «closed», {wait}).
 
     Lo que haya en disco en ese momento no cuenta, ni para dar ni para quitar. Hasta la 0.1.1 «el disco solo quitaba»:
     una cuenta borrada de accounts.json dejaba de valer en el acto. Eso servía para que un cambio de clave llegara al
     gate; ahora cada cambio hecho con una cuenta se le anuncia y lo adopta al momento, y lo que cambie por otro camino
-    es una alarma, no una revocación: quien borre el fichero no deja al dueño sin poder gobernar Arx (01-H3)."""
+    es una alarma, no una revocación: quien borre el fichero no deja al dueño sin poder gobernar Arx (01-H3).
+
+    `lock`: el cerrojo del estado del gate (atiende a varios a la vez). scrypt se calcula FUERA de él: una
+    comprobación lenta no hace esperar a las demás (revisión, O5). `require_key`: accounts.require_key en la
+    configuración que el gate tiene por buena: lo crítico pide firma también a quien no tiene llave (y entonces no
+    entra)."""
+    import contextlib
+    lock = lock if lock is not None else contextlib.nullcontext()
     now = _now() if now is None else now
     name = str(req.get("account") or "")[:32]
-    perm = str(req.get("perm") or "")
+    perm = str(req.get("perm") or "")[:16]
     channel = str(req.get("channel") or LOCAL)[:40]
     code_only = req.get("mode") == "code"
-    a = (snap.get("accounts") or {}).get(name)
-    box = state.setdefault("fails", {}).setdefault(name, {}) if a else {}
-    e = box.get(channel) if isinstance(box.get(channel), dict) else {}
-    hard = channel != LOCAL
-    block = throttle.blocked(e, now, hard=hard)
-    if block:
-        return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
+    action = _slug(str(req.get("action"))) if req.get("action") else ""
 
-    def fail() -> tuple[str, dict]:
-        wait = 0
-        if a is not None:
+    def entry(a) -> tuple[dict, dict]:
+        box = state.setdefault("fails", {}).setdefault(name, {})
+        e = box.get(channel) if isinstance(box.get(channel), dict) else {}
+        box[channel] = e
+        return box, e
+
+    def fail(a) -> tuple[str, dict]:
+        """Apunta el fallo (bajo el cerrojo)."""
+        with lock:
+            if a is None:
+                return "denied", {"wait": 0}
+            _box, e = entry(a)
             wait = throttle.fail(e, now)
-            box[channel] = e
-            if hard and throttle.recent(e, now) == throttle.WINDOW_MAX:
+            if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
                 return "denied", {"wait": wait, "closed_now": True}
-        return "denied", {"wait": wait}
+            return "denied", {"wait": wait}
 
+    with lock:
+        a = (snap.get("accounts") or {}).get(name)
+        if a is not None:
+            _box, e = entry(a)
+            block = throttle.blocked(e, now, hard=channel != LOCAL)
+            if block:
+                return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
+        if perm != "self":
+            if not a or a.get("status") not in ("active", "pending") \
+                    or (perm not in ("accounts", "activate") and perm not in perms_of(a)):
+                return "account", {}
+            if (code_only and not _code_only_allowed(snap, a, name, perm, channel)) \
+                    or (perm == "activate" and not code_only):
+                return "account", {}
+            keyed = not code_only and (req.get("sig") is not None or needs_key(a, perm)
+                                       or (require_key and perm in CRITICAL))
+            if keyed and not keys_of(a):
+                return "account", {}            # accounts.require_key: sin llave, lo crítico no entra
+            ch = None
+            if keyed:
+                # el desafío se busca (y se gasta) ANTES de la clave: uno caducado, expulsado o desconocido no cuenta
+                # como fallo de nadie (S11), y la respuesta no dice si la clave era buena
+                ch = state.setdefault("challenges", {}).pop(str(req.get("nonce") or ""), None)
+                if not ch or ch.get("account") != name or ch.get("perm") != perm or now > float(ch.get("exp") or 0):
+                    return "challenge", {}
+                if action and action != ch.get("action"):
+                    return "challenge", {}      # C7: firmó otra acción que la que se pide ahora
+            stored = a.get("pw")
+            secret = (snap.get("secrets") or {}).get(name, "")
+    # ── fuera del cerrojo: lo caro ──
     if perm == "self":   # el alta con el código de invitación, o la recuperación con la semilla: sin clave todavía
         if "invite" in req:
             typed = str(req.get("invite") or "").replace("-", "").upper()
             ok = bool(a) and a.get("status") == "invited" and now <= float(a.get("invite_until") or 0) \
                 and verify_pw(typed, a.get("invite"))
-            return (None, {"factor": "invite"}) if ok else fail()
+            return (None, {"factor": "invite", "pw": False, "action": action}) if ok else fail(a)
         if "seed" in req:
             ent = seed_entropy(str(req.get("seed") or ""))
             ok = bool(a) and ent is not None and verify_pw(ent.hex(), a.get("seed"))
-            return (None, {"factor": "seed"}) if ok else fail()
+            return (None, {"factor": "seed", "pw": False, "action": action}) if ok else fail(a)
         return "account", {}
-    if not a or a.get("status") in ("disabled", "invited") or (perm != "accounts" and perm not in perms_of(a)):
-        return "account", {}
-    if code_only and channel in CHANNELS and (((snap.get("doc") or {}).get("channels") or {}).get(channel) != name
-                                              or a.get("role") != "subadmin"):
-        return "account", {}        # 01-M2: por un canal solo actúa su cuenta dedicada, la que el gate tiene ligada
     key = str(req.get("key") or "")
-    if not code_only and not verify_pw(key, a.get("pw")):
-        return fail()
-    if not code_only and (req.get("sig") is not None or needs_key(a, perm)):
-        ch = state.setdefault("challenges", {}).pop(str(req.get("nonce") or ""), None)   # se gasta, valga o no
-        ok = bool(ch) and ch.get("account") == name and ch.get("perm") == perm and now <= float(ch.get("exp") or 0) \
-            and check_signature(a, ch["text"], req.get("sig"))[0]
+    if not code_only and not verify_pw(key, stored):
+        return fail(a)
+    if ch is not None:
+        ok, _why, kid = check_signature(a, ch["text"], req.get("sig"))
         if not ok:
-            return fail()
-        factor = "key"
+            return fail(a)
+        with lock:
+            if not _sk_counter_ok(state, a, kid, req.get("sig"), ch["text"]):
+                return fail(a)
+        factor, action = "key", ch.get("action") or action
     else:
-        counters = state.setdefault("counters", {})
-        counter = totp.counter_for(str(req.get("code") or "").strip(), (snap.get("secrets") or {}).get(name, ""), now)
-        if counter is None or counter <= int(counters.get(name, -1)):
-            return fail()
-        counters[name] = counter
+        counter = totp.counter_for(str(req.get("code") or "").strip(), secret, now)
+        if counter is None:
+            return fail(a)
+        with lock:
+            counters = state.setdefault("counters", {})
+            if counter <= int(counters.get(name, -1)):
+                return "used", {}               # O7: un código ya usado se dice, y no cuenta como fallo
+            counters[name] = counter
         factor = "totp"
-    if box.get(channel):
+    with lock:
+        _box, e = entry(a)
         throttle.ok(e)
-    out = {"factor": factor, "pw": not code_only}
-    if not code_only and weak_hash(a.get("pw")):
+    out = {"factor": factor, "pw": not code_only, "action": action}
+    if not code_only and weak_hash(stored):
         # la migración del coste de scrypt: el gate propone el hash nuevo (la clave está aquí en claro por última
         # vez) y recuerda cuál propuso; quien llamó lo escribe y `adopt` lo acepta de esa cuenta sin más
-        out["rehash"] = state.setdefault("rehash", {})[name] = hash_pw(key)
+        new = hash_pw(key)
+        with lock:
+            out["rehash"] = state.setdefault("rehash", {})[name] = new
     return None, out
+
+
+def _sk_counter_ok(state: dict, a: dict, kid: str | None, sig, text: str) -> bool:
+    """S13: una llave FIDO2 lleva un contador que avanza con cada firma; uno que no avanza es otra copia de la llave.
+    Se recuerda por llave (las de software y las sincronizadas dicen 0 siempre, y eso vale)."""
+    k = next((x for x in keys_of(a) if x.get("id") == kid), None)
+    if not k:
+        return True
+    _ok, _why, info = sshsig.verify_any(sig, challenge_forms(text), k["blob"], need_uv=bool(k.get("pin")))
+    count = int(info.get("counter") or 0)
+    box = state.setdefault("sk_counters", {})
+    last = int(box.get(kid, 0))
+    if (count or last) and count <= last:
+        return False
+    box[kid] = count
+    return True
 
 
 def _succession_due(snap: dict, now: float) -> str | None:
@@ -1768,7 +1853,7 @@ def adopt(snap: dict, disk: dict, actor: str | None, perm: str | None, state: di
             activated = same_secret and {**w, "status": None} == {**o, "status": None} \
                 and (o.get("status"), w.get("status")) == ("pending", "active")
             ok = w.get("role") == o.get("role") and w.get("perms") == o.get("perms") and (
-                (perm in ("accounts", "self") and full) or activated
+                (perm == "accounts" and full) or perm == "self" or activated
                 or (same_secret and {**w, "pw": None} == {**o, "pw": None} and w.get("pw") == proposed.get(n)))
         else:
             ok = manage and can_manage(me, {**o, "name": n}) and can_manage(me, {**w, "name": n})

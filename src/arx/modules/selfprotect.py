@@ -49,7 +49,13 @@ PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "a
              "unattended-upgrade", "packagekitd")
 
 
-GRANT_TTL_S = 600          # un pase del gate: lo que dura una orden interactiva (firmar a mano lleva su tiempo)
+GRANT_TTL_S = 120          # un pase del gate: lo justo para la orden que lo pidió (revisión 0.1.2, S5)
+# A qué operación se puede aplicar un pase (S5, C7): el pase lleva la acción que la persona pidió (o FIRMÓ, con una
+# llave) y cada uso que la consume tiene que ser de su clase. Un pase para «config set lang» no abre la ventana ni da
+# el permiso de quitar Arx. Se gasta en el primer uso de estos; lo que la orden escribe después (`wrote`) se acepta
+# mientras el pase viva.
+USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect-modules",),
+        "permit": ("authorize-upgrade",), "diff": ("protect-adopt",), "reopen": ("account-reopen",)}
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
@@ -282,6 +288,7 @@ class Keeper:
         # 0.1.2 (01-H2): el gate es el único que comprueba credenciales. Su estado (contadores de códigos, fallos por
         # canal, desafíos vivos), los pases que dio y los permisos de retirada viven solo en su memoria
         self.auth: dict = accounts.new_state()
+        self.state_lock = threading.RLock()    # el estado del verificador (varios clientes a la vez: revisión O5)
         self.grants: dict = {}
         self.permits: dict = {}
         self.started = time.time()
@@ -606,7 +613,8 @@ class Keeper:
 
     def _issue(self, account: str, perm: str, action: str, channel: str, info: dict, pid) -> tuple[str, float]:
         """Un pase: 256 bits al azar que solo existen aquí y en la memoria de quien lo pidió. Vale para ESE proceso
-        (su pid), ese permiso y un rato. Quien lo consume (el propio gate, el guardián) pregunta aquí."""
+        (su pid), ese permiso, esa operación y 120 s. Es «completo» solo si llevaba la clave de la cuenta (revisión
+        S10: el código de alta o la semilla cambian la entrada propia, nada más)."""
         import secrets as _secrets
         now = time.time()
         for tok in [t for t, g in self.grants.items() if g["exp"] <= now]:
@@ -614,17 +622,22 @@ class Keeper:
         while len(self.grants) >= GRANTS_MAX:
             self.grants.pop(min(self.grants, key=lambda t: self.grants[t]["exp"]))
         token = _secrets.token_urlsafe(32)
-        self.grants[token] = {"account": account, "perm": perm, "action": action[:120], "channel": channel,
-                              "factor": info.get("factor"), "full": bool(info.get("pw")) or info.get("factor") in
-                              ("invite", "seed"), "pid": pid, "exp": now + GRANT_TTL_S}
+        self.grants[token] = {"account": account, "perm": perm, "op": str(info.get("action") or action)[:120],
+                              "channel": channel, "factor": info.get("factor"),
+                              "full": bool(info.get("pw")) and info.get("factor") in ("totp", "key"),
+                              "pid": pid, "exp": now + GRANT_TTL_S, "spent": False}
         return token, now + GRANT_TTL_S
 
-    def _grant(self, token, pid, consume: bool = False) -> dict | None:
+    def _grant(self, token, pid, use: str | None = None) -> dict | None:
+        """El pase vivo de ESE proceso. Con `use`: tiene que ser de esa clase de operación y no estar gastado (se gasta
+        aquí)."""
         g = self.grants.get(token) if isinstance(token, str) else None
         if not g or g["exp"] <= time.time() or g["pid"] != pid or pid is None:
             return None
-        if consume:
-            self.grants.pop(token, None)
+        if use is not None:
+            if g.get("spent") or not any(g["op"].startswith(p) for p in USES[use]):
+                return None
+            g["spent"] = True
         return g
 
     def _authorize(self, req: dict, pid, code_only: bool = False) -> dict:
@@ -634,31 +647,50 @@ class Keeper:
         channel = str(req.get("channel") or accounts.LOCAL)[:40]
         why, info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
                                                                     "channel": channel,
-                                                                    "mode": "code" if code_only else None})
+                                                                    "mode": "code" if code_only else None},
+                                            lock=self.state_lock, require_key=self._require_key())
         if why:
-            self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
-                        channel=channel, why=why, perm=perm)
+            if why not in ("used", "challenge"):
+                self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
+                            channel=channel, why=why, perm=perm)
             if info.get("closed_now"):
                 self._event("self_channel_closed", account=name, channel=channel)
+            self._persist_auth()
             return {"ok": False, "why": why, "wait": info.get("wait") or 0}
-        token, until = self._issue(name, perm, str(req.get("action") or ""), channel, info, pid)
+        with self.state_lock:
+            token, until = self._issue(name, perm, str(req.get("action") or ""), channel, info, pid)
+        self._persist_auth()
         self._event("self_authorized", peer=pid, account=name, channel=channel, perm=perm, factor=info.get("factor"),
-                    what=str(req.get("action") or "")[:120])
+                    what=str(info.get("action") or "")[:120])
         return {"ok": True, "grant": token, "until": until, "factor": info.get("factor"),
                 **({"rehash": info["rehash"]} if info.get("rehash") else {})}
 
+    def _require_key(self) -> bool:
+        """accounts.require_key, de la configuración que el gate tiene por buena (no de la del disco)."""
+        return ((self.files.get("config") or {}).get("accounts") or {}).get("require_key") is True
+
+    def _persist_auth(self) -> None:
+        """Sitio para guardar los contadores y las esperas del verificador (bloque 3 de la revisión)."""
+
     def _grant_check(self, req: dict, pid) -> dict:
-        """¿Ese pase vale y su cuenta tiene (en la foto) ese permiso? No lo gasta: lo usa una sesión de `arx remote`."""
+        """¿Ese pase vale para ese permiso? Lo usa una sesión de `arx remote` (no lo gasta). Revisión 0.1.2:
+          · la cuenta tiene que estar ACTIVA en la foto, y un pase de alta o de semilla no vale aquí (S10);
+          · lo crítico, solo con un pase completo de ESE permiso (con la firma si la cuenta tiene llaves);
+          · lo demás que la cuenta tenga, solo con un pase completo, salvo leer y endurecer."""
         from arx import accounts
         g = self._grant(req.get("grant"), pid)
-        if not g:
+        if not g or g["perm"] in ("self", "activate"):
             return {"ok": False, "why": "grant"}
         perm = str(req.get("perm") or g["perm"])
         a = (self.accts.get("accounts") or {}).get(g["account"])
-        if not a or (perm != g["perm"] and (perm not in accounts.perms_of(a) or not g["full"])):
+        if not a or a.get("status") != "active" or perm not in accounts.perms_of(a):
             return {"ok": False, "why": "account"}
-        if perm != g["perm"] and accounts.needs_key(a, perm) and g["factor"] != "key":
-            return {"ok": False, "why": "account"}        # lo crítico de una cuenta con llaves pide SU firma
+        if perm in accounts.CRITICAL:
+            ok = g["full"] and perm == g["perm"] and (g["factor"] == "key" or not accounts.needs_key(a, perm))
+        else:
+            ok = perm == g["perm"] or perm in ("read", "operate") or g["full"]
+        if not ok:
+            return {"ok": False, "why": "account"}
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
 
@@ -695,12 +727,11 @@ class Keeper:
                             by=g["account"] if g else "arx")
             return {"ok": True, "adopted": changed, "refused": refused}
         cur = read_watched(key)
-        if key == "config":
-            ok = service or bool(g and g["full"] and g["perm"] in ("configure", "maintain"))
-        elif key == "mode":
-            ok = service or bool(g and g["perm"] in ("decide", "operate"))
-        else:
-            ok = service or bool(g and g["perm"] == "maintain")
+        # revisión 0.1.2 (S1): solo un pase COMPLETO (con la clave, y la firma si la cuenta tiene llaves) de su
+        # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
+        # lo que afloja un canal lo hace el guardián tras la confirmación
+        need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",)}[key]
+        ok = service or bool(g and g["full"] and g["perm"] in need)
         if ok:
             self.files[key] = cur
             w.update(sig=_watch_sig(key), since=0.0, told=None)
@@ -710,7 +741,7 @@ class Keeper:
         """Lo que hay en disco y el gate no reconoce, para `arx protect adopt` (con un pase «configure»)."""
         from arx import accounts
         g = self._grant(req.get("grant"), pid)
-        if not g or not g["full"] or g["perm"] != "configure":
+        if not g or not g["full"] or g["perm"] != "configure" or not g["op"].startswith(USES["diff"]):
             return {"ok": False, "why": "grant"}
         disk, mine = accounts.snapshot(), self.accts
         names = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
@@ -745,7 +776,7 @@ class Keeper:
     def _permit(self, req: dict, pid) -> dict:
         """01-H3: el permiso de quitar Arx o bajarlo de versión lo guarda el gate, 15 min, para eso y nada más. Antes
         era un fichero firmado con un HMAC cuya llave estaba en secrets.json: root lo falsificaba."""
-        g = self._grant(req.get("grant"), pid, consume=True)
+        g = self._grant(req.get("grant"), pid, use="permit")
         what = str(req.get("what") or "")
         if not g or not g["full"] or g["perm"] != "configure" or what not in ("remove", "downgrade"):
             return {"ok": False, "why": "grant"}
@@ -774,7 +805,7 @@ class Keeper:
 
     def _reopen(self, req: dict, pid) -> dict:
         from arx import accounts
-        g = self._grant(req.get("grant"), pid)
+        g = self._grant(req.get("grant"), pid, use="reopen")
         name = str(req.get("account") or "")[:32]
         accts = self.accts.get("accounts") or {}
         me, target = accts.get(g["account"]) if g else None, accts.get(name)
@@ -860,7 +891,8 @@ class Keeper:
         from arx import accounts
         name = str(req.get("account") or "")[:32]
         why, _info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
-                                                                     "channel": accounts.LOCAL, "mode": None})
+                                                                     "channel": accounts.LOCAL, "mode": None},
+                                             lock=self.state_lock, require_key=self._require_key())
         if why:
             self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
                         channel=accounts.LOCAL, why=why, perm=perm)
@@ -889,7 +921,8 @@ class Keeper:
         petición, comprobado aquí contra la foto. Abrir ya no adopta lo que haya en disco: eso lo hace cada cambio
         autenticado, y solo lo que su cuenta puede cambiar."""
         if req.get("grant") is not None:
-            g = self._grant(req.get("grant"), pid, consume=True)
+            g = self._grant(req.get("grant"), pid,
+                            use="unlock_modules" if req.get("scope") == "modules" else "unlock")
             if not g or not g["full"] or g["perm"] not in ("maintain", "configure"):
                 self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
                             account=(g or {}).get("account"), channel="local", why="grant", perm="maintain")

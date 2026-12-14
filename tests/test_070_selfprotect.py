@@ -222,7 +222,7 @@ class GateSocket(Base):
                             "code": self._code(secret)})
         self.assertTrue(r["ok"])
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
-                                         "code": self._code(secret)})["why"], "denied", "un código, una vez")
+                                         "code": self._code(secret)})["why"], "used", "un código, una vez")
         st = self.handle(k, {"op": "status"})
         pol = selfprotect.StopPolicy(self.cfg)
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \

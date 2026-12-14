@@ -7360,4 +7360,8 @@ ES = {
         'no se hizo ({name})',
     "what loosens, asked from Telegram or the console: confirmed from somewhere else (confirm) or done with the channel's code alone (code)":
         'lo que afloja, pedido desde Telegram o la consola: se confirma desde otro sitio (confirm) o basta el código del canal (code)',
+    'that code was already used: wait for the next one (every 30 s) and try again':
+        'ese código ya se usó: espera al siguiente (cada 30 s) y vuelve a probar',
+    'that signature is for another challenge or another action, or it came too late: run the command again and sign the new challenge':
+        'esa firma es de otro desafío o de otra acción, o llegó tarde: vuelve a ejecutar la orden y firma el desafío nuevo',
 }

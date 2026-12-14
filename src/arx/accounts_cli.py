@@ -172,7 +172,7 @@ def show_totp(name: str, secret: str) -> None:
 
 def verify_totp(name: str) -> bool:
     for _ in range(3):
-        problem = accounts.check_code(name, _ask(tr("Code your app shows now (6 digits): ")))
+        problem = accounts.check_code(name, _ask(tr("Code your app shows now (6 digits): ")), perm="activate")
         if problem is None:
             print(tr("✓ Authenticator verified."))
             return True

@@ -337,8 +337,14 @@ def classify(argv: list[str]) -> tuple[str | None, str]:
     return None, tr("not available remotely: do it on the server")
 
 
-def perm_for(level: str, name: str) -> str:
-    """El permiso de cuenta que pide un comando remoto (rc14)."""
+def perm_for(level: str, name: str, argv: list | None = None) -> str:
+    """El permiso de cuenta que pide un comando remoto (rc14). `confirm <id>`: el de esa petición (revisión O10: una
+    pausa se confirma con «maintain», no con «decide»)."""
+    if name == "confirm" and level == SENSITIVE and argv and len(argv) == 2:
+        from arx.modules import confirm
+        entry = confirm.find(argv[1])
+        from arx import accounts
+        return entry["perm"] if entry and entry.get("perm") in accounts.PERMS else "decide"
     if level == READ:
         return "read"
     if level == OPERATE:
@@ -467,8 +473,8 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
         a = accounts.load()["accounts"].get(acct or "")
         if not a or a.get("status") not in ("active",):
             action, why = "deny", tr("this device belongs to no active account (arx remote add … --account)")
-        elif perm_for(level, name) not in accounts.perms_of(a):
-            action, why = "deny", tr("the account {a} has no «{p}» permission", a=acct, p=perm_for(level, name))
+        elif perm_for(level, name, argv) not in accounts.perms_of(a):
+            action, why = "deny", tr("the account {a} has no «{p}» permission", a=acct, p=perm_for(level, name, argv))
         else:
             action, why = decide(dev, level, name, where)
     else:
@@ -486,7 +492,7 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
         # manda; antes, el código y luego la clave contra accounts.json). 01-M1: los fallos cuentan por (cuenta,
         # equipo). Con una cuenta con llaves y algo crítico, el segundo factor es la firma de una de ellas
         problem, grant = accounts.session_auth(
-            acct, perm_for(level, name), shown, lambda: code or _ask(tr("Your 6-digit code: "), False, stdin),
+            acct, perm_for(level, name, argv), shown, lambda: code or _ask(tr("Your 6-digit code: "), False, stdin),
             lambda: _ask(tr("Security key: "), True, stdin), lambda prompt: _ask(prompt, False, stdin),
             channel=f"remote:{did}")
         if problem:
@@ -503,7 +509,7 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
     elif level in (OPERATE, SENSITIVE):
         typed = code or _ask(tr("Your 6-digit code: "), False, stdin)
         # 01-M1: los fallos cuentan por (cuenta, equipo): una llave robada no bloquea la terminal ni a otro equipo
-        problem = accounts.check_code(acct, typed, channel=f"remote:{did}", perm=perm_for(level, name)) if acct \
+        problem = accounts.check_code(acct, typed, channel=f"remote:{did}", perm=perm_for(level, name, argv)) if acct \
             else _code_ok(typed)
         if problem:
             _record("remote_command", "med", tr("arx remote ({name}, {origin}): wrong code for «{cmd}»",
@@ -704,7 +710,7 @@ def _still_allowed(o: dict) -> str | None:
     if accounts.exist():
         a = accounts.load()["accounts"].get(o.get("account") or dev.get("account") or "")
         level, name = classify(list(o.get("argv") or []))
-        if not a or a.get("status") != "active" or level is None or perm_for(level, name) not in accounts.perms_of(a):
+        if not a or a.get("status") != "active" or level is None or perm_for(level, name, list(o.get("argv") or [])) not in accounts.perms_of(a):
             return tr("its account no longer exists, is not active or lost the permission meanwhile")
     return None
 
