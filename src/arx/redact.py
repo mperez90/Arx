@@ -143,14 +143,26 @@ _PATH_UTILS = {"find", "ls", "cd", "cat", "grep", "egrep", "rm", "cp", "mv", "ch
                "type", "systemctl", "service", "journalctl", "apt", "apt-get", "dnf", "yum", "rpm", "dpkg", "man",
                "mkdir", "touch", "ln", "readlink", "realpath", "sha256sum", "md5sum", "strings", "objdump", "ldd"}
 _TOKEN = re.compile(r"\S+")
-_known_cache: dict = {"sig": None, "vals": []}
+_known_cache: dict = {"sig": None, "vals": [], "at": -1e9, "path": None}
+KNOWN_RECHECK_S = 1.0   # otro proceso (la CLI) que cambie los secretos se ve como mucho 1 s después; este, en el acto
+
+
+def invalidate_known() -> None:
+    """Los secretos guardados cambiaron en este proceso (`config.save_secrets`, `license.save`): se releen ya."""
+    _known_cache.update(sig=None, at=-1e9)
 
 
 def known_secrets() -> list[str]:
     """Valores exactos a redactar: secretos de config + llave/activation_id de licencia. Se vuelven a leer solo si
     cambió el fichero de secretos (antes, dos lecturas de disco en cada `record`)."""
+    import time
+    path = config.secrets_path()
+    now = time.monotonic()
+    if _known_cache["sig"] is not None and _known_cache["path"] == path and now - _known_cache["at"] < KNOWN_RECHECK_S:
+        return _known_cache["vals"]
+    _known_cache.update(at=now, path=path)
     try:
-        st = config.secrets_path().stat()
+        st = path.stat()
         sig = (st.st_mtime_ns, st.st_size, st.st_ino)
     except OSError:
         sig = None
