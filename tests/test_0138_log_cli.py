@@ -17,8 +17,8 @@ class LogWithoutSubcommandTests(unittest.TestCase):
     def _run(self, args: argparse.Namespace) -> tuple[int, dict]:
         seen: dict = {}
 
-        def fake_verify(path, anchor_key=None, local=True):
-            seen.update(path=Path(path), anchor_key=anchor_key, local=local)
+        def fake_verify(path, anchor_key=None, local=True, history=False):
+            seen.update(path=Path(path), anchor_key=anchor_key, local=local, history=history)
             return {"ok": True, "lines": 0, "epochs": 0, "anchored": False}
 
         with patch("arx.modules.logchain.verify", side_effect=fake_verify), \
@@ -36,12 +36,14 @@ class LogWithoutSubcommandTests(unittest.TestCase):
         self.assertEqual(seen["path"], Path("/nonexistent/incidents.jsonl"))
         self.assertIsNone(seen["anchor_key"])
         self.assertTrue(seen["local"])
+        self.assertTrue(seen["history"])        # 0.1.2 (04-M9): con los ficheros apartados por la rotación
 
     def test_verify_with_file_is_not_local(self):
         rc, seen = self._run(argparse.Namespace(log_cmd="verify", anchor=None, file="/tmp/copia.jsonl"))
         self.assertEqual(rc, 0)
         self.assertEqual(seen["path"], Path("/tmp/copia.jsonl"))
         self.assertFalse(seen["local"])
+        self.assertFalse(seen["history"])       # una copia suelta: solo ese fichero
 
     def test_bad_anchor_is_refused(self):
         with patch("arx.modules.logchain.parse_anchor", return_value=None), \

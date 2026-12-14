@@ -64,17 +64,29 @@ def _executables() -> list[str]:
     proc = Path("/proc")
     if proc.is_dir():
         from arx.modules import proctable   # 0.1.2 (04-M5): la misma pasada por /proc que el resto del barrido
+        root = str(proc)
+        live = root == "/proc"   # las pruebas montan otra raíz: esa se lee como siempre
         exes = set()
         boxed = _container_pids()
-        for pid in proctable.pids():
+        if live:
+            pids = proctable.pids()
+        else:
+            pids = [int(d.name) for d in proc.iterdir() if d.name.isdigit()]
+        for pid in pids:
             if pid in boxed:
                 continue
-            exe = proctable.exe_link(pid)
+            if live:
+                exe = proctable.exe_link(pid)
+            else:
+                try:
+                    exe = os.readlink(f"{root}/{pid}/exe")
+                except OSError:
+                    exe = None
             if exe is None:
                 continue  # hilo del kernel, proceso ya terminado o sin permiso
             path = exe.removesuffix(" (deleted)")
             if path.startswith("/memfd:") or (exe.endswith(" (deleted)")
-                                              and not os.path.exists(f"/proc/{pid}/root{path}")):
+                                              and not os.path.exists(f"{root}/{pid}/root{path}")):
                 continue  # W3: sin fichero en disco; lo avisa sensors.detect_fileless con su gravedad, una vez
             exes.add(path)
         if exes:
