@@ -327,6 +327,56 @@ class Elevation(unittest.TestCase):
         self.assertIsNone(privwatch.on_ptrace(1302, 1301))          # no guarda secretos
 
 
+class Containment(unittest.TestCase):
+    """Bloque 2 de la revisión: la contención que se esquivaba."""
+    setUp = Elevation.setUp
+    snap = Elevation.snap
+
+    def test_a_cgroup_named_like_a_container_does_not_exempt(self):
+        """S3: libpod-<hex>.scope creado por el usuario en su user@.service, con la raíz y los montajes del host."""
+        cg = "user.slice/user-1000.slice/user@1000.service/app.slice/libpod-" + "a" * 64 + ".scope"
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000, cgroup=cg)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000, cgroup=cg)
+        self.snap()
+        self.p.add(300, 200, 500, uids=(0,) * 4, exe=self.exploit, loginuid=1000, cgroup=cg)
+        self.assertFalse(privwatch._in_container(300, self.p.root))
+        self.assertIsNotNone(privwatch.on_uid(300, 0, 0, 0))
+
+    def test_a_double_fork_right_after_escalating_is_caught_at_each_fork(self):
+        """S4: el hijo y el nieto de una escalada sin razón heredan la marca y se paran (aunque queden huérfanos)."""
+        stops = []
+        with mock.patch("arx.modules.procsig.send", lambda pid, sig, birth=None, **k: stops.append(pid) or True), \
+                mock.patch.object(privwatch, "_contain_later", lambda f: privwatch._push(f)):
+            self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+            self.p.add(300, 200, 500, uids=(1000,) * 4, exe=self.exploit, loginuid=1000)
+            self.snap()
+            self.p.add(300, 200, 500, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+            self.assertIsNotNone(privwatch.on_uid(300, 0, 0, 0, enforce=True))
+            self.p.add(301, 300, 501, uids=(0,) * 4, exe=self.exploit, loginuid=1000)
+            privwatch.on_fork(300, 301, enforce=True)
+            self.p.add(302, 1, 502, uids=(0,) * 4, exe=self.exploit, loginuid=1000)   # nieto, ya huérfano
+            privwatch.on_fork(301, 302, enforce=True)
+        self.assertEqual(stops, [300, 301, 302])
+        self.assertEqual(privwatch.origin_of(302), "test")
+        vias = [f["target"]["via"] for f in privwatch.take()]
+        self.assertEqual(vias.count("inherited"), 2)
+
+    def test_the_family_includes_children_by_birth(self):
+        from arx.modules import born, execwatch
+        with born._lock:
+            born._alive[999991] = {"at": 0, "parent": 999990, "exec": None}
+        self.addCleanup(born._alive.pop, 999991, None)
+        with mock.patch.object(execwatch.os, "listdir", lambda path: ["999991"]), \
+                mock.patch.object(execwatch, "_stat", lambda p: (1, 7)):
+            self.assertEqual(execwatch.descendants(999990), [999991])
+
+    def test_the_kernel_filter_is_asked_only_where_it_exists(self):
+        self.assertTrue(privwatch._filter_supported("6.6.0"))
+        self.assertTrue(privwatch._filter_supported("6.12.111+deb13-cloud-arm64"))
+        self.assertFalse(privwatch._filter_supported("5.14.0-503.el9.x86_64"))
+        self.assertFalse(privwatch._filter_supported("6.5.13"))
+
+
 class Intrusion(unittest.TestCase):
     def test_an_elevation_is_an_unequivocal_privilege_escalation_of_its_origin(self):
         f = {"kind": "uid_elevation", "sev": "crit", "detail": "x", "target": {"user": "test", "pid": 5}}

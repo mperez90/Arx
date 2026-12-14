@@ -900,6 +900,17 @@ def descendants(pid: int) -> list[int]:
         st = _stat(p)
         if st:
             children.setdefault(st[0], []).append(p)
+    # 0.1.2 (revisión de seguridad S4): también por el padre de NACIMIENTO (born): un hijo que hizo doble fork y quedó
+    # colgando de init sigue siendo de la familia
+    try:
+        alive = set(names)
+        with born._lock:
+            for tgid, e in born._alive.items():
+                par = e.get("parent")
+                if par is not None and tgid in alive and tgid not in children.get(par, ()):
+                    children.setdefault(par, []).append(tgid)
+    except Exception:  # noqa: BLE001
+        pass
     out, todo = [], [pid]
     while todo:
         for c in children.get(todo.pop(), []):
@@ -1163,14 +1174,17 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
             _state["lost"] += 1
             procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
             born.lost()
-            privwatch.lost()   # 0.1.2 (H1): lo visto «antes» de cada proceso ya no vale
+            if not privwatch.has_reader():
+                privwatch.lost(enforce)   # 0.1.2 (H1): se vuelve a mirar /proc (sin lector propio)
             continue
         try:
             born.feed(data)   # nacimientos y salidas: la vista cruzada de procesos escondidos (rootcheck)
         except Exception:
             pass
-        # 0.1.2 · cobertura-kernel (H1, H5): cambios de credenciales y ptrace, del mismo datagrama (nunca lanza)
-        privwatch.feed(data, enforce)
+        # 0.1.2 · cobertura-kernel (H1, H5): cambios de credenciales y ptrace, del mismo datagrama (nunca lanza), solo
+        # si privwatch no tiene su propio lector (lo normal: no espera detrás de los exec)
+        if not privwatch.has_reader():
+            privwatch.feed(data, enforce)
         for what, pid, ts in parse_all(data):
             _observe(what, pid)
             if what != PROC_EVENT_EXEC:
@@ -1206,6 +1220,7 @@ def start(enforce) -> str:
     except Exception:
         pass
     privwatch.start()   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
+    privwatch.start_reader(enforce)
     kexec.set_enforce(enforce)
     try:
         threading.Thread(target=_listen, args=(sock, root, enforce), name="arx-exec", daemon=True).start()

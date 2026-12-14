@@ -7302,6 +7302,10 @@ ES = {
         "sin ser root eso solo lo permite CAP_SETGID: una capacidad dada al programa equivocado o robada, y grupos como disk, docker o shadow valen lo que root",
     "it tried to take a group with an abused capability":
         "intentó tomar un grupo con una capacidad abusada",
+    "{exe} (pid {pid}) was born from a process of account {who} that had just become root with no reason: it carries the same escalation":
+        "{exe} (pid {pid}) nació de un proceso de la cuenta {who} que acababa de hacerse root sin razón: lleva la misma escalada",
+    "an exploit forks right after becoming root so that its root child survives the stop; the child is part of the same escalation":
+        "un exploit hace fork justo después de hacerse root para que su hijo root sobreviva a la parada; el hijo es parte de la misma escalada",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":

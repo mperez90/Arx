@@ -80,6 +80,7 @@ _verify: dict = {}             # ruta de set-uid aceptado en caliente → primer
 _userns: collections.deque = collections.deque(maxlen=NOTES_MAX)
 _reported: collections.OrderedDict = collections.OrderedDict()  # (pid, nacimiento) ya avisados por el barrido
 _marked: dict = {}             # tgid → la escalada sin razón de la que viene (se hereda en cada fork)
+_inherited: dict = {}          # (pid, nacimiento) de la escalada → cuántos hijos heredaron su marca
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
                 "lost": 0, "lost_at": 0.0, "known_suid": frozenset(), "known_fcaps": frozenset(), "admins": None,
                 "wake": None, "proc": "/proc", "latency_ms": None}
@@ -207,6 +208,71 @@ def start(proc: str = "/proc") -> None:
     # 13: la primera parada llegaba a 250 ms en vez de < 1 ms)
     from arx.modules import containers, execwatch, procsig, response  # noqa: F401
     sensitive_gids()
+
+
+PROC_CN_MCAST_LISTEN = 1
+NETLINK_CONNECTOR = 11
+MY_EVENTS = PROC_EVENT_FORK | PROC_EVENT_UID | PROC_EVENT_GID | PROC_EVENT_PTRACE | PROC_EVENT_EXIT
+
+
+def _filter_supported(release: str | None = None) -> bool:
+    """El filtro por tipo de aviso del conector existe desde Linux 6.6: antes, un mensaje de 8 bytes se ignora y no
+    llegaría nada (entonces se pide todo, con el mensaje de 4 bytes de siempre)."""
+    rel = release or os.uname().release
+    m = re.match(r"(\d+)\.(\d+)", rel)
+    return bool(m) and (int(m.group(1)), int(m.group(2))) >= (6, 6)
+
+
+def _subscribe():
+    import socket
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_CONNECTOR)
+    sock.bind((0, CN_IDX_PROC))
+    data = struct.pack("=II", PROC_CN_MCAST_LISTEN, MY_EVENTS) if _filter_supported() else \
+        struct.pack("=I", PROC_CN_MCAST_LISTEN)
+    payload = struct.pack("=IIIIHH", CN_IDX_PROC, 1, 0, 0, len(data), 0) + data
+    sock.send(struct.pack("=IHHII", 16 + len(payload), 3, 0, 0, sock.getsockname()[0]) + payload)
+    for opt in (getattr(socket, "SO_RCVBUFFORCE", 33), socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, 8 * 1024 * 1024)
+            break
+        except OSError:
+            continue
+    return sock
+
+
+def start_reader(enforce) -> bool:
+    """Revisión de seguridad 0.1.2 (S7): un lector propio del conector, en su hilo, solo para credenciales, forks,
+    ptrace y salidas (con el filtro del núcleo desde 6.6). Antes iban en el hilo de los exec, detrás de cada
+    `handle_pid`: una ráfaga de exec retrasaba el SIGSTOP de una escalada de < 1 ms a segundos. Sin poder abrirlo, el
+    hilo de los exec sigue alimentando este módulo como antes."""
+    if _state.get("reader"):
+        return True
+    try:
+        sock = _subscribe()
+    except (OSError, AttributeError):
+        return False
+
+    def loop():
+        import errno
+        while True:
+            try:
+                data = sock.recv(1 << 16)
+            except OSError as e:
+                if e.errno == errno.ENOBUFS:
+                    lost(enforce)
+                continue
+            feed(data, enforce)
+    try:
+        threading.Thread(target=loop, name="arx-privwatch-cn", daemon=True).start()
+    except (OSError, RuntimeError):
+        sock.close()
+        return False
+    _state["reader"] = True
+    return True
+
+
+def has_reader() -> bool:
+    return bool(_state.get("reader"))
 
 
 def set_wake(fn) -> None:
@@ -344,11 +410,25 @@ def sensitive_gids() -> dict[int, str]:
 
 
 def _in_container(pid: int, proc: str) -> bool:
+    """¿Corre dentro de un contenedor de verdad? Revisión de seguridad 0.1.2 (S3): el nombre del cgroup no basta (un
+    usuario crea `…/libpod-<hex>.scope` en su propio user@.service y queda fuera de todo). Hace falta además que su raíz
+    o su espacio de montajes no sean los del host y que el runtime lo confirme (containers.verify)."""
     try:
         from arx.modules import containers
         box = containers.identify(_cgroup(pid, proc))
-        return box is not None and box.get("runtime") not in containers.SYSTEM_CONTAINERS
+        if box is None or box.get("runtime") in containers.SYSTEM_CONTAINERS:
+            return False
+        if _host_root(pid, proc) and not _other_mnt_ns(pid, proc):
+            return False
+        return containers.verify(pid, box, proc) is not None
     except Exception:  # noqa: BLE001 - sin saberlo, del host: se juzga
+        return False
+
+
+def _other_mnt_ns(pid: int, proc: str) -> bool:
+    try:
+        return os.readlink(f"{proc}/{pid}/ns/mnt") != os.readlink(f"{proc}/1/ns/mnt")
+    except OSError:
         return False
 
 
@@ -574,10 +654,31 @@ def _born_parent(tgid: int) -> int | None:
         return None
 
 
-def _inherit_mark(child: int, m: dict, enforce=None) -> None:
-    """El hijo de un proceso que escaló sin razón es de la misma escalada (para la historia: su cuenta de origen)."""
+INHERIT_MAX = 64
+
+
+def _inherit_mark(child: int, m: dict, enforce=None) -> dict | None:
+    """El hijo de un proceso que escaló sin razón es de la misma escalada: hereda la marca (para la historia, su cuenta
+    de origen) y, como su padre, se para. Revisión de seguridad 0.1.2 (S4): `commit_creds; fork; fork; exit` en
+    microsegundos, antes del SIGSTOP, dejaba al nieto root libre colgado de init; el aviso de fork llega después del de
+    uid y aquí se le alcanza, aunque ya sea huérfano. Con tope por escalada (una bomba de forks no inunda nada)."""
+    from arx.modules import procsig
     st = _stat(child)
-    _marked[child] = {**m, "birth": st[1] if st else None, "parent": m.get("pid")}
+    birth = st[1] if st else None
+    root = m.get("root") or (m.get("pid"), m.get("birth"))
+    count = _inherited.get(root, 0)
+    _marked[child] = {**m, "pid": child, "birth": birth, "parent": m.get("pid"), "root": root}
+    if count >= INHERIT_MAX or birth is None:
+        return None
+    _inherited[root] = count + 1
+    on = bool(enforce()) if callable(enforce) else bool(enforce)
+    stopped = bool(on) and procsig.send(child, signal.SIGSTOP, birth=birth)
+    exe = _exe(child)
+    f = elevation_finding(child, birth, m.get("pid") or 0, exe, m.get("uid"), m.get("user"), "uid", via="inherited",
+                          stopped=stopped)
+    f["target"]["root_pid"] = root[0]
+    _push(f)
+    return f
 
 
 def _parent_excuses(tgid: int, ppid: int, what: str) -> bool:
@@ -732,6 +833,11 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
                     pid=tgid, who=who)
         why = tr("every legitimate way to root (sudo, su, pkexec, a set-uid program) goes through a change the "
                  "kernel reports; credentials written straight into memory (DirtyCred and its kind) do not")
+    elif via == "inherited":
+        detail = tr("{exe} (pid {pid}) was born from a process of account {who} that had just become root with no "
+                    "reason: it carries the same escalation", exe=exe or "?", pid=tgid, who=who)
+        why = tr("an exploit forks right after becoming root so that its root child survives the stop; the child is "
+                 "part of the same escalation")
     elif what == "gid":
         detail = tr("{exe} (pid {pid}) of account {who} took group {group} without a set-gid program that gives it",
                     exe=exe or "?", pid=tgid, who=who, group=sensitive_gids().get(gid, gid))
@@ -996,7 +1102,7 @@ def status() -> dict:
 def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
-        for c in (_creds, _gcreds, _why, _reported, _marked):
+        for c in (_creds, _gcreds, _why, _reported, _marked, _inherited):
             c.clear()
         _pending.clear()
         _verify.clear()
