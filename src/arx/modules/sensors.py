@@ -251,6 +251,11 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     # `auditctl -s` (rc3 en Rocky 9: 0,70 % de CPU en reposo). Otra vez al cabo de una hora o si auditd se reinicia.
     bad: dict = _audit_watch.setdefault("unloadable", {})
     mono = time.monotonic()
+    from arx.modules import kcover   # 0.1.2 · cobertura-kernel (O11): lo que ya ve el núcleo sale de auditd
+    for arch in sorted({_audit_arch(), "b32"}):
+        for rule in kcover.retired_rules(arch):
+            if _rule_present(rule, current):
+                subprocess.run(["auditctl", "-d", *rule[1:]], capture_output=True, text=True, timeout=10)
     for rule in wanted:
         ident = " ".join(rule)
         if _rule_present(rule, current):

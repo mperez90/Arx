@@ -61,6 +61,7 @@ HELPER_CURRENT_TASK_BTF = 158
 HELPER_PROBE_READ_KERNEL = 113
 UNSET = 0xFFFFFFFF
 MAX_LOG = 2048
+MAX_USERNS = 1024   # S17: los espacios de nombres de usuario, en su propio mapa y por cuenta
 MAX_ADMINS = 4096
 MAX_MOUNTED = 1024
 MAX_AGENTS = 1024
@@ -170,7 +171,7 @@ DEC_ALLOW, DEC_DENY, DEC_FCAP = 0, 1, 2
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A,), "ptrace": (O_A, O_COMM2, O_COMM2 + 8),
-          "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A,), "blkpg": (O_A, O_B)}
+          "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A, O_B), "blkpg": (O_A, O_B)}
 # Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
 #   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
 #   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
@@ -345,7 +346,8 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             *_probe(V + O_B, 8, 8),                                               # b = el inodo (para el aviso)
         ]
     if hook == "userns":
-        return [b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_A)]
+        return [b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_A),
+                b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_dw(10, 0, V + O_B)]   # b = el último tgid
     raise ValueError(hook)
 
 
@@ -402,8 +404,13 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
                 b.call(b.HELPER_UID_GID), _lsh(0, 32), b.rsh_imm(0, 32),
                 b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow")]
     out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
+    # revisión 0.1.2, S17: userns_create lo apunta todo (2100 unshare en 484 ms barrían el registro LRU antes de leerlo y
+    # se llevaban lo apuntado de los demás ganchos): va a su propio mapa, por cuenta (uid) y no por proceso
+    log = fds["userns"] if hook == "userns" and "userns" in fds else fds["log"]
+    who = [b.call(b.HELPER_UID_GID), _lsh(0, 32), b.rsh_imm(0, 32)] if log != fds["log"] else \
+        [b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32)]
     out += [
-        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.mov_reg(8, 0),
+        *who, b.mov_reg(8, 0),
         b.mov_imm(1, kind), _lsh(1, 32), _or_reg(1, 8), b.stx_dw(10, 1, KEY),
         b.call(b.HELPER_KTIME), b.stx_dw(10, 0, V + O_KT),
         b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, V + O_UG),
@@ -427,13 +434,13 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
     out += [
         "record",
         b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC),   # decisión | clase << 8
-        b.ld_map_fd(1, fds["log"]), b.mov_reg(2, 10), b.add_imm(2, KEY), b.call(b.HELPER_MAP_LOOKUP),
+        b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY), b.call(b.HELPER_MAP_LOOKUP),
         b.mov_imm(1, 1),
         ("jeq_imm", 0, 0, "fresh"),
         b.ldx_dw(1, 0, O_N), b.add_imm(1, 1),
         "fresh",
         b.stx_dw(10, 1, V + O_N),
-        b.ld_map_fd(1, fds["log"]), b.mov_reg(2, 10), b.add_imm(2, KEY),
+        b.ld_map_fd(1, log), b.mov_reg(2, 10), b.add_imm(2, KEY),
         b.mov_reg(3, 10), b.add_imm(3, V), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
         b.st_w(10, SCRATCH, 0),
         b.ld_map_fd(1, fds["seq"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
@@ -743,8 +750,10 @@ class KernelCover:
             self.victims_fd = self._map(16, 4, 64, b"arx_kc_victims")
             self.mounted_fd = self._map(8, 4, MAX_MOUNTED, b"arx_kc_mounted")
             self.log_fd = self._map(8, VALUE, MAX_LOG, b"arx_kc_log", 9)   # LRU: nunca se llena (se vacía al leer)
+            self.userns_fd = self._map(8, VALUE, MAX_USERNS, b"arx_kc_userns", 9)
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
-                   "mounted": self.mounted_fd, "log": self.log_fd, **self.maps.fds_dict()}
+                   "mounted": self.mounted_fd, "log": self.log_fd, "userns": self.userns_fd,
+                   **self.maps.fds_dict()}
             for hook in HOOKS:
                 if hooks is not None and hook not in hooks:
                     continue
@@ -818,11 +827,14 @@ class KernelCover:
     def drain(self) -> list[dict]:
         """Lo apuntado desde la última vez (y fuera del mapa: uno lleno perdería lo siguiente)."""
         out = []
-        for k, v in b.map_items(self.log_fd, 8, VALUE, limit=MAX_LOG).items():
-            b.map_delete(self.log_fd, k)
-            ev = decode(k, v)
-            ev["mode"] = self.modes.get(ev["hook"], "full")
-            out.append(ev)
+        for fd, limit in ((self.log_fd, MAX_LOG), (self.userns_fd, MAX_USERNS)):
+            for k, v in b.map_items(fd, 8, VALUE, limit=limit).items():
+                b.map_delete(fd, k)
+                ev = decode(k, v)
+                if fd == self.userns_fd:
+                    ev["pid"] = ev["b"]   # la clave es la cuenta; el último proceso va en b; n, cuántos
+                ev["mode"] = self.modes.get(ev["hook"], "full")
+                out.append(ev)
         return out
 
     def close(self) -> None:

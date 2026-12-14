@@ -196,6 +196,29 @@ class KernelCover(unittest.TestCase):
         s2.close()
         self.assertEqual([e for e in self.events() if e["hook"] == "agent"], [])
 
+    def test_a_flood_of_user_namespaces_does_not_sweep_the_log(self):
+        """S17: 2100 espacios de nombres de usuario seguidos ya no se llevan lo apuntado de los demás ganchos."""
+        if "userns" not in self.kc.loaded:
+            self.skipTest("núcleo sin userns_create (< 6.1)")
+        self.as_admin(True)
+        cmd = f"su {USER} -s /bin/sh -c \"{self.pycap} -c 'import os; os.setuid(0)'\""
+        self.assertEqual(sh(cmd)[0], 0)                                   # apuntado (de quien administra)
+        flood = ("import os\nfor i in range(2100):\n    p = os.fork()\n    if p == 0:\n        "
+                 "os.unshare(os.CLONE_NEWUSER)\n        os._exit(0)\n    os.waitpid(p, 0)\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+            f.write(flood)
+        self.addCleanup(os.unlink, f.name)
+        os.chmod(f.name, 0o644)
+        rc, out = sh(f"su {USER} -s /bin/sh -c 'python3 {f.name}'")
+        self.assertEqual(rc, 0, out)
+        got = self.events()
+        self.assertTrue([e for e in got if e["hook"] == "setuid"], "lo apuntado antes se perdió")
+        uns = [e for e in got if e["hook"] == "userns"]
+        self.assertEqual(len(uns), 1)                                    # una entrada por cuenta
+        self.assertGreaterEqual(uns[0]["n"], 2100)
+        import pwd
+        self.assertEqual(uns[0]["uid"], pwd.getpwnam(USER).pw_uid)
+
     def test_user_namespaces_are_recorded(self):
         if "userns" not in self.kc.loaded:
             self.skipTest("núcleo sin userns_create (< 6.1)")

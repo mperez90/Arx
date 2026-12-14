@@ -164,6 +164,26 @@ def arx_procs(root: str = CGROUP) -> dict[int, int]:
 
 
 # ── en el gate ───────────────────────────────────────────────────────────────
+class Backoff:
+    """Reintentar una carga con espera creciente (revisión 0.1.2, S25: kguard, modguard y bindtrace se reintentaban cada
+    2 s con un parseo de BTF de 0,13 s de CPU): 2 s, 4 s, 8 s… hasta una hora; un acierto lo deja a cero."""
+
+    def __init__(self, first: float = 2.0, cap: float = 3600.0, now=time.monotonic):
+        self.first, self.cap, self.now = first, cap, now
+        self.delay, self.next_at, self.failures = 0.0, 0.0, 0
+
+    def ready(self) -> bool:
+        return self.now() >= self.next_at
+
+    def failed(self) -> None:
+        self.failures += 1
+        self.delay = min(self.cap, max(self.first, self.delay * 2))
+        self.next_at = self.now() + self.delay
+
+    def ok(self) -> None:
+        self.delay, self.next_at, self.failures = 0.0, 0.0, 0
+
+
 class Keeper:
     """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
 
@@ -195,6 +215,8 @@ class Keeper:
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
         self.kc_why: str | None = None
         self.kc_thread = None
+        self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff()}   # S25
+        self.kc_sync_lock = threading.Lock()
 
     def sync(self, cfg: dict | None = None) -> None:
         """Pone o quita los programas según la configuración; deja al día quién es Arx y el permiso de systemd."""
@@ -209,7 +231,9 @@ class Keeper:
         with section("keeper.modules"):
             self._sync_modules(procs)
         with section("keeper.kcover"):
-            self._sync_kcover()
+            from arx.modules import kguard
+            if (kguard.settings(self.cfg)["mode"] == "off" and self.kc is None) or self._session_maps() is None:
+                self._sync_kcover()   # barato: dice por qué no; con el hilo arx-kcover, lo hace él (O13)
         want = settings(self.cfg)["enabled"]
         if not want and self.sg is not None and self.unlocked_until <= time.time():
             # revisión de código: root editaba config.json y, a los 2 s, podía matar al guardián. Apagarla es
@@ -263,12 +287,16 @@ class Keeper:
         if not ok:
             self.bt_why = why
             return
+        if not self.retry["bindtrace"].ready():
+            return
         try:
             self.bt = bindtrace.BindTrace()
+            self.retry["bindtrace"].ok()
             self.bt_why = None
             print(tr("▸ gate: port binds traced in the kernel (bpf-lsm): a listener that closes at once still has an "
                      "owner"), flush=True)
         except (OSError, ValueError) as e:
+            self.retry["bindtrace"].failed()
             self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
             print(tr("⚠ gate: the bind trace could not load ({e})", e=self.bt_why), flush=True)
 
@@ -297,9 +325,15 @@ class Keeper:
             self.kc_thread.start()
 
     def _sync_kcover(self) -> None:
-        """0.1.2 · cobertura-kernel (kguard): los ganchos y la política. Quién administra, los discos montados y los
-        agentes de SSH los pone al día el hilo arx-kcover; lo que apuntan lo lee ese mismo hilo cada 200 ms (en reposo,
-        una consulta a un array) y para al momento lo que toca; sus descriptores los protege el guardián de módulos."""
+        """0.1.2 · cobertura-kernel (kguard): los ganchos y la política. Corre en el hilo arx-kcover cada 2 s (revisión
+        0.1.2, O13: el parseo de BTF y el verificador no van en el hilo del gate que contesta a fanotify), y en el
+        principal solo si no hay ese hilo (sin LSM bpf, o apagado). Quién administra y los discos montados los pone al
+        día ese mismo hilo; lo que apuntan lo lee cada 200 ms (en reposo, una consulta a un array) y para al momento lo
+        que toca; sus descriptores los protege el guardián de módulos."""
+        with self.kc_sync_lock:
+            self._sync_kcover_locked()
+
+    def _sync_kcover_locked(self) -> None:
         from arx.modules import bpflsm, kguard
         st = kguard.settings(self.cfg)
         mode = st["mode"]
@@ -324,10 +358,11 @@ class Keeper:
                 self.kc_why = why
                 return
             maps = self._session_maps()
-            if maps is None:
+            if maps is None or not self.retry["kcover"].ready():
                 return
             try:
                 self.kc = kguard.KernelCover(maps=maps)
+                self.retry["kcover"].ok()
                 self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
                 print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
                       flush=True)
@@ -336,6 +371,7 @@ class Keeper:
                     print(tr("⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it "
                              "only records, it refuses nothing", hooks=", ".join(nolu)), flush=True)
             except (OSError, ValueError) as e:
+                self.retry["kcover"].failed()
                 self.kc_why = f"{type(e).__name__}: {str(e)[:300]}"
                 print(tr("⚠ gate: the kernel cover could not load ({e})", e=self.kc_why), flush=True)
                 return
@@ -370,13 +406,17 @@ class Keeper:
     def _kc_loop(self) -> None:
         """Cada 200 ms, los contadores del núcleo; si cambiaron, lo apuntado (parado si toca) como eventos del gate. Cada
         segundo, quién administra (cada user-<uid>.slice nueva se comprueba al aparecer, y cada loginuid desconocido
-        que sale en un registro); los discos montados cada 30 s y los agentes cada 10 s."""
+        que sale en un registro); cada 2 s, cargar o poner al día la cobertura del núcleo (O13); los discos montados
+        cada 30 s."""
         from arx.modules import kguard
         while True:
             time.sleep(kguard.POLL_S)
             got, loads = [], []
             try:
                 now = time.monotonic()
+                if now - self._kc_at.get("sync", -1e9) >= 2.0:
+                    self._kc_at["sync"] = now
+                    self._sync_kcover()
                 at, maps, kc = self._kc_at, self.maps, self.kc
                 if maps is not None and now - at["accounts"] >= 1.0:
                     at["accounts"] = now
@@ -451,12 +491,16 @@ class Keeper:
             if not ok:
                 self.mg_why = why
                 return
+            if not self.retry["modguard"].ready():
+                return
             try:
                 self.mg = modguard.ModGuard(maps=self._session_maps())
+                self.retry["modguard"].ok()
                 self.mg_why = None
                 print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
                          "word, nobody takes Arx's programs"), flush=True)
             except (OSError, ValueError) as e:
+                self.retry["modguard"].failed()
                 self.mg_why = f"{type(e).__name__}: {str(e)[:300]}"
                 print(tr("⚠ gate: the module guard could not load ({e})", e=self.mg_why), flush=True)
                 return

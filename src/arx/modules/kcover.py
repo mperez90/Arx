@@ -248,11 +248,41 @@ def login_records(events=None) -> list[dict]:
 
 
 # ── auditd: sin el LSM, lo mismo con más retraso ─────────────────────────────
+PTRACE_LSM_TTL_S = 300.0
+
+
+def ptrace_lsm() -> bool:
+    """¿Cubre ya el núcleo (kguard, gancho ptrace_access_check, que también ve process_vm_readv/writev) la memoria de
+    otros procesos? Lo dice el gate; se pregunta cada 5 min. Sin gate que conteste, no."""
+    now = time.monotonic()
+    hit = _state.get("ptrace_lsm")
+    if hit and 0 <= now - hit[0] < PTRACE_LSM_TTL_S:
+        return hit[1]
+    from arx.modules import selfprotect
+    try:
+        yes = "ptrace" in ((selfprotect.ask_gate({"op": "status"}, timeout=1.0) or {}).get("kcover") or ())
+    except Exception:  # noqa: BLE001
+        yes = False
+    _state["ptrace_lsm"] = (now, yes)
+    return yes
+
+
+def _procmem_rules(arch: str) -> list[list[str]]:
+    return [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", "success=1", "-k", AUDIT_PROCMEM]
+            for sc in ("process_vm_readv", "process_vm_writev")]
+
+
+def retired_rules(arch: str) -> list[list[str]]:
+    """Las reglas que sobran porque el núcleo ya lo ve (para quitarlas si quedaron puestas de antes)."""
+    return _procmem_rules(arch) if ptrace_lsm() else []
+
+
 def audit_rules(arch: str) -> list[list[str]]:
     """Las reglas de auditd de esta pista (las pone sensors con las suyas). process_vm_readv/writev (H5: leer la memoria
-    de otro sin ptrace) y unshare/clone con CLONE_NEWUSER (H1: la antesala del exploit)."""
-    rules = [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", "success=1", "-k", AUDIT_PROCMEM]
-             for sc in ("process_vm_readv", "process_vm_writev")]
+    de otro sin ptrace) SOLO si el gancho de ptrace del núcleo no cargó: sobre todos los procesos, MPI con CMA (Open MPI
+    vader, UCX) y los perfiladores continuos (py-spy, Pyroscope) inundaban audit.log (revisión 0.1.2, O11); y
+    unshare/clone con CLONE_NEWUSER (H1: la antesala del exploit)."""
+    rules = [] if ptrace_lsm() else _procmem_rules(arch)
     rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"a0&{CLONE_NEWUSER:#x}", "-F",
                "success=1", "-k", AUDIT_USERNS] for sc in ("unshare", "clone")]
     return rules

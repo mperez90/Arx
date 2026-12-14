@@ -536,7 +536,7 @@ class KernelPrograms(unittest.TestCase):
                    "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
                    "agent": {"other": 1}, "userns": {}}}
     FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log", "marked",
-                                       "nonadmins", "sessions", "fcaps"), 3)}
+                                       "nonadmins", "sessions", "fcaps", "userns"), 3)}
 
     def test_they_assemble_with_and_without_loginuid(self):
         for hook in kguard.HOOKS:
@@ -562,6 +562,18 @@ class KernelPrograms(unittest.TestCase):
         loads = [code[i:i + 8] for i in range(0, len(code), 8) if code[i] == 0x18]
         fds = {struct.unpack("<i", op[4:])[0] for op in loads}
         self.assertTrue({self.FDS[k] for k in ("marked", "nonadmins", "admins", "sessions")} <= fds)
+
+    def test_user_namespaces_have_their_own_map_by_account(self):
+        """S17: 2100 unshare en 484 ms barrían el registro LRU; userns va a su propio mapa, por cuenta."""
+        def fds_loaded(code):
+            return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x18}
+        code = kguard.program("userns", self.OFF, self.FDS)
+        self.assertIn(self.FDS["userns"], fds_loaded(code))
+        self.assertNotIn(self.FDS["log"], fds_loaded(code))
+        for hook in ("setuid", "ptrace", "blk", "agent"):
+            got = fds_loaded(kguard.program(hook, self.OFF, self.FDS))
+            self.assertIn(self.FDS["log"], got)
+            self.assertNotIn(self.FDS["userns"], got)
 
     def test_learned_file_capabilities_are_let_through_and_recorded(self):
         """O7: el selinux_child de SSSD ≥ 2.10 (`%caps(cap_setuid,cap_setgid=p)` en sssd.spec.in) hace setuid(0) desde
@@ -1246,6 +1258,77 @@ class Proposals(unittest.TestCase):
         self.assertFalse(kcover.agent_forwarding_used())
         kcover.agent_scan("Num ...\n0000: 2 0 10000 1 1 18 /tmp/ssh-AbC/agent.99\n")
         self.assertTrue(kcover.agent_forwarding_used())
+
+
+class Cost(unittest.TestCase):
+    """Bloque 8 (O11, S25, O13): lo que cuesta en reposo y bajo carga."""
+
+    def setUp(self):
+        kcover._state.pop("ptrace_lsm", None)
+        self.addCleanup(kcover._state.pop, "ptrace_lsm", None)
+
+    def test_process_vm_rules_only_without_the_kernel_ptrace_hook(self):
+        from arx.modules import auditwake, selfprotect
+        with mock.patch.object(selfprotect, "ask_gate", return_value=None):
+            keys = [r[-1] for r in kcover.audit_rules("b64")]
+            self.assertIn(kcover.AUDIT_PROCMEM, keys)
+            self.assertEqual(kcover.retired_rules("b64"), [])
+        kcover._state.pop("ptrace_lsm", None)
+        with mock.patch.object(selfprotect, "ask_gate", return_value={"kcover": ["blk", "ptrace", "setuid"]}) as ask:
+            keys = [r[-1] for r in kcover.audit_rules("b64")]
+            self.assertNotIn(kcover.AUDIT_PROCMEM, keys)
+            self.assertIn(kcover.AUDIT_USERNS, keys)
+            self.assertEqual({r[-1] for r in kcover.retired_rules("b64")}, {kcover.AUDIT_PROCMEM})
+            self.assertEqual(ask.call_count, 1)                      # una pregunta al gate cada 5 min
+        self.assertFalse(any(b"arx_procmem" in u for u in auditwake.URGENT))   # no despierta al guardián
+
+    def test_load_retries_back_off(self):
+        from arx.modules import selfprotect
+        t = [0.0]
+        bo = selfprotect.Backoff(now=lambda: t[0])
+        self.assertTrue(bo.ready())
+        waits = []
+        for _ in range(14):
+            bo.failed()
+            waits.append(bo.delay)
+            t[0] = bo.next_at
+        self.assertEqual(waits[:4], [2.0, 4.0, 8.0, 16.0])
+        self.assertEqual(waits[-1], 3600.0)
+        bo.ok()
+        self.assertTrue(bo.ready())
+        k = selfprotect.Keeper({"kernel": {"guard": "enforce"}})
+        k.retry["kcover"] = selfprotect.Backoff(now=lambda: t[0])
+        calls = []
+
+        def broken(**kw):
+            calls.append(kw)
+            raise OSError(1, "verifier said no")
+        with mock.patch("arx.modules.bpflsm.available", return_value=(True, None)), \
+                mock.patch.object(k, "_session_maps", return_value=object()), \
+                mock.patch.object(kguard, "KernelCover", broken), mock.patch("builtins.print"):
+            k._sync_kcover()
+            k._sync_kcover()
+            self.assertEqual(len(calls), 1)
+            t[0] += 2.0
+            k._sync_kcover()
+            self.assertEqual(len(calls), 2)
+
+    def test_the_kernel_cover_loads_in_its_own_thread(self):
+        """O13: con el hilo arx-kcover, el repaso del gate (el hilo de fanotify) no carga ni pone al día kguard."""
+        from arx.modules import selfprotect
+        k = selfprotect.Keeper({"kernel": {"guard": "enforce"}})
+        with mock.patch.object(k, "_sync_kcover") as sync, mock.patch.object(k, "_session_maps", return_value=object()), \
+                mock.patch.object(k, "_sync_binds"), mock.patch.object(k, "_sync_modules"), \
+                mock.patch.object(selfprotect, "arx_procs", return_value={}), \
+                mock.patch("arx.modules.bpflsm.available", return_value=(False, "test")):
+            k.sync()
+            self.assertEqual(sync.call_count, 0)
+        with mock.patch.object(k, "_sync_kcover") as sync, mock.patch.object(k, "_session_maps", return_value=None), \
+                mock.patch.object(k, "_sync_binds"), mock.patch.object(k, "_sync_modules"), \
+                mock.patch.object(selfprotect, "arx_procs", return_value={}), \
+                mock.patch("arx.modules.bpflsm.available", return_value=(False, "test")):
+            k.sync()
+            self.assertEqual(sync.call_count, 1)                     # sin hilo: aquí (barato, dice por qué no)
 
 
 class Settings(unittest.TestCase):
