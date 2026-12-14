@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# La llave de los repositorios de Arx: primaria fuera de GitHub, subclaves de firma para la CI (revisión 0.1.2, 05-A2).
+#
+# Antes: una primaria que firma, sin subclave y sin contraseña, en un secreto del repositorio. Quien pudiera leer ese
+# secreto (un administrador, un workflow en un tag) se llevaba la identidad entera, y revocarla obligaba a cada cliente
+# a reinstalar la llave. Ahora:
+#   · la PRIMARIA solo certifica (crea, alarga y revoca subclaves). Vive en un GNUPGHOME dentro de una imagen de disco
+#     cifrada en el Mac del mantenedor; la contraseña de la imagen y la de la llave, en su Llavero. Solo se abre en una
+#     ceremonia y nunca llega a GitHub;
+#   · la CI tiene solo una SUBCLAVE de firma (export-ci: la primaria va como «stub», sin su secreto). packaging/pgp.py
+#     ci-signers se niega a firmar si la CI tiene el secreto de una primaria moderna;
+#   · las subclaves se PUBLICAN ANTES DE USARSE: la actual (15 meses) y la siguiente (27 meses). rpm 4.16 y 4.19 (EL9,
+#     EL10, Amazon Linux 2023) no incorporan una subclave nueva a una llave ya importada (comprobado: la reimportación
+#     «funciona» y la subclave sigue sin valer; solo rpm 6 la actualiza), así que un cliente que importó la llave hoy
+#     ya conoce la subclave que firmará el año que viene. Es el relevo con publicación previa de DNSSEC (RFC 6781).
+#
+# Órdenes (HOME = el GNUPGHOME de la llave primaria; contraseña: pinentry, o ARX_KEY_PASSPHRASE_FILE para automatizar):
+#   init HOME [LEGACY_HOME]      primaria RSA 4096 (certificar, 5 años) + subclaves de firma actual (15 m) y siguiente
+#                                (27 m) + certificado de revocación aparte. Con LEGACY_HOME, la llave anterior certifica
+#                                la nueva (un enlace verificable para quien confiaba en la vieja)
+#   export-ci HOME OUT [LEGACY_HOME]   el secreto para ARX_REPO_SIGNING_KEY: solo la subclave actual (y, durante la
+#                                transición, la llave heredada completa, que firma también el Release de APT)
+#   publish HOME OUT [LEGACY_PUB]      el llavero público (packaging/arx-archive-keyring.asc); después: pgp.py sync
+#   rotate HOME                  relevo anual: la siguiente pasa a actual, se crea una nueva siguiente (27 m) y la
+#                                anterior caduca en 60 días (el tiempo de cambiar el secreto de la CI y publicar)
+#   revoke-subkey HOME FPR       emergencia (una subclave filtrada): revocada; publicar el llavero en una versión de Arx
+#   status HOME                  qué hay, cuál usa la CI y la política (pgp.py check)
+#   throwaway CI_HOME PUB_OUT    para la CI sin publicar: una llave desechable con la misma forma (primaria borrada
+#                                al acabar, solo la subclave en CI_HOME); nunca se publica
+#   vault-create IMAGE | vault-open IMAGE | vault-close   (macOS) la imagen cifrada; su contraseña, en el Llavero
+#                                (servicio arx-repo-key, cuenta vault; cada lectura pide permiso)
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PGP="$HERE/../../packaging/pgp.py"
+UID_TEXT="${ARX_REPO_KEY_UID:-Arx repository signing key (github.com/mperez90/Arx)}"
+KC_SERVICE=arx-repo-key
+ALGO="${ARX_REPO_KEY_ALGO:-rsa4096}"   # rsa4096 (rpm 4.16, gpgv y sqv lo verifican todos); las pruebas usan rsa3072
+MNT=/Volumes/ArxRepoKey
+
+die() { echo "repo-key: $*" >&2; exit 1; }
+g() {  # gpg sobre HOME ($1), con la contraseña de ARX_KEY_PASSPHRASE_FILE si la hay
+  local home=$1; shift
+  if [ -n "${ARX_KEY_PASSPHRASE_FILE:-}" ]; then
+    gpg --homedir "$home" --batch --pinentry-mode loopback --passphrase-file "$ARX_KEY_PASSPHRASE_FILE" "$@"
+  else
+    gpg --homedir "$home" "$@"
+  fi
+}
+primary() { g "$1" --batch --with-colons --list-secret-keys | awk -F: '/^sec/ {s = 1} s && /^fpr/ {print $10; exit}'; }
+# subclaves de firma vivas (no revocadas ni caducadas), de la más antigua a la más nueva: «creación huella»
+live_signing() {
+  g "$1" --batch --with-colons --list-keys "$(primary "$1")" | awk -F: '
+    /^sub/ {ok = ($2 != "r" && $2 != "e" && $12 ~ /s/); created = $6; next}
+    /^fpr/ && ok {print created, $10; ok = 0}' | sort -n
+}
+current() {
+  local f="$1/arx-ci-subkey"
+  [ -s "$f" ] || die "no $f: run init first"
+  cat "$f"
+}
+need_home() { [ -d "${1:-}" ] || die "no such GNUPGHOME: ${1:-}"; chmod 700 "$1"; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  init)
+    HOME_DIR=${1:?usage: init HOME [LEGACY_HOME]}; LEGACY=${2:-}
+    mkdir -p "$HOME_DIR"; need_home "$HOME_DIR"
+    [ -z "$(primary "$HOME_DIR")" ] || die "$HOME_DIR already holds a key: nothing changed"
+    g "$HOME_DIR" --yes --quick-gen-key "$UID_TEXT" "$ALGO" cert "${ARX_REPO_PRIMARY_EXPIRY:-5y}"
+    P=$(primary "$HOME_DIR")
+    g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_SUBKEY_EXPIRY:-15m}"
+    g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_NEXT_EXPIRY:-27m}"
+    live_signing "$HOME_DIR" | head -n 1 | awk '{print $2}' > "$HOME_DIR/arx-ci-subkey"
+    # el certificado de revocación que gpg deja en openpgp-revocs.d, también aparte: se guarda FUERA de la imagen
+    cp "$HOME_DIR/openpgp-revocs.d/$P.rev" "$HOME_DIR/revocation-$P.rev"
+    if [ -n "$LEGACY" ]; then
+      need_home "$LEGACY"
+      L=$(primary "$LEGACY")
+      g "$HOME_DIR" --batch --armor --export "$P" | g "$LEGACY" --batch --import
+      g "$LEGACY" --batch --yes --default-key "$L" --quick-sign-key "$P"
+      g "$LEGACY" --batch --armor --export "$P" | g "$HOME_DIR" --batch --import
+      echo "the legacy key $L certified the new one"
+    fi
+    echo "primary: $P"
+    echo "CI subkey (current): $(cat "$HOME_DIR/arx-ci-subkey")"
+    echo "revocation certificate: $HOME_DIR/revocation-$P.rev (keep a copy OUTSIDE the vault)"
+    ;;
+  export-ci)
+    HOME_DIR=${1:?usage: export-ci HOME OUT [LEGACY_HOME]}; OUT=${2:?usage: export-ci HOME OUT [LEGACY_HOME]}; LEGACY=${3:-}
+    need_home "$HOME_DIR"
+    S=$(current "$HOME_DIR")
+    live_signing "$HOME_DIR" | awk '{print $2}' | grep -qx "$S" || die "the CI subkey $S is not live: rotate"
+    umask 077
+    g "$HOME_DIR" --batch --armor --export-secret-subkeys "$S!" > "$OUT.tmp"
+    if [ -n "$LEGACY" ]; then
+      need_home "$LEGACY"
+      g "$LEGACY" --batch --armor --export-secret-keys "$(primary "$LEGACY")" >> "$OUT.tmp"
+    fi
+    mv "$OUT.tmp" "$OUT"
+    # comprobación: lo exportado, en un gpg vacío, es lo que la CI aceptará (y la primaria nueva va sin secreto)
+    T=$(mktemp -d); chmod 700 "$T"
+    trap 'gpgconf --homedir "$T" --kill gpg-agent >/dev/null 2>&1; rm -rf "$T"' EXIT
+    gpg --homedir "$T" --batch --import "$OUT" 2>/dev/null
+    PUB=$(mktemp)
+    g "$HOME_DIR" --batch --armor --export "$(primary "$HOME_DIR")" > "$PUB"
+    [ -n "$LEGACY" ] && g "$LEGACY" --batch --armor --export "$(primary "$LEGACY")" >> "$PUB"
+    GNUPGHOME="$T" python3 "$PGP" ci-signers "$PUB" >/dev/null || { rm -f "$PUB"; die "the export would not pass the CI check"; }
+    rm -f "$PUB"
+    echo "OK: $OUT (subkey $S${LEGACY:+ + the legacy key}). Load it with:"
+    echo "  gh secret set ARX_REPO_SIGNING_KEY --env github-pages -R mperez90/Arx < $OUT && rm -P $OUT"
+    ;;
+  publish)
+    HOME_DIR=${1:?usage: publish HOME OUT [LEGACY_PUB]}; OUT=${2:?usage: publish HOME OUT [LEGACY_PUB]}; LEGACY_PUB=${3:-}
+    need_home "$HOME_DIR"
+    { g "$HOME_DIR" --batch --armor --export "$(primary "$HOME_DIR")"
+      if [ -n "$LEGACY_PUB" ]; then echo; cat "$LEGACY_PUB"; fi; } > "$OUT.tmp"
+    # un solo bloque armado con todas las llaves (rpm y dnf importan todas de un bloque; comprobado en EL9/EL10/AL2023/
+    # Fedora): se vuelve a armar desde el binario
+    T=$(mktemp -d); chmod 700 "$T"
+    python3 "$PGP" dearmor "$OUT.tmp" "$T/k.gpg"
+    gpg --homedir "$T" --batch --import "$T/k.gpg" 2>/dev/null
+    gpg --homedir "$T" --batch --armor --export > "$OUT"
+    gpgconf --homedir "$T" --kill gpg-agent >/dev/null 2>&1 || true
+    rm -rf "$T" "$OUT.tmp"
+    python3 "$PGP" show "$OUT"
+    python3 "$PGP" check "$OUT"
+    ;;
+  rotate)
+    HOME_DIR=${1:?usage: rotate HOME}; need_home "$HOME_DIR"
+    P=$(primary "$HOME_DIR"); OLD=$(current "$HOME_DIR")
+    NEXT=$(live_signing "$HOME_DIR" | awk -v old="$OLD" 'seen {print $2; exit} $2 == old {seen = 1}')
+    [ -n "$NEXT" ] || die "there is no published next subkey after $OLD"
+    g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_NEXT_EXPIRY:-27m}"
+    g "$HOME_DIR" --quick-set-expire "$P" "${ARX_REPO_RETIRE_IN:-60d}" "$OLD"
+    echo "$NEXT" > "$HOME_DIR/arx-ci-subkey"
+    echo "CI subkey: $OLD → $NEXT ($OLD expires in ${ARX_REPO_RETIRE_IN:-60d}); a new next subkey was published"
+    echo "next: publish, pgp.py sync, export-ci, gh secret set, a release of Arx (it carries the keyring)"
+    ;;
+  revoke-subkey)
+    HOME_DIR=${1:?usage: revoke-subkey HOME FPR}; S=${2:?usage: revoke-subkey HOME FPR}; need_home "$HOME_DIR"
+    P=$(primary "$HOME_DIR")
+    # gpg no tiene orden «quick» para revocar una subclave: edit-key por la entrada de órdenes (comprobado con 2.4/2.5)
+    CREATED=$(g "$HOME_DIR" --batch --with-colons --list-keys "$P" | awk -F: -v s="$S" '/^sub/ {c = $6} /^fpr/ && $10 == s {print c}')
+    [ -n "$CREATED" ] || die "$S is not a subkey of $P"
+    LOGF=$(mktemp)
+    printf 'key %s\nrevkey\ny\n2\n\ny\nsave\n' "$S" | g "$HOME_DIR" --batch --command-fd 0 --edit-key "$P" >"$LOGF" 2>&1 \
+      || { cat "$LOGF" >&2; rm -f "$LOGF"; die "gpg could not revoke $S"; }
+    rm -f "$LOGF"
+    g "$HOME_DIR" --batch --with-colons --list-keys "$P" | awk -F: -v s="$S" '/^sub/ {r = $2} /^fpr/ && $10 == s {exit !(r == "r")}' \
+      || die "$S was not revoked"
+    if [ "$(cat "$HOME_DIR/arx-ci-subkey" 2>/dev/null)" = "$S" ]; then
+      # la siguiente publicada (la más antigua de las creadas después de la revocada), nunca una que se está retirando;
+      # si no hay, una nueva (los clientes la tendrán con el llavero que se publique)
+      NEXT=$(live_signing "$HOME_DIR" | awk -v c="$CREATED" '$1 >= c {print $2; exit}')
+      if [ -z "$NEXT" ]; then
+        g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_SUBKEY_EXPIRY:-15m}"
+        NEXT=$(live_signing "$HOME_DIR" | tail -n 1 | awk '{print $2}')
+      fi
+      echo "$NEXT" > "$HOME_DIR/arx-ci-subkey"
+      echo "the CI subkey was revoked: the CI now uses $NEXT"
+    fi
+    echo "revoked $S. Now: publish, pgp.py sync, export-ci, gh secret set, and a release (dnf clients: see the procedure)"
+    ;;
+  status)
+    HOME_DIR=${1:?usage: status HOME}; need_home "$HOME_DIR"
+    T=$(mktemp)
+    g "$HOME_DIR" --batch --armor --export "$(primary "$HOME_DIR")" > "$T"
+    python3 "$PGP" show "$T"
+    echo "CI subkey: $(cat "$HOME_DIR/arx-ci-subkey" 2>/dev/null || echo '?')"
+    rc=0; python3 "$PGP" check "$T" || rc=$?
+    rm -f "$T"; exit "$rc"
+    ;;
+  throwaway)
+    CI_HOME=${1:?usage: throwaway CI_HOME PUB_OUT}; PUB_OUT=${2:?usage: throwaway CI_HOME PUB_OUT}
+    W=$(mktemp -d); chmod 700 "$W"; : > "$W/empty"
+    export ARX_KEY_PASSPHRASE_FILE="$W/empty"
+    ARX_REPO_KEY_UID="Arx repository CHECK ONLY (throwaway)" ARX_REPO_PRIMARY_EXPIRY=60d ARX_REPO_SUBKEY_EXPIRY=45d \
+      ARX_REPO_NEXT_EXPIRY=50d "$0" init "$W/primary" >/dev/null 2>&1
+    "$0" export-ci "$W/primary" "$W/ci.asc" >/dev/null
+    "$0" publish "$W/primary" "$PUB_OUT" >/dev/null
+    mkdir -p "$CI_HOME"; chmod 700 "$CI_HOME"
+    gpg --homedir "$CI_HOME" --batch --import "$W/ci.asc" 2>/dev/null
+    gpgconf --homedir "$W/primary" --kill gpg-agent >/dev/null 2>&1 || true
+    rm -rf "$W"
+    echo "throwaway key: $(python3 "$PGP" fingerprints "$PUB_OUT" | head -n 1) (its primary was deleted)"
+    ;;
+  vault-create)
+    IMAGE=${1:?usage: vault-create IMAGE}
+    [ "$(uname)" = Darwin ] || die "the vault is a macOS encrypted disk image"
+    [ ! -e "$IMAGE" ] || die "$IMAGE exists: nothing changed"
+    security find-generic-password -s "$KC_SERVICE" -a vault >/dev/null 2>&1 && die "there is already a vault password in the keychain"
+    pw=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 48)
+    security add-generic-password -s "$KC_SERVICE" -a vault -l "Arx · repository key vault" \
+      -j "Opens the encrypted image with Arx's repository primary key. Copy of the image kept offline." -T "" -w "$pw"
+    printf '%s' "$pw" | hdiutil create -size 64m -fs APFS -volname ArxRepoKey -encryption AES-256 -stdinpass "$IMAGE" >/dev/null
+    unset pw
+    echo "OK: $IMAGE (password in the keychain: $KC_SERVICE/vault)"
+    ;;
+  vault-open)
+    IMAGE=${1:?usage: vault-open IMAGE}
+    security find-generic-password -s "$KC_SERVICE" -a vault -w | hdiutil attach -stdinpass -nobrowse -mountpoint "$MNT" "$IMAGE" >/dev/null
+    echo "$MNT (GNUPGHOME of the primary: $MNT/gnupg)"
+    ;;
+  vault-close)
+    gpgconf --homedir "$MNT/gnupg" --kill gpg-agent >/dev/null 2>&1 || true
+    hdiutil detach "$MNT" >/dev/null && echo "closed"
+    ;;
+  *)
+    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

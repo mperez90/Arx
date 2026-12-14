@@ -1,0 +1,179 @@
+"""0.1.2 · cadena (05-A1/A2): packaging/pgp.py lee la estructura de un llavero OpenPGP igual que gpg, decide quién firma
+en la CI y mantiene la llave publicada en un solo origen (install.sh, README y manuales).
+
+Las llaves son de usar y tirar, hechas con gpg de verdad; lo que se compara es lo que dice pgp.py con lo que dice gpg.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _chainkit as ck  # noqa: E402
+
+pgp = ck.pgp
+ROOT = ck.ROOT
+
+
+def gpg_colons(home, *args):
+    return subprocess.run(["gpg", "--homedir", home, "--batch", "--with-colons", *args], capture_output=True,
+                          text=True, check=True).stdout
+
+
+class CommittedKey(unittest.TestCase):
+    """La llave de packaging/arx-archive-keyring.asc es la de install.sh, el README y los manuales."""
+
+    def test_the_published_key_is_in_sync_everywhere(self):
+        self.assertEqual(pgp.sync(check_only=True), [],
+                         "run: python3 packaging/pgp.py sync (after changing packaging/arx-archive-keyring.asc)")
+
+    def test_the_published_key_passes_the_policy(self):
+        keys = pgp.parse(pgp.read_keyring(pgp.KEYRING))
+        errors, _warnings = pgp.check(keys)
+        self.assertEqual(errors, [])
+
+    def test_install_sh_embeds_the_key_byte_for_byte(self):
+        with open(os.path.join(ROOT, "packaging", "install.sh"), encoding="utf-8") as f:
+            script = f.read()
+        block = script.split(pgp.BEGIN_KEY, 1)[1].split(pgp.END_KEY, 1)[0]
+        self.assertEqual(block, pgp.armored_keyring_text())
+        for k in pgp.parse(pgp.dearmor(block)):
+            self.assertIn(pgp.group(k.fpr), script)
+
+    def test_sync_rewrites_a_stale_copy(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for rel in ("packaging/install.sh", "packaging/arx-archive-keyring.asc", "README.md", "docs/manual.md",
+                    "docs/manual.es.md"):
+            os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
+        with open(os.path.join(d, "README.md"), "a") as f:
+            f.write("")
+        text = open(os.path.join(d, "README.md"), encoding="utf-8").read()
+        with open(os.path.join(d, "README.md"), "w", encoding="utf-8") as f:
+            f.write(pgp.DOC_MARK.sub(r"\1`0000`\3", text))
+        self.assertEqual(pgp.sync(check_only=True, root=d), ["README.md"])
+        self.assertEqual(pgp.sync(root=d), ["README.md"])
+        self.assertEqual(pgp.sync(check_only=True, root=d), [])
+
+
+@unittest.skipUnless(ck.have("gpg", "gpgconf"), "hace falta gpg")
+class AgainstGnuPG(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.modern = ck.GPG("Arx NEW")
+        cls.modern.run("--quick-add-key", cls.modern.primary, "rsa3072", "sign", "2y")   # la siguiente, publicada ya
+        cls.legacy = ck.GPG("Arx OLD", modern=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.modern.close()
+        cls.legacy.close()
+
+    def test_fingerprints_and_capabilities_match_gpg(self):
+        for g in (self.modern, self.legacy):
+            keys = pgp.parse(pgp.dearmor(g.armored()))
+            self.assertEqual(len(keys), 1)
+            colons = gpg_colons(g.home, "--list-keys")
+            fprs = [ln.split(":")[9] for ln in colons.splitlines() if ln.startswith("fpr:")]
+            self.assertEqual([keys[0].fpr] + [s.fpr for s in keys[0].subkeys], fprs)
+            subs = [ln.split(":") for ln in colons.splitlines() if ln.startswith("sub:")]
+            for s, row in zip(keys[0].subkeys, subs):
+                self.assertEqual(s.created, int(row[5]))
+                self.assertEqual(s.expires, int(row[6]) if row[6] else None)
+                self.assertEqual(s.can_sign(), "s" in row[11])
+        self.assertTrue(pgp.parse(pgp.dearmor(self.modern.armored()))[0].modern())
+        self.assertTrue(pgp.parse(pgp.dearmor(self.legacy.armored()))[0].legacy())
+
+    def test_dearmor_is_what_gpg_exports_in_binary(self):
+        binary = subprocess.run(["gpg", "--homedir", self.modern.home, "--batch", "--export", self.modern.primary],
+                                capture_output=True, check=True).stdout
+        self.assertEqual(pgp.dearmor(self.modern.armored()), binary)
+        both = self.modern.armored() + "\n" + self.legacy.armored()
+        self.assertEqual(len(pgp.parse(pgp.dearmor(both))), 2)
+
+    def test_a_damaged_armor_is_refused(self):
+        text = self.modern.armored()
+        lines = text.splitlines()
+        i = next(n for n, ln in enumerate(lines) if len(ln) == 64)          # una línea del cuerpo
+        lines[i] = ("B" if lines[i][0] != "B" else "C") + lines[i][1:]
+        with self.assertRaises(pgp.PGPError):
+            pgp.dearmor("\n".join(lines))
+
+    def test_policy(self):
+        modern = pgp.parse(pgp.dearmor(self.modern.armored()))
+        legacy = pgp.parse(pgp.dearmor(self.legacy.armored()))
+        self.assertEqual(pgp.check(modern), ([], []))
+        errors, warnings = pgp.check(legacy)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("legacy" in w for w in warnings))
+        # dentro de 400 días la subclave de 1 año ha caducado y la de 2 años sigue: vale; dentro de 800, ninguna
+        self.assertEqual(pgp.check(modern, now=time.time() + 400 * 86400)[0], [])
+        self.assertTrue(any("no live signing subkey" in e for e in pgp.check(modern, now=time.time() + 800 * 86400)[0]))
+        # una subclave que caduca en menos de 30 días avisa (hay que rotar)
+        soon = pgp.check(modern, now=time.time() + (730 - 10) * 86400)[1]
+        self.assertTrue(any("rotate" in w for w in soon), soon)
+
+    def ci_view(self, *exports):
+        home = tempfile.mkdtemp(prefix="g")
+        os.chmod(home, 0o700)
+        self.addCleanup(subprocess.run, ["gpgconf", "--homedir", home, "--kill", "gpg-agent"], capture_output=True)
+        self.addCleanup(shutil.rmtree, home, True)
+        for data in exports:
+            subprocess.run(["gpg", "--homedir", home, "--batch", "--import"], input=data, capture_output=True,
+                           check=True)
+        return gpg_colons(home, "--list-secret-keys")
+
+    def export_secret(self, g, *args):
+        return g.run(*args).stdout
+
+    def test_ci_signers_with_only_the_subkey_and_the_legacy_key_in_transition(self):
+        published = pgp.parse(pgp.dearmor(self.modern.armored() + "\n" + self.legacy.armored()))
+        newest = self.modern.fprs()[-1]
+        sub = self.export_secret(self.modern, "--armor", "--export-secret-subkeys", newest + "!")
+        old = self.export_secret(self.legacy, "--armor", "--export-secret-keys", self.legacy.primary)
+        signers, errors, warnings = pgp.ci_signers(published, self.ci_view(sub, old))
+        self.assertEqual(errors, [])
+        self.assertEqual(signers, [newest + "!", self.legacy.primary + "!"])     # la subclave primero
+        self.assertTrue(any("legacy" in w for w in warnings))
+
+    def test_the_ci_must_never_hold_a_modern_primary(self):
+        published = pgp.parse(pgp.dearmor(self.modern.armored()))
+        full = self.export_secret(self.modern, "--armor", "--export-secret-keys", self.modern.primary)
+        signers, errors, _ = pgp.ci_signers(published, self.ci_view(full))
+        self.assertTrue(any("secret PRIMARY" in e for e in errors), errors)
+
+    def test_a_ci_key_that_is_not_the_published_one_is_refused(self):
+        published = pgp.parse(pgp.dearmor(self.legacy.armored()))
+        sub = self.export_secret(self.modern, "--armor", "--export-secret-subkeys")
+        _signers, errors, _ = pgp.ci_signers(published, self.ci_view(sub))
+        self.assertTrue(any("not the published one" in e for e in errors), errors)
+
+    def test_cli_dearmor_writes_a_keyring_gpgv_accepts(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        asc = os.path.join(d, "k.asc")
+        with open(asc, "w") as f:
+            f.write(self.modern.armored())
+        out = os.path.join(d, "k.gpg")
+        self.assertEqual(subprocess.run([sys.executable, os.path.join(ROOT, "packaging", "pgp.py"), "dearmor", asc,
+                                         out]).returncode, 0)
+        data = os.path.join(d, "data")
+        with open(data, "w") as f:
+            f.write("x\n")
+        self.modern.sign(data)
+        if ck.have("gpgv"):
+            r = subprocess.run(["gpgv", "--homedir", d, "--keyring", out, data + ".asc", data], capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
