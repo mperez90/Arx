@@ -548,6 +548,7 @@ def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> None:
         return
     try:
         f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _run_seen.pop(str(f.parent), None)
         used = sum(p.stat().st_size for p in f.parent.iterdir() if p.name != f.name)
         if used + len(raw) > RUN_OVERLAY_MAX_BYTES:
             return
@@ -587,15 +588,22 @@ def _run_read(f: Path) -> tuple[str, tuple | None, bytes] | None:
         return None
 
 
+_run_seen: dict = {}   # directorio → (cuándo se miró, si existe): un `stat` cada 2 s como mucho, no uno por lectura
+
+
 def _run_has_overlays() -> bool:
     d = _run_overlay_dir()
     if d is None:
         return False
-    try:
-        with os.scandir(d) as it:
-            return any(True for _ in it)
-    except OSError:
-        return False
+    key, now = str(d), time.monotonic()
+    hit = _run_seen.get(key)
+    if hit is not None and now - hit[0] < 2.0:
+        return hit[1]
+    there = os.path.isdir(d)
+    if len(_run_seen) > 64:
+        _run_seen.clear()
+    _run_seen[key] = (now, there)
+    return there
 
 
 def _run_overlaid(path: Path) -> bytes | None:
