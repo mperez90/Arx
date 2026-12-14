@@ -1,0 +1,108 @@
+"""Utilidades de las pruebas de la cadena de suministro (revisión 0.1.2, 05-A1/A2): llaves OpenPGP de usar y tirar con
+gpg de verdad, firmas de verdad, y una copia de install.sh con esa llave dentro en lugar de la de Arx (lo mismo que
+hace el lab de la CI). Nada de esto simula la criptografía: la comprobación la hacen gpgv, sqv o rpmkeys reales.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "packaging"))
+
+import pgp  # noqa: E402
+
+INSTALL_SH = os.environ.get("ARX_INSTALL_SH") or os.path.join(ROOT, "packaging", "install.sh")
+
+
+def have(*tools: str) -> bool:
+    return all(shutil.which(t) for t in tools)
+
+
+class GPG:
+    """Un GNUPGHOME desechable. `modern=True`: primaria solo para certificar y subclave de firma (como tras la
+    ceremonia); `modern=False`: una primaria que firma, sin subclaves (la llave heredada)."""
+
+    def __init__(self, name: str = "Arx TEST", modern: bool = True, algo: str = "rsa3072"):
+        self.home = tempfile.mkdtemp(prefix="g")      # corto: el socket del agente no admite rutas largas (macOS)
+        os.chmod(self.home, 0o700)
+        uid = f"{name} <test@arx.invalid>"
+        self.run("--quick-gen-key", uid, algo, "cert" if modern else "sign,cert", "5y")
+        self.primary = self.fprs()[0]
+        if modern:
+            self.run("--quick-add-key", self.primary, algo, "sign", "1y")
+        self.signer = (self.fprs()[-1] if modern else self.primary) + "!"
+
+    def run(self, *args: str, **kw) -> subprocess.CompletedProcess:
+        return subprocess.run(["gpg", "--homedir", self.home, "--batch", "--pinentry-mode", "loopback",
+                               "--passphrase", "", *args], capture_output=True, check=True, timeout=180, **kw)
+
+    def fprs(self) -> list[str]:
+        out = self.run("--with-colons", "--list-keys").stdout.decode()
+        return [ln.split(":")[9] for ln in out.splitlines() if ln.startswith("fpr:")]
+
+    def armored(self) -> str:
+        return self.run("--armor", "--export", self.primary).stdout.decode().strip()
+
+    def sign(self, path: str, out: str | None = None) -> str:
+        out = out or path + ".asc"
+        self.run("--yes", "--local-user", self.signer, "--digest-algo", "SHA512", "--armor", "--detach-sign",
+                 "-o", out, path)
+        return out
+
+    def close(self) -> None:
+        subprocess.run(["gpgconf", "--homedir", self.home, "--kill", "gpg-agent"], capture_output=True)
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+def install_sh_with_key(armored: str, dest: str) -> str:
+    """Copia de install.sh con `armored` como llave de Arx (el mismo camino que packaging/pgp.py sync)."""
+    with open(INSTALL_SH, encoding="utf-8") as f:
+        text = f.read()
+    keys = pgp.parse(pgp.dearmor(armored))
+    with open(dest, "w", encoding="utf-8") as f:
+        f.write(pgp.embed(text, armored, keys))
+    return dest
+
+
+def write_exe(path: str, body: str) -> None:
+    with open(path, "w") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+
+
+def closed_bin(dest: str, tools: tuple[str, ...]) -> None:
+    """Un directorio de PATH con solo estas herramientas reales (enlaces): para probar «sin gpgv»."""
+    for t in tools:
+        real = shutil.which(t)
+        if real and not os.path.exists(os.path.join(dest, t)):
+            os.symlink(real, os.path.join(dest, t))
+
+
+BASIC_TOOLS = ("mktemp", "rm", "awk", "cut", "cat", "tr", "chmod", "cp", "mv", "mkdir", "dirname", "grep", "base64",
+               "od", "sha256sum", "shasum", "head", "sed", "sh")
+
+
+def build_rpm(workdir: str, name: str = "arx") -> str:
+    """Un .rpm noarch mínimo con rpmbuild (solo si lo hay: la familia RHEL de la CI)."""
+    top = os.path.join(workdir, "rpmtop")
+    os.makedirs(os.path.join(top, "SPECS"), exist_ok=True)
+    spec = os.path.join(top, "SPECS", "t.spec")
+    with open(spec, "w") as f:
+        f.write(f"Name: {name}\nVersion: 9.9.9\nRelease: 1\nSummary: t\nLicense: MIT\nBuildArch: noarch\n"
+                "%description\nt\n%install\nmkdir -p %{buildroot}/usr/share/arxt\n"
+                "echo t > %{buildroot}/usr/share/arxt/f\n%files\n/usr/share/arxt/f\n")
+    subprocess.run(["rpmbuild", "--define", f"_topdir {top}", "-bb", spec], capture_output=True, check=True,
+                   timeout=300)
+    out = os.path.join(top, "RPMS", "noarch", f"{name}-9.9.9-1.noarch.rpm")
+    return out
+
+
+def rpmsign(gpg: GPG, path: str) -> None:
+    subprocess.run(["rpmsign", "--addsign", "--define", f"_gpg_name {gpg.signer}", "--define",
+                    f"__gpg {shutil.which('gpg')}", "--define", f"_gpg_path {gpg.home}",
+                    "--define", "_gpg_digest_algo sha512", path],
+                   capture_output=True, check=True, timeout=300, env={**os.environ, "GNUPGHOME": gpg.home})
