@@ -458,7 +458,7 @@ class HeldInTheFreezer(Isolated):
     def frozen(self, cell):
         return Path(self.cg, cell, "cgroup.freeze").read_text().strip()
 
-    def miner(self, pid=4242):
+    def miner(self, pid=4194405):
         return {"kind": "cryptominer", "sev": "crit", "detail": "xmrig", "fp_key": f"cryptominer|/tmp/x|{pid}",
                 "target": {"exe": "/tmp/x", "pids": [pid], "births": {str(pid): 777}}}
 
@@ -466,19 +466,19 @@ class HeldInTheFreezer(Isolated):
         with mock.patch.object(response, "quarantine_file", lambda *a, **k: None):
             status, revert = response._contain_fileless(self.miner()["target"], self.miner())
         cell = revert["frozen"][0]
-        self.assertTrue(cell.startswith(self.AREA + "/h-4242-777-"))
+        self.assertTrue(cell.startswith(self.AREA + "/h-4194405-777-"))
         self.assertEqual(self.frozen(cell), "1")
-        self.assertEqual(revert["origins"], {"4242": "user.slice/user-1000.slice/session-3.scope"})
+        self.assertEqual(revert["origins"], {"4194405": "user.slice/user-1000.slice/session-3.scope"})
         self.assertIn("kill -CONT", status)
         self.events.clear()
         self.assertTrue(response._apply_revert(revert))
         self.assertEqual(self.frozen(cell), "0")
-        self.assertEqual(self.events, [("sig", 4242, signal.SIGCONT)])
+        self.assertEqual(self.events, [("sig", 4194405, signal.SIGCONT)])
 
     def test_each_hold_has_its_own_cell(self):
         with mock.patch.object(response, "quarantine_file", lambda *a, **k: None):
-            _s, r1 = response._contain_fileless(self.miner(4242)["target"], self.miner(4242))
-            _s, r2 = response._contain_fileless(self.miner(4343)["target"], self.miner(4343))
+            _s, r1 = response._contain_fileless(self.miner(4194405)["target"], self.miner(4194405))
+            _s, r2 = response._contain_fileless(self.miner(4194406)["target"], self.miner(4194406))
         self.assertNotEqual(r1["frozen"], r2["frozen"])
         response._apply_revert(r1)                                      # deshacer uno no descongela el otro
         self.assertEqual(self.frozen(r2["frozen"][0]), "1")
@@ -488,17 +488,17 @@ class HeldInTheFreezer(Isolated):
         real = self.move_into
         with mock.patch.object(response, "_move_into",
                                lambda cell, pid, b: seen.append(self.frozen(cell)) or real(cell, pid, b)):
-            response._freeze_held({"tool": "sigstop", "pids": [4242], "births": {"4242": 777}})
+            response._freeze_held({"tool": "sigstop", "pids": [4194405], "births": {"4194405": 777}})
         self.assertEqual(seen, ["1"])
 
     def test_only_the_pids_that_entered_are_held_and_a_wrong_birth_is_not(self):
-        revert = {"tool": "sigstop", "pids": [4242, 4343], "births": {"4242": 777, "4343": 1}}
+        revert = {"tool": "sigstop", "pids": [4194405, 4194406], "births": {"4194405": 777, "4194406": 1}}
         self.assertTrue(response._freeze_held(revert))
-        self.assertEqual(sorted(revert["origins"]), ["4242"])            # 4343 era otro: ni entra ni se retiene
+        self.assertEqual(sorted(revert["origins"]), ["4194405"])            # 4194406 era otro: ni entra ni se retiene
 
     def test_nobody_entered_no_cell_is_kept(self):
         dropped = []
-        revert = {"tool": "sigstop", "pids": [4242], "births": {"4242": 1}}
+        revert = {"tool": "sigstop", "pids": [4194405], "births": {"4194405": 1}}
         with mock.patch.object(response, "_drop_cell", dropped.append):
             self.assertEqual(response._freeze_held(revert), [])
         self.assertNotIn("frozen", revert)
@@ -528,13 +528,13 @@ class HeldInTheFreezer(Isolated):
 
     def test_a_held_process_from_an_older_version_goes_to_the_freezer_when_it_is_held(self):
         from arx.modules import execwatch
-        revert = {"tool": "sigstop", "exe": "/tmp/x", "pids": [4242], "pid_only": True, "births": {"4242": 777}}
+        revert = {"tool": "sigstop", "exe": "/tmp/x", "pids": [4194405], "pid_only": True, "births": {"4194405": 777}}
         response.register_block(self.miner(), revert)
         later = response._now() + timedelta(minutes=61)
         with mock.patch.object(execwatch, "_stat", lambda pid: (1, 777)), \
                 mock.patch.object(response, "_proc_state", lambda pid: "T"):
             response.expire_blocks(now=later)
-        self.assertTrue(response._load_blocks()[0]["revert"]["frozen"][0].startswith(self.AREA + "/h-4242-"))
+        self.assertTrue(response._load_blocks()[0]["revert"]["frozen"][0].startswith(self.AREA + "/h-4194405-"))
 
     def test_only_an_arx_scope_of_the_system_root_is_ever_frozen_or_thawed(self):
         real = HeldInTheFreezer._real_ours
@@ -637,21 +637,21 @@ class ConcreteProcesses(Isolated):
     def test_a_shared_program_is_never_suspended_by_its_name(self):
         """`sshd-session` y `python3.12` no están en _PROTECTED_EXES: con 0.1.1.1 se paraban todas las sesiones SSH."""
         for exe in ("/usr/lib/openssh/sshd-session", "/usr/bin/python3.12", "/usr/bin/bash"):
-            with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [100, 200]):
+            with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4194407, 4194408]):
                 status, revert = response._execute_tier1(self.exe(exe))
             self.assertIsNone(revert, exe)
             self.assertIn("programa compartido", status)
         self.assertEqual(self.sent, [])
 
     def test_arx_itself_is_never_among_them(self):
-        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [100, 4321]), \
-                mock.patch.object(response, "_is_own_process", lambda pid: pid == 4321):
+        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4194407, 4194410]), \
+                mock.patch.object(response, "_is_own_process", lambda pid: pid == 4194410):
             _status, revert = response._execute_tier1(self.exe("/tmp/.x/miner"))
-        self.assertEqual([p for p, _s, _k in self.sent], [100])
-        self.assertEqual(revert["pids"], [100])
+        self.assertEqual([p for p, _s, _k in self.sent], [4194407])
+        self.assertEqual(revert["pids"], [4194407])
 
     def test_a_system_program_is_not_suspended_all_at_once(self):
-        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [100, 200]), \
+        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4194407, 4194408]), \
                 mock.patch.object(response, "_packaged", lambda exe: True):
             status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
         self.assertIsNone(revert)
@@ -662,30 +662,30 @@ class ConcreteProcesses(Isolated):
         """Revisión de la pista: sin confinamiento posible, solo avisar dejaba corriendo un binario de ningún paquete que
         el análisis estático señaló. Se suspenden los procesos vistos (pid + nacimiento), no «todos a partir de ahora»."""
         def pids(e, births=None):
-            births.update({100: 5, 200: 6})
-            return [100, 200]
+            births.update({4194407: 5, 4194408: 6})
+            return [4194407, 4194408]
         with mock.patch.object(response, "_pids_for_exe", pids), \
                 mock.patch.object(response, "_packaged", lambda exe: False):
             status, revert = response._execute_tier1(self.exe("/usr/local/bin/tool"))
-        self.assertEqual(sorted(p for p, _s, _k in self.sent), [100, 200])
-        self.assertEqual((revert["pids"], revert["births"], revert["pid_only"]), ([100, 200], {"100": 5, "200": 6},
+        self.assertEqual(sorted(p for p, _s, _k in self.sent), [4194407, 4194408])
+        self.assertEqual((revert["pids"], revert["births"], revert["pid_only"]), ([4194407, 4194408], {"4194407": 5, "4194408": 6},
                                                                                   True))
         self.assertIn("uno a uno", status)
 
     def test_the_processes_of_the_finding_and_only_those(self):
-        f = self.exe("/usr/bin/python3.12", pids=[300], births={"300": 55})
+        f = self.exe("/usr/bin/python3.12", pids=[4194409], births={"4194409": 55})
         with mock.patch.object(response, "_pids_for_exe", side_effect=AssertionError("todos los de ese programa")):
             _status, revert = response._execute_tier1(f)
-        self.assertEqual([(p, k) for p, _s, k in self.sent], [(300, {"exe": "/usr/bin/python3.12", "birth": 55})])
-        self.assertEqual((revert["pids"], revert["births"], revert["pid_only"]), ([300], {"300": 55}, True))
+        self.assertEqual([(p, k) for p, _s, k in self.sent], [(4194409, {"exe": "/usr/bin/python3.12", "birth": 55})])
+        self.assertEqual((revert["pids"], revert["births"], revert["pid_only"]), ([4194409], {"4194409": 55}, True))
 
     def test_ending_what_was_held_ends_those_processes_only(self):
         f = {"kind": "processes", "sev": "high", "detail": "x",
-             "target": {"exe": "/usr/bin/bash", "pids": [300], "births": {"300": 55}}}
+             "target": {"exe": "/usr/bin/bash", "pids": [4194409], "births": {"4194409": 55}}}
         with mock.patch.object(response, "_pids_for_exe", side_effect=AssertionError("todas las bash")), \
                 mock.patch.object(response, "quarantine_file", lambda *a, **k: None):
             out = response._kill_and_quarantine(f)
-        self.assertEqual([(p, s) for p, s, _k in self.sent], [(300, signal.SIGKILL)])
+        self.assertEqual([(p, s) for p, s, _k in self.sent], [(4194409, signal.SIGKILL)])
         self.assertIn("1 proceso", out)
         self.sent.clear()
         out = response._kill_and_quarantine({**f, "target": {"exe": "/usr/bin/bash"}})
@@ -694,8 +694,8 @@ class ConcreteProcesses(Isolated):
 
     def test_the_pending_decision_of_a_held_process_carries_its_births(self):
         response._hold_pending({"sev": "high", "detail": "x", "fp": "abc",
-                                "revert": {"tool": "sigstop", "exe": "/tmp/x", "pids": [300], "births": {"300": 55}}})
-        self.assertEqual(response._load_pending()[0]["target"]["births"], {"300": 55})
+                                "revert": {"tool": "sigstop", "exe": "/tmp/x", "pids": [4194409], "births": {"4194409": 55}}})
+        self.assertEqual(response._load_pending()[0]["target"]["births"], {"4194409": 55})
 
     def test_new_processes_of_a_system_program_are_not_added_to_a_suspension(self):
         blk = {"fp": "f", "revert": {"tool": "sigstop", "exe": "/usr/local/bin/tool", "pids": [1]}}
@@ -760,20 +760,20 @@ class MinorIncoherences(Isolated):
         with mock.patch.object(procsig, "send", lambda pid, sig, **k: sent.append((pid, sig, k)) or True), \
                 mock.patch.object(gate.os, "kill", side_effect=AssertionError("os.kill por número")), \
                 mock.patch.object(gate, "_start_of", lambda pid: 555):
-            self.assertTrue(gate._sigstop(4242))
-            self.assertTrue(gate._sigstop(4242, 777))
-            gate._sigcont(4242, 777)
-        self.assertEqual(sent, [(4242, signal.SIGSTOP, {"birth": 555}), (4242, signal.SIGSTOP, {"birth": 777}),
-                                (4242, signal.SIGCONT, {"birth": 777})])
+            self.assertTrue(gate._sigstop(4194405))
+            self.assertTrue(gate._sigstop(4194405, 777))
+            gate._sigcont(4194405, 777)
+        self.assertEqual(sent, [(4194405, signal.SIGSTOP, {"birth": 555}), (4194405, signal.SIGSTOP, {"birth": 777}),
+                                (4194405, signal.SIGCONT, {"birth": 777})])
         with mock.patch.object(gate, "_start_of", lambda pid: None):
-            self.assertFalse(gate._sigstop(4242))                   # ya no existe: nada
+            self.assertFalse(gate._sigstop(4194405))                   # ya no existe: nada
 
     def test_a_pid_reused_after_the_event_is_not_stopped(self):
         """El evento vio al proceso nacido en 555; cuando llega la señal, ese número es de otro (nacido en 900)."""
         with mock.patch.object(procsig, "birth_of", lambda pid: 900), \
                 mock.patch.object(gate.os, "kill", side_effect=AssertionError("señal al proceso equivocado")), \
                 mock.patch.dict(os.environ, {"ARX_PIDFD": "0"}):
-            self.assertFalse(gate._sigstop(4242, 555))
+            self.assertFalse(gate._sigstop(4194405, 555))
 
     def test_expire_blocks_reverts_outside_the_state_lock(self):
         """vulns.rollback puede tardar 1800 s: con el cerrojo tomado, nadie más podía tocar el estado."""

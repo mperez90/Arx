@@ -207,7 +207,7 @@ class SharedOnlyInSystemDirs(Isolated):
                                  (response, "_can_confine", lambda: False),
                                  (response, "_can_freeze", lambda: False),
                                  (response, "_signal", lambda pid, sig, **k: self.sent.append((pid, sig)) or True),
-                                 (response, "_pids_for_exe", lambda e, births=None: [4242]),
+                                 (response, "_pids_for_exe", lambda e, births=None: [4194405]),
                                  (response, "quarantine_file", lambda *a, **k: None)):
             p = mock.patch.object(obj, name, value, create=True)
             p.start()
@@ -219,11 +219,11 @@ class SharedOnlyInSystemDirs(Isolated):
             f = {"kind": "executables", "sev": "high", "detail": exe, "set": "executables", "item": exe,
                  "harm": [tr("static analysis flagged it"), tr("runs from a temporary directory")], "target": {"exe": exe}}
             _st, rv = response._execute_tier1(f)
-            self.assertEqual(self.sent, [(4242, signal.SIGSTOP)], exe)
+            self.assertEqual(self.sent, [(4194405, signal.SIGSTOP)], exe)
             self.assertIsNotNone(rv, exe)
             self.sent.clear()
             response._kill_and_quarantine({"kind": "processes", "target": {"exe": exe}})
-            self.assertEqual(self.sent, [(4242, signal.SIGKILL)], exe)
+            self.assertEqual(self.sent, [(4194405, signal.SIGKILL)], exe)
         self.assertFalse(response.shared_exe("/tmp/.x/bash"))
         self.assertTrue(response.shared_exe("/usr/bin/bash"))
 
@@ -366,15 +366,15 @@ class Messages(Isolated):
         f = {"kind": "executables", "sev": "high", "detail": "x", "set": "executables", "item": "/tmp/.x/m",
              "harm": [tr("static analysis flagged it"), tr("runs from a temporary directory")],
              "target": {"exe": "/tmp/.x/m"}}
-        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4242]):
+        with mock.patch.object(response, "_pids_for_exe", lambda e, births=None: [4194405]):
             status, _ = response._execute_tier1(f)
         self.assertIn("hasta que alguien decida", status)
         self.assertNotIn("SIGCONT automático", status)
 
     def test_a_held_reverse_shell_does_not_say_it_undoes_itself(self):
         f = {"kind": "reverse_shell", "sev": "crit", "detail": "x",
-             "target": {"ip": "198.51.100.9", "port": 4444, "exe": "/tmp/.x/sh", "pids": [4242],
-                        "births": {"4242": 9}}}
+             "target": {"ip": "198.51.100.9", "port": 4444, "exe": "/tmp/.x/sh", "pids": [4194405],
+                        "births": {"4194405": 9}}}
         status, _ = response._execute_tier1(f)
         self.assertNotIn("60 min", status)
         self.assertIn("hasta que alguien decida", status)
@@ -400,19 +400,19 @@ class Messages(Isolated):
 
     def test_ending_a_pending_system_program_ends_the_processes_seen_when_it_was_asked(self):
         def pids(e, births=None):
-            births.update({300: 55})
-            return [300]
+            births.update({4194409: 55})
+            return [4194409]
         f = {"kind": "executables", "sev": "high", "detail": "x", "target": {"exe": "/usr/local/bin/tool"},
              "fp_key": "executables|/usr/local/bin/tool"}
         with mock.patch.object(response, "_pids_for_exe", pids):
             response._add_pending(f, {"action": "x"})
         target = response._load_pending()[0]["target"]
-        self.assertEqual((target["pids"], target["births"]), ([300], {"300": 55}))
+        self.assertEqual((target["pids"], target["births"]), ([4194409], {"4194409": 55}))
         sent = []
         with mock.patch.object(response, "_signal", lambda pid, sig, **k: sent.append((pid, sig, k)) or True), \
                 mock.patch.object(response, "_pids_for_exe", side_effect=AssertionError("por su nombre")):
             out = response._kill_and_quarantine({**f, "target": target})
-        self.assertEqual(sent, [(300, signal.SIGKILL, {"exe": "/usr/local/bin/tool", "birth": 55})])
+        self.assertEqual(sent, [(4194409, signal.SIGKILL, {"exe": "/usr/local/bin/tool", "birth": 55})])
         self.assertIn("1 proceso", out)
 
 
