@@ -21,7 +21,8 @@
 #
 # Salida (en out/):
 #   arx-archive-keyring.gpg   la llave pública, binaria (Signed-By de apt)
-#   arx-archive-keyring.asc   la misma, armada (gpgkey de dnf)
+#   arx-archive-keyring.asc   la misma, armada
+#   RPM-GPG-KEY-arx           para rpm/dnf: sin las subclaves revocadas (rpm 4.16 no la importaría)
 #   apt/                      pool/ y dists/stable/ con InRelease y Release.gpg (Valid-Until y Signed-By en el Release)
 #   rpm/                      el .rpm firmado y repodata/ con repomd.xml.asc (dnf con gpgcheck y repo_gpgcheck)
 #   arx.sources, arx.pref     la fuente de APT (Signed-By) y su prioridad (lo de este origen nunca sustituye a lo de la
@@ -71,7 +72,9 @@ else
   gpg --batch --export "${SIGNERS[@]%!}" > "$OUT/arx-archive-keyring.gpg"
   gpg --batch --armor --export "${SIGNERS[@]%!}" > "$OUT/arx-archive-keyring.asc"
 fi
-chmod 0644 "$OUT/arx-archive-keyring.gpg" "$OUT/arx-archive-keyring.asc"
+# para rpm/dnf, sin las subclaves revocadas (rpm 4.16 no importa una llave con una revocada, S-H5)
+python3 "$(dirname "$0")/pgp.py" rpm-key "$OUT/arx-archive-keyring.asc" "$OUT/RPM-GPG-KEY-arx"
+chmod 0644 "$OUT/arx-archive-keyring.gpg" "$OUT/arx-archive-keyring.asc" "$OUT/RPM-GPG-KEY-arx"
 
 # ── APT ──
 VERSION=$(dpkg-deb -f "$DEB" Version)
@@ -110,7 +113,11 @@ Components: main
 Signed-By: /usr/share/keyrings/arx-archive-keyring.gpg
 EOF
 cat > "$OUT/arx.pref" <<EOF
-# Arx: nothing from this origin replaces a package of your distribution (Debian Wiki, DebianRepository/UseThirdParty).
+# Arx: arx comes from Arx's repository; nothing else from it replaces a package of your distribution.
+Package: arx
+Pin: origin $HOST
+Pin-Priority: 990
+
 Package: *
 Pin: origin $HOST
 Pin-Priority: 100
@@ -140,6 +147,7 @@ enabled=1
 gpgcheck=1
 repo_gpgcheck=1
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx
+includepkgs=arx
 metadata_expire=6h
 skip_if_unavailable=1
 EOF
@@ -156,7 +164,7 @@ done
 gpgv --keyring "$KR" "$OUT/rpm/repodata/repomd.xml.asc" "$OUT/rpm/repodata/repomd.xml" 2>/dev/null
 [ "$(grep -c -- '-----BEGIN PGP SIGNATURE-----' "$OUT/rpm/repodata/repomd.xml.asc")" = 1 ]
 mkdir -p "$VERIFY/rpmdb"
-rpmkeys --dbpath "$VERIFY/rpmdb" --import "$OUT/arx-archive-keyring.asc"
+rpmkeys --dbpath "$VERIFY/rpmdb" --import "$OUT/RPM-GPG-KEY-arx"
 # _pkgverify_level signature: sin él, rpm 4.x da por bueno un paquete SIN firma («digests OK»; comprobado en 4.16/4.19)
 rpmkeys --dbpath "$VERIFY/rpmdb" --define '_pkgverify_level signature' --checksig "$OUT/rpm/$NAME" >/dev/null \
   || { echo "the signed .rpm does not verify with the published key"; exit 1; }

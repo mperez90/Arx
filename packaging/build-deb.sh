@@ -47,6 +47,7 @@ gzip -9n -c "$ROOT/packaging/arx.1" > "$PKG/usr/share/man/man1/arx.1.gz"  # `man
 mkdir -p "$PKG/usr/lib/arx/keys"
 python3 "$ROOT/packaging/pgp.py" dearmor "$ROOT/packaging/arx-archive-keyring.asc" "$PKG/usr/lib/arx/keys/arx-archive-keyring.gpg"
 install -m 0644 "$ROOT/packaging/arx-archive-keyring.asc" "$PKG/usr/lib/arx/keys/arx-archive-keyring.asc"
+install -m 0644 "$ROOT/packaging/retired-keys.txt" "$PKG/usr/lib/arx/keys/retired-fingerprints"
 
 cat > "$PKG/usr/bin/arx" <<'EOF'
 #!/bin/sh

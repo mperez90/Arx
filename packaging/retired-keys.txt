@@ -1,0 +1,3 @@
+# Llaves de los repositorios de Arx ya retiradas: una huella de primaria (40 hex) por línea. El paquete la instala en
+# /usr/lib/arx/keys/retired-fingerprints y el servicio quita esas llaves de la base de rpm (rpm 4.x no aprende
+# revocaciones; revisión 0.1.2, S-H8). La llave heredada BE32 13E2 … F449 916A se añade aquí al acabar su transición.

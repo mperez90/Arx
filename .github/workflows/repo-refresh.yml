@@ -111,7 +111,7 @@ jobs:
         # el rpm del runner (6.x) ve firmas que rpm 4.16 no ve: lo que cuenta es el de los clientes (revisión 0.1.2)
         run: |
           docker run --rm -v "$PWD/site":/site:ro "$(scripts/ci-image rocky9)" bash -c 'd=$(mktemp -d) &&
-            rpmkeys --dbpath "$d" --import /site/arx-archive-keyring.asc &&
+            rpmkeys --dbpath "$d" --import /site/RPM-GPG-KEY-arx &&
             rpmkeys --dbpath "$d" --define "_pkgverify_level signature" --checksig /site/rpm/arx.noarch.rpm'
       - name: Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

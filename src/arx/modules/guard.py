@@ -2466,6 +2466,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         if not once:
             _quietly(persist_watch_status, None)
         _quietly(lambda: _daily_report(cfg), None)
+        if not once:   # 0.1.2 (S-H4, S-H5): las llaves de Arx en la base de rpm, como las trae el paquete
+            from arx.modules import repokeys
+            _quietly(lambda: repokeys.upkeep_due(record=response.record), [])
         _quietly(lambda: _ai_notices(cfg), None)
         _quietly(lambda: _ai_health_notices(config.load_config() or cfg), None)   # B106: proveedor caído o de vuelta
         full = _needs_full(woken, last_full)

@@ -1,0 +1,202 @@
+"""Arx · repokeys: las llaves de los repositorios de Arx en este servidor (revisión 0.1.2, S-H4, S-H5, S-H8, O-H3).
+
+dnf y rpm (EL9, EL10, Amazon Linux 2023): rpm 4.16 y 4.19 no aprenden una subclave nueva ni una revocación de una llave
+ya importada (la reimportación «funciona» y no cambia nada: comprobado), y el %post del paquete no puede tocar la base
+de rpm, que está bloqueada durante la transacción. Lo hace el servicio, con el fichero que trae el paquete
+(/usr/lib/arx/keys/RPM-GPG-KEY-arx, sin las subclaves revocadas) como verdad:
+  · si la llave de Arx que tiene la base de rpm no tiene exactamente sus subclaves (le falta una o le sobra una que el
+    paquete ya no trae porque se revocó), se quita y se vuelve a importar;
+  · una llave retirada de Arx (lista del paquete: retired-fingerprints) se quita de la base de rpm;
+  · si algo cambió, se vacía la caché de dnf del repositorio de Arx: repo_gpgcheck guarda allí su propio llavero, y con
+    él dnf seguía comprobando repomd.xml con la llave de antes («Bad GPG signature», revisión O-H1).
+Solo se tocan llaves cuyas primarias son de Arx (las del fichero del paquete o las retiradas); ninguna de otro.
+
+apt: el llavero de /usr/share/keyrings lo renueva el postinst del paquete. Aquí solo se comprueba (arx doctor): un
+llavero que no es el del paquete no verá la llave nueva cuando la de antes se retire (O-H3).
+"""
+from __future__ import annotations
+
+import glob
+import os
+import shutil
+import subprocess
+import time
+
+from arx.i18n import tr
+
+PKG_KEYS = "/usr/lib/arx/keys"
+RPM_KEY = PKG_KEYS + "/RPM-GPG-KEY-arx"
+APT_PKG_KEYRING = PKG_KEYS + "/arx-archive-keyring.gpg"
+RETIRED = PKG_KEYS + "/retired-fingerprints"
+APT_KEYRING = "/usr/share/keyrings/arx-archive-keyring.gpg"
+DNF_KEYFILE = "/etc/pki/rpm-gpg/RPM-GPG-KEY-arx"
+DNF_CACHES = ("/var/cache/dnf", "/var/cache/libdnf5")
+EVERY_S = 6 * 3600
+_END = "@@ARX-KEY-END@@"
+_last = [0.0]
+
+
+def _pgp():
+    from arx import pgpkeys
+    return pgpkeys
+
+
+def retired(path: str = RETIRED) -> set[str]:
+    try:
+        with open(path, encoding="ascii") as f:
+            return {ln.split("#", 1)[0].strip().upper() for ln in f if ln.split("#", 1)[0].strip()}
+    except (OSError, UnicodeDecodeError):
+        return set()
+
+
+def wanted(path: str = RPM_KEY) -> dict:
+    """{huella de la primaria: llave} del fichero del paquete, o {} si no está o no se entiende."""
+    pg = _pgp()
+    try:
+        return {k.fpr: k for k in pg.parse(pg.read_keyring(path))}
+    except (OSError, pg.PGPError, ValueError, IndexError):
+        return {}
+
+
+def imported(run=subprocess.run) -> list[tuple[str, object]]:
+    """[(nombre del paquete gpg-pubkey, llave)] de la base de rpm: la descripción guarda la llave armada importada."""
+    pg = _pgp()
+    try:
+        r = run(["rpm", "-q", "gpg-pubkey", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}\n%{DESCRIPTION}\n" + _END + "\n"],
+                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for block in (r.stdout or "").split(_END + "\n"):
+        head, _, body = block.strip("\n").partition("\n")
+        if "BEGIN PGP PUBLIC KEY BLOCK" not in body:
+            continue
+        try:
+            keys = pg.parse(pg.dearmor(body))
+        except (pg.PGPError, ValueError, IndexError):
+            continue
+        out.append((head.strip(), keys[0]))
+    return out
+
+
+def plan(want: dict, have: list, gone: set) -> tuple[list, bool]:
+    """(qué quitar de la base de rpm, si hay que importar el fichero del paquete). Puro: lo prueba la suite."""
+    erase, reimport = [], False
+    for nvr, k in have:
+        if k.fpr in want:
+            need = {s.fpr for s in want[k.fpr].subkeys}
+            if {s.fpr for s in k.subkeys} != need:
+                erase.append((nvr, k.fpr))
+                reimport = True
+        elif k.fpr in gone:
+            erase.append((nvr, k.fpr))
+    return erase, reimport
+
+
+def _erase(nvr: str, fpr: str, run) -> bool:
+    """Quita una llave de la base de rpm. `rpmkeys --delete` toma la «versión» del paquete gpg-pubkey: el id corto en rpm
+    4.19 (EL10) y la huella entera en rpm 6, que además avisa de que borrar gpg-pubkey está obsoleto (comprobado). rpm
+    4.16 (EL9, AL2023) no tiene --delete: `rpm -e`. Si --delete falla, también `rpm -e`."""
+    version = nvr[len("gpg-pubkey-"):].rsplit("-", 1)[0] if nvr.startswith("gpg-pubkey-") else fpr.lower()
+    try:
+        helptext = run(["rpmkeys", "--help"], capture_output=True, text=True, timeout=15).stdout or ""
+        if "--delete" in helptext and \
+                run(["rpmkeys", "--delete", version], capture_output=True, text=True, timeout=60).returncode == 0:
+            return True
+        return run(["rpm", "-e", nvr], capture_output=True, text=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def clear_dnf_caches(roots=DNF_CACHES) -> list[str]:
+    """La caché del repositorio «arx» (dnf 4: /var/cache/dnf/arx-<hash>; dnf 5: /var/cache/libdnf5/arx-<hash>)."""
+    gone = []
+    for root in roots:
+        for d in glob.glob(os.path.join(root, "arx-*")):
+            if os.path.isdir(d) and not os.path.islink(d):
+                shutil.rmtree(d, ignore_errors=True)
+                gone.append(d)
+    return gone
+
+
+def upkeep(run=subprocess.run, record=None, rpm_key: str = RPM_KEY, retired_path: str = RETIRED,
+           caches=DNF_CACHES, which=shutil.which) -> list[str]:
+    """Pone la base de rpm de acuerdo con las llaves que trae el paquete. Devuelve lo que hizo."""
+    if not os.path.isfile(rpm_key) or not which("rpm"):
+        return []
+    want = wanted(rpm_key)
+    if not want:
+        return []
+    erase, reimport = plan(want, imported(run), retired(retired_path))
+    done = []
+    for nvr, fpr in erase:
+        if _erase(nvr, fpr, run):
+            done.append(tr("removed {fpr}", fpr=fpr[-16:]))
+    if reimport:
+        try:
+            ok = run(["rpmkeys", "--import", rpm_key], capture_output=True, text=True, timeout=60).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        done.append(tr("imported {path}", path=rpm_key) if ok else tr("could not import {path}", path=rpm_key))
+    if done:
+        cleared = clear_dnf_caches(caches)
+        if cleared:
+            done.append(tr("emptied the dnf cache of Arx's repository"))
+        if record is not None:
+            record({"kind": "repo_keys", "sev": "low",
+                    "detail": tr("Arx's repository keys in the rpm database were brought up to date: {what}",
+                                 what="; ".join(done))[:400]})
+    return done
+
+
+def upkeep_due(record=None, now: float | None = None) -> list[str]:
+    """Desde el bucle del guardián: al arrancar y cada 6 h, solo como root en Linux."""
+    now = time.monotonic() if now is None else now
+    if _last[0] and now - _last[0] < EVERY_S:
+        return []
+    _last[0] = now
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return []
+    return upkeep(record=record)
+
+
+# ── para arx doctor ──────────────────────────────────────────────────────────
+def _same(a: str, b: str) -> bool:
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
+def status(run=subprocess.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = APT_PKG_KEYRING,
+           dnf_keyfile: str = DNF_KEYFILE, rpm_key: str = RPM_KEY) -> tuple[str, str, str]:
+    """(«ok»|«warn», detalle, arreglo). Sin repositorio configurado, ok."""
+    problems, fixes, seen = [], [], []
+    if os.path.isfile(apt_keyring):
+        seen.append("apt")
+        if os.path.isfile(apt_pkg) and not _same(apt_keyring, apt_pkg):
+            problems.append(tr("{path} is not the keyring this Arx brings: when the previous key retires, apt will "
+                               "stop seeing Arx's updates", path=apt_keyring))
+            fixes.append(tr("sudo cp {src} {dst}", src=apt_pkg, dst=apt_keyring))
+    if os.path.isfile(dnf_keyfile):
+        seen.append("dnf")
+        pg = _pgp()
+        try:
+            same_keys = pg.read_keyring(dnf_keyfile) == pg.read_keyring(rpm_key)
+        except (OSError, pg.PGPError, ValueError):
+            same_keys = True   # sin el fichero del paquete no hay con qué comparar
+        if not same_keys:
+            problems.append(tr("{path} is not the key this Arx brings", path=dnf_keyfile))
+            fixes.append(tr("sudo cp {src} {dst}", src=rpm_key, dst=dnf_keyfile))
+        if shutil.which("rpm"):
+            erase, _ = plan(wanted(rpm_key), imported(run), retired())
+            if erase:
+                problems.append(tr("the rpm database has an outdated Arx key ({n}): the service renews it",
+                                   n=len(erase)))
+                fixes.append(tr("sudo systemctl restart arx  (or wait: it checks every 6 h)"))
+    if problems:
+        return "warn", "; ".join(problems), " · ".join(fixes)
+    if not seen:
+        return "ok", tr("no Arx repository configured here"), ""
+    return "ok", tr("Arx's repository keys match this version ({where})", where=", ".join(seen)), ""

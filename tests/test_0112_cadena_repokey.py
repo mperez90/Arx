@@ -33,7 +33,8 @@ class Ceremony(unittest.TestCase):
         cls.passfile = os.path.join(cls.w, "pass")
         with open(cls.passfile, "w") as f:
             f.write("una frase de prueba\n")
-        cls.env = {**os.environ, "ARX_KEY_PASSPHRASE_FILE": cls.passfile, "ARX_REPO_KEY_ALGO": "rsa3072"}
+        cls.env = {**os.environ, "ARX_KEY_PASSPHRASE_FILE": cls.passfile, "ARX_REPO_KEY_ALGO": "rsa3072",
+                   "ARX_REPO_YEARS": "3"}
         cls.legacy = ck.GPG("Arx release signing key (legacy test)", modern=False)
         cls.primary = os.path.join(cls.w, "p")
         cls.init_out = cls.tool("init", cls.primary, cls.legacy.home).stdout
@@ -73,17 +74,20 @@ class Ceremony(unittest.TestCase):
         with open(os.path.join(self.primary, "arx-ci-subkey")) as f:
             return f.read().strip()
 
-    def test_1_init_makes_a_certify_only_primary_with_the_current_and_the_next_subkey(self):
+    def test_1_init_publishes_every_subkey_of_the_primary_s_life_from_day_one(self):
+        """S-H4: una por año (aquí 3), escalonadas a 12·i+3 meses, todas publicadas: rpm 4.16/4.19 no aprenden
+        subclaves de una llave ya importada, así que tienen que estar en el primer llavero que vea un cliente."""
         _, keys = self.published(legacy=False)
         (k,) = keys
         self.assertTrue(k.modern())
         self.assertFalse(k.can_sign())
         self.assertEqual(k.bits, 3072)
         signing = [s for s in k.subkeys if s.can_sign()]
-        self.assertEqual(len(signing), 2)
+        self.assertEqual(len(signing), 3)
         now = time.time()
-        self.assertAlmostEqual((signing[0].expires - now) / DAY, 456, delta=20)     # 15 meses: la de la CI
-        self.assertAlmostEqual((signing[1].expires - now) / DAY, 821, delta=20)     # 27 meses: la siguiente, ya publicada
+        for s, months in zip(signing, (15, 27, 39)):
+            self.assertAlmostEqual((s.expires - now) / DAY, months * 30.44, delta=20)
+        self.assertAlmostEqual((k.expires - now) / DAY, 42 * 30.44, delta=20)      # la primaria: 3 años + 6 meses
         self.assertEqual(self.current(), signing[0].fpr)
         self.assertTrue(os.path.exists(os.path.join(self.primary, f"revocation-{k.fpr}.rev")))
         self.assertEqual(pgp.check(keys), ([], []))
@@ -113,7 +117,7 @@ class Ceremony(unittest.TestCase):
         _, (after,) = self.published("after.asc", legacy=False)
         subs = {s.fpr: s for s in after.subkeys}
         self.assertLess((subs[old].expires - time.time()) / DAY, 61)          # se retira en 60 días
-        self.assertEqual(len([s for s in after.subkeys if s.can_sign() and s.alive(time.time())]), 3)
+        self.assertEqual({s.fpr for s in after.subkeys}, {s.fpr for s in before.subkeys})   # ninguna nueva
         out = os.path.join(self.w, "ci2.asc")
         self.tool("export-ci", self.primary, out)
         signers, errors, _ = pgp.ci_signers(pgp.parse(pgp.read_keyring(os.path.join(self.w, "after.asc"))),
@@ -133,6 +137,12 @@ class Ceremony(unittest.TestCase):
         self.assertNotEqual(new, cur)
         self.assertGreater(subs[new].created, subs[cur].created - 1)
         self.assertGreater((subs[new].expires - time.time()) / DAY, 300)
+
+    def test_6a_at_the_end_of_the_primary_s_life_rotate_and_revoke_refuse(self):
+        """Sin subclave publicada detrás, ni el relevo ni la revocación inventan una nueva (rpm 4.x no la vería)."""
+        r = self.tool("rotate", self.primary, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("end of its life", r.stderr)
 
     def test_6_status_reports_the_policy(self):
         r = self.tool("status", self.primary)

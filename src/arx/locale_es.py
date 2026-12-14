@@ -7115,4 +7115,29 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · cadena
+    "removed {fpr}":
+        "quitada {fpr}",
+    "imported {path}":
+        "importado {path}",
+    "could not import {path}":
+        "no se pudo importar {path}",
+    "emptied the dnf cache of Arx's repository":
+        "vaciada la caché de dnf del repositorio de Arx",
+    "Arx's repository keys in the rpm database were brought up to date: {what}":
+        "las llaves del repositorio de Arx en la base de rpm se pusieron al día: {what}",
+    "{path} is not the keyring this Arx brings: when the previous key retires, apt will stop seeing Arx's updates":
+        "{path} no es el llavero que trae este Arx: cuando se retire la llave anterior, apt dejará de ver las versiones de Arx",
+    "sudo cp {src} {dst}":
+        "sudo cp {src} {dst}",
+    "{path} is not the key this Arx brings":
+        "{path} no es la llave que trae este Arx",
+    "the rpm database has an outdated Arx key ({n}): the service renews it":
+        "la base de rpm tiene una llave de Arx desfasada ({n}): la renueva el servicio",
+    "sudo systemctl restart arx  (or wait: it checks every 6 h)":
+        "sudo systemctl restart arx  (o espera: lo mira cada 6 h)",
+    "no Arx repository configured here":
+        "aquí no hay un repositorio de Arx configurado",
+    "Arx's repository keys match this version ({where})":
+        "las llaves del repositorio de Arx son las de esta versión ({where})",
 }

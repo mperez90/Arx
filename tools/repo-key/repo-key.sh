@@ -9,21 +9,26 @@
 #     ceremonia y nunca llega a GitHub;
 #   · la CI tiene solo una SUBCLAVE de firma (export-ci: la primaria va como «stub», sin su secreto). packaging/pgp.py
 #     ci-signers se niega a firmar si la CI tiene el secreto de una primaria moderna;
-#   · las subclaves se PUBLICAN ANTES DE USARSE: la actual (15 meses) y la siguiente (27 meses). rpm 4.16 y 4.19 (EL9,
-#     EL10, Amazon Linux 2023) no incorporan una subclave nueva a una llave ya importada (comprobado: la reimportación
-#     «funciona» y la subclave sigue sin valer; solo rpm 6 la actualiza), así que un cliente que importó la llave hoy
-#     ya conoce la subclave que firmará el año que viene. Es el relevo con publicación previa de DNSSEC (RFC 6781).
+#   · las subclaves se PUBLICAN ANTES DE USARSE: init crea las de toda la vida de la primaria (una por año, la del año
+#     i caduca a los 12·i+3 meses) y las publica todas. rpm 4.16 y 4.19 (EL9, EL10, Amazon Linux 2023) no incorporan una
+#     subclave nueva a una llave ya importada (comprobado: la reimportación «funciona» y la subclave sigue sin valer;
+#     solo rpm 6 la actualiza), así que cualquier cliente ya conoce la que firmará cada año (S-H4). Es el relevo con
+#     publicación previa de DNSSEC (RFC 6781). Para revocaciones, el servicio de Arx reimporta la llave en la base de rpm
+#     (arx.modules.repokeys).
 #
 # Órdenes (HOME = el GNUPGHOME de la llave primaria; contraseña: pinentry, o ARX_KEY_PASSPHRASE_FILE para automatizar):
-#   init HOME [LEGACY_HOME]      primaria RSA 4096 (certificar, 5 años) + subclaves de firma actual (15 m) y siguiente
-#                                (27 m) + certificado de revocación aparte. Con LEGACY_HOME, la llave anterior certifica
-#                                la nueva (un enlace verificable para quien confiaba en la vieja)
+#   init HOME [LEGACY_HOME]      primaria RSA 4096 (certificar, ARX_REPO_YEARS años, 5 por defecto, + 6 meses) + una
+#                                subclave de firma por año, todas publicadas + certificado de revocación aparte. Con
+#                                LEGACY_HOME, la llave anterior certifica la nueva (un enlace verificable para quien
+#                                confiaba en la vieja)
 #   export-ci HOME OUT [LEGACY_HOME]   el secreto para ARX_REPO_SIGNING_KEY: solo la subclave actual (y, durante la
 #                                transición, la llave heredada completa, que firma también el Release de APT)
 #   publish HOME OUT [LEGACY_PUB]      el llavero público (packaging/arx-archive-keyring.asc); después: pgp.py sync
-#   rotate HOME                  relevo anual: la siguiente pasa a actual, se crea una nueva siguiente (27 m) y la
-#                                anterior caduca en 60 días (el tiempo de cambiar el secreto de la CI y publicar)
-#   revoke-subkey HOME FPR       emergencia (una subclave filtrada): revocada; publicar el llavero en una versión de Arx
+#   rotate HOME                  relevo anual: la siguiente (publicada desde init) pasa a actual y la anterior caduca en
+#                                60 días (el tiempo de cambiar el secreto de la CI y publicar); no crea ninguna
+#   revoke-subkey HOME FPR       emergencia (una subclave filtrada): revocada como «comprometida»; la CI pasa a la
+#                                siguiente publicada; publicar el llavero en una versión de Arx (apt aprende la revocación;
+#                                en dnf, el llavero de rpm va sin la subclave y el servicio de Arx reimporta la llave)
 #   status HOME                  qué hay, cuál usa la CI y la política (pgp.py check)
 #   throwaway CI_HOME PUB_OUT    para la CI sin publicar: una llave desechable con la misma forma (primaria borrada
 #                                al acabar, solo la subclave en CI_HOME); nunca se publica
@@ -68,10 +73,18 @@ case "$cmd" in
     HOME_DIR=${1:?usage: init HOME [LEGACY_HOME]}; LEGACY=${2:-}
     mkdir -p "$HOME_DIR"; need_home "$HOME_DIR"
     [ -z "$(primary "$HOME_DIR")" ] || die "$HOME_DIR already holds a key: nothing changed"
-    g "$HOME_DIR" --yes --quick-gen-key "$UID_TEXT" "$ALGO" cert "${ARX_REPO_PRIMARY_EXPIRY:-5y}"
+    # Todas las subclaves de la vida de la primaria, desde el primer día y con caducidades escalonadas (revisión 0.1.2,
+    # S-H4): la del año i caduca a los 12·i+3 meses. rpm 4.16/4.19 no aprenden subclaves de una llave ya importada; así
+    # cualquier cliente, importe cuando importe, ya conoce la que firmará cada año. Las futuras se quedan en la bóveda
+    # (export-ci solo saca la de turno). ARX_REPO_SUBKEY_EXPIRIES fija la lista a mano (la llave desechable de la CI).
+    YEARS=${ARX_REPO_YEARS:-5}
+    case "$YEARS" in ''|*[!0-9]*|0) die "ARX_REPO_YEARS must be a number of years" ;; esac
+    EXPIRIES=${ARX_REPO_SUBKEY_EXPIRIES:-$(i=1; while [ "$i" -le "$YEARS" ]; do printf '%sm ' $((12 * i + 3)); i=$((i + 1)); done)}
+    g "$HOME_DIR" --yes --quick-gen-key "$UID_TEXT" "$ALGO" cert "${ARX_REPO_PRIMARY_EXPIRY:-$((12 * YEARS + 6))m}"
     P=$(primary "$HOME_DIR")
-    g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_SUBKEY_EXPIRY:-15m}"
-    g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_NEXT_EXPIRY:-27m}"
+    for e in $EXPIRIES; do
+      g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "$e"
+    done
     live_signing "$HOME_DIR" | head -n 1 | awk '{print $3}' > "$HOME_DIR/arx-ci-subkey"
     # el certificado de revocación que gpg deja en openpgp-revocs.d, también aparte: se guarda FUERA de la imagen
     cp "$HOME_DIR/openpgp-revocs.d/$P.rev" "$HOME_DIR/revocation-$P.rev"
@@ -131,11 +144,12 @@ case "$cmd" in
     HOME_DIR=${1:?usage: rotate HOME}; need_home "$HOME_DIR"
     P=$(primary "$HOME_DIR"); OLD=$(current "$HOME_DIR")
     NEXT=$(live_signing "$HOME_DIR" | awk -v old="$OLD" 'seen {print $3; exit} $3 == old {seen = 1}')
-    [ -n "$NEXT" ] || die "there is no published next subkey after $OLD"
-    g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_NEXT_EXPIRY:-27m}"
+    # Ninguna subclave nueva: la siguiente ya estaba publicada desde init (S-H4). Sin siguiente, se acabó la vida de esta
+    # primaria: ceremonia nueva (y una versión de Arx que traiga la llave nueva firmada todavía con la de ahora).
+    [ -n "$NEXT" ] || die "no published subkey left after $OLD: this primary is at the end of its life (new ceremony)"
     g "$HOME_DIR" --quick-set-expire "$P" "${ARX_REPO_RETIRE_IN:-60d}" "$OLD"
     echo "$NEXT" > "$HOME_DIR/arx-ci-subkey"
-    echo "CI subkey: $OLD → $NEXT ($OLD expires in ${ARX_REPO_RETIRE_IN:-60d}); a new next subkey was published"
+    echo "CI subkey: $OLD → $NEXT ($OLD expires in ${ARX_REPO_RETIRE_IN:-60d}; $NEXT was published since init)"
     echo "next: publish, pgp.py sync, export-ci, gh secret set, a release of Arx (it carries the keyring)"
     ;;
   revoke-subkey)
@@ -156,12 +170,9 @@ case "$cmd" in
       || die "$S was not revoked"
     if [ "$(cat "$HOME_DIR/arx-ci-subkey" 2>/dev/null)" = "$S" ]; then
       # la siguiente publicada (la primera que va detrás de la revocada en el orden creación-caducidad), nunca una que se
-      # está retirando; si no hay, una nueva (los clientes la tendrán con el llavero que se publique)
+      # está retirando. Una nueva no serviría: rpm 4.x no la conoce y no podría verificar la versión que la trae.
       NEXT=$(live_signing "$HOME_DIR" | awk -v c="$CREATED" -v e="$EXPIRES" '$1 > c || ($1 == c && $2 > e) {print $3; exit}')
-      if [ -z "$NEXT" ]; then
-        g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_SUBKEY_EXPIRY:-15m}"
-        NEXT=$(live_signing "$HOME_DIR" | tail -n 1 | awk '{print $3}')
-      fi
+      [ -n "$NEXT" ] || die "revoked, but no published subkey is left to sign: new ceremony (a new primary)"
       echo "$NEXT" > "$HOME_DIR/arx-ci-subkey"
       echo "the CI subkey was revoked: the CI now uses $NEXT"
     fi
@@ -180,8 +191,8 @@ case "$cmd" in
     CI_HOME=${1:?usage: throwaway CI_HOME PUB_OUT}; PUB_OUT=${2:?usage: throwaway CI_HOME PUB_OUT}
     W=$(mktemp -d); chmod 700 "$W"; : > "$W/empty"
     export ARX_KEY_PASSPHRASE_FILE="$W/empty"
-    ARX_REPO_KEY_UID="Arx repository CHECK ONLY (throwaway)" ARX_REPO_PRIMARY_EXPIRY=60d ARX_REPO_SUBKEY_EXPIRY=45d \
-      ARX_REPO_NEXT_EXPIRY=50d "$0" init "$W/primary" >/dev/null 2>&1
+    ARX_REPO_KEY_UID="Arx repository CHECK ONLY (throwaway)" ARX_REPO_PRIMARY_EXPIRY=60d \
+      ARX_REPO_SUBKEY_EXPIRIES="45d 50d" "$0" init "$W/primary" >/dev/null 2>&1
     "$0" export-ci "$W/primary" "$W/ci.asc" >/dev/null
     "$0" publish "$W/primary" "$PUB_OUT" >/dev/null
     mkdir -p "$CI_HOME"; chmod 700 "$CI_HOME"

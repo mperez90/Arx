@@ -35,7 +35,9 @@ if [ -n "${ARX_PYZ:-}" ]; then
 else
   "$PY" "$ROOT/packaging/build-pyz.py" "$TOP/stage/arx.pyz"
 fi
-install -m 0644 "$ROOT/packaging/arx-archive-keyring.asc" "$TOP/stage/arx-archive-keyring.asc"
+# la llave para rpm: sin subclaves revocadas (rpm 4.16 no importa una llave con una revocada, S-H5)
+"$PY" "$ROOT/packaging/pgp.py" rpm-key "$ROOT/packaging/arx-archive-keyring.asc" "$TOP/stage/RPM-GPG-KEY-arx"
+install -m 0644 "$ROOT/packaging/retired-keys.txt" "$TOP/stage/retired-fingerprints"
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
@@ -76,13 +78,15 @@ themselves. Human-gated for irreversible actions. Python stdlib only.
 install -D -m 0644 $TOP/stage/arx.pyz %{buildroot}/usr/lib/arx/arx.pyz
 install -D -m 0755 $TOP/stage/arx %{buildroot}/usr/bin/arx
 install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
-install -D -m 0644 $TOP/stage/arx-archive-keyring.asc %{buildroot}/usr/lib/arx/keys/arx-archive-keyring.asc
+install -D -m 0644 $TOP/stage/RPM-GPG-KEY-arx %{buildroot}/usr/lib/arx/keys/RPM-GPG-KEY-arx
+install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys/retired-fingerprints
 
 %files
 /usr/lib/arx/arx.pyz
 /usr/bin/arx
 /usr/share/man/man1/arx.1.gz
-/usr/lib/arx/keys/arx-archive-keyring.asc
+/usr/lib/arx/keys/RPM-GPG-KEY-arx
+/usr/lib/arx/keys/retired-fingerprints
 %dir /usr/lib/arx
 %dir /usr/lib/arx/keys
 
@@ -133,13 +137,22 @@ fi
 exit 0
 
 %post
-# 05-A2: si install.sh configuró el repositorio con /etc/pki/rpm-gpg/RPM-GPG-KEY-arx, se renueva con la llave que trae
-# este paquete (dnf la importa cuando un paquete venga firmado por una subclave nueva). Solo si existe y es distinta
-# (es texto armado: se compara sin cmp, que una imagen mínima de Rocky o Amazon Linux no trae).
 KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx
-if [ -f "\$KR" ] && [ -f /usr/lib/arx/keys/arx-archive-keyring.asc ] \\
-   && [ "\$(cat /usr/lib/arx/keys/arx-archive-keyring.asc)" != "\$(cat "\$KR")" ]; then
-  cp /usr/lib/arx/keys/arx-archive-keyring.asc "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
+NEWKEY=/usr/lib/arx/keys/RPM-GPG-KEY-arx
+# S-H6: un arx.repo de antes de 0.1.2 (el de Pages) tomaba la llave de https://…/arx-archive-keyring.asc: quien controle
+# ese sitio podría colar otra en la próxima importación. Pasa a la llave local de este paquete y solo al paquete arx.
+RF=/etc/yum.repos.d/arx.repo
+if [ -f "\$RF" ] && grep -q '^gpgkey=https://[^ ]*/arx-archive-keyring\.asc\$' "\$RF" && [ -f "\$NEWKEY" ]; then
+  mkdir -p /etc/pki/rpm-gpg
+  cp "\$NEWKEY" "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
+  sed -i -e 's#^gpgkey=https://[^ ]*/arx-archive-keyring\.asc\$#gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx#' "\$RF"
+  grep -q '^includepkgs=' "\$RF" || sed -i -e '/^\[arx\]\$/a includepkgs=arx' "\$RF"
+fi
+# 05-A2: si el repositorio está configurado con /etc/pki/rpm-gpg/RPM-GPG-KEY-arx, se renueva con la llave que trae este
+# paquete. Solo si existe y es distinta (texto armado: sin cmp, que Rocky y Amazon Linux mínimos no traen). La base de
+# rpm no se toca aquí (está bloqueada): la pone al día el servicio de Arx (arx.modules.repokeys).
+if [ -f "\$KR" ] && [ -f "\$NEWKEY" ] && [ "\$(cat "\$NEWKEY")" != "\$(cat "\$KR")" ]; then
+  cp "\$NEWKEY" "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
 fi
 MARK=/run/arx/package-upgrade-active
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
