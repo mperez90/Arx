@@ -7115,4 +7115,221 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · cobertura-red
+    '{who} connects to {ip}:{port} every {p} s or so ({n} times, {t} of 3 tests)':
+        '{who} conecta con {ip}:{port} cada {p} s más o menos ({n} veces, {t} de 3 pruebas)',
+    'a call home with a fixed rhythm and size is what an implant does; this destination was never looked up by DNS here (a bare IP)':
+        'llamar a casa con un ritmo y un tamaño fijos es lo que hace un implante; este destino nunca se resolvió por DNS aquí (una IP a pelo)',
+    'a call home with a fixed rhythm and size is what an implant does; this destination has a bad reputation':
+        'llamar a casa con un ritmo y un tamaño fijos es lo que hace un implante; este destino tiene mala reputación',
+    "a call home with a fixed rhythm and size is what an implant does; legitimate agents do it too, so it only counts in that account's story. If it is yours: arx accept":
+        'llamar a casa con un ritmo y un tamaño fijos es lo que hace un implante; los agentes legítimos también lo hacen, así que solo cuenta en la historia de esa cuenta. Si es tuyo: arx accept',
+    'Python startup file lost entries: {items}':
+        'un fichero de arranque de Python perdió entradas: {items}',
+    'log rotation lost entries: {items}':
+        'la rotación de registros perdió entradas: {items}',
+    'login environment lost entries: {items}':
+        'el entorno de inicio de sesión perdió entradas: {items}',
+    'polkit rules lost entries: {items}':
+        'las reglas de polkit perdieron entradas: {items}',
+    'boot configuration lost entries: {items}':
+        'la configuración del arranque perdió entradas: {items}',
+    'mounts changed: {items}':
+        'cambiaron los montajes: {items}',
+    'git configuration changed: {items}':
+        'cambió la configuración de git: {items}',
+    'Python runs this at every start of any Python program: {items}':
+        'Python ejecuta esto cada vez que arranca cualquier programa en Python: {items}',
+    'Python startup file changed (.pth or sitecustomize): {items}':
+        'cambió un fichero de arranque de Python (.pth o sitecustomize): {items}',
+    'a log rotation script runs a new command as root: {items}':
+        'un script de la rotación de registros ejecuta una orden nueva como root: {items}',
+    'log rotation changed: {items}':
+        'cambió la rotación de registros: {items}',
+    'every login now gets this environment (a library or code injected into every program): {items}':
+        'cada inicio de sesión recibe ahora este entorno (una librería o código inyectado en todos los programas): {items}',
+    'login environment changed: {items}':
+        'cambió el entorno de inicio de sesión: {items}',
+    'a polkit rule grants privileges without a password: {items}':
+        'una regla de polkit concede privilegios sin contraseña: {items}',
+    'polkit rules changed (who may do what as root): {items}':
+        'cambiaron las reglas de polkit (quién puede hacer qué como root): {items}',
+    'the kernel boots with an option that bypasses or switches off a defense: {items}':
+        'el núcleo arranca con una opción que se salta o apaga una defensa: {items}',
+    'how the system boots changed: {items}':
+        'cambió cómo arranca el sistema: {items}',
+    'mounts changed so that a temporary place runs programs again, or a bind mount covers a system path: {items}':
+        'cambiaron los montajes: un sitio temporal vuelve a ejecutar programas, o un montaje bind tapa una ruta del sistema: {items}',
+    'git will run a command chosen in this file (hooks, fsmonitor, ssh, aliases with !): {items}':
+        'git ejecutará una orden elegida en este fichero (hooks, fsmonitor, ssh, alias con !): {items}',
+    'runs at every SSH login':
+        'se ejecuta en cada inicio de sesión SSH',
+    'runs as root at every network event':
+        'se ejecuta como root con cada evento de red',
+    'container {cid} ({image}) can reach the host: {why}':
+        'el contenedor {cid} ({image}) puede llegar al host: {why}',
+    "privileged, sharing the host's processes, with the runtime's socket or the host's disk inside: one command takes an intruder from the container to the host. If it was deployed like this on purpose: arx accept":
+        'privilegiado, compartiendo los procesos del host, con el socket del runtime o el disco del host dentro: una orden lleva a un intruso del contenedor al host. Si se desplegó así a propósito: arx accept',
+    "a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} (pid {pid})":
+        'un proceso del contenedor {cid} ({image}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
+    "from there it sees and changes the host's files as the host: a container escape (nsenter, a mounted host disk, a runtime socket). With --enforce the container is frozen whole":
+        'desde ahí ve y cambia los ficheros del host como el host: una huida del contenedor (nsenter, el disco del host montado, un socket del runtime). Con --enforce el contenedor se congela entero',
+    'inside container {cid} ({image}) someone ran {exe}: {argv}':
+        'dentro del contenedor {cid} ({image}) alguien ejecutó {exe}: {argv}',
+    'namespace tools, mount, chroot or a container runtime client inside a container are the steps of an escape to the host; an application does not need them. If this image does it by design: arx accept':
+        'las herramientas de espacios de nombres, mount, chroot o un cliente del runtime dentro de un contenedor son los pasos de una huida al host; una aplicación no los necesita. Si esta imagen lo hace por diseño: arx accept',
+    "{exe} in container {cid} ({image}) is talking to the host's {sock}":
+        '{exe} del contenedor {cid} ({image}) está hablando con el {sock} del host',
+    "whoever talks to the container runtime's socket can start a privileged container with the host's disk inside: it is root on the host. Some tools do it by design (Portainer, Traefik): if this one is yours, arx accept":
+        'quien habla con el socket del runtime de contenedores puede arrancar un contenedor privilegiado con el disco del host dentro: es root en el host. Algunas herramientas lo hacen por diseño (Portainer, Traefik): si es tuya, arx accept',
+    'mount namespace':
+        'espacio de montaje',
+    'root directory':
+        'directorio raíz',
+    'account {user} asked for {n} different names under {domain} in {m} min: {why}':
+        'la cuenta {user} preguntó por {n} nombres distintos bajo {domain} en {m} min: {why}',
+    'data hidden in DNS names goes out through any firewall that lets DNS out: that is a DNS tunnel (or a domain generator). Examples: {sample}. If it is yours: arx accept':
+        'los datos escondidos en nombres DNS salen por cualquier cortafuegos que deje salir el DNS: eso es un túnel DNS (o un generador de dominios). Ejemplos: {sample}. Si es tuyo: arx accept',
+    '{exe} (pid {pid}) talks to the public DNS resolver {ip} over port {port}':
+        '{exe} (pid {pid}) habla con el resolutor DNS público {ip} por el puerto {port}',
+    'a program from no package that hides its DNS inside HTTPS or TLS is how implants dodge DNS watching; a browser or the system resolver come from a package. If it is yours: arx accept':
+        'un programa de ningún paquete que esconde su DNS dentro de HTTPS o TLS es como un implante esquiva la vigilancia del DNS; un navegador o el resolutor del sistema vienen de un paquete. Si es tuyo: arx accept',
+    'long, random-looking names (encoded data)':
+        'nombres largos y de aspecto aleatorio (datos codificados)',
+    'TXT/NULL queries (the return channel of a tunnel)':
+        'consultas TXT/NULL (el canal de vuelta de un túnel)',
+    'most answers are NXDOMAIN':
+        'la mayoría de las respuestas son NXDOMAIN',
+    '  cloud metadata, DNS tunnels, beacons, web writes: {mode}':
+        '  metadatos de la nube, túneles DNS, latidos, escrituras web: {mode}',
+    'this instance answers metadata requests without a session token (IMDSv1): any web bug that makes the server fetch a URL (SSRF) can read its credentials':
+        'esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1): cualquier fallo web que haga al servidor pedir una URL (SSRF) puede leer sus credenciales',
+    'require IMDSv2 and keep the answer on this host:  aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit {hop}  (hop limit 2 only if containers on a bridge network need it). If it is already planned: arx accept':
+        'exige IMDSv2 y que la respuesta no salga de este host:  aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required --http-put-response-hop-limit {hop}  (límite de saltos 2 solo si lo necesitan contenedores en una red bridge). Si ya está previsto: arx accept',
+    "the machine's cloud credentials":
+        'las credenciales de nube de la máquina',
+    "the instance's user-data or keys":
+        'el user-data o las llaves de la instancia',
+    'a metadata session token (the step before the credentials)':
+        'un token de sesión de metadatos (el paso previo a las credenciales)',
+    'instance data':
+        'datos de la instancia',
+    '{who} asked the cloud metadata service ({dst}) for {what}: {method} {path}':
+        '{who} pidió al servicio de metadatos de la nube ({dst}) {what}: {method} {path}',
+    "the metadata service hands the machine's credentials to anyone on the host who asks: it is the first thing an intruder or a web exploit (SSRF) reads. This one never used it while Arx learned. If it is yours: arx accept":
+        'el servicio de metadatos entrega las credenciales de la máquina a cualquiera del host que las pida: es lo primero que lee un intruso o un exploit web (SSRF). Esto no lo usó nunca mientras Arx aprendía. Si es tuyo: arx accept',
+    'done: {unit} will run confined by Landlock from its next restart (systemctl restart {unit} when it suits you, then check it with systemctl status {unit}). If it fails to start, Arx puts it back and tells you. Undo with:  arx proposals revert {pid}':
+        'hecho: {unit} correrá confinado por Landlock desde su próximo reinicio (systemctl restart {unit} cuando te venga bien, y compruébalo con systemctl status {unit}). Si no arranca, Arx lo deja como estaba y te avisa. Deshazlo con:  arx proposals revert {pid}',
+    'undone: Landlock for {unit} (from its next restart)':
+        'deshecho: Landlock para {unit} (desde su próximo reinicio)',
+    'not applied: this kernel has no Landlock (Linux 5.13 or later, with landlock in the LSM list)':
+        'no aplicado: este núcleo no tiene Landlock (Linux 5.13 o posterior, con landlock en la lista de LSM)',
+    'not applied: {why}':
+        'no aplicado: {why}',
+    'listen only on {b} and connect only to ports {c}':
+        'escuchar solo en {b} y conectar solo a los puertos {c}',
+    'network limits need Linux 6.7 or later (this kernel has Landlock ABI {abi})':
+        'los límites de red necesitan Linux 6.7 o posterior (este núcleo tiene la ABI {abi} de Landlock)',
+    'Landlock for {unit}':
+        'Landlock para {unit}',
+    'confine {unit} with Landlock to what it does: run only {n} known programs, write only in its own directories, {net}':
+        'confinar {unit} con Landlock a lo que hace: ejecutar solo {n} programas conocidos, escribir solo en sus directorios, {net}',
+    'it listens on the network (port {ports}): a web shell or an exploit inside it could no longer start a shell, drop and run a binary, write outside its data or open a reverse shell. Reads are not limited. It takes effect the next time it restarts':
+        'escucha en la red (puerto {ports}): un webshell o un exploit dentro de él ya no podría abrir una shell, soltar y ejecutar un binario, escribir fuera de sus datos ni abrir una reverse shell. Las lecturas no se limitan. Tiene efecto en su próximo reinicio',
+    '{unit} failed to start confined by Landlock: Arx removed the confinement and started it again ({state})':
+        '{unit} no arrancó confinado por Landlock: Arx quitó el confinamiento y lo volvió a arrancar ({state})',
+    "something it needs was not in what Arx learned (a program, a directory, a port): look at journalctl -u {unit} for 'Permission denied' and propose it again later":
+        "algo que necesita no estaba en lo que Arx aprendió (un programa, un directorio, un puerto): busca 'Permission denied' en journalctl -u {unit} y vuelve a proponerlo más adelante",
+    'running':
+        'en marcha',
+    'still failing':
+        'sigue fallando',
+    'on ({parts})':
+        'activo ({parts})',
+    'beacons':
+        'latidos',
+    'web writes':
+        'escrituras web',
+    'account {user} opened SSH to {n} internal machines in {m} min: {hosts}':
+        'la cuenta {user} abrió SSH a {n} máquinas internas en {m} min: {hosts}',
+    "jumping from machine to machine inside the network is how an intruder spreads; an administrator does it too, so it counts in that account's story and contains nothing by itself":
+        'saltar de máquina en máquina dentro de la red es como se extiende un intruso; un administrador también lo hace, así que cuenta en la historia de esa cuenta y no contiene nada por sí solo',
+    'service account {user} opened SSH connections to {hosts}':
+        'la cuenta de servicio {user} abrió conexiones SSH a {hosts}',
+    'a service account (a web server, a database) does not log into other machines: whoever does it is running as that service. If it is a deployment or a backup of yours: arx accept':
+        'una cuenta de servicio (un servidor web, una base de datos) no entra en otras máquinas: quien lo hace corre como ese servicio. Si es un despliegue o una copia de seguridad tuya: arx accept',
+    "asking for the machine's cloud credentials is one step: with a web shell or a reverse shell in the same story, it is an intrusion and the account is contained":
+        'pedir las credenciales de nube de la máquina es un paso: con un webshell o una reverse shell en la misma historia, es una intrusión y la cuenta se contiene',
+    'a setting of the cloud instance: only its owner can change it':
+        'un ajuste de la instancia en la nube: solo su dueño puede cambiarlo',
+    'a regular call home is a weak signal on its own (agents do it too): never contained alone':
+        'llamar a casa con regularidad es una señal débil por sí sola (los agentes también lo hacen): nunca se contiene solo',
+    "a DNS tunnel cannot be cut without cutting DNS: the account's story decides":
+        'un túnel DNS no se puede cortar sin cortar el DNS: decide la historia de la cuenta',
+    'hidden DNS is a weak signal on its own':
+        'el DNS escondido es una señal débil por sí sola',
+    'an SSH jump is one step: with an unknown login or a dropped program, the account is contained':
+        'un salto por SSH es un paso: con un acceso desconocido o un programa soltado, la cuenta se contiene',
+    "how a container was deployed is the owner's decision: Arx says what it allows":
+        'cómo se despliega un contenedor lo decide su dueño: Arx dice lo que permite',
+    'one escape tool is a step: the escape itself freezes the container':
+        'una herramienta de huida es un paso: la huida en sí congela el contenedor',
+    'keep a copy as evidence and freeze the whole container (like docker pause); in Kubernetes, cut its network and suspend the process (auto-expires)':
+        'guardar una copia como evidencia y congelar el contenedor entero (como docker pause); en Kubernetes, cortar su red y suspender el proceso (caduca solo)',
+    'a process already outside its container acts on the host: freezing is reversible':
+        'un proceso que ya está fuera de su contenedor actúa sobre el host: congelar es reversible',
+    'some tools talk to the runtime by design: if it is not one of yours, stop that container':
+        'algunas herramientas hablan con el runtime por diseño: si no es una tuya, para ese contenedor',
+    'move the script to quarantine and block the address that calls it (temporary, auto-expires)':
+        'mover el script a la cuarentena y bloquear la dirección que lo llama (temporal, caduca sola)',
+    'a web shell in use is unequivocal; both actions are reversible (arx restore, arx unblock)':
+        'un webshell en uso es inequívoco; las dos acciones son reversibles (arx restore, arx unblock)',
+    'move the script to quarantine, if you confirm (that page of the site stops working until it is restored or replaced)':
+        'mover el script a la cuarentena, si lo confirmas (esa página del sitio deja de funcionar hasta que se restaure o se sustituya)',
+    'code injected into an existing page: taking it out also takes the page down, so it is your call':
+        'código inyectado en una página que ya existía: quitarla también tumba esa página, así que lo decides tú',
+    'a scan of the site is noise until something answers it':
+        'un escaneo del sitio es ruido hasta que algo le contesta',
+    "attack attempts are recorded for that address's story":
+        'los intentos de ataque quedan para la historia de esa dirección',
+    'the confinement was removed so the service runs: propose it again later':
+        'se quitó el confinamiento para que el servicio funcione: vuelve a proponerlo más adelante',
+    'log and alert (a script of the site rewritten by the web server)':
+        'registrar y avisar (un script del sitio reescrito por el servidor web)',
+    'a plugin updated from the panel looks the same; no webshell signature':
+        'un plugin actualizado desde el panel se ve igual; sin firma de webshell',
+    'a reverse, SOCKS or device tunnel over SSH with no remote command: only the tunnel is left':
+        'un túnel inverso, SOCKS o de dispositivo por SSH sin orden remota: lo único que queda es el túnel',
+    'an SSH session that forwards a port or opens a SOCKS proxy':
+        'una sesión SSH que reenvía un puerto o abre un proxy SOCKS',
+    'a background SSH tunnel, or SSH going out through an HTTP proxy':
+        'un túnel SSH en segundo plano, o SSH saliendo por un proxy HTTP',
+    '{ip} called {url} ({status}): a script the web server itself wrote {m} min ago':
+        '{ip} llamó a {url} ({status}): un script que escribió el propio servidor web hace {m} min',
+    'the web server rewrote {n} scripts of {root} (an update from the panel?)':
+        'el servidor web reescribió {n} scripts de {root} (¿una actualización desde el panel?)',
+    'a CMS that updates itself does this; none of them carries a webshell signature':
+        'un CMS que se actualiza solo hace esto; ninguno lleva firma de webshell',
+    'the web server rewrote an existing script: {path}':
+        'el servidor web reescribió un script que ya existía: {path}',
+    'code injected into a page of the site runs with every visit and leaves no new file; a plugin updated from the panel looks the same. If it was an update: arx accept':
+        'el código inyectado en una página del sitio corre con cada visita y no deja ningún fichero nuevo; un plugin actualizado desde el panel se ve igual. Si fue una actualización: arx accept',
+    'a page that the web server wrote and someone then calls is a webshell being used: code chosen by the caller runs inside the server':
+        'una página que escribió el servidor web y que alguien llama después es un webshell en uso: dentro del servidor corre el código que elige quien llama',
+    "{ip} got {n} 'not found' answers in a minute from the web server":
+        '{ip} recibió {n} respuestas «no encontrado» del servidor web en un minuto',
+    'looking for files that do not exist, by the hundred, is a scanner mapping the site':
+        'buscar ficheros que no existen, a cientos, es un escáner cartografiando el sitio',
+    '{ip} sent attack requests to the web server ({kinds}): {example}':
+        '{ip} envió peticiones de ataque al servidor web ({kinds}): {example}',
+    "Log4Shell probes, directory traversal, SQL injection or a scanner's own name: logged for this address's story; the web server's answer decides whether it worked":
+        'sondeos de Log4Shell, recorrido de directorios, inyección SQL o el nombre de un escáner: queda para la historia de esta dirección; la respuesta del servidor web dice si funcionó',
+    'the web server injected webshell code into an existing script: {path}':
+        'el servidor web inyectó código de webshell en un script que ya existía: {path}',
+    "the caller's address is internal or this server's own (a reverse proxy?): it is not blocked":
+        'la dirección de quien llama es interna o de este servidor (¿un proxy inverso?): no se bloquea',
+    'an existing page of the site: moving it to quarantine would take that page down, so that is your call (arx authorize)':
+        'una página del sitio que ya existía: moverla a la cuarentena tumbaría esa página, así que lo decides tú (arx authorize)',
+    'lateral movement':
+        'movimiento lateral',
 }

@@ -1350,6 +1350,24 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "/var/log/… was deleted / emptied (no rotation)" (high) | Alerted | Someone is wiping traces: keep the evidence (`arx forensics`) before anything else |
 | "The system journal … was deleted" or "N of M archived journal files … were deleted at once" (high) | Alerted. journald's own rotation and pruning of the oldest files are not | The same: keep the evidence first |
 | "journald no longer keeps the logs on disk (Storage=none)" (high) | Alerted: a reboot would erase the journal | Put `Storage=` back (or remove the drop-in that set it); if it was you, `sudo arx accept <id>` |
+| "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a web shell or a reverse shell in the same story, the account is contained. What used it while the baseline matured (provider agents, services, images) is normal | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
+| "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
+| "… connects to IP:port every N s or so" (medium; high if nobody resolved that IP by DNS or it has a bad reputation) | Nothing on its own: a regular call home is a command-and-control step in that account's story. If the server takes part in the Arx network, a beacon to a bare IP can become a report that other hosts corroborate | An agent of yours: `sudo arx accept <id>`. Otherwise find the process (`arx explain <id>`) |
+| "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story (a DNS tunnel cannot be cut without cutting DNS) | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
+| "… talks to the public DNS resolver … over port 443/853" (medium) | Alerted: a program from no package hiding its DNS | Yours: `sudo arx accept <id>` |
+| "Service account … opened SSH connections to …" (high), or "account … opened SSH to N internal machines in 10 min" (medium) | Recorded it in that account's story | A deployment or backup of yours: `sudo arx accept <id>`. Otherwise treat that account as compromised |
+| "Intruder tool: /usr/bin/ssh … a reverse, SOCKS or device tunnel over SSH" (high), or sing-box, xray, v2ray, trojan, mihomo… | As any intruder tool: suspended it (an administrator: alert only) | Yours: `sudo arx undo <id>` and `arx accept <id>` |
+| "Container … can reach the host: privileged, pidns:host, socket:docker.sock…" (medium, once) | Nothing: how it was deployed is your decision. A program dropped inside such a container is critical | Deployed like that on purpose: `sudo arx accept <id>` |
+| "Inside container … someone ran nsenter/mount/docker…" (high) | Alerted | An escape attempt unless the image does it by design (`arx accept <id>`) |
+| "A process of container … is outside it, in the host's mount namespace" (critical) | With `--enforce`, kept a copy and froze the whole container (Kubernetes: no network and the process suspended) | Treat the host as compromised. A storage driver that does this by design: `sudo arx undo <id>` and `arx accept <id>` |
+| "… in container … is talking to the host's docker.sock" (high) | Alerted | Not Portainer, Traefik or a tool of yours: stop that container |
+| "The web server wrote a new script …" with a webshell signature (critical) | Moved it to quarantine, also without `--enforce` | `sudo arx restore <id>` only if it was yours |
+| "The web server injected webshell code into an existing script" (critical) | Alerted; the quarantine waits for you (it would take that page down) | `sudo arx authorize <id>`, then restore the page from your deployment |
+| "The web server rewrote an existing script" (medium), or "rewrote N scripts (an update from the panel?)" (low) | Alerted | An update: `sudo arx accept <id>`. Otherwise compare the page with your deployment |
+| "… called …php: a script the web server itself wrote N min ago" (critical) | Moved the script to quarantine and blocked the caller (temporary; never an own or internal address) | Treat the site as compromised: find how the script got there |
+| "… got N 'not found' answers in a minute" (medium) or "sent attack requests (log4shell, sqli, traversal…)" (low) | Recorded it for that address | Nothing, unless something answered with success |
+| "… failed to start confined by Landlock: Arx removed the confinement" (high) | Put the service back as it was and started it | Look for `Permission denied` in `journalctl -u <unit>` and propose it again later |
+| A new persistence place changed: `~/.ssh/rc`, `/etc/ssh/sshrc`, a Python `.pth` or `sitecustomize.py`, a `logrotate` script, a NetworkManager/dhclient hook, `pam_env` (`LD_PRELOAD` is critical), a polkit rule (`Result.YES` is critical), the boot command line (`init=`, `apparmor=0`… are critical), `/etc/fstab`, a gitconfig `hooksPath` | As any changed critical file: alerted and asked for your decision (on upgrade, what was already there is adopted and listed once) | `sudo arx authorize <id>` puts it back; `sudo arx accept <id>` if it was you |
 | Arx stopped, or its unit or files changed | Told you through your channels | If it was not you, assume someone with root: work from another machine |
 
 ---
@@ -2125,6 +2143,12 @@ still apply (single addresses, 7 days, never against what is legitimate on your 
 "network": {"participate": true, "max_reviews_day": 10, "share_samples": "elf", "feed": true, "attest": "auto"}
 ```
 
+**Beacon jury (0.1.2).** A periodic call home to a bare IP (a beacon that passed two of three tests) can become a
+report of kind `beacon` carrying only the IP, port, period, beats and tests. The authority opens the case only when
+three hosts from different networks, countries and providers, old enough to be jurors, report the same IP and port
+with a compatible period within 72 h; each juror re-checks those signed reports, says whether it sees the same beacon,
+and vetoes if one of its own services uses that destination. Approved beacons expire after 72 h.
+
 ### 11.5 `arx proposals`
 
 ```bash
@@ -2136,6 +2160,14 @@ sudo arx proposals revert <id>     # undo an applied one
 Two kinds: normalizing what has been seen for days without anyone objecting (never high severity),
 and closing what an attack showed was open (today, SSH settings). Nothing applies on its own, and an
 SSH change is never offered if it could lock you out.
+
+**Landlock (0.1.2).** For each service that listens on the network and that Arx has observed long enough, Arx
+proposes `landlock:<unit>`: the kernel confines that service to what it was seen doing (run only its own programs,
+write only in its own directories, listen and connect only on its learned ports from Linux 6.7). A web shell or an
+exploit inside it can no longer start a shell, run a dropped binary, write outside its data or open a reverse shell.
+Reads are not limited. It applies through a small launcher in an `ExecStart=` drop-in that does not depend on Arx,
+takes effect at the next restart of the service, and on a kernel without Landlock the service starts unconfined (the
+journal says so). If the service fails to start confined, Arx removes the confinement, starts it again and tells you.
 
 ### 11.6 `arx metrics`: how much noise
 
