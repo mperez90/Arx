@@ -342,13 +342,15 @@ class AtTheTerminal(_Base):
         self.assertNotIn("ssh-keygen", self.out.getvalue())
 
     def test_the_ssh_agent_signs_if_it_holds_the_key(self):
+        """0.1.2 (revisión S7): solo con una llave FIDO2 (cada firma pide tocarla); con una de software, se pega."""
         asked = []
+        hw = self.keyed(tag="fido", hardware=True)
 
         def agent_sign(path, blob, message, namespace="arx", timeout=60.0):
             asked.append(path)
-            return self.k.sign(message)
+            return hw.sign(message)
         with mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": "/tmp/agente.sock"}), \
-                mock.patch.object(sshsig, "agent_keys", lambda path, timeout=5.0: [b"otra", self.k.blob]), \
+                mock.patch.object(sshsig, "agent_keys", lambda path, timeout=5.0: [b"otra", hw.blob]), \
                 mock.patch.object(sshsig, "agent_sign", agent_sign), contextlib.redirect_stdout(self.out):
             who = accounts.authorize("maintain", "protect unlock", ask=lambda p: "mperez", ask_secret=lambda p: KEY)
         self.assertEqual((who, asked), ("mperez", ["/tmp/agente.sock"]))

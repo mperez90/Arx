@@ -7158,8 +7158,6 @@ ES = {
         'Sus acciones críticas vuelven al código del autenticador, que no resiste a root en el servidor.',
     'Its {n} enrolled key(s) were removed: enroll again with  sudo arx account key add':
         'Se quitaron sus {n} llave(s): dalas de alta otra vez con  sudo arx account key add',
-    'Asking your SSH agent to sign (if your security key blinks, touch it)…':
-        'Pidiendo la firma a tu agente SSH (si tu llave de seguridad parpadea, tócala)…',
     'Prove you hold that key: sign this with it on your computer.':
         'Demuestra que tienes esa llave: firma esto con ella en tu equipo.',
     'key {id} enrolled ({type}). From now on, what is critical for {name} (opening self-protection, the configuration, the accounts, removing or downgrading Arx) asks for your security key and a signature from one of your keys instead of the 6-digit code. Enroll a second key as a spare.':
@@ -7394,4 +7392,10 @@ ES = {
         'deshacer {ref}',
     'That button changed after it was asked: nothing was done.':
         'Ese botón cambió después de pedirlo: no se hizo nada.',
+    "⚠ Your SSH agent holds this account's software key: Arx does not ask it to sign (an agent forwarded to a server can be used by anyone with root there, without you noticing). Sign on your own computer and paste it.":
+        '⚠ Tu agente SSH tiene la llave de software de esta cuenta: Arx no le pide la firma (un agente reenviado a un servidor lo puede usar cualquiera con root allí, sin que te enteres). Firma en tu propio equipo y pégala.',
+    '(With a FIDO2 key, your SSH agent can sign for you here: connect with your agent and keep it through sudo:  sudo --preserve-env=SSH_AUTH_SOCK arx …)':
+        '(Con una llave FIDO2, tu agente SSH puede firmar por ti aquí: conéctate con tu agente y consérvalo a través de sudo:  sudo --preserve-env=SSH_AUTH_SOCK arx …)',
+    'Asking your SSH agent to sign: touch your security key when it blinks…':
+        'Pidiendo la firma a tu agente SSH: toca tu llave de seguridad cuando parpadee…',
 }

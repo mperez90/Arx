@@ -1584,26 +1584,50 @@ def read_signature(ask=None) -> str:
     return "\n".join(lines)
 
 
+KEY_FILES = {sshsig.SK_ED25519: "~/.ssh/id_ed25519_sk", sshsig.SK_ECDSA: "~/.ssh/id_ecdsa_sk",
+             sshsig.ECDSA: "~/.ssh/id_ecdsa", sshsig.ED25519: "~/.ssh/id_ed25519"}
+
+
+def _key_type(k: dict) -> str | None:
+    try:
+        return k.get("type") or sshsig.parse_blob(base64.b64decode(k["blob"]))["type"]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def sign_flow(a: dict, text: str, ask=None) -> str:
-    """Consigue la firma del desafío: del agente SSH de quien está conectado, si ofrece una llave de la cuenta (con una
-    FIDO2 basta tocarla), o pegada tras firmarla en su equipo con `ssh-keygen -Y sign`."""
+    """Consigue la firma del desafío. Revisión 0.1.2 (S7, C4): el agente SSH de quien está conectado solo firma con una
+    llave FIDO2 de la cuenta (cada firma pide tocarla: nadie firma por la persona sin que se entere). Con una llave de
+    software no se le pide: en el servidor, ese agente es el que se reenvió, y cualquiera con root podría pedirle firmas
+    mientras dure la sesión. Entonces se firma en el equipo propio y se pega la firma."""
     import os
+    types = {}
+    for k in keys_of(a):
+        try:
+            types[base64.b64decode(k["blob"])] = _key_type(k)
+        except ValueError:
+            continue
+    hardware = any(t in sshsig.HARDWARE_TYPES for t in types.values())
     sock = os.environ.get("SSH_AUTH_SOCK")
     if sock:
-        mine = set()
-        for k in keys_of(a):
-            try:
-                mine.add(base64.b64decode(k["blob"]))
-            except ValueError:
-                continue
-        for blob in sshsig.agent_keys(sock):
-            if blob in mine:
-                print(tr("Asking your SSH agent to sign (if your security key blinks, touch it)…"), flush=True)
+        offered = sshsig.agent_keys(sock)
+        for blob in offered:
+            if types.get(blob) in sshsig.HARDWARE_TYPES:
+                print(tr("Asking your SSH agent to sign: touch your security key when it blinks…"), flush=True)
                 sig = sshsig.agent_sign(sock, blob, text.encode())
                 if sig:
                     return sig
+        if any(blob in types and types[blob] not in sshsig.HARDWARE_TYPES for blob in offered):
+            print(tr("⚠ Your SSH agent holds this account's software key: Arx does not ask it to sign (an agent forwarded "
+                     "to a server can be used by anyone with root there, without you noticing). Sign on your own "
+                     "computer and paste it."))
+    elif hardware:
+        print(tr("(With a FIDO2 key, your SSH agent can sign for you here: connect with your agent and keep it through "
+                 "sudo:  sudo --preserve-env=SSH_AUTH_SOCK arx …)"))
+    path = next((KEY_FILES[t] for t in types.values() if t in sshsig.HARDWARE_TYPES), None) \
+        or next((KEY_FILES[t] for t in types.values() if t in KEY_FILES), KEY_FILES[sshsig.ED25519])
     print(tr("Sign this challenge with your Arx key, on the computer that holds it (never copy the key here):"))
-    print(f"\n  printf %s '{text}' | ssh-keygen -Y sign -n {sshsig.NAMESPACE} -f ~/.ssh/id_ed25519\n")
+    print(f"\n  printf %s '{text}' | ssh-keygen -Y sign -n {sshsig.NAMESPACE} -f {path}\n")
     print(tr("Paste the signature (from -----BEGIN SSH SIGNATURE----- to -----END SSH SIGNATURE-----):"))
     return read_signature(ask)
 
