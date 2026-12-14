@@ -472,7 +472,9 @@ by step for someone who has never used Telegram.
   which is kinder if the address may be shared (an office, a mobile carrier). A scan is only SYN packets, which
   anyone can send with someone else's address, so it never cuts more than that: replies to this server's own
   traffic and connections already open from that IP keep flowing (brute force, which needs a full connection, is
-  still cut whole).
+  still cut whole). A scan from an address this server trusts, or from one that already completed connections with
+  it before those SYN packets (a load balancer, a proxy, a health check), is only reported. What only has SYN
+  evidence is never sent out: not to AbuseIPDB, not to CrowdSec, not in `arx forensics --indicators`.
 - **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
 
 **Step 8: improvement program** (optional, default no). Section 12.
@@ -861,10 +863,14 @@ sudo arx blocks lift <ref>               # lift it (asks for your account)
 
 When an intrusion is confirmed, the channel to its command-and-control server, its origin address and the channel of
 a reverse shell are blocked **with no time limit**: cut for a week, the same server would be back after it, often with
-something worse. Only what the kernel saw the account connect to is cut; addresses that only appear written in the
-files it left are listed in the report for you, and a destination another account or a system service also uses is
-never cut. In the firewall each of these carries a 7-day timeout that Arx renews every day while your decision is
-pending: if Arx stops running, they do not stay behind forever. They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
+something worse. Only what the kernel saw the account connect to is cut, and only a proven command-and-control
+server has no time limit (the channel of a reverse shell, a miner's pool, an address of a vaccine, or one it
+connected to that its own files name); anything else it merely talked to is cut for one day. Addresses that only
+appear written in the files it left are listed in the report for you, and a destination another account or a system
+service also uses is never cut. In the firewall each of these carries a 7-day timeout that Arx renews every day while
+it is in force, also once you keep it or make it permanent: if Arx stops running, they leave the firewall at most 7
+days later. If a renewal keeps failing, Arx tells you. With ufw instead of nftables there is no such timeout: a block
+with no time limit stays in ufw even if Arx stops, and `arx doctor` lists them (check `blocks`). They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
 `IP:port`, or `intrusion:<account>` for everything one intrusion left. The alert carries the three buttons (Telegram,
 webhook, console); keeping and making permanent harden, so they need no code; lifting loosens, so it asks for your account
 or your code. While anything waits, `arx status` says so and Arx reminds you once a week. A reboot or a flush of the
@@ -1820,13 +1826,26 @@ and closes that session. The account itself stays open.
   resolvers, the destinations Arx itself needs (Telegram, your AI provider, your witnesses, the Arx network, your
   package mirrors, resolved at start and every hour), or an authenticated SSH session of an administration account it
   has seen persist (a session of any other account protects nothing).
-- Your SSH port is read from sshd's effective configuration (`sshd -T`, including `sshd_config.d`), plus whatever the
-  system's sshd actually listens on.
-- A protected daemon (sshd, systemd, journald, auditd…) is recognized by its identity, not its name: the system's own
-  binary, owned by root, intact according to its package, and the very file that runs. A program called `sshd` in
-  `/tmp`, `/dev/shm` or a home directory gets no protection.
+- "Administration account" is decided per account, also for directory accounts (sssd, FreeIPA, Active Directory):
+  uid 0, the sudo, wheel and admin groups, the group `pam_wheel` requires for `su`, doas, or anything sudoers grants
+  it (including system accounts with sudo rules).
+- Your SSH port is read from sshd's effective configuration (`sshd -T`, including `sshd_config.d`), plus what the main
+  sshd actually listens on and what systemd listens on for `ssh.socket`. If the configuration cannot be read, Arx says
+  it does not know instead of assuming the defaults.
+- A protected daemon (sshd, systemd, journald, dbus, auditd…) is recognized by its identity, not its name: the system's
+  own binary (or one that runs in its own systemd unit, like an sshd built into `/usr/local/sbin` or osqueryd in
+  `/opt`), owned by root, the very file that runs, and the process itself: running as root or as the daemon's system
+  account, not under a debugger, and with only trusted code loaded. An SSH session running as its user counts through
+  its chain of parents up to the root sshd. A daemon still running its old binary after a package update (shown as
+  "(deleted)") stays protected. A daemon whose binary differs from its package stays protected inside its unit, so you
+  are never locked out, and Arx raises a high alert for you to check it.
+- Not protected, whatever its name: a copy in `/tmp`, `/dev/shm` or a home directory, a modified binary outside its
+  unit, a process with code loaded from a place a user writes or under a debugger, and `systemd --user`.
+- Shells and interpreters a user installed in a place they write (conda, pyenv, nvm) are not "shared programs": if one
+  is part of an intrusion it goes to quarantine and the containment reaches all of its processes.
 - A login is proven by the kernel (sshd's connection from that address) or by logind, never by `who`: utmp can be
-  written by local users on many systems.
+  written by local users on many systems. The origin of an intrusion is the address the root sshd logged, or the one
+  of the session its own processes belong to; never the other sessions of the same account.
 - The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
   - per origin: at most 3 for the same unit, program or account (not for an attacker's IP: cutting it again
     adds no risk, and every step of an attack from one IP is contained);

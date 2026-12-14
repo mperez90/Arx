@@ -480,7 +480,10 @@ quien nunca ha usado Telegram.
   frena en su lugar, más prudente si la dirección puede ser compartida (una oficina, un operador móvil). Un escaneo
   son solo paquetes SYN, que cualquiera puede mandar con la dirección de otro, así que nunca corta más que eso: las
   respuestas al tráfico de este servidor y las conexiones ya abiertas desde esa IP siguen pasando (la fuerza bruta,
-  que necesita una conexión completa, se sigue cortando entera).
+  que necesita una conexión completa, se sigue cortando entera). Un escaneo desde una dirección de confianza para
+  este servidor, o desde una que ya completó conexiones con él antes de esos SYN (un balanceador, un proxy, un
+  healthcheck), solo se avisa. Lo que solo tiene SYN como prueba nunca sale del servidor: ni a AbuseIPDB, ni a
+  CrowdSec, ni en `arx forensics --indicators`.
 - **¿Permitirlo?** solo aparece si configuraste un modelo. Ver [10.2](#102-el-operador-ia-y-una-excepción-anterior).
 
 **Paso 8: programa de mejora** (opcional, por defecto no). Sección 12.
@@ -869,10 +872,14 @@ sudo arx blocks lift <ref>               # levantarlo (pide tu cuenta)
 
 Cuando se confirma una intrusión, el canal con su servidor de control, su dirección de origen y el canal de una reverse
 shell se bloquean **sin plazo**: cortado una semana, el mismo servidor volvería al terminarla, muchas veces con algo
-peor. Solo se corta aquello con lo que el kernel vio conectarse a la cuenta; las direcciones que solo aparecen escritas
-en los ficheros que dejó van al informe para que las revises, y nunca se corta un destino que también usa otra cuenta o
-un servicio del sistema. En el cortafuegos cada uno lleva un plazo de 7 días que Arx renueva cada día mientras tu
-decisión siga pendiente: si Arx deja de funcionar, no se quedan ahí para siempre. Siguen hasta que decidas: mantenerlos, hacerlos permanentes o levantarlos. `<ref>` es el id, la IP, `IP:puerto`,
+peor. Solo se corta aquello con lo que el kernel vio conectarse a la cuenta, y solo un servidor de control probado va
+sin plazo (el canal de una reverse shell, el pool de un minero, una dirección de una vacuna, o una a la que se conectó y
+que nombran sus propios ficheros); lo demás con lo que solo habló se corta un día. Las direcciones que solo aparecen
+escritas en los ficheros que dejó van al informe para que las revises, y nunca se corta un destino que también usa otra
+cuenta o un servicio del sistema. En el cortafuegos cada uno lleva un plazo de 7 días que Arx renueva cada día mientras
+siga en vigor, también si lo mantienes o lo haces permanente: si Arx deja de funcionar, salen del cortafuegos como
+mucho 7 días después. Si una renovación falla una y otra vez, Arx te avisa. Con ufw en lugar de nftables no hay ese
+plazo: un bloqueo sin plazo se queda en ufw aunque Arx se pare, y `arx doctor` los lista (comprobación `blocks`). Siguen hasta que decidas: mantenerlos, hacerlos permanentes o levantarlos. `<ref>` es el id, la IP, `IP:puerto`,
 o `intrusion:<cuenta>` para todo lo que dejó una intrusión. El aviso lleva los tres botones (Telegram, webhook,
 consola); mantener y hacer permanente endurecen, así que no piden código; levantar afloja y pide tu cuenta. Mientras algo espere, `arx status` lo dice y Arx te lo recuerda una vez por semana. Un reinicio o un vaciado
 del cortafuegos no le devuelve el canal: Arx lo repone. El origen de una fuerza bruta es distinto: su bloqueo sigue
@@ -1841,13 +1848,27 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
   resolutores DNS, los destinos que el propio Arx necesita (Telegram, tu proveedor de IA, tus testigos, la red de Arx,
   tus espejos de paquetes, resueltos al arrancar y cada hora), ni una sesión SSH autenticada de una cuenta de
   administración que ha visto mantenerse (la sesión de cualquier otra cuenta no protege nada).
+- «Cuenta de administración» se decide por cuenta, también para las de directorio (sssd, FreeIPA, Active Directory):
+  uid 0, los grupos sudo, wheel y admin, el grupo que exige `pam_wheel` para `su`, doas, o lo que le conceda sudoers
+  (también a cuentas de sistema con reglas de sudo).
 - Tu puerto SSH sale de la configuración efectiva de sshd (`sshd -T`, con `sshd_config.d`), más lo que escucha de
-  verdad el sshd del sistema.
-- Un demonio protegido (sshd, systemd, journald, auditd…) se reconoce por su identidad, no por su nombre: el binario
-  del propio sistema, de root, intacto según su paquete y que es el mismo fichero que corre. Un programa llamado `sshd`
-  en `/tmp`, `/dev/shm` o en una carpeta personal no recibe ninguna protección.
+  verdad el sshd principal y lo que systemd escucha para `ssh.socket`. Si la configuración no se puede leer, Arx dice
+  que no lo sabe en lugar de suponer los valores por defecto.
+- Un demonio protegido (sshd, systemd, journald, dbus, auditd…) se reconoce por su identidad, no por su nombre: el
+  binario del propio sistema (o uno que corre en su propia unidad de systemd, como un sshd compilado en
+  `/usr/local/sbin` u osqueryd en `/opt`), de root, que es el mismo fichero que corre, y el propio proceso: como root o
+  como la cuenta de sistema del demonio, sin depurador y solo con código de fiar cargado. Una sesión SSH que corre con
+  su usuario cuenta por su cadena de padres hasta el sshd de root. Un demonio que sigue con su binario anterior tras
+  actualizar el paquete («(deleted)») sigue protegido. Un demonio cuyo binario no es el de su paquete sigue protegido
+  dentro de su unidad, para no dejarte nunca fuera, y Arx da un aviso alto para que lo revises.
+- No se protege, se llame como se llame: una copia en `/tmp`, `/dev/shm` o una carpeta personal, un binario modificado
+  fuera de su unidad, un proceso con código cargado desde un sitio que escribe un usuario o bajo un depurador, ni
+  `systemd --user`.
+- Las shells e intérpretes que un usuario instala en un sitio que él escribe (conda, pyenv, nvm) no son «programas
+  compartidos»: si uno forma parte de una intrusión va a la cuarentena y la contención alcanza a todos sus procesos.
 - Un acceso lo prueban el kernel (la conexión de sshd desde esa dirección) o logind, nunca `who`: en muchos sistemas
-  las cuentas locales pueden escribir en utmp.
+  las cuentas locales pueden escribir en utmp. El origen de una intrusión es la dirección que escribió el sshd de root,
+  o la de la sesión de sus propios procesos; nunca las demás sesiones de la misma cuenta.
 - El freno de seguridad limita las acciones automáticas por hora en tres niveles; al pasar el límite, Arx
   solo observa:
   - por origen: como mucho 3 para la misma unidad, programa o cuenta (no para la IP de un atacante: volver a
