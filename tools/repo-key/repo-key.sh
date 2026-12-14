@@ -47,11 +47,13 @@ g() {  # gpg sobre HOME ($1), con la contraseña de ARX_KEY_PASSPHRASE_FILE si l
   fi
 }
 primary() { g "$1" --batch --with-colons --list-secret-keys | awk -F: '/^sec/ {s = 1} s && /^fpr/ {print $10; exit}'; }
-# subclaves de firma vivas (no revocadas ni caducadas), de la más antigua a la más nueva: «creación huella»
+# subclaves de firma vivas (no revocadas ni caducadas), de la más antigua a la más nueva: «creación caducidad huella».
+# init crea la actual y la siguiente en el mismo segundo: el desempate es la caducidad (la actual caduca antes), nunca
+# la huella (con ella, la CI firmaba a veces con la siguiente: lo vio la CI en Alma 10)
 live_signing() {
   g "$1" --batch --with-colons --list-keys "$(primary "$1")" | awk -F: '
-    /^sub/ {ok = ($2 != "r" && $2 != "e" && $12 ~ /s/); created = $6; next}
-    /^fpr/ && ok {print created, $10; ok = 0}' | sort -n
+    /^sub/ {ok = ($2 != "r" && $2 != "e" && $12 ~ /s/); created = $6; expires = ($7 == "" ? 9999999999 : $7); next}
+    /^fpr/ && ok {print created, expires, $10; ok = 0}' | sort -n -k1,1 -k2,2
 }
 current() {
   local f="$1/arx-ci-subkey"
@@ -70,7 +72,7 @@ case "$cmd" in
     P=$(primary "$HOME_DIR")
     g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_SUBKEY_EXPIRY:-15m}"
     g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_NEXT_EXPIRY:-27m}"
-    live_signing "$HOME_DIR" | head -n 1 | awk '{print $2}' > "$HOME_DIR/arx-ci-subkey"
+    live_signing "$HOME_DIR" | head -n 1 | awk '{print $3}' > "$HOME_DIR/arx-ci-subkey"
     # el certificado de revocación que gpg deja en openpgp-revocs.d, también aparte: se guarda FUERA de la imagen
     cp "$HOME_DIR/openpgp-revocs.d/$P.rev" "$HOME_DIR/revocation-$P.rev"
     if [ -n "$LEGACY" ]; then
@@ -89,7 +91,7 @@ case "$cmd" in
     HOME_DIR=${1:?usage: export-ci HOME OUT [LEGACY_HOME]}; OUT=${2:?usage: export-ci HOME OUT [LEGACY_HOME]}; LEGACY=${3:-}
     need_home "$HOME_DIR"
     S=$(current "$HOME_DIR")
-    live_signing "$HOME_DIR" | awk '{print $2}' | grep -qx "$S" || die "the CI subkey $S is not live: rotate"
+    live_signing "$HOME_DIR" | awk '{print $3}' | grep -qx "$S" || die "the CI subkey $S is not live: rotate"
     umask 077
     g "$HOME_DIR" --batch --armor --export-secret-subkeys "$S!" > "$OUT.tmp"
     if [ -n "$LEGACY" ]; then
@@ -128,7 +130,7 @@ case "$cmd" in
   rotate)
     HOME_DIR=${1:?usage: rotate HOME}; need_home "$HOME_DIR"
     P=$(primary "$HOME_DIR"); OLD=$(current "$HOME_DIR")
-    NEXT=$(live_signing "$HOME_DIR" | awk -v old="$OLD" 'seen {print $2; exit} $2 == old {seen = 1}')
+    NEXT=$(live_signing "$HOME_DIR" | awk -v old="$OLD" 'seen {print $3; exit} $3 == old {seen = 1}')
     [ -n "$NEXT" ] || die "there is no published next subkey after $OLD"
     g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_NEXT_EXPIRY:-27m}"
     g "$HOME_DIR" --quick-set-expire "$P" "${ARX_REPO_RETIRE_IN:-60d}" "$OLD"
@@ -140,8 +142,9 @@ case "$cmd" in
     HOME_DIR=${1:?usage: revoke-subkey HOME FPR}; S=${2:?usage: revoke-subkey HOME FPR}; need_home "$HOME_DIR"
     P=$(primary "$HOME_DIR")
     # gpg no tiene orden «quick» para revocar una subclave: edit-key por la entrada de órdenes (comprobado con 2.4/2.5)
-    CREATED=$(g "$HOME_DIR" --batch --with-colons --list-keys "$P" | awk -F: -v s="$S" '/^sub/ {c = $6} /^fpr/ && $10 == s {print c}')
-    [ -n "$CREATED" ] || die "$S is not a subkey of $P"
+    read -r CREATED EXPIRES < <(g "$HOME_DIR" --batch --with-colons --list-keys "$P" | awk -F: -v s="$S" '
+      /^sub/ {c = $6; e = ($7 == "" ? 9999999999 : $7)} /^fpr/ && $10 == s {print c, e}')
+    [ -n "${CREATED:-}" ] || die "$S is not a subkey of $P"
     LOGF=$(mktemp)
     printf 'key %s\nrevkey\ny\n2\n\ny\nsave\n' "$S" | g "$HOME_DIR" --batch --command-fd 0 --edit-key "$P" >"$LOGF" 2>&1 \
       || { cat "$LOGF" >&2; rm -f "$LOGF"; die "gpg could not revoke $S"; }
@@ -149,12 +152,12 @@ case "$cmd" in
     g "$HOME_DIR" --batch --with-colons --list-keys "$P" | awk -F: -v s="$S" '/^sub/ {r = $2} /^fpr/ && $10 == s {exit !(r == "r")}' \
       || die "$S was not revoked"
     if [ "$(cat "$HOME_DIR/arx-ci-subkey" 2>/dev/null)" = "$S" ]; then
-      # la siguiente publicada (la más antigua de las creadas después de la revocada), nunca una que se está retirando;
-      # si no hay, una nueva (los clientes la tendrán con el llavero que se publique)
-      NEXT=$(live_signing "$HOME_DIR" | awk -v c="$CREATED" '$1 >= c {print $2; exit}')
+      # la siguiente publicada (la primera que va detrás de la revocada en el orden creación-caducidad), nunca una que se
+      # está retirando; si no hay, una nueva (los clientes la tendrán con el llavero que se publique)
+      NEXT=$(live_signing "$HOME_DIR" | awk -v c="$CREATED" -v e="$EXPIRES" '$1 > c || ($1 == c && $2 > e) {print $3; exit}')
       if [ -z "$NEXT" ]; then
         g "$HOME_DIR" --quick-add-key "$P" "$ALGO" sign "${ARX_REPO_SUBKEY_EXPIRY:-15m}"
-        NEXT=$(live_signing "$HOME_DIR" | tail -n 1 | awk '{print $2}')
+        NEXT=$(live_signing "$HOME_DIR" | tail -n 1 | awk '{print $3}')
       fi
       echo "$NEXT" > "$HOME_DIR/arx-ci-subkey"
       echo "the CI subkey was revoked: the CI now uses $NEXT"

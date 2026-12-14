@@ -341,7 +341,15 @@ jobs:
       - name: Tools
         run: sudo apt-get -qq update && sudo apt-get -qq install -y apt-utils createrepo-c rpm gnupg >/dev/null
       - name: Chain lab on ${{ matrix.image }}
-        run: bash lab/chain-lab.sh "$(scripts/ci-image ${{ matrix.image }})" dist
+        run: |
+          rpm --version; gpg --version | head -n 1
+          CHAIN_LAB_KEEP="$RUNNER_TEMP/chain-keep" bash lab/chain-lab.sh "$(scripts/ci-image ${{ matrix.image }})" dist
+      - name: What the lab served (on failure; public keys only)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chain-lab-${{ matrix.image }}
+          path: ${{ runner.temp }}/chain-keep
 
   repos:
     # W12: los repositorios APT y dnf, firmados con la llave que guarda la CI (secreto ARX_REPO_SIGNING_KEY del

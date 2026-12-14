@@ -130,9 +130,11 @@ exit 0
 
 %post
 # 05-A2: si install.sh configuró el repositorio con /etc/pki/rpm-gpg/RPM-GPG-KEY-arx, se renueva con la llave que trae
-# este paquete (dnf la importa cuando un paquete venga firmado por una subclave nueva). Solo si existe y es distinta.
+# este paquete (dnf la importa cuando un paquete venga firmado por una subclave nueva). Solo si existe y es distinta
+# (es texto armado: se compara sin cmp, que una imagen mínima de Rocky o Amazon Linux no trae).
 KR=/etc/pki/rpm-gpg/RPM-GPG-KEY-arx
-if [ -f "\$KR" ] && [ -f /usr/lib/arx/keys/arx-archive-keyring.asc ] && ! cmp -s /usr/lib/arx/keys/arx-archive-keyring.asc "\$KR"; then
+if [ -f "\$KR" ] && [ -f /usr/lib/arx/keys/arx-archive-keyring.asc ] \\
+   && [ "\$(cat /usr/lib/arx/keys/arx-archive-keyring.asc)" != "\$(cat "\$KR")" ]; then
   cp /usr/lib/arx/keys/arx-archive-keyring.asc "\$KR.arx-new" && chmod 0644 "\$KR.arx-new" && mv -f "\$KR.arx-new" "\$KR"
 fi
 MARK=/run/arx/package-upgrade-active

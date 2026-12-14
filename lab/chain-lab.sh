@@ -24,6 +24,11 @@ fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 step() { printf '\n▸ %s\n' "$1"; }
 cleanup() {
   [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
+  # CHAIN_LAB_KEEP=<dir>: lo servido y las llaves públicas, para analizar un fallo (la CI lo sube como artefacto)
+  if [ -n "${CHAIN_LAB_KEEP:-}" ] && [ "$FAIL" != 0 ]; then
+    mkdir -p "$CHAIN_LAB_KEEP" && cp -r "$W/www" "$W"/*.asc "$W"/*.log "$CHAIN_LAB_KEEP/" 2>/dev/null
+    rm -f "$CHAIN_LAB_KEEP/ci.asc"
+  fi
   for h in "$W"/g-*; do [ -d "$h" ] && gpgconf --homedir "$h" --kill gpg-agent >/dev/null 2>&1; done
   rm -rf "$W"
 }
@@ -55,6 +60,7 @@ gpg --homedir "$W/g-ci" --batch --import "$W/ci.asc" 2>/dev/null
 SIG=$(GNUPGHOME="$W/g-ci" python3 packaging/pgp.py ci-signers "$W/pub.asc" 2>/dev/null) \
   && pass "la CI solo tiene la subclave nueva y la heredada (ci-signers)" || fail "ci-signers"
 eval "$(printf '%s\n' "$SIG" | sed -n 's/^\(ARX_REPO_[A-Z_]*\)=\(.*\)$/export \1="\2"/p')"
+NEWPRIMARY=$(printf '%s' "${ARX_REPO_SIGNED_BY:-}" | cut -d, -f1)
 [ "$(printf '%s' "$ARX_REPO_KEY" | wc -w)" -eq 2 ] && pass "dos firmantes: $ARX_REPO_KEY" || fail "firmantes: ${ARX_REPO_KEY:-}"
 
 step "2. repositorios y release, como los jobs repos y release"
@@ -172,9 +178,11 @@ else
     arx --version >/dev/null || rc=11
     grep -q '^gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx' /etc/yum.repos.d/arx.repo || rc=12
     grep -q '^repo_gpgcheck=1' /etc/yum.repos.d/arx.repo || rc=13
-    rpm -q --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}\n' arx | grep -qi '${ARX_REPO_KEY%%!*}' \
-      || rpm -q --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}\n' arx | grep -qi \"\$(printf '%s' '${ARX_REPO_KEY%%!*}' | tail -c 16)\" || rc=14
-    cmp -s /usr/lib/arx/keys/arx-archive-keyring.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-arx || rc=15
+    # rpm 4.x enseña el id de la subclave que firmó; rpm 6 (Fedora), la huella de su primaria
+    sig=\$(rpm -q --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}\n' arx)
+    echo \"firma: \$sig\"
+    echo \"\$sig\" | grep -qi -e '$(printf '%s' "${ARX_REPO_KEY%%!*}" | tail -c 16)' -e '$NEWPRIMARY' || rc=14
+    [ \"\$(cat /usr/lib/arx/keys/arx-archive-keyring.asc)\" = \"\$(cat /etc/pki/rpm-gpg/RPM-GPG-KEY-arx)\" ] || rc=15
     dnf -y -q remove arx >/dev/null 2>&1
     [ ! -e /etc/yum.repos.d/arx.repo ] && [ ! -e /etc/pki/rpm-gpg/RPM-GPG-KEY-arx ] || rc=16
     echo RESULT=\$rc"
