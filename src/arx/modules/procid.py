@@ -93,6 +93,22 @@ def running_exe(pid) -> str | None:
         return None
 
 
+def started_at(pid) -> float | None:
+    """Cuándo arrancó el proceso (segundos de época): el arranque del sistema (`btime` de /proc/stat) más su campo
+    22 de /proc/<pid>/stat en tics de reloj. None si no se puede leer."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        with open(f"{PROC}/stat", encoding="ascii", errors="replace") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        with open(f"{PROC}/{pid}/stat", encoding="ascii", errors="replace") as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+    return btime + ticks / max(1, hz or 100)
+
+
 def _same_inode(pid: int, st: os.stat_result) -> bool:
     """¿Lo que corre ese proceso es ESE fichero? `stat` de /proc/<pid>/exe sigue el enlace mágico al inodo real, que
     no depende del espacio de montajes del proceso (un contenedor) ni de lo que diga la ruta."""

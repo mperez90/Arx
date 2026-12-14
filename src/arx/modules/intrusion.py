@@ -831,6 +831,10 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
     except KeyError:
         return []
     since = _since(actor)
+    # los procesos de sus señales (y, en cut_c2, sus descendientes): lo que comparte socket con ellos es suyo aunque
+    # corra con otro programa (revisión de la pista: un webshell dentro de php-fpm.service)
+    actor_pids = sorted({p for s in actor.get("signals") or [] for p in _recorded_pids((s.get("finding") or {})
+                                                                                         .get("target") or {})})
     seen_by_kernel = list(netnew.destinations(uid, since)) + _live_destinations(uid)
     for s in actor.get("signals") or []:   # lo que ya traía una señal (una reverse shell, una conexión de minero)
         fi = s.get("finding") or {}
@@ -845,7 +849,7 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
         seen.add((ip, port))
         if not ipaddress.ip_address(ip).is_global or netnew.shared(ip, port, uid, since):
             continue   # lo que también usa otra cuenta (un espejo, un DNS) ni se intenta; cut_c2 mira además los sockets
-        done = response.cut_c2(ip, port, user, uid=uid, since=since)
+        done = response.cut_c2(ip, port, user, uid=uid, since=since, pids=actor_pids)
         if done:
             out.append(done)
     named = []

@@ -20,7 +20,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import intrusion, netnew, recon, response, selfnet  # noqa: E402
+from arx.modules import intrusion, netnew, procid, recon, response, selfnet  # noqa: E402
 
 ME = pwd.getpwuid(os.getuid())
 C2, TELEGRAM, MIRROR = "195.24.237.240", "149.154.167.220", "151.101.1.1"
@@ -39,6 +39,7 @@ class Kernel(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         self.nft, self.scripts, self.kernel = [], [], {}
         self.conns, self.uids, self.records = [], {}, []
+        self.units, self.born, self.parents, self.sockets = {}, {}, {}, {}
         netnew._recent.clear()
         self.addCleanup(netnew._recent.clear)
         selfnet.clear_cache()
@@ -74,7 +75,11 @@ class Kernel(unittest.TestCase):
                 (recon, "connection_owners", lambda all_netns=False: [dict(c) for c in self.conns]),
                 (recon, "collect_ports", lambda: []),
                 (response, "_proc_uid", lambda pid: self.uids.get(pid)),
-                (response, "_service_unit", lambda pid: pid in getattr(self, "services", ()))]:
+                # la unidad del sistema de cada proceso, cuándo nació, su padre y los inodos de sus sockets
+                (response, "_unit_name", lambda pid: self.units.get(pid)),
+                (procid, "started_at", lambda pid: self.born.get(pid)),
+                (response, "_proc_stat_map", lambda: {p: (pp, 1000 + p) for p, pp in self.parents.items()}),
+                (recon, "_socket_inodes", lambda pid: set(self.sockets.get(pid, ())))]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -90,10 +95,12 @@ class Kernel(unittest.TestCase):
         elif verb == "delete":
             self.kernel.pop((sset, element), None)
 
-    def conn(self, pid, uid, ip, port, state="ESTABLISHED"):
+    def conn(self, pid, uid, ip, port, state="ESTABLISHED", inode=None):
         self.uids[pid] = uid
+        inode = inode or str(900000 + pid)
+        self.sockets.setdefault(pid, set()).add(inode)
         self.conns.append({"remote_ip": ip, "remote_port": port, "local_port": 40000 + pid % 1000, "state": state,
-                           "pid": pid, "exe": "/tmp/.x/bot"})
+                           "pid": pid, "exe": "/tmp/.x/bot", "inode": inode})
 
 
 class OnlyWhatTheKernelSaw(Kernel):
@@ -126,11 +133,41 @@ class OnlyWhatTheKernelSaw(Kernel):
         why = response.c2_keep_reason(MIRROR, 443, ME.pw_uid)
         self.assertIn("otra cuenta o un servicio", why)
 
-    def test_its_own_account_in_a_system_service_counts_as_shared(self):
-        self.services = {900}
-        self.conn(900, ME.pw_uid, C2, 443)                             # el servicio que comparte la cuenta
-        self.assertIsNotNone(response.c2_keep_reason(C2, 443, ME.pw_uid))
-        self.assertIsNone(response.c2_keep_reason(C2, 443, ME.pw_uid, pids=[900]))   # sus propios procesos, no
+    def test_a_flow_of_its_service_from_before_the_first_signal_is_respected(self):
+        # 0.1.2 (revisión, S1/O6): la cuenta de un servicio se comparte; lo que ya hablaba con ese par ANTES de la
+        # primera señal es del servicio, no del atacante
+        self.units[900], self.born[900] = "php8.2-fpm.service", 1000.0
+        self.conn(900, ME.pw_uid, C2, 443)
+        self.assertIsNotNone(response.c2_keep_reason(C2, 443, ME.pw_uid, since=2000.0))
+        self.assertIsNone(response.c2_keep_reason(C2, 443, ME.pw_uid, pids=[900], since=2000.0))   # sus procesos, no
+
+    def test_a_webshell_inside_php_fpm_is_cut(self):
+        """Revisión de la pista (S1, alta): todo es www-data dentro de php-fpm.service; la shell (5001) lanzó otro
+        programa (5002) que heredó el socket, y un tercero de la misma cuenta y unidad nació después de la primera
+        señal. Antes nada de eso se cortaba nunca."""
+        unit = "php8.2-fpm.service"
+        for pid, parent in ((5000, 1), (5001, 5000), (5002, 5001), (5003, 5000)):
+            self.parents[pid] = parent
+            self.units[pid] = unit
+        self.born.update({5000: 100.0, 5001: 2100.0, 5002: 2110.0, 5003: 2200.0})
+        self.conn(5002, 33, C2, 4444, inode="777")                     # el hijo, con el socket heredado
+        self.sockets[5001] = {"777"}
+        self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
+        self.conn(5003, 33, C2, 4444)                                  # otro proceso suyo, nacido después
+        self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
+        self.conn(5000, 33, C2, 4444)                                  # el maestro, de antes: del servicio
+        self.assertIsNotNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
+
+    def test_the_intrusion_cuts_the_live_c2_of_a_service_account(self):
+        self.units[5001] = self.units[5002] = "php8.2-fpm.service"
+        self.parents.update({5001: 1, 5002: 5001})
+        self.born.update({5001: time.time() - 60, 5002: time.time() - 30})
+        self.conn(5002, ME.pw_uid, C2, 4444)
+        actor = {"signals": [{"at": response._now().isoformat(), "cls": "exec",
+                              "finding": {"kind": "reverse_shell", "target": {"pids": [5001], "ip": C2, "port": 4444}}}]}
+        with mock.patch.object(intrusion, "_live_destinations", intrusion._live_destinations):
+            intrusion._cut_c2(ME.pw_name, actor)
+        self.assertIn(("c2_out4", f"{C2} . 4444"), self.kernel)
 
     def test_arx_destinations_are_never_cut(self):
         with mock.patch.object(selfnet, "hosts", lambda cfg=None: {"api.telegram.org": "Telegram"}):

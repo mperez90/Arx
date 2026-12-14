@@ -3009,16 +3009,20 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
 
     · Lo intocable (selfnet: el host, sus pasarelas y resolvers, lo que el propio Arx necesita; el operador).
     · Que otra cuenta o un servicio del sistema (root incluido) tenga AHORA un flujo con ese mismo par (los sockets del
-      kernel, con su dueño): cortar el par es cortarlo para todo el host. Los flujos de los procesos del propio actor
-      (`pids`) son suyos; los de su misma cuenta también, salvo que corran en una unidad del sistema (un servicio que
-      comparte la cuenta, como www-data); los de root nunca son del actor salvo por sus pids.
-    · Que otra cuenta lo haya usado desde `since` según la memoria de conexiones nuevas del kernel (netnew)."""
+      kernel, con su dueño): cortar el par es cortarlo para todo el host. Un flujo es DEL ACTOR si lo tiene uno de sus
+      procesos o de sus descendientes, o comparte el socket (el inodo) con ellos (un hijo con otro programa que heredó el
+      descriptor); o si es de su misma cuenta y: fuera de una unidad del sistema (su sesión), o dentro de la misma
+      unidad que sus procesos y nacido después de `since` (la primera señal). Revisión de la pista: con un webshell todo
+      es www-data dentro de php-fpm.service, y tratar «la misma cuenta en una unidad» como ajena dejaba el C2 sin cortar
+      nunca; un flujo de servicio de esa cuenta anterior a la primera señal sí se respeta. Root nunca es del actor salvo
+      por sus procesos.
+    · Que otra cuenta lo haya usado según la memoria de conexiones nuevas del kernel (netnew)."""
     c = selfnet.canon(ip)
     if c is None:
         return tr("not an IP address")
     if (why := _untouchable_peer(c)):
         return why
-    mine = {p for p in pids or () if isinstance(p, int)}
+    mine, inodes, units = _actor_tree(pids)
     try:
         flows = recon.connection_owners()
     except Exception:  # noqa: BLE001
@@ -3028,10 +3032,9 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
                 or selfnet.canon(f.get("remote_ip")) != c:
             continue
         pid = f.get("pid")
-        if isinstance(pid, int) and pid in mine:
+        if (isinstance(pid, int) and pid in mine) or (f.get("inode") and str(f.get("inode")) in inodes):
             continue
-        owner = _proc_uid(pid) if isinstance(pid, int) else None
-        if uid is None or owner is None or owner != uid or owner == 0 or _service_unit(pid):
+        if not _actors_flow(pid, uid, units, since):
             return tr("another account or a system service also has a connection to it now: cutting it would cut "
                       "it for them too")
     if uid is not None:
@@ -3042,16 +3045,49 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
     return None
 
 
-def _service_unit(pid) -> bool:
+def _actor_tree(pids) -> tuple[set[int], set[str], set[str]]:
+    """(procesos del actor con sus descendientes, inodos de los sockets que tienen, unidades del sistema en que
+    corren)."""
+    roots = {p for p in pids or () if isinstance(p, int) and not isinstance(p, bool) and p > 1}
+    if not roots:
+        return set(), set(), set()
+    tree = _tree(roots) | roots
+    inodes: set[str] = set()
+    units: set[str] = set()
+    for p in tree:
+        inodes |= recon._socket_inodes(p) or set()
+        if (u := _unit_name(p)):
+            units.add(u)
+    return tree, inodes, units
+
+
+def _actors_flow(pid, uid: int | None, units: set[str], since: float | None) -> bool:
+    """¿Es del actor un flujo que no tienen sus procesos? Solo si es de su misma cuenta (nunca root): en su sesión,
+    sí; en una unidad del sistema, si es la de sus procesos (o no se sabe cuál era) y el proceso nació después de
+    `since` (sin `since`, nunca: la cuenta de un servicio se comparte)."""
+    owner = _proc_uid(pid) if isinstance(pid, int) else None
+    if uid is None or owner is None or owner != uid or owner == 0:
+        return False
+    unit = _unit_name(pid)
+    if unit is None:
+        return True
+    if units and unit not in units:
+        return False
+    born = procid.started_at(pid)
+    return since is not None and born is not None and born > since
+
+
+def _unit_name(pid) -> str | None:
     try:
         from arx.modules import provenance
-        return provenance.unit_of(pid) is not None
+        u = provenance.unit_of(pid)
     except Exception:  # noqa: BLE001
-        return False
+        return None
+    return u[1] if u else None
 
 
 def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid: int | None = None,
-           since: float | None = None) -> str | None:
+           since: float | None = None, pids=()) -> str | None:
     """Corta la salida hacia un C2 de una intrusión confirmada (dirección . puerto, en salida y reenvío), con su
     reversión registrada. Nunca una dirección no pública, una intocable (selfnet, el operador) ni un par que use otra
     cuenta o un servicio (`c2_keep_reason`: con `uid`, lo de esa cuenta es del actor). En el kernel lleva el plazo
@@ -3062,7 +3098,7 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
     addr = ipaddress.ip_address(c)
     if not addr.is_global or not (isinstance(port, int) and 0 < port < 65536):
         return None
-    if (why := c2_keep_reason(c, port, uid, since=since)):
+    if (why := c2_keep_reason(c, port, uid, pids, since=since)):
         record({"kind": "c2_not_cut", "sev": "info", "detail": tr("C2 of the intrusion on {user}: {ip}:{port}",
                                                                    user=user, ip=c, port=port), "why": why})
         return tr("the channel to {ip}:{port} is not cut: {why}", ip=c, port=port, why=why)
@@ -5908,7 +5944,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         actions, reverts = [], []
         own_pids = [p for p in target.get("pids") or [] if isinstance(p, int)]
         owner = next((u for p in own_pids if (u := _proc_uid(p)) is not None), None)
-        keep = c2_keep_reason(ip, port, owner, own_pids) if isinstance(port, int) else None
+        # lo que nació después de la shell en su misma unidad es suyo (un webshell: todo es www-data en php-fpm)
+        born = [t for p in own_pids if (t := procid.started_at(p)) is not None]
+        keep = c2_keep_reason(ip, port, owner, own_pids, since=min(born) if born else None) \
+            if isinstance(port, int) else None
         # 1) cortar el canal: el rc de `nft add element` es fiable; el de `ss -K` no lo es
         #    (devuelve 0 sin cortar nada si el kernel no trae INET_DIAG_DESTROY).
         if keep:
