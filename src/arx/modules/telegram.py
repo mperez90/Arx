@@ -169,7 +169,16 @@ def _loosen(op: list, perm: str, what: str, now: float | None, run) -> str:
     from arx.modules import confirm
     if not confirm.needed():
         return run()
-    return confirm.reply(confirm.request("telegram", accounts.channel_account("telegram"), perm, op, what, now))
+    e = confirm.request("telegram", accounts.channel_account("telegram"), perm, op, what, now)
+    return confirm.reply(e) if e else confirm.not_noted()
+
+
+def _authorize_hardens(pid: str) -> bool:
+    """¿Ese pendiente solo endurece y se puede deshacer? (la misma regla que los botones: actions.AUTHORIZE_HARDENS)"""
+    from arx.modules import actions, response
+    item = next((p for p in response.list_pending() if str(p.get("id")) == str(pid)), None)
+    return bool(item) and not actions.needs_code({"action": "authorize", "kind": item.get("kind"),
+                                                  "reversible": item.get("reversible")})
 
 
 # ── comandos ─────────────────────────────────────────────────────────────────
@@ -431,10 +440,15 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return problem
     response.record({"kind": "telegram_command", "detail": f"{typed} {redact.printable(target)}", "by": _by()})
     if cmd == "/authorize":
-        item = response.authorize_pending(target)
-        return tr("Authorized: {detail}\n{executed}",
-                  detail=item['detail'], executed=item.get('executed', '—')) if item else tr("No pending action with id {target}.",
-                                                                                              target=target)
+        def authorize() -> str:
+            item = response.authorize_pending(target)
+            return tr("Authorized: {detail}\n{executed}", detail=item['detail'], executed=item.get('executed', '—')) \
+                if item else tr("No pending action with id {target}.", target=target)
+        if _authorize_hardens(target):     # bloquear, quitar un SUID nuevo…: endurece, va directo
+            return authorize()
+        # revisión S8: restaurar desde el vault, bloquear una cuenta, matar o congelar: se confirma por otro camino
+        return _loosen(["authorize", target], "decide", tr("run the pending action {id}", id=redact.printable(target)),
+                       now, authorize)
     if cmd == "/unlock":
         def unlock() -> str:
             done = response.unlock_account(target)
@@ -489,9 +503,12 @@ def _confirm_with_code(token: str, code: str, now: float | None = None) -> str:
         return problem
     _set_awaiting(None, now)
     if entry and (entry.get("action") in actions.LOOSEN - {"confirm"}
-                  or entry.get("action") in ("pending_undo", "pending_choose")):
-        # 0.1.2 (01-M2): un botón que afloja, con el código ya comprobado, también es una petición
-        return _loosen(["button", token], actions.perm_for(entry), actions.describe(entry), now,
+                  or entry.get("action") in ("pending_undo", "pending_choose")
+                  or (entry.get("action") == "authorize" and actions.needs_code(entry))):
+        # 0.1.2 (01-M2, S8): un botón que afloja, con el código ya comprobado, también es una petición; se apunta tal
+        # como era (acción y referencia) y al confirmarlo se comprueba que su entrada sigue diciendo lo mismo
+        return _loosen(["button", token, str(entry.get("action")), str(entry.get("ref") or "")],
+                       actions.perm_for(entry), actions.describe(entry), now,
                        lambda: actions.execute(token, by=_by(), code_ok=True, now=now)[1])
     _ok, msg = actions.execute(token, by=_by(), code_ok=True, now=now)
     return msg

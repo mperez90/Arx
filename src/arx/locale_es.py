@@ -7262,8 +7262,6 @@ ES = {
         '🚨 Arx: alguien escribió a mano una pausa de mantenimiento, sin una cuenta de Arx. Arx no hace caso y sigue actuando. Una pausa se empieza con  sudo arx pause  (una cuenta con «maintain»).',
     'Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
         'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
-    '{c} is not linked to an Arx account of its own, so it only reads and hardens. To decide from it, on the server:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  and then  sudo arx account channel {c} {c}-ops':
-        '{c} no está ligado a una cuenta de Arx propia, así que solo lee y endurece. Para decidir desde ahí, en el servidor:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  y después  sudo arx account channel {c} {c}-ops',
     'a channel acts as a dedicated subadmin account with just the permissions it needs, never as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide':
         'un canal actúa como una cuenta de subadmin dedicada, con los permisos justos, nunca como el superadmin ni un admin (sus códigos no se teclean en un chat). Crea una:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide',
     'This needs root:  sudo arx confirm …':
@@ -7388,4 +7386,12 @@ ES = {
         'Vuelve a intentarlo:  sudo arx protect adopt  (o la misma orden)',
     '▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)':
         '▸ Gate de Arx: solo la comprobación de las cuentas y la autoprotección (lo demás está apagado o no está disponible aquí)',
+    '{c} is not linked to an Arx account of its own, so it only reads and hardens. To decide from it, on the server: 1) sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  (add maintain for /pause and /mute); 2) sudo arx account enroll {c}-ops  (its own entry in an authenticator and its 12 words); 3) sudo arx account channel {c} {c}-ops':
+        '{c} no está ligado a una cuenta de Arx propia, así que solo lee y endurece. Para decidir desde ahí, en el servidor: 1) sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  (añade maintain para /pause y /mute); 2) sudo arx account enroll {c}-ops  (su propia entrada en un autenticador y sus 12 palabras); 3) sudo arx account channel {c} {c}-ops',
+    "The request could not be noted (Arx's gate is not answering, or the disk is full): nothing was done.":
+        'No se pudo apuntar la petición (el gate de Arx no contesta, o el disco está lleno): no se hizo nada.',
+    'undo {ref}':
+        'deshacer {ref}',
+    'That button changed after it was asked: nothing was done.':
+        'Ese botón cambió después de pedirlo: no se hizo nada.',
 }

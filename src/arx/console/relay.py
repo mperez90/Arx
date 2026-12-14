@@ -320,6 +320,8 @@ def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
                 return {"ok": False, "msg": tr("say for how many hours (1-{n})", n=MUTE_MAX_H)}
         entry = confirm.request("console", accounts.channel_account("console"), perm, [action, ref],
                                 tr("from the console: {a} {r}", a=action, r=ref))
+        if entry is None:
+            return {"ok": False, "msg": _txt(confirm.not_noted(), 400)}
         return {"ok": True, "msg": _txt(confirm.reply(entry), 400)}
     if action in NEEDS_CODE:
         why = _check_code(code, "maintain" if action == "mute" else "decide") if _CODE_RE.fullmatch(code) \

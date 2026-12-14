@@ -626,8 +626,9 @@ def channel_account(channel: str) -> str | None:
 
 def channel_hint(channel: str) -> str:
     return tr("{c} is not linked to an Arx account of its own, so it only reads and hardens. To decide from it, on the "
-              "server:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  and then  sudo arx "
-              "account channel {c} {c}-ops", c=channel)
+              "server: 1) sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  (add maintain for "
+              "/pause and /mute); 2) sudo arx account enroll {c}-ops  (its own entry in an authenticator and its 12 "
+              "words); 3) sudo arx account channel {c} {c}-ops", c=channel)
 
 
 def bind_channel(channel: str, name: str) -> tuple[bool, str]:
@@ -660,7 +661,7 @@ def channel_check(channel: str, perm: str, code: str | None = None, now: float |
     if name is None:
         if not load()["accounts"]:
             return tr("no account"), None
-        if code is None and perm in ("read", "operate"):
+        if perm in ("read", "operate"):   # leer y endurecer no piden nada; un código que venga se ignora (O15)
             return None, None
         return channel_hint(channel), None
     a = load()["accounts"].get(name)

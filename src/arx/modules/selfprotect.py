@@ -402,6 +402,7 @@ class Keeper:
         self.heavy = threading.BoundedSemaphore(self.HEAVY_MAX)
         self.grants: dict = {}
         self.permits: dict = {}
+        self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
         self.started = time.time()
         self.files: dict = {}        # lo último autenticado de config.json, mode.json y pause.json
         for key in ("config", "mode", "pause"):
@@ -702,6 +703,8 @@ class Keeper:
             reply = self._reopen(req, pid)
         elif op == "names":
             reply = {"ok": True, "names": sorted(self.accts.get("accounts") or {})}
+        elif op in ("confirm_put", "confirm_list", "confirm_take", "confirm_drop") and has_accounts:
+            reply = self._confirm(op, req, pid)
         elif op == "diff" and has_accounts:
             reply = self._diff(req, pid)
         elif op == "unlock" and has_accounts:   # rc14: con cuentas, solo una cuenta abre (la palabra no)
@@ -917,6 +920,59 @@ class Keeper:
             cur = read_watched(key)
             out[key] = cur if cur != self.files.get(key) and not _hardens_state(key, cur) else None
         return out
+
+    def _confirm(self, op: str, req: dict, pid) -> dict:
+        """Las peticiones de los canales (arx.modules.confirm). Las crea solo el guardián; se entregan una vez, a quien
+        confirma desde OTRO sitio: el guardián (el otro canal, que ya comprobó el código de su cuenta) o un pase
+        completo del permiso de la petición, pedido para ESA petición («confirm <id>»)."""
+        import secrets as _secrets
+
+        from arx import accounts
+        from arx.modules import confirm
+        now = time.time()
+        for k in [k for k, e in self.confirms.items() if e["until"] <= now or e["state"] != "waiting"]:
+            if self.confirms[k]["until"] <= now - 3600 or self.confirms[k]["state"] != "waiting":
+                self.confirms.pop(k, None)
+        if op == "confirm_list":
+            return {"ok": True, "entries": [dict(e) for e in self.confirms.values()
+                                            if e["state"] == "waiting" and e["until"] > now]}
+        if op == "confirm_put":
+            cmd = req.get("cmd")
+            if not is_service(pid) or req.get("via") not in confirm.VIAS or req.get("perm") not in accounts.PERMS \
+                    or not isinstance(cmd, list) or not cmd or len(cmd) > 5 or cmd[0] not in confirm.OPS \
+                    or not all(isinstance(x, str) and len(x) <= 200 for x in cmd):
+                return {"ok": False, "why": "refused"}
+            if sum(1 for e in self.confirms.values() if e["state"] == "waiting") >= confirm.MAX_PENDING:
+                return {"ok": False, "why": "full"}
+            cid = _secrets.token_hex(3)
+            while cid in self.confirms:
+                cid = _secrets.token_hex(3)
+            e = {"id": cid, "at": now, "until": now + confirm.TTL_S, "via": req["via"],
+                 "account": str(req.get("account") or "")[:32] or None, "perm": req["perm"], "op": list(cmd),
+                 "state": "waiting"}
+            self.confirms[cid] = e
+            return {"ok": True, "entry": dict(e)}
+        e = self.confirms.get(str(req.get("id") or "").lower())
+        if not e or e["state"] != "waiting" or e["until"] <= now:
+            return {"ok": False, "why": "none"}
+        if op == "confirm_drop":
+            e["state"] = "cancelled"
+            return {"ok": True, "entry": dict(e)}
+        via = str(req.get("via") or "")
+        if via == e["via"]:
+            return {"ok": False, "why": "same", "via": e["via"]}
+        if is_service(pid) and via in confirm.VIAS:
+            ok = True
+        else:
+            g = self._grant(req.get("grant"), pid)
+            a = (self.accts.get("accounts") or {}).get(g["account"]) if g else None
+            ok = bool(g and g["full"] and g["perm"] == e["perm"] and a and a.get("status") == "active"
+                      and g["op"] == accounts._slug(f"confirm {e['id']}") and via in ("local", "remote"))
+        if not ok:
+            return {"ok": False, "why": "grant"}
+        e["state"] = "confirmed"
+        self._event("self_confirmed", peer=pid, id=e["id"], via=via, asked=e["via"])
+        return {"ok": True, "entry": dict(e)}
 
     def _first_accounts(self, disk: dict, pid) -> dict:
         """El gate arrancó sin cuentas. Si tampoco tenía palabra (una instalación nueva: aún no había nada que

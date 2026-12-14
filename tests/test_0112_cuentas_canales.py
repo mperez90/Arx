@@ -222,7 +222,7 @@ class LooseningIsARequest(_Base):
         telegram._set_awaiting(token, self.now)
         out = self.say(self.code("tg-ops"))
         self.assertEqual(self.unlocked, [], out)
-        self.assertEqual(confirm.pending(self.now)[0]["op"], ["button", token])
+        self.assertEqual(confirm.pending(self.now)[0]["op"], ["button", token, "unlock", "ana"])   # tal como era
         ok, _msg = confirm.run(confirm.pending(self.now)[0]["id"], via="local", by="mperez", now=self.now)
         self.assertTrue(ok)
         self.assertEqual(self.unlocked, ["ana"])
