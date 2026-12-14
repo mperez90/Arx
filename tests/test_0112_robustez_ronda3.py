@@ -785,5 +785,120 @@ class ResubscribeRace(SensorBase):
         self._race(self.nn, lambda: self.nn.restart(None))
 
 
+# ── G-N2: lo urgente que llega durante la pausa larga no espera la pausa entera ───────────────────────────────
+class LongPause(Base):
+    def setUp(self):
+        super().setUp()
+        from arx.modules import guard
+        self.g = guard
+        for d in (guard._deferred, guard._wake_last, guard._sweep_costs):
+            d.clear()
+        with guard._woken_lock:
+            guard._woken.clear()
+        self.addCleanup(guard._sweep_costs.clear)
+        self.addCleanup(guard._deferred.clear)
+
+    def test_gn2_ransomware_during_the_long_pause_sweeps_at_once(self):
+        """g5_race: un `ransomware` llegado a los 0,5 s de la pausa larga barría a los 10,0 s."""
+        import threading
+        self.g._note_sweep_cost(self.g.WAKE_CPU_BUDGET_S + 2, ["port"])
+        self.g._wakeup("port")   # un adelanto degradable pendiente, con el presupuesto gastado: pausa larga
+        out = {}
+
+        def w():
+            t0 = time.monotonic()
+            out["why"] = self.g._wait(30, t0)
+            out["s"] = time.monotonic() - t0
+        with mock.patch.object(self.g, "MIN_GAP_S", 0.2), mock.patch.object(self.g, "MIN_GAP_BUSY_S", 3.0), \
+                mock.patch.object(self.g.burst, "next_deadline", return_value=None):
+            th = threading.Thread(target=w)
+            th.start()
+            time.sleep(0.5)
+            self.g._wakeup("ransomware")
+            th.join(5)
+        self.assertIn("ransomware", out["why"])
+        self.assertLess(out["s"], 1.2, out)   # antes: los 3 s enteros (10 s en producción)
+
+
+# ── G-N3: un detector que falla a vueltas alternas también avisa, y doctor lo marca mientras dure ──────────────
+class AlternatingDetector(Base):
+    def _run(self, pattern, rounds=40):
+        from arx.modules import guard
+        state = {"i": 0}
+
+        def flaky():
+            i = state["i"]
+            state["i"] += 1
+            if pattern[i % len(pattern)]:
+                raise ValueError("a veces")
+            return ["ok"]
+        notes, docs = [], []
+        for _ in range(rounds):
+            vitals.cycle_begin()
+            guard._quietly(flaky, [])
+            vitals.cycle_end()
+            notes += [f for f in vitals.take_findings() if f["kind"] == "detector_failed"]
+            bad, _warn = vitals.problems({"detectors": vitals.detectors_status()})
+            docs.append(bool(bad))
+        return notes, docs
+
+    def test_gn3_failing_every_other_sweep_is_said(self):
+        """flap2: un detector que falla el 50 % daba 0 avisos en 40 vueltas y doctor nunca marcaba ✗."""
+        notes, docs = self._run([True, False])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("de sus últimas", notes[0]["detail"])
+        first = docs.index(True)
+        self.assertTrue(all(docs[first:]), docs)   # ✗ mientras el episodio siga abierto, también tras una vuelta buena
+
+    def test_gn3_two_failures_in_three_is_said_too(self):
+        notes, _docs = self._run([True, True, False])
+        self.assertEqual(len(notes), 1)
+
+    def test_gn3_a_rare_failure_is_not_an_alert(self):
+        notes, docs = self._run([True, False, False, False, False, False, False, False])
+        self.assertEqual(notes, [])
+        self.assertFalse(any(docs))
+
+
+# ── G-N4: «disco lleno» que se cierra y uno nuevo tras un «recuperado» que avisa otra vez ──────────────────────
+class DiskEpisodes(Base):
+    def setUp(self):
+        super().setUp()
+        config.degrade_when_unwritable(True)
+        self.state = os.environ["ARX_STATE_DIR"]
+        self.f = config.state_dir() / "a.json"
+        p = mock.patch.object(vitals, "DISK_STALE_PATH_S", 10 ** 9)   # el reloj de la prueba va por delante del real
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fill(self, t):
+        with FullDisk(self.state, free=0):
+            config.write_json(self.f, {"x": t}, soft=True)
+        vitals.check_disk(self.state, now=t)
+
+    def free(self, t):
+        config.write_json(self.f, {"x": -t}, soft=True)
+        vitals.check_disk(self.state, now=t)
+
+    def test_gn4_full_again_after_it_said_recovered_is_alerted_again(self):
+        """disk_regroup: lleno otra vez a menos de 1 h de un `disk_recovered` no avisaba (se agrupaba en silencio)."""
+        t = time.time()
+        self.fill(t)
+        self.free(t + 30)
+        vitals.check_disk(self.state, now=t + 30 + vitals.DISK_CLOSE_S)
+        self.assertEqual([r["kind"] for r in vitals.take_records()], ["disk_recovered"])
+        self.fill(t + 30 + vitals.DISK_CLOSE_S + 600)   # 15 min después
+        kinds = [f["kind"] for f in vitals.take_findings()]
+        self.assertEqual(kinds, ["disk_full", "disk_full"])
+
+    def test_gn4_a_disk_that_flaps_faster_than_the_close_window_is_one_alert(self):
+        t = time.time()
+        for i in range(10):
+            self.fill(t + 60 * i)
+            self.free(t + 60 * i + 30)
+        self.assertEqual([f["kind"] for f in vitals.take_findings()], ["disk_full"])
+        self.assertEqual(vitals.take_records(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -74,7 +74,8 @@ class Detectors(Base):
         for _ in range(5):
             guard._quietly(detect_things, [])
         self.assertEqual(vitals.take_findings(), [])                    # una vez por episodio
-        self.assertEqual(vitals.detectors_status()["test_0112_robustez_guard.detect_things"]["failing"], 8)
+        st = vitals.detectors_status()["test_0112_robustez_guard.detect_things"]
+        self.assertEqual((st["failing"], st["in_a_row"], st["alerted"]), (vitals.DETECTOR_WINDOW, 8, True))   # G-N3
         broken["on"] = False
         with mock.patch.object(vitals, "DETECTOR_OK_S", 0):    # revisión G4: el episodio se cierra con histéresis
             self.assertEqual(guard._quietly(detect_things, []), ["ok"])
@@ -192,7 +193,8 @@ class DiskFull(Base):
             self.assertEqual(vitals.take_findings(), [])               # el mismo episodio: no se repite
             self.assertTrue(vitals.status()["disk"]["full"])
         self.assertTrue(config.write_json(config.state_dir() / "x.json", {"a": 1}))   # vuelve el sitio
-        guard._vitals_tick()
+        with mock.patch.object(vitals, "DISK_CLOSE_S", 0):   # G-N4: sin la espera de unos minutos
+            guard._vitals_tick()
         rows = self.incidents()
         self.assertEqual([r["kind"] for r in rows], ["incident", "block_expired", "disk_recovered"])
         self.assertTrue(rows[1].get("late"))

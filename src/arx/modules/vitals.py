@@ -34,7 +34,8 @@ from pathlib import Path
 from arx import config
 from arx.i18n import tr
 
-DETECTOR_FAIL_AFTER = 3          # fallos seguidos de un detector hasta avisar
+DETECTOR_FAIL_AFTER = 3          # fallos de un detector en la ventana hasta avisar (G-N3: no solo seguidos)
+DETECTOR_WINDOW = 6              # las últimas vueltas que cuentan
 SWEEP_FAIL_AFTER = 3             # barridos fallidos seguidos hasta el aviso directo
 SENSOR_FAILS_WINDOW_S = 3600     # el segundo fallo de un sensor dentro de esto es `sensor_down`
 SENSOR_HEALTHY_S = 3600          # sano tanto tiempo seguido: el episodio se cierra
@@ -146,22 +147,26 @@ def detector_result(label: str, name: str, error: BaseException | None) -> None:
 
 
 def _apply(label: str, name: str, error: BaseException | None) -> None:
+    """G-N3 (0.1.2): se cuenta en una ventana (DETECTOR_FAIL_AFTER fallos de las últimas DETECTOR_WINDOW vueltas), no
+    solo seguidos: uno que falla una vuelta sí y otra no daba 0 avisos en 40 vueltas y doctor nunca marcaba ✗."""
     now = time.time()
     with _lock:
         d = _detectors.get(label)
         if error is None:
-            if d is None or not (d["n"] or d["alerted"]):
+            if d is None:
                 return
+            win = d["window"] = (d.get("window") or [])[-(DETECTOR_WINDOW - 1):] + [False]
+            d["n"] = 0
             if not d["alerted"]:
-                d.update(n=0, since=None, error=None, ok=0, ok_since=None)
+                if not any(win):
+                    d.update(since=None, error=None, ok=0, ok_since=None, fails_episode=0)
                 return
             d["ok"] = int(d.get("ok") or 0) + 1
             d["ok_since"] = d.get("ok_since") or now
             if d["ok"] < DETECTOR_OK_AFTER or now - d["ok_since"] < DETECTOR_OK_S:
-                d["n"] = 0
                 return
             n, since = d["fails_episode"], d["since"]
-            d.update(n=0, alerted=False, since=None, error=None, ok=0, ok_since=None, fails_episode=0)
+            d.update(alerted=False, since=None, error=None, ok=0, ok_since=None, fails_episode=0, window=[])
             closing = True
         else:
             closing = False
@@ -169,7 +174,8 @@ def _apply(label: str, name: str, error: BaseException | None) -> None:
                 if len(_detectors) >= DETECTORS_MAX:
                     _detectors.pop(next(iter(_detectors)))
                 d = _detectors[label] = {"name": name, "n": 0, "since": None, "error": None, "alerted": False,
-                                         "total": 0, "ok": 0, "ok_since": None, "fails_episode": 0}
+                                         "total": 0, "ok": 0, "ok_since": None, "fails_episode": 0, "window": []}
+            d["window"] = (d.get("window") or [])[-(DETECTOR_WINDOW - 1):] + [True]
             d["n"] += 1
             d["total"] += 1
             d["fails_episode"] = int(d.get("fails_episode") or 0) + 1
@@ -177,26 +183,29 @@ def _apply(label: str, name: str, error: BaseException | None) -> None:
             d["error"] = f"{type(error).__name__}: {error}"[:200]
             if d["since"] is None:
                 d["since"] = now
-            if d["n"] < DETECTOR_FAIL_AFTER or d["alerted"] or _disk_error(error):
+            fails = sum(d["window"])
+            if fails < DETECTOR_FAIL_AFTER or d["alerted"] or _disk_error(error):
                 return
             d["alerted"] = True
-            since, n, err = d["since"], d["n"], d["error"]
+            since, n, err, runs = d["since"], fails, d["error"], len(d["window"])
     if closing:
         _note({"kind": "detector_recovered", "sev": "info", "detector": name, "failures": n,
                "fp_key": f"detector_recovered|{name}",
-               "detail": tr("{name} works again after failing {n} time(s) in a row", name=name, n=n)})
+               "detail": tr("{name} works again after failing {n} time(s)", name=name, n=n)})
         return
     _queue({"sev": "high", "kind": "detector_failed", "item": name,
-            "detail": tr("{name} failed {n} times in a row ({error}): what it watches is not seen until it works "
-                         "again", name=name, n=n, error=err),
+            "detail": tr("{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it "
+                         "works again", name=name, n=n, m=runs, error=err),
             "why": tr("a broken detector leaves a blind spot while the guard keeps reporting that it sweeps"),
             "target": {"detector": name, "error": err},
             "fp_key": f"detector_failed|{name}|{_episode(since)}"})
 
 
 def detectors_status() -> dict:
+    """`failing`: fallos en la ventana; `alerted`: el episodio sigue abierto (doctor marca ✗ hasta que se cierre)."""
     with _lock:
-        return {d["name"]: {"failing": d["n"], "since": _iso(d["since"]) if d["since"] else None,
+        return {d["name"]: {"failing": sum(d.get("window") or []), "in_a_row": d["n"],
+                            "alerted": bool(d["alerted"]), "since": _iso(d["since"]) if d["since"] else None,
                             "error": d["error"], "total": d["total"]}
                 for d in _detectors.values() if d["n"] or d["total"]}
 
@@ -322,11 +331,11 @@ def sensors_status() -> dict:
 # ── disco (A1) ───────────────────────────────────────────────────────────────
 # Revisión de la pista (R11, G4): «disco lleno» era un indicador único que cualquier escritura que salía bien borraba;
 # con el disco casi lleno (caben las pequeñas, no la línea base) daba un `disk_full` alto cada dos barridos, o ninguno.
-# Ahora va por ruta (config lleva qué rutas no se pudieron escribir y las quita cuando se vuelven a escribir), el
-# episodio acaba solo cuando no queda ninguna ruta pendiente Y hay 2×DISK_LOW libres, y un episodio que empieza menos
-# de DISK_EPISODE_GROUP_S después de acabar otro es el mismo (no se vuelve a avisar).
-DISK_EPISODE_GROUP_S = 3600.0
-DISK_STALE_PATH_S = 600.0     # una ruta que no ha vuelto a fallar en este tiempo, con sitio de sobra, se olvida
+# Ahora va por ruta (config lleva qué rutas no se pudieron escribir y las quita cuando se vuelven a escribir). Desde la
+# verificación (G-N4) el episodio acaba cuando no queda ninguna ruta pendiente durante DISK_CLOSE_S (no hace falta que
+# sobre sitio: eso lo dice disk_low), y uno nuevo tras un «recuperado» avisa otra vez.
+DISK_CLOSE_S = 300.0          # G-N4: «disco lleno» se cierra tras este tiempo sin nada pendiente de escribir
+DISK_STALE_PATH_S = 600.0     # una ruta que no ha vuelto a fallar en este tiempo se olvida
 
 
 def check_disk(path=None, now: float | None = None) -> None:
@@ -341,8 +350,10 @@ def check_disk(path=None, now: float | None = None) -> None:
         free = size = ifree = None
     low_now = free is not None and (free < DISK_LOW_BYTES or (ifree is not None and ifree < DISK_LOW_INODES))
     back = free is not None and free >= 2 * DISK_LOW_BYTES and (ifree is None or ifree >= 2 * DISK_LOW_INODES)
-    if back:
-        config.forget_unwritable(DISK_STALE_PATH_S, now)
+    # G-N4 (0.1.2): una ruta que lleva DISK_STALE_PATH_S sin volver a fallar se olvida aunque quede poco sitio (lo que
+    # espera en memoria se reintenta en cada vuelta y, si sigue sin caber, vuelve a fallar): con 400 MB libres y todo
+    # escribiéndose bien, «disco lleno» no se cerraba nunca y doctor daba ✗ para siempre
+    config.forget_unwritable(DISK_STALE_PATH_S, now)
     u = config.unwritable()
     pending = bool(u.get("paths"))
     with _lock:
@@ -354,16 +365,22 @@ def check_disk(path=None, now: float | None = None) -> None:
             _disk["low"] = False
         episode = _disk.get("episode")
         new_full = recovered = False
-        if pending and episode is None:
-            last_end = _disk.get("episode_end")
-            if last_end is not None and now - last_end < DISK_EPISODE_GROUP_S:
-                episode = _disk["episode"] = _disk.get("episode_last") or now   # el mismo episodio, sin otro aviso
-            else:
+        if pending:
+            _disk["clear_since"] = None
+            if episode is None:
+                # G-N4: cada episodio tras un «recuperado» avisa otra vez (antes, uno a menos de una hora se agrupaba
+                # con el anterior en silencio aunque el registro ya hubiera dicho «recuperado»). Un disco que oscila
+                # no avisa diez veces: el episodio solo se cierra tras DISK_CLOSE_S seguidos sin nada pendiente
                 episode = _disk["episode"] = now
                 new_full = True
-        elif episode is not None and not pending and back:
-            _disk["episode"], _disk["episode_last"], _disk["episode_end"] = None, episode, now
-            recovered = True
+        elif episode is not None:
+            clear = _disk.get("clear_since")
+            if clear is None:
+                clear = _disk["clear_since"] = now
+            if now - clear >= DISK_CLOSE_S:   # nada pendiente durante unos minutos: el poco sitio ya lo dice disk_low
+                _disk["episode"], _disk["episode_last"], _disk["episode_end"] = None, episode, now
+                _disk["clear_since"] = None
+                recovered = True
         _disk["full_since"] = _disk.get("episode")
     if low_now and not was_low:
         _queue({"sev": "med", "kind": "disk_low", "item": str(path),
@@ -540,7 +557,7 @@ def reset() -> None:
         _records.clear()
         _sweep.update(consecutive=0, total=0, since=None, error=None, alerted=False)
         _disk.update(low=False, full_since=None, alerted_full=None, free=None, size=None, inodes_free=None,
-                     checked=None, episode=None, episode_end=None, episode_last=None)
+                     checked=None, episode=None, episode_end=None, episode_last=None, clear_since=None)
         _cycle.update(thread=None, seen={})
         _corrupt_reported.clear()
         _foreign_reported.clear()
@@ -563,9 +580,9 @@ def problems(v: dict | None) -> tuple[list[str], list[str]]:
         elif st.get("state") in ("restarted", "restarting"):
             warn.append(tr("sensor {name} restarted {n} time(s)", name=name, n=st.get("restarts") or 0))
     for name, d in sorted((v.get("detectors") or {}).items()):
-        if int(d.get("failing") or 0) >= DETECTOR_FAIL_AFTER:
-            bad.append(tr("{name} failing ({error})", name=name, error=d.get("error")))
-        elif int(d.get("failing") or 0):
+        if d.get("alerted") or int(d.get("failing") or 0) >= DETECTOR_FAIL_AFTER:   # G-N3: ✗ mientras siga el episodio
+            bad.append(tr("{name} failing ({error})", name=name, error=d.get("error") or "?"))
+        elif int(d.get("in_a_row", d.get("failing")) or 0):
             warn.append(tr("{name} failed last time ({error})", name=name, error=d.get("error")))
     disk = v.get("disk") or {}
     if disk.get("full"):

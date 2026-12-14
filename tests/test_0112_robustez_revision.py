@@ -506,7 +506,10 @@ class Hysteresis(Base):
         self.assertEqual(alerts, ["disk_full"])
         self.assertEqual([r["kind"] for r in self.v.take_records()], [])     # sigue lleno para la grande
         config.write_json(big, {"x": "ya cabe"}, soft=True)
-        self.v.check_disk(self.state)
+        t = time.time()
+        self.v.check_disk(self.state, now=t)
+        self.assertEqual([r["kind"] for r in self.v.take_records()], [])   # G-N4: unos minutos sin nada pendiente
+        self.v.check_disk(self.state, now=t + self.v.DISK_CLOSE_S)
         self.assertEqual([r["kind"] for r in self.v.take_records()], ["disk_recovered"])
 
     def test_r11_episodes_close_together_are_one(self):
@@ -520,21 +523,27 @@ class Hysteresis(Base):
             self.v.check_disk(self.state)
         self.assertEqual([x["kind"] for x in self.v.take_findings()], ["disk_full"])
 
-    def test_r11_without_room_to_spare_it_is_not_over(self):
+    def test_gn4_with_little_room_but_everything_written_it_ends_after_a_few_minutes(self):
+        """Antes (R11) con 300 MB libres no acababa nunca aunque todo se escribiera bien (verificación G-N4: con 400 MB
+        durante 2 h seguía «lleno» y doctor daba ✗ para siempre). Ahora acaba tras DISK_CLOSE_S sin nada pendiente; el
+        poco sitio lo dice disk_low."""
         config.degrade_when_unwritable(True)
         f = config.state_dir() / "a.json"
         with FullDisk(self.state, free=0):
             config.write_json(f, {"x": 1}, soft=True)
-        self.v.check_disk(self.state)
+        t = time.time()
+        self.v.check_disk(self.state, now=t)
         config.write_json(f, {"x": 2}, soft=True)
 
         class Tight:
             f_bavail, f_frsize, f_blocks, f_favail, f_files = (300 << 20) // 4096, 4096, 10 ** 7, 10 ** 6, 10 ** 6
         with mock.patch.object(self.v.os, "statvfs", return_value=Tight()):
-            self.v.check_disk(self.state)
-        self.assertEqual(self.v.take_records(), [])                      # 300 MB < 2×256 MB: aún no
-        self.v.check_disk(self.state)
+            self.v.check_disk(self.state, now=t + 30)
+            self.assertEqual(self.v.take_records(), [])                  # aún no: unos minutos sin nada pendiente
+            self.assertTrue(self.v.disk_status()["full"])
+            self.v.check_disk(self.state, now=t + 30 + self.v.DISK_CLOSE_S)
         self.assertEqual([r["kind"] for r in self.v.take_records()], ["disk_recovered"])
+        self.assertFalse(self.v.disk_status()["full"])
 
 
 # ── bloque 10 · G3: copytruncate .gz sin cargarlo en memoria ────────────────
@@ -639,18 +648,19 @@ class GuardLoop(Base):
             self.assertEqual(len(self.g._ready([dict(second)])), 1)
 
     def test_g5_the_long_pause_is_only_for_degradable_wakes(self):
-        """Revisión G5: con el presupuesto gastado, lo urgente (ransomware, audit, el autor) esperaba 10 s."""
-        slept = []
+        """Revisión G5: con el presupuesto gastado, lo urgente (ransomware, audit, el autor) esperaba 10 s. (Desde
+        G-N2 la pausa se espera con _wake, no con time.sleep: se mide el tiempo, con las pausas a escala.)"""
         self.g._note_sweep_cost(self.g.WAKE_CPU_BUDGET_S + 1, ["port"])
-        with mock.patch.object(self.g.time, "sleep", lambda x: slept.append(x)), \
+        with mock.patch.object(self.g, "MIN_GAP_S", 0.1), mock.patch.object(self.g, "MIN_GAP_BUSY_S", 0.6), \
                 mock.patch.object(self.g.burst, "next_deadline", return_value=None):
             self.g._wakeup("ransomware")
-            self.g._wait(30, time.monotonic())
-            self.assertLessEqual(max(slept), self.g.MIN_GAP_S)
-            slept.clear()
+            t0 = time.monotonic()
+            self.g._wait(30, t0)
+            self.assertLess(time.monotonic() - t0, 0.4)
             self.g._wakeup("port")
-            self.g._wait(30, time.monotonic())
-            self.assertGreater(max(slept), self.g.MIN_GAP_S)        # solo adelantos degradables: la pausa larga
+            t0 = time.monotonic()
+            self.g._wait(30, t0)
+            self.assertGreaterEqual(time.monotonic() - t0, 0.55)     # solo adelantos degradables: la pausa larga
 
     def test_g6_restarting_the_follower_drops_what_the_old_one_queued(self):
         """Revisión G6: el seguidor relanzado volvía a leer desde el cursor del disco lo que aún estaba en la cola:

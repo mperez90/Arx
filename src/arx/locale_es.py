@@ -7303,4 +7303,8 @@ ES = {
         'el vigía de conexiones nuevas no escucha (grupo NFLOG {g}: {error})',
     'another program may hold that NFLOG group (ulogd?):  sudo ss -A netlink  ·  Arx retries on its own; if it persists:  sudo systemctl restart arx':
         'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  sudo systemctl restart arx',
+    '{name} works again after failing {n} time(s)':
+        '{name} vuelve a funcionar tras fallar {n} vez/veces',
+    '{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it works again':
+        '{name} falló {n} de sus últimas {m} vueltas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
 }
