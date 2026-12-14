@@ -2124,7 +2124,12 @@ def _wait(interval: float, last_start: float) -> list[str]:
             timeout = max(0.0, nxt - now)
         if not _wake.wait(timeout) and not early:
             break   # venció el plazo: el intervalo o el cierre de una ráfaga
-    gap = (MIN_GAP_BUSY_S if _over_budget() else MIN_GAP_S) - (time.monotonic() - last_start)
+    with _woken_lock:
+        reasons = list(_woken)
+    # G5: la pausa larga es solo para los adelantos que se degradan; si espera algo urgente (ransomware, audit, el autor
+    # de un cambio, un fichero vigilado), la de siempre
+    busy = bool(reasons) and _over_budget() and all(r in DEGRADABLE_WAKES for r in reasons)
+    gap = (MIN_GAP_BUSY_S if busy else MIN_GAP_S) - (time.monotonic() - last_start)
     if gap > 0:
         time.sleep(gap)
     _wake.clear()

@@ -2163,7 +2163,15 @@ def follow_stop() -> None:
 
 
 def follow_restart() -> bool:
+    """Revisión G6: lo que el seguidor viejo dejó en la cola (y su cursor en memoria) se tira antes de relanzarlo: el
+    nuevo `journalctl` relee desde el cursor del DISCO, que solo avanza al consumir, así que no se pierde nada; si se
+    quedara, esas líneas saldrían dos veces y la fuerza bruta contaría el doble."""
     follow_stop()
+    if _follow.get("lock") is not None:
+        with _follow["lock"]:
+            _follow["lines"] = []
+            _follow["cursor"] = None
+            _follow["lost"] = 0
     return follow_start()
 
 
@@ -2511,10 +2519,18 @@ def self_ssh_clients() -> dict[int, set[int]]:
     if not inodes:
         return {}
     out: dict[int, set[int]] = {}
+    seen: set[str] = set()
     for pid in sorted(recon._proc_pids()):
         found = recon._socket_inodes(pid)
         if found and (hit := found & inodes.keys()):
             out[pid] = {inodes[i] for i in hit}
+            seen |= hit
+    if inodes.keys() - seen:   # G7: el cliente nació a mitad del barrido (no está en la foto): solo lo nuevo
+        from arx.modules import proctable
+        for pid in proctable.new_pids():
+            found = recon._socket_inodes(pid)
+            if found and (hit := found & inodes.keys()):
+                out[pid] = {inodes[i] for i in hit}
     return out
 
 

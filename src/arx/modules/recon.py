@@ -605,10 +605,35 @@ def connection_owners(all_netns: bool = False) -> list[dict]:
     sistema: con `all_netns`, las conexiones de un contenedor se unen a sus procesos igual.
     """
     owners = _socket_inode_owners()
+    conns = collect_connections(all_netns=True) if all_netns else collect_connections()
+    missing = {str(c.get("inode")) for c in conns if str(c.get("inode") or "0") != "0"
+               and str(c.get("inode")) not in owners}
+    if missing:   # G7: el dueño nació a mitad del barrido (no está en la foto): se mira solo lo nuevo
+        from arx.modules import proctable
+        owners = {**owners, **_owners_among(proctable.new_pids(), missing)}
     out = []
-    for c in (collect_connections(all_netns=True) if all_netns else collect_connections()):
+    for c in conns:
         for pid, exe in owners.get(c.get("inode", "")) or [(None, None)]:
             out.append({**c, "pid": pid, "exe": exe})
+    return out
+
+
+def _owners_among(pids, inodes: set[str]) -> dict[str, list[tuple[int, str]]]:
+    """inode → [(pid, exe)] de esos sockets, solo entre esos pids (un recorrido acotado de /proc/<pid>/fd)."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    for pid in pids:
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link[8:-1] in inodes:
+                out.setdefault(link[8:-1], []).append((pid, exe))
     return out
 
 

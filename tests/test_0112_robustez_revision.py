@@ -584,6 +584,103 @@ class GzipCopy(Base):
         self.assertNotIn(old, opened)
 
 
+# ── bloque 11 · G5/G6/G7 y el bucle completo del autor ───────────────────────
+class GuardLoop(Base):
+    def setUp(self):
+        super().setUp()
+        from arx.modules import guard, sensors
+        self.g, self.s = guard, sensors
+        guard._deferred.clear()
+        guard._wake_last.clear()
+        guard._sweep_costs.clear()
+        guard._author_waited.clear()
+        with guard._woken_lock:
+            guard._woken.clear()
+        self.addCleanup(guard._deferred.clear)
+        self.addCleanup(guard._sweep_costs.clear)
+
+    def test_the_author_loop_end_to_end(self):
+        """Revisión (hueco de pruebas): hallazgo aplazado por su autor → despertar «author» → barrido completo → sale con
+        su autor."""
+        path = os.path.join(self.d, "99-hook")
+        with open(path, "w") as f:
+            f.write("x")
+        writers = []
+
+        def finding():
+            return {"kind": "integrity", "sev": "crit", "detail": f"{path}: cambiado", "fp_key": f"integrity|{path}",
+                    "target": {"file": "apt", "path": path}}
+        watch = dict(self.s._audit_watch)
+        self.addCleanup(self.s._audit_watch.update, watch)
+        self.s._audit_watch.update(seen=True, disabled=False)
+        with mock.patch.object(self.s, "poll_writers", lambda: None), \
+                mock.patch.object(self.s, "authors_of", lambda p, since=None: list(writers)), \
+                mock.patch.object(self.s, "AUDIT_YOUNG_S", 0.1), mock.patch.object(self.g, "MIN_GAP_S", 0.0), \
+                mock.patch.object(self.g.burst, "next_deadline", return_value=None), \
+                mock.patch.object(self.g.events, "check", lambda h: (True, [])), \
+                mock.patch.object(self.g.burst, "due", return_value=False):
+            first = finding()
+            self.g._await_authors([first], {})                       # barrido 1: sin autor todavía
+            self.assertTrue(first.get("postponed"))
+            self.assertEqual(self.g._ready([dict(first)]), [])         # no se decide en este barrido
+            t = time.monotonic()
+            woken = self.g._wait(30, t)                                 # se adelanta a su hora, no al intervalo
+            self.assertEqual(woken, ["author"])
+            self.assertLess(time.monotonic() - t, 5)
+            self.assertTrue(self.g._needs_full(woken, time.monotonic()))   # completo: la integridad vuelve a mirarse
+            writers.append({"at": time.time(), "exe": "/usr/bin/apt", "pid": 7, "uid": 0})
+            second = finding()
+            self.g._await_authors([second], {})                        # barrido 2: ya con autor
+            self.assertFalse(second.get("postponed"))
+            self.assertEqual(second["by"][-1]["exe"], "/usr/bin/apt")
+            self.assertEqual(len(self.g._ready([dict(second)])), 1)
+
+    def test_g5_the_long_pause_is_only_for_degradable_wakes(self):
+        """Revisión G5: con el presupuesto gastado, lo urgente (ransomware, audit, el autor) esperaba 10 s."""
+        slept = []
+        self.g._note_sweep_cost(self.g.WAKE_CPU_BUDGET_S + 1, ["port"])
+        with mock.patch.object(self.g.time, "sleep", lambda x: slept.append(x)), \
+                mock.patch.object(self.g.burst, "next_deadline", return_value=None):
+            self.g._wakeup("ransomware")
+            self.g._wait(30, time.monotonic())
+            self.assertLessEqual(max(slept), self.g.MIN_GAP_S)
+            slept.clear()
+            self.g._wakeup("port")
+            self.g._wait(30, time.monotonic())
+            self.assertGreater(max(slept), self.g.MIN_GAP_S)        # solo adelantos degradables: la pausa larga
+
+    def test_g6_restarting_the_follower_drops_what_the_old_one_queued(self):
+        """Revisión G6: el seguidor relanzado volvía a leer desde el cursor del disco lo que aún estaba en la cola:
+        líneas dobles y una fuerza bruta que contaba el doble."""
+        import threading
+        self.s._follow.update(lock=self.s._follow.get("lock") or threading.Lock(),
+                              lines=[{"MESSAGE": "Failed password for root from 203.0.113.9 port 1 ssh2"}],
+                              cursor="s=viejo", lost=0)
+        with mock.patch.object(self.s, "follow_start", return_value=True), \
+                mock.patch.object(self.s, "follow_stop", lambda: None):
+            self.assertTrue(self.s.follow_restart())
+        self.assertEqual((self.s._follow["lines"], self.s._follow["cursor"]), ([], None))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "necesita /proc (Linux)")
+    def test_g7_an_owner_born_mid_sweep_is_found(self):
+        """Revisión G7: la foto de procesos se toma al empezar el barrido; un dueño nacido después no se veía hasta el
+        barrido siguiente."""
+        import subprocess
+        from arx.modules import proctable, recon, sweepcache
+        sweepcache.begin_sweep()
+        try:
+            proctable.pids()                                           # la foto
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+            self.assertIn(child.pid, proctable.new_pids())
+            self.assertNotIn(child.pid, proctable.pids())
+            got = recon._owners_among([child.pid], {"no-existe"})
+            self.assertEqual(got, {})
+        finally:
+            sweepcache.end_sweep()
+
+
 SOFT_CALLS = {
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",

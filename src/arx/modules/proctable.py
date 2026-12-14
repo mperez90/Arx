@@ -43,6 +43,17 @@ def pids() -> list[int]:
     return list(t["pids"])
 
 
+def new_pids() -> list[int]:
+    """Lo que hay ahora en /proc y no estaba en la foto de este barrido (nació a mitad). Revisión G7: quien busca un
+    dueño concreto (de un socket, de una conexión al sshd propio) y no lo encuentra en la foto mira aquí antes de
+    rendirse. Fuera de un barrido no hay foto: nada."""
+    t = _table()
+    if t is None or t["pids"] is None:
+        return []
+    known = set(t["pids"])
+    return [p for p in _list() if p not in known]
+
+
 def _cached(kind: str, pid: int, read):
     t = _table()
     if t is None:
