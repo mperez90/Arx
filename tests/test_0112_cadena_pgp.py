@@ -157,6 +157,34 @@ class AgainstGnuPG(unittest.TestCase):
         _signers, errors, _ = pgp.ci_signers(published, self.ci_view(sub))
         self.assertTrue(any("not the published one" in e for e in errors), errors)
 
+    def test_the_rpm_keyring_drops_revoked_subkeys_and_install_sh_carries_both(self):
+        """S-H5: rpm 4.16 no importa una llave con una subclave revocada; el llavero de rpm va sin ella (y sus firmas),
+        el de apt/gpgv/sqv la conserva con su revocación. install.sh lleva los dos y la lista de primarias."""
+        g = ck.GPG("Arx REV")
+        self.addCleanup(g.close)
+        g.run("--quick-add-key", g.primary, "rsa3072", "sign", "2y")
+        first = g.fprs()[1]
+        g.revoke_subkey(first, compromised=True)
+        full = pgp.dearmor(g.armored())
+        (k,) = pgp.parse(full)
+        self.assertEqual([(s.fpr == first, s.revoked, s.revoked_reason) for s in k.subkeys],
+                         [(True, True, pgp.REASON_COMPROMISED), (False, False, None)])
+        stripped = pgp.strip_revoked_subkeys(full)
+        (r,) = pgp.parse(stripped)
+        self.assertEqual([s.fpr for s in r.subkeys], [g.fprs()[2]])
+        self.assertEqual(pgp.dearmor(pgp.armor(stripped)), stripped)
+        with open(os.path.join(ROOT, "packaging", "install.sh"), encoding="utf-8") as f:
+            script = pgp.embed(f.read(), g.armored(), [k])
+        rpm_block = script.split(pgp.BEGIN_RPM_KEY, 1)[1].split(pgp.END_RPM_KEY, 1)[0]
+        self.assertEqual(pgp.dearmor(rpm_block), stripped)
+        self.assertIn(f'ARX_KEY_FPRS="{g.primary}"', script)
+        if ck.have("gpg"):    # gpg acepta lo que arma pgp.py
+            r = subprocess.run(["gpg", "--batch", "--with-colons", "--import-options", "show-only", "--import"],
+                               input=pgp.armor(stripped).encode(), capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn(first, r.stdout.decode())
+        self.assertIn("signing subkey", pgp.doc_fingerprints(pgp.parse(stripped)))
+
     def test_cli_dearmor_writes_a_keyring_gpgv_accepts(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)

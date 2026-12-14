@@ -5,6 +5,7 @@ Debian 13) lo comprueban en el lab de instalación. Corre con:  python -m unitte
 """
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -17,10 +18,18 @@ DEB_BYTES = b"!<arch>\nfake deb\n"
 
 STUBS = {
     "id": '#!/bin/sh\n[ "$1" = "-u" ] && echo 0 || echo root\n',
-    "dpkg": "#!/bin/sh\nexit 0\n",
-    # dpkg-query -W -f='${Status}' NAME → «install ok installed» solo para lo de FAKE_INSTALLED
+    # dpkg --compare-versions A lt B: «es anterior» solo con FAKE_OLDER (lo que se prueba es qué hace install.sh)
+    "dpkg": '#!/bin/sh\n[ "$1" = --compare-versions ] && { [ -n "${FAKE_OLDER:-}" ]; exit $?; }\nexit 0\n',
+    "dpkg-deb": '#!/bin/sh\n[ -n "${FAKE_PKG_VERSION:-}" ] && { echo "$FAKE_PKG_VERSION"; exit 0; }\nexit 1\n',
+    # dpkg-query -W -f='${Status}' NAME → «install ok installed» solo para lo de FAKE_INSTALLED; ${Version} → la
+    # instalada: la que dejó el último «apt-get install» (fichero junto al registro) o FAKE_VERSION
     "dpkg-query": '#!/bin/sh\nfor a; do last="$a"; done\n'
-                  'case " $FAKE_INSTALLED " in *" $last "*) printf "install ok installed";; *) exit 1;; esac\n',
+                  'case "$*" in *Version*)\n'
+                  '  [ -f "$FAKE_LOG.version" ] && { cat "$FAKE_LOG.version"; exit 0; }\n'
+                  '  case " $FAKE_INSTALLED " in *" $last "*) printf "%s" "${FAKE_VERSION:-0.1.1.1}"; exit 0;; esac; exit 1;;\n'
+                  'esac\n'
+                  'case " $FAKE_INSTALLED $([ -f "$FAKE_LOG.version" ] && echo arx) " in *" $last "*) '
+                  'printf "install ok installed";; *) exit 1;; esac\n',
     # el real si lo hay (Linux; en Rocky no viene shasum), shasum en macOS
     "sha256sum": '#!/bin/sh\nfor t in /usr/bin/sha256sum /bin/sha256sum; do [ -x "$t" ] && exec "$t" "$@"; done\n'
                  'exec shasum -a 256 "$@"\n',
@@ -45,6 +54,7 @@ if [ -n "$FAKE_APT_FAIL" ]; then
 fi
 echo "Setting up arx (0.0.9) ..."
 printf '\nArx installed. To put it on guard:\n  sudo arx setup            # language, LLM model, authorization word, license\n\n'
+printf '%s' "${FAKE_NEW_VERSION:-0.1.2}" > "$FAKE_LOG.version"
 exit 0
 """,
     "curl": r"""#!/bin/sh
@@ -254,10 +264,11 @@ case "$*" in
               echo "W: Failed to fetch https://mperez90.github.io/Arx/apt/dists/stable/InRelease  NO_PUBKEY 0123456789ABCDEF"; exit 0 ;;
       expired) echo "E: Release file for https://mperez90.github.io/Arx/apt/dists/stable/InRelease is expired (invalid since 2d 3h). Updates for this repository will not be applied."; exit 100 ;;
     esac ;;
-  *update*) exit 0 ;;
+  *update*) [ -n "${FAKE_SYSTEM_W:-}" ] && echo "W: http://archive.ubuntu.com/ubuntu/dists/jammy/InRelease: Key is stored in legacy trusted.gpg keyring"; exit 0 ;;
 esac
 [ -n "${FAKE_APT_FAIL:-}" ] && { echo "E: Unable to locate package arx" >&2; exit 100; }
 echo "Setting up arx (0.1.2) ..."
+printf '%s' "${FAKE_NEW_VERSION:-0.1.2}" > "$FAKE_LOG.version"
 exit 0
 """
 # apt-cache traduce su salida al idioma del sistema: sin LC_ALL=C, en un servidor en español dice «Candidato:»
@@ -321,6 +332,36 @@ class SignedReleaseTests(unittest.TestCase):
         self.assertEqual(len(self.installs()), 1)
         self.assertEqual(r.stdout.count("Arx installed"), 1)
 
+    def test_a_signature_by_a_revoked_subkey_installs_nothing(self):
+        """Revisión 0.1.2 (S-H1): gpgv sale con 0 ante una firma de una subclave revocada (avisa con REVKEYSIG en el
+        canal de estado). Si se filtra la subclave de la CI, la revocación viaja en el install.sh nuevo y tiene que
+        bastar: solo vale un VALIDSIG de una primaria permitida sin REVKEYSIG, EXPKEYSIG, BADSIG ni ERRSIG."""
+        g = ck.GPG("Arx TEST revoked")
+        self.addCleanup(g.close)
+        with open(os.path.join(self.serve, "arx_all.deb"), "wb") as f:
+            f.write(DEB_BYTES)
+        sums = os.path.join(self.serve, "SHA256SUMS")
+        with open(sums, "w") as f:
+            f.write(f"{hashlib.sha256(DEB_BYTES).hexdigest()}  arx_all.deb\n")
+        g.sign(sums)                                   # firmada ANTES de la revocación (o antedatada)
+        g.revoke_subkey(g.signer.rstrip("!"), compromised=True)
+        self.script = ck.install_sh_with_key(g.armored(), os.path.join(self.dir, "install.sh"))
+        r = self.run_install()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("NOT installing", r.stdout)
+        self.assertEqual(self.installs(), [])
+
+    def test_only_the_primaries_of_the_embedded_key_count(self):
+        """Un VALIDSIG de una llave que no es la de Arx no vale aunque esté en el llavero (lista de huellas)."""
+        with open(self.script) as f:
+            text = f.read()
+        self.assertRegex(text, r'(?m)^ARX_KEY_FPRS="[0-9A-F]{40}( [0-9A-F]{40})*"$')
+        with open(self.script, "w") as f:
+            f.write(re.sub(r'(?m)^ARX_KEY_FPRS=".*"$', 'ARX_KEY_FPRS="' + "0" * 40 + '"', text))
+        r = self.run_install()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.installs(), [])
+
     def test_a_bad_signature_installs_nothing(self):
         with open(os.path.join(self.serve, "SHA256SUMS"), "a") as f:   # cambiado después de firmar
             f.write(f"{'0' * 64}  extra\n")
@@ -368,7 +409,7 @@ class SignedReleaseTests(unittest.TestCase):
         ck.closed_bin(closed, ck.BASIC_TOOLS)
         r = self.run_install(path=closed)
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("gpgv or sqv is needed", r.stdout)
+        self.assertIn("sqv or gpgv is needed", r.stdout)
         self.assertEqual(self.installs(), [])
 
     def test_sqv_is_used_where_there_is_no_gpgv(self):
@@ -380,15 +421,26 @@ class SignedReleaseTests(unittest.TestCase):
             os.symlink(os.path.join(self.bin, name), os.path.join(closed, name))
         ck.closed_bin(closed, ck.BASIC_TOOLS)
         gpgv = shutil.which("gpgv")
+        # como sqv de Debian 13 (comprobado): sale con 0 y escribe la huella del certificado que firmó
         ck.write_exe(os.path.join(closed, "sqv"),
                      f'#!/bin/sh\necho "sqv $*" >> "$FAKE_LOG"\n[ "$1" = --keyring ] || exit 9\n'
-                     f'h=$(mktemp -d); {gpgv} --homedir "$h" --keyring "$2" "$3" "$4"; rc=$?; rm -rf "$h"; exit $rc\n')
+                     f'h=$(mktemp -d); out=$({gpgv} --homedir "$h" --status-fd 1 --keyring "$2" "$3" "$4" 2>/dev/null); '
+                     f'rc=$?; rm -rf "$h"; [ $rc = 0 ] || exit $rc\n'
+                     f'echo "$out" | awk \'$2 == "VALIDSIG" {{print $NF}}\'\n')
         r = self.run_install(path=closed)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue([c for c in _lines(self.log) if c.startswith("sqv --keyring ")])
         self.publish(DEB_BYTES, signer=self.other)
         r = self.run_install(path=closed)
         self.assertEqual(r.returncode, 1)
+
+    def test_the_release_never_installs_an_older_version(self):
+        """S-H7: quien pueda marcar como «latest» una versión vieja (y firmada) no la instala con install.sh."""
+        r = self.run_install(installed="python3 auditd arx", FAKE_VERSION="0.1.3", FAKE_PKG_VERSION="0.1.1",
+                             FAKE_OLDER="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("older than the installed 0.1.3", r.stdout)
+        self.assertEqual(self.installs(), [])
 
     def test_a_damaged_embedded_key_stops_everything(self):
         with open(self.script) as f:
@@ -466,7 +518,11 @@ class RepoModeTests(unittest.TestCase):
         self.assertIn("Signed-By: /usr/share/keyrings/arx-archive-keyring.gpg\n", src)   # la ruta real, no la de prueba
         self.assertTrue(src.startswith("# Arx: signed repository"))                     # la marca que mira el purge
         with open(self.p("/etc/apt/preferences.d/arx.pref")) as f:
-            self.assertIn("Pin: origin mperez90.github.io\nPin-Priority: 100\n", f.read())
+            pref = f.read()
+        self.assertIn("Pin: origin mperez90.github.io\nPin-Priority: 100\n", pref)
+        # S-H9: arx sale del repositorio de Arx aunque otra fuente ofrezca un «arx», y nunca hacia atrás (< 1000)
+        self.assertIn("Package: arx\nPin: origin mperez90.github.io\nPin-Priority: 990\n", pref)
+        self.assertLess(pref.index("Package: arx"), pref.index("Package: *"))
         update = [c for c in self.calls() if c.startswith("apt-get update") and "SourceList" in c]
         self.assertEqual(len(update), 1, self.calls())
         self.assertIn("Dir::Etc::SourceList=/etc/apt/sources.list.d/arx.sources", update[0])
@@ -537,6 +593,62 @@ class RepoModeTests(unittest.TestCase):
         with open(self.p("/etc/apt/preferences.d/arx.pref")) as f:
             self.assertIn("Pin: origin mirror.example\n", f.read())
 
+    def test_an_arx_source_written_by_hand_is_respected_never_duplicated(self):
+        """O-H5/O-H6: con otra fuente de Arx (otro Signed-By), escribir arx.sources hacía fallar apt («Conflicting
+        values set for option Signed-By»); con el mismo llavero, duplicaba cada fuente. Ahora para y dice cuál."""
+        os.makedirs(self.p("/etc/apt/sources.list.d"))
+        with open(self.p("/etc/apt/sources.list.d/arx.list"), "w") as f:
+            f.write("deb [signed-by=/etc/apt/keyrings/arx.gpg] https://mperez90.github.io/Arx/apt stable main\n")
+        r = self.run_install()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already configured in: /etc/apt/sources.list.d/arx.list", r.stdout)
+        self.assertIn("apt-get install arx", r.stdout)
+        self.assertFalse(os.path.exists(self.p("/etc/apt/sources.list.d/arx.sources")))
+        self.assertEqual([c for c in self.calls() if c.startswith("apt-get")], [])
+
+    def test_an_arx_sources_without_the_installer_mark_is_not_overwritten(self):
+        os.makedirs(self.p("/etc/apt/sources.list.d"))
+        mine = "Types: deb\nURIs: https://mperez90.github.io/Arx/apt\nSuites: stable\nComponents: main\n"
+        with open(self.p("/etc/apt/sources.list.d/arx.sources"), "w") as f:
+            f.write(mine)
+        r = self.run_install(ARX_FROM="repo")
+        self.assertEqual(r.returncode, 1)
+        with open(self.p("/etc/apt/sources.list.d/arx.sources")) as f:
+            self.assertEqual(f.read(), mine)
+
+    def test_a_warning_from_another_repository_does_not_abort(self):
+        """O-H13: el update de Arx tiene su propio registro; una W: de otra fuente (el update del sistema para traer
+        ca-certificates) no se toma por una firma de Arx que no verifica."""
+        os.unlink(self.p("/etc/ssl/certs/ca-certificates.crt"))
+        r = self.run_install(FAKE_SYSTEM_W="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("Arx installed"), 1)
+
+    def test_nothing_changed_is_not_called_installed(self):
+        """O-H2: sin cambio de versión, el instalador no dice «instalado»."""
+        self.assertEqual(self.run_install().returncode, 0)          # instala 0.1.2 desde el repositorio
+        r = self.run_install(installed="python3 auditd arx", FAKE_NEW_VERSION="0.1.2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Arx installed", r.stdout)
+        self.assertIn("Arx 0.1.2 is already the latest version: nothing changed", r.stdout)
+
+    def test_a_script_cut_halfway_runs_nothing(self):
+        """S-H14: con curl | sh, un corte de red deja medio script; todo va dentro de main y main va en la última
+        línea: medio script define funciones y no hace nada."""
+        with open(self.script) as f:
+            text = f.read()
+        self.assertTrue(text.rstrip().endswith('main "$@"'))
+        for cut in (0.3, 0.6, 0.95):
+            open(self.log, "w").close()
+            half = os.path.join(self.dir, "half.sh")
+            with open(half, "w") as f:
+                f.write(text[:int(len(text) * cut)].rsplit("\n", 1)[0] + "\n")
+            subprocess.run(["sh", half], capture_output=True, text=True, cwd=self.dir,
+                           env={"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log,
+                                "ARX_SYSROOT": self.root, "TMPDIR": self.dir, "HOME": self.dir})
+            self.assertEqual(self.calls(), [], cut)
+            self.assertFalse(os.path.exists(self.p("/etc/apt/sources.list.d/arx.sources")), cut)
+
     def test_https_needs_the_system_authorities_first(self):
         os.unlink(self.p("/etc/ssl/certs/ca-certificates.crt"))
         r = self.run_install()
@@ -549,7 +661,21 @@ class RepoModeTests(unittest.TestCase):
 DNF_REPO = r"""#!/bin/sh
 echo "dnf $*" >> "$FAKE_LOG"
 [ -n "${FAKE_DNF_FAIL:-}" ] && { echo "Error: Failed to download metadata for repo 'arx': repomd.xml GPG signature verification error" >&2; exit 1; }
+printf '%s' "${FAKE_NEW_VERSION:-0.1.2-1}" > "$FAKE_LOG.version"
 exit 0
+"""
+RPM_STUB = r"""#!/bin/sh
+case "$1" in
+  -q) if [ "$2" = --qf ]; then
+        [ -f "$FAKE_LOG.version" ] && { cat "$FAKE_LOG.version"; exit 0; }
+        case " $FAKE_INSTALLED " in *" arx "*) printf "%s" "${FAKE_VERSION:-0.1.1.1-1}"; exit 0;; esac; exit 1
+      fi
+      [ -f "$FAKE_LOG.version" ] && exit 0
+      case " $FAKE_INSTALLED " in *" $2 "*) exit 0;; esac; exit 1 ;;
+  -qp) [ -n "${FAKE_PKG_VERSION:-}" ] && { echo "$FAKE_PKG_VERSION"; exit 0; }; exit 1 ;;
+  --eval) [ -n "${FAKE_OLDER:-}" ] && echo -1 || echo 1; exit 0 ;;
+esac
+exit 1
 """
 
 
@@ -575,7 +701,7 @@ class RpmRepoModeTests(unittest.TestCase):
         os.mkdir(self.root)
         stubs = {k: v for k, v in STUBS.items() if k not in ("dpkg", "dpkg-query", "apt-get")}
         stubs["dnf"] = DNF_REPO
-        stubs["rpm"] = '#!/bin/sh\n[ "$1" = -q ] && case " $FAKE_INSTALLED " in *" $2 "*) exit 0;; esac\nexit 1\n'
+        stubs["rpm"] = RPM_STUB
         for name, body in stubs.items():
             ck.write_exe(os.path.join(self.bin, name), body)
         ck.closed_bin(self.bin, ck.BASIC_TOOLS)
@@ -599,21 +725,38 @@ class RpmRepoModeTests(unittest.TestCase):
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(self.p("/etc/pki/rpm-gpg/RPM-GPG-KEY-arx")) as f:
-            self.assertEqual(f.read().strip(), self.armored)
+            self.assertEqual(ck.pgp.dearmor(f.read()), ck.pgp.dearmor(self.armored))   # sin revocadas: la misma
         with open(self.p("/etc/yum.repos.d/arx.repo")) as f:
             repo = f.read()
         for line in ("baseurl=https://mperez90.github.io/Arx/rpm", "gpgcheck=1", "repo_gpgcheck=1",
-                     "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx", "metadata_expire=6h"):
+                     "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-arx", "metadata_expire=6h", "includepkgs=arx"):
             self.assertIn(line + "\n", repo)
         self.assertNotIn("gpgkey=http", repo)
-        self.assertEqual(self.dnf(), ["dnf -y -q --setopt=arx.skip_if_unavailable=0 install arx"])
+        self.assertEqual(self.dnf(), ["dnf -y -q --refresh --setopt=arx.skip_if_unavailable=0 install arx"])
 
     def test_an_installed_arx_is_upgraded_from_the_repository(self):
         os.makedirs(self.p("/etc/yum.repos.d"))
         open(self.p("/etc/yum.repos.d/arx.repo"), "w").close()
         r = self.run_install(installed="arx")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.dnf(), ["dnf -y -q --setopt=arx.skip_if_unavailable=0 upgrade arx"])
+        self.assertEqual(self.dnf(), ["dnf -y -q --refresh --setopt=arx.skip_if_unavailable=0 upgrade arx"])
+
+    def test_an_unchanged_version_is_not_called_installed(self):
+        os.makedirs(self.p("/etc/yum.repos.d"))
+        open(self.p("/etc/yum.repos.d/arx.repo"), "w").close()
+        r = self.run_install(installed="arx", FAKE_VERSION="0.1.2-1", FAKE_NEW_VERSION="0.1.2-1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("already the latest version", r.stdout)
+        self.assertNotIn("Arx installed", r.stdout)
+
+    def test_another_arx_repo_file_is_respected(self):
+        os.makedirs(self.p("/etc/yum.repos.d"))
+        with open(self.p("/etc/yum.repos.d/asl.repo"), "w") as f:
+            f.write("[asl-arx]\nbaseurl=https://mperez90.github.io/Arx/rpm\ngpgcheck=1\n")
+        r = self.run_install()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already configured in: /etc/yum.repos.d/asl.repo", r.stdout)
+        self.assertEqual(self.dnf(), [])
 
     def test_a_repository_dnf_cannot_verify_installs_nothing_and_leaves_nothing(self):
         r = self.run_install(FAKE_DNF_FAIL="1")

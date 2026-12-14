@@ -6,6 +6,7 @@ sirve cada una, cuándo caduca, si está revocada) y calcula huellas. La comprob
 apt, dnf y rpm; esto sirve para lo que ellos no dicen de forma portable:
 
   dearmor IN.asc OUT.gpg      el llavero binario que apt quiere en Signed-By (también sin gpg en la máquina)
+  rpm-key IN OUT.asc          el llavero para rpm/dnf: sin las subclaves revocadas (rpm 4.16 no importa una revocada)
   show KEYRING                resumen legible: huellas, capacidades y caducidades
   fingerprints KEYRING        las huellas de las primarias, una por línea
   check KEYRING               la política de la llave (05-A2): primaria solo para certificar y subclave de firma viva
@@ -32,6 +33,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEYRING = os.path.join(ROOT, "packaging", "arx-archive-keyring.asc")
 
 FLAG_CERTIFY, FLAG_SIGN = 0x01, 0x02
+# Motivos de revocación en el paquete (RFC 4880 §5.2.3.23). OJO: el menú de `gpg --edit-key … revkey` los numera de otra
+# forma («1 = Key has been compromised» escribe el código 2). Solo «comprometida» invalida también las firmas fechadas
+# antes de la revocación en sqv y rpm 6 (revisión 0.1.2, S-H2); con «sustituida», una firma antedatada sigue valiendo.
+REASON_NONE, REASON_SUPERSEDED, REASON_COMPROMISED, REASON_RETIRED = 0, 1, 2, 3
 ALGOS = {1: "rsa", 2: "rsa", 3: "rsa", 16: "elgamal", 17: "dsa", 18: "ecdh", 19: "ecdsa", 22: "eddsa", 25: "x25519",
          27: "ed25519", 28: "x448", 29: "ed448"}
 MIN_SUBKEY_DAYS = 30          # una subclave de firma que caduca antes avisa en la CI (hay que rotar)
@@ -92,8 +97,15 @@ def read_keyring(path: str) -> bytes:
 # ── paquetes ────────────────────────────────────────────────────────────────
 def packets(data: bytes):
     """(tag, cuerpo) de cada paquete; formato antiguo y nuevo (las llaves no usan longitudes parciales)."""
+    for tag, body, _raw in raw_packets(data):
+        yield tag, body
+
+
+def raw_packets(data: bytes):
+    """(tag, cuerpo, bytes del paquete entero)."""
     i = 0
     while i < len(data):
+        start = i
         h = data[i]
         if not h & 0x80:
             raise PGPError(f"not an OpenPGP packet at byte {i}")
@@ -116,7 +128,7 @@ def packets(data: bytes):
             n, i = int.from_bytes(data[i + 1:i + 1 + size], "big"), i + 1 + size
         if i + n > len(data):
             raise PGPError("truncated packet")
-        yield tag, data[i:i + n]
+        yield tag, data[i:i + n], data[start:i + n]
         i += n
 
 
@@ -127,6 +139,7 @@ def _mpi_bits(body: bytes, off: int) -> int:
 @dataclass
 class Sig:
     type: int
+    reason: int | None = None            # motivo de revocación (subpaquete 29), código OpenPGP: ver REASON_*
     created: int = 0
     flags: int | None = None
     expires_after: int | None = None     # segundos desde la creación de la llave
@@ -142,6 +155,7 @@ class Subkey:
     flags: int = 0
     expires: int | None = None           # momento absoluto, o None si no caduca
     revoked: bool = False
+    revoked_reason: int | None = None    # código OpenPGP (RFC 4880 §5.2.3.23): REASON_COMPROMISED = 2 es la «dura»
 
     def can_sign(self) -> bool:
         return bool(self.flags & FLAG_SIGN)
@@ -207,6 +221,8 @@ def _signature(body: bytes) -> Sig | None:
                 sig.expires_after = int.from_bytes(v, "big")
             elif t == 27 and trusted and v:
                 sig.flags = v[0]
+            elif t == 29 and trusted and v:
+                sig.reason = v[0]
             elif t == 33 and len(v) == 21:
                 sig.issuer = v[1:].hex().upper()
             elif t == 16 and not sig.issuer:
@@ -240,7 +256,10 @@ def parse(data: bytes) -> list[Key]:
             if last is not None:
                 s.flags = last.flags or 0
                 s.expires = s.created + last.expires_after if last.expires_after else None
-            s.revoked = any(_by(g, cur.fpr) and g.type == 0x28 for g in sub_sigs.get(s.fpr, []))
+            revs = [g for g in sub_sigs.get(s.fpr, []) if _by(g, cur.fpr) and g.type == 0x28]
+            s.revoked = bool(revs)
+            if revs:
+                s.revoked_reason = max(revs, key=lambda g: g.created).reason
         keys.append(cur)
 
     for tag, body in packets(data):
@@ -270,6 +289,31 @@ def parse(data: bytes) -> list[Key]:
     if not keys:
         raise PGPError("no public key")
     return keys
+
+
+def strip_revoked_subkeys(data: bytes) -> bytes:
+    """El llavero sin las subclaves revocadas (ni sus firmas). Para rpm: rpm 4.16 no importa una llave con una subclave
+    revocada («key 1 import failed», revisión 0.1.2 S-H5) y tampoco aprendería la revocación; apt, gpgv y sqv sí, así
+    que el llavero de APT la conserva."""
+    revoked = {s.fpr for k in parse(data) for s in k.subkeys if s.revoked}
+    out, skip = [], False
+    for tag, body, raw in raw_packets(data):
+        if tag == 6:
+            skip = False
+        elif tag == 14:
+            skip = _key_material(body)[0] in revoked
+        if not skip:
+            out.append(raw)
+    return b"".join(out)
+
+
+def armor(data: bytes) -> str:
+    """Un bloque «PGP PUBLIC KEY BLOCK» (RFC 4880 §6.2) con su suma CRC-24."""
+    b64 = base64.b64encode(data).decode("ascii")
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    crc = base64.b64encode(_crc24(data).to_bytes(3, "big")).decode("ascii")
+    return "\n".join(["-----BEGIN PGP PUBLIC KEY BLOCK-----", "", *lines, "=" + crc,
+                      "-----END PGP PUBLIC KEY BLOCK-----"])
 
 
 # ── política (05-A2) ─────────────────────────────────────────────────────────
@@ -322,7 +366,7 @@ def describe(keys: list[Key]) -> str:
         for s in k.subkeys:
             caps = "".join(c for c, f in (("C", FLAG_CERTIFY), ("S", FLAG_SIGN)) if s.flags & f) or "-"
             out.append(f"sub  {s.algo}{s.bits or ''} [{caps}] created {_day(s.created)} expires {_day(s.expires)}"
-                       f"{' REVOKED' if s.revoked else ''}\n     {group(s.fpr)}")
+                       f"{(' REVOKED (reason %s)' % s.revoked_reason) if s.revoked else ''}\n     {group(s.fpr)}")
     return "\n".join(out)
 
 
@@ -394,7 +438,9 @@ def _gpg_colons() -> str:
 
 # ── un solo origen: install.sh, README y manuales ───────────────────────────
 BEGIN_KEY, END_KEY = "cat <<'ARX_KEY'\n", "\nARX_KEY\n"
+BEGIN_RPM_KEY, END_RPM_KEY = "cat <<'ARX_RPM_KEY'\n", "\nARX_RPM_KEY\n"
 FPR_LINE = re.compile(r"^(# Arx signing key: ).*$", re.M)
+FPRS_LINE = re.compile(r'^ARX_KEY_FPRS=".*"$', re.M)
 DOC_MARK = re.compile(r"(<!-- arx-key -->)(.*?)(<!-- /arx-key -->)", re.S)
 
 
@@ -410,20 +456,35 @@ def fingerprints_text(keys: list[Key]) -> str:
     return "; ".join(group(k.fpr) for k in keys if not k.revoked)
 
 
+def _replace_block(script: str, begin: str, end: str, content: str) -> str:
+    if script.count(begin) != 1 or end not in script.split(begin, 1)[1]:
+        raise PGPError(f"install.sh has no single {begin.strip()} block")
+    head, rest = script.split(begin, 1)
+    return head + begin + content + end + rest.split(end, 1)[1]
+
+
 def embed(script: str, armored: str, keys: list[Key]) -> str:
-    """El llavero, literal, dentro de install.sh (entre «cat <<'ARX_KEY'» y «ARX_KEY»), y su huella en el comentario."""
-    if script.count(BEGIN_KEY) != 1 or END_KEY not in script.split(BEGIN_KEY, 1)[1]:
-        raise PGPError("install.sh has no single ARX_KEY block")
-    head, rest = script.split(BEGIN_KEY, 1)
-    rest = rest.split(END_KEY, 1)[1]
-    out = head + BEGIN_KEY + armored + END_KEY + rest
-    if not FPR_LINE.search(out):
-        raise PGPError("install.sh has no '# Arx signing key: ' line")
+    """El llavero, literal, dentro de install.sh: entero para apt, gpgv y sqv (ARX_KEY, con sus revocaciones) y sin las
+    subclaves revocadas para rpm (ARX_RPM_KEY, S-H5); las huellas de las primarias que valen (ARX_KEY_FPRS: gpgv da
+    por buena cualquier llave del llavero, S-H1) y la huella para quien lee el script."""
+    out = _replace_block(script, BEGIN_KEY, END_KEY, armored)
+    out = _replace_block(out, BEGIN_RPM_KEY, END_RPM_KEY, armor(strip_revoked_subkeys(dearmor(armored))))
+    if not FPR_LINE.search(out) or not FPRS_LINE.search(out):
+        raise PGPError("install.sh has no '# Arx signing key: ' or 'ARX_KEY_FPRS=' line")
+    out = FPRS_LINE.sub(lambda m: 'ARX_KEY_FPRS="' + " ".join(k.fpr for k in keys if not k.revoked) + '"', out)
     return FPR_LINE.sub(lambda m: m.group(1) + fingerprints_text(keys), out)
 
 
 def doc_fingerprints(keys: list[Key]) -> str:
-    return "<br>".join(f"`{group(k.fpr)}`" for k in keys if not k.revoked)
+    """Las primarias y, de cada una, sus subclaves de firma no revocadas: dnf4 (EL9, AL2023) enseña al importar la huella
+    de la primera subclave de firma, no la de la primaria (revisión 0.1.2, S-H6 y O-H11)."""
+    out = []
+    for k in keys:
+        if k.revoked:
+            continue
+        out.append(f"`{group(k.fpr)}`")
+        out += [f"signing subkey `{group(s.fpr)}`" for s in k.subkeys if s.can_sign() and not s.revoked]
+    return "<br>".join(out)
 
 
 def sync(check_only: bool = False, root: str = ROOT) -> list[str]:
@@ -467,6 +528,13 @@ def main(argv: list[str]) -> int:
             parse(data)                               # que sea un llavero de verdad antes de escribirlo
             with open(args[1] + ".tmp", "wb") as f:
                 f.write(data)
+            os.chmod(args[1] + ".tmp", 0o644)
+            os.replace(args[1] + ".tmp", args[1])
+            return 0
+        if cmd == "rpm-key" and len(args) == 2:      # el llavero para rpm: sin subclaves revocadas, armado
+            text = armor(strip_revoked_subkeys(read_keyring(args[0]))) + "\n"
+            with open(args[1] + ".tmp", "w", encoding="ascii") as f:
+                f.write(text)
             os.chmod(args[1] + ".tmp", 0o644)
             os.replace(args[1] + ".tmp", args[1])
             return 0

@@ -53,6 +53,15 @@ class GPG:
                  "-o", out, path)
         return out
 
+    def revoke_subkey(self, fpr: str, compromised: bool = True) -> None:
+        """Revoca una subclave con la secuencia de edit-key de repo-key.sh. Ojo: en el menú de gpg «1» es comprometida
+        (código OpenPGP 2) y «2» es sustituida (código 1)."""
+        reason = 1 if compromised else 2
+        subprocess.run(["gpg", "--homedir", self.home, "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+                        "--command-fd", "0", "--edit-key", self.primary],
+                       input=f"key {fpr}\nrevkey\ny\n{reason}\n\ny\nsave\n".encode(), capture_output=True,
+                       check=True, timeout=120)
+
     def close(self) -> None:
         subprocess.run(["gpgconf", "--homedir", self.home, "--kill", "gpg-agent"], capture_output=True)
         shutil.rmtree(self.home, ignore_errors=True)
