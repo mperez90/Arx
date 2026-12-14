@@ -119,11 +119,22 @@ class Escape(Base):
         self.assertEqual((found, learned), ([], {"container_escape": ["sha256:img"]}))
         found, _ = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"")
         (f,) = [f for f in found if f["kind"] == "container_escape"]
+        # O2: lo que traía su imagen y nada soltado (el nsenter de un driver CSI): alto, se avisa y no se congela
+        self.assertEqual((f["sev"], f["target"]["escaped"], f["target"]["drift"]), ("high", "mnt", False))
+        self.assertEqual(response.classify(f)["tier"], 0)
+        # con algo soltado en ese contenedor: crítico y congelado
+        drifted = procs + [{"pid": 211, "exe": "/tmp/x", "box": self.box, "image": "sha256:img", "drift": True,
+                            "admin": False}]
+        found, _ = ctrescape.sweep(False, {}, self.proc, procs=drifted, peers=lambda: b"")
+        (f,) = [f for f in found if f["kind"] == "container_escape"]
         self.assertEqual((f["sev"], f["target"]["escaped"], f["target"]["pids"]), ("crit", "mnt", [210]))
         self.assertEqual(f["target"]["births"], {"210": 99})
         self.assertEqual(attack.technique_ids("container_escape"), ["T1611"])
         self.assertEqual(response.classify(f)["tier"], 1)
         self.assertTrue(intrusion._in_container(f))   # lo de un contenedor no es de una cuenta del host
+        # lo soltado no se aprende ni aprendiendo
+        found, learned = ctrescape.sweep(True, {}, self.proc, procs=drifted, peers=lambda: b"")
+        self.assertEqual(([f["sev"] for f in found if f["kind"] == "container_escape"], learned), (["crit"], {}))
         found, _ = ctrescape.sweep(False, {"container_escape": {"sha256:img": 1}}, self.proc, procs=procs,
                                    peers=lambda: b"")
         self.assertEqual([f for f in found if f["kind"] == "container_escape"], [])
@@ -201,6 +212,197 @@ class RuntimeSocketKernel(unittest.TestCase):
 class Identify(unittest.TestCase):
     def test_kubernetes_and_podman_boxes_are_recognised_for_the_exec_hook(self):
         self.assertEqual(containers.identify(CG)["runtime"], "docker")
+
+
+class Review(Base):
+    """Revisión 0.1.2 (O2, O3, S10)."""
+
+    def setUp(self):
+        super().setUp()
+        self.docker = os.path.join(self.tmp, "docker")
+        os.makedirs(os.path.join(self.docker, CID))
+        real = containers.DOCKER_ROOT
+        containers.DOCKER_ROOT = self.docker
+        self.addCleanup(setattr, containers, "DOCKER_ROOT", real)
+        containers._cache.clear()
+        containers._repo_cache.clear()
+        self.addCleanup(containers._repo_cache.clear)
+        ctrescape._state["accepted"] = set()
+        ctrescape._sockets.update(at=0.0, paths=frozenset())
+
+    def _config(self, image: str):
+        import json
+        with open(os.path.join(self.docker, CID, "config.v2.json"), "w") as f:
+            json.dump({"Config": {"Image": image}, "Image": "sha256:" + "1" * 64}, f)
+        containers._cache.clear()
+        containers._repo_cache.clear()
+
+    def test_what_was_learned_goes_by_repository_and_survives_an_image_upgrade(self):
+        self._config("traefik:v3.1")
+        self.fp.pid(300, ns=CTR_NS, mountinfo=CTR_MOUNTS + "503 500 0:23 /docker.sock /var/run/docker.sock rw - "
+                                                          "tmpfs tmpfs rw\n", cgroup=CG)
+        procs = [{"pid": 300, "exe": "/traefik", "box": self.box, "image": "sha256:aaa"}]
+        found, learned = ctrescape.sweep(True, {}, self.proc, procs=procs, peers=lambda: b"")
+        self.assertEqual(learned, {"container_risky": ["traefik"]})
+        self._config("docker.io/library/traefik:v3.2@sha256:" + "2" * 64)   # helm upgrade / watchtower
+        ctrescape._risky_cache.clear()
+        upgraded = [dict(procs[0], image="sha256:bbb")]
+        found, _ = ctrescape.sweep(False, {"container_risky": {"traefik": 1}}, self.proc, procs=upgraded,
+                                   peers=lambda: b"")
+        self.assertEqual([f for f in found if f["kind"] == "container_risky"], [])
+        # lo aprendido antes por id sigue valiendo
+        found, _ = ctrescape.sweep(False, {"container_risky": {"sha256:bbb": 1}}, self.proc, procs=upgraded,
+                                   peers=lambda: b"")
+        self.assertEqual([f for f in found if f["kind"] == "container_risky"], [])
+
+    def test_a_new_image_in_its_first_minutes_is_learned_not_reported(self):
+        self.fp.pid(301, ns=CTR_NS, mountinfo=CTR_MOUNTS + "503 500 0:23 /docker.sock /var/run/docker.sock rw - "
+                                                          "tmpfs tmpfs rw\n", cgroup=CG)
+        procs = [{"pid": 301, "exe": "/portainer", "box": self.box, "image": "sha256:new"}]
+        found, learned = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"", images=lambda i: True)
+        self.assertEqual((found, learned), ([], {"container_risky": ["sha256:new"]}))
+        found, _ = ctrescape.sweep(False, {}, self.proc, procs=procs, peers=lambda: b"", images=lambda i: False)
+        self.assertEqual([f["kind"] for f in found], ["container_risky"])
+
+    def test_drift_from_a_volume_or_in_an_accepted_container_is_not_escalated(self):
+        """O3: el workspace de un runner de CI con el socket montado seguía siendo medio antes de 0.1.2."""
+        self.fp.pid(302, ns=CTR_NS, mountinfo=CTR_MOUNTS + "503 500 0:23 /docker.sock /var/run/docker.sock rw - "
+                                                          "tmpfs tmpfs rw\n", cgroup=CG)
+        ctrescape.risky(302, dict(self.box, image="sha256:runner"), self.proc)
+        self.assertEqual(ctrescape.escalate("med", self.box, volume="/builds"), "med")
+        self.assertEqual(ctrescape.escalate("high", self.box), "crit")
+        ctrescape._state["accepted"] = {"sha256:runner"}
+        self.assertEqual(ctrescape.escalate("high", self.box), "high")
+
+    def test_a_young_process_outside_waits_for_the_next_sweep_and_runtime_helpers_never_count(self):
+        with open(os.path.join(self.proc, "uptime"), "w") as f:
+            f.write("100.00 50.00\n")
+        tick = os.sysconf("SC_CLK_TCK")
+        self.fp.pid(310, ns=dict(CTR_NS, mnt="4026531840"), cgroup=CG)
+        young = [{"pid": 310, "exe": "/bin/sh", "box": self.box, "image": "sha256:img", "start": 99 * tick}]
+        self.assertEqual(ctrescape.sweep(False, {}, self.proc, procs=young, peers=lambda: b"")[0], [])
+        old = [dict(young[0], start=10 * tick)]
+        self.assertEqual([f["kind"] for f in ctrescape.sweep(False, {}, self.proc, procs=old, peers=lambda: b"")[0]],
+                         ["container_escape"])
+        runc = [dict(old[0], exe="/usr/bin/runc")]
+        self.assertEqual(ctrescape.sweep(False, {}, self.proc, procs=runc, peers=lambda: b"")[0], [])
+
+    def test_a_process_that_moved_itself_out_of_its_container_is_an_escape(self):
+        """S10: setns al host y escribir el propio pid en el cgroup.procs de una unidad antes del exec."""
+        moved = [{"pid": 320, "exe": "/bin/bash", "box": self.box, "image": "sha256:img", "start": None,
+                  "parent": 319}]
+        found, learned = ctrescape.sweep(True, {}, self.proc, procs=[], peers=lambda: b"", moved=moved)
+        (f,) = found
+        self.assertEqual((f["kind"], f["sev"], f["target"]["escaped"], learned), ("container_escape", "crit",
+                                                                                  "cgroup", {}))
+        self.assertEqual(response.classify(f)["tier"], 1)
+
+    def test_the_scan_sees_a_child_outside_the_cgroup_of_its_parent(self):
+        from arx.modules import sensors
+        self.fp.pid(330, ns=CTR_NS, cgroup=CG, exe="/usr/sbin/nginx")
+        self.fp.pid(331, ns=dict(CTR_NS, mnt="4026531840"), cgroup="0::/system.slice/cron.service\n",
+                    exe="/bin/bash")
+        for n, parent in ((330, 1), (331, 330)):
+            with open(os.path.join(self.proc, str(n), "stat"), "w") as f:
+                f.write(f"{n} (x) S {parent} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {n * 10} 0\n")
+        real = containers.verify
+        containers.verify = lambda pid, box, proc_root=None: box
+        self.addCleanup(setattr, containers, "verify", real)
+        sensors._drift_seen.clear()
+        sensors._container_scan_now(self.proc)
+        self.assertEqual([(m["pid"], m["parent"], m["box"]["id"]) for m in sensors._moved], [(331, 330, CID)])
+
+    def test_release_agent_of_a_cgroup_v1_mounted_in_a_privileged_container(self):
+        root = os.path.join(self.tmp, "ctr340")
+        os.makedirs(os.path.join(root, "tmp", "cg"))
+        with open(os.path.join(root, "tmp", "cg", "release_agent"), "w") as f:
+            f.write("/tmp/pwn.sh\n")
+        self.fp.pid(340, ns=CTR_NS, cgroup=CG, root=root, status=f"CapEff:\t{ALL_CAPS}\nSeccomp:\t0\n",
+                    mountinfo=CTR_MOUNTS + "510 500 0:60 / /tmp/cg rw - cgroup cgroup rw,rdma\n")
+        procs = [{"pid": 340, "exe": "/bin/sh", "box": self.box, "image": "sha256:img"}]
+        found, _ = ctrescape.sweep(False, {"container_risky": {"sha256:img": 1}}, self.proc, procs=procs,
+                                   peers=lambda: b"")
+        (f,) = found
+        self.assertEqual((f["kind"], f["sev"], f["target"]["escaped"], f["target"]["exe"]),
+                         ("container_escape", "crit", "helper", "/tmp/pwn.sh"))
+
+    def test_host_run_var_on_its_own_partition_and_a_runtime_socket_with_another_name(self):
+        import time
+        with open(os.path.join(self.proc, "1", "mountinfo"), "a") as f:
+            f.write("30 22 0:25 / /run rw - tmpfs tmpfs rw\n31 22 8:2 / /var rw - ext4 /dev/sda2 rw\n"
+                    "32 22 8:3 / /srv rw - ext4 /dev/sda3 rw\n")
+        ctrescape._host.clear()
+        ctrescape._sockets.update(at=time.monotonic(), paths=frozenset({"/srv/api.sock"}))
+        mounts = CTR_MOUNTS + "510 500 0:25 / /var/run rw - tmpfs tmpfs rw\n" \
+                              "511 500 8:2 /lib/docker /hostdocker rw - ext4 /dev/sda2 rw\n" \
+                              "512 500 8:3 /api.sock /run/api.sock rw - ext4 /dev/sda3 rw\n"
+        self.fp.pid(350, ns=CTR_NS, mountinfo=mounts, cgroup=CG)
+        got = ctrescape.grants(350, self.proc)
+        for want in ("mount:host-run", "mount:host/var/lib/docker", "socket:api.sock"):
+            self.assertIn(want, got)
+        ctrescape.risky(350, self.box, self.proc)
+        self.assertEqual(ctrescape.escalate("high", self.box), "crit")
+
+    def test_the_uevent_helper_is_watched_like_modprobe(self):
+        from arx.modules import tamper
+        self.assertEqual(tamper.sysctl_check(["kernel.modprobe=/sbin/modprobe"], ["kernel.hotplug="]),
+                         ([], ["kernel.hotplug="], []))
+        found, adopt, _ = tamper.sysctl_check(["kernel.hotplug="], ["kernel.hotplug=/tmp/pwn"])
+        self.assertEqual(([f["sev"] for f in found], adopt), (["crit"], []))
+
+
+class Kubernetes(unittest.TestCase):
+    """Revisión O13: los pods con hostNetwork y las IP de los pods tienen un principal estable."""
+
+    def test_the_pod_and_its_workload_from_the_cgroup(self):
+        logs = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, logs, True)
+        uid = "1234abcd-12ab-34cd-56ef-1234567890ab"
+        os.makedirs(os.path.join(logs, f"kube-system_aws-node-7xk2p_{uid}"))
+        cg = f"kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{uid.replace('-', '_')}.slice"
+        self.assertEqual(containers.pod_of(cg, logs), "kube-system/aws-node")
+        os.rename(os.path.join(logs, f"kube-system_aws-node-7xk2p_{uid}"),
+                  os.path.join(logs, f"web_shop-6d4cf56db6-x8k2q_{uid}"))
+        self.assertEqual(containers.pod_of(cg, logs), "web/shop")
+        self.assertEqual(containers.pod_of("kubepods.slice/kubepods-burstable.slice", logs), "qos:burstable")
+        self.assertIsNone(containers.pod_of("system.slice/nginx.service", logs))
+
+    def test_imds_from_a_host_network_pod_is_not_uid_root(self):
+        from arx.modules import imds
+        ev = {"uid": 0, "via": "host", "sport": 40001, "cat": "cred", "dst": "169.254.169.254", "method": "GET",
+              "path": "/latest/meta-data/iam/security-credentials/r", "src": "10.0.0.4", "token": False}
+        cgroups = {(0, 40001): "kubepods.slice/kubepods-burstable.slice",
+                   ("l3", 0, 40001): "kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podx.slice"}
+        found, _ = imds.judge([ev], (), False, cgroups=cgroups, now=1_765_400_000.0)
+        self.assertTrue(found[0]["item"].startswith("pod:"), found[0]["item"])
+        self.assertNotIn("uid:root", found[0]["item"])
+
+    def test_a_pod_ip_maps_to_its_image_repository(self):
+        box = {"runtime": "kubepods", "id": "c" * 64, "cgroup": "kubepods/besteffort/pod1234abcd-12ab-34cd-56ef-"
+                                                                "1234567890ab/" + "c" * 64}
+        real_addr, real_name = containers.addresses, containers.image_name
+        containers.addresses = lambda pid: ["10.244.1.7"]
+        containers.image_name = lambda b: "ghcr.io/acme/api"
+        self.addCleanup(setattr, containers, "addresses", real_addr)
+        self.addCleanup(setattr, containers, "image_name", real_name)
+        got = containers._cri_by_ip("10.244.1.7", procs=[{"pid": 5, "box": box, "image": "lower:abc"}])
+        self.assertEqual(got["image"], "ghcr.io/acme/api")
+        self.assertIsNone(containers._cri_by_ip("10.244.9.9", procs=[]))
+
+    def test_the_cri_image_name_annotation(self):
+        import json
+        tasks = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tasks, True)
+        cid = "d" * 64
+        os.makedirs(os.path.join(tasks, cid))
+        with open(os.path.join(tasks, cid, "config.json"), "w") as f:
+            json.dump({"annotations": {"io.kubernetes.cri.image-name": "docker.io/longhornio/longhorn-manager:v1.7"}},
+                      f)
+        real = containers.CRI_TASKS
+        containers.CRI_TASKS = (tasks,)
+        self.addCleanup(setattr, containers, "CRI_TASKS", real)
+        containers._repo_cache.clear()
+        self.assertEqual(containers.image_name({"runtime": "containerd", "id": cid}), "longhornio/longhorn-manager")
 
 
 if __name__ == "__main__":

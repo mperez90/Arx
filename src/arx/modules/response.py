@@ -443,6 +443,12 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
             return {"tier": 2, "action": tr("freeze it, if you confirm: the process that closed the files may not be "
                                             "the one that wrote them"), "reversible": True,
                     "why": str(t["attribution"])}
+    if kind == "container_escape" and (finding.get("target") or {}).get("drift") is False:
+        # 0.1.2 · cobertura-red (revisión O2): fuera, pero con lo que traía su imagen y nada soltado (el nsenter de un
+        # driver CSI o de red): congelarlo tumbaría el almacenamiento o la red del nodo. Se avisa
+        return {"tier": 0, "action": tr("log and alert: it runs what came in its image and nothing was dropped, so "
+                                        "the container is not frozen"), "reversible": True,
+                "why": tr("storage and network drivers enter the host by design; with something dropped, it is frozen")}
     if kind == "exfiltration" and not (finding.get("target") or {}).get("exposed"):
         # W4: un servicio que no atiende la red (una copia de seguridad, un temporizador): aviso, no se le limita
         return {"tier": 0, "action": tr("log and alert (not a network-facing service)"), "reversible": True,

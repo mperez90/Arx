@@ -7370,4 +7370,18 @@ ES = {
         'no se bloquea a quien llama ({why}): para eso solo valen una respuesta 2xx, una dirección que el núcleo vio hablar con la web y un registro que el servidor web no puede escribir',
     'a program that is not a browser or a packaged resolver and hides its DNS inside HTTPS or TLS is how implants dodge DNS watching. If it is yours: arx accept':
         'un programa que no es un navegador ni un resolutor de un paquete y esconde su DNS dentro de HTTPS o TLS es como los implantes esquivan la vigilancia del DNS. Si es tuyo: arx accept',
+    'container {cid} ({image}) set a cgroup release_agent the host kernel runs as root: {value} ({path})':
+        'el contenedor {cid} ({image}) puso un release_agent de cgroup que el núcleo del host ejecuta como root: {value} ({path})',
+    'the kernel runs that program on the host, as root, when the cgroup empties: a container escape. With --enforce the container is frozen whole':
+        'el núcleo ejecuta ese programa en el host, como root, cuando el cgroup se vacía: un escape del contenedor. Con --enforce el contenedor se congela entero',
+    "host's cgroups (it moved itself out of the container)":
+        'los cgroups del host (se sacó a sí mismo del contenedor)',
+    'kernel helper (release_agent)':
+        'ayudante del núcleo (release_agent)',
+    "from there it sees and changes the host's files as the host. It runs what came in its image and nothing was dropped in the container: some storage and network drivers do it by design, so it is not frozen. If this image does it on purpose: arx accept":
+        'desde ahí ve y cambia los ficheros del host como el host. Ejecuta lo que traía su imagen y no se soltó nada en el contenedor: algunos drivers de almacenamiento y de red lo hacen por diseño, así que no se congela. Si esta imagen lo hace a propósito: arx accept',
+    'log and alert: it runs what came in its image and nothing was dropped, so the container is not frozen':
+        'registrar y avisar: ejecuta lo que traía su imagen y no se soltó nada, así que el contenedor no se congela',
+    'storage and network drivers enter the host by design; with something dropped, it is frozen':
+        'los drivers de almacenamiento y de red entran en el host por diseño; con algo soltado, se congela',
 }

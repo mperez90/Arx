@@ -79,7 +79,82 @@ def host_ns(proc: str = PROC) -> dict:
         except OSError:
             _host["root"] = None
         _host["devs"] = _host_devs(proc)
+        _host["mounts"] = _host_mounts(proc)
     return _host
+
+
+def _host_mounts(proc: str) -> list[tuple[str, str, str]]:
+    """(major:minor, raíz dentro del sistema de ficheros, punto de montaje) de cada montaje del host (S10: /var en
+    otra partición; el /run del host, que es un tmpfs)."""
+    out = []
+    for line in _read(f"{proc}/1/mountinfo", 1 << 20).splitlines():
+        f = line.split(" - ", 1)[0].split()
+        if len(f) >= 5:
+            out.append((f[2], _unescape(f[3]), _unescape(f[4])))
+    return out
+
+
+def host_path(dev: str, root: str, mounts: list) -> str | None:
+    """La ruta en el host de lo que un contenedor monta (su dispositivo y su raíz), por los montajes del host."""
+    best = None
+    for hdev, hroot, hmp in mounts or ():
+        if hdev != dev:
+            continue
+        if root == hroot or root.startswith(hroot.rstrip("/") + "/"):
+            if best is None or len(hroot) > len(best[0]):
+                best = (hroot, hmp)
+    if best is None:
+        return None
+    rest = root[len(best[0].rstrip("/")):] if best[0] != "/" else root
+    return (best[1].rstrip("/") + "/" + rest.lstrip("/")).rstrip("/") or "/"
+
+
+_sockets: dict = {"at": 0.0, "paths": frozenset()}
+RUNTIME_DAEMONS = re.compile(r"^(?:dockerd|containerd|crio|podman|cri-dockerd|buildkitd|kubelet|k3s(?:-server|-agent)?|"
+                             r"rke2|containerd-stargz-grpc)$")
+
+
+def runtime_socket_paths(proc: str = PROC, now: float | None = None) -> frozenset:
+    """Las rutas de los sockets en los que escucha un runtime (S10: un dockerd con `-H unix:///srv/api.sock` no se
+    llama docker.sock). Por sock_diag (los que escuchan) y los descriptores de los demonios; cada 10 min."""
+    now = time.monotonic() if now is None else now
+    if now - _sockets["at"] < 600 and _sockets["at"]:
+        return _sockets["paths"]
+    _sockets["at"] = now
+    paths: set[str] = set()
+    try:
+        listening = _unix_listening()
+        if listening:
+            for name in os.listdir(proc):
+                if name.isdigit() and RUNTIME_DAEMONS.match(_read(f"{proc}/{name}/comm", 64).strip()):
+                    for ino in _socket_inodes(int(name), proc):
+                        if ino in listening:
+                            paths.add(listening[ino])
+    except OSError:
+        pass
+    _sockets["paths"] = frozenset(paths)
+    return _sockets["paths"]
+
+
+def _unix_listening(dump=None) -> dict[int, str]:
+    """{inodo: ruta} de los sockets UNIX con nombre que escuchan."""
+    data = dump() if dump else _unix_dump(state=10)
+    out: dict[int, str] = {}
+    for off in _offsets(data):
+        length, mtype = struct.unpack_from("=IH", data, off)
+        if mtype != SOCK_DIAG_BY_FAMILY or length < 32:
+            continue
+        ino = struct.unpack_from("=I", data, off + 20)[0]
+        a = off + 32
+        while a + 4 <= off + length:
+            alen, atype = struct.unpack_from("=HH", data, a)
+            if alen < 4:
+                break
+            body = data[a + 4:a + alen]
+            if atype == UNIX_DIAG_NAME and body[:1] not in (b"", b"\0"):
+                out[ino] = body.split(b"\0", 1)[0].decode("utf-8", "replace")
+            a += (alen + 3) & ~3
+    return out
 
 
 def _host_devs(proc: str) -> dict:
@@ -145,6 +220,11 @@ def grants(pid: int, proc: str = PROC, host: dict | None = None) -> list[str]:
         if mine and host.get(name) and mine == host[name]:
             out.append(why)
     devs = host.get("devs") or {}
+    mounts = host.get("mounts") or []
+    try:
+        own_sockets = runtime_socket_paths(proc)
+    except Exception:  # noqa: BLE001
+        own_sockets = frozenset()
     for line in _read(f"{proc}/{pid}/mountinfo", 1 << 20).splitlines():
         head, _, tail = line.partition(" - ")
         f, t = head.split(), tail.split()
@@ -154,14 +234,20 @@ def grants(pid: int, proc: str = PROC, host: dict | None = None) -> list[str]:
         if mp == "/":
             continue
         base = os.path.basename(root) or os.path.basename(mp)
+        where = host_path(dev, root, mounts) if t[0] not in ("proc", "sysfs", "cgroup", "cgroup2") else None
         if base in RUNTIME_SOCKETS or os.path.basename(mp) in RUNTIME_SOCKETS:
             out.append(f"socket:{os.path.basename(mp) if os.path.basename(mp) in RUNTIME_SOCKETS else base}")
+        elif where and where in own_sockets:   # S10: el socket de un runtime con otro nombre
+            out.append(f"socket:{os.path.basename(where)}")
         elif t[0] == "proc" and dev == devs.get("/proc"):
             out.append("mount:host-proc")
         elif t[0] == "sysfs" and "rw" in opts:
             out.append("mount:sys-rw")
-        elif dev == devs.get("/") and root in SENSITIVE_HOST_DIRS:
-            out.append(f"mount:host{root if root != '/' else '-root'}{'' if 'rw' in opts else ':ro'}")
+        elif where in ("/run", "/var/run"):   # S10: el /run del host (un tmpfs) con todos sus sockets
+            out.append(f"mount:host-run{'' if 'rw' in opts else ':ro'}")
+        elif (dev == devs.get("/") and root in SENSITIVE_HOST_DIRS) or (where and where in SENSITIVE_HOST_DIRS):
+            what = root if dev == devs.get("/") and root in SENSITIVE_HOST_DIRS else where
+            out.append(f"mount:host{what if what != '/' else '-root'}{'' if 'rw' in opts else ':ro'}")
     return sorted(set(out))
 
 
@@ -204,17 +290,28 @@ def risky(pid: int, box: dict, proc: str = PROC) -> list[str]:
     why = sorted(set(grants(pid, proc) + _docker_flags(box)))
     if len(_risky_cache) >= RISKY_CACHE_MAX:
         _risky_cache.pop(next(iter(_risky_cache)))
-    _risky_cache[cid] = {"why": why, "pid": pid}
+    _risky_cache[cid] = {"why": why, "pid": pid, "image": box.get("image")}
     return why
 
 
-def escalate(sev: str, box: dict | None) -> str:
-    """El drift dentro de un contenedor que puede escapar sube a crítico (se congela con --enforce)."""
-    if not box or sev in ("crit", "info", "low"):
+def escalate(sev: str, box: dict | None, volume: str | None = None) -> str:
+    """El drift dentro de un contenedor que puede escapar sube a crítico (se congela con --enforce). Revisión 0.1.2 (O3):
+    no lo que corre desde un volumen (el workspace de un runner de CI con el socket montado: medio, como antes), ni en
+    un contenedor que el administrador aceptó así (conjunto `container_risky`)."""
+    if not box or sev in ("crit", "info", "low") or volume:
         return sev
     hit = _risky_cache.get(str(box.get("id") or ""))
-    strong = {"privileged", "pidns:host", "cap:SYS_ADMIN", "cap:SYS_MODULE", "mount:host-root", "mount:host-proc"}
-    if hit and (set(hit["why"]) & strong or any(w.startswith("socket:") for w in hit["why"])):
+    if not hit:
+        return sev
+    try:
+        _item, names = keys({"box": box, "image": hit.get("image")})
+    except Exception:  # noqa: BLE001
+        names = set()
+    if names & set(_state.get("accepted") or ()):
+        return sev
+    strong = {"privileged", "pidns:host", "cap:SYS_ADMIN", "cap:SYS_MODULE", "mount:host-root", "mount:host-proc",
+              "mount:host-run"}
+    if set(hit["why"]) & strong or any(w.startswith(("socket:", "mount:host-run")) for w in hit["why"]):
         return "crit"
     return sev
 
@@ -309,14 +406,15 @@ def unix_peers(dump=None) -> dict[int, tuple[str, int]]:
                 elif atype == UNIX_DIAG_PEER and len(body) >= 4:
                     peer = struct.unpack("=I", body[:4])[0]
                 a += (alen + 3) & ~3
-            if state == TCP_ESTABLISHED and name and peer and os.path.basename(name) in RUNTIME_SOCKETS:
+            if state == TCP_ESTABLISHED and name and peer and (os.path.basename(name) in RUNTIME_SOCKETS
+                                                               or name in _sockets["paths"]):
                 out[peer] = (os.path.basename(name), ino)
         off += (length + 3) & ~3
     return out
 
 
-def _unix_dump() -> bytes:
-    req = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 1 << TCP_ESTABLISHED, 0,
+def _unix_dump(state: int = TCP_ESTABLISHED) -> bytes:
+    req = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 1 << state, 0,
                       UDIAG_SHOW_NAME | UDIAG_SHOW_PEER, 0xFFFFFFFF, 0xFFFFFFFF)
     msg = struct.pack("=IHHII", 16 + len(req), SOCK_DIAG_BY_FAMILY, 0x1 | 0x300, 1, 0) + req
     chunks = []
@@ -359,91 +457,199 @@ def _socket_inodes(pid: int, proc: str = PROC) -> set[int]:
 
 
 # ── el barrido ───────────────────────────────────────────────────────────────
+ESCAPE_MIN_AGE_S = 5     # `runc init` entra en el cgroup del contenedor antes de tener su espacio de montaje (O2)
+RUNTIME_HELPERS = re.compile(r"^(?:runc|crun|youki|runsc|conmon|containerd-shim[\w-]*|docker-init|tini)$")
+_state: dict = {"accepted": set()}
+
+
 def _image(d: dict) -> str:
     return str(d.get("image") or f"{(d.get('box') or {}).get('runtime')}:{str((d.get('box') or {}).get('id'))[:12]}")
 
 
-def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None) -> tuple[list[dict], dict]:
-    """(hallazgos, {conjunto: imágenes que se aprenden}). `procs`: sensors.container_processes()."""
+def keys(d: dict) -> tuple[str, set]:
+    """(lo que se aprende o se acepta, todo lo que lo reconoce). Revisión 0.1.2 (O2): el repositorio de la imagen sin
+    tag ni digest (no cambia con un `helm upgrade`, Watchtower o `compose pull`); si no se sabe, el id de la imagen.
+    Lo aprendido antes (por id) sigue valiendo."""
+    image = _image(d)
+    try:
+        repo = containers.image_name(d.get("box"))
+    except Exception:  # noqa: BLE001 - sin el repositorio, el id
+        repo = None
+    return (repo or image), {image, *([repo] if repo else [])}
+
+
+def _fresh(image: str, first, now=None) -> bool:
+    """¿Una imagen en sus primeros minutos? `first`: {imagen: primera vez que se vio} (`meta.container_images`) o una
+    función (la de netcover, que anota lo que no se había visto)."""
+    if first is None:
+        return False
+    if callable(first):
+        try:
+            return bool(first(image))
+        except Exception:  # noqa: BLE001
+            return False
+    from datetime import datetime, timedelta, timezone
+
+    from arx.modules import baseline
+    now = now or datetime.now(timezone.utc)
+    seen = first.get(image)
+    return seen is None or seen >= (now - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
+
+
+def _age(start, proc: str = PROC) -> float | None:
+    """Segundos de vida de un proceso por su inicio en ticks desde el arranque (/proc/<pid>/stat, campo 22)."""
+    try:
+        up = float(_read(f"{proc}/uptime", 64).split()[0])
+        return up - int(start) / os.sysconf("SC_CLK_TCK")
+    except (ValueError, IndexError, TypeError, OSError):
+        return None
+
+
+def _comm(pid, proc: str = PROC) -> str:
+    return _read(f"{proc}/{pid}/comm", 64).strip()
+
+
+def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, images: dict | None = None,
+          moved=None) -> tuple[list[dict], dict]:
+    """(hallazgos, {conjunto: imágenes que se aprenden}). `procs`: sensors.container_processes(); `images`: la primera
+    vez que se vio correr cada imagen (gracia de imagen); `moved`: procesos que salieron del cgroup de su contenedor."""
     from arx.i18n import tr
     if procs is None:
         from arx.modules import sensors
         procs = sensors.container_processes(proc)
+    if moved is None:
+        try:
+            from arx.modules import sensors
+            moved = sensors.moved_out_of_containers(proc)
+        except Exception:  # noqa: BLE001
+            moved = []
     known_risky = set(sets.get("container_risky") or ())
     known_escape = set(sets.get("container_escape") or ())
     known_sock = set(sets.get("ctr_runtime_socket") or ())
+    _state["accepted"] = known_risky
     learn: dict[str, list[str]] = {"container_risky": [], "container_escape": [], "ctr_runtime_socket": []}
     out: list[dict] = []
     host = host_ns(proc)
     by_box: dict[str, dict] = {}
+    drift_boxes: set[str] = set()
     for d in procs:
         by_box.setdefault(str(d["box"].get("id")), d)
+        if d.get("drift") and not d.get("admin"):
+            drift_boxes.add(str(d["box"].get("id")))
     # 1 · riesgo, una vez por contenedor
     for cid, d in by_box.items():
-        why = risky(d["pid"], d["box"], proc)
-        image = _image(d)
-        if not why or image in known_risky:
+        why = risky(d["pid"], {**d["box"], "image": d.get("image")}, proc)
+        item, names = keys(d)
+        if not why or names & known_risky:
             continue
-        if learning:
-            learn["container_risky"].append(image)
+        if learning or _fresh(_image(d), images):   # O2: lo que despliega una imagen nueva en sus primeros minutos
+            learn["container_risky"].append(item)
             continue
         out.append({
-            "sev": "med", "kind": "container_risky", "set": "container_risky", "item": image,
-            "detail": tr("container {cid} ({image}) can reach the host: {why}", cid=cid[:12], image=image,
+            "sev": "med", "kind": "container_risky", "set": "container_risky", "item": item,
+            "detail": tr("container {cid} ({image}) can reach the host: {why}", cid=cid[:12], image=item,
                          why=", ".join(why)),
             "why": tr("privileged, sharing the host's processes, with the runtime's socket or the host's disk inside: "
                       "one command takes an intruder from the container to the host. If it was deployed like this on "
                       "purpose: arx accept"),
-            "target": {"container": d["box"], "image": image, "grants": why},
+            "target": {"container": d["box"], "image": item, "grants": why},
             "fp_key": f"container_risky|{cid[:12]}|{','.join(why)}"})
-    # 2 y 3 · lo que vio el hilo de exec, y lo que ya está fuera en este barrido
     seen_escape: set = set()
+    # S10: un release_agent de cgroup v1 que apunta a un programa que no es de un paquete (el escape clásico de un
+    # contenedor privilegiado: el núcleo lo ejecuta como root en el host)
+    for cid, d in by_box.items():
+        why = set((_risky_cache.get(cid) or {}).get("why") or ())
+        if not why & {"privileged", "cap:SYS_ADMIN"}:
+            continue
+        for path, value in release_agents(d["pid"], proc):
+            if (str(cid), "release_agent") in seen_escape:
+                break
+            seen_escape.add((str(cid), "release_agent"))
+            drift_boxes.add(str(cid))
+            out.append({
+                "sev": "crit", "kind": "container_escape", "set": "container_escape", "item": keys(d)[0],
+                "detail": tr("container {cid} ({image}) set a cgroup release_agent the host kernel runs as root: "
+                             "{value} ({path})", cid=cid[:12], image=keys(d)[0], value=value[:160], path=path),
+                "why": tr("the kernel runs that program on the host, as root, when the cgroup empties: a container "
+                          "escape. With --enforce the container is frozen whole"),
+                "target": {"exe": value.split()[0] if value.split() else value, "pids": [d["pid"]],
+                           "container": d["box"], "image": keys(d)[0], "cgroup": d["box"].get("cgroup"),
+                           "escaped": "helper", "drift": True},
+                "fp_key": f"container_escape|{cid[:12]}|release_agent"})
+    # 2 y 3 · lo que vio el hilo de exec, lo que ya está fuera en este barrido y lo que salió de su cgroup
     candidates = list(drain())
     for d in procs:
         where = escaped(d["pid"], proc, host)
-        if where:
-            candidates.append({"pid": d["pid"], "exe": d.get("exe"), "box": d["box"], "escaped": where,
-                               "tool": False, "image": d.get("image"), "start": d.get("start")})
+        if not where:
+            continue
+        age = _age(d.get("start"), proc) if d.get("start") is not None else None
+        if (age is not None and age < ESCAPE_MIN_AGE_S) or _comm(d["pid"], proc).startswith("runc:"):
+            continue   # O2: `runc init` aún sin su espacio de montaje; si sigue fuera, lo ve el barrido siguiente
+        candidates.append({"pid": d["pid"], "exe": d.get("exe"), "box": d["box"], "escaped": where,
+                           "tool": False, "image": d.get("image"), "start": d.get("start"),
+                           "drift": bool(d.get("drift"))})
+    for m in moved or ():
+        age = _age(m.get("start"), proc) if m.get("start") is not None else None
+        if age is None or age >= ESCAPE_MIN_AGE_S:
+            candidates.append({**m, "escaped": "cgroup", "tool": False})
+            drift_boxes.add(str((m.get("box") or {}).get("id")))   # salir a mano del cgroup ya es un acto hostil
+    candidates.sort(key=lambda ev: ev.get("escaped") != "cgroup")   # lo más grave primero: no lo tapa otro igual
     for ev in candidates:
         box = ev["box"]
-        image = ev.get("image") or _image({"box": box, "image": (by_box.get(str(box.get("id"))) or {}).get("image")})
+        ref = by_box.get(str(box.get("id"))) or {}
+        item, names = keys({"box": box, "image": ev.get("image") or ref.get("image")})
+        exe = str(ev.get("exe") or "")
+        if RUNTIME_HELPERS.match(os.path.basename(exe)):
+            continue
         if ev.get("escaped"):
-            key = (str(box.get("id")), ev.get("exe"))
-            if key in seen_escape or image in known_escape:
+            key = (str(box.get("id")), exe, ev["escaped"] == "cgroup")
+            if key in seen_escape:
                 continue
             seen_escape.add(key)
-            if learning:
-                learn["container_escape"].append(image)
+            # O2: congelar solo con drift (lo soltado en el contenedor, o un proceso suyo que no venía en la imagen) o
+            # si salió de su cgroup a mano; sin eso (el nsenter de serie de un driver CSI), alto, aviso y se aprende
+            drift = bool(ev.get("drift")) or str(box.get("id")) in drift_boxes or ev["escaped"] in ("cgroup", "helper")
+            if not drift and names & known_escape:
                 continue
+            if learning and not drift:
+                learn["container_escape"].append(item)
+                continue
+            what = {"mnt": tr("mount namespace"), "root": tr("root directory"),
+                    "cgroup": tr("host's cgroups (it moved itself out of the container)"),
+                    "helper": tr("kernel helper (release_agent)")}.get(ev["escaped"], ev["escaped"])
             out.append({
-                "sev": "crit", "kind": "container_escape", "set": "container_escape", "item": image,
+                "sev": "crit" if drift else "high", "kind": "container_escape", "set": "container_escape",
+                "item": item,
                 "detail": tr("a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} "
-                             "(pid {pid})", cid=str(box.get("id"))[:12], image=image,
-                             what=tr("mount namespace") if ev["escaped"] == "mnt" else tr("root directory"),
-                             exe=ev.get("exe"), pid=ev.get("pid")),
-                "why": tr("from there it sees and changes the host's files as the host: a container escape (nsenter, "
-                          "a mounted host disk, a runtime socket). With --enforce the container is frozen whole"),
-                "target": {"exe": ev.get("exe"), "pids": [ev["pid"]], "container": box, "image": image,
-                           "cgroup": box.get("cgroup"), "escaped": ev["escaped"],
+                             "(pid {pid})", cid=str(box.get("id"))[:12], image=item, what=what, exe=exe,
+                             pid=ev.get("pid")),
+                "why": (tr("from there it sees and changes the host's files as the host: a container escape (nsenter, "
+                           "a mounted host disk, a runtime socket). With --enforce the container is frozen whole")
+                        if drift else
+                        tr("from there it sees and changes the host's files as the host. It runs what came in its image "
+                           "and nothing was dropped in the container: some storage and network drivers do it by "
+                           "design, so it is not frozen. If this image does it on purpose: arx accept")),
+                "target": {"exe": exe, "pids": [ev["pid"]] if ev.get("pid") else [], "container": box, "image": item,
+                           "cgroup": box.get("cgroup"), "escaped": ev["escaped"], "drift": drift,
                            **({"births": {str(ev["pid"]): ev["start"]}} if ev.get("start") else {})},
-                "fp_key": f"container_escape|{str(box.get('id'))[:12]}|{ev.get('exe')}"})
-        elif ev.get("tool") and image not in known_escape:
+                "fp_key": f"container_escape|{str(box.get('id'))[:12]}|{exe}"})
+        elif ev.get("tool") and not names & known_escape:
             if learning:
-                learn["container_escape"].append(image)
+                learn["container_escape"].append(item)
                 continue
             out.append({
-                "sev": "high", "kind": "container_breakout_tool", "set": "container_escape", "item": image,
+                "sev": "high", "kind": "container_breakout_tool", "set": "container_escape", "item": item,
                 "detail": tr("inside container {cid} ({image}) someone ran {exe}: {argv}", cid=str(box.get("id"))[:12],
-                             image=image, exe=os.path.basename(str(ev.get("exe"))),
-                             argv=" ".join(ev.get("argv") or [])[:160]),
+                             image=item, exe=os.path.basename(exe), argv=" ".join(ev.get("argv") or [])[:160]),
                 "why": tr("namespace tools, mount, chroot or a container runtime client inside a container are the "
                           "steps of an escape to the host; an application does not need them. If this image does it "
                           "by design: arx accept"),
-                "target": {"exe": ev.get("exe"), "pids": [ev["pid"]], "container": box, "image": image},
-                "fp_key": f"container_breakout_tool|{str(box.get('id'))[:12]}|{os.path.basename(str(ev.get('exe')))}"})
-    # 4 · el socket del runtime, solo en los contenedores que lo tienen montado
+                "target": {"exe": exe, "pids": [ev["pid"]], "container": box, "image": item},
+                "fp_key": f"container_breakout_tool|{str(box.get('id'))[:12]}|{os.path.basename(exe)}"})
+    # 4 · el socket del runtime, solo en los contenedores que lo tienen montado (o /run del host entero)
     with_socket = {cid: d for cid, d in by_box.items()
-                   if any(w.startswith("socket:") for w in (_risky_cache.get(cid) or {}).get("why", []))}
+                   if any(w.startswith(("socket:", "mount:host-run"))
+                          for w in (_risky_cache.get(cid) or {}).get("why", []))}
     if with_socket:
         try:
             pairs = unix_peers(peers)
@@ -455,22 +661,39 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None) 
                 if cid not in with_socket:
                     continue
                 hit = _socket_inodes(d["pid"], proc) & set(pairs)
-                image = _image(d)
-                if not hit or image in known_sock:
+                item, names = keys(d)
+                if not hit or names & known_sock:
                     continue
-                if learning:
-                    learn["ctr_runtime_socket"].append(image)
+                if learning or _fresh(_image(d), images):
+                    learn["ctr_runtime_socket"].append(item)
                     continue
                 sock = pairs[min(hit)][0]
                 out.append({
-                    "sev": "high", "kind": "ctr_runtime_socket", "set": "ctr_runtime_socket", "item": image,
+                    "sev": "high", "kind": "ctr_runtime_socket", "set": "ctr_runtime_socket", "item": item,
                     "detail": tr("{exe} in container {cid} ({image}) is talking to the host's {sock}", exe=d.get("exe"),
-                                 cid=cid[:12], image=image, sock=sock),
+                                 cid=cid[:12], image=item, sock=sock),
                     "why": tr("whoever talks to the container runtime's socket can start a privileged container with "
                               "the host's disk inside: it is root on the host. Some tools do it by design (Portainer, "
                               "Traefik): if this one is yours, arx accept"),
-                    "target": {"exe": d.get("exe"), "pids": [d["pid"]], "container": d["box"], "image": image,
+                    "target": {"exe": d.get("exe"), "pids": [d["pid"]], "container": d["box"], "image": item,
                                "socket": sock},
                     "fp_key": f"ctr_runtime_socket|{cid[:12]}|{d.get('exe')}"})
                 with_socket.pop(cid, None)
     return out, {k: sorted(set(v)) for k, v in learn.items() if v}
+
+
+def release_agents(pid: int, proc: str = PROC) -> list[tuple[str, str]]:
+    """(ruta, valor) de los release_agent de las jerarquías cgroup v1 que ve el contenedor de `pid`, cuando apuntan a
+    un programa que no es de un paquete (systemd pone el suyo en un host con cgroup v1: ese no)."""
+    from arx.modules import tamper
+    out = []
+    for line in _read(f"{proc}/{pid}/mountinfo", 1 << 20).splitlines():
+        head, _, tail = line.partition(" - ")
+        f, t = head.split(), tail.split()
+        if len(f) < 5 or not t or t[0] != "cgroup":
+            continue
+        path = f"{proc}/{pid}/root{_unescape(f[4])}/release_agent"
+        value = _read(path, 4096).strip()
+        if value and tamper._program_risk(value if value.startswith("|") else "|" + value) == "crit":
+            out.append((_unescape(f[4]) + "/release_agent", value))
+    return out[:4]

@@ -276,17 +276,17 @@ def cgroup_path(cg_id: int | None, now: float | None = None) -> str | None:
     return out.get(cg_id)
 
 
-def _imds_cgroups(elems=None) -> dict:
+def _imds_cgroups(elems=None, elems3=None) -> dict:
     """(uid, puerto de origen) → cgroup de nivel 2 del socket de cada flujo que habló con los metadatos (del set de la
-    regla), y uid → el más reciente de esa cuenta (el que más vida le queda) para lo que no case por flujo."""
+    regla), uid → el más reciente de esa cuenta (el que más vida le queda) para lo que no case por flujo, y
+    ("l3", uid, puerto) → el de nivel 3 (el pod de Kubernetes, revisión O13)."""
     from arx.modules import imds, nftnl
     out: dict = {}
     if elems is None:
         elems = nftnl.set_elements(imds.FLOW_SET)
-    if not isinstance(elems, list):
-        return out
+        elems3 = nftnl.set_elements(imds.FLOW3_SET) if elems3 is None else elems3
     best: dict = {}
-    for e in elems:
+    for e in elems if isinstance(elems, list) else []:
         f = nftnl._fields(e.get("key") or b"", (4, 8, 2)) or nftnl._fields(e.get("key") or b"", (4, 8))
         if not f:
             continue
@@ -297,35 +297,73 @@ def _imds_cgroups(elems=None) -> dict:
             best[uid] = (left, cg)
     for uid, (_left, cg) in best.items():
         out[uid] = cgroup_path(cg)
+    for e in elems3 if isinstance(elems3, list) else []:
+        f = nftnl._fields(e.get("key") or b"", (4, 8, 2))
+        if f:
+            out[("l3", struct.unpack("=I", f[0])[0], struct.unpack("!H", f[2])[0])] = \
+                cgroup_path(struct.unpack("=Q", f[1])[0])
     return out
 
 
 def image_of(what) -> str | None:
-    """La imagen de un contenedor por su IP (red bridge: lo que pasa por FORWARD) o por su caja (red del host)."""
+    """El repositorio de la imagen de un contenedor (sin tag ni digest: no cambia al actualizarla, revisión O2) por su
+    IP (red bridge o de un pod: lo que pasa por FORWARD) o por su caja (red del host)."""
     from arx.modules import containers
     if isinstance(what, dict):
+        name = containers.image_name(what)
+        if name:
+            return name
         if what.get("runtime") == "docker":
             img = containers._docker_image_id(str(what.get("id") or ""))
             s = containers._summary(str(what.get("id") or ""))
-            return (s or {}).get("image") or img
+            return containers.repository((s or {}).get("image") or "") or img
         return None
-    s = containers._by_ip(str(what or ""))
-    return (s or {}).get("image") if s else None
+    s = containers.by_ip(str(what or ""))
+    return (containers.repository(s.get("image") or "") or None) if s else None
+
+
+_fresh_seen: dict[str, str] = {}
 
 
 def _image_fresh(base: dict):
-    """¿Es una imagen en sus primeros minutos (lo que una imagen nueva hace al arrancar se aprende, como container_exec)?"""
+    """¿Es una imagen en sus primeros minutos (lo que una imagen nueva hace al arrancar se aprende, como container_exec)?
+    Por el id (`meta.container_images`, lo que anota guard) o por el repositorio (`meta.container_repos`): la primera
+    vez que se ve un repositorio se anota (antes, uno sin anotar era «nuevo» siempre y se aprendía todo)."""
     from datetime import datetime, timedelta, timezone
 
     from arx.modules import baseline
-    first = (base.get("meta") or {}).get("container_images") or {}
-    grace = (datetime.now(timezone.utc) - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
+    meta = base.get("meta") or {}
+    first = {**(meta.get("container_images") or {}), **(meta.get("container_repos") or {}), **_fresh_seen}
+    now = datetime.now(timezone.utc)
+    grace = (now - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
 
     def fresh(who: str) -> bool:
         img = who.split(":", 1)[1] if who.startswith("image:") else ""
+        if not img:
+            return False
         seen = first.get(img)
-        return seen is None or seen >= grace
+        if seen is None:
+            seen = first[img] = _fresh_seen[img] = now.isoformat(timespec="seconds")
+        return seen >= grace
     return fresh
+
+
+def _save_fresh_seen() -> None:
+    """Lo anotado en este barrido, a `meta.container_repos` (acotado)."""
+    if not _fresh_seen:
+        return
+    from arx import config
+    from arx.modules import baseline
+    with config.locked("baseline"):
+        b = baseline.load()
+        if b:
+            repos = b["meta"].setdefault("container_repos", {})
+            for k, v in _fresh_seen.items():
+                repos.setdefault(k, v)
+            for old in sorted(repos, key=repos.get)[:max(0, len(repos) - baseline.IMAGES_MAX)]:
+                repos.pop(old, None)
+            baseline.save(b)
+    _fresh_seen.clear()
 
 
 # ── el barrido ───────────────────────────────────────────────────────────────
@@ -362,7 +400,10 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     from arx.modules import baseline, beacon, ctrescape, dnstunnel, imds, netnew, webrce
     sets = sets if sets is not None else (base.get("sets") or {})
     meta = base.get("meta") or {}
-    learning = not meta.get("sealed") or baseline.in_maturation(base)
+    if not meta.get("cobred_since"):
+        _quiet(baseline.mark_cobred_since, None)
+    # revisión O1: también en los 7 días desde el primer barrido de 0.1.2 (un host ya sellado que se actualiza)
+    learning = not meta.get("sealed") or baseline.in_maturation(base) or baseline.cobred_learning(base)
     out: list[dict] = []
     _quiet(_recheck_rules, None)
     admins = None
@@ -381,6 +422,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
                                                  image_fresh=_image_fresh(base), now=now), ([], []))
         out += found
         _quiet(lambda: _learn(imds.SET_KEY, learn), None)
+        _quiet(_save_fresh_seen, None)
     containers_use = any(str(x).startswith(("image:", "container:")) for x in sets.get(imds.SET_KEY) or ())
     out += [f for f in _quiet(lambda: imds.posture(containers_use, now), [])
             if f.get("item") not in set(sets.get("imds_posture") or ())]
@@ -409,7 +451,10 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     _quiet(lambda: _learn("ssh_out", learn_out), None)
     _quiet(lambda: _learn("ssh_lateral", learn_lat), None)
     # H3 · contenedores
-    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets), ([], {}))
+    fresh = _image_fresh(base)
+    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets, images=lambda image: fresh(f"image:{image}")),
+                            ([], {}))
+    _quiet(_save_fresh_seen, None)
     out += found
     for key, items in (learned or {}).items():
         _quiet(lambda key=key, items=items: _learn(key, items), None)

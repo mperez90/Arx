@@ -1227,6 +1227,8 @@ def _container_scan_now(proc_root: str) -> list[dict]:
         return []
     alive, out = set(), []
     flags: dict[str, set] = {"rootless": set(), "undecided": set()}
+    outside: list[tuple] = []   # (pid, padre, inicio, exe) de lo que no está en ningún contenedor (revisión S10)
+    pid_box: dict[int, dict] = {}
     for name in entries:
         if not name.isdigit():
             continue
@@ -1250,8 +1252,11 @@ def _container_scan_now(proc_root: str) -> list[dict]:
                     drift = True if volume else drift
                 _drift_seen[key] = (box, image, drift, upper, volume)
         hit = _drift_seen.get(key)
+        if not hit:
+            outside.append((int(name), parent, start, exe))
         if hit:
             box, image, drift, upper, volume = hit
+            pid_box[int(name)] = {"box": box, "image": image}
             if box.get("rootless"):
                 flags["rootless"].add(image)
             if drift is None:
@@ -1265,7 +1270,22 @@ def _container_scan_now(proc_root: str) -> list[dict]:
     for key in set(_drift_seen) - alive:
         _drift_seen.pop(key, None)
     _image_flags.update(flags)
+    # S10: tras `setns` al host, escribir el propio pid en el cgroup.procs de una unidad del host antes del exec dejaba
+    # el proceso fuera de todo contenedor. Su padre sigue dentro: un proceso fuera de los contenedores cuyo padre está
+    # en uno ha salido de él (nada legítimo lo hace: `docker exec` entra, no sale)
+    _moved[:] = [{"pid": pid, "exe": exe, "box": pid_box[parent]["box"], "image": pid_box[parent]["image"],
+                  "start": start, "parent": parent}
+                 for pid, parent, start, exe in outside if parent in pid_box][:64]
     return out
+
+
+_moved: list[dict] = []
+
+
+def moved_out_of_containers(proc_root: str = "/proc") -> list[dict]:
+    """Los procesos que salieron del cgroup de su contenedor (del último recorrido de container_processes)."""
+    container_processes(proc_root)
+    return list(_moved)
 
 
 def _ns_pid(proc_root: str, name: str) -> int | None:
@@ -1287,12 +1307,13 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def _escalate_drift(sev: str, box: dict) -> str:
+def _escalate_drift(sev: str, box: dict, volume: str | None = None) -> str:
     """0.1.2 · cobertura-red (revisión 0.1.2, 06-H3): un programa soltado en un contenedor privilegiado, con el socket del
-    runtime o con el disco del host dentro es un paso del escape: crítico (con --enforce, el contenedor se congela)."""
+    runtime o con el disco del host dentro es un paso del escape: crítico (con --enforce, el contenedor se congela).
+    Revisión O3: lo que corre desde un volumen no sube (el workspace de un runner de CI)."""
     from arx.modules import ctrescape
     try:
-        return ctrescape.escalate(sev, box)
+        return ctrescape.escalate(sev, box, volume)
     except Exception:  # noqa: BLE001
         return sev
 
@@ -1322,7 +1343,7 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
                "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else
                "med" if g.get("volume") else "high")
         box = g["box"]
-        sev = _escalate_drift(sev, box)   # 0.1.2 · cobertura-red (06-H3): dentro de un contenedor que puede escapar
+        sev = _escalate_drift(sev, box, g.get("volume"))   # 0.1.2 · cobertura-red (06-H3, revisión O3)
         who = ", ".join(map(str, sorted(g["pids"]))) or tr("{v}, already ended", v=", ".join(map(str, g["ended"])))
         out.append({
             "sev": sev, "kind": "container_drift",

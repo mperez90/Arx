@@ -40,6 +40,7 @@ ADDRS6 = ("fd00:ec2::254", "fd00:ec2::23")
 PORT = 80
 PREFIX_OUT, PREFIX_FWD, PREFIX_RESP = "arximds:", "arximdf:", "arximdr:"
 FLOW_SET = "imds_flow"            # uid . cgroup de nivel 2 . puerto de origen de cada flujo (5.13+)
+FLOW3_SET = "imds_flow3"          # lo mismo con el nivel 3: el pod de Kubernetes de un Burstable/BestEffort (O13)
 RL_SET, RL_FWD4, RL_FWD6 = "imds_rl", "imds_rlf4", "imds_rlf6"   # el límite por cuenta (por IP de origen en FORWARD)
 RATE_EACH = "10/second burst 20 packets"
 RATE = "20/second burst 40 packets"
@@ -228,6 +229,9 @@ def principal(ev: dict, cgroup: str | None = None, image_of=None) -> tuple[str, 
             img = image_of(box) if image_of else None
             return (f"image:{img}", f"container image {img}") if img else \
                 (f"container:{box['runtime']}", f"container {box['runtime']} {box['id'][:12]}")
+        pod = containers.pod_of(cg)   # revisión O13: un pod con hostNetwork no es «uid:root»
+        if pod:
+            return f"pod:{pod}", f"Kubernetes pod {pod} (host network)"
         m = _SERVICE_RE.search(cg)
         if m and m.group(1) in ("cron.service", "crond.service", "atd.service"):
             return f"cron:{user or uid}", f"scheduled job of {user or uid}"
@@ -266,6 +270,8 @@ def judge(events: list[dict], known, learning: bool, cgroups: dict | None = None
         cg = None
         if ev.get("via") == "host":   # el cgroup de ESE flujo (cuenta y puerto de origen); si no, el último de la cuenta
             cg = (cgroups or {}).get((ev.get("uid"), ev.get("sport"))) or (cgroups or {}).get(ev.get("uid"))
+            if cg and "kubepods" in cg:   # O13: con el nivel 2 solo se ve la clase del pod; el 3 dice cuál
+                cg = (cgroups or {}).get(("l3", ev.get("uid"), ev.get("sport"))) or cg
         who, label = principal(ev, cg, image_of)
         cat = ev.get("cat")
         grp = "cred" if cat in ("cred", "secret", "token") else "meta"
@@ -337,13 +343,15 @@ def rules_text(present: str, group: int, cgroup_key: bool = True) -> str:
                   or ("limit rate" in t and "@imds_r" not in t) for t in texts)
           and sum(f"@{RL_SET} " in t for t in texts) == 2
           and sum("@imds_rlf" in t for t in texts) == 2
-          and sum(f"@{FLOW_SET} " in t for t in texts) == (2 if cgroup_key else 0))
+          and sum(f"@{FLOW_SET} " in t for t in texts) == (2 if cgroup_key else 0)
+          and sum(f"@{FLOW3_SET} " in t for t in texts) == (2 if cgroup_key else 0))
     lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
     if "set imds_seen " in present:
         lines.append("delete set inet arx imds_seen")
-    if cgroup_key and f"set {FLOW_SET} " not in present:
-        lines.append(f"add set inet arx {FLOW_SET} {{ typeof meta skuid . socket cgroupv2 level 2 . tcp sport; "
-                     f"flags dynamic, timeout; timeout 10m; size 8192; }}")
+    for name, level in ((FLOW_SET, 2), (FLOW3_SET, 3)):
+        if cgroup_key and f"set {name} " not in present:
+            lines.append(f"add set inet arx {name} {{ typeof meta skuid . socket cgroupv2 level {level} . tcp sport; "
+                         f"flags dynamic, timeout; timeout 10m; size 8192; }}")
     for name, typ in ((RL_SET, "uid"), (RL_FWD4, "ipv4_addr"), (RL_FWD6, "ipv6_addr")):
         if f"set {name} " not in present:
             lines.append(f"add set inet arx {name} {{ type {typ}; flags dynamic, timeout; timeout 1m; size 4096; }}")
@@ -355,9 +363,10 @@ def rules_text(present: str, group: int, cgroup_key: bool = True) -> str:
             lines.append(f"add set inet arx {dset} {{ type {'ipv4_addr' if fam == 'ip' else 'ipv6_addr'}; "
                          f"elements = {{ {', '.join(addrs)} }}; }}")
         if not ok:
-            if cgroup_key:
-                lines.append(f"add rule inet arx output {match} "
-                             f"update @{FLOW_SET} {{ meta skuid . socket cgroupv2 level 2 . tcp sport }}")
+            if cgroup_key:   # cada anotación en su regla: sin ese nivel de cgroup, la regla no casa y nada más
+                for name, level in ((FLOW_SET, 2), (FLOW3_SET, 3)):
+                    lines.append(f"add rule inet arx output {match} "
+                                 f"update @{name} {{ meta skuid . socket cgroupv2 level {level} . tcp sport }}")
             lines.append(f"add rule inet arx output {match} update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }} "
                          f"log prefix \"{PREFIX_OUT}\" group {group}")
             lines.append(f"add rule inet arx forward {match} update @{fwd} {{ {fam} saddr limit rate {RATE_EACH} }} "

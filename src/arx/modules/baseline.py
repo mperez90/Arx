@@ -900,6 +900,32 @@ def in_maturation(base: dict, now=None) -> bool:
     return within
 
 
+COBRED_LEARN_DAYS = 7
+
+
+def cobred_learning(base: dict, now=None) -> bool:
+    """0.1.2 · cobertura-red (revisión O1): ¿dentro de la ventana de aprendizaje de los conjuntos nuevos (COB_RED_SETS)?
+    Al actualizar un host ya sellado, lo que hacía antes de 0.1.2 (un driver CSI, Traefik con el socket, un backup que
+    pide credenciales a los metadatos) no tenía base: se aprende 7 días desde el primer barrido de 0.1.2
+    (`meta.cobred_since`, con la misma marca monótona que la maduración), como H9 adopta lo que ya había."""
+    meta = base.get("meta") or {}
+    since = _parse(meta.get("cobred_since"))
+    if since is None:
+        return True
+    now = now or datetime.now(timezone.utc)
+    return (_maturation_hwm(now) - since) <= timedelta(days=COBRED_LEARN_DAYS)
+
+
+def mark_cobred_since() -> None:
+    """La primera vez que corre la cobertura de 0.1.2 con esta base: empieza su ventana de aprendizaje."""
+    with config.locked("baseline"):
+        b = load()
+        if not b or (b.get("meta") or {}).get("cobred_since"):
+            return
+        b["meta"]["cobred_since"] = _now()
+        save(b)
+
+
 def maturity(base: dict) -> dict:
     """Cuán madura es la base: abarca ≥24 h, muestras en las 4 franjas de 6 h UTC, y las 3 últimas no aportaron
     nada nuevo. No bloquea nada; se calcula y se muestra. Un reloj que retrocede no la adelanta (el lapso se mide

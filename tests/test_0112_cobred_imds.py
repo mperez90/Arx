@@ -181,12 +181,14 @@ class Judge(unittest.TestCase):
         chain = "table inet arx {\n\tchain output {\n"
         rules = ["ip daddr @imds_dst4 tcp dport 80 update @imds_flow { x }",
                  "ip6 daddr @imds_dst6 tcp dport 80 update @imds_flow { x }",
+                 "ip daddr @imds_dst4 tcp dport 80 update @imds_flow3 { x }",
+                 "ip6 daddr @imds_dst6 tcp dport 80 update @imds_flow3 { x }",
                  'ip daddr @imds_dst4 update @imds_rl { meta skuid limit rate 10/second } log prefix "arximds:"',
                  'ip6 daddr @imds_dst6 update @imds_rl { meta skuid limit rate 10/second } log prefix "arximds:"',
                  'ip daddr @imds_dst4 update @imds_rlf4 { ip saddr limit rate 10/second } log prefix "arximdf:"',
                  'ip6 daddr @imds_dst6 update @imds_rlf6 { ip6 saddr limit rate 10/second } log prefix "arximdf:"',
                  "ip saddr @imds_dst4 x", "ip6 saddr @imds_dst6 x"]
-        present = "set imds_flow {\nset imds_rl {\nset imds_rlf4 {\nset imds_rlf6 {\nset imds_dst4 {\n" \
+        present = "set imds_flow {\nset imds_flow3 {\nset imds_rl {\nset imds_rlf4 {\nset imds_rlf6 {\nset imds_dst4 {\n" \
                   "set imds_dst6 {\n" + chain + "".join(f"\t\t{r} # handle {i}\n" for i, r in enumerate(rules, 10))
         self.assertEqual(imds.rules_text(present, 9), "")
         # la versión anterior de esta ronda (cgroup y log en la misma regla): se rehace

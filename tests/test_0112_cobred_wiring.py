@@ -41,12 +41,27 @@ class Wiring(unittest.TestCase):
         netcover._imds_cgroups = lambda elems=None: {}
         self.addCleanup(setattr, netcover, "_imds_cgroups", real)
 
-    def _base(self, sealed: bool, maturing: bool = False) -> dict:
+    def _base(self, sealed: bool, maturing: bool = False, upgraded_days: int | None = 30) -> dict:
         from datetime import datetime, timedelta, timezone
         at = datetime.now(timezone.utc) - timedelta(days=1 if maturing else 30)
         b = {"meta": {"sealed": sealed, "sealed_at": at.isoformat()}, "sets": {}}
+        if upgraded_days is not None:
+            b["meta"]["cobred_since"] = (datetime.now(timezone.utc) - timedelta(days=upgraded_days)).isoformat()
         baseline.save(b)
         return b
+
+    def test_a_sealed_host_that_upgrades_learns_the_new_sets_for_seven_days(self):
+        """Revisión O1: sellado hace un mes y actualizado ahora: lo que ya hacía (un backup que pide credenciales a
+        los metadatos) se aprende; la ventana se cuenta desde el primer barrido de 0.1.2."""
+        base = self._base(sealed=True, upgraded_days=None)
+        imds.note(imds.PREFIX_OUT, ME, packet(CRED))
+        self.assertEqual([f for f in netcover.sweep(base) if f["kind"] == "imds_access"], [])
+        b = baseline.load()
+        self.assertTrue(b["meta"].get("cobred_since"))
+        self.assertIn(f"uid:{pwd.getpwuid(ME).pw_name}|cred", b["sets"].get("imds_access") or {})
+        self.assertTrue(baseline.cobred_learning(b))
+        b = self._base(sealed=True, upgraded_days=8)
+        self.assertFalse(baseline.cobred_learning(b))
 
     def test_while_learning_it_learns_into_the_baseline_and_says_nothing(self):
         base = self._base(sealed=True, maturing=True)
