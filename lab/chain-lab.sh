@@ -52,9 +52,16 @@ gpg --homedir "$W/g-legacy" --batch --pinentry-mode loopback --passphrase '' \
 gpg --homedir "$W/g-legacy" --batch --armor --export > "$W/legacy.asc"
 gpg --homedir "$W/g-other" --batch --pinentry-mode loopback --passphrase '' \
   --quick-gen-key "Mallory <m@invalid>" rsa3072 sign,cert 7d 2>/dev/null
-bash tools/repo-key/repo-key.sh init "$W/g-primary" "$W/g-legacy" >/dev/null 2>&1
-bash tools/repo-key/repo-key.sh export-ci "$W/g-primary" "$W/ci.asc" "$W/g-legacy" >/dev/null 2>&1
-bash tools/repo-key/repo-key.sh publish "$W/g-primary" "$W/pub.asc" "$W/legacy.asc" >/dev/null 2>&1
+for step_args in "init $W/g-primary $W/g-legacy" "export-ci $W/g-primary $W/ci.asc $W/g-legacy" \
+                 "publish $W/g-primary $W/pub.asc $W/legacy.asc"; do
+  # shellcheck disable=SC2086
+  if ! bash tools/repo-key/repo-key.sh $step_args > "$W/repo-key.log" 2>&1; then
+    fail "repo-key.sh ${step_args%% *}"; cat "$W/repo-key.log"; exit 1
+  fi
+done
+python3 packaging/pgp.py show "$W/pub.asc" | sed 's/^/    /'
+python3 packaging/pgp.py show "$W/pub.asc" | grep -q '(modern)' && pass "la llave nueva es moderna (primaria que solo certifica + subclaves)" \
+  || fail "la llave nueva no es moderna"
 mkdir -m 700 "$W/g-ci"
 gpg --homedir "$W/g-ci" --batch --import "$W/ci.asc" 2>/dev/null
 SIG=$(GNUPGHOME="$W/g-ci" python3 packaging/pgp.py ci-signers "$W/pub.asc" 2>/dev/null) \
@@ -62,6 +69,7 @@ SIG=$(GNUPGHOME="$W/g-ci" python3 packaging/pgp.py ci-signers "$W/pub.asc" 2>/de
 eval "$(printf '%s\n' "$SIG" | sed -n 's/^\(ARX_REPO_[A-Z_]*\)=\(.*\)$/export \1="\2"/p')"
 NEWPRIMARY=$(printf '%s' "${ARX_REPO_SIGNED_BY:-}" | cut -d, -f1)
 [ "$(printf '%s' "$ARX_REPO_KEY" | wc -w)" -eq 2 ] && pass "dos firmantes: $ARX_REPO_KEY" || fail "firmantes: ${ARX_REPO_KEY:-}"
+[ "${ARX_REPO_KEY%%!*}" != "$NEWPRIMARY" ] && pass "firma la subclave, nunca la primaria nueva" || fail "firma la primaria nueva"
 
 step "2. repositorios y release, como los jobs repos y release"
 PORT=$((20000 + RANDOM % 20000))
