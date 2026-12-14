@@ -785,6 +785,7 @@ class SuspendActuatorTests(unittest.TestCase):
         self.assertEqual(self.r.recent_actions(), [])  # tampoco gasta el freno de seguridad
 
     def test_refuses_protected_exe(self):
+        system_binaries(self)   # 0.1.2, 03-H1: el sshd del sistema por su identidad, como en un servidor
         o = self.r.handle(self._exe("/usr/sbin/sshd"), enforce=True, cfg={})
         self.assertEqual(self.kills, [])
         self.assertEqual(o["tier"], 0)  # intocable: baja a observar antes de ejecutar
@@ -2558,6 +2559,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
         self.assertIn("directorio del sistema", out)
 
     def test_critical_processes_are_never_killed(self):
+        system_binaries(self)   # 0.1.2, 03-H1: el sshd del sistema por su identidad, como en un servidor
         with mock.patch.object(self.r.os, "kill") as kill:
             out = self.r._execute_tier2(self._exe("/usr/sbin/sshd"))
         kill.assert_not_called()
