@@ -473,7 +473,10 @@ def execute(j: dict, finding: dict, outcome: dict, cfg: dict, authorized: bool =
     mismos el candado (no es reentrante)."""
     from arx.modules import response
     if j.get("decided") == "escalate":
-        return False, _ask_you(j, finding, cfg)
+        asked = _ask_you(j, finding, cfg)
+        if j.get("ai_pending"):   # tercera ronda (O-B): el aviso lleva el botón de autorizar esa propuesta
+            outcome["ai_pending_id"] = j["ai_pending"]
+        return False, asked
     if not j.get("execute") or not (enforce or authorized):
         return False, ""
     a = j["decided"]
@@ -584,6 +587,7 @@ def _ask_you(j: dict, finding: dict, cfg: dict | None = None) -> str:
                      "ai_reason": str(j.get("reason") or "")[:300], "ai_model": j.get("model"),
                      "ai_incident": j.get("id"), "bfp": j.get("bfp")})
         response._save_pending(pend)
+    j["ai_pending"], j["proposal"] = pid, text
     return tr("waiting for your word:  arx authorize {pid}", pid=pid)
 
 
@@ -640,6 +644,8 @@ def lines(j: dict, done: str, arx_status: str | None) -> str:
                  a=tr(j["decided"]), impact=j.get("impact") or "", s=arx_status or tr("none"))
     elif j.get("why_not"):
         did = tr("I did not act on my own: {why}", why=j["why_not"])
+        if j.get("proposal") and done:   # tercera ronda (O-B): qué propone y cómo autorizarlo, no solo por qué no
+            did += "\n→ " + j["proposal"] + " · " + done
     else:
         did = arx_status or tr("nothing more than Arx's usual response")
     if j.get("reused"):   # tercera ronda: si la alerta usa un veredicto reutilizado, lo dice

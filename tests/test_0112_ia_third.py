@@ -420,5 +420,46 @@ class CertaintySideEffects(_State):
         self.assertIn("author", c["families"])
 
 
+# ── 5 · el escalado dice lo que propone la IA y cómo autorizarlo ──────────────
+class EscalationShowsTheProposal(_State):
+    """O-B (MEDIA): con la certeza nueva, «antes lo contenía, ahora lo propone» es lo habitual, y la alerta decía solo
+    «no actué por mi cuenta: certeza 60»: ni la propuesta, ni `arx authorize ai…`, ni botón."""
+
+    def test_the_alert_carries_the_proposal_the_command_and_the_button(self):
+        from arx.modules import actions
+        f = {"kind": "executables", "sev": "high", "detail": "nuevo /opt/app/bin/worker", "set": "executables",
+             "item": "/opt/app/bin/worker", "target": {"exe": "/opt/app/bin/worker", "pids": [88], "uid": 33}}
+        o = {"fp": "ee" * 32, "tier": 1, "status": "anotado", "new": True}
+        cfg = {"ai": {"shadow": False}}
+        eng = FakeEng([final("threat", 90, "contain")])
+        j = operator.judge({"lead": (f, o), "members": [(f, o)], "title": "t", "sev": "high"}, {"sets": {}}, cfg,
+                           eng_factory=lambda r: eng)
+        self.assertEqual(j["decided"], "escalate")
+        self.assertEqual(j["proposed"], "contain")
+        executed, done = operator.execute(j, f, o, cfg)
+        self.assertFalse(executed)
+        text = operator.lines(j, done, o["status"])
+        pid = next(p["id"] for p in response._load_pending() if p.get("ai_action") == "contain")
+        self.assertTrue(pid.startswith("ai"))
+        self.assertIn("arx authorize " + pid, text)
+        self.assertIn(operator.tr("contain"), text)
+        self.assertIn(j["why_not"], text)
+        offers = actions.offers(f, o)
+        auth = [x for x in offers if x["action"] == "authorize"]
+        self.assertEqual([x["ref"] for x in auth], [pid])
+        self.assertTrue(actions.needs_code(auth[0]), "autorizar una propuesta de la IA pide tu código")
+
+    def test_in_the_shadow_nothing_is_offered(self):
+        from arx.modules import actions
+        f = {"kind": "executables", "sev": "high", "detail": "x", "target": {"exe": "/opt/y", "pids": [89]}}
+        o = {"fp": "ef" * 32, "tier": 1, "status": "anotado", "new": True}
+        eng = FakeEng([final("threat", 90, "contain")])
+        j = operator.judge({"lead": (f, o), "members": [(f, o)], "title": "t", "sev": "high"}, {"sets": {}},
+                           {"ai": {"shadow": True}}, eng_factory=lambda r: eng)
+        _executed, done = operator.execute(j, f, o, {"ai": {"shadow": True}})
+        self.assertNotIn("arx authorize", operator.lines(j, done, o["status"]))
+        self.assertFalse([x for x in actions.offers(f, o) if x["action"] == "authorize"])
+
+
 if __name__ == "__main__":
     unittest.main()
