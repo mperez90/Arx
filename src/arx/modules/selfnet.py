@@ -40,7 +40,8 @@ from arx.i18n import tr
 REFRESH_S = 3600            # cada cuánto se vuelven a resolver los destinos de Arx
 KEEP_S = 24 * 3600          # una IP vista para un destino sigue intocable este tiempo tras la última vez
 MAX_HOSTS = 64              # nombres que se resuelven como mucho
-MAX_ADDRS_PER_HOST = 16     # direcciones por nombre que se guardan como mucho (por resolución)
+MAX_ADDRS_PER_HOST = 8      # direcciones por nombre por resolución (y el doble guardadas): un DNS que contesta cientos
+                            # no llena lo intocable (verificación S-N4)
 MAX_ADDRS = 1024            # direcciones dinámicas en total como mucho
 RESOLVE_BUDGET_S = 30.0     # tiempo total de una resolución (un DNS caído no la alarga más)
 STATIC_TTL_S = 30.0         # lo leído de /proc y de resolv.conf vale esto (se consulta en cada decisión)
@@ -337,17 +338,22 @@ def _refresh_now(cfg: dict | None, resolver, now: float, budget: float | None = 
     deadline = time.monotonic() + (RESOLVE_BUDGET_S if budget is None else budget)
     st = _load_state()
     old = st.get("hosts") or {}
+    old_n = st.get("seen") if isinstance(st.get("seen"), dict) else {}
     fresh: dict[str, dict[str, float]] = {}
+    seen: dict[str, dict[str, int]] = {}
     for host in names:
         prev = {ip: float(t) for ip, t in (old.get(host) or {}).items()
                 if canon(ip) and isinstance(t, (int, float)) and now - float(t) < KEEP_S}
+        counts = {ip: int(n) for ip, n in (old_n.get(host) or {}).items() if ip in prev and isinstance(n, int)}
         got = resolver(host) if time.monotonic() < deadline else []
         for ip in got[:MAX_ADDRS_PER_HOST]:
             if (c := canon(ip)):
                 prev[c] = now
+                counts[c] = min(counts.get(c, 0) + 1, 1000)   # en cuántas resoluciones ha salido (S-N4)
         if prev:
             keep = sorted(prev.items(), key=lambda kv: -kv[1])[:MAX_ADDRS_PER_HOST * 2]
             fresh[host] = dict(keep)
+            seen[host] = {ip: counts.get(ip, 1) for ip, _t in keep}
     total, bounded = 0, {}
     for host, ips in fresh.items():
         if total >= MAX_ADDRS:
@@ -355,7 +361,8 @@ def _refresh_now(cfg: dict | None, resolver, now: float, budget: float | None = 
         room = list(ips.items())[:MAX_ADDRS - total]
         bounded[host] = dict(room)
         total += len(room)
-    config.write_json(_state_path(), {"at": now, "hosts": bounded, "labels": {h: names[h] for h in bounded}})
+    config.write_json(_state_path(), {"at": now, "hosts": bounded, "labels": {h: names[h] for h in bounded},
+                                      "seen": {h: seen.get(h, {}) for h in bounded}})
     with _lock:
         _dynamic.update(sig=None)
 
@@ -430,8 +437,10 @@ def addresses() -> dict[str, str]:
     return out
 
 
-def untouchable(ip) -> str | None:
-    """Por qué esta dirección no recibe nunca un bloqueo ni un corte automático, o None si sí puede."""
+def untouchable(ip, min_seen: int = 1) -> str | None:
+    """Por qué esta dirección no recibe nunca un bloqueo ni un corte automático, o None si sí puede. `min_seen`: para un
+    destino de Arx, en cuántas resoluciones tiene que haber salido (para LEVANTAR un bloqueo ya puesto se piden dos: una
+    respuesta de DNS falsificada no basta, verificación S-N4)."""
     c = canon(ip)
     if c is None:
         return None
@@ -439,7 +448,20 @@ def untouchable(ip) -> str | None:
     if k:
         return _reason(k)
     k = destinations().get(c)
+    if k and min_seen > 1 and resolutions(c) < min_seen:
+        return None
     return _reason(k) if k else None
+
+
+def resolutions(ip: str) -> int:
+    """En cuántas resoluciones ha salido esta IP para algún destino de Arx (la que más)."""
+    st = _load_state()
+    best = 0
+    for host, ips in (st.get("seen") or {}).items():
+        n = (ips or {}).get(ip)
+        if isinstance(n, int) and n > best:
+            best = n
+    return best
 
 
 def raw() -> set[str]:

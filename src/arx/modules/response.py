@@ -1005,6 +1005,9 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             if _handshaked_before(ip):
                 return tr("that address completed connections with this server before these SYN packets, and a "
                           "scan can be forged: alert only")
+            if _load_balancer(ip, cfg):
+                return tr("a load balancer or proxy network you configured (load_balancers), and a scan can be "
+                          "forged: alert only")
         if kind == "intel_ip":
             # 02-H7: una vacuna también puede venir de un SYN falsificado (la pista de escaneo) o equivocarse: nunca
             # contra quien entra de verdad ni contra lo que este host tiene por legítimo
@@ -1327,12 +1330,14 @@ def syn_only(finding: dict) -> bool:
     return finding.get("kind") == "port_scan" or (finding.get("kind") == "intel_ip" and bool(t.get("syn_only")))
 
 
-# Quién completó conexiones ENTRANTES con este servidor (un SYN falsificado no completa ninguna), y desde cuándo, en
-# memoria: lo anota cada barrido (note_inbound_peers). Revisión S6: lo que ya hablaba con el servidor antes de unos SYN
-# sueltos (un proxy, un balanceador, un healthcheck) no se frena por ellos.
+# Quién completó conexiones ENTRANTES con este servidor (un SYN falsificado no completa ninguna), en memoria: lo anota
+# cada barrido (note_inbound_peers). Revisión S6: lo que ya hablaba con el servidor antes de unos SYN sueltos (un proxy,
+# un balanceador, un healthcheck) no se frena por ellos. Verificación S-N5/O-N3: no basta un GET, esperar diez minutos
+# y escanear: hace falta tráfico SOSTENIDO (visto en barridos distintos a lo largo de al menos HANDSHAKE_BEFORE_S), y la
+# última vista se renueva (un balanceador que sigue hablando no caduca a las 24 h de la primera).
 INBOUND_MAX, INBOUND_KEEP_S, HANDSHAKE_BEFORE_S = 4096, 24 * 3600, 600
 _COMPLETED = ("ESTABLISHED", "FIN_WAIT1", "FIN_WAIT2", "TIME_WAIT", "CLOSE_WAIT", "LAST_ACK", "CLOSING")
-_inbound: dict[str, float] = {}
+_inbound: dict[str, dict] = {}   # ip → {"first", "last", "sweeps"}
 
 
 def note_inbound_peers(now: float | None = None) -> int:
@@ -1346,13 +1351,18 @@ def note_inbound_peers(now: float | None = None) -> int:
     except Exception:  # noqa: BLE001
         return 0
     n = 0
+    seen = set()
     for c in conns:
         if c.get("state") in _COMPLETED and c.get("local_port") in listening:
             ip = selfnet.canon(c.get("remote_ip"))
-            if ip and ip not in _inbound:
-                _inbound[ip] = now
-                n += 1
-    for ip in [k for k, t in _inbound.items() if now - t > INBOUND_KEEP_S]:
+            if not ip or ip in seen:
+                continue
+            seen.add(ip)
+            e = _inbound.pop(ip, None) or {"first": now, "last": now, "sweeps": 0}
+            e["last"], e["sweeps"] = now, int(e.get("sweeps") or 0) + 1   # una vista por barrido
+            _inbound[ip] = e          # al final: lo más viejo es lo que se poda
+            n += 1
+    for ip in [k for k, e in _inbound.items() if now - float(e.get("last") or 0) > INBOUND_KEEP_S]:
         _inbound.pop(ip, None)
     while len(_inbound) > INBOUND_MAX:
         _inbound.pop(next(iter(_inbound)))
@@ -1360,9 +1370,31 @@ def note_inbound_peers(now: float | None = None) -> int:
 
 
 def _handshaked_before(ip: str, now: float | None = None) -> bool:
-    first = _inbound.get(selfnet.canon(ip) or ip)
+    """¿Tráfico SOSTENIDO desde esa IP antes de estos SYN? Vista en al menos dos barridos, a lo largo de al menos
+    HANDSHAKE_BEFORE_S, y la primera hace más de eso."""
+    e = _inbound.get(selfnet.canon(ip) or ip)
     now = time.time() if now is None else now
-    return first is not None and first <= now - HANDSHAKE_BEFORE_S
+    if not e:
+        return False
+    first, last = float(e.get("first") or now), float(e.get("last") or 0)
+    return int(e.get("sweeps") or 0) >= 2 and last - first >= HANDSHAKE_BEFORE_S and first <= now - HANDSHAKE_BEFORE_S
+
+
+def _load_balancer(ip: str, cfg: dict | None) -> bool:
+    """¿Está en una de las redes de balanceadores o proxies que configuraste (`load_balancers`: lista de redes)?"""
+    nets = (cfg or {}).get("load_balancers") or []
+    c = selfnet.canon(ip)
+    if c is None or not isinstance(nets, list):
+        return False
+    a = ipaddress.ip_address(c)
+    for n in nets[:256]:
+        try:
+            net = ipaddress.ip_network(str(n), strict=False)
+        except ValueError:
+            continue
+        if a.version == net.version and a in net:
+            return True
+    return False
 
 
 def _baseline_origins() -> set[str]:
@@ -4371,42 +4403,99 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
 _LIFTABLE_TOOLS = ("nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net")
 
 
-def _untouchable_inside(rv: dict) -> str | None:
+def _untouchable_inside(rv: dict, min_seen: int = 1) -> tuple[str | None, str | None]:
+    """(la IP intocable que toca este bloqueo, por qué) o (None, None)."""
     if rv.get("tool") == "nft_net":
         try:
             net = _net_of(rv)
         except ValueError:
-            return None
-        hit = next((ip for ip in selfnet.raw() if ipaddress.ip_address(ip) in net), None)
-        return selfnet.untouchable(hit) if hit else None
-    return selfnet.untouchable(rv.get("ip")) if rv.get("ip") else None
+            return None, None
+        for ip in sorted(selfnet.raw()):
+            if ipaddress.ip_address(ip) in net and (why := selfnet.untouchable(ip, min_seen)):
+                return ip, why
+        return None, None
+    ip = rv.get("ip")
+    why = selfnet.untouchable(ip, min_seen) if ip else None
+    return (str(ip), why) if why else (None, None)
+
+
+def _never_lift(b: dict) -> bool:
+    """Un corte de C2 o el origen de una intrusión: nunca se levantan solos (verificación S-N4/O-N4). Un C2 comparte a
+    menudo IP anycast con un destino de Arx (Cloudflare, donde está también el Worker de la red de Arx); un DNS
+    controlado podría hacerlo coincidir a propósito. Se avisa y decide una persona."""
+    rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+    return rv.get("tool") == "nft_c2" or bool(b.get("origin_of")) or str(b.get("group") or "").startswith("intrusion:")
 
 
 def lift_untouchable(now=None) -> list[dict]:
     """Revisión S8: lo intocable solo se comprobaba al bloquear. Un bloqueo que ya estaba sobre una IP que ahora resuelve
-    a un destino de Arx (el proveedor de IA cambió de dirección, un espejo nuevo) seguía cortando, renovado. Se levanta y
-    se avisa alto: lo que Arx necesita no lo puede tener bloqueado él mismo."""
-    hits = [b for b in _load_blocks() if isinstance(b.get("revert"), dict)
-            and b["revert"].get("tool") in _LIFTABLE_TOOLS and _untouchable_inside(b["revert"])]
-    if not hits:
+    a un destino de Arx (el proveedor de IA cambió de dirección, un espejo nuevo) seguía cortando, renovado.
+
+    Verificación S-N4/O-N4: solo cuenta una IP que ha salido en al menos dos resoluciones; un corte de C2 o el origen de
+    una intrusión no se levantan nunca solos (se avisa); un bloqueo permanente no se borra: queda en suspenso (fuera del
+    kernel, con su decisión intacta) y vuelve a aplicarse si deja de coincidir. El aviso es medio y nombra el destino de
+    Arx y la IP compartida."""
+    now = now or _now()
+    blocks = _load_blocks()
+    hits, resumed = [], []
+    for b in blocks:
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        if rv.get("tool") not in _LIFTABLE_TOOLS:
+            continue
+        ip, why = _untouchable_inside(rv, min_seen=2)
+        if why:
+            hits.append((b, ip, why))
+        elif b.get("suspended_at"):
+            resumed.append(b)
+    if not hits and not resumed:
         return []
-    lifted = []
+    lifted, notices = [], []
     with config.locked():
         blocks = _load_blocks()
-        for b in hits:
-            if b not in blocks:
+        for b in resumed:   # ya no coincide: vuelve (restore_kernel_blocks lo pone en el kernel)
+            for x in blocks:
+                if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert"):
+                    x.pop("suspended_at", None)
+                    x.pop("suspended_why", None)
+            notices.append(("resumed", b, None, None))
+        for b, ip, why in hits:
+            cur = next((x for x in blocks if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert")), None)
+            if cur is None:
                 continue
-            if _is_linux_root() and _apply_revert(b.get("revert")) is None:
+            if _never_lift(cur):
+                if cur.get("shared_notice") != _iso(now)[:10]:
+                    cur["shared_notice"] = _iso(now)[:10]   # un aviso al día, no uno por barrido
+                    notices.append(("kept", cur, ip, why))
+                continue
+            if cur.get("decision") == "permanent":
+                if cur.get("suspended_at"):
+                    continue
+                if _is_linux_root() and _apply_revert(cur.get("revert")) is None:
+                    continue
+                cur["suspended_at"], cur["suspended_why"] = _iso(now), str(why)[:200]
+                notices.append(("suspended", cur, ip, why))
+                continue
+            if _is_linux_root() and _apply_revert(cur.get("revert")) is None:
                 continue   # no se pudo quitar del kernel: sigue y se reintenta en el barrido siguiente
-            blocks.remove(b)
-            lifted.append(b)
-        if lifted:
+            blocks.remove(cur)
+            lifted.append(cur)
+            notices.append(("lifted", cur, ip, why))
+        if notices:
             _save_blocks(blocks)
-            _drop_permanent(lifted)
-    for b in lifted:
-        record({"kind": "block_lifted_untouchable", "sev": "high", "detail": b.get("detail"),
-                "why": _untouchable_inside(b["revert"]), "reverted": b.get("revert"),
-                "result": tr("lifted: it is a destination Arx itself needs (or this host's own address)")})
+    for what, b, ip, why in notices:
+        ip, why = str(ip or ""), str(why or "")
+        if what == "lifted":
+            text = tr("block lifted: {ip} is also {why}", ip=ip, why=why)
+        elif what == "suspended":
+            text = tr("permanent block suspended (not deleted): {ip} is also {why}; it comes back if that stops being "
+                      "true", ip=ip, why=why)
+        elif what == "kept":
+            text = tr("kept, decide yourself: the blocked address {ip} is also {why} (a shared address: anycast, a CDN)",
+                      ip=ip, why=why)
+        else:
+            text = tr("permanent block put back: its address is no longer a destination Arx needs")
+        record({"kind": "block_untouchable", "sev": "med", "detail": b.get("detail"), "what": what, "result": text,
+                "reverted": b.get("revert") if what in ("lifted", "suspended") else None})
     return lifted
 
 
@@ -4421,7 +4510,8 @@ def renew_native(now=None) -> int:
 
     def due(b: dict) -> bool:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood":
+        if b.get("expires_at") is not None or rv.get("tool") not in _NFT_ELEMENT or rv.get("tool") == "nft_flood" \
+                or b.get("suspended_at"):
             return False
         until = _parse_dt(b.get("native_until"))
         return until is None or until - now <= timedelta(minutes=LONG_NATIVE_MIN - RENEW_AFTER_MIN)
@@ -4563,6 +4653,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
         exp = _parse_dt(b.get("expires_at"))
         # B104: lo que está a punto de caducar no se repone ni cuenta como «falta»: el kernel pudo soltarlo ya (su plazo
         # iba a la par en versiones anteriores) y Arx lo expira en el próximo paso; reponerlo sería alargarlo
+        if b.get("suspended_at"):
+            continue   # en suspenso: su dirección es ahora un destino de Arx (lift_untouchable, S-N4)
         if (exp and (exp - now).total_seconds() > KERNEL_GRACE_S) or (exp is None and b.get("decision") in BLOCK_DECISIONS):
             active.append((b, exp))
     # M5.3: un bloqueo solo sale del kernel por una transacción de nftables (un flush, un `delete element`), y cada

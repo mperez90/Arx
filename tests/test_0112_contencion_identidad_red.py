@@ -169,22 +169,46 @@ class ArxDestinations(Isolated):
 class UntouchableAfterTheFact(Isolated):
     """Revisión S8: lo intocable solo se miraba al bloquear; y en una instalación nueva no había nada resuelto."""
 
-    def test_a_block_on_an_address_that_now_resolves_to_arx_is_lifted_with_a_notice(self):
-        response._save_blocks([
+    def _blocks(self):
+        now = response._iso(response._now())
+        return [
             {"fp": "a", "kind": "auth_bruteforce", "detail": "fuerza bruta", "revert": {"tool": "nft_ip",
                                                                                         "ip": "160.79.104.10"},
-             "applied_at": response._iso(response._now()), "expires_at": None, "decision": "kept"},
+             "applied_at": now, "expires_at": "2099-01-01T00:00:00+00:00"},
             {"fp": "b", "kind": "auth_bruteforce", "detail": "otra", "revert": {"tool": "nft_ip", "ip": "45.9.148.4"},
-             "applied_at": response._iso(response._now()), "expires_at": None, "decision": "kept"}])
+             "applied_at": now, "expires_at": "2099-01-01T00:00:00+00:00"},
+            {"fp": "c", "kind": "c2_contact", "detail": "C2", "decision": "pending", "group": "intrusion:test",
+             "revert": {"tool": "nft_c2", "ip": "160.79.104.10", "port": 443}, "applied_at": now, "expires_at": None},
+            {"fp": "p", "kind": "auth_bruteforce", "detail": "permanente", "decision": "permanent",
+             "revert": {"tool": "nft_ip", "ip": "160.79.104.11"}, "applied_at": now, "expires_at": None}]
+
+    def test_a_block_on_an_address_that_now_resolves_to_arx_is_lifted_with_a_notice(self):
+        response._save_blocks(self._blocks())
         records = []
         self.patch(response, "record", lambda e: records.append(e))
         self.assertEqual(response.lift_untouchable(), [])                 # aún no es de Arx
         self.patch(selfnet, "hosts", lambda cfg=None: {"api.anthropic.com": "AI provider"})
-        selfnet.refresh(wait=True, resolver=lambda h: ["160.79.104.10"])
+        answer = ["160.79.104.10", "160.79.104.11"]
+        selfnet.refresh(wait=True, resolver=lambda h: answer)
+        self.assertEqual(response.lift_untouchable(), [])                 # una sola resolución no basta (S-N4)
+        selfnet.refresh(wait=True, resolver=lambda h: answer)
         (lifted,) = response.lift_untouchable()
         self.assertEqual(lifted["fp"], "a")
-        self.assertEqual([b["fp"] for b in response._load_blocks()], ["b"])
-        self.assertEqual((records[-1]["kind"], records[-1]["sev"]), ("block_lifted_untouchable", "high"))
+        left = {b["fp"]: b for b in response._load_blocks()}
+        self.assertEqual(sorted(left), ["b", "c", "p"])                   # el C2 y el permanente siguen en el registro
+        self.assertTrue(left["p"].get("suspended_at"))                    # el permanente, en suspenso
+        self.assertFalse(left["c"].get("suspended_at"))                   # el C2, ni eso: decide una persona
+        whats = {r["what"]: r for r in records if r.get("kind") == "block_untouchable"}
+        self.assertEqual(set(whats), {"lifted", "suspended", "kept"})
+        self.assertTrue(all(r["sev"] == "med" for r in whats.values()))
+        self.assertIn("160.79.104.10", whats["kept"]["result"])
+        self.assertIn("api.anthropic.com", whats["kept"]["result"])
+        # deja de coincidir (24 h sin salir en ninguna resolución): el permanente vuelve
+        later = time.time() + 25 * 3600
+        selfnet.refresh(wait=True, resolver=lambda h: [], now=later)
+        with mock.patch.object(selfnet.time, "time", lambda: later + 5):
+            response.lift_untouchable()
+        self.assertFalse({b["fp"]: b for b in response._load_blocks()}["p"].get("suspended_at"))
 
     def test_the_first_resolution_of_a_new_install_is_waited_for(self):
         calls = []
@@ -323,10 +347,17 @@ class ForgeableEvidenceStaysHome(ScanOnlyCutsNewConnections):
         self.addCleanup(response._inbound.clear)
         t0 = time.time()
         response.note_inbound_peers(now=t0 - 900)
+        # verificación S-N5/O-N3: una sola vista (un GET, esperar diez minutos y escanear) ya no exime
+        self.assertIsNone(response.protected_reason(self.scan("198.51.100.80"), {}))
+        response.note_inbound_peers(now=t0 - 200)                 # tráfico sostenido: otra vista, 700 s después
         self.assertIn("antes", response.protected_reason(self.scan("198.51.100.80"), {}))
+        self.assertEqual(response._inbound["198.51.100.80"]["last"], t0 - 200)   # la última vista se renueva
         self.assertIsNone(response.protected_reason(self.scan("198.51.100.81"), {}))
-        response._inbound["198.51.100.82"] = t0 - 30            # su primera conexión fue en el propio escaneo
+        response._inbound["198.51.100.82"] = {"first": t0 - 30, "last": t0 - 10, "sweeps": 3}   # todo en el escaneo
         self.assertIsNone(response.protected_reason(self.scan("198.51.100.82"), {}))
+        # y las redes de balanceadores que configures
+        self.assertIn("load_balancers", response.protected_reason(self.scan("198.51.100.83"),
+                                                                  {"load_balancers": ["198.51.100.64/26"]}))
 
     def test_a_vaccine_seen_only_by_syn_is_treated_as_a_scan_and_never_escalates(self):
         f = {"kind": "intel_ip", "sev": "high", "target": {"ip": "185.220.101.50", "syn_only": True},
