@@ -7116,6 +7116,10 @@ ES = {
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
     # 0.1.2 · contención-acciones
+    'released, but its service or session ({origin}) no longer exists: ended instead of resuming it outside any unit':
+        'soltado, pero su servicio o su sesión ({origin}) ya no existe: terminado en vez de reanudarlo fuera de toda unidad',
+    ' · {n} ended: their service or session no longer exists':
+        ' · {n} terminado(s): su servicio o su sesión ya no existe',
     '      did not fit in the vault: renamed in place to {v}, with no permissions and owned by root (restore puts it back)':
         '      no cabía en el vault: apartado en su sitio como {v}, sin permisos y de root (restore lo devuelve)',
     '{path} could not be kept in the vault: left where it is with no permissions and owned by root, so its account can neither run nor read it (arx restore {q} gives them back)':

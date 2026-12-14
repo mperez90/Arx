@@ -1364,15 +1364,18 @@ def _apply_revert(revert) -> str | None:
             return None
         births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
         _brake_thaw(pids)   # primero fuera del freno del núcleo (lo confirma el gate), después SIGCONT
-        if revert.get("frozen"):   # 03-H10: fuera del congelador y de vuelta a su cgroup de origen
-            _release_cells(revert)
+        # 03-H10: fuera del congelador y de vuelta a su cgroup de origen (o terminado, si ese ya no existe)
+        ended = _release_cells(revert) if revert.get("frozen") else set()
         done = 0
         for pid in pids:
+            if pid in ended:
+                continue
             start = births.get(str(pid))
             # con nacimiento, el mismo proceso aunque haya cambiado de programa (B52); sin él (anti reutilización de
             # PID), solo si sigue siendo el mismo binario. Y por pidfd: lo que muera entre medias no recibe nada
             done += _signal(pid, signal.SIGCONT, **({"birth": start} if isinstance(start, int) else {"exe": exe}))
-        return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe)
+        return tr("SIGCONT to {done} process(es) of {exe}", done=done, exe=exe) + (
+            tr(" · {n} ended: their service or session no longer exists", n=len(ended)) if ended else "")
     if isinstance(revert, dict) and revert.get("tool") == "confine":
         return _release_confinement(revert)
     if isinstance(revert, dict) and revert.get("tool") == "ctr_freeze":
@@ -5891,15 +5894,19 @@ def _drop_cell(cell: str) -> None:
             pass
 
 
-def _release_cells(revert: dict) -> None:
+def _release_cells(revert: dict) -> set[int]:
     """Al soltar lo retenido (`arx undo`, caducidad de lo no retenido): cada celda se descongela, cada proceso vuelve a su
-    cgroup de origen si sigue existiendo y sigue siendo ese proceso (si no, se queda en su celda, ya descongelado), y la
-    celda vacía se quita."""
+    cgroup de origen si sigue existiendo y sigue siendo ese proceso, y la celda vacía se quita.
+
+    Tercera ronda (O-N2): si su cgroup de origen ya no existe (su servicio se paró, su sesión terminó mientras estaba
+    retenido), no se reanuda como huérfano fuera de toda unidad: se termina, que es lo que habría hecho su
+    `systemctl stop`, y se registra. Devuelve los pids terminados (quien llama no les manda SIGCONT)."""
     births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
     origins = revert.get("origins") if isinstance(revert.get("origins"), dict) else {}
     cells = [c for c in revert.get("frozen") or [] if isinstance(c, str) and _ours_frozen_path(c)]
     for cell in cells:
         _freeze_cgroup(cell, False)
+    ended: set[int] = set()
     for key, origin in origins.items():
         b = births.get(key)
         try:
@@ -5907,21 +5914,31 @@ def _release_cells(revert: dict) -> None:
         except ValueError:
             continue
         if not (isinstance(origin, str) and _ORIGIN_RE.fullmatch(origin) and ".." not in origin.split("/")
-                and isinstance(b, int) and os.path.isdir(f"{CGROUP_FS}/{origin}")):
+                and isinstance(b, int)):
             continue
         proc = procsig.acquire(pid, birth=b)
         if proc is None:
             continue
         try:
-            if (_cgroup_of(pid) or "") in cells:
-                with open(f"{CGROUP_FS}/{origin}/cgroup.procs", "w") as f:
-                    f.write(str(pid))
+            if (_cgroup_of(pid) or "") not in cells and not any(_task_cgroup(pid, t) in cells
+                                                                 for t in _live_tasks(pid)):
+                continue
+            if not os.path.isdir(f"{CGROUP_FS}/{origin}"):
+                if proc.send(signal.SIGKILL):
+                    ended.add(pid)
+                    record({"kind": "hold_ended_origin_gone", "sev": "med", "detail": str(revert.get("exe") or pid),
+                            "result": tr("released, but its service or session ({origin}) no longer exists: ended "
+                                         "instead of resuming it outside any unit", origin=origin)})
+                continue
+            with open(f"{CGROUP_FS}/{origin}/cgroup.procs", "w") as f:
+                f.write(str(pid))
         except OSError:
             pass
         finally:
             proc.close()
     for cell in cells:
         _drop_cell(cell)
+    return ended
 
 
 def _hold(finding: dict, revert: dict) -> str:

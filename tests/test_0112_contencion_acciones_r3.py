@@ -229,5 +229,62 @@ class RootPersistence(Isolated):
         self.assertTrue(os.path.exists(d))
 
 
+# ── 4 · O-N2: soltar lo retenido cuyo servicio ya no existe ──────────────────────────────────────────────────────
+class UndoWithoutOrigin(Isolated):
+    AREA = "arxconfine.slice/arxhold.service"
+
+    def setUp(self):
+        super().setUp()
+        self.cg = os.path.join(self.d, "cgroup")
+        self.cell = f"{self.AREA}/h-{NOPID}-7-ab"
+        os.makedirs(os.path.join(self.cg, self.cell))
+        with open(os.path.join(self.cg, self.cell, "cgroup.freeze"), "w") as f:
+            f.write("1")
+        os.makedirs(os.path.join(self.cg, "system.slice", "vivo.service"))
+        self.sent, self.cont = [], []
+        world = self
+
+        class P:
+            fd = None
+
+            def __init__(self, pid):
+                self.pid = pid
+
+            def send(self, sig):
+                world.sent.append((self.pid, sig))
+                return True
+
+            def close(self):
+                pass
+        for obj, name, value in ((response, "CGROUP_FS", self.cg),
+                                 (response, "_ours_frozen_path", lambda path: path.startswith(self.AREA + "/")),
+                                 (response, "_cgroup_of", lambda pid: self.cell),
+                                 (response, "_live_tasks", lambda pid: [pid]),
+                                 (response, "_brake_thaw", lambda pids: None),
+                                 (response, "_signal", lambda pid, sig, **k: self.cont.append((pid, sig)) or True),
+                                 (procsig, "acquire", lambda pid, **k: P(pid))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def revert(self, origin):
+        return {"tool": "sigstop", "exe": "/tmp/x", "pids": [NOPID], "births": {str(NOPID): 7},
+                "frozen": [self.cell], "origins": {str(NOPID): origin}}
+
+    def test_a_held_process_whose_service_is_gone_is_ended_not_resumed_as_an_orphan(self):
+        out = response._apply_revert(self.revert("system.slice/parado.service"))
+        self.assertEqual(self.sent, [(NOPID, signal.SIGKILL)])
+        self.assertEqual(self.cont, [])                                # ni un SIGCONT
+        self.assertIn("terminado", out)
+        self.assertTrue(any(r.get("kind") == "hold_ended_origin_gone" for r in self.records))
+
+    def test_with_its_service_alive_it_goes_back_there_and_resumes(self):
+        response._apply_revert(self.revert("system.slice/vivo.service"))
+        with open(os.path.join(self.cg, "system.slice", "vivo.service", "cgroup.procs")) as f:
+            self.assertEqual(f.read(), str(NOPID))
+        self.assertEqual(self.cont, [(NOPID, signal.SIGCONT)])
+        self.assertEqual(self.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()
