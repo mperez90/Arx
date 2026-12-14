@@ -35,23 +35,24 @@ import os
 import re
 import signal
 import struct
+import time
 
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
-         "agent": "bpf_lsm_unix_stream_connect", "userns": "bpf_lsm_userns_create",
+         "agent": "bpf_lsm_unix_stream_connect", "userns": "bpf_lsm_userns_create", "blkpg": "bpf_lsm_file_ioctl",
          # revisión de seguridad 0.1.2 (S18): con CAP_SETGID, setgid() o setgroups() a disk/docker/shadow sin aviso
          "setgid": "bpf_lsm_task_fix_setgid", "setgroups": "bpf_lsm_task_fix_setgroups"}
-KIND = {"setuid": 1, "ptrace": 2, "blk": 3, "agent": 4, "userns": 5, "setgid": 6, "setgroups": 7}
+KIND = {"setuid": 1, "ptrace": 2, "blk": 3, "agent": 4, "userns": 5, "setgid": 6, "setgroups": 7, "blkpg": 8}
 KIND_NAME = {v: k for k, v in KIND.items()}
 # Qué se niega en cada gancho (con la política en «enforce» y sabiendo quién administra): sesiones de quien no
 # administra siempre; servicios (sin loginuid) solo en setuid (un servicio no tiene por qué pasar a root con setuid)
 DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, "userns": False, "setgid": True,
-                 "setgroups": True}
+                 "setgroups": True, "blkpg": False}
 DENY_SESSIONS = {"setuid": True, "ptrace": True, "blk": True, "agent": True, "userns": False, "setgid": True,
-                 "setgroups": True}
-F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2}
+                 "setgroups": True, "blkpg": True}
+F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2, "blkpg": 8}
 PTRACE_MODE_ATTACH = 0x02
 FMODE_WRITE = 0x2
 S_IFMT, S_IFBLK = 0o170000, 0o060000
@@ -83,7 +84,18 @@ AGENT_RE = re.compile(r"^(?:/tmp/ssh-[A-Za-z0-9_.-]+/agent\.\d+|/run/user/\d+/(?
 DISK_TOOLS = frozenset({"sfdisk", "sgdisk", "parted", "partprobe", "growpart", "lvm", "pvresize", "lvextend",
                         "vgchange", "mdadm", "multipathd", "dmsetup", "cryptsetup", "e2fsck", "resize2fs",
                         "tune2fs", "xfs_growfs", "xfs_admin", "btrfs", "udisksd", "systemd-udevd", "udevadm",
-                        "mkswap", "swapon", "fsck", "blkdeactivate", "kpartx", "drbdsetup", "zpool"})
+                        "mkswap", "swapon", "fsck", "blkdeactivate", "kpartx", "drbdsetup", "zpool",
+                        # revisión de operación 0.1.2 (O6): el arranque (grub en BIOS desde unattended-upgrades), LVM
+                        # thin (dmeventd), firmware (fwupd), lo de systemd y las imágenes de CSI (busybox)
+                        "grub-install", "grub-bios-setup", "grub2-install", "grub2-bios-setup", "dmeventd", "fwupd",
+                        "fwupdtool", "systemd-cryptsetup", "systemd-repart", "systemd-makefs", "losetup", "wipefs",
+                        "mke2fs", "mkdosfs", "busybox", "e4defrag", "xfs_repair", "fdisk", "gdisk", "blockdev"})
+DISK_TOOL_PREFIXES = ("mkfs.", "fsck.")
+# BLKPG (añadir o cambiar una partición) sobre un disco montado: una partición que se solapa con la montada es otra forma
+# de escribir encima (S14)
+BLKPG = 0x1269
+S_IFCHR = 0o020000
+DEV_BLK, DEV_CHR = 1, 2
 
 
 CREDENTIAL_HOOKS = ("setuid", "setgid", "setgroups")
@@ -126,6 +138,7 @@ def offsets(btf: b.BTF) -> dict:
             "setgroups": (("new", "old"), uids),
             "ptrace": (("child", "mode"), ("tgid", "comm")),
             "blk": (("file",), ("f_mode", "f_inode", "i_mode", "i_rdev")),
+            "blkpg": (("file", "cmd"), ("f_inode", "i_mode", "i_rdev")),
             "agent": (("other",), ("unix_path", "path_dentry", "d_inode", "i_ino", "d_name", "d_parent",
                                    "qstr_name", "i_uid")),
             "userns": ((), ())}
@@ -150,7 +163,7 @@ AG_TMP, AG_NAME, AG_PARENT = -144, -168, -176      # punteros y nombres del agen
 # lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
 # no interesa no se paga; revisión de operación O13)
 WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A,), "ptrace": (O_A, O_COMM2, O_COMM2 + 8),
-          "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A,)}
+          "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A,), "blkpg": (O_A, O_B)}
 # Los sockets de un agente de SSH, por su nombre y el de su directorio (lo reconoce el núcleo al conectar):
 #   ssh-*/agent.<pid>   (ssh-agent y el reenvío de sshd)   ·  S.gpg-agent.ssh  ·  ssh-agent.socket (systemd)
 #   agent/s.*           (OpenSSH ≥ 10.1, ~/.ssh/agent)     ·  keyring/ssh y gcr/ssh (GNOME)
@@ -271,17 +284,27 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
             b.ld_map_fd(1, fds["victims"]), b.mov_reg(2, 10), b.add_imm(2, V + O_COMM2),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
         ]
-    if hook == "blk":
-        return [
-            b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, "allow"),
-            b.ldx_w(2, 7, off["f_mode"]), b.and_imm(2, FMODE_WRITE), ("jeq_imm", 2, 0, "allow"),
-            b.ldx_dw(7, 7, off["f_inode"]), ("jeq_imm", 7, 0, "allow"),
-            _ldx_h(2, 7, off["i_mode"]), b.and_imm(2, S_IFMT), ("jne_imm", 2, S_IFBLK, "allow"),
-            b.ldx_w(2, 7, off["i_rdev"]), b.stx_dw(10, 2, V + O_A),        # a = el dispositivo (dev_t del núcleo)
-            b.stx_w(10, 2, SCRATCH),
-            b.ld_map_fd(1, fds["mounted"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
-            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"),
-        ]
+    if hook in ("blk", "blkpg"):
+        # un disco montado (o lo que hay encima o debajo de él) abierto para escribir; también el paso directo SCSI/NVMe
+        # de ese disco (/dev/sg*, /dev/ng*, el controlador: dispositivos de caracteres, S14). Clave: dev | tipo << 32
+        out = [b.ldx_dw(7, 6, 8 * arg["file"]), ("jeq_imm", 7, 0, "allow")]
+        if hook == "blk":
+            out += [b.ldx_w(2, 7, off["f_mode"]), b.and_imm(2, FMODE_WRITE), ("jeq_imm", 2, 0, "allow")]
+        else:
+            out += [b.ldx_dw(2, 6, 8 * arg["cmd"]), _lsh(2, 32), b.rsh_imm(2, 32), ("jne_imm", 2, BLKPG, "allow"),
+                    b.stx_dw(10, 2, V + O_B)]                                 # b = la orden (BLKPG)
+        out += [b.ldx_dw(7, 7, off["f_inode"]), ("jeq_imm", 7, 0, "allow"),
+                _ldx_h(2, 7, off["i_mode"]), b.and_imm(2, S_IFMT),
+                b.mov_imm(3, DEV_BLK), ("jeq_imm", 2, S_IFBLK, "typed")]
+        if hook == "blk":
+            out += [b.mov_imm(3, DEV_CHR), ("jeq_imm", 2, S_IFCHR, "typed")]
+        out += [("ja", "allow"), "typed",
+                b.ldx_w(2, 7, off["i_rdev"]), _lsh(3, 32), _or_reg(2, 3),
+                b.stx_dw(10, 2, V + O_A),                                     # a = el dispositivo y su tipo
+                b.stx_dw(10, 2, SCRATCH),
+                b.ld_map_fd(1, fds["mounted"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
+                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow")]
+        return out
     if hook == "agent":
         # Revisión de operación 0.1.2 (O2, S13): ya no por el número de inodo (cada tmpfs numera desde 1: chocaba con el
         # socket del journal, de D-Bus o de php-fpm) ni por una lista que tarda 10 s en ver un socket nuevo. El propio
@@ -610,7 +633,7 @@ class KernelCover:
             self.state_fd = self._map(4, 8, 1, b"arx_kc_state", b.BPF_MAP_TYPE_ARRAY)
             self.seq_fd = self._map(4, 8, 1, b"arx_kc_seq", b.BPF_MAP_TYPE_ARRAY)
             self.victims_fd = self._map(16, 4, 64, b"arx_kc_victims")
-            self.mounted_fd = self._map(4, 4, MAX_MOUNTED, b"arx_kc_mounted")
+            self.mounted_fd = self._map(8, 4, MAX_MOUNTED, b"arx_kc_mounted")
             self.log_fd = self._map(8, VALUE, MAX_LOG, b"arx_kc_log", 9)   # LRU: nunca se llena (se vacía al leer)
             fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
                    "mounted": self.mounted_fd, "log": self.log_fd, **self.maps.fds_dict()}
@@ -672,9 +695,9 @@ class KernelCover:
     def set_mounted(self, devs) -> None:
         want = {int(d) for d in list(devs)[:MAX_MOUNTED]}
         for d in self.mounted - want:
-            b.map_delete(self.mounted_fd, struct.pack("<I", d))
+            b.map_delete(self.mounted_fd, struct.pack("<Q", d))
         for d in want - self.mounted:
-            b.map_update(self.mounted_fd, struct.pack("<I", d), struct.pack("<I", 1))
+            b.map_update(self.mounted_fd, struct.pack("<Q", d), struct.pack("<I", 1))
         self.mounted = want
 
     def seq(self) -> int:
@@ -708,14 +731,20 @@ def kernel_dev(major: int, minor: int) -> int:
     return (int(major) << 20) | int(minor)
 
 
-def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: str | None = None) -> set[int]:
-    """Los dispositivos de bloques en uso (dev_t del núcleo): lo montado, su disco entero si es una partición, lo que hay
-    debajo de un LVM, un RAID o un cifrado (slaves) y el swap. Escribir en cualquiera de ellos destruye lo montado."""
+def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: str | None = None,
+                 dev_root: str = "") -> set[int]:
+    """Los dispositivos en uso, como dev | tipo << 32 (1 bloques, 2 caracteres): lo montado (también btrfs y ZFS, cuyo
+    montaje dice 0:N: el disco sale de su fuente o de su pool), su disco entero si es una partición, lo que hay debajo
+    (LVM, RAID, cifrado: slaves) y lo que hay ENCIMA (un dm o un loop sobre la partición montada: holders, S14), el swap,
+    y el paso directo de esos discos (/dev/sg*, /dev/ng*, el controlador NVMe). Escribir en cualquiera destruye lo
+    montado."""
     if mountinfo is None:
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
     todo: list[tuple[int, int]] = []
+    zfs = False
     for line in mountinfo.splitlines():
-        f = line.split()
+        pre, sep, post = line.partition(" - ")
+        f, tail = pre.split(), post.split()
         if len(f) > 3 and ":" in f[2]:
             try:
                 ma, mi = (int(x) for x in f[2].split(":", 1))
@@ -723,37 +752,126 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
                 continue
             if ma:
                 todo.append((ma, mi))
+            elif len(tail) > 1:
+                if tail[0] == "zfs":
+                    zfs = True
+                elif tail[1].startswith("/dev/"):     # btrfs y otros con dispositivo anónimo: su fuente
+                    rd = _rdev(dev_root + tail[1])
+                    if rd:
+                        todo.append(rd)
     if swaps is None:
         swaps = _read("/proc/swaps", 65536)
     for line in swaps.splitlines()[1:]:
         dev = line.split()[0] if line.split() else ""
         if dev.startswith("/dev/"):
-            try:
-                rdev = os.stat(dev).st_rdev
-                todo.append((os.major(rdev), os.minor(rdev)))
-            except OSError:
-                continue
+            rd = _rdev(dev_root + dev)
+            if rd:
+                todo.append(rd)
+    for path in (_btrfs_devices(sys_root) + (_zfs_devices() if zfs else [])):
+        rd = _rdev(dev_root + path)
+        if rd:
+            todo.append(rd)
     out: set[int] = set()
     seen: set[tuple[int, int]] = set()
+    disks: set[str] = set()
     while todo and len(out) < MAX_MOUNTED:
         ma, mi = todo.pop()
         if (ma, mi) in seen:
             continue
         seen.add((ma, mi))
-        out.add(kernel_dev(ma, mi))
+        out.add(kernel_dev(ma, mi) | (DEV_BLK << 32))
         base = f"{sys_root}/dev/block/{ma}:{mi}"
         if os.path.exists(f"{base}/partition"):
             parent = _read(f"{base}/../dev").strip()
             if ":" in parent:
                 todo.append(tuple(int(x) for x in parent.split(":", 1)))
-        try:
-            for s in os.listdir(f"{base}/slaves"):
-                dev = _read(f"{base}/slaves/{s}/dev").strip()
+        else:
+            name = os.path.basename(os.path.realpath(base))
+            if name:
+                disks.add(name)
+        for rel in ("slaves", "holders"):
+            try:
+                for d in os.listdir(f"{base}/{rel}"):
+                    dev = _read(f"{base}/{rel}/{d}/dev").strip()
+                    if ":" in dev:
+                        todo.append(tuple(int(x) for x in dev.split(":", 1)))
+            except OSError:
+                pass
+    # un loop cuyo respaldo es un dispositivo de los de arriba
+    try:
+        for name in os.listdir(f"{sys_root}/block"):
+            if name.startswith("loop"):
+                backing = _read(f"{sys_root}/block/{name}/loop/backing_file").strip()
+                if backing.startswith("/dev/"):
+                    rd = _rdev(dev_root + backing)
+                    if rd and kernel_dev(*rd) | (DEV_BLK << 32) in out:
+                        dev = _read(f"{sys_root}/block/{name}/dev").strip()
+                        if ":" in dev:
+                            out.add(kernel_dev(*(int(x) for x in dev.split(":", 1))) | (DEV_BLK << 32))
+    except OSError:
+        pass
+    # el paso directo de esos discos: SCSI genérico y NVMe genérico y su controlador
+    for disk in disks:
+        for rel in (f"block/{disk}/device/scsi_generic", f"block/{disk}/device/generic"):
+            try:
+                for g in os.listdir(f"{sys_root}/{rel}") if os.path.isdir(f"{sys_root}/{rel}") else []:
+                    dev = _read(f"{sys_root}/{rel}/{g}/dev").strip()
+                    if ":" in dev:
+                        out.add(kernel_dev(*(int(x) for x in dev.split(":", 1))) | (DEV_CHR << 32))
+            except OSError:
+                pass
+        m = re.fullmatch(r"nvme(\d+)n(\d+)", disk)
+        if m:
+            for cls, name in (("nvme-generic", f"ng{m.group(1)}n{m.group(2)}"), ("nvme", f"nvme{m.group(1)}")):
+                dev = _read(f"{sys_root}/class/{cls}/{name}/dev").strip()
                 if ":" in dev:
-                    todo.append(tuple(int(x) for x in dev.split(":", 1)))
-        except OSError:
-            pass
+                    out.add(kernel_dev(*(int(x) for x in dev.split(":", 1))) | (DEV_CHR << 32))
     return out
+
+
+def _rdev(path: str) -> tuple[int, int] | None:
+    try:
+        rd = os.stat(path).st_rdev
+    except OSError:
+        return None
+    return (os.major(rd), os.minor(rd)) if rd else None
+
+
+def _btrfs_devices(sys_root: str) -> list[str]:
+    """Todos los discos de cada btrfs montado (uno multidispositivo solo enseña uno en mountinfo)."""
+    out = []
+    base = f"{sys_root}/fs/btrfs"
+    try:
+        for fsid in os.listdir(base):
+            try:
+                out += [f"/dev/{d}" for d in os.listdir(f"{base}/{fsid}/devices")]
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+_zfs_cache: dict = {"at": -1e9, "devs": []}
+
+
+def _zfs_devices() -> list[str]:
+    """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos."""
+    import shutil
+    import subprocess
+    now = time.monotonic()
+    if now - _zfs_cache["at"] < 300:
+        return list(_zfs_cache["devs"])
+    _zfs_cache["at"] = now
+    devs = []
+    if shutil.which("zpool"):
+        try:
+            r = subprocess.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
+            devs = re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M)
+        except (OSError, subprocess.TimeoutExpired):
+            devs = []
+    _zfs_cache["devs"] = devs
+    return list(devs)
 
 
 def _read(path: str, limit: int = 65536) -> str:
@@ -800,11 +918,13 @@ def should_stop(ev: dict) -> bool:
     hook, cls = ev.get("hook"), ev.get("class")
     if ev.get("pid") in (0, 1, os.getpid()) or hook == "userns" or cls in ("admin", "unknown"):
         return False
-    if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "agent"):
+    if ev.get("package_tx"):
+        return False   # lo de una transacción de paquetes nunca se para (un grub-install a medias: O6)
+    if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "blkpg", "agent"):
         return False
     if ev.get("denied"):
         return True
-    if cls == "service" and hook in ("blk", "agent") and temp_exe(ev.get("exe")):
+    if cls == "service" and hook in ("blk", "blkpg", "agent") and temp_exe(ev.get("exe")):
         return True
     return False
 
@@ -831,6 +951,8 @@ def act(ev: dict, *_ignored) -> dict:
     pid = ev["pid"]
     start = _birth(pid)
     ev = {**ev, "exe": _exe(pid), "start": start, "admin": ev.get("class") == "admin"}
+    if ev.get("hook") in ("blk", "blkpg"):
+        ev["package_tx"] = package_transaction(pid)
     if ev.get("birth_ns"):
         if not same_birth(pid, ev["birth_ns"], start):
             ev["exe"], ev["start"] = None, None   # ya es otro proceso: no se le toca
@@ -882,13 +1004,47 @@ def _sev(e: dict, hook: str) -> str:
         return "crit"
     if hook in ("setuid", "setgid", "setgroups"):
         return "crit"
-    if hook == "blk" and (_disk_tool(e.get("exe")) or e.get("package_tx")):
+    if hook in ("blk", "blkpg") and (e.get("package_tx") or (_disk_tool(e.get("exe")) and cls != "nonadmin")):
         return "low"
     return "crit" if _packaged(e.get("exe")) is False else "high"
 
 
 def _disk_tool(exe: str | None) -> bool:
-    return bool(exe) and os.path.basename(exe) in DISK_TOOLS and exe.startswith(("/usr/", "/sbin/", "/bin/", "/lib/"))
+    if not exe or not exe.startswith(("/usr/", "/sbin/", "/bin/", "/lib/")):
+        return False
+    base = os.path.basename(exe)
+    return base in DISK_TOOLS or base.startswith(DISK_TOOL_PREFIXES)
+
+
+MANAGERS = ("dpkg", "apt", "apt-get", "aptitude", "unattended-upgr", "unattended-upgrade", "packagekitd", "rpm",
+            "dnf", "dnf5", "dnf-3", "yum", "microdnf", "zypper", "dnf-automatic")
+
+
+def package_transaction(pid: int, proc: str = "/proc", depth: int = 16) -> bool:
+    """¿Desciende de una transacción de paquetes (dpkg/rpm, unattended-upgrades, PackageKit)? Por el ejecutable de cada
+    antepasado y, en los que son Python (dnf, unattended-upgrades), por su script. Lo de un paquete no se para nunca
+    (grub-install a mitad de escribir el arranque dejaría el servidor sin arrancar: O6/S10)."""
+    p = pid
+    for _ in range(depth):
+        raw = _read(f"{proc}/{p}/stat")
+        try:
+            ppid = int(raw.rsplit(")", 1)[1].split()[1])
+        except (IndexError, ValueError):
+            return False
+        try:
+            exe = os.path.basename(os.readlink(f"{proc}/{p}/exe").removesuffix(" (deleted)"))
+        except OSError:
+            exe = ""
+        if exe in MANAGERS:
+            return True
+        if exe.startswith("python") or exe.startswith("perl"):
+            argv = _read(f"{proc}/{p}/cmdline", 1024).split("\0")[1:3]
+            if any(os.path.basename(a) in MANAGERS for a in argv):
+                return True
+        if ppid <= 1:
+            return False
+        p = ppid
+    return False
 
 
 def findings(events: list[dict]) -> list[dict]:
@@ -946,14 +1102,22 @@ def findings(events: list[dict]) -> list[dict]:
                                   "them is how credentials are stolen without touching a file"),
                         "target": {**target, "victim_pid": e.get("a"), "victim_comm": victim},
                         "fp_key": f"memory_access|{e.get('exe')}|{victim}|{user}"})
-        elif hook == "blk":
-            dev = int(e.get("a") or 0)
+        elif hook in ("blk", "blkpg"):
+            raw = int(e.get("a") or 0)
+            dev, chr_ = raw & 0xFFFFFFFF, (raw >> 32) == DEV_CHR
             out.append({"kind": "disk_wipe", "sev": sev,
-                        "detail": tr("{who} opened a mounted disk ({major}:{minor}) for writing: {verdict}", who=who,
-                                     major=dev >> 20, minor=dev & 0xFFFFF, verdict=verdict),
+                        "detail": (tr("{who} changed the partitions of a mounted disk ({major}:{minor}) with BLKPG: "
+                                      "{verdict}", who=who, major=dev >> 20, minor=dev & 0xFFFFF, verdict=verdict)
+                                   if hook == "blkpg" else
+                                   tr("{who} opened the pass-through device ({major}:{minor}) of a mounted disk for "
+                                      "writing: {verdict}", who=who, major=dev >> 20, minor=dev & 0xFFFFF,
+                                      verdict=verdict) if chr_ else
+                                   tr("{who} opened a mounted disk ({major}:{minor}) for writing: {verdict}", who=who,
+                                      major=dev >> 20, minor=dev & 0xFFFFF, verdict=verdict)),
                         "why": tr("writing straight to a disk that is mounted (dd, shred, cat > /dev/sda) destroys the "
                                   "filesystem under the running system: it is what wipers do"),
-                        "target": {**target, "device": f"{dev >> 20}:{dev & 0xFFFFF}"},
+                        "target": {**target, "device": f"{dev >> 20}:{dev & 0xFFFFF}",
+                                   **({"package_tx": True} if e.get("package_tx") else {})},
                         "fp_key": f"disk_wipe|{e.get('exe')}|{dev}|{user}"})
         elif hook == "agent":
             owner = selfprotect._user(e.get("a")) or e.get("a")

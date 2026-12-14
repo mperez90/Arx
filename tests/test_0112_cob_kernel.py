@@ -476,7 +476,7 @@ class KernelPrograms(unittest.TestCase):
            "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440,
            "start_boottime": 1728, "d_name": 32, "d_parent": 24, "qstr_name": 8, "i_uid": 4,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
-                   "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0},
+                   "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0}, "blkpg": {"file": 0, "cmd": 1},
                    "agent": {"other": 1}, "userns": {}}}
     FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log", "marked",
                                        "nonadmins", "sessions"), 3)}
@@ -505,6 +505,29 @@ class KernelPrograms(unittest.TestCase):
         loads = [code[i:i + 8] for i in range(0, len(code), 8) if code[i] == 0x18]
         fds = {struct.unpack("<i", op[4:])[0] for op in loads}
         self.assertTrue({self.FDS[k] for k in ("marked", "nonadmins", "admins", "sessions")} <= fds)
+
+    def test_disk_tools_and_package_transactions(self):
+        """O6/S10: grub-install desde unattended-upgrades, dmeventd, mkfs.*: bajo y nunca parado."""
+        self.assertTrue(kguard._disk_tool("/usr/sbin/grub-install"))
+        self.assertTrue(kguard._disk_tool("/usr/sbin/mkfs.ext4"))
+        self.assertTrue(kguard._disk_tool("/usr/sbin/dmeventd"))
+        self.assertFalse(kguard._disk_tool("/usr/bin/dd"))
+        self.assertFalse(kguard._disk_tool("/tmp/grub-install"))
+        ev = {"hook": "blk", "pid": 9, "denied": True, "class": "service", "package_tx": True}
+        self.assertFalse(kguard.should_stop(ev))
+        with mock.patch.object(kguard, "_packaged", return_value=True):
+            self.assertEqual(kguard._sev(ev, "blk"), "low")
+            self.assertEqual(kguard._sev({**ev, "package_tx": False, "exe": "/usr/sbin/grub-install"}, "blk"), "low")
+            self.assertEqual(kguard._sev({**ev, "package_tx": False, "exe": "/usr/bin/dd"}, "blk"), "high")
+        p = FakeProc()
+        self.addCleanup(p.close)
+        p.add(10, 1, 5, exe="/usr/bin/python3", argv=["/usr/bin/python3", "/usr/bin/unattended-upgrade"])
+        p.add(11, 10, 6, exe="/usr/bin/dpkg")
+        p.add(12, 11, 7, exe="/usr/sbin/grub-install")
+        p.add(20, 1, 5, exe="/usr/bin/bash")
+        p.add(21, 20, 6, exe="/usr/bin/dd")
+        self.assertTrue(kguard.package_transaction(12, proc=p.root))
+        self.assertFalse(kguard.package_transaction(21, proc=p.root))
 
     def test_decode_and_who_is_stopped(self):
         value = struct.pack("<QQQQQQQQQ", 2, 99, (1000 << 32) | 0, 501, 7, 722, 0, 1 | (kguard.CLS_NONADMIN << 8),
@@ -585,8 +608,42 @@ class KernelPrograms(unittest.TestCase):
         mi = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n23 22 253:0 / /srv rw - xfs /dev/mapper/vg-srv rw\n" \
              "24 22 0:22 / /proc rw - proc proc rw\n"
         got = kguard.mounted_devs(mi, sys_root=sysd, swaps="Filename\n")
-        self.assertEqual(got, {kguard.kernel_dev(8, 1), kguard.kernel_dev(8, 0), kguard.kernel_dev(253, 0),
-                               kguard.kernel_dev(8, 2)})
+        blk = kguard.DEV_BLK << 32
+        self.assertEqual(got, {kguard.kernel_dev(8, 1) | blk, kguard.kernel_dev(8, 0) | blk,
+                               kguard.kernel_dev(253, 0) | blk, kguard.kernel_dev(8, 2) | blk})
+
+    def test_stacked_devices_btrfs_and_pass_through(self):
+        """S14: lo que cuelga encima de lo montado (holders), btrfs (0:N en mountinfo: su fuente) y /dev/sg*."""
+        sysd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, sysd, True)
+        def dev(name, num, partition=None, holders=(), sg=None):
+            d = os.path.join(sysd, "devices", name)
+            os.makedirs(os.path.join(d, "holders"), exist_ok=True)
+            os.makedirs(os.path.join(d, "slaves"), exist_ok=True)
+            open(os.path.join(d, "dev"), "w").write(num + "\n")
+            if partition:
+                open(os.path.join(d, "partition"), "w").write("1")
+            for h in holders:
+                os.symlink(os.path.join(sysd, "devices", h), os.path.join(d, "holders", h))
+            if sg:
+                os.makedirs(os.path.join(d, "device", "scsi_generic", "sg0"))
+                open(os.path.join(d, "device", "scsi_generic", "sg0", "dev"), "w").write(sg + "\n")
+            os.makedirs(os.path.join(sysd, "dev", "block"), exist_ok=True)
+            os.symlink(d, os.path.join(sysd, "dev", "block", num))
+            os.makedirs(os.path.join(sysd, "block"), exist_ok=True)
+            if not partition:
+                os.symlink(d, os.path.join(sysd, "block", name))
+        dev("dm-7", "253:7")
+        dev("sda", "8:0", sg="21:0")
+        dev("sda1", "8:1", partition=True, holders=("dm-7",))
+        with open(os.path.join(sysd, "devices", "sda1", "..", "dev"), "w") as f:
+            f.write("8:0\n")
+        mi = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        got = kguard.mounted_devs(mi, sys_root=sysd, swaps="Filename\n")
+        blk, chr_ = kguard.DEV_BLK << 32, kguard.DEV_CHR << 32
+        self.assertIn(kguard.kernel_dev(253, 7) | blk, got)          # el dm montado encima de la partición
+        self.assertIn(kguard.kernel_dev(21, 0) | chr_, got)          # su /dev/sg0
+        self.assertEqual(kguard.kernel_dev(8, 1) >> 20, 8)
 
     def test_agent_sockets_are_recognised_by_name(self):
         """O2/S13: por su nombre y el de su directorio, no por un número de inodo que cada tmpfs repite."""

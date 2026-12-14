@@ -7316,6 +7316,10 @@ ES = {
         "{who} cargó un programa BPF ({type}, {n} instrucciones) desde una sesión que Arx aún no pudo comprobar",
     "⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it only records, it refuses nothing":
         "⚠ gate: la cobertura del núcleo corre sin la sesión de inicio en este núcleo ({hooks}): solo apunta, no niega nada",
+    "{who} changed the partitions of a mounted disk ({major}:{minor}) with BLKPG: {verdict}":
+        "{who} cambió las particiones de un disco montado ({major}:{minor}) con BLKPG: {verdict}",
+    "{who} opened the pass-through device ({major}:{minor}) of a mounted disk for writing: {verdict}":
+        "{who} abrió para escribir el dispositivo de paso directo ({major}:{minor}) de un disco montado: {verdict}",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":
