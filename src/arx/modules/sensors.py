@@ -1287,6 +1287,16 @@ def _read_text(path: str) -> str:
         return ""
 
 
+def _escalate_drift(sev: str, box: dict) -> str:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H3): un programa soltado en un contenedor privilegiado, con el socket del
+    runtime o con el disco del host dentro es un paso del escape: crítico (con --enforce, el contenedor se congela)."""
+    from arx.modules import ctrescape
+    try:
+        return ctrescape.escalate(sev, box)
+    except Exception:  # noqa: BLE001
+        return sev
+
+
 def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> list[dict]:
     """Hallazgos de drift. high; crit si corre desde un directorio temporal o es un minero conocido; info si lo lanzó
     un administrador desde fuera (docker exec, kubectl exec: su padre está fuera del contenedor). `extra`: lo que el
@@ -1312,6 +1322,7 @@ def detect_container_drift(known=(), proc_root: str = "/proc", extra=None) -> li
                "crit" if exe.startswith(_DRIFT_TMP) or _MINER_NAMES.match(os.path.basename(exe)) else
                "med" if g.get("volume") else "high")
         box = g["box"]
+        sev = _escalate_drift(sev, box)   # 0.1.2 · cobertura-red (06-H3): dentro de un contenedor que puede escapar
         who = ", ".join(map(str, sorted(g["pids"]))) or tr("{v}, already ended", v=", ".join(map(str, g["ended"])))
         out.append({
             "sev": sev, "kind": "container_drift",
@@ -2955,6 +2966,10 @@ def _loopback(ip: str) -> bool:
 
 _INTERNAL_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
                   "fc00::/7", "fe80::/10")
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2): el servicio de metadatos de la nube está en una dirección de enlace
+# local, pero NO es una máquina vecina: entrega las credenciales de la máquina. Hablar con él no se rebaja como «interno».
+_METADATA_ADDRS = frozenset({"169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200", "192.0.0.192",
+                             "169.254.0.23", "fd00:ec2::254", "fd00:ec2::23"})
 
 
 def _private(ip: str) -> bool:
@@ -2963,6 +2978,8 @@ def _private(ip: str) -> bool:
     try:
         a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
     except ValueError:
+        return False
+    if str(a) in _METADATA_ADDRS:
         return False
     return any(a in ipaddress.ip_network(n) for n in _INTERNAL_NETS if ipaddress.ip_network(n).version == a.version)
 

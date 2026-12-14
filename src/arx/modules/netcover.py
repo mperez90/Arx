@@ -1,0 +1,369 @@
+"""Arx · netcover — la cobertura de red de 0.1.2 (revisión 0.1.2, 06-H2, H3, H4, H6, H10, H12): un hilo, un grupo de
+NFLOG y un punto de entrada en el barrido.
+
+  · el hilo `arx-netcover` lee el grupo de NFLOG 9 (bloqueado en `recv` en reposo: coste cero) con tres familias de
+    prefijos: las peticiones al servicio de metadatos (`imds`), las consultas y respuestas DNS de todas las cuentas
+    (`dnstunnel`); y cada minuto lee por netlink los contadores de conexiones nuevas (`beacon`);
+  · `sweep()` lo juzga en cada barrido, con lo aprendido de la base, y añade lo que no necesita hilo: el riesgo y la
+    huida de contenedores (`ctrescape`), el SSH saliente (`netnew.ssh_lateral`) y la web (`webrce`);
+  · lo que se aprende mientras la base madura entra en sus conjuntos de la base (`imds_access`, `beacons`, `dns_tunnel`,
+    `ssh_out`, `ssh_lateral`, `container_risky`, `container_escape`, `ctr_runtime_socket`); lo demás se acepta con
+    `arx accept`.
+
+Fallo abierto: sin NFLOG, sin `socket cgroupv2` o sin nftables, cada parte degrada por su cuenta y el resto sigue.
+"""
+from __future__ import annotations
+
+import os
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+from arx.modules import dnswatch
+
+GROUP = 9
+COPY_RANGE = 512
+NFULA_UID = 11
+READ_EVERY_S = 60.0
+_stop = threading.Event()
+_state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": 0.0,
+          "wake": None, "imds": False, "dns": False, "beacon": False}
+_cg_cache: dict = {"at": 0.0, "map": {}}
+
+
+# ── NFLOG ────────────────────────────────────────────────────────────────────
+def packets(data: bytes) -> list[tuple[str, int | None, bytes]]:
+    """(prefijo, uid, paquete) de cada mensaje NFLOG de un datagrama."""
+    out, off = [], 0
+    while off + 16 <= len(data):
+        length, mtype = struct.unpack_from("=IH", data, off)
+        if length < 16 or off + length > len(data):
+            break
+        if mtype == (dnswatch.NFNL_SUBSYS_ULOG << 8) | dnswatch.NFULNL_MSG_PACKET:
+            prefix, uid, payload, a = "", None, b"", off + 20
+            while a + 4 <= off + length:
+                alen, atype = struct.unpack_from("=HH", data, a)
+                if alen < 4:
+                    break
+                body, t = data[a + 4:a + alen], atype & 0x7FFF
+                if t == dnswatch.NFULA_PREFIX:
+                    prefix = body.split(b"\0", 1)[0].decode("ascii", "replace")
+                elif t == NFULA_UID and len(body) >= 4:
+                    uid = struct.unpack("!I", body[:4])[0]
+                elif t == dnswatch.NFULA_PAYLOAD:
+                    payload = bytes(body)
+                a += (alen + 3) & ~3
+            if prefix and payload:
+                out.append((prefix, uid, payload))
+        off += (length + 3) & ~3
+    return out
+
+
+def dispatch(items: list[tuple[str, int | None, bytes]], now: float | None = None) -> bool:
+    """Reparte lo leído. True si algo merece despertar al barrido (credenciales de la nube pedidas)."""
+    from arx.modules import dnstunnel, imds
+    urgent = False
+    for prefix, uid, payload in items:
+        try:
+            if prefix.startswith("arximd"):
+                urgent = imds.urgent(imds.note(prefix, uid, payload, now)) or urgent
+            elif prefix == dnstunnel.PREFIX_Q:
+                dnstunnel.note_query(uid, payload, now)
+            elif prefix == dnstunnel.PREFIX_R:
+                dnstunnel.note_response(payload, now)
+        except Exception:  # noqa: BLE001 - un paquete hostil no para la escucha
+            continue
+    return urgent
+
+
+def _subscribe() -> socket.socket:
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, dnswatch.NETLINK_NETFILTER)
+    sock.bind((0, 0))
+    attr = dnswatch._attr
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
+    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)))
+    # las cabeceras y lo justo de la carga: la línea de una petición HTTP a los metadatos, un nombre DNS
+    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE,
+                                                                                            dnswatch.COPY_PACKET, 0)))
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+    except OSError:
+        pass
+    sock.settimeout(1.0)
+    return sock
+
+
+def _listen(sock: socket.socket) -> None:
+    from arx.modules import beacon
+    while not _stop.is_set():
+        if _state["beacon"] and time.monotonic() - _state["last_read"] >= READ_EVERY_S:
+            _state["last_read"] = time.monotonic()
+            try:
+                beacon.read_kernel()
+            except Exception:  # noqa: BLE001 - una lectura fallida no para la escucha
+                pass
+        try:
+            data = sock.recv(1 << 16)
+        except socket.timeout:
+            continue
+        except OSError as e:
+            _state["error"] = type(e).__name__
+            time.sleep(0.5)
+            continue
+        items = packets(data)
+        _state["events"] += len(items)
+        if dispatch(items) and _state["wake"]:
+            try:
+                _state["wake"]("conn")
+            except Exception:  # noqa: BLE001
+                pass
+    _state["mode"] = "off"
+
+
+# ── las reglas ───────────────────────────────────────────────────────────────
+def _nft_text(text: str) -> bool:
+    from arx.modules import response
+    if not text:
+        return True
+
+    def run():
+        return subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
+    try:
+        return response.own_change(run).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _present() -> str | None:
+    try:
+        r = subprocess.run(["nft", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def install() -> dict:
+    """Las reglas de las tres partes, cada una por su cuenta (una que el kernel no admita no tumba a las otras). Con
+    `socket cgroupv2` si se puede; si no, sin él."""
+    from arx.modules import beacon, dnstunnel, imds, response
+    if not response._nft_setup():
+        return {"imds": False, "dns": False, "beacon": False, "cgroup": False}
+    got = {}
+    cg = _state["cgroup"] if _state["cgroup"] is not None else True
+    present = _present() or ""
+    ok = _nft_text(imds.rules_text(present, GROUP, cgroup_key=cg))
+    if not ok and cg:   # un kernel sin `socket cgroupv2` (antes de 5.13): sin el cgroup
+        cg = False
+        ok = _nft_text(imds.rules_text(_present() or "", GROUP, cgroup_key=False))
+    got["imds"] = ok
+    got["dns"] = _nft_text(dnstunnel.rules_text(_present() or "", GROUP))
+    ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg))
+    if not ok and cg:
+        ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=False))
+    got["beacon"] = ok
+    got["cgroup"] = cg
+    _state["cgroup"] = cg
+    beacon._state["cgroup"] = cg
+    _state["epoch"] = response.tracking_epoch()
+    return got
+
+
+def start(wake=None) -> str:
+    """Desde el guardián (root, con nftables). Devuelve un texto de estado para la consola."""
+    from arx.i18n import tr
+    from arx.modules import beacon, dnstunnel
+    if _state["mode"] == "on":
+        return tr("on")
+    try:
+        got = install()
+        sock = _subscribe()
+    except (OSError, AttributeError) as e:
+        _state.update(mode="unavailable", error=type(e).__name__)
+        return tr("not available here")
+    _state.update(mode="on", error=None, wake=wake, imds=got["imds"], dns=got["dns"], beacon=got["beacon"])
+    dnstunnel._state["listening"] = bool(got["dns"])
+    beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
+    _stop.clear()
+    threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
+    from arx.modules import webrce
+    web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
+    parts = [name for name, on in (("IMDS", got["imds"]), ("DNS", got["dns"]), (tr("beacons"), got["beacon"]),
+                                   (tr("web writes"), web)) if on]
+    return tr("on ({parts})", parts=", ".join(parts)) if parts else tr("not available here")
+
+
+def _recheck_rules() -> None:
+    """Una tabla recreada (un `nft flush ruleset`, un reinicio de nftables) se lleva las reglas: se vuelven a poner."""
+    from arx.modules import response
+    if _state["mode"] == "on" and _state["epoch"] != response.tracking_epoch():
+        install()
+
+
+# ── de un cgroup y una IP a quién ────────────────────────────────────────────
+CG_ROOT = "/sys/fs/cgroup"
+
+
+def cgroup_path(cg_id: int | None, now: float | None = None) -> str | None:
+    """La ruta (nivel 2) de un id de cgroup v2 (el inodo de su directorio). Se rehace al fallar, cada 30 s como mucho."""
+    if cg_id is None:
+        return None
+    now = time.monotonic() if now is None else now
+    hit = _cg_cache["map"].get(cg_id)
+    if hit or now - _cg_cache["at"] < 30:
+        return hit
+    out: dict[int, str] = {}
+    try:
+        with os.scandir(CG_ROOT) as top:
+            for a in top:
+                if not a.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    with os.scandir(a.path) as sub:
+                        for b in sub:
+                            if b.is_dir(follow_symlinks=False):
+                                out[b.inode()] = f"{a.name}/{b.name}"
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    _cg_cache.update(at=now, map=out)
+    return out.get(cg_id)
+
+
+def _imds_cgroups() -> dict:
+    """uid → cgroup de nivel 2 del último socket que habló con los metadatos (del set de la regla)."""
+    from arx.modules import imds, nftnl
+    out: dict = {}
+    elems = nftnl.set_elements(imds.SEEN_SET)
+    if not isinstance(elems, list):
+        return out
+    for e in elems:
+        f = nftnl._fields(e.get("key") or b"", (4, 8))
+        if f:
+            out[struct.unpack("=I", f[0])[0]] = cgroup_path(struct.unpack("=Q", f[1])[0])
+    return out
+
+
+def image_of(what) -> str | None:
+    """La imagen de un contenedor por su IP (red bridge: lo que pasa por FORWARD) o por su caja (red del host)."""
+    from arx.modules import containers
+    if isinstance(what, dict):
+        if what.get("runtime") == "docker":
+            img = containers._docker_image_id(str(what.get("id") or ""))
+            s = containers._summary(str(what.get("id") or ""))
+            return (s or {}).get("image") or img
+        return None
+    s = containers._by_ip(str(what or ""))
+    return (s or {}).get("image") if s else None
+
+
+def _image_fresh(base: dict):
+    """¿Es una imagen en sus primeros minutos (lo que una imagen nueva hace al arrancar se aprende, como container_exec)?"""
+    from datetime import datetime, timedelta, timezone
+
+    from arx.modules import baseline
+    first = (base.get("meta") or {}).get("container_images") or {}
+    grace = (datetime.now(timezone.utc) - timedelta(seconds=baseline.IMAGE_GRACE_S)).isoformat(timespec="seconds")
+
+    def fresh(who: str) -> bool:
+        img = who.split(":", 1)[1] if who.startswith("image:") else ""
+        seen = first.get(img)
+        return seen is None or seen >= grace
+    return fresh
+
+
+# ── el barrido ───────────────────────────────────────────────────────────────
+def _learn(key: str, items) -> None:
+    """Lo visto mientras la base madura entra en su conjunto (se crea si una base anterior no lo tenía)."""
+    from arx.modules import baseline
+    items = sorted({str(i) for i in items or () if i})
+    if not items:
+        return
+    b = baseline.load() or {}
+    if key in (b.get("sets") or {}):
+        baseline.update_items(key, add=items)
+    else:
+        baseline.adopt_items(key, items)
+
+
+def _admins() -> set:
+    from arx.modules import response
+    try:
+        return set(response._admin_accounts())
+    except Exception:  # noqa: BLE001 - sin saberlo, nadie es administrador (se avisa más, no menos)
+        return set()
+
+
+def _quiet(fn, default):
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - una parte rota no deja a las demás sin ver
+        return default
+
+
+def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> list[dict]:
+    """Los hallazgos de la cobertura de red de este barrido (cada parte por su cuenta)."""
+    from arx.modules import baseline, beacon, ctrescape, dnstunnel, imds, netnew, webrce
+    sets = sets if sets is not None else (base.get("sets") or {})
+    meta = base.get("meta") or {}
+    learning = not meta.get("sealed") or baseline.in_maturation(base)
+    out: list[dict] = []
+    _quiet(_recheck_rules, None)
+    admins = None
+
+    def admins_once():
+        nonlocal admins
+        if admins is None:
+            admins = _admins()
+        return admins
+
+    # H2 · metadatos de la nube
+    events = imds.drain()
+    if events:
+        found, learn = _quiet(lambda: imds.judge(events, sets.get(imds.SET_KEY) or (), learning,
+                                                 cgroups=_imds_cgroups(), image_of=image_of, admins=admins_once(),
+                                                 image_fresh=_image_fresh(base), now=now), ([], []))
+        out += found
+        _quiet(lambda: _learn(imds.SET_KEY, learn), None)
+    containers_use = any(str(x).startswith(("image:", "container:")) for x in sets.get(imds.SET_KEY) or ())
+    out += [f for f in _quiet(lambda: imds.posture(containers_use, now), [])
+            if f.get("item") not in set(sets.get("imds_posture") or ())]
+    # H4 · latidos
+    found, learn, watch = _quiet(lambda: beacon.analyze(learning, sets.get(beacon.SET_KEY) or (),
+                                                        cgroup_path=cgroup_path, image_of=image_of, now=now),
+                                 ([], [], []))
+    out += found
+    _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
+    if watch and _state["beacon"]:
+        _quiet(lambda: beacon.watch_keys(watch), 0)
+    for f in found:
+        _quiet(lambda f=f: beacon.consider(f), False)   # idea C: a la red, si participa y lo merece
+    # H6 · túneles DNS y DNS sobre HTTPS
+    found, learn = _quiet(lambda: dnstunnel.judge(learning, sets.get(dnstunnel.SET_KEY) or (), now), ([], []))
+    out += found
+    _quiet(lambda: _learn(dnstunnel.SET_KEY, learn), None)
+    out += _quiet(lambda: dnstunnel.doh(learning, sets.get("doh_clients") or (), now=now), [])
+    # H12 · SSH saliente
+    found, learn_out, learn_lat = _quiet(lambda: netnew.ssh_lateral(learning, sets.get("ssh_out") or (),
+                                                                    sets.get("ssh_lateral") or (), now,
+                                                                    admins=admins_once()), ([], [], []))
+    out += found
+    _quiet(lambda: _learn("ssh_out", learn_out), None)
+    _quiet(lambda: _learn("ssh_lateral", learn_lat), None)
+    # H3 · contenedores
+    found, learned = _quiet(lambda: ctrescape.sweep(learning, sets), ([], {}))
+    out += found
+    for key, items in (learned or {}).items():
+        _quiet(lambda key=key, items=items: _learn(key, items), None)
+    # H10 · la web
+    out += _quiet(lambda: webrce.sweep(learning, sets, now), [])
+    return out
+
+
+def status() -> dict:
+    from arx.modules import beacon, dnstunnel, imds
+    return {**{k: v for k, v in _state.items() if k != "wake"}, "imds_stats": imds.status(),
+            "dns_stats": dnstunnel.status(), "beacon_stats": beacon.status()}
