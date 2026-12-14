@@ -36,8 +36,8 @@ class _Base(unittest.TestCase):
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
         os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)   # el de verdad vuelve (0.1.2: 2^17)
         accounts.SCRYPT_N = 2 ** 10   # rápido en las pruebas
-        self.addCleanup(setattr, accounts, "SCRYPT_N", 2 ** 15)
         self.records, self.sent = [], []
         for p in (mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: self.records.append(kind)),
                   mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text))):
@@ -90,7 +90,9 @@ class Seed(_Base):
 
 
 class Codes(_Base):
-    def test_each_code_once_and_five_failures_lock_the_account(self):
+    def test_each_code_once_and_failures_back_off(self):
+        """0.1.2 (01-M1): ya no hay un bloqueo fijo de 15 min compartido por todos los canales; cada fallo seguido
+        dobla la espera de ESE canal (tests/test_0112_cuentas_bajas.py lo prueba a fondo)."""
         secret, _ = self.superadmin()
         now = time.time() + 120
         c = code_for(secret, now)
@@ -99,7 +101,8 @@ class Codes(_Base):
         for _ in range(4):
             accounts.check_code("mperez", "000000", now)
         self.assertIn("account_locked_out", self.records)
-        self.assertIn("15", accounts.check_code("mperez", code_for(secret, now + 30), now + 30))
+        self.assertIn("espera", accounts.check_code("mperez", code_for(secret, now + 10), now + 10))
+        self.assertIsNone(accounts.check_code("mperez", code_for(secret, now + 60), now + 60), "pasada la espera, entra")
 
 
 class Roles(_Base):

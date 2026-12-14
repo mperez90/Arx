@@ -7115,4 +7115,93 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · cuentas
+    '{channel} is closed for {name} until {date} UTC ({n} failed attempts in {d} days). Reopen it on the server:  sudo arx account reopen {name} {channel}':
+        '{channel} está cerrado para {name} hasta el {date} UTC ({n} intentos fallidos en {d} días). Reábrelo en el servidor:  sudo arx account reopen {name} {channel}',
+    'too many failed attempts for {name}: wait {t} and try again':
+        'demasiados intentos fallidos para {name}: espera {t} y vuelve a probar',
+    'account {name}: {n} failed attempts through {channel} in {d} days; that channel is closed for it until someone reopens it on the server':
+        'cuenta {name}: {n} intentos fallidos por {channel} en {d} días; ese canal queda cerrado para ella hasta que alguien lo reabra en el servidor',
+    'account {name}: {n} failed attempts in a row through {channel}; next try in {t}':
+        'cuenta {name}: {n} intentos fallidos seguidos por {channel}; el siguiente, dentro de {t}',
+    'every channel':
+        'todos los canales',
+    'account {name}: {channel} reopened after failed attempts':
+        'cuenta {name}: {channel} reabierto tras los intentos fallidos',
+    '{channel} is open again for {name}':
+        '{channel} vuelve a estar abierto para {name}',
+    'the handover no longer stands: {o} is not the superadmin any more, or {t} is not an active admin':
+        'la entrega ya no vale: {o} ya no es el superadmin, o {t} no es un admin activo',
+    'wrong security key or code':
+        'clave de seguridad o código incorrecto',
+    'account {name}: failed authentication through {channel}':
+        'cuenta {name}: autenticación fallida por {channel}',
+    'reopen a channel closed for an account after too many failed attempts':
+        'reabrir un canal cerrado para una cuenta por demasiados intentos fallidos',
+    'telegram, console or remote; without it, every channel':
+        'telegram, console o remote; sin él, todos los canales',
+    'you can only reopen your own account or the accounts below yours':
+        'solo puedes reabrir tu propia cuenta o las que están por debajo de la tuya',
+    'account {name}: key {id} enrolled ({type}, {fp})':
+        'cuenta {name}: llave {id} dada de alta ({type}, {fp})',
+    '🔑 Arx: the account {name} enrolled a key ({type}, {fp}). From now on its critical actions need a signature from it. If it was not {name}, act now.':
+        '🔑 Arx: la cuenta {name} dio de alta una llave ({type}, {fp}). Desde ahora sus acciones críticas piden una firma de esa llave. Si no fue {name}, actúa ya.',
+    'account {name}: key {id} removed ({n} left)':
+        'cuenta {name}: llave {id} quitada (quedan {n})',
+    'key {id} removed':
+        'llave {id} quitada',
+    'account {name}: security key stored again with the current scrypt cost':
+        'cuenta {name}: la clave de seguridad se guardó otra vez con el coste de scrypt de ahora',
+    'Sign this challenge with your Arx key, on the computer that holds it (never copy the key here):':
+        'Firma este desafío con tu llave de Arx, en el equipo donde la tienes (nunca copies la llave aquí):',
+    'Paste the signature (from -----BEGIN SSH SIGNATURE----- to -----END SSH SIGNATURE-----):':
+        'Pega la firma (desde -----BEGIN SSH SIGNATURE----- hasta -----END SSH SIGNATURE-----):',
+    'only a FIDO2 hardware key can require its PIN':
+        'solo una llave de hardware FIDO2 puede exigir su PIN',
+    '🔑 Arx: a key of the account {name} was removed ({n} left).':
+        '🔑 Arx: se quitó una llave de la cuenta {name} (quedan {n}).',
+    'that is not a valid public key ({why})':
+        'eso no es una llave pública válida ({why})',
+    'an account holds up to {n} keys: remove one first':
+        'una cuenta tiene como mucho {n} llaves: quita una antes',
+    'the account {name} has no key {id}':
+        'la cuenta {name} no tiene la llave {id}',
+    'not an accepted public key: ssh-ed25519, ecdsa-sha2-nistp256 or a FIDO2 key (sk-ssh-ed25519, sk-ecdsa-sha2-nistp256)':
+        'no es una llave pública aceptada: ssh-ed25519, ecdsa-sha2-nistp256 o una llave FIDO2 (sk-ssh-ed25519, sk-ecdsa-sha2-nistp256)',
+    'that key is already enrolled (account {name})':
+        'esa llave ya está dada de alta (cuenta {name})',
+    'Its critical actions are back to the authenticator code, which does not resist root on the server.':
+        'Sus acciones críticas vuelven al código del autenticador, que no resiste a root en el servidor.',
+    'Its {n} enrolled key(s) were removed: enroll again with  sudo arx account key add':
+        'Se quitaron sus {n} llave(s): dalas de alta otra vez con  sudo arx account key add',
+    'Asking your SSH agent to sign (if your security key blinks, touch it)…':
+        'Pidiendo la firma a tu agente SSH (si tu llave de seguridad parpadea, tócala)…',
+    'Prove you hold that key: sign this with it on your computer.':
+        'Demuestra que tienes esa llave: firma esto con ella en tu equipo.',
+    'key {id} enrolled ({type}). From now on, what is critical for {name} (opening self-protection, the configuration, the accounts, removing or downgrading Arx) asks for your security key and a signature from one of your keys instead of the 6-digit code. Enroll a second key as a spare.':
+        'llave {id} dada de alta ({type}). Desde ahora, lo crítico para {name} (abrir la autoprotección, la configuración, las cuentas, quitar o bajar Arx) pide tu clave de seguridad y una firma de una de tus llaves en vez del código de 6 dígitos. Da de alta una segunda llave de repuesto.',
+    "your account's keys (an SSH or FIDO2 key): the factor whose secret is not on the server":
+        'las llaves de tu cuenta (una llave SSH o FIDO2): el factor cuyo secreto no está en el servidor',
+    'remove: the id of the key':
+        'remove: el id de la llave',
+    'the public key line (ssh-ed25519 AAAA… or sk-ssh-ed25519@openssh.com AAAA…)':
+        'la línea de la llave pública (ssh-ed25519 AAAA… o sk-ssh-ed25519@openssh.com AAAA…)',
+    'a name for it (laptop, yubikey…)':
+        'un nombre para ella (portátil, yubikey…)',
+    'a FIDO2 key made with -O verify-required: every signature must carry its PIN':
+        'una llave FIDO2 creada con -O verify-required: cada firma tiene que llevar su PIN',
+    'Paste the PUBLIC key (the line of your .pub file: ssh-ed25519 AAAA… or sk-ssh-ed25519@openssh.com AAAA…). To make one:  ssh-keygen -t ed25519-sk -O verify-required  (a FIDO2 key)  ·  ssh-keygen -t ed25519  (a key file, with a passphrase)':
+        'Pega la llave PÚBLICA (la línea de tu fichero .pub: ssh-ed25519 AAAA… o sk-ssh-ed25519@openssh.com AAAA…). Para crear una:  ssh-keygen -t ed25519-sk -O verify-required  (una llave FIDO2)  ·  ssh-keygen -t ed25519  (una llave en fichero, con contraseña)',
+    'Public key: ':
+        'Llave pública: ',
+    'that signature is not from that key for this challenge ({why}): nothing was enrolled':
+        'esa firma no es de esa llave para este desafío ({why}): no se dio de alta nada',
+    'say which key:  arx account key remove <id>  (arx account key lists them)':
+        'di qué llave:  arx account key remove <id>  (arx account key las lista)',
+    'No account has a key yet. Its second factor is the 6-digit code, whose secret is on this server (root can read it). Add one:  sudo arx account key add':
+        'Ninguna cuenta tiene llave todavía. Su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor (root puede leerlo). Añade una:  sudo arx account key add',
+    'PIN required':
+        'pide PIN',
+    '⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is on this server: root could compute it. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)':
+        '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor: root podría calcularlo. Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
 }

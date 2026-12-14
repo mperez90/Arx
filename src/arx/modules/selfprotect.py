@@ -738,7 +738,7 @@ def _holds_arx_package(proc: str, pid: str) -> bool:
             target = os.readlink(f"{proc}/{pid}/fd/{fd}")
         except OSError:
             continue
-        if target.startswith("/") and _PKG_FILE.match(os.path.basename(target)):
+        if target.startswith("/") and _PKG_FILE.fullmatch(os.path.basename(target)):
             return True
     return False
 

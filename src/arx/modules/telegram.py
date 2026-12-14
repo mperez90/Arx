@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 
-from arx import __version__, config, notify, redact, totp
+from arx import __version__, config, notify, redact, throttle, totp
 from arx.i18n import tr
 
 API = "https://api.telegram.org"
@@ -117,18 +117,21 @@ def _check_code(code: str, now: float | None = None, perm: str = "decide") -> st
         why, _name = accounts.channel_check("telegram", perm, code, now)
         return (tr("Nothing was done: {why}.", why=why)) if why else None
     st = _load()
-    if now < st.get("locked_until", 0):
-        return tr("Too many failed codes: none accepted for another {v} min.",
-                  v=int(st['locked_until'] - now) // 60 + 1)
+    # revisión 0.1.2 (01-M1): retroceso exponencial y tope de 100 fallos en 30 días, como en las cuentas (antes: 5
+    # intentos cada 15 minutos para siempre)
+    e = st.get("throttle") if isinstance(st.get("throttle"), dict) else {}
+    block = throttle.blocked(e, now)
+    if block:
+        return tr("Too many failed codes: none accepted for another {v} min.", v=block[1] // 60 + 1)
     secret = config.load_secrets().get("telegram_totp", "")
     counter = totp.counter_for(code, secret, now)
     if counter is None or counter <= st.get("last_counter", -1):
-        st["fails"] = st.get("fails", 0) + 1
-        if st["fails"] >= MAX_FAILS:
-            st["locked_until"], st["fails"] = now + LOCKOUT_S, 0
+        throttle.fail(e, now)
+        st["throttle"] = e
         _save(st)
         return tr("Wrong or already used code. Nothing was done.")
-    st["last_counter"], st["fails"] = counter, 0
+    throttle.ok(e)
+    st["last_counter"], st["throttle"] = counter, e
     _save(st)
     return None
 
@@ -331,12 +334,13 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     if cmd == "/report":
         return _informe()
     if cmd == "/mute":
-        from arx import accounts
         hours = args[0].rstrip("h") if args else ""
         if not (hours.isdigit() and 0 <= int(hours) <= MAX_MUTE_H):
             return tr("Usage: /mute <hours>, up to {MAX_MUTE_H}. /mute 0 turns them back on.",
                       MAX_MUTE_H=MAX_MUTE_H)
-        if int(hours) and accounts.exist():   # rc14 (pista D, A2): silenciar debilita: «maintain» y el código
+        # rc14 (pista D, A2): silenciar debilita: «maintain» y el código. Revisión 0.1.2 (01-L2): también sin
+        # cuentas (el código del servidor): quien solo controla el chat no calla las alertas
+        if int(hours):
             if len(args) < 2:
                 return tr("Usage: /mute <hours> <6-digit code> (silencing alerts needs the code). /mute 0 turns them "
                           "back on.")

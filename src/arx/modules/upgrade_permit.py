@@ -39,7 +39,7 @@ _PARTS = re.compile(r"^(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?")
 
 # ── versiones ────────────────────────────────────────────────────────────────
 def valid_version(v: str) -> bool:
-    return bool(_VER.match(str(v or "")))
+    return bool(_VER.fullmatch(str(v or "")))   # fullmatch: «$» dejaba pasar un \n final (07-#5)
 
 
 def version_key(v: str) -> tuple:
@@ -242,7 +242,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> 
             continue
         cwd = None
         for a in argv[1:]:
-            if selfprotect._PKG_FILE.match(os.path.basename(a)):
+            if selfprotect._PKG_FILE.fullmatch(os.path.basename(a)):
                 if not a.startswith("/"):
                     try:
                         cwd = cwd or os.readlink(f"{proc}/{p}/cwd")
@@ -259,7 +259,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False) -> 
                 t = os.readlink(f"{proc}/{p}/fd/{fd}")
             except OSError:
                 continue
-            if t.startswith("/") and selfprotect._PKG_FILE.match(os.path.basename(t)):
+            if t.startswith("/") and selfprotect._PKG_FILE.fullmatch(os.path.basename(t)):
                 paths.add(t)
     if strict and len(paths) > MAX_PACKAGES:
         raise ValueError("too many packages")

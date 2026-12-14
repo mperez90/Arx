@@ -6839,7 +6839,9 @@ class TelegramTests(unittest.TestCase):
 
     def test_mute_silences_all_but_critical(self):
         from arx import notify
-        self._say("/callar 2")
+        self.assertIn("código", self._say("/callar 2"))   # 0.1.2 (01-L2): silenciar pide el código también sin cuentas
+        self.assertFalse(notify.muted(self.now))
+        self._say(f"/callar 2 {self._code()}")
         self.assertTrue(notify.muted(self.now))
         with mock.patch.object(notify, "muted", lambda now=None: True):
             self.assertFalse(notify.worth_alerting("high", {}))

@@ -195,8 +195,8 @@ class GateSocket(Base):
     def _accounts(self):
         """rc14: un superadmin y un subadmin sin «maintain», creados antes de arrancar el gate."""
         from arx import accounts
+        self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
         accounts.SCRYPT_N = 2 ** 10
-        self.addCleanup(setattr, accounts, "SCRYPT_N", 2 ** 15)
         with mock.patch.object(accounts, "_record", lambda *a, **k: None), \
                 mock.patch.object(accounts, "_notify", lambda *a: None):
             ok, _, secret, _seed = accounts.init_superadmin("mperez", "M", "una frase larga de verdad")
@@ -265,7 +265,7 @@ class GateSocket(Base):
         for _ in range(5):
             self.handle(k, {**creds, "key": "mala", "code": "000000"})
         self.assertEqual(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
-                                         "code": "000000"})["why"], "locked", "5 fallos: 15 min sin probar")
+                                         "code": "000000"})["why"], "locked", "fallos seguidos: a esperar")
 
     def test_a_refresh_never_adds_an_account_written_behind_the_gates_back(self):
         """Revisión de pista D (HZ#3): con una cuenta válida, el refresh adoptaba lo que root hubiera escrito en
