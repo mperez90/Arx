@@ -49,6 +49,12 @@ def _schema() -> dict[str, dict]:
     s: dict[str, dict] = {
         "observe_only": {"type": "bool", "default": False, "harden": [False],
                          "doc": tr("test mode: nothing automatic at all, not even what is unequivocal")},
+        # 0.1.2 (01-M2): lo que afloja pedido desde Telegram o la consola, ¿se confirma por otro camino (confirm) o
+        # basta el código del canal (code, lo de antes)? Volver a «code» afloja: pide una cuenta
+        "channels.loosen": {"type": "choice", "choices": ["confirm", "code"], "default": "confirm",
+                            "harden": ["confirm"],
+                            "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "
+                                      "(confirm) or done with the channel's code alone (code)")},
         "autonomy.mode": {"type": "choice", "choices": ["autonomous", "assisted"], "default": "autonomous",
                           "harden": ["autonomous"],
                           "doc": tr("a confirmed intrusion: contained at once (autonomous) or after asking you (assisted)")},

@@ -7358,4 +7358,6 @@ ES = {
         'No se pudo apuntar el uso de este código (¿el disco está lleno?). No se hizo nada.',
     'not done ({name})':
         'no se hizo ({name})',
+    "what loosens, asked from Telegram or the console: confirmed from somewhere else (confirm) or done with the channel's code alone (code)":
+        'lo que afloja, pedido desde Telegram o la consola: se confirma desde otro sitio (confirm) o basta el código del canal (code)',
 }

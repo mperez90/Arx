@@ -1158,8 +1158,20 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
   o cualquier aplicación que siga el RFC 6238.
   - Al crear la cuenta, Arx muestra un código QR (si está instalado `qrencode`) o la clave en grupos de cuatro para
     escribirla a mano. La cuenta solo queda activa después de escribir un código válido.
-  - Cada código vale una vez. Tras 5 códigos incorrectos, esa cuenta no acepta ninguno durante 15 minutos y Arx
-    avisa.
+  - Cada código vale una vez. Los códigos (y las claves) incorrectos cuentan **por canal**: la terminal, Telegram, la
+    consola y cada equipo de `arx remote` llevan su propia cuenta, así que los fallos en uno no bloquean a los demás.
+    Tres intentos libres y después una espera que se dobla cada vez (30 s, 1, 2, 4 min… hasta 15). Un canal remoto que
+    llega a 100 fallos en 30 días se cierra para esa cuenta hasta `sudo arx account reopen <nombre> <canal>`; la
+    terminal no se cierra nunca. Arx avisa cuando empieza una espera y cuando se cierra un canal.
+- **Llaves (recomendado).** El secreto del autenticador está en el servidor, así que root puede calcular los códigos.
+  Una **llave** es mejor: una llave SSH o, mejor aún, una llave de hardware FIDO2, cuyo secreto nunca llega al
+  servidor. `sudo arx account key add` pide la mitad pública (la línea de tu fichero `.pub`) y una firma que demuestra
+  que la tienes. Desde entonces, lo crítico para esa cuenta (abrir la autoprotección, la configuración, gestionar
+  cuentas, quitar o bajar Arx) pide la clave de seguridad y una **firma sobre un desafío de un solo uso** en vez del
+  código: Arx escribe la orden (`printf %s '…' | ssh-keygen -Y sign -n arx -f …`) para ejecutarla en tu propio equipo, y
+  pegas la firma; si tu agente SSH tiene la llave, firma él solo (una llave de hardware pide que la toques). `--pin`,
+  con una llave creada con `-O verify-required`, hace que cada firma lleve su PIN. Da de alta una segunda llave de
+  repuesto; `arx account key` las lista. Recuperar una cuenta con sus palabras le quita las llaves.
 - **12 palabras de recuperación.** Salen de la lista BIP-39, como en una billetera de bitcoin, en español o en inglés,
   e incluyen una suma de comprobación que detecta la mayoría de los errores al copiarlas.
   - Se muestran **una sola vez**. Escríbelas en papel y guárdalas fuera del servidor.
@@ -1200,10 +1212,17 @@ Los grupos de permisos:
   aceptarlo).
 
 **Dónde se pide la clave y dónde solo el código.** En la terminal y por `arx remote`, una acción crítica pide la clave de la
-cuenta y un código nuevo. En Telegram y en la consola web pide solo el código de la cuenta, junto con la sesión de ese
-chat o de esa consola, porque la clave de seguridad nunca viaja por un chat. Lo que solo endurece no pide nada en la
-terminal; por `arx remote` y Telegram pide el código de la cuenta. El proceso de protección aplica el mismo bloqueo que
-la terminal: cinco intentos fallidos y esa cuenta no puede volver a probar en 15 minutos.
+cuenta y un código nuevo (o, en una cuenta con llave, la clave de seguridad y una firma). En Telegram y en la consola
+web la clave nunca viaja: lo que afloja solo se **pide** ahí, y se hace cuando alguien lo confirma desde otro sitio
+(más abajo). Lo que solo endurece no pide nada en la terminal; por `arx remote` y Telegram pide el código de la cuenta.
+
+**Quién comprueba.** Donde corre el proceso de protección de Arx (`arx-gate`), es él quien comprueba cada clave, código y
+firma, contra las cuentas que tiene en memoria. Lo que se escriba a mano en `/etc/arx` no autoriza nada ni le quita
+nada a nadie: una cuenta añadida ahí no abre nada, y una borrada ahí sigue valiendo. Cada cambio hecho con una cuenta
+(`arx account …`) se lo pasa la propia orden, y él toma solo lo que esa cuenta puede cambiar. Un cambio en las cuentas,
+la configuración, el modo o la pausa de mantenimiento sin una cuenta detrás es un aviso **crítico**, y Arx no hace caso
+de una pausa ni de un modo «observar» que no puso nadie con cuenta. Si editaste tú un fichero a mano,
+`sudo arx protect adopt` enseña qué cambió y, con tu cuenta, lo hace tuyo.
 
 **Comandos**
 
@@ -1217,7 +1236,7 @@ sudo arx account perms luis read,maintain,decide   # cambiar los permisos de un 
 sudo arx account remove luis                       # borrar una cuenta por debajo de la tuya
 sudo arx account passwd                            # cambiar tu clave
 sudo arx account recover <nombre>                  # con las 12 palabras y root en el servidor
-sudo arx account channel telegram ana              # el chat de Telegram actúa como Ana (por defecto, el superadmin)
+sudo arx account channel telegram tg-ops           # el chat de Telegram actúa como tg-ops (un subadmin dedicado)
 sudo arx account channel console                   # como qué cuenta actúa la consola web
 sudo arx account reopen ana telegram               # reabrir un canal cerrado para Ana por demasiados intentos fallidos
 sudo arx account key add --label portatil          # dar de alta una llave (SSH o FIDO2): lo crítico pasa a pedir su firma
@@ -1229,11 +1248,27 @@ Quien invita nunca elige la clave de la otra persona: la elige ella con `enroll`
 así que entrégalo en privado. Se avisa por todos los canales cuando una cuenta completa su alta; si no fue esa persona,
 borra la cuenta e invita de nuevo.
 
-**Telegram y la consola web actúan como una cuenta.** Cada canal habla como una cuenta, por defecto el superadmin;
-`arx account channel telegram|console <nombre>` (con `configure`) la cambia. Los códigos de 6 dígitos que pide el chat
-son los de esa cuenta, y el chat solo puede hacer lo que esa cuenta puede: un subadmin con `read` puede preguntar cómo
-va todo, pero `/desbloquear` contesta «la cuenta luis no tiene el permiso «decide»» y no se gasta ningún código. Si se
-borra la cuenta, el canal vuelve al superadmin.
+**Telegram y la consola web actúan como una cuenta propia.** Un canal sin cuenta ligada solo lee y endurece. Para
+decidir desde él, dale un **subadmin dedicado** con los permisos justos y lígalo:
+
+```bash
+sudo arx account invite telegram-ops --role subadmin --perms read,operate,decide
+sudo arx account channel telegram telegram-ops         # con configure
+```
+
+El superadmin y los admins no se pueden ligar a un canal: sus códigos no se teclean nunca en un chat. Los códigos de 6
+dígitos que pide el chat son los de esa cuenta, y el chat solo puede hacer lo que esa cuenta puede: `/desbloquear` desde
+una cuenta sin `decide` contesta «la cuenta … no tiene el permiso «decide»» y no se gasta ningún código. Si se borra la
+cuenta, el canal vuelve a solo leer y endurecer.
+
+**Lo que afloja desde un canal es una petición.** `/desbloquear`, `/aceptar`, `/modo observar`, `/pausa`, `/callar`, los
+botones que deshacen o levantan, y Deshacer, Levantar y Silenciar en la consola no se hacen en el acto: Arx apunta la
+petición, avisa por todos los canales y la hace cuando alguien con ese permiso **la confirma desde otro sitio** en 10
+minutos: en el servidor con `sudo arx confirm <id>` (o `sudo arx confirm` para ver lo que espera), por `arx remote`, o
+desde el otro canal (el botón del aviso, `/confirm <id> <código>` en Telegram, Confirmar en la consola). El canal que la
+pidió no puede confirmarla. Quien se haga con el chat y vea un código puede pedir, pero necesita otra forma de entrar
+para que pase. Lo que endurece sigue siendo un toque. Para volver a «basta el código del canal»:
+`sudo arx config set channels.loosen code` (una cuenta con configure; es un paso atrás).
 
 **Lo que la IA puede hacer por ti: exactamente lo que tú puedes, nunca más.** Cuando escribes a la IA por el chat, sabe
 qué cuenta pregunta, con qué rol y qué permisos. El chat nunca actúa: cuando hay que hacer algo, te dice el comando, y
@@ -1520,11 +1555,10 @@ la clave.
 Enter conserva la clave actual. Responde **n** solo si perdiste el móvil o la app: Arx crea y muestra
 una clave nueva, y la anterior deja de valer.
 
-**Con cuentas de Arx (toda instalación desde 0.1.0), el chat no tiene una clave aparte.** El chat actúa como una
-cuenta, por defecto el superadmin, y el `<código>` es el que ya muestra el autenticador de esa cuenta (el que añadiste
-en el paso 2 de `arx setup`). El chat solo puede hacer lo que esa cuenta puede. Para que el chat actúe como otra
-persona: `sudo arx account channel telegram <cuenta>` (sección 7.12). La clave que se describe arriba es solo para
-los servidores que todavía usan la palabra de autorización.
+**Con cuentas de Arx (toda instalación desde 0.1.0), el chat no tiene una clave aparte.** El chat actúa como la
+cuenta de subadmin dedicada que le ligues (`sudo arx account channel telegram <cuenta>`, sección 7.12), y el
+`<código>` es el que muestra el autenticador de esa cuenta. Mientras no ligues ninguna, el chat solo lee y endurece.
+La clave que se describe arriba es solo para los servidores que todavía usan la palabra de autorización.
 
 Después vienen las preguntas del webhook y de la severidad (sección 5.1). Termina `arx setup`.
 
@@ -1667,8 +1701,9 @@ conteniendo lo inequívoco, no actúa sobre lo que solo es nuevo y se reanuda so
 
 **`/ayuda`** (`/help`, también `/start`): la lista de comandos.
 
-**Qué cuenta actúa.** Con cuentas de Arx, todo lo que hace el chat lo hace la cuenta a la que está ligado (por
-defecto el superadmin; sección 7.12): con sus códigos, sus permisos y su nombre en el registro sellado
+**Qué cuenta actúa.** Con cuentas de Arx, todo lo que hace el chat lo hace la cuenta a la que está ligado (un
+subadmin dedicado; sin ninguno, el chat solo lee y endurece; sección 7.12): con sus códigos, sus permisos y su nombre
+en el registro sellado
 (`telegram:<cuenta>`). Leer (`/estado`, `/hallazgos`, preguntas a la IA) pide `read`; endurecer (`/modo proteger`,
 los botones que mantienen o bloquean) pide `operate`; aflojar (`/autorizar`, `/aceptar`, `/desbloquear`,
 `/modo observar`) pide `decide`; `/pausa` pide `maintain`. El permiso se mira antes que el código, así que una orden
@@ -2583,15 +2618,22 @@ En cada servidor: `sudo arx witness add https://consola:8445 --pin <sha256> --co
 como consola). Luego abre la pantalla desde tu ordenador por un túnel SSH:
 
 ```bash
-ssh -L 8446:127.0.0.1:8446 host-consola       # y abre http://127.0.0.1:8446
+ssh -L 8446:127.0.0.1:8446 host-consola       # y abre http://localhost:8446 (por nombre: lo piden las passkeys)
 ```
 
 La pantalla **solo escucha en 127.0.0.1**. Detrás de un proxy inverso con TLS: `arx console init --host
 consola.ejemplo.com --behind-tls` (la cookie pasa a ser `Secure` y ese nombre queda permitido).
 
-**Entrar.** El código TOTP propio de la pantalla (cada código vale una vez; 5 códigos malos bloquean el acceso a
-todos durante 15 minutos y Arx avisa si este host tiene canales), y después una cookie de dispositivo (HttpOnly,
-SameSite=Strict; en disco solo su hash; 12 h sin uso, 7 días como mucho). Cada cambio pide el token CSRF de la
+**Entrar.** Nunca con el código de 6 dígitos solo. O una **passkey** (tu teléfono, el llavero de tu ordenador o una
+llave FIDO2, con su PIN, tu huella o tu cara): en el host de la consola ejecuta `sudo arx console passkey`, abre la
+pantalla por su nombre y elige «Añadir una passkey» con el código de un solo uso que imprime; o la **clave de la
+consola** junto con el código de 6 dígitos de la pantalla (`sudo arx console password` la pone). La pantalla guarda solo
+la mitad pública de la passkey. Los intentos fallidos cuentan por dirección, con una espera que se dobla cada vez, así
+que los fallos de un visitante no te dejan fuera; la entrada con clave y código se cierra tras 100 fallos en 30 días
+(una passkey sigue entrando, y una clave nueva la reabre) y Arx avisa si este host tiene canales. Una consola de
+antes de esta versión solo tiene el código: enseña cómo añadir una de las dos. Después, una cookie de dispositivo
+(HttpOnly, SameSite=Strict; en disco solo su hash; 12 h sin uso, 7 días como mucho, 24 horas detrás de un proxy con
+TLS). Cada cambio pide el token CSRF de la
 sesión, JSON y un Origin y un Host permitidos (contra DNS rebinding). La página es estática, con una
 Content-Security-Policy estricta y sin código en línea, y pinta todo lo que manda un servidor **como texto**: un
 nombre de proceso o de fichero con HTML se muestra, nunca se ejecuta.
@@ -2628,8 +2670,9 @@ Un intruso con root para primero al guardián. Con la autoprotección encendida,
 - **systemd** niega `systemctl stop arx` y `systemctl restart arx` a todos (un drop-in con `RefuseManualStop=yes`).
   Si alguien quita el drop-in sin una cuenta, el siguiente barrido lo vuelve a poner y te avisa.
 - **El guardián decide su propio SIGTERM.** Solo se va con un apagado, una actualización del paquete de Arx o una
-  ventana abierta con una cuenta (`arx protect unlock`), que el gate comprueba con las cuentas que vio al arrancar: una
-  cuenta añadida o cambiada a sus espaldas no abre nada hasta que una cuenta válida haya abierto una ventana. Si no, anota el intento, te avisa y sigue de guardia.
+  ventana abierta con una cuenta (`arx protect unlock`), que el gate comprueba con las cuentas que tiene: una cuenta
+  añadida o cambiada a sus espaldas no abre nada, nunca (sección 7.12, «Quién comprueba»). Si no, anota el intento, te
+  avisa y sigue de guardia.
 - **El núcleo**, donde el LSM `bpf` está activo (Debian 13 y RHEL 9 lo traen; en Ubuntu se añade al arranque,
   `lsm=…,bpf`): nadie fuera de Arx puede mandarle una señal, adjuntarse a él (`ptrace`, `/proc/<pid>/mem`) ni congelarlo
   o matarlo por su cgroup (`cgroup.kill`, `cgroup.freeze`). systemd conserva lo que necesita: su SIGTERM educado (el
@@ -2639,7 +2682,8 @@ Un intruso con root para primero al guardián. Con la autoprotección encendida,
 
 Cada intento es una alerta crítica con quién lo intentó (su nombre y su cuenta, tomados por el núcleo en ese momento).
 Quitar el paquete también pide una cuenta: sin un permiso de desinstalación (`sudo arx authorize-upgrade --remove`,
-sección 7.12), `apt remove arx` o `dnf remove arx` se detiene con un mensaje y Arx se queda. Las actualizaciones pasan: el paquete quita el drop-in, el guardián ve la actualización de
+sección 7.12), `apt remove arx` o `dnf remove arx` se detiene con un mensaje y Arx se queda. El permiso vive en la
+memoria del gate, y borrar el fichero de cuentas no hace que Arx olvide que se gobierna con cuentas. Las actualizaciones pasan: el paquete quita el drop-in, el guardián ve la actualización de
 `arx` y se para, y la versión nueva vuelve a poner el drop-in.
 
 Medido en Hetzner (Debian 13, como root): `kill -9`, `kill -STOP` y `pkill` contra el guardián y el gate,
