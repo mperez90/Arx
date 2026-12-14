@@ -581,7 +581,10 @@ class TheStory(Base):
         self.assertIn("parte de la historia de un ataque", text)
         extra = operator._story_extra(bot())
         self.assertEqual(extra["attack_story.score"][1], "arx")
-        self.assertTrue(all(v[1] == "attacker_writable" for k, v in extra.items() if k != "attack_story.score"))
+        # 0.1.2 (02-H3): la puntuación y si las REGLAS la confirman las dice Arx; cada paso, texto que pudo escribir otro
+        self.assertEqual(extra["attack_story.confirmed"][1], "arx")
+        self.assertTrue(all(v[1] == "attacker_writable" for k, v in extra.items()
+                            if k not in ("attack_story.score", "attack_story.confirmed")))
 
 
 class DownloadAndRun(unittest.TestCase):

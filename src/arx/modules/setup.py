@@ -169,7 +169,7 @@ def show() -> int:
     print(tr("  AI operator    {mode} · soft budget {soft} · hard cap {hard} USD/day",
              mode=tr("shadow mode") if ai.get("shadow", True) is not False else tr("acting within its levels"),
              soft=tr("{n} tokens/day", n=ai["soft_budget_tokens"]) if ai.get("soft_budget_tokens") else tr("none"),
-             hard=f"{ai_usage.hard_caps(cfg)['usd']:g}"))
+             hard=ai_usage.money(ai_usage.hard_caps(cfg)["usd"])))
     n = cfg.get("notify") or {}
     tg = tr("yes") if n.get("telegram_chat_id") and config.load_secrets().get("telegram_bot_token") else "no"
     print(tr("  alerts         telegram {tg} · webhook {v} · from sev {min_sev}",
@@ -303,11 +303,21 @@ def _run() -> int:
                    "incidents go to the model)"), str(ai_prev.get("soft_budget_tokens") or 0),
                 key="ai_soft_budget_tokens")
     from arx.ai import usage as ai_usage
-    hard_usd = _ask(tr("   Daily HARD cap for the AI operator, in USD (models with a known price; it also stops at {tok} "
-                       "tokens; the last {r}% only for critical incidents; at the cap nothing more goes to the model "
-                       "that day and the defense goes on)", tok=ai_usage.hard_caps(cfg)["tokens"],
-                       r=round(ai_usage.hard_caps(cfg)["reserve"] * 100)),
-                    f"{ai_usage.hard_caps(cfg)['usd']:g}", key="ai_daily_usd")
+    # 02-H1: el tope duro en USD solo si se conoce el precio de los modelos; sin precio, el que manda es el de tokens
+    # (revisor de operación: con OpenAI o Anthropic sin `ai.prices`, los 2 USD no frenaban nada)
+    hard_caps = ai_usage.hard_caps(cfg)
+    if ai_usage.priced({**cfg, "providers": providers}):   # los proveedores de este asistente, no los de antes
+        hard_usd = _ask(tr("   Daily HARD cap for the AI operator, in USD (it also stops at {tok} tokens; the last {r}% "
+                           "only for critical incidents; at the cap nothing more goes to the model that day and the "
+                           "defense goes on)", tok=hard_caps["tokens"], r=round(hard_caps["reserve"] * 100)),
+                        f"{hard_caps['usd']:g}", key="ai_daily_usd")
+        hard_tokens = str(hard_caps["tokens"])
+    else:
+        hard_usd = f"{hard_caps['usd']:g}"
+        hard_tokens = _ask(tr("   Daily HARD cap for the AI operator, in tokens (no price is known for your models, so "
+                              "the cap in force is this one; the last {r}% only for critical incidents; at the cap "
+                              "nothing more goes to the model that day and the defense goes on)",
+                              r=round(hard_caps["reserve"] * 100)), str(hard_caps["tokens"]), key="ai_daily_tokens")
     from arx.ai import autonomy
     shadow_now = autonomy.settings(cfg)["shadow"]   # la real: la sombra pudo levantarse sola
     shadow = _ask(tr("   Shadow mode for what is ambiguous: the AI operator records what it would do until its measured "
@@ -470,6 +480,8 @@ def _run() -> int:
             "llm_daily_budget": int(cfg.get("llm_daily_budget", 48)),
             "ai": {**ai_prev, "soft_budget_tokens": int(soft) if soft.isdigit() else 0,
                    "daily_usd": _positive_usd(hard_usd, ai_usage.hard_caps(cfg)["usd"]),
+                   "daily_tokens": int(hard_tokens) if hard_tokens.isdigit() and int(hard_tokens) >= 10000
+                   else ai_usage.hard_caps(cfg)["tokens"],
                    "shadow": shadow not in ("n", "no"),
                    "models": _role_models(ai_prev.get("models"), providers, cfg.get("providers"))},
             "notify": {k: v for k, v in notify_cfg.items() if v},

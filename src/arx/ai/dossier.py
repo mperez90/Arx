@@ -35,6 +35,9 @@ _TARGET_TRUST = {
     "upper": "kernel", "volume": "kernel", "exposed": "kernel", "gone": "kernel", "stopped": "kernel",
     "heuristic": "arx", "signature": "arx", "rule": "arx", "image": "kernel", "root": "arx",
     "caps": "kernel", "service": "arx",
+    # 0.1.2 (02-H3, segunda vuelta): lo que el sensor ya sabe y prueba (lo calcula Arx, no lo escribe el atacante)
+    "category": "arx", "unambiguous": "arx", "internal": "arx", "slow": "arx", "what": "kernel", "fails": "daemon",
+    "conns": "daemon", "ports": "kernel", "victim_exe": "kernel",
 }
 # un acceso CON ÉXITO lo escribió sshd/sudo verificado sobre una cuenta que existe; en un fallo el nombre es el que mandó
 # el cliente (cualquiera, también uno que dicte algo)
@@ -73,6 +76,34 @@ class Dossier:
     def __init__(self):
         self.facts: list[dict] = []
         self.by_id: dict[str, dict] = {}
+        # 02-H3: de QUÉ trata el incidente (sus procesos, su programa o su ruta, su cuenta, su IP); lo que una
+        # herramienta diga de otra cosa no prueba nada de este incidente (ai.verdict.about_target)
+        self.subject: dict[str, set] = {"pids": set(), "paths": set(), "users": set(), "ips": set()}
+
+    def aim(self, target: dict | None, item=None) -> None:
+        """Añade al sujeto del expediente lo que identifica el objetivo de un hallazgo."""
+        t = target if isinstance(target, dict) else {}
+        for p in [t.get("pid"), *(t.get("pids") if isinstance(t.get("pids"), list) else [])]:
+            if isinstance(p, int) and not isinstance(p, bool) and p > 0:
+                self.subject["pids"].add(p)
+        for path in (t.get("exe"), t.get("path"), t.get("script"), item):
+            if isinstance(path, str) and path.startswith("/"):
+                self.subject["paths"].add(path.removesuffix(" (deleted)"))
+        user = t.get("user")
+        if isinstance(user, str) and user:
+            name, _, origin = user.partition("@")
+            if name:
+                self.subject["users"].add(name)
+            if origin:
+                self.subject["ips"].add(origin)
+        if isinstance(t.get("ip"), str) and t["ip"]:
+            self.subject["ips"].add(t["ip"])
+        if t.get("uid") not in (None, ""):
+            try:
+                import pwd
+                self.subject["users"].add(pwd.getpwuid(int(t["uid"])).pw_name)
+            except (KeyError, ValueError, TypeError):
+                pass
 
     def add(self, name: str, value, trust: str, meta: bool = False) -> str | None:
         """`meta`: un dato de contabilidad de Arx (el tipo, la gravedad, lo que respondió): se muestra, pero no es
@@ -141,6 +172,7 @@ def build(incident: dict, base: dict | None, extra: dict | None = None) -> Dossi
     d.add("incident.title", incident.get("title"), ATTACKER)
     d.add("incident.severity", incident.get("sev"), "arx", meta=True)
     for f, o in incident.get("members") or []:
+        d.aim(f.get("target"), f.get("item"))
         finding_facts(d, f, o, base)
     for name, (value, trust) in (extra or {}).items():
         d.add(name, value, trust)

@@ -7132,10 +7132,6 @@ ES = {
         'Quién hizo el cambio (comprobado por Arx)',
     'a change to a file that grants access, privilege or persistence is only yours to accept':
         'un cambio en un fichero que da acceso, privilegios o persistencia solo lo puedes aceptar tú',
-    "the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the model, from the reserve":
-        'el operador IA llegó a su tope diario ({used} de {cap}); solo lo crítico sigue yendo al modelo, con la reserva',
-    "the AI operator's daily cap is reached ({used} of {cap}); nothing more goes to the model today":
-        'el operador IA llegó a su tope diario ({used} de {cap}); hoy ya no va nada más al modelo',
     '{n} tokens':
         '{n} tokens',
     '{n} queries':
@@ -7156,8 +7152,6 @@ ES = {
         'canal de señuelos: {n} dirección(es) fuera, el canal ya tiene {m} vivas en este host',
     '  AI operator    {mode} · soft budget {soft} · hard cap {hard} USD/day':
         '  operador IA    {mode} · tope blando {soft} · tope duro {hard} USD/día',
-    '   Daily HARD cap for the AI operator, in USD (models with a known price; it also stops at {tok} tokens; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
-        '   Tope DURO diario del operador IA, en USD (modelos con precio conocido; también se para en {tok} tokens; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
     'hard daily cap of the AI operator in USD (models with a known price); the last part is kept for critical incidents':
         'tope duro diario del operador IA en USD (modelos con precio conocido); la última parte se guarda para lo crítico',
     'the same hard cap in tokens a day (every model, also those without a price)':
@@ -7174,18 +7168,56 @@ ES = {
         'permitir el modelo local en otra máquina por http en claro (quien esté en medio lee y escribe lo que el modelo ve y dice)',
     'Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend':
         'Gasto inusual del operador IA hoy: {t} tokens, frente a {m} en un día normal. Si nada lo explica, alguien puede estar provocando alertas para gastar tu clave. La defensa sigue igual; el tope diario lo para en {usd} USD o {tok} tokens; detalle:  arx ai spend',
-    "{n} serious incident(s) of this batch went without the AI operator (its per-batch, hourly or daily cap); Arx's usual response applies to them":
-        '{n} incidente(s) grave(s) de este lote quedaron sin el operador IA (su tope por lote, por hora o diario); se les aplica la respuesta de siempre de Arx',
-    'Defense goes on as usual. To raise it:  arx config set ai.daily_usd <USD>  ·  details:  arx ai spend':
-        'La defensa sigue igual. Para subirlo:  arx config set ai.daily_usd <USD>  ·  detalle:  arx ai spend',
     'daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries':
         'tope diario: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} consultas',
-    'if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set ai.daily_usd <USD>':
-        'si nada explica el gasto, mira  arx ai spend ; para subir el tope:  arx config set ai.daily_usd <USD>',
     'set local_url to https, or to http://127.0.0.1:<port> on this server':
         'pon local_url en https, o en http://127.0.0.1:<puerto> de este servidor',
     'the local model is reached over plain http on the network (ai.local_insecure_http): whoever is in between reads the dossier and can write the verdicts':
         'al modelo local se llega por http en claro por la red (ai.local_insecure_http): quien esté en medio lee el expediente y puede escribir los veredictos',
     'serve the local model over https, or run it on this server (127.0.0.1)':
         'sirve el modelo local por https, o ponlo en este servidor (127.0.0.1)',
+    '                 no price known for your models: the cap in force is the tokens one (ai.daily_tokens); set ai.prices to cap it in USD':
+        '                 no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens); pon ai.prices para limitarlo en USD',
+    'triage':
+        'clasificar',
+    'decision':
+        'decidir',
+    'critical':
+        'crítico',
+    'second opinion':
+        'segunda opinión',
+    'review':
+        'revisión',
+    'network jury':
+        'jurado de la red',
+    'only you can accept it: that file grants access, privilege or persistence ({group})':
+        'solo lo puedes aceptar tú: ese fichero da acceso, privilegios o persistencia ({group})',
+    'the AI cannot do anything here but leave it for you':
+        'aquí la IA no puede hacer otra cosa que dejártelo',
+    'Not sent to the model: {why}':
+        'No se consultó al modelo: {why}',
+    "the AI operator's daily cap is reached ({used} of {cap}), the reserve for critical incidents too: nothing more goes to the model today (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}), y también a la reserva de lo crítico: hoy ya no va nada más al modelo (para subirlo: arx config set {key} …)',
+    "the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the model, from the reserve (to raise it: arx config set {key} …)":
+        'el operador IA llegó a su tope diario ({used} de {cap}); solo lo crítico sigue yendo al modelo, con la reserva (para subirlo: arx config set {key} …)',
+    'The AI cannot answer now: {why}':
+        'La IA no puede contestar ahora: {why}',
+    '   Daily HARD cap for the AI operator, in USD (it also stops at {tok} tokens; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en USD (también se para en {tok} tokens; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    '   Daily HARD cap for the AI operator, in tokens (no price is known for your models, so the cap in force is this one; the last {r}% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on)':
+        '   Tope DURO diario del operador IA, en tokens (no se conoce el precio de tus modelos, así que manda este; el último {r} % solo para incidentes críticos; en el tope, ese día no va nada más al modelo y la defensa sigue)',
+    'the cap of {n} per batch':
+        'el tope de {n} por lote',
+    'the hourly cap':
+        'el tope por hora',
+    'the daily cap':
+        'el tope diario',
+    "{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response applies to them":
+        '{n} incidente(s) grave(s) de este lote quedaron sin el operador IA ({why}); se les aplica la respuesta de siempre de Arx',
+    'Defense goes on as usual; details:  arx ai spend':
+        'La defensa sigue igual; detalle:  arx ai spend',
+    'no price known for your models: the cap in force is the tokens one (ai.daily_tokens)':
+        'no se conoce el precio de tus modelos: el tope que manda es el de tokens (ai.daily_tokens)',
+    'if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set {key} …':
+        'si nada explica el gasto, mira  arx ai spend ; para subir el tope:  arx config set {key} …',
 }

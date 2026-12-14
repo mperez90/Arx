@@ -1075,7 +1075,8 @@ def findings(known=()) -> list[dict]:
         if vid:
             out.append({"sev": "high", "kind": "intel_ip", "detail": tr("IP flagged by vaccine {vid}: {ip}",
                                                                         vid=vid, ip=ip),
-                        "why": tr("another Arx saw it attack and ASL reviewed it"), "target": {"ip": ip},
+                        "why": tr("another Arx saw it attack and ASL reviewed it"),
+                        "target": {"ip": ip, "rule": "vaccine"},   # 02-H3: la prueba que el operador puede citar
                         "set": "intel_allow", "item": ip, "vaccine": vid, "fp_key": f"intel_ip|{ip}"})
     return out
 

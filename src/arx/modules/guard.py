@@ -1928,14 +1928,18 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
         sent.append(tr("Unusual spend of the AI operator today: {t} tokens, against {m} on a normal day. If nothing "
                        "explains it, someone may be provoking alerts to spend your key. Defense goes on as usual; "
                        "the daily cap stops it at {usd} USD or {tok} tokens; details:  arx ai spend", t=a["today"],
-                       m=a["mean"], usd=f"{hard['usd']:g}", tok=hard["tokens"]))
+                       m=a["mean"], usd=usage.money(hard["usd"]), tok=hard["tokens"]))
         seen["anomaly_day"] = today
-    # 02-H1: el tope duro agotado, una vez al día (el registro ya lo tiene: `ai_budget_exhausted`)
+    # 02-H1: el tope duro agotado, una vez al día (el registro ya lo tiene: `ai_budget_exhausted`), y otra cuando se
+    # vacía también la reserva de lo crítico (revisor de operación)
     hard_now = usage.hard_state(cfg, None, now)
     if seen.get("hard_day") != today and not hard_now["allowed"]:
-        sent.append("⚠ " + usage.hard_text(hard_now) + ". " + tr("Defense goes on as usual. To raise it:  arx config "
-                                                                "set ai.daily_usd <USD>  ·  details:  arx ai spend"))
+        sent.append("⚠ " + usage.hard_text(hard_now) + ". " + tr("Defense goes on as usual; details:  arx ai spend"))
         seen["hard_day"] = today
+    crit_now = usage.hard_state(cfg, "critical", now)
+    if seen.get("reserve_day") != today and not crit_now["allowed"]:
+        sent.append("⚠ " + usage.hard_text(crit_now) + ". " + tr("Defense goes on as usual; details:  arx ai spend"))
+        seen["reserve_day"] = today
     if not seen.get("offer_sent") and (o := ai_cli.offer(cfg)):
         sent.append(o)
         seen["offer_sent"] = today
@@ -2056,12 +2060,13 @@ class SlowLayer:
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
         if not groups:
             return None, [], []
-        started, low, serious_n, skipped = time.monotonic(), 0, 0, 0
+        started, low, serious_n, skipped, why = time.monotonic(), 0, 0, 0, set()
         per_batch = (self.cfg.get("ai") or {}).get("serious_per_batch")
         per_batch = per_batch if isinstance(per_batch, int) and not isinstance(per_batch, bool) and per_batch > 0 \
             else self.SERIOUS_PER_BATCH
         for g in groups:
             serious = g["sev"] in ("crit", "high")
+            model_ok = True
             if not serious:
                 if low >= self.LOW_INCIDENTS_PER_BATCH or time.monotonic() - started > self.LOW_BUDGET_S \
                         or self._urgent.is_set():
@@ -2069,21 +2074,29 @@ class SlowLayer:
                 low += 1
             else:
                 role = "critical" if g["sev"] == "crit" else "decision"
-                if serious_n >= per_batch or operator.steps_left(self.cfg, g["sev"]) <= 0 \
-                        or usage.over_hard_budget(self.cfg, role):
-                    skipped += 1
-                    continue
-                serious_n += 1
+                cap = ("batch" if serious_n >= per_batch else "hour" if operator.steps_left(self.cfg, g["sev"]) <= 0
+                       else "day" if usage.over_hard_budget(self.cfg, role) else None)
+                if cap:   # con el tope, solo un veredicto que ya hubiera (02-H1: reutilizar no gasta nada)
+                    model_ok = False
             lead = min(g["members"], key=lambda m: explain._SEV_ORDER.get(m[0].get("sev"), 9))
+            asked = operator.queries()
             try:
                 j = operator.judge({"lead": lead, "members": g["members"], "title": g.get("title"),
-                                    "sev": g["sev"]}, self.base, self.cfg)
+                                    "sev": g["sev"]}, self.base, self.cfg, model_ok=model_ok)
             except Exception:  # noqa: BLE001 - un incidente que falla no tumba los demás
                 j = None
+            if serious and not model_ok and not j:
+                skipped += 1
+                why.add(cap)
+            elif serious and operator.queries() > asked:
+                serious_n += 1   # solo cuentan las consultas de verdad, no lo reutilizado (revisor de corrección)
             if j:
                 judgements.append((j, lead))
-        note = tr("{n} serious incident(s) of this batch went without the AI operator (its per-batch, hourly or "
-                  "daily cap); Arx's usual response applies to them", n=skipped) if skipped else ""
+        reasons = {"batch": tr("the cap of {n} per batch", n=per_batch), "hour": tr("the hourly cap"),
+                   "day": tr("the daily cap")}
+        note = tr("{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response "
+                  "applies to them", n=skipped, why=", ".join(reasons[w] for w in ("batch", "hour", "day")
+                                                              if w in why)) if skipped else ""
         if not judgements:
             if skipped:   # los topes: tampoco el análisis de texto (sería otra consulta)
                 return note, [], []
@@ -2181,8 +2194,7 @@ class SlowLayer:
     def _dispatch(self, batch: list[tuple[dict, dict]], no_model: bool, fresh: list[dict]) -> str | None:
         """Un lote que ya toca: al hilo del modelo (y se avisa cuando conteste) o, sin modelo, sin presupuesto, o si el hilo
         no admite más, ahora mismo."""
-        from arx.ai import usage
-        if _budget_left(self.cfg) <= 0 or usage.over_hard_budget(self.cfg, "critical"):   # 02-H1: ni la reserva
+        if _budget_left(self.cfg) <= 0:   # el tope duro lo mira `_ask_model`: con él agotado aún se reutiliza (02-H1)
             return self._deliver(batch, None, [], fresh)
         if self.threaded and not no_model:
             self.last_llm = time.monotonic()  # desde ya: mientras contesta no sale otro lote por la ventana

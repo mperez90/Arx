@@ -269,14 +269,22 @@ def learned_cmd(cfg: dict, add: str | None, fp: str | None, forget: str | None) 
     return 0
 
 
+def _role_name(role: str) -> str:
+    return {"triage": tr("triage"), "decision": tr("decision"), "critical": tr("critical"),
+            "second": tr("second opinion"), "review": tr("review"), "peer": tr("network jury")}.get(role, role)
+
+
 def _hard_line(cfg: dict) -> str:
-    """02-H1: lo gastado hoy frente al tope duro, en las tres medidas, y si está agotado."""
+    """02-H1: lo gastado hoy frente al tope duro, en las tres medidas, y si está agotado (y cuál)."""
     from arx.ai import usage
     st = usage.hard_state(cfg, None)
     caps, spent = st["caps"], st["spent"]
     line = tr("  daily cap      {u} of {cu} USD · {t} of {ct} tokens · {c} of {cc} queries · the last {r}% only for "
-              "critical incidents", u=f"{spent['usd']:.2f}", cu=f"{caps['usd']:g}", t=spent["tokens"],
+              "critical incidents", u=usage.money(spent["usd"]), cu=usage.money(caps["usd"]), t=spent["tokens"],
               ct=caps["tokens"], c=spent["calls"], cc=caps["calls"], r=round(caps["reserve"] * 100))
+    if cfg.get("providers") and not usage.priced(cfg):
+        line += "\n" + tr("                 no price known for your models: the cap in force is the tokens one "
+                          "(ai.daily_tokens); set ai.prices to cap it in USD")
     if not st["allowed"]:
         line += "\n  ✗ " + usage.hard_text(st)
     return line
@@ -308,7 +316,7 @@ def spend() -> int:
                                                                                           "a price)")))
     roles = (days.get(sorted(days)[-1]) or {}).get("by_role") or {}
     if roles:   # 02-H1: qué papel se come el tope hoy
-        print(tr("  today by role: {v}", v=" · ".join(f"{printable(k)} {r.get('calls', 0)}" for k, r in
+        print(tr("  today by role: {v}", v=" · ".join(f"{_role_name(printable(k))} {r.get('calls', 0)}" for k, r in
                                                        sorted(roles.items(), key=lambda kv: -kv[1].get("calls", 0)))))
     for name, m in sorted(models.items(), key=lambda kv: -kv[1]["usd"]):
         p = usage.price_full(name.split("/", 1)[-1], cfg)

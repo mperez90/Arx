@@ -323,7 +323,7 @@ def _note_exhausted(st: dict, role: str | None) -> None:
     try:
         from datetime import datetime, timezone
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        tier = "reserve" if role in usage.RESERVED_ROLES else "general"
+        tier = "reserve" if role in usage.RESERVED_ROLES else "triage" if role in usage.TRIAGE_ROLES else "general"
         path = config.state_dir() / "ai_budget_notice.json"
         with config.locked("ai_budget_notice"):
             seen = config.read_json(path, {}) or {}
@@ -345,11 +345,14 @@ class Engine:
     real)."""
 
     def __init__(self, cfg: dict | None = None, post=_http_post, max_tokens: int = 16000, role: str | None = None,
-                 on_usage=None):
+                 on_usage=None, budget_role: str | None = None):
         self.cfg = cfg if cfg is not None else config.load_config()
         self._post = post
         self.max_tokens = max_tokens
         self.role = role
+        # 02-H1: de qué tramo del tope duro gasta (por defecto, el de su papel). Un pendiente crítico usa el modelo de
+        # lo crítico, pero no su reserva; la segunda opinión de un incidente crítico, sí
+        self.budget_role = budget_role or role
         self.on_usage = on_usage
         self.last: dict = {}   # la última respuesta: proveedor, modelo, tokens
 
@@ -367,11 +370,12 @@ class Engine:
         return self.cfg.get("providers", {}).get(prov)
 
     def _budget_check(self) -> None:
-        """02-H1: ¿cabe otra llamada hoy? Si no, BudgetExhausted (y se dice una vez al día)."""
+        """02-H1: reserva (atómicamente) una llamada del tope duro de hoy; si no cabe, BudgetExhausted (y se dice una
+        vez al día por tramo)."""
         from arx.ai import usage
-        st = usage.hard_state(self.cfg, self.role)
+        st = usage.reserve(self.cfg, self.budget_role)
         if not st["allowed"]:
-            _note_exhausted(st, self.role)
+            _note_exhausted(st, self.budget_role)
             raise BudgetExhausted(usage.hard_text(st))
 
     def _post_counted(self, prov: str, model: str, url: str, headers: dict, payload: dict) -> dict:
@@ -380,18 +384,21 @@ class Engine:
         from arx.ai import health, usage   # B106: lo que el proveedor contestó de verdad, para el doctor y el estado
         self._budget_check()
         try:
-            resp = self._post(url, headers, payload)
-        except Exception as e:
-            health.note_error(prov, model, e)
-            raise
-        health.note_ok(prov, model)
-        inp, out = usage_of(prov, resp)
-        cached = min(cached_of(prov, resp), inp)
-        self.last = {"provider": prov, "model": model, "input": inp, "output": out, "cached": cached}
-        try:
-            usage.record(prov, model, inp, out, self.role, cached, cfg=self.cfg)
-        except Exception:  # noqa: BLE001 - la cuenta en memoria del proceso sigue valiendo para el tope
-            pass
+            try:
+                resp = self._post(url, headers, payload)
+            except Exception as e:
+                health.note_error(prov, model, e)
+                raise
+            health.note_ok(prov, model)
+            inp, out = usage_of(prov, resp)
+            cached = min(cached_of(prov, resp), inp)
+            self.last = {"provider": prov, "model": model, "input": inp, "output": out, "cached": cached}
+            try:
+                usage.record(prov, model, inp, out, self.role, cached, cfg=self.cfg)
+            except Exception:  # noqa: BLE001 - la cuenta en memoria del proceso sigue valiendo para el tope
+                pass
+        finally:
+            usage.release()
         if self.on_usage:
             try:
                 self.on_usage(prov, model, inp, out, self.role, cached)

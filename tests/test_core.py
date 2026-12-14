@@ -1557,8 +1557,9 @@ class ReverseShellSensorTests(unittest.TestCase):
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0]["kind"], "reverse_shell")
         self.assertEqual(ev[0]["sev"], "crit")
+        # 0.1.2 (02-H3): con la regla con la que lo vio el sensor, la prueba que el operador IA puede citar
         self.assertEqual(ev[0]["target"], {"ip": "10.0.0.2", "port": 4444,
-                                           "exe": "/bin/bash", "pids": [4242]})
+                                           "exe": "/bin/bash", "pids": [4242], "rule": "shell"})
 
     def test_non_shell_with_socket_is_ignored(self):
         """Un servidor normal (nginx) con conexiones de red NO es un reverse shell."""

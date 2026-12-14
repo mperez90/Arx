@@ -209,7 +209,7 @@ class Certainty(unittest.TestCase):
         d = dossier.Dossier()
         d.add("detail", "x", dossier.ATTACKER)     # F1
         d.add("target.pid", 1, "kernel")           # F2
-        d.add("baseline.item_known", False, "baseline")   # F3 (0.1.2, 02-H3: prueba para cualquier tipo)
+        d.add("login.origin_known", False, "baseline")   # F3 (0.1.2, 02-H3: prueba de amenaza por su valor)
         return d
 
     def test_the_model_cannot_lift_it_alone(self):
@@ -453,7 +453,7 @@ class Flood(_Op):
         from arx.modules import guard
         judged = []
 
-        def judge(incident, base, cfg, eng_factory=None, now=None):
+        def judge(incident, base, cfg, eng_factory=None, now=None, model_ok=True):
             judged.append(incident["sev"])
             return None
         batch = [({"kind": "listen_ports", "sev": "low", "detail": f"tcp {i} all", "fp_key": f"lp|{i}",

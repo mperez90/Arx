@@ -80,37 +80,30 @@ CONSOLE_EXES = ("/usr/bin/login", "/bin/login")
 # Revisión 0.1.2, 02-H5 (OWASP LLM06, CIS Benchmarks): con la credencial robada de un administrador, usada desde su
 # mismo origen, el atacante añade su llave a /root/.ssh/authorized_keys o una línea a /etc/sudoers.d/x; la autoría
 # sale «legítima» (sesión de sshd de una cuenta conocida, desde un origen conocido) y la IA aceptaba la puerta trasera
-# como lo normal. Lo que da acceso, privilegios o ejecución persistente no lo acepta NUNCA la IA: lista cerrada (por
-# patrón de ruta, sin resolver enlaces: la ruta vigilada es la que se juzga); la opción pasa a ser solo tuya.
-NEVER_AI_ACCEPT = tuple(re.compile(p) for p in (
-    r"^/etc/sudoers(?:$|\.d/)", r"^/etc/sudo(?:_logsrvd)?\.conf$", r"^/etc/doas\.conf$",            # privilegio
-    r"^/etc/pam\.(?:d/|conf$)", r"^/etc/security/", r"^/(?:usr/)?lib(?:64)?/(?:[^/]+/)?security/",  # PAM y módulos
-    r"^/etc/ssh/", r"(?:^|/)\.ssh/",                         # sshd_config(.d), llaves de host y authorized_keys
-    r"^/etc/(?:passwd|shadow|group|gshadow|subuid|subgid)-?$", r"^/etc/(?:login\.defs|securetty|nsswitch\.conf)$",
-    r"^/etc/(?:sssd|krb5\.conf\.d|polkit-1)/", r"^/etc/krb5\.conf$",                                  # identidad
-    r"^/etc/(?:cron\.[^/]+|crontab|anacrontab)(?:/|$)", r"^/var/spool/(?:cron|anacron|at|atjobs)/",   # tareas
-    r"^/etc/systemd/", r"^/(?:usr/)?(?:local/)?lib/systemd/", r"^/run/systemd/(?:system|generator)",
-    r"(?:^|/)\.config/systemd/",                                                                    # unidades
-    r"^/etc/ld\.so\.(?:preload|conf)(?:$|\.d/)",                                                     # cargador
-    r"^/etc/(?:profile|bash\.bashrc|bashrc|environment|zshenv|zprofile|zshrc|csh\.cshrc|csh\.login)$",
-    r"^/etc/profile\.d/", r"^/root/\.(?:bashrc|bash_profile|profile|bash_login|zshrc|zprofile|zshenv|bash_logout)$",
-    r"^/etc/rc\.local$", r"^/etc/rc\.d/", r"^/etc/init\.d/", r"^/etc/update-motd\.d/",           # arranque, motd
-    r"^/etc/udev/rules\.d/", r"^/etc/modules(?:-load\.d/|$)", r"^/etc/modprobe\.d/",               # dispositivos
-    r"^/etc/initramfs-tools/", r"^/etc/dracut\.conf(?:$|\.d/)",                                     # el arranque
-    r"^/etc/audit/", r"^/etc/audisp/",                                                              # la auditoría
-    r"^/etc/apt/(?:sources\.list|trusted\.gpg|keyrings/|apt\.conf)", r"^/etc/yum\.repos\.d/",
-    r"^/etc/pki/rpm-gpg/", r"^/etc/(?:dnf/|yum\.conf$)",                                             # paquetes
-))
+# como lo normal. Segunda vuelta (revisores de seguridad y operación): una lista de RUTAS dejaba fuera grupos enteros
+# (el ~/.bashrc de cualquier cuenta, las shells de root que no son bash, los plugins de dnf). Ahora se decide por el
+# GRUPO de integridad del cambio y con lista BLANCA: la IA solo acepta lo que no da acceso, privilegios ni persistencia
+# (hoy, /etc/hosts); cualquier otro grupo, y un cambio sin grupo, solo lo acepta una persona.
+AI_ACCEPTABLE_GROUPS = frozenset({"hosts"})
+
+
+def _integrity_group(c: dict) -> str:
+    t = c.get("target") if isinstance(c.get("target"), dict) else {}
+    return str(t.get("file") or "")
+
+
+def never_ai_accept(c: dict) -> bool:
+    """¿Este cambio solo lo puede aceptar una persona (02-H5)? Todo lo que no es un cambio de integridad de un grupo de
+    la lista blanca."""
+    return c.get("kind") != "integrity" or _integrity_group(c) not in AI_ACCEPTABLE_GROUPS
+
+
 # OpenSSH ≥ 9.8 parte sshd en `sshd` (escucha) y `sshd-session` (la sesión): el USER_START de la sesión lo escribe
 # `sshd-session` (Debian/Ubuntu: /usr/lib/openssh; RHEL/Fedora: /usr/libexec/openssh; openSUSE: /usr/libexec/ssh)
 SSHD_SESSION_EXES = ("/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", "/usr/libexec/openssh/sshd-session",
                      "/usr/libexec/ssh/sshd-session", "/usr/lib/ssh/sshd-session", "/usr/sbin/sshd-session")
 
 
-def never_ai_accept(path: str) -> bool:
-    """¿Un cambio en esta ruta solo lo puede aceptar una persona (02-H5)?"""
-    path = str(path or "")
-    return any(rx.search(path) for rx in NEVER_AI_ACCEPT)
 _UNSET = ("", "?", "-1", "4294967295", "None")
 _FIELD = re.compile(r'(\w+)=("[^"]*"|[^\s\']+)')
 _TS = re.compile(r"msg=audit\((\d+)\.\d+:\d+\)")
@@ -266,8 +259,7 @@ def options_for(c: dict, now: datetime | None = None) -> tuple[list[dict], list[
         human: list[dict] = []
         accept = {"id": "accept", "cls": "legit", "label": tr("Accept the change as legitimate"),
                   "effect": tr("it becomes part of what is normal here; Arx stops offering to revert it")}
-        path = str(c.get("item") or (c.get("target") or {}).get("path") or "")
-        if c.get("kind") in ACCEPTABLE and c.get("set") and c.get("fp") and not never_ai_accept(path):
+        if c.get("kind") in ACCEPTABLE and c.get("set") and c.get("fp") and not never_ai_accept(c):
             ai.append(accept)
         elif c.get("set") and c.get("fp"):
             human.append({**accept, "cls": "human", "label": tr("Accept it as normal (only you, with your code)")})
@@ -478,6 +470,7 @@ def _dossier(c: dict, opts: list[dict], human: list[dict], base: dict | None, pr
     d = dos.Dossier()
     kind = str(c.get("kind") or "")
     since = _dt(c.get("since"))
+    d.aim(c.get("target"), c.get("item"))
     d.add("pending.source", c["source"], "arx", meta=True)
     d.add("pending.kind", kind, "arx", meta=True)
     d.add("pending.severity", c.get("sev"), "arx", meta=True)
@@ -504,6 +497,11 @@ def _dossier(c: dict, opts: list[dict], human: list[dict], base: dict | None, pr
                                         for s in (actor.get("signals") or [])[:12]], "arx")
             d.add("intrusion.signals_before_containment", [str(s.get("kind") or s.get("fp") or "")[:40]
                                                            for s in (actor.get("history") or [])[-12:]], "arx")
+            try:   # 02-H3: lo que prueba (y lo dice el código): la historia confirma una intrusión
+                d.add("intrusion.confirmed", bool(actor.get("contained_at")) or intrusion.confirmed(
+                    actor.get("signals") or [], actor.get("privilege") or intrusion.privilege(user)), "arx")
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 full = {**actor, "signals": (actor.get("history") or []) + (actor.get("signals") or [])}
                 lines = intrusion.story_lines(user, full)
@@ -536,9 +534,22 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
     now = now or _now()
     opts, human = options_for(c, now)
     ids = [o["id"] for o in opts]
-    prov = provenance(c, base, login_of) if any(o["cls"] == "legit" for o in opts) else None
+    # 02-H5 (segunda vuelta): quién hizo el cambio se averigua SIEMPRE que haya algo que aceptar (también si solo lo
+    # acepta el dueño): el aviso lo dice, para que la persona decida sabiendo desde qué cuenta y qué origen
+    prov = provenance(c, base, login_of) if c.get("set") and c.get("fp") else None
+    if not _worth_a_model(c, opts, cfg, prov, now):
+        # nada que la IA pueda elegir salvo «dejarlo para ti»: no se gasta una consulta (de la reserva crítica, a
+        # menudo) para llegar a lo mismo; el informe dice por qué la decisión es solo del dueño
+        why = _owner_only_reason(c) or tr("the AI cannot do anything here but leave it for you")
+        v = {"verdict": "unknown", "confidence": 0, "option": "leave", "evidence_used": [],
+             "pending_plain": redact.printable(str(c.get("detail") or ""))[:400],
+             "analysis": tr("Not sent to the model: {why}", why=why), "reason": why}
+        return {"cid": c["cid"], "case": c, "verdict": v, "certainty": 0, "certainty_parts": {}, "options": opts,
+                "human_options": human, "decision": "leave", "recommended": "leave", "why_not": why,
+                "provenance": {"ok": (prov or {}).get("ok"), "why": (prov or {}).get("why")},
+                "author": author_facts(prov), "model": None, "steps": 0, "dossier": {}}
     d = _dossier(c, opts, human, base, prov, now)
-    make = eng_factory or (lambda r: engine.Engine(cfg, role=r))
+    make = eng_factory or (lambda r: engine.Engine(cfg, role=r, budget_role="decision"))   # 02-H1: nunca la reserva
     eng = make("critical" if c.get("sev") == "crit" else "decision")
     if not eng.providers_in_order():
         return None
@@ -579,6 +590,39 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
             "model": f"{prov_name}/{model}" if prov_name else None, "steps": steps_used, "dossier": d.to_dict()}
 
 
+def _owner_only_reason(c: dict) -> str | None:
+    """Por qué aceptar este cambio es solo del dueño, en palabras (02-H5), o None si la IA podría aceptarlo."""
+    if c.get("source") != "tier2" or not (c.get("set") and c.get("fp")) or not never_ai_accept(c):
+        return None
+    group = _integrity_group(c)
+    return tr("only you can accept it: that file grants access, privilege or persistence ({group})",
+              group=group or "?")
+
+
+def _worth_a_model(c: dict, opts: list[dict], cfg: dict, prov: dict | None, now: datetime) -> bool:
+    """¿Hay alguna opción, además de «dejarlo para ti», que la IA pudiera llegar a elegir? Lo neutral y endurecer,
+    siempre; aceptar, solo con la autoría verificada; amputar, solo si el nivel, la gravedad, lo reciente y el daño
+    evidente lo permiten (lo demás lo vería el código después y lo dejaría para ti)."""
+    from arx.ai import autonomy
+    for o in opts:
+        if o["id"] == "leave":
+            continue
+        if o["cls"] in ("neutral", "harden"):
+            return True
+        if o["cls"] == "legit" and (prov or {}).get("ok"):
+            return True
+        if o["cls"] == "amputate":
+            level = autonomy.settings(cfg)["levels"].get(str(c.get("sev")), 0)
+            if level >= 3 and c.get("sev") in ("high", "crit") and _recent(c, now):
+                try:
+                    from arx.ai import operator
+                    if operator._evident(_finding(c)):
+                        return True
+                except Exception:  # noqa: BLE001
+                    return True
+    return False
+
+
 # ── la decisión (las reglas son del código) ──────────────────────────────────
 def _finding(c: dict) -> dict:
     return {"kind": c.get("kind"), "sev": c.get("sev"), "detail": c.get("detail"), "target": c.get("target") or {},
@@ -598,17 +642,34 @@ LEGIT_MIN_CONFIDENCE = 80
 
 def legit_certainty(v: dict, d: dos.Dossier | None, kind: str = "integrity") -> dict:
     """La certeza de «es un cambio legítimo»: el peso lo lleva la autoría que verificó el código (auditd, sshd y la
-    base), no desmentir la detección. Cuenta los hechos de fiar que el modelo cita, y al menos uno de autoría.
-    (La certeza del operador, `verdict.certainty`, está hecha para desmentir una detección: en un cambio crítico de
-    integridad nunca pasaría de 30 y la IA no podría aceptar ni lo que el código verificó.)"""
+    base), no desmentir la detección. 02-H3 (segunda vuelta): solo cuenta lo citado que APOYA «legítimo» por su valor y
+    trata del propio cambio (ai.verdict.judge_fact): la sesión no está en una intrusión, el cambio no nombra una
+    cuenta de una, el origen es conocido; un pid, un uid o la cuenta que escribió solo identifican. Cada comprobación de
+    autoría es independiente y cuenta por sí misma (hasta 3); lo demás, una vez por familia. Lo que apunta a amenaza
+    (sea citado o no) resta. (La certeza del operador, `verdict.certainty`, está hecha para desmentir una detección: en
+    un cambio crítico de integridad nunca pasaría de 30 y la IA no podría aceptar ni lo que el código verificó.)"""
     if d is None:
-        return {"value": 0, "trusted_cited": 0, "author_cited": 0}
-    # 02-H3: solo suma lo que es PRUEBA para este tipo (la autoría, la procedencia y el contenido del fichero, lo
-    # aprendido); un pid o un uid citados identifican, no prueban que el cambio sea legítimo
-    trusted, _identity = ver.probative_cited(v, kind, d)
-    author = [e for e in trusted if str(d.by_id[e].get("name", "")).startswith("author.")]
-    return {"value": min(95, 40 + 15 * len(trusted)) if author else min(40, 15 * len(trusted)),
-            "trusted_cited": len(trusted), "author_cited": len(author)}
+        return {"value": 0, "trusted_cited": 0, "author_cited": 0, "against": 0}
+    cited = set(e for e in (v.get("evidence_used") or []) if e in d.by_id)
+    good = d.trusted_ids()
+    allowed = ver.KIND_EVIDENCE.get(kind, ver._ALL_FAMILIES)
+    author, families, against = set(), set(), set()
+    for f in d.facts:
+        if f["id"] not in good:
+            continue
+        fam, dirn = ver.judge_fact(f["name"], f["value"])
+        if fam is None or dirn == 0 or fam not in allowed or not ver.about_target(f["name"], d):
+            continue
+        if dirn < 0 and f["id"] in cited:
+            if fam == "author":
+                author.add(f["name"])
+            else:
+                families.add(fam)
+        elif dirn > 0:
+            against.add(fam)
+    n = min(3, len(author)) + len(families)
+    value = (min(95, 40 + 15 * n) if author else min(40, 15 * n)) - 15 * len(against)
+    return {"value": max(0, value), "trusted_cited": n, "author_cited": len(author), "against": len(against)}
 
 
 def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict | None,
@@ -636,7 +697,7 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
         if verdict != "benign" or int(v.get("confidence") or 0) < LEGIT_MIN_CONFIDENCE:
             return leave(tr("accepting a change needs a benign verdict with confidence ≥ {n}",
                             n=LEGIT_MIN_CONFIDENCE))
-        if never_ai_accept(str(c.get("item") or (c.get("target") or {}).get("path") or "")):
+        if never_ai_accept(c):
             return leave(tr("a change to a file that grants access, privilege or persistence is only yours to "
                             "accept"))
         if value < ver.RELEASE_MIN_CERTAINTY or \
@@ -911,6 +972,8 @@ def report_text(rec: dict) -> str:
              tr("What was pending"), v.get("pending_plain") or str(rec["case"].get("detail") or "")[:300], ""]
     if rec.get("author"):   # 02-H5: quién lo hizo, según auditd y sshd (no según el modelo)
         lines += [tr("Who made the change (checked by Arx)"), _author_text(rec["author"]), ""]
+    if (only := _owner_only_reason(rec["case"])):
+        lines += [only[:1].upper() + only[1:] + ".", ""]
     lines += [tr("What I analyzed"), v.get("analysis") or "—", "", tr("Options I had")]
     for i, o in enumerate(opts, 1):
         lines.append(f" {i}. {o['label']} — {o['effect']}")

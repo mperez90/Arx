@@ -41,8 +41,14 @@ ANOMALY_MIN_DAYS = 3
 HARD_DEFAULTS = {"usd": 2.0, "tokens": 2_000_000, "calls": 400}
 CRITICAL_RESERVE = 0.2
 RESERVED_ROLES = frozenset({"critical"})
+# Segunda vuelta (revisor de seguridad): lo leve compartía con lo alto el 80 % del día y de la hora, y bastaba lo leve
+# para dejar sin modelo a lo alto. Tramos: lo que clasifica lo leve («triage»), como mucho el 30 %; lo demás, hasta el
+# (1 - reserva); lo crítico, todo.
+TRIAGE_SHARE = 0.3
+TRIAGE_ROLES = frozenset({"triage"})
 _lock = threading.Lock()
-_mem: dict = {"day": None, "calls": 0, "tokens": 0, "usd": 0.0}   # la cuenta de hoy de ESTE proceso (por si el disco falla)
+# la cuenta de hoy de ESTE proceso (por si el disco falla) y las llamadas en vuelo (reservadas, aún sin contestar)
+_mem: dict = {"day": None, "calls": 0, "tokens": 0, "usd": 0.0, "inflight": 0}
 
 
 def _path():
@@ -98,7 +104,7 @@ def record(prov: str, model: str, inp: int, out: int, role: str | None = None, c
     today = _day(now)
     with _lock:
         if _mem["day"] != _mem_key(now):   # otro día, u otro estado (otro ARX_STATE_DIR): cuenta nueva
-            _mem.update(day=_mem_key(now), calls=0, tokens=0, usd=0.0)
+            _mem.update(day=_mem_key(now), calls=0, tokens=0, usd=0.0, inflight=0)
         _mem["calls"] += 1
         _mem["tokens"] += int(inp) + int(out)
         _mem["usd"] += usd or 0.0
@@ -133,7 +139,7 @@ def record(prov: str, model: str, inp: int, out: int, role: str | None = None, c
 
 def note_reuse(now: float | None = None) -> None:
     """Un veredicto reutilizado por huella: una consulta que no se hizo."""
-    with _lock:
+    with _lock, config.locked("ai_usage"):   # el mismo cerrojo que `record`: nunca se pisan (revisión de la pista)
         data = config.read_json(_path(), {}) or {}
         d = data.setdefault("days", {}).setdefault(_day(now), {"calls": 0, "in": 0, "out": 0, "usd": 0.0,
                                                                "priced": True, "reused": 0, "by_model": {}})
@@ -163,46 +169,114 @@ def hard_caps(cfg: dict | None) -> dict:
 
 
 def used_today(now: float | None = None) -> dict:
-    """{calls, tokens, usd, priced} gastados hoy: lo mayor entre la cuenta compartida y la de este proceso."""
+    """{calls, tokens, usd, priced} gastados hoy: lo mayor entre la cuenta compartida y la de este proceso, con las
+    llamadas en vuelo de este proceso contadas ya como hechas."""
     d = day(now)
     out = {"calls": int(d.get("calls") or 0), "tokens": int(d.get("in") or 0) + int(d.get("out") or 0),
            "usd": float(d.get("usd") or 0.0), "priced": bool(d.get("priced", True))}
     with _lock:
-        if _mem["day"] == _mem_key(now):
-            out["calls"] = max(out["calls"], _mem["calls"])
-            out["tokens"] = max(out["tokens"], _mem["tokens"])
-            out["usd"] = max(out["usd"], _mem["usd"])
+        _merge_mem(out, now)
     return out
 
 
-def hard_state(cfg: dict | None, role: str | None = None, now: float | None = None) -> dict:
-    """{allowed, dim, used, cap, limit, caps, spent}: si una llamada de este papel cabe hoy en el tope duro. Lo que no es
-    «critical» se para en el (1 - reserva) de cada tope; lo crítico puede gastar el tope entero."""
-    caps = hard_caps(cfg)
-    spent = used_today(now)
-    share = 1.0 if role in RESERVED_ROLES else 1.0 - caps["reserve"]
+def _merge_mem(out: dict, now: float | None) -> None:
+    if _mem["day"] == _mem_key(now):
+        out["calls"] = max(out["calls"], _mem["calls"]) + _mem["inflight"]
+        out["tokens"] = max(out["tokens"], _mem["tokens"])
+        out["usd"] = max(out["usd"], _mem["usd"])
+
+
+def share_of(role: str | None, caps: dict) -> float:
+    """La parte de cada tope que puede gastar un papel: lo crítico, todo; lo que clasifica lo leve, TRIAGE_SHARE; lo
+    demás, hasta la reserva."""
+    if role in RESERVED_ROLES:
+        return 1.0
+    if role in TRIAGE_ROLES:
+        return min(TRIAGE_SHARE, 1.0 - caps["reserve"])
+    return 1.0 - caps["reserve"]
+
+
+def _state(caps: dict, spent: dict, role: str | None) -> dict:
+    share = share_of(role, caps)
     for dim in ("usd", "tokens", "calls"):
         limit = caps[dim] * share
         if spent[dim] >= limit:
             return {"allowed": False, "dim": dim, "used": spent[dim], "cap": caps[dim], "limit": limit,
-                    "caps": caps, "spent": spent}
-    return {"allowed": True, "dim": None, "caps": caps, "spent": spent}
+                    "caps": caps, "spent": spent, "role": role,
+                    "reserve_spent": any(spent[x] >= caps[x] for x in ("usd", "tokens", "calls"))}
+    return {"allowed": True, "dim": None, "caps": caps, "spent": spent, "role": role}
+
+
+def hard_state(cfg: dict | None, role: str | None = None, now: float | None = None) -> dict:
+    """{allowed, dim, used, cap, limit, caps, spent, reserve_spent}: si una llamada de este papel cabe hoy en el tope
+    duro (por tramos: `share_of`)."""
+    return _state(hard_caps(cfg), used_today(now), role)
+
+
+def reserve(cfg: dict | None, role: str | None = None, now: float | None = None) -> dict:
+    """Reserva, de forma ATÓMICA, una llamada: comprobar y apuntarla en vuelo es una sola operación bajo el cerrojo
+    (revisor de corrección: 8 hilos con tope 10 hacían 16 consultas). Devuelve el estado; si no cabe, no reserva."""
+    caps = hard_caps(cfg)
+    d = day(now)
+    with _lock:
+        if _mem["day"] != _mem_key(now):
+            _mem.update(day=_mem_key(now), calls=0, tokens=0, usd=0.0, inflight=0)
+        spent = {"calls": int(d.get("calls") or 0), "tokens": int(d.get("in") or 0) + int(d.get("out") or 0),
+                 "usd": float(d.get("usd") or 0.0), "priced": bool(d.get("priced", True))}
+        _merge_mem(spent, now)
+        st = _state(caps, spent, role)
+        if st["allowed"]:
+            _mem["inflight"] += 1
+        return st
+
+
+def release(now: float | None = None) -> None:
+    """La llamada reservada terminó (bien o mal): ya no está en vuelo (si contestó, `record` ya la contó)."""
+    with _lock:
+        if _mem["day"] == _mem_key(now) and _mem["inflight"] > 0:
+            _mem["inflight"] -= 1
 
 
 def over_hard_budget(cfg: dict | None, role: str | None = None, now: float | None = None) -> bool:
     return not hard_state(cfg, role, now)["allowed"]
 
 
+def money(v) -> str:
+    """Un importe en USD con dos decimales, con la coma decimal en español."""
+    from arx.i18n import lang
+    text = f"{float(v):.2f}"
+    return text.replace(".", ",") if lang() == "es" else text
+
+
+def priced(cfg: dict | None) -> bool:
+    """¿Se conoce el precio de todos los modelos configurados? Sin él, el tope en USD no puede actuar y el que manda
+    es el de tokens (revisor de operación: con OpenAI o Anthropic sin `ai.prices`, los 2 USD no frenaban nada)."""
+    cfg = cfg or {}
+    models = {str(m) for m in (cfg.get("providers") or {}).values() if isinstance(m, str) and m}
+    for role in ((cfg.get("ai") or {}).get("models") or {}).values():
+        if isinstance(role, dict):
+            models |= {str(m) for m in role.values() if isinstance(m, str) and m}
+    return bool(models) and all(price_full(m, cfg) for m in models)
+
+
+_HINT = {"usd": "ai.daily_usd", "tokens": "ai.daily_tokens", "calls": "ai.daily_calls"}
+
+
 def hard_text(st: dict) -> str:
-    """La frase del tope duro agotado, para el aviso, el doctor y `arx ai spend`."""
+    """La frase del tope duro agotado, para el aviso, el doctor y `arx ai spend`: qué medida se agotó, si aún queda la
+    reserva de lo crítico o ya no, y qué ajuste lo sube (revisor de operación)."""
     from arx.i18n import tr
     dim, used, cap = st.get("dim"), st.get("used"), st.get("cap")
-    shown = {"usd": lambda v: f"{float(v):.2f} USD", "tokens": lambda v: tr("{n} tokens", n=int(v)),
+    shown = {"usd": lambda v: f"{money(v)} USD", "tokens": lambda v: tr("{n} tokens", n=int(v)),
              "calls": lambda v: tr("{n} queries", n=int(v))}.get(dim, str)
-    return tr("the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the "
-              "model, from the reserve", used=shown(used), cap=shown(cap)) if st.get("limit", cap) < (cap or 0) else \
-        tr("the AI operator's daily cap is reached ({used} of {cap}); nothing more goes to the model today",
-           used=shown(used), cap=shown(cap))
+    hint = _HINT.get(dim, "ai.daily_usd")
+    if st.get("role") not in RESERVED_ROLES and not st.get("reserve_spent"):
+        return tr("the AI operator's daily cap is reached ({used} of {cap}); only critical incidents still go to the "
+                  "model, from the reserve (to raise it: arx config set {key} …)", used=shown(used), cap=shown(cap),
+                  key=hint)
+    return tr("the AI operator's daily cap is reached ({used} of {cap}), the reserve for critical incidents too: "
+              "nothing more goes to the model today (to raise it: arx config set {key} …)", used=shown(used),
+              cap=shown(cap), key=hint)
 
 
 def over_soft_budget(cfg: dict, now: float | None = None) -> bool:

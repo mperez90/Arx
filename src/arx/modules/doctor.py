@@ -424,9 +424,11 @@ def check_model(c: dict) -> dict:
     hard = usage.hard_state(cfg, None)
     parts = [tr("providers: {names}", names=", ".join(providers)),
              tr("budget used today: {used}/{total}", used=total - guard._budget_left(cfg), total=total),
-             tr("daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries", u=f"{hard['spent']['usd']:.2f}",
-                cu=f"{hard['caps']['usd']:g}", t=hard["spent"]["tokens"], ct=hard["caps"]["tokens"],
+             tr("daily cap: {u}/{cu} USD · {t}/{ct} tokens · {c}/{cc} queries", u=usage.money(hard["spent"]["usd"]),
+                cu=usage.money(hard["caps"]["usd"]), t=hard["spent"]["tokens"], ct=hard["caps"]["tokens"],
                 c=hard["spent"]["calls"], cc=hard["caps"]["calls"])]
+    if not usage.priced(cfg):
+        parts.append(tr("no price known for your models: the cap in force is the tokens one (ai.daily_tokens)"))
     status, fix = OK, ""
     if keyless:
         parts.append(tr("no key for {names}", names=", ".join(keyless)))
@@ -435,7 +437,8 @@ def check_model(c: dict) -> dict:
         parts.append(usage.hard_text(hard))
         status = _worst(status, WARN)
         fix = fix or tr("if nothing explains the spend, look at  arx ai spend ; to raise the cap:  arx config set "
-                        "ai.daily_usd <USD>")
+                        "{key} …", key={"usd": "ai.daily_usd", "tokens": "ai.daily_tokens",
+                                        "calls": "ai.daily_calls"}.get(hard["dim"], "ai.daily_usd"))
     if "local" in providers:   # 02-H2: el modelo local, por http en claro solo al propio servidor
         problem = engine.local_url_problem(cfg)
         if problem:
