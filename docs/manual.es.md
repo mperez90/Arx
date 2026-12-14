@@ -1365,24 +1365,26 @@ resumen:
 | «/var/log/… se borró / se vació (sin rotación)» (alto) | Avisó | Alguien está borrando huellas: guarda la evidencia (`arx forensics`) antes que nada |
 | «Se borró el diario del sistema …» o «se borraron de golpe N de M ficheros archivados del diario …» (alto) | Avisó. La rotación de journald y su poda de los más viejos, no | Lo mismo: primero guarda la evidencia |
 | «journald ya no guarda los registros en disco (Storage=none)» (alto) | Avisó: un reinicio borraría el diario | Vuelve a poner `Storage=` (o quita el drop-in que lo cambió); si fuiste tú, `sudo arx accept <id>` |
-| «… pidió al servicio de metadatos de la nube (169.254.169.254) las credenciales de nube de la máquina» (alto; solo datos de la instancia, o un administrador: medio) | Lo apuntó como un paso de robo de credenciales en la historia de esa cuenta; con un webshell o una reverse shell en la misma historia, la cuenta se contiene. Lo que lo usó mientras la base maduraba (agentes del proveedor, servicios, imágenes) es lo normal | Si no es tuyo: rota las credenciales de ese rol y busca cómo entró. Si es tuyo: `sudo arx accept <id>` |
-| «Esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1)» (medio) | Nada: es un ajuste de la instancia en la nube | Exige IMDSv2 con la orden `aws ec2 modify-instance-metadata-options` del aviso |
-| «… conecta con IP:puerto cada N s más o menos» (medio; alto si nadie resolvió esa IP por DNS o tiene mala reputación) | Nada por sí solo: llamar a casa con regularidad es un paso de mando y control en la historia de esa cuenta. Si el servidor participa en la red de Arx, un latido a una IP a pelo puede volverse un informe que corroboren otros hosts | Un agente tuyo: `sudo arx accept <id>`. Si no, busca el proceso (`arx explain <id>`) |
+| «… pidió al servicio de metadatos de la nube (169.254.169.254) las credenciales de nube de la máquina» (alto; solo datos de la instancia, o un administrador: medio) | Lo apuntó como un paso de robo de credenciales en la historia de esa cuenta; con un webshell o una reverse shell en la misma historia, la cuenta se contiene. Desde una unidad de servicio (un SDK lo hace por diseño) es un paso débil que necesita otro grave. Lo que lo usó mientras la base maduraba (agentes del proveedor, servicios, imágenes) es lo normal, aprendido por quién y qué: leer el id de la instancia no autoriza a pedir credenciales | Si no es tuyo: rota las credenciales de ese rol y busca cómo entró. Si es tuyo: `sudo arx accept <id>` |
+| «Esta instancia contesta a peticiones de metadatos sin token de sesión (IMDSv1)» (medio) | Nada: es un ajuste de la instancia en la nube. Solo se dice si contesta AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack o Linode contestan sin token por diseño | Exige IMDSv2 con la orden `aws ec2 modify-instance-metadata-options` del aviso |
+| «… conecta con IP:puerto cada N s más o menos» (medio; alto si nadie resolvió esa IP por DNS, tiene mala reputación o las llamadas rotan entre varias IP a pelo) | Nada por sí solo: llamar a casa con regularidad es un paso de mando y control en la historia de esa cuenta. Si el servidor participa en la red de Arx, un latido a una IP a pelo puede volverse un informe que corroboren otros hosts (nunca de un contenedor ni hacia una CDN) | Un agente tuyo: `sudo arx accept <id>` (acepta esa cuenta, ese destino, por su dominio si lo tiene, y ese puerto; no cualquier destino por ese puerto). Si no, busca el proceso (`arx explain <id>`) |
 | «La cuenta … preguntó por N nombres distintos bajo dominio en 5 min» (alto: nombres codificados o TXT/NULL; medio: casi todo NXDOMAIN) | Lo apuntó en la historia de esa cuenta (un túnel DNS no se corta sin cortar el DNS) | Busca qué corre con esa cuenta; una herramienta legítima: `sudo arx accept <id>` |
-| «… habla con el resolutor DNS público … por el puerto 443/853» (medio) | Avisó: un programa de ningún paquete que esconde su DNS | Si es tuyo: `sudo arx accept <id>` |
+| «… habla con el resolutor DNS público … por el puerto 443/853» (medio, una vez al día) | Avisó: algo que no es un navegador ni un resolutor de un paquete esconde su DNS (curl o python3 también cuentan; un intérprete se acepta junto con su script) | Si es tuyo: `sudo arx accept <id>` |
 | «La cuenta de servicio … abrió conexiones SSH a …» (alto), o «la cuenta … abrió SSH a N máquinas internas en 10 min» (medio) | Lo apuntó en la historia de esa cuenta | Un despliegue o una copia tuya: `sudo arx accept <id>`. Si no, trata esa cuenta como comprometida |
-| «Herramienta de intruso: /usr/bin/ssh … un túnel inverso, SOCKS o de dispositivo por SSH» (alto), o sing-box, xray, v2ray, trojan, mihomo… | Como cualquier herramienta de intruso: la suspendió (un administrador: solo aviso) | Si es tuya: `sudo arx undo <id>` y `arx accept <id>` |
-| «El contenedor … puede llegar al host: privileged, pidns:host, socket:docker.sock…» (medio, una vez) | Nada: cómo se despliega es decisión tuya. Un programa soltado dentro de un contenedor así es crítico | Desplegado así a propósito: `sudo arx accept <id>` |
+| «Herramienta de intruso: /usr/bin/ssh … un túnel inverso, SOCKS o de dispositivo por SSH» (alto; `ssh -N` solo: medio) | Solo avisó: `autossh -NR` o `ssh -ND` de una cuenta o una unidad tuya suelen ser legítimos, así que se aprende por cuenta, unidad y destino; con otra señal en la historia de esa cuenta, la cuenta se contiene. Una copia de ssh con otro nombre o el `dbclient` de Dropbear cuentan igual | Si es tuyo: `sudo arx accept <id>` |
+| sing-box, xray, v2ray, trojan, mihomo… | Como cualquier herramienta de intruso: la suspendió (un administrador: solo aviso) | Si es tuya: `sudo arx undo <id>` y `arx accept <id>` |
+| «El contenedor … puede llegar al host: privileged, pidns:host, socket:docker.sock, mount:host-run…» (medio, una vez) | Nada: cómo se despliega es decisión tuya. Un programa soltado dentro de un contenedor así es crítico (no si corre desde un volumen, como el workspace de un runner de CI, ni en un contenedor que aceptaste) | Desplegado así a propósito: `sudo arx accept <id>`. Acepta el repositorio de la imagen sin tag ni digest, así que sobrevive a `helm upgrade`, Watchtower o `compose pull`; lo que hace una imagen nueva en sus primeros 15 minutos se aprende |
 | «Dentro del contenedor … alguien ejecutó nsenter/mount/docker…» (alto) | Avisó | Un intento de huida, salvo que la imagen lo haga por diseño (`arx accept <id>`) |
-| «Un proceso del contenedor … está fuera de él, en el espacio de montaje del host» (crítico) | Con `--enforce`, guardó una copia y congeló el contenedor entero (Kubernetes: sin red y el proceso suspendido) | Trata el host como comprometido. Un driver de almacenamiento que lo hace por diseño: `sudo arx undo <id>` y `arx accept <id>` |
+| «Un proceso del contenedor … está fuera de él, en el espacio de montaje / la raíz / los cgroups del host» (crítico con drift: algo soltado en ese contenedor, un `release_agent` de cgroup o un proceso que se sacó a sí mismo del cgroup del contenedor; alto sin él) | Crítico: con `--enforce`, guardó una copia y congeló el contenedor entero (Kubernetes: sin red y el proceso suspendido). Alto: solo avisó, porque los drivers de almacenamiento y de red (Longhorn, OpenEBS, Cilium, NVIDIA) entran en el host con lo que traía su imagen | Crítico: trata el host como comprometido. Alto y un driver tuyo: `sudo arx accept <id>` (por repositorio de imagen) |
 | «… del contenedor … está hablando con el docker.sock del host» (alto) | Avisó | Si no es Portainer, Traefik o una herramienta tuya: para ese contenedor |
 | «El servidor web escribió un script nuevo …» con firma de webshell (crítico) | Lo movió a la cuarentena, también sin `--enforce` | `sudo arx restore <id>` solo si era tuyo |
 | «El servidor web inyectó código de webshell en un script que ya existía» (crítico) | Avisó; la cuarentena espera por ti (tumbaría esa página) | `sudo arx authorize <id>`, y repón la página desde tu despliegue |
 | «El servidor web reescribió un script que ya existía» (medio), o «reescribió N scripts (¿una actualización desde el panel?)» (leve) | Avisó | Una actualización: `sudo arx accept <id>`. Si no, compara la página con tu despliegue |
-| «… llamó a …php: un script que escribió el propio servidor web hace N min» (crítico si ese script lleva firma de webshell o está en un directorio de subidas; si no, alto: un plugin recién instalado desde el panel se ve igual) | Crítico: movió el script a la cuarentena y bloqueó a quien lo llamaba (temporal; nunca una dirección propia o interna). Alto: avisó | Crítico: trata el sitio como comprometido y busca cómo llegó ese script. Alto: revisa ese script; un plugin tuyo: `sudo arx accept <id>` |
+| «… llamó a …php: un script que escribió el propio servidor web hace N min» (crítico si ese script lleva firma de webshell o está en un directorio de subidas como `wp-content/uploads`; si no, alto: un plugin recién instalado desde el panel se ve igual) | Crítico: movió el script a la cuarentena y bloqueó a quien lo llamaba (temporal) solo si el núcleo vio a esa dirección hablar con los puertos web y la línea viene de un registro que la cuenta web no puede escribir; nunca una dirección propia, interna, de metadatos o de una CDN, ni un proxy que trae buena parte del tráfico. Si no, avisó | Crítico: trata el sitio como comprometido y busca cómo llegó ese script. Alto: revisa ese script; un plugin tuyo: `sudo arx accept <id>` |
 | «… recibió N respuestas "no encontrado" en un minuto» (medio) o «envió peticiones de ataque (log4shell, sqli, traversal…)» (leve) | Lo apuntó para esa dirección | Nada, salvo que algo contestara con éxito |
-| «… no arrancó confinado por Landlock: Arx quitó el confinamiento» (alto) | Dejó el servicio como estaba y lo arrancó | Busca `Permission denied` en `journalctl -u <unidad>` y vuelve a proponerlo más adelante |
-| Cambió un sitio de persistencia nuevo: `~/.ssh/rc`, `/etc/ssh/sshrc`, un `.pth` o `sitecustomize.py` de Python, un script de `logrotate`, un gancho de NetworkManager/dhclient, `pam_env` (`LD_PRELOAD` es crítico), una regla de polkit (`Result.YES` es crítico), la línea de arranque del kernel (`init=`, `apparmor=0`… son críticos), `/etc/fstab`, un `hooksPath` de gitconfig | Como cualquier fichero crítico: avisó y pidió tu decisión (al actualizar, lo que ya había se adopta y se lista una vez) | `sudo arx authorize <id>` lo devuelve a como estaba; `sudo arx accept <id>` si fuiste tú |
+| «… no arrancó confinado por Landlock: Arx quitó el confinamiento» (alto) | Dejó el servicio como estaba y lo arrancó, una vez: solo si falló por sí solo en sus dos primeros minutos, nunca funcionó bien confinado y su diario muestra la negación de Landlock. Esa propuesta no se vuelve a ofrecer | Busca `Permission denied` en `journalctl -u <unidad>` y vuelve a proponerlo más adelante |
+| «…, confinado por Landlock, está fallando (…), sin nada que muestre que lo causa Landlock: el confinamiento se queda» (alto) | Nada: morir por una señal, un bucle de `Restart=` o fallar tras funcionar bien puede ser un intruso que quiere que se quite el confinamiento | Si de verdad es Landlock: `sudo arx proposals revert landlock:<unidad>` |
+| Cambió un sitio de persistencia nuevo: `~/.ssh/rc` (también de cuentas de sistema con shell, como gitea o postgres), `/etc/ssh/sshrc`, un `.pth` o `sitecustomize.py` de Python (también en virtualenv y conda), un script de `logrotate`, un gancho de NetworkManager/dhclient/dhcpcd/ppp o un `up`/`post-up` de ifupdown, `pam_env` o `environment.d` (`LD_PRELOAD` es crítico), una regla de polkit en `/etc` (`Result.YES` es crítico), la línea de arranque del kernel, las entradas BLS o grubenv (`init=`, `apparmor=0`, `systemd.debug_shell`, `security=` con otro LSM… son críticos), `/etc/fstab`, un gitconfig que ejecuta algo (`hooksPath`, `pager`, un `credential.helper` o `gpg.program` con ruta propia; lo que incluye también se vigila) | Como cualquier fichero crítico: avisó y pidió tu decisión. Lo que escribieron `apt`, `dnf` o `pip` con el contenido exacto que registró su paquete se adopta en silencio; al actualizar, lo que ya había se adopta y se lista una vez | `sudo arx authorize <id>` lo devuelve a como estaba; `sudo arx accept <id>` si fuiste tú |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
 
 ---
@@ -2175,9 +2177,12 @@ host).
 
 **Jurado de latidos (0.1.2).** Una llamada periódica a casa hacia una IP a pelo (un latido que pasó dos de tres
 pruebas) puede volverse un informe de tipo `beacon` que solo lleva la IP, el puerto, el periodo, los latidos y las
-pruebas. La autoridad solo abre el caso cuando tres hosts de redes, países y proveedores distintos, con la antigüedad
-de un jurado, informan del mismo IP y puerto con un periodo compatible en 72 h; cada jurado vuelve a comprobar esos
-informes firmados, dice si ve el mismo latido y veta si un servicio suyo usa ese destino. Lo aprobado caduca a las 72 h.
+pruebas; nunca de un contenedor ni hacia una dirección de CDN. La autoridad solo abre el caso cuando hosts con la
+antigüedad de un jurado informan del mismo IP y puerto con un periodo compatible en 72 h: tres de tres sistemas
+autónomos distintos, o cinco de cinco redes distintas. Esos informantes y sus redes nunca son jurados de ese caso. Cada
+jurado vuelve a comprobar los informes firmados y mira su propio host: hace falta que al menos dos jurados vean ellos
+mismos el latido para aprobarlo, y cualquiera veta si un servicio suyo usa ese destino o de él llega un acceso
+establecido. Lo aprobado caduca a las 72 h.
 
 ### 11.5 `arx proposals`
 
@@ -2194,11 +2199,15 @@ nunca se ofrece un cambio de SSH que pudiera dejarte fuera.
 **Landlock (0.1.2).** Para cada servicio que escucha en la red y que Arx ha observado lo bastante, Arx propone
 `landlock:<unidad>`: el kernel confina ese servicio a lo que se le vio hacer (ejecutar solo sus programas, escribir
 solo en sus directorios, escuchar y conectar solo en sus puertos aprendidos desde Linux 6.7). Un webshell o un exploit
-dentro de él ya no puede abrir una shell, ejecutar un binario soltado, escribir fuera de sus datos ni abrir una
-reverse shell. Las lecturas no se limitan. Se aplica con un lanzador mínimo en un drop-in de `ExecStart=` que no
-depende de Arx, tiene efecto en el próximo reinicio del servicio y, en un kernel sin Landlock, el servicio arranca sin
-confinar (lo dice su diario). Si el servicio no arranca confinado, Arx quita el confinamiento, lo vuelve a arrancar y
-te avisa.
+dentro de él ya no puede ejecutar un binario soltado, escribir fuera de sus datos ni abrir una reverse shell, ni
+abrir una shell salvo que el propio servicio use una (`mail()` de PHP siempre ejecuta `/bin/sh`: entonces la propuesta
+lo dice). Un intérprete (PHP, Python, Node, Java) aún puede ejecutar código cargado en memoria: Arx propone además
+`landlock-memfd` (`vm.memfd_noexec=2`, Linux 6.3+). Las lecturas no se limitan. Se aplica con un lanzador mínimo en un
+drop-in de `ExecStart=` que no depende de Arx, tiene efecto en el próximo reinicio del servicio y, en un kernel sin
+Landlock, el servicio arranca sin confinar (lo dice su diario). Arx quita el confinamiento por su cuenta solo con
+pruebas de que lo causó Landlock (falló por sí solo en los dos primeros minutos, nunca funcionó bien confinado y su
+diario muestra la negación), una vez, y no lo vuelve a proponer; un `kill -9`, un bucle de `Restart=` o un fallo tras
+funcionar bien mantienen el confinamiento y solo avisan (un intruso podría provocarlos para que se quite).
 
 ### 11.6 `arx metrics`: cuánto ruido hace
 
@@ -2962,6 +2971,14 @@ systemd de Arx se reescriben con los ajustes nuevos solo si siguen exactamente c
 editaste una, Arx la deja como está y lo dice (`sudo arx service install` la reescribe). Si el arranque
 falla, el paquete queda a medio configurar; arregla la causa y ejecuta `sudo dpkg --configure -a`. Si la
 parada falla, la actualización se aborta y la versión anterior sigue funcionando.
+
+**Actualizar a 0.1.2 un host ya sellado.** La cobertura de red, contenedores y web de 0.1.2 no tiene base en un host
+sellado con una versión anterior. Durante 7 días desde su primer barrido tras actualizar aprende lo que el host ya hace
+(una copia de seguridad que pide credenciales a los metadatos de la nube, un driver de almacenamiento que entra en el
+host, Traefik o Portainer con el socket de Docker, un túnel `autossh`, las llamadas regulares de un agente de
+monitorización) en vez de avisar; después avisa de lo nuevo. Algo que ya estuviera comprometido en esos días también se
+aprendería, como con la primera base: revisa `arx status` tras actualizar. Lo aprendido o aceptado de un contenedor va
+por el repositorio de su imagen, así que una versión nueva de la imagen no lo vuelve a hacer nuevo.
 
 ### 14.2 Desinstalar
 
