@@ -148,6 +148,16 @@ def _take_code(base: Path, code: str, now: float) -> bool:
 
 
 # ── el testigo ───────────────────────────────────────────────────────────────
+def _lines_from(path, start: int = 0):
+    """(línea sin salto, offset tras ella) desde `start`, sin cargar el fichero."""
+    with open(path, "rb") as f:
+        f.seek(start)
+        off = start
+        for raw in f:
+            off += len(raw)
+            yield raw.rstrip(b"\n"), off
+
+
 class Witness:
     def __init__(self, base: Path | None = None, notify_fn=None, now_fn=None, quiet: bool = False):
         self.base = base or base_dir()
@@ -551,9 +561,15 @@ class Witness:
         want_n = obj.get("removed_lines")
         # la copia, por tramos de cadena: un génesis (`id`) abre uno nuevo; una continuación (`cont`, primera línea de
         # cada fichero apartado) pone nombre al tramo sin nombre del principio (lo de antes de la primera rotación)
-        segs: list[dict] = [{"id": None, "h": hashlib.sha256(), "n": 0, "head": None, "young": 0}]
+        # sin releer la copia entera cada vez: la retención borra en orden, así que se sigue desde donde acabó el
+        # rango anterior de la misma cadena
+        resume = a.get("removed_scan") if isinstance(a.get("removed_scan"), dict) else {}
+        start = int(resume.get("off") or 0) if resume.get("chain") == chain_id else 0
+        segs: list[dict] = [{"id": chain_id if start else None, "h": hashlib.sha256(), "n": 0, "head": None,
+                             "young": 0}]
+        end_off = None
         try:
-            for _n, raw in logchain.lines_of(self._copy_path(a["id"])):
+            for raw, after in _lines_from(self._copy_path(a["id"]), start):
                 line = logchain.parse(raw) or {}
                 chain = line.get(logchain.FIELD)
                 if not isinstance(chain, dict):
@@ -566,6 +582,8 @@ class Witness:
                 elif cont.get("id") and cont["id"] != segs[-1]["id"]:
                     segs.append({"id": cont["id"], "h": hashlib.sha256(), "n": 0, "head": None, "young": 0})
                 seq = chain.get("seq")
+                if isinstance(seq, int) and seq > hi and segs[-1]["n"] and segs[-1]["id"] in (chain_id, None):
+                    break   # pasado el rango en su tramo: lo de después no hace falta leerlo
                 if not isinstance(seq, int) or not lo <= seq <= hi:
                     continue
                 g = segs[-1]
@@ -573,6 +591,7 @@ class Witness:
                 g["n"] += 1
                 if seq == hi:
                     g["head"] = logchain.head_of(line)
+                    end_off = after
                 try:
                     at = datetime.fromisoformat(str(line.get("at"))).timestamp()
                     g["young"] += now - at < 30 * 86400
@@ -585,6 +604,8 @@ class Witness:
             return   # nada de ese rango llegó aquí (emparejado después): no hay con qué cotejar
         g = mine[-1]
         h, n, last_head, young = g["h"], g["n"], g["head"], g["young"]
+        if end_off is not None:
+            a["removed_scan"] = {"chain": chain_id, "off": end_off}
         if n and n == want_n and h.hexdigest() != obj.get("removed_sha256"):
             self.alert(a, "crit", f"removed:{lo}-{hi}", tr("the history it says its retention removed (lines {a}-{b}) "
                                                             "is NOT what the witness received: it was changed before "
