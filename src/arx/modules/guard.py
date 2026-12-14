@@ -1378,6 +1378,9 @@ def _access_note(access: dict, keys: set, cas: set) -> dict:
     ok = sensors.access_severity(access, keys, cas) == "low"
     return {"method": access.get("method"), "key_type": access.get("key_type"),
             "fingerprint": access.get("fingerprint"), "known": ok,
+            # 0.1.2 (contención-identidad, S3): el origen que escribió sshd y si lo avala el journal (root, su unidad)
+            **({"origin": access["origin"]} if access.get("origin") else {}),
+            **({"vouched": True} if access.get("vouched") else {}),
             **({"cert": {"id": cert["id"], "ca_fingerprint": cert["ca_fingerprint"]}} if cert else {})}
 
 

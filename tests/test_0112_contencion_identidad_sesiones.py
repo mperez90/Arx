@@ -151,18 +151,58 @@ class TheIntrusionTakesTheVerifiedOrigin(Host):
             f["access"] = access
         return f
 
-    def test_a_forged_utmp_origin_is_replaced_by_the_verified_one(self):
+    def test_a_forged_utmp_origin_is_never_replaced_by_other_sessions(self):
+        """Revisión O5: en una cuenta compartida (`deploy`), las demás sesiones son de otras personas: sustituir el
+        origen falsificado por ellas bloqueaba sin plazo a los desarrolladores conectados."""
         self.ssh_conn(self.process(4100, self.sshd, ME.pw_uid, f"sshd: {ME.pw_name}@pts/0"), BOT_IP)
-        self.assertEqual(intrusion.actor_of(self.login(ADMIN_IP)), (ME.pw_name, [BOT_IP]))
+        self.assertEqual(intrusion.actor_of(self.login(ADMIN_IP)), (ME.pw_name, []))
+
+    def test_the_origin_comes_from_the_session_of_its_own_processes(self):
+        """Revisión O5: el sessionid y el loginuid del proceso del actor (los pone el kernel) llevan a SU sesión."""
+        leader = self.process(4300, self.sshd, 0, f"sshd: {ME.pw_name} [priv]", loginuid=ME.pw_uid, sessionid=17)
+        self.logind(17, ME.pw_uid, BOT_IP, leader, audit=17)
+        other = self.process(4310, self.sshd, 0, f"sshd: {ME.pw_name} [priv]", loginuid=ME.pw_uid, sessionid=18)
+        self.logind(18, ME.pw_uid, ADMIN_IP, other, audit=18)            # otra persona en la misma cuenta
+        bot = self.process(5150, self.fake_sshd, ME.pw_uid, "", loginuid=ME.pw_uid, sessionid=17, ppid=4300)
+        self.assertEqual(response.session_origin_of_pid(bot), BOT_IP)
+        loose = self.process(5151, self.fake_sshd, ME.pw_uid, "", loginuid=ME.pw_uid, sessionid=99, ppid=1)
+        self.assertIsNone(response.session_origin_of_pid(loose))          # sin sesión que lo avale, nada
+        self.assertEqual(intrusion._session_origins_of([bot, loose]), [BOT_IP])
 
     def test_without_any_verified_session_no_ip_at_all(self):
         self.assertEqual(intrusion.actor_of(self.login(ADMIN_IP)), (ME.pw_name, []))
 
     def test_what_sshd_wrote_in_its_journal_is_believed(self):
-        access = {"user": ME.pw_name, "origin": BOT_IP, "port": 40022, "method": "password"}
+        access = {"user": ME.pw_name, "origin": BOT_IP, "port": 40022, "method": "password", "vouched": True}
         self.assertEqual(intrusion.actor_of(self.login(BOT_IP, access)), (ME.pw_name, [BOT_IP]))
-        # …pero no para otra IP que la de esa línea
+        # …pero no para otra IP que la de esa línea, ni si no lo escribió el sshd de root en su unidad
         self.assertEqual(intrusion.actor_of(self.login(ADMIN_IP, access)), (ME.pw_name, []))
+        self.assertEqual(intrusion.actor_of(self.login(BOT_IP, {**access, "vouched": False})), (ME.pw_name, []))
+
+    def test_the_shape_production_generates(self):
+        """Revisión S3: la rama «lo que dijo sshd» no se usaba en producción: _rate_login dejaba en target.access una
+        nota sin el origen. Ahora lleva el origen y si el journal lo avala (`_UID=0` y la unidad de ssh)."""
+        import json
+
+        from arx.modules import guard, sensors
+        line = f"Accepted password for {ME.pw_name} from {BOT_IP} port 40022 ssh2"
+        journal = "\n".join(json.dumps(e) for e in (
+            {"MESSAGE": line, "_EXE": "/usr/sbin/sshd", "_UID": "0", "_SYSTEMD_UNIT": "ssh.service"},
+            {"MESSAGE": line.replace(BOT_IP, ADMIN_IP), "_EXE": "/usr/sbin/sshd", "_UID": "1000",
+             "_SYSTEMD_UNIT": "user@1000.service"}))
+        with mock.patch.object(sensors, "sshd_exes_filter", lambda: None):
+            lines = sensors._sshd_entries(journal)
+        out = []
+        for msg in lines:
+            acc = sensors.parse_accepted(msg)
+            if sensors.vouched(msg):
+                acc["vouched"] = True
+            f = sensors.login_finding(f"{acc['user']}@{acc['origin']}", access=acc)
+            with mock.patch.object(guard.integrity, "ssh_identities", lambda u, files: (set(), set())), \
+                    mock.patch.object(guard.sensors, "login_session", lambda u, o: None):
+                rated = guard._rate_login(f, [f], {"sets": {}}, {}, {})
+            out.append(intrusion.actor_of(rated))
+        self.assertEqual(out, [(ME.pw_name, [BOT_IP]), (ME.pw_name, [])])
 
 
 class OperatorIsAnAdministrator(Host):
@@ -174,8 +214,11 @@ class OperatorIsAnAdministrator(Host):
         self.ssh_conn(self.process(self.backup, self.sshd, 34, "sshd: backup@notty"), BOT_IP)
 
     def test_only_admin_sessions_are_operator_sessions(self):
+        from arx.modules import admins
         with mock.patch("pwd.getpwuid", lambda uid: ME if uid == ME.pw_uid else
-                        pwd.struct_passwd(("backup", "x", 34, 34, "", "/var/backups", "/bin/bash"))):
+                        pwd.struct_passwd(("backup", "x", 34, 34, "", "/var/backups", "/bin/bash"))), \
+                mock.patch.object(admins, "account_is_admin",
+                                  lambda name, uid=None, block=True: name == ME.pw_name):
             self.assertEqual(response.ssh_session_peers(), {ADMIN_IP})
             for _ in range(3):
                 never = response._never_block_ips()

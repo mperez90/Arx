@@ -51,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import procid, procsig, recon, selfnet
+from arx.modules import admins, procid, procsig, recon, selfnet
 from arx.redact import printable
 
 DEFAULT_TTL_MIN = 60  # los bloqueos Tier 1 auto-expiran (reversibles por doctrina)
@@ -761,6 +761,11 @@ def _sshd_listen_ports() -> set[int]:
     return out
 
 
+def _ppid_of(pid: int) -> int | None:
+    st = procid._status(pid)
+    return st["ppid"] if st else None
+
+
 def _sshd_listen_ports_now() -> set[int]:
     out: set[int] = set()
     try:
@@ -776,7 +781,8 @@ def _sshd_listen_ports_now() -> set[int]:
             continue
         for _name, pid in _SSHD_LISTENER_RE.findall(str(p.get("process") or "")):
             pid = int(pid)
-            if _proc_uid(pid) == 0 and procid.protected(None, pid, verify_package=False):
+            # revisión O11: solo el sshd PRINCIPAL (hijo de pid 1), no el X11 ni un `ssh -R` de una sesión de root
+            if _proc_uid(pid) == 0 and _ppid_of(pid) == 1 and procid.protected(None, pid, verify_package=False):
                 out.add(port)
                 break
     return out
@@ -826,14 +832,16 @@ def ssh_session_peers() -> set[str]:
     if not conns:
         return set()
     import pwd
-    admins = _admin_accounts()
     out = set()
     for c in conns:
+        uid = c.get("uid")
         try:
-            name = pwd.getpwuid(c["uid"]).pw_name if isinstance(c.get("uid"), int) else None
+            name = pwd.getpwuid(uid).pw_name if isinstance(uid, int) else None
         except KeyError:
             name = None
-        if name and (name in admins or c["uid"] == 0):
+        # revisión O2: por la cuenta de ESA sesión (también de directorio: sssd, FreeIPA, AD), sin esperar a sudo en
+        # esta ruta caliente: lo que aún no se sabe se pregunta en segundo plano y cuenta en la siguiente decisión
+        if uid == 0 or (name and admins.account_is_admin(name, uid, block=False)):
             out.add(c["remote_ip"])
     return out
 
@@ -2712,30 +2720,9 @@ def _admin_accounts() -> set[str]:
 
 
 def _admin_accounts_now() -> set[str]:
-    import grp
-    import pwd
-
-    every = pwd.getpwall()
-    admins = {p.pw_name for p in every if p.pw_uid == 0}
-    for group in ("sudo", "wheel", "admin"):
-        try:
-            g = grp.getgrnam(group)
-        except KeyError:
-            continue
-        admins.update(g.gr_mem)
-        admins.update(p.pw_name for p in every if p.pw_gid == g.gr_gid)
-    if shutil.which("sudo"):
-        for p in every:
-            if p.pw_uid < 1000 or p.pw_name in admins or not _USERNAME_RE.fullmatch(p.pw_name):
-                continue
-            try:
-                r = subprocess.run(["sudo", "-n", "-l", "-U", p.pw_name], capture_output=True, text=True,
-                                   timeout=5, env={**os.environ, "LC_ALL": "C"})
-            except (OSError, subprocess.TimeoutExpired):
-                continue
-            if "may run the following" in (r.stdout or ""):
-                admins.add(p.pw_name)
-    return admins
+    """Las cuentas locales que administran: lo decide `admins` (revisión O2, una sola implementación: grupos con
+    NSS, pam_wheel, doas y sudo sin filtro de uid)."""
+    return admins.admin_names()
 
 
 def _leaves_no_admin(user: str) -> bool:
@@ -3420,6 +3407,7 @@ def logind_sessions(uid: int | None = None, root: str | None = None) -> list[dic
         if audit and audit.isdigit() and _proc_int(leader, "sessionid") != int(audit):
             continue
         out.append({"id": name, "uid": suid, "service": kv.get("SERVICE", ""), "remote": kv.get("REMOTE") == "1",
+                    "audit": int(audit) if audit and audit.isdigit() else None,
                     "remote_host": selfnet.canon(kv.get("REMOTE_HOST")) or kv.get("REMOTE_HOST", ""),
                     "leader": leader, "state": kv.get("STATE")})
     return out
@@ -3474,6 +3462,21 @@ def has_live_session(user: str, origin: str = "") -> bool:
             return False   # «mosh», «local»… no es una IP que se pueda comprobar
         return _sshd_session_from(uid, user, origin) or _logind_session_from(uid, origin)
     return _logind_session_from(uid, "")
+
+
+def session_origin_of_pid(pid) -> str | None:
+    """El origen de la sesión de ESTE proceso (revisión O5): su `sessionid` y `loginuid` del kernel llevan a la sesión
+    de logind de sshd que los tiene, con su líder (el sshd de la sesión) vivo y verificado. None si no se puede ligar."""
+    if not isinstance(pid, int) or pid <= 1:
+        return None
+    sid, luid = _proc_int(pid, "sessionid"), _proc_int(pid, "loginuid")
+    if sid is None or luid is None or 4294967295 in (sid, luid):
+        return None
+    for sess in logind_sessions(luid):
+        if sess.get("audit") == sid and sess["remote"] and sess["service"] == "sshd" \
+                and selfnet.canon(sess["remote_host"]) and _verified_sshd(sess["leader"]):
+            return selfnet.canon(sess["remote_host"])
+    return None
 
 
 def session_origins(user: str) -> set[str]:

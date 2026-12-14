@@ -55,7 +55,7 @@ def login(user="test", ip=DECOY_IP, access=True):
     f = {"kind": "login_users", "sev": "high", "detail": f"nuevo en login_users: {user}@{ip}",
          "fp_key": f"login_users|nuevo en login_users: {user}@{ip}", "target": {"user": f"{user}@{ip}"}}
     if access:
-        f["access"] = {"user": user, "origin": ip, "port": 40022, "method": "password"}
+        f["access"] = {"user": user, "origin": ip, "port": 40022, "method": "password", "vouched": True}
     return f
 
 

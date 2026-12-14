@@ -334,6 +334,7 @@ class EffectiveSshPort(unittest.TestCase):
         with mock.patch.object(response, "_sshd_listen_ports", _LISTEN), \
                 mock.patch.object(recon, "collect_ports", lambda: listening), \
                 mock.patch.object(response, "_proc_uid", lambda pid: {700: 0, 4242: 1000}.get(pid)), \
+                mock.patch.object(response, "_ppid_of", lambda pid: 1), \
                 mock.patch.object(procid, "protected", lambda exe, pid=None, **k: "sshd" if pid in (700, 4242) else None):
             # el de root cuenta; un usuario que lanza el sshd del sistema en un puerto alto, no
             self.assertEqual(response.ssh_ports(), {22, 2200})

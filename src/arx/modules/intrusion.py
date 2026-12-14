@@ -159,20 +159,36 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
 def _verified_origins(user: str, ip: str, finding: dict) -> list[str]:
     """La IP de origen de un acceso nuevo, solo si se puede creer (revisión 0.1.2, 03-H3). Un `login_users` sale de
     `who` (utmp), y con utempter cualquier usuario con un pty escribe ahí el origen que quiera: la IP del
-    administrador acababa bloqueada sin plazo al confirmarse la intrusión. Vale la que dijo sshd en su propio registro
-    (el journal con su ejecutable: `access`), o la que el kernel o logind confirman para una sesión viva de esa
-    cuenta. Si utmp dice otra cosa, se toman las que sí se pueden creer de sus sesiones vivas."""
+    administrador acababa bloqueada sin plazo al confirmarse la intrusión. Vale la que escribió el sshd de root en su
+    unidad (el journal: `access` con `vouched`, revisión S3), o la que el kernel o logind confirman para una sesión viva
+    de esa cuenta desde ESA IP. Si no, ninguna: nunca se sustituye por las demás sesiones de la cuenta (revisión O5:
+    en una cuenta compartida serían las de otras personas); el origen de la intrusión lo da, si se puede, la sesión de
+    sus propios procesos (`note_session_origins`)."""
     from arx.modules import response, selfnet
     c = selfnet.canon(ip)
     for access in (finding.get("access"), (finding.get("target") or {}).get("access")):
-        if c and isinstance(access, dict) and access.get("method") and selfnet.canon(access.get("origin")) == c:
+        if c and isinstance(access, dict) and access.get("method") and access.get("vouched") \
+                and selfnet.canon(access.get("origin")) == c:
             return [c]
     try:
-        if c and response.has_live_session(user, c):
-            return [c]
-        return sorted(response.session_origins(user))[:8]
+        return [c] if c and response.has_live_session(user, c) else []
     except Exception:  # noqa: BLE001 - sin poder comprobarlo, ninguna IP: la cuenta se contiene igual
         return []
+
+
+def _session_origins_of(pids: list[int]) -> list[str]:
+    """Revisión O5: el origen de los procesos del actor, por SU sesión: su sessionid y loginuid (los pone el kernel)
+    llevan a su sesión de logind, y de ahí a la conexión de su sshd verificado. Lo que no se puede ligar, no se da."""
+    from arx.modules import response
+    out: list[str] = []
+    for pid in pids[:4]:
+        try:
+            ip = response.session_origin_of_pid(pid)
+        except Exception:  # noqa: BLE001
+            ip = None
+        if ip and ip not in out:
+            out.append(ip)
+    return out
 
 
 def privilege(user: str) -> str:
@@ -635,7 +651,7 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
                                                              "ip", "port", "births", "start", "category",
                                                              "internal")}}})
         seen[fp] = a["signals"][-1]
-        for ip in ips:
+        for ip in ips + _session_origins_of(_recorded_pids(t)):
             if ip and ip not in a["ips"]:
                 a["ips"].append(ip)
     _prune(d, now)

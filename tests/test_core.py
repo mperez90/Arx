@@ -1206,6 +1206,8 @@ class BlockIpActuatorTests(unittest.TestCase):
         system_binaries(self)
         self._patch(self.r, "_proc_uid", lambda pid: 1001)
         self._patch(self.r, "_admin_accounts", lambda: {"root", "ana"})
+        from arx.modules import admins
+        self._patch(admins, "account_is_admin", lambda name, uid=None, block=True: name in ("root", "ana"))
         p = mock.patch("pwd.getpwuid", lambda uid: pwd.struct_passwd(("ana", "x", 1001, 1001, "", "/home/ana",
                                                                        "/bin/bash")))
         p.start()
@@ -7043,7 +7045,9 @@ class OperatorEvasionTests(unittest.TestCase):
         for obj, name, value in ((response, "ssh_ports", lambda: {22}), (recon, "local_ips", lambda: {"127.0.0.1"}),
                                  # 0.1.2, 03-H9: la sesión es de una cuenta que administra
                                  (response, "_proc_uid", lambda pid: 1001),
-                                 (response, "_admin_accounts", lambda: {"root", "ana"})):
+                                 (response, "_admin_accounts", lambda: {"root", "ana"}),
+                                 (response.admins, "account_is_admin",
+                                  lambda name, uid=None, block=True: name in ("root", "ana"))):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
