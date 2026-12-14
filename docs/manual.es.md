@@ -511,7 +511,7 @@ toma el valor por defecto del asistente:
 
 ```bash
 sudo arx setup --answers /root/respuestas-arx.json               # el superadmin va en el fichero ("admin_name", "admin_key")
-echo "$ARX_KEY" | sudo arx setup --answers respuestas.json --word-stdin   # o su clave de seguridad por la entrada estándar
+echo "$ARX_KEY" | sudo arx setup --answers respuestas.json --key-stdin    # o la clave del superadmin por la entrada estándar
 ```
 
 ```json
@@ -2230,6 +2230,12 @@ negó algo a Arx) y el host (reloj, disco, nftables, cgroup v2). Cada problema v
 arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 
+**La línea `vitals` es la salud del propio guardián** (desde 0.1.2): un hilo de sensor que murió o se colgó (los
+vigías de exec, DNS, puertos nuevos y conexiones nuevas y el seguidor del registro de SSH se relanzan solos; fallar dos
+veces en una hora es `✗` y un aviso alto `sensor_down`), un detector que falló tres barridos seguidos
+(`detector_failed`), barridos enteros que fallan y el sitio que queda donde Arx guarda su estado. `arx status` dice lo
+mismo en su línea `salud`.
+
 Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa: para comprobar el
 aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-maintenance.slice` (ejecuta
 `true` y se recoge al momento). Las comprobaciones corren a la vez con un límite total (4,5 s sin las
@@ -2340,6 +2346,19 @@ además, cada minuto y en cada escritura, que el fichero sigue como lo dejó: un
 final editado o líneas añadidas por otro quedan como incidente crítico `log_tamper`, que llega al testigo en
 segundos. Las líneas de versiones anteriores a 0.1.0 quedan ancladas por su hash en la primera línea sellada. No
 rotes ni edites `incidents.jsonl` con otras herramientas: Arx lo contaría como manipulación.
+
+**Arx lo rota él mismo, sellado** (desde 0.1.2). Cuando el fichero pasa de 32 MB, o cambia el mes y pesa más de 1 MB,
+se aparta como `incidents-<fecha>.jsonl` y la cadena sigue en un `incidents.jsonl` nuevo: su primera línea es la
+siguiente de la misma cadena y lleva el nombre, el tamaño y el SHA-256 del fichero al que continúa. `arx log verify`
+comprueba los apartados y el actual como una sola cadena, y que cada fichero ancla exactamente el anterior; el testigo
+ve una línea más. Se guardan los 12 apartados más nuevos (`log_keep_files` en la configuración); borrar uno más viejo
+queda escrito en el propio registro.
+
+**Con el disco lleno** Arx sigue vigilando y actuando: lo que no puede escribir (hasta 256 incidentes) espera en
+memoria y se escribe, en orden, en cuanto hay sitio; te lo dice una vez (`disk_full`, alto) y avisa antes, cuando queda
+poco sitio (`disk_low`). Un fichero de estado dañado (un corte de luz) ya no se lee como vacío: Arx lo aparta como
+`<fichero>.corrupt-<fecha>`, vuelve a la copia anterior (`.bak`, que se guarda de la línea base, los bloqueos activos,
+los hallazgos, las cuentas y la configuración) y te avisa (`state_corrupt`, alto).
 
 ### 11.11 `arx gate`: pararlo antes de que corra
 

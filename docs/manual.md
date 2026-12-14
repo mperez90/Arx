@@ -503,7 +503,7 @@ wizard's default:
 
 ```bash
 sudo arx setup --answers /root/arx-answers.json                 # the superadmin is in the file ("admin_name", "admin_key")
-echo "$ARX_KEY" | sudo arx setup --answers answers.json --word-stdin   # or its security key from standard input
+echo "$ARX_KEY" | sudo arx setup --answers answers.json --key-stdin    # or the superadmin's key from standard input
 ```
 
 ```json
@@ -2197,6 +2197,11 @@ mode, any domain made permissive, how many profiles enforce, and whether the pol
 the host (clock, disk, nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
+**The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung (the exec, DNS,
+new-listener and new-connection watchers and the SSH log follower are restarted on their own; failing twice within an
+hour is a `✗` and a high `sensor_down` notice), a detector that failed three sweeps in a row (`detector_failed`), whole
+sweeps failing, and the room left where Arx keeps its state. `arx status` shows the same in its `guard health` line.
+
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs
 `true` and is collected at once). The checks run together with a total time limit (4.5 s without the
@@ -2306,6 +2311,19 @@ one for you). Arx also checks, every minute and on every write, that the file is
 replaced file, an edited end or lines added by something else are recorded as a critical `log_tamper` incident,
 which reaches the witness in seconds. Lines from versions before 0.1.0 are anchored by their hash in the first
 sealed line. Do not rotate or edit `incidents.jsonl` with other tools: Arx would report it as tampering.
+
+**Arx rotates it itself, sealed** (since 0.1.2). When the file passes 32 MB, or the month changes and it has more than
+1 MB, it is set aside as `incidents-<date>.jsonl` and the chain goes on in a new `incidents.jsonl`: its first line is
+the next line of the same chain and carries the name, size and SHA-256 of the file it continues. `arx log verify`
+checks the set-aside files and the current one as one chain, and that each file anchors exactly the one before; the
+witness sees one more line. The 12 newest set-aside files are kept (`log_keep_files` in the configuration); removing
+an older one is written in the log itself.
+
+**With the disk full** Arx keeps watching and acting: what it cannot write (up to 256 incidents) waits in memory and is
+written, in order, as soon as there is room; it tells you once (`disk_full`, high) and warns before that when little
+room is left (`disk_low`). A damaged state file (a power cut) is no longer read as empty: Arx sets it aside as
+`<file>.corrupt-<date>`, goes back to the previous copy (`.bak`, kept for the baseline, the active blocks, the
+findings, the accounts and the configuration) and tells you (`state_corrupt`, high).
 
 ### 11.11 `arx gate`: stop it before it runs
 

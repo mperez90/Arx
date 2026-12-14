@@ -466,6 +466,42 @@ class GateAdmins(Base):
         self.assertIsNone(guard._gate_admins_worker["thread"])
 
 
+# ── doctor y status ──────────────────────────────────────────────────────────
+class DoctorAndStatus(Base):
+    def _check(self, v):
+        from arx.modules import doctor
+        config.write_json(config.state_dir() / "watch.json", {"vitals": v, "at": "2026-12-13T00:00:00+00:00"})
+        return doctor.check_vitals({})
+
+    def test_healthy(self):
+        c = self._check({"sensors": {"dns": {"state": "ok"}}, "detectors": {}, "sweep": {"failing": 0},
+                         "disk": {"free": 5 << 30, "low": False, "full": False}, "log_queue": {"waiting": 0}})
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("1", c["detail"])
+
+    def test_a_sensor_down_or_a_failing_detector_is_a_failure(self):
+        c = self._check({"sensors": {"dns": {"state": "down", "error": "EBADF"}}, "detectors": {},
+                         "sweep": {"failing": 0}, "disk": {}})
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("dns", c["detail"])
+        c = self._check({"sensors": {}, "detectors": {"sensors.detect_miners": {"failing": 4, "error": "KeyError"}},
+                         "sweep": {"failing": 0}, "disk": {}})
+        self.assertEqual(c["status"], "fail")
+
+    def test_a_restart_or_little_disk_is_a_warning_and_a_full_disk_says_what_to_do(self):
+        c = self._check({"sensors": {"ports": {"state": "restarted", "restarts": 1}}, "detectors": {},
+                         "sweep": {"failing": 0}, "disk": {"low": True, "free": 100 << 20}})
+        self.assertEqual(c["status"], "warn")
+        c = self._check({"sensors": {}, "detectors": {}, "sweep": {"failing": 0},
+                         "disk": {"full": True, "full_since": "2026-12-13T00:00:00+00:00"}})
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("/var/lib/arx", c["fix"])
+
+    def test_without_a_report_it_is_a_warning(self):
+        from arx.modules import doctor
+        self.assertEqual(doctor.check_vitals({})["status"], "warn")
+
+
 # ── bajas ────────────────────────────────────────────────────────────────────
 class Low(Base):
     def test_b1_reported_is_bounded(self):

@@ -21,7 +21,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
-IDS = ["version", "service", "exec_watch", "file_watch", "auditd", "maintenance", "baseline", "self", "model",
+IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "maintenance", "baseline", "self", "model",
        "alerts", "witness", "export", "hardening", "telemetry", "mac", "host"]
 
 
@@ -76,6 +76,10 @@ class Host(unittest.TestCase):
         self.watch = {"process": {"mode": "netlink", "lost": 0, "capture": {"mode": "full", "captured": 120,
                                                                           "dropped": 0, "overflow": 0}},
                       "sensitive_files": {"mode": "full", "failed": []},
+                      # 0.1.2 (04-A1/A2/A3): la salud del guardián, sana
+                      "vitals": {"sensors": {"exec": {"state": "ok", "restarts": 0}}, "detectors": {},
+                                 "sweep": {"failing": 0}, "disk": {"free": 10 * 1024 ** 3, "low": False, "full": False},
+                                 "log_queue": {"waiting": 0, "dropped": 0}},
                       "at": (NOW - timedelta(seconds=12)).isoformat(timespec="seconds")}
         self.base = {"meta": {"sealed": True, "samples": 5, "updated": (NOW - timedelta(days=2)).isoformat()},
                      "sets": {}, "integrity_files": {f"/etc/f{i}": {} for i in range(10)}}

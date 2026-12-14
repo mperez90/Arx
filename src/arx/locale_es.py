@@ -7231,4 +7231,6 @@ ES = {
         '  ficheros {n}: {first} … {last}',
     '  starts in the middle of the chain: it continues {name} (no longer on this server)':
         '  empieza a mitad de la cadena: continúa {name} (ya no está en este servidor)',
+    'set-aside incident log files kept (the log rotates itself, sealed)':
+        'ficheros apartados del registro de incidentes que se guardan (el registro rota solo, sellado)',
 }

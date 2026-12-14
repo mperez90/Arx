@@ -601,6 +601,10 @@ class GuardLoop(Clocked):
         super().setUp()
         from arx.modules import guard
         self.g = guard
+        # 0.1.2 (04-M4/B9): lo aplazado por otras pruebas (un autor que se espera) no adelanta esta espera
+        guard._deferred.clear()
+        with guard._woken_lock:
+            guard._woken.clear()
 
     def full(self):
         with mock.patch.object(self.g.events, "check", lambda handle: (True, [])):

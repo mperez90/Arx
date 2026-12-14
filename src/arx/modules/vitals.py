@@ -64,28 +64,38 @@ def _episode(t: float) -> str:
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y%m%dT%H%M%S") + f"#{next(_episodes)}"
 
 
+def _here() -> str:
+    """Lo pendiente es del directorio de estado donde se vio (en el servicio no cambia nunca; en las pruebas, sí)."""
+    try:
+        return str(config.state_dir())
+    except (OSError, SystemExit):
+        return ""
+
+
 def _queue(finding: dict) -> None:
     with _lock:
         if len(_pending) < 64:
-            _pending.append(finding)
+            _pending.append((_here(), finding))
 
 
 def _note(entry: dict) -> None:
     with _lock:
         if len(_records) < 128:
-            _records.append({"at": _iso(), **entry})
+            _records.append((_here(), {"at": _iso(), **entry}))
 
 
 def take_findings() -> list[dict]:
     """Los hallazgos de salud pendientes (cada uno sale una vez)."""
+    here = _here()
     with _lock:
-        out, _pending[:] = list(_pending), []
+        out, _pending[:] = [f for d, f in _pending if d == here], []
     return out
 
 
 def take_records() -> list[dict]:
+    here = _here()
     with _lock:
-        out, _records[:] = list(_records), []
+        out, _records[:] = [r for d, r in _records if d == here], []
     return out
 
 
@@ -321,7 +331,18 @@ def disk_status() -> dict:
 
 # ── estado corrupto (M8) ─────────────────────────────────────────────────────
 def check_state() -> None:
+    dirs = set()
+    for kind in (config.state_dir, config.config_dir):
+        try:
+            dirs.add(str(kind().resolve()))
+        except (OSError, SystemExit):
+            continue
     for ev in config.take_corrupt_events():
+        try:
+            if str(os.path.realpath(os.path.dirname(str(ev.get("path"))))) not in dirs:
+                continue   # de otro directorio de estado (solo pasa en las pruebas)
+        except (OSError, TypeError):
+            continue
         name = os.path.basename(str(ev.get("path")))
         aside = os.path.basename(str(ev.get("aside")))
         _queue({"sev": "high", "kind": "state_corrupt", "item": name,
