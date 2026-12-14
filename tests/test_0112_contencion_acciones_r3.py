@@ -308,6 +308,29 @@ class Uninstall(Isolated):
         self.assertEqual([b["fp"] for b in response._load_blocks()], ["b"])   # lo demás, como estaba
 
 
+# ── 6 · O-N4: el fallo de la integridad se nombra ────────────────────────────────────────────────────────────────
+class IntegrityFailureIsNamed(unittest.TestCase):
+
+    def test_the_sweep_names_the_integrity_detector_when_it_fails(self):
+        import ast
+        import inspect
+        from arx.modules import guard
+        tree = ast.parse(inspect.getsource(guard))
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_quietly"
+                 and n.args and "integrity_drift" in ast.unparse(n.args[0])]
+        named = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "integridad"
+                 and "_integrity_drift" in ast.unparse(n)]
+        self.assertEqual(calls, [])                                     # ni una lambda con _integrity_drift
+        self.assertTrue(named)
+        out = []
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            guard._quietly(named and (lambda: None), None)
+            def integridad():
+                raise RecursionError()
+            guard._quietly(integridad, [])
+        self.assertIn("integridad", out[-1])
+
+
 # ── 7 · O-N5: el guardián lo arranca systemd ────────────────────────────────────────────────────────────────────
 class HoldAreaBySystemd(Isolated):
 
