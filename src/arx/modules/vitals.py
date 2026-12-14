@@ -433,6 +433,8 @@ def check_log_retention() -> None:
 
 
 _foreign_reported: set[str] = set()
+FOREIGN_CHECK_S = 600.0   # leer la primera línea de cada apartado cada barrido no hace falta: cada 10 min
+_foreign_at: dict = {}
 
 
 def _check_foreign_logs() -> None:
@@ -440,6 +442,10 @@ def _check_foreign_logs() -> None:
     dejado ahí): ni se verifica como parte del registro ni lo borra la retención. Se dice una vez, por si no es de
     nadie que conozcas."""
     from arx.modules import logchain, response
+    here, mono = _here(), time.monotonic()
+    if here in _foreign_at and mono - _foreign_at[here] < FOREIGN_CHECK_S:
+        return
+    _foreign_at[here] = mono
     try:
         log = response._incidents_path()
         names = logchain.foreign_files(log)
@@ -561,6 +567,7 @@ def reset() -> None:
         _cycle.update(thread=None, seen={})
         _corrupt_reported.clear()
         _foreign_reported.clear()
+        _foreign_at.clear()
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────
