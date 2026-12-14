@@ -29,6 +29,7 @@ import os
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from arx import config
 from arx.i18n import tr
@@ -482,6 +483,8 @@ def check_state() -> None:
                         "a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is "
                         "right:  sudo cp {bak} {path}  ·  if not:  sudo arx account init <name>  ·  the damaged file "
                         "is kept as {aside}", name=name, bak=bak, path=path, aside=aside)
+            if name == "accounts.json":
+                detail += " " + _bak_diff_text(ev.get("bak_diff") or config.accounts_bak_diff(Path(path)))
         elif ev.get("restored"):
             detail = tr("{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; the "
                         "damaged file is kept as {aside}", name=name, aside=aside)
@@ -494,6 +497,30 @@ def check_state() -> None:
                 "why": tr("a state file Arx relies on was not what Arx wrote"),
                 "target": {"path": ev.get("path"), "aside": ev.get("aside"), "restored": bool(ev.get("restored"))},
                 "fp_key": f"state_corrupt|{aside}"})
+
+
+def _bak_diff_text(diff: dict) -> str:
+    """Verificación 0.1.2 (accounts.json): qué traería la copia, para decidir con datos si se restaura."""
+    if not diff.get("bak"):
+        return tr("There is no copy to go back to.")
+    if not diff.get("known"):
+        return tr("The copy is from {date}; Arx has no record of the accounts to compare it with: check it before "
+                  "restoring it.", date=diff["bak"])
+    parts = []
+    if diff.get("revived"):
+        parts.append(tr("it brings back accounts removed after it: {names}", names=", ".join(diff["revived"])))
+    if diff.get("key"):
+        parts.append(tr("it has an older key for: {names} (changed or revoked after the copy)",
+                        names=", ".join(diff["key"])))
+    if diff.get("role"):
+        parts.append(tr("other role, status or permissions for: {names}", names=", ".join(diff["role"])))
+    if diff.get("missing"):
+        parts.append(tr("it lacks accounts created after it: {names}", names=", ".join(diff["missing"])))
+    if not parts:
+        return tr("The copy is from {date} and matches the accounts as Arx last wrote them ({known}).",
+                  date=diff["bak"], known=diff["known"])
+    return tr("The copy is from {date}; compared with the accounts as Arx last wrote them ({known}): {diff}.",
+              date=diff["bak"], known=diff["known"], diff="; ".join(parts))
 
 
 # ── todo junto ───────────────────────────────────────────────────────────────

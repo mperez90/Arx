@@ -1275,7 +1275,11 @@ superadmin exists. `sudo arx account init <name>` asks for the word once and the
 it never works again. If the accounts file (`/etc/arx/accounts.json`) is later lost or damaged, Arx does not go back
 to the word: nothing can be authorized (not even going back to an older version or removing Arx) until you put the
 file back from a backup, or create the superadmin again with
-`arx account init`, which every channel is told about as critical. If self-protection was already on, creating the
+`arx account init`, which every channel is told about as critical. Arx keeps the previous version next to it
+(`accounts.json.bak`, from the very first write) but never restores it on its own, because it can bring back an
+account you removed or a key you revoked: the critical notice says the date of the copy and what it would change
+compared with the accounts as Arx last wrote them (accounts it would bring back or lack, older keys, other roles), so
+you decide with that in front of you. If self-protection was already on, creating the
 superadmin hands the word to it once so that it takes the accounts; if that could not happen, the first
 `arx protect unlock` asks for the previous word once.
 

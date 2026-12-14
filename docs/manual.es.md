@@ -1289,7 +1289,11 @@ exista el superadmin. `sudo arx account init <nombre>` pide la palabra una vez y
 nunca vuelve a valer. Si más adelante se pierde o se daña el fichero de cuentas (`/etc/arx/accounts.json`), Arx no
 vuelve a la palabra: no se puede autorizar nada (tampoco volver a una versión anterior ni quitar Arx) hasta que
 devuelvas el fichero desde una copia, o vuelvas a crear el
-superadmin con `arx account init`, de lo que se avisa como crítico por todos los canales. Si la autoprotección ya
+superadmin con `arx account init`, de lo que se avisa como crítico por todos los canales. Arx guarda la versión
+anterior a su lado (`accounts.json.bak`, desde la primera escritura) pero nunca la restaura solo, porque puede traer de
+vuelta una cuenta que borraste o una clave que revocaste: el aviso crítico dice la fecha de la copia y qué cambiaría
+respecto a las cuentas tal como Arx las escribió por última vez (cuentas que traería o que le faltan, claves
+anteriores, otros roles), para que decidas con eso delante. Si la autoprotección ya
 estaba encendida, crear el superadmin le entrega la palabra una vez para que tome las cuentas; si eso no pudo hacerse,
 el primer `arx protect unlock` pide la palabra anterior una vez.
 

@@ -530,5 +530,56 @@ class AccountLockIntent(Base):
         self.assertEqual(response._load_blocks(), [])
 
 
+# ── accounts.json: copia desde la primera escritura y un aviso de recuperación que dice qué trae la copia ──────
+class AccountsBackup(Base):
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        self.p = config.config_dir() / "accounts.json"
+        config.take_corrupt_events()
+        config.take_corrupt_markers()
+
+    def test_right_after_account_init_there_is_already_a_copy(self):
+        """Verificación (poc15): justo después de `account init` no había .bak; solo quedaba empezar de cero."""
+        config.write_json(self.p, {"accounts": {"ana": {"role": "superadmin", "pw": "h-ana", "status": "active"}}})
+        bak = Path(str(self.p) + ".bak")
+        self.assertTrue(bak.exists())
+        self.assertFalse(os.path.samefile(self.p, bak))   # una copia: editar el fichero en su sitio no daña las dos
+        self.assertEqual(json.loads(bak.read_text()), json.loads(self.p.read_text()))
+
+    def test_the_recovery_notice_says_what_the_copy_would_bring_back(self):
+        """Verificación: el .bak es la versión anterior a la última escritura; si esa fue una revocación, la revive. El
+        aviso decía «si la copia es correcta» sin ayudar a comprobarlo."""
+        config.write_json(self.p, {"accounts": {
+            "ana": {"role": "superadmin", "pw": "h-ana", "status": "active"},
+            "bob": {"role": "admin", "pw": "h-bob", "status": "active"}}})
+        config.write_json(self.p, {"accounts": {   # se borra a bob y ana cambia su clave
+            "ana": {"role": "superadmin", "pw": "h-ana-2", "status": "active"},
+            "eva": {"role": "subadmin", "pw": "h-eva", "status": "invited", "perms": ["read"]}}})
+        config.save_config({"accounts_since": "2026-12-01T00:00:00Z"})
+        self.p.write_bytes(b'{"accounts": {"ana"')
+        from arx import accounts
+        self.assertTrue(accounts.lost())   # falla cerrado, como antes
+        vitals.check_state()
+        got = [f for f in vitals.take_findings() if f["kind"] == "state_corrupt"]
+        self.assertEqual(len(got), 1)
+        d = got[0]["detail"]
+        self.assertIn("La copia es del", d)
+        self.assertIn("trae de vuelta cuentas borradas después: bob", d)
+        self.assertIn("tiene una clave anterior para: ana", d)
+        self.assertIn("le faltan cuentas creadas después: eva", d)
+        self.assertNotIn("h-ana", d)   # ni la clave ni su hash
+
+    def test_a_copy_that_matches_says_so(self):
+        config.write_json(self.p, {"accounts": {"ana": {"role": "superadmin", "pw": "h", "status": "active"}}})
+        config.write_json(self.p, {"accounts": {"ana": {"role": "superadmin", "pw": "h", "status": "active"}},
+                                   "channels": {}})
+        self.p.write_bytes(b"{roto")
+        config.read_json(self.p, {})
+        vitals.check_state()
+        got = [f for f in vitals.take_findings() if f["kind"] == "state_corrupt"]
+        self.assertIn("coincide con las cuentas", got[0]["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

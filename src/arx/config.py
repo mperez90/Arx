@@ -197,6 +197,59 @@ def _restorable(path: Path, restored):
     return restored
 
 
+# 0.1.2 (verificación, accounts.json): el `.bak` es la versión anterior a la última escritura; si esa fue una
+# revocación, la revive. Para que quien la restaure a mano sepa qué trae, Arx guarda en el directorio de estado (otro
+# sitio que /etc/arx) un resumen de las cuentas tal como las dejó la última vez: nombres, rol, estado, permisos y una
+# huella corta de la clave (nunca la clave ni su hash). El aviso compara la copia con ese resumen.
+ACCOUNTS_SUMMARY = "accounts-summary.json"
+
+
+def _account_summary(d) -> dict:
+    accts = (d or {}).get("accounts") if isinstance(d, dict) else None
+    out = {}
+    for name, a in (accts or {}).items() if isinstance(accts, dict) else ():
+        if not isinstance(a, dict):
+            continue
+        pw = a.get("pw")
+        out[str(name)] = {"role": a.get("role"), "status": a.get("status"), "perms": sorted(a.get("perms") or []),
+                          "key": hashlib.sha256(json.dumps(pw).encode()).hexdigest()[:12] if pw else None}
+    return out
+
+
+def _remember_accounts(data) -> None:
+    try:
+        write_json(state_dir() / ACCOUNTS_SUMMARY, {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                                    "accounts": _account_summary(data)})
+    except (OSError, SystemExit, TypeError, ValueError):
+        pass   # sin resumen, el aviso dice que no hay con qué comparar
+
+
+def accounts_bak_diff(path: Path) -> dict:
+    """Qué traería volver a `accounts.json.bak`, comparado con lo último que Arx escribió."""
+    bak = Path(path).with_name(Path(path).name + ".bak")
+    out: dict = {"bak": None, "known": None}
+    try:
+        st = os.stat(bak)
+        b = _account_summary(_parse(bak.read_bytes()))
+        out["bak"] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(st.st_mtime))
+    except (OSError, ValueError):
+        return out
+    try:
+        known = read_json(state_dir() / ACCOUNTS_SUMMARY, {})
+        k = known.get("accounts") if isinstance(known, dict) else None
+        out["known"] = known.get("at") if isinstance(k, dict) else None
+    except (OSError, SystemExit):
+        k = None
+    if not isinstance(k, dict):
+        return out
+    out["revived"] = sorted(n for n in b if n not in k)
+    out["missing"] = sorted(n for n in k if n not in b)
+    out["key"] = sorted(n for n in b if n in k and b[n]["key"] != k[n]["key"])
+    out["role"] = sorted(n for n in b if n in k and (b[n]["role"], b[n]["status"], b[n]["perms"])
+                         != (k[n]["role"], k[n]["status"], k[n]["perms"]))
+    return out
+
+
 def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
     if not _managed(path):
         return default
@@ -232,6 +285,8 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
             pass   # sin poder devolverla a su sitio (disco lleno): se usa igual, y la siguiente escritura la deja
     ev = {"path": str(path), "aside": str(aside), "size": len(raw), "restored": restored is not None,
           "at": time.time(), "fail_closed": path.name in NO_AUTO_RESTORE}
+    if path.name == "accounts.json":
+        ev["bak_diff"] = accounts_bak_diff(path)
     _note_corrupt(ev)
     if not _degrade[0]:
         _leave_marker(ev)
@@ -690,7 +745,11 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
                 f.write(raw)
                 f.flush()
                 os.fsync(f.fileno())
+            first = False
             if path.name in BACKUP_NAMES:
+                # 0.1.2 (verificación, accounts.json): la primera escritura también deja copia (tras `account init`
+                # no había `.bak` y la única salida a un fichero dañado era empezar de cero)
+                first = not os.path.lexists(path) and not os.path.lexists(path.with_name(path.name + ".bak"))
                 _keep_backup(path)
             os.replace(tmp, path)
         except BaseException:
@@ -703,6 +762,10 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
             return False, False
         raise
     _fsync_dir(path.parent)
+    if first:
+        _copy_backup(path)
+    if path.name == "accounts.json":
+        _remember_accounts(data)
     _note_written(path)
     if _overlay:
         _forget_overlay(key)

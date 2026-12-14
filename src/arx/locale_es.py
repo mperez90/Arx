@@ -7281,4 +7281,20 @@ ES = {
         'un apartado del registro de incidentes se cambió antes de que lo borrara la retención: la cadena se rompe en la línea {seq} ({files}); la copia del testigo guarda el original',
     "could not write the record of the account lock to disk (disk full?): '{user}' was NOT locked, so it can never stay locked without Arx knowing how to open it":
         "no se pudo escribir en disco el registro del bloqueo de la cuenta (¿disco lleno?): '{user}' NO se bloqueó, para que nunca quede cerrada sin que Arx sepa cómo abrirla",
+    'There is no copy to go back to.':
+        'No hay copia a la que volver.',
+    'The copy is from {date}; Arx has no record of the accounts to compare it with: check it before restoring it.':
+        'La copia es del {date}; Arx no tiene un registro de las cuentas con el que compararla: revísala antes de restaurarla.',
+    'it brings back accounts removed after it: {names}':
+        'trae de vuelta cuentas borradas después: {names}',
+    'it has an older key for: {names} (changed or revoked after the copy)':
+        'tiene una clave anterior para: {names} (cambiada o revocada después de la copia)',
+    'other role, status or permissions for: {names}':
+        'otro rol, estado o permisos para: {names}',
+    'it lacks accounts created after it: {names}':
+        'le faltan cuentas creadas después: {names}',
+    'The copy is from {date} and matches the accounts as Arx last wrote them ({known}).':
+        'La copia es del {date} y coincide con las cuentas tal como Arx las escribió por última vez ({known}).',
+    'The copy is from {date}; compared with the accounts as Arx last wrote them ({known}): {diff}.':
+        'La copia es del {date}; comparada con las cuentas tal como Arx las escribió por última vez ({known}): {diff}.',
 }
