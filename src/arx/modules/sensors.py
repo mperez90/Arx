@@ -122,23 +122,33 @@ def _tail_proof(f, off: int) -> tuple[str | None, int]:
         return None, 0
 
 
-def _rotated_copy(path: str, off: int, proof: str | None, n: int) -> str | None:
+def _rotated_copy(path: str, off: int, proof: str | None, n: int, since: float | None = None) -> str | None:
     """Revisión 0.1.2, 07-#10: logrotate con `copytruncate` copia el log a su rotado y lo VACÍA en su sitio (mismo
     inodo, tamaño menor): eso salía como `log_tamper` alto en cada rotación de auth.log. Es legítimo si una copia
     rotada (auth.log.1, auth.log-AAAAMMDD, también comprimida) tiene, en el mismo sitio, los mismos bytes que se
     leyeron por última vez: la rotación conservó lo que había. Vaciarlo sin dejar copia (o dejando otra cosa) sigue
-    siendo borrar huellas."""
+    siendo borrar huellas.
+
+    Revisión G3: una copia .gz se leía ENTERA en memoria hasta `off` (un auth.log de 300 MB: de 31 a 359 MB de memoria
+    residente, con MemoryMax=512M). Ahora se busca con `seek` (descomprime por trozos, sin juntarlo) y se leen solo los
+    `n` bytes; y solo se miran las copias de después de la última lectura (`since`): una más vieja no puede tenerlos."""
     if not proof or n <= 0:
         return None
     import gzip
-    cands = sorted(set(glob.glob(path + ".1") + glob.glob(path + ".1.gz") + glob.glob(path + "-[0-9]*")),
-                   key=lambda c: -os.path.getmtime(c) if os.path.exists(c) else 0)[:6]
-    for cand in cands:
+    cands = []
+    for c in set(glob.glob(path + ".1") + glob.glob(path + ".1.gz") + glob.glob(path + "-[0-9]*")):
+        try:
+            mt = os.path.getmtime(c)
+        except OSError:
+            continue
+        if since is None or mt >= since - 3600:   # con margen: logrotate puede conservar la fecha del original
+            cands.append((mt, c))
+    for _mt, cand in sorted(cands, reverse=True)[:6]:
         try:
             if cand.endswith(".gz"):
                 with gzip.open(cand, "rb") as g:
-                    head = g.read(off)
-                chunk = head[off - n:off] if len(head) >= off else None
+                    g.seek(off - n)
+                    chunk = g.read(n)
             else:
                 with open(cand, "rb") as g:
                     if os.fstat(g.fileno()).st_size < off:
@@ -147,7 +157,7 @@ def _rotated_copy(path: str, off: int, proof: str | None, n: int) -> str | None:
                     chunk = g.read(n)
         except (OSError, EOFError, ValueError):
             continue
-        if chunk is not None and hashlib.sha256(chunk).hexdigest() == proof:
+        if len(chunk) == n and hashlib.sha256(chunk).hexdigest() == proof:
             return cand
     return None
 
@@ -173,11 +183,12 @@ def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
                 proof, n = _tail_proof(f, st.st_size)
         except OSError:
             pass
-        cursors[name] = {"ino": st.st_ino, "off": st.st_size, "tail": proof, "tail_n": n}
+        cursors[name] = {"ino": st.st_ino, "off": st.st_size, "tail": proof, "tail_n": n, "at": time.time()}
         config.write_json(_cursor_path(), cursors, soft=True)
         return [], False
     tampered = cur.get("ino") == st.st_ino and st.st_size < cur.get("off", 0)
-    if tampered and _rotated_copy(path, int(cur.get("off") or 0), cur.get("tail"), int(cur.get("tail_n") or 0)):
+    if tampered and _rotated_copy(path, int(cur.get("off") or 0), cur.get("tail"), int(cur.get("tail_n") or 0),
+                                  since=cur.get("at")):
         tampered = False   # copytruncate: lo leído está en la copia rotada; lo nuevo empieza en 0
         cur = {**cur, "off": 0}
     off = cur.get("off", 0) if cur.get("ino") == st.st_ino and not tampered else 0
@@ -190,7 +201,9 @@ def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
             proof, n = _tail_proof(f, off + cut)
     except OSError:
         return [], False
-    cursors[name] = {"ino": st.st_ino, "off": off + cut, "tail": proof, "tail_n": n}
+    # «at»: cuándo se leyó algo nuevo por última vez (sin nada nuevo no cambia: el cursor no se reescribe en reposo)
+    at = time.time() if cut or off != cur.get("off") or st.st_ino != cur.get("ino") else cur.get("at")
+    cursors[name] = {"ino": st.st_ino, "off": off + cut, "tail": proof, "tail_n": n, "at": at}
     config.write_json(_cursor_path(), cursors, soft=True)
     return data[:cut].decode("utf-8", "replace").splitlines(), tampered
 

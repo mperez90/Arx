@@ -534,6 +534,56 @@ class Hysteresis(Base):
         self.assertEqual([r["kind"] for r in self.v.take_records()], ["disk_recovered"])
 
 
+# ── bloque 10 · G3: copytruncate .gz sin cargarlo en memoria ────────────────
+class GzipCopy(Base):
+    def _log(self, mb):
+        from arx.modules import sensors
+        log = os.path.join(self.d, "auth.log")
+        line = b"Dec 14 05:00:00 host sshd[1234]: Failed password for invalid user admin from 203.0.113.9 port 5 ssh2\n"
+        with open(log, "wb") as f:
+            blk = line * 10000
+            for _ in range(mb * 1024 * 1024 // len(blk)):
+                f.write(blk)
+        sensors._tail_new(log, "authtest")
+        return sensors, log, line
+
+    def test_g3_a_compressed_copy_is_checked_without_loading_it(self):
+        """Revisión G3 (gz_mem.py): con un auth.log de 300 MB y su copia .gz, la memoria residente pasaba de 31 a
+        359 MB (MemoryMax=512M). Aquí, con 24 MB, lo que reserva Python no pasa de 8 MB (tope fijo, no crece)."""
+        import gzip
+        import tracemalloc
+        sensors, log, line = self._log(24)
+        with open(log, "rb") as src, gzip.open(log + ".1.gz", "wb", compresslevel=1) as dst:
+            shutil.copyfileobj(src, dst)
+        os.truncate(log, 0)
+        with open(log, "ab") as f:
+            f.write(line)
+        tracemalloc.start()
+        try:
+            lines, tampered = sensors._tail_new(log, "authtest")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertFalse(tampered)
+        self.assertEqual(len(lines), 1)
+        self.assertLess(peak, 8 << 20)                              # antes: todo lo descomprimido (24 MB)
+
+    def test_g3_copies_older_than_the_last_read_are_not_opened(self):
+        import gzip
+        sensors, log, line = self._log(1)
+        old = log + "-20261101.gz"
+        with gzip.open(old, "wb") as g:
+            g.write(b"viejo\n")
+        past = time.time() - 3 * 86400
+        os.utime(old, (past, past))
+        opened = []
+        real = gzip.open
+        with mock.patch.object(gzip, "open", lambda p, *a, **k: opened.append(p) or real(p, *a, **k)):
+            os.truncate(log, 0)
+            self.assertTrue(sensors._tail_new(log, "authtest")[1])        # sin copia buena: sigue siendo vaciarlo
+        self.assertNotIn(old, opened)
+
+
 SOFT_CALLS = {
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",
