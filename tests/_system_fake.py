@@ -68,7 +68,7 @@ class FakeProc:
             f.write(f"cpu  1 2 3 4\nbtime {self.BTIME}\n")
 
     def process(self, pid: int, exe: str, uid: int = 0, ppid: int = 1, start: float = 100.0, maps=None,
-                tracer: int = 0, euid: int | None = None) -> int:
+                tracer: int = 0, euid: int | None = None, nspid: tuple = ()) -> int:
         d = os.path.join(self.root, str(pid))
         os.makedirs(d, exist_ok=True)
         link = os.path.join(d, "exe")
@@ -78,7 +78,7 @@ class FakeProc:
         e = uid if euid is None else euid
         with open(os.path.join(d, "status"), "w") as f:
             f.write(f"Name:\t{os.path.basename(exe)[:15]}\nPPid:\t{ppid}\nTracerPid:\t{tracer}\n"
-                    f"Uid:\t{uid}\t{e}\t{e}\t{e}\n")
+                    f"Uid:\t{uid}\t{e}\t{e}\t{e}\n" + ("NSpid:\t" + "\t".join(map(str, nspid)) + "\n" if nspid else ""))
         hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
         ticks = int((start - self.BTIME) * hz) if start > self.BTIME else int(start * hz)
         with open(os.path.join(d, "stat"), "w") as f:

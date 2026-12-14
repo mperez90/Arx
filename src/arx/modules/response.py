@@ -800,6 +800,28 @@ def _ppid_of(pid: int) -> int | None:
     return st["ppid"] if st else None
 
 
+# Verificación O-O11: en un contenedor (o con runit, s6, supervisord) el sshd principal no es hijo de pid 1 sino de su
+# supervisor. Por el ejecutable que da el kernel (`exec -a` no lo cambia); supervisord es un script de Python.
+SSHD_SUPERVISORS = frozenset({"s6-supervise", "s6-svscan", "runsv", "runsvdir", "runit", "supervise",
+                              "supervise-daemon", "tini", "tini-static", "dumb-init", "catatonit", "docker-init"})
+
+
+def _main_sshd_parent(ppid) -> bool:
+    """¿El padre de un sshd de root que escucha es quien arranca servicios? pid 1, el init de un contenedor (pid 1 de
+    su espacio de pids) o un supervisor conocido de root. Una sesión de sshd (el padre de un `ssh -R`) nunca lo es."""
+    if ppid == 1:
+        return True
+    if not isinstance(ppid, int) or isinstance(ppid, bool) or ppid <= 1 or _proc_uid(ppid) != 0:
+        return False
+    if procid.namespace_init(ppid):
+        return True
+    base = (procid.running_exe(ppid) or "").removesuffix(" (deleted)").rsplit("/", 1)[-1]
+    if base in SSHD_SUPERVISORS:
+        return True
+    argv = _proc_title(ppid).split()
+    return base.startswith("python") and any(a.rsplit("/", 1)[-1] == "supervisord" for a in argv[:3])
+
+
 def _sshd_listen_ports_now() -> set[int]:
     out: set[int] = set()
     try:
@@ -815,8 +837,10 @@ def _sshd_listen_ports_now() -> set[int]:
             continue
         for _name, pid in _SSHD_LISTENER_RE.findall(str(p.get("process") or "")):
             pid = int(pid)
-            # revisión O11: solo el sshd PRINCIPAL (hijo de pid 1), no el X11 ni un `ssh -R` de una sesión de root
-            if _proc_uid(pid) == 0 and _ppid_of(pid) == 1 and procid.protected(None, pid, verify_package=False):
+            # revisión O11: solo el sshd PRINCIPAL (el que arrancó el init o un supervisor), no el X11 ni un `ssh -R`
+            # de una sesión de root
+            if _proc_uid(pid) == 0 and _main_sshd_parent(_ppid_of(pid)) \
+                    and procid.protected(None, pid, verify_package=False):
                 out.add(port)
                 break
     return out

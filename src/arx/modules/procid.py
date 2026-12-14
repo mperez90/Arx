@@ -121,6 +121,13 @@ def running_exe(pid) -> str | None:
         return None
 
 
+def namespace_init(pid) -> bool:
+    """¿Es el init de un espacio de pids hijo, el pid 1 de un contenedor visto desde fuera (`NSpid: 4321 1`)?"""
+    st = _status(pid) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 else None
+    ns = (st or {}).get("nspid") or []
+    return len(ns) > 1 and ns[-1] == 1
+
+
 def started_at(pid) -> float | None:
     """Cuándo arrancó el proceso (segundos de época): el arranque del sistema (`btime` de /proc/stat) más su campo
     22 de /proc/<pid>/stat en tics de reloj. None si no se puede leer."""
@@ -212,6 +219,8 @@ def _status(pid: int) -> dict | None:
             out["uid"] = [int(x) for x in val.split()[:4] if x.isdigit()]
         elif key in ("PPid", "TracerPid") and val.strip().isdigit():
             out[key.lower()] = int(val.strip())
+        elif key == "NSpid":
+            out["nspid"] = [int(x) for x in val.split() if x.isdigit()]
     return out if len(out.get("uid") or []) >= 2 and "ppid" in out and "tracerpid" in out else None
 
 

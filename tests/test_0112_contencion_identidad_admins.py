@@ -162,9 +162,51 @@ class MainSshdListener(unittest.TestCase):
         from arx.modules import procid
         with mock.patch.object(response.recon, "collect_ports", lambda: listening), \
                 mock.patch.object(response, "_proc_uid", lambda pid: 0), \
-                mock.patch.object(procid, "_status", lambda pid: {"ppid": parents[pid], "uid": [0, 0], "tracerpid": 0}), \
+                mock.patch.object(procid, "_status", lambda pid: {"ppid": parents.get(pid, 1), "uid": [0, 0], "tracerpid": 0}), \
                 mock.patch.object(procid, "protected", lambda exe, pid=None, **k: "sshd"):
             self.assertEqual(response._sshd_listen_ports_now(), {22})
+
+    def test_a_supervisor_or_a_container_init_also_starts_the_main_sshd(self):
+        """Verificación O-O11: con supervisord, s6 o runit (o en un contenedor visto desde fuera) el sshd principal es
+        hijo de su supervisor, no de pid 1. Cuenta; el `ssh -R` de una sesión de root y lo que lanza un bash, no."""
+        from _system_fake import FakeProc
+        from arx.modules import procid
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        fp = FakeProc(os.path.join(d, "proc"))
+        b = os.path.join(d, "bin")
+        os.makedirs(b)
+        exes = {}
+        for name in ("sshd", "sshd-session", "s6-supervise", "python3.12", "bash", "runsv", "tini"):
+            exes[name] = os.path.join(b, name)
+            open(exes[name], "w").close()
+        fp.process(799, exes["s6-supervise"], ppid=1)
+        fp.process(800, exes["sshd"], ppid=799)                            # s6-overlay
+        fp.process(889, exes["python3.12"], ppid=1)
+        fp.process(890, exes["sshd"], ppid=889)                            # supervisord
+        fp.process(939, exes["tini"], ppid=938, nspid=(939, 1))
+        fp.process(940, exes["sshd"], ppid=939)                            # el init de un contenedor
+        fp.process(4099, exes["sshd"], ppid=1)
+        fp.process(4100, exes["sshd-session"], ppid=4099)                  # sesión de root con ssh -R
+        fp.process(959, exes["bash"], ppid=4100)
+        fp.process(960, exes["sshd"], ppid=959)                            # un sshd lanzado a mano desde un bash
+        fp.process(969, exes["python3.12"], ppid=1)
+        fp.process(970, exes["sshd"], ppid=969)                            # python que no es supervisord
+        fp.process(979, exes["runsv"], uid=1000, ppid=1)
+        fp.process(980, exes["sshd"], ppid=979)                            # un «supervisor» de un usuario
+        titles = {889: "/usr/bin/python3 /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf",
+                  969: "python3 -m http.server"}
+        uids = {979: 1000}
+        ports = {800: 2201, 890: 2202, 940: 2203, 4100: 2204, 960: 2205, 970: 2206, 980: 2207}
+        listening = [{"proto": "tcp", "local": f"0.0.0.0:{port}",
+                      "process": f'users:(("{"sshd-session" if pid == 4100 else "sshd"}",pid={pid},fd=3))'}
+                     for pid, port in ports.items()]
+        with mock.patch.object(procid, "PROC", fp.root), \
+                mock.patch.object(response.recon, "collect_ports", lambda: listening), \
+                mock.patch.object(response, "_proc_uid", lambda pid: uids.get(pid, 0)), \
+                mock.patch.object(response, "_proc_title", lambda pid: titles.get(pid, "")), \
+                mock.patch.object(procid, "protected", lambda exe, pid=None, **k: "sshd"):
+            self.assertEqual(response._sshd_listen_ports_now(), {2201, 2202, 2203})
 
 
 if __name__ == "__main__":
