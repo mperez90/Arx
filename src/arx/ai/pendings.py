@@ -660,6 +660,7 @@ def legit_certainty(v: dict, d: dos.Dossier | None, kind: str = "integrity") -> 
         fam, dirn = ver.judge_fact(f["name"], f["value"])
         if fam is None or dirn == 0 or fam not in allowed or not ver.about_target(f["name"], d):
             continue
+        fam = fam.split(":")[0]
         if dirn < 0 and f["id"] in cited:
             if fam == "author":
                 author.add(f["name"])

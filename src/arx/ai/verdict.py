@@ -116,11 +116,17 @@ _RULES: tuple = tuple((re.compile(rx), fam, fn) for rx, fam, fn in (
     (r"^package\[.+\]\.trusted$", "provenance", _bool_dir(-1)),
     (r"^file\[.+\]\.static_analysis$", "content", _static),
     (r"^baseline\.item_known$", "baseline", lambda v: -1 if v is True else 0),
-    (r"^login\.(?:known|origin_known)$", "baseline", _bool_dir(-1)),
-    (r"^logins\[.+\]\.accepted_7d$", "baseline", lambda v: 1 if v == "none" else -1 if isinstance(v, list) and v
-     else 0),
+    # tercera ronda (02-H3): que una cuenta no haya entrado en 7 días, o que su origen sea conocido, habla de un ACCESO;
+    # de un proceso no dice nada (root sin SSH o cualquier cuenta de servicio dan «none» siempre). Solo en los tipos
+    # de acceso, y contado como la familia «baseline» (una por familia, como antes)
+    (r"^login\.(?:known|origin_known)$", "baseline:access", _bool_dir(-1)),
+    (r"^logins\[.+\]\.accepted_7d$", "baseline:access", lambda v: 1 if v == "none" else -1 if isinstance(v, list)
+     and v else 0),
     (r"^login\.origin_bruteforced$", "harm", lambda v: 1 if v is True else 0),
-    (r"^process\[\d+\]\.connections$", "network", lambda v: 1 if isinstance(v, list) and v else 0),
+    # tercera ronda (02-H3): tener conexiones no prueba nada; solo las SALIENTES a una IP de vacuna o de mala
+    # reputación, o fuera del perfil de salida aprendido del servicio (ai.tools._flagged). Que no haya ninguna,
+    # tampoco prueba que sea legítimo
+    (r"^process\[\d+\]\.connections_flagged$", "network", lambda v: 1 if isinstance(v, list) and v else 0),
     (r"^(?:attack_story|intrusion)\.confirmed$", "story", lambda v: 1 if v is True else 0),
     (r"^(?:arx\.you_reverted_this_before|history\.you_reverted)$", "history", lambda v: -1 if _flag(v) or
      isinstance(v, dict) else 0),
@@ -130,10 +136,10 @@ _RULES: tuple = tuple((re.compile(rx), fam, fn) for rx, fam, fn in (
 ))
 _PROC_EVIDENCE = ("harm", "sensor", "provenance", "content", "network", "baseline", "history", "story")
 _NET_EVIDENCE = ("harm", "sensor", "baseline", "history", "story")
-_LOGIN_EVIDENCE = ("harm", "sensor", "baseline", "history", "story", "author")
+_LOGIN_EVIDENCE = ("harm", "sensor", "baseline", "baseline:access", "history", "story", "author")
 _FILE_EVIDENCE = ("harm", "sensor", "provenance", "content", "baseline", "history", "story", "author")
-_ALL_FAMILIES = ("harm", "sensor", "provenance", "content", "network", "baseline", "history", "story", "author",
-                 "kernel")
+_ALL_FAMILIES = ("harm", "sensor", "provenance", "content", "network", "baseline", "baseline:access", "history",
+                 "story", "author", "kernel")
 KIND_EVIDENCE: dict[str, tuple[str, ...]] = {
     **{k: _PROC_EVIDENCE for k in ("executables", "processes", "unexpected_exec", "fileless_exec", "cryptominer",
                                    "attack_tool", "container_drift", "ptrace_attach", "injected_library",
@@ -207,6 +213,7 @@ def evidence(v: dict, kind: str, d: dos.Dossier) -> dict:
         if fam is None or dirn == 0 or fam not in allowed or not about_target(f["name"], d, packages):
             identity += f["id"] in cited
             continue
+        fam = fam.split(":")[0]   # «baseline:access» se admite solo en los tipos de acceso, y cuenta como «baseline»
         if want and dirn == want and f["id"] in cited:
             support.add(fam)
         elif want and dirn == -want:

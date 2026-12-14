@@ -131,9 +131,12 @@ class Dossier:
         return {"facts": self.facts}
 
 
-def finding_facts(d: Dossier, finding: dict, outcome: dict | None, base: dict | None) -> list[str]:
-    """Los hechos de un hallazgo; devuelve sus ids."""
+def finding_facts(d: Dossier, finding: dict, outcome: dict | None, base: dict | None, prefix: str = "") -> list[str]:
+    """Los hechos de un hallazgo; devuelve sus ids. `prefix` («member2.»): los de otro miembro del incidente que no
+    trata del objetivo del líder; se enseñan, pero ningún hecho con prefijo prueba nada (ai.verdict._RULES)."""
     kind = str(finding.get("kind") or "")
+    if prefix:
+        d = _Prefixed(d, prefix)
     ids = [d.add("kind", kind, "arx", meta=True), d.add("severity", finding.get("sev"), "arx", meta=True),
            d.add("detail", finding.get("detail"), ATTACKER),
            d.add("why_arx_flagged_it", finding.get("why"), "arx", meta=True)]
@@ -166,14 +169,42 @@ def finding_facts(d: Dossier, finding: dict, outcome: dict | None, base: dict | 
     return [i for i in ids if i]
 
 
+class _Prefixed:
+    """Un expediente que antepone un prefijo al nombre de cada hecho que se añade."""
+
+    def __init__(self, d: Dossier, prefix: str):
+        self._d, self._p = d, prefix
+
+    def add(self, name: str, *a, **k):
+        return self._d.add(self._p + name, *a, **k)
+
+
+def _same_subject(lead: dict, target: dict | None, item=None) -> bool:
+    """¿El objetivo de un miembro es el del líder? (su pid, su programa o su ruta, o la IP de un acceso)"""
+    other = Dossier()
+    other.aim(target, item)
+    return any(lead[k] & other.subject[k] for k in ("pids", "paths", "ips"))
+
+
 def build(incident: dict, base: dict | None, extra: dict | None = None) -> Dossier:
-    """El expediente de un incidente: {"lead": (finding, outcome), "members": [(finding, outcome)...], ...}."""
+    """El expediente de un incidente: {"lead": (finding, outcome), "members": [(finding, outcome)...], ...}.
+
+    Revisión 0.1.2, tercera ronda (02-H3): el sujeto es solo el objetivo del LÍDER, que es contra quien va la acción.
+    Un miembro que trata de otra cosa (otro proceso, otra ruta) entra con sus hechos prefijados («member2.harm_signals»):
+    el modelo los ve, pero no prueban nada contra el líder (un nginx legítimo agrupado por su unidad con el proceso de
+    un atacante llegaba a 78)."""
     d = Dossier()
     d.add("incident.title", incident.get("title"), ATTACKER)
     d.add("incident.severity", incident.get("sev"), "arx", meta=True)
-    for f, o in incident.get("members") or []:
-        d.aim(f.get("target"), f.get("item"))
-        finding_facts(d, f, o, base)
+    members = list(incident.get("members") or [])
+    lead = incident.get("lead") or (members[0] if members else None)
+    if lead:
+        d.aim(lead[0].get("target"), lead[0].get("item"))
+    lead_subject = {k: set(v) for k, v in d.subject.items()}
+    for i, (f, o) in enumerate(members, 1):
+        is_lead = lead is not None and (f is lead[0] or (o or {}).get("fp") and (o or {}).get("fp") == (lead[1] or {}).get("fp"))
+        same = is_lead or _same_subject(lead_subject, f.get("target"), f.get("item"))
+        finding_facts(d, f, o, base, prefix="" if same else f"member{i}.")
     for name, (value, trust) in (extra or {}).items():
         d.add(name, value, trust)
     return d

@@ -7,7 +7,6 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import json  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -16,7 +15,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import config, engine, redact  # noqa: E402
+from arx import config, redact  # noqa: E402
 from arx.ai import chat, dossier, hunter, operator, pendings, privacy, tools, usage  # noqa: E402
 from arx.ai import verdict as ver  # noqa: E402
 from arx.modules import guard, intrusion, response  # noqa: E402
@@ -193,6 +192,147 @@ class TelemetryBlock(_State):
                         "answer": "ok"}])
         chat.answer("¿qué pasa?", {"ai": {}}, eng=eng)
         _closed_once(self, eng.calls[0][-1]["content"], "chat")
+
+
+# ── 3 · H3: lo verdadero que no prueba nada no suma ───────────────────────────
+class H3Residual(_State):
+    """S (MEDIA): un servicio legítimo sin paquete en /opt llegaba a 81 y se contenía con hechos verdaderos que no
+    prueban nada (que tenga conexiones; que su cuenta no entre por SSH). S (baja): la evidencia de un miembro del
+    incidente contaba contra el líder (78 contra un nginx legítimo)."""
+
+    def show(self, d, kind="executables", sev="high", cite=()):
+        from arx.ai import autonomy
+        v = {"verdict": "threat", "confidence": 100, "action": "contain", "evidence_used": list(cite)}
+        c = ver.certainty(v, kind, sev, d)
+        return c, autonomy.decide(v, c, kind, sev, {"protected": None}, {"ai": {"shadow": False}})
+
+    def grafana(self):
+        f = {"kind": "executables", "sev": "high", "set": "executables", "item": "/opt/grafana/bin/grafana-server",
+             "detail": "new executable /opt/grafana/bin/grafana-server",
+             "target": {"pid": 4242, "uid": 0, "exe": "/opt/grafana/bin/grafana-server"},
+             "provenance": {"verified": False, "reason": "no package owns it"}}
+        o = {"fp": "aa" * 32}
+        d = dossier.build({"lead": (f, o), "members": [(f, o)], "title": "t", "sev": "high"},
+                          {"sets": {"executables": {}}})
+        d.subject["users"].add("grafana")
+        return d
+
+    def rows(self, *conns):
+        return [{"proto": "tcp", "local_port": lp, "remote_ip": ip, "remote_port": rp, "state": "ESTABLISHED",
+                 "pid": 4242, "exe": "/opt/grafana/bin/grafana-server", "inode": "1"} for lp, ip, rp in conns]
+
+    def connections(self, rows, listen=(3000,), active=None, cgroup=None):
+        from arx.modules import recon, vaccines
+        with mock.patch.object(recon, "connection_owners", lambda all_netns=False: rows), \
+                mock.patch.object(recon, "collect_ports", lambda: [{"local": f"0.0.0.0:{p}"} for p in listen]), \
+                mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "10.0.0.5"}), \
+                mock.patch.object(vaccines, "_active", lambda: active or {"ips": {}, "nets": [], "sha": {},
+                                                                            "rules": []}), \
+                mock.patch.object(tools, "_cgroup_of", lambda pid: cgroup):
+            return {n: v for n, v, _t in tools.connections({"pid": 4242}, {})}
+
+    def test_a_legit_service_without_a_package_is_not_contained(self):
+        d = self.grafana()
+        a = d.add("process[4242].connections", ["tcp :3000 → 203.0.113.9:51234 ESTABLISHED"], "kernel")
+        b = d.add("logins[grafana].accepted_7d", "none", "daemon")
+        pv = next(x["id"] for x in d.facts if x["name"] == "package.verified")
+        c, dec = self.show(d, cite=[pv, a, b])
+        self.assertNotIn("network", c["families"])
+        self.assertNotIn("baseline", c["families"])
+        self.assertLess(c["value"], 70, c)
+        self.assertFalse(dec["execute"], dec)
+
+    def test_only_outbound_to_a_vaccine_or_bad_reputation_ip_is_flagged(self):
+        intel_state = {"cache": {"198.51.100.20": {"at": __import__("time").time(), "score": 96, "reports": 40},
+                                 "198.51.100.21": {"at": __import__("time").time(), "score": 3, "reports": 0}}}
+        config.write_json(config.state_dir() / "intel.json", intel_state)
+        active = {"ips": {"198.51.100.7": "vac-1"}, "nets": [], "sha": {}, "rules": []}
+        out = self.connections(self.rows((51000, "198.51.100.7", 4444), (51001, "198.51.100.20", 443),
+                                         (51002, "198.51.100.21", 443), (3000, "198.51.100.66", 51234)),
+                               active=active)
+        flagged = out["process[4242].connections_flagged"]
+        self.assertEqual(len(flagged), 2, flagged)
+        self.assertTrue(any("198.51.100.7:4444" in x and "vac-1" in x for x in flagged), flagged)
+        self.assertTrue(any("198.51.100.20:443" in x for x in flagged), flagged)
+        # una conexión ENTRANTE a su puerto, aunque venga de una IP de mala reputación, no dice nada del servicio
+        config.write_json(config.state_dir() / "intel.json",
+                          {"cache": {"198.51.100.66": {"at": __import__("time").time(), "score": 99}}})
+        out = self.connections(self.rows((3000, "198.51.100.66", 51234)))
+        self.assertEqual(out["process[4242].connections_flagged"], "none")
+
+    def test_new_outbound_outside_the_learned_profile_is_flagged(self):
+        config.write_json(config.state_dir() / "profiles.json", {"system.slice/grafana.service": {
+            "unit": "grafana.service", "status": "watching", "mode": "dests",
+            "dest": {"tcp|203.0.113.0/24|443": {"first": "2026-12-01T00:00:00Z", "n": 9}}}})
+        out = self.connections(self.rows((51000, "203.0.113.5", 443), (51001, "192.0.2.80", 443)),
+                               cgroup="system.slice/grafana.service")
+        flagged = out["process[4242].connections_flagged"]
+        self.assertEqual(len(flagged), 1, flagged)
+        self.assertIn("192.0.2.80:443", flagged[0])
+        # un servicio que aún se observa no tiene perfil: nada es «fuera del perfil»
+        config.write_json(config.state_dir() / "profiles.json", {"system.slice/grafana.service": {
+            "unit": "grafana.service", "status": "observing", "dest": {}}})
+        out = self.connections(self.rows((51001, "192.0.2.80", 443)), cgroup="system.slice/grafana.service")
+        self.assertEqual(out["process[4242].connections_flagged"], "none")
+
+    def test_a_flagged_connection_is_proof_and_a_plain_one_is_not(self):
+        d = self.grafana()
+        a = d.add("process[4242].connections", ["tcp :51000 → 198.51.100.7:4444 ESTABLISHED"], "kernel")
+        c, _ = self.show(d, cite=[a])
+        self.assertNotIn("network", c["families"])
+        b = d.add("process[4242].connections_flagged", ["198.51.100.7:4444 (vaccine vac-1)"], "arx")
+        c, _ = self.show(d, cite=[a, b])
+        self.assertIn("network", c["families"])
+
+    def test_logins_count_only_in_access_kinds(self):
+        f = {"kind": "login_users", "sev": "high", "detail": "x", "target": {"user": "eve@198.51.100.9"}}
+        o = {"fp": "bb" * 32}
+        d = dossier.build({"lead": (f, o), "members": [(f, o)], "title": "t", "sev": "high"}, {"sets": {}})
+        b = d.add("logins[eve].accepted_7d", "none", "daemon")
+        c, _ = self.show(d, kind="login_users", cite=[b])
+        self.assertIn("baseline", c["families"])
+        self.assertFalse(ver.probative("executables", "logins[eve].accepted_7d", "none"))
+        self.assertFalse(ver.probative("executables", "login.known", False))
+
+    def nginx_incident(self):
+        from arx.modules import explain
+        legit = {"kind": "executables", "sev": "high", "set": "executables", "item": "/usr/sbin/nginx",
+                 "detail": "nginx changed", "target": {"pid": 900, "exe": "/usr/sbin/nginx", "unit": "nginx.service",
+                                                       "cgroup": "/system.slice/nginx.service"},
+                 "provenance": {"verified": True, "reason": "dpkg ok"}}
+        att = {"kind": "processes", "sev": "med", "detail": "x", "harm": ["writes to /etc"],
+               "target": {"pid": 31337, "exe": "/home/eve/.local/bin/nginx", "unit": "nginx.service", "rule": "shell",
+                          "cgroup": "/user.slice/user-1000.slice/user@1000.service/app.slice/nginx.service"}}
+        groups = explain.group_findings([(legit, {"fp": "11" * 32}), (att, {"fp": "22" * 32})])
+        g = next(g for g in groups if len(g["members"]) == 2)
+        lead = min(g["members"], key=lambda m: explain._SEV_ORDER.get(m[0].get("sev"), 9))
+        self.assertEqual(lead[0]["target"]["pid"], 900)
+        return dossier.build({"lead": lead, "members": g["members"], "title": g["title"], "sev": g["sev"]}, {})
+
+    def test_the_evidence_of_another_member_does_not_count_against_the_lead(self):
+        d = self.nginx_incident()
+        self.assertEqual(d.subject["pids"], {900})
+        c1 = d.add("process[31337].connections_flagged", ["198.51.100.7:4444 (vaccine vac-1)"], "arx")
+        c2 = d.add("file[/home/eve/.local/bin/nginx].package", "none", "package_db")
+        c3 = d.add("file[/home/eve/.local/bin/nginx].static_analysis", {"verdict": "suspicious"}, "arx")
+        member = [x["id"] for x in d.facts if x["name"].endswith(("harm_signals", "target.rule"))]
+        self.assertTrue(member)
+        c, dec = self.show(d, cite=member + [c1, c2, c3])
+        self.assertEqual(c["families"], [], c)
+        self.assertFalse(dec["execute"], dec)
+
+    def test_a_member_about_the_same_process_still_counts(self):
+        lead = {"kind": "reverse_shell", "sev": "crit", "detail": "x",
+                "target": {"pid": 500, "exe": "/usr/bin/bash", "ip": "198.51.100.7", "rule": "shell"}}
+        other = {"kind": "processes", "sev": "high", "detail": "y", "harm": ["reads /etc/shadow"],
+                 "target": {"pid": 500, "exe": "/usr/bin/bash"}}
+        d = dossier.build({"lead": (lead, {"fp": "33" * 32}), "members": [(lead, {"fp": "33" * 32}),
+                                                                         (other, {"fp": "44" * 32})],
+                           "title": "t", "sev": "crit"}, {})
+        harm = [x["id"] for x in d.facts if x["name"] == "harm_signals"]
+        self.assertEqual(len(harm), 1)
+        c, _ = self.show(d, kind="reverse_shell", sev="crit", cite=harm)
+        self.assertIn("harm", c["families"])
 
 
 if __name__ == "__main__":
