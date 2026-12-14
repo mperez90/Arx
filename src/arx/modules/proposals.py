@@ -132,7 +132,12 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
         kernel = hardening.sysctl_proposals()   # W6: parámetros del kernel, aplicables y reversibles
     except Exception:
         kernel = []
-    return _ssh_proposals() + execs + kernel + _repeat_proposals(now)
+    try:
+        from arx.modules import landlock   # 0.1.2 · cobertura-red (06-H10): confinamiento aprendido
+        confine = landlock.proposals()
+    except Exception:
+        confine = []
+    return _ssh_proposals() + execs + confine + kernel + _repeat_proposals(now)
 
 
 def _print_score() -> None:
@@ -246,7 +251,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
     if action == "list":
         from arx.modules import hardening, noexec
         props = all_proposals()
-        applied = _applied() + noexec.applied() + hardening.sysctl_applied()
+        from arx.modules import landlock
+        applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -270,6 +276,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
     from arx.modules import hardening, noexec
     if str(pid).startswith("noexec:"):
         msg = noexec.revert(str(pid)) if action == "revert" else noexec.apply(str(pid))
+    elif str(pid).startswith("landlock:"):   # 0.1.2 · cobertura-red (06-H10)
+        from arx.modules import landlock
+        msg = landlock.revert(str(pid)) if action == "revert" else landlock.apply(str(pid))
     elif str(pid).startswith("sysctl:"):
         msg = hardening.revert_sysctl(str(pid)) if action == "revert" else hardening.apply_sysctl(str(pid))
     elif action == "revert":

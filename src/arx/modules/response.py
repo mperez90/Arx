@@ -257,6 +257,44 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
     "block_decisions": (0, tr("remind you: they stay blocked until you decide"), True,
                         tr("an attacker's server cut for a week would be back after it: you decide when it ends")),
 }
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H2, H3, H4, H6, H10, H12): lo nuevo solo actúa donde es inequívoco o con
+# --enforce; lo demás es una señal en la historia de su cuenta (intrusion.py), que es quien decide contener.
+_PLAN.update({
+    "imds_access": (0, tr("log and alert; the account's story decides the containment"), True,
+                    tr("asking for the machine's cloud credentials is one step: with a web shell or a reverse shell in "
+                       "the same story, it is an intrusion and the account is contained")),
+    "imds_v1": (0, tr("log and alert"), True, tr("a setting of the cloud instance: only its owner can change it")),
+    "beacon": (0, tr("log and alert; the account's story decides the containment"), True,
+               tr("a regular call home is a weak signal on its own (agents do it too): never contained alone")),
+    "dns_tunnel": (0, tr("log and alert; the account's story decides the containment"), True,
+                   tr("a DNS tunnel cannot be cut without cutting DNS: the account's story decides")),
+    "dns_over_https": (0, tr("log and alert"), True, tr("hidden DNS is a weak signal on its own")),
+    "ssh_lateral": (0, tr("log and alert; the account's story decides the containment"), True,
+                    tr("an SSH jump is one step: with an unknown login or a dropped program, the account is contained")),
+    "container_risky": (0, tr("log and alert"), True,
+                        tr("how a container was deployed is the owner's decision: Arx says what it allows")),
+    "container_breakout_tool": (0, tr("log and alert"), True,
+                                tr("one escape tool is a step: the escape itself freezes the container")),
+    "container_escape": (1, tr("keep a copy as evidence and freeze the whole container (like docker pause); in "
+                               "Kubernetes, cut its network and suspend the process (auto-expires)"), True,
+                         tr("a process already outside its container acts on the host: freezing is reversible")),
+    "ctr_runtime_socket": (0, tr("log and alert"), True,
+                           tr("some tools talk to the runtime by design: if it is not one of yours, stop that "
+                              "container")),
+    "webshell_invoked": (1, tr("move the script to quarantine and block the address that calls it (temporary, "
+                               "auto-expires)"), True,
+                         tr("a web shell in use is unequivocal; both actions are reversible (arx restore, arx "
+                            "unblock)")),
+    "web_script_modified": (2, tr("move the script to quarantine, if you confirm (that page of the site stops working "
+                                  "until it is restored or replaced)"), True,
+                            tr("code injected into an existing page: taking it out also takes the page down, so it "
+                               "is your call")),
+    "web_scan": (0, tr("log and alert"), True, tr("a scan of the site is noise until something answers it")),
+    "web_attack": (0, tr("log"), True, tr("attack attempts are recorded for that address's story")),
+    "landlock_reverted": (0, tr("log and alert"), True,
+                          tr("the confinement was removed so the service runs: propose it again later")),
+})
+BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego).
 _PROTECTED_EXES = {"sshd", "systemd", "init", "dbus-daemon", "journald", "systemd-journald",
@@ -459,6 +497,9 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert (new script from the web server)"), "reversible": True,
                 "why": tr("installing a plugin from the panel looks the same: no signature and not in an upload "
                           "directory")}
+    if kind == "web_script_modified" and finding.get("sev") != "crit":   # 0.1.2 · cobertura-red (06-H10)
+        return {"tier": 0, "action": tr("log and alert (a script of the site rewritten by the web server)"),
+                "reversible": True, "why": tr("a plugin updated from the panel looks the same; no webshell signature")}
     if kind == "container_drift" and finding.get("sev") == "med":
         return {"tier": 0, "action": tr("log and alert (it ran from a volume)"), "reversible": True,
                 "why": tr("code mounted from a volume (development, a CI runner) does this too; from /tmp or with a "
@@ -3341,6 +3382,8 @@ def _execute_tier2(finding: dict) -> str:
         return tr("protected ({reason}): no action taken", reason=reason) if reason else _execute_tier1(finding, cfg)[0]
     if kind in ("executables", "processes"):
         return _kill_and_quarantine(finding)
+    if kind == "web_script_modified" and target.get("path"):   # 0.1.2 · cobertura-red: lo autorizaste tú
+        return _quarantine_webshell({**target, "bfp": _bfp(finding)})[0]
     if kind == "vuln_fixable":   # C1: actualizar el paquete vulnerable (lo autorizaste tú)
         from arx.modules import vulns
         status, revert = vulns.upgrade(target)
@@ -5009,6 +5052,18 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
     return tr("script moved to quarantine: {q} (arx restore puts it back)", q=os.path.basename(q)), None
 
 
+def _contain_webshell_invoked(target: dict, finding: dict, cfg: dict | None,
+                              ttl_min: int | None) -> tuple[str, dict | None]:
+    """0.1.2 · cobertura-red (revisión 0.1.2, 06-H10): el script recién escrito que alguien llama, a la cuarentena; y quien
+    lo llama, bloqueado como una IP de fuerza bruta (temporal). Una IP propia o interna nunca llega aquí (webrce)."""
+    status, revert = _quarantine_webshell({**target, "bfp": _bfp(finding)})
+    ip = str(target.get("ip") or "")
+    if ip and not protected_reason({"kind": "intel_ip", "target": {"ip": ip}}, cfg or {}):
+        blocked, _r = _execute_tier1({**finding, "kind": "intel_ip", "target": {"ip": ip}}, cfg, ttl_min)
+        status += " · " + blocked
+    return status, revert
+
+
 def _isolate_container(pid: int, finding: dict) -> list[str]:
     """W2: corta la red del contenedor de `pid` (sus IP propias, en las dos direcciones, por FORWARD): para lo que el
     kubelet mataría si se congela. Nada si comparte la red del host. Devuelve las IP aisladas."""
@@ -5300,6 +5355,10 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         return _suspend_tracer(target, finding)
     if kind == "container_drift":
         return _contain_container_drift(target, finding)
+    if kind == "container_escape":   # 0.1.2 · cobertura-red (06-H3): como un drift crítico: evidencia y congelar
+        return _contain_container_drift(target, {**finding, "sev": "crit"})
+    if kind == "webshell_invoked":   # 0.1.2 · cobertura-red (06-H10)
+        return _contain_webshell_invoked(target, finding, cfg, ttl_min)
     if kind in ("executables", "processes"):
         exe = str(target.get("exe") or target.get("process") or "")
         if not exe.startswith("/"):

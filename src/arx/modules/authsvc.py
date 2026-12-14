@@ -312,8 +312,10 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
         touched = touched or changed
         if service == "http":   # B1: la capa 7 del freno de inundaciones cuenta las mismas líneas, sin releerlas
             from arx.modules import flood
+            from arx.modules import webrce   # 0.1.2 · cobertura-red (06-H10): webshells en uso, 404, ataques
             for _path, line in lines:
                 flood.http_line(line, now)
+                webrce.http_line(line, now)
         for _path, line in lines:
             port = None
             if service == "pg":
