@@ -7396,4 +7396,8 @@ ES = {
         'es exactamente lo que pip instaló en ese entorno (lo lista su RECORD), pero la cuenta dueña del entorno pudo escribir las dos cosas',
     'a call home with a fixed rhythm that rotates among several bare IPs nobody looked up by DNS: what an implant with several redirectors does':
         'una llamada a casa con un ritmo fijo que rota entre varias IP sin DNS que nadie resolvió: lo que hace un implante con varios redirectores',
+    "an SSH tunnel is often a legitimate one (autossh to a bastion, a SOCKS proxy): it is said and learned, not stopped; with another signal in that account's story, the account is contained. If it is yours: arx accept":
+        'un túnel SSH suele ser legítimo (autossh a un bastión, un proxy SOCKS): se dice y se aprende, no se para; con otra señal en la historia de esa cuenta, la cuenta se contiene. Si es tuyo: arx accept',
+    'an SSH connection with no remote command: it only forwards what its configuration says':
+        'una conexión SSH sin orden remota: solo reenvía lo que dice su configuración',
 }

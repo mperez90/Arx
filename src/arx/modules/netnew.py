@@ -264,6 +264,9 @@ def sweeps(now: float | None = None) -> list[dict]:
 # de administración y su historia no se contiene.
 SSH_PORTS = frozenset({22, 2222})
 SSH_WINDOW_S = 600
+SSH_PORT_TTL_S = 7 * 86400
+_ssh_ports: dict[tuple[int, int], float] = {}   # (uid, puerto) → cuándo lo usó el cliente SSH (revisión S13)
+_ssh_owner = {"at": 0.0}
 SSH_INTERNAL_HOSTS = 3
 _ssh_told: dict[str, float] = {}   # «uid|regla» → cuándo se avisó (una vez por cuenta y ventana)
 
@@ -281,6 +284,41 @@ def _account(uid: int) -> tuple[str, str] | None:
     return pw.pw_name, ("service" if uid < 1000 or nologin else "person")
 
 
+def note_ssh_port(uid: int, port: int, now: float | None = None) -> None:
+    """El puerto en el que habló el cliente SSH de una cuenta (`-p 2200`, o lo que tiene abierto ahora)."""
+    if port in SSH_PORTS or not 0 < int(port) < 65536:
+        return
+    now = time.time() if now is None else now
+    _ssh_ports[(int(uid), int(port))] = now
+    if len(_ssh_ports) > 4096:
+        for k in sorted(_ssh_ports, key=_ssh_ports.get)[:1024]:
+            _ssh_ports.pop(k, None)
+
+
+def _ssh_owner_ports(now: float, owners=None, identity=None) -> None:
+    """Revisión S13: cada 5 min, los puertos de las conexiones que tiene abiertas el cliente SSH de verdad (por la
+    identidad del fichero): un `Port 2200` del ~/.ssh/config no sale en la línea de órdenes."""
+    if owners is None and now - _ssh_owner["at"] < 300:
+        return
+    _ssh_owner["at"] = now
+    if owners is None:
+        try:
+            from arx.modules import recon
+            owners = recon.connection_owners(all_netns=False)
+        except Exception:  # noqa: BLE001
+            return
+    if identity is None:
+        from arx.modules.sensors import ssh_identity as identity
+    for c in owners:
+        if c.get("exe") and c.get("uid") is not None and c.get("remote_port") and c.get("state") == "ESTABLISHED" \
+                and identity(str(c["exe"])):
+            note_ssh_port(c["uid"], c["remote_port"], now)
+
+
+def _ssh_ports_of(uid: int, now: float) -> set[int]:
+    return set(SSH_PORTS) | {p for (u, p), t in _ssh_ports.items() if u == uid and now - t <= SSH_PORT_TTL_S}
+
+
 def ssh_lateral(learning: bool, known_out=(), known_lateral=(), now: float | None = None,
                 admins=None) -> tuple[list[dict], list[str], list[str]]:
     """(hallazgos, cuentas de servicio que se aprenden, cuentas de persona que se aprenden). `learning`: la base aún
@@ -288,8 +326,12 @@ def ssh_lateral(learning: bool, known_out=(), known_lateral=(), now: float | Non
     from arx.i18n import tr
     now = time.time() if now is None else now
     known_out, known_lateral = set(known_out or ()), set(known_lateral or ())
+    try:
+        _ssh_owner_ports(now)
+    except Exception:  # noqa: BLE001 - sin los puertos de ahora, los de siempre
+        pass
     with _recent_lock:
-        snap = {u: [(d, p) for (d, p), t in per.items() if p in SSH_PORTS and now - t <= SSH_WINDOW_S]
+        snap = {u: [(d, p) for (d, p), t in per.items() if p in _ssh_ports_of(u, now) and now - t <= SSH_WINDOW_S]
                 for u, per in _recent.items()}
     out, learn_out, learn_lat = [], [], []
     for uid, dests in snap.items():

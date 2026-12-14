@@ -104,22 +104,27 @@ _SSH_PROXY_TOOLS = re.compile(r"(?:^|[\s/=])(?:corkscrew|proxytunnel|connect-pro
                               r"\bnc\s.*-X\s*(?:connect|5|4)\b")
 
 
-def _ssh_options(args: list[str]) -> tuple[set[str], list[str]]:
-    """(opciones sin argumento, [«X valor»…] con argumento) de una línea de ssh, sin la orden remota."""
-    flags, valued, host, i = set(), [], False, 1
+SSH_CLIENTS = ("ssh", "autossh", "dbclient")   # revisión S13: también el cliente de Dropbear
+
+
+def _ssh_options(args: list[str], want_host: bool = False):
+    valued_opts = _SSH_ARG_OPTS | ({"M"} if os.path.basename(str(args[0] if args else "")) == "autossh" else set())
+    """(opciones sin argumento, [«X valor»…] con argumento) de una línea de ssh, sin la orden remota (y el destino, con
+    `want_host`)."""
+    flags, valued, host, i = set(), [], None, 1
     while i < len(args):
         a = str(args[i])
         if a == "--":
             break
         if not a.startswith("-") or a == "-":
-            if host:
+            if host is not None:
                 break   # la orden remota
-            host, i = True, i + 1
+            host, i = a, i + 1
             continue
         j = 1
         while j < len(a):
             c = a[j]
-            if c in _SSH_ARG_OPTS:
+            if c in valued_opts:   # «-M puerto» de autossh lleva argumento; el -M de ssh, no
                 val = a[j + 1:] or (str(args[i + 1]) if i + 1 < len(args) else "")
                 if not a[j + 1:]:
                     i += 1
@@ -128,13 +133,35 @@ def _ssh_options(args: list[str]) -> tuple[set[str], list[str]]:
             flags.add(c)
             j += 1
         i += 1
-    return flags, valued
+    return (flags, valued, host) if want_host else (flags, valued)
 
 
-def _ssh_tunnel(names: list[str], args: list[str]) -> tuple[bool, str] | None:
-    """(¿débil?, por qué) si esa línea de ssh/autossh es un túnel; None si no."""
-    prog = names[0] if names else ""
-    if prog not in ("ssh", "autossh") or len(args) < 2:
+def ssh_target(args: list[str]) -> tuple[str | None, int | None]:
+    """(destino, puerto) de una línea de ssh: `-p`, `-oPort=`, `ssh://user@host:puerto` o `user@host`."""
+    if len(args) < 2:
+        return None, None
+    _flags, valued, host = _ssh_options(args, want_host=True)
+    port = None
+    for v in valued:
+        if v[0] == "p" and v[2:].strip().isdigit():
+            port = int(v[2:].strip())
+        elif v[0] == "o":
+            m = re.match(r"(?i)\s*Port\s*[= ]\s*(\d+)", v[2:])
+            port = int(m.group(1)) if m else port
+    if host and host.startswith("ssh://"):
+        m = re.match(r"ssh://(?:[^@/]*@)?(\[[^\]]+\]|[^:/]+)(?::(\d+))?", host)
+        if m:
+            host, port = m.group(1).strip("[]"), int(m.group(2)) if m.group(2) else port
+    elif host:
+        host = host.rsplit("@", 1)[-1]
+    return host, port
+
+
+def _ssh_tunnel(names: list[str], args: list[str], ssh_as: str | None = None) -> tuple[bool, str] | None:
+    """(¿débil?, por qué) si esa línea de ssh/autossh/dbclient es un túnel; None si no. `ssh_as`: el cliente que es el
+    fichero aunque se llame de otra forma (revisión S13: un ssh copiado con otro nombre; lo decide sensors)."""
+    prog = ssh_as or (names[0] if names else "")
+    if prog not in SSH_CLIENTS or len(args) < 2:
         return None
     flags, valued = _ssh_options(args)
     opts = [v[2:].strip().strip("'\"") for v in valued if v[0] == "o"]
@@ -147,15 +174,17 @@ def _ssh_tunnel(names: list[str], args: list[str]) -> tuple[bool, str] | None:
         return True, tr("an SSH session that forwards a port or opens a SOCKS proxy")
     if {"N", "f"} <= flags or proxy:
         return True, tr("a background SSH tunnel, or SSH going out through an HTTP proxy")
+    if "N" in flags:   # S13: sin orden remota, solo queda lo que reenvía su ~/.ssh/config (RemoteForward…)
+        return True, tr("an SSH connection with no remote command: it only forwards what its configuration says")
     return None
 
 INTERPRETERS = re.compile(r"^(?:ba|da|z|k|mk|a)?sh$|^python[0-9.]*$|^perl[0-9.]*$|^ruby[0-9.]*$|^php[0-9.]*$|^node$")
 MAX_CMD = 4096
 
 
-def classify(exe: str, argv: list[str] | str) -> dict | None:
+def classify(exe: str, argv: list[str] | str, ssh_as: str | None = None) -> dict | None:
     """{category, sev, techniques, unambiguous, weak, name, why} si `exe` con esa línea de órdenes es una herramienta de
-    intruso, o None. `argv` es la lista de argumentos (o la línea ya unida)."""
+    intruso, o None. `argv` es la lista de argumentos (o la línea ya unida). `ssh_as`: ver `_ssh_tunnel`."""
     args = argv if isinstance(argv, list) else str(argv or "").split()
     cmd = " ".join(str(a) for a in args)[:MAX_CMD]
     names = [os.path.basename(str(exe or ""))]
@@ -168,9 +197,9 @@ def classify(exe: str, argv: list[str] | str) -> dict | None:
         for name in names:
             if name and rx.match(name):
                 return _hit(cat, name, weak, tr("it is {what} ({name})", what=tr(CATEGORIES[cat][3]), name=name))
-    ssh = _ssh_tunnel(names, args)   # 0.1.2 · cobertura-red (06-H12)
+    ssh = _ssh_tunnel(names, args, ssh_as)   # 0.1.2 · cobertura-red (06-H12)
     if ssh:
-        return _hit("tunnel", names[0], ssh[0], ssh[1])
+        return {**_hit("tunnel", names[0], ssh[0], ssh[1]), "ssh": ssh_target(args)[0] or "?"}
     for cat, rx, weak in _BY_ARGS:
         if rx.search(" " + cmd):
             return _hit(cat, names[0], weak, tr("its command line is that of {what}", what=tr(CATEGORIES[cat][3])))

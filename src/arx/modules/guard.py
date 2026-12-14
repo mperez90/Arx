@@ -1055,8 +1055,14 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(lambda: _kernel_modules(sets), [])           # W6: módulos nuevos, fuera de árbol o escondidos
     out += _quietly(lambda: _rootcheck(sets), [])                # rc9: rootkits por vista cruzada
     out += _quietly(lambda: modguard.sweep(config.load_config()), [])   # rc10: solo módulos firmados, rechazos
+    ssh_learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base) or \
+        baseline.cobred_learning(base)
     out += _quietly(lambda: sensors.detect_miners(known=sets.get("cpu_heavy") or (),   # W3: criptomineros, y
-                                                  services=sets.get("services") or ()), [])  # herramientas de intruso
+                                                  services=sets.get("services") or (),  # herramientas de intruso
+                                                  ssh_known=sets.get("ssh_tunnels") or (),   # 0.1.2 (revisión O12)
+                                                  ssh_learning=ssh_learning), [])
+    from arx.modules import netcover
+    _quietly(lambda: netcover._learn("ssh_tunnels", sensors.take_ssh_learn()), None)
     out += _quietly(lambda: _container_drift(sets), [])          # W2: ejecutar en un contenedor lo que no traía su imagen
     out += _quietly(lambda: _container_exec(base, snap), [])     # W2: lo que sí traía, aprendido por imagen
     out += _quietly(lambda: webroots.scan(), [])                 # W3: scripts nuevos del servidor web en su raíz

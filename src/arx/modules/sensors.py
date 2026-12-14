@@ -2780,7 +2780,62 @@ def _verified_exe(exe: str, now: float) -> bool:
     return ok
 
 
-def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=()) -> list[dict]:
+_SSH_BINARIES = ("/usr/bin/ssh", "/bin/ssh", "/usr/local/bin/ssh", "/usr/bin/dbclient", "/usr/sbin/dbclient")
+_ssh_ids: dict = {}
+
+
+def ssh_identity(exe: str) -> str | None:
+    """Revisión S13: «ssh» o «dbclient» si el fichero ES el cliente del sistema aunque se llame de otra forma (el mismo
+    inodo, o el mismo contenido: una copia en /tmp/.k), por su identidad y no por su nombre. En caché."""
+    base = os.path.basename(exe or "")
+    if base in ("ssh", "autossh", "dbclient"):
+        return base
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return None
+    key = (exe, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key in _ssh_ids:
+        return _ssh_ids[key]
+    found = None
+    for ref in _SSH_BINARIES:
+        try:
+            rs = os.stat(ref)
+        except OSError:
+            continue
+        if (rs.st_dev, rs.st_ino) == (st.st_dev, st.st_ino) or \
+                (rs.st_size == st.st_size and _sha256_file(ref) == _sha256_file(exe)):
+            found = "dbclient" if ref.endswith("dbclient") else "ssh"
+            break
+    if len(_ssh_ids) > 512:
+        _ssh_ids.clear()
+    _ssh_ids[key] = found
+    return found
+
+
+def _sha256_file(path: str) -> str | None:
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+_ssh_learn: list[str] = []
+
+
+def take_ssh_learn() -> list[str]:
+    out = sorted(set(_ssh_learn))
+    _ssh_learn.clear()
+    return out
+
+
+def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), services=(), ssh_known=(),
+                  ssh_learning: bool = False) -> list[dict]:
     """`known`: programas que alguien aceptó como CPU alta normal (`cpu_heavy`). Solo la CPU (sin nombre ni línea de
     órdenes de minero) es una sospecha: se avisa (med, Tier 0) y se puede aceptar; nunca se suspende por ella sola
     (revisión de la fase 1: un servicio en Go o Java de /opt, un ffmpeg estático o una compilación cargada).
@@ -2843,8 +2898,11 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 seen["marked"] = tr("its command line names a miner or a mining pool")
             elif _MINER_NAMES.match(os.path.basename(exe)):
                 seen["marked"] = tr("it is a known miner")
-            elif (tool := ttp.classify(exe, argv)) and not response._is_own_process(pid):
+            elif (tool := ttp.classify(exe, argv, ssh_as=ssh_identity(exe) if _ssh_like(exe, argv) else None)) \
+                    and not response._is_own_process(pid):
                 seen["tool"] = _tool_context(pid, tool, services, proc_root)
+            if _ssh_like(exe, argv) and ssh_identity(exe):   # S13: el puerto real del SSH de esta cuenta
+                _note_ssh_port(pid, argv, proc_root)
             if seen["marked"] and not response._is_own_process(pid):  # lo inequívoco, en el mismo barrido
                 hits.setdefault(exe, {"pids": [], "sev": "crit", "why": seen["marked"], "rate": 0.0})["pids"].append(pid)
             if seen.get("tool"):
@@ -2886,9 +2944,24 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                        **({"heuristic": True} if h.get("heuristic") else {})},
             "fp_key": f"cryptominer|{exe}",
             **({"set": "cpu_heavy", "item": exe} if h.get("heuristic") else {})})
+    ssh_known = set(ssh_known or ())
     for exe, t in sorted(tools.items()):
         if t.get("skip"):
             continue
+        ssh_item = None
+        if t.get("ssh"):
+            # revisión O12: autossh -NR o ssh -ND de una cuenta (o de una unidad nueva con su usuario) son a menudo
+            # legítimos: se avisa y se aprende por cuenta y destino, sin suspender; la historia de la cuenta decide
+            ssh_item = f"{t.get('user') or '?'}|{t.get('unit') or '-'}|{t['ssh']}"
+            if ssh_item in ssh_known:
+                continue
+            if ssh_learning:
+                _ssh_learn.append(ssh_item)
+                continue
+            t = {**t, "alert_reason": t.get("alert_reason") or
+                 tr("an SSH tunnel is often a legitimate one (autossh to a bastion, a SOCKS proxy): it is said and "
+                    "learned, not stopped; with another signal in that account's story, the account is contained. "
+                    "If it is yours: arx accept")}
         pids = sorted(t["pids"])
         births = {str(p): st[1] for p in pids if (st := execwatch._stat(p))}
         out.append({
@@ -2903,8 +2976,28 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                        **({"births": births} if births else {}),
                        **({"unit": t["unit"]} if t.get("unit") else {}),
                        **({"alert_only": True, "alert_reason": t["alert_reason"]} if t.get("alert_reason") else {})},
-            "fp_key": f"attack_tool|{t['category']}|{exe}"})
+            "fp_key": f"attack_tool|{t['category']}|{exe}",
+            **({"set": "ssh_tunnels", "item": ssh_item} if ssh_item else {})})
     return out
+
+
+def _ssh_like(exe: str, argv: list) -> bool:
+    """¿Merece mirar si es el cliente SSH? Por nombre, o un ejecutable con opciones de ssh (barato: sin leer el fichero)."""
+    base = os.path.basename(exe or "")
+    if base in ("ssh", "autossh", "dbclient"):
+        return True
+    return any(str(a)[:2] in ("-R", "-D", "-L", "-N", "-f", "-p", "-o", "-w") for a in argv[1:8])
+
+
+def _note_ssh_port(pid: int, argv: list, proc_root: str = "/proc") -> None:
+    from arx.modules import netnew, ttp
+    try:
+        uid = int(_proc_uid_str(pid, proc_root))
+    except ValueError:
+        return
+    _host, port = ttp.ssh_target([str(a) for a in argv])
+    if port:
+        netnew.note_ssh_port(uid, port)
 
 
 def _tool_context(pid: int, tool: dict, services, proc_root: str = "/proc") -> dict:

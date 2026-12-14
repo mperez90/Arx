@@ -55,7 +55,10 @@ class SshLateral(unittest.TestCase):
     def setUp(self):
         netnew._recent.clear()
         netnew._ssh_told.clear()
+        netnew._ssh_ports.clear()
+        netnew._ssh_owner["at"] = float("inf")   # sin recorrer las conexiones de la máquina que corre los tests
         self.addCleanup(netnew._recent.clear)
+        self.addCleanup(netnew._ssh_ports.clear)
 
     def _accounts(self, table):
         def fake(uid):
@@ -108,6 +111,115 @@ class SshLateral(unittest.TestCase):
     def test_root_is_never_an_actor_here(self):
         netnew.remember(0, "203.0.113.7", 22, NOW - 30)
         self.assertEqual(netnew.ssh_lateral(False, now=NOW)[0], [])
+
+
+
+class Review(unittest.TestCase):
+    """Revisión 0.1.2 (S13, O12)."""
+
+    def setUp(self):
+        netnew._recent.clear()
+        netnew._ssh_told.clear()
+        netnew._ssh_ports.clear()
+        netnew._ssh_owner["at"] = float("inf")
+        self.addCleanup(netnew._recent.clear)
+        self.addCleanup(netnew._ssh_ports.clear)
+
+    def test_remote_forward_in_the_config_dbclient_and_a_renamed_ssh(self):
+        self.assertEqual(cls(["ssh", "-N", "bastion"]), ("tunnel", "med"))   # RemoteForward en ~/.ssh/config
+        self.assertEqual(cls(["dbclient", "-N", "-R", "2222:localhost:22", "u@h"]), ("tunnel", "high"))
+        r = ttp.classify("/var/tmp/.k", ["kworker", "-fNR", "8080:localhost:22", "1.2.3.4"], ssh_as="ssh")
+        self.assertEqual((r["category"], r["sev"], r["ssh"]), ("tunnel", "high", "1.2.3.4"))
+        self.assertIsNone(ttp.classify("/var/tmp/.k", ["kworker", "-fNR", "8080:localhost:22", "1.2.3.4"]))
+
+    def test_a_copy_of_ssh_is_known_by_its_content(self):
+        import shutil
+        import tempfile
+
+        from arx.modules import sensors
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ref, copy, other = (os.path.join(tmp, n) for n in ("ssh", "kworker", "other"))
+        for path, body in ((ref, b"\x7fELF ssh client"), (copy, b"\x7fELF ssh client"), (other, b"\x7fELF xxxx client")):
+            with open(path, "wb") as f:
+                f.write(body)
+        with mock.patch.object(sensors, "_SSH_BINARIES", (ref,)):
+            sensors._ssh_ids.clear()
+            self.assertEqual(sensors.ssh_identity(copy), "ssh")
+            self.assertIsNone(sensors.ssh_identity(other))
+
+    def test_lateral_ssh_on_the_port_its_client_really_uses(self):
+        netnew.note_ssh_port(1001, 2200, NOW)
+        for i in (5, 6, 7):
+            netnew.remember(1001, f"10.0.0.{i}", 2200, NOW - 30)
+        accounts = {1001: ("ana", "/bin/bash")}
+        with mock.patch("pwd.getpwuid", side_effect=lambda uid: pwd.struct_passwd(
+                (accounts[uid][0], "x", uid, uid, "", "/home/x", accounts[uid][1]))):
+            found, _o, _l = netnew.ssh_lateral(False, now=NOW)
+        self.assertEqual([(f["kind"], f["target"]["rule"]) for f in found], [("ssh_lateral", "internal")])
+
+    def test_the_ports_of_the_live_ssh_connections(self):
+        owners = [{"exe": "/usr/bin/ssh", "uid": 1001, "remote_port": 2201, "state": "ESTABLISHED"},
+                  {"exe": "/usr/bin/curl", "uid": 1001, "remote_port": 8443, "state": "ESTABLISHED"}]
+        netnew._ssh_owner_ports(NOW, owners=owners, identity=lambda exe: "ssh" if exe.endswith("/ssh") else None)
+        self.assertEqual(netnew._ssh_ports_of(1001, NOW), {22, 2222, 2201})
+
+
+class SshTunnelResponse(unittest.TestCase):
+    """O12: autossh -NR o ssh -ND de una cuenta normal: aviso y aprendizaje, sin suspender."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+
+        from arx.modules import execwatch, response, sensors
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        sensors._cpu_seen.clear()
+        sensors._ssh_learn.clear()
+        for target, name, value in (
+                (sensors, "_verified_exe", lambda exe, now: False),
+                (sensors, "_proc_cgroup", lambda pid: "x"),
+                (sensors, "_in_a_container", lambda cg, pid=None: False),
+                (sensors, "_unit_of_pid", lambda pid: None),
+                (response, "_is_own_process", lambda pid: False),
+                (execwatch, "_stat", lambda pid: (1, 500)),
+                (intrusion, "privilege", lambda user: "user"),
+                (sensors.os, "sysconf", lambda name: 100)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch("pwd.getpwuid", lambda uid: pwd.struct_passwd(("ana", "x", int(uid), int(uid), "", "/",
+                                                                      "/bin/bash")))
+        p.start()
+        self.addCleanup(p.stop)
+        d = os.path.join(self.root, "300")
+        os.makedirs(d)
+        fields = ["S", "1"] + ["0"] * 48
+        fields[19] = "500"
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write("300 (x) " + " ".join(fields))
+        with open(os.path.join(d, "cmdline"), "wb") as f:
+            f.write(b"autossh\0-M\x000\0-N\0-R\x002222:localhost:22\0tunnel@bastion.example.net\0")
+        for name, text in (("loginuid", "1000"), ("status", "Name:\tx\nUid:\t1000\t1000\t1000\t1000\n")):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        os.symlink("/usr/bin/autossh", os.path.join(d, "exe"))
+
+    def test_alert_learn_and_accept(self):
+        from arx.modules import response, sensors
+        (f,) = [f for f in sensors.detect_miners(now=0.0, proc_root=self.root) if f["kind"] == "attack_tool"]
+        self.assertEqual((f["set"], f["item"]), ("ssh_tunnels", "ana|-|bastion.example.net"))
+        self.assertTrue(f["target"]["alert_only"])
+        self.assertEqual(response.classify(f)["tier"], 0)
+        sensors._cpu_seen.clear()
+        self.assertEqual([x for x in sensors.detect_miners(now=0.0, proc_root=self.root, ssh_learning=True)
+                          if x["kind"] == "attack_tool"], [])
+        self.assertEqual(sensors.take_ssh_learn(), ["ana|-|bastion.example.net"])
+        sensors._cpu_seen.clear()
+        self.assertEqual([x for x in sensors.detect_miners(now=0.0, proc_root=self.root,
+                                                           ssh_known={"ana|-|bastion.example.net"})
+                          if x["kind"] == "attack_tool"], [])
 
 
 if __name__ == "__main__":
