@@ -61,9 +61,14 @@ for path in (r._findings_path(), r._blocks_path(), r._actions_path(), r._pending
     config.write_json(path, {} if 'findings' in path.name else [])"
   v nft flush set inet arx scan4 2>/dev/null || true
   v nft flush set inet arx block_ipv4 2>/dev/null || true
+  v nft flush set inet arx scan_block4 2>/dev/null || true
 }
-# la salida primero: con pipefail, `grep -q` puede cortar la tubería y dar fallo aunque la línea esté
-in_block_set() { local out; out=$(v nft list set inet arx block_ipv4 2>/dev/null); grep -q "$1" <<<"$out"; }
+# la salida primero: con pipefail, `grep -q` puede cortar la tubería y dar fallo aunque la línea esté.
+# 0.1.2 (03-H2): un escaneo (solo SYN) va a scan_block4, que corta sus conexiones nuevas; la fuerza bruta, a block_ipv4
+in_block_set() {
+  local out; out=$(v nft list set inet arx block_ipv4 2>/dev/null; v nft list set inet arx scan_block4 2>/dev/null)
+  grep -q "$1" <<<"$out"
+}
 scan_clean() { v nft flush set inet arx scan4 2>/dev/null || true; }
 
 lab_up() {

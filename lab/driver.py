@@ -113,10 +113,12 @@ def net_scan(ip):
     sweep()
     found = any("scan from" in i.get("detail", "") and ip in i.get("detail", "")
                 for i in incidents())
-    blocked = ip in _nft_set("block_ipv4")
+    # 0.1.2 (03-H2): un escaneo son SYN que cualquiera falsifica: va a su set (corta sus conexiones NUEVAS), nunca al
+    # bloqueo pleno de block_ipv4 (que tiraría también las respuestas a lo que inicia este servidor)
+    blocked = ip in _nft_set("scan_block4") and ip not in _nft_set("block_ipv4")
     ok = found and blocked
     print(f"[{'PASS' if ok else 'FAIL'}] nivel 1: escaneo detectado={found} · "
-          f"IP en block_ipv4={blocked}")
+          f"IP en scan_block4 (solo conexiones nuevas)={blocked}")
     return 0 if ok else 1
 
 
@@ -296,7 +298,7 @@ def _slate(keep_scan=False):
                  response._llm_locks_path()):
         config.write_json(path, {} if "findings" in path.name else [])
     # el estado y el kernel van juntos: si no, una IP sigue bloqueada sin que Arx lo sepa
-    for name in ("block_ipv4", "tarpit4", "c2_out4") + (() if keep_scan else ("scan4",)):
+    for name in ("block_ipv4", "scan_block4", "tarpit4", "c2_out4") + (() if keep_scan else ("scan4",)):
         sh(["nft", "flush", "set", "inet", "arx", name])
 
 

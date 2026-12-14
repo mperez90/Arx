@@ -468,8 +468,11 @@ by step for someone who has never used Telegram.
    Allow it? (y/n) [y]:
 ```
 
-- **On a scan**: `block` cuts the scanning IP for an hour; `tarpit` slows it down instead, which is
-  kinder if the address may be shared (an office, a mobile carrier).
+- **On a scan**: `block` drops new connections from the scanning IP for an hour; `tarpit` slows it down instead,
+  which is kinder if the address may be shared (an office, a mobile carrier). A scan is only SYN packets, which
+  anyone can send with someone else's address, so it never cuts more than that: replies to this server's own
+  traffic and connections already open from that IP keep flowing (brute force, which needs a full connection, is
+  still cut whole).
 - **Allow it?** appears only if you configured a model. See [10.2](#102-the-ai-operator-and-one-older-exception).
 
 **Step 8: improvement program** (optional, default no). Section 12.
@@ -858,7 +861,10 @@ sudo arx blocks lift <ref>               # lift it (asks for your account)
 
 When an intrusion is confirmed, the channel to its command-and-control server, its origin address and the channel of
 a reverse shell are blocked **with no time limit**: cut for a week, the same server would be back after it, often with
-something worse. They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
+something worse. Only what the kernel saw the account connect to is cut; addresses that only appear written in the
+files it left are listed in the report for you, and a destination another account or a system service also uses is
+never cut. In the firewall each of these carries a 7-day timeout that Arx renews every day while your decision is
+pending: if Arx stops running, they do not stay behind forever. They stay until you decide: keep them, make them permanent or lift them. `<ref>` is the id, the IP,
 `IP:port`, or `intrusion:<account>` for everything one intrusion left. The alert carries the three buttons (Telegram,
 webhook, console); keeping and making permanent harden, so they need no code; lifting loosens, so it asks for your account
 or your code. While anything waits, `arx status` says so and Arx reminds you once a week. A reboot or a flush of the
@@ -1810,8 +1816,17 @@ and closes that session. The account itself stays open.
 
 ### 10.3 Guardrails
 
-- Arx never acts on your SSH port, PID 1, itself, the host's own IPs, or an authenticated SSH
-  session it has seen persist.
+- Arx never acts on your SSH port, PID 1, itself, the host's own IPs (IPv4 and IPv6), its default gateways and DNS
+  resolvers, the destinations Arx itself needs (Telegram, your AI provider, your witnesses, the Arx network, your
+  package mirrors, resolved at start and every hour), or an authenticated SSH session of an administration account it
+  has seen persist (a session of any other account protects nothing).
+- Your SSH port is read from sshd's effective configuration (`sshd -T`, including `sshd_config.d`), plus whatever the
+  system's sshd actually listens on.
+- A protected daemon (sshd, systemd, journald, auditd…) is recognized by its identity, not its name: the system's own
+  binary, owned by root, intact according to its package, and the very file that runs. A program called `sshd` in
+  `/tmp`, `/dev/shm` or a home directory gets no protection.
+- A login is proven by the kernel (sshd's connection from that address) or by logind, never by `who`: utmp can be
+  written by local users on many systems.
 - The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
   - per origin: at most 3 for the same unit, program or account (not for an attacker's IP: cutting it again
     adds no risk, and every step of an attack from one IP is contained);
@@ -2490,7 +2505,7 @@ sudo arx intel crowdsec --off                                                # s
 
 As a **bouncer**, Arx applies CrowdSec's `ban` decisions in its own nftables sets (`cs_block4`, `cs_block6`, with
 ranges and expiry), apart from what Arx blocks itself. They are outside data: never a range wider than /16 (IPv4) or
-/32 (IPv6), never an IP Arx never blocks (the host's own, your management SSH session, the out-of-bounds list), at
+/32 (IPv6), never an IP Arx never blocks (the host's own, its gateways and resolvers, the destinations Arx needs, your management SSH session, the out-of-bounds list), at
 most 7 days. As a **watcher** (export destination `crowdsec`, with a machine from `cscli machines add`), brute force,
 port scans, guessed passwords and reverse shells detected by Arx reach CrowdSec as alerts. The LAPI stores alerts
 as they come (CrowdSec's profiles run in its agent, before sending), so when Arx **blocked** a public IP here, the
