@@ -108,7 +108,7 @@ adelante.
 
 ```bash
 # 1. Instalar (lee antes el instalador: es un instalador como root de una herramienta de seguridad)
-curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh
 sudo sh install.sh
 
@@ -141,16 +141,17 @@ equivalentes de Telegram.
 ### 3.1 Con el instalador (recomendado)
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mperez90/Arx/f1-core-mvp/packaging/install.sh
+curl -fsSLO https://github.com/mperez90/Arx/releases/latest/download/install.sh
 less install.sh          # un instalador como root de una herramienta de seguridad: léelo antes
 sudo sh install.sh
 ```
 
-El instalador:
+El instalador lleva dentro la llave de firma de Arx (su huella está al principio del fichero: compárala con la de
+[3.2](#32-repositorio-firmado)) y no se fía de nada de lo que descarga hasta que esa llave lo verifica. El instalador:
 
 1. comprueba que corre como root en Debian o Ubuntu (`apt`) o en la familia RHEL (`dnf`);
-2. descarga el paquete de la última versión (`arx_all.deb` o `arx.noarch.rpm`) y su `SHA256SUMS`, y se
-   niega a instalar si la suma no coincide;
+2. configura el repositorio firmado de Arx ([3.2](#32-repositorio-firmado)) y deja que `apt` o `dnf` lo verifiquen
+   con esa llave. Si no pueden, no instala nada y quita los ficheros del repositorio;
 3. instala el paquete en un solo paso de `apt` o de `dnf`, que trae sus dependencias (`python3`, o
    `python3.11` en EL9; `auditd` o `audit`; y, como recomendación, `nftables`). Su salida solo se muestra si
    algo falla;
@@ -160,29 +161,83 @@ El instalador:
    no; sin terminal no pregunta;
 6. termina con un mensaje con los siguientes pasos.
 
+En un servidor donde Arx ya está instalado sin el repositorio, volver a ejecutarlo actualiza Arx desde la última
+versión publicada, verificada igual, y te dice cómo pasarte al repositorio (`ARX_FROM=repo`): una fuente de paquetes
+nueva es algo que el propio Arx avisa.
+
 Variables del instalador:
 
 | Variable | Uso |
 |---|---|
-| `ARX_DEB_URL` | descargar el paquete de otra URL (su `SHA256SUMS` tiene que estar al lado) |
-| `ARX_DEB_PATH` | instalar un `.deb` local (sin conexión o pruebas). Se salta la descarga y la suma |
-| `ARX_RPM_URL`, `ARX_RPM_PATH` | lo mismo para el `.rpm` |
+| `ARX_FROM` | `release`: el paquete de la última versión en lugar del repositorio. Solo se instala si su `SHA256SUMS.asc` verifica con la llave (`gpgv`, o `sqv` en Debian 13) y, el `.rpm`, también su propia firma (`rpmkeys`) |
+| `ARX_REPO_URL` | una réplica del repositorio (`https://`) |
+| `ARX_DEB_URL`, `ARX_RPM_URL` | descargar el paquete de otra URL, verificado igual (`SHA256SUMS` y `SHA256SUMS.asc` al lado) |
+| `ARX_DEB_PATH`, `ARX_RPM_PATH` | instalar un paquete local (sin conexión o pruebas) tal cual: **sin verificar** |
 
-### 3.2 Con el paquete
+### 3.2 Repositorio firmado
 
-Descarga `arx_all.deb` y `SHA256SUMS` desde [Releases](https://github.com/mperez90/Arx/releases) y:
+Arx publica repositorios firmados de APT y de dnf en `https://mperez90.github.io/Arx/`. Con ellos, `apt upgrade` y
+`dnf upgrade` mantienen Arx al día y verifican cada descarga con la llave de Arx. El instalador los configura; esto es
+lo mismo a mano.
+
+La llave de firma de Arx (huella de la llave primaria; la misma que en `install.sh` y en el README, publicada fuera
+del propio sitio del repositorio):
+
+<!-- arx-key -->`BE32 13E2 D5C9 AF81 6C30  283C D944 3626 F449 916A`<!-- /arx-key -->
+
+**Debian y Ubuntu:**
 
 ```bash
+curl -fsSL https://mperez90.github.io/Arx/arx-archive-keyring.gpg -o arx-archive-keyring.gpg
+gpg --show-keys arx-archive-keyring.gpg          # su huella tiene que ser la de arriba
+sudo install -m 0644 arx-archive-keyring.gpg /usr/share/keyrings/arx-archive-keyring.gpg
+curl -fsSL https://mperez90.github.io/Arx/arx.sources | sudo tee /etc/apt/sources.list.d/arx.sources
+curl -fsSL https://mperez90.github.io/Arx/arx.pref | sudo tee /etc/apt/preferences.d/arx.pref
+sudo apt update && sudo apt install arx
+```
+
+`arx.sources` ata el repositorio solo a ese llavero (`Signed-By`), y `arx.pref` da a todo lo que venga de él
+prioridad 100, así que nunca puede sustituir un paquete de tu distribución. Su fichero `Release` caduca
+(`Valid-Until`, 30 días) y se vuelve a firmar antes, así que nadie puede seguir sirviéndote uno viejo. Si `apt update`
+dice alguna vez que ha caducado, es una alarma: avísanos, no apagues la comprobación.
+
+**RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux:**
+
+```bash
+curl -fsSL https://mperez90.github.io/Arx/arx-archive-keyring.asc -o RPM-GPG-KEY-arx
+gpg --show-keys RPM-GPG-KEY-arx                  # su huella tiene que ser la de arriba
+sudo install -m 0644 RPM-GPG-KEY-arx /etc/pki/rpm-gpg/RPM-GPG-KEY-arx
+sudo curl -fsSL https://mperez90.github.io/Arx/arx.repo -o /etc/yum.repos.d/arx.repo
+sudo dnf install arx
+```
+
+`arx.repo` comprueba la firma de los paquetes y de los metadatos del repositorio (`gpgcheck=1`, `repo_gpgcheck=1`)
+con ese fichero local: dnf nunca toma la llave de donde vienen los paquetes. dnf enseña la huella la primera vez que
+importa la llave: tiene que ser la de arriba.
+
+Para ver de dónde viene Arx: `apt-cache policy arx`, o `rpm -q --qf '%{SIGPGP:pgpsig}\n' arx` para la llave que
+firmó el paquete instalado. Cuando cambia la llave de firma (una subclave de firma nueva cada año), el paquete `arx`
+la trae y actualiza el fichero de la llave de arriba, en una actualización firmada por la llave que ya tienes.
+`apt purge arx` y `dnf remove arx` también quitan estos ficheros si los escribió el instalador.
+
+### 3.3 Con el paquete
+
+Descarga `arx_all.deb`, `SHA256SUMS` y `SHA256SUMS.asc` desde [Releases](https://github.com/mperez90/Arx/releases),
+comprueba la firma con la llave de Arx ([3.2](#32-repositorio-firmado)) y:
+
+```bash
+gpgv --keyring /usr/share/keyrings/arx-archive-keyring.gpg SHA256SUMS.asc SHA256SUMS   # Good signature
 sha256sum -c SHA256SUMS --ignore-missing    # tiene que decir: arx_all.deb: OK
 sudo apt install ./arx_all.deb
 ```
 
 `apt` resuelve las dependencias. Con `dpkg -i`, ejecuta después `sudo apt-get install -f`.
 
-En la familia RHEL, descarga `arx.noarch.rpm` y `SHA256SUMS` y:
+En la familia RHEL, descarga `arx.noarch.rpm`; el paquete lleva su propia firma:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing    # tiene que decir: arx.noarch.rpm: OK
+sudo rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-arx    # la llave de 3.2, con la huella comprobada
+rpm -K arx.noarch.rpm                                 # tiene que decir: digests signatures OK
 sudo dnf install ./arx.noarch.rpm
 ```
 
@@ -198,7 +253,7 @@ Tras una actualización, la comparación con una copia recién bajada se hace co
 de su cabecera firmada, comprobada con `rpmkeys`. Un repositorio que apaga `gpgcheck`, o uno nuevo sin él, es
 crítico.
 
-### 3.3 Sin paquete (otras distribuciones)
+### 3.4 Sin paquete (otras distribuciones)
 
 Descarga `arx.pyz` desde [Releases](https://github.com/mperez90/Arx/releases) y ejecútalo:
 
@@ -210,7 +265,7 @@ sudo python3 arx.pyz setup
 Todos los comandos de este manual funcionan igual con `python3 arx.pyz` en lugar de `arx`. Sin dpkg
 nada cuenta como probado, así que con `--enforce` se contiene todo programa nuevo.
 
-### 3.4 Verificar la versión descargada
+### 3.5 Verificar la versión descargada
 
 Cada versión lleva una procedencia de compilación firmada (quién la compiló, desde qué commit y con
 qué flujo). Con la CLI de GitHub:
@@ -218,15 +273,21 @@ qué flujo). Con la CLI de GitHub:
 ```bash
 gh attestation verify arx.pyz -R mperez90/Arx
 gh attestation verify arx_all.deb -R mperez90/Arx
+gh attestation verify install.sh -R mperez90/Arx
 ```
 
-### 3.5 Qué se instala
+`SHA256SUMS` va firmado con la llave de Arx (`SHA256SUMS.asc`), y el `.rpm` lleva también esa firma. Los paquetes son
+reproducibles: el mismo commit construye el mismo `arx.pyz`, `.deb` y `.rpm` byte a byte (sus fechas salen del
+commit), y cada versión se reconstruye desde cero y se compara antes de publicarse.
+
+### 3.6 Qué se instala
 
 | Ruta | Qué |
 |---|---|
 | `/usr/bin/arx` | el comando |
 | `/usr/lib/arx/arx.pyz` | el programa (una aplicación zip de Python) |
 | `/usr/share/man/man1/arx.1.gz` | `man arx` |
+| `/usr/lib/arx/keys/` | la llave de los repositorios de Arx, para actualizar la de `/usr/share/keyrings` o `/etc/pki/rpm-gpg` cuando cambia |
 | `/etc/arx/` | configuración y secretos, los crea `arx setup` (solo root) |
 | `/var/lib/arx/` | estado: línea base, incidentes, bóveda, cuarentena, informes (solo root) |
 | `/etc/audit/rules.d/50-arx.rules` | las reglas de auditoría de Arx, que escribe `arx service install` para que se carguen al arrancar y cuando auditd se reinicia, también donde las reglas son inmutables (`-e 2`, perfiles STIG y CIS). Empieza con `-c`: una regla de Arx que deje de cargar nunca impide que carguen las tuyas. Lo quita `arx service uninstall` |
@@ -2991,7 +3052,7 @@ restart arx`.
 | `DO_NOT_TRACK` | `1` desactiva el programa de mejora |
 | `ARX_OPENAI_API_KEY`, `ARX_ANTHROPIC_API_KEY`, `ARX_KIMI_API_KEY` | claves de modelo sin escribirlas en disco |
 | `ARX_CONFIG_DIR`, `ARX_STATE_DIR` | otros directorios de configuración y estado |
-| `ARX_DEB_URL`, `ARX_DEB_PATH` | solo el instalador (ver [3.1](#31-con-el-instalador-recomendado)) |
+| `ARX_FROM`, `ARX_REPO_URL`, `ARX_DEB_URL`, `ARX_DEB_PATH` | solo el instalador (ver [3.1](#31-con-el-instalador-recomendado)) |
 
 ---
 
