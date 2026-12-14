@@ -948,5 +948,62 @@ class FollowerDrain(Base):
         self.assertEqual(self.s._follow["cursor"], "s=1;i=3")   # ni su cursor
 
 
+# ── G-N6: arrancar sin reglas de audit se dice ─────────────────────────────────────────────────────────────────
+class AuditRulesNotLoaded(Base):
+    def setUp(self):
+        super().setUp()
+        from arx.modules import sensors
+        self.s = sensors
+        saved = dict(sensors._audit_watch)
+        self.addCleanup(lambda: (sensors._audit_watch.clear(), sensors._audit_watch.update(saved)))
+        sensors._audit_watch.clear()
+        sensors._audit_watch.update(ident=None, checked=None, down_n=0, down_since=None, seen=False, disabled=False,
+                                    kernel_at=None)
+        self.hang = True
+        self.calls = []
+
+        def run(args, timeout=None):
+            self.calls.append(args)
+            return None if self.hang else "No rules"
+        for obj, name, value in ((sensors, "_is_root", lambda: True),
+                                 (sensors, "_auditd_identity", lambda **k: (700, 1)),
+                                 (sensors.shutil, "which", lambda n: f"/sbin/{n}"),
+                                 (sensors.recon, "_run", run),
+                                 (sensors, "_wanted_rules", lambda c=None: [["-w", "/etc/passwd", "-p", "wa", "-k",
+                                                                              "arx_ident"]]),
+                                 (sensors, "persist_audit_rules", lambda *a, **k: None),
+                                 (sensors, "audit_enabled_findings", lambda: []),
+                                 (sensors, "auditd_space_findings", lambda: [])):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+        class Ok:
+            returncode, stderr = 0, ""
+        p = mock.patch.object(sensors.subprocess, "run", lambda *a, **k: Ok())
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_gn6_a_hung_auditctl_at_start_is_said_and_not_tried_rule_by_rule(self):
+        """Antes: si ensure_audit_rules fallaba y auditctl seguía colgado, las vueltas de entre medias contaban como
+        buenas y detector_failed no saltaba nunca."""
+        with self.assertRaises(OSError):
+            self.s.ensure_audit_rules([])                 # al arrancar: auditctl -l no contesta
+        got = self.s.audit_rules_check(now=0)             # primer barrido: lo intenta otra vez, sigue colgado
+        self.assertEqual([(f["kind"], f["sev"]) for f in got], [("audit_rules_missing", "high")])
+        self.assertIn("no se pudieron cargar las reglas de audit", got[0]["detail"])
+        self.assertEqual(self.s.audit_rules_check(now=30), [])   # una vez por episodio
+        self.hang = False
+        self.assertEqual(self.s.audit_rules_check(now=301), [])  # carga en el sondeo siguiente
+        self.assertNotIn("load_failed", self.s._audit_watch)
+
+    def test_gn6_a_failure_only_at_start_is_repaired_in_silence(self):
+        with self.assertRaises(OSError):
+            self.s.ensure_audit_rules([])
+        self.hang = False
+        self.assertEqual(self.s.audit_rules_check(now=0), [])   # lo repone el primer barrido, sin aviso
+        self.assertNotIn("load_failed", self.s._audit_watch)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7307,4 +7307,8 @@ ES = {
         '{name} vuelve a funcionar tras fallar {n} vez/veces',
     '{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it works again':
         '{name} falló {n} de sus últimas {m} vueltas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
+    "Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied reads and authorship are not seen until they load; Arx retries every {m} min":
+        'no se pudieron cargar las reglas de audit de Arx ({error}): las escrituras en ficheros de identidad, los cebos, las lecturas negadas y la autoría no se ven hasta que carguen; Arx lo reintenta cada {m} min',
+    "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
+        'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
 }

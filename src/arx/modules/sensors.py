@@ -15,6 +15,7 @@ detección por anomalía de la baseline.
 from __future__ import annotations
 
 import contextlib
+import errno
 import glob
 import hashlib
 import ipaddress
@@ -262,8 +263,38 @@ def ensure_audit_rules(canary_paths: list[str] | None = None) -> bool:
     """Instala (idempotente) las reglas de Arx en auditd. Requiere root + auditctl."""
     if not (_is_root() and shutil.which("auditctl")):
         return False
-    _install_audit_rules(canary_paths)
+    _load_audit_rules(canary_paths)
     return True
+
+
+def _load_audit_rules(canary_paths: list[str] | None = None) -> int:
+    """G-N6 (0.1.2): _install_audit_rules anotando si no se pudo (auditctl colgado o que falla). Antes, si fallaba al
+    arrancar y auditctl seguía colgado, el intento solo se repetía cada AUDIT_RULES_CHECK_S y las vueltas de entre
+    medias contaban como buenas: nadie avisaba de que auditd no tenía las reglas de Arx."""
+    try:
+        added = _install_audit_rules(canary_paths)
+    except (OSError, subprocess.SubprocessError) as e:
+        lf = _audit_watch.get("load_failed") or {"since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                                 "reported": False}
+        lf["error"] = f"{type(e).__name__}: {e}"[:160]
+        _audit_watch["load_failed"] = lf
+        raise
+    _audit_watch.pop("load_failed", None)
+    return added
+
+
+def _rules_missing_finding() -> list[dict]:
+    """Una vez por episodio: las reglas de Arx no se pudieron cargar."""
+    lf = _audit_watch.get("load_failed")
+    if not lf or lf.get("reported") or _audit_watch.get("disabled"):
+        return []
+    lf["reported"] = True
+    return [{"sev": "high", "kind": "audit_rules_missing", "fp_key": f"audit_rules_missing|{lf['since']}",
+             "detail": tr("Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied "
+                          "reads and authorship are not seen until they load; Arx retries every {m} min",
+                          error=lf.get("error") or "?", m=AUDIT_RULES_CHECK_S // 60),
+             "why": tr("auditctl hanging or failing leaves auditd without Arx's rules while everything else looks "
+                       "fine")}]
 
 
 def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
@@ -309,7 +340,9 @@ def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
     error, así que un formato de `auditctl -l` distinto no cuenta como «faltaba»). Una regla que se pone por primera
     vez (una ruta vigilada que acaba de aparecer: el ~/.ssh de una cuenta nueva) no faltaba: no cuenta. Si el fichero
     persistente de Arx existe, queda al día con lo que se cargó."""
-    current = recon._run(["auditctl", "-l"]) or ""
+    current = recon._run(["auditctl", "-l"])
+    if current is None:   # G-N6: sin respuesta (colgado o fallando): no se intenta regla a regla (10 s cada una)
+        raise OSError(errno.EIO, "auditctl -l did not answer")
     readded = loaded_now = 0
     wanted = _wanted_rules(canary_paths)
     loaded: set = _audit_watch.setdefault("loaded", set())
@@ -549,12 +582,15 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
     removed = auditwake.take_rules_removed()   # alguien borró reglas de Arx: se comprueba ya, no al sondeo
     off = auditwake.take_audit_off()           # o apagó la auditoría del núcleo (auditctl -e 0)
     if not (first or restarted or was_down or removed or off or mono - w["checked"] >= AUDIT_RULES_CHECK_S):
-        return []
+        return _rules_missing_finding()   # G-N6: si al arrancar no se pudieron cargar, se dice ya, no al sondeo
     w["checked"] = mono
     switched = [] if first else audit_enabled_findings()
     if restarted or was_down:   # otro auditd: lo que no cargaba puede cargar ahora
         w.pop("unloadable", None)
-    added = _install_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
+    try:
+        added = _load_audit_rules(canary_paths() if callable(canary_paths) else canary_paths)
+    except (OSError, subprocess.SubprocessError):
+        return switched + _rules_missing_finding()
     if not added or first:  # al arrancar las puso ensure_audit_rules: lo que falte entonces no es una retirada
         return switched
     if restarted or was_down:
