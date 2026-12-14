@@ -41,6 +41,8 @@ from arx.modules import (baseline, containers, gate, integrity, intrusion, procs
                          safepath, service)
 
 LINUX = sys.platform.startswith("linux")
+# como root, los ficheros «de la cuenta» de las pruebas son de nobody (los de root se apartan, no solo se neutralizan)
+ACCOUNT = 65534 if hasattr(os, "geteuid") and os.geteuid() == 0 else None
 
 
 class Isolated(unittest.TestCase):
@@ -65,6 +67,8 @@ class Isolated(unittest.TestCase):
         with open(p, "wb") as f:
             f.write(data)
         os.chmod(p, mode)
+        if ACCOUNT is not None and not name.startswith("etc/"):   # como root: lo de una cuenta, de una cuenta
+            os.chown(p, ACCOUNT, ACCOUNT)
         return p
 
     def manifest(self):
@@ -402,7 +406,7 @@ class VaultLimits(Isolated):
         small = [self.file(f"tmp/d{i}", b"#!/bin/sh\necho " + bytes([65 + i]) * 8, 0o755) for i in range(3)]
         big = self.file("tmp/big", b"\x7fELF" + os.urandom(2 << 20), 0o755)
         import pwd
-        me = pwd.getpwuid(os.getuid()).pw_name
+        me = pwd.getpwuid(os.stat(big).st_uid).pw_name
         with mock.patch.object(intrusion, "_WRITABLE_PLACES", (tmp + "/",)), \
                 mock.patch.object(intrusion, "_actor_owns_dropper", lambda path, user: True), \
                 mock.patch.object(intrusion, "SWEEP_KEEP_MAX", 2):

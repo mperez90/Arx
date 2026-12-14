@@ -24,6 +24,8 @@ from arx import config  # noqa: E402
 from arx.modules import procsig, response  # noqa: E402
 
 LINUX = sys.platform.startswith("linux")
+# como root, los ficheros «de la cuenta» de las pruebas son de nobody (los de root se apartan, no solo se neutralizan)
+ACCOUNT = 65534 if hasattr(os, "geteuid") and os.geteuid() == 0 else None
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 SYSTEMD = (LINUX and ROOT and os.path.isdir("/run/systemd/system") and bool(shutil.which("busctl"))
            and os.path.exists("/sys/fs/cgroup/cgroup.controllers"))
@@ -66,6 +68,8 @@ class Isolated(unittest.TestCase):
         with open(p, "wb") as f:
             f.write(data)
         os.chmod(p, mode)
+        if ACCOUNT is not None and not rel.startswith("etc/"):   # como root: lo de una cuenta, de una cuenta
+            os.chown(p, ACCOUNT, ACCOUNT)
         return p
 
     def cfg(self, **vault):
@@ -224,7 +228,7 @@ class RootPersistence(Isolated):
         with mock.patch.object(intrusion, "_WRITABLE_PLACES", (tmp + "/",)), \
                 mock.patch.object(intrusion, "_actor_owns_dropper", lambda path, user: True), \
                 mock.patch.object(response, "vault_usage", lambda fresh=False: 32 << 20):
-            intrusion._sweep_drops(pwd.getpwuid(os.getuid()).pw_name)
+            intrusion._sweep_drops(pwd.getpwuid(os.stat(d).st_uid).pw_name)
         self.assertEqual([i.get("neutralized") for i in response.list_quarantine()], [True])
         self.assertTrue(os.path.exists(d))
 

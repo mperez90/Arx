@@ -39,6 +39,8 @@ from arx.i18n import tr  # noqa: E402
 from arx.modules import baseline, integrity, response, safepath  # noqa: E402
 
 LINUX = sys.platform.startswith("linux")
+# como root, los ficheros «de la cuenta» de las pruebas son de nobody (los de root se apartan, no solo se neutralizan)
+ACCOUNT = 65534 if hasattr(os, "geteuid") and os.geteuid() == 0 else None
 ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
@@ -68,6 +70,8 @@ class Isolated(unittest.TestCase):
         with open(p, "wb") as f:
             f.write(data)
         os.chmod(p, mode)
+        if ACCOUNT is not None and not rel.startswith("etc/"):   # como root: lo de una cuenta, de una cuenta
+            os.chown(p, ACCOUNT, ACCOUNT)
         return p
 
     def cfg(self, **vault):
