@@ -640,7 +640,7 @@ class NflogAck(Base):
         self.assertEqual(cm.exception.errno, 1)
 
 
-class SensorThatDidNotStart(Base):
+class SensorBase(Base):
     def setUp(self):
         super().setUp()
         from arx.modules import dnswatch, netnew
@@ -660,6 +660,8 @@ class SensorThatDidNotStart(Base):
         self.nn._state.update(self._saved[1])
         self.dw._thread[0], self.nn._thread[0] = self._saved[2], self._saved[3]
 
+
+class SensorThatDidNotStart(SensorBase):
     def test_gn1_a_dns_watch_that_failed_to_subscribe_is_retried_by_vitals(self):
         from arx.modules import guard
         enobufs = OSError(105, "No buffer space available")
@@ -725,6 +727,62 @@ class SensorThatDidNotStart(Base):
         got = doctor.check_vitals({})
         self.assertEqual(got["status"], "fail")
         self.assertIn("conexiones nuevas no escucha", got["detail"])
+
+
+# ── G-N8: el hilo que se vuelve a suscribir y el relanzado de vitals no dejan sockets huérfanos ───────────────
+class ResubscribeRace(SensorBase):
+    def _race(self, mod, restart):
+        import threading
+        made = []
+        gate, inside = threading.Event(), threading.Event()
+
+        class Sock:
+            def __init__(self):
+                self.closed = False
+                made.append(self)
+
+            def recv(self, n):
+                import time as _t
+                _t.sleep(0.02)
+                raise TimeoutError()
+
+            def settimeout(self, t):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        def subscribe():
+            s_ = Sock()
+            if len(made) == 2:   # la del hilo: se queda dentro hasta que vitals intenta relanzar
+                inside.set()
+                gate.wait(2)
+            return s_
+        old = Sock()
+        mod._sock[0] = old
+        gen = mod._gen[0]
+        with mock.patch.object(mod, "_subscribe", subscribe), \
+                mock.patch.object(mod, "install", return_value=True, create=True), \
+                mock.patch.object(mod, "seed_from_kernel", return_value=None, create=True):
+            import inspect
+            extra = [gen] if "gen" in inspect.signature(mod._resubscribe).parameters else []
+            t = threading.Thread(target=lambda: mod._resubscribe(old, *extra))
+            t.start()
+            inside.wait(2)
+            r = threading.Thread(target=restart)
+            r.start()
+            r.join(0.3)
+            gate.set()
+            t.join(2)
+            r.join(2)
+        live = [x for x in made if not x.closed]
+        self.assertEqual(live, [mod._sock[0]], [(i, x.closed) for i, x in enumerate(made)])
+
+    def test_gn8_dns(self):
+        self._race(self.dw, self.dw.restart)
+
+    def test_gn8_new_connections(self):
+        self._race(self.nn, lambda: self.nn.restart(None))
 
 
 if __name__ == "__main__":

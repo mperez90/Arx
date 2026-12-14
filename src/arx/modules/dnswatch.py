@@ -280,18 +280,29 @@ def _close(sock) -> None:
         pass
 
 
-def _resubscribe(sock):
+# G-N8 (0.1.2): el hilo que se vuelve a suscribir solo y el relanzado de vitals podían cruzarse sin cerrojo y dejar
+# un socket huérfano con el grupo (y el nuevo, negado) hasta el relanzado siguiente. Los dos pasan por aquí.
+_sub_lock = threading.RLock()
+
+
+def _resubscribe(sock, gen: int | None = None):
     """Cierra el socket viejo y suscribe uno nuevo (en ese orden: con el viejo abierto el kernel niega el grupo).
-    Devuelve el nuevo, o None si no se pudo (queda «sordo» hasta el próximo intento, y vitals lo ve)."""
-    _close(sock)
-    try:
-        new = _subscribe()
-    except (OSError, AttributeError) as e:
-        _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
-        _sock[0] = None
-        return None
-    _state.update(deaf=False)
-    _sock[0] = new
+    Devuelve el nuevo, o None si no se pudo (queda «sordo» hasta el próximo intento, y vitals lo ve). Con `gen`, solo
+    si esa generación sigue siendo la de ahora (si vitals ya relanzó, el hilo viejo cierra lo suyo y se va)."""
+    with _sub_lock:
+        if gen is not None and _gen[0] != gen:
+            if _sock[0] is not sock:
+                _close(sock)
+            return None
+        _close(sock)
+        try:
+            new = _subscribe()
+        except (OSError, AttributeError) as e:
+            _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
+            _sock[0] = None
+            return None
+        _state.update(deaf=False)
+        _sock[0] = new
     try:
         new.settimeout(IDLE_BEAT_S)
     except OSError:
@@ -327,7 +338,7 @@ def _listen(sock: socket.socket, gen: int | None = None) -> None:
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
             time.sleep(_backoff(fails))
             if (sock is None or fails % RECREATE_AFTER == 0) and _gen[0] == gen:
-                sock = _resubscribe(sock)
+                sock = _resubscribe(sock, gen)
             continue
         for unit, packet in parse(data):
             name = qname(packet)
@@ -360,16 +371,22 @@ def health() -> dict:
 def restart() -> bool:
     """Un hilo y un socket nuevos. El socket viejo se cierra ANTES de suscribir el nuevo (G1); si el kernel aún no lo
     soltó (el hilo viejo sigue dentro de su recv), falla y vitals lo reintenta con su espera."""
-    _gen[0] += 1
-    _state["running"] = False
-    _close(_sock[0])
-    _sock[0] = None
-    return start()
+    with _sub_lock:   # G-N8: sin cruzarse con un hilo que se está volviendo a suscribir
+        _gen[0] += 1
+        _state["running"] = False
+        _close(_sock[0])
+        _sock[0] = None
+        return start()
 
 
 def start() -> bool:
     if _state["running"] and _thread[0] is not None and _thread[0].is_alive():
         return True
+    with _sub_lock:
+        return _start_locked()
+
+
+def _start_locked() -> bool:
     try:
         sock = _subscribe()
     except (OSError, AttributeError) as e:

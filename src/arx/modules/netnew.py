@@ -384,18 +384,27 @@ _wake_fn: list = [None]
 _sock: list = [None]   # el socket suscrito ahora (restart lo cierra antes de suscribir otro: G1)
 
 
-def _resubscribe(sock):
-    """Cierra el viejo y suscribe uno nuevo, en ese orden (G1). None si no se pudo: «sordo», y vitals lo ve."""
-    dnswatch._close(sock)
-    try:
-        new = _subscribe()
-    except (OSError, AttributeError) as e:
-        _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
-        _sock[0] = None
-        return None
-    _state.update(deaf=False)
-    _sock[0] = new
-    return new
+_sub_lock = threading.RLock()   # G-N8: como en dnswatch, el hilo y el relanzado de vitals no se cruzan
+
+
+def _resubscribe(sock, gen: int | None = None):
+    """Cierra el viejo y suscribe uno nuevo, en ese orden (G1). None si no se pudo: «sordo», y vitals lo ve. Con `gen`,
+    solo si esa generación sigue siendo la de ahora (G-N8)."""
+    with _sub_lock:
+        if gen is not None and _gen[0] != gen:
+            if _sock[0] is not sock:
+                dnswatch._close(sock)
+            return None
+        dnswatch._close(sock)
+        try:
+            new = _subscribe()
+        except (OSError, AttributeError) as e:
+            _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
+            _sock[0] = None
+            return None
+        _state.update(deaf=False)
+        _sock[0] = new
+        return new
 
 
 def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
@@ -420,7 +429,7 @@ def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
             time.sleep(min(30.0, 0.5 * 2 ** (fails - 1)))
             if (sock is None or fails % RECREATE_AFTER == 0) and _gen[0] == gen:
-                sock = _resubscribe(sock)
+                sock = _resubscribe(sock, gen)
             continue
         evs, egress = scan(data)
         if egress:
@@ -456,11 +465,12 @@ def health() -> dict:
 
 def restart(wake=None) -> bool:
     """El socket viejo se cierra ANTES de suscribir otro (G1)."""
-    _gen[0] += 1
-    _state["mode"] = "restarting"
-    dnswatch._close(_sock[0])
-    _sock[0] = None
-    return start(wake if wake is not None else _wake_fn[0])
+    with _sub_lock:   # G-N8
+        _gen[0] += 1
+        _state["mode"] = "restarting"
+        dnswatch._close(_sock[0])
+        _sock[0] = None
+        return start(wake if wake is not None else _wake_fn[0])
 
 
 def start(wake) -> bool:
@@ -468,6 +478,11 @@ def start(wake) -> bool:
     if _state["mode"] == "on" and _thread[0] is not None and _thread[0].is_alive():
         return True
     _wake_fn[0] = wake
+    with _sub_lock:
+        return _start_locked(wake)
+
+
+def _start_locked(wake) -> bool:
     try:
         if not install():
             _state.update(mode="unavailable", error="nft")
