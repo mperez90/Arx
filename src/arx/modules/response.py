@@ -497,6 +497,10 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert (new script from the web server)"), "reversible": True,
                 "why": tr("installing a plugin from the panel looks the same: no signature and not in an upload "
                           "directory")}
+    if kind == "webshell_invoked" and finding.get("sev") != "crit":   # 0.1.2 · cobertura-red (06-H10)
+        return {"tier": 0, "action": tr("log and alert (a recent script of the site, without webshell signature, was "
+                                        "called)"), "reversible": True,
+                "why": tr("a plugin installed from the panel and then used looks the same: you decide")}
     if kind == "web_script_modified" and finding.get("sev") != "crit":   # 0.1.2 · cobertura-red (06-H10)
         return {"tier": 0, "action": tr("log and alert (a script of the site rewritten by the web server)"),
                 "reversible": True, "why": tr("a plugin updated from the panel looks the same; no webshell signature")}

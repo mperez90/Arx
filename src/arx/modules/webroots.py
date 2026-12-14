@@ -211,8 +211,8 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
                 if e.path in files:
                     continue
                 files[e.path] = st.st_uid
-                if seeded and st.st_uid in uids:
-                    _fresh(e.path)   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h, está en uso
+                if seeded and st.st_uid in uids:   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h
+                    _fresh(e.path, signature(e.path) or bool(UPLOAD_DIRS.search(e.path[len(root):])))
                 if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
                     if (f := _finding(e.path, root)) is not None:
                         out.append(f)
@@ -227,10 +227,10 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
     return out
 
 
-def _fresh(path: str) -> None:
+def _fresh(path: str, risky: bool) -> None:
     from arx.modules import webrce
     try:
-        webrce.note_fresh(path)
+        webrce.note_fresh(path, risky=risky)
     except Exception:  # noqa: BLE001
         pass
 

@@ -70,6 +70,17 @@ class Web(unittest.TestCase):
         self.assertTrue(intrusion._unambiguous({"kind": "webshell_invoked", "sev": 4, "cls": "exec"}))
         self.assertEqual(attack.technique_ids("webshell_invoked"), ["T1505.003"])
 
+    def test_a_plugin_installed_from_the_panel_and_then_used_is_high_not_contained(self):
+        path = self._write("wp-content/plugins/new/ajax.php", b"<?php echo json_encode([]);") \
+            if os.makedirs(os.path.join(self.root, "wp-content/plugins/new"), exist_ok=True) is None else None
+        self._handle(path)
+        webrce.sweep(False, {}, now=NOW)
+        webrce.http_line(line("198.51.100.20", "/wp-content/plugins/new/ajax.php"), NOW + 5, roots=[self.root])
+        (f,) = [f for f in webrce.sweep(False, {}, now=NOW + 6) if f["kind"] == "webshell_invoked"]
+        self.assertEqual(f["sev"], "high")
+        self.assertEqual(response.classify(f)["tier"], 0)
+        self.assertFalse(intrusion._unambiguous({"kind": "webshell_invoked", "sev": 3, "cls": "exec"}))
+
     def test_through_a_reverse_proxy_the_caller_is_not_blocked(self):
         path = self._write("a.php", b"<?php echo 1;")
         webrce.note_fresh(path, "www-data", NOW)

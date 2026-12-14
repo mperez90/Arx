@@ -7332,4 +7332,10 @@ ES = {
         'una página del sitio que ya existía: moverla a la cuarentena tumbaría esa página, así que lo decides tú (arx authorize)',
     'lateral movement':
         'movimiento lateral',
+    'a script the web server wrote and someone then calls: a web shell in use, or a plugin just installed from the panel (no webshell signature, not in an upload directory): look at it':
+        'un script que escribió el servidor web y que alguien llama después: un webshell en uso, o un plugin recién instalado desde el panel (sin firma de webshell, fuera de las subidas): míralo',
+    'log and alert (a recent script of the site, without webshell signature, was called)':
+        'registrar y avisar (se llamó a un script reciente del sitio, sin firma de webshell)',
+    'a plugin installed from the panel and then used looks the same: you decide':
+        'un plugin instalado desde el panel y después usado se ve igual: lo decides tú',
 }

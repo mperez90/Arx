@@ -55,7 +55,7 @@ IPS_MAX = 4096
 TELL_EVERY_S = 3600
 
 _events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
-_fresh: "collections.OrderedDict[str, tuple[float, str | None]]" = collections.OrderedDict()  # ruta → (cuándo, cuenta)
+_fresh: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()  # ruta → (cuándo, cuenta, ¿sospechoso?)
 _ips: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 _hits: collections.deque = collections.deque(maxlen=256)
 _lock = threading.Lock()
@@ -83,17 +83,19 @@ _LINE = re.compile(r'^(\S+) \S+ \S+ \[([^\]]{1,64})\] "([A-Z]{1,12}) (\S{1,8192}
 
 
 # ── el registro de lo recién escrito por el servidor web ─────────────────────
-def note_fresh(path: str, user: str | None = None, now: float | None = None) -> None:
-    """Un script que el servidor web acaba de escribir (lo llaman webroots y el vigía de fanotify)."""
+def note_fresh(path: str, user: str | None = None, now: float | None = None, risky: bool = True) -> None:
+    """Un script que el servidor web acaba de escribir (lo llaman webroots y el vigía de fanotify). `risky`: con firma
+    de webshell o en un directorio de subidas, donde no va código (si no, un plugin instalado desde el panel y después
+    usado se parecería a un webshell en uso)."""
     now = time.time() if now is None else now
     with _lock:
         _fresh.pop(path, None)
-        _fresh[path] = (now, user)
+        _fresh[path] = (now, user, bool(risky))
         while len(_fresh) > FRESH_MAX:
             _fresh.popitem(last=False)
 
 
-def fresh(path: str, now: float | None = None) -> tuple[float, str | None] | None:
+def fresh(path: str, now: float | None = None) -> tuple | None:
     now = time.time() if now is None else now
     with _lock:
         hit = _fresh.get(path)
@@ -135,7 +137,8 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
             hit = fresh(path, now)
             if hit:
                 _hits.append({"ip": ip, "url": url[:300], "status": status, "path": path, "root": root,
-                              "written": hit[0], "user": hit[1], "at": now, "method": method})
+                              "written": hit[0], "user": hit[1], "risky": hit[2] if len(hit) > 2 else True,
+                              "at": now, "method": method})
                 break
     with _lock:
         w = _ips.get(ip)
@@ -370,8 +373,8 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
         user = _user_of(ev["uid"])
         rel = ev["path"][len(ev["root"]):]
         existed = ev["path"] in known_files and fresh(ev["path"], now) is None
-        if not existed:
-            note_fresh(ev["path"], user, now)   # nuevo: si alguien lo llama por HTTP en 24 h, es un webshell en uso
+        if not existed:   # nuevo: si alguien lo llama por HTTP en 24 h, es un webshell en uso
+            note_fresh(ev["path"], user, now, risky=ev["signature"] or bool(webroots.UPLOAD_DIRS.search(rel)))
         if ev["signature"]:
             kind = "web_script_modified" if existed else "webshell_file"
             out.append({
@@ -420,12 +423,16 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
             continue
         told[key] = now
         internal = _internal_ip(h["ip"])
+        risky = h.get("risky", True)
         out.append({
-            "sev": "crit", "kind": "webshell_invoked",
+            # sin firma y fuera de las subidas puede ser un plugin recién instalado desde el panel: alto, sin actuar
+            "sev": "crit" if risky else "high", "kind": "webshell_invoked",
             "detail": tr("{ip} called {url} ({status}): a script the web server itself wrote {m} min ago", ip=h["ip"],
                          url=h["url"], status=h["status"], m=max(0, int((h["at"] - h["written"]) // 60))),
-            "why": tr("a page that the web server wrote and someone then calls is a webshell being used: code chosen by "
-                      "the caller runs inside the server") +
+            "why": (tr("a page that the web server wrote and someone then calls is a webshell being used: code chosen by "
+                       "the caller runs inside the server") if risky else
+                    tr("a script the web server wrote and someone then calls: a web shell in use, or a plugin just "
+                       "installed from the panel (no webshell signature, not in an upload directory): look at it")) +
             (" · " + tr("the caller's address is internal or this server's own (a reverse proxy?): it is not "
                         "blocked") if internal else ""),
             "target": {"path": h["path"], "root": h["root"], "url": h["url"], "user": h.get("user"),
