@@ -32,7 +32,7 @@ MAX_ITEMS = 50
 MAX_ACTIONS = 5
 MAX_RESULTS = 20
 MUTE_MAX_H = 24
-ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "lift")
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "lift", "confirm")
 # mantener o hacer permanente un bloqueo sin plazo endurece: sin código; levantarlo afloja: con código
 NEEDS_CODE = {"undo", "authorize", "mute", "lift"}
 _DECISION_REF = re.compile(r"^[0-9A-Za-z_.:@\-]{1,100}$")   # intrusion:<cuenta>, una IP, IP:puerto o una huella
@@ -42,7 +42,8 @@ _CODE_RE = re.compile(r"^\d{6}$")
 # nombre de un fichero en cuarentena, con espacios; nunca caracteres de control
 _REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compile(r"^[0-9A-Za-z_-]{1,40}$"),
          "mute": re.compile(r"^\d{1,2}$"), "block": re.compile(r"^[0-9A-Fa-f.:]{2,45}$"),
-         "hold": _DECISION_REF, "permanent": _DECISION_REF, "share": _DECISION_REF, "lift": _DECISION_REF}
+         "hold": _DECISION_REF, "permanent": _DECISION_REF, "share": _DECISION_REF, "lift": _DECISION_REF,
+         "confirm": re.compile(r"^[0-9a-f]{6}$")}
 
 
 def valid_ref(action: str, ref: str) -> bool:
@@ -127,6 +128,12 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     s["sensors"] = _sensors()
+    try:   # 0.1.2 (01-M2): lo que espera una confirmación (lo pedido por otro canal se confirma desde aquí)
+        from arx.modules import confirm
+        s["confirm"] = [{"id": _txt(e.get("id"), 12), "what": _txt(e.get("what")), "via": _txt(e.get("via"), 20),
+                         "until": int(float(e.get("until") or 0))} for e in confirm.pending()[:MAX_ITEMS]]
+    except Exception:  # noqa: BLE001
+        pass
     while len(json.dumps(s)) > MAX_SUMMARY and (s.get("undoable") or s.get("pending") or s.get("decisions")):
         for k in ("undoable", "pending", "decisions"):
             if s.get(k):
@@ -265,6 +272,39 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
             continue
         if action not in ACTIONS or not valid_ref(action, ref):
             results.append({"id": aid, "ok": False, "msg": tr("Unknown action.")})
+            continue
+        from arx.modules import confirm
+        if action == "confirm":
+            # 0.1.2 (01-M2): la consola confirma lo que se pidió por OTRO canal, con el código de su propia cuenta
+            entry = confirm.find(ref)
+            if entry is None or entry.get("via") == "console":
+                ok, msg = confirm.run(ref, via="console", by=_by())       # dice por qué no, sin gastar un código
+            else:
+                why = _check_code(code, str(entry.get("perm") or "decide")) if _CODE_RE.fullmatch(code) \
+                    else tr("This needs your 6-digit code.")
+                ok, msg = (False, why) if why else confirm.run(ref, via="console", by=_by())
+            results.append({"id": aid, "ok": bool(ok), "msg": _txt(msg, 400)})
+            continue
+        if action in NEEDS_CODE and confirm.needed(cfg):
+            # 0.1.2 (01-M2 y 01-M4): lo que afloja, pedido desde la consola, es una petición que se confirma por otro
+            # camino. Por la consola ya no viaja ningún código: ni se pide ni se mira el que llegue
+            from arx import accounts
+            perm = "maintain" if action == "mute" else "decide"
+            why = _check_code(None, perm)
+            if why:
+                results.append({"id": aid, "ok": False, "msg": why})
+                response.record({"kind": "console_action_refused", "sev": "med", "action": action, "ref": ref,
+                                 "detail": tr("the console asked to {a} {r}: {why}", a=action, r=ref, why=why)})
+                continue
+            if action == "mute":
+                try:
+                    ref = str(max(1, min(MUTE_MAX_H, int(ref))))
+                except ValueError:
+                    results.append({"id": aid, "ok": False, "msg": tr("say for how many hours (1-{n})", n=MUTE_MAX_H)})
+                    continue
+            entry = confirm.request("console", accounts.channel_account("console"), perm, [action, ref],
+                                    tr("from the console: {a} {r}", a=action, r=ref))
+            results.append({"id": aid, "ok": True, "msg": _txt(confirm.reply(entry), 400)})
             continue
         if action in NEEDS_CODE:
             why = _check_code(code, "maintain" if action == "mute" else "decide") if _CODE_RE.fullmatch(code) \

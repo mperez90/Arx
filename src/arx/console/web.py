@@ -36,7 +36,7 @@ CONN_TIMEOUT_S = 20
 PAGE = 100
 TAIL_BYTES = 4 * 1024 * 1024
 SEVS = ("info", "low", "med", "high", "crit")
-ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "lift")
+ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "lift", "confirm")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/static/app.css": ("app.css", "text/css; charset=utf-8")}

@@ -101,9 +101,6 @@ def _actor(prompt_name: str | None = None) -> str | None:
     name = prompt_name or os.environ.get("ARX_ACCOUNT") or _ask(tr("Arx account: "))
     a = accounts.load()["accounts"].get(name)
     key = config.read_word(tr("Security key: "))
-    if not a:
-        print("⛔ " + tr("unknown or disabled account"))
-        return None
     problem, typed = accounts.second_factor(name, a, key, "accounts", f"account {_CMD[0]}", _ask)
     if problem:
         print("⛔ " + problem)
@@ -157,13 +154,9 @@ def _key_cmd(args, actor: str) -> tuple[bool, str]:
 def _refresh_gate() -> None:
     """Tras cambiar cuentas: la autoprotección en marcha adopta el cambio con las credenciales de quien lo hizo (las de
     su foto). Lo que se quita ya lo respeta en el acto; esto es para lo que se añade o cambia de clave."""
-    from arx.modules import selfprotect
-    if len(_LAST) != 3 or not selfprotect.settings(config.load_config())["enabled"]:
-        return
-    r = selfprotect.ask_gate({"op": "refresh", "account": _LAST[0], "key": _LAST[1], "code": _LAST[2]})
-    if r is not None and not r.get("ok") and r.get("why") not in ("account",):
-        print(tr("  ⚠ self-protection did not take the change yet ({why}): the next valid  arx protect unlock  will.",
-                 why=r.get("why")))
+    # 0.1.2 (01-H2): cada operación de cuentas se lo anuncia al gate con el pase de quien la hizo (accounts.announce)
+    # y el gate adopta lo que esa cuenta puede cambiar. Aquí ya no queda nada que hacer.
+    return
 
 
 def show_totp(name: str, secret: str) -> None:
@@ -290,6 +283,12 @@ def run(args: argparse.Namespace) -> int:
         from arx.modules import selfprotect
         if (warn := selfprotect.adopt_accounts(word)):   # el gate en marcha las adopta con esa misma palabra
             print(warn)
+        if accounts.gate_rules() and args.name not in (selfprotect.ask_gate({"op": "names"}) or {}).get("names", []):
+            # 0.1.2 (01-H3): el gate conoce OTRAS cuentas (las de antes de que accounts.json se perdiera): no toma la
+            # nueva por las buenas. Quien de verdad las perdió reinicia el gate, y eso se ve y se avisa
+            print(tr("⚠ Self-protection still holds the accounts from before and does not take this one: nothing can be "
+                     "authorized with it yet. If those accounts are really gone, restart the gate (every channel is "
+                     "told):  sudo systemctl restart arx-gate"))
         return _finish_enrollment(args.name, secret, seed)
     if cmd == "enroll":
         code = _ask(tr("Enrollment code you were given: "))

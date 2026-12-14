@@ -279,7 +279,8 @@ class Lost(_Base):
 
 
 class Channels(_Base):
-    """Telegram y la consola hablan como UNA cuenta: sus códigos y sus permisos (por defecto, el superadmin)."""
+    """Telegram y la consola hablan como UNA cuenta: sus códigos y sus permisos. 0.1.2 (01-M2): una cuenta dedicada,
+    de subadmin; sin ella el canal no es nadie (antes, el superadmin). Más en tests/test_0112_cuentas_canales.py."""
 
     def setUp(self):
         super().setUp()
@@ -288,12 +289,14 @@ class Channels(_Base):
         self.sup_secret, _ = self.superadmin()
         self.luis_secret, _ = self.member("mperez", "luis", "subadmin", ["read"])
 
-    def test_by_default_the_superadmin_and_its_codes(self):
-        self.assertEqual(accounts.channel_account("telegram"), "mperez")
+    def test_by_default_nobody_and_the_superadmins_code_is_worth_nothing_in_the_chat(self):
+        self.assertIsNone(accounts.channel_account("telegram"))
         later = time.time() + 31
-        self.assertIsNone(self.telegram._check_code(code_for(self.sup_secret, later), later))
-        self.assertIsNotNone(self.telegram._check_code(code_for(self.sup_secret, later), later), "una vez")
-        self.assertIsNotNone(self.telegram._check_code(code_for(self.luis_secret, later + 30), later + 30),
+        self.assertIsNotNone(self.telegram._check_code(code_for(self.sup_secret, later), later))
+        self.assertIsNone(accounts.check_code("mperez", code_for(self.sup_secret, later), later),
+                          "y el código no se gastó: nadie lo miró")
+        accounts.bind_channel("telegram", "luis")
+        self.assertIsNotNone(self.telegram._check_code(code_for(self.sup_secret, later + 30), later + 30),
                              "el código de otra cuenta no vale en este chat")
 
     def test_a_bound_subadmin_reads_but_does_not_decide_and_keeps_its_code(self):
@@ -312,22 +315,30 @@ class Channels(_Base):
     def test_silencing_alerts_from_the_chat_needs_maintain_and_the_code(self):
         """Revisión rc14 (pista D, A2): /mute salía con solo «read» y sin código."""
         from arx import notify
-        with mock.patch("arx.modules.response.record"):
+        from arx.modules import confirm
+        ops_secret, _ = self.member("mperez", "ops", "subadmin", ["read", "maintain"])
+        accounts.bind_channel("telegram", "ops")
+        with mock.patch("arx.modules.response.record"), mock.patch.object(confirm, "_notify", lambda *a, **k: None):
             self.assertIn("código", self.telegram.handle_text("/mute 4", {}))
             self.assertFalse(notify.muted())
             later = time.time() + 31
-            self.telegram.handle_text(f"/mute 4 {code_for(self.sup_secret, later)}", {}, later)
+            self.telegram.handle_text(f"/mute 4 {code_for(ops_secret, later)}", {}, later)
+            # 0.1.2 (01-M2): con el código, silenciar queda PEDIDO; se hace al confirmarlo por otro camino
+            self.assertFalse(notify.muted(later))
+            pend = confirm.pending(later)
+            self.assertEqual(pend[0]["op"], ["mute", "4"])
+            self.assertTrue(confirm.run(pend[0]["id"], via="local", by="mperez", now=later)[0])
             self.assertTrue(notify.muted(later))
             accounts.bind_channel("telegram", "luis")
             self.assertIn("maintain", self.telegram.handle_text("/mute 2 123456", {}, later))
             self.telegram.handle_text("/mute 0", {}, later)
             self.assertFalse(notify.muted(later), "volver a encenderlas no pide nada")
 
-    def test_removing_the_bound_account_gives_the_channel_back_to_the_superadmin(self):
+    def test_removing_the_bound_account_leaves_the_channel_without_one(self):
         accounts.bind_channel("console", "luis")
         self.assertEqual(accounts.channel_account("console"), "luis")
         accounts.remove("mperez", "luis")
-        self.assertEqual(accounts.channel_account("console"), "mperez")
+        self.assertIsNone(accounts.channel_account("console"), "0.1.2: ya no vuelve al superadmin")
         self.assertFalse(accounts.bind_channel("console", "nadie")[0])
         self.assertFalse(accounts.bind_channel("correo", "mperez")[0])
 

@@ -1947,7 +1947,7 @@ IOSchedulingClass=best-effort
 IOSchedulingPriority=0
 OOMScoreAdjust=-1000
 MemoryMin=32M
-MemoryMax=256M
+MemoryMax=512M
 TasksMax=16
 # It reads /proc and the marked places and writes its state; nothing else.
 ProtectSystem=strict

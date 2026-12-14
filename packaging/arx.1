@@ -129,6 +129,10 @@ asks for an account with maintain. Without a duration: whether Arx is paused.
 .B resume
 End the maintenance pause now (it only hardens: asks for nothing).
 .TP
+.BR "confirm " [ \fIid\fP ] " [" \-\-discard ]
+What loosens, when asked from Telegram or the web console, is a request: it is done when someone with that permission
+confirms it from somewhere else. Here, with an account; without an id, what is waiting.
+.TP
 .BR "authorize-upgrade " [ \-\-to " \fIversion\fP | " \-\-remove ]
 Allow going back to exactly that older Arx, or removing it, for 15 minutes (an account with configure; every channel is
 told). Without it the package scripts refuse to downgrade or uninstall; on Debian and Ubuntu a dpkg hook also stops
@@ -203,7 +207,7 @@ and
 .B undo
 change one of them, checking the service and undoing it if it fails. off, apply and undo ask for an account.
 .TP
-.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | modules ]"
+.BR "protect " [ status | on | off | unlock " [" \-\-minutes " N] | lock | adopt | modules ]"
 Self-protection: systemd refuses a manual stop, the guard leaves only on a shutdown, an Arx update or a window opened with an account, and
 where the bpf LSM is active nobody outside Arx can signal, trace, freeze or kill it. off and unlock ask for an account.
 .B "protect modules"

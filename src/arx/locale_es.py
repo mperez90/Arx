@@ -955,8 +955,6 @@ ES = {
         "no enrolado o sin Business",
     "could not reach the console: {e}":
         "no se pudo contactar la consola: {e}",
-    "Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nAny other text goes to the model, if there is one. It cannot act.":
-        "Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.",
     "Too many failed codes: none accepted for another {v} min.":
         "Demasiados códigos fallidos: no acepto ninguno hasta dentro de {v} min.",
     "Wrong or already used code. Nothing was done.":
@@ -6694,16 +6692,12 @@ ES = {
         'clave de seguridad cambiada',
     'unknown or disabled account':
         'cuenta desconocida o desactivada',
-    'wrong key':
-        'clave incorrecta',
     'Security key: ':
         'Clave de seguridad: ',
     '{name} authorized: {action}':
         '{name} autorizó: {action}',
     'unknown account':
         'cuenta desconocida',
-    'too many failed codes for {name}: none accepted for another {m} min':
-        'demasiados códigos fallidos para {name}: no se acepta ninguno durante {m} min más',
     'wrong or already used code':
         'código incorrecto o ya usado',
     'the role is admin or subadmin (there is only one superadmin: use transfer)':
@@ -6712,8 +6706,6 @@ ES = {
         '🚨 Arx: {a} pide el puesto de superadmin ({n} de {m} admins). El superadmin puede vetarlo con  arx account veto',
     'nobody is asking for the role':
         'nadie está pidiendo el puesto',
-    'account {name}: wrong security key':
-        'cuenta {name}: clave de seguridad incorrecta',
     '⛔ {name} has no «{perm}» permission for this':
         '⛔ {name} no tiene el permiso «{perm}» para esto',
     '{name} has no «{perm}» permission for {action}':
@@ -6750,8 +6742,6 @@ ES = {
         'cuenta {name}: semilla de recuperación incorrecta',
     'the recovery words do not match':
         'las palabras de recuperación no coinciden',
-    'account {name}: too many failed codes, locked for 15 min':
-        'cuenta {name}: demasiados códigos fallidos, bloqueada 15 min',
     'It passes at {at} UTC unless vetoed.':
         'Pasa a las {at} UTC si nadie lo veta.',
     'Arx account: ':
@@ -7004,8 +6994,6 @@ ES = {
         'Palabra de autorización anterior: ',
     "Arx's self-protection now works with the Arx accounts ({names}); the authorization word no longer opens it":
         'La autoprotección de Arx ya funciona con las cuentas de Arx ({names}); la palabra de autorización ya no la abre',
-    '  ⚠ self-protection did not take the change yet ({why}): the next valid  arx protect unlock  will.':
-        '  ⚠ la autoprotección aún no tomó el cambio ({why}): lo tomará la siguiente apertura válida de  arx protect unlock.',
     "Arx's self-protection took the account changes made by {by} (accounts: {names})":
         'La autoprotección de Arx tomó los cambios de cuentas que hizo {by} (cuentas: {names})',
     '🚨 This server is governed by Arx accounts and their file is missing or damaged: nothing can be authorized. Put /etc/arx/accounts.json back from a backup, or  sudo arx account init <name>':
@@ -7204,4 +7192,126 @@ ES = {
         'pide PIN',
     '⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is on this server: root could compute it. Each of them:  sudo arx account key add  (an SSH key or, better, a FIDO2 hardware key)':
         '⚠ Sin llave: {names}. Para lo crítico su segundo factor es el código de 6 dígitos, cuyo secreto está en este servidor: root podría calcularlo. Cada una:  sudo arx account key add  (una llave SSH o, mejor, una llave de hardware FIDO2)',
+    "Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)":
+        'El gate de Arx no contestó: no se autorizó nada (¿corre arx-gate?  systemctl status arx-gate)',
+    'unknown or disabled account, or it has no permission for this':
+        'cuenta desconocida o desactivada, o sin permiso para esto',
+    '⚠ Self-protection still holds the accounts from before and does not take this one: nothing can be authorized with it yet. If those accounts are really gone, restart the gate (every channel is told):  sudo systemctl restart arx-gate':
+        '⚠ La autoprotección sigue con las cuentas de antes y no toma esta: todavía no se puede autorizar nada con ella. Si esas cuentas se perdieron de verdad, reinicia el gate (se avisa por todos los canales):  sudo systemctl restart arx-gate',
+    'Changed by hand, without an Arx account:':
+        'Cambiado a mano, sin una cuenta de Arx:',
+    '✓ Adopted: self-protection now holds what is on disk.':
+        '✓ Adoptado: la autoprotección ya tiene lo que hay en disco.',
+    "make yours what was changed by hand in Arx's files (an account with configure)":
+        'hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)',
+    'Nothing to adopt: the gate is not checking the Arx accounts here.':
+        'Nada que adoptar: aquí el gate no está comprobando las cuentas de Arx.',
+    '  accounts: {v}':
+        '  cuentas: {v}',
+    '  configuration: {v}':
+        '  configuración: {v}',
+    '  mode: {v}':
+        '  modo: {v}',
+    '  a maintenance pause by {v}':
+        '  una pausa de mantenimiento de {v}',
+    '✓ Nothing was changed by hand: what is on disk is what self-protection holds.':
+        '✓ Nada se cambió a mano: lo que hay en disco es lo que tiene la autoprotección.',
+    'Nothing was adopted. Put the files back, or run this again.':
+        'No se adoptó nada. Devuelve los ficheros a como estaban, o vuelve a ejecutar esto.',
+    "{by} made theirs what was changed by hand in Arx's files ({what})":
+        '{by} hizo suyo lo que se cambió a mano en los ficheros de Arx ({what})',
+    '⚠ Not adopted (your account cannot make that change): {v}':
+        '⚠ No se adoptó (tu cuenta no puede hacer ese cambio): {v}',
+    'the Arx accounts (accounts.json, secrets.json)':
+        'las cuentas de Arx (accounts.json, secrets.json)',
+    "Arx's configuration (config.json)":
+        'la configuración de Arx (config.json)',
+    "Arx's mode (mode.json)":
+        'el modo de Arx (mode.json)',
+    'the maintenance pause (pause.json)':
+        'la pausa de mantenimiento (pause.json)',
+    "writing Arx's files by hand is how someone with root would loosen it or give themselves an account. If it was you, make it yours:  sudo arx protect adopt":
+        'escribir a mano los ficheros de Arx es como alguien con root lo aflojaría o se daría una cuenta. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt',
+    'Make these changes yours? [y/N] ':
+        '¿Hacer tuyos estos cambios? [s/N] ',
+    '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
+        '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
+    '{file}: the account {by} made a change, and with it came others that account cannot make ({what}): self-protection does not take those':
+        '{file}: la cuenta {by} hizo un cambio, y con él venían otros que esa cuenta no puede hacer ({what}): la autoprotección no los toma',
+    "Arx's gate refused the credentials of {a} through {c} (from {comm})":
+        'El gate de Arx rechazó las credenciales de {a} por {c} (desde {comm})',
+    'a typo, or someone trying an Arx account':
+        'un error al teclear, o alguien probando una cuenta de Arx',
+    'account {a}: too many failed attempts through {c} in 30 days; that channel is closed for it':
+        'cuenta {a}: demasiados intentos fallidos por {c} en 30 días; ese canal queda cerrado para ella',
+    'someone is guessing its codes. Reopen it on the server:  sudo arx account reopen {a} {c}':
+        'alguien está adivinando sus códigos. Reábrelo en el servidor:  sudo arx account reopen {a} {c}',
+    "Arx's gate checked {a} for «{p}» through {c} ({f}): {what}":
+        'El gate de Arx comprobó a {a} para «{p}» por {c} ({f}): {what}',
+    "Arx's gate holds a 15-minute permit from {a} to {what}":
+        'El gate de Arx guarda un permiso de 15 minutos de {a} para {what}',
+    'remove Arx':
+        'quitar Arx',
+    'go back to Arx {to}':
+        'volver a Arx {to}',
+    '«observe» was written into mode.json without an Arx account: Arx ignores it and keeps the mode it started with':
+        'se escribió «observar» en mode.json sin una cuenta de Arx: Arx no hace caso y sigue con el modo con el que arrancó',
+    '🚨 Arx: someone wrote the mode «observe» by hand, without an Arx account. Arx ignores it.':
+        '🚨 Arx: alguien escribió a mano el modo «observar», sin una cuenta de Arx. Arx no hace caso.',
+    'the gate did not take the permit ({why}): nothing was allowed':
+        'el gate no tomó el permiso ({why}): no se permitió nada',
+    'a maintenance pause was written into pause.json without an Arx account ({by}, until {t} UTC): Arx ignores it and keeps acting':
+        'se escribió una pausa de mantenimiento en pause.json sin una cuenta de Arx ({by}, hasta las {t} UTC): Arx no hace caso y sigue actuando',
+    '🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»).':
+        '🚨 Arx: alguien escribió a mano una pausa de mantenimiento, sin una cuenta de Arx. Arx no hace caso y sigue actuando. Una pausa se empieza con  sudo arx pause  (una cuenta con «maintain»).',
+    'Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
+        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
+    '{c} is not linked to an Arx account of its own, so it only reads and hardens. To decide from it, on the server:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  and then  sudo arx account channel {c} {c}-ops':
+        '{c} no está ligado a una cuenta de Arx propia, así que solo lee y endurece. Para decidir desde ahí, en el servidor:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  y después  sudo arx account channel {c} {c}-ops',
+    'a channel acts as a dedicated subadmin account with just the permissions it needs, never as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide':
+        'un canal actúa como una cuenta de subadmin dedicada, con los permisos justos, nunca como el superadmin ni un admin (sus códigos no se teclean en un chat). Crea una:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide',
+    'This needs root:  sudo arx confirm …':
+        'Esto necesita root:  sudo arx confirm …',
+    'confirm (with an account) what was asked from Telegram or the console and loosens; without an id, what is waiting':
+        'confirmar (con una cuenta) lo que se pidió desde Telegram o la consola y afloja; sin id, lo que está esperando',
+    'the id of the request':
+        'el id de la petición',
+    'discard it instead (asks for nothing)':
+        'descartarla (no pide nada)',
+    'Usage: /confirm <id> <6-digit code>':
+        'Uso: /confirm <id> <código de 6 dígitos>',
+    'a maintenance pause of {m} min':
+        'una pausa de mantenimiento de {m} min',
+    'accept the finding {id} as normal':
+        'aceptar el hallazgo {id} como normal',
+    'switch Arx to observe mode':
+        'pasar Arx al modo observar',
+    'silence non-critical alerts for {hours} h':
+        'silenciar las alertas no críticas durante {hours} h',
+    'confirm what was asked through another channel ({ref})':
+        'confirmar lo que se pidió por otro canal ({ref})',
+    '⏳ Asked, not done yet: {what}.\nConfirm it from somewhere else within 10 min (id {id}): on the server  sudo arx confirm {id}  · with arx remote · or from your other channel.':
+        '⏳ Pedido, aún no hecho: {what}.\nConfírmalo desde otro sitio en 10 min (id {id}): en el servidor  sudo arx confirm {id}  · con arx remote · o desde tu otro canal.',
+    'asked through {via} (account {a}): {what}. Waiting for a confirmation from somewhere else (id {id})':
+        'pedido por {via} (cuenta {a}): {what}. Espera una confirmación desde otro sitio (id {id})',
+    '🔐 Arx: asked through {via}: {what}.\nIt is NOT done yet. Confirm it from somewhere else within 10 min: on the server  sudo arx confirm {id}  · or the button below, from the other channel.\nIf you did not ask for it, someone has that channel and one of its codes.':
+        '🔐 Arx: pedido por {via}: {what}.\nAún NO está hecho. Confírmalo desde otro sitio en 10 min: en el servidor  sudo arx confirm {id}  · o con el botón de abajo, desde el otro canal.\nSi no lo pediste tú, alguien tiene ese canal y uno de sus códigos.',
+    '{by} confirmed through {via} what was asked through {asked}: {what} → {res}':
+        '{by} confirmó por {via} lo que se pidió por {asked}: {what} → {res}',
+    '{by} discarded the request {id}: {what}':
+        '{by} descartó la petición {id}: {what}',
+    'discarded: {what}':
+        'descartada: {what}',
+    'Asked through {via} ({a}): {what}':
+        'Pedido por {via} ({a}): {what}',
+    'Confirm one:  sudo arx confirm <id>   ·   discard it:  sudo arx confirm <id> --discard':
+        'Confirmar una:  sudo arx confirm <id>   ·   descartarla:  sudo arx confirm <id> --discard',
+    'No request waiting with id {id} (it expires after 10 min).':
+        'No hay ninguna petición esperando con el id {id} (caduca a los 10 min).',
+    'A request is confirmed from ANOTHER place than where it was asked ({via}): on the server  sudo arx confirm {id}  · with arx remote · or from your other channel.':
+        'Una petición se confirma desde un sitio DISTINTO del que la pidió ({via}): en el servidor  sudo arx confirm {id}  · con arx remote · o desde tu otro canal.',
+    'Nothing is waiting for a confirmation.':
+        'Nada espera una confirmación.',
+    '  {id}  through {via} ({a}), {m} min left: {what}':
+        '  {id}  por {via} ({a}), quedan {m} min: {what}',
 }

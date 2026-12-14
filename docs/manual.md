@@ -1294,6 +1294,8 @@ freezing what you do:
 sudo arx pause 2h --reason "nginx upgrade"   # 5 minutes to 4 hours
 sudo arx pause                               # is Arx paused, until when, and by whom?
 sudo arx resume                              # end it now
+sudo arx confirm                             # what was asked from Telegram or the console and waits for you
+sudo arx confirm <id>                        # confirm it with your account (or  --discard)
 ```
 
 During the pause, Arx:
@@ -2576,6 +2578,7 @@ sudo arx protect                 # what protects Arx now
 sudo arx protect on              # turn it on (hardening: asks nothing)
 sudo arx protect unlock [--minutes N]   # open it for a while to stop or restart Arx (account with maintain; 5 min, at most 30)
 sudo arx protect lock            # close the window now
+sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
 sudo arx protect off             # turn it off (account)
 ```
 
@@ -3027,6 +3030,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx accept` | `[<id>] [--dir \| --children]` | accept a legitimate change (an account with `decide`) |
 | `arx pause` | `[<30m-4h>] [--reason …]` | a maintenance pause with an end (section 7.13) |
 | `arx resume` | | end the maintenance pause now |
+| `arx confirm` | `[<id>] [--discard]` | confirm, with an account, what was asked from Telegram or the console and loosens |
 | `arx authorize-upgrade` | `--to <older version>`, `--remove`, `--check upgrade\|remove [--to V]` | allow going back to an older Arx or removing it, for 15 min; `--check` is for the package scripts (section 7.12) |
 | `arx authorize` | `[<id>]` | approve a Tier 2 action (an account: section 7.12) |
 | `arx undo` | `[<id\|ip\|account>]` | list or undo anything Arx did on its own (an account: section 7.12) |

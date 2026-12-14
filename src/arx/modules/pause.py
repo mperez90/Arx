@@ -67,7 +67,18 @@ def active(now: float | None = None) -> dict | None:
     if not isinstance(p, dict) or not p.get("until"):
         return None
     if now < float(p["until"]):
-        return p
+        # revisión 0.1.2 (01-H2): pause.json lo puede escribir root. Con el gate mandando, solo vale la pausa que
+        # alguien con «maintain» empezó (su comando se lo anunció al gate); otra se ignora y, si sigue ahí, se avisa
+        from arx import accounts
+        if accounts.attested("pause", now):
+            return p
+        if accounts.unattested_alarm("pause", now):
+            _record("self_tamper", "crit", tr("a maintenance pause was written into pause.json without an Arx "
+                                               "account ({by}, until {t} UTC): Arx ignores it and keeps acting",
+                                               by=str(p.get("by") or "?")[:40], t=_hhmm(float(p["until"]))))
+            _notify(tr("🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and "
+                       "keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»)."))
+        return None
     with _lock, config.locked("pause"):
         p = config.read_json(_path(), {}) or {}
         if not p.get("until") or now < float(p["until"]):

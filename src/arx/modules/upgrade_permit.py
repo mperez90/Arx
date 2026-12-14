@@ -109,19 +109,29 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
         return False, tr("say the exact version:  --to 0.1.0rc13")
     if what == "downgrade" and not is_downgrade(to):
         return False, tr("{to} is not older than this Arx ({v}): upgrading needs no permit", to=to, v=__version__)
-    name, key, code = creds
+    name = creds[0]
+    for_gate = dict(getattr(creds, "gate", None) or {"account": creds[0], "key": creds[1], "code": creds[2]})
     cfg = cfg if cfg is not None else config.load_config()
-    p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
-    p["mac"] = _mac(p)
-    config.write_json(_path(), p)
+    extra = ""
+    if for_gate.get("grant"):
+        # 0.1.2 (01-H3): el permiso lo guarda el gate en su memoria, con el pase que él mismo dio a esa cuenta. Ya no
+        # es un fichero firmado con un HMAC cuya llave está en secrets.json (root lo falsificaba)
+        r = selfprotect.ask_gate({"op": "permit", "grant": for_gate["grant"], "what": what,
+                                  "to": to if what == "downgrade" else None}, timeout=15) or {}
+        if not r.get("ok"):
+            return False, tr("the gate did not take the permit ({why}): nothing was allowed", why=r.get("why") or "?")
+        if what == "remove":
+            extra = tr(" The self-protection window is open too.")
+    else:
+        p = {"what": what, "to": to if what == "downgrade" else None, "until": now + TTL_S, "by": name}
+        p["mac"] = _mac(p)
+        config.write_json(_path(), p)
     detail = (tr("{by} allowed removing Arx for 15 min", by=name) if what == "remove" else
               tr("{by} allowed going back to Arx {to} for 15 min", by=name, to=to))
     _record("upgrade_permit", "high", detail, by=name, what=what, to=to)
     _notify("⚠ Arx: " + detail + ". " + tr("If it wasn't you, someone has that account's key and code."))
-    extra = ""
-    if what == "remove" and selfprotect.settings(cfg)["enabled"]:   # quitarlo pasa por parar el servicio
-        r = selfprotect.ask_gate({"op": "unlock", "account": name, "key": key, "code": code,
-                                  "minutes": TTL_S // 60}, timeout=15) or {}
+    if not for_gate.get("grant") and what == "remove" and selfprotect.settings(cfg)["enabled"]:
+        r = selfprotect.ask_gate({"op": "unlock", **for_gate, "minutes": TTL_S // 60}, timeout=15) or {}
         extra = (tr(" The self-protection window is open too.") if r.get("ok") else
                  tr(" ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect "
                     "unlock", why=r.get("why") or "?"))
@@ -131,10 +141,30 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
 
 
 # ── comprobar (los scripts del paquete y el guardián) ────────────────────────
+def _gate_permit(what: str, to: str | None) -> tuple[bool, dict | None]:
+    """(¿manda el gate?, su permiso vigente para eso). Manda si contesta y tiene cuentas en su foto: entonces la
+    verdad de «este servidor se gobierna con cuentas» es suya, no de /etc/arx (revisión 0.1.2, 01-H3: borrando
+    accounts.json y la marca `accounts_since`, quitar Arx no pedía nada)."""
+    from arx.modules import selfprotect
+    r = selfprotect.ask_gate({"op": "permit_check", "what": what, "to": to})
+    if not r or not r.get("accounts"):
+        return False, None
+    return True, r.get("permit") if isinstance(r.get("permit"), dict) else None
+
+
+def governed() -> bool:
+    """¿Hay cuentas, según el disco o según el gate?"""
+    from arx import accounts
+    return accounts.governed()
+
+
 def permitted(what: str, to: str | None = None, now: float | None = None) -> dict | None:
     """El permiso vigente para eso exactamente, o None. Sin cuentas no hacen falta permisos (lo de siempre): {}."""
     from arx import accounts
     now = time.time() if now is None else now
+    ruled, p = _gate_permit(what, to)
+    if ruled:       # 01-H3: donde el gate conoce cuentas, él dice si hay permiso (aunque en disco ya no haya cuentas)
+        return p
     if not accounts.exist():
         return {}
     p = _file_permit(now)
@@ -151,7 +181,7 @@ def check(what: str, to: str | None = None, now: float | None = None) -> tuple[b
     from arx import accounts
     try:
         if what == "upgrade":
-            if (not to or not valid_version(to)) and accounts.exist():
+            if (not to or not valid_version(to)) and accounts.governed():
                 _record("upgrade_refused", "high", tr("package: a version Arx cannot read ({to}): refused",
                                                       to=str(to)[:60]), what=what)
                 return False, tr("arx: the package version cannot be read ({to}): refused", to=str(to)[:60])
@@ -174,7 +204,8 @@ def _check(what: str, to: str | None, now: float | None) -> tuple[bool, str]:
             _record("upgrade_permit_used", "high", used, what=what, to=to, by=p.get("by"))
             _notify("⚠ Arx: " + used + ".")
             try:   # el prerm, el preinst, el gancho de dpkg y el guardián lo comprueban: un aviso, no cuatro
-                config.write_json(_path(), {**p, "used_at": time.time() if now is None else now})
+                if not p.get("gate"):          # el del gate ya lo apunta él
+                    config.write_json(_path(), {**p, "used_at": time.time() if now is None else now})
             except OSError:
                 pass
         return True, ""

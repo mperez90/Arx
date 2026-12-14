@@ -264,7 +264,7 @@ def inside(ip: str, nets: list) -> bool:
 # ── qué es cada comando ──────────────────────────────────────────────────────
 READ, OPERATE, SENSITIVE = "read", "operate", "sensitive"
 BREAKGLASS_OK = ("unlock", "blocks lift", "accept", "authorize", "undo", "unblock", "ai pending undo",
-                 "ai pending choose")
+                 "ai pending choose")   # «confirm» no: una petición caduca a los 10 min, antes que la espera
 
 
 def classify(argv: list[str]) -> tuple[str | None, str]:
@@ -318,6 +318,10 @@ def classify(argv: list[str]) -> tuple[str | None, str]:
         return READ, "pause"
     if h == "pause" and (n == 2 or (n == 4 and a[2] == "--reason")):   # rc14: aflojar con plazo
         return SENSITIVE, "pause"
+    if a == ["confirm"]:
+        return READ, "confirm"
+    if h == "confirm" and n == 2:   # 0.1.2 (01-M2): confirmar lo pedido desde un canal
+        return SENSITIVE, "confirm"
     if a == ["resume"]:
         return OPERATE, "resume"
     if h == "config":
@@ -476,20 +480,40 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
         print("⛔ " + why)
         return 2
     word = None
-    if level in (OPERATE, SENSITIVE):
+    grant = None
+    if acct and level == SENSITIVE:
+        # 0.1.2 (01-H2): la clave y el segundo factor de la cuenta se comprueban JUNTOS (los comprueba el gate si
+        # manda; antes, el código y luego la clave contra accounts.json). 01-M1: los fallos cuentan por (cuenta,
+        # equipo). Con una cuenta con llaves y algo crítico, el segundo factor es la firma de una de ellas
+        problem, grant = accounts.session_auth(
+            acct, perm_for(level, name), shown, lambda: code or _ask(tr("Your 6-digit code: "), False, stdin),
+            lambda: _ask(tr("Security key: "), True, stdin), lambda prompt: _ask(prompt, False, stdin),
+            channel=f"remote:{did}")
+        if problem:
+            _record("remote_command", "high", tr("arx remote ({name}, {origin}): wrong word for «{cmd}»",
+                                                 name=dev.get("name"), origin=origin, cmd=shown),
+                    allowed=False, level=level, **base)
+            disabled = _wrong_word(did, now)
+            _notify(tr("⚠ arx remote: wrong authorization word from {name} ({origin}) for «{cmd}».", name=dev.get("name"),
+                       origin=origin, cmd=shown) + ("\n" + tr("The device is now disabled: re-enable it on the server "
+                                                               "with  arx remote enable {id}", id=did) if disabled else ""),
+                    cfg)
+            print("⛔ " + problem)
+            return 2
+    elif level in (OPERATE, SENSITIVE):
         typed = code or _ask(tr("Your 6-digit code: "), False, stdin)
         # 01-M1: los fallos cuentan por (cuenta, equipo): una llave robada no bloquea la terminal ni a otro equipo
-        problem = accounts.check_code(acct, typed, channel=f"remote:{did}") if acct else _code_ok(typed)
+        problem = accounts.check_code(acct, typed, channel=f"remote:{did}", perm=perm_for(level, name)) if acct \
+            else _code_ok(typed)
         if problem:
             _record("remote_command", "med", tr("arx remote ({name}, {origin}): wrong code for «{cmd}»",
                                                 name=dev.get("name"), origin=origin, cmd=shown),
                     allowed=False, level=level, **base)
             print("⛔ " + problem)
             return 2
-    if level == SENSITIVE:
-        word = _ask(tr("Security key: ") if acct else tr("Authorization word: "), True, stdin)
-        ok_word = accounts.verify_pw(word, accounts.load()["accounts"][acct].get("pw")) if acct else \
-            bool(cfg.get("auth_word")) and config.verify_word(word, cfg.get("auth_word", {}))
+    if level == SENSITIVE and not acct:
+        word = _ask(tr("Authorization word: "), True, stdin)
+        ok_word = bool(cfg.get("auth_word")) and config.verify_word(word, cfg.get("auth_word", {}))
         if not ok_word:
             _record("remote_command", "high", tr("arx remote ({name}, {origin}): wrong word for «{cmd}»",
                                                  name=dev.get("name"), origin=origin, cmd=shown),
@@ -521,7 +545,7 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
     if argv[:2] in (["remote", "queue"], ["remote", "log"]):
         return print_queue() if argv[1] == "queue" else print_log()
     if acct:   # ya autenticado: los comandos no vuelven a preguntar, y solo para lo que su rol permite
-        with accounts.preauthorized(acct):
+        with accounts.preauthorized(acct, grant or accounts._GATE.get("grant")):
             return _run_cli(argv, None)
     return _run_cli(argv, word)
 

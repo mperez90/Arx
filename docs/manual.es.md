@@ -1308,6 +1308,8 @@ lo que haces:
 sudo arx pause 2h --reason "actualizar nginx"   # de 5 minutos a 4 horas
 sudo arx pause                                  # ¿está Arx en pausa, hasta cuándo y quién la puso?
 sudo arx resume                                 # terminarla ya
+sudo arx confirm                                # lo que se pidió desde Telegram o la consola y te espera
+sudo arx confirm <id>                           # confirmarlo con tu cuenta (o  --discard)
 ```
 
 Durante la pausa, Arx:
@@ -2615,6 +2617,7 @@ sudo arx protect                 # qué protege a Arx ahora
 sudo arx protect on              # encenderla (endurecer: no pide nada)
 sudo arx protect unlock [--minutes N]   # abrirla un rato para parar o reiniciar Arx (cuenta con maintain; 5 min, como mucho 30)
 sudo arx protect lock            # cerrar la ventana ya
+sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
 sudo arx protect off             # apagarla (cuenta)
 ```
 
@@ -3075,6 +3078,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx accept` | `[<id>] [--dir \| --children]` | aceptar un cambio legítimo (una cuenta con `decide`) |
 | `arx pause` | `[<30m-4h>] [--reason …]` | una pausa de mantenimiento con final (sección 7.13) |
 | `arx resume` | | terminar ya la pausa de mantenimiento |
+| `arx confirm` | `[<id>] [--discard]` | confirmar, con una cuenta, lo que se pidió desde Telegram o la consola y afloja |
 | `arx authorize-upgrade` | `--to <versión anterior>`, `--remove`, `--check upgrade\|remove [--to V]` | permitir volver a un Arx anterior o quitarlo, durante 15 min; `--check` es para los scripts del paquete (sección 7.12) |
 | `arx authorize` | `[<id>]` | aprobar una acción Tier 2 (cuenta) |
 | `arx undo` | `[<id\|ip\|cuenta>]` | listar o deshacer lo que Arx hizo por su cuenta (cuenta) |

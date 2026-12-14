@@ -33,13 +33,17 @@ HELP = (tr("Commands:\n/status · /findings · /pending · /report\n"
            "With your 6-digit code:\n/authorize <id> <code>\n"
            "/unlock <account> <code>\n/accept <id> <code>\n"
            "/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n"
+           "What loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from "
+           "somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked "
+           "from the console\n"
            "Any other text goes to the model, if there is one. It cannot act."))
 
 
 # Los comandos en español siguen valiendo, sea cual sea el idioma de la salida
 _ALIASES = {"/ayuda": "/help", "/estado": "/status", "/hallazgos": "/findings", "/pendientes": "/pending",
             "/informe": "/report", "/callar": "/mute", "/autorizar": "/authorize", "/desbloquear": "/unlock",
-            "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume"}
+            "/aceptar": "/accept", "/modo": "/mode", "/pausa": "/pause", "/pausar": "/pause", "/reanudar": "/resume",
+            "/confirmar": "/confirm"}
 _MODES = {"observe": False, "protect": True, "observar": False, "proteger": True}
 
 
@@ -134,6 +138,17 @@ def _check_code(code: str, now: float | None = None, perm: str = "decide") -> st
     st["last_counter"], st["throttle"] = counter, e
     _save(st)
     return None
+
+
+def _loosen(op: list, perm: str, what: str, now: float | None, run) -> str:
+    """Lo que afloja, pedido desde el chat con el código de su cuenta ya comprobado. Revisión 0.1.2 (01-M2): no se
+    ejecuta; queda como una petición que se confirma por otro camino (arx.modules.confirm). Sin cuentas todavía, o si
+    el dueño eligió `channels.loosen = code`, se ejecuta como antes."""
+    from arx import accounts
+    from arx.modules import confirm
+    if not confirm.needed():
+        return run()
+    return confirm.reply(confirm.request("telegram", accounts.channel_account("telegram"), perm, op, what, now))
 
 
 # ── comandos ─────────────────────────────────────────────────────────────────
@@ -348,14 +363,30 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
             if problem:
                 return problem
             response.record({"kind": "telegram_command", "detail": f"/mute {hours}", "by": _by()})
-        notify.mute(int(hours), now)
-        return tr("Non-critical alerts silenced for {hours} h. Critical ones still arrive.",
-                  hours=hours) if int(hours) else tr("Alerts on.")
+
+            def mute() -> str:
+                notify.mute(int(hours), now)
+                return tr("Non-critical alerts silenced for {hours} h. Critical ones still arrive.", hours=hours)
+            return _loosen(["mute", hours], "maintain", tr("silence non-critical alerts for {hours} h", hours=hours),
+                           now, mute)
+        notify.mute(0, now)
+        return tr("Alerts on.")
     if cmd == "/resume":   # rc14: terminar la pausa endurece (operate), sin código
         if (no := _may("operate")):
             return no
         from arx.modules import pause
         return pause.end(_by())[1]
+    if cmd == "/confirm":   # 0.1.2 (01-M2): confirmar AQUÍ lo que se pidió por otro canal (la consola)
+        from arx.modules import confirm
+        if len(args) != 2:
+            return tr("Usage: /confirm <id> <6-digit code>")
+        entry = confirm.find(args[0], now)
+        if entry is None or entry.get("via") == "telegram":
+            return confirm.run(args[0], via="telegram", by=_by(), now=now)[1]   # dice por qué no, sin gastar un código
+        problem = _check_code(args[1], now, str(entry.get("perm") or "decide"))
+        if problem:
+            return problem
+        return confirm.run(args[0], via="telegram", by=_by(), now=now)[1]
     if cmd not in ("/authorize", "/unlock", "/accept", "/mode", "/pause"):
         return tr("I don't know that command. ") + HELP
     if len(args) != 2:
@@ -370,7 +401,9 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         problem = _check_code(code, now, "maintain")
         if problem:
             return problem
-        return pause.start(secs, tr("from Telegram"), _by(), now)[1]
+        return _loosen(["pause", str(secs), tr("from Telegram")], "maintain",
+                       tr("a maintenance pause of {m} min", m=secs // 60), now,
+                       lambda: pause.start(secs, tr("from Telegram"), _by(), now)[1])
     # rc14: «/mode protect» endurece (operate); todo lo demás de aquí afloja (decide). Ambos, con código
     problem = _check_code(code, now, "operate" if cmd == "/mode" and target in _MODES and _MODES[target] else "decide")
     if problem:
@@ -382,18 +415,27 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
                   detail=item['detail'], executed=item.get('executed', '—')) if item else tr("No pending action with id {target}.",
                                                                                               target=target)
     if cmd == "/unlock":
-        done = response.unlock_account(target)
-        return tr("Account {target}: {done}", target=target, done=done) if done else tr("Arx has not locked account {target}.",
-                                                          target=target)
+        def unlock() -> str:
+            done = response.unlock_account(target)
+            return tr("Account {target}: {done}", target=target, done=done) if done else \
+                tr("Arx has not locked account {target}.", target=target)
+        return _loosen(["unlock", target], "decide", tr("unlock the account {user}", user=redact.printable(target)),
+                       now, unlock)
     if cmd == "/accept":
-        msg = response.accept(target, by=_by())
-        return msg or tr("No acceptable finding with id {target}.", target=target)
+        return _loosen(["accept", target], "decide", tr("accept the finding {id} as normal",
+                                                        id=redact.printable(target)), now,
+                       lambda: response.accept(target, by=_by())
+                       or tr("No acceptable finding with id {target}.", target=target))
     if target not in _MODES:
         return tr("Usage: /mode observe|protect <code>")
-    set_mode(target)
     if not _MODES[target]:   # rc7: observar no apaga la defensa de lo inequívoco
-        return tr("Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, ransomware, "
-                  "a reverse shell, brute force) is still contained; what is only new is just alerted.", target=target)
+        def observe() -> str:
+            set_mode(target)
+            return tr("Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, "
+                      "ransomware, a reverse shell, brute force) is still contained; what is only new is just alerted.",
+                      target=target)
+        return _loosen(["mode", "observe"], "decide", tr("switch Arx to observe mode"), now, observe)
+    set_mode(target)
     return tr("Mode {target}: applies on the next sweep.", target=target)
 
 
@@ -425,6 +467,11 @@ def _confirm_with_code(token: str, code: str, now: float | None = None) -> str:
     if problem:
         return problem
     _set_awaiting(None, now)
+    if entry and (entry.get("action") in actions.LOOSEN - {"confirm"}
+                  or entry.get("action") in ("pending_undo", "pending_choose")):
+        # 0.1.2 (01-M2): un botón que afloja, con el código ya comprobado, también es una petición
+        return _loosen(["button", token], actions.perm_for(entry), actions.describe(entry), now,
+                       lambda: actions.execute(token, by=_by(), code_ok=True, now=now)[1])
     _ok, msg = actions.execute(token, by=_by(), code_ok=True, now=now)
     return msg
 
@@ -480,6 +527,22 @@ def effective_enforce(started_with: bool | None) -> bool:
         return False
     mode = config.read_json(_mode_path(), {}).get("mode")
     if mode in _MODES:
+        if not _MODES[mode]:
+            # revisión 0.1.2 (01-H2): mode.json lo puede escribir root. «Observar» afloja: con el gate mandando, solo
+            # vale si lo dejó alguien con cuenta (el comando se lo anunció al gate). «Proteger» endurece: siempre
+            from arx import accounts
+            if not accounts.attested("mode"):
+                if accounts.unattested_alarm("mode"):
+                    from arx.modules import response
+                    response.record({"kind": "self_tamper", "sev": "crit",
+                                     "detail": tr("«observe» was written into mode.json without an Arx account: Arx "
+                                                  "ignores it and keeps the mode it started with")})
+                    try:
+                        notify.send(tr("🚨 Arx: someone wrote the mode «observe» by hand, without an Arx account. Arx "
+                                       "ignores it."), config.load_config(), budget_s=20)
+                    except Exception:  # noqa: BLE001 - el aviso no decide el modo
+                        pass
+                return bool(started_with)
         return _MODES[mode]
     return bool(started_with)
 

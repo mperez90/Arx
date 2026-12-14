@@ -280,11 +280,30 @@ def _channel_kind(channel: str) -> str:
     return str(channel).split(":", 1)[0]
 
 
-def check_code(name: str, code: str, now: float | None = None, channel: str = LOCAL) -> str | None:
+def _activate_if_pending(name: str) -> None:
+    """El gate acaba de dar por bueno el primer código de una cuenta «pendiente»: pasa a «activa» y se le anuncia."""
+    with config.locked("accounts"):
+        d = load()
+        a = d["accounts"].get(name)
+        if not a or a.get("status") != "pending":
+            return
+        a["status"] = "active"
+        _save(d)
+    announce("accounts", [name])
+
+
+def check_code(name: str, code: str, now: float | None = None, channel: str = LOCAL,
+               perm: str | None = None) -> str | None:
     """None si el código de esa cuenta vale (y lo gasta); si no, por qué. Los fallos cuentan por (cuenta, canal): un
     canal en espera no afecta a los demás, y un código rechazado por la espera no se gasta."""
     now = _now() if now is None else now
     notes: list[tuple] = []
+    if gate_rules():   # 01-H2 y 01-L3: un solo verificador y un solo contador; el código vale una vez en total
+        r = _gate_code(name, code, perm or "accounts", channel)
+        if not r or not r.get("ok"):
+            return tr("wrong or already used code") if r and r.get("why") == "denied" else _gate_why(name, channel, r)
+        _activate_if_pending(name)
+        return None
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
@@ -322,6 +341,8 @@ def reopen(name: str, channel: str | None = None) -> tuple[bool, str]:
         for c in gone:
             box.pop(c, None)
         _save(d)
+    if _GATE["seen"]:   # con el gate mandando, los fallos están en su memoria
+        _ask_gate({"op": "reopen", "grant": _GATE["grant"], "account": name, "channel": channel})
     what = channel or tr("every channel")
     _record("account_channel_reopened", "med", tr("account {name}: {channel} reopened after failed attempts", name=name,
                                                   channel=what), account=name, channel=channel)
@@ -380,6 +401,7 @@ def key_add(name: str, line: str, label: str = "", pin: bool = False) -> tuple[b
                                    "label": " ".join(str(label or k["comment"] or "").split())[:40],
                                    "pin": bool(pin), "added_at": _iso(_now())}]
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_key_added", "high", tr("account {name}: key {id} enrolled ({type}, {fp})", name=name, id=kid,
                                             type=k["type"], fp=k["fp"]), account=name, key=kid)
     _notify(tr("🔑 Arx: the account {name} enrolled a key ({type}, {fp}). From now on its critical actions need a "
@@ -399,6 +421,7 @@ def key_remove(name: str, kid: str) -> tuple[bool, str]:
             return False, tr("the account {name} has no key {id}", name=name, id=kid)
         a["keys"] = keep
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_key_removed", "high", tr("account {name}: key {id} removed ({n} left)", name=name, id=kid,
                                               n=len(keep)), account=name, key=kid)
     _notify(tr("🔑 Arx: a key of the account {name} was removed ({n} left).", name=name, n=len(keep))
@@ -501,6 +524,8 @@ def warning(cfg: dict | None = None) -> str | None:
                         "can. Invite an admin:  sudo arx account invite <name> --role admin"))
     if (kw := key_warning()):   # 0.1.2 (01-H1)
         lines.append(kw)
+    if (cw := channel_warning(cfg)):   # 0.1.2 (01-M2)
+        lines.append(cw)
     return "\n".join(lines) or None
 
 
@@ -509,20 +534,29 @@ CHANNELS = ("telegram", "console")
 
 
 def channel_account(channel: str) -> str | None:
-    """La cuenta que actúa por ese canal: la ligada (arx account channel) si sigue activa; si no, el superadmin.
-    None sin cuentas (entonces vale el código del servidor de siempre)."""
+    """La cuenta que actúa por ese canal: la ligada con `arx account channel`, si es un subadmin ACTIVO. Si no, nadie.
+
+    Revisión 0.1.2 (01-M2): hasta la 0.1.1, un canal sin cuenta ligada actuaba como el superadmin; quien controlara el
+    chat y viera un código suyo tenía los permisos máximos con un solo factor. Ahora un canal sin cuenta solo lee y
+    endurece, y su cuenta es una dedicada, de subadmin, con los permisos justos: el código del superadmin no se teclea
+    nunca en un chat. (01-L4: una cuenta «pendiente», sin su primer código verificado, tampoco actúa.)"""
     d = load()
-    if not d["accounts"]:
-        return None
     name = (d.get("channels") or {}).get(channel)
     a = d["accounts"].get(name) if name else None
-    if a and a.get("status") == "active":
+    if a and a.get("status") == "active" and a.get("role") == "subadmin":
         return name
-    return owner()
+    return None
+
+
+def channel_hint(channel: str) -> str:
+    return tr("{c} is not linked to an Arx account of its own, so it only reads and hardens. To decide from it, on the "
+              "server:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide  and then  sudo arx "
+              "account channel {c} {c}-ops", c=channel)
 
 
 def bind_channel(channel: str, name: str) -> tuple[bool, str]:
-    """Liga el canal a una cuenta activa. Quien lo pide ya pasó `authorize("configure", …)`."""
+    """Liga el canal a una cuenta activa. Quien lo pide ya pasó `authorize("configure", …)`. 0.1.2 (01-M2): solo a un
+    subadmin (una cuenta dedicada al canal, con los permisos justos), nunca al superadmin ni a un admin."""
     if channel not in CHANNELS:
         return False, tr("unknown channel {c} (telegram or console)", c=channel)
     with config.locked("accounts"):
@@ -530,8 +564,13 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
         a = d["accounts"].get(name)
         if not a or a.get("status") != "active":
             return False, tr("no active account {name}", name=name)
+        if a.get("role") != "subadmin":
+            return False, tr("a channel acts as a dedicated subadmin account with just the permissions it needs, never "
+                             "as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo "
+                             "arx account invite {c}-ops --role subadmin --perms read,operate,decide", c=channel)
         d.setdefault("channels", {})[channel] = name
         _save(d)
+    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_channel", "med", tr("{c} now acts as the account {name}", c=channel, name=name),
             account=name, channel=channel)
     return True, tr("{c} now acts as the account {name}: its codes and its permissions.", c=channel, name=name)
@@ -539,18 +578,39 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
 
 def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
     """(None, cuenta) si la cuenta del canal tiene el permiso (y, si se da `code`, el código es suyo y nuevo);
-    (por qué no, cuenta) si no. El permiso se mira ANTES que el código: un código no se gasta en lo que no se puede."""
+    (por qué no, cuenta) si no. El permiso se mira ANTES que el código: un código no se gasta en lo que no se puede.
+    Un canal sin cuenta ligada (con cuentas en el servidor) lee y endurece sin código, y nada más."""
     name = channel_account(channel)
     if name is None:
-        return tr("no account"), None
+        if not load()["accounts"]:
+            return tr("no account"), None
+        if code is None and perm in ("read", "operate"):
+            return None, None
+        return channel_hint(channel), None
     a = load()["accounts"].get(name)
     if perm not in perms_of(a):
         return tr("the account {a} has no «{p}» permission", a=name, p=perm), name
     if code is not None:
-        why = check_code(name, code, now, channel=channel)
+        why = check_code(name, code, now, channel=channel, perm=perm)
         if why:
             return why, name
     return None, name
+
+
+def channel_warning(cfg: dict | None = None) -> str | None:
+    """Un canal interactivo que no tiene cuenta propia (o quedó ligado al superadmin o a un admin, como se podía hasta
+    la 0.1.1): se dice, con el comando para arreglarlo."""
+    d = load()
+    if not d["accounts"]:
+        return None
+    cfg = cfg if cfg is not None else (config.load_config() or {})
+    used = []
+    if (cfg.get("notify") or {}).get("telegram_interactive"):
+        used.append("telegram")
+    if (cfg.get("console") or {}).get("actions_from"):
+        used.append("console")
+    loose = [c for c in used if channel_account(c) is None]
+    return "\n".join("⚠ " + channel_hint(c) for c in loose) or None
 
 
 def _record(kind: str, sev: str, detail: str, **extra) -> None:
@@ -639,6 +699,7 @@ def invite(actor_name: str, name: str, display: str, role: str, perms, now: floa
                                "status": "invited", "invite": hash_pw(code.replace("-", "")),
                                "invite_until": now + INVITE_TTL_S, "created_at": _iso(now), "created_by": actor_name}
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_invited", "med", tr("account {name} ({role}) invited by {actor}", name=name, role=role,
                                           actor=actor_name), account=name, role=role, by=actor_name)
     _notify(tr("👤 Arx: {actor} invited {name} as {role}.", actor=actor_name, name=name, role=role))
@@ -653,6 +714,11 @@ def enroll(name: str, code: str, pw: str, language: str | None = None,
     problem = password_problem(pw, name)
     if problem:
         return False, problem, None, None
+    if gate_rules():   # 01-H2: el código de alta lo comprueba el gate con su foto y da el pase para completarla
+        r = _ask_gate({"op": "authorize", "account": name, "perm": "self", "invite": str(code or "")})
+        if not r or not r.get("ok"):
+            return False, tr("wrong or expired enrollment code"), None, None
+        _GATE.update(grant=r.get("grant"), account=name)
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
@@ -671,6 +737,7 @@ def enroll(name: str, code: str, pw: str, language: str | None = None,
             a.pop(k, None)
         _set_secret(name, secret)
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_enrolled", "med", tr("account {name} completed its enrollment", name=name), account=name)
     # revisión rc14 (pista D, B7): quien invita ve el código de alta; que todos sepan cuándo se completó, por si no fue
     # la persona invitada (entonces no puede entrar y debe pedir otra invitación)
@@ -700,6 +767,7 @@ def add(actor_name: str, name: str, display: str, role: str, perms, pw: str,
         d["accounts"][name] = a
         _set_secret(name, secret)
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_created", "med", tr("account {name} created as {role} by {actor}", name=name, role=role,
                                           actor=actor_name), account=name, role=role, by=actor_name)
     _notify(tr("👤 Arx: {actor} created the account {name} ({role}).", actor=actor_name, name=name, role=role))
@@ -719,6 +787,7 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
             d["channels"].pop(c)          # el canal vuelve al superadmin
         _save(d)
     _set_secret(name, None)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _drop_devices_of(name)
     _record("account_removed", "med", tr("account {name} removed by {actor}", name=name, actor=actor_name),
             account=name, by=actor_name)
@@ -738,6 +807,7 @@ def set_perms(actor_name: str, name: str, perms) -> tuple[bool, str]:
         old = list(target.get("perms") or [])
         target["perms"] = perms
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_perms", "med", tr("permissions of {name}: {old} → {new} (by {actor})", name=name,
                                         old=",".join(old) or "—", new=",".join(perms) or "—", actor=actor_name),
             account=name, by=actor_name)
@@ -767,6 +837,7 @@ def transfer_start(owner_name: str, to: str, now: float | None = None) -> tuple[
             return False, tr("the role goes to an active admin account")
         d["transfer"] = {"from": owner_name, "to": to, "at": now, "until": now + TRANSFER_TTL_S}
         _save(d)
+    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_transfer_started", "high", tr("{o} offered the superadmin role to {t}", o=owner_name, t=to))
     _notify(tr("👑 Arx: {o} offered the superadmin role to {t}. It takes effect when {t} accepts (24 h).",
                o=owner_name, t=to))
@@ -794,6 +865,7 @@ def transfer_accept(to: str, now: float | None = None) -> tuple[bool, str]:
         d.pop("transfer", None)
         d.pop("claims", None)
         _save(d)
+    announce("accounts", [to, tr_["from"]])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_transfer_done", "high", tr("{t} is now the superadmin (handed over by {o})", t=to, o=tr_["from"]))
     _notify(tr("👑 Arx: {t} is now the superadmin; {o} stays as admin.", t=to, o=tr_["from"]))
     return True, tr("you are now the superadmin; {o} stays as admin", o=tr_["from"])
@@ -814,6 +886,7 @@ def claim(admin_name: str, now: float | None = None) -> tuple[bool, str]:
         if len(c["by"]) >= EMERGENCY_ADMINS and not c.get("since"):
             c["since"] = now
         _save(d)
+    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     due = c.get("since")
     _record("account_claim", "high", tr("{a} asked for the superadmin role ({n}/{m})", a=admin_name, n=len(c["by"]),
                                         m=EMERGENCY_ADMINS))
@@ -830,6 +903,7 @@ def veto(owner_name: str) -> tuple[bool, str]:
             return False, tr("only the superadmin can veto")
         had = d.pop("claims", None)
         _save(d)
+    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     if not had:
         return False, tr("nobody is asking for the role")
     _record("account_claim_vetoed", "high", tr("the superadmin {o} vetoed the claim for the role", o=owner_name))
@@ -861,6 +935,7 @@ def process_claims(now: float | None = None) -> str | None:
         d["accounts"][new]["role"] = "superadmin"
         d.pop("claims", None)
         _save(d)
+    announce("accounts", [new])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_succession", "crit", tr("emergency succession: {n} is now the superadmin", n=new))
     _notify(tr("👑 Arx: emergency succession done, {n} is now the superadmin.", n=new))
     return new
@@ -873,6 +948,12 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
     if problem:
         return False, problem, None, None
     ent = seed_entropy(seed_text)
+    if gate_rules():   # 01-H2: la semilla la comprueba el gate con el hash de su foto
+        r = _ask_gate({"op": "authorize", "account": name, "perm": "self", "seed": str(seed_text or "")})
+        if not r or not r.get("ok"):
+            _record("account_recover_failed", "high", tr("account {name}: wrong recovery seed", name=name), account=name)
+            return False, tr("the recovery words do not match"), None, None
+        _GATE.update(grant=r.get("grant"), account=name)
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
@@ -893,6 +974,7 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
             a.pop(k, None)
         _set_secret(name, secret)
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_recovered", "high", tr("account {name} recovered with its seed: new key, new code, new seed",
                                             name=name), account=name)
     _notify(tr("🔑 Arx: the account {name} was recovered with its seed (new key, new authenticator code, new seed). "
@@ -912,8 +994,214 @@ def passwd(name: str, new_pw: str) -> tuple[bool, str]:
             return False, tr("no account {name}", name=name)
         d["accounts"][name]["pw"] = hash_pw(new_pw)
         _save(d)
+    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_passwd", "med", tr("account {name} changed its security key", name=name), account=name)
     return True, tr("security key changed")
+
+
+# ── el cliente del gate (01-H2): donde corre un gate con cuentas, él comprueba ──
+_GATE: dict = {"seen": False, "grant": None, "account": None}
+
+
+def _ask_gate(req: dict, timeout: float = 20.0) -> dict | None:
+    try:
+        from arx.modules import selfprotect
+        return selfprotect.ask_gate(req, timeout=timeout)
+    except Exception:  # noqa: BLE001 - sin gate (otro sistema, una prueba) se comprueba aquí, como siempre
+        return None
+
+
+def gate_rules() -> bool:
+    """¿Corre un gate que tiene cuentas en su foto? Entonces las credenciales las comprueba él, no este proceso."""
+    st = _ask_gate({"op": "status"}, timeout=3.0)
+    if st and st.get("accounts"):
+        _see_gate()
+        return True
+    return False
+
+
+def _see_gate() -> None:
+    """Este proceso habla con un gate que manda: desde ahora le anuncia lo que escribe en los ficheros vigilados."""
+    _GATE["seen"] = True
+    if _on_write not in config._write_observers:
+        config._write_observers.append(_on_write)
+
+
+def _forget_gate() -> None:
+    """Olvida al gate (para las pruebas: cada una empieza sin haber visto ninguno)."""
+    _GATE.update(seen=False, grant=None, account=None)
+    _ATTEST.clear()
+    if _on_write in config._write_observers:
+        config._write_observers.remove(_on_write)
+
+
+def gate_was_ruling() -> bool:
+    """¿Este proceso ya vio a un gate con cuentas? (el guardián: si después calla, lo que afloja falla cerrado)"""
+    return bool(_GATE["seen"])
+
+
+def governed() -> bool:
+    """¿Este servidor se gobierna con cuentas? Lo dice el disco o, si lo borraron, la foto del gate (01-H3)."""
+    return exist() or gate_rules()
+
+
+def announce(file: str, targets=None) -> dict | None:
+    """Le dice al gate que este proceso, con el pase que tiene, acaba de cambiar ese fichero (y, en cuentas, cuáles):
+    el gate lo adopta si quien tiene el pase puede hacer ese cambio. Sin gate con cuentas, nada."""
+    if not _GATE["seen"]:
+        return None
+    req = {"op": "wrote", "file": file, "grant": _GATE["grant"]}
+    if targets is not None:
+        req["targets"] = sorted({str(t) for t in targets})
+    return _ask_gate(req, timeout=10.0)
+
+
+_ATTEST: dict = {}
+UNATTESTED_ALARM_S = 10.0     # lo que se espera al anuncio de quien escribió antes de dar por huérfano el fichero
+
+
+def attested(key: str, now: float | None = None) -> bool:
+    """¿El gate reconoce lo que hay en mode.json o pause.json como dejado por alguien con cuenta? Lo pregunta el
+    guardián antes de obedecer algo que afloja (revisión 0.1.2, 01-H2: bastaba escribir el fichero como root).
+      · sin gate con cuentas: sí, como siempre (ahí no hay autoprotección que mantener);
+      · con él: lo que diga;
+      · si este proceso ya lo vio mandar y ahora no contesta: no. Lo que afloja falla cerrado."""
+    now = _now() if now is None else now
+    r = _ask_gate({"op": "attest", "file": key}, timeout=3.0)
+    if r is None:
+        ok = not gate_was_ruling()
+    elif not r.get("accounts"):
+        ok = True
+    else:
+        _see_gate()
+        ok = bool(r.get("same"))
+    if ok:
+        _ATTEST.pop(key, None)
+    else:
+        _ATTEST.setdefault(key, {"since": now, "told": False})
+    return ok
+
+
+def unattested_alarm(key: str, now: float | None = None) -> bool:
+    """True UNA vez, cuando ese fichero lleva UNATTESTED_ALARM_S sin que el gate lo reconozca (quien lo escribe con su
+    cuenta lo anuncia en milisegundos: esperar evita avisar de una carrera)."""
+    now = _now() if now is None else now
+    st = _ATTEST.get(key)
+    if not st or st["told"] or now - st["since"] < UNATTESTED_ALARM_S:
+        return False
+    st["told"] = True
+    return True
+
+
+def session_auth(name: str, perm: str, action: str, ask_code, ask_key, ask=None,
+                 channel: str = LOCAL) -> tuple[str | None, str | None]:
+    """Lo sensible de `arx remote`: la clave de la cuenta y su segundo factor, comprobados JUNTOS (por el gate si
+    manda). Primero se pide el código y después la clave, como siempre; con una cuenta con llaves y algo crítico, la
+    clave y la firma. Devuelve (por qué no, o None; el pase del gate si lo hay)."""
+    ask = ask or _input
+    if gate_rules():
+        b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action})
+        if not b or not b.get("ok"):
+            return _gate_why(name, channel, None), None
+        req = {"op": "authorize", "account": name, "perm": perm, "action": action, "channel": channel}
+        if b.get("need") == "sig":
+            ch = b.get("challenge") or {}
+            req["key"] = ask_key()
+            req.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""),
+                                     ask), nonce=ch.get("nonce"))
+        else:
+            req["code"] = ask_code()
+            req["key"] = ask_key()
+        r = _ask_gate(req)
+        if not r or not r.get("ok"):
+            return _gate_why(name, channel, r), None
+        _GATE.update(grant=r.get("grant"), account=name)
+        if isinstance(r.get("rehash"), dict):
+            _store_rehash(name, r["rehash"])
+        return None, r.get("grant")
+    a = load()["accounts"].get(name)
+    if a and needs_key(a, perm):
+        pw = ask_key()
+        ch = challenge(name, perm, action)
+        return authenticate(name, pw, None, channel=channel, sig=sign_flow(a, ch["text"], ask), challenge=ch,
+                            perm=perm), None
+    code = ask_code()
+    return authenticate(name, ask_key(), code, channel=channel, perm=perm), None
+
+
+_WATCHED = {"config.json": "config", "mode.json": "mode", "pause.json": "pause"}
+
+
+def _on_write(path) -> None:
+    """Cada escritura de config.json, mode.json o pause.json hecha por un proceso que habla con el gate se le anuncia
+    (config._write_observers). Las de cuentas no pasan por aquí: cada operación declara qué cuentas tocó."""
+    key = _WATCHED.get(getattr(path, "name", ""))
+    if key and _GATE["seen"]:
+        try:
+            if path.parent in (config.config_dir(), config.state_dir()):
+                announce(key)
+        except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
+            pass
+
+
+def _gate_why(name: str, channel: str, r: dict | None) -> str:
+    if not r:
+        return tr("Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)")
+    why = r.get("why")
+    if why in ("locked", "closed"):
+        return _blocked_text(name, _channel_kind(channel), ("closed" if why == "closed" else "wait",
+                                                              int(r.get("wait") or 1)))
+    if why == "account":
+        return tr("unknown or disabled account, or it has no permission for this")
+    return tr("wrong security key or code")
+
+
+def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str = LOCAL,
+               key: str | None = None) -> tuple[str | None, dict]:
+    """La autenticación de la terminal contra el gate: qué factor toca, la clave y el código o la firma. Devuelve (por
+    qué no, o None; la respuesta del gate, con su pase)."""
+    b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action})
+    if not b or not b.get("ok"):
+        return _gate_why(name, channel, None), {}
+    pw = key if key is not None else ask_secret(tr("Security key: "))
+    req = {"op": "authorize", "account": name, "key": pw, "perm": perm, "action": action, "channel": channel}
+    if b.get("need") == "sig":
+        ch = b.get("challenge") or {}
+        req.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""), ask),
+                   nonce=ch.get("nonce"))
+    else:
+        req["code"] = ask(tr("Authenticator code: ")).strip()
+    r = _ask_gate(req)
+    if not r or not r.get("ok"):
+        return _gate_why(name, channel, r), {}
+    _GATE.update(grant=r.get("grant"), account=name)
+    if isinstance(r.get("rehash"), dict):
+        _store_rehash(name, r["rehash"])
+    return None, {**r, "key": pw}
+
+
+def _store_rehash(name: str, new: dict) -> None:
+    """El gate comprobó la clave y propone guardarla con el coste de scrypt de ahora: se escribe y se le anuncia."""
+    with config.locked("accounts"):
+        d = load()
+        a = d["accounts"].get(name)
+        if not a:
+            return
+        a["pw"] = new
+        _save(d)
+    announce("accounts", [name])
+    _record("account_rehashed", "info", tr("account {name}: security key stored again with the current scrypt cost",
+                                           name=name), account=name)
+
+
+def _gate_code(name: str, code: str, perm: str, channel: str, action: str = "") -> dict | None:
+    """Un código (sin clave: un canal, o el primer código de una cuenta recién creada) comprobado por el gate. Devuelve
+    su respuesta (con «ok» y el pase) o None si no contesta."""
+    r = _ask_gate({"op": "code", "account": name, "code": str(code or "").strip(), "perm": perm, "channel": channel,
+                   "action": action})
+    if r and r.get("ok"):
+        _GATE.update(grant=r.get("grant"), account=name)
+    return r
 
 
 # ── autorizar (lo usan todos los comandos que aflojan o cambian algo) ────────
@@ -1029,18 +1317,19 @@ def _rehash_if_weak(name: str, pw: str, stored: dict | None) -> bool:
     return True
 
 
-_PRE: list[str] = []
+_PRE: list[tuple] = []
 
 
 class preauthorized:
     """Dentro de una sesión ya autenticada (`arx remote`: llave + código + clave de la cuenta), los comandos no vuelven a
-    preguntar: `authorize` responde con esa cuenta, y solo para lo que su rol permite."""
+    preguntar: `authorize` responde con esa cuenta, y solo para lo que su rol permite. 0.1.2 (01-H2): con el gate
+    mandando, la sesión lleva el pase que le dio el gate y es él quien dice si esa cuenta tiene el permiso."""
 
-    def __init__(self, name: str):
-        self.name = name
+    def __init__(self, name: str, grant: str | None = None):
+        self.name, self.grant = name, grant
 
     def __enter__(self):
-        _PRE.append(self.name)
+        _PRE.append((self.name, self.grant))
         return self
 
     def __exit__(self, *exc):
@@ -1058,18 +1347,36 @@ def _input(prompt: str) -> str:
 
 def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | None = None) -> str | None:
     """Quién autoriza `action` (que pide el permiso `perm`): el nombre de la cuenta, «word» (sin cuentas todavía: la
-    palabra de siempre) o None, tras explicar por qué no. En la terminal pregunta la cuenta, su clave y su código."""
+    palabra de siempre) o None, tras explicar por qué no. En la terminal pregunta la cuenta, su clave y su segundo
+    factor. 0.1.2 (01-H2): donde corre un gate con cuentas, lo comprueba él con su foto; lo que haya en accounts.json
+    en ese momento no autoriza nada."""
     import os
+    ruled = gate_rules()
     if _PRE:
-        a = load()["accounts"].get(_PRE[-1])
-        if a and perm in perms_of(a):
-            _record("account_authorized", "info", tr("{name} authorized: {action}", name=_PRE[-1], action=action),
-                    account=_PRE[-1], perm=perm, via="session")
-            return _PRE[-1]
-        print(tr("⛔ {name} has no «{perm}» permission for this", name=_PRE[-1], perm=perm))
+        who, grant = _PRE[-1]
+        if ruled:
+            r = _ask_gate({"op": "grant_check", "grant": grant, "perm": perm})
+            ok = bool(r and r.get("ok") and r.get("account") == who)
+        else:
+            a = load()["accounts"].get(who)
+            ok = bool(a and perm in perms_of(a))
+        if ok:
+            _record("account_authorized", "info", tr("{name} authorized: {action}", name=who, action=action),
+                    account=who, perm=perm, via="session")
+            return who
+        print(tr("⛔ {name} has no «{perm}» permission for this", name=who, perm=perm))
         return None
     ask = ask or _input
     ask_secret = ask_secret or config.read_word
+    if ruled:
+        name = name or os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
+        why, r = _gate_auth(name, perm, action, ask, ask_secret)
+        if why:
+            print("⛔ " + why)
+            return None
+        _record("account_authorized", "info", tr("{name} authorized: {action}", name=name, action=action),
+                account=name, perm=perm, factor=r.get("factor"), via="gate")
+        return name
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):
@@ -1142,28 +1449,56 @@ def sign_flow(a: dict, text: str, ask=None) -> str:
     return read_signature(ask)
 
 
-def second_factor(name: str, a: dict, pw: str, perm: str, action: str, ask=None,
+def second_factor(name: str, a: dict | None, pw: str, perm: str, action: str, ask=None,
                   channel: str = LOCAL) -> tuple[str | None, dict]:
     """Pide el segundo factor que toca (la firma de una llave para lo crítico de una cuenta que tiene alguna; si no, el
-    código) y lo comprueba con la clave. Devuelve (por qué no, o None; lo escrito, para pasárselo al gate)."""
+    código) y lo comprueba con la clave: el gate si manda, este proceso si no. Devuelve (por qué no, o None; lo que se
+    le pasa después al gate: su pase, o lo escrito)."""
     ask = ask or _input
+    if gate_rules():
+        why, r = _gate_auth(name, perm, action, ask, None, channel, key=pw)
+        return why, ({"account": name, "grant": r.get("grant")} if not why else {})
+    if not a:
+        return tr("unknown or disabled account"), {}
     if needs_key(a, perm):
         ch = challenge(name, perm, action)
         sig = sign_flow(a, ch["text"], ask)
         return authenticate(name, pw, None, channel=channel, sig=sig, challenge=ch, perm=perm), \
-            {"account": name, "key": pw, "sig": sig, "challenge": ch}
+            {"account": name, "key": pw}
     code = ask(tr("Authenticator code: ")).strip()
     return authenticate(name, pw, code, channel=channel, perm=perm), {"account": name, "key": pw, "code": code}
 
 
-# ── para la autoprotección (el gate comprueba con la foto de SU arranque) ────
+# ── para la autoprotección: el gate es el único verificador (revisión 0.1.2, 01-H2) ──────────────────────────────
+# Hasta la 0.1.1, todo lo que aflojaba fuera del gate leía accounts.json en el momento: root escribía ahí una cuenta
+# «intruso» con su hash y su secreto TOTP y `authorize()` la daba por buena (PoC B de la auditoría). Ahora, donde corre
+# el gate con cuentas en su foto, quien comprueba una credencial es él, con SU foto (la de su arranque, que solo cambia
+# con un cambio autenticado), SUS contadores de códigos (un código vale una vez en total, 01-L3) y SUS fallos. Lo que
+# hay aquí abajo es esa comprobación, como funciones puras sobre la foto y un estado que el gate guarda en su memoria.
+PHOTO_FIELDS = ("pw", "role", "perms", "status", "keys", "seed", "invite", "invite_until")
+DOC_FIELDS = ("channels", "transfer", "claims")
+GRANT_TTL_S = 120          # lo que vale un pase del gate: lo justo para la acción que lo pidió
+CHALLENGES_PER_ACCOUNT = 4
+
+
+def _photo_of(a: dict) -> dict:
+    out = {k: a.get(k) for k in PHOTO_FIELDS if a.get(k) is not None}
+    if keys_of(a):   # de cada llave, lo que decide: cuál es y si pide PIN (la etiqueta y la fecha no)
+        out["keys"] = [{"id": k.get("id"), "blob": k["blob"], "pin": bool(k.get("pin"))} for k in keys_of(a)]
+    else:
+        out.pop("keys", None)
+    return out
+
+
 def snapshot() -> dict:
-    """Lo que el gate guarda al arrancar: claves (hash), roles, permisos y secretos TOTP. Un root que edite después
-    accounts.json no abre nada con eso: el gate solo adopta la foto nueva tras una apertura válida con la anterior."""
+    """Lo que el gate guarda al arrancar: claves (hash), roles, permisos, llaves públicas, semillas e invitaciones
+    (hash), los secretos TOTP y lo que decide la sucesión y los canales. Un root que edite después accounts.json no abre
+    nada con eso: el gate solo adopta lo que cambia quien tiene autoridad para cambiarlo (`adopt`)."""
     d = load()
     sec = config.load_secrets().get("accounts_totp") or {}
-    return {"accounts": {n: {k: a.get(k) for k in ("pw", "role", "perms", "status")} for n, a in d["accounts"].items()},
-            "secrets": {n: v for n, v in sec.items() if n in d["accounts"]}}
+    accts = {n: _photo_of(a) for n, a in d["accounts"].items() if isinstance(a, dict)}
+    return {"accounts": accts, "secrets": {n: v for n, v in sec.items() if n in accts and isinstance(v, str)},
+            "doc": {k: d.get(k) for k in DOC_FIELDS if d.get(k)}}
 
 
 def snapshot_print(snap: dict | None) -> str | None:
@@ -1171,57 +1506,272 @@ def snapshot_print(snap: dict | None) -> str | None:
     accts = (snap or {}).get("accounts") or {}
     if not accts:
         return None
-    raw = json.dumps({n: [a.get("pw"), a.get("role"), a.get("perms")] for n, a in sorted(accts.items())}, sort_keys=True)
+    raw = json.dumps({n: [a.get("pw"), a.get("role"), a.get("perms"), [k.get("blob") for k in keys_of(a)]]
+                      for n, a in sorted(accts.items())}, sort_keys=True)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def revoked(snap: dict, disk: dict | None, name: str, perm: str) -> bool:
-    """¿Lo de ahora en disco le quita a esa cuenta lo que la foto le daba? (borrada, deshabilitada, sin el permiso, o
-    con otra clave u otro TOTP). En la COMPROBACIÓN, quitar se respeta en el acto y lo de disco nunca abre nada. Lo que
-    se añade en disco lo toma el gate solo al adoptar la foto nueva, tras una apertura o un refresh válidos de una
-    cuenta que ya conocía (y el refresh nunca añade cuentas). Revisión rc14 (pista D, B1 y HZ#3)."""
-    if disk is None:
-        return False
-    a, d = (snap.get("accounts") or {}).get(name) or {}, (disk.get("accounts") or {}).get(name)
-    if not d or d.get("status") == "disabled" or perm not in perms_of(d):
-        return True
-    return d.get("pw") != a.get("pw") or (disk.get("secrets") or {}).get(name) != (snap.get("secrets") or {}).get(name)
+def new_state() -> dict:
+    """El estado del verificador: el último contador TOTP de cada cuenta, sus fallos por canal, los desafíos vivos y
+    los hash de clave que el propio gate propuso (migración del coste de scrypt)."""
+    return {"counters": {}, "fails": {}, "challenges": {}, "rehash": {}}
 
 
-def check_against(snap: dict, name: str, key: str, code: str, perm: str, counters: dict,
-                  now: float | None = None, disk: dict | None = None, fails: dict | None = None) -> str | None:
-    """La comprobación del gate, contra SU foto y SU contador de códigos; `disk` (lo de ahora) solo puede quitar.
-    `fails`: los fallos que recuerda el gate, por cuenta, con el mismo retroceso que la terminal (revisión 0.1.2,
-    01-M1; antes, 5 fallos y 15 min fijos). None si vale."""
+def begin(snap: dict, state: dict, name: str, perm: str, action: str, now: float | None = None) -> dict:
+    """Antes de pedir nada a la persona: qué segundo factor toca. Para lo crítico de una cuenta con llaves, un desafío
+    nuevo (queda apuntado: vale una vez). No dice si la cuenta existe: a una desconocida se le pide «el código»."""
     now = _now() if now is None else now
-    fails = {} if fails is None else fails
-    e = fails.get(name) if isinstance(fails.get(name), dict) else {}
-    if throttle.blocked(e, now, hard=False):
-        return "locked"
+    live = state.setdefault("challenges", {})
+    for n in [n for n, c in live.items() if now > float(c.get("exp") or 0)]:
+        live.pop(n, None)
     a = (snap.get("accounts") or {}).get(name)
-    if not a or a.get("status") == "disabled" or perm not in perms_of(a) or revoked(snap, disk, name, perm):
-        return "account"
+    if a and a.get("status") not in ("disabled", "invited") and needs_key(a, perm):
+        ch = challenge(name, perm, action, now)
+        mine = [n for n, c in live.items() if c.get("account") == name]
+        for n in mine[:max(0, len(mine) - CHALLENGES_PER_ACCOUNT + 1)]:
+            live.pop(n, None)
+        live[ch["nonce"]] = ch
+        return {"ok": True, "need": "sig", "challenge": {k: ch[k] for k in ("text", "nonce", "exp")},
+                "keys": [k["blob"] for k in keys_of(a)]}
+    return {"ok": True, "need": "code"}
 
-    def fail(why: str) -> str:
-        throttle.fail(e, now)
-        fails[name] = e
-        return why
-    if not verify_pw(key, a.get("pw")):
-        return fail("key")
-    counter = totp.counter_for(str(code or ""), (snap.get("secrets") or {}).get(name, ""), now)
-    if counter is None or counter <= int(counters.get(name, -1)):
-        return fail("code")
-    counters[name] = counter
-    fails.pop(name, None)
+
+def verify_request(snap: dict, state: dict, req: dict, now: float | None = None) -> tuple[str | None, dict]:
+    """La comprobación de una credencial contra la foto. `req`: account, perm, channel y lo escrito (key + code, o
+    key + sig + nonce; con mode «code», solo el código: un canal; con perm «self», el código de alta o la semilla).
+    Devuelve (None, {factor, …}) si vale; si no, («account» | «denied» | «locked» | «closed», {wait}).
+
+    Lo que haya en disco en ese momento no cuenta, ni para dar ni para quitar. Hasta la 0.1.1 «el disco solo quitaba»:
+    una cuenta borrada de accounts.json dejaba de valer en el acto. Eso servía para que un cambio de clave llegara al
+    gate; ahora cada cambio hecho con una cuenta se le anuncia y lo adopta al momento, y lo que cambie por otro camino
+    es una alarma, no una revocación: quien borre el fichero no deja al dueño sin poder gobernar Arx (01-H3)."""
+    now = _now() if now is None else now
+    name = str(req.get("account") or "")[:32]
+    perm = str(req.get("perm") or "")
+    channel = str(req.get("channel") or LOCAL)[:40]
+    code_only = req.get("mode") == "code"
+    a = (snap.get("accounts") or {}).get(name)
+    box = state.setdefault("fails", {}).setdefault(name, {}) if a else {}
+    e = box.get(channel) if isinstance(box.get(channel), dict) else {}
+    hard = channel != LOCAL
+    block = throttle.blocked(e, now, hard=hard)
+    if block:
+        return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
+
+    def fail() -> tuple[str, dict]:
+        wait = 0
+        if a is not None:
+            wait = throttle.fail(e, now)
+            box[channel] = e
+            if hard and throttle.recent(e, now) == throttle.WINDOW_MAX:
+                return "denied", {"wait": wait, "closed_now": True}
+        return "denied", {"wait": wait}
+
+    if perm == "self":   # el alta con el código de invitación, o la recuperación con la semilla: sin clave todavía
+        if "invite" in req:
+            typed = str(req.get("invite") or "").replace("-", "").upper()
+            ok = bool(a) and a.get("status") == "invited" and now <= float(a.get("invite_until") or 0) \
+                and verify_pw(typed, a.get("invite"))
+            return (None, {"factor": "invite"}) if ok else fail()
+        if "seed" in req:
+            ent = seed_entropy(str(req.get("seed") or ""))
+            ok = bool(a) and ent is not None and verify_pw(ent.hex(), a.get("seed"))
+            return (None, {"factor": "seed"}) if ok else fail()
+        return "account", {}
+    if not a or a.get("status") in ("disabled", "invited") or (perm != "accounts" and perm not in perms_of(a)):
+        return "account", {}
+    if code_only and channel in CHANNELS and (((snap.get("doc") or {}).get("channels") or {}).get(channel) != name
+                                              or a.get("role") != "subadmin"):
+        return "account", {}        # 01-M2: por un canal solo actúa su cuenta dedicada, la que el gate tiene ligada
+    key = str(req.get("key") or "")
+    if not code_only and not verify_pw(key, a.get("pw")):
+        return fail()
+    if not code_only and (req.get("sig") is not None or needs_key(a, perm)):
+        ch = state.setdefault("challenges", {}).pop(str(req.get("nonce") or ""), None)   # se gasta, valga o no
+        ok = bool(ch) and ch.get("account") == name and ch.get("perm") == perm and now <= float(ch.get("exp") or 0) \
+            and check_signature(a, ch["text"], req.get("sig"))[0]
+        if not ok:
+            return fail()
+        factor = "key"
+    else:
+        counters = state.setdefault("counters", {})
+        counter = totp.counter_for(str(req.get("code") or "").strip(), (snap.get("secrets") or {}).get(name, ""), now)
+        if counter is None or counter <= int(counters.get(name, -1)):
+            return fail()
+        counters[name] = counter
+        factor = "totp"
+    if box.get(channel):
+        throttle.ok(e)
+    out = {"factor": factor, "pw": not code_only}
+    if not code_only and weak_hash(a.get("pw")):
+        # la migración del coste de scrypt: el gate propone el hash nuevo (la clave está aquí en claro por última
+        # vez) y recuerda cuál propuso; quien llamó lo escribe y `adopt` lo acepta de esa cuenta sin más
+        out["rehash"] = state.setdefault("rehash", {})[name] = hash_pw(key)
+    return None, out
+
+
+def _succession_due(snap: dict, now: float) -> str | None:
+    """Quién recibe el puesto si la petición de emergencia de la FOTO ya cumplió su plazo con sus dos admins activos."""
+    c = (snap.get("doc") or {}).get("claims") or {}
+    accts = snap.get("accounts") or {}
+
+    def still(n) -> bool:
+        a = accts.get(n) or {}
+        return a.get("role") == "admin" and a.get("status") == "active"
+    try:
+        due = bool(c.get("since")) and now - float(c["since"]) >= EMERGENCY_WAIT_S
+    except (TypeError, ValueError):
+        due = False
+    if due and still(c.get("first")) and sum(1 for n in set(c.get("by") or []) if still(n)) >= EMERGENCY_ADMINS:
+        return c.get("first")
     return None
 
 
-def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> tuple | None:
-    """Como `authorize`, pero devuelve lo escrito para pasárselo al gate: (cuenta, clave, código) o ("word", palabra,
-    None) sin cuentas todavía. None si no se autoriza."""
+def _role_only(o: dict, w: dict) -> bool:
+    return {k: v for k, v in o.items() if k != "role"} == {k: v for k, v in w.items() if k != "role"}
+
+
+def adopt(snap: dict, disk: dict, actor: str | None, perm: str | None, state: dict | None = None,
+          now: float | None = None, service: bool = False, targets=None, full: bool = True) -> tuple[dict, list[str]]:
+    """La foto nueva tras un cambio en disco hecho por `actor` (ya comprobado por el gate, con un pase de permiso
+    `perm`), y la lista de lo que NO se adopta. Cada cambio se acepta solo si esa cuenta, tal como está en la foto DE
+    ANTES, tiene autoridad para hacerlo:
+
+      · su propia entrada (clave, llaves, TOTP, semilla, de «pendiente» a «activa»), nunca su rol ni sus permisos;
+      · crear, cambiar o borrar las cuentas que gestiona (`can_manage` antes y después del cambio);
+      · la entrega del puesto que el superadmin le ofreció, y la sucesión de emergencia cuando la pide el guardián
+        (`service`) y la foto dice que ya toca;
+      · los canales, con «configure».
+    Lo demás se queda como estaba en la foto: una cuenta «intruso» escrita a mano en accounts.json no entra aunque
+    después se abra una ventana válida (hasta la 0.1.1, entraba con la siguiente apertura), y una borrada a mano no
+    sale.
+
+    `targets`: las cuentas que la operación dice haber tocado (quien cambia su clave declara la suya y nada más). Lo
+    que cambió fuera de eso no se adopta: así un «admin intruso» escrito a mano no se cuela con el siguiente cambio
+    legítimo del superadmin, que sí podría haberlo creado. `full`: el pase llevaba la clave (no solo un código de un
+    canal): sin ella no se gestiona a nadie ni se cambia la propia clave, solo se pasa de «pendiente» a «activa»."""
+    now = _now() if now is None else now
+    old_a, new_a = snap.get("accounts") or {}, disk.get("accounts") or {}
+    old_s, new_s = snap.get("secrets") or {}, disk.get("secrets") or {}
+    old_doc, new_doc = snap.get("doc") or {}, disk.get("doc") or {}
+    me = {**old_a[actor], "name": actor} if actor in old_a else None
+    proposed = ((state or {}).get("rehash") or {})
+    manage = perm == "accounts" and me is not None and full
+    declared = None if targets is None else {str(t) for t in targets}
+    # ── cambios de rol que no son «gestionar a otro» ──
+    swap: set[str] = set()
+    tr_ = old_doc.get("transfer") or {}
+    giver = tr_.get("from")
+    if me and manage and tr_.get("to") == actor and now <= float(tr_.get("until") or 0) \
+            and (old_a.get(giver) or {}).get("role") == "superadmin" and me.get("role") == "admin" \
+            and me.get("status") == "active" and (new_a.get(actor) or {}).get("role") == "superadmin" \
+            and (new_a.get(giver) or {}).get("role") == "admin":
+        swap = {actor, giver}
+    heir = _succession_due(snap, now) if service else None
+    if heir and (new_a.get(heir) or {}).get("role") == "superadmin":
+        swap = {heir} | {n for n, a in old_a.items() if a.get("role") == "superadmin"
+                         and (new_a.get(n) or {}).get("role") == "admin"}
+    out_a, out_s, refused = {}, {}, []
+    for n in sorted(set(old_a) | set(new_a)):
+        o, w = old_a.get(n), new_a.get(n)
+        same_secret = old_s.get(n) == new_s.get(n)
+        if o == w and same_secret:
+            ok = True
+        elif declared is not None and n not in declared and n not in swap:
+            ok = False                                       # nadie dijo haber tocado esa cuenta
+        elif w is None:                                      # borrada: por quien la gestiona
+            ok = manage and can_manage(me, {**o, "name": n})
+        elif o is None:
+            ok = manage and can_manage(me, {**w, "name": n}) and w.get("status") in ("invited", "pending", "active")
+        elif n in swap and _role_only(o, w) and same_secret:
+            ok = True
+        elif n == actor:
+            activated = same_secret and {**w, "status": None} == {**o, "status": None} \
+                and (o.get("status"), w.get("status")) == ("pending", "active")
+            ok = w.get("role") == o.get("role") and w.get("perms") == o.get("perms") and (
+                (perm in ("accounts", "self") and full) or activated
+                or (same_secret and {**w, "pw": None} == {**o, "pw": None} and w.get("pw") == proposed.get(n)))
+        else:
+            ok = manage and can_manage(me, {**o, "name": n}) and can_manage(me, {**w, "name": n})
+        if ok and w is None:
+            continue
+        if ok:
+            out_a[n] = w
+            if n in new_s:
+                out_s[n] = new_s[n]
+        else:
+            refused.append(n)
+            if o is not None:
+                out_a[n] = o
+                if n in old_s:
+                    out_s[n] = old_s[n]
+    # ── lo que decide la sucesión y los canales ──
+    doc = dict(old_doc)
+    if new_doc.get("channels") != old_doc.get("channels"):
+        # ligar un canal pide «configure»; que desaparezca una ligadura (se borró su cuenta) solo quita
+        if (perm == "configure" and me is not None) or _only_removed(old_doc.get("channels"), new_doc.get("channels")):
+            _put(doc, "channels", new_doc.get("channels"))
+        else:
+            refused.append("channels")
+    if new_doc.get("transfer") != old_doc.get("transfer"):
+        if (manage and me.get("role") == "superadmin") or not new_doc.get("transfer"):   # ofrecerla, o que caduque
+            _put(doc, "transfer", new_doc.get("transfer"))
+        else:
+            refused.append("transfer")
+    if new_doc.get("claims") != old_doc.get("claims"):
+        oc, nc = old_doc.get("claims") or {}, new_doc.get("claims") or {}
+        added = set(nc.get("by") or []) - set(oc.get("by") or [])
+        try:   # el plazo de 72 h empieza cuando lo pide el segundo admin, AHORA: nadie lo escribe con fecha de antes
+            since_ok = nc.get("since") == oc.get("since") if oc.get("since") else (
+                not nc.get("since") or (len(set(nc.get("by") or [])) >= EMERGENCY_ADMINS
+                                        and abs(now - float(nc["since"])) <= 600))
+        except (TypeError, ValueError):
+            since_ok = False
+        if not nc or (manage and me.get("role") == "admin" and me.get("status") == "active" and added <= {actor}
+                      and set(oc.get("by") or []) <= set(nc.get("by") or [])
+                      and nc.get("first") == (oc.get("first") or actor) and since_ok):
+            _put(doc, "claims", nc or None)
+        else:
+            refused.append("claims")
+    return {"accounts": out_a, "secrets": out_s, "doc": doc}, refused
+
+
+def _put(doc: dict, key: str, value) -> None:
+    if value:
+        doc[key] = value
+    else:
+        doc.pop(key, None)
+
+
+def _only_removed(old, new) -> bool:
+    old, new = old or {}, new or {}
+    return all(k in old and old[k] == v for k, v in new.items())
+
+
+class Creds(tuple):
+    """Lo que devuelve `authorize_creds`: (quién, lo escrito, código) como siempre, y en `.gate` lo que se le manda al
+    gate para que lo compruebe él: su pase (si ya comprobó), la palabra (sin cuentas todavía) o lo escrito."""
+
+    def __new__(cls, who, secret=None, code=None, gate: dict | None = None):
+        self = super().__new__(cls, (who, secret, code))
+        self.gate = dict(gate or {})
+        return self
+
+
+def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds | None:
+    """Como `authorize`, pero devuelve además lo que hay que pasarle al gate (`.gate`). None si no se autoriza."""
     import os
     ask = ask or _input
     ask_secret = ask_secret or config.read_word
+    if gate_rules():
+        name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
+        why, r = _gate_auth(name, perm, action, ask, ask_secret)
+        if why:
+            print("⛔ " + why)
+            return None
+        _record("account_authorized", "info", tr("{name} authorized: {action}", name=name, action=action),
+                account=name, perm=perm, factor=r.get("factor"), via="gate")
+        return Creds(name, None, None, {"grant": r.get("grant")})
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):
@@ -1231,7 +1781,7 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> tuple 
         if not config.verify_word(w, cfg.get("auth_word", {})):
             print(tr("Wrong word. Nothing was done."))
             return None
-        return ("word", w, None)
+        return Creds("word", w, None, {"word": w})
     if lost():
         _lost_alarm(action)
         return None
@@ -1247,4 +1797,4 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> tuple 
         return None
     _record("account_authorized", "info", tr("{name} authorized: {action}", name=name, action=action), account=name,
             perm=perm, factor="key" if needs_key(a, perm) else "totp")
-    return (name, key, typed.get("code"))
+    return Creds(name, key, typed.get("code"), typed)

@@ -217,12 +217,12 @@ class GateSocket(Base):
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "luis", "key": "otra frase larga distinta",
                                          "code": "000000"})["why"], "account", "sin «maintain»")
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "mala",
-                                         "code": self._code(secret)})["why"], "key")
+                                         "code": self._code(secret)})["why"], "denied")   # 0.1.2: no dice cuál
         r = self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
                             "code": self._code(secret)})
         self.assertTrue(r["ok"])
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
-                                         "code": self._code(secret)})["why"], "code", "un código, una vez")
+                                         "code": self._code(secret)})["why"], "denied", "un código, una vez")
         st = self.handle(k, {"op": "status"})
         pol = selfprotect.StopPolicy(self.cfg)
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
@@ -254,12 +254,15 @@ class GateSocket(Base):
         with mock.patch.object(accounts, "_record", lambda *a, **kw: None), \
                 mock.patch.object(accounts, "_notify", lambda *a: None):
             accounts.passwd("mperez", "otra clave nueva y bastante larga")
-        self.assertEqual(self.handle(k, {**creds, "code": self._code(secret)})["why"], "account",
-                         "la clave de antes ya no abre: se cambió tras un robo")
+        # 0.1.2 (01-H2): lo que hay en disco ni da ni quita. La clave nueva no abre hasta que quien la cambió, con la
+        # de la foto, hace que el gate la adopte (con el gate en marcha, `arx account passwd` lo anuncia él solo:
+        # tests/test_0112_cuentas_gate.py); desde ese momento la de antes ya no abre
         self.assertEqual(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
-                                         "code": self._code(secret, 30)})["why"], "account", "la nueva, aún no")
+                                         "code": self._code(secret, -30)})["why"], "denied", "la nueva, aún no")
         r = self.handle(k, {**creds, "op": "refresh", "code": self._code(secret)})
         self.assertTrue(r["ok"], "quien la cambió, con la de su foto, hace que la adopte")
+        self.assertEqual(self.handle(k, {**creds, "code": self._code(secret, 30)})["why"], "denied",
+                         "la clave de antes ya no abre: se cambió tras un robo")
         self.assertTrue(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
                                         "code": self._code(secret, 30)})["ok"])
         for _ in range(5):

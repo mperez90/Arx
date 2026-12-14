@@ -35,7 +35,7 @@ from arx.i18n import tr
 
 TOKEN_TTL_S = 15 * 60
 MAX_TOKENS = 500
-LOOSEN = {"undo", "normal", "unlock", "recover", "lift"}
+LOOSEN = {"undo", "normal", "unlock", "recover", "lift", "confirm"}   # confirm: 0.1.2 (01-M2)
 # Pendientes cuya ejecución solo endurece: bloquear un origen o un puerto nuevo (el de SSH y las IP intocables los
 # protege response.protected_reason) o quitar SUID/SGID/capacidades a un fichero NUEVO. Todo lo demás pide código:
 # restaurar desde el vault (revisión de seguridad de la fase 5: devolvía a authorized_keys la llave que acababas de
@@ -43,7 +43,7 @@ LOOSEN = {"undo", "normal", "unlock", "recover", "lift"}
 AUTHORIZE_HARDENS = frozenset({"listen_ports", "port_scan", "auth_bruteforce", "intel_ip", "credential_guessed",
                                "reverse_shell", "suid_new", "sgid_new", "file_caps_new"})
 ACTIONS = ("undo", "normal", "authorize", "block", "keep", "unlock", "shadow", "recover", "hold", "permanent", "share",
-           "lift", "pending_undo", "pending_choose", "remote_cancel")
+           "lift", "pending_undo", "pending_choose", "remote_cancel", "confirm")
 MAX_TTL_S = 7 * 86400   # rc13: lo que decidió la IA se puede deshacer una semana (el resto, TOKEN_TTL_S)
 BLOCKABLE = ("auth_bruteforce", "port_scan", "intel_ip", "login_users", "local_auth_failure", "service_login_new",
              "credential_guessed")
@@ -180,7 +180,11 @@ def needs_code(entry: dict) -> bool:
 
 
 def perm_for(entry: dict) -> str:
-    """rc14: el permiso de cuenta que pide ese botón. Lo que pide código afloja (decide); el resto endurece (operate)."""
+    """rc14: el permiso de cuenta que pide ese botón. Lo que pide código afloja (decide); el resto endurece (operate).
+    0.1.2: confirmar una petición de otro canal pide el permiso de esa petición (pausar es «maintain»)."""
+    if entry.get("action") == "confirm":
+        from arx import accounts
+        return entry.get("perm") if entry.get("perm") in accounts.PERMS else "decide"
     return "decide" if needs_code(entry) else "operate"
 
 
@@ -197,6 +201,7 @@ def describe(entry: dict) -> str:
             "lift": tr("lift the blocks of {ref}", ref=entry.get("ref")),
             "pending_undo": tr("undo the AI decision {ref}", ref=entry.get("ref")),
             "remote_cancel": tr("cancel the remote change {ref}", ref=entry.get("ref")),
+            "confirm": tr("confirm what was asked through another channel ({ref})", ref=entry.get("ref")),
             "pending_choose": tr("choose «{opt}» instead", opt=str(entry.get("text") or entry.get("ref")))}.get(
                 entry.get("action"),
                                                                              str(entry.get("action") or "?"))
@@ -276,6 +281,9 @@ def execute(token: str, by: str, code_ok: bool = False, now: float | None = None
         return response.decide_blocks(ref, "shared", by)
     if action == "lift":
         return response.lift_blocks(ref, by)
+    if action == "confirm":   # 0.1.2 (01-M2): lo que se pidió por OTRO canal; aquí llega ya con el código comprobado
+        from arx.modules import confirm
+        return confirm.run(ref, via=str(by).split(":", 1)[0], by=by, now=now)
     if action == "remote_cancel":   # cancelar endurece: sin código
         from arx.modules import remote
         return remote.cancel(ref, by)
