@@ -416,6 +416,7 @@ class OutboundSweep(unittest.TestCase):
         self.n = netnew
         self.saved = (dict(netnew._recent), dict(netnew._swept))
         netnew._recent.clear()
+        netnew._first.clear()
         netnew._swept.clear()
         self.addCleanup(lambda: (netnew._recent.clear(), netnew._recent.update(self.saved[0]),
                                  netnew._swept.clear(), netnew._swept.update(self.saved[1])))

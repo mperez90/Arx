@@ -3107,7 +3107,8 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
 C2_TTL_MIN = None
 
 
-def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: float | None = None) -> str | None:
+def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: float | None = None,
+                   proven: bool = True) -> str | None:
     """Por qué NO se corta el par (dirección . puerto) aunque lo use el atacante, o None (revisión 0.1.2, 03-H5).
 
     · Lo intocable (selfnet: el host, sus pasarelas y resolvers, lo que el propio Arx necesita; el operador).
@@ -3137,7 +3138,7 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
         pid = f.get("pid")
         if (isinstance(pid, int) and pid in mine) or (f.get("inode") and str(f.get("inode")) in inodes):
             continue
-        if not _actors_flow(pid, uid, units, since):
+        if not _actors_flow(pid, uid, units, since, c, port, proven):
             return tr("another account or a system service also has a connection to it now: cutting it would cut "
                       "it for them too")
     if uid is not None:
@@ -3165,20 +3166,68 @@ def _actor_tree(pids) -> tuple[set[int], set[str], set[str]]:
     return tree, inodes, units
 
 
-def _actors_flow(pid, uid: int | None, units: set[str], since: float | None) -> bool:
-    """¿Es del actor un flujo que no tienen sus procesos? Solo si es de su misma cuenta (nunca root): en su sesión,
-    sí; en una unidad del sistema, si es la de sus procesos (o no se sabe cuál era) y el proceso nació después de
-    `since` (sin `since`, nunca: la cuenta de un servicio se comparte)."""
+def _actors_flow(pid, uid: int | None, units: set[str], since: float | None, ip: str = "", port: int = 0,
+                 proven: bool = True) -> bool:
+    """¿Es del actor un flujo que no tienen sus procesos ni sus descendientes? Solo si es de su misma cuenta (nunca
+    root): en su sesión, sí. En una unidad del sistema (una cuenta de servicio, que se comparte):
+      · con un C2 probado, si ese destino es NUEVO para la cuenta desde `since` (la primera señal): el worker de php-fpm
+        que nació antes del ataque y abre el canal es del atacante; lo que ya estaba en el historial de conexiones nuevas
+        de esa cuenta antes de la primera señal es de la aplicación (verificación S-S1/O-O6). El nacimiento del proceso
+        ya no cuenta: lo controla el atacante;
+      · sin prueba de C2, nunca (verificación O-N2: compartir la unidad no basta; lo prueba descender del actor)."""
     owner = _proc_uid(pid) if isinstance(pid, int) else None
     if uid is None or owner is None or owner != uid or owner == 0:
         return False
     unit = _unit_name(pid)
     if unit is None:
         return True
-    if units and unit not in units:
+    if not proven or (units and unit not in units):
         return False
-    born = procid.started_at(pid)
-    return since is not None and born is not None and born > since
+    from arx.modules import netnew
+    first = netnew.first_seen(uid, ip, port) if ip and port else None
+    return first is None or (since is not None and first >= since)
+
+
+def attack_since(uid: int | None, ip: str = "", port: int = 0) -> float | None:
+    """El comienzo del ataque para una cuenta (verificación S-S1): su primera señal en la historia de intrusiones, o la
+    primera vez que esa cuenta habló con ese destino según netnew; lo más antiguo de los dos. Nunca el nacimiento del
+    proceso, que elige el atacante."""
+    import pwd
+    found = []
+    try:
+        from arx.modules import intrusion
+        name = pwd.getpwuid(uid).pw_name if isinstance(uid, int) else None
+        actor = (intrusion.load().get("actors") or {}).get(name) if name else None
+        for sig in (actor or {}).get("signals") or []:
+            try:
+                found.append(datetime.fromisoformat(str(sig.get("at"))).timestamp())
+            except ValueError:
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from arx.modules import netnew
+        if isinstance(uid, int) and ip and port and (t := netnew.first_seen(uid, ip, port)) is not None:
+            found.append(t)
+    except Exception:  # noqa: BLE001
+        pass
+    return min(found) if found else None
+
+
+def flow_of_actor(ip: str, port: int, pids) -> bool:
+    """¿Tiene AHORA un proceso del actor (o un descendiente, o un socket compartido con ellos) un flujo con ese par?"""
+    c = selfnet.canon(ip)
+    mine, inodes, _units = _actor_tree(pids)
+    if not mine:
+        return False
+    try:
+        flows = recon.connection_owners()
+    except Exception:  # noqa: BLE001
+        return False
+    return any(f.get("state") in ("ESTABLISHED", "SYN_SENT") and f.get("remote_port") == port
+               and selfnet.canon(f.get("remote_ip")) == c
+               and ((isinstance(f.get("pid"), int) and f["pid"] in mine) or str(f.get("inode") or "") in inodes)
+               for f in flows)
 
 
 def _unit_name(pid) -> str | None:
@@ -3191,7 +3240,7 @@ def _unit_name(pid) -> str | None:
 
 
 def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid: int | None = None,
-           since: float | None = None, pids=()) -> str | None:
+           since: float | None = None, pids=(), proven: bool | None = None) -> str | None:
     """Corta la salida hacia un C2 de una intrusión confirmada (dirección . puerto, en salida y reenvío), con su
     reversión registrada. Nunca una dirección no pública, una intocable (selfnet, el operador) ni un par que use otra
     cuenta o un servicio (`c2_keep_reason`: con `uid`, lo de esa cuenta es del actor). En el kernel lleva el plazo
@@ -3202,7 +3251,8 @@ def cut_c2(ip: str, port: int, user: str, ttl_min: int | None = C2_TTL_MIN, uid:
     addr = ipaddress.ip_address(c)
     if not addr.is_global or not (isinstance(port, int) and 0 < port < 65536):
         return None
-    if (why := c2_keep_reason(c, port, uid, pids, since=since)):
+    proven = ttl_min is None if proven is None else proven
+    if (why := c2_keep_reason(c, port, uid, pids, since=since, proven=proven)):
         record({"kind": "c2_not_cut", "sev": "info", "detail": tr("C2 of the intrusion on {user}: {ip}:{port}",
                                                                    user=user, ip=c, port=port), "why": why})
         return tr("the channel to {ip}:{port} is not cut: {why}", ip=c, port=port, why=why)
@@ -3554,13 +3604,18 @@ def has_live_session(user: str, origin: str = "") -> bool:
     return _logind_session_from(uid, "")
 
 
-def session_origin_of_pid(pid) -> str | None:
+def session_origin_of_pid(pid, uid: int | None = None) -> str | None:
     """El origen de la sesión de ESTE proceso (revisión O5): su `sessionid` y `loginuid` del kernel llevan a la sesión
-    de logind de sshd que los tiene, con su líder (el sshd de la sesión) vivo y verificado. None si no se puede ligar."""
+    de logind de sshd que los tiene, con su líder (el sshd de la sesión) vivo y verificado. None si no se puede ligar.
+
+    Verificación S-N2/O-N7: solo si el `loginuid` es la cuenta del actor (`uid`). Un servicio que otra persona lanzó
+    desde su sesión (tmux, pm2, `sudo -u app …`) hereda su loginuid y su sessionid: si ese servicio se compromete, su
+    IP no es el origen de la intrusión. El caso de quien entra con su cuenta y hace `sudo -u <cuenta comprometida>`
+    queda igual: sus procesos llevan SU loginuid, no el de la cuenta, y no se toma su IP."""
     if not isinstance(pid, int) or pid <= 1:
         return None
     sid, luid = _proc_int(pid, "sessionid"), _proc_int(pid, "loginuid")
-    if sid is None or luid is None or 4294967295 in (sid, luid):
+    if sid is None or luid is None or 4294967295 in (sid, luid) or (uid is not None and luid != uid):
         return None
     for sess in logind_sessions(luid):
         if sess.get("audit") == sid and sess["remote"] and sess["service"] == "sshd" \
@@ -6162,9 +6217,9 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         actions, reverts = [], []
         own_pids = [p for p in target.get("pids") or [] if isinstance(p, int)]
         owner = next((u for p in own_pids if (u := _proc_uid(p)) is not None), None)
-        # lo que nació después de la shell en su misma unidad es suyo (un webshell: todo es www-data en php-fpm)
-        born = [t for p in own_pids if (t := procid.started_at(p)) is not None]
-        keep = c2_keep_reason(ip, port, owner, own_pids, since=min(born) if born else None) \
+        # el comienzo del ataque (su primera señal, o la primera vez que la cuenta habló con ese destino), nunca el
+        # nacimiento de la shell, que elige el atacante (verificación S-S1)
+        keep = c2_keep_reason(ip, port, owner, own_pids, since=attack_since(owner, ip, port), proven=True) \
             if isinstance(port, int) else None
         # 1) cortar el canal: el rc de `nft add element` es fiable; el de `ss -K` no lo es
         #    (devuelve 0 sin cortar nada si el kernel no trae INET_DIAG_DESTROY).

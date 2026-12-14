@@ -41,7 +41,9 @@ class Kernel(unittest.TestCase):
         self.conns, self.uids, self.records = [], {}, []
         self.units, self.born, self.parents, self.sockets = {}, {}, {}, {}
         netnew._recent.clear()
+        netnew._first.clear()
         self.addCleanup(netnew._recent.clear)
+        self.addCleanup(netnew._first.clear)
         selfnet.clear_cache()
         self.addCleanup(selfnet.clear_cache)
 
@@ -79,7 +81,9 @@ class Kernel(unittest.TestCase):
                 (response, "_unit_name", lambda pid: self.units.get(pid)),
                 (procid, "started_at", lambda pid: self.born.get(pid)),
                 (response, "_proc_stat_map", lambda: {p: (pp, 1000 + p) for p, pp in self.parents.items()}),
-                (recon, "_socket_inodes", lambda pid: set(self.sockets.get(pid, ())))]:
+                (recon, "_socket_inodes", lambda pid: set(self.sockets.get(pid, ()))),
+                # la cuenta de la prueba es «normal» (en macOS el uid 501 sale como de servicio)
+                (intrusion, "privilege", lambda user: "user")]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -134,29 +138,39 @@ class OnlyWhatTheKernelSaw(Kernel):
         self.assertIn("otra cuenta o un servicio", why)
 
     def test_a_flow_of_its_service_from_before_the_first_signal_is_respected(self):
-        # 0.1.2 (revisión, S1/O6): la cuenta de un servicio se comparte; lo que ya hablaba con ese par ANTES de la
-        # primera señal es del servicio, no del atacante
+        # la cuenta de un servicio se comparte: un destino que su historial de conexiones nuevas ya tenía ANTES de la
+        # primera señal es de la aplicación, no del atacante (verificación S-S1/O-O6)
         self.units[900], self.born[900] = "php8.2-fpm.service", 1000.0
         self.conn(900, ME.pw_uid, C2, 443)
+        netnew.remember(ME.pw_uid, C2, 443, 1500.0)
         self.assertIsNotNone(response.c2_keep_reason(C2, 443, ME.pw_uid, since=2000.0))
         self.assertIsNone(response.c2_keep_reason(C2, 443, ME.pw_uid, pids=[900], since=2000.0))   # sus procesos, no
 
-    def test_a_webshell_inside_php_fpm_is_cut(self):
-        """Revisión de la pista (S1, alta): todo es www-data dentro de php-fpm.service; la shell (5001) lanzó otro
-        programa (5002) que heredó el socket, y un tercero de la misma cuenta y unidad nació después de la primera
-        señal. Antes nada de eso se cortaba nunca."""
+    def test_a_webshell_inside_php_fpm_is_cut_even_from_an_older_worker(self):
+        """Verificación S-S1/O-O6: el nacimiento del proceso lo controla el atacante; lo que cuenta es si ese destino es
+        nuevo para la cuenta desde la primera señal. La shell (5001) lanzó otro programa (5002) con el socket
+        heredado; el worker de php-fpm (5003) nació ANTES del ataque y también abre el canal."""
         unit = "php8.2-fpm.service"
         for pid, parent in ((5000, 1), (5001, 5000), (5002, 5001), (5003, 5000)):
             self.parents[pid] = parent
             self.units[pid] = unit
-        self.born.update({5000: 100.0, 5001: 2100.0, 5002: 2110.0, 5003: 2200.0})
+        self.born.update({5000: 100.0, 5001: 2100.0, 5002: 2110.0, 5003: 150.0})
         self.conn(5002, 33, C2, 4444, inode="777")                     # el hijo, con el socket heredado
         self.sockets[5001] = {"777"}
+        netnew.remember(33, C2, 4444, 2105.0)                          # visto por primera vez con el ataque
         self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
-        self.conn(5003, 33, C2, 4444)                                  # otro proceso suyo, nacido después
+        self.conn(5003, 33, C2, 4444)                                  # el worker viejo, al mismo destino nuevo
         self.assertIsNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
-        self.conn(5000, 33, C2, 4444)                                  # el maestro, de antes: del servicio
-        self.assertIsNotNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0))
+        self.assertIsNotNone(response.c2_keep_reason(C2, 4444, 33, pids=[5001], since=2000.0, proven=False))
+
+    def test_the_reverse_shell_anchors_since_to_the_attack_not_to_its_own_birth(self):
+        """Verificación S-S1: `since` era el nacimiento de la propia shell. Ahora es la primera señal del actor o la
+        primera vez que la cuenta habló con ese destino."""
+        netnew.remember(ME.pw_uid, C2, 4444, 5000.0)
+        self.assertEqual(response.attack_since(ME.pw_uid, C2, 4444), 5000.0)
+        with mock.patch.object(intrusion, "load", lambda d=None: {"actors": {ME.pw_name: {"signals": [
+                {"at": "1970-01-01T01:00:00+00:00"}]}}}):
+            self.assertEqual(response.attack_since(ME.pw_uid, C2, 4444), 3600.0)
 
     def test_the_intrusion_cuts_the_live_c2_of_a_service_account(self):
         self.units[5001] = self.units[5002] = "php8.2-fpm.service"
@@ -199,12 +213,37 @@ class OnlyProvenC2HasNoTimeLimit(Kernel):
                                                                   "target": {"ip": "91.92.93.94", "port": 4444}}}
         intrusion._cut_c2(ME.pw_name, self.actor([signal]), extra=[(C2, 80)])   # …que nombra su script
         by_ip = {b["revert"]["ip"]: b for b in response._load_blocks()}
-        self.assertEqual({ip: b.get("decision") for ip, b in by_ip.items()}, {C2: "pending", "91.92.93.94": "pending"})
+        # verificación S-S5: que lo nombre un fichero suyo no basta (el atacante controla el fichero y la conexión):
+        # un día; el canal de la reverse shell, sin plazo
+        self.assertEqual({ip: b.get("decision") for ip, b in by_ip.items()}, {C2: None, "91.92.93.94": "pending"})
+        self.assertIsNotNone(by_ip[C2]["expires_at"])
         with mock.patch.object(intrusion, "_vaccinated", lambda ip: ip == "45.9.148.30"):
             netnew.remember(ME.pw_uid, "45.9.148.30", 8443, time.time())
             intrusion._cut_c2(ME.pw_name, self.actor())
         self.assertEqual([b.get("decision") for b in response._load_blocks() if b["revert"]["ip"] == "45.9.148.30"],
                          ["pending"])
+
+    def test_what_it_already_used_before_the_first_signal_is_not_cut(self):
+        """Verificación O-N2: sin prueba de C2, su SMTP, su pasarela de pago o su S3 (ya en su historial de netnew antes
+        de la primera señal) no se cortan; en una cuenta de servicio, solo lo que tiene un proceso del propio actor."""
+        old = time.time() - 6 * 3600
+        netnew.remember(ME.pw_uid, "45.9.148.25", 587, old)                    # su SMTP, de siempre
+        netnew.remember(ME.pw_uid, "45.9.148.25", 587, time.time())
+        actor = {"signals": [{"at": response._now().isoformat()}]}
+        out = intrusion._cut_c2(ME.pw_name, actor)
+        self.assertEqual(self.kernel, {})
+        self.assertIn("45.9.148.25:587", " ".join(out))
+        netnew.remember(ME.pw_uid, "45.9.148.26", 443, time.time())            # nuevo con el ataque
+        with mock.patch.object(intrusion, "privilege", lambda u: "service"):
+            intrusion._cut_c2(ME.pw_name, actor)                                # nadie del actor lo tiene: no
+        self.assertEqual(self.kernel, {})
+        self.parents[5001] = 1
+        self.conn(5001, ME.pw_uid, "45.9.148.26", 443)
+        actor["signals"].append({"at": response._now().isoformat(), "finding": {"kind": "executables",
+                                                                                  "target": {"pids": [5001]}}})
+        with mock.patch.object(intrusion, "privilege", lambda u: "service"):
+            intrusion._cut_c2(ME.pw_name, actor)                                # un proceso suyo sí: un día
+        self.assertIn(("c2_out4", "45.9.148.26 . 443"), self.kernel)
 
     def test_shared_looks_at_everything_remembered_not_only_since_the_first_signal(self):
         now = time.time()

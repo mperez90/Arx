@@ -7179,4 +7179,6 @@ ES = {
         "{name} está siendo depurado por root (strace, gdb): sigue protegido",
     "a root process that only root can change: accepted, so you are never locked out":
         "un proceso de root que solo root puede cambiar: se acepta, para no dejarte nunca fuera",
+    "destinations it already used before the first signal, or that no process of the attacker holds, not cut (for your review): {list}":
+        "destinos que ya usaba antes de la primera señal, o que no tiene ningún proceso del atacante, sin cortar (para que los revises): {list}",
 }

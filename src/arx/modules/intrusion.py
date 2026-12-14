@@ -176,19 +176,26 @@ def _verified_origins(user: str, ip: str, finding: dict) -> list[str]:
         return []
 
 
-def _session_origins_of(pids: list[int]) -> list[str]:
+def _session_origins_of(pids: list[int], uid: int | None = None) -> list[str]:
     """Revisión O5: el origen de los procesos del actor, por SU sesión: su sessionid y loginuid (los pone el kernel)
     llevan a su sesión de logind, y de ahí a la conexión de su sshd verificado. Lo que no se puede ligar, no se da."""
     from arx.modules import response
     out: list[str] = []
     for pid in pids[:4]:
         try:
-            ip = response.session_origin_of_pid(pid)
+            ip = response.session_origin_of_pid(pid, uid)
         except Exception:  # noqa: BLE001
             ip = None
         if ip and ip not in out:
             out.append(ip)
     return out
+
+
+def _uid_of(user: str) -> int | None:
+    try:
+        return pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return None
 
 
 def privilege(user: str) -> str:
@@ -651,7 +658,7 @@ def note(findings: list[dict], now: datetime | None = None, d: dict | None = Non
                                                              "ip", "port", "births", "start", "category",
                                                              "internal")}}})
         seen[fp] = a["signals"][-1]
-        for ip in ips + _session_origins_of(_recorded_pids(t)):
+        for ip in ips + _session_origins_of(_recorded_pids(t), _uid_of(user)):
             if ip and ip not in a["ips"]:
                 a["ips"].append(ip)
     _prune(d, now)
@@ -872,8 +879,9 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
             seen_by_kernel.append((str(t["ip"]), t["port"]))
             if fi.get("kind") in C2_EVIDENCE_KINDS:
                 evidence.add((selfnet.canon(t["ip"]), t["port"]))
-    named_ips = {selfnet.canon(ip) for ip, _port in extra or []}
     window = min(since, time.time() - netnew.KEEP_S)   # revisión S5: lo que otra cuenta usó en todo lo que se recuerda
+    service = privilege(user) == "service"
+    usual = []
     out, seen = [], set()
     for ip, port in seen_by_kernel:
         ip = selfnet.canon(ip)
@@ -882,15 +890,24 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
         seen.add((ip, port))
         if not ipaddress.ip_address(ip).is_global or netnew.shared(ip, port, uid, window):
             continue   # lo que también usa otra cuenta (un espejo, un DNS) ni se intenta; cut_c2 mira además los sockets
-        # sin plazo solo un C2 con pruebas: el canal de una reverse shell, el pool de un minero, un C2 conocido, una
-        # dirección de una vacuna, o una a la que habló y que nombran los ficheros que dejó (el cron del bot del
-        # señuelo). Lo demás que vio el kernel (sus copias, su SMTP, su LDAP) se corta con plazo: no lo elige el
-        # atacante cortar siete días los destinos de la aplicación (revisión S5)
-        proven = (ip, port) in evidence or ip in named_ips or _vaccinated(ip)
+        # sin plazo solo un C2 con pruebas: el canal de una reverse shell, el pool de un minero, un C2 conocido o una
+        # dirección de una vacuna. Que la nombren sus ficheros no basta: el atacante controla el fichero y la conexión
+        # (verificación S-S5). Lo demás que vio el kernel se corta con plazo, y nunca lo que la cuenta ya usaba antes
+        # de la primera señal (su SMTP, su pasarela de pago, su S3); en una cuenta de servicio, solo si lo tiene un
+        # proceso del propio actor (verificación O-N2)
+        proven = (ip, port) in evidence or _vaccinated(ip)
+        if not proven:
+            first = netnew.first_seen(uid, ip, port)
+            if (first is not None and first < since) or (service and not response.flow_of_actor(ip, port, actor_pids)):
+                usual.append((ip, port))
+                continue
         done = response.cut_c2(ip, port, user, ttl_min=None if proven else C2_OBSERVED_TTL_MIN, uid=uid,
-                               since=since, pids=actor_pids)
+                               since=since, pids=actor_pids, proven=proven)
         if done:
             out.append(done)
+    if usual:
+        out.append(tr("destinations it already used before the first signal, or that no process of the attacker holds, "
+                      "not cut (for your review): {list}", list=", ".join(f"{ip}:{port}" for ip, port in usual[:C2_MAX])))
     named = []
     for ip, port in extra or []:
         c = selfnet.canon(ip)

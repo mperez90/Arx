@@ -123,11 +123,27 @@ def pushing() -> bool:
     return _state["mode"] == "on"
 
 
+# 0.1.2 (contención-identidad, verificación S-S1/O-O6): la PRIMERA vez que cada cuenta habló con cada destino (lo de
+# arriba guarda la última). Distingue lo que la aplicación ya usaba antes de un ataque de lo que apareció con él.
+_first: "OrderedDict[tuple[int, str, int], float]" = OrderedDict()
+MAX_FIRST = MAX_UIDS * 64
+
+
+def first_seen(uid: int, daddr: str, port: int) -> float | None:
+    with _recent_lock:
+        return _first.get((uid, daddr, port))
+
+
 def remember(uid: int | None, daddr: str | None, port: int | None, now: float | None = None) -> None:
     if uid is None or not daddr or not port:
         return
     now = time.time() if now is None else now
     with _recent_lock:
+        key = (uid, daddr, port)
+        if key not in _first or _first[key] > now:
+            _first[key] = now
+            while len(_first) > MAX_FIRST:
+                _first.popitem(last=False)
         per = _recent.pop(uid, None) or OrderedDict()
         per.pop((daddr, port), None)
         per[(daddr, port)] = now

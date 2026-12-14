@@ -685,6 +685,7 @@ class Eradication(unittest.TestCase):
     def test_its_c2_is_cut_and_shared_infrastructure_is_not(self):
         from arx.modules import netnew
         netnew._recent.clear()
+        netnew._first.clear()
         self.addCleanup(netnew._recent.clear)
         now = __import__("time").time()
         netnew.remember(self.uid, "195.24.237.240", 80, now)        # el C2 del bot
@@ -744,6 +745,7 @@ class SeedFromKernel(unittest.TestCase):
     def test_after_an_upgrade_the_last_ten_minutes_are_known(self):
         from arx.modules import netnew
         netnew._recent.clear()
+        netnew._first.clear()
         self.addCleanup(netnew._recent.clear)
         listing = {"nftables": [{"metainfo": {}}, {"set": {"name": "seen_new4", "elem": [
             {"elem": {"val": {"concat": [1013, "195.24.237.240", 80]}, "timeout": 600, "expires": 420}},
