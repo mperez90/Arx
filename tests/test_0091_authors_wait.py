@@ -49,17 +49,28 @@ class AwaitAuthorsTests(unittest.TestCase):
                 "target": {"file": "apt_sources", "path": self.path}}
 
     def test_a_fresh_change_waits_briefly_and_gets_its_author(self):
+        """0.1.2 (04-B9): la espera ya no duerme el barrido: el cambio se aplaza al barrido siguiente, que se adelanta
+        a cuando su evento se puede leer, y ahí sale con su autor."""
         f = self._finding()
         self.writers = [{"at": time.time(), "exe": "/usr/bin/bash", "pid": 4242, "uid": 0}]
-        guard._await_authors([f], {})
-        self.assertIn("— by /usr/bin/bash (pid 4242, uid 0)", f["detail"])
+        with mock.patch.object(guard, "_wake_in") as wake_in:
+            guard._await_authors([f], {})
+        self.assertTrue(f.get("postponed"))
+        self.assertEqual(self.slept, [])                       # el barrido no se para
+        self.assertLessEqual(wake_in.call_args.args[1], guard.AUTHOR_WAIT_S)
+        f2 = self._finding()                                   # el barrido siguiente lo vuelve a ver
+        guard._await_authors([f2], {})
+        self.assertIn("— by /usr/bin/bash (pid 4242, uid 0)", f2["detail"])
+        self.assertFalse(f2.get("postponed"))
         self.assertEqual(len(self.polled), 1)
-        self.assertLessEqual(max(self.slept), guard.AUTHOR_WAIT_S)
 
     def test_a_writer_from_before_the_sealed_state_is_never_the_author(self):
         f = self._finding()
         self.writers = [{"at": time.time() - 3600, "exe": "/usr/bin/vim", "pid": 1, "uid": 0}]
-        guard._await_authors([f], {self.path: {"at": time.time() - 60}})
+        with mock.patch.object(guard, "_wake_in"):
+            guard._await_authors([f], {self.path: {"at": time.time() - 60}})
+            f = self._finding()
+            guard._await_authors([f], {self.path: {"at": time.time() - 60}})
         self.assertNotIn("— by", f["detail"])  # sin autor seguro, ninguno
 
     def test_without_auditd_running_there_is_no_wait(self):

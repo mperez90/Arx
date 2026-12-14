@@ -12,6 +12,7 @@ que no se ve: DNS sobre HTTPS, y lo que un servicio resuelva a través de otro (
 from __future__ import annotations
 
 import collections
+import errno
 import math
 import re
 import socket
@@ -159,26 +160,93 @@ def _subscribe() -> socket.socket:
     return sock
 
 
-def _listen(sock: socket.socket) -> None:
-    while True:
+# Revisión 0.1.2, 04-A2: `except OSError: continue` sin pausa. Un socket que falla siempre (EBADF tras un cierre, un
+# error del subsistema) era un bucle caliente al 100 % de un núcleo, y ciego. Ahora: ENOBUFS (el kernel tiró mensajes;
+# el socket sigue bien) se cuenta y se sigue; cualquier otro error espera con retroceso exponencial y, al tercero
+# seguido, se rehace la suscripción. El recv despierta cada IDLE_BEAT_S aunque no haya DNS: el latido dice al
+# guardián que el hilo sigue vivo y no colgado.
+IDLE_BEAT_S = 60.0
+STALE_S = 300.0
+RECREATE_AFTER = 3
+BACKOFF_MAX_S = 30.0
+_gen = [0]
+_thread: list = [None]
+
+
+def _backoff(fails: int) -> float:
+    return min(BACKOFF_MAX_S, 0.1 * 2 ** fails)
+
+
+def _listen(sock: socket.socket, gen: int | None = None) -> None:
+    gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
+    fails = 0
+    try:
+        sock.settimeout(IDLE_BEAT_S)
+    except OSError:
+        pass
+    while _gen[0] == gen:
+        _state["beat"] = time.monotonic()
         try:
             data = sock.recv(1 << 16)
-        except OSError:
+            fails = 0
+        except socket.timeout:
+            continue
+        except OSError as e:
+            if e.errno in (errno.ENOBUFS, 105):   # 105: ENOBUFS de Linux (las pruebas lo usan literal)
+                _state["lost"] = int(_state.get("lost") or 0) + 1
+                continue
+            fails += 1
+            _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
+            time.sleep(_backoff(fails))
+            if fails % RECREATE_AFTER == 0:
+                try:
+                    new = _subscribe()
+                except (OSError, AttributeError):
+                    continue
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = new
+                try:
+                    sock.settimeout(IDLE_BEAT_S)
+                except OSError:
+                    pass
             continue
         for unit, packet in parse(data):
             name = qname(packet)
             if name and _UNIT_RE.match(unit) and not ignored(name):
                 _events.append((unit, name))
+    try:
+        sock.close()
+    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
+        pass
+
+
+def health() -> dict:
+    t = _thread[0]
+    beat = _state.get("beat")
+    return {"alive": t is not None and t.is_alive(), "idle_s": None if beat is None else time.monotonic() - beat,
+            "stale_s": STALE_S, "error": _state.get("error")}
+
+
+def restart() -> bool:
+    _gen[0] += 1
+    _state["running"] = False
+    return start()
 
 
 def start() -> bool:
-    if _state["running"]:
+    if _state["running"] and _thread[0] is not None and _thread[0].is_alive():
         return True
     try:
         sock = _subscribe()
     except (OSError, AttributeError):
         return False
-    threading.Thread(target=_listen, args=(sock,), name="arx-dns", daemon=True).start()
+    _state["beat"] = time.monotonic()
+    t = threading.Thread(target=_listen, args=(sock, _gen[0]), name="arx-dns", daemon=True)
+    _thread[0] = t
+    t.start()
     _state["running"] = True
     return True
 

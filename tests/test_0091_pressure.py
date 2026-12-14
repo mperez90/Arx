@@ -506,7 +506,8 @@ class NetlinkReaderTests(unittest.TestCase):
                 [p for p, _ in pending])), mock.patch.object(execwatch, "_observe", lambda what, pid: None):
             with self.assertRaises(Stop):
                 execwatch._listen(Sock(), "", lambda: False)
-        self.assertEqual(timeouts[:2], [None, execwatch.ASYNC_WAIT_S])  # bloqueante solo sin pendientes
+        # 0.1.2 (04-A2): sin pendientes ya no bloquea sin fin: despierta cada IDLE_BEAT_S para dejar su latido
+        self.assertEqual(timeouts[:2], [execwatch.IDLE_BEAT_S, execwatch.ASYNC_WAIT_S])
         self.assertEqual(retries[0], [4242])
 
     def test_fanotify_counts_who_starts_programs_and_marks_what_is_not_a_service(self):

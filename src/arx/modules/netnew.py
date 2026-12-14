@@ -21,6 +21,7 @@ Fallo abierto: sin NFLOG (un kernel sin nfnetlink_log, un contenedor sin permiso
 """
 from __future__ import annotations
 
+import errno
 import socket
 import struct
 import subprocess
@@ -372,17 +373,45 @@ def install() -> bool:
         return False
 
 
-def _listen(sock: socket.socket, wake) -> None:
+# Revisión 0.1.2, 04-A2: un error que se repite esperaba 0,5 s y volvía a intentar con el mismo socket, para siempre.
+# Ahora ENOBUFS (mensajes tirados; el socket sigue bien) se cuenta; lo demás espera con retroceso exponencial y al
+# tercero seguido se rehace la suscripción. Cada vuelta (el recv despierta cada segundo) deja el latido para el guardián.
+STALE_S = 120.0
+RECREATE_AFTER = 3
+_gen = [0]
+_thread: list = [None]
+_wake_fn: list = [None]
+
+
+def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
+    gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
     last_wake: float | None = None   # no 0.0: el reloj monótono empieza en el arranque y una VM recién encendida
                                      # (o un runner de CI) se saltaba el primer aviso
-    while not _stop.is_set():
+    fails = 0
+    while not _stop.is_set() and _gen[0] == gen:
+        _state["beat"] = time.monotonic()
         try:
             data = sock.recv(1 << 16)
+            fails = 0
         except socket.timeout:
             continue
         except OSError as e:
-            _state.update(error=type(e).__name__)
-            time.sleep(0.5)
+            if e.errno in (errno.ENOBUFS, 105):   # 105: ENOBUFS de Linux (las pruebas lo usan literal)
+                _state["lost"] = int(_state.get("lost") or 0) + 1
+                continue
+            fails += 1
+            _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
+            time.sleep(min(30.0, 0.5 * 2 ** (fails - 1)))
+            if fails % RECREATE_AFTER == 0:
+                try:
+                    new = _subscribe()
+                except (OSError, AttributeError):
+                    continue
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = new
             continue
         evs, egress = scan(data)
         if egress:
@@ -402,13 +431,33 @@ def _listen(sock: socket.socket, wake) -> None:
         if wake and (last_wake is None or now - last_wake >= WAKE_GAP_S):
             last_wake = now
             wake("conn")
-    _state["mode"] = "off"
+    if _gen[0] == gen:
+        _state["mode"] = "off"
+    try:
+        sock.close()
+    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
+        pass
+
+
+def health() -> dict:
+    t = _thread[0]
+    beat = _state.get("beat")
+    return {"alive": t is not None and t.is_alive() and _state.get("mode") == "on",
+            "idle_s": None if beat is None else time.monotonic() - beat, "stale_s": STALE_S,
+            "error": _state.get("error")}
+
+
+def restart(wake=None) -> bool:
+    _gen[0] += 1
+    _state["mode"] = "restarting"
+    return start(wake if wake is not None else _wake_fn[0])
 
 
 def start(wake) -> bool:
     """Desde el guardián (root, con nftables). False si no se puede: queda el barrido."""
-    if _state["mode"] == "on":
+    if _state["mode"] == "on" and _thread[0] is not None and _thread[0].is_alive():
         return True
+    _wake_fn[0] = wake
     try:
         if not install():
             _state.update(mode="unavailable", error="nft")
@@ -423,7 +472,10 @@ def start(wake) -> bool:
         seed_from_kernel()
     except Exception:  # noqa: BLE001 - sin semilla, la memoria empieza vacía como antes
         pass
-    threading.Thread(target=_listen, args=(sock, wake), name="arx-netnew", daemon=True).start()
+    _state["beat"] = time.monotonic()
+    t = threading.Thread(target=_listen, args=(sock, wake, _gen[0]), name="arx-netnew", daemon=True)
+    _thread[0] = t
+    t.start()
     return True
 
 

@@ -261,6 +261,28 @@ def check_file_watch(c: dict) -> dict:
     return _check("file_watch", status, detail, fix)
 
 
+# ── 4b. la salud del propio guardián (revisión 0.1.2: 04-A1, A2, A3) ─────────
+def check_vitals(c: dict) -> dict:
+    """Sensores muertos o relanzados, detectores que fallan, barridos fallidos y disco: lo que antes solo se veía en el
+    journal, si alguien lo miraba."""
+    from arx.modules import guard, vitals
+    w = guard.watch_status()
+    v = w.get("vitals") if isinstance(w, dict) else None
+    if not v:
+        return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
+    bad, warn = vitals.problems(v)
+    if bad:
+        disk = (v.get("disk") or {})
+        fix = tr("free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and "
+                 "writes it when there is room") if disk.get("full") else \
+            tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx")
+        return _check("vitals", FAIL, " · ".join(bad + warn), fix)
+    if warn:
+        return _check("vitals", WARN, " · ".join(warn),
+                      tr("usually passing; if it repeats:  journalctl -u arx -n 100"))
+    return _check("vitals", OK, vitals.summary(v))
+
+
 # ── 5. auditd ────────────────────────────────────────────────────────────────
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
@@ -785,7 +807,7 @@ def check_export(c: dict) -> dict:
 
 
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
-          ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
+          ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))

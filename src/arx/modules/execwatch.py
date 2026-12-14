@@ -17,6 +17,7 @@ Sin el conector (un contenedor sin CAP_NET_ADMIN) se mira /proc en cada barrido:
 from __future__ import annotations
 
 import collections
+import errno
 import os
 import re
 import shutil
@@ -1148,19 +1149,53 @@ def retry_pending(pending: collections.deque, root: str, enforce, now: float | N
             continue
 
 
-def _listen(sock: socket.socket, root: str, enforce) -> None:
+# Revisión 0.1.2, 04-A2: todo OSError era «ENOBUFS, se cuenta y se sigue», sin pausa. Un socket roto (EBADF, un error
+# que se repite) giraba al 100 % de un núcleo contando «eventos perdidos». ENOBUFS sigue igual (el socket está bien y
+# los datos siguen llegando); lo demás espera con retroceso y, al tercero seguido, se rehace la suscripción. El recv
+# despierta cada IDLE_BEAT_S sin exec: el latido dice al guardián que el hilo no está colgado.
+IDLE_BEAT_S = 60.0
+STALE_S = 300.0
+RECREATE_AFTER = 3
+_ENOBUFS = frozenset({errno.ENOBUFS, 105})   # 105: el de Linux, el único sitio con este conector
+_gen = [0]
+_thread: list = [None]
+_listen_args: list = [None]
+
+
+def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> None:
+    gen = _gen[0] if gen is None else gen   # sin generación: la de ahora (las pruebas lo llaman así)
     pending: collections.deque = collections.deque(maxlen=PENDING_MAX)
     retried = 0.0
-    while True:
+    fails = 0
+    while _gen[0] == gen:
+        _state["beat"] = time.monotonic()
         try:
-            sock.settimeout(ASYNC_WAIT_S if pending else None)
+            sock.settimeout(ASYNC_WAIT_S if pending else IDLE_BEAT_S)
             data = sock.recv(1 << 16)
+            fails = 0
         except TimeoutError:
             data = b""
-        except OSError:  # ENOBUFS: el kernel tiró eventos; se cuenta y se sigue
-            _state["lost"] += 1
-            procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
+        except OSError as e:
+            if e.errno in _ENOBUFS:   # el kernel tiró eventos; se cuenta y se sigue
+                _state["lost"] += 1
+                procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
+                born.lost()
+                continue
+            fails += 1
+            _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
+            procring.lost()   # lo que no se leyó tampoco se vio salir
             born.lost()
+            time.sleep(min(30.0, 0.1 * 2 ** fails))
+            if fails % RECREATE_AFTER == 0:
+                try:
+                    new = _subscribe()
+                except (OSError, AttributeError):
+                    continue
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = new
             continue
         try:
             born.feed(data)   # nacimientos y salidas: la vista cruzada de procesos escondidos (rootcheck)
@@ -1181,6 +1216,34 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
         if pending and time.monotonic() - retried >= ASYNC_WAIT_S:
             retry_pending(pending, root, enforce)
             retried = time.monotonic()
+    try:
+        sock.close()
+    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
+        pass
+
+
+def health() -> dict:
+    t = _thread[0]
+    beat = _state.get("beat")
+    return {"alive": t is not None and t.is_alive(), "idle_s": None if beat is None else time.monotonic() - beat,
+            "stale_s": STALE_S, "error": _state.get("error")}
+
+
+def restart() -> bool:
+    """Un conector nuevo en otro hilo (el viejo, si sigue colgado, sale al despertar: ya no es su generación)."""
+    if _listen_args[0] is None:
+        return False
+    try:
+        sock = _subscribe()
+    except (OSError, AttributeError):
+        return False
+    _gen[0] += 1
+    root, enforce = _listen_args[0]
+    _state["beat"] = time.monotonic()
+    t = threading.Thread(target=_listen, args=(sock, root, enforce, _gen[0]), name="arx-exec", daemon=True)
+    _thread[0] = t
+    t.start()
+    return True
 
 
 def start(enforce) -> str:
@@ -1201,7 +1264,11 @@ def start(enforce) -> str:
     except Exception:
         pass
     try:
-        threading.Thread(target=_listen, args=(sock, root, enforce), name="arx-exec", daemon=True).start()
+        _listen_args[0] = (root, enforce)
+        _state["beat"] = time.monotonic()
+        t = threading.Thread(target=_listen, args=(sock, root, enforce, _gen[0]), name="arx-exec", daemon=True)
+        _thread[0] = t
+        t.start()
     except (OSError, RuntimeError):
         sock.close()
         execfanwatch.stop()

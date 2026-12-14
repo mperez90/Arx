@@ -14,11 +14,14 @@ detección por anomalía de la baseline.
 """
 from __future__ import annotations
 
+import contextlib
 import glob
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import secrets
 import stat
 import shutil
 import subprocess
@@ -104,11 +107,57 @@ def _cursor_path():
     return config.state_dir() / "sensor_cursors.json"
 
 
+TAIL_PROOF = 256   # bytes del final de lo leído que se recuerdan (su sha256) para reconocer una rotación legítima
+
+
+def _tail_proof(f, off: int) -> tuple[str | None, int]:
+    """(sha256, longitud) de los bytes justo antes de `off`: lo que una copia rotada tiene que tener en el mismo sitio."""
+    n = min(TAIL_PROOF, off)
+    if n <= 0:
+        return None, 0
+    try:
+        f.seek(off - n)
+        return hashlib.sha256(f.read(n)).hexdigest(), n
+    except OSError:
+        return None, 0
+
+
+def _rotated_copy(path: str, off: int, proof: str | None, n: int) -> str | None:
+    """Revisión 0.1.2, 07-#10: logrotate con `copytruncate` copia el log a su rotado y lo VACÍA en su sitio (mismo
+    inodo, tamaño menor): eso salía como `log_tamper` alto en cada rotación de auth.log. Es legítimo si una copia
+    rotada (auth.log.1, auth.log-AAAAMMDD, también comprimida) tiene, en el mismo sitio, los mismos bytes que se
+    leyeron por última vez: la rotación conservó lo que había. Vaciarlo sin dejar copia (o dejando otra cosa) sigue
+    siendo borrar huellas."""
+    if not proof or n <= 0:
+        return None
+    import gzip
+    cands = sorted(set(glob.glob(path + ".1") + glob.glob(path + ".1.gz") + glob.glob(path + "-[0-9]*")),
+                   key=lambda c: -os.path.getmtime(c) if os.path.exists(c) else 0)[:6]
+    for cand in cands:
+        try:
+            if cand.endswith(".gz"):
+                with gzip.open(cand, "rb") as g:
+                    head = g.read(off)
+                chunk = head[off - n:off] if len(head) >= off else None
+            else:
+                with open(cand, "rb") as g:
+                    if os.fstat(g.fileno()).st_size < off:
+                        continue
+                    g.seek(off - n)
+                    chunk = g.read(n)
+        except (OSError, EOFError, ValueError):
+            continue
+        if chunk is not None and hashlib.sha256(chunk).hexdigest() == proof:
+            return cand
+    return None
+
+
 def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     """(Líneas añadidas a `path` desde la última lectura, hubo_truncado).
 
     Detecta rotación (cambio de inode: normal, logrotate) y TRUNCADO (mismo inode,
-    tamaño menor: alguien vació el log — anti-forense clásico, ver lab L9).
+    tamaño menor: alguien vació el log — anti-forense clásico, ver lab L9). Un truncado que
+    deja su copia rotada con lo que ya se había leído es `copytruncate` de logrotate: no se avisa.
     El primer barrido arranca al final y no re-emite la historia.
     """
     cursors = config.read_json(_cursor_path())
@@ -118,20 +167,30 @@ def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     except OSError:
         return [], False
     if cur is None:  # primera vez: arrancar al final, no re-emitir la historia
-        cursors[name] = {"ino": st.st_ino, "off": st.st_size}
+        proof, n = None, 0
+        try:
+            with open(path, "rb") as f:
+                proof, n = _tail_proof(f, st.st_size)
+        except OSError:
+            pass
+        cursors[name] = {"ino": st.st_ino, "off": st.st_size, "tail": proof, "tail_n": n}
         config.write_json(_cursor_path(), cursors)
         return [], False
     tampered = cur.get("ino") == st.st_ino and st.st_size < cur.get("off", 0)
+    if tampered and _rotated_copy(path, int(cur.get("off") or 0), cur.get("tail"), int(cur.get("tail_n") or 0)):
+        tampered = False   # copytruncate: lo leído está en la copia rotada; lo nuevo empieza en 0
+        cur = {**cur, "off": 0}
     off = cur.get("off", 0) if cur.get("ino") == st.st_ino and not tampered else 0
     try:
         with open(path, "rb") as f:
             f.seek(off)
             data = f.read(4 * 1024 * 1024)
+            # no partir una línea a medias: avanzar solo hasta el último salto de línea completo
+            cut = data.rfind(b"\n") + 1
+            proof, n = _tail_proof(f, off + cut)
     except OSError:
         return [], False
-    # no partir una línea a medias: avanzar solo hasta el último salto de línea completo
-    cut = data.rfind(b"\n") + 1
-    cursors[name] = {"ino": st.st_ino, "off": off + cut}
+    cursors[name] = {"ino": st.st_ino, "off": off + cut, "tail": proof, "tail_n": n}
     config.write_json(_cursor_path(), cursors)
     return data[:cut].decode("utf-8", "replace").splitlines(), tampered
 
@@ -526,11 +585,10 @@ def _audit_log_path() -> str:
 
 
 def _audit_save(dev: int, ino: int, off: int) -> None:
-    p = config.state_dir() / AUDIT_TAIL_STATE
+    """Revisión 0.1.2, 04-B8: con un `.tmp` de nombre fijo, dos escritores a la vez se pisaban el temporal, y sin fsync
+    un corte podía dejar un fichero vacío (y releer el log de auditd desde el principio). Como el resto del estado."""
     try:
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"dev": dev, "ino": ino, "off": off}))
-        os.replace(tmp, p)
+        config.write_json(config.state_dir() / AUDIT_TAIL_STATE, {"dev": dev, "ino": ino, "off": off})
     except OSError:
         pass
 
@@ -1826,13 +1884,31 @@ def _sshd_entries(out: str, stamped: bool = False) -> list:
     así elegía a qué IP bloqueaba Tier 1 (HZ#1 de Q). Lo que de verdad llega sin `_EXE` son los cierres de los
     escáneres (piloto A: ~8 de cada 100 líneas, ningún acceso ni fallo de contraseña), que no se usan. Sin binarios
     fijados, todo (como antes)."""
-    exes = sshd_exes_filter()
-    lines = []
+    entries = []
     for raw in out.splitlines():
         try:
             e = json.loads(raw)
         except ValueError:
             continue
+        if isinstance(e, dict):
+            entries.append(e)
+    return _sshd_entries_from(entries, stamped)
+
+
+# Revisión 0.1.2, 04-B7: el seguidor guardaba cada línea JSON entera del journal (~1 KB con todos sus campos): 20.000
+# en cola eran ~20 MB. Solo hacen falta estos campos; el cursor se guarda aparte (el de la última línea en cola).
+_ENTRY_FIELDS = ("MESSAGE", "_EXE", "_COMM", "__REALTIME_TIMESTAMP")
+
+
+def _compact(e: dict) -> dict:
+    return {k: e[k] for k in _ENTRY_FIELDS if k in e}
+
+
+def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
+    """Lo de `_sshd_entries` con las entradas ya leídas (las del seguidor llegan así)."""
+    exes = sshd_exes_filter()
+    lines = []
+    for e in entries:
         msg = e.get("MESSAGE")
         if isinstance(msg, list):  # journald da bytes sueltos si el mensaje no es UTF-8
             msg = bytes(b & 0xFF for b in msg if isinstance(b, int)).decode("utf-8", "replace")
@@ -1894,9 +1970,18 @@ def first_accepted_login(ip: str, since: str = "-90d") -> float | None:
 # Cada barrido lanzaba un `journalctl --cursor-file` (u24 0,023 %, d13 0,038 % de un núcleo). En el daemon, un seguidor
 # persistente deja lo nuevo en una cola; el barrido la vacía y solo entonces avanza el cursor, así que una caída no pierde
 # nada (como mucho relee lo que no se llegó a consumir). Si el seguidor falta o muere, se vuelve a la lectura por barrido.
+# Revisión 0.1.2, 04-A2: si moría el HILO lector con `journalctl -f` vivo (o se atascaba), `_follow_drain` devolvía []
+# para siempre: ciego a los accesos SSH y a la fuerza bruta sin que nada lo dijera. Ahora `follow_health` (lo mira el
+# guardián en cada barrido, vitals) da por caído un seguidor con el lector muerto, y si lleva FOLLOW_PROBE_S sin
+# entregar nada, pregunta una vez al journal por su última línea de los mismos programas: si el journal tiene algo más
+# nuevo que lo entregado (y no de hace un instante), el seguidor está atascado y se relanza.
 FOLLOW_MAX_LINES = 20000  # tope de la cola; lo que no cabe se cuenta y el barrido sigue por el cursor
 FOLLOW_RESTART_S = 30.0
-_follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started": 0.0, "lock": None, "on": False}
+FOLLOW_PROBE_S = 900.0    # en silencio tanto tiempo: una consulta al journal para saber si es silencio o atasco
+FOLLOW_PROBE_GRACE_S = 60.0
+_follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started": 0.0, "lock": None, "on": False,
+                 "thread": None, "last_at": None, "last_ts": None, "started_wall": None, "probed": 0.0,
+                 "paused_at": None, "error": None}
 
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
@@ -1920,6 +2005,16 @@ def _wakes(line: str) -> bool:
     return bool(_SUDO_COMM_RE.search(line)) and any(k in line for k in _SUDO_WAKE)
 
 
+def _wakes_entry(e: dict) -> bool:
+    """`_wakes` sobre la entrada ya leída."""
+    msg = e.get("MESSAGE")
+    if not isinstance(msg, str):
+        return False
+    if msg.startswith("Accepted "):
+        return True
+    return e.get("_COMM") in ("sudo", "su") and any(k in msg for k in _SUDO_WAKE)
+
+
 _SUDO_COMM_RE = re.compile(r'"_COMM"\s*:\s*"(?:sudo|su)"')   # con o sin espacios: el formato varía con systemd
 
 
@@ -1928,20 +2023,33 @@ def set_follow_wake(fn) -> None:
 
 
 def _follow_reader(proc) -> None:
-    for line in proc.stdout:
-        if not line.strip():
-            continue
-        with _follow["lock"]:
-            if len(_follow["lines"]) < FOLLOW_MAX_LINES:
-                _follow["lines"].append(line)
-            else:
-                _follow["lost"] += 1
-        wake = _follow_wake[0]
-        if wake is not None and _wakes(line):
+    try:
+        for line in proc.stdout:
+            if not line.strip():
+                continue
             try:
-                wake("login")
-            except Exception:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
-                pass
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            with _follow["lock"]:
+                if len(_follow["lines"]) < FOLLOW_MAX_LINES:
+                    _follow["lines"].append(_compact(e))
+                    if isinstance(e.get("__CURSOR"), str):
+                        _follow["cursor"] = e["__CURSOR"]
+                else:
+                    _follow["lost"] += 1
+                _follow["last_at"] = time.monotonic()
+                _follow["last_ts"] = _journal_time(e) or _follow["last_ts"]
+            wake = _follow_wake[0]
+            if wake is not None and _wakes_entry(e):
+                try:
+                    wake("login")
+                except Exception:  # noqa: BLE001 - despertar es un adelanto; el barrido llega igual
+                    pass
+    except Exception as e:  # noqa: BLE001 - el guardián lo ve (follow_health) y lo relanza
+        _follow["error"] = f"{type(e).__name__}: {e}"[:200]
 
 
 def follow_start() -> bool:
@@ -1965,8 +2073,10 @@ def follow_start() -> bool:
                                 text=True, errors="replace", bufsize=1)
     except OSError:
         return False
-    _follow.update(proc=proc, started=time.monotonic(), on=True)
-    threading.Thread(target=_follow_reader, args=(proc,), name="arx-journal", daemon=True).start()
+    t = threading.Thread(target=_follow_reader, args=(proc,), name="arx-journal", daemon=True)
+    _follow.update(proc=proc, started=time.monotonic(), on=True, thread=t, started_wall=time.time(), last_at=None,
+                   paused_at=None, error=None)
+    t.start()
     return True
 
 
@@ -1981,10 +2091,74 @@ def follow_stop() -> None:
     _follow["proc"] = None
 
 
+def follow_restart() -> bool:
+    follow_stop()
+    return follow_start()
+
+
 def follow_status() -> dict:
     proc = _follow.get("proc")
     return {"on": bool(_follow["on"]), "alive": proc is not None and proc.poll() is None, "lost": _follow["lost"],
             "queued": len(_follow["lines"])}
+
+
+def _journal_newest_ts() -> float | None:
+    """La hora de la última línea que el journal tiene de los programas que sigue el seguidor."""
+    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
+                      *_SSHD_COMM], timeout=10)
+    newest = None
+    for raw in (out or "").splitlines():
+        try:
+            ts = _journal_time(json.loads(raw))
+        except (ValueError, AttributeError):
+            continue
+        if ts is not None:
+            newest = ts if newest is None else max(newest, ts)
+    return newest
+
+
+def follow_health(now: float | None = None, wall: float | None = None) -> dict:
+    """Para el vigía de hilos del guardián (vitals): vivo = journalctl vivo y su lector también; atascado = el journal
+    tiene líneas más nuevas que lo entregado tras FOLLOW_PROBE_S de silencio."""
+    now = time.monotonic() if now is None else now
+    wall = time.time() if wall is None else wall
+    proc, t = _follow.get("proc"), _follow.get("thread")
+    if _follow.get("on") and proc is None and _follow.get("paused_at") is not None \
+            and now - _follow["paused_at"] < 2 * FOLLOW_RESTART_S:
+        return {"alive": True, "idle_s": 0.0, "stale_s": None}   # parado a propósito (cola llena): vuelve solo
+    if proc is None or proc.poll() is not None:
+        return {"alive": False, "error": tr("journalctl ended")}
+    if t is None or not t.is_alive():
+        return {"alive": False, "error": _follow.get("error") or tr("its reading thread stopped")}
+    idle = now - (_follow.get("last_at") or _follow.get("started") or now)
+    if idle >= FOLLOW_PROBE_S and now - float(_follow.get("probed") or 0.0) >= FOLLOW_PROBE_S:
+        _follow["probed"] = now
+        newest = _journal_newest_ts()
+        seen = _follow.get("last_ts") or _follow.get("started_wall") or wall
+        if newest is not None and newest > seen + 5 and newest < wall - FOLLOW_PROBE_GRACE_S:
+            return {"alive": False, "error": tr("stuck: the journal has lines the follower never delivered")}
+    return {"alive": True, "idle_s": idle, "stale_s": None}
+
+
+def _write_text_atomic(path, text: str) -> None:
+    """Como config.write_json, para un texto (el cursor del journal): nombre de temporal único, 0600, fsync, rename."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    except OSError as e:
+        if not config.note_unwritable(path, e):
+            raise
 
 
 def _follow_drain() -> list[str] | None:
@@ -1999,27 +2173,16 @@ def _follow_drain() -> list[str] | None:
     with _follow["lock"]:
         lines, _follow["lines"] = _follow["lines"], []
         lost, _follow["lost"] = _follow["lost"], 0
+        last = _follow.get("cursor")
     if lost:  # la cola se llenó: lo perdido está en el journal, desde el cursor; se relee por barrido una vez
         follow_stop()
         _follow["on"] = True
+        _follow["paused_at"] = time.monotonic()
         return None
-    last = None
-    for line in reversed(lines):
-        try:
-            last = json.loads(line).get("__CURSOR")
-        except ValueError:
-            continue
-        if last:
-            break
-    if last:  # el cursor avanza solo con lo consumido: una caída no pierde nada
-        cursor = config.state_dir() / "journal-sshd.cursor"
-        tmp = cursor.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(last)
-        os.replace(tmp, cursor)
+    if lines and last:  # el cursor avanza solo con lo consumido: una caída no pierde nada
+        _write_text_atomic(config.state_dir() / "journal-sshd.cursor", last)
         (config.state_dir() / "journal-sshd.fresh").unlink(missing_ok=True)
-    return _sshd_entries("".join(lines))
+    return _sshd_entries_from(lines)
 
 
 def _journal_sshd_lines(follow: bool = True) -> list[str] | None:

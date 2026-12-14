@@ -41,8 +41,11 @@ class JournalFollower(unittest.TestCase):
         sensors._follow.update(proc=None, lines=[], lost=0, started=0.0, on=False)
         for p in (mock.patch.object(sensors.shutil, "which", return_value="/usr/bin/journalctl"),
                   mock.patch.object(sensors.os.path, "exists", return_value=True),
+                  # 0.1.2 (04-B7): la cola guarda las entradas ya leídas y compactas, no las líneas JSON enteras
                   mock.patch.object(sensors, "_sshd_entries",
-                                    side_effect=lambda out: [json.loads(x)["MESSAGE"] for x in out.splitlines() if x])):
+                                    side_effect=lambda out: [json.loads(x)["MESSAGE"] for x in out.splitlines() if x]),
+                  mock.patch.object(sensors, "_sshd_entries_from",
+                                    side_effect=lambda entries: [e["MESSAGE"] for e in entries])):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(sensors.follow_stop)
