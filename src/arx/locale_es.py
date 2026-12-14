@@ -7148,4 +7148,12 @@ ES = {
         "alguien que este servidor conoce entró desde esa IP: una vacuna nunca la bloquea",
     "an address this host trusts (its own networks, sessions or learned logins): a vaccine never blocks it":
         "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos): una vacuna nunca la bloquea",
+    # 0.1.2 · contención-identidad (revisión)
+    "log and alert: it stays protected": "registrar y avisar: sigue protegido",
+    "a protected daemon whose binary differs from its package: you decide":
+        "un demonio protegido cuyo binario no es el de su paquete: decides tú",
+    "{name} runs a binary that differs from its package ({path}): it stays protected so you are never locked out; check it":
+        "{name} corre un binario distinto del de su paquete ({path}): sigue protegido para no dejarte nunca fuera; revísalo",
+    "a patched build or a trojan: only a person can tell (debsums / rpm -V)":
+        "una compilación con parches o un troyano: solo una persona puede saberlo (debsums / rpm -V)",
 }

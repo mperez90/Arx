@@ -40,3 +40,50 @@ def host_network(test, own=("127.0.0.1", "::1"), gateways=(), resolvers=()) -> N
         test.addCleanup(p.stop)
     selfnet.clear_cache()
     test.addCleanup(selfnet.clear_cache)
+
+
+class FakeProc:
+    """Un /proc de mentira con lo que lee procid (0.1.2, revisión S2/O1): el enlace `exe`, `status` (Uid, PPid,
+    TracerPid), `maps`, `map_files`, `stat` (su arranque) y el `btime` del sistema. Un «(deleted)» se simula con un
+    fichero cuyo nombre lo lleva: `readlink` dice «ruta (deleted)» y `stat` llega al inodo de antes, como en el kernel."""
+
+    BTIME = 1_000_000
+
+    def __init__(self, root: str):
+        self.root = root
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "stat"), "w") as f:
+            f.write(f"cpu  1 2 3 4\nbtime {self.BTIME}\n")
+
+    def process(self, pid: int, exe: str, uid: int = 0, ppid: int = 1, start: float = 100.0, maps=None,
+                tracer: int = 0, euid: int | None = None) -> int:
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        link = os.path.join(d, "exe")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(exe, link)
+        e = uid if euid is None else euid
+        with open(os.path.join(d, "status"), "w") as f:
+            f.write(f"Name:\t{os.path.basename(exe)[:15]}\nPPid:\t{ppid}\nTracerPid:\t{tracer}\n"
+                    f"Uid:\t{uid}\t{e}\t{e}\t{e}\n")
+        hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        ticks = int((start - self.BTIME) * hz) if start > self.BTIME else int(start * hz)
+        with open(os.path.join(d, "stat"), "w") as f:
+            f.write(f"{pid} (x) S {ppid} " + " ".join(["0"] * 17) + f" {ticks} 0 0\n")
+        lines, mf = [], os.path.join(d, "map_files")
+        os.makedirs(mf, exist_ok=True)
+        for i, m in enumerate([exe] if maps is None else maps):
+            rng = f"{0x400000 + i * 0x10000:x}-{0x400000 + i * 0x10000 + 0x1000:x}"
+            if m is None:
+                lines.append(f"{rng} r-xp 00000000 00:00 0")
+                continue
+            lines.append(f"{rng} r-xp 00000000 08:02 {1000 + i} {m}")
+            os.symlink(m, os.path.join(mf, rng))
+        with open(os.path.join(d, "maps"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return pid
+
+    def started(self, start: float) -> float:
+        hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        return self.BTIME + int((start - self.BTIME) * hz) / hz if start > self.BTIME else self.BTIME + start

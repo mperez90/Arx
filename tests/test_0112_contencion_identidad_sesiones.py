@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.modules import baseline, intrusion, procid, recon, response, selfnet  # noqa: E402
+from _system_fake import FakeProc  # noqa: E402
 
 ADMIN_IP, BOT_IP, ME = "203.0.113.50", "198.51.100.9", pwd.getpwuid(os.getuid())
 
@@ -50,6 +51,8 @@ class Host(unittest.TestCase):
         with open(self.fake_sshd, "wb") as f:
             f.write(b"\x7fELF otro")
         self.conns, self.uids, self.titles = [], {}, {}
+        self.fp = FakeProc(self.proc)
+        self.listener = self.fp.process(700, self.sshd, uid=0, ppid=1)   # el sshd que escucha, de root
         for obj, name, value in [
                 (os.environ, "ARX_STATE_DIR", os.path.join(self.d, "state")),
                 (os.environ, "ARX_CONFIG_DIR", os.path.join(self.d, "cfg"))]:
@@ -57,6 +60,7 @@ class Host(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         for obj, name, value in [
+                (procid, "_own_unit", lambda pid, base: False),
                 (procid, "SYSTEM_DIRS", (sysdir + "/",)),
                 (procid, "UNTRUSTED_DIRS", (os.path.join(self.d, "home") + "/",)),
                 (procid, "TRUSTED_UIDS", frozenset({0, os.getuid()})),
@@ -73,9 +77,9 @@ class Host(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def process(self, pid, exe, uid, title="", loginuid=None, sessionid=None):
-        os.makedirs(os.path.join(self.proc, str(pid)), exist_ok=True)
-        os.symlink(exe, os.path.join(self.proc, str(pid), "exe"))
+    def process(self, pid, exe, uid, title="", loginuid=None, sessionid=None, ppid=None):
+        # 0.1.2 (revisión S2): un proceso de sesión de un usuario es sshd por su cadena hasta el sshd de root
+        self.fp.process(pid, exe, uid=uid, ppid=ppid if ppid is not None else (1 if uid == 0 else self.listener))
         for name, v in (("loginuid", loginuid), ("sessionid", sessionid)):
             if v is not None:
                 with open(os.path.join(self.proc, str(pid), name), "w") as f:

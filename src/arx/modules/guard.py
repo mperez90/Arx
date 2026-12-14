@@ -1299,6 +1299,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
         findings.append(reset)
     if remind:
         findings.append(remind)
+    findings += _quietly(response.protected_notices, []) or []   # 0.1.2 (O3): un demonio protegido modificado
     # lo de estado que este barrido miró y vio (antes de aplazar nada: lo aplazado sigue ahí); lo que no, se fue
     scopes = {"files", *(["suid"] if include_suid else [])} if full else set()
     if any(str(f.get("fp_key", "")).startswith("integrity|overflow|") for f in findings):

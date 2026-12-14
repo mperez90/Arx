@@ -262,6 +262,8 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                       tr("fake log lines are an attempt to steer the defense: you decide")),
     "firewall_reset": (0, tr("log and alert: active containment was already put back"), True,
                        tr("it may be a legitimate reboot: your call")),
+    "protected_modified": (0, tr("log and alert: it stays protected"), True,
+                           tr("a protected daemon whose binary differs from its package: you decide")),
     "block_decisions": (0, tr("remind you: they stay blocked until you decide"), True,
                         tr("an attacker's server cut for a week would be back after it: you decide when it ends")),
 }
@@ -294,15 +296,37 @@ def protected_daemon(exe, pid=None) -> str | None:
 
 def protected_program(exe, pids=()) -> str | None:
     """Lo mismo para las acciones sobre un programa ENTERO (suspender o terminar todos sus procesos): también el
-    intérprete del sistema (python3, python3.12…), el de Arx y el de media distribución, y el propio ejecutable de Arx."""
+    intérprete del sistema (python3, python3.12…), el de Arx y el de media distribución, y el propio ejecutable de Arx.
+    Lo que se juzga es el PROGRAMA (la ruta: se actuaría sobre todos sus procesos, también los legítimos) y, además, el
+    proceso que trae el hallazgo: basta con uno de los dos (revisión O4)."""
     exe = str(exe or "")
     if exe and exe in (sys.executable, _OWN_EXE):
         return os.path.basename(exe)
     pid = next((p for p in pids or () if isinstance(p, int) and not isinstance(p, bool) and p > 0), None)
     try:
-        return procid.protected(exe or None, pid, interpreters=True)
+        return (procid.protected(exe or None, None, interpreters=True) if exe else None) or \
+            (procid.protected(exe or None, pid) if pid else None)
     except Exception:  # noqa: BLE001
         return None
+
+
+def protected_notices(now: float | None = None) -> list[dict]:
+    """Revisión O3: un demonio protegido cuyo binario está MODIFICADO respecto a su paquete (un sshd con parches, o un
+    troyano) sigue protegido dentro de su unidad (nunca dejar fuera al operador), y se avisa alto para que lo mire una
+    persona. Un aviso por binario y día mientras se siga viendo."""
+    now = time.time() if now is None else now
+    out = []
+    for path, e in list(procid.MODIFIED_SEEN.items()):
+        if now - float(e.get("seen") or 0) > 24 * 3600:
+            procid.MODIFIED_SEEN.pop(path, None)
+            continue
+        out.append({"kind": "protected_modified", "sev": "high",
+                    "detail": tr("{name} runs a binary that differs from its package ({path}): it stays protected "
+                                 "so you are never locked out; check it", name=e.get("name"), path=printable(path)),
+                    "why": tr("a patched build or a trojan: only a person can tell (debsums / rpm -V)"),
+                    "target": {"path": path, "name": e.get("name")},
+                    "fp_key": f"protected_modified|{path}|{int(now // 86400)}"})
+    return out
 # Solo las unidades del SISTEMA: sin anclar, `systemd-run --user --unit=arx-minero` (de cualquier usuario, sin root)
 # casaba y su proceso pasaba por el propio Arx (revisión de la fase 1). Relativo al contenedor del propio Arx.
 _OWN_CGROUP_RE = re.compile(r"^(?:system\.slice/arx(?:-[a-z]+)?\.service|arx\.slice/arx-maintenance\.slice)(?:/|$)")
@@ -959,7 +983,10 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
     if kind == "attack_tool":
         if target.get("alert_only"):
             return str(target.get("alert_reason") or "") or tr("alert only")
-        base = protected_program(target.get("exe"), target.get("pids") or ())
+        # revisión S4: se actúa sobre SUS procesos, no sobre un programa entero: el demonio, por su identidad, y nunca un
+        # intérprete por llamarse python3 (una herramienta de ataque en Python se contiene)
+        pid = next((p for p in target.get("pids") or [] if isinstance(p, int)), None)
+        base = protected_daemon(target.get("exe"), pid)
         if base or any(_is_own_process(p) for p in target.get("pids") or []):
             return tr("critical process ({base})", base=base or str(target.get("exe") or "").rsplit("/", 1)[-1])
     if kind == "unexpected_exec" and target.get("alert_only") and not target.get("stopped"):

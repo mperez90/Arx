@@ -45,9 +45,6 @@ UNTRUSTED_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/", "/run/user/", 
                   "/var/mail/", "/mnt/", "/media/", "/proc/", "/memfd:")
 TRUSTED_UIDS = frozenset({0})
 PROC = "/proc"
-# Unidades del sistema en las que corre de verdad un demonio protegido (para el que no es de ningún paquete)
-_UNIT_RE = re.compile(r"^(?:ssh|sshd|dbus|dbus-broker|arx(?:-[a-z]+)?|polkit|auditd|falco|osqueryd|"
-                      r"systemd-[\w-]+)\.service$")
 
 
 def _clean(path: str) -> bool:
@@ -138,50 +135,214 @@ def package_state(path: str) -> str | None:
     return None if ok is None else ("intact" if ok else "modified")
 
 
-def _protected_unit(pid) -> bool:
-    if not isinstance(pid, int) or pid <= 1:
+# La unidad del sistema en la que corre cada demonio protegido (O3: un sshd compilado en /usr/local/sbin, osqueryd en
+# /opt/osquery/bin, corren en la suya; fuera de los directorios del sistema, solo eso los acredita)
+_OWN_UNITS = {
+    "sshd": r"(?:ssh|sshd)(?:@[^/]*)?", "sshd-session": r"(?:ssh|sshd)(?:@[^/]*)?", "sshd-auth": r"(?:ssh|sshd)(?:@[^/]*)?",
+    "dbus-daemon": r"dbus(?:-broker)?", "dbus-broker": r"dbus(?:-broker)?",
+    "journald": r"systemd-journald(?:@[^/]*)?", "systemd-journald": r"systemd-journald(?:@[^/]*)?",
+    "auditd": r"auditd", "falco": r"falco(?:-[\w-]+)?", "osqueryd": r"osqueryd", "arx": r"arx(?:-[a-z]+)?",
+}
+# Las cuentas de sistema con las que corre un demonio que no es root (además de root)
+DAEMON_ACCOUNTS = {"dbus-daemon": ("messagebus", "dbus"), "dbus-broker": ("messagebus", "dbus")}
+SSHD_FAMILY = frozenset({"sshd", "sshd-session", "sshd-auth"})
+SYS_UID_MAX = 999
+MAX_CHAIN = 6
+_KERNEL_MAPS = frozenset({"[vdso]", "[vsyscall]", "[vectors]", "[sigpage]", "[uprobes]"})
+# Los demonios protegidos de verdad pero con su binario MODIFICADO dentro de su unidad (un sshd con parches HPN, un
+# troyano): se protegen igual (nunca dejar fuera al operador) y se avisa alto. {ruta: {"name", "seen"}}
+MODIFIED_SEEN: dict[str, dict] = {}
+
+
+def _own_unit(pid, base: str) -> bool:
+    """¿Corre ese proceso en la unidad del sistema que le corresponde a ese demonio?"""
+    pattern = _OWN_UNITS.get(base)
+    if not pattern or not isinstance(pid, int) or pid <= 1:
         return False
     try:
         from arx.modules import provenance
         unit = provenance.unit_of(pid)
     except Exception:  # noqa: BLE001
         return False
-    return bool(unit and _UNIT_RE.match(unit[1]))
+    return bool(unit and re.fullmatch(pattern + r"\.service", unit[1]))
+
+
+def _status(pid: int) -> dict | None:
+    """Uid (real, efectivo…), PPid y TracerPid de /proc/<pid>/status."""
+    try:
+        with open(f"{PROC}/{pid}/status", encoding="ascii", errors="replace") as f:
+            lines = f.read(16384).splitlines()
+    except OSError:
+        return None
+    out: dict = {}
+    for line in lines:
+        key, _, val = line.partition(":")
+        if key == "Uid":
+            out["uid"] = [int(x) for x in val.split()[:4] if x.isdigit()]
+        elif key in ("PPid", "TracerPid") and val.strip().isdigit():
+            out[key.lower()] = int(val.strip())
+    return out if len(out.get("uid") or []) >= 2 and "ppid" in out and "tracerpid" in out else None
+
+
+def _replaced_ok(link: str, path: str, started: float | None, in_sysdir: bool = True) -> bool:
+    """Revisión O1: un binario o una biblioteca «(deleted)» tras actualizar su paquete sin reiniciar el proceso. Vale si
+    lo que corre (el inodo borrado, por `link`: /proc/<pid>/exe o /proc/<pid>/map_files/…) es de root y nadie más lo
+    escribe, está en el mismo sistema de ficheros que el directorio de hoy de esa ruta (no un contenedor), la ruta existe
+    hoy como fichero de fiar con el mismo nombre y el proceso arrancó antes que ese fichero nuevo."""
+    try:
+        old = os.stat(link)
+    except OSError:
+        return False
+    if not stat.S_ISREG(old.st_mode) or old.st_uid not in TRUSTED_UIDS or old.st_mode & 0o022:
+        return False
+    new = system_file(path) if in_sysdir else trusted_file(path)
+    if new is None:
+        return False
+    try:
+        if os.stat(os.path.dirname(path)).st_dev != old.st_dev:
+            return False
+    except OSError:
+        return False
+    return started is not None and started < new.st_ctime
+
+
+def _maps_ok(pid: int, started: float | None) -> bool:
+    """Revisión S2: todo lo ejecutable del proceso es un fichero de fiar (un cargador con LD_PRELOAD, una biblioteca de
+    un usuario o código anónimo, no). Lo que el kernel pone (vdso) vale; lo «(deleted)» tras una actualización, con el
+    mismo criterio que el ejecutable (O1)."""
+    try:
+        with open(f"{PROC}/{pid}/maps", encoding="utf-8", errors="replace") as f:
+            lines = f.read(1 << 20).splitlines()
+    except OSError:
+        return False
+    judged: dict[str, bool] = {}
+    for line in lines:
+        parts = line.split(None, 5)
+        if len(parts) < 5 or "x" not in parts[1]:
+            continue
+        path = parts[5].strip() if len(parts) > 5 else ""
+        if path in _KERNEL_MAPS:
+            continue
+        if not path.startswith("/"):
+            return False   # código ejecutable anónimo o de un memfd: inyectado
+        if path not in judged:
+            if path.endswith(" (deleted)"):
+                judged[path] = _replaced_ok(f"{PROC}/{pid}/map_files/{parts[0]}", path.removesuffix(" (deleted)"),
+                                            started, in_sysdir=False)
+            else:
+                judged[path] = trusted_file(path) is not None
+        if not judged[path]:
+            return False
+    return True
+
+
+def _allowed_uids(base: str) -> set[int]:
+    out = {0}
+    import pwd
+    for name in DAEMON_ACCOUNTS.get(base, ()):
+        try:
+            uid = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            continue
+        if 0 < uid <= SYS_UID_MAX:
+            out.add(uid)
+    return out
+
+
+def _process_ok(pid: int, base: str, started: float | None, depth: int) -> bool:
+    """Revisión S2: el PROCESO, no solo su binario. Sin depurador encima, con todo lo ejecutable de fiar, y con uid
+    real y efectivo de root o de la cuenta de sistema del demonio (`systemd --user` no es systemd). Una sesión de sshd
+    que corre con la cuenta del usuario vale si su cadena de padres llega al sshd de root verificado."""
+    st = _status(pid)
+    if st is None or st["tracerpid"] != 0 or not _maps_ok(pid, started):
+        return False
+    allowed = _allowed_uids(base)
+    if st["uid"][0] in allowed and st["uid"][1] in allowed:
+        return True
+    if base in SSHD_FAMILY and depth < MAX_CHAIN and st["ppid"] > 1:
+        return protected(None, st["ppid"], verify_package=False, _depth=depth + 1) in SSHD_FAMILY
+    return False
+
+
+def _note_modified(path: str, base: str) -> None:
+    import time
+    MODIFIED_SEEN[path] = {"name": base, "seen": time.time()}
+    while len(MODIFIED_SEEN) > 64:
+        MODIFIED_SEEN.pop(next(iter(MODIFIED_SEEN)))
+
+
+def _judge_pid(pid: int, interpreters: bool, verify_package: bool, depth: int) -> str | None:
+    real = running_exe(pid)
+    if real is None:
+        return None
+    path = real.removesuffix(" (deleted)")
+    base = os.path.basename(path)
+    if not _name_matches(base, interpreters) or not _clean(path):
+        return None
+    if base == "systemd" or base == "init":
+        return None   # el systemd de verdad es el PID 1 (ya contestado); `systemd --user` no lo es
+    started = started_at(pid)
+    own_unit = _own_unit(pid, base)
+    if real.endswith(" (deleted)"):
+        # O1: actualizado sin reiniciar (sin prueba de paquete: el binario de antes ya no está en la base)
+        if not _replaced_ok(f"{PROC}/{pid}/exe", path, started, in_sysdir=path.startswith(SYSTEM_DIRS) or not own_unit):
+            return None
+    else:
+        st = trusted_file(path)
+        if st is None or not (path.startswith(SYSTEM_DIRS) or own_unit) or not _same_inode(pid, st):
+            return None   # O3: fuera de los directorios del sistema, solo en su propia unidad
+        if verify_package:
+            state = package_state(path)
+            if state == "modified":
+                if not own_unit:
+                    return None   # un binario cambiado a mano, fuera de su unidad, no es el demonio que se protege
+                _note_modified(path, base)   # en su unidad: protegido igual (nunca dejar fuera) y aviso alto
+            elif state == "foreign" and not own_unit:
+                return None   # de ningún paquete: solo si corre en la unidad del sistema que le toca
+    if not _process_ok(pid, base, started, depth):
+        return None
+    return base
+
+
+def _judge_path(path: str, interpreters: bool, verify_package: bool) -> str | None:
+    if path.endswith(" (deleted)"):
+        return None
+    base = os.path.basename(path)
+    if not _name_matches(base, interpreters) or system_file(path) is None:
+        return None
+    if verify_package and package_state(path) in ("modified", "foreign"):
+        return None
+    return base
 
 
 def _name_matches(base: str, interpreters: bool) -> bool:
     return base in DAEMON_NAMES or (interpreters and bool(INTERPRETER_RE.match(base)))
 
 
-def protected(exe: str | None = None, pid=None, interpreters: bool = False, verify_package: bool = True) -> str | None:
+def protected(exe: str | None = None, pid=None, interpreters: bool = False, verify_package: bool = True,
+              _depth: int = 0) -> str | None:
     """El nombre del demonio protegido si este proceso (o este ejecutable, sin pid) lo es por una identidad
     verificable; None si no lo es, se llame como se llame.
+
+    Con pid se juzga el PROCESO (S2): su binario (de fiar, el mismo inodo, su paquete) y el propio proceso (uid, sin
+    depurador, todo lo ejecutable de fiar, la cadena hasta el sshd de root). Si la ruta pedida no es la del proceso (un
+    pid reutilizado, una sesión con su sshd «(deleted)»), se juzga también la ruta, y basta con una (O4): sobre esa ruta
+    se actuaría para todos sus procesos.
 
     `interpreters`: también python3/python3.X (acciones sobre un programa entero: suspender todos sus procesos,
     terminarlo). `verify_package`: con la prueba del paquete (el gate, con 100 ms por decisión, va sin ella)."""
     pid_ok = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
     if pid_ok and pid == 1:
         return os.path.basename(str(exe or "").removesuffix(" (deleted)")) or "init"
-    real = running_exe(pid) if pid_ok else None
-    if real is None:
-        if not isinstance(exe, str) or not exe:
-            return None
-        real = exe if exe.endswith(" (deleted)") else os.path.realpath(exe)
-        pid_ok = False   # sin el ejecutable del proceso (murió, o no se puede leer): se juzga la ruta
-    base = os.path.basename(real.removesuffix(" (deleted)"))
-    if not _name_matches(base, interpreters):
+    if pid_ok and (found := _judge_pid(pid, interpreters, verify_package, _depth)):
+        return found
+    if not isinstance(exe, str) or not exe:
         return None
-    st = system_file(real)
-    if st is None or (pid_ok and not _same_inode(pid, st)):
-        return None
-    if not verify_package:
-        return base
-    state = package_state(real)
-    if state == "modified":
-        return None   # un binario del sistema cambiado a mano no es el demonio que se protege
-    if state == "foreign" and not (pid_ok and _protected_unit(pid)):
-        return None   # de ningún paquete: solo si corre en la unidad del sistema que le toca
-    return base
+    asked = exe if exe.endswith(" (deleted)") else os.path.realpath(exe)
+    running = running_exe(pid) if pid_ok else None
+    if running is not None and running.removesuffix(" (deleted)") == asked.removesuffix(" (deleted)"):
+        return None   # la misma ruta: lo que dice el proceso es lo que vale
+    return _judge_path(asked, interpreters, verify_package)
 
 
 def shared(exe: str | None, names) -> bool:

@@ -20,6 +20,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import gate, procid, ransomware, response  # noqa: E402
+from _system_fake import FakeProc  # noqa: E402
 
 _PACKAGE_STATE = procid.package_state   # la de verdad (las pruebas de identidad la sustituyen por un estado elegido)
 
@@ -44,6 +45,8 @@ class FakeHost(unittest.TestCase):
             os.chmod(x, 0o755)
         os.chmod(self.d, 0o755)
         self.pkg = {}   # ruta → estado del paquete («intact», «foreign», «modified», None)
+        self.in_unit = set()   # pids que corren en la unidad del sistema de su demonio
+        self.fp = FakeProc(self.proc)
         for obj, name, value in [
                 (procid, "SYSTEM_DIRS", self.sys_dirs),
                 (procid, "UNTRUSTED_DIRS", (self.tmp,)),
@@ -51,7 +54,7 @@ class FakeHost(unittest.TestCase):
                 (procid, "TRUSTED_UIDS", frozenset({0, os.getuid()})),
                 (procid, "PROC", self.proc),
                 (procid, "package_state", lambda path: self.pkg.get(path, "intact")),
-                (procid, "_protected_unit", lambda pid: False)]:
+                (procid, "_own_unit", lambda pid, base: pid in self.in_unit)]:
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -64,10 +67,9 @@ class FakeHost(unittest.TestCase):
         os.chmod(path, mode)
         return path
 
-    def run_as(self, pid: int, exe: str) -> int:
-        os.makedirs(os.path.join(self.proc, str(pid)), exist_ok=True)
-        os.symlink(exe, os.path.join(self.proc, str(pid), "exe"))
-        return pid
+    def run_as(self, pid: int, exe: str, **kw) -> int:
+        """Un proceso de root, sin depurador, con solo su ejecutable cargado (lo que se pida en `kw`)."""
+        return self.fp.process(pid, exe, **kw)
 
 
 class NamesAreNotIdentity(FakeHost):
@@ -146,8 +148,8 @@ class WhatMakesAnIdentity(FakeHost):
         self.pkg[self.sshd] = "foreign"
         pid = self.run_as(703, self.sshd)
         self.assertIsNone(procid.protected(None, pid))
-        with mock.patch.object(procid, "_protected_unit", lambda p: p == pid):
-            self.assertEqual(procid.protected(None, pid), "sshd")
+        self.in_unit.add(pid)
+        self.assertEqual(procid.protected(None, pid), "sshd")
 
     def test_a_container_binary_with_the_host_path_is_not_the_host_daemon(self):
         # /proc/<pid>/exe dice /usr/sbin/sshd (la ruta DENTRO del contenedor), pero el inodo que corre es otro
@@ -167,6 +169,113 @@ class WhatMakesAnIdentity(FakeHost):
                 self.assertEqual(_PACKAGE_STATE(self.sshd), want, (pkg, ok))
         with mock.patch.object(provenance, "available", lambda: False):
             self.assertIsNone(_PACKAGE_STATE(self.sshd))
+
+
+class TheProcessNotJustTheBinary(FakeHost):
+    """Revisión S2 (alta): el sshd intacto, ejecutado por un usuario con código suyo dentro, pasaba por demonio."""
+
+    def setUp(self):
+        super().setUp()
+        self.sshd = self.binary(self.sys_dirs[0], "sshd")
+        self.lib = self.binary(self.sys_dirs[2], "libc.so.6")
+        self.evil = self.binary(self.tmp, "evil.so")
+
+    def test_loaded_user_code_ptrace_or_another_uid_is_not_sshd(self):
+        self.assertEqual(procid.protected(None, self.run_as(700, self.sshd, maps=[self.sshd, self.lib])), "sshd")
+        self.assertIsNone(procid.protected(None, self.run_as(701, self.sshd, maps=[self.sshd, self.evil])))  # LD_PRELOAD
+        self.assertIsNone(procid.protected(None, self.run_as(702, self.sshd, maps=[self.sshd, None])))  # código anónimo
+        self.assertIsNone(procid.protected(None, self.run_as(703, self.sshd, tracer=4242)))           # bajo un depurador
+        self.assertIsNone(procid.protected(None, self.run_as(704, self.sshd, uid=1000, ppid=4000)))   # de un usuario
+
+    def test_a_session_of_a_user_is_sshd_only_through_its_chain_to_root(self):
+        listener = self.run_as(700, self.sshd)
+        monitor = self.run_as(710, self.sshd, ppid=listener)
+        self.assertEqual(procid.protected(None, self.run_as(711, self.sshd, uid=1000, ppid=monitor)), "sshd")
+        bash = self.run_as(720, self.binary(self.sys_dirs[1], "bash"), uid=1000, ppid=711)
+        self.assertIsNone(procid.protected(None, self.run_as(721, self.sshd, uid=1000, ppid=bash)))
+
+    def test_systemd_user_is_not_systemd_and_dbus_runs_as_its_account(self):
+        systemd = self.binary(self.sys_dirs[2], "systemd")
+        self.assertIsNone(procid.protected(None, self.run_as(900, systemd, uid=1000, ppid=1)))   # systemd --user
+        self.assertIsNone(procid.protected(None, self.run_as(901, systemd)))   # el de verdad es el PID 1
+        dbus = self.binary(self.sys_dirs[1], "dbus-daemon")
+        account = __import__("pwd").struct_passwd(("messagebus", "x", 101, 101, "", "/nonexistent", "/usr/sbin/nologin"))
+        with mock.patch("pwd.getpwnam", lambda n: account if n == "messagebus" else (_ for _ in ()).throw(KeyError(n))):
+            self.assertEqual(procid.protected(None, self.run_as(902, dbus, uid=101)), "dbus-daemon")
+            self.assertIsNone(procid.protected(None, self.run_as(903, dbus, uid=1000)))
+
+
+class UpdatedWithoutRestart(FakeHost):
+    """Revisión O1: tras actualizar openssh-server, las sesiones abiertas corren «sshd (deleted)»; dejar de
+    reconocerlas quitaba la protección de la IP del administrador."""
+
+    def setUp(self):
+        super().setUp()
+        self.sshd = self.binary(self.sys_dirs[0], "sshd")              # el de hoy
+        self.old = self.binary(self.sys_dirs[0], "sshd (deleted)")     # el inodo de antes, el que corre
+
+    def test_a_process_older_than_the_update_is_still_sshd(self):
+        self.assertEqual(procid.protected(None, self.run_as(700, self.old, maps=[self.old])), "sshd")
+
+    def test_not_if_it_started_after_the_new_file_or_the_old_inode_is_writable(self):
+        import time
+        self.assertIsNone(procid.protected(None, self.run_as(701, self.old, maps=[self.old], start=time.time() + 3600)))
+        os.chmod(self.old, 0o777)
+        self.assertIsNone(procid.protected(None, self.run_as(702, self.old, maps=[self.old])))
+
+    def test_a_deleted_library_after_an_update_is_accepted_the_same_way(self):
+        lib = self.binary(self.sys_dirs[2], "libc.so.6")
+        old_lib = self.binary(self.sys_dirs[2], "libc.so.6 (deleted)")
+        self.assertEqual(procid.protected(None, self.run_as(703, self.sshd, maps=[self.sshd, old_lib])), "sshd")
+        self.assertTrue(lib)
+
+
+class OwnUnitAndModified(FakeHost):
+    """Revisión O3: un sshd compilado en /usr/local/sbin, osqueryd en /opt, uno de paquete con parches: en su unidad,
+    protegidos (nunca dejar fuera), y lo modificado con aviso alto."""
+
+    def test_outside_system_dirs_only_in_its_own_unit(self):
+        local = self.binary(os.path.join(self.d, "usr", "local", "sbin"), "sshd")
+        os.chmod(os.path.join(self.d, "usr", "local"), 0o755)
+        pid = self.run_as(700, local)
+        self.assertIsNone(procid.protected(None, pid))
+        self.in_unit.add(pid)
+        self.assertEqual(procid.protected(None, pid), "sshd")
+
+    def test_a_modified_binary_in_its_unit_is_protected_and_reported(self):
+        sshd = self.binary(self.sys_dirs[0], "sshd")
+        self.pkg[sshd] = "modified"
+        procid.MODIFIED_SEEN.clear()
+        self.addCleanup(procid.MODIFIED_SEEN.clear)
+        pid = self.run_as(700, sshd)
+        self.assertIsNone(procid.protected(None, pid))                  # fuera de su unidad, no
+        self.in_unit.add(pid)
+        self.assertEqual(procid.protected(None, pid), "sshd")
+        (notice,) = response.protected_notices()
+        self.assertEqual((notice["kind"], notice["sev"]), ("protected_modified", "high"))
+        self.assertIn(sshd, notice["detail"])
+
+
+class PathAndProcess(FakeHost):
+    def test_a_reused_pid_does_not_unprotect_the_program(self):
+        """Revisión O4: con un pid reutilizado (otro programa), la ruta pedida se juzga también: se actuaría sobre
+        todos los sshd."""
+        sshd = self.binary(self.sys_dirs[0], "sshd")
+        other = self.binary(self.sys_dirs[1], "cron")
+        pid = self.run_as(4242, other)
+        self.assertEqual(response.protected_program(sshd, [pid]), "sshd")
+        self.assertEqual(procid.protected(sshd, pid), "sshd")
+
+    def test_an_attack_tool_in_the_system_python_is_contained(self):
+        """Revisión S4: sobre sus procesos, un intérprete no protege por llamarse python3."""
+        py = self.binary(self.sys_dirs[1], "python3.12")
+        pid = self.run_as(5150, py, uid=33, ppid=4000)
+        self.assertIsNone(response.protected_reason({"kind": "attack_tool", "target": {"exe": py, "pids": [pid]}}, {}))
+        from arx.ai import operator
+        with mock.patch.object(response, "quarantine_file", lambda *a, **k: None), \
+                mock.patch.object(response, "_signal", lambda *a, **k: True):
+            ok, _msg = operator.end_process({"target": {"exe": py, "pids": [pid], "births": {str(pid): 7}}})
+        self.assertTrue(ok)
 
 
 class SharedNeedsRoot(FakeHost):
