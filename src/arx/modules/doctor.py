@@ -784,11 +784,27 @@ def check_export(c: dict) -> dict:
     return _check("export", status, " · ".join(parts), fixes[0] if fixes else "")
 
 
+def check_blocks(c: dict) -> dict:
+    """0.1.2 (contención-identidad, revisión O9): con ufw (sin nftables), un bloqueo «sin plazo» (el origen de una
+    intrusión que espera tu decisión) es una regla de ufw sin caducidad: si Arx deja de funcionar, se queda para
+    siempre. Con nftables lleva siete días que Arx renueva. Se listan para que no queden olvidados."""
+    from arx.modules import response
+    lasting = [b for b in response._load_blocks() if isinstance(b.get("revert"), dict)
+               and b["revert"].get("tool") == "ufw_ip" and b.get("expires_at") is None]
+    if not lasting:
+        return _check("blocks", OK, tr("no block that would outlive Arx"))
+    ips = ", ".join(str(b["revert"].get("ip")) for b in lasting[:8]) + (" …" if len(lasting) > 8 else "")
+    return _check("blocks", WARN, tr("{n} ufw block(s) with no time limit: they stay even if Arx stops ({ips})",
+                                     n=len(lasting), ips=ips),
+                  tr("decide on them:  sudo arx blocks  (or install nftables: there they expire 7 days after Arx "
+                     "stops)"))
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
-          ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host))
+          ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("blocks", check_blocks))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

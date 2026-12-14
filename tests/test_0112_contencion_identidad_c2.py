@@ -256,6 +256,64 @@ class LongNativeTimeoutRenewed(Kernel):
         self.assertEqual(found["kind"], "firewall_reset")
 
 
+class RenewalAndRestoreSafety(Kernel):
+    """Revisión S10, S11, O7 y O9."""
+
+    def test_a_concurrent_lift_is_never_brought_back(self):
+        """S10: restore relee el registro bajo el mismo cerrojo que «deshacer» antes de reponer (ya era así; se fija con
+        una prueba): un bloqueo que alguien levanta entre la lectura y la reposición no vuelve."""
+        response.cut_c2(C2, 80, "test")
+        self.kernel.clear()
+        real_has = response._nft_has
+        calls = []
+
+        def has(name, element):
+            calls.append(1)
+            if len(calls) == 1:                    # justo después de la primera mirada, otro proceso lo levanta
+                response._save_blocks([])
+            return real_has(name, element)
+        with mock.patch.object(response, "_nft_has", has):
+            self.assertIsNone(response.restore_kernel_blocks())
+        self.assertEqual(self.kernel, {})
+
+    def test_what_goes_to_nft_f_is_validated(self):
+        """S11: ni un puerto ni un protocolo de texto libre en `nft -f`."""
+        for bad in ({"tool": "nft", "proto": "tcp; flush ruleset", "port": 22},
+                    {"tool": "nft", "proto": "tcp", "port": "22 }; flush ruleset; {"},
+                    {"tool": "nft", "proto": "tcp", "port": 70000},
+                    {"tool": "nft_c2", "ip": C2, "port": "80 }"},
+                    {"tool": "nft_c2", "ip": f"{C2}; x", "port": 80}):
+            with self.assertRaises(ValueError, msg=bad):
+                response._NFT_ELEMENT[bad["tool"]](bad)
+        self.assertEqual(response._NFT_ELEMENT["nft"]({"tool": "nft", "proto": "udp", "port": 53}), ("block_udp", "53"))
+
+    def test_a_failing_renewal_backs_off_and_warns(self):
+        """O7: si la renovación falla, no se reintenta en cada barrido sin pausa, y tras varios fallos se avisa."""
+        response.cut_c2(C2, 80, "test")
+        response._renew_fail.clear()
+        self.addCleanup(response._renew_fail.clear)
+        tries = []
+        later = response._now() + timedelta(days=1, minutes=1)
+        with mock.patch.object(response, "_nft_replace",
+                               lambda *a: tries.append(1) or _R(1, err="Error: Could not process rule")), \
+                mock.patch.object(response, "_nft_has", lambda n, e: True), \
+                mock.patch.object(response.time, "monotonic") as mono:
+            for t in (0, 1, 2, 61, 62, 200, 10_000):
+                mono.return_value = 1000.0 + t
+                response.renew_native(later)
+        self.assertEqual(len(tries), 4)          # a los 0, 61, 200 y 10 000 s: 60, 120, 240 s… de espera, no cada barrido
+        self.assertEqual(len([r for r in self.records if r.get("kind") == "renew_failed" and r["sev"] == "high"]), 1)
+
+    def test_doctor_lists_ufw_blocks_that_would_outlive_arx(self):
+        from arx.modules import doctor
+        self.assertEqual(doctor.check_blocks({})["status"], "ok")
+        response._save_blocks([{"fp": "o", "decision": "pending", "expires_at": None, "detail": "origen",
+                                "revert": {"tool": "ufw_ip", "ip": "185.220.101.4"}}])
+        c = doctor.check_blocks({})
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("185.220.101.4", c["detail"])
+
+
 class ReverseShellChannel(Kernel):
     def shell(self, ip, port=4444):
         self.conn(4242, 1000, ip, port)

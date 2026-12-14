@@ -4218,17 +4218,32 @@ def ensure_nft_tracking() -> bool:
     return ok
 
 
-_NFT_ELEMENT = {"nft": lambda r: (f"block_{r.get('proto')}", str(r.get("port"))),
-                "nft_ip": lambda r: (f"block_ipv{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
-                "nft_c2": lambda r: (f"c2_out{ipaddress.ip_address(str(r.get('ip'))).version}",
-                                     f"{r.get('ip')} . {r.get('port')}"),
-                "nft_tarpit": lambda r: (f"tarpit{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
-                "nft_flood": lambda r: (f"{_flood_set(r)}{ipaddress.ip_address(str(r.get('ip'))).version}",
-                                        str(r.get("ip"))),
-                "nft_ctr_iso": lambda r: (f"ctr_iso{ipaddress.ip_address(str(r.get('ip'))).version}", str(r.get("ip"))),
+def _ip_of(r: dict):
+    """La IP de una reversión, validada y canónica (revisión S11: lo que va a `nft -f` nunca es texto libre)."""
+    return ipaddress.ip_address(str(r.get("ip")))
+
+
+def _port_of(r: dict) -> int:
+    port = r.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+        raise ValueError("port")
+    return port
+
+
+def _proto_of(r: dict) -> str:
+    if r.get("proto") not in ("tcp", "udp"):
+        raise ValueError("proto")
+    return str(r["proto"])
+
+
+_NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
+                "nft_ip": lambda r: (f"block_ipv{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_c2": lambda r: (f"c2_out{_ip_of(r).version}", f"{_ip_of(r)} . {_port_of(r)}"),
+                "nft_tarpit": lambda r: (f"tarpit{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_flood": lambda r: (f"{_flood_set(r)}{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r))),
-                "nft_scan": lambda r: (f"scan_block{ipaddress.ip_address(str(r.get('ip'))).version}",
-                                       str(ipaddress.ip_address(str(r.get("ip")))))}
+                "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r)))}
 
 
 def _net_of(r: dict):
@@ -4342,7 +4357,8 @@ def renew_native(now=None) -> int:
 
     if not any(due(b) for b in _load_blocks()):
         return 0
-    renewed = 0
+    renewed, failed = 0, []
+    mono = time.monotonic()
     with config.locked():
         blocks = _load_blocks()
         for b in blocks:
@@ -4352,14 +4368,34 @@ def renew_native(now=None) -> int:
                 name, element = _NFT_ELEMENT[b["revert"]["tool"]](b["revert"])
             except (KeyError, ValueError):
                 continue
+            key = f"{name} {element}"
+            st = _renew_fail.get(key)
+            if st and mono < st["next"]:
+                continue   # revisión O7: tras un fallo, se espera cada vez más antes de reintentar
             if not _nft_has(name, element):
                 continue
             if _nft_replace(name, element, _native_timeout(None)).returncode == 0:
                 b["native_until"] = _iso(now + timedelta(minutes=LONG_NATIVE_MIN))
                 renewed += 1
+                _renew_fail.pop(key, None)
+                continue
+            n = (st or {}).get("n", 0) + 1
+            _renew_fail[key] = {"n": n, "next": mono + min(RENEW_RETRY_MAX_S, RENEW_RETRY_S * 2 ** (n - 1))}
+            if n == RENEW_ALERT_AFTER:
+                failed.append(b)
         if renewed:
             _save_blocks(blocks)
+    for b in failed:
+        record({"kind": "renew_failed", "sev": "high", "detail": b.get("detail"), "reverted": b.get("revert"),
+                "result": tr("Arx could not renew this block in the firewall {n} times in a row: if it is not fixed "
+                             "before {until} UTC, the kernel will drop it", n=RENEW_ALERT_AFTER,
+                             until=str(b.get("native_until") or "?")[:16])})
     return renewed
+
+
+# Revisión O7: reintentos de renovación con espera creciente, y aviso tras RENEW_ALERT_AFTER fallos seguidos
+RENEW_RETRY_S, RENEW_RETRY_MAX_S, RENEW_ALERT_AFTER = 60.0, 6 * 3600.0, 3
+_renew_fail: dict[str, dict] = {}
 
 
 def _ip_blocked_until(ip: str, now=None, tools=("nft_ip", "ufw_ip")):

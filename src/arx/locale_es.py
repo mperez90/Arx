@@ -7162,4 +7162,11 @@ ES = {
         "esa dirección completó conexiones con este servidor antes de estos SYN, y un escaneo se puede falsificar: solo se avisa",
     "lifted: it is a destination Arx itself needs (or this host's own address)":
         "levantado: es un destino que el propio Arx necesita (o una dirección de este servidor)",
+    "Arx could not renew this block in the firewall {n} times in a row: if it is not fixed before {until} UTC, the kernel will drop it":
+        "Arx no pudo renovar este bloqueo en el cortafuegos {n} veces seguidas: si no se arregla antes del {until} UTC, el kernel lo quitará",
+    "no block that would outlive Arx": "ningún bloqueo que sobreviva a Arx",
+    "{n} ufw block(s) with no time limit: they stay even if Arx stops ({ips})":
+        "{n} bloqueo(s) de ufw sin plazo: se quedan aunque Arx se pare ({ips})",
+    "decide on them:  sudo arx blocks  (or install nftables: there they expire 7 days after Arx stops)":
+        "decide sobre ellos:  sudo arx blocks  (o instala nftables: allí caducan 7 días después de que Arx se pare)",
 }
