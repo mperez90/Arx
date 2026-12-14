@@ -378,7 +378,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("  " + pl)
     from arx import accounts as _accounts
     if (aw := _accounts.warning(cfg)):
-        print("  " + aw)
+        print("\n".join("  " + line for line in aw.splitlines()))   # 0.1.2 (O16): cada aviso con su sangría
     watch = guard.watch_status()
     if watch:
         process = watch.get("process") or {}
