@@ -15,6 +15,7 @@ muestra la configuración actual con los secretos redactados.
 """
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import socket
@@ -62,9 +63,10 @@ _MIGRATION_WORD: str | None = None   # rc14: la palabra ya comprobada, para que 
 SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
-def load_answers(path: str, word_stdin: bool = False) -> dict:
+def load_answers(path: str, key_stdin: bool = False, word_stdin: bool = False) -> dict:
     """Lee el JSON de respuestas. Un fichero con secretos debe ser 0600 (o de solo el dueño); un valor
-    «env:NOMBRE» se toma de la variable de entorno; con word_stdin, la palabra llega por la entrada estándar."""
+    «env:NOMBRE» se toma de la variable de entorno; con key_stdin (`--key-stdin`, antes `--word-stdin`), la clave del
+    superadmin («admin_key») llega por la entrada estándar."""
     import json
     import stat
     try:
@@ -85,7 +87,7 @@ def load_answers(path: str, word_stdin: bool = False) -> dict:
         if isinstance(v, str) and v.startswith("env:"):
             v = os.environ.get(v[4:], "")
         out[k] = v
-    if word_stdin:   # rc14: la clave del superadmin (antes, la palabra)
+    if key_stdin or word_stdin:   # rc14: la clave del superadmin (antes, la palabra; 07-#9: `--key-stdin`)
         out["admin_key"] = sys.stdin.readline().strip()
     from arx import accounts
     if accounts.exist():
@@ -173,11 +175,11 @@ def show() -> int:
     return 0
 
 
-def run(show_only: bool = False, answers: str | None = None, word_stdin: bool = False) -> int:
+def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = False, word_stdin: bool = False) -> int:
     global _ANSWERS
     if show_only:
         return show()
-    _ANSWERS = load_answers(answers, word_stdin) if answers else None
+    _ANSWERS = load_answers(answers, key_stdin or word_stdin) if answers else None
     try:
         return _run()
     finally:
@@ -241,10 +243,23 @@ def _write_enrollment(name: str, secret: str, seed: list) -> None:
              "over and delete it.", name=name, path=path))
 
 
+def _merge_secrets(current: dict, before: dict, wizard: dict) -> dict:
+    """Lo que hay ahora en disco, con lo que el asistente cambió desde `before` (y sin lo que quitó)."""
+    out = dict(current or {})
+    for k, v in wizard.items():
+        if before.get(k) != v:
+            out[k] = v
+    for k in before:
+        if k not in wizard:
+            out.pop(k, None)
+    return out
+
+
 def _run() -> int:
 
     cfg = config.load_config()
     store = config.load_secrets()
+    start_secrets = copy.deepcopy(store)   # para saber al final qué cambió el asistente (07-#3)
     chosen = _ask("Language / Idioma (en/es)", cfg.get("lang") or lang(), key="lang").lower()
     set_lang(chosen if chosen in SUPPORTED else lang())
     print(tr("\n═ Arx · configuration ═"))
@@ -462,11 +477,11 @@ def _run() -> int:
     )
     config.save_config(cfg)
     # rc14 (lab de la CI): `store` se cargó al principio; el superadmin escribió su TOTP en secrets.json entre medias.
-    # Sin esto, guardar `store` lo borraba y nadie podía entrar.
-    current = config.load_secrets()
-    if current.get("accounts_totp"):
-        store["accounts_totp"] = current["accounts_totp"]
-    config.save_secrets(store)
+    # Sin esto, guardar `store` lo borraba y nadie podía entrar. Revisión 0.1.2, 07-#3: lo mismo con CUALQUIER secreto
+    # creado durante el asistente (la llave `license_cache_hmac` que crea activar la licencia: sin ella la caché de la
+    # licencia parecía manipulada y Pro/Business quedaban negados hasta la validación siguiente). Se relee lo que hay en
+    # disco y se le aplica solo lo que el asistente cambió (y lo que quitó).
+    config.save_secrets(_merge_secrets(config.load_secrets(), start_secrets, store))
 
     print(tr("\n✓ Configuration saved:"))
     print(f"    {config.config_path()}  (0600)")
