@@ -1,0 +1,99 @@
+"""Arx · kexec — dos órdenes que se miran en cada exec del sistema (0.1.2 · cobertura-kernel: H7 y H8).
+
+Revisión 0.1.2, anexo 06:
+  · H8 (T1070.006): `touch -r/-d/-t` pone a un fichero la fecha que uno quiera. Quien planta un programa o una
+    persistencia le da la fecha de sus vecinos para que `ls -lt` no lo delate. Un administrador lo hace a veces; un
+    servicio, un cron o una cuenta que no administra, casi nunca.
+  · H7 (T1489): antes de borrar o cifrar, el malware para los servicios que tienen ficheros abiertos (bases de datos,
+    copias de seguridad, el propio Arx): `systemctl stop|disable|mask|kill` de cinco o más unidades en un minuto, desde
+    algo que no es un paquete ni una sesión de administración.
+
+El exec lo avisa el conector de procesos (execwatch): aquí solo se lee el ejecutable (un readlink) y, si es uno de los
+dos, su línea de órdenes, su sesión (loginuid) y su cgroup, en el mismo instante (lo que se lanza vive milisegundos).
+El juicio va en el barrido (kcover.judge_execs), nunca en el hilo del conector.
+"""
+from __future__ import annotations
+
+import collections
+import os
+import threading
+import time
+
+WATCHED = ("touch", "systemctl")
+MAX = 512
+_lock = threading.Lock()
+_seen: collections.deque = collections.deque(maxlen=MAX)
+_state = {"execs": 0, "kept": 0}
+
+
+def _read(path: str, limit: int = 4096) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return b""
+    try:
+        return os.read(fd, limit)
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
+
+
+def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dict | None:
+    """Del hilo del conector, por cada exec. Devuelve lo apuntado (para las pruebas) o None."""
+    _state["execs"] += 1
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        return None
+    if os.path.basename(exe) not in WATCHED:
+        return None
+    argv = _read(f"{proc}/{pid}/cmdline", 2048).decode("utf-8", "replace").rstrip("\0").split("\0")[:24]
+    raw = _read(f"{proc}/{pid}/stat").decode("utf-8", "replace")
+    try:
+        fields = raw.rsplit(")", 1)[1].split()
+        ppid, start = int(fields[1]), int(fields[19])
+    except (IndexError, ValueError):
+        ppid, start = None, None
+    try:
+        lu = int(_read(f"{proc}/{pid}/loginuid", 32).strip() or b"-1")
+    except ValueError:
+        lu = -1
+    cg = next((ln[3:].strip().strip("/") for ln in _read(f"{proc}/{pid}/cgroup").decode("utf-8", "replace")
+               .splitlines() if ln.startswith("0::")), "")
+    try:
+        uid = os.stat(f"{proc}/{pid}").st_uid
+    except OSError:
+        uid = None
+    pexe, pargv = "", []
+    if ppid:
+        try:
+            pexe = os.readlink(f"{proc}/{ppid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            pass
+        pargv = _read(f"{proc}/{ppid}/cmdline", 1024).decode("utf-8", "replace").rstrip("\0").split("\0")[:6]
+    from arx.modules import procring
+    pkg = None
+    try:   # un script de mantenimiento de un paquete (dpkg) o una transacción de rpm: lo hace el paquete
+        pkg = (procring.ancestry(pid, ppid, time.time()) if ppid else None) or \
+            ({"manager": ppid} if ppid and procring.package_manager(ppid) else None)
+    except Exception:  # noqa: BLE001
+        pkg = None
+    rec = {"pid": pid, "start": start, "exe": exe, "argv": argv, "ppid": ppid, "parent_exe": pexe,
+           "parent_argv": pargv, "loginuid": None if lu in (-1, 0xFFFFFFFF) else lu, "uid": uid, "cgroup": cg,
+           "package": bool(pkg), "at": time.time() if now is None else now}
+    with _lock:
+        _seen.append(rec)
+    _state["kept"] += 1
+    return rec
+
+
+def drain() -> list[dict]:
+    with _lock:
+        out = list(_seen)
+        _seen.clear()
+    return out
+
+
+def status() -> dict:
+    return dict(_state)

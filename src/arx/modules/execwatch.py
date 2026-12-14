@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 
-from arx.modules import born, procring, procsig, statsig
+from arx.modules import born, kexec, privwatch, procring, procsig, statsig
 
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = CN_VAL_PROC = 1
@@ -204,6 +204,7 @@ def _observe(what: int, pid: int) -> None:
     try:
         if what == PROC_EVENT_EXEC:
             procring.observe_exec(pid)
+            kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
     except Exception:
@@ -993,6 +994,7 @@ def set_wake(fn) -> None:
     un minero por su nombre o su línea de órdenes) no espera hasta 30 s (execution-lab: memfd a los 18 s, minero a
     los 30 s)."""
     _state["wake"] = fn
+    privwatch.set_wake(fn)   # 0.1.2 (H1): una escalada parada no espera al barrido para registrarse
 
 
 def urgent_exec(ev: dict) -> bool:
@@ -1161,11 +1163,14 @@ def _listen(sock: socket.socket, root: str, enforce) -> None:
             _state["lost"] += 1
             procring.lost()  # y lo que se daba por vivo ya no se prueba: la salida pudo ser de lo tirado
             born.lost()
+            privwatch.lost()   # 0.1.2 (H1): lo visto «antes» de cada proceso ya no vale
             continue
         try:
             born.feed(data)   # nacimientos y salidas: la vista cruzada de procesos escondidos (rootcheck)
         except Exception:
             pass
+        # 0.1.2 · cobertura-kernel (H1, H5): cambios de credenciales y ptrace, del mismo datagrama (nunca lanza)
+        privwatch.feed(data, enforce)
         for what, pid, ts in parse_all(data):
             _observe(what, pid)
             if what != PROC_EVENT_EXEC:
@@ -1200,6 +1205,7 @@ def start(enforce) -> str:
         sshd_allowed(refresh=True)
     except Exception:
         pass
+    privwatch.start()   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
     try:
         threading.Thread(target=_listen, args=(sock, root, enforce), name="arx-exec", daemon=True).start()
     except (OSError, RuntimeError):
