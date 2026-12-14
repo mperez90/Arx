@@ -185,6 +185,23 @@ class Elevation(unittest.TestCase):
         self.p.add(501, 500, 600, uids=(0,) * 4, exe=self.exploit)
         self.assertIsNone(privwatch.on_uid(501, 0, 0, 0))         # ya era root: nada que juzgar
 
+    def test_a_program_that_cannot_be_read_gets_no_verdict(self):
+        """CI (Linux ≥ 6.6, sin root): el conector se abre sin privilegios y el /proc/<pid>/exe de un set-uid como sudo no
+        se deja leer; sin saber qué programa es, ni el aviso ni el escaneo de sesiones lo dan por exploit."""
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe="/usr/bin/sudo", loginuid=1000)
+        self.snap()
+        d = self.p.add(300, 200, 500, uids=(1000, 0, 0, 0), exe="/usr/bin/sudo", loginuid=1000)
+        os.unlink(os.path.join(d, "exe"))                          # EACCES para quien no es root
+        self.assertIsNone(privwatch.on_uid(300, 1000, 0, 0, enforce=True))
+        self.p.add(310, 200, 600, uids=(0,) * 4, exe="/usr/bin/sudo", loginuid=1000)
+        os.unlink(os.path.join(self.p.root, "310", "exe"))
+        privwatch._state["since"] = 100
+        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])
+        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            self.assertFalse(privwatch.start_reader(lambda: False))   # y sin root, ni lector propio
+
     def test_an_orphan_of_init_with_no_known_parent_gets_no_excuse(self):
         """S4: sin padre de nacimiento conocido, colgar de init no excusa."""
         self.p.add(700, 1, 700, uids=(1000, 0, 0, 0), exe=self.exploit, loginuid=1000)

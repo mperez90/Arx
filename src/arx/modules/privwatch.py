@@ -255,6 +255,8 @@ def start_reader(enforce) -> bool:
     hilo de los exec sigue alimentando este módulo como antes."""
     if _state.get("reader"):
         return True
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        return False   # sin root no se lee el programa de un proceso root ni se le para: el conector no sirve aquí
     try:
         sock = _subscribe()
     except (OSError, AttributeError):
@@ -708,6 +710,10 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None)
     if _own(tgid) or _in_container(tgid, proc):
         return None
     exe = _exe(tgid)
+    if not exe:
+        # su programa no se puede leer (Arx sin root: desde Linux 6.6 el conector se abre sin privilegios, y un set-uid
+        # como sudo no deja leer su /proc/<pid>/exe; o ya terminó): sin saber qué programa es, no hay veredicto
+        return None
     origin = _origin_uid(tgid, prev if what == "uid" else _creds.get(tgid), pstat)
     reason = program_reason(tgid, exe, gid if what == "gid" else None)
     if reason:
@@ -1145,8 +1151,15 @@ def scan_sessions(admins, connector_ok: bool, proc: str | None = None) -> list[d
             ppid, birth, pid = point
             if (pid, birth) in _reported or birth < since:
                 continue
-        _remember(_reported, (pid, birth), True, 4096)
+            # sin aviso de su cambio (perdido, o el conector de otro): su programa también puede ser la razón (un set-uid
+            # de un paquete)
+            exe = _exe(pid, proc)
+            if exe and program_reason(pid, exe, proc=proc):
+                continue
         exe = _exe(pid, proc)
+        if not exe:
+            continue   # lo que no se puede leer (Arx sin root) no se juzga
+        _remember(_reported, (pid, birth), True, 4096)
         f = elevation_finding(pid, birth, ppid, exe, lu, _name(lu), "uid", via="no-transition", crit=False)
         if root_tid != pid:
             f["target"]["tid"] = root_tid
