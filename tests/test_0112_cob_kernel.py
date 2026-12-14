@@ -855,19 +855,65 @@ class Wipers(unittest.TestCase):
         d = ransomware.Deletes(now=lambda: t[0])
         hit = None
         for i in range(ransomware.DELETE_MIN):
-            hit = d.add(9, ransomware.FAN_DELETE, b"dir%d" % (i % 3), b"f%d" % i) or hit
-        self.assertIsNotNone(hit)
+            hit = d.add(("p:9",), ransomware.FAN_DELETE, b"dir%d" % (i % 3)) or hit
+        self.assertEqual(hit[0], "p:9")
         # un `mv` que mueve dentro de las raíces (crea tanto como borra) no
         d2 = ransomware.Deletes(now=lambda: t[0])
-        for i in range(ransomware.DELETE_MIN):
-            d2.add(9, ransomware.FAN_MOVED_FROM, b"dir%d" % (i % 3), b"f%d" % i)
-            self.assertIsNone(d2.add(9, ransomware.FAN_MOVED_TO, b"dst", b"f%d" % i))
+        for i in range(ransomware.DELETE_MIN * 3):
+            self.assertIsNone(d2.add(("p:9",), ransomware.FAN_MOVED_FROM, b"dir%d" % (i % 3)))
+            self.assertIsNone(d2.add(("p:9",), ransomware.FAN_MOVED_TO, b"dst"))
 
-    def test_judging_whose_data_it_was(self):
+    def test_a_rename_every_nine_deletes_hides_nothing(self):
+        """S15: antes, un MOVED_TO cada 9 borrados dejaba «crea» en el 10 % y anulaba la regla."""
+        d = ransomware.Deletes(now=lambda: 0.0)
+        hit = None
+        for i in range(ransomware.DELETE_MIN * 2):
+            hit = d.add(("p:9",), ransomware.FAN_DELETE, b"dir%d" % (i % 3)) or hit
+            if i % 9 == 8:
+                d.add(("p:9",), ransomware.FAN_MOVED_FROM, b"dir0")
+                d.add(("p:9",), ransomware.FAN_MOVED_TO, b"dir0")
+        self.assertIsNotNone(hit)
+
+    def test_split_across_processes_is_counted_by_session_and_account(self):
+        """S15 (DeletesSplit): `xargs -n39 rm` reparte en procesos de 39; se suma por sesión, persona y cuenta."""
+        for keys_of in (lambda pid: (f"p:{pid}", "c:/user.slice/user-1001.slice/session-4.scope", "l:1001", "u:1001"),
+                        lambda pid: (f"p:{pid}", f"c:/system.slice/run-{pid}.scope", "u:1001"),
+                        lambda pid: (f"p:{pid}", f"c:/x/{pid}", "l:1001")):
+            d = ransomware.Deletes(now=lambda: 0.0)
+            hit = None
+            for i in range(ransomware.DELETE_MIN * 2):
+                hit = d.add(keys_of(1000 + i // 39), ransomware.FAN_DELETE, b"dir%d" % (i % 3)) or hit
+            self.assertIsNotNone(hit)
+            self.assertFalse(hit[0].startswith("p:"))
+
+    def test_cooldown_first_and_bounded(self):
+        """O4/O13: lo ya señalado no hace trabajo; `flagged` tiene tope; y el coste por evento es O(1)."""
+        d = ransomware.Deletes(now=lambda: 0.0)
+        keys = ("p:9", "c:/s", "u:1001")
+        for i in range(ransomware.DELETE_MIN):
+            d.add(keys, ransomware.FAN_DELETE, b"dir%d" % (i % 3))
+        self.assertTrue(all(k in d.flagged for k in keys))      # un solo aviso por las tres claves
+        before = [list(b) for b in d.by["p:9"]]
+        for i in range(500):
+            self.assertIsNone(d.add(keys, ransomware.FAN_DELETE, b"dir%d" % (i % 3)))
+        self.assertEqual([list(b) for b in d.by["p:9"]], before)
+        with mock.patch.object(ransomware, "FLAGGED_MAX", 8):
+            for p_ in range(40):
+                for i in range(ransomware.DELETE_MIN):
+                    d.add((f"p:{p_}x",), ransomware.FAN_DELETE, b"dir%d" % (i % 3))
+            self.assertLessEqual(len(d.flagged), 8)
+        self.assertLessEqual(max(len(q) for q in d.by.values()),
+                             int(ransomware.DELETE_WINDOW_S / ransomware.DELETE_BUCKET_S) + 1)
+        t0 = time.perf_counter()
+        d3 = ransomware.Deletes()
+        for i in range(20000):
+            d3.add(("p:7", "c:/s", "l:5", "u:5"), ransomware.FAN_DELETE, b"d%d" % (i % 3))
+        self.assertLess((time.perf_counter() - t0) / 20000, 50e-6)
+
+    def _watch(self, sub=("ana", "luis")):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root, True)
-        dirs = [os.path.join(root, "home", u, "docs") for u in ("ana", "luis")] + [os.path.join(root, "home", "ana",
-                                                                                                 "fotos")]
+        dirs = [os.path.join(root, "home", u, "docs") for u in sub] + [os.path.join(root, "home", sub[0], "fotos")]
         for d_ in dirs:
             os.makedirs(d_)
         w = ransomware.Watch([os.path.join(root, "home")], enforce=lambda: False)
@@ -876,26 +922,110 @@ class Wipers(unittest.TestCase):
             k = b"k%d" % i
             w._dir_paths[k] = d_
             keys.append(k)
-        dels = [(keys[i % 3], b"f%d" % i) for i in range(40)]
+        return w, dirs, keys
+
+    def judge(self, w, keys, info, cls, exe_packaged=True, pid=5):
+        ransomware._pending.clear()
+        from arx.modules import provenance
+        with mock.patch.object(response, "_is_own_process", return_value=False), \
+                mock.patch.object(ransomware, "_session_class", return_value=cls), \
+                mock.patch.object(provenance, "package_of", return_value="pkg" if exe_packaged else None), \
+                mock.patch.object(ransomware, "canary_touched", return_value=False):
+            return w.judge_deletes(pid, set(keys), proc=lambda p_: dict(info), via=f"p:{pid}")
+
+    def test_judging_whose_data_it_was(self):
+        w, dirs, keys = self._watch()
         me = os.getuid()
         info = {"pid": 5, "exe": "/tmp/wiper", "uid": me, "uids": [me], "start": 1, "ppid": 1}
-        ransomware._pending.clear()
-        with mock.patch.object(response, "_is_own_process", return_value=False):
-            f = w.judge_deletes(5, dels, proc=lambda pid: dict(info), admins={0})
+        f = self.judge(w, keys, info, "nonadmin")
         self.assertIsNotNone(f)    # dos árboles (/home/ana y /home/luis)
-        self.assertEqual((f["kind"], f["sev"], f["item"]), ("data_destruction", "crit", "-|/tmp/wiper"))
-        # el que además escribe (reescribe y borra el original): eso lo juzga la vía del cifrado, no esta
+        self.assertEqual((f["kind"], f["sev"]), ("data_destruction", "crit"))
+        self.assertEqual(f["item"], "-|/tmp/wiper|" + os.path.dirname(dirs[0]))   # por exe y árbol (O3)
+        # el que además escribe tanto como borra: eso lo juzga la vía del cifrado, no esta
         import collections
-        w.tracker.by["pid:6"] = collections.deque((w.tracker.now(), f"/home/ana/docs/n{i}") for i in range(8))
-        with mock.patch.object(response, "_is_own_process", return_value=False):
-            self.assertIsNone(w.judge_deletes(6, dels, proc=lambda pid: {**info, "pid": 6}, admins={0}))
+        w.tracker.by["pid:6"] = collections.deque((w.tracker.now(), f"/home/ana/docs/n{i}") for i in range(40))
+        self.assertIsNone(self.judge(w, keys, {**info, "pid": 6}, "nonadmin", pid=6))
+        # pero una escritura cada 9 borrados no lo tapa (S15)
+        w.tracker.by["pid:7"] = collections.deque((w.tracker.now(), f"/home/ana/docs/n{i}") for i in range(4))
+        self.assertIsNotNone(self.judge(w, keys, {**info, "pid": 7}, "nonadmin", pid=7))
         # lo propio en un solo árbol: el `rm -rf` de tu proyecto
-        only = [(keys[i % 2 * 2], b"g%d" % i) for i in range(40)]
-        with mock.patch.object(response, "_is_own_process", return_value=False):
-            self.assertIsNone(w.judge_deletes(5, only, proc=lambda pid: dict(info), admins={0}))
+        only = [keys[0], keys[2]]
+        self.assertIsNone(self.judge(w, only, info, "nonadmin"))
+
+    def test_root_or_a_service_only_alerts_unless_corroborated(self):
+        """O3: rsnapshot, doveadm, Puppet purge, un panel de hosting: root o un servicio sin sesión, solo aviso."""
+        w, dirs, keys = self._watch()
+        info = {"pid": 5, "exe": "/usr/bin/rsnapshot", "uid": 0, "uids": [0], "start": 1, "ppid": 1,
+                "unit": "rsnapshot.service"}
+        f = self.judge(w, keys, info, "service")
+        self.assertEqual(f["sev"], "high")
+        self.assertFalse(f["target"]["corroborated"])
+        self.assertNotIn(f["sev"], ("crit",))
+        # el mismo trabajo desde /dev/shm, o de un programa que no es de ningún paquete: crítico
+        self.assertEqual(self.judge(w, keys, {**info, "exe": "/dev/shm/x"}, "service")["sev"], "crit")
+        self.assertEqual(self.judge(w, keys, {**info, "exe": "/opt/w/w"}, "service", exe_packaged=False)["sev"],
+                         "crit")
+        # una sesión de administración: informativo; una desconocida: medio
+        self.assertEqual(self.judge(w, keys, info, "admin")["sev"], "info")
+        self.assertEqual(self.judge(w, keys, info, "unknown")["sev"], "med")
+        # un cebo tocado corrobora
+        from arx.modules import provenance
+        with mock.patch.object(response, "_is_own_process", return_value=False), \
+                mock.patch.object(ransomware, "_session_class", return_value="service"), \
+                mock.patch.object(provenance, "package_of", return_value="pkg"), \
+                mock.patch.object(ransomware, "canary_touched", return_value=True):
+            self.assertEqual(w.judge_deletes(5, set(keys), proc=lambda p_: dict(info))["sev"], "crit")
+
+    def test_shared_trees_are_not_another_accounts_data(self):
+        """O3: smbd o un usuario borrando una carpeta compartida con ficheros de compañeros no es «otra cuenta»."""
+        w, dirs, keys = self._watch(("compartido",))
+        extra = os.path.join(os.path.dirname(dirs[0]), "actas")
+        os.makedirs(extra)
+        w._dir_paths[b"k9"] = extra
+        dirs.append(extra)
+        keys.append(b"k9")
+        me = os.getuid()
+        for d_ in dirs:
+            os.chmod(d_, 0o2775)
+        info = {"pid": 5, "exe": "/usr/sbin/smbd", "uid": me + 1, "uids": [me + 1], "start": 1, "ppid": 1}
+        self.assertIsNone(self.judge(w, keys, info, "nonadmin"))   # un solo árbol, g+w: nada
+        for d_ in dirs:
+            os.chmod(d_, 0o755)
+        self.assertIsNotNone(self.judge(w, keys, info, "nonadmin"))   # el mismo, de otra cuenta y sin compartir: sí
+
+    def test_wiping_etc_counts_even_if_it_is_not_a_data_root(self):
+        """S15: `rm -rf /etc /usr` no se miraba (solo las raíces de datos)."""
+        w, _dirs, _keys = self._watch()
+        keys = []
+        for i, d_ in enumerate(("/etc/ssh", "/etc/pam.d", "/etc/systemd/system")):
+            w._dir_paths[b"s%d" % i] = d_
+            keys.append(b"s%d" % i)
+        self.assertFalse(w._outside(keys[0]))
+        info = {"pid": 5, "exe": "/usr/bin/rm", "uid": 0, "uids": [0], "start": 1, "ppid": 1}
+        with mock.patch.object(response, "_package_manager_running", return_value=False):
+            f = self.judge(w, keys, info, "service")
+        self.assertEqual((f["sev"], f["target"]["tree"]), ("crit", "/etc"))
+        with mock.patch.object(response, "_package_manager_running", return_value=True):
+            self.assertIsNone(self.judge(w, keys, info, "service"))
+
+    def test_outside_the_roots_costs_nothing_and_overflow_is_counted(self):
+        w, dirs, keys = self._watch()
+        w._dir_paths[b"out"] = "/var/lib/docker/overlay2/x"
+        calls = []
+        orig = w.dir_path
+        w.dir_path = lambda k: calls.append(k) or orig(k)
+        data = b"".join(self.fid_event(ransomware.FAN_DELETE, 9, b"out", None) for _ in range(50))
+        w.handle_deletes(data, proc=lambda p_: {"pid": p_})
+        self.assertEqual(len(calls), 1)            # se resolvió una vez y se recuerda
+        self.assertEqual(dict(w.deletes.by), {})   # nada contado
+        before = ransomware._state.get("delete_overflow", 0)
+        ov = struct.pack("=IBBHQii", 24, 3, 0, 24, ransomware.FAN_Q_OVERFLOW, -1, 0)
+        w.handle_deletes(ov, proc=lambda p_: {"pid": p_})
+        self.assertEqual(ransomware._state.get("delete_overflow"), before + 1)
 
     def test_system_files_turned_into_random_bytes(self):
         import random
+        import zlib
         noise = random.Random(7).randbytes(4096)
         self.assertTrue(ransomware.destroyed_system("/etc/x", noise))
         self.assertFalse(ransomware.destroyed_system("/etc/x", b"# config\nkey = value\n" * 300))
@@ -904,6 +1034,48 @@ class Wipers(unittest.TestCase):
         self.assertIsNone(ransomware.destroyed_system("/etc/x", noise[:100]))
         self.assertTrue(ransomware.under_system("/usr/lib/systemd/system/sshd.service"))
         self.assertFalse(ransomware.under_system("/etcetera/x"))
+        # S15: ceros y vaciados
+        self.assertTrue(ransomware.destroyed_system("/etc/x", b"\0" * 4096))
+        self.assertTrue(ransomware.destroyed_system("/etc/passwd", b""))
+        self.assertTrue(ransomware.destroyed_system("/boot/vmlinuz-6.1.0", b""))
+        self.assertIsNone(ransomware.destroyed_system("/etc/motd", b""))
+        # S16: un objeto de git (zlib) y un llavero OpenPGP no son destrucción; un byte 0x99 delante del ruido, sí
+        self.assertFalse(ransomware.destroyed_system("/etc/x", zlib.compress(noise)))
+        self.assertTrue(ransomware.destroyed_system("/etc/x", b"\x99" + noise[1:]))
+        key = b"\x99\x01\x8d\x04" + noise[4:]   # clave pública v4, longitud de 2 bytes
+        self.assertFalse(ransomware.destroyed_system("/etc/apt/trusted.gpg.d/x.gpg", key))
+
+    def test_system_hits_skip_git_credstore_and_admin_sessions(self):
+        """S16/O13: etckeeper, r10k, llaves LUKS nuevas y credenciales de systemd no congelan a nadie."""
+        import random
+        w = ransomware.Watch(["/home"], enforce=lambda: False)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        paths = []
+        for n in ("a", "b"):
+            p_ = os.path.join(d, n)
+            with open(p_, "wb") as fh:
+                fh.write(random.Random(n).randbytes(4096))
+            paths.append(p_)
+        info = {"pid": 5, "exe": "/usr/bin/x", "uid": 0, "start": 1, "ppid": 1}
+
+        def run(cls, prefix=""):
+            w._system_hits.clear()
+            w.tracker.flagged.clear()
+            ransomware._pending.clear()
+            got = None
+            with mock.patch.object(response, "_is_own_process", return_value=False), \
+                    mock.patch.object(response, "_package_manager_running", return_value=False), \
+                    mock.patch.object(ransomware, "_session_class", return_value=cls), \
+                    mock.patch.object(ransomware, "destroyed_system", lambda p_: True):
+                for p_ in paths:
+                    got = w._system_hit(5, prefix + p_, proc=lambda q: dict(info)) or got
+            return got
+
+        self.assertEqual(run("service")["sev"], "crit")
+        self.assertIsNone(run("admin"))
+        self.assertIsNone(run("service", prefix="/etc/.git/objects"))
+        self.assertIsNone(run("service", prefix="/etc/credstore"))
 
     def test_tree_of(self):
         roots = ["/home", "/var/www"]

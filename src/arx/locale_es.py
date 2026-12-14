@@ -7234,12 +7234,12 @@ ES = {
         "en días nadie reenvió aquí su agente de SSH; un agente reenviado lo puede usar quien llegue a root en este servidor para entrar en tus otros servidores",
     "deleting other accounts' data, or across several data folders, without creating anything is what a wiper does; a backup tool pruning its repository: arx accept":
         "borrar datos de otras cuentas, o en varias carpetas de datos, sin crear nada es lo que hace un borrador; si es una herramienta de copias podando su repositorio: arx accept",
-    "{exe} (pid {pid}) overwrote system files with random data: {paths}":
-        "{exe} (pid {pid}) machacó ficheros del sistema con datos al azar: {paths}",
-    "a configuration file or a program turned into random bytes is a wiper preparing the server not to boot again; no update writes that":
-        "un fichero de configuración o un programa convertidos en bytes al azar son un borrador preparando el servidor para que no vuelva a arrancar; ninguna actualización escribe eso",
-    "{exe} (pid {pid}) deleted {n} files in {d} directories in {s} s without writing anything ({dirs})":
-        "{exe} (pid {pid}) borró {n} ficheros en {d} directorios en {s} s sin escribir nada ({dirs})",
+    "{exe} (pid {pid}) overwrote system files with random data or zeros, or emptied them: {paths}":
+        "{exe} (pid {pid}) machacó ficheros del sistema con datos al azar o ceros, o los vació: {paths}",
+    "a configuration file or a program turned into random bytes, zeros or nothing is a wiper preparing the server not to boot again; no update writes that":
+        "un fichero de configuración o un programa convertidos en bytes al azar, en ceros o en nada son un borrador preparando el servidor para que no vuelva a arrancar; ninguna actualización escribe eso",
+    "{exe} (pid {pid}) deleted {n} files in {d} directories in {s} s while writing little or nothing ({dirs})":
+        "{exe} (pid {pid}) borró {n} ficheros en {d} directorios en {s} s escribiendo poco o nada ({dirs})",
     "freeze the process that became root, what it launched and its scope, and cut its network (it does not expire: you decide)":
         "congelar el proceso que se hizo root, lo que lanzó y su scope, y cortar su red (no caduca: decides tú)",
     "becoming root with no reason the system gives is an exploit; freezing keeps it intact":
