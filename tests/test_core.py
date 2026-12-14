@@ -2525,7 +2525,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
              mock.patch.object(self.r, "quarantine_file") as q:
             out = self.r._execute_tier2(self._exe("/usr/bin/curl"))
         q.assert_not_called()
-        self.assertIn("directorio del sistema", out)
+        self.assertIn("del sistema", out)   # 0.1.2 (03-H12): y sin sus procesos concretos, no se termina ninguno
 
     def test_critical_processes_are_never_killed(self):
         with mock.patch.object(self.r.os, "kill") as kill:

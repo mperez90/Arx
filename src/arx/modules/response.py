@@ -286,7 +286,8 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
     base = exe.rsplit("/", 1)[-1]
     if not isinstance(pid, int) or pid <= 1 or _is_own_process(pid) or base in _PROTECTED_DAEMONS:
         return tr("critical process ({base}): observed only", base=base or "?"), None
-    if not _signal(pid, signal.SIGSTOP, exe=exe):
+    birth = procsig.birth_of(pid)   # con su nacimiento: retenerlo después (03-H10) es a ESE proceso
+    if not _signal(pid, signal.SIGSTOP, exe=exe, **({"birth": birth} if birth is not None else {})):
         return tr("could not suspend (race or permissions)"), None
     # Revisión de la fase 1: si la víctima quedó parada por el rastreo (estado «t»), suspender al rastreador la deja
     # parada toda la hora (sshd sin aceptar a nadie). Solo terminar al rastreador la suelta: el núcleo lo desengancha.
@@ -298,9 +299,11 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
             evidence = tr("copy kept in quarantine: {q}", q=os.path.basename(q)) if q else tr("no copy could be kept")
             return tr("the process that attached was ended so that {victim} resumes (it had it stopped)",
                       victim=str(target.get("victim_exe") or victim)) + f" · {evidence}", None
-    revert = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True}
+    revert = {"tool": "sigstop", "exe": exe, "pids": [pid], "pid_only": True,
+              **({"births": {str(pid): birth}} if birth is not None else {})}
+    held = _hold(finding, revert)
     register_block(finding, revert)
-    return _suspended_text(finding, revert, 1), revert
+    return _suspended_text(finding, revert, 1) + held, revert
 
 
 def _keep_script(path: str, pid=None) -> str:
@@ -363,8 +366,9 @@ def _contain_fileless(target: dict, finding: dict) -> tuple[str, dict | None]:
         return tr("could not suspend (race or permissions)") + f" · {evidence}", None
     revert = {"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
               **({"births": {k: v for k, v in births.items() if int(k) in stopped}} if births else {})}
+    held = _hold(finding, revert)   # 03-H10: retenido de verdad, en el congelador del cgroup
     register_block(finding, revert)
-    return _suspended_text(finding, revert, len(stopped)) + f" · {evidence}", revert
+    return _suspended_text(finding, revert, len(stopped)) + held + f" · {evidence}", revert
 
 
 def _is_own_process(pid) -> bool:
@@ -1288,6 +1292,30 @@ def _pids_for_exe(exe: str, births: dict | None = None) -> list[int]:
     return out
 
 
+def _given_pids(target: dict, exe: str, births: dict) -> list[int] | None:
+    """03-H12: los procesos concretos que trae el hallazgo (`pids`/`pid`, con su nacimiento si lo trae), los que
+    siguen siendo ESE programa; None si el hallazgo no trae ninguno. `births` se rellena con lo que se sabe."""
+    raw = [p for p in (target.get("pids") or []) if isinstance(p, int) and not isinstance(p, bool) and p > 1]
+    if isinstance(target.get("pid"), int) and not isinstance(target.get("pid"), bool) and target["pid"] > 1 \
+            and target["pid"] not in raw:
+        raw.append(target["pid"])
+    if not raw:
+        return None
+    known = target.get("births") if isinstance(target.get("births"), dict) else {}
+    out = []
+    for pid in raw:
+        b = known.get(str(pid))
+        if not isinstance(b, int) and pid == target.get("pid") and isinstance(target.get("start"), int):
+            b = target["start"]
+        if not isinstance(b, int):   # sin nacimiento: el de ahora, si sigue siendo ese programa
+            b = procsig.birth_of(pid)
+            if b is None or procsig.exe_of(pid) != exe:
+                continue
+        births[pid] = b
+        out.append(pid)
+    return out
+
+
 def _identity_of(exe: str, births: dict, pid: int) -> dict:
     """Lo que se sabe de un proceso enumerado por ejecutable: el ejecutable y, si se leyó, su nacimiento."""
     return {"exe": exe, **({"birth": births[pid]} if births.get(pid) is not None else {})}
@@ -1320,6 +1348,9 @@ def _apply_revert(revert) -> str | None:
             return None
         births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
         _brake_thaw(pids)   # primero fuera del freno del núcleo (lo confirma el gate), después SIGCONT
+        for path in revert.get("frozen") or []:   # 03-H10: y fuera del congelador (solo un scope de Arx)
+            if isinstance(path, str) and _ours_frozen_path(path):
+                _freeze_cgroup(path, False)
         done = 0
         for pid in pids:
             start = births.get(str(pid))
@@ -1438,9 +1469,15 @@ def _until(block: dict) -> str:
 
 
 def expire_blocks(now=None) -> list[dict]:
-    """Revierte los bloqueos Tier 1 vencidos. En Linux+root ejecuta el revert real."""
+    """Revierte los bloqueos Tier 1 vencidos. En Linux+root ejecuta el revert real.
+
+    Revisión 0.1.2, 03-H15: bajo el cerrojo del estado solo se decide y se guarda; las reversiones (nft, ufw, usermod,
+    SIGCONT y, la de una actualización, `apt-get`/`dnf` con hasta 1800 s) van después, fuera: con el cerrojo tomado,
+    `arx unblock`, Telegram y el propio barrido esperaban media hora a que terminara un paquete. Justo antes de cada una
+    se vuelve a mirar si otro bloqueo vigente comparte el elemento (pudo llegar mientras)."""
     now = now or _now()
     held: list[dict] = []
+    resumed: list[tuple[dict, list[int]]] = []
     with config.locked():
         keep, expired = [], []
         for b in _load_blocks():
@@ -1457,26 +1494,13 @@ def expire_blocks(now=None) -> list[dict]:
                 # no queda nada que soltar; si vuelve, nace otra vez y se juzga de nuevo
                 record({"kind": "hold_ended", "detail": b.get("detail")})
                 expired.append(b)
-            elif b.get("held_at") and not exp and not any(st in ("T", "t") for _p, st in alive):
-                # alguien con la misma cuenta lo reanudó (kill -CONT): retenido es retenido
-                rv = b.get("revert") or {}
-                births = rv.get("births") or {}
-                n = sum(_signal(p, signal.SIGSTOP, **({"birth": births[str(p)]} if str(p) in births
-                                                      else {"exe": str(rv.get("exe") or "")}))
-                        for p, _st in alive)
-                record({"kind": "hold_reapplied", "sev": "high", "detail": b.get("detail"),
-                        "result": tr("someone resumed a held process: suspended again ({n} pid)", n=n)})
+            elif b.get("held_at") and not exp and not any(h for _p, h in alive):
+                # alguien con la misma cuenta lo reanudó (kill -CONT) y no estaba en el congelador: se vuelve a parar
+                # (y a congelar) abajo, fuera del cerrojo
+                resumed.append((b, [p for p, _h in alive]))
                 keep.append(b)
             else:
                 keep.append(b)
-        live = {repr(b.get("revert")) for b in keep}
-        for b in expired:
-            if "held_at" in b and not b.get("expires_at"):
-                continue   # lo retenido que ya no existe: no hay reversión que hacer
-            shared = repr(b.get("revert")) in live   # la misma IP con un bloqueo más largo (reincidente, intrusión)
-            done = _apply_revert(b.get("revert")) if _is_linux_root() and not shared else None
-            record({"kind": "block_expired", "detail": b.get("detail"), "reverted": done,
-                    **({"kept_by": "a longer block of the same element"} if shared else {})})
         if expired or held:
             _save_blocks(keep)
         if expired:
@@ -1485,13 +1509,49 @@ def expire_blocks(now=None) -> list[dict]:
                 if b.get("fp") in st:
                     st[b["fp"]]["blocked_before"] = True
             _save_findings(st)
+    for b in expired:
+        if "held_at" in b and not b.get("expires_at"):
+            continue   # lo retenido que ya no existe: no hay reversión que hacer
+        with config.locked():   # la misma IP con un bloqueo más largo (reincidente, intrusión), quizá recién puesto
+            shared = repr(b.get("revert")) in {repr(x.get("revert")) for x in _load_blocks()}
+        done = _apply_revert(b.get("revert")) if _is_linux_root() and not shared else None
+        record({"kind": "block_expired", "detail": b.get("detail"), "reverted": done,
+                **({"kept_by": "a longer block of the same element"} if shared else {})})
+    for b, alive in resumed:
+        rv = b.get("revert") or {}
+        births = rv.get("births") or {}
+        n = sum(_signal(p, signal.SIGSTOP, **({"birth": births[str(p)]} if str(p) in births
+                                              else {"exe": str(rv.get("exe") or "")}))
+                for p in alive)
+        froze = _freeze_again(b)
+        record({"kind": "hold_reapplied", "sev": "high", "detail": b.get("detail"),
+                "result": tr("someone resumed a held process: suspended again ({n} pid)", n=n)
+                + (tr(" · frozen in its cgroup: a kill -CONT does not resume it") if froze else "")})
     for b in held:
+        if not (b.get("revert") or {}).get("frozen"):
+            _freeze_again(b)   # retenido por una versión anterior (solo SIGSTOP): al congelador
         _hold_pending(b)
     return expired
 
 
-def _held_alive(block: dict) -> list[tuple[int, str]]:
-    """(pid, estado) de los procesos de esta suspensión que siguen vivos (los mismos: por su nacimiento)."""
+def _freeze_again(block: dict) -> bool:
+    """Lo retenido de `block`, al congelador; si entra, se guarda en su registro (03-H10)."""
+    rv = dict(block.get("revert") or {})
+    if rv.get("tool") != "sigstop" or not _freeze_held(rv):
+        return False
+    with config.locked():
+        blocks = _load_blocks()
+        for x in blocks:
+            if x.get("fp") == block.get("fp") and x.get("revert") == block.get("revert"):
+                x["revert"] = rv
+        _save_blocks(blocks)
+    block["revert"] = rv
+    return True
+
+
+def _held_alive(block: dict) -> list[tuple[int, bool]]:
+    """(pid, ¿sigue retenido?) de los procesos de esta suspensión que siguen vivos (los mismos: por su nacimiento).
+    Retenido: parado por SIGSTOP o en su cgroup de Arx congelado (03-H10)."""
     from arx.modules import execwatch
     revert = block.get("revert") or {}
     births = revert.get("births") or {}
@@ -1502,32 +1562,24 @@ def _held_alive(block: dict) -> list[tuple[int, str]]:
         st = execwatch._stat(pid)
         if not st or (str(pid) in births and st[1] != births[str(pid)]):
             continue
-        out.append((pid, _proc_state(pid)))
+        out.append((pid, _pid_held(pid, revert)))
     return out
 
 
 def _still_held(block: dict) -> bool:
-    """¿Sigue ahí, parado, alguno de los procesos de esta suspensión (el mismo: por su nacimiento)?"""
-    from arx.modules import execwatch
-    revert = block.get("revert") or {}
-    births = revert.get("births") or {}
-    for pid in revert.get("pids") or []:
-        if not isinstance(pid, int):
-            continue
-        st = execwatch._stat(pid)
-        if not st or (str(pid) in births and st[1] != births[str(pid)]):
-            continue
-        if _proc_state(pid) in ("T", "t"):
-            return True
-    return False
+    """¿Sigue ahí, retenido, alguno de los procesos de esta suspensión (el mismo: por su nacimiento)?"""
+    return any(held for _pid, held in _held_alive(block))
 
 
 def _hold_pending(block: dict) -> None:
-    """Lo retenido se dice y queda pendiente la decisión de terminarlo (con su programa como evidencia)."""
+    """Lo retenido se dice y queda pendiente la decisión de terminarlo (con su programa como evidencia). Con sus pids y
+    su nacimiento: «terminarlo» es terminar ESOS procesos, nunca todos los de ese programa (03-H12)."""
     revert = block.get("revert") or {}
+    births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
     finding = {"kind": "processes", "sev": block.get("sev") or "high", "detail": block.get("detail"),
                "fp_key": block.get("fp_key") or f"held|{block.get('fp')}",
-               "target": {"exe": revert.get("exe"), "pids": revert.get("pids") or []}}
+               "target": {"exe": revert.get("exe"), "pids": revert.get("pids") or [],
+                          **({"births": births} if births else {})}}
     pid = _add_pending(finding, {"action": tr("it is still there and still suspended: end it and keep its "
                                               "program as evidence")})
     record({"kind": "block_held", "sev": block.get("sev"), "detail": block.get("detail"), "pending_id": pid,
@@ -2421,8 +2473,14 @@ def restore_quarantined(qid: str) -> str | None:
 
 def _kill_and_quarantine(finding: dict) -> str:
     """Termina un proceso y guarda su binario como evidencia. Lo autoriza un humano: es lo que
-    queda cuando suspenderlo no bastó (reapareció). El fichero se recupera con `arx restore`."""
-    from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
+    queda cuando suspenderlo no bastó (reapareció). El fichero se recupera con `arx restore`.
+
+    Revisión 0.1.2: si el hallazgo trae sus procesos (lo retenido los trae, con su nacimiento), se terminan ESOS y
+    ninguno más (03-H12: «terminar lo retenido» de una reverse shell en /usr/bin/bash terminaba todas las bash del
+    servidor); «todos los de ese programa» solo para uno que no es compartido ni del sistema. La evidencia es el
+    programa que corre (/proc/<pid>/exe) y de su sitio solo sale si sigue siendo ESE inodo (03-H4: entre el readlink y
+    el open, la ruta se podía cambiar por un FIFO, un enlace a un dispositivo o a /etc/shadow)."""
+    from arx.modules import baseline, safepath  # perezoso: baseline importa response (gancho de sellado)
 
     target = finding.get("target") or {}
     exe = str(target.get("exe") or target.get("process") or "")
@@ -2432,20 +2490,56 @@ def _kill_and_quarantine(finding: dict) -> str:
     if base in _PROTECTED_EXES or exe == sys.executable:
         return tr("critical process ({base}): never killed", base=base)
     births: dict = {}
-    pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid()]
+    given = _given_pids(target, exe, births)
+    system = exe.startswith(baseline._SYSTEM_DIRS)
+    if given is None and (shared_exe(exe) or system):
+        return tr("{base} is a shared or system program: nothing is ended by its name, only the concrete processes "
+                  "Arx held", base=base)
+    pids = [p for p in (given if given is not None else _pids_for_exe(exe, births))
+            if p > 1 and p != os.getpid() and not _is_own_process(p)]
     parts = []
-    if exe.startswith(baseline._SYSTEM_DIRS):
+    if system:
         parts.append(tr("lives in a system directory: the file is not touched"))
     else:
         # primero la evidencia: si se borró a sí mismo, al morir se pierde con él
-        source = f"/proc/{pids[0]}/exe" if pids and not os.path.exists(exe) else None
-        q = quarantine_file(exe, source=source)
-        parts.append(tr("file quarantined (recover it with: arx restore {q})",
-                        q=os.path.basename(q)) if q
-                     else tr("the file could not be quarantined"))
+        running = next(((p, st) for p in pids if (st := _running_exe(p, births.get(p))) is not None), None)
+        q, moved = None, False
+        if running is None:
+            q = quarantine_file(exe)   # nada corre ya: la ruta, sin enlaces ni nada que no sea un fichero
+            moved = bool(q)
+        else:
+            pid, st = running
+            got = safepath.open_regular(exe, expect=(st.st_dev, st.st_ino))
+            if got is not None:   # la ruta sigue siendo el programa que corre: a la cuarentena
+                try:
+                    q = quarantine_file(exe, fd=got[0], remove=True)
+                    moved = bool(q)
+                finally:
+                    os.close(got[0])
+            else:   # ya no está, o es otra cosa: la copia es la del proceso y la ruta no se toca
+                q = quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False, restorable=False)
+        if q and moved:
+            parts.append(tr("file quarantined (recover it with: arx restore {q})", q=os.path.basename(q)))
+        elif q:
+            parts.append(tr("copy kept in quarantine: {q}", q=os.path.basename(q)))
+        else:
+            parts.append(tr("the file could not be quarantined"))
     killed = sum(_signal(pid, signal.SIGKILL, **_identity_of(exe, births, pid)) for pid in pids)
     parts.insert(0, tr("{killed} process(es) terminated", killed=killed) if pids else tr("no process left alive"))
     return " · ".join(parts)
+
+
+def _running_exe(pid: int, birth: int | None) -> os.stat_result | None:
+    """El inodo que ejecuta ESE proceso (stat de /proc/<pid>/exe), leído entre dos lecturas de su nacimiento: si el
+    número cambió de dueño entre medias, nada."""
+    b0 = procsig.birth_of(pid)
+    if b0 is None or (birth is not None and b0 != birth):
+        return None
+    try:
+        st = os.stat(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+    return st if procsig.birth_of(pid) == b0 and stat.S_ISREG(st.st_mode) else None
 
 
 def _open_privileged_file(path: str) -> tuple[int | None, str | None]:
@@ -4854,8 +4948,9 @@ def _in_container(pid) -> bool:
     return isinstance(pid, int) and containers.of_process(pid) is not None
 
 
-def _adopt_into_scope(pid: int, also: list[int] | None = None) -> dict | None:
-    """Mueve el proceso (y `also`, su familia) a un scope propio y lo deja sin red: solo ellos, no su servicio."""
+def _move_to_scope(pid: int, also: list[int] | None = None) -> dict | None:
+    """Mueve el proceso (y `also`, su familia) a un scope propio, `arxconfine-<pid>.scope` bajo arxconfine.slice:
+    {"scope", "path", "pid"}, o None (en un contenedor, sin systemd, o no se movió)."""
     scope = f"arxconfine-{pid}.scope"
     pids = [pid] + [p for p in also or [] if isinstance(p, int) and p > 1 and p != pid]
     if any(_in_container(p) for p in pids):
@@ -4870,21 +4965,34 @@ def _adopt_into_scope(pid: int, also: list[int] | None = None) -> dict | None:
                            capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    from arx.modules import provenance as prov
-    root = prov.system_root()
-    path = f"{root}/{_CONFINE_SLICE}/{scope}" if root else f"{_CONFINE_SLICE}/{scope}"
-    set_name = _CONFINE_SETS.get(path.count("/") + 1)
-    if not set_name:
+    if r.returncode != 0:
         return None
+    path = _confine_root() + scope
     for _ in range(20):  # systemd mueve el proceso en segundo plano
         if _cgroup_of(pid) == path:
             break
         time.sleep(0.1)
     else:
         return None
-    if r.returncode != 0 or not _nft_cgroup("add", set_name, path):
+    return {"scope": scope, "path": path, "pid": pid}
+
+
+def _confine_root() -> str:
+    """«<raíz de cgroups del sistema>/arxconfine.slice/»: donde viven los scopes de Arx."""
+    from arx.modules import provenance as prov
+    root = prov.system_root()
+    return f"{root}/{_CONFINE_SLICE}/" if root else f"{_CONFINE_SLICE}/"
+
+
+def _adopt_into_scope(pid: int, also: list[int] | None = None) -> dict | None:
+    """Mueve el proceso (y `also`, su familia) a un scope propio y lo deja sin red: solo ellos, no su servicio."""
+    sc = _move_to_scope(pid, also)
+    if sc is None:
         return None
-    return {"scope": scope, "path": path, "set": set_name, "pid": pid}
+    set_name = _CONFINE_SETS.get(sc["path"].count("/") + 1)
+    if not set_name or not _nft_cgroup("add", set_name, sc["path"]):
+        return None
+    return {"scope": sc["scope"], "path": sc["path"], "set": set_name, "pid": pid}
 
 
 def _already_confined(pid: int, revert: dict) -> bool:
@@ -4999,6 +5107,9 @@ def _extend_containment(blk: dict) -> int:
     if tool not in ("sigstop", "confine") or not isinstance(exe, str) or revert.get("pid_only") \
             or not _is_linux_root() or shared_exe(exe):
         return 0
+    from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
+    if tool == "sigstop" and exe.startswith(baseline._SYSTEM_DIRS):
+        return 0   # 03-H12: los procesos nuevos de un programa del sistema no se suspenden «por ser ese programa»
     births: dict = {}
     pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not _is_own_process(p)]
     new = []
@@ -5011,6 +5122,10 @@ def _extend_containment(blk: dict) -> int:
         revert["pids"] = list(revert.get("pids") or []) + new
         if _births_json(births, new):  # su SIGCONT, por nacimiento
             revert["births"] = {**(revert.get("births") or {}), **_births_json(births, new)}
+        if new and blk.get("hold"):   # 03-H10: lo retenido, retenido de verdad también para los nuevos
+            part = {**revert, "pids": new, "frozen": []}
+            if _freeze_held(part):
+                revert["frozen"] = sorted(set(revert.get("frozen") or []) | set(part["frozen"]))
     else:
         for pid in pids:
             if _already_confined(pid, revert) or pid in (revert.get("stopped") or []):
@@ -5133,6 +5248,86 @@ def _confine_unit(unit: str, cgroup: str, finding: dict) -> tuple[str, dict | No
     note = tr("; your open SSH sessions keep working") if is_ssh else ""
     return tr("confined without outbound network: {what}. It keeps running; it does not expire, "
               "you decide{note}", what=what, note=note), revert
+
+
+# ── retener de verdad (revisión 0.1.2, 03-H10) ──────────────────────────────────────────────────────────────────
+# Una suspensión retenida era un SIGSTOP: la misma cuenta lo deshacía con `kill -CONT` cuando quisiera, y Arx solo lo
+# volvía a parar en el barrido siguiente (y antes de caducar, nunca). Ahora lo retenido (señales claras de daño: lo que
+# corre desde memoria, un minero, un `ptrace`, una reverse shell, una herramienta de intrusión, un dropper señalado) se
+# mueve a `arxconfine-<pid>.scope` y su cgroup se congela (`cgroup.freeze=1`, como ya hacía `_contain_process`): el
+# congelador de cgroup v2 no lo despierta ninguna señal salvo las que matan, el fichero es de root y sacar un proceso de
+# ese cgroup exige escribir en el ancestro común (la raíz): ningún usuario puede. `arx undo`, la caducidad y la decisión
+# de terminarlo lo descongelan (o lo matan) igual que antes; lo que no se puede mover (un contenedor, sin systemd) sigue
+# con su SIGSTOP y con la re-suspensión de cada barrido.
+def _can_freeze() -> bool:
+    return (_is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(shutil.which("busctl"))
+            and os.path.isdir("/run/systemd/system") and os.path.exists(f"{CGROUP_FS}/cgroup.controllers"))
+
+
+def _ours_frozen_path(path: str) -> bool:
+    """¿Es un scope de Arx de verdad? Bajo el arxconfine.slice de la raíz del sistema (no uno con ese nombre que un
+    usuario se fabrique en su parte delegada) y su `cgroup.freeze` de root (lo delegado es del usuario)."""
+    if not (isinstance(path, str) and _CGROUP_PATH_RE.match(path) and ".." not in path.split("/")
+            and path.startswith(_confine_root())):
+        return False
+    try:
+        return os.stat(f"{CGROUP_FS}/{path}/cgroup.freeze").st_uid == 0
+    except OSError:
+        return False
+
+
+def _cgroup_frozen(path: str) -> bool:
+    try:
+        with open(f"{CGROUP_FS}/{path}/cgroup.freeze", encoding="ascii") as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def _freeze_held(revert: dict) -> list[str]:
+    """Los procesos de una suspensión retenida, a un scope de Arx congelado. Anota los cgroups en `revert["frozen"]`
+    y los devuelve (vacío si aquí no se puede: sigue el SIGSTOP)."""
+    births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
+    pids = [p for p in revert.get("pids") or [] if isinstance(p, int) and not isinstance(p, bool) and p > 1
+            and p != os.getpid() and not _is_own_process(p)]
+    if not pids or not _can_freeze():
+        return []
+    paths = [p for p in revert.get("frozen") or [] if isinstance(p, str)]
+    loose = []
+    for p in pids:
+        cg = _cgroup_of(p) or ""
+        if _ours_frozen_path(cg):   # ya en un scope de Arx (lo aisló `_contain_process`): se congela ese
+            if cg not in paths:
+                paths.append(cg)
+        elif cg:
+            loose.append(p)
+    if loose:
+        sc = _move_to_scope(loose[0], loose[1:])
+        # Entre el SIGSTOP y el traslado (systemd recibe números, no pidfd) uno pudo morir y su número pasar a otro
+        # proceso: si alguno ya no es el que se paró, ese scope no se congela (el otro solo cambió de cgroup y sigue).
+        same = all(procsig.birth_of(p) == births[str(p)] for p in loose if str(p) in births)
+        if sc and same and sc["path"] not in paths:
+            paths.append(sc["path"])
+    frozen = [p for p in paths if _ours_frozen_path(p) and _freeze_cgroup(p, True)]
+    if frozen:
+        revert["frozen"] = frozen
+    return frozen
+
+
+def _hold(finding: dict, revert: dict) -> str:
+    """Si esta suspensión se retiene (`_hold_worthy`), al congelador. Lo que añadir al estado («y congelado»)."""
+    if not _hold_worthy(finding, revert):
+        return ""
+    return tr(" · frozen in its cgroup: a kill -CONT does not resume it") if _freeze_held(revert) else ""
+
+
+def _pid_held(pid: int, revert: dict) -> bool:
+    """¿Este proceso sigue retenido? Parado por SIGSTOP, o dentro de un cgroup de Arx congelado (un congelado que
+    recibió SIGCONT ya no sale como «T», pero sigue sin correr)."""
+    if _proc_state(pid) in ("T", "t"):
+        return True
+    cg = _cgroup_of(pid) or ""
+    return cg in (revert.get("frozen") or []) and _cgroup_frozen(cg)
 
 
 def _freeze_cgroup(path: str, on: bool) -> bool:
@@ -5509,30 +5704,50 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
         base = exe.rsplit("/", 1)[-1]
         if base in _PROTECTED_EXES:
             return tr("critical process ({base}): never suspended", base=base), None
+        # Revisión 0.1.2, 03-H12: antes se suspendían TODOS los procesos de ese ejecutable, sin excluir a Arx ni a un
+        # programa compartido (`sshd-session` o `python3.12` no están en _PROTECTED_EXES: todas las sesiones SSH, o el
+        # propio Arx, parados). Ahora: los procesos concretos del hallazgo si los trae (pid + nacimiento + ejecutable);
+        # «todos los de ese programa» solo para uno que no es compartido; nunca un proceso de Arx; y de un programa de
+        # un directorio del sistema, nunca la suspensión de todos (como mucho, sin red: sigue funcionando).
         births: dict = {}
-        pids = [p for p in _pids_for_exe(exe, births) if p > 1 and p != os.getpid()]
+        given = _given_pids(target, exe, births)
+        if given is None and shared_exe(exe):
+            return tr("{base} is a shared program (a shell, an interpreter, a system service): nothing is contained "
+                      "by its name, only a concrete process", base=base), None
+        pids = given if given is not None else _pids_for_exe(exe, births)
+        pids = [p for p in pids if p > 1 and p != os.getpid() and not _is_own_process(p)]
         if not pids:
             return tr("the process is no longer alive: nothing to suspend"), None
+        from arx.modules import baseline  # perezoso: baseline importa response (gancho de sellado)
+        system = given is None and exe.startswith(baseline._SYSTEM_DIRS)
         fallback, confined_status = "", ""
-        if finding.get("provenance") is not None and not finding.get("harm"):
+        if (finding.get("provenance") is not None and not finding.get("harm")) or system:
             if _can_confine():
                 confined_status, revert, pids = _confine(exe, pids, finding)
                 if not pids:
                     return confined_status, revert
+            if system:   # lo que no se pudo dejar sin red sigue: suspender a todos los de /usr/bin/x, nunca
+                return " · ".join(x for x in (confined_status, tr(
+                    "{exe} lives in a system directory: its processes are not all suspended at once (other services "
+                    "may use it); review it", exe=exe)) if x), None
             # Sin confinamiento real (sin cgroup v2 + nftables + systemd, o un proceso que no se pudo
             # mover: medido en el kernel de GitHub, dentro de un contenedor), lo seguro es suspender.
             # Nunca queda libre y con red.
             fallback = tr(" (confinement is not possible on this host: suspended instead)")
-        stopped = sum(_signal(pid, signal.SIGSTOP, **_identity_of(exe, births, pid)) for pid in pids)
-        if not stopped:
+        stopped_pids = [pid for pid in pids if _signal(pid, signal.SIGSTOP, **_identity_of(exe, births, pid))]
+        if not stopped_pids:
             return tr("could not suspend (race or permissions)"), None
+        stopped = len(stopped_pids)
         revert = {"tool": "sigstop", "exe": exe, "pids": pids,
+                  **({"pid_only": True} if given is not None else {}),
                   **({"births": _births_json(births, pids)} if _births_json(births, pids) else {})}
+        held = _hold(finding, revert)   # 03-H10: con señales claras de daño, retenido en el congelador
         register_block(finding, revert)
         return ((f"{confined_status} · " if confined_status else "")
-                + tr("process suspended ({stopped} pid): automatic SIGCONT on expiry "
-                     "({DEFAULT_TTL_MIN} min)", stopped=stopped, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN)
-                + fallback), revert
+                + (_suspended_text(finding, revert, stopped) if held else
+                   tr("process suspended ({stopped} pid): automatic SIGCONT on expiry "
+                      "({DEFAULT_TTL_MIN} min)", stopped=stopped, DEFAULT_TTL_MIN=DEFAULT_TTL_MIN))
+                + held + fallback), revert
     if kind == "rootkit_process" and isinstance(target.get("pid"), int):
         if not (isinstance(target.get("start"), int) and str(target.get("exe") or "").startswith("/")):
             return tr("the hidden process could not be identified safely (birth or program unreadable): observed "
@@ -5638,15 +5853,19 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
                     continue
                 start = births.get(str(pid))
                 # con su nacimiento (pid, inicio) es el mismo proceso aunque haya hecho exec (B52); sin él, solo si
-                # /proc/<pid>/exe sigue siendo el mismo binario. Por pidfd: nada llega a quien herede el número
-                if _signal(pid, signal.SIGSTOP, **({"birth": start} if isinstance(start, int) else {"exe": exe})):
+                # /proc/<pid>/exe sigue siendo el mismo binario (y su nacimiento de ahora queda anotado: retenerlo o
+                # soltarlo después es a ESE proceso, 03-H10). Por pidfd: nada llega a quien herede el número
+                ident = {"birth": start} if isinstance(start, int) else \
+                    {"exe": exe, **({"birth": b} if (b := procsig.birth_of(pid)) is not None else {})}
+                if _signal(pid, signal.SIGSTOP, **ident):
                     stopped.append(pid)
-                    if isinstance(start, int):
-                        kept[str(pid)] = start
+                    if isinstance(ident.get("birth"), int):
+                        kept[str(pid)] = ident["birth"]
         if stopped:
             reverts.append({"tool": "sigstop", "exe": exe, "pids": stopped, "pid_only": True,
                             **({"births": kept} if kept else {})})
-            actions.append(tr("owning process suspended ({n} pid)", n=len(stopped)))
+            actions.append(tr("owning process suspended ({n} pid)", n=len(stopped))
+                           + _hold(finding, reverts[-1]))   # 03-H10: retenido, en el congelador
         else:
             actions.append(tr("no live process to suspend"))
         if not reverts:
