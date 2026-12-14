@@ -522,10 +522,24 @@ def queued() -> dict:
         return {"waiting": len(_queue), "dropped": _queue_dropped[0]}
 
 
+_flush_lock = threading.Lock()
+
+
 def flush_queued(path: Path) -> int:
-    """Vuelca lo que esperaba en memoria, en orden, mientras quepa. Devuelve cuántas líneas escribió."""
+    """Vuelca lo que esperaba en memoria, en orden, mientras quepa. Devuelve cuántas líneas escribió. Un solo hilo a la
+    vez (dos a la vez escribirían dos veces la misma entrada); el otro no espera: lo suyo queda en la cola y sale con
+    este o en el barrido siguiente."""
     if not _queue and not _queue_dropped[0]:
         return 0
+    if not _flush_lock.acquire(blocking=False):
+        return 0
+    try:
+        return _flush(path)
+    finally:
+        _flush_lock.release()
+
+
+def _flush(path: Path) -> int:
     written_n = 0
     with _queue_lock:
         dropped = _queue_dropped[0]

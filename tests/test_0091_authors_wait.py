@@ -21,6 +21,7 @@ from arx.modules import guard, sensors  # noqa: E402
 
 class AwaitAuthorsTests(unittest.TestCase):
     def setUp(self):
+        guard._author_waited.clear()
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
         self.d = tempfile.mkdtemp()
@@ -63,6 +64,15 @@ class AwaitAuthorsTests(unittest.TestCase):
         self.assertIn("— by /usr/bin/bash (pid 4242, uid 0)", f2["detail"])
         self.assertFalse(f2.get("postponed"))
         self.assertEqual(len(self.polled), 1)
+
+    def test_rewriting_the_file_nonstop_cannot_postpone_its_alert(self):
+        """Un fichero reescrito cada segundo tendría siempre un ctime reciente: se aplaza una vez y no más."""
+        with mock.patch.object(guard, "_wake_in"):
+            for i in range(4):
+                os.utime(self.path)
+                f = self._finding()
+                guard._await_authors([f], {})
+                self.assertEqual(bool(f.get("postponed")), i == 0, i)
 
     def test_a_writer_from_before_the_sealed_state_is_never_the_author(self):
         f = self._finding()

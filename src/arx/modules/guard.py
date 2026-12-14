@@ -275,7 +275,8 @@ def _watch_added(newly: list[str], now_files: dict, own: set) -> dict:
 
 AUTHOR_WAIT_S = 3.0  # lo más que espera un barrido al autor de un cambio que acaba de ocurrir
 AUTHOR_WAITED_MAX = 512
-_author_waited: dict[tuple, float] = {}   # (ruta, ctime) de lo que ya esperó a su autor una vez
+AUTHOR_REWAIT_S = 30.0   # una ruta espera a su autor una vez cada tanto: reescribirla sin parar no aplaza su aviso
+_author_waited: dict[str, float] = {}   # ruta → cuándo se aplazó por última vez
 
 
 def _await_authors(found: list[dict], sealed: dict) -> None:
@@ -301,12 +302,12 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
             continue  # borrado: un borrado nunca es el autor de nada
         if now - st.st_ctime < sensors.AUDIT_YOUNG_S + AUTHOR_WAIT_S:
             since = (sealed.get(path) or {}).get("at") or st.st_mtime - 120
-            key = (path, st.st_ctime_ns)
-            (waited if key in _author_waited else fresh).append((f, path, st.st_ctime, since, key))
+            # ya aplazado hace poco: no otra vez (quien reescribe el fichero sin parar no puede aplazar su aviso)
+            recent = now - _author_waited.get(path, float("-inf")) < AUTHOR_REWAIT_S
+            (waited if recent else fresh).append((f, path, st.st_ctime, since, path))
     if waited:   # ya esperaron un barrido: su evento, si lo hay, ya se puede leer
         sensors.poll_writers()
         for f, path, _, since, key in waited:
-            _author_waited.pop(key, None)
             ws = sensors.authors_of(path, since)
             if ws:
                 f["by"] = ws[-3:]
