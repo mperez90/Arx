@@ -51,6 +51,9 @@ def _schema() -> dict[str, dict]:
                          "doc": tr("test mode: nothing automatic at all, not even what is unequivocal")},
         # 0.1.2 (01-M2): lo que afloja pedido desde Telegram o la consola, ¿se confirma por otro camino (confirm) o
         # basta el código del canal (code, lo de antes)? Volver a «code» afloja: pide una cuenta
+        "accounts.require_key": {"type": "bool", "default": False, "harden": [True],
+                                 "doc": tr("what is critical needs the signature of a key for every account (an account "
+                                           "without a key then does nothing critical)")},
         "channels.loosen": {"type": "choice", "choices": ["confirm", "code"], "default": "confirm",
                             "harden": ["confirm"],
                             "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "

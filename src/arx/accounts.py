@@ -291,6 +291,14 @@ def _mem_ok(name: str, channel: str) -> None:
     _MEM["fails"].pop((_ident(name), channel), None)
 
 
+def UNSAVED_TEXT() -> str:  # noqa: N802
+    return tr("the use of this code could not be recorded (is the disk full?): nothing was done")
+
+
+def USED_TEXT() -> str:  # noqa: N802
+    return tr("that code was already used: wait for the next one (every 30 s) and try again")
+
+
 def _wait_text(t: int) -> str:
     return tr("{n} s", n=t) if t < 90 else tr("{n} min", n=(t + 59) // 60)
 
@@ -302,7 +310,8 @@ def _blocked_text(name: str, channel: str, block: tuple[str, int]) -> str:
                   "the server:  sudo arx account reopen {name} {channel}", channel=channel, name=name,
                   date=time.strftime("%Y-%m-%d %H:%M", time.gmtime(_now() + left)), n=throttle.WINDOW_MAX,
                   d=throttle.WINDOW_DAYS)
-    return tr("too many failed attempts for {name}: wait {t} and try again", name=name, t=_wait_text(left))
+    return tr("too many failed attempts for {name}: wait {t} and try again (each way in has its own count: arx remote "
+              "from a known device is not waiting)", name=name, t=_wait_text(left))
 
 
 def _entry(a: dict, channel: str) -> dict:
@@ -383,7 +392,9 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         if block:
             return _blocked_text(name, channel, block)
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
-        failed = counter is None or counter <= max(int(a.get("totp_counter", -1)), _mem_used(name))
+        if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name)):
+            return USED_TEXT()      # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo
+        failed = counter is None
         if failed:
             notes = _note_failure(name, channel, e, now)
         else:
@@ -400,7 +411,7 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         _tell(name, channel, notes)
         return tr("wrong or already used code")
     if not saved:     # el uso del código no quedó apuntado: otro proceso podría aceptarlo otra vez. Falla cerrado
-        return tr("the use of this code could not be recorded (is the disk full?): nothing was done")
+        return UNSAVED_TEXT()
     return None
 
 
@@ -506,6 +517,13 @@ def key_remove(name: str, kid: str) -> tuple[bool, str]:
     return True, tr("key {id} removed", id=kid)
 
 
+def require_key(cfg: dict | None = None) -> bool:
+    """accounts.require_key: lo crítico pide la firma de una llave a TODAS las cuentas (una sin llave no hace nada
+    crítico). Se activa a mano (endurece: no pide cuenta); el gate lo lee de la configuración que tiene por buena."""
+    c = (cfg if cfg is not None else config.load_config()) or {}
+    return ((c.get("accounts") or {}).get("require_key")) is True
+
+
 def keyless() -> list[str]:
     """Las cuentas activas que pueden hacer algo crítico y no tienen llave: su segundo factor para eso es el TOTP,
     cuyo secreto está en el servidor."""
@@ -516,6 +534,16 @@ def keyless() -> list[str]:
 
 def key_warning() -> str | None:
     names = keyless()
+    if require_key():
+        spare = sorted(n for n, a in load()["accounts"].items() if a.get("status") == "active"
+                       and perms_of(a) & {"maintain", "configure"} and len(keys_of(a)) == 1)
+        if names:
+            return tr("⚠ accounts.require_key is on and {names} have no key: they cannot do anything critical until "
+                      "they enroll one (sudo arx account key add)", names=", ".join(names))
+        if spare:
+            return tr("⚠ accounts.require_key is on and {names} have a single key: if it is lost, only their 12 recovery "
+                      "words get them back. Enroll a spare:  sudo arx account key add", names=", ".join(spare))
+        return None
     if not names:
         return None
     return tr("⚠ Without a key: {names}. For what is critical their second factor is the 6-digit code, whose secret is "
@@ -1117,6 +1145,7 @@ def _forget_gate() -> None:
     """Olvida al gate (para las pruebas: cada una empieza sin haber visto ninguno)."""
     _GATE.update(seen=False, grant=None, account=None)
     _ATTEST.clear()
+    _ATTESTED.clear()
     if _on_write in config._write_observers:
         config._write_observers.remove(_on_write)
 
@@ -1183,19 +1212,42 @@ def attested(key: str, now: float | None = None) -> bool:
       · con él: lo que diga;
       · si este proceso ya lo vio mandar y ahora no contesta: no. Lo que afloja falla cerrado."""
     now = _now() if now is None else now
+    digest = _file_digest(key)
     r = _ask_gate({"op": "attest", "file": key}, timeout=3.0)
     if r is None:
-        ok = not gate_was_ruling()
+        # revisión O4: el gate mandaba y ahora calla. Lo que ya dio por bueno (el mismo contenido) se sigue respetando
+        # hasta que acabe; lo que no vio, no
+        ok = not gate_was_ruling() or _ATTESTED.get(key) == digest
+        _ATTESTED["silent"] = gate_was_ruling()
     elif not r.get("accounts"):
         ok = True
     else:
         _see_gate()
         ok = bool(r.get("same"))
+        _ATTESTED["silent"] = False
+        if ok:
+            _ATTESTED[key] = digest
     if ok:
         _ATTEST.pop(key, None)
     else:
         _ATTEST.setdefault(key, {"since": now, "told": False})
     return ok
+
+
+_ATTESTED: dict = {}
+
+
+def _file_digest(key: str) -> str:
+    try:
+        path = config.config_path() if key == "config" else config.state_dir() / f"{key}.json"
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def attest_silent() -> bool:
+    """¿La última consulta encontró al gate callado (después de haber mandado)?"""
+    return bool(_ATTESTED.get("silent"))
 
 
 def unattested_alarm(key: str, now: float | None = None) -> bool:
@@ -1296,7 +1348,7 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
     if why == "account":
         return tr("unknown or disabled account, or it has no permission for this")
     if why == "used":
-        return tr("that code was already used: wait for the next one (every 30 s) and try again")
+        return USED_TEXT()
     if why == "challenge":
         return tr("that signature is for another challenge or another action, or it came too late: run the command "
                   "again and sign the new challenge")
@@ -1329,14 +1381,18 @@ def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str 
 
 
 def _store_rehash(name: str, new: dict) -> None:
-    """El gate comprobó la clave y propone guardarla con el coste de scrypt de ahora: se escribe y se le anuncia."""
-    with config.locked("accounts"):
-        d = load()
-        a = d["accounts"].get(name)
-        if not a:
-            return
-        a["pw"] = new
-        _save(d)
+    """El gate comprobó la clave y propone guardarla con el coste de scrypt de ahora: se escribe y se le anuncia. Es
+    opcional (revisión O3): si no se puede escribir, se deja para otra vez; la orden sigue."""
+    try:
+        with config.locked("accounts"):
+            d = load()
+            a = d["accounts"].get(name)
+            if not a:
+                return
+            a["pw"] = new
+            _save(d)
+    except OSError:
+        return
     announce("accounts", [name])
     _record("account_rehashed", "info", tr("account {name}: security key stored again with the current scrypt cost",
                                            name=name), account=name)
@@ -1395,8 +1451,8 @@ def authenticate(name: str, pw: str, code: str | None, now: float | None = None,
         if not _signature_ok(name, sig, challenge, perm, now, channel):
             _auth_failed(name, channel, now, count=False)
             return wrong
-    elif check_code(name, code or "", now, channel=channel):
-        return wrong
+    elif (why := check_code(name, code or "", now, channel=channel)):
+        return why if why in (UNSAVED_TEXT(), USED_TEXT()) else wrong
     _rehash_if_weak(name, pw, stored)
     return None
 
@@ -1435,7 +1491,11 @@ def _signature_ok(name: str, sig, challenge: dict | None, perm: str | None, now:
                  and ch.get("nonce") not in [u[0] for u in used]
                  and ch.get("nonce") not in _MEM["nonces"].get(name, ()))
         if fresh:
-            ok, _why, _kid = check_signature(a, ch["text"], sig)
+            ok, _why, kid = check_signature(a, ch["text"], sig)
+            if ok:      # S13: una llave FIDO2 cuyo contador no avanza es otra copia de ella
+                box = {"sk_counters": a.get("sk_counters") if isinstance(a.get("sk_counters"), dict) else {}}
+                ok = _sk_counter_ok(box, a, kid, sig, ch["text"])
+                a["sk_counters"] = box["sk_counters"]
         if ok:
             a["nonces"] = (used + [[ch["nonce"], float(ch["exp"])]])[-NONCES_KEPT:]   # un desafío vale una vez
             mine = _MEM["nonces"].setdefault(name, [])
@@ -1646,6 +1706,9 @@ def second_factor(name: str, a: dict | None, pw: str, perm: str, action: str, as
         return why, ({"account": name, "grant": r.get("grant")} if not why else {})
     if not a:
         return tr("unknown or disabled account"), {}
+    if require_key() and perm in CRITICAL and not keys_of(a):
+        return tr("accounts.require_key is on: what is critical needs a key, and {name} has none (sudo arx account key "
+                  "add)", name=name), {}
     if needs_key(a, perm):
         ch = challenge(name, perm, action)
         sig = sign_flow(a, ch["text"], ask)

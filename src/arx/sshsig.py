@@ -212,12 +212,14 @@ def verify(signature, message: bytes, key_blob_b64: str, namespace: str = NAMESP
         if r.string() != namespace.encode():
             return False, "namespace", info
         reserved = r.string()
+        if reserved:            # revisión 0.1.2 (C6): OpenSSH verifica siempre sobre un «reserved» vacío
+            return False, "reserved", info
         alg = r.string().decode("ascii", "replace")
         if alg not in HASHES:
             return False, "hash", info
         sig_blob = r.string()
         r.end()
-        info = _verify_raw(key, sig_blob, signed_data(namespace, alg, message, reserved))
+        info = _verify_raw(key, sig_blob, signed_data(namespace, alg, message))
         info["hardware"] = key["type"] in HARDWARE_TYPES
         if info["hardware"] and not info["flags"] & FLAG_UP:
             return False, "no touch", info

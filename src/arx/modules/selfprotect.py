@@ -139,7 +139,7 @@ def _free_change(key: str, old, new, present: bool, schema: dict) -> bool:
         return _GUARD_RANK.get(str(new), -1) >= _GUARD_RANK.get(str(old or "off"), 0)
     if key == "modules.signed_only":
         return new == "on"
-    if key in ("ai.shadow", "ransomware.canaries", "vulns.enabled"):
+    if key in ("ai.shadow", "ransomware.canaries", "vulns.enabled", "accounts.require_key"):
         return new is True
     if key.startswith("ai.level."):
         try:
@@ -1766,14 +1766,19 @@ def adopt_cmd(ask=None) -> int:
         print(tr("Nothing was adopted. Put the files back, or run this again."))
         return 1
     refused = []
-    if d.get("accounts") or d.get("doc"):
-        r = accounts.announce("accounts", d.get("accounts") or []) or {}
-        refused += r.get("refused") or []
-    for key in ("config", "mode", "pause"):
+    for key in ("config", "mode", "pause"):     # con el pase «configure» de arriba
         if d.get(key):
             r = accounts.announce(key) or {}
             if not r.get("ok"):
                 refused.append(key)
+    if d.get("accounts") or d.get("doc"):
+        # revisión O2: los cambios de cuentas los adopta el gate con un pase «accounts» (quien puede gestionar esas
+        # cuentas); con «configure» no se adoptaba ninguna
+        print(tr("Changes to the accounts: your account again, for managing accounts."))
+        if accounts.authorize_creds("accounts", "protect adopt accounts", ask=ask) is None:
+            return 1
+        r = accounts.announce("accounts", d.get("accounts") or []) or {}
+        refused += r.get("refused") or []
     from arx.modules import response
     response.record({"kind": "self_adopted", "sev": "high", "by": creds[0],
                      "detail": tr("{by} made theirs what was changed by hand in Arx's files ({what})", by=creds[0],

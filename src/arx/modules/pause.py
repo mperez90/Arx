@@ -73,11 +73,15 @@ def active(now: float | None = None) -> dict | None:
         if accounts.attested("pause", now):
             return p
         if accounts.unattested_alarm("pause", now):
-            _record("self_tamper", "crit", tr("a maintenance pause was written into pause.json without an Arx "
-                                               "account ({by}, until {t} UTC): Arx ignores it and keeps acting",
-                                               by=str(p.get("by") or "?")[:40], t=_hhmm(float(p["until"]))))
-            _notify(tr("🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and "
-                       "keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»)."))
+            if accounts.attest_silent():   # O4: no es «a mano», es que el gate no contesta
+                _record("self_tamper", "high", tr("Arx's gate is not answering: the maintenance pause it has not seen is "
+                                                   "ignored until it is back (sudo systemctl start arx-gate)"))
+            else:
+                _record("self_tamper", "crit", tr("a maintenance pause was written into pause.json without an Arx "
+                                                   "account ({by}, until {t} UTC): Arx ignores it and keeps acting",
+                                                   by=str(p.get("by") or "?")[:40], t=_hhmm(float(p["until"]))))
+                _notify(tr("🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it "
+                           "and keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»)."))
         return None
     with _lock, config.locked("pause"):
         p = config.read_json(_path(), {}) or {}

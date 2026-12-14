@@ -241,14 +241,17 @@ def run(args: argparse.Namespace) -> int:
             print("\n" + w)
         if d.get("claims"):
             print(tr("\n🚨 Emergency claim for the superadmin role by {who}.", who=", ".join(d["claims"].get("by") or [])))
-        print("\n" + "  ".join(tr("{c} acts as {a}", c=c, a=accounts.channel_account(c)) for c in accounts.CHANNELS))
+        print("\n" + "  ".join(tr("{c} acts as {a}", c=c, a=accounts.channel_account(c) or tr("nobody (reads and "
+                                                                                                 "hardens only)"))
+                                 for c in accounts.CHANNELS))
         return 0
     if cmd == "channel":
         if not accounts.exist():
             print(tr("No Arx accounts yet: create the superadmin first (sudo arx account init <name>)."))
             return 1
         if not args.name:
-            print(tr("{c} acts as {a}", c=args.channel, a=accounts.channel_account(args.channel)))
+            print(tr("{c} acts as {a}", c=args.channel,
+                     a=accounts.channel_account(args.channel) or tr("nobody (reads and hardens only)")))
             return 0
         if accounts.authorize("configure", f"account channel {args.channel}") is None:
             return 1

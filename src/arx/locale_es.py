@@ -7102,8 +7102,6 @@ ES = {
     # 0.1.2 · cuentas
     '{channel} is closed for {name} until {date} UTC ({n} failed attempts in {d} days). Reopen it on the server:  sudo arx account reopen {name} {channel}':
         '{channel} está cerrado para {name} hasta el {date} UTC ({n} intentos fallidos en {d} días). Reábrelo en el servidor:  sudo arx account reopen {name} {channel}',
-    'too many failed attempts for {name}: wait {t} and try again':
-        'demasiados intentos fallidos para {name}: espera {t} y vuelve a probar',
     'account {name}: {n} failed attempts through {channel} in {d} days; that channel is closed for it until someone reopens it on the server':
         'cuenta {name}: {n} intentos fallidos por {channel} en {d} días; ese canal queda cerrado para ella hasta que alguien lo reabra en el servidor',
     'account {name}: {n} failed attempts in a row through {channel}; next try in {t}':
@@ -7398,4 +7396,28 @@ ES = {
         '(Con una llave FIDO2, tu agente SSH puede firmar por ti aquí: conéctate con tu agente y consérvalo a través de sudo:  sudo --preserve-env=SSH_AUTH_SOCK arx …)',
     'Asking your SSH agent to sign: touch your security key when it blinks…':
         'Pidiendo la firma a tu agente SSH: toca tu llave de seguridad cuando parpadee…',
+    'too many failed attempts for {name}: wait {t} and try again (each way in has its own count: arx remote from a known device is not waiting)':
+        'demasiados intentos fallidos para {name}: espera {t} y vuelve a probar (cada vía de entrada lleva su propia cuenta: arx remote desde un equipo conocido no está esperando)',
+    '⚠ accounts.require_key is on and {names} have no key: they cannot do anything critical until they enroll one (sudo arx account key add)':
+        '⚠ accounts.require_key está activado y {names} no tienen llave: no pueden hacer nada crítico hasta que den de alta una (sudo arx account key add)',
+    '⚠ accounts.require_key is on and {names} have a single key: if it is lost, only their 12 recovery words get them back. Enroll a spare:  sudo arx account key add':
+        '⚠ accounts.require_key está activado y {names} tienen una sola llave: si la pierden, solo sus 12 palabras de recuperación les devuelven el acceso. Da de alta una de repuesto:  sudo arx account key add',
+    'accounts.require_key is on: what is critical needs a key, and {name} has none (sudo arx account key add)':
+        'accounts.require_key está activado: lo crítico pide una llave, y {name} no tiene ninguna (sudo arx account key add)',
+    'nobody (reads and hardens only)':
+        'nadie (solo lee y endurece)',
+    'Changes to the accounts: your account again, for managing accounts.':
+        'Cambios en las cuentas: tu cuenta otra vez, para gestionar cuentas.',
+    'arx remote ({name}, {origin}): failed authentication for «{cmd}»':
+        'arx remote ({name}, {origin}): autenticación fallida para «{cmd}»',
+    '⚠ arx remote: failed authentication from {name} ({origin}) for «{cmd}».':
+        '⚠ arx remote: autenticación fallida desde {name} ({origin}) para «{cmd}».',
+    "   The chat acts as its own subadmin account ({a}): its codes, and only what it may. What loosens (unlock, accept, observe, pause, mute) is a request you confirm from somewhere else (sudo arx confirm <id>); to make the chat's code enough:  sudo arx config set channels.loosen code":
+        '   El chat actúa como su propia cuenta de subadmin ({a}): sus códigos, y solo lo que ella puede. Lo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición que confirmas desde otro sitio (sudo arx confirm <id>); para que baste el código del chat:  sudo arx config set channels.loosen code',
+    'nobody yet: arx account channel telegram <account>':
+        'ninguna todavía: arx account channel telegram <cuenta>',
+    'what is critical needs the signature of a key for every account (an account without a key then does nothing critical)':
+        'lo crítico pide la firma de una llave a todas las cuentas (una cuenta sin llave no hace entonces nada crítico)',
+    "Arx's gate is not answering: the maintenance pause it has not seen is ignored until it is back (sudo systemctl start arx-gate)":
+        'El gate de Arx no contesta: la pausa de mantenimiento que no ha visto se ignora hasta que vuelva (sudo systemctl start arx-gate)',
 }

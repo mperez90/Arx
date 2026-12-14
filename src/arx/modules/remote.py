@@ -496,14 +496,14 @@ def handle(argv: list[str], dev: dict, did: str, origin: str, cfg: dict, code: s
             lambda: _ask(tr("Security key: "), True, stdin), lambda prompt: _ask(prompt, False, stdin),
             channel=f"remote:{did}")
         if problem:
-            _record("remote_command", "high", tr("arx remote ({name}, {origin}): wrong word for «{cmd}»",
+            # revisión 0.1.2 (O1): con cuentas ya no hay «tres fallos y el equipo queda desactivado»: contaba también un
+            # código ya usado, una espera o el gate caído, y obligaba a ir al servidor. Lo cubren la espera por equipo
+            # y el tope de 100 fallos en 30 días de la cuenta (arx.throttle)
+            _record("remote_command", "high", tr("arx remote ({name}, {origin}): failed authentication for «{cmd}»",
                                                  name=dev.get("name"), origin=origin, cmd=shown),
                     allowed=False, level=level, **base)
-            disabled = _wrong_word(did, now)
-            _notify(tr("⚠ arx remote: wrong authorization word from {name} ({origin}) for «{cmd}».", name=dev.get("name"),
-                       origin=origin, cmd=shown) + ("\n" + tr("The device is now disabled: re-enable it on the server "
-                                                               "with  arx remote enable {id}", id=did) if disabled else ""),
-                    cfg)
+            _notify(tr("⚠ arx remote: failed authentication from {name} ({origin}) for «{cmd}».", name=dev.get("name"),
+                       origin=origin, cmd=shown), cfg)
             print("⛔ " + problem)
             return 2
     elif level in (OPERATE, SENSITIVE):
