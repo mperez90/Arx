@@ -956,12 +956,19 @@ connections, file and package, sessions, logins, history) and gives a verdict. T
 code** from what the detection proves and the trustworthy facts the model cites; the model's own confidence
 weighs 10%, and text an attacker could write (names, paths, log lines) never raises it. A fact only counts if it is
 about the incident's own process, program, file, account or address, and if its value points the way of the verdict:
-harm signals, no package or a modified one, a suspicious static analysis of that same file, its own connections, an
-attack story the rules confirmed, the rule the sensor caught it with. Knowing who something is (its process id, user
-id or address) proves nothing; each kind of evidence counts once, and evidence against the verdict lowers the
-certainty even if the model does not cite it. Loosening anything needs trustworthy evidence. On a high new login, the
-operator can at most block the origin on its own; locking the account is for a critical login, or for the attack
-story, which contains the account itself when the rules confirm it.
+harm signals, no package or a modified one, a suspicious static analysis of that same file, its own outbound
+connections to a vaccine or bad-reputation address or outside its service's learned egress profile, an attack story
+the rules confirmed, the rule the sensor caught it with, and, for a change to a watched file, who made it as audit saw
+it. Knowing who something is (its process id, user id or address) proves nothing, and neither does having connections
+or an account that never logs in. The incident is about its lead: what another of its members did does not count
+against it. Each kind of evidence counts once, and evidence against the verdict lowers the certainty even if the model
+does not cite it; a static analysis that found nothing, or an intact package behind a reverse shell, a miner or ptrace
+(they run packaged programs too) or in a configuration file, never lowers it. Loosening anything needs trustworthy
+evidence. On a high new login, the operator can at most block the origin on its own; locking the account is for a
+critical login, or for the attack story, which contains the account itself when the rules confirm it.
+
+When the operator does not act on its own, the alert says why, what it proposes and how to authorize it (`arx
+authorize ai…`, and a button that asks for your code).
 
 Levels, per severity: **0** explain · **1** ask (it proposes, you authorize) · **2** reversible (contain,
 block the origin, release what it contained) · **3** operator (also quarantine, restore and lock an account in
@@ -1016,8 +1023,11 @@ medium incidents may use at most 30% of the day; a pending item, however old and
 critical incident's second opinion may. On top of that, at most `ai.serious_per_batch` (3) high or critical incidents
 of one batch go to the operator (the most severe first; verdicts it can reuse do not count; the rest are alerted
 without it, with Arx's usual response, and the alert says which cap it was), at most `ai.steps_per_hour` (60) operator
-queries an hour (30% for low and medium) and one judgement per kind of critical incident and account per hour (the
-next ones reuse it). With a cap reached, a verdict already given is still reused. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
+queries an hour (30% for low and medium) and three judgements per kind of critical incident and account per hour
+(the next ones go to you citing the earlier incident, without the model; the deterministic defense acts as usual). A
+verdict is only reused for the same behavior, and the alert says so. With a cap reached, a verdict already given is
+still reused. When the 30% for low and medium is spent, a low-severity entry says so: serious and critical incidents
+still go to the model. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
 Use a key dedicated to Arx with a spending limit at your provider as well. Optional:
 `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and `ai.anonymize`
 (account names, host name and internal IPs go out as tokens). With `ai.deliberation: true`, high and critical
@@ -2085,9 +2095,10 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
 In every channel, **an address your server knows as legitimate is never acted on** (its own, its gateways, an open
 SSH session, an origin you logged in from), also when it became legitimate after the vaccine arrived. A vaccine never
 covers a network wider than a /24 (IPv4) or a /48 (IPv6). Rules are checked on your host in a separate process with
-a CPU limit, and a rule whose backtracking could hang Arx is refused. If the master key withdraws a delegated key,
-the withdrawal travels inside every package of the delegated channels: it reaches your server within 15 to 30 minutes,
-not the next day.
+a CPU limit, and a rule whose backtracking could hang Arx is refused (since 0.1.2, a bounded cost of 1024). A rule
+that runs out of its time on a file leaves that file without a verdict, never «possible trap». If the master key
+withdraws a delegated key, the withdrawal travels inside every package of the delegated channels: it reaches your
+server within 15 to 30 minutes, not the next day.
 
 `"vaccines_decoy": false` in `/etc/arx/config.json` turns off the second; `"network": {"feed": false}`, the third;
 `"vaccines_enabled": false`, all of them. The channels open with the version that carries ASL's public key.

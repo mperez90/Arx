@@ -964,12 +964,19 @@ código** con lo que prueba la detección y los hechos de fiar que cita el model
 un 10 %, y lo que un atacante puede escribir (nombres, rutas, líneas de registro) nunca la sube. Un hecho solo cuenta
 si trata del propio proceso, programa, fichero, cuenta o dirección del incidente, y si su valor apunta en la dirección
 del veredicto: señales de daño, sin paquete o con el paquete alterado, un análisis estático sospechoso de ese mismo
-fichero, sus propias conexiones, una historia de ataque que confirmaron las reglas, la regla con que lo vio el
-sensor. Saber quién es algo (su pid, su uid o su dirección) no prueba nada; cada clase de prueba cuenta una vez, y la
-que va en contra del veredicto baja la certeza aunque el modelo no la cite. Aflojar cualquier cosa exige evidencia de
-fiar. Ante un acceso nuevo de gravedad alta, el operador puede como mucho bloquear el origen por su cuenta; bloquear la
-cuenta queda para un acceso crítico, o para la historia de ataque, que la contiene ella misma cuando las reglas la
-confirman.
+fichero, sus propias conexiones salientes a una dirección de vacuna o de mala reputación o fuera del perfil de salida
+aprendido de su servicio, una historia de ataque que confirmaron las reglas, la regla con que lo vio el sensor y, en un
+cambio de un fichero vigilado, quién lo hizo según auditd. Saber quién es algo (su pid, su uid o su dirección) no prueba
+nada, ni tener conexiones o una cuenta que nunca entra. El incidente trata de su líder: lo que hizo otro de sus
+miembros no cuenta contra él. Cada clase de prueba cuenta una vez, y la que va en contra del veredicto baja la certeza
+aunque el modelo no la cite; un análisis estático que no encontró nada, o un paquete intacto detrás de una reverse
+shell, un minero o un ptrace (también usan programas empaquetados) o en un fichero de configuración, nunca la bajan.
+Aflojar cualquier cosa exige evidencia de fiar. Ante un acceso nuevo de gravedad alta, el operador puede como mucho
+bloquear el origen por su cuenta; bloquear la cuenta queda para un acceso crítico, o para la historia de ataque, que la
+contiene ella misma cuando las reglas la confirman.
+
+Cuando el operador no actúa por su cuenta, el aviso dice por qué, qué propone y cómo autorizarlo (`arx authorize ai…`,
+y un botón que pide tu código).
 
 Niveles, por gravedad: **0** explica · **1** consulta (propone y tú autorizas) · **2** reversible (contener,
 bloquear el origen, soltar lo que contuvo) · **3** operador (además cuarentena, restaurar y bloquear una cuenta en
@@ -1024,8 +1031,11 @@ medio puede usar como mucho el 30 % del día; un pendiente, por antiguo y críti
 segunda opinión de un incidente crítico, sí. Además, como mucho `ai.serious_per_batch` (3) incidentes altos o críticos
 de un lote van al operador (los más graves primero; los veredictos que puede reutilizar no cuentan; el resto se avisan
 sin él, con la respuesta de siempre de Arx, y el aviso dice qué tope saltó), como mucho `ai.steps_per_hour` (60)
-consultas del operador por hora (el 30 % para lo bajo y lo medio) y un juicio por tipo de incidente crítico y cuenta
-por hora (los siguientes lo reutilizan). Con un tope alcanzado se sigue reutilizando un veredicto ya dado. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
+consultas del operador por hora (el 30 % para lo bajo y lo medio) y tres juicios por tipo de incidente crítico y
+cuenta por hora (los siguientes te llegan a ti citando el incidente anterior, sin modelo; la defensa determinista actúa
+como siempre). Un veredicto solo se reutiliza para el mismo comportamiento, y el aviso lo dice. Con un tope alcanzado
+se sigue reutilizando un veredicto ya dado. Cuando se gasta el 30 % de lo bajo y lo medio, una entrada de gravedad baja
+lo dice: lo grave y lo crítico siguen yendo al modelo. Quien provoca alertas para gastar tu clave se topa con estos límites; el aviso de
 gasto inusual lo dice. Usa también una clave solo para Arx con límite de gasto en tu proveedor. Opcional: `ai.models.triage`
 y `ai.models.decision` (un modelo barato para clasificar y uno fuerte para decidir) y `ai.anonymize` (las cuentas, el
 nombre del servidor y las IP internas salen como fichas). Con `ai.deliberation: true`, lo alto y lo crítico pasa
@@ -2118,9 +2128,10 @@ servidor no sale nada), desde `https://telemetry.adsyslabs.com/vaccines/`:
 En todos los canales, **nunca se actúa contra una dirección que tu servidor tiene por legítima** (las suyas, sus
 pasarelas, una sesión SSH abierta, un origen desde el que iniciaste sesión), también si pasó a serlo después de
 llegar la vacuna. Una vacuna nunca cubre una red mayor que una /24 (IPv4) o una /48 (IPv6). Las reglas se comprueban
-en tu host en un proceso aparte con límite de CPU, y se rechaza la regla cuyo retroceso podría colgar a Arx. Si la
-maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los canales delegados: llega a tu
-servidor en 15 a 30 minutos, no al día siguiente.
+en tu host en un proceso aparte con límite de CPU, y se rechaza la regla cuyo retroceso podría colgar a Arx (desde
+0.1.2, con un coste acotado a 1024). Una regla que agota su tiempo con un fichero deja ese fichero sin veredicto, nunca
+«posible fichero trampa». Si la maestra retira una llave delegada, la retirada viaja dentro de cada paquete de los
+canales delegados: llega a tu servidor en 15 a 30 minutos, no al día siguiente.
 
 `"vaccines_decoy": false` en `/etc/arx/config.json` apaga el segundo; `"network": {"feed": false}`, el tercero;
 `"vaccines_enabled": false`, todos. Los canales se abren con la versión que lleva la clave pública de ASL.
