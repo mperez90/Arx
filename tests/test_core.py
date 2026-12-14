@@ -3,6 +3,7 @@
 Cada test aísla config/estado en directorios temporales por entorno.
 """
 import os
+import pwd
 
 os.environ["ARX_LANG"] = "es"  # los textos de estas pruebas fijan el catálogo: si cambia uno sin querer, falla
 
@@ -19,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from pidfd_shim import legacy_signals, strict  # noqa: E402,F401
+from _system_fake import system_binaries  # noqa: E402
 
 PRO = "e03995ef-5765-4fd7-abb9-2350f275aed8"
 
@@ -1133,6 +1135,8 @@ class BlockIpActuatorTests(unittest.TestCase):
 
         def fake_run(argv, **kw):
             self.calls.append(argv)
+            if list(argv[:3]) == ["nft", "get", "element"]:   # 0.1.2: lo que se añade no estaba antes
+                return type("Absent", (), {"returncode": 1, "stderr": "", "stdout": ""})()
             return R()
         for target, value in [("_is_linux_root", lambda: True),
                               ("_ufw_active", lambda: False),
@@ -1158,17 +1162,26 @@ class BlockIpActuatorTests(unittest.TestCase):
         return {"kind": "port_scan", "sev": "high", "detail": f"escaneo desde {ip}",
                 "target": {"ip": ip}}
 
+    # 0.1.2, 03-H2: un escaneo (solo SYN, falsificable) va a su set, que solo corta conexiones nuevas; la fuerza bruta,
+    # al bloqueo pleno de block_ipv4
     def test_blocks_ip_via_nft_with_native_timeout(self):
         o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg={})
-        self.assertTrue(any("add element inet arx block_ipv4 { 203.0.113.7 timeout 61m }"
+        self.assertTrue(any("add element inet arx scan_block4 { 203.0.113.7 timeout 61m }"
                             in c for c in self._flat()))
+        self.assertFalse(any("add element inet arx block_ipv4" in c for c in self._flat()))
         self.assertIn("nftables", o["status"])
         self.assertEqual(self.r._load_blocks()[0]["revert"],
-                         {"tool": "nft_ip", "ip": "203.0.113.7"})
+                         {"tool": "nft_scan", "ip": "203.0.113.7"})
+
+    def test_brute_force_gets_the_full_block_with_native_timeout(self):
+        f = {"kind": "auth_bruteforce", "sev": "high", "detail": "fallos desde 203.0.113.7", "target": {"ip": "203.0.113.7"}}
+        self.r.handle(f, enforce=True, cfg={})
+        self.assertTrue(any("add element inet arx block_ipv4 { 203.0.113.7 timeout 61m }"
+                            in c for c in self._flat()))
 
     def test_v6_goes_to_ipv6_set(self):
         self.r.handle(self._scan("2001:db8::dead"), enforce=True, cfg={})
-        self.assertTrue(any("block_ipv6 { 2001:db8::dead" in c for c in self._flat()))
+        self.assertTrue(any("scan_block6 { 2001:db8::dead" in c for c in self._flat()))
 
     def test_expiry_deletes_ip_element(self):
         self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg={})
@@ -1176,7 +1189,7 @@ class BlockIpActuatorTests(unittest.TestCase):
         later = datetime.now(timezone.utc) + timedelta(minutes=61)
         self.r.expire_blocks(now=later)
         self.assertEqual(self._flat(),
-                         ["nft delete element inet arx block_ipv4 { 203.0.113.7 }"])
+                         ["nft delete element inet arx scan_block4 { 203.0.113.7 }"])
 
     def test_never_blocks_own_ip(self):
         o = self.r.handle(self._scan("10.0.0.9"), enforce=True, cfg={})
@@ -1188,6 +1201,14 @@ class BlockIpActuatorTests(unittest.TestCase):
                     lambda: [{"remote_ip": "198.51.100.2", "local_port": 22, "state": "ESTABLISHED",
                               "exe": "/usr/sbin/sshd", "pid": 9}])
         self._patch(self.r, "_proc_title", lambda pid: "sshd: ana@pts/0")
+        # 0.1.2: el sshd del sistema (03-H1) sirviendo a una cuenta que administra (03-H9)
+        system_binaries(self)
+        self._patch(self.r, "_proc_uid", lambda pid: 1001)
+        self._patch(self.r, "_admin_accounts", lambda: {"root", "ana"})
+        p = mock.patch("pwd.getpwuid", lambda uid: pwd.struct_passwd(("ana", "x", 1001, 1001, "", "/home/ana",
+                                                                       "/bin/bash")))
+        p.start()
+        self.addCleanup(p.stop)
         self.assertNotIn("198.51.100.2", self.r._never_block_ips())  # 1ª vista: efímero ≠ operador
         self.assertIn("198.51.100.2", self.r._never_block_ips())     # persistente = operador
         o = self.r.handle(self._scan("198.51.100.2"), enforce=True, cfg={})
@@ -1203,7 +1224,7 @@ class BlockIpActuatorTests(unittest.TestCase):
                               "state": "ESTABLISHED"}])
         o = self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg={})
         self.assertIn("nftables", o["status"])
-        self.assertTrue(any("block_ipv4 { 203.0.113.7" in c for c in self._flat()))
+        self.assertTrue(any("scan_block4 { 203.0.113.7" in c for c in self._flat()))
 
     def test_revert_shapes_ip_validated(self):
         self.assertEqual(self.r._revert_argv({"tool": "nft_ip", "ip": "203.0.113.7"}),
@@ -1232,6 +1253,8 @@ class TarpitActuatorTests(unittest.TestCase):
 
         def fake_run(argv, **kw):
             self.calls.append(argv)
+            if list(argv[:3]) == ["nft", "get", "element"]:   # 0.1.2: lo que se añade no estaba antes
+                return type("Absent", (), {"returncode": 1, "stderr": "", "stdout": ""})()
             return R()
         for target, value in [("_is_linux_root", lambda: True),
                               ("_ufw_active", lambda: False),
@@ -1288,9 +1311,9 @@ class TarpitActuatorTests(unittest.TestCase):
                          {"tool": "nft_tarpit", "ip": "203.0.113.7"})
 
     def test_default_mode_still_blocks(self):
-        """Regresión del lab: sin política (o 'block') se bloquea como siempre."""
+        """Regresión del lab: sin política (o 'block') se bloquea como siempre (0.1.2, 03-H2: sus conexiones nuevas)."""
         self.r.handle(self._scan("203.0.113.7"), enforce=True, cfg={})
-        self.assertTrue(any("add element inet arx block_ipv4 { 203.0.113.7" in c
+        self.assertTrue(any("add element inet arx scan_block4 { 203.0.113.7" in c
                             for c in self._flat()))
         # el set tarpit4 lo crea _nft_setup, pero NO debe añadirse el elemento (estrangular)
         self.assertFalse(any("add element inet arx tarpit4" in c for c in self._flat()))
@@ -1809,6 +1832,8 @@ class RevShellActuatorTests(unittest.TestCase):
 
         def fake_run(argv, **kw):
             self.calls.append(argv)
+            if list(argv[:3]) == ["nft", "get", "element"]:   # 0.1.2: lo que se añade no estaba antes
+                return type("Absent", (), {"returncode": 1, "stderr": "", "stdout": ""})()
             return R()
         for target, value in [("_is_linux_root", lambda: True), ("ssh_ports", lambda: {22})]:
             self._patch(response, target, value)
@@ -1836,8 +1861,10 @@ class RevShellActuatorTests(unittest.TestCase):
     def test_blocks_channel_and_suspends_only_the_owner(self):
         import signal
         o = self.r.handle(self._rev(), enforce=True, cfg={})
-        # rc7: el canal, sin plazo (espera a que alguien decida); la suspensión del dueño sí caduca
-        self.assertTrue(any("add element inet arx c2_out4 { 10.0.0.2 . 4444 }" in c for c in self._flat()))
+        # rc7: el canal, sin plazo (espera a que alguien decida); la suspensión del dueño sí caduca. 0.1.2, 03-H5: en el
+        # kernel, el plazo largo que Arx renueva
+        self.assertTrue(any(f"add element inet arx c2_out4 {{ 10.0.0.2 . 4444 timeout {self.r.LONG_NATIVE_MIN}m }}" in c
+                            for c in self._flat()))
         self.assertEqual(self.kills, [(4242, signal.SIGSTOP)])
         self.assertIn("canal C2 cortado", o["status"])
         self.assertIn("suspendido", o["status"])
@@ -1947,9 +1974,12 @@ class RevShellActuatorTests(unittest.TestCase):
     def test_critical_owner_is_never_suspended(self):
         """Un demonio crítico (p. ej. sshd) no se suspende: se baja a observar. (0.1.0: «python3» ya no protege por su
         nombre; al propio Arx se le reconoce por pid y cgroup, en test_010_revshell.)"""
+        system_binaries(self)   # 0.1.2, 03-H1: el sshd del sistema, por su identidad (un «sshd» de /tmp no lo es)
         o = self.r.handle(self._rev(exe="/usr/sbin/sshd"), enforce=True, cfg={})
         self.assertEqual(o["tier"], 0)
         self.assertEqual(self.kills, [])
+        o = self.r.handle(self._rev(exe="/tmp/.x/sshd", port=4445), enforce=True, cfg={})
+        self.assertNotEqual(o["tier"], 0)
 
     def test_reused_pid_is_not_suspended_but_channel_stays_cut(self):
         """PID reutilizado por otro binario → no se suspende; el canal sí queda cortado."""
@@ -3081,6 +3111,11 @@ class LiveSessionTests(unittest.TestCase):
         p = mock.patch("pwd.getpwnam", lambda u: types.SimpleNamespace(pw_uid=1001))
         p.start()
         self.addCleanup(p.stop)
+        system_binaries(self)   # 0.1.2, 03-H1: el sshd del sistema, por su identidad
+        for name, value in (("ssh_ports", lambda: {22}), ("logind_sessions", lambda uid=None, root=None: [])):
+            p = mock.patch.object(response, name, value)
+            p.start()
+            self.addCleanup(p.stop)
 
     def _check(self, who, conns, uids, user="ana", origin="203.0.113.9"):
         with mock.patch.object(self.b, "_login_users", lambda: who), \
@@ -3089,10 +3124,12 @@ class LiveSessionTests(unittest.TestCase):
             return self.r.has_live_session(user, origin)
 
     def _sshd(self, pid=9, exe="/usr/sbin/sshd", ip="203.0.113.9", state="ESTABLISHED"):
-        return {"remote_ip": ip, "state": state, "exe": exe, "pid": pid}
+        return {"remote_ip": ip, "state": state, "exe": exe, "pid": pid, "local_port": 22}
 
-    def test_who_is_enough(self):
-        self.assertTrue(self._check(["ana@203.0.113.9"], [], {}))
+    def test_who_alone_is_not_enough(self):
+        """0.1.2, 03-H3: con utempter un usuario escribe en utmp el origen que quiera: `who` no prueba nada."""
+        with mock.patch.object(self.r, "logind_sessions", lambda uid=None, root=None: []):
+            self.assertFalse(self._check(["ana@203.0.113.9"], [], {}))
 
     def test_the_root_monitor_counts_only_with_its_title(self):
         """`sshd: ana [priv]` nace antes que la sesión; solo root puede tener ese proceso."""
@@ -6999,10 +7036,18 @@ class OperatorEvasionTests(unittest.TestCase):
         _isolate()
         from arx.modules import recon, response
         self.rc, self.r = recon, response
-        for obj, name, value in ((response, "ssh_ports", lambda: {22}), (recon, "local_ips", lambda: {"127.0.0.1"})):
+        for obj, name, value in ((response, "ssh_ports", lambda: {22}), (recon, "local_ips", lambda: {"127.0.0.1"}),
+                                 # 0.1.2, 03-H9: la sesión es de una cuenta que administra
+                                 (response, "_proc_uid", lambda pid: 1001),
+                                 (response, "_admin_accounts", lambda: {"root", "ana"})):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch("pwd.getpwuid", lambda uid: pwd.struct_passwd(("ana", "x", 1001, 1001, "", "/home/ana",
+                                                                       "/bin/bash")))
+        p.start()
+        self.addCleanup(p.stop)
+        system_binaries(self)   # 03-H1: el sshd del sistema por su identidad
 
     def _ips(self, titles, exe="/usr/sbin/sshd"):
         conns = [{"remote_ip": "198.51.100.7", "state": "ESTABLISHED", "local_port": 22, "exe": exe, "pid": pid}

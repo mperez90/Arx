@@ -52,7 +52,8 @@ class NativeTimeoutTests(unittest.TestCase):
     def test_the_kernel_runs_one_minute_behind_arx(self):
         self.assertEqual(response._native_timeout(60), " timeout 61m")
         self.assertEqual(response._native_timeout(response.SLOW_TTL_MIN), f" timeout {response.SLOW_TTL_MIN + 1}m")
-        self.assertEqual(response._native_timeout(None), "")
+        # 0.1.2, 03-H5: sin plazo para Arx, el largo que renueva; nunca un elemento sin timeout en el kernel
+        self.assertEqual(response._native_timeout(None), f" timeout {response.LONG_NATIVE_MIN}m")
 
     def test_every_element_arx_puts_in_a_set_carries_the_margin(self):
         calls = []

@@ -449,7 +449,7 @@ def end_process(finding: dict) -> tuple[bool, str]:
     births = t.get("births") if isinstance(t.get("births"), dict) else {}
     pids = [p for p in (t.get("pids") or ([t["pid"]] if isinstance(t.get("pid"), int) else []))
             if isinstance(p, int) and p > 1 and not response._is_own_process(p)]
-    if os.path.basename(exe) in response._PROTECTED_EXES:
+    if response.protected_program(exe, pids):   # 0.1.2, 03-H1: por su identidad, no por su nombre
         return False, tr("nothing to end (protected or already gone)")
     known = [(p, births.get(str(p)) if str(p) in births else (t.get("start") if p == t.get("pid") else None))
              for p in pids]

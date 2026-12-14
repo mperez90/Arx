@@ -7115,4 +7115,37 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · contención-identidad
+    "addresses named in the files it left, not cut (the kernel never saw it connect to them; for your review): {list}":
+        "direcciones que nombran los ficheros que dejó, sin cortar (el kernel nunca la vio conectarse a ellas; para que las revises): {list}",
+    "a destination Arx itself needs ({what}: {host})":
+        "un destino que el propio Arx necesita ({what}: {host})",
+    "an address of this host": "una dirección de este servidor",
+    "a default gateway of this host": "una pasarela por defecto de este servidor",
+    "a DNS resolver of this host": "un resolutor DNS de este servidor",
+    "alert webhook": "webhook de avisos",
+    "AI provider": "proveedor de IA",
+    "external witness": "testigo externo",
+    "Arx network": "red de Arx",
+    "license": "licencia",
+    "event export": "exportación de eventos",
+    "package mirror": "espejo de paquetes",
+    "untouchable IP: {why}": "IP intocable: {why}",
+    "an address of this host, of the operator or one Arx itself needs is in it":
+        "contiene una dirección de este servidor, del operador o una que el propio Arx necesita",
+    "not an IP address": "no es una dirección IP",
+    "the channel to {ip}:{port} is not cut: {why}": "el canal hacia {ip}:{port} no se corta: {why}",
+    "IP {ip}: new connections from it dropped in nftables for {n} min (a scan is made of SYNs anyone can forge: replies to this server's own traffic and connections already open are never cut)":
+        "IP {ip}: sus conexiones nuevas se descartan en nftables durante {n} min (un escaneo son SYN que cualquiera puede falsificar: las respuestas al tráfico de este servidor y las conexiones ya abiertas nunca se cortan)",
+    "the peer is untouchable: {why}": "el otro extremo es intocable: {why}",
+    "another account or a system service also has a connection to it now: cutting it would cut it for them too":
+        "otra cuenta o un servicio del sistema también tiene ahora una conexión con él: cortarlo se lo cortaría también",
+    "another account or a system service talked to it recently: cutting it would cut it for them too":
+        "otra cuenta o un servicio del sistema habló con él hace poco: cortarlo se lo cortaría también",
+    "the scan set could not be prepared in nftables: {ip} is not blocked (a scan is only SYNs, and anyone can forge them with another's address)":
+        "no se pudo preparar el set de escaneos en nftables: {ip} no se bloquea (un escaneo son solo SYN, y cualquiera los falsifica con la dirección de otro)",
+    "someone this server knows logged in from that IP: a vaccine never blocks it":
+        "alguien que este servidor conoce entró desde esa IP: una vacuna nunca la bloquea",
+    "an address this host trusts (its own networks, sessions or learned logins): a vaccine never blocks it":
+        "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos): una vacuna nunca la bloquea",
 }

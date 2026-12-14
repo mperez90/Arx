@@ -360,8 +360,14 @@ class TheGateDecides(Base):
         self.assertEqual((f["sev"], f["fp_key"]), ("crit", "ransomware|session-3.scope|/tmp/.x/locker"))
         self.addCleanup(ransomware._baited.clear)
         self.kills.clear()
-        for name in ("c.pdf", "d.png"):                                      # journald con un descriptor ajeno: nunca
-            close_write(name, os.urandom(600), pid=77, exe="/usr/lib/systemd/systemd-journald")
+        # journald con un descriptor ajeno: nunca. 0.1.2, 03-H1: por su identidad (el binario del sistema que corre ese
+        # pid), que aquí se da por comprobada; un «journald» de /tmp sí se para (test_0112_cont_identity)
+        real = gate.procid.protected
+        with mock.patch.object(gate.procid, "protected",
+                               lambda exe, pid=None, **k: "systemd-journald"
+                               if (exe, pid) == ("/usr/lib/systemd/systemd-journald", 77) else real(exe, pid, **k)):
+            for name in ("c.pdf", "d.png"):
+                close_write(name, os.urandom(600), pid=77, exe="/usr/lib/systemd/systemd-journald")
         for name in ("e.pdf", "f.png"):                                      # lo destruido no es suyo: no se para
             close_write(name, os.urandom(600), pid=78, owner_uid=uid + 1)
         self.assertEqual(self.kills, [])

@@ -442,8 +442,9 @@ def attribution(info: dict, paths: list[str]) -> str | None:
     nunca se congela solo (no), si es dueño de lo escrito, si es root desde una sesión (puede escribir lo de
     cualquiera) o si tiene ahora mismo abierto algo en esos directorios."""
     from arx.modules import response
-    base = os.path.basename(info.get("exe") or "")
-    if base in response._PROTECTED_DAEMONS:
+    # revisión 0.1.2, 03-H1: el demonio de verdad (su identidad), no algo que se llame journald desde /tmp
+    base = response.protected_daemon(info.get("exe"), info.get("pid"))
+    if base:
         return tr("{base} is a critical process: it is never frozen on its own", base=base)
     owners: collections.Counter = collections.Counter()
     for p in list(dict.fromkeys(reversed(paths)))[:64]:
@@ -802,13 +803,14 @@ class Watch:
         if not self.enforce() or pid in (os.getpid(), 1):
             return False
         try:
-            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            exe = os.readlink(f"/proc/{pid}/exe")
             with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
                 uids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
         except OSError:
             return False
-        from arx.modules import response
-        if os.path.basename(exe) in response._PROTECTED_DAEMONS or response._is_own_process(pid):
+        from arx.modules import procid, response
+        # 03-H1: por su identidad, sin la prueba del paquete (es el instante de la decisión)
+        if procid.protected(exe, pid, verify_package=False) or response._is_own_process(pid):
             return False
         owners = set()
         for p in paths[-4:]:

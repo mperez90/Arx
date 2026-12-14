@@ -1,0 +1,346 @@
+"""0.1.2 · contención-identidad · red: 03-H2, H6, H14, 07-#1, 07-#4 y 02-H7 (la parte de respuesta).
+
+  · H2: 12 SYN con el origen falsificado bloqueaban 60 min a quien eligiera el atacante (el DNS, Telegram, la IA, la
+    red de Arx, el administrador), y en INPUT: se tiraban las RESPUESTAS. Ahora un escaneo va a su set, que solo corta
+    conexiones nuevas; y lo que Arx necesita es intocable (selfnet).
+  · H6: `::ffff:a.b.c.d` (sshd activado por socket, de doble pila) se normaliza en un solo punto.
+  · H14 / 07-#4: las IPv6 propias y las pasarelas, intocables.
+  · 07-#1: el puerto de SSH sale de la configuración efectiva (con sus Include), no de la primera línea que se lea.
+  · 02-H7: una vacuna nunca contra quien entra de verdad ni contra lo que el host tiene por legítimo.
+
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from datetime import timedelta  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import config  # noqa: E402
+from arx.modules import integrity, recon, response, selfnet  # noqa: E402
+
+
+class _R:
+    def __init__(self, rc=0, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+class Isolated(unittest.TestCase):
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for k, sub in (("ARX_CONFIG_DIR", "cfg"), ("ARX_STATE_DIR", "state")):
+            self.patch(os.environ, k, os.path.join(self.d, sub), env=True)
+        selfnet.clear_cache()
+        self.addCleanup(selfnet.clear_cache)
+        self.own = {"127.0.0.1", "::1", "203.0.113.10", "2001:db8:10::10"}
+        self.gw = {"203.0.113.1", "fe80::1"}
+        self.resolv = os.path.join(self.d, "resolv.conf")
+        with open(self.resolv, "w") as f:
+            f.write("# generado\nnameserver 9.9.9.9\nnameserver 2620:fe::fe\noptions edns0\n")
+        self.patch(recon, "local_ips", lambda: set(self.own))
+        self.patch(recon, "default_gateways", lambda: set(self.gw))
+        self.patch(selfnet, "RESOLV_FILES", (self.resolv,))
+        self.patch(selfnet, "_may_resolve", lambda: False)   # nada de DNS de verdad en una prueba
+
+    def patch(self, obj, name, value, env=False):
+        p = mock.patch.dict(obj, {name: value}) if env else mock.patch.object(obj, name, value)
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class Canon(unittest.TestCase):
+    def test_one_form_for_every_address(self):
+        self.assertEqual(selfnet.canon("::ffff:203.0.113.9"), "203.0.113.9")       # 03-H6
+        self.assertEqual(selfnet.canon("::FFFF:CB00:7109"), "203.0.113.9")
+        self.assertEqual(selfnet.canon("2001:DB8:0:0::1"), "2001:db8::1")
+        self.assertEqual(selfnet.canon("[2001:db8::1]"), "2001:db8::1")
+        self.assertEqual(selfnet.canon("fe80::1%eth0"), "fe80::1")
+        self.assertIsNone(selfnet.canon("mosh"))
+        self.assertEqual(selfnet.family("::ffff:203.0.113.9"), 4)                   # al set …4 de nftables
+
+    def test_procfs_gives_the_ipv4_of_a_dual_stack_socket(self):
+        # sshd activado por socket (Ubuntu ≥ 22.10): escucha en [::]:22 y la sesión del admin por IPv4 sale en tcp6
+        tcp6 = ("  sl  local_address                         remote_address                        st tx_queue rx_queue tr "
+                "tm->when retrnsmt   uid  timeout inode\n"
+                "   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 "
+                "00:00000000 00000000     0        0 1001 1 0000000000000000 100 0 0 10 0\n"
+                "   1: 0000000000000000FFFF00000A0000CB:0016 0000000000000000FFFF0000076433C6:C350 01 00000000:00000000 "
+                "02:000A7A2D 00000000     0        0 2002 2 0000000000000000 20 4 30 10 -1\n")
+        (conn,) = recon._parse_procfs_conns(tcp6, "tcp6")
+        self.assertEqual((conn["remote_ip"], conn["local_port"], conn["state"]), ("198.51.100.7", 22, "ESTABLISHED"))
+
+
+class LocalIPv6(unittest.TestCase):
+    def test_if_inet6_addresses_are_own(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        fib, v6 = os.path.join(d, "fib_trie"), os.path.join(d, "if_inet6")
+        with open(fib, "w") as f:
+            f.write("Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 203.0.113.10\n        /32 host LOCAL\n")
+        with open(v6, "w") as f:
+            f.write("20010db8000a00000000000000000010 02 40 00 80 eth0\n"
+                    "fe80000000000000021122fffe334455 02 40 20 80 eth0\n"
+                    "00000000000000000000000000000001 01 80 10 80 lo\n")
+        got = recon.local_ips(fib, v6)
+        self.assertTrue({"203.0.113.10", "2001:db8:a::10", "fe80::211:22ff:fe33:4455", "::1"} <= got)
+
+
+class Untouchable(Isolated):
+    def test_own_v6_gateways_and_resolvers(self):
+        for ip, word in (("2001:db8:10::10", "servidor"), ("203.0.113.1", "pasarela"), ("fe80::1", "pasarela"),
+                         ("9.9.9.9", "DNS"), ("2620:fe::fe", "DNS")):
+            why = selfnet.untouchable(ip)
+            self.assertIsNotNone(why, ip)
+            self.assertIn(word, why)
+        self.assertIsNone(selfnet.untouchable("198.51.100.66"))
+
+    def test_protected_reason_spares_them_for_every_network_kind(self):
+        for kind in ("port_scan", "auth_bruteforce", "intel_ip", "credential_guessed", "flood"):
+            why = response.protected_reason({"kind": kind, "target": {"ip": "9.9.9.9"}}, {})
+            self.assertIn("intocable", why, kind)
+        self.assertIn("intocable", response.protected_reason({"kind": "port_scan",
+                                                              "target": {"ip": "::ffff:203.0.113.1"}}, {}))
+
+    def test_a_network_with_a_resolver_inside_is_not_blocked_whole(self):
+        self.assertIn("Arx", response._net_protected("9.9.9.0/24", {}))
+
+
+class ArxDestinations(Isolated):
+    def cfg(self):
+        return {"notify": {"telegram_chat_id": "1"}, "providers": {"anthropic": "x", "kimi": "y",
+                                                                  "local": "z"},
+                "local_url": "http://192.168.1.20:11434/v1/chat/completions",
+                "witness": {"targets": [{"url": "https://witness.example.net:8443", "pin": "p"}]}}
+
+    def test_the_names_it_needs_come_from_its_configuration(self):
+        sources = os.path.join(self.d, "sources.list")
+        with open(sources, "w") as f:
+            f.write("deb http://deb.debian.org/debian trixie main\n# deb http://comentado.example/x y z\n")
+        repo = os.path.join(self.d, "rocky.repo")
+        with open(repo, "w") as f:
+            f.write("[baseos]\nmirrorlist=https://mirrors.rockylinux.org/mirrorlist?arch=x\n")
+        self.patch(selfnet, "APT_SOURCES", (sources,))
+        self.patch(selfnet, "YUM_REPOS", (repo,))
+        hosts = selfnet.hosts(self.cfg())
+        for h in ("api.telegram.org", "api.anthropic.com", "api.moonshot.ai", "192.168.1.20", "witness.example.net",
+                  "telemetry.adsyslabs.com", "deb.debian.org", "mirrors.rockylinux.org"):
+            self.assertIn(h, hosts, h)
+        self.assertNotIn("comentado.example", hosts)
+
+    def test_resolved_kept_for_a_day_and_bounded(self):
+        answers = {"api.telegram.org": ["149.154.167.220"], "api.anthropic.com": ["160.79.104.10"]}
+        self.patch(selfnet, "hosts", lambda cfg=None: {h: "AI provider" if "anthropic" in h else "Telegram"
+                                                        for h in answers})
+        t0 = time.time()
+        selfnet.refresh(wait=True, resolver=lambda h: answers.get(h, []), now=t0)
+        self.assertIn("api.telegram.org", selfnet.untouchable("149.154.167.220"))
+        self.assertIn("proveedor de IA", selfnet.untouchable("160.79.104.10"))
+        # una hora después el CDN ya contesta otra cosa: la de antes sigue intocable hasta 24 h
+        answers["api.telegram.org"] = ["149.154.167.99"]
+        selfnet.refresh(wait=True, resolver=lambda h: answers.get(h, []), now=t0 + 3600)
+        self.assertIsNotNone(selfnet.untouchable("149.154.167.220"))
+        self.assertIsNotNone(selfnet.untouchable("149.154.167.99"))
+        selfnet.refresh(wait=True, resolver=lambda h: [], now=t0 + 25 * 3600)
+        self.assertIsNone(selfnet.destinations(kick=False, now=t0 + 25 * 3600).get("149.154.167.220"))
+        many = {f"h{i}.example": [f"198.18.{i}.{j}" for j in range(40)] for i in range(80)}
+        self.patch(selfnet, "hosts", lambda cfg=None: dict.fromkeys(many, "export"))
+        selfnet.refresh(wait=True, resolver=lambda h: many.get(h, []), now=t0)
+        st = config.read_json(selfnet._state_path())
+        self.assertLessEqual(sum(len(v) for v in st["hosts"].values()), selfnet.MAX_ADDRS)
+        self.assertTrue(all(len(v) <= selfnet.MAX_ADDRS_PER_HOST * 2 for v in st["hosts"].values()))
+
+    def test_a_reverse_shell_to_telegram_does_not_cut_telegram(self):
+        self.patch(selfnet, "hosts", lambda cfg=None: {"api.telegram.org": "Telegram"})
+        selfnet.refresh(wait=True, resolver=lambda h: ["149.154.167.220"])
+        f = {"kind": "reverse_shell", "sev": "crit", "target": {"ip": "149.154.167.220", "port": 443,
+                                                                "exe": "/tmp/bash", "pids": [4242]}}
+        self.assertIn("Telegram", response.protected_reason(f, {}))
+
+
+class ScanOnlyCutsNewConnections(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.nft, self.scripts = [], []
+        self.kernel = set()
+
+        def run(argv, **kw):
+            argv = [str(a) for a in argv]
+            self.nft.append(argv)
+            if argv[:3] == ["nft", "get", "element"]:
+                return _R(0 if f"{argv[5]} {argv[6]}" in self.kernel else 1)
+            if argv[:4] == ["nft", "add", "element", "inet"]:
+                self.kernel.add(f"{argv[5]} {argv[6].split(' timeout')[0].rstrip(' }')} }}")
+            if argv[:4] == ["nft", "delete", "element", "inet"]:
+                self.kernel.discard(f"{argv[5]} {argv[6]}")
+            return _R(0)
+        self.patch(response.subprocess, "run", run)
+        self.patch(response, "_is_linux_root", lambda: True)
+        self.patch(response, "_nft_available", lambda: True)
+        self.patch(response, "_nft_setup", lambda: True)
+        self.patch(response, "_table_listing", lambda: "table inet arx {\n\tchain input {\n\t}\n}\n")
+        self.patch(response, "ssh_session_peers", lambda: set())
+
+    def scan(self, ip="198.51.100.66"):
+        return {"kind": "port_scan", "sev": "high", "target": {"ip": ip}, "fp_key": f"port_scan|{ip}",
+                "detail": f"escaneo desde {ip}"}
+
+    def test_a_scan_goes_to_its_own_set_never_to_the_full_block(self):
+        status, revert = response._execute_tier1(self.scan(), {}, ttl_min=60)
+        self.assertEqual(revert, {"tool": "nft_scan", "ip": "198.51.100.66"})
+        self.assertIn("conexiones nuevas", status)
+        adds = [c for c in self.nft if c[:4] == ["nft", "add", "element", "inet"]]
+        self.assertEqual([c[5] for c in adds], ["scan_block4"])
+        self.assertIn("timeout 61m", adds[0][6])
+        self.assertFalse([c for c in self.nft if "block_ipv4" in c])
+
+    def test_its_rules_drop_only_new_connections(self):
+        response._execute_tier1(self.scan(), {}, ttl_min=60)
+        rules = [" ".join(c[4:]) for c in self.nft if c[:3] == ["nft", "add", "rule"]]
+        for chain in ("input", "forward"):
+            self.assertIn(f"arx {chain} ip saddr @scan_block4 tcp flags & ( syn | ack ) == syn ct state new drop",
+                          rules)
+            self.assertIn(f"arx {chain} ip saddr @scan_block4 meta l4proto != tcp ct state new drop", rules)
+            self.assertIn(f"arx {chain} ip6 saddr @scan_block6 tcp flags & ( syn | ack ) == syn ct state new drop",
+                          rules)
+        self.assertFalse([r for r in rules if "@scan_block" in r and "ct state new" not in r])   # nunca un corte pleno
+
+    def test_without_its_set_a_scan_is_not_blocked_at_all(self):
+        self.patch(response, "_nft_setup_scan", lambda: False)
+        status, revert = response._execute_tier1(self.scan(), {}, ttl_min=60)
+        self.assertIsNone(revert)
+        self.assertIn("no se bloquea", status)
+        self.assertFalse([c for c in self.nft if c[:3] == ["nft", "add", "element"]])
+
+    def test_brute_force_still_gets_the_full_block(self):
+        f = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": "::ffff:198.51.100.67"},
+             "fp_key": "auth_bruteforce|x", "detail": "fuerza bruta"}
+        status, revert = response._execute_tier1(f, {}, ttl_min=60)
+        self.assertEqual(revert, {"tool": "nft_ip", "ip": "198.51.100.67"})     # 03-H6: al set de IPv4
+        self.assertTrue([c for c in self.nft if c[:6] == ["nft", "add", "element", "inet", "arx", "block_ipv4"]])
+
+    def test_undo_expire_and_restore_know_the_scan_set(self):
+        now = response._now()
+        response.handle(self.scan(), enforce=True, cfg={}, now=now)
+        (b,) = response._load_blocks()
+        self.assertEqual(b["revert"]["tool"], "nft_scan")
+        self.assertEqual(response._revert_argv(b["revert"]),
+                         ["nft", "delete", "element", "inet", "arx", "scan_block4", "{ 198.51.100.66 }"])
+        self.assertEqual(response._NFT_ELEMENT["nft_scan"](b["revert"]), ("scan_block4", "198.51.100.66"))
+        self.kernel.clear()                                              # reinicio: se repone en SU set
+        found = response.restore_kernel_blocks(now)
+        self.assertEqual(found["kind"], "firewall_reset")
+        self.assertIn("scan_block4 { 198.51.100.66 }", self.kernel)
+        ok, msg = response.unblock("198.51.100.66")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.nft[-1][:6], ["nft", "delete", "element", "inet", "arx", "scan_block4"])
+        response.handle(self.scan("198.51.100.70"), enforce=True, cfg={}, now=now)
+        expired = response.expire_blocks(now + timedelta(minutes=62))
+        self.assertEqual([e["revert"]["tool"] for e in expired], ["nft_scan"])
+
+    def test_a_spoofed_scan_from_the_resolver_blocks_nothing(self):
+        out = response.handle(self.scan("9.9.9.9"), enforce=True, cfg={})
+        self.assertFalse(out.get("revert"))
+        self.assertFalse([c for c in self.nft if c[:3] == ["nft", "add", "element"]])
+
+
+class VaccinesNeverAgainstLegit(Isolated):
+    def test_intel_ip_spares_known_origins_and_legit_sources(self):
+        from arx.modules import vaccines
+        self.patch(response, "_known_origins", lambda: {"198.51.100.5"})
+        self.patch(vaccines, "_legit_sources", lambda: ({"198.51.100.6"}, [__import__("ipaddress").ip_network(
+            "192.0.2.0/24")]))
+        f = lambda ip: {"kind": "intel_ip", "target": {"ip": ip}}   # noqa: E731
+        self.assertIn("conoce", response.protected_reason(f("198.51.100.5"), {}))
+        self.assertIn("confianza", response.protected_reason(f("198.51.100.6"), {}))
+        self.assertIn("confianza", response.protected_reason(f("192.0.2.77"), {}))
+        self.assertIsNone(response.protected_reason(f("198.51.100.99"), {}))
+
+
+class EffectiveSshPort(unittest.TestCase):
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.conf = os.path.join(self.d, "sshd_config")
+        os.makedirs(os.path.join(self.d, "sshd_config.d"))
+        self.effective = None
+        for obj, name, value in [(integrity, "SSHD_CONFIG", self.conf), (integrity, "SSHD_DIR", self.d),
+                                 (integrity, "_sshd_T", lambda: self.effective),
+                                 (recon, "SSHD_CHECK_S", 0.0),
+                                 (response, "_sshd_listen_ports", lambda: set())]:
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        recon.clear_sshd_cache()
+        self.addCleanup(recon.clear_sshd_cache)
+
+    def write(self, main, dropin=""):
+        with open(self.conf, "w") as f:
+            f.write(main.replace("@D", self.d))
+        with open(os.path.join(self.d, "sshd_config.d", "50-admin.conf"), "w") as f:
+            f.write(dropin)
+
+    def test_the_port_in_sshd_config_d_is_the_ssh_port(self):
+        # Ubuntu ≥ 22.04 y Debian 12/13: el Include va primero y el admin cambia el puerto en el .d
+        self.write("Include @D/sshd_config.d/*.conf\nPasswordAuthentication yes\n",
+                   "Port 2222\nPasswordAuthentication no\n")
+        self.assertEqual(response.ssh_ports(), {2222})
+        ssh = recon.collect_ssh()
+        self.assertEqual(ssh["password_auth"], "no")                     # el primer valor manda (el del .d)
+        self.assertEqual(ssh["permit_root_login"], "prohibit-password")  # el valor por defecto de OpenSSH
+        self.assertFalse([f for f in recon.analyze_surface({"ssh": ssh}) if "PasswordAuthentication" in f["detail"]])
+
+    def test_several_ports_and_match_blocks(self):
+        self.write("Port 22\nPort 2200\nMatch User backup\n  PasswordAuthentication yes\n")
+        self.assertEqual(response.ssh_ports(), {22, 2200})
+        self.assertEqual(recon.collect_ssh()["password_auth"], "yes")    # el de Match no es global: el por defecto
+
+    def test_sshd_minus_t_wins_and_is_cached_by_generation(self):
+        self.write("Port 22\n")
+        from arx.modules import statsig
+        p = mock.patch.object(statsig, "RACY_NS", 0)   # el fichero se acaba de escribir: su firma ya vale
+        p.start()
+        self.addCleanup(p.stop)
+        calls = []
+        self.effective = "port 2022\nlistenaddress 0.0.0.0:2022\nlistenaddress [::]:2023\n" \
+                         "permitrootlogin without-password\npasswordauthentication no\n"
+        with mock.patch.object(integrity, "_sshd_T", lambda: calls.append(1) or self.effective):
+            self.assertEqual(response.ssh_ports(), {2022, 2023})
+            self.assertEqual(recon.collect_ssh()["permit_root_login"], "prohibit-password")
+            response.ssh_ports()
+            self.assertEqual(len(calls), 1)                              # nada cambió: no se vuelve a preguntar
+            with open(self.conf, "a") as f:
+                f.write("# cambio\n")
+            os.utime(self.conf, ns=(time.time_ns() + 5_000_000_000,) * 2)
+            response.ssh_ports()
+            self.assertEqual(len(calls), 2)
+
+    def test_the_kernel_adds_what_sshd_really_listens_on(self):
+        self.write("Port 22\n")
+        listening = [{"proto": "tcp", "local": "0.0.0.0:2200", "process": 'users:(("sshd",pid=700,fd=3))'},
+                     {"proto": "tcp", "local": "0.0.0.0:2201", "process": 'users:(("sshd",pid=4242,fd=3))'},
+                     {"proto": "tcp", "local": "0.0.0.0:80", "process": 'users:(("nginx",pid=800,fd=6))'}]
+        from arx.modules import procid
+        response._sshd_listen_cache.update(at=None)
+        self.addCleanup(response._sshd_listen_cache.update, at=None)
+        with mock.patch.object(response, "_sshd_listen_ports", _LISTEN), \
+                mock.patch.object(recon, "collect_ports", lambda: listening), \
+                mock.patch.object(response, "_proc_uid", lambda pid: {700: 0, 4242: 1000}.get(pid)), \
+                mock.patch.object(procid, "protected", lambda exe, pid=None, **k: "sshd" if pid in (700, 4242) else None):
+            # el de root cuenta; un usuario que lanza el sshd del sistema en un puerto alto, no
+            self.assertEqual(response.ssh_ports(), {22, 2200})
+
+
+_LISTEN = response._sshd_listen_ports
+
+
+if __name__ == "__main__":
+    unittest.main()

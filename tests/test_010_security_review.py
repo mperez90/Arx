@@ -21,6 +21,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import containers, execwatch, guard, response, sensors  # noqa: E402
+from _system_fake import system_binaries  # noqa: E402
 
 H = "d" * 64
 DOCKER_CG = f"0::/system.slice/docker-{H}.scope"
@@ -42,6 +43,7 @@ class Extension(unittest.TestCase):
                   mock.patch.object(response, "record", lambda e: None)):
             p.start()
             self.addCleanup(p.stop)
+        system_binaries(self)   # 0.1.2, 03-H1: «compartido» = puesto por root en el sistema, como aquí
 
     def extend(self, exe, **revert):
         return response._extend_containment({"fp": "x", "revert": {"tool": "sigstop", "exe": exe, "pids": [101],
@@ -88,6 +90,7 @@ class MinerWords(unittest.TestCase):
                   mock.patch.object(execwatch, "_stat", lambda pid: None)):
             p.start()
             self.addCleanup(p.stop)
+        system_binaries(self)
 
     def proc(self, pid, exe, cmd):
         d = os.path.join(self.root, str(pid))

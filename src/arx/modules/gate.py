@@ -58,7 +58,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import procid, statsig
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
 FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
@@ -74,9 +74,17 @@ BAIT_WATCH_S = 600.0       # lo que se vigila la carpeta de un cebo leído (= ra
 BAIT_READERS_MAX = 256
 FAN_MARK_FILESYSTEM_ADD = 0x1 | 0x100
 DESTROYED_WINDOW_S, DESTROYED_MIN = 10.0, 2   # = ransomware: dos documentos destruidos por el mismo proceso en 10 s
-# = response._PROTECTED_DAEMONS (el gate no carga el módulo de respuesta): nunca se paran solos
-_PROTECTED = frozenset({"sshd", "systemd", "init", "dbus-daemon", "journald", "systemd-journald", "auditd", "falco",
-                        "osqueryd", "arx"})
+# = response._PROTECTED_DAEMONS (el gate no carga el módulo de respuesta): nunca se paran solos. Revisión 0.1.2, 03-H1:
+# por su IDENTIDAD (procid.protected: binario del sistema, de root, el mismo fichero que corre), no por el nombre; aquí
+# sin la prueba del paquete (100 ms por decisión). `cp cifrador /tmp/.x/sshd` ya no pasa por demonio protegido.
+_PROTECTED = procid.DAEMON_NAMES
+
+
+def _protected(exe_link: str, pid: int) -> bool:
+    try:
+        return procid.protected(exe_link, pid, verify_package=False) is not None
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se protege por un nombre
+        return False
 FAN_Q_OVERFLOW = 0x00004000
 FANOTIFY_METADATA_VERSION = 3
 AT_FDCWD = -100
@@ -1067,12 +1075,13 @@ class Gate:
             return
         q = hit_q
         try:
-            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            exe_link = os.readlink(f"/proc/{pid}/exe")
+            exe = exe_link.removesuffix(" (deleted)")
             uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
                                                               errors="replace") if line.startswith("Uid:")), [])
         except OSError:
             return
-        if os.path.basename(exe) in _PROTECTED or str(owner) not in uids:
+        if _protected(exe_link, pid) or str(owner) not in uids:
             return
         stopped = self._halt(pid)
         if stopped:
@@ -1096,12 +1105,13 @@ class Gate:
         try:
             with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
                 ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-            pexe = os.readlink(f"/proc/{ppid}/exe").removesuffix(" (deleted)")
+            pexe_link = os.readlink(f"/proc/{ppid}/exe")
+            pexe = pexe_link.removesuffix(" (deleted)")
             with open(f"/proc/{ppid}/status", encoding="ascii", errors="replace") as f:
                 puids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
         except (OSError, ValueError, IndexError):
             return None
-        if ppid <= 1 or ppid == os.getpid() or os.path.basename(pexe) in _PROTECTED or puids[:1] != uids[:1] \
+        if ppid <= 1 or ppid == os.getpid() or _protected(pexe_link, ppid) or puids[:1] != uids[:1] \
                 or (who(ppid).get("cgroup") or "") != cg:
             return None
         if skip_shells:
