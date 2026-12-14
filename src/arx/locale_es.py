@@ -7115,4 +7115,116 @@ ES = {
         "rechaza todas las peticiones (nombre del modelo o parámetros)",
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
+    # 0.1.2 · robustez
+    "Arx's {name} lock is still held after {s} s{who}":
+        "el cerrojo {name} de Arx sigue tomado tras {s} s{who}",
+    "pid {pid}": "pid {pid}",
+    "pid {pid} ({comm})": "pid {pid} ({comm})",
+    "pid {pid} ({comm}, stopped)": "pid {pid} ({comm}, parado)",
+    'a continuation mark in the middle of a file':
+        'una marca de continuación a mitad de un fichero',
+    'this file continues another chain ({id})':
+        'este fichero continúa otra cadena ({id})',
+    'the set-aside file {name} is not the one this file continues (edited, replaced or out of order)':
+        'el fichero apartado {name} no es el que continúa este (editado, sustituido o fuera de orden)',
+    'no room to note where the incident log ends':
+        'no hay sitio para anotar dónde acaba el registro de incidentes',
+    '{n} incident(s) could not be kept while the disk was full: Arx kept the newest {m} in memory and wrote them late':
+        '{n} incidente(s) no se pudieron guardar mientras el disco estaba lleno: Arx guardó en memoria los {m} más recientes y los escribió después',
+    'the incident log was set aside as {name}; the oldest set-aside file(s) were removed: {removed}':
+        'el registro de incidentes se apartó como {name}; se borraron los apartados más viejos: {removed}',
+    'journalctl ended':
+        'journalctl terminó',
+    'its reading thread stopped':
+        'su hilo lector se paró',
+    'stuck: the journal has lines the follower never delivered':
+        'atascado: el journal tiene líneas que el seguidor nunca entregó',
+    '⚠ Arx: the sweep failed {n} times in a row ({error}). Arx is still running but is not seeing this server; see  journalctl -u arx -n 50  and  arx doctor':
+        '⚠ Arx: el barrido falló {n} veces seguidas ({error}). Arx sigue en marcha pero no está viendo este servidor; mira  journalctl -u arx -n 50  y  arx doctor',
+    'Arx: the sweep works again after {n} failed sweep(s).':
+        'Arx: el barrido vuelve a funcionar tras {n} barrido(s) fallido(s).',
+    '{name} failed {n} times in a row ({error}): what it watches is not seen until it works again':
+        '{name} falló {n} veces seguidas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
+    'a broken detector leaves a blind spot while the guard keeps reporting that it sweeps':
+        'un detector roto deja un punto ciego mientras el guardián sigue diciendo que barre',
+    "the guard's sweep failed {n} times in a row ({error}): Arx is not seeing this server":
+        'el barrido del guardián falló {n} veces seguidas ({error}): Arx no está viendo este servidor',
+    "the guard's sweep works again after {n} failed sweep(s)":
+        'el barrido del guardián vuelve a funcionar tras {n} barrido(s) fallido(s)',
+    'stuck: no activity for {s} s':
+        'atascado: sin actividad desde hace {s} s',
+    'its thread stopped':
+        'su hilo se paró',
+    'little room left where Arx keeps its state ({path}): {free} MB free':
+        'queda poco sitio donde Arx guarda su estado ({path}): {free} MB libres',
+    'with the disk full Arx can no longer note what it does or sees; filling the disk is a way to blind it':
+        'con el disco lleno Arx ya no puede anotar lo que hace ni lo que ve; llenar el disco es una forma de cegarlo',
+    'Arx could not write its state ({code} on {file}): it keeps watching and acting, keeps the newest incidents in memory and writes them when there is room again':
+        'Arx no pudo escribir su estado ({code} en {file}): sigue vigilando y actuando, guarda en memoria los incidentes más recientes y los escribe cuando vuelva a haber sitio',
+    'Arx can write its state again':
+        'Arx vuelve a poder escribir su estado',
+    'a state file Arx relies on was not what Arx wrote':
+        'un fichero de estado del que Arx depende no era lo que Arx escribió',
+    '{name} works again after failing {n} time(s) in a row':
+        '{name} vuelve a funcionar tras fallar {n} vez/veces seguidas',
+    'the {name} sensor stopped ({error}) and was restarted':
+        'el sensor {name} se paró ({error}) y se volvió a arrancar',
+    'the {name} sensor stopped ({error}) and could not be restarted':
+        'el sensor {name} se paró ({error}) y no se pudo volver a arrancar',
+    'the {name} sensor failed twice within an hour ({error}): until it holds, what it sees live is only seen at each sweep, or not at all':
+        'el sensor {name} falló dos veces en una hora ({error}): hasta que aguante, lo que ve al instante solo se ve en cada barrido, o nada',
+    'a sensor that dies or hangs in silence is a blind spot an attacker can cause':
+        'un sensor que muere o se cuelga en silencio es un punto ciego que un atacante puede provocar',
+    '{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; the damaged file is kept as {aside}':
+        '{name} estaba dañado (¿un corte de luz o el disco lleno?): Arx volvió a su copia anterior; el dañado se guarda como {aside}',
+    '{name} was damaged and there was no copy to go back to: Arx starts that part empty; the damaged file is kept as {aside}':
+        '{name} estaba dañado y no había copia a la que volver: Arx empieza esa parte vacía; el dañado se guarda como {aside}',
+    'the {name} sensor has been working for an hour again':
+        'el sensor {name} lleva otra vez una hora funcionando',
+    'process (exec) watch':
+        'vigía de procesos (exec)',
+    'DNS watch':
+        'vigía de DNS',
+    'new listeners watch':
+        'vigía de puertos nuevos',
+    'new outbound connections watch':
+        'vigía de conexiones salientes nuevas',
+    'SSH log follower (journal)':
+        'seguidor del registro de SSH (journal)',
+    '  guard health   {v}':
+        '  salud          {v}',
+    'the guard has not reported its health yet':
+        'el guardián aún no ha informado de su salud',
+    'free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and writes it when there is room':
+        'libera espacio donde Arx guarda su estado (/var/lib/arx): lo que no pudo escribir lo guarda en memoria y lo escribe cuando haya sitio',
+    'see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx':
+        'mira qué falló:  journalctl -u arx -n 100  ·  si sigue:  sudo systemctl restart arx',
+    'usually passing; if it repeats:  journalctl -u arx -n 100':
+        'suele ser pasajero; si se repite:  journalctl -u arx -n 100',
+    '{n} live sensor(s) watched':
+        '{n} sensor(es) en vivo vigilados',
+    'the sweep failed {n} times in a row ({error})':
+        'el barrido falló {n} veces seguidas ({error})',
+    'Arx could not write its state since {at}':
+        'Arx no puede escribir su estado desde {at}',
+    '{n} incident(s) waiting in memory to be written':
+        '{n} incidente(s) esperando en memoria a escribirse',
+    '{gb} GB free for its state':
+        '{gb} GB libres para su estado',
+    'the last sweep failed ({error})':
+        'el último barrido falló ({error})',
+    'sensor {name} down ({error})':
+        'sensor {name} caído ({error})',
+    '{name} failing ({error})':
+        '{name} falla ({error})',
+    "little disk space left for Arx's state ({free} MB)":
+        'queda poco disco para el estado de Arx ({free} MB)',
+    'sensor {name} restarted {n} time(s)':
+        'sensor {name} relanzado {n} vez/veces',
+    '{name} failed last time ({error})':
+        '{name} falló la última vez ({error})',
+    'with --answers: read the superadmin\'s key ("admin_key") from standard input':
+        'con --answers: lee de la entrada estándar la clave del superadmin («admin_key»)',
+    'unsigned license cache → Core (it is validated again online)':
+        'caché de licencia sin firma → Core (se valida otra vez en línea)',
 }
