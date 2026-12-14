@@ -1241,6 +1241,13 @@ def image_flags() -> dict[str, set]:
 
 def _stat_of(proc_root: str, name: str) -> tuple[int | None, int | None]:
     """(padre, arranque en ticks) de /proc/<pid>/stat; (None, None) si el proceso ya no está."""
+    if proc_root == "/proc":   # 0.1.2 (04-M5): una lectura por barrido, compartida
+        from arx.modules import proctable
+        f = proctable.stat_fields(int(name))
+        try:
+            return (int(f[1]), int(f[19])) if f else (None, None)
+        except (ValueError, IndexError):
+            return None, None
     try:
         with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
             f = fh.read().rsplit(")", 1)[1].split()
@@ -1278,9 +1285,10 @@ def container_processes(proc_root: str = "/proc") -> list[dict]:
 
 
 def _container_scan_now(proc_root: str) -> list[dict]:
-    from arx.modules import containers
+    from arx.modules import containers, proctable
+    live = proc_root == "/proc"   # 0.1.2 (04-M5): pids, ejecutables y stat de la pasada única del barrido
     try:
-        entries = os.listdir(proc_root)
+        entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
     except OSError:
         return []
     alive, out = set(), []
@@ -1289,9 +1297,12 @@ def _container_scan_now(proc_root: str) -> list[dict]:
         if not name.isdigit():
             continue
         try:
-            exe = os.readlink(f"{proc_root}/{name}/exe").removesuffix(" (deleted)")
+            link = proctable.exe_link(int(name)) if live else os.readlink(f"{proc_root}/{name}/exe")
         except OSError:
             continue
+        if link is None:
+            continue
+        exe = link.removesuffix(" (deleted)")
         parent, start = _stat_of(proc_root, name)
         key = (int(name), start, exe)
         alive.add(key)
@@ -1459,6 +1470,53 @@ SCAN_THRESHOLD = 8      # puertos locales distintos tocados por una misma IP
 
 def _window_path(name: str):
     return config.state_dir() / f"sensor-window-{name}.json"
+
+
+# Revisión 0.1.2, 04-B4: bajo una fuerza bruta las ventanas cambian en cada barrido y se reescribían (con fsync) en cada
+# uno. En el servicio (`defer_window_writes`) viven en memoria y van a disco como mucho cada WINDOW_FLUSH_S; lo que
+# un corte se lleve son, como mucho, esos segundos de cuenta (la fuerza bruta se sigue contando desde ahí). Se leen
+# de memoria mientras el fichero siga siendo el que se dejó (otro proceso pudo tocarlo: entonces, del disco).
+WINDOW_FLUSH_S = 60.0
+_win_defer = [False]
+_windows: dict[str, dict] = {}
+
+
+def defer_window_writes(on: bool = True) -> None:
+    _win_defer[0] = bool(on)
+
+
+def _win_read(name: str, default=None):
+    path = _window_path(name)
+    hit = _windows.get(name)
+    if _win_defer[0] and hit is not None and hit["path"] == str(path) and hit["sig"] == config._file_sig(path):
+        return hit["data"]
+    data = config.read_json(path, {} if default is None else default)
+    if _win_defer[0]:
+        _windows[name] = {"path": str(path), "data": data, "sig": config._file_sig(path), "flushed": float("-inf"),
+                          "dirty": False}   # leída, no escrita: la primera escritura va a disco
+    return data
+
+
+def _win_write(name: str, data, force: bool = False) -> None:
+    path = _window_path(name)
+    if not _win_defer[0]:
+        config.write_json(path, data)
+        return
+    hit = _windows.get(name)
+    now = time.monotonic()
+    if not force and hit is not None and hit["path"] == str(path) and now - hit["flushed"] < WINDOW_FLUSH_S:
+        hit.update(data=data, dirty=True)
+        return
+    config.write_json(path, data)
+    _windows[name] = {"path": str(path), "data": data, "sig": config._file_sig(path), "flushed": now,
+                      "dirty": False}
+
+
+def flush_windows() -> None:
+    """Lo que esperaba en memoria, a disco (al parar el guardián, o cuando se quiera)."""
+    for name, hit in list(_windows.items()):
+        if hit.get("dirty"):
+            _win_write(name, hit["data"], force=True)
 
 
 def _prune(win: dict, now: float, ttl: int) -> dict:
@@ -2250,8 +2308,8 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             "fp_key": f"log_tamper|{path} fue truncado (mismo inode, tamaño menor)",
             "why": tr("emptying the authentication log is anti-forensic: someone is wiping traces"),
         })
-    win = _prune(config.read_json(_window_path("auth"), {}), now, AUTH_WINDOW_S)
-    slow_raw = config.read_json(_window_path("auth_slow"), {})
+    win = _prune(_win_read("auth", {}), now, AUTH_WINDOW_S)
+    slow_raw = _win_read("auth_slow", {})
     slow = _slow_prune(slow_raw, now)   # B105: la memoria de 24 h
     slow_changed = len(slow) != len(slow_raw or {})
     for line in lines:
@@ -2375,11 +2433,11 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             fired += internal_bruteforce(ip, e, max(users, key=lambda u: int(users[u][0])) if users else "?")
             continue
         fired.append(_slow_finding(ip, s, reasons, now))
-    config.write_json(_window_path("auth"), win)
+    _win_write("auth", win, force=bool(fired))
     if slow_changed or any(s.get("touched") for s in slow.values()):
         for s in slow.values():
             s.pop("touched", None)
-        config.write_json(_window_path("auth_slow"), _slow_prune(slow, now))   # acotada también con lo de este lote
+        _win_write("auth_slow", _slow_prune(slow, now))   # acotada también con lo de este lote
     return events + fired + local_auth_findings(now)
 
 
@@ -2561,7 +2619,7 @@ def local_auth_findings(now: float | None = None) -> list[dict]:
     persona fuera de sudoers → med; contraseñas mal escritas → med a partir de LOCAL_AUTH_THRESHOLD en la ventana."""
     now = now if now is not None else time.time()
     pending, _local_auth[:] = list(_local_auth), []
-    win = _prune(config.read_json(_window_path("local_auth"), {}), now, AUTH_WINDOW_S)
+    win = _prune(_win_read("local_auth", {}), now, AUTH_WINDOW_S)
     out = []
     for comm, msg in pending:
         if (m := SUDO_FAIL_RE.match(msg)):
@@ -2590,7 +2648,7 @@ def local_auth_findings(now: float | None = None) -> list[dict]:
                                  user=user, to=to, how="su" if how == "su" else "sudo", n=e["fails"], d=e["denied"]),
                     "why": why, "target": {"user": user, "to": to, "denied": e["denied"]},
                     "fp_key": f"local_auth_failure|{user}|{to}"})
-    config.write_json(_window_path("local_auth"), win)
+    _win_write("local_auth", win)
     return out
 
 
@@ -2687,7 +2745,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                 listen_ports.add(int(str(p.get("local", "")).rsplit(":", 1)[-1]))
             except (ValueError, IndexError):
                 continue
-    win = _prune(config.read_json(_window_path("scan"), {}), now, SCAN_WINDOW_S)
+    win = _prune(_win_read("scan", {}), now, SCAN_WINDOW_S)
     for c in conns:
         ip = c.get("remote_ip", "")
         if not ip or ip in own or c.get("local_port") not in listen_ports:
@@ -2709,7 +2767,7 @@ def detect_port_scan(conns: list[dict] | None = None, now: float | None = None,
                           "ports"),
                 "target": {"ip": ip},
             })
-    config.write_json(_window_path("scan"), win)
+    _win_write("scan", win)
     return events
 
 
@@ -2745,13 +2803,10 @@ def _proc_ppid(pid: int) -> int | None:
 
 
 def _proc_cgroup(pid: int) -> str:
-    try:
-        with open(f"/proc/{pid}/cgroup", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("0::"):
-                    return line.strip()[3:].strip("/")
-    except OSError:
-        pass
+    from arx.modules import proctable   # 0.1.2 (04-M5): una lectura por barrido
+    for line in (proctable.cgroup_text(pid) or "").splitlines():
+        if line.startswith("0::"):
+            return line.strip()[3:].strip("/")
     return ""
 
 
@@ -2795,16 +2850,20 @@ def detect_fileless(proc_root: str = "/proc", known=()) -> list[dict]:
       proceso, que en un contenedor es la suya), es una actualización pendiente de reinicio: no se avisa.
     Se agrupa por programa: varios procesos del mismo implante son un aviso."""
     groups: dict[tuple, list[int]] = {}
+    from arx.modules import proctable
+    live = proc_root == "/proc"   # 0.1.2 (04-M5): la pasada única del barrido
     try:
-        entries = os.listdir(proc_root)
+        entries = [str(p) for p in proctable.pids()] if live else os.listdir(proc_root)
     except OSError:
         return []
     for name in entries:
         if not name.isdigit():
             continue
         try:
-            link = os.readlink(f"{proc_root}/{name}/exe")
+            link = proctable.exe_link(int(name)) if live else os.readlink(f"{proc_root}/{name}/exe")
         except OSError:
+            continue
+        if link is None:
             continue
         path = link.removesuffix(" (deleted)")
         pid = int(name)
@@ -2918,14 +2977,15 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
     known = set(known or ())
     tools: dict[str, dict] = {}
     now = time.monotonic() if now is None else now
+    from arx.modules import proctable
+    live = proc_root == PREFILTER_PROC
     try:
         hz = os.sysconf("SC_CLK_TCK") or 100
-        entries = os.listdir(proc_root)
+        entries = [str(p) for p in proctable.pids()] if live and proc_root == "/proc" else os.listdir(proc_root)
     except (OSError, ValueError):
         return []
     alive, hits = set(), {}
     _miner_sweeps[0] += 1
-    live = proc_root == PREFILTER_PROC
     full = not live or _miner_sweeps[0] % FULL_EVERY == 1
     rates: dict = {}
     for name in entries:
@@ -2941,8 +3001,13 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 prev["streak"] = 0
                 continue
         try:
-            with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
-                rest = fh.read().rsplit(")", 1)[1].split()
+            if proc_root == "/proc":   # 0.1.2 (04-M5): el stat de la pasada única
+                rest = proctable.stat_fields(pid)
+                if rest is None:
+                    continue
+            else:
+                with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                    rest = fh.read().rsplit(")", 1)[1].split()
             ticks, start = int(rest[11]) + int(rest[12]), int(rest[19])
         except (OSError, ValueError, IndexError):
             continue

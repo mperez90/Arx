@@ -63,17 +63,18 @@ def _executables() -> list[str]:
     su ruta es la de su imagen, no la del host (W2: se aprende aparte, por imagen)."""
     proc = Path("/proc")
     if proc.is_dir():
+        from arx.modules import proctable   # 0.1.2 (04-M5): la misma pasada por /proc que el resto del barrido
         exes = set()
         boxed = _container_pids()
-        for d in proc.iterdir():
-            if not d.name.isdigit() or int(d.name) in boxed:
+        for pid in proctable.pids():
+            if pid in boxed:
                 continue
-            try:
-                exe = os.readlink(d / "exe")
-            except OSError:
+            exe = proctable.exe_link(pid)
+            if exe is None:
                 continue  # hilo del kernel, proceso ya terminado o sin permiso
             path = exe.removesuffix(" (deleted)")
-            if path.startswith("/memfd:") or (exe.endswith(" (deleted)") and not os.path.exists(f"{d}/root{path}")):
+            if path.startswith("/memfd:") or (exe.endswith(" (deleted)")
+                                              and not os.path.exists(f"/proc/{pid}/root{path}")):
                 continue  # W3: sin fichero en disco; lo avisa sensors.detect_fileless con su gravedad, una vez
             exes.add(path)
         if exes:

@@ -7227,4 +7227,8 @@ ES = {
         'con --answers: lee de la entrada estándar la clave del superadmin («admin_key»)',
     'unsigned license cache → Core (it is validated again online)':
         'caché de licencia sin firma → Core (se valida otra vez en línea)',
+    '  files {n}: {first} … {last}':
+        '  ficheros {n}: {first} … {last}',
+    '  starts in the middle of the chain: it continues {name} (no longer on this server)':
+        '  empieza a mitad de la cadena: continúa {name} (ya no está en este servidor)',
 }

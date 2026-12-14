@@ -2671,6 +2671,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # servicio; 04-M6: quién administra (para el gate) se calcula en su hilo, no en el del barrido
         config.degrade_when_unwritable(True)
         _gate_admins_bg[0] = True
+        sensors.defer_window_writes(True)   # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
+        import atexit
+        atexit.register(lambda: _quietly(sensors.flush_windows, None))
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
         # rc8: el vigía de ransomware compite por el intérprete con los demás hilos; un cifrador rápido escribe un

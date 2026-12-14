@@ -16,7 +16,10 @@ import time
 from typing import Callable, TypeVar
 
 T = TypeVar("T")
-MAX_AGE_S = 20.0  # el barrido más largo no llega a esto; fuera del bucle, nada se queda viejo
+# B10 (revisión 0.1.2): con 20 s, un barrido lento (un host cargado, miles de procesos) volvía a leer nft y ss a la mitad,
+# justo cuando más caro sale. Solo vale dentro del barrido (begin_sweep lo vacía y fuera de él no se guarda nada): el
+# tope es solo una red por si un barrido se queda colgado.
+MAX_AGE_S = 120.0
 
 _lock = threading.Lock()
 _store: dict[tuple, tuple[float, object]] = {}
