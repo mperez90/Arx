@@ -43,6 +43,15 @@ UNITS_DIR = "/etc/systemd/system"
 _UNIT_RE = re.compile(r"^[A-Za-z0-9_.:\\-]{1,200}\.service$")     # sin plantillas (@): un drop-in por instancia
 SKIP_UNITS = re.compile(r"^(ssh|sshd|arx|arx-.*|systemd-.*|dbus|cron|crond|atd|getty|serial-getty|docker|containerd|"
                         r"kubelet|crio|podman|libvirtd|snapd)\.service$")
+# Revisión 0.1.2 (O6): un servidor de correo o una base de datos escriben donde su configuración diga (buzones,
+# `secure_file_priv`, colas, tablespaces): lo que se ve en unos días no basta y romperlos cuesta datos. No se proponen.
+NO_CONFINE = re.compile(r"^(?:postfix|master|exim4?|sendmail|opensmtpd|smtpd|dovecot|cyrus\S*|courier\S*|qmail\S*|"
+                        r"zimbra\S*|mysqld?|mariadbd?|mariadb|postgres(?:ql)?\S*|postmaster|mongod|redis\S*|valkey\S*|"
+                        r"memcached|elasticsearch|opensearch|cassandra|couchdb|clickhouse\S*|influxd|etcd)"
+                        r"(?:@[^.]*)?(?:\.service)?$")
+SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh", "ksh", "mksh", "busybox"})
+INTERPRETERS = re.compile(r"^(?:python[0-9.]*|node|nodejs|ruby[0-9.]*|java|php[0-9.]*|php-fpm[0-9.]*|perl[0-9.]*|"
+                          r"uwsgi|gunicorn|dotnet|beam\.smp|erl)$")
 SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
 
 # ── el núcleo del lanzador ───────────────────────────────────────────────────
@@ -60,6 +69,39 @@ NET_BIND_TCP, NET_CONNECT_TCP = 1 << 0, 1 << 1
 FILE_ONLY = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV   # lo que vale en una regla de fichero
 PR_SET_NO_NEW_PRIVS = 38
 O_PATH = getattr(os, "O_PATH", 0o10000000)
+SYS_OPENAT2, RESOLVE_NO_SYMLINKS, AT_FDCWD = 437, 0x04, -100   # openat2 (5.6+), igual en x86_64 y aarch64
+
+
+def ll_open(path, libc=None):
+    """Un O_PATH de `path` SIN seguir ningún enlace (revisión 0.1.2, S6): Arx guardó la ruta ya resuelta, y si al
+    arrancar algún componente es ahora un enlace (la cuenta del servicio cambió un directorio suyo por uno hacia /),
+    no se concede nada sobre su destino: OSError. openat2 con RESOLVE_NO_SYMLINKS; sin él (antes de 5.6), componente a
+    componente con O_NOFOLLOW."""
+    if sys.platform.startswith("linux"):   # 437 es otra llamada en otros sistemas
+        libc = libc or ll_libc()
+        how = ctypes.create_string_buffer(struct.pack("=QQQ", O_PATH | os.O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS), 24)
+        fd = libc.syscall(ctypes.c_long(SYS_OPENAT2), ctypes.c_long(AT_FDCWD), ctypes.c_char_p(path.encode()), how,
+                          ctypes.c_size_t(24))
+        if fd >= 0:
+            return int(fd)
+        err = ctypes.get_errno()
+        if err not in (errno.ENOSYS, errno.EPERM):   # EPERM: un seccomp que no conoce openat2
+            raise OSError(err, os.strerror(err), path)
+    if not path.startswith("/"):
+        raise OSError(errno.EINVAL, "relative path", path)
+    cur = os.open("/", O_PATH | os.O_CLOEXEC | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in [x for x in path.split("/") if x]:
+            nxt = os.open(part, O_PATH | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0), dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+            if (os.fstat(cur).st_mode & 0o170000) == 0o120000:   # O_PATH|O_NOFOLLOW devuelve el propio enlace
+                raise OSError(errno.ELOOP, "symlink in path", path)
+        out, cur = cur, -1
+        return out
+    finally:
+        if cur >= 0:
+            os.close(cur)
 
 
 def ll_fs_mask(abi):
@@ -128,9 +170,9 @@ def ll_restrict(policy, libc=None):
         for kind, what, allowed in rules:
             if kind == RULE_PATH_BENEATH:
                 try:
-                    pfd = os.open(what, O_PATH | os.O_CLOEXEC)
+                    pfd = ll_open(what, libc)
                 except OSError:
-                    continue        # lo que no existe en este arranque no hace falta permitirlo
+                    continue        # lo que no existe (o es ahora un enlace) no se concede: se niega, no se sigue
                 try:
                     if not (os.fstat(pfd).st_mode & 0o170000) == 0o040000:   # no es un directorio
                         allowed &= FILE_ONLY
@@ -330,6 +372,73 @@ def _open_for_write(pids: list[int]) -> set[str]:
     return out
 
 
+_NGINX_DIRECTIVES = re.compile(r"^\s*(?:(?:client_body|proxy|fastcgi|uwsgi|scgi)_temp_path|pid|(?:access|error)_log)"
+                               r"\s+([^\s;]+)", re.M)
+
+
+def _nginx_writes(exe: str, run=None) -> set[str]:
+    """Lo que nginx escribe según SU configuración (`nginx -T`): temporales de cuerpos y proxys, pid y registros; y
+    los sitios de serie de Debian y RHEL. Sin esto, una subida grande o una respuesta en búfer daban 500 (O6)."""
+    if os.path.basename(exe or "") not in ("nginx", "openresty"):
+        return set()
+    out = {d for d in ("/var/lib/nginx", "/var/cache/nginx", "/run/nginx", "/var/log/nginx") if os.path.isdir(d)}
+    run = run or (lambda: subprocess.run([exe, "-T"], capture_output=True, text=True, timeout=15))
+    try:
+        r = run()
+        text = (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    for m in _NGINX_DIRECTIVES.finditer(text):
+        v = m.group(1)
+        if v.startswith("/"):
+            out.add(v if m.group(0).lstrip().split()[0].endswith("_temp_path") else os.path.dirname(v))
+    return out
+
+
+_PHP_INI = ("/etc/php/*/fpm/php.ini", "/etc/php/*/fpm/conf.d/*.ini", "/etc/php/*/fpm/pool.d/*.conf", "/etc/php.ini",
+            "/etc/php.d/*.ini", "/etc/php-fpm.d/*.conf", "/etc/opt/remi/*/php.ini", "/etc/opt/remi/*/php-fpm.d/*.conf")
+_PHP_KEYS = re.compile(r"^\s*(?:php_(?:admin_)?value\[)?(session\.save_path|upload_tmp_dir|sys_temp_dir)\]?\s*=\s*"
+                       r"(?:\"([^\"\n]*)\"|([^\s;]*))", re.M)
+
+
+def _php_writes(exe: str) -> set[str]:
+    """`session.save_path`, `upload_tmp_dir` y `sys_temp_dir` de php-fpm (de su php.ini y de sus pools), y las
+    sesiones de serie: sin ellos, nadie podía iniciar sesión en la web (O6)."""
+    import glob
+    if not re.match(r"^php-fpm[0-9.]*$", os.path.basename(exe or "")):
+        return set()
+    out = {d for d in ("/var/lib/php/sessions", "/var/lib/php/session", "/var/lib/php") if os.path.isdir(d)}
+    for pattern in _PHP_INI:
+        for path in sorted(glob.glob(pattern))[:200]:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read(1 << 20)
+            except OSError:
+                continue
+            for m in _PHP_KEYS.finditer(text):
+                v = (m.group(2) if m.group(2) is not None else m.group(3) or "").strip().split(";")[-1]   # «N;/ruta»
+                if v.startswith("/"):
+                    out.add(v)
+    return out
+
+
+MAIL_SUBMIT = frozenset({"sendmail", "sendmail.postfix", "postdrop", "sendmail.sendmail", "exim", "exim4", "ssmtp",
+                         "msmtp", "nullmailer-inject"})
+MAIL_SPOOLS = ("/var/spool/postfix/maildrop", "/var/spool/clientmqueue", "/var/spool/exim4/input",
+               "/var/spool/exim/input", "/var/spool/nullmailer/queue")
+
+
+def _mail_writes(execs) -> set[str]:
+    """Si el servicio manda correo (se le vio ejecutar sendmail o postdrop), la cola donde lo deja (O6: mail() de PHP)."""
+    if not any(os.path.basename(str(e)) in MAIL_SUBMIT for e in execs or ()):
+        return set()
+    return {d for d in MAIL_SPOOLS if os.path.isdir(d)}
+
+
+def _under(path: str, roots) -> bool:
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+
 def _unit_pids(unit: str) -> list[int]:
     from arx.modules import response
     path = None
@@ -389,7 +498,7 @@ def _local_listen_ports() -> list[int]:
 def build_policy(unit: str) -> tuple[dict | None, str]:
     """(política, «») o (None, por qué no se propone)."""
     from arx.modules import noexec, webroots
-    if not _UNIT_RE.match(unit) or SKIP_UNITS.match(unit):
+    if not _UNIT_RE.match(unit) or SKIP_UNITS.match(unit) or NO_CONFINE.match(unit):
         return None, "not a unit Arx confines"
     execs = noexec._execs_of(unit)
     if execs is None:
@@ -406,6 +515,8 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
         return None, "its ExecStart cannot be wrapped (several commands, or the @ prefix)"
     main = re.search(r"path=(\S+)", show.get("ExecStart", ""))
     main_exe = main.group(1) if main else None
+    if main_exe and NO_CONFINE.match(os.path.basename(main_exe)):
+        return None, "a mail or database server: what it writes cannot be learned safely"
     pids = _unit_pids(unit)
     writes = set(SCRATCH)
     for key, top in (("StateDirectory", "/var/lib"), ("LogsDirectory", "/var/log"), ("RuntimeDirectory", "/run"),
@@ -416,6 +527,7 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
     if show.get("PIDFile", "").startswith("/"):
         writes.add(os.path.dirname(show["PIDFile"]))
     writes |= _open_for_write(pids)
+    writes |= _nginx_writes(main_exe or "") | _php_writes(main_exe or "") | _mail_writes(execs)
     # los directorios de la web donde el servidor web ya escribe (subidas, cachés): donde tiene ficheros suyos
     try:
         from arx import config
@@ -431,18 +543,27 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
                     writes.add(os.path.dirname(f))
     except Exception:  # noqa: BLE001 - sin la web, lo demás
         pass
-    execute = _executables([e for e in [main_exe, *execs] if e])
+    # rutas resueltas aquí, por root: el lanzador las abre sin seguir enlaces (S6)
+    writes = {os.path.realpath(w) for w in writes if w.startswith("/") and os.path.realpath(w) != "/"}
+    execute = [os.path.realpath(e) for e in _executables([e for e in [main_exe, *execs] if e])]
+    execute = list(dict.fromkeys(execute))
+    if main_exe and _under(os.path.realpath(main_exe), writes):
+        return None, "its own program lives where it may write: confining what it runs would mean nothing"
+    # un programa aprendido dentro de lo escribible se podría sobrescribir y ejecutar: sin EXECUTE (S6)
+    execute = [e for e in execute if not _under(e, writes)]
     as_root = show.get("User") in ("", "root", "0")
     if not as_root and _setid(execute):
         # sin root, Landlock exige no_new_privs, y con él un SUID/SGID que el servicio usa (postdrop, sendmail) fallaría
         return None, "it runs set-user or set-group programs and does not start as root"
-    paths = [[p, int(WRITE_RIGHTS)] for p in sorted(w for w in writes if w.startswith("/") and w != "/")]
+    paths = [[p, int(WRITE_RIGHTS)] for p in sorted(writes)]
     paths += [[d, int(FS_WRITE_FILE | FS_TRUNCATE)] for d in DEVICES] + [["/proc", int(FS_WRITE_FILE)]]
     paths += [[e, int(FS_EXECUTE)] for e in execute]
     listen = _listen_ports(unit)
     connect = sorted(set(egress) | set(_local_listen_ports()) | {53})
-    policy = {"v": 1, "unit": unit, "handled_fs": int(HANDLED), "paths": paths, "net": True, "bind": listen,
-              "connect": connect, "nnp": not as_root, "at": int(time.time())}
+    policy = {"v": 2, "unit": unit, "handled_fs": int(HANDLED), "paths": paths, "net": True, "bind": listen,
+              "connect": connect, "nnp": not as_root, "at": int(time.time()),
+              "shell": any(os.path.basename(e) in SHELLS for e in execute),
+              "interpreter": bool(main_exe and INTERPRETERS.match(os.path.basename(main_exe)))}
     return policy, ""
 
 
@@ -496,31 +617,80 @@ def available() -> int:
         return 0
 
 
-def proposals() -> list[dict]:
-    """Una propuesta por servicio expuesto que Arx conoce lo bastante y que aún no está confinado."""
+def _reverted() -> dict:
+    from arx import config
+    return (config.read_json(_state_path(), {}) or {}).get("reverted") or {}
+
+
+def proposal_text(unit: str, policy: dict, ports, abi: int) -> tuple[str, str]:
+    """(título, porqué) de una propuesta, sin prometer lo que no hace (revisión 0.1.2, O6/S6): si el servicio usa una
+    shell (mail() de PHP la usa siempre), un webshell también podrá abrirla; un intérprete puede ejecutar código desde
+    memoria (memfd) aunque no pueda ejecutar ficheros; las lecturas no se limitan."""
     from arx.i18n import tr
+    nexec = sum(1 for p in policy["paths"] if p[1] == FS_EXECUTE)
+    net = tr("listen only on {b} and connect only to ports {c}", b=", ".join(map(str, policy["bind"])) or "—",
+             c=", ".join(map(str, policy["connect"][:12]))) if abi >= 4 else \
+        tr("network limits need Linux 6.7 or later (this kernel has Landlock ABI {abi})", abi=abi)
+    title = tr("confine {unit} with Landlock to what it does: run only {n} known programs, write only in its own "
+               "directories, {net}", unit=unit, n=nexec, net=net)
+    stops = tr("drop and run a binary, write outside its data or open a reverse shell") if not policy.get("shell") \
+        else tr("drop and run a binary or write outside its data")
+    why = tr("it listens on the network (port {ports}): an exploit inside it could no longer {stops}.",
+             ports=", ".join(str(p) for p in sorted(ports)), stops=stops)
+    if policy.get("shell"):
+        why += " " + tr("It uses a shell (PHP mail() does), so a web shell could still start one.")
+    if policy.get("interpreter"):
+        why += " " + tr("It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.")
+    why += " " + tr("Reads are not limited. It takes effect the next time it restarts; if it then fails to start "
+                    "because of Landlock, Arx puts it back once and tells you")
+    return title, why
+
+
+MEMFD = "/proc/sys/vm/memfd_noexec"
+MEMFD_DROPIN = "/etc/sysctl.d/90-arx-memfd.conf"
+RUNTIMES = ("runc", "crun", "containerd", "dockerd", "podman", "crio", "kubelet", "youki")
+
+
+def memfd_proposal() -> dict | None:
+    """vm.memfd_noexec=2 (Linux 6.3+): nadie puede ejecutar un memfd, la puerta que Landlock no cierra (S6, PoC: un
+    binario copiado a un memfd y ejecutado por /proc/self/fd/N pasa). Solo sin runtimes de contenedores (runc ejecuta
+    una copia de sí mismo desde un memfd) y si aún está en 0."""
+    import shutil
+    from arx.i18n import tr
+    try:
+        with open(MEMFD, encoding="ascii") as f:
+            cur = f.read().strip()
+    except OSError:
+        return None
+    if cur != "0" or os.path.exists(MEMFD_DROPIN) or any(shutil.which(r) for r in RUNTIMES):
+        return None
+    return {"id": "landlock-memfd", "kind": "posture",
+            "title": tr("no program can run code from an anonymous memory file (vm.memfd_noexec = 2)"),
+            "why": tr("Landlock decides which files a service may run, but a program copied into memory (memfd) and run "
+                      "from there escapes it. No container runtime is installed here (they need it). If something of "
+                      "yours stops starting, undo it")}
+
+
+def proposals() -> list[dict]:
+    """Una propuesta por servicio expuesto que Arx conoce lo bastante y que aún no está confinado (ni lo estuvo y se
+    tuvo que quitar: eso lo decide el operador), y la de memfd."""
     from arx.modules import noexec
     abi = available()
     if abi < 1:
         return []
     out = []
+    reverted = _reverted()
     for unit, ports in sorted(noexec.exposed_units().items()):
-        if os.path.exists(os.path.join(dropin_dir(unit), DROPIN)):
+        if os.path.exists(os.path.join(dropin_dir(unit), DROPIN)) or unit in reverted:
             continue
         policy, _why = build_policy(unit)
         if not policy:
             continue
-        nexec = sum(1 for p in policy["paths"] if p[1] == FS_EXECUTE)
-        net = tr("listen only on {b} and connect only to ports {c}", b=", ".join(map(str, policy["bind"])) or "—",
-                 c=", ".join(map(str, policy["connect"][:12]))) if abi >= 4 else \
-            tr("network limits need Linux 6.7 or later (this kernel has Landlock ABI {abi})", abi=abi)
-        out.append({"id": f"landlock:{unit}", "kind": "posture",
-                    "title": tr("confine {unit} with Landlock to what it does: run only {n} known programs, write only "
-                                "in its own directories, {net}", unit=unit, n=nexec, net=net),
-                    "why": tr("it listens on the network (port {ports}): a web shell or an exploit inside it could no "
-                              "longer start a shell, drop and run a binary, write outside its data or open a reverse "
-                              "shell. Reads are not limited. It takes effect the next time it restarts",
-                              ports=", ".join(str(p) for p in sorted(ports)))})
+        title, why = proposal_text(unit, policy, ports, abi)
+        out.append({"id": f"landlock:{unit}", "kind": "posture", "title": title, "why": why})
+    m = memfd_proposal()
+    if m and (out or applied()):
+        out.append(m)
     return out
 
 
@@ -528,8 +698,9 @@ def applied() -> list[str]:
     try:
         dirs = [d for d in os.listdir(UNITS_DIR) if d.endswith(".service.d")]
     except OSError:
-        return []
-    return sorted(f"landlock:{d[:-2]}" for d in dirs if os.path.exists(os.path.join(UNITS_DIR, d, DROPIN)))
+        dirs = []
+    out = sorted(f"landlock:{d[:-2]}" for d in dirs if os.path.exists(os.path.join(UNITS_DIR, d, DROPIN)))
+    return out + (["landlock-memfd"] if os.path.exists(MEMFD_DROPIN) else [])
 
 
 def _write(path: str, text: str, mode: int) -> None:
@@ -545,11 +716,20 @@ def _write(path: str, text: str, mode: int) -> None:
     integrity.register_own(path, text)   # un drop-in nuevo es persistencia vigilada: este lo aprobaste tú
 
 
+def _int(v) -> int:
+    try:
+        return int(str(v or "0").strip())
+    except ValueError:
+        return 0
+
+
 def apply(pid: str, python: str | None = None) -> str:
     import sys
 
     from arx.i18n import tr
     from arx.modules import noexec, response
+    if pid == "landlock-memfd":
+        return _memfd(True)
     unit = pid.removeprefix("landlock:")
     if not _UNIT_RE.match(unit) or SKIP_UNITS.match(unit):
         return tr("unknown proposal {pid}", pid=pid)
@@ -574,9 +754,12 @@ def apply(pid: str, python: str | None = None) -> str:
         _remove(unit)
         return tr("not applied: systemd did not take it. It was left as it was")
     from arx import config
-    marks = config.read_json(_state_path(), {}) or {}
-    marks[unit] = {"invocation": _show(unit, ("InvocationID",)).get("InvocationID", ""), "at": int(time.time())}
-    config.write_json(_state_path(), marks)
+    st = config.read_json(_state_path(), {}) or {}
+    now_show = _show(unit, ("InvocationID", "NRestarts"))
+    st.setdefault("units", {})[unit] = {"invocation": now_show.get("InvocationID", ""), "at": int(time.time()),
+                                        "nrestarts": _int(now_show.get("NRestarts")), "exec_start": list(es)}
+    st.setdefault("reverted", {}).pop(unit, None)   # lo aplica el operador: vuelve a contar desde cero
+    config.write_json(_state_path(), st)
     response.record({"kind": "proposal_applied", "detail": tr("Landlock for {unit}", unit=unit),
                      "result": os.path.join(d, DROPIN)})
     return tr("done: {unit} will run confined by Landlock from its next restart (systemctl restart {unit} when it "
@@ -601,9 +784,42 @@ def _remove(unit: str) -> None:
     noexec._systemctl("daemon-reload")
 
 
+def _memfd(on: bool) -> str:
+    from arx.i18n import tr
+    from arx.modules import integrity, response
+    if on:
+        if not memfd_proposal():
+            return tr("not applied: {why}", why="vm.memfd_noexec")
+        text = "# Arx: proposal approved by the operator. Undo it with: arx proposals revert landlock-memfd\n" \
+               "vm.memfd_noexec = 2\n"
+        try:
+            with open(MEMFD, "w", encoding="ascii") as f:
+                f.write("2")
+            _write(MEMFD_DROPIN, text, 0o644)
+        except OSError:
+            return tr("not applied: the kernel did not take {key} = {v}. It was left as it was", key="vm.memfd_noexec",
+                      v="2")
+        response.record({"kind": "proposal_applied", "detail": "vm.memfd_noexec = 2", "result": MEMFD_DROPIN})
+        return tr("done: {key} = {v} now and after every reboot. Undo with:  arx proposals revert {pid}",
+                  key="vm.memfd_noexec", v="2", pid="landlock-memfd")
+    if not os.path.exists(MEMFD_DROPIN):
+        return tr("proposal {pid} is not applied", pid="landlock-memfd")
+    integrity.retire_own(MEMFD_DROPIN)
+    try:
+        os.unlink(MEMFD_DROPIN)
+        with open(MEMFD, "w", encoding="ascii") as f:
+            f.write("0")
+    except OSError:
+        pass
+    response.record({"kind": "proposal_reverted", "detail": "vm.memfd_noexec = 0"})
+    return tr("undone: {key} back to {v}", key="vm.memfd_noexec", v="0")
+
+
 def revert(pid: str) -> str:
     from arx.i18n import tr
     from arx.modules import response
+    if pid == "landlock-memfd":
+        return _memfd(False)
     unit = pid.removeprefix("landlock:")
     if not _UNIT_RE.match(unit) or not os.path.exists(os.path.join(dropin_dir(unit), DROPIN)):
         return tr("proposal {pid} is not applied", pid=pid)
@@ -621,10 +837,55 @@ def _state_path():
     return config.state_dir() / "landlock.json"
 
 
-def sweep(now: float | None = None) -> list[dict]:
-    """Un servicio confinado que falla al arrancar se devuelve a como estaba (falla abierto, con aviso): el
-    confinamiento nunca deja un servicio caído. Solo si falló en un arranque POSTERIOR a aplicarlo (su InvocationID ya
-    no es el de entonces): un servicio que ya estaba caído no es cosa de Landlock."""
+REVERT_WINDOW_S = 120    # un fallo en los primeros 2 min de SU invocación puede ser de Landlock
+PROVEN_AFTER_S = 600     # 10 min en marcha confinado: desde ahí ningún fallo lo quita solo
+_EVIDENCE = re.compile(r"Permission denied|Operation not permitted|EACCES|EPERM", re.I)
+_LL_AUDIT = re.compile(r"(?:type=)?(?:1423|LANDLOCK_ACCESS)\b|landlock.*blockers=|blockers=(?:fs|net)\.", re.I)
+
+
+def _load_marks() -> dict:
+    from arx import config
+    st = config.read_json(_state_path(), {}) or {}
+    if "units" not in st and any(str(k).endswith(".service") for k in st):   # el formato de antes: solo unidades
+        st = {"units": {k: v for k, v in st.items() if str(k).endswith(".service")}, "reverted": {}}
+    st.setdefault("units", {})
+    st.setdefault("reverted", {})
+    return st
+
+
+def _journal(args: list[str]) -> str:
+    try:
+        r = subprocess.run(["journalctl", "--no-pager", "-o", "cat", *args], capture_output=True, text=True,
+                           timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout or ""
+
+
+def landlock_evidence(unit: str, since: float, journal=None) -> bool:
+    """¿Dice el diario que Landlock negó algo a esa unidad desde `since`? Con ABI 7+, los registros de auditoría de
+    Landlock (los escribe el núcleo: un proceso no los falsifica); antes, el aviso del lanzador seguido de un EACCES o
+    EPERM en la salida del servicio."""
+    journal = journal or _journal
+    stamp = f"@{int(since)}"
+    if _LL_AUDIT.search(journal(["_TRANSPORT=audit", "--since", stamp, "-n", "2000"])):
+        return True
+    out = journal(["-u", unit, "--since", stamp, "-n", "400"])
+    i = out.find("confined by Landlock")
+    return i >= 0 and bool(_EVIDENCE.search(out[i:]))
+
+
+def sweep(now: float | None = None, journal=None) -> list[dict]:
+    """Un servicio confinado que NO arranca por culpa de Landlock se devuelve a como estaba, una vez (falla abierto, con
+    aviso). Revisión 0.1.2, S1: antes bastaba con que estuviera «failed», y un webshell con `kill -9 $MAINPID` le
+    quitaba el confinamiento. Ahora hacen falta las cuatro cosas:
+      · que falle (failed, o en bucle de Restart=: auto-restart o más reinicios que al aplicarlo) sin haber estado sano
+        nunca PROVEN_AFTER_S seguidos confinado (lo que arrancó bien y cae después no es Landlock: es otra cosa);
+      · que su programa terminara solo (ExecMainCode 1: exited), no por una señal ni un volcado;
+      · que fallara en los primeros REVERT_WINDOW_S de esa invocación;
+      · que el diario muestre la negación de Landlock (auditoría del núcleo con ABI 7+, o EACCES/EPERM tras el aviso
+        del lanzador).
+    Si falla sin esa evidencia, se avisa y se deja: lo decide el operador. Revertido una vez, no se vuelve a proponer."""
     from arx import config
     from arx.i18n import tr
     from arx.modules import noexec, response
@@ -633,22 +894,64 @@ def sweep(now: float | None = None) -> list[dict]:
     if now - _check["at"] < CHECK_EVERY_S:
         return out
     _check["at"] = now
-    units = [pid.removeprefix("landlock:") for pid in applied()]
+    units = [pid.removeprefix("landlock:") for pid in applied() if pid.startswith("landlock:")]
     if not units:
         return out
-    r = noexec._systemctl("is-failed", *units)   # una llamada para todos: una línea por unidad, en orden
-    states = (r.stdout.split() if r else [])
-    failed = [u for u, s in zip(units, states) if s == "failed"]
-    marks = config.read_json(_state_path(), {}) or {}
-    for unit in failed:
-        current = _show(unit, ("InvocationID",)).get("InvocationID", "")
-        if unit not in marks or current == marks[unit].get("invocation"):
+    st = _load_marks()
+    dirty = False
+    for unit in units:
+        mark = st["units"].setdefault(unit, {"at": int(time.time()), "invocation": "", "nrestarts": 0})
+        show = _show(unit, ("ActiveState", "SubState", "Result", "NRestarts", "InvocationID", "ExecMainCode",
+                            "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic",
+                            "ActiveEnterTimestampMonotonic", "MainPID"))
+        if not show:
+            continue
+        dirty |= _follow_exec_start(unit, mark)
+        mono = time.monotonic()
+        state, sub = show.get("ActiveState"), show.get("SubState")
+        since_active = mono - _int(show.get("ActiveEnterTimestampMonotonic")) / 1e6
+        if state == "active" and sub == "running" and since_active >= PROVEN_AFTER_S and not mark.get("proven"):
+            mark["proven"] = int(time.time())
+            dirty = True
+        stale = _stale_binary(show.get("MainPID"))
+        if stale and mark.get("stale_told") != show.get("InvocationID"):
+            mark["stale_told"] = show.get("InvocationID")
+            dirty = True
+            out.append({"sev": "med", "kind": "landlock_stale", "fp_key": f"landlock_stale|{unit}",
+                        "detail": tr("{unit} runs a program that was replaced on disk: its Landlock rules still point to "
+                                     "the old one, so a hot upgrade (USR2) would be denied", unit=unit),
+                        "why": tr("restart it so the confinement follows the new program:  systemctl restart {unit}",
+                                  unit=unit),
+                        "target": {"unit": unit}})
+        failing = state == "failed" or sub == "auto-restart" or _int(show.get("NRestarts")) > _int(mark.get("nrestarts"))
+        if not failing:
+            continue
+        inv = show.get("InvocationID", "")
+        ran = (_int(show.get("ExecMainExitTimestampMonotonic")) - _int(show.get("ExecMainStartTimestampMonotonic"))) / 1e6
+        quick = 0 <= ran <= REVERT_WINDOW_S
+        exited = show.get("ExecMainCode") == "1"
+        landlock = (not mark.get("proven") and exited and quick and
+                    landlock_evidence(unit, float(mark.get("at") or 0), journal))
+        if not landlock:
+            if mark.get("told") != inv:   # una vez por invocación: que lo mire una persona
+                mark["told"] = inv
+                dirty = True
+                out.append({
+                    "sev": "high", "kind": "landlock_suspect", "fp_key": f"landlock_suspect|{unit}|{inv}",
+                    "detail": tr("{unit}, confined by Landlock, is failing ({state}, {result}), with nothing showing that "
+                                 "Landlock caused it: the confinement stays", unit=unit, state=sub or state,
+                                 result=show.get("Result") or "?"),
+                    "why": tr("killed by a signal, failing after running fine, or failing without a Landlock denial in "
+                              "its journal: that can also be an intruder trying to get the confinement removed. If it is "
+                              "Landlock:  arx proposals revert landlock:{unit}", unit=unit),
+                    "target": {"unit": unit, "result": show.get("Result"), "substate": sub}})
             continue
         _remove(unit)
-        marks.pop(unit, None)
-        config.write_json(_state_path(), marks)
+        st["units"].pop(unit, None)
+        st["reverted"][unit] = int(time.time())
+        dirty = True
         noexec._systemctl("reset-failed", unit)
-        started = noexec._systemctl("start", unit)
+        started = noexec._systemctl("restart", unit)
         response.record({"kind": "proposal_reverted", "detail": tr("Landlock for {unit}", unit=unit),
                          "result": "auto"})
         out.append({
@@ -659,4 +962,56 @@ def sweep(now: float | None = None) -> list[dict]:
             "why": tr("something it needs was not in what Arx learned (a program, a directory, a port): look at "
                       "journalctl -u {unit} for 'Permission denied' and propose it again later", unit=unit),
             "target": {"unit": unit}, "fp_key": f"landlock_reverted|{unit}"})
+    if dirty:
+        config.write_json(_state_path(), st)
     return out
+
+
+def _stale_binary(main_pid) -> bool:
+    try:
+        return os.readlink(f"/proc/{int(main_pid)}/exe").endswith(" (deleted)") if _int(main_pid) > 1 else False
+    except (OSError, ValueError):
+        return False
+
+
+def package_exec_start(unit: str, text: str | None = None) -> tuple[str, str] | None:
+    """El ExecStart de la unidad SIN el drop-in de Arx (el del paquete, y lo que haya añadido el administrador)."""
+    if text is None:
+        try:
+            r = subprocess.run(["systemctl", "cat", unit], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        text = r.stdout
+    keep, skipping = [], False
+    for line in text.splitlines():
+        if line.startswith("# /"):
+            skipping = line.rstrip().endswith("/" + DROPIN)
+        if not skipping:
+            keep.append(line)
+    return parse_exec_start("\n".join(keep))
+
+
+def _follow_exec_start(unit: str, mark: dict, text: str | None = None) -> bool:
+    """Si el paquete cambia su ExecStart (otra opción en una actualización), el drop-in lo sigue con la misma
+    política: no es aflojar nada, y congelar el ExecStart viejo podía romper el servicio (O6)."""
+    import sys
+
+    from arx.modules import noexec, response
+    cur = package_exec_start(unit, text)
+    if not cur or not mark.get("exec_start") or list(cur) == list(mark["exec_start"]):
+        return False
+    dropin = os.path.join(dropin_dir(unit), DROPIN)
+    try:
+        with open(dropin, encoding="utf-8") as f:
+            old = f.read()
+    except OSError:
+        return False
+    m = re.search(r"^ExecStart=[-+!:]*(\S+) -I ", old, re.M)
+    python = m.group(1) if m else (sys.executable or "/usr/bin/python3")
+    _write(dropin, dropin_text(unit, cur[0], cur[1], python), 0o644)
+    noexec._systemctl("daemon-reload")
+    mark["exec_start"] = list(cur)
+    response.record({"kind": "landlock_followed", "detail": unit, "result": cur[1][:200]})
+    return True

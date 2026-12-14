@@ -7338,4 +7338,28 @@ ES = {
         'registrar y avisar (se llamó a un script reciente del sitio, sin firma de webshell)',
     'a plugin installed from the panel and then used looks the same: you decide':
         'un plugin instalado desde el panel y después usado se ve igual: lo decides tú',
+    'it listens on the network (port {ports}): an exploit inside it could no longer {stops}.':
+        'escucha en la red (puerto {ports}): un exploit dentro de él ya no podría {stops}.',
+    'drop and run a binary, write outside its data or open a reverse shell':
+        'soltar y ejecutar un binario, escribir fuera de sus datos ni abrir una reverse shell',
+    'drop and run a binary or write outside its data':
+        'soltar y ejecutar un binario ni escribir fuera de sus datos',
+    'Reads are not limited. It takes effect the next time it restarts; if it then fails to start because of Landlock, Arx puts it back once and tells you':
+        'Las lecturas no se limitan. Tiene efecto en su próximo reinicio; si entonces no arranca por culpa de Landlock, Arx lo deja como estaba una vez y te avisa',
+    'no program can run code from an anonymous memory file (vm.memfd_noexec = 2)':
+        'ningún programa puede ejecutar código desde un fichero anónimo en memoria (vm.memfd_noexec = 2)',
+    'Landlock decides which files a service may run, but a program copied into memory (memfd) and run from there escapes it. No container runtime is installed here (they need it). If something of yours stops starting, undo it':
+        'Landlock decide qué ficheros puede ejecutar un servicio, pero un programa copiado a memoria (memfd) y ejecutado desde ahí se le escapa. Aquí no hay ningún runtime de contenedores instalado (lo necesitan). Si algo tuyo deja de arrancar, deshazlo',
+    'It uses a shell (PHP mail() does), so a web shell could still start one.':
+        'Usa una shell (mail() de PHP la usa), así que un webshell aún podría abrirla.',
+    'It is an interpreter: code loaded into memory (memfd) can still run; see the memfd proposal.':
+        'Es un intérprete: el código cargado en memoria (memfd) aún puede ejecutarse; mira la propuesta de memfd.',
+    '{unit} runs a program that was replaced on disk: its Landlock rules still point to the old one, so a hot upgrade (USR2) would be denied':
+        '{unit} ejecuta un programa que se sustituyó en el disco: sus reglas de Landlock siguen apuntando al viejo, así que una actualización en caliente (USR2) se negaría',
+    'restart it so the confinement follows the new program:  systemctl restart {unit}':
+        'reinícialo para que el confinamiento siga al programa nuevo:  systemctl restart {unit}',
+    '{unit}, confined by Landlock, is failing ({state}, {result}), with nothing showing that Landlock caused it: the confinement stays':
+        '{unit}, confinado por Landlock, está fallando ({state}, {result}) sin nada que muestre que lo causó Landlock: el confinamiento se queda',
+    'killed by a signal, failing after running fine, or failing without a Landlock denial in its journal: that can also be an intruder trying to get the confinement removed. If it is Landlock:  arx proposals revert landlock:{unit}':
+        'muerto por una señal, fallando tras funcionar bien, o fallando sin una negación de Landlock en su diario: también puede ser un intruso intentando que se le quite el confinamiento. Si es Landlock:  arx proposals revert landlock:{unit}',
 }
