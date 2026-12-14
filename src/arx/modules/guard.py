@@ -1718,8 +1718,15 @@ def build_dossier(new: list[tuple[dict, dict]], base: dict) -> dict:
 def _request_for_model(new: list[tuple[dict, dict]], base: dict, request: str) -> str:
     """El expediente (datos NO fiables, con el bloque sin poder cerrarse desde dentro) y la petición. El redactor de
     secretos va SIEMPRE antes de mandar nada al LLM."""
-    # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave
-    data = json.dumps(redact.scrub_free(build_dossier(new, base)), ensure_ascii=False, indent=1)
+    # 02-H8: las líneas de órdenes y los detalles (texto que escribe cualquiera) sin contraseñas ni blobs de llave; lo
+    # que comprobó el código (`facts`: la huella de la llave con que se entró) no se toca (revisor de corrección)
+    dossier = build_dossier(new, base)
+    for item in dossier.get("new_findings") or []:
+        for k in [k for k in item if k not in ("facts", "id", "sev", "type", "arx_response")]:
+            item[k] = redact.scrub_free(item[k])
+    for k in ("host", "groups", "active_blocks", "pending_tier2", "recent_history"):
+        dossier[k] = redact.scrub_free(dossier.get(k))
+    data = json.dumps(dossier, ensure_ascii=False, indent=1)
     data = data.encode("utf-8", "backslashreplace").decode("utf-8")  # rutas no UTF-8
     data = data.replace("</telemetry", "<\\/telemetry")  # que nadie cierre el bloque desde dentro
     return redact.scrub(f"<telemetry>\n{data}\n</telemetry>\n\n{request}")
