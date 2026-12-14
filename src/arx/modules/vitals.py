@@ -344,15 +344,32 @@ def check_log_retention() -> None:
                 "target": {"files": ev.get("files")}, "fp_key": f"log_flooded|{files}"})
 
 
+_corrupt_reported: set[str] = set()   # copias `*.corrupt-*` ya avisadas en este proceso (y su huella, en findings)
+
+
 def check_state() -> None:
+    """Lo que se encontró dañado: lo de este proceso, lo que dejó la CLI (R6: si la primera en leerlo era la CLI, el
+    aviso se perdía) y cualquier copia `*.corrupt-*` nueva en los directorios de Arx."""
     check_log_retention()
-    dirs = set()
+    dirs = {}
     for kind in (config.state_dir, config.config_dir):
         try:
-            dirs.add(str(kind().resolve()))
+            d = kind().resolve()
+            dirs[str(d)] = d
         except (OSError, SystemExit):
             continue
-    for ev in config.take_corrupt_events():
+    events = config.take_corrupt_events() + config.take_corrupt_markers()
+    for d in dirs.values():   # lo que nadie avisó (un proceso que murió antes, un marcador que no se pudo escribir)
+        try:
+            names = [n for n in os.listdir(d) if ".corrupt-" in n and not n.startswith(".")]
+        except OSError:
+            continue
+        for n in names:
+            if n not in _corrupt_reported:
+                base = n.split(".corrupt-", 1)[0]
+                events.append({"path": str(d / base), "aside": str(d / n), "restored": None,
+                               "fail_closed": base in config.NO_AUTO_RESTORE})
+    for ev in events:
         try:
             if str(os.path.realpath(os.path.dirname(str(ev.get("path"))))) not in dirs:
                 continue   # de otro directorio de estado (solo pasa en las pruebas)
@@ -360,11 +377,25 @@ def check_state() -> None:
             continue
         name = os.path.basename(str(ev.get("path")))
         aside = os.path.basename(str(ev.get("aside")))
-        _queue({"sev": "high", "kind": "state_corrupt", "item": name,
-                "detail": (tr("{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; "
-                              "the damaged file is kept as {aside}", name=name, aside=aside) if ev.get("restored")
-                           else tr("{name} was damaged and there was no copy to go back to: Arx starts that part "
-                                   "empty; the damaged file is kept as {aside}", name=name, aside=aside)),
+        if aside in _corrupt_reported:
+            continue
+        _corrupt_reported.add(aside)
+        closed = bool(ev.get("fail_closed"))
+        if closed:
+            path, bak = str(ev.get("path")), str(ev.get("path")) + ".bak"
+            detail = tr("{name} was damaged: Arx did NOT go back to its previous copy on its own (it could bring back "
+                        "a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is "
+                        "right:  sudo cp {bak} {path}  ·  if not:  sudo arx account init <name>  ·  the damaged file "
+                        "is kept as {aside}", name=name, bak=bak, path=path, aside=aside)
+        elif ev.get("restored"):
+            detail = tr("{name} was damaged (a power cut or a full disk?): Arx went back to its previous copy; the "
+                        "damaged file is kept as {aside}", name=name, aside=aside)
+        elif ev.get("restored") is None:
+            detail = tr("{name} was found damaged and set aside as {aside}", name=name, aside=aside)
+        else:
+            detail = tr("{name} was damaged and there was no copy to go back to: Arx starts that part empty; the "
+                        "damaged file is kept as {aside}", name=name, aside=aside)
+        _queue({"sev": "crit" if closed else "high", "kind": "state_corrupt", "item": name, "detail": detail,
                 "why": tr("a state file Arx relies on was not what Arx wrote"),
                 "target": {"path": ev.get("path"), "aside": ev.get("aside"), "restored": bool(ev.get("restored"))},
                 "fp_key": f"state_corrupt|{aside}"})
@@ -388,6 +419,7 @@ def reset() -> None:
         _sweep.update(consecutive=0, total=0, since=None, error=None, alerted=False)
         _disk.update(low=False, full_since=None, alerted_full=None, free=None, size=None, inodes_free=None,
                      checked=None)
+        _corrupt_reported.clear()
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────

@@ -97,7 +97,7 @@ class Corrupt(Base):
             f.write_bytes(b"{")
             with mock.patch.object(config.time, "strftime", return_value=f"2026121{i}T000000Z"):
                 config.read_json(f, {})
-        aside = sorted(n for n in os.listdir(self.state) if ".corrupt-" in n)
+        aside = sorted(n for n in os.listdir(self.state) if n.startswith("findings.json.corrupt-"))
         self.assertEqual(len(aside), config.CORRUPT_KEEP)
         self.assertTrue(aside[-1].endswith("20261215T000000Z"))
 

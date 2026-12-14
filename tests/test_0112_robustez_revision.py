@@ -366,6 +366,82 @@ class LocksAndRotation(LogBase):
         self.assertGreater(logchain._rot_backoff["until"], time.monotonic())
 
 
+# ── bloque 4 · R6/G2: recuperar un fichero dañado sin retroceder ─────────────
+class Corruption(Base):
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
+        from arx.modules import vitals
+        self.vitals = vitals
+        vitals.reset()
+        self.addCleanup(vitals.reset)
+        config.take_corrupt_events()
+        config.take_corrupt_markers()
+
+    def test_r6_accounts_json_is_never_restored_on_its_own(self):
+        """Revisión R6 (poc9a): un accounts.json dañado volvía al .bak y revivía una cuenta recién borrada («mallory»)."""
+        from arx import accounts
+        p = config.config_dir() / "accounts.json"
+        config.write_json(p, {"accounts": {"ana": {"role": "superadmin"}, "mallory": {"role": "admin"}}})
+        config.write_json(p, {"accounts": {"ana": {"role": "superadmin"}}})      # se quita a mallory
+        config.save_config({"accounts_since": "2026-12-01T00:00:00Z"})
+        p.write_bytes(b'{"accounts": {"ana"')                                     # se daña
+        self.assertEqual(accounts.load()["accounts"], {})
+        self.assertTrue(accounts.lost())                                          # falla cerrado: nada se autoriza
+        self.assertFalse(p.exists())
+        self.vitals.check_state()
+        got = self.vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"]) for f in got], [("state_corrupt", "crit")])
+        self.assertIn("sudo cp", got[0]["detail"])
+
+    def test_g2_config_json_comes_back_without_going_back_to_the_word(self):
+        p = config.config_path()
+        config.write_json(config.config_dir() / "accounts.json", {"accounts": {"ana": {"role": "superadmin"}}})
+        config.save_config({"auth_word": {"algo": "scrypt", "hash": "x"}, "lang": "es"})
+        config.save_config({"accounts_since": "2026-12-01T00:00:00Z", "lang": "es"})   # se pasa a cuentas
+        self.assertFalse(os.path.samefile(p, str(p) + ".bak"))                     # una copia, no un enlace
+        os.unlink(str(p) + ".bak")
+        # aun con un .bak viejo, con cuentas, la palabra no vuelve
+        with open(str(p) + ".bak", "w") as f:
+            json.dump({"auth_word": {"algo": "scrypt", "hash": "x"}, "lang": "es"}, f)
+        p.write_bytes(b"{roto")
+        got = config.load_config()
+        self.assertNotIn("auth_word", got)
+        self.assertTrue(got.get("accounts_since"))
+
+    def test_g2_after_changing_a_credential_the_bak_is_already_the_new_version(self):
+        config.save_config({"auth_word": {"algo": "scrypt", "hash": "viejo"}})
+        config.save_config({"accounts_since": "2026-12-01T00:00:00Z"})
+        bak = json.loads(open(str(config.config_path()) + ".bak").read())
+        self.assertNotIn("auth_word", bak)
+        self.assertEqual(bak.get("accounts_since"), "2026-12-01T00:00:00Z")
+
+    def test_r6_what_the_cli_finds_first_still_reaches_the_guard(self):
+        """Revisión R6 (poc9b): si el primero en leer el fichero dañado era `sudo arx status`, la restauración se hacía
+        en silencio y el guardián no veía nada."""
+        import subprocess
+        f = config.state_dir() / "findings.json"
+        config.write_json(f, {"a": 1})
+        config.write_json(f, {"a": 2})
+        f.write_bytes(b"{roto")
+        src = os.path.join(os.path.dirname(__file__), "..", "src")
+        code = ("import sys; sys.path.insert(0, %r); from arx import config; "
+                "print(config.read_json(config.state_dir() / 'findings.json', {}))") % src
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=os.environ, timeout=60)
+        self.assertIn("'a': 1", out.stdout)                                        # la CLI volvió a la copia
+        self.assertEqual(config.take_corrupt_events(), [])                         # este proceso no lo vio
+        self.vitals.check_state()
+        got = self.vitals.take_findings()
+        self.assertEqual([f["kind"] for f in got], ["state_corrupt"])
+        self.vitals.check_state()
+        self.assertEqual(self.vitals.take_findings(), [])                          # una vez
+
+    def test_a_corrupt_copy_nobody_reported_is_found_by_the_guard(self):
+        (config.state_dir() / "baseline.json.corrupt-20261214T000000Z").write_bytes(b"x")
+        self.vitals.check_state()
+        self.assertEqual([f["kind"] for f in self.vitals.take_findings()], ["state_corrupt"])
+
+
 SOFT_CALLS = {
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",

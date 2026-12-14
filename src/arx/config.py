@@ -160,6 +160,35 @@ def read_json(path: Path, default=None):
     return _recover_corrupt(path, st, raw, {} if default is None else default)
 
 
+# Revisión de la pista (R6, decisión G2): volver al `.bak` no vale para todo.
+#   · accounts.json NO se restaura solo: la copia anterior puede traer una cuenta que se acababa de borrar o el hash de
+#     una clave revocada. Se aparta y se falla cerrado (`accounts.lost()`: nada se autoriza, como en rc14 B3); el aviso
+#     es crítico y dice cómo recuperarlo a mano.
+#   · config.json sí, pero sin retroceder: si hay cuentas, manda el modo cuentas (`accounts_since`), y la palabra de
+#     autorización (`auth_word`) no vuelve.
+#   · el aviso no se pierde si quien lo encuentra es la CLI: deja un marcador en el directorio de estado que el guardián
+#     recoge (y el guardián busca además copias `*.corrupt-*` nuevas).
+NO_AUTO_RESTORE = frozenset({"accounts.json"})
+CORRUPT_MARKER_PREFIX = ".corrupt-event-"
+
+
+def _restorable(path: Path, restored):
+    """Lo que puede volver de la copia: nada para lo que da acceso; config.json, con sus invariantes."""
+    if path.name in NO_AUTO_RESTORE:
+        return None
+    if path.name == "config.json" and isinstance(restored, dict):
+        try:
+            acc = json.loads((path.parent / "accounts.json").read_bytes())
+        except (OSError, ValueError):
+            acc = None
+        has_accounts = isinstance(acc, dict) and bool(acc.get("accounts"))
+        if has_accounts or restored.get("accounts_since"):
+            restored = dict(restored)
+            restored.pop("auth_word", None)
+            restored.setdefault("accounts_since", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    return restored
+
+
 def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
     if not _managed(path):
         return default
@@ -185,7 +214,7 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
     restored = None
     bak = path.with_name(path.name + ".bak")
     try:
-        restored = _parse(bak.read_bytes())
+        restored = _restorable(path, _parse(bak.read_bytes()))
     except (OSError, ValueError):
         restored = None
     if restored is not None:
@@ -193,9 +222,47 @@ def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
             write_json(path, restored)
         except OSError:
             pass   # sin poder devolverla a su sitio (disco lleno): se usa igual, y la siguiente escritura la deja
-    _note_corrupt({"path": str(path), "aside": str(aside), "size": len(raw), "restored": restored is not None,
-                   "at": time.time()})
+    ev = {"path": str(path), "aside": str(aside), "size": len(raw), "restored": restored is not None,
+          "at": time.time(), "fail_closed": path.name in NO_AUTO_RESTORE}
+    _note_corrupt(ev)
+    if not _degrade[0]:
+        _leave_marker(ev)
     return restored if restored is not None else default
+
+
+def _leave_marker(ev: dict) -> None:
+    """La CLI no vive para avisar: deja el evento en el directorio de estado; el guardián lo recoge."""
+    try:
+        sdir = state_dir()
+        name = f"{CORRUPT_MARKER_PREFIX}{int(ev['at'] * 1000)}-{secrets.token_hex(3)}.json"
+        tmp = sdir / f".{name}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ev, f)
+        os.replace(tmp, sdir / name)
+    except (OSError, SystemExit):
+        pass
+
+
+def take_corrupt_markers() -> list[dict]:
+    """Los eventos que dejaron otros procesos (la CLI); se borran al recogerlos."""
+    out = []
+    try:
+        sdir = state_dir()
+        names = [n for n in os.listdir(sdir) if n.startswith(CORRUPT_MARKER_PREFIX) and n.endswith(".json")]
+    except (OSError, SystemExit):
+        return out
+    for n in sorted(names)[:CORRUPT_EVENTS_MAX]:
+        p = sdir / n
+        try:
+            ev = json.loads(p.read_bytes())
+            if isinstance(ev, dict):
+                out.append(ev)
+        except (OSError, ValueError):
+            pass
+        with contextlib.suppress(OSError):
+            p.unlink()
+    return out
 
 
 def _trim_corrupt(path: Path) -> None:
@@ -636,8 +703,39 @@ def load_config() -> dict:
     return read_json(config_path())
 
 
+CREDENTIAL_KEYS = ("auth_word", "accounts_since")
+
+
 def save_config(d: dict) -> None:
-    write_json(config_path(), d)
+    """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
+    fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
+    path = config_path()
+    before = read_json(path, {}) if path.exists() else {}
+    write_json(path, d)
+    if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
+        _copy_backup(path)
+
+
+def _copy_backup(path: Path) -> None:
+    """El `.bak` como copia aparte (no un enlace al mismo inodo: una edición en el sitio dañaría los dos)."""
+    try:
+        raw = Path(path).read_bytes()
+        bak = Path(path).with_name(Path(path).name + ".bak")
+        tmp = bak.with_name(f".{bak.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, bak)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        _fsync_dir(bak.parent)
+    except OSError:
+        pass
 
 
 def load_secrets() -> dict:
