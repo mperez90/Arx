@@ -165,13 +165,22 @@ _SUPPORT_ONLY = re.compile(r"^(?:file\[.+\]\.static_analysis|author\.account_in_
                            r"change\.names_an_account_in_an_intrusion)$")
 BEHAVIOR_KINDS = frozenset({"reverse_shell", "ptrace_attach", "fileless_exec", "cryptominer", "attack_tool",
                             "injected_library", "sensitive_read"})
-_CONFIG_PATH = re.compile(r"^(?:/etc/|/usr/local/etc/|/var/spool/cron/)|/\.[^/]+(?:/|$)")
+# verificación final (N1): un componente oculto en CUALQUIER sitio no hace un fichero de configuración (/tmp/.x/kworker,
+# /dev/shm/.a/b, /var/tmp/.cache/sshd son las rutas típicas del malware); solo los ficheros ocultos de una casa
+_CONFIG_PATH = re.compile(r"^(?:/etc/|/usr/local/etc/|/var/spool/cron/|(?:/root|/home/[^/]+)/\.[^/]+(?:/|$))")
+# solo en los hallazgos de un fichero, y nunca en un ejecutable: un SUID, un SGID o unas capacidades solo tienen
+# sentido en un ejecutable, así que en la práctica es la integridad de un fichero vigilado
+_CONFIG_KINDS = frozenset({"integrity", "suid_new", "sgid_new", "file_caps_new"})
+_EXECUTABLE_KINDS = frozenset({"suid_new", "sgid_new", "file_caps_new"})
 
 
-def config_subject(d: dos.Dossier | None) -> bool:
-    """¿El objetivo es un fichero de configuración?"""
-    paths = (getattr(d, "subject", None) or {}).get("paths") or ()
-    return bool(paths) and all(_CONFIG_PATH.search(p) for p in paths)
+def config_subject(d: dos.Dossier | None, kind: str | None = None) -> bool:
+    """¿El objetivo es un fichero de configuración? Solo en los tipos de fichero, nunca un ejecutable (ni un proceso)."""
+    if kind not in _CONFIG_KINDS or kind in _EXECUTABLE_KINDS:
+        return False
+    subject = getattr(d, "subject", None) or {}
+    paths = subject.get("paths") or ()
+    return bool(paths) and not subject.get("pids") and all(_CONFIG_PATH.search(p) for p in paths)
 
 
 def weigh(name: str, value, kind: str, d: dos.Dossier | None = None) -> tuple[str | None, int, bool]:
@@ -179,7 +188,7 @@ def weigh(name: str, value, kind: str, d: dos.Dossier | None = None) -> tuple[st
     fam, dirn = judge_fact(name, value)
     if fam is None or dirn == 0:
         return fam, 0, False
-    if fam == "provenance" and (kind in BEHAVIOR_KINDS and dirn < 0 or config_subject(d)):
+    if fam == "provenance" and (kind in BEHAVIOR_KINDS and dirn < 0 or config_subject(d, kind)):
         return fam, 0, False
     return fam, dirn, not (dirn < 0 and _SUPPORT_ONLY.match(str(name or "")))
 

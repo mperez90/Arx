@@ -769,5 +769,39 @@ class Minor(_State):
         self.assertIn("2.000.000", usage.hard_text(st))
 
 
+
+# ══ verificación final (DevelopDocs/coord/revisiones/0.1.2-ia-verificacion-final.md) ══════════════════════════════
+class FinalHiddenPaths(_State):
+    """N1 (media-baja): cualquier ruta con un componente oculto contaba como fichero de configuración, y «sin paquete»
+    dejaba de contar justo en las rutas típicas del malware (v3_hidden.py)."""
+
+    def cert(self, kind, target, item, extra=(), harm=("runs from a temporary directory",)):
+        f = {"kind": kind, "sev": "high", "set": kind, "item": item, "detail": "new " + item, "target": target,
+             "harm": list(harm), "provenance": {"verified": False, "reason": "no package"}}
+        o = {"fp": "cd" * 32}
+        d = dossier.build({"lead": (f, o), "members": [(f, o)], "title": "t", "sev": "high"}, {"sets": {kind: {}}})
+        for n, v, t in extra:
+            d.add(n, v, t)
+        cite = [x["id"] for x in d.facts if x["name"] in ("harm_signals", "package.verified") or
+                x["name"].endswith(".package")]
+        return ver.certainty({"verdict": "threat", "confidence": 100, "evidence_used": cite}, kind, "high", d)
+
+    def test_an_executable_in_a_hidden_path_is_not_a_configuration_file(self):
+        plain = self.cert("executables", {"pid": 4242, "exe": "/tmp/x/kworker"}, "/tmp/x/kworker")
+        for exe in ("/tmp/.x/kworker", "/dev/shm/.a/b", "/var/tmp/.cache/sshd", "/root/.local/bin/sshd"):
+            c = self.cert("executables", {"pid": 4242, "exe": exe}, exe)
+            self.assertIn("provenance", c["families"], exe)
+            self.assertEqual(c["value"], plain["value"], exe)
+        for path in ("/tmp/.x/sh", "/root/.x/sh"):   # un SUID es un ejecutable: su falta de paquete cuenta
+            c = self.cert("suid_new", {"path": path}, path, extra=[(f"file[{path}].package", "none", "package_db")])
+            self.assertIn("provenance", c["families"], path)
+
+    def test_a_watched_configuration_file_still_proves_nothing_by_its_package(self):
+        for path in ("/etc/sudoers.d/x", "/root/.ssh/authorized_keys", "/home/ana/.bashrc"):
+            c = self.cert("integrity", {"path": path}, path, harm=(),
+                          extra=[(f"file[{path}].package", "none", "package_db")])
+            self.assertNotIn("provenance", c["families"], path)
+
+
 if __name__ == "__main__":
     unittest.main()
