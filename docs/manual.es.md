@@ -903,6 +903,7 @@ legítimo, ejecuta después `arx accept` para que no se vuelva a avisar.
 ```bash
 sudo arx restore               # ficheros en cuarentena, origen, fecha y hash
 sudo arx restore <id>          # devolver uno a su sitio (pide tu cuenta)
+sudo arx restore <id> --forget # quitarlo del vault para liberar sitio (ya no se podrá devolver)
 ```
 
 Los ficheros en cuarentena se guardan como evidencia (0600, solo root) en `/var/lib/arx/vault/`.
@@ -911,13 +912,22 @@ Algunas entradas son **solo copias de evidencia**: un programa que corría desde
 dentro de un contenedor, un minero. Arx lo copió sin quitar nada, así que no hay nada que devolver y
 `restore` se niega. En un contenedor, la ruta es la de dentro del contenedor, no la de tu host.
 
-La evidencia nunca llena el disco. Un fichero de más de 64 MB, o uno que llevaría el vault por encima de 2 GB, guarda
-**solo su hash y sus metadatos** y se queda donde está (moverlo sin copia no se podría deshacer); `arx restore` lo
-marca. La copia conserva los huecos de un fichero disperso, y un mismo contenido se guarda una vez. Los dos topes son
-claves de `arx config` (`vault.max_file_mb`, `vault.quota_mb`). Las copias de los ficheros que Arx vigila siempre caben.
+La evidencia nunca llena el disco. Cuenta lo que un fichero ocupa de verdad (uno de 65 MB que es un gran hueco ocupa
+unos KB y se mueve como siempre). Un fichero que ocupa más de 64 MB, o uno que llevaría el vault por encima de 2 GB,
+guarda **solo su hash y sus metadatos**. Si había que retirarlo (un dropper, una webshell), se **neutraliza en su
+sitio**: sin ningún permiso y de root, ya no se puede ejecutar ni leer; `arx restore <id>` le devuelve sus permisos y
+su dueño, y borrarlo lo decides tú cuando lo hayas mirado. Antes, Arx hace sitio sacando las copias de solo evidencia
+más antiguas (su hash se queda). La copia conserva los huecos de un fichero disperso, y un mismo contenido se guarda una
+vez. Los dos topes son claves de `arx config` (`vault.max_file_mb`, `vault.quota_mb`); `arx doctor` avisa desde el 80 %
+de la cuota. Las copias de los ficheros que Arx vigila no cuentan para la cuota, pero un fichero vigilado por encima
+del tope por fichero no se respalda.
 
-Arx lee estos ficheros como root sin abrir nunca algo que no sea un fichero normal y sin seguir un enlace que otro haya
-puesto en el camino: una tubería (FIFO) o un enlace a un dispositivo en lugar del fichero se salta, no se abre.
+Un **enlace** plantado como persistencia (una unidad habilitada en `*.wants/`, un `systemctl link`) se pone en
+cuarentena él mismo: su destino nunca se abre, y `restore` devuelve el enlace. Arx lee estos ficheros como root sin
+abrir nunca algo que no sea un fichero normal (una tubería, un dispositivo o un fichero de `/proc` o `/sys`) y sin
+seguir un enlace que otro haya puesto en el camino; donde el núcleo tiene `openat2` (Linux 5.6+), las rutas que va a
+mover, borrar o restaurar las resuelve en una sola llamada que rechaza cualquier enlace (`arx doctor` dice de qué modo
+las abre).
 
 ### 7.8 `arx explain`: toda la historia de un incidente
 
@@ -1145,8 +1155,8 @@ Las claves:
 | `recovery.enabled` | true / false | true | versiones cada hora de las carpetas de datos, para recuperar lo que cifre un ransomware |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo |
 | `remote.local_nets` | CIDR, CIDR… | — | redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas) |
-| `vault.max_file_mb` | 1–1024 | 64 | fichero más grande del que Arx guarda copia como evidencia, en MB (por encima: solo su hash, y no se mueve) |
-| `vault.quota_mb` | 64–1048576 | 2048 | espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados siempre caben) |
+| `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio |
+| `vault.quota_mb` | 64–1048576 | 2048 | espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan) |
 
 ### 7.12 `arx account`: quién gobierna Arx en este servidor
 
@@ -1778,8 +1788,11 @@ firmado, intacto, arrancado por su propio servicio, solo se avisa. Uno que no pu
 **confina**: sigue funcionando, sin red de salida, hasta que decidas. Solo las señales de daño lo
 **suspenden**: una ruta temporal u oculta, un positivo del análisis estático, que lo lance un servidor
 web, o que venga de un acceso desconocido. Arx actúa sobre los procesos que vio, nunca sobre sí mismo, y nunca sobre
-todos los procesos de un programa compartido (una shell, un intérprete, `sshd`) por su nombre; los de un programa de
-un directorio del sistema, como mucho se quedan sin red, nunca se suspenden todos a la vez.
+todos los procesos de un programa compartido (una shell, un intérprete, `sshd` en un directorio del sistema) por su
+nombre: una copia de `bash` o de `node` dejada en `/tmp` es un programa más. Los procesos de un programa de un
+directorio del sistema se quedan sin red en vez de suspenderse todos a la vez; donde eso no se puede, solo se suspende
+uno que no instaló ningún paquete y con señales fuertes de daño (los procesos vistos, por pid y nacimiento); si no, te
+llega un aviso y `arx authorize` termina los procesos que lista.
 
 Un paquete **recién actualizado** se retiene sin red de salida un momento mientras Arx comprueba la
 actualización (medio). Si pasa las comprobaciones, recupera la red solo (`trust_confirmed`). Si no, la
@@ -1860,9 +1873,11 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
 - Un origen de red que vuelve tras caducar su bloqueo se bloquea otra vez y más tiempo (hasta 7 días); cualquier otra
   amenaza que vuelve se escala a ti, no se vuelve a bloquear en bucle, y una con señales claras de daño se suspende
-  otra vez y queda retenida. Un proceso retenido está en un cgroup congelado: `kill -CONT` no lo reanuda (donde no hay
-  congelador de cgroup, en un contenedor o sin systemd, se suspende de nuevo en el barrido siguiente); una cuenta que
-  Arx bloqueó y alguien abre por fuera de `arx unlock` se bloquea otra vez.
+  otra vez y queda retenida. Un proceso retenido está en un cgroup congelado propio: `kill -CONT` no lo reanuda, y matar
+  a uno de sus hermanos tampoco. `arx undo` lo descongela y lo devuelve a su propio cgroup (su servicio, su sesión); lo
+  retenido no caduca. Donde no hay congelador de cgroup (en un contenedor, sin systemd), un proceso retenido que alguien
+  reanuda se suspende de nuevo en el barrido siguiente. Una cuenta que Arx bloqueó y alguien abre por fuera de
+  `arx unlock` se bloquea otra vez.
 - Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla abierta, como mucho
   a Core.
 

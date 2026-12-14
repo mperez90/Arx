@@ -573,20 +573,32 @@ def cmd_restore(args: argparse.Namespace) -> int:
             return 0
         print(tr("Quarantined files (evidence preserved, 0600, root only):"))
         for q in items:
-            print(tr("  {v}\n      from {v2}  ·  {v3} UTC  ·  sha256 {v4}…",
-                     v=printable(q['id']), v2=printable(q['origin']), v3=str(q['at'])[:16],
-                     v4=str(q['sha256'])[:16]))
-            if q.get("hash_only"):   # 0.1.2 (03-H11): no cupo en el vault; el fichero sigue donde estaba
+            if q.get("link") is not None:   # 0.1.2: un enlace en cuarentena (su destino nunca se abrió)
+                what = tr("link to {v}", v=printable(str(q["link"])))
+            elif q.get("sha256"):
+                what = tr("sha256 {v}…", v=str(q["sha256"])[:16])
+            else:
+                what = tr("no full hash (too large)")
+            print(tr("  {v}\n      from {v2}  ·  {v3} UTC  ·  {what}",
+                     v=printable(q['id']), v2=printable(q['origin']), v3=str(q['at'])[:16], what=what))
+            if q.get("neutralized"):   # 0.1.2: no cupo y había que retirarlo: sin permisos y de root, en su sitio
+                print(tr("      did not fit in the vault: left where it is with no permissions and owned by root "
+                         "(restore gives them back)"))
+            elif q.get("hash_only"):   # 0.1.2 (03-H11): no cupo en el vault; el fichero sigue donde estaba
                 print(tr("      only its hash and metadata: too large or the vault was full; the file was not moved"))
             elif q.get("copy"):
                 print(tr("      evidence copy only: nothing was removed, nothing to put back"))
-        print(tr("\nPut one back with:  arx restore <id>"))
+        print(tr("\nPut one back with:  arx restore <id>   ·   free its space:  arx restore <id> --forget"))
         return 0
     if not any(q["id"] == args.qid for q in items):
         print(tr("Nothing in quarantine with id '{v}'.", v=printable(args.qid)))
         return 1
     if not _authorized("decide", "restore"):
         return 1
+    if getattr(args, "forget", False):   # 0.1.2: liberar sitio en el vault (lo olvidado ya no vuelve)
+        done = response.forget_quarantined(args.qid)
+        print(("✓ " if done else "⚠ ") + str(done))
+        return 0 if done else 1
     done = response.restore_quarantined(args.qid)
     print(("✓ " if done and done.startswith(tr("restored")) else "⚠ ") + str(done))
     return 0 if done and done.startswith(tr("restored")) else 1
@@ -1010,6 +1022,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("ref", nargs="?", help=tr("ransomware incident id"))
     p_res = sub.add_parser("restore", help=tr("view/put back quarantined files"))
     p_res.add_argument("qid", nargs="?", help=tr("file id (no id: list the quarantine)"))
+    p_res.add_argument("--forget", action="store_true",
+                       help=tr("remove that entry and its copy from the vault (frees space; it can no longer be put "
+                               "back)"))
     p_exp = sub.add_parser("explain", help=tr("explain an incident: evidence, model, actions, related, history"))
     p_exp.add_argument("fp", nargs="?", help=tr("incident or pending id (prefixes ok; empty: list recent)"))
     p_exp.add_argument("--json", action="store_true", help=tr("machine-readable output"))

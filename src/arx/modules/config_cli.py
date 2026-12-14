@@ -119,12 +119,12 @@ def _schema() -> dict[str, dict]:
                                         "doc": tr("minutes a sensitive change requested from outside waits, so you can cancel it")},
         # 0.1.2 (03-H11): la evidencia no llena el disco
         "vault.quota_mb": {"type": "int", "min": 64, "max": 1 << 20, "default": _d("response", "VAULT_QUOTA_MB", 2048),
-                           "doc": tr("space Arx's vault may use for evidence, in MB (copies of the watched files "
-                                     "always fit)")},
+                           "doc": tr("space Arx's vault may use for evidence, in MB (the backups of watched files "
+                                     "do not count)")},
         "vault.max_file_mb": {"type": "int", "min": 1, "max": 1024,
                               "default": _d("response", "VAULT_FILE_MAX_MB", 64),
-                              "doc": tr("largest file Arx keeps a copy of as evidence, in MB (above it: only its hash, "
-                                        "and it is not moved)")},
+                              "doc": tr("largest file (by the space it really takes) Arx copies to the vault, in MB; "
+                                        "above it, only its hash, and what had to be removed is neutralized in place")},
     }
     for k, (lo, hi) in limits.items():
         s[f"flood.{k}"] = {"type": "int", "min": lo, "max": hi, "default": flood.get(k),

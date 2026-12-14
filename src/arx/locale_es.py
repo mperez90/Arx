@@ -7116,6 +7116,54 @@ ES = {
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
     # 0.1.2 · contención-acciones
+    '\nPut one back with:  arx restore <id>   ·   free its space:  arx restore <id> --forget':
+        '\nDevuelve uno con:  arx restore <id>   ·   libera su sitio:  arx restore <id> --forget',
+    'remove that entry and its copy from the vault (frees space; it can no longer be put back)':
+        'quitar esa entrada y su copia del vault (libera sitio; ya no se podrá devolver)',
+    'link to {v}':
+        'enlace a {v}',
+    '  {v}\n      from {v2}  ·  {v3} UTC  ·  {what}':
+        '  {v}\n      de {v2}  ·  {v3} UTC  ·  {what}',
+    'sha256 {v}…':
+        'sha256 {v}…',
+    'no full hash (too large)':
+        'sin hash completo (demasiado grande)',
+    '      did not fit in the vault: left where it is with no permissions and owned by root (restore gives them back)':
+        '      no cabía en el vault: se quedó en su sitio sin permisos y de root (restore se los devuelve)',
+    '{n} file(s) it left did not fit in the vault and were neutralized where they are (no permissions, owned by root; their hash is kept and arx restore gives them back): {paths}':
+        '{n} fichero(s) que dejó no cabían en el vault y se neutralizaron en su sitio (sin permisos y de root; su hash queda guardado y arx restore se los devuelve): {paths}',
+    '{n} file(s) it left could NOT be removed nor neutralized (they changed, or have other names): {paths}':
+        '{n} fichero(s) que dejó NO se pudieron quitar ni neutralizar (cambiaron, o tienen otros nombres): {paths}',
+    '{path} moved to quarantine (arx restore {q} puts it back)':
+        '{path} en cuarentena (arx restore {q} lo devuelve)',
+    '{q} forgotten: it is no longer in the vault':
+        '{q} olvidado: ya no está en el vault',
+    '{path} could not be kept in the vault: left where it is with no permissions and owned by root, it can no longer run or be read (arx restore {q} gives them back)':
+        '{path} no cabía en el vault: se quedó en su sitio sin permisos y de root, ya no se puede ejecutar ni leer (arx restore {q} se los devuelve)',
+    'copy kept in quarantine: {q}; the file could not be removed from {path}':
+        'copia guardada en cuarentena: {q}; el fichero no se pudo quitar de {path}',
+    'the copy limit of this containment was reached':
+        'se llegó al cupo de copias de esta contención',
+    '{dest} is no longer the file Arx neutralized: nothing to give back':
+        '{dest} ya no es el fichero que Arx neutralizó: no hay nada que devolver',
+    'rotated out of the vault to make room for something that had to be removed':
+        'sacado del vault para hacer sitio a algo que había que retirar',
+    '{n} evidence-only copies rotated out of the vault':
+        '{n} copias de solo evidencia sacadas del vault',
+    'a copy was kept, but the file could not be removed from its place (it changed, or the path is not safe)':
+        'se guardó una copia, pero el fichero no se pudo quitar de su sitio (cambió, o la ruta no es segura)',
+    'it did not fit in the vault ({why}): left where it is with no permissions and owned by root; arx restore {q} gives them back':
+        'no cabía en el vault ({why}): se quedó en su sitio sin permisos y de root; arx restore {q} se los devuelve',
+    ' (no confinement possible: the processes seen were suspended one by one, by pid and birth)':
+        ' (sin confinamiento posible: los procesos vistos se suspendieron uno a uno, por pid y nacimiento)',
+    'the vault uses {used} of its {quota} MiB':
+        'el vault usa {used} de sus {quota} MiB',
+    'see what is in it:  sudo arx restore  ·  free evidence you no longer need:  sudo arx restore --forget <id>  ·  or raise it:  sudo arx config set vault.quota_mb <MB>':
+        'mira qué hay:  sudo arx restore  ·  libera evidencia que ya no necesites:  sudo arx restore --forget <id>  ·  o súbela:  sudo arx config set vault.quota_mb <MB>',
+    'paths opened with openat2':
+        'rutas abiertas con openat2',
+    'paths opened by walking them (no openat2: {why})':
+        'rutas abiertas recorriéndolas (sin openat2: {why})',
     'larger than the per-file limit of the vault ({n} MiB)':
         'mayor que el tope por fichero del vault ({n} MiB)',
     'the vault is at its quota ({n} MiB)':
@@ -7140,8 +7188,8 @@ ES = {
         'ficheros que dejó {user}',
     '      only its hash and metadata: too large or the vault was full; the file was not moved':
         '      solo su hash y sus metadatos: demasiado grande o el vault estaba lleno; el fichero no se movió',
-    "space Arx's vault may use for evidence, in MB (copies of the watched files always fit)":
-        'espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados siempre caben)',
-    'largest file Arx keeps a copy of as evidence, in MB (above it: only its hash, and it is not moved)':
-        'fichero más grande del que Arx guarda copia como evidencia, en MB (por encima: solo su hash, y no se mueve)',
+    "space Arx's vault may use for evidence, in MB (the backups of watched files do not count)":
+        'espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan)',
+    'largest file (by the space it really takes) Arx copies to the vault, in MB; above it, only its hash, and what had to be removed is neutralized in place':
+        'fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, solo su hash, y lo que había que retirar se neutraliza en su sitio',
 }
