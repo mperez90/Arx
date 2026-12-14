@@ -76,6 +76,7 @@ class KernelCover(unittest.TestCase):
         cls.kguard = kguard
         cls.kc = kguard.KernelCover()
         cls.kc.set_mounted(kguard.mounted_devs())
+        cls.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.STRICT_HOOKS)
         cls.pycap = "/usr/local/bin/arx-cobk-pycap"
         shutil.copy("/usr/bin/python3", cls.pycap)
         sh(f"setcap cap_setuid+ep {cls.pycap}")
@@ -93,7 +94,11 @@ class KernelCover(unittest.TestCase):
         self.kc.drain()
 
     def as_admin(self, yes: bool):
-        self.kc.set_policy("enforce", {0, loginuid()} if yes else {0})
+        """La sesión de la prueba, comprobada como administradora (dentro de su user-<uid>.slice) o como que no."""
+        lu = loginuid()
+        slices = self.kguard.Accounts(judge=lambda uid: None).slices()
+        self.kc.set_policy(self.kguard.CREDENTIAL_HOOKS + self.kguard.STRICT_HOOKS)
+        self.kc.maps.set_accounts({0: 1, lu: slices.get(lu, 1)} if yes else {0: 1}, set() if yes else {lu})
 
     def events(self) -> list[dict]:
         time.sleep(0.2)
@@ -112,7 +117,7 @@ class KernelCover(unittest.TestCase):
         self.as_admin(True)
         self.assertEqual(sh(cmd)[0], 0)
         ev = [e for e in self.events() if e["hook"] == "setuid"]
-        self.assertTrue(ev and not ev[0]["denied"])
+        self.assertTrue(ev and not ev[0]["denied"] and ev[0]["class"] == "admin")
         # volver a root con el uid guardado 0 ni se apunta
         self.assertEqual(sh("python3 -c 'import os; os.setresuid(1000,1000,0); os.setresuid(0,0,0)'")[0], 0)
         self.assertEqual([e for e in self.events() if e["hook"] == "setuid"], [])
@@ -175,8 +180,10 @@ class BpfLoads(unittest.TestCase):
         import ctypes
 
         from arx.modules import bpflsm as b
-        from arx.modules import modguard
-        mg = modguard.ModGuard()
+        from arx.modules import kguard, modguard
+        maps = kguard.SessionMaps()
+        self.addCleanup(maps.close)
+        mg = modguard.ModGuard(maps=maps)
         self.addCleanup(mg.close)
         if not mg.bpf_loads:
             self.skipTest("sin bpf_get_current_task_btf")
@@ -190,14 +197,18 @@ class BpfLoads(unittest.TestCase):
                 return True
             except b.BpfError:
                 return False
-        mg.set_admins({0})
+        lu = loginuid()
+        mg.maps.set_accounts({0: 1}, {lu})
         mg.set(True, modguard.user_slice_id(), 0)
         self.assertFalse(load())
         self.assertEqual(mg.loads()[0]["decision"], "denied")
-        mg.set_admins({0, loginuid()})
-        mg.set(True, modguard.user_slice_id(), 0)
+        slices = kguard.Accounts(judge=lambda uid: None).slices()
+        mg.maps.set_accounts({0: 1, lu: slices.get(lu, 1)}, set())
         self.assertTrue(load())
         self.assertEqual(mg.loads()[0]["decision"], "admin")
+        mg.maps.set_accounts({0: 1}, set())       # desconocida: solo se apunta
+        self.assertTrue(load())
+        self.assertEqual(mg.loads()[0]["decision"], "unknown")
 
 
 @unittest.skipUnless(_ready(), "root en Linux, setcap y la cuenta de pruebas")

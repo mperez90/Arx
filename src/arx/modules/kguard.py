@@ -35,9 +35,7 @@ import os
 import re
 import signal
 import struct
-import time
 
-from arx import config
 from arx.i18n import tr
 from arx.modules import bpflsm as b
 
@@ -53,7 +51,6 @@ DENY_SERVICES = {"setuid": True, "ptrace": False, "blk": False, "agent": False, 
                  "setgroups": True}
 DENY_SESSIONS = {"setuid": True, "ptrace": True, "blk": True, "agent": True, "userns": False, "setgid": True,
                  "setgroups": True}
-F_ADMINS_KNOWN = 1
 F_ENFORCE = {"setuid": 2, "ptrace": 4, "blk": 8, "agent": 16, "userns": 0, "setgid": 2, "setgroups": 2}
 PTRACE_MODE_ATTACH = 0x02
 FMODE_WRITE = 0x2
@@ -65,7 +62,13 @@ MAX_LOG = 2048
 MAX_ADMINS = 4096
 MAX_MOUNTED = 1024
 MAX_AGENTS = 1024
-VALUE = 96      # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, a, b, decisión, comm[16], comm2[16]
+VALUE = 104     # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, a, b, decisión|clase<<8, nacimiento, comm, comm2
+# La clase de quien llama (revisión 0.1.2, S5/S6/O1): «administra» es la cuenta administradora DENTRO de su propia
+# user-<loginuid>.slice (un servicio no puede entrar en user.slice) o una sesión que se hizo root con un su/sudo/doas/
+# pkexec autenticado; «no administra» es lo COMPROBADO (o un proceso que escaló sin razón); sin loginuid, un servicio;
+# lo demás, desconocido: solo se apunta, nunca se niega ni se para.
+CLS_UNKNOWN, CLS_SERVICE, CLS_NONADMIN, CLS_ADMIN = 0, 1, 2, 3
+CLASS_NAME = {CLS_UNKNOWN: "unknown", CLS_SERVICE: "service", CLS_NONADMIN: "nonadmin", CLS_ADMIN: "admin"}
 POLL_S = 0.2
 # las víctimas de H5 (su comm del núcleo: 15 caracteres)
 VICTIMS = ("sshd", "sshd-session", "sshd-auth", "sudo", "su", "ssh-agent", "gpg-agent", "systemd-logind", "polkitd",
@@ -83,11 +86,21 @@ DISK_TOOLS = frozenset({"sfdisk", "sgdisk", "parted", "partprobe", "growpart", "
                         "mkswap", "swapon", "fsck", "blkdeactivate", "kpartx", "drbdsetup", "zpool"})
 
 
+CREDENTIAL_HOOKS = ("setuid", "setgid", "setgroups")
+STRICT_HOOKS = ("ptrace", "blk", "agent")
+
+
 def settings(cfg: dict | None) -> dict:
-    """`kernel.guard`: «enforce» (por defecto: niega lo inequívoco), «observe» (solo apunta) u «off»."""
+    """`kernel.guard`: «enforce» (por defecto), «observe» (solo apunta) u «off». Revisión 0.1.2 (bloque 11): en 0.1.2
+    «enforce» niega solo en los ganchos de credenciales (setuid/setgid/setgroups, con la excepción de las capacidades de
+    fichero aprendidas) y las cargas de BPF (modguard); memoria, discos y agentes solo apuntan salvo con
+    `kernel.strict: true`."""
     k = (cfg or {}).get("kernel") if isinstance((cfg or {}).get("kernel"), dict) else {}
     mode = str(k.get("guard", "enforce")).lower()
-    return {"mode": mode if mode in ("enforce", "observe", "off") else "enforce"}
+    mode = mode if mode in ("enforce", "observe", "off") else "enforce"
+    strict = k.get("strict") is True
+    return {"mode": mode, "strict": strict,
+            "enforce_hooks": CREDENTIAL_HOOKS + (STRICT_HOOKS if strict else ()) if mode == "enforce" else ()}
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
@@ -97,6 +110,7 @@ def offsets(btf: b.BTF) -> dict:
     m = btf.member
     out: dict = {"hooks": {}, "arg": {},
                  "loginuid": m("task_struct", "loginuid"), "tgid": m("task_struct", "tgid"),
+                 "group_leader": m("task_struct", "group_leader"), "start_boottime": m("task_struct", "start_boottime"),
                  "comm": m("task_struct", "comm"),
                  "cred_uid": m("cred", "uid"), "cred_euid": m("cred", "euid"), "cred_suid": m("cred", "suid"),
                  "cred_fsuid": m("cred", "fsuid"), "cred_gid": m("cred", "gid"), "cred_egid": m("cred", "egid"),
@@ -124,10 +138,15 @@ def offsets(btf: b.BTF) -> dict:
 
 
 # ── el ensamblador de cada programa ──────────────────────────────────────────
-V = -112                  # el valor del registro, en la pila: [V, V+96)
-O_N, O_KT, O_UG, O_LU, O_CG, O_A, O_B, O_DEC, O_COMM, O_COMM2 = 0, 8, 16, 24, 32, 40, 48, 56, 64, 80
+V = -120                  # el valor del registro, en la pila: [V, V+104)
+O_N, O_KT, O_UG, O_LU, O_CG, O_A, O_B, O_DEC, O_BIRTH, O_COMM, O_COMM2 = 0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 88
 KEY = -8
-SCRATCH = -120
+SCRATCH = -128
+SC3 = -136
+# lo que escribe el filtro de cada gancho (el resto se pone a cero DESPUÉS del filtro: en cada file_open del sistema que
+# no interesa no se paga; revisión de operación O13)
+WRITES = {"setuid": (O_A, O_B), "setgid": (O_A, O_B), "setgroups": (O_A,), "ptrace": (O_A, O_COMM2, O_COMM2 + 8),
+          "blk": (O_A,), "agent": (O_A, O_B), "userns": (O_A,)}
 
 
 def _lsh(dst: int, imm: int) -> bytes:
@@ -148,8 +167,10 @@ def _probe(dst_off: int, size: int, src_reg: int) -> list:
             b.call(HELPER_PROBE_READ_KERNEL)]
 
 
-def _zero() -> list:
-    return [b.st_dw(10, V + i, 0) for i in range(0, VALUE, 8)] + [b.st_dw(10, KEY, 0), b.st_dw(10, SCRATCH, 0)]
+def _zero(hook: str | None = None) -> list:
+    keep = set(WRITES.get(hook, ())) if hook else set()
+    return [b.st_dw(10, V + i, 0) for i in range(0, VALUE, 8) if i not in keep] + \
+        [b.st_dw(10, KEY, 0), b.st_dw(10, SCRATCH, 0), b.st_dw(10, SC3, 0)]
 
 
 def _filter(hook: str, off: dict, fds: dict) -> list:
@@ -224,21 +245,59 @@ def _filter(hook: str, off: dict, fds: dict) -> list:
     raise ValueError(hook)
 
 
+def classify(fds: dict, lu_slot: int, cls_reg: int = 9) -> list:
+    """Instrucciones que dejan en `cls_reg` la clase de quien llama (ver CLS_*), con su loginuid ya en [lu_slot].
+    Usa r0-r5, r8 y los huecos SCRATCH/SC3 de la pila. Los mapas: `marked` (tgid que escaló sin razón), `nonadmins`
+    (loginuid comprobado que no administra), `admins` (loginuid que administra → id de su user-<uid>.slice) y
+    `sessions` (id de la sesión, cgroup de nivel 3, que se hizo root con su/sudo autenticado)."""
+    return [
+        b.mov_imm(cls_reg, CLS_UNKNOWN),
+        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, SCRATCH),
+        b.ld_map_fd(1, fds["marked"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "c_nonadmin"),
+        b.ldx_dw(2, 10, lu_slot), b.mov_imm(3, -1), b.rsh_imm(3, 32),
+        ("jeq_reg", 2, 3, "c_service"),                                    # sin loginuid: un servicio
+        b.stx_w(10, 2, SCRATCH),
+        b.ld_map_fd(1, fds["nonadmins"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "c_nonadmin"),
+        b.mov_imm(8, 0),                                                   # r8 = id de su user-<uid>.slice (0: no)
+        b.ld_map_fd(1, fds["admins"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "c_sess"),
+        b.ldx_dw(8, 0, 0),
+        b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP),
+        ("jeq_reg", 0, 8, "c_admin"),                                      # dentro de su propia slice
+        "c_sess",
+        b.mov_imm(1, 3), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, SC3),
+        b.ld_map_fd(1, fds["sessions"]), b.mov_reg(2, 10), b.add_imm(2, SC3), b.call(b.HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "c_admin"),                                      # una sesión que se hizo root autenticada
+        ("jeq_imm", 8, 0, "c_done"),
+        "c_service",                                                       # cuenta administradora FUERA de su slice:
+        b.mov_imm(cls_reg, CLS_SERVICE), ("ja", "c_done"),                # loginuid escrito por un servicio (S5)
+        "c_nonadmin",
+        b.mov_imm(cls_reg, CLS_NONADMIN), ("ja", "c_done"),
+        "c_admin",
+        b.mov_imm(cls_reg, CLS_ADMIN),
+        "c_done",
+    ]
+
+
 def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
-    """El programa de un gancho. Común a todos: quién (tgid, cuenta, loginuid, unidad o sesión, nombre), la decisión
-    (por la política del mapa `state` y los administradores del mapa `admins`), el registro en `log` y el contador."""
+    """El programa de un gancho. Común a todos: quién (tgid, cuenta, loginuid, unidad o sesión, nombre, nacimiento), su
+    clase (`classify`), la decisión (solo con la política en «enforce» para ese gancho: se niega a quien se COMPROBÓ que
+    no administra y, en los ganchos de credenciales, a los servicios), el registro en `log` y el contador. Sin
+    bpf_get_current_task_btf (< 5.11) no hay loginuid ni clase: solo se apunta."""
     kind = KIND[hook]
     lu = off.get("loginuid") if task_btf else None
     bit = F_ENFORCE[hook]
-    out = [b.mov_reg(6, 1), *_zero(), *_filter(hook, off, fds)]
+    out = [b.mov_reg(6, 1), *_filter(hook, off, fds), *_zero(hook)]
+    out += _loginuid(lu, off if task_btf else None)
     if hook == "agent":
         # el propio dueño usa su agente: por su loginuid (también a través de sudo) o por su cuenta (sus servicios de
         # usuario no tienen loginuid); nada que apuntar
-        out += _loginuid(lu) + [b.ldx_dw(2, 10, V + O_LU), b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 2, 3, "allow"),
-                                b.call(b.HELPER_UID_GID), _lsh(0, 32), b.rsh_imm(0, 32),
-                                b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow")]
-    else:
-        out += _loginuid(lu)
+        out += [b.ldx_dw(2, 10, V + O_LU), b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 2, 3, "allow"),
+                b.call(b.HELPER_UID_GID), _lsh(0, 32), b.rsh_imm(0, 32),
+                b.ldx_dw(3, 10, V + O_A), ("jeq_reg", 0, 3, "allow")]
+    out += classify(fds, V + O_LU) if lu is not None else [b.mov_imm(9, CLS_UNKNOWN)]
     out += [
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.mov_reg(8, 0),
         b.mov_imm(1, kind), _lsh(1, 32), _or_reg(1, 8), b.stx_dw(10, 1, KEY),
@@ -253,21 +312,15 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
             b.st_w(10, SCRATCH, 0),
             b.ld_map_fd(1, fds["state"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "record"),
-            b.ldx_dw(2, 0, 0),
-            b.mov_reg(3, 2), b.and_imm(3, F_ADMINS_KNOWN), ("jeq_imm", 3, 0, "record"),   # sin saberlo, nada se niega
-            b.and_imm(2, bit), ("jeq_imm", 2, 0, "record"),
-            b.ldx_dw(2, 10, V + O_LU),
-            b.mov_imm(3, -1), b.rsh_imm(3, 32),                           # UNSET (un inmediato iría con signo)
-            ("jeq_reg", 2, 3, "service"),
-            b.stx_w(10, 2, SCRATCH),
-            b.ld_map_fd(1, fds["admins"]), b.mov_reg(2, 10), b.add_imm(2, SCRATCH),
-            b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "record"),     # una sesión de administración: se apunta
+            b.ldx_dw(2, 0, 0), b.and_imm(2, bit), ("jeq_imm", 2, 0, "record"),
         ]
-        out += [b.mov_imm(7, 1), ("ja", "record")] if DENY_SESSIONS[hook] else [("ja", "record")]
-        out += ["service"] + ([b.mov_imm(7, 1)] if DENY_SERVICES[hook] else [])
+        if DENY_SESSIONS[hook]:
+            out += [("jne_imm", 9, CLS_NONADMIN, "notsess"), b.mov_imm(7, 1), ("ja", "record"), "notsess"]
+        if DENY_SERVICES[hook]:
+            out += [("jne_imm", 9, CLS_SERVICE, "record"), *_fcap_exempt(hook, off, fds), b.mov_imm(7, 1)]
     out += [
         "record",
-        b.stx_dw(10, 7, V + O_DEC),
+        b.mov_reg(1, 9), _lsh(1, 8), _or_reg(1, 7), b.stx_dw(10, 1, V + O_DEC),   # decisión | clase << 8
         b.ld_map_fd(1, fds["log"]), b.mov_reg(2, 10), b.add_imm(2, KEY), b.call(b.HELPER_MAP_LOOKUP),
         b.mov_imm(1, 1),
         ("jeq_imm", 0, 0, "fresh"),
@@ -291,46 +344,203 @@ def program(hook: str, off: dict, fds: dict, task_btf: bool = True) -> bytes:
     return b.assemble(out)
 
 
-def _loginuid(lu: int | None) -> list:
-    """[V+O_LU] = loginuid de quien llama (u32; UNSET si no hay sesión o no se puede leer)."""
+def _fcap_exempt(hook: str, off: dict, fds: dict) -> list:
+    """(Bloque 7) Las capacidades de fichero aprendidas no se niegan a un servicio. Aquí, nada aún."""
+    return []
+
+
+def _loginuid(lu: int | None, off: dict | None = None) -> list:
+    """[V+O_LU] = loginuid de quien llama (u32; UNSET si no hay sesión o no se puede leer) y [V+O_BIRTH] = el
+    nacimiento de su proceso (group_leader->start_boottime, ns desde el arranque): con él, el gate comprueba que el pid
+    que para es el mismo (revisión 0.1.2, S11: el comm del hilo se cambia con prctl)."""
     if lu is None:
         return [b.mov_imm(1, -1), b.rsh_imm(1, 32), b.stx_dw(10, 1, V + O_LU)]
-    return [b.call(HELPER_CURRENT_TASK_BTF), b.mov_imm(1, -1), b.rsh_imm(1, 32), ("jeq_imm", 0, 0, "lu"),
-            b.ldx_w(1, 0, lu), "lu", b.stx_dw(10, 1, V + O_LU)]
+    out = [b.call(HELPER_CURRENT_TASK_BTF), b.mov_imm(1, -1), b.rsh_imm(1, 32), ("jeq_imm", 0, 0, "lu"),
+           b.mov_reg(5, 0), b.ldx_w(1, 0, lu)]
+    if off and off.get("group_leader") is not None and off.get("start_boottime") is not None:
+        out += [b.ldx_dw(2, 5, off["group_leader"]), ("jeq_imm", 2, 0, "lu"),
+                b.ldx_dw(2, 2, off["start_boottime"]), b.stx_dw(10, 2, V + O_BIRTH)]
+    return out + ["lu", b.stx_dw(10, 1, V + O_LU)]
 
 
 def decode(key: bytes, value: bytes) -> dict:
     k = struct.unpack("<Q", key)[0]
-    n, kt, ug, lu, cg, a, bb, dec = struct.unpack_from("<QQQQQQQQ", value)
+    n, kt, ug, lu, cg, a, bb, dec, birth = struct.unpack_from("<QQQQQQQQQ", value)
     return {"hook": KIND_NAME.get(k >> 32, "?"), "pid": int(k & 0xFFFFFFFF), "n": int(n), "ktime": int(kt),
             "uid": int(ug & 0xFFFFFFFF), "gid": int(ug >> 32), "loginuid": None if lu in (UNSET, 0xFFFFFFFFFFFFFFFF)
-            else int(lu), "cg2": int(cg), "a": int(a), "b": int(bb), "denied": bool(dec),
+            else int(lu), "cg2": int(cg), "a": int(a), "b": int(bb), "denied": bool(dec & 0xFF),
+            "class": CLASS_NAME.get((dec >> 8) & 0xFF, "unknown"), "birth_ns": int(birth),
             "comm": value[O_COMM:O_COMM + 16].split(b"\0", 1)[0].decode("utf-8", "replace"),
             "comm2": value[O_COMM2:O_COMM2 + 16].split(b"\0", 1)[0].decode("utf-8", "replace")}
 
 
 # ── el gestor (en arx-gate) ──────────────────────────────────────────────────
+class SessionMaps:
+    """Los mapas que dicen quién administra, compartidos por kguard y por la carga de BPF de modguard (revisión 0.1.2,
+    bloque 3). Los mantiene el gate: él mismo comprueba cada cuenta en cuanto aparece su user-<uid>.slice (y cada
+    loginuid que ve en un registro), sin fichero que otro pueda editar (S8)."""
+
+    def __init__(self):
+        self.fds: list[int] = []
+        try:
+            self.marked_fd = self._map(4, 4, 4096, b"arx_kc_marked")
+            self.nonadmins_fd = self._map(4, 4, MAX_ADMINS, b"arx_kc_nonadm")
+            self.admins_fd = self._map(4, 8, MAX_ADMINS, b"arx_kc_admins")
+            self.sessions_fd = self._map(8, 4, 1024, b"arx_kc_sess")
+        except BaseException:
+            self.close()
+            raise
+        self.admins: dict[int, int] = {}
+        self.nonadmins: set[int] = set()
+        self.sessions: set[int] = set()
+        self.marked: set[int] = set()
+
+    def _map(self, k: int, v: int, n: int, name: bytes) -> int:
+        fd = b.map_create(k, v, n, name)
+        self.fds.append(fd)
+        return fd
+
+    def fds_dict(self) -> dict:
+        return {"marked": self.marked_fd, "nonadmins": self.nonadmins_fd, "admins": self.admins_fd,
+                "sessions": self.sessions_fd}
+
+    def set_accounts(self, admins: dict[int, int], nonadmins) -> None:
+        """admins: uid → id del cgroup de su user-<uid>.slice (1 si no tiene sesión); nonadmins: los comprobados."""
+        want = {int(u): int(cg) for u, cg in list(admins.items())[:MAX_ADMINS]}
+        for u in [u for u in self.admins if u not in want]:
+            b.map_delete(self.admins_fd, struct.pack("<I", u))
+        for u, cg in want.items():
+            if self.admins.get(u) != cg:
+                b.map_update(self.admins_fd, struct.pack("<I", u), struct.pack("<Q", cg))
+        self.admins = want
+        self._set(self.nonadmins_fd, self.nonadmins, {int(u) for u in list(nonadmins)[:MAX_ADMINS]} - set(want), "<I")
+        self.nonadmins = {int(u) for u in list(nonadmins)[:MAX_ADMINS]} - set(want)
+
+    def set_sessions(self, cgroup_ids) -> None:
+        want = {int(c) for c in list(cgroup_ids)[:1024] if c}
+        self._set(self.sessions_fd, self.sessions, want, "<Q")
+        self.sessions = want
+
+    def set_marked(self, tgids) -> None:
+        want = {int(t) for t in list(tgids)[:4096] if t}
+        self._set(self.marked_fd, self.marked, want, "<I")
+        self.marked = want
+
+    @staticmethod
+    def _set(fd: int, cur: set, want: set, fmt: str) -> None:
+        for k in cur - want:
+            b.map_delete(fd, struct.pack(fmt, k))
+        for k in want - cur:
+            b.map_update(fd, struct.pack(fmt, k), struct.pack("<I", 1))
+
+    def close(self) -> None:
+        for fd in reversed(self.fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = []
+
+
+class Accounts:
+    """Quién administra, comprobado por el gate (admins.account_is_admin) para cada uid con una user-<uid>.slice y para
+    cada loginuid que aparece en un registro. Se repite cuando cambian passwd, group, sudoers, doas.conf o la regla de
+    pam_wheel de su; nunca con una caché por tiempo (revisión 0.1.2, O1)."""
+    SOURCES = ("/etc/passwd", "/etc/group", "/etc/sudoers", "/etc/sudoers.d", "/etc/doas.conf", "/etc/pam.d/su")
+
+    def __init__(self, cgroup_root: str = b.CGROUP_ROOT, judge=None):
+        self.root = cgroup_root
+        self.judge = judge or _account_is_admin
+        self.known: dict[int, bool | None] = {}
+        self.sig = None
+        self.seen: set[int] = set()
+
+    def _signature(self) -> tuple:
+        out = []
+        for p in self.SOURCES:
+            try:
+                st = os.stat(p)
+                out.append((p, st.st_mtime_ns, st.st_size, st.st_ino))
+            except OSError:
+                out.append((p, None))
+        return tuple(out)
+
+    def slices(self) -> dict[int, int]:
+        """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora."""
+        out = {}
+        try:
+            with os.scandir(os.path.join(self.root, "user.slice")) as it:
+                for e in it:
+                    m = re.fullmatch(r"user-(\d+)\.slice", e.name)
+                    if m and e.is_dir(follow_symlinks=False):
+                        out[int(m.group(1))] = e.inode()
+        except OSError:
+            pass
+        return out
+
+    def refresh(self, extra=()) -> tuple[dict[int, int], set[int], bool]:
+        """(administradores con el id de su slice, los que no administran, ¿cambió algo?)."""
+        sig = self._signature()
+        if sig != self.sig:
+            self.sig = sig
+            self.known.clear()
+            try:
+                from arx.modules import admins
+                admins.invalidate()
+            except Exception:  # noqa: BLE001
+                pass
+        slices = self.slices()
+        changed = False
+        for uid in set(slices) | {int(u) for u in extra if u is not None} | self.seen:
+            if uid not in self.known:
+                self.known[uid] = self.judge(uid)
+                changed = True
+        self.seen |= set(slices) | {int(u) for u in extra if u is not None}
+        # sin sesión abierta, 1 (ningún cgroup de nivel 2 tiene ese id): la cuenta administra pero ese proceso no está
+        # en su slice, así que cuenta como servicio (un loginuid escrito por un servicio no lo hace administrador)
+        admins_ = {u: slices.get(u, 1) for u, yes in self.known.items() if yes}
+        nonadmins = {u for u, yes in self.known.items() if yes is False}
+        return admins_, nonadmins, changed
+
+
+def _account_is_admin(uid: int) -> bool | None:
+    import pwd
+    try:
+        name = pwd.getpwuid(uid).pw_name
+    except (KeyError, OverflowError):
+        return None
+    try:
+        from arx.modules import admins
+        return admins.account_is_admin(name, uid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class KernelCover:
     """Los programas y sus mapas. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF). Lo que un núcleo no tiene
-    (userns_create antes de 6.1) se queda fuera, y `loaded`/`why` lo dicen."""
+    (userns_create antes de 6.1) se queda fuera, y `loaded`/`why`/`modes` lo dicen."""
 
-    def __init__(self, btf_path: str = b.BTF_PATH, hooks=None):
+    def __init__(self, btf_path: str = b.BTF_PATH, hooks=None, maps: SessionMaps | None = None):
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         self.fds: list[int] = []
         self.loaded: dict[str, bool] = {}
         self.why: dict[str, str] = {}
+        self.modes: dict[str, str] = {}          # gancho → «full» o «nolu» (sin loginuid: solo apunta)
         self.task_btf = self.off.get("loginuid") is not None
+        self.own_maps = maps is None
         try:
+            self.maps = maps or SessionMaps()
+            if self.own_maps:
+                self.fds += self.maps.fds
             self.state_fd = self._map(4, 8, 1, b"arx_kc_state", b.BPF_MAP_TYPE_ARRAY)
             self.seq_fd = self._map(4, 8, 1, b"arx_kc_seq", b.BPF_MAP_TYPE_ARRAY)
-            self.admins_fd = self._map(4, 4, MAX_ADMINS, b"arx_kc_admins")
             self.victims_fd = self._map(16, 4, 64, b"arx_kc_victims")
             self.mounted_fd = self._map(4, 4, MAX_MOUNTED, b"arx_kc_mounted")
             self.agents_fd = self._map(8, 4, MAX_AGENTS, b"arx_kc_agents")
             self.log_fd = self._map(8, VALUE, MAX_LOG, b"arx_kc_log", 9)   # LRU: nunca se llena (se vacía al leer)
-            fds = {"state": self.state_fd, "seq": self.seq_fd, "admins": self.admins_fd, "victims": self.victims_fd,
-                   "mounted": self.mounted_fd, "agents": self.agents_fd, "log": self.log_fd}
+            fds = {"state": self.state_fd, "seq": self.seq_fd, "victims": self.victims_fd,
+                   "mounted": self.mounted_fd, "agents": self.agents_fd, "log": self.log_fd, **self.maps.fds_dict()}
             for hook in HOOKS:
                 if hooks is not None and hook not in hooks:
                     continue
@@ -341,12 +551,16 @@ class KernelCover:
                     try:
                         fd, _log = b.prog_load(program(hook, self.off, fds, self.task_btf), self.off["hooks"][hook],
                                                f"arx_kc_{hook}"[:15].encode())
-                    except b.BpfError:
+                        self.modes[hook] = "full" if self.task_btf else "nolu"
+                    except b.BpfError as first:
                         if not self.task_btf:
                             raise
-                        # sin bpf_get_current_task_btf (< 5.11): sin loginuid, solo apunta
+                        # sin bpf_get_current_task_btf (< 5.11): sin loginuid ni clase, solo apunta (bloque 10)
                         fd, _log = b.prog_load(program(hook, self.off, fds, False), self.off["hooks"][hook],
                                                f"arx_kc_{hook}"[:15].encode())
+                        self.modes[hook] = "nolu"
+                        self.why[hook] = tr("loaded without the login session (only records): {e}",
+                                            e=str(first)[:160])
                     self.fds.append(fd)
                     self.fds.append(b.attach(fd))
                     self.loaded[hook] = True
@@ -361,7 +575,6 @@ class KernelCover:
             self.close()
             raise
         self.flags = None
-        self.admins: set[int] = set()
         self.mounted: set[int] = set()
         self.agents: dict[int, int] = {}
         self.last_seq = 0
@@ -372,22 +585,14 @@ class KernelCover:
         return fd
 
     def own_fds(self) -> list[int]:
-        return list(self.fds)
+        return list(self.fds) + ([] if self.own_maps else list(self.maps.fds))
 
-    def set_policy(self, mode: str, admins) -> None:
-        """La política (enforce/observe) y quién administra (None: no se sabe, nada se niega)."""
+    def set_policy(self, enforce_hooks) -> None:
+        """Qué ganchos niegan («enforce»); el resto solo apunta. Quién administra va en los mapas de sesión."""
         flags = 0
-        if admins is not None:
-            want = {int(u) for u in list(admins)[:MAX_ADMINS]}
-            for u in self.admins - want:
-                b.map_delete(self.admins_fd, struct.pack("<I", u))
-            for u in want - self.admins:
-                b.map_update(self.admins_fd, struct.pack("<I", u), struct.pack("<I", 1))
-            self.admins = want
-            flags |= F_ADMINS_KNOWN
-        if mode == "enforce":
-            for bit in F_ENFORCE.values():
-                flags |= bit
+        for hook in enforce_hooks or ():
+            if self.modes.get(hook) == "full":   # sin loginuid no se niega (bloque 10)
+                flags |= F_ENFORCE.get(hook, 0)
         if flags != self.flags:
             b.map_update(self.state_fd, struct.pack("<I", 0), struct.pack("<Q", flags))
             self.flags = flags
@@ -421,7 +626,9 @@ class KernelCover:
         out = []
         for k, v in b.map_items(self.log_fd, 8, VALUE, limit=MAX_LOG).items():
             b.map_delete(self.log_fd, k)
-            out.append(decode(k, v))
+            ev = decode(k, v)
+            ev["mode"] = self.modes.get(ev["hook"], "full")
+            out.append(ev)
         return out
 
     def close(self) -> None:
@@ -434,27 +641,6 @@ class KernelCover:
 
 
 # ── lo que el gate le pone al núcleo ─────────────────────────────────────────
-def admins_path():
-    return config.state_dir() / "kguard-admins.json"
-
-
-def write_admins(uids) -> bool:
-    """Lo escribe el guardián (kcover), solo si cambió."""
-    new = sorted({int(u) for u in uids} | {0})
-    if read_admins() == set(new):
-        return False
-    config.write_json(admins_path(), {"uids": new, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-    return True
-
-
-def read_admins(path=None) -> set[int] | None:
-    try:
-        uids = (config.read_json(path or admins_path(), {}) or {}).get("uids")
-        return {int(u) for u in uids} if isinstance(uids, list) else None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
-
-
 def kernel_dev(major: int, minor: int) -> int:
     return (int(major) << 20) | int(minor)
 
@@ -557,35 +743,60 @@ def _birth(pid: int) -> int | None:
         return None
 
 
-def should_stop(ev: dict, admins) -> bool:
-    """¿Lo para el gate al momento? Lo negado (lo intentó: no hay a quién perjudicar parándolo), un disco montado que un
-    servicio abre para escribir y no es una herramienta de discos del sistema, y lo que un servicio hace con el agente de
-    otro. Nunca una sesión de administración, systemd ni un ptrace concedido (parar a quien se enganchó puede dejar
-    parada a la víctima: eso lo decide response, que lo termina si hace falta)."""
-    hook = ev.get("hook")
-    lu = ev.get("loginuid")
-    admin = lu is not None and admins is not None and lu in admins
-    if admin or ev.get("pid") in (0, 1, os.getpid()) or hook == "userns":
+TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")
+
+
+def temp_exe(exe: str | None) -> bool:
+    """¿Corre desde un sitio donde escribe cualquiera, desde memoria o ya borrado? (lo que nunca instaló un paquete)"""
+    return bool(exe) and (exe.startswith(TEMP_PREFIXES) or exe.endswith(" (deleted)"))
+
+
+def should_stop(ev: dict) -> bool:
+    """¿Lo para el gate al momento? Revisión 0.1.2 (bloques 3, 10 y 11): lo que el núcleo NEGÓ a quien se comprobó que no
+    administra o a un servicio (lo intentó: no hay a quién perjudicar parándolo) y lo de un servicio que corre desde un
+    sitio temporal o desde memoria. Nunca una sesión de administración ni una desconocida, ni lo apuntado sin loginuid
+    (variante sin sesión: todo parece un servicio), ni systemd, ni un ptrace concedido (parar a quien se enganchó puede
+    dejar parada a la víctima: eso lo decide response, que lo termina si hace falta)."""
+    hook, cls = ev.get("hook"), ev.get("class")
+    if ev.get("pid") in (0, 1, os.getpid()) or hook == "userns" or cls in ("admin", "unknown"):
+        return False
+    if ev.get("mode") == "nolu" and hook in ("ptrace", "blk", "agent"):
         return False
     if ev.get("denied"):
         return True
-    if hook == "blk" and lu is None:
-        exe = ev.get("exe") or ""
-        return not (os.path.basename(exe) in DISK_TOOLS and exe.startswith(("/usr/", "/sbin/", "/bin/")))
-    return hook == "agent" and lu is None
+    if cls == "service" and hook in ("blk", "agent") and temp_exe(ev.get("exe")):
+        return True
+    return False
 
 
-def act(ev: dict, admins) -> dict:
+def _clk_tck() -> int:
+    try:
+        return os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, AttributeError):
+        return 100
+
+
+def same_birth(pid: int, birth_ns: int, start_ticks: int | None) -> bool:
+    """¿El proceso de ese pid es el que apuntó el núcleo? group_leader->start_boottime (ns) frente al campo 22 de
+    /proc/<pid>/stat (ticks): el comm del hilo se cambia con prctl (S11), el nacimiento no."""
+    if not birth_ns or start_ticks is None:
+        return False
+    return birth_ns * _clk_tck() // 1_000_000_000 == start_ticks
+
+
+def act(ev: dict, *_ignored) -> dict:
     """Completa lo apuntado con lo que se lee ahora (programa, nacimiento) y lo para si toca, por pidfd y con su
-    nacimiento y su nombre comprobados (el número no se reutiliza en 200 ms, pero no se da por hecho)."""
+    nacimiento comprobado contra el que apuntó el núcleo."""
     from arx.modules import procsig
     pid = ev["pid"]
-    lu = ev.get("loginuid")
-    ev = {**ev, "exe": _exe(pid), "start": _birth(pid),
-          "admin": lu is not None and admins is not None and lu in admins}
-    if ev["exe"] and _comm(pid)[:15] != (ev.get("comm") or "")[:15]:
-        ev["exe"], ev["start"] = None, None   # ya es otro proceso (o hizo exec): no se le toca
-    if ev["start"] is not None and should_stop(ev, admins) and not _arx(pid):
+    start = _birth(pid)
+    ev = {**ev, "exe": _exe(pid), "start": start, "admin": ev.get("class") == "admin"}
+    if ev.get("birth_ns"):
+        if not same_birth(pid, ev["birth_ns"], start):
+            ev["exe"], ev["start"] = None, None   # ya es otro proceso: no se le toca
+    elif ev["exe"] and _comm(pid)[:15] != (ev.get("comm") or "")[:15]:
+        ev["exe"], ev["start"] = None, None       # sin nacimiento apuntado (núcleo < 5.11): por su nombre
+    if ev["start"] is not None and should_stop(ev) and not _arx(pid):
         ev["stopped"] = procsig.send(pid, signal.SIGSTOP, birth=ev["start"])
     return ev
 
@@ -607,6 +818,39 @@ def _who(e: dict) -> str:
               if e.get("loginuid") is not None else "")
 
 
+def _packaged(exe: str | None) -> bool | None:
+    if not exe or temp_exe(exe):
+        return False
+    try:
+        from arx.modules import provenance
+        return bool(provenance.package_of(exe))
+    except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes: no se sabe
+        return None
+
+
+def _sev(e: dict, hook: str) -> str:
+    """La gravedad por quién (revisión 0.1.2, bloque 3, O5): lo de una sesión de administración es informativo (y no
+    entra en ninguna historia de intrusión); lo de una desconocida, medio (nunca crítico: no se sabe quién es); lo de
+    quien no administra, crítico; lo de un servicio, crítico en los ganchos de credenciales y, en memoria, agente y
+    disco, solo si su programa no es de un paquete o corre desde un sitio temporal (EDR, KernelCare, CRIU: alto)."""
+    cls = e.get("class") or ("admin" if e.get("admin") else "unknown")
+    if cls == "admin":
+        return "info"
+    if cls == "unknown":
+        return "med"
+    if cls == "nonadmin":
+        return "crit"
+    if hook in ("setuid", "setgid", "setgroups"):
+        return "crit"
+    if hook == "blk" and (_disk_tool(e.get("exe")) or e.get("package_tx")):
+        return "low"
+    return "crit" if _packaged(e.get("exe")) is False else "high"
+
+
+def _disk_tool(exe: str | None) -> bool:
+    return bool(exe) and os.path.basename(exe) in DISK_TOOLS and exe.startswith(("/usr/", "/sbin/", "/bin/", "/lib/"))
+
+
 def findings(events: list[dict]) -> list[dict]:
     """De los eventos del gate (acción «kcover») a hallazgos. Lo de userns no avisa: se cruza en privwatch."""
     from arx.modules import privwatch, selfprotect
@@ -616,19 +860,22 @@ def findings(events: list[dict]) -> list[dict]:
             continue
         hook, who = e.get("hook"), _who(e)
         lu = e.get("loginuid")
+        cls = e.get("class") or ("admin" if e.get("admin") else "unknown")
         user = selfprotect._user(lu) if lu is not None else selfprotect._user(e.get("uid"))
         target = {"pid": e.get("pid"), "start": e.get("start"), "exe": e.get("exe"), "comm": e.get("comm"),
                   **({"births": {str(e.get("pid")): e["start"]}} if isinstance(e.get("start"), int) else {}),
                   "uid": e.get("uid"), "loginuid": lu, "user": user, "stopped": bool(e.get("stopped")),
-                  "denied": bool(e.get("denied")), "via": "kernel", "n": e.get("n")}
+                  "denied": bool(e.get("denied")), "via": "kernel", "n": e.get("n"), "session": cls,
+                  "admin": cls == "admin", **({"mode": e["mode"]} if e.get("mode") else {})}
         verdict = tr("the kernel refused it") if e.get("denied") else tr("the kernel let it through (recorded)")
         if hook == "userns":
             privwatch.note_userns(e.get("pid"), e.get("uid"), lu, e.get("at"))
             from arx.modules import kcover
             kcover.note_userns_use(e.get("uid"))
             continue
+        sev = _sev(e, hook)
         if hook == "setuid":
-            out.append({"kind": "uid_elevation", "sev": "high" if _admin_event(e) else "crit",
+            out.append({"kind": "uid_elevation", "sev": sev,
                         "detail": tr("{who} asked to become root with setuid() without being root in any of its ids: "
                                      "{verdict}", who=who, verdict=verdict),
                         "why": tr("only a process with CAP_SETUID can do that: a capability given to the wrong "
@@ -639,7 +886,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"uid_elevation|setuid|{e.get('exe')}|{user}"})
         elif hook in ("setgid", "setgroups"):
             gid = e.get("b")
-            out.append({"kind": "gid_elevation", "sev": "high" if _admin_event(e) else "crit",
+            out.append({"kind": "gid_elevation", "sev": sev,
                         "detail": (tr("{who} asked for group {gid} with setgid() without being root: {verdict}",
                                       who=who, gid=gid, verdict=verdict) if hook == "setgid" else
                                    tr("{who} changed its supplementary groups with setgroups() without being root: "
@@ -651,7 +898,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"gid_elevation|{hook}|{e.get('exe')}|{user}"})
         elif hook == "ptrace":
             victim = e.get("comm2") or "?"
-            out.append({"kind": "memory_access", "sev": "high" if _admin_event(e) else "crit",
+            out.append({"kind": "memory_access", "sev": sev,
                         "detail": tr("{who} opened the memory of {victim} (pid {vpid}) to read or change it "
                                      "(ptrace, /proc/<pid>/mem or process_vm_readv): {verdict}", who=who,
                                      victim=victim, vpid=e.get("a"), verdict=verdict),
@@ -661,8 +908,6 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"memory_access|{e.get('exe')}|{victim}|{user}"})
         elif hook == "blk":
             dev = int(e.get("a") or 0)
-            tool = os.path.basename(e.get("exe") or "") in DISK_TOOLS and lu is None and not e.get("stopped")
-            sev = "low" if tool else ("high" if _admin_event(e) else "crit")
             out.append({"kind": "disk_wipe", "sev": sev,
                         "detail": tr("{who} opened a mounted disk ({major}:{minor}) for writing: {verdict}", who=who,
                                      major=dev >> 20, minor=dev & 0xFFFFF, verdict=verdict),
@@ -672,7 +917,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"disk_wipe|{e.get('exe')}|{dev}|{user}"})
         elif hook == "agent":
             owner = selfprotect._user(e.get("a")) or e.get("a")
-            out.append({"kind": "agent_hijack", "sev": "high" if _admin_event(e) else "crit",
+            out.append({"kind": "agent_hijack", "sev": sev,
                         "detail": tr("{who} connected to the SSH agent of {owner}: {verdict}", who=who, owner=owner,
                                      verdict=verdict),
                         "why": tr("an agent's socket signs with its owner's keys: whoever reaches it logs into "
@@ -680,10 +925,6 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {**target, "owner": owner, "socket_ino": e.get("b")},
                         "fp_key": f"agent_hijack|{e.get('exe')}|{owner}|{user}"})
     return out
-
-
-def _admin_event(e: dict) -> bool:
-    return bool(e.get("admin"))
 
 
 def status() -> dict:

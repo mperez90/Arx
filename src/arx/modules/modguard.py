@@ -258,12 +258,12 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
 # (rootcheck.check_bpf: necesita /proc/kallsyms con direcciones, que el gate no tiene).
 BPF_PROG_LOAD = 5
 LOADS_VALUE = 72         # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, tipo|instrucciones<<32, decisión, comm[16]
-LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin"}
-BPF_F_ADMINS, BPF_F_ENFORCE = 1, 2
-LV = -128                # el valor del registro de una carga, en la pila: [LV, LV+72)
+LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown"}
+BPF_F_ENFORCE = 2
+LV = -216                # el valor del registro de una carga, en la pila: [LV, LV+72) (debajo de lo de kguard.classify)
 
 
-def _load_branch(off: dict, state_fd: int, admins_fd: int, loads_fd: int, seq_fd: int) -> list:
+def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq_fd: int) -> list:
     """La rama de BPF_PROG_LOAD (r6 = ctx). Termina en «allow» o niega."""
     lu = off.get("loginuid")
     out = ["load", *[b.st_dw(10, LV + i, 0) for i in range(0, LOADS_VALUE, 8)], b.st_dw(10, -16, 0),
@@ -282,22 +282,23 @@ def _load_branch(off: dict, state_fd: int, admins_fd: int, loads_fd: int, seq_fd
     out += [b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, LV + 32),
             b.mov_reg(1, 10), b.add_imm(1, LV + 56), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
             b.mov_imm(7, 0)]
-    if lu is not None:
-        out += [b.ldx_dw(2, 10, LV + 24), b.mov_imm(3, -1), b.rsh_imm(3, 32),
-                ("jeq_reg", 2, 3, "lrec"),                               # un servicio: se apunta
-                b.stx_w(10, 2, -16),
-                b.ld_map_fd(1, admins_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
-                b.mov_imm(7, 4), ("jne_imm", 0, 0, "lrec"),             # una sesión de administración
-                b.mov_imm(7, 2),                                         # una sesión de quien no administra
-                b.st_w(10, -16, 0),
-                b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
-                ("jeq_imm", 0, 0, "lrec"),
-                b.mov_reg(8, 0),
-                b.ldx_dw(2, 8, 24), b.mov_reg(3, 2), b.and_imm(3, BPF_F_ADMINS), ("jeq_imm", 3, 0, "lrec"),
-                b.and_imm(2, BPF_F_ENFORCE), ("jeq_imm", 2, 0, "lrec"),
-                b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 0),
-                b.mov_imm(7, 3), ("jgt_reg", 3, 0, "lrec"),              # dentro de la ventana de tu palabra
-                b.mov_imm(7, 1)]                                         # negado
+    if lu is not None and maps is not None:
+        # revisión 0.1.2 (bloque 3): la misma clase que kguard. Se niega solo a quien se COMPROBÓ que no administra (o a
+        # un proceso que escaló sin razón), con la política en «enforce» y fuera de la ventana de una cuenta
+        from arx.modules import kguard
+        out += kguard.classify(maps, LV + 24) + [
+            b.mov_imm(7, 0), ("jeq_imm", 9, kguard.CLS_SERVICE, "lrec"),
+            b.mov_imm(7, 4), ("jeq_imm", 9, kguard.CLS_ADMIN, "lrec"),
+            b.mov_imm(7, 5), ("jeq_imm", 9, kguard.CLS_UNKNOWN, "lrec"),
+            b.mov_imm(7, 2),                                         # quien no administra
+            b.st_w(10, -16, 0),
+            b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "lrec"),
+            b.mov_reg(8, 0),
+            b.ldx_dw(2, 8, 24), b.and_imm(2, BPF_F_ENFORCE), ("jeq_imm", 2, 0, "lrec"),
+            b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 0),
+            b.mov_imm(7, 3), ("jgt_reg", 3, 0, "lrec"),              # dentro de la ventana de tu palabra
+            b.mov_imm(7, 1)]                                         # negado
     out += ["lrec",
             b.stx_dw(10, 7, LV + 48),
             b.ld_map_fd(1, loads_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
@@ -317,10 +318,10 @@ def _load_branch(off: dict, state_fd: int, admins_fd: int, loads_fd: int, seq_fd
 
 
 def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd: int | None = None,
-                admins_fd: int | None = None, loads_fd: int | None = None, seq_fd: int | None = None) -> bytes:
+                maps: dict | None = None, loads_fd: int | None = None, seq_fd: int | None = None) -> bytes:
     """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. Con los mapas de cargas (0.1.2),
     también cada BPF_PROG_LOAD (`_load_branch`)."""
-    loads = None not in (state_fd, admins_fd, loads_fd, seq_fd)
+    loads = None not in (state_fd, maps, loads_fd, seq_fd)
     return b.assemble([
         b.mov_reg(6, 1),
         b.ldx_dw(2, 6, 8 * off["arg"]["bpf"]),
@@ -353,7 +354,7 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.st_dw(10, -24, 1),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        *([("ja", "deny"), *_load_branch(off, state_fd, admins_fd, loads_fd, seq_fd)] if loads else []),
+        *([("ja", "deny"), *_load_branch(off, state_fd, maps, loads_fd, seq_fd)] if loads else []),
         "deny",
         b.mov_imm(0, -b.EPERM),
         b.exit_(),
@@ -391,11 +392,12 @@ def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
 class ModGuard:
     """En arx-gate: los programas y sus mapas. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF)."""
 
-    def __init__(self, btf_path: str = b.BTF_PATH):
+    def __init__(self, btf_path: str = b.BTF_PATH, maps=None):
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         if self.off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the module guard needs"))
+        self.maps = maps            # 0.1.2: los mapas de sesión de kguard (quién administra), compartidos
         self.fds: list[int] = []
         self.links: list[int] = []
         try:
@@ -407,7 +409,6 @@ class ModGuard:
             self.denied_fd = self._map(4, 8, MAX_LOG, b"arx_mod_denied")
             # 0.1.2 (H11): las cargas de programas BPF, quién administra y un contador que el gate mira a menudo
             self.loads_fd = self._map(4, LOADS_VALUE, MAX_LOG, b"arx_mod_loads", BPF_MAP_TYPE_LRU_HASH)
-            self.admins_fd = self._map(4, 4, 4096, b"arx_mod_admins")
             self.seq_fd = self._map(4, 8, 1, b"arx_mod_seq", b.BPF_MAP_TYPE_ARRAY)
             for hook in ("read", "load"):
                 fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
@@ -418,8 +419,11 @@ class ModGuard:
             self.bpf_loads = False
             if self.bpf_hook:
                 try:
+                    if self.maps is None:
+                        raise b.BpfError(0, "sin mapas de sesión")
                     fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
-                                                       self.state_fd, self.admins_fd, self.loads_fd, self.seq_fd),
+                                                       self.state_fd, self.maps.fds_dict(), self.loads_fd,
+                                                       self.seq_fd),
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     self.bpf_loads = True
                 except b.BpfError:   # sin lo de las cargas (un núcleo sin bpf_get_current_task_btf): lo de siempre
@@ -436,7 +440,6 @@ class ModGuard:
         self.enforce, self.user_cg, self.unlock_until_ns = False, 0, 0
         self.procs: set[int] = set()
         self.ids: set[int] = set()
-        self.admins: set[int] | None = None
         self.bpf_flags = 0
         self.last_seq = 0
 
@@ -454,8 +457,7 @@ class ModGuard:
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
         # sin user.slice conocido (0) nada casa con una sesión: no se niega nada (falla abierto)
-        self.bpf_flags = (BPF_F_ADMINS if getattr(self, "admins", None) is not None else 0) | \
-            (BPF_F_ENFORCE if self.enforce else 0)
+        self.bpf_flags = BPF_F_ENFORCE if self.enforce else 0
         value = struct.pack("<QQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
                             self.bpf_flags)
         now = time.monotonic() if now is None else now
@@ -464,20 +466,6 @@ class ModGuard:
             return
         b.map_update(self.state_fd, struct.pack("<I", 0), value)
         self._state_value, self._state_at = value, now
-
-    def set_admins(self, admins) -> None:
-        """0.1.2 (H11): quién administra (uid); None: no se sabe y ninguna carga se niega. Se aplica con el siguiente
-        `set` (el estado lleva la marca de «se sabe»)."""
-        if admins is None:
-            self.admins = None
-            return
-        want = {int(u) for u in list(admins)[:4096]}
-        cur = self.admins or set()
-        for u in cur - want:
-            b.map_delete(self.admins_fd, struct.pack("<I", u))
-        for u in want - cur:
-            b.map_update(self.admins_fd, struct.pack("<I", u), struct.pack("<I", 1))
-        self.admins = want
 
     def seq(self) -> int:
         try:
@@ -493,6 +481,8 @@ class ModGuard:
             b.map_delete(self.loads_fd, k)
             n, kt, ug, lu, cg, ti, dec = struct.unpack_from("<QQQQQQQ", v)
             out.append({"pid": struct.unpack("<I", k)[0], "n": int(n), "kind": "bpf_load",
+                        "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown"}.get(
+                            int(dec), "service"),
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),
                         "loginuid": None if lu == 0xFFFFFFFF else int(lu), "prog_type": int(ti & 0xFFFFFFFF),
                         "insns": int(ti >> 32), "comm": v[56:72].split(b"\0", 1)[0].decode("utf-8", "replace")})
@@ -663,7 +653,8 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
     kind = rootcheck.BPF_PROG_TYPES.get(int(e.get("prog_type") or 0), str(e.get("prog_type")))
     user = e.get("user") or e.get("loginuid")
     target = {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"), "uid": e.get("uid"),
-              "user": e.get("user"), "loginuid": e.get("loginuid"), "prog_type": kind, "insns": e.get("insns")}
+              "user": e.get("user"), "loginuid": e.get("loginuid"), "prog_type": kind, "insns": e.get("insns"),
+              "session": e.get("class") or ("nonadmin" if d in ("denied", "observed") else None)}
     if d == "denied":
         return {"sev": "crit", "kind": "bpf_load", "target": target,
                 "detail": tr("the kernel refused {who} loading a BPF program ({type}, {n} instructions) from a session "
@@ -679,6 +670,11 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
                 "why": tr("an eBPF program runs inside the kernel: from a session of an account that does not "
                           "administer it is a rootkit being installed with a root that was not given"),
                 "fp_key": f"bpf_load|observed|{e.get('exe') or e.get('comm')}|{user}"}
+    if d == "unknown":   # una sesión que no se pudo comprobar: solo se apunta (revisión 0.1.2, bloque 3)
+        return {"sev": "low", "kind": "bpf_load", "target": {**target, "session": "unknown"},
+                "detail": tr("{who} loaded a BPF program ({type}, {n} instructions) from a session Arx could not "
+                             "classify yet", who=who, type=kind, n=e.get("insns")),
+                "fp_key": f"bpf_load|unknown|{e.get('exe') or e.get('comm')}|{user}"}
     if d == "window":
         return {"sev": "info", "kind": "bpf_load", "target": target,
                 "detail": tr("{who} loaded a BPF program inside the window you opened with your word", who=who),

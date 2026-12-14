@@ -123,7 +123,8 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     sets = sets or {}
     out: list[dict] = []
     admins = _quiet(lambda: _admins(now), None)
-    privwatch.set_admins(admins)
+    _quiet(lambda: _send_state(now), None)
+    out += _quiet(login_records, [])
     privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
                         fcaps=[str(it).partition("|")[0] for it in sets.get("file_caps") or ()
                                if re.search(r"cap_set[ug]id", str(it))])
@@ -167,39 +168,83 @@ def _bpf_now() -> list[dict]:
 
 
 # ── quién administra ─────────────────────────────────────────────────────────
-def _admins(now: float) -> set[int] | None:
-    """uid de las cuentas que administran (y root), y de las sesiones abiertas de quien administra (LDAP/SSSD no sale
-    en la lista local); kguard-admins.json para el gate. En caché ADMINS_EVERY_S; None si no se pudo saber."""
-    import pwd
-    from arx.modules import guard, kguard, response
-    if _state["admins"] is not None and _state["admins_at"] is not None and 0 <= now - _state["admins_at"] < \
-            ADMINS_EVERY_S:
-        return _state["admins"]
+_accounts: list = []
+
+
+def _admins(now: float, proc: str = "/proc") -> set[int] | None:
+    """Revisión 0.1.2 (bloque 3): quién administra, por cuenta (admins.account_is_admin), para cada uid con sesión
+    (user-<uid>.slice) y cada loginuid de los procesos vivos; se repite al cambiar passwd, group, sudoers, doas.conf o
+    pam_wheel, sin caché por tiempo. A privwatch van los que administran y, aparte, los comprobados que no (lo
+    desconocido no decide nada)."""
+    from arx.modules import kguard, privwatch
+    if not _accounts:
+        _accounts.append(kguard.Accounts())
+    acc = _accounts[0]
+    loginuids = set()
     try:
-        names = response._admin_accounts()
-    except Exception:  # noqa: BLE001
-        return _state["admins"]
-    uids = {0}
-    for n in names:
-        try:
-            uids.add(pwd.getpwnam(n).pw_uid)
-        except KeyError:
-            continue
-    try:
-        active = {int(m.group(1)) for e in os.listdir("/sys/fs/cgroup/user.slice")
-                  if (m := re.fullmatch(r"user-(\d+)\.slice", e))}
+        for pid in os.listdir(proc):
+            if pid.isdigit():
+                v = _read(f"{proc}/{pid}/loginuid", 32).strip()
+                if v.isdigit() and int(v) != 4294967295:
+                    loginuids.add(int(v))
     except OSError:
-        active = set()
-    seen = _state["seen_admin"]
-    for uid in active - uids:
-        hit = seen.get(uid)
-        if hit is None or now - hit[1] >= 3600:
-            seen[uid] = (guard._is_admin_uid(uid), now)
-        if seen[uid][0]:
-            uids.add(uid)
+        pass
+    admins_, nonadmins, _changed = acc.refresh(extra=loginuids)
+    uids = set(admins_) | {0}
+    privwatch.set_admins(uids, nonadmins=nonadmins)
     _state.update(admins=uids, admins_at=now)
-    _quiet(lambda: kguard.write_admins(uids), False)
     return uids
+
+
+def _send_state(now: float) -> None:
+    """Al gate (por su socket, que solo atiende a arx.service): las sesiones de administración por su/sudo y lo que
+    escaló sin razón, cuando cambian o cada minuto."""
+    from arx.modules import privwatch, selfprotect
+    st = privwatch.kernel_state()
+    sig = (tuple(st["sessions"]), tuple(st["marked"]))
+    if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
+        return
+    if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
+        _state.update(sent=sig, sent_at=now)
+
+
+# ── S5: quién cambia un loginuid ─────────────────────────────────────────────
+PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "login", "cron", "crond", "atd", "systemd", "gdm-session-worker",
+                          "gdm-session-wor", "lightdm", "sddm-helper", "xrdp-sesman", "systemd-logind", "vsftpd",
+                          "proftpd", "run0", "systemd-run", "cockpit-session", "dovecot", "screen", "tmux"})
+
+
+def login_records(events=None) -> list[dict]:
+    """Los registros type=LOGIN de auditd (el núcleo los escribe cada vez que cambia un loginuid): de algo que no es un
+    programa de inicio de sesión (PAM), alto. Un servicio o un webshell que escribe 0 o la cuenta de otro en
+    /proc/self/loginuid se hace pasar por una sesión (revisión 0.1.2, S5)."""
+    from arx.modules import sensors
+    out = []
+    for ev in (sensors._audit_new("arx_login") if events is None else events):
+        line = ev[0] if ev else ""
+        f = {k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(line)}
+        if f.get("res") not in ("1", "success", None):
+            continue
+        pid, old, new = _int(f.get("pid")), _int(f.get("old-auid")), _int(f.get("auid"))
+        if pid is None or old == new:
+            continue
+        exe = ""
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        except OSError:
+            pass
+        comm = os.path.basename(exe) or (f.get("comm") or "")
+        if comm in PAM_PROGRAMS:
+            continue
+        out.append({"kind": "self_tamper", "sev": "high",
+                    "detail": tr("{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and it "
+                                 "is not a login program", exe=exe or comm or "?", pid=pid,
+                                 old="-" if old in (None, 4294967295) else old, new=new),
+                    "why": tr("the login session is how Arx tells an administrator from someone who is not; a "
+                              "service that sets its own is trying to pass for someone else"),
+                    "target": {"pid": pid, "exe": exe, "old_loginuid": old, "loginuid": new},
+                    "fp_key": f"self_tamper|loginuid|{exe or comm}|{new}"})
+    return out
 
 
 # ── auditd: sin el LSM, lo mismo con más retraso ─────────────────────────────

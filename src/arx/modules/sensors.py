@@ -613,6 +613,10 @@ def _audit_poll(now: float | None = None) -> None:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
             if k and e and k.group(1) in AUDIT_KEYS:
                 keyed[e.group(0)] = k.group(1)
+        elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
+            queue = _audit_pending.setdefault("arx_login", [])
+            queue.append([text])
+            del queue[:-AUDIT_QUEUE_MAX]
     if keyed:
         grouped: dict[str, list[str]] = {}
         for text in lines:

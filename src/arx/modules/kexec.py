@@ -54,6 +54,13 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
         return None
     base = os.path.basename(exe)
     if base not in WATCHED and base not in SUDO:
+        from arx.modules import privwatch
+        if privwatch._sudo_root:   # 0.1.2 (S6): mientras viva un sudo ya root, ¿es este su orden autorizada?
+            raw = _read(f"{proc}/{pid}/stat").decode("utf-8", "replace")
+            try:
+                privwatch.sudo_child_exec(pid, int(raw.rsplit(")", 1)[1].split()[1]))
+            except (IndexError, ValueError):
+                pass
         return None
     argv = _read(f"{proc}/{pid}/cmdline", 2048).decode("utf-8", "replace").rstrip("\0").split("\0")[:24]
     if base in SUDO:   # H1 (CVE-2025-32463): sudo -R, ya con su línea de órdenes; lo juzga privwatch al momento

@@ -42,6 +42,7 @@ DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refu
 SOCK_DIR = "/run/arx"
 SOCK = "/run/arx/gate.sock"
 CGROUP = "/sys/fs/cgroup/system.slice"
+CGROUP_ROOT = "/sys/fs/cgroup"
 UNLOCK_MAX_MIN = 30
 STALE_GUARD_S = 14 * 60
 SHUTDOWN_TARGETS = re.compile(r"\b(?:shutdown|reboot|poweroff|halt|kexec|final|soft-reboot)\.target\b")
@@ -271,12 +272,37 @@ class Keeper:
             self.bt_why = f"{type(e).__name__}: {str(e)[:300]}"
             print(tr("⚠ gate: the bind trace could not load ({e})", e=self.bt_why), flush=True)
 
-    def _sync_kcover(self) -> None:
-        """0.1.2 · cobertura-kernel (kguard): los cinco ganchos, la política, quién administra, los discos montados y los
-        agentes de SSH. Lo que apuntan lo lee un hilo cada 200 ms (en reposo, una consulta a un array) y para al momento
-        lo que toca; sus descriptores los protege el guardián de módulos como los demás de Arx."""
+    def _session_maps(self):
+        """Los mapas de quién administra (kguard.SessionMaps), compartidos por kguard y por la carga de BPF de modguard;
+        los mantiene el hilo arx-kcover. None si no hay LSM bpf."""
+        if getattr(self, "maps", None) is not None:
+            return self.maps
         from arx.modules import bpflsm, kguard
-        mode = kguard.settings(self.cfg)["mode"]
+        ok, _why = bpflsm.available()
+        if not ok:
+            return None
+        try:
+            self.maps = kguard.SessionMaps()
+            self.accounts = kguard.Accounts()
+        except (OSError, ValueError):
+            self.maps = None
+            return None
+        self._start_fast()
+        return self.maps
+
+    def _start_fast(self) -> None:
+        if getattr(self, "kc_thread", None) is None:
+            self._kc_at = {"accounts": 0.0, "mounted": 0.0, "agents": 0.0}
+            self.kc_thread = threading.Thread(target=self._kc_loop, name="arx-kcover", daemon=True)
+            self.kc_thread.start()
+
+    def _sync_kcover(self) -> None:
+        """0.1.2 · cobertura-kernel (kguard): los ganchos y la política. Quién administra, los discos montados y los
+        agentes de SSH los pone al día el hilo arx-kcover; lo que apuntan lo lee ese mismo hilo cada 200 ms (en reposo,
+        una consulta a un array) y para al momento lo que toca; sus descriptores los protege el guardián de módulos."""
+        from arx.modules import bpflsm, kguard
+        st = kguard.settings(self.cfg)
+        mode = st["mode"]
         rank = {"off": 0, "observe": 1, "enforce": 2}
         prev = getattr(self, "kc_mode", None)
         if prev is not None and rank[mode] < rank[prev] and self.mod_unlocked_until <= time.time():
@@ -297,49 +323,74 @@ class Keeper:
             if not ok:
                 self.kc_why = why
                 return
+            maps = self._session_maps()
+            if maps is None:
+                return
             try:
-                self.kc = kguard.KernelCover()
+                self.kc = kguard.KernelCover(maps=maps)
                 self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
                 print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
                       flush=True)
+                nolu = sorted(h for h, m in self.kc.modes.items() if m == "nolu")
+                if nolu:   # bloque 10: sin loginuid, esos ganchos solo apuntan; que se sepa
+                    print(tr("⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it "
+                             "only records, it refuses nothing", hooks=", ".join(nolu)), flush=True)
             except (OSError, ValueError) as e:
                 self.kc_why = f"{type(e).__name__}: {str(e)[:300]}"
                 print(tr("⚠ gate: the kernel cover could not load ({e})", e=self.kc_why), flush=True)
                 return
-            self._kc_mode, self._kc_at = None, {"admins": 0.0, "mounted": 0.0, "agents": 0.0}
-            self.kc_thread = threading.Thread(target=self._kc_loop, name="arx-kcover", daemon=True)
-            self.kc_thread.start()
-        now = time.monotonic()
         try:
-            at = self._kc_at
-            if now - at["admins"] >= 5.0 or mode != self._kc_mode:
-                at["admins"] = now
-                self._kc_admins = kguard.read_admins()
-                self.kc.set_policy(mode, self._kc_admins)
-                self._kc_mode = mode
-            if now - at["mounted"] >= 30.0:
-                at["mounted"] = now
-                self.kc.set_mounted(kguard.mounted_devs())
-            if now - at["agents"] >= 10.0:
-                at["agents"] = now
-                self.kc.set_agents(kguard.agent_sockets())
+            self.kc.set_policy(st["enforce_hooks"] if mode == "enforce" else ())
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
+    def set_kernel_state(self, sessions, marked) -> None:
+        """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
+        autenticado (rutas de su cgroup de sesión) y los procesos que escalaron sin razón."""
+        maps = self._session_maps()
+        if maps is None:
+            return
+        ids = set()
+        for path in list(sessions or [])[:1024]:
+            if isinstance(path, str) and re.fullmatch(r"user\.slice/user-\d+\.slice/[A-Za-z0-9@_.:-]+\.scope", path):
+                try:
+                    ids.add(os.stat(os.path.join(CGROUP_ROOT, path)).st_ino)
+                except OSError:
+                    continue
+        try:
+            maps.set_sessions(ids)
+            maps.set_marked(int(p) for p in list(marked or [])[:4096] if isinstance(p, int))
+        except OSError:
+            pass
+
     def _kc_loop(self) -> None:
-        """Cada 200 ms, el contador del núcleo; si cambió, lo apuntado, parado si toca, como eventos del gate."""
+        """Cada 200 ms, los contadores del núcleo; si cambiaron, lo apuntado (parado si toca) como eventos del gate. Cada
+        segundo, quién administra (cada user-<uid>.slice nueva se comprueba al aparecer, y cada loginuid desconocido
+        que sale en un registro); los discos montados cada 30 s y los agentes cada 10 s."""
         from arx.modules import kguard
-        while self.kc is not None:
+        while True:
             time.sleep(kguard.POLL_S)
-            kc = self.kc
-            if kc is None:
-                return
             got, loads = [], []
             try:
-                seq = kc.seq()
-                if seq != kc.last_seq:
-                    kc.last_seq = seq
-                    got = [kguard.act(ev, getattr(self, "_kc_admins", None)) for ev in kc.drain()]
+                now = time.monotonic()
+                at, maps, kc = self._kc_at, self.maps, self.kc
+                if maps is not None and now - at["accounts"] >= 1.0:
+                    at["accounts"] = now
+                    admins_, nonadmins, changed = self.accounts.refresh()
+                    if changed or not getattr(self, "_accounts_set", False):
+                        maps.set_accounts(admins_, nonadmins)
+                        self._accounts_set = True
+                if kc is not None:
+                    if now - at["mounted"] >= 30.0:
+                        at["mounted"] = now
+                        kc.set_mounted(kguard.mounted_devs())
+                    if now - at["agents"] >= 10.0:
+                        at["agents"] = now
+                        kc.set_agents(kguard.agent_sockets())
+                    seq = kc.seq()
+                    if seq != kc.last_seq:
+                        kc.last_seq = seq
+                        got = [kguard.act(ev) for ev in kc.drain()]
                 mg = self.mg
                 if mg is not None and mg.bpf_loads:   # H11: una carga de BPF no espera a los 2 s del repaso
                     mseq = mg.seq()
@@ -348,6 +399,9 @@ class Keeper:
                         loads = mg.loads()
             except Exception:  # noqa: BLE001 - este hilo nunca tumba el gate
                 continue
+            unknown = {e.get("loginuid") for e in got + loads if e.get("class") == "unknown"} - {None}
+            if unknown and getattr(self, "accounts", None) is not None:
+                self.accounts.seen |= unknown   # se comprueban en la vuelta siguiente: lo que venga después ya se sabe
             if got or loads:
                 with self.lock:
                     self.events += [{"at": time.time(), "action": "kcover", **ev} for ev in got]
@@ -397,7 +451,7 @@ class Keeper:
                 self.mg_why = why
                 return
             try:
-                self.mg = modguard.ModGuard()
+                self.mg = modguard.ModGuard(maps=self._session_maps())
                 self.mg_why = None
                 print(tr("▸ gate: module guard in the kernel (bpf-lsm): no kernel code from a session without your "
                          "word, nobody takes Arx's programs"), flush=True)
@@ -408,9 +462,6 @@ class Keeper:
         from arx.modules.selfprofile import section
         try:
             until = self.mod_unlocked_until
-            if self.mg.bpf_loads:   # 0.1.2 (H11): quién administra, para las cargas de programas BPF
-                from arx.modules import kguard
-                self.mg.set_admins(kguard.read_admins())
             with section("modules.set"):
                 self.mg.set(mode == "enforce", modguard.user_slice_id(),
                             time.monotonic_ns() + int((until - time.time()) * 1e9) if until > time.time() else 0)
@@ -419,7 +470,8 @@ class Keeper:
             with section("modules.fds"):
                 fds = self.mg.own_fds() + (list(self.sg.fds) if self.sg is not None else []) + \
                     (self.bt.own_fds() if self.bt is not None else []) + \
-                    (self.kc.own_fds() if self.kc is not None else [])
+                    (self.kc.own_fds() if self.kc is not None else []) + \
+                    (list(self.maps.fds) if getattr(self, "maps", None) is not None else [])
                 if self.extra_fds is not None:
                     try:
                         fds += list(self.extra_fds() or [])
@@ -527,6 +579,9 @@ class Keeper:
             reply = self._refresh_accounts(req, pid)
         elif op == "adopt_accounts":   # rc14: migrar de la palabra a cuentas con el gate en marcha
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
+        elif op == "kcover_state" and pid in _procs_of("arx.service"):   # 0.1.2: sesiones de su/sudo, escaladas
+            self.set_kernel_state(req.get("sessions"), req.get("marked"))
+            reply = {"ok": True}
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
@@ -683,6 +738,9 @@ class Keeper:
         if self.kc is not None:
             kc, self.kc = self.kc, None
             kc.close()
+        if getattr(self, "maps", None) is not None:
+            maps, self.maps = self.maps, None
+            maps.close()
         if self.bt is not None:
             self.bt.close()
             self.bt = None

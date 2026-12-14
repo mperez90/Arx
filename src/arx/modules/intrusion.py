@@ -220,6 +220,12 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
     if kind == "kernel_code_denied":   # rc10: meter código en el kernel desde una sesión (negado): un rootkit
         return EVASION, 4
     if kind in KERNEL_COVER_KINDS:     # 0.1.2 · cobertura-kernel
+        # revisión 0.1.2 (bloque 3, O5): lo de una sesión de administración, o de una que no se pudo comprobar, queda en la
+        # línea de tiempo para la persona y fuera de las historias; y ninguna cuenta se contiene por una señal del
+        # núcleo sin haber comprobado si administra
+        if t.get("admin") or t.get("session") in ("admin", "unknown") or \
+                ("account_admin" in t and t.get("account_admin") is None):
+            return None
         return _KERNEL_COVER_CLASS[kind], sev
     if kind == "kernel_code_load" and sev >= 3:
         return EVASION, 3

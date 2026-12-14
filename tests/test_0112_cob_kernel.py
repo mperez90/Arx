@@ -377,9 +377,63 @@ class Containment(unittest.TestCase):
         self.assertFalse(privwatch._filter_supported("6.5.13"))
 
 
+class AdminSessions(unittest.TestCase):
+    """Bloque 3 (S6): quien administra con `su -` (sin sudo) o con un sudo autorizado, administra esa sesión."""
+    setUp = Elevation.setUp
+    snap = Elevation.snap
+
+    def test_su_that_authenticated_makes_the_session_an_administrators(self):
+        scope = "user.slice/user-1000.slice/session-7.scope"
+        self.p.add(200, 1, 150, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000, cgroup=scope)
+        self.p.add(300, 200, 500, uids=(1000,) * 4, exe="/usr/bin/bash", loginuid=1000, cgroup=scope)
+        self.snap()
+        su = os.path.join(self.p.root, "usr-bin-su")
+        open(su, "w").close()
+        os.rename(su, os.path.join(self.p.root, "su"))
+        su = os.path.join(self.p.root, "su")
+        self.p.add(300, 200, 500, uids=(1000, 0, 0, 0), exe=su, loginuid=1000, cgroup=scope)
+        with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
+            self.assertIsNone(privwatch.on_uid(300, 1000, 0, 0))       # el exec set-uid: aún no autenticó
+            self.assertFalse(privwatch.admin_session(300))
+            self.p.add(300, 200, 500, uids=(0,) * 4, exe=su, loginuid=1000, cgroup=scope)
+            self.assertIsNone(privwatch.on_uid(300, 0, 0, 0))          # uid real 0: autenticó
+        self.assertTrue(privwatch.admin_session(300))
+        self.assertIn(scope, privwatch._admin_scopes)
+        self.assertEqual(privwatch.scan_sessions({0}, connector_ok=True), [])
+
+    def test_sudo_counts_by_the_child_that_runs_the_command_as_root(self):
+        """sudo pone el uid real a 0 antes de mirar sudoers: cuenta su hijo que ejecuta la orden como root."""
+        scope = "user.slice/user-1000.slice/session-8.scope"
+        sudo = os.path.join(self.p.root, "sudo")
+        open(sudo, "w").close()
+        self.p.add(400, 1, 150, uids=(1000,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
+        self.snap()
+        self.p.add(400, 1, 150, uids=(0,) * 4, exe=sudo, loginuid=1000, cgroup=scope)
+        with mock.patch.object(privwatch, "program_reason", lambda pid, exe, want_gid=None, proc=None: "suid"):
+            privwatch.on_uid(400, 0, 0, 0)
+        self.assertFalse(privwatch.admin_session(400))                  # aún no: puede ser que no esté en sudoers
+        self.p.add(401, 400, 160, uids=(0,) * 4, exe="/usr/bin/fdisk", loginuid=1000, cgroup=scope)
+        privwatch.sudo_child_exec(401, 400)
+        self.assertTrue(privwatch.admin_session(401))
+
+
+class LoginRecords(unittest.TestCase):
+    def test_a_loginuid_set_by_something_that_is_not_a_login_program(self):
+        pam = ['type=LOGIN msg=audit(1700000000.1:5): pid=999999901 uid=0 subj=unconfined old-auid=4294967295 '
+               'auid=1000 tty=(none) old-ses=4294967295 ses=3 res=1']
+        forged = ['type=LOGIN msg=audit(1700000000.2:6): pid=999999902 uid=33 old-auid=4294967295 auid=0 '
+                  'tty=(none) old-ses=4294967295 ses=9 res=1']
+        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/sbin/sshd" if "999999901" in p
+                               else "/usr/sbin/php-fpm8.2"):
+            got = kcover.login_records([pam, forged])
+        self.assertEqual([(f["kind"], f["sev"], f["target"]["loginuid"]) for f in got], [("self_tamper", "high", 0)])
+
+
 class Intrusion(unittest.TestCase):
     def test_an_elevation_is_an_unequivocal_privilege_escalation_of_its_origin(self):
         f = {"kind": "uid_elevation", "sev": "crit", "detail": "x", "target": {"user": "test", "pid": 5}}
+        # sin haber comprobado si su cuenta administra, ninguna cuenta se contiene por esto (bloque 3)
+        self.assertIsNone(intrusion.signal_of({**f, "target": {**f["target"], "account_admin": None}}))
         self.assertEqual(intrusion.actor_of(f), ("test", []))
         self.assertEqual(intrusion.signal_of(f), (intrusion.PRIVESC, 4))
         sig = {"cls": intrusion.PRIVESC, "sev": 4, "kind": "uid_elevation"}
@@ -419,11 +473,13 @@ class KernelPrograms(unittest.TestCase):
     OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
            "cred_uid": 4, "cred_euid": 20, "cred_suid": 12, "cred_fsuid": 32, "cred_gid": 12, "cred_egid": 28,
            "cred_sgid": 20, "cred_fsgid": 36, "f_mode": 20, "f_inode": 32, "i_mode": 0, "i_rdev": 60,
-           "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8,
+           "i_ino": 64, "d_inode": 48, "unix_path": 760, "path_dentry": 8, "group_leader": 1440,
+           "start_boottime": 1728,
            "arg": {"setuid": {"new": 0, "old": 1}, "setgid": {"new": 0, "old": 1}, "setgroups": {"new": 0, "old": 1},
                    "ptrace": {"child": 0, "mode": 1}, "blk": {"file": 0},
                    "agent": {"other": 1}, "userns": {}}}
-    FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log"), 3)}
+    FDS = {k: n for n, k in enumerate(("state", "seq", "admins", "victims", "mounted", "agents", "log", "marked",
+                                       "nonadmins", "sessions"), 3)}
 
     def test_they_assemble_with_and_without_loginuid(self):
         for hook in kguard.HOOKS:
@@ -444,32 +500,72 @@ class KernelPrograms(unittest.TestCase):
         self.assertFalse(denies("userns"))
         self.assertFalse(denies("setuid", task_btf=False))
 
+    def test_the_session_class_is_decided_in_the_kernel(self):
+        code = kguard.program("blk", self.OFF, self.FDS)
+        loads = [code[i:i + 8] for i in range(0, len(code), 8) if code[i] == 0x18]
+        fds = {struct.unpack("<i", op[4:])[0] for op in loads}
+        self.assertTrue({self.FDS[k] for k in ("marked", "nonadmins", "admins", "sessions")} <= fds)
+
     def test_decode_and_who_is_stopped(self):
-        value = struct.pack("<QQQQQQQQ", 2, 99, (1000 << 32) | 0, 501, 7, 722, 0, 1) + b"python3".ljust(16, b"\0") \
-            + b"sshd".ljust(16, b"\0")
+        value = struct.pack("<QQQQQQQQQ", 2, 99, (1000 << 32) | 0, 501, 7, 722, 0, 1 | (kguard.CLS_NONADMIN << 8),
+                            12_340_000_000) + b"python3".ljust(16, b"\0") + b"sshd".ljust(16, b"\0")
         ev = kguard.decode(struct.pack("<Q", (2 << 32) | 4803), value)
-        self.assertEqual((ev["hook"], ev["pid"], ev["uid"], ev["loginuid"], ev["denied"], ev["comm2"]),
-                         ("ptrace", 4803, 0, 501, True, "sshd"))
-        self.assertTrue(kguard.should_stop({**ev, "pid": 4803}, {0}))
-        self.assertFalse(kguard.should_stop({**ev, "pid": 4803}, {0, 501}))   # sesión de administración
-        blk = {"hook": "blk", "pid": 9, "loginuid": None, "denied": False}
-        self.assertTrue(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}, {0}))
-        self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/sbin/sgdisk"}, {0}))   # crecer una partición
-        self.assertFalse(kguard.should_stop({"hook": "ptrace", "pid": 9, "loginuid": None, "denied": False}, {0}))
-        self.assertFalse(kguard.should_stop({"hook": "userns", "pid": 9, "loginuid": 5, "denied": False}, {0}))
+        self.assertEqual((ev["hook"], ev["pid"], ev["uid"], ev["loginuid"], ev["denied"], ev["class"], ev["comm2"],
+                          ev["birth_ns"]), ("ptrace", 4803, 0, 501, True, "nonadmin", "sshd", 12_340_000_000))
+        self.assertTrue(kguard.should_stop(ev))
+        # una sesión de administración o una desconocida nunca se para (bloque 3)
+        self.assertFalse(kguard.should_stop({**ev, "class": "admin"}))
+        self.assertFalse(kguard.should_stop({**ev, "class": "unknown"}))
+        # un servicio: solo si lo negó el núcleo o corre desde un sitio temporal (bloque 11)
+        blk = {"hook": "blk", "pid": 9, "loginuid": None, "denied": False, "class": "service"}
+        self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}))
+        self.assertTrue(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper"}))
+        self.assertFalse(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper", "mode": "nolu"}))   # bloque 10
+        self.assertFalse(kguard.should_stop({"hook": "ptrace", "pid": 9, "denied": False, "class": "service"}))
+        self.assertFalse(kguard.should_stop({"hook": "userns", "pid": 9, "denied": False, "class": "nonadmin"}))
+        # la identidad por el nacimiento (S11): 12,34 s desde el arranque son 1234 ticks a 100 Hz
+        with mock.patch.object(kguard, "_clk_tck", return_value=100):
+            self.assertTrue(kguard.same_birth(4803, 12_340_000_000, 1234))
+            self.assertFalse(kguard.same_birth(4803, 12_340_000_000, 1300))
 
     def test_findings_of_each_hook(self):
         base = {"action": "kcover", "pid": 10, "uid": 0, "comm": "x", "exe": "/tmp/x", "n": 1}
-        got = kguard.findings([{**base, "hook": "setuid", "denied": True, "loginuid": 1000, "a": 1000},
-                               {**base, "hook": "ptrace", "denied": False, "loginuid": None, "a": 722,
-                                "comm2": "sshd"},
-                               {**base, "hook": "blk", "denied": True, "loginuid": 1000, "a": (254 << 20) | 0},
-                               {**base, "hook": "agent", "denied": False, "loginuid": 501, "admin": True, "a": 1000},
-                               {**base, "hook": "userns", "loginuid": 1000, "uid": 1000}])
+        from arx.modules import provenance
+        with mock.patch.object(provenance, "package_of", lambda exe: "pkg" if exe.startswith("/usr/") else None):
+            got = kguard.findings([
+                {**base, "hook": "setuid", "denied": True, "loginuid": 1000, "a": 1000, "class": "nonadmin"},
+                {**base, "hook": "ptrace", "denied": False, "loginuid": None, "a": 722, "comm2": "sshd",
+                 "class": "service"},
+                {**base, "hook": "ptrace", "denied": False, "loginuid": None, "a": 722, "comm2": "sshd",
+                 "class": "service", "exe": "/usr/sbin/kcarectl"},                 # EDR, KernelCare (O10)
+                {**base, "hook": "blk", "denied": True, "loginuid": 1000, "a": (254 << 20) | 0, "class": "nonadmin"},
+                {**base, "hook": "agent", "denied": False, "loginuid": 501, "a": 1000, "class": "admin"},
+                {**base, "hook": "blk", "denied": False, "loginuid": 1002, "a": 8 << 20, "class": "unknown"},
+                {**base, "hook": "userns", "loginuid": 1000, "uid": 1000}])
         self.assertEqual([(f["kind"], f["sev"]) for f in got],
-                         [("uid_elevation", "crit"), ("memory_access", "crit"), ("disk_wipe", "crit"),
-                          ("agent_hijack", "high")])
-        self.assertIn("254:0", got[2]["detail"])
+                         [("uid_elevation", "crit"), ("memory_access", "crit"), ("memory_access", "high"),
+                          ("disk_wipe", "crit"), ("agent_hijack", "info"), ("disk_wipe", "med")])
+        self.assertIn("254:0", got[3]["detail"])
+        # O5: lo de una sesión de administración o una desconocida no entra en ninguna historia de intrusión
+        self.assertIsNone(intrusion.signal_of(got[4]))
+        self.assertIsNone(intrusion.signal_of(got[5]))
+        self.assertEqual(intrusion.signal_of(got[0])[0], intrusion.PRIVESC)
+
+    def test_accounts_are_checked_when_their_session_appears(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "user.slice", "user-1000.slice"))
+        judged = []
+        acc = kguard.Accounts(cgroup_root=root, judge=lambda uid: judged.append(uid) or uid == 1000)
+        admins_, nonadmins, changed = acc.refresh()
+        self.assertEqual((set(admins_), nonadmins, changed), ({1000}, set(), True))
+        self.assertEqual(admins_[1000], os.stat(os.path.join(root, "user.slice", "user-1000.slice")).st_ino)
+        os.makedirs(os.path.join(root, "user.slice", "user-1001.slice"))     # una sesión nueva: al momento
+        admins_, nonadmins, changed = acc.refresh(extra=[1500])
+        self.assertEqual((nonadmins, changed), ({1001, 1500}, True))
+        self.assertEqual(admins_.get(1500), None)
+        self.assertEqual(acc.refresh()[2], False)                             # sin cambios, no se vuelve a juzgar
+        self.assertEqual(judged.count(1000), 1)
 
     def test_mounted_disks_include_the_whole_disk_and_what_is_below(self):
         sysd = tempfile.mkdtemp()
@@ -510,7 +606,8 @@ class BpfLoads(unittest.TestCase):
         off = {"hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {"read": 1, "load": 0, "bpf": 0, "attr": 1},
                "loginuid": 2000}
         plain = modguard.bpf_program(off, 5, 6, 7)
-        loads = modguard.bpf_program(off, 5, 6, 7, 8, 9, 10, 11)
+        maps = {"marked": 12, "nonadmins": 13, "admins": 14, "sessions": 15}
+        loads = modguard.bpf_program(off, 5, 6, 7, 8, maps, 10, 11)
         self.assertGreater(len(loads), len(plain))
         self.assertEqual(len(loads) % 8, 0)
 

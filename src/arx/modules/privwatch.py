@@ -67,6 +67,11 @@ SENSITIVE_VICTIMS = frozenset({"sshd", "sshd-session", "sshd-auth", "sudo", "su"
                                "systemd-logind", "polkitd", "login", "passwd", "unix_chkpwd", "sssd", "sssd_be",
                                "gnome-keyring-d", "keepassxc", "vault", "krb5kdc"})
 _SUDO = ("sudo", "sudo-rs")
+# Revisión 0.1.2 (S6, bloque 3): una sesión que se hizo root con uno de estos, autenticado, la administra quien la abrió
+# (el Debian clásico sin sudo: se administra con `su -`). su, doas y pkexec ponen el uid real a 0 solo tras autenticar;
+# sudo lo hace antes (para leer sudoers), así que de sudo cuenta el hijo que ejecuta la orden como root.
+AUTH_IN_PLACE = ("su", "doas", "pkexec")
+_SESSION_SCOPE = re.compile(r"^(user\.slice/user-\d+\.slice/[A-Za-z0-9@_.:-]+\.scope)(?:/|$)")
 
 _lock = threading.Lock()
 # tgid → (real, efectivo, guardado, de ficheros) de uid y de gid; None donde no se sabe. Revisión de seguridad 0.1.2
@@ -81,6 +86,8 @@ _userns: collections.deque = collections.deque(maxlen=NOTES_MAX)
 _reported: collections.OrderedDict = collections.OrderedDict()  # (pid, nacimiento) ya avisados por el barrido
 _marked: dict = {}             # tgid → la escalada sin razón de la que viene (se hereda en cada fork)
 _inherited: dict = {}          # (pid, nacimiento) de la escalada → cuántos hijos heredaron su marca
+_admin_scopes: dict = {}       # cgroup de sesión → {uid, at}: se hizo root con su/sudo/doas/pkexec autenticado
+_sudo_root: dict = {}          # pid de un sudo que ya es root → nacimiento (su hijo que ejecuta como root dirá el resto)
 _state: dict = {"since": None, "events": 0, "uid": 0, "gid": 0, "ptrace": 0, "elevations": 0, "stopped": 0,
                 "lost": 0, "lost_at": 0.0, "known_suid": frozenset(), "known_fcaps": frozenset(), "admins": None,
                 "wake": None, "proc": "/proc", "latency_ms": None}
@@ -125,6 +132,7 @@ def feed(data: bytes, enforce=None) -> None:
                 _creds.pop(b, None)
                 _gcreds.pop(b, None)
                 _marked.pop(b, None)
+                _sudo_root.pop(b, None)
     except Exception:  # noqa: BLE001 - el hilo del conector no se cae por un aviso raro
         return
 
@@ -576,6 +584,8 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
     _remember(_creds, tgid, new)
     if not _has0(new):
         return None
+    if ruid == 0 and prev is not None and prev[0] not in (0, None):
+        _auth_root(tgid)   # pasa a uid real 0: ¿un su/doas/pkexec autenticado, o un sudo?
     if prev is not None and _has0(prev):
         return None   # vuelve a un 0 que ya tenía (smbd, squid, un set-uid que suelta y recupera)
     if prev is None and (ruid == 0 or raced):
@@ -583,6 +593,59 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
         # no se sabe qué tenía. Con algo sabido (la foto, su fork) sí se juzga, también con carrera: un 0 nuevo es nuevo
         return None
     return _judge(tgid, prev, ts, enforce, "uid")
+
+
+def _auth_root(tgid: int) -> None:
+    base = os.path.basename(_exe(tgid))
+    if base in AUTH_IN_PLACE:
+        note_admin_session(tgid)
+    elif base in _SUDO:
+        st = _stat(tgid)
+        if st and len(_sudo_root) < 256:
+            _sudo_root[tgid] = st[1]
+
+
+def sudo_child_exec(pid: int, ppid: int | None) -> None:
+    """Del exec (kexec), solo mientras haya un sudo que ya es root: el hijo de ese sudo que ejecuta otra cosa como root
+    es la orden autorizada; su sesión la administra quien la abrió."""
+    if not _sudo_root or ppid not in _sudo_root:
+        return
+    st = _stat(ppid)
+    if not st or st[1] != _sudo_root.get(ppid):
+        _sudo_root.pop(ppid, None)
+        return
+    status = _status(pid)
+    if status and status["uid"][0] == 0 and os.path.basename(_exe(pid)) not in _SUDO:
+        note_admin_session(pid)
+
+
+def note_admin_session(pid: int) -> None:
+    m = _SESSION_SCOPE.match(_cgroup(pid))
+    if not m:
+        return
+    lu = _loginuid(pid)
+    new = m.group(1) not in _admin_scopes
+    _admin_scopes[m.group(1)] = {"uid": lu, "at": time.time()}
+    while len(_admin_scopes) > 512:
+        _admin_scopes.pop(next(iter(_admin_scopes)))
+    if new and _state.get("wake"):
+        try:
+            _state["wake"]("admin-session")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def admin_session(pid: int, proc: str | None = None) -> bool:
+    """¿Está ese proceso en una sesión que se hizo root autenticándose?"""
+    m = _SESSION_SCOPE.match(_cgroup(pid, proc))
+    return bool(m) and m.group(1) in _admin_scopes
+
+
+def kernel_state() -> dict:
+    """Lo que el gate necesita saber de aquí: las sesiones de administración por su/sudo y lo que escaló sin razón."""
+    for path in [p for p in _admin_scopes if not os.path.isdir(f"/sys/fs/cgroup/{p}")]:
+        _admin_scopes.pop(path, None)   # la sesión ya terminó
+    return {"sessions": sorted(_admin_scopes), "marked": sorted(_marked)[:4096]}
 
 
 def on_gid(tgid: int, rgid: int, egid: int, ts: int = 0, enforce=None, tid: int | None = None) -> dict | None:
@@ -854,7 +917,7 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
     return {"kind": "gid_elevation" if what == "gid" else "uid_elevation", "sev": "crit" if crit else "high",
             "detail": detail, "why": why, "harm": [tr("it became root (or took a privileged group) with no reason")],
             "target": {"pid": tgid, "start": birth, "births": {str(tgid): birth}, "exe": exe, "ppid": ppid,
-                       "parent_exe": parent, "uid": origin,
+                       "parent_exe": parent, "uid": origin, "account_admin": _is_admin(origin),
                        "user": user, "via": via, "stopped": stopped, **({"gid": gid} if gid is not None else {}),
                        **({"latency_ms": latency} if latency is not None else {})},
             "fp_key": f"{'gid' if what == 'gid' else 'uid'}_elevation|{exe}|{who}|{tgid}|{birth}"}
@@ -981,7 +1044,7 @@ def scan_sessions(admins, connector_ok: bool, proc: str | None = None) -> list[d
     out, suspects = [], {}
     for pid in pids:
         lu = _loginuid(pid, proc)
-        if lu is None or lu == 0 or _is_admin(lu) is not False:
+        if lu is None or lu == 0 or _is_admin(lu) is not False or admin_session(pid, proc):
             continue
         try:
             tids = [int(t) for t in os.listdir(f"{proc}/{pid}/task") if t.isdigit()]
@@ -1102,7 +1165,7 @@ def status() -> dict:
 def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _lock:
-        for c in (_creds, _gcreds, _why, _reported, _marked, _inherited):
+        for c in (_creds, _gcreds, _why, _reported, _marked, _inherited, _admin_scopes, _sudo_root):
             c.clear()
         _pending.clear()
         _verify.clear()

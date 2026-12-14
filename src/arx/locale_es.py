@@ -7306,6 +7306,16 @@ ES = {
         "{exe} (pid {pid}) nació de un proceso de la cuenta {who} que acababa de hacerse root sin razón: lleva la misma escalada",
     "an exploit forks right after becoming root so that its root child survives the stop; the child is part of the same escalation":
         "un exploit hace fork justo después de hacerse root para que su hijo root sobreviva a la parada; el hijo es parte de la misma escalada",
+    "{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and it is not a login program":
+        "{exe} (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new}, y no es un programa de inicio de sesión",
+    "the login session is how Arx tells an administrator from someone who is not; a service that sets its own is trying to pass for someone else":
+        "la sesión de inicio es como Arx distingue a quien administra de quien no; un servicio que se pone la suya intenta hacerse pasar por otro",
+    "loaded without the login session (only records): {e}":
+        "cargado sin la sesión de inicio (solo apunta): {e}",
+    "{who} loaded a BPF program ({type}, {n} instructions) from a session Arx could not classify yet":
+        "{who} cargó un programa BPF ({type}, {n} instrucciones) desde una sesión que Arx aún no pudo comprobar",
+    "⚠ gate: the kernel cover runs without the login session on this kernel ({hooks}): it only records, it refuses nothing":
+        "⚠ gate: la cobertura del núcleo corre sin la sesión de inicio en este núcleo ({hooks}): solo apunta, no niega nada",
     "io_uring off":
         "io_uring apagado",
     "io_uring only for root":
