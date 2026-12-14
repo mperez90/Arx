@@ -92,10 +92,14 @@ install -D -m 0644 $TOP/stage/arx-archive-keyring.asc %{buildroot}/usr/lib/arx/k
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
-# 05-A10: con un tope de 20 s; si no contesta (124), no estorba
+# 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado»
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 if [ "\$1" -ge 2 ] && [ -x /usr/bin/arx ] && \$T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
   rc=0; \$T /usr/bin/arx authorize-upgrade --check upgrade --to "$VERSION" || rc=\$?
+  if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
+    echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
+  fi
   [ "\$rc" = 3 ] && exit 1
 fi
 MARK=/run/arx/package-upgrade-active
@@ -166,8 +170,12 @@ exit 0
 # unidades, drop-ins y tabla nft se van (como el prerm del .deb)
 # rc14: quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade --remove). Solo «negado» (3) aborta
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 if [ "\$1" -eq 0 ]; then
   rc=0; \$T /usr/bin/arx authorize-upgrade --check remove || rc=\$?
+  if { [ "\$rc" = 124 ] || [ "\$rc" = 137 ]; } && governed; then
+    echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
+  fi
   [ "\$rc" = 3 ] && exit 1
 fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then

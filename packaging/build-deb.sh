@@ -84,11 +84,15 @@ cat > "$PKG/DEBIAN/preinst" <<'EOF'
 set -e
 # rc14: bajar de versión solo con el permiso de una cuenta (sudo arx authorize-upgrade --to <versión>). Lo comprueba
 # el Arx instalado (aún el anterior); uno anterior a 0.1.0 no sabe de permisos. Solo «negado» (3) aborta.
-# 05-A10: con un tope de 20 s; si no contesta (124), no estorba, como el resto de fallos que no son «negado».
+# 05-A10: con un tope de 20 s; si no contesta (124/137), no estorba, salvo con cuentas (S-H3): entonces es «negado».
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 if [ "$1" = "upgrade" ] && [ -x /usr/bin/arx ] && $T /usr/bin/arx authorize-upgrade --help >/dev/null 2>&1; then
   rc=0; $T /usr/bin/arx authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@" || rc=$?
-  [ "$rc" = 124 ] && echo "arx: the upgrade permit check did not answer in 20 s; not blocking" >&2
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+    if governed; then echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; rc=3
+    else echo "arx: the upgrade permit check did not answer in 20 s; not blocking" >&2; fi
+  fi
   [ "$rc" = 3 ] && exit 1
 fi
 # Un zipapp no es un ELF: zipimport vuelve a abrir /usr/lib/arx/arx.pyz en cada import perezoso, así que el
@@ -186,14 +190,21 @@ set -e
 # Sin Arx no queda nada suyo: lo que confinó recupera la red, y sus units, drop-ins y tabla nft se van.
 # rc14: bajar de versión o quitar Arx, solo con el permiso de una cuenta (sudo arx authorize-upgrade). Solo «negado»
 # (3) aborta: un Arx roto se puede quitar.
-# 05-A10: la consulta del permiso, con un tope de 20 s (si no contesta, no estorba)
+# 05-A10: la consulta del permiso, con un tope de 20 s (si no contesta, no estorba; con cuentas, S-H3, es «negado»)
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 20"
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
+late() {   # 124/137: el tope; con cuentas, «negado»
+  if governed; then echo "arx: the permit check did not answer in 20 s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2; return 0; fi
+  return 1
+}
 if [ "$1" = "upgrade" ] && [ -n "$2" ]; then
   rc=0; $T arx authorize-upgrade --check upgrade --to "$2" || rc=$?
+  { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
   [ "$rc" = 3 ] && exit 1
 fi
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   rc=0; $T arx authorize-upgrade --check remove || rc=$?
+  { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
   [ "$rc" = 3 ] && exit 1
   if [ -d /run/systemd/system ]; then
     rc=0; arx service uninstall >/dev/null 2>&1 || rc=$?

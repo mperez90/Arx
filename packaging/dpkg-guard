@@ -15,6 +15,10 @@
 case "${DPKG_HOOK_ACTION:-}" in remove|purge|configure|triggers|trigproc) exit 0 ;; esac
 GUARD_TIMEOUT=20
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout -k 5 $GUARD_TIMEOUT"
+# Con cuentas (revisión 0.1.2, S-H3), un tope agotado es «negado»: la lentitud se puede provocar (un DNS lento, la
+# salida retenida) y «no estorba» solo vale para un Arx roto o ausente. Arx decide antes de avisar, así que el tope solo
+# se agota si Arx de verdad no contesta: se arregla Arx (systemctl status arx) y se repite.
+governed() { grep -qs '"accounts_since"' /etc/arx/config.json || grep -qs '"accounts": *{ *"' /etc/arx/accounts.json; }
 
 # la línea de órdenes del dpkg que nos llama (este script es hijo de un sh que es hijo de dpkg)
 pid=$PPID
@@ -42,7 +46,12 @@ check() {   # $1: un fichero regular; 3 si es un Arx anterior sin permiso
   rc=0
   $T /usr/bin/arx authorize-upgrade --check upgrade --to "$v" || rc=$?
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-    msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s; not blocking dpkg"
+    if governed; then
+      msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)"
+      rc=3
+    else
+      msg="arx: the upgrade permit check did not answer in ${GUARD_TIMEOUT} s; not blocking dpkg"
+    fi
     echo "$msg" >&2
     command -v logger >/dev/null 2>&1 && logger -t arx-dpkg-guard -p auth.warning "$msg" 2>/dev/null
   fi

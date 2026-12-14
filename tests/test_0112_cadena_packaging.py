@@ -143,8 +143,10 @@ class DpkgGuardTimeout(unittest.TestCase):
             f.write(GUARD_STUB)
         os.chmod(arx, 0o755)
         self.guard = os.path.join(self.d, "dpkg-guard")
+        self.etc = os.path.join(self.d, "etc-arx")
+        os.makedirs(self.etc)
         with open(self.guard, "w") as f:
-            f.write(read("packaging/dpkg-guard").replace("/usr/bin/arx", arx)
+            f.write(read("packaging/dpkg-guard").replace("/usr/bin/arx", arx).replace("/etc/arx", self.etc)
                     .replace("GUARD_TIMEOUT=20", "GUARD_TIMEOUT=1"))
         pkg = os.path.join(self.d, "pkg")
         os.makedirs(os.path.join(pkg, "DEBIAN"))
@@ -164,6 +166,15 @@ class DpkgGuardTimeout(unittest.TestCase):
         r, took = self.run_dpkg("slow")
         self.assertIn("GUARD=0", r.stdout, r.stderr)
         self.assertIn("did not answer in 1 s; not blocking", r.stderr)
+        self.assertLess(took, 15)
+
+    def test_with_accounts_an_arx_that_does_not_answer_counts_as_a_refusal(self):
+        """S-H3: la lentitud se puede provocar (DNS, la salida retenida). Con cuentas, el tope agotado es «negado»."""
+        with open(os.path.join(self.etc, "config.json"), "w") as f:
+            f.write('{"accounts_since": 1797000000}')
+        r, took = self.run_dpkg("slow")
+        self.assertIn("GUARD=1", r.stdout, r.stderr)
+        self.assertIn("governed by Arx accounts", r.stderr)
         self.assertLess(took, 15)
 
     def test_a_denial_still_stops_dpkg(self):
@@ -272,6 +283,9 @@ class PackageKeyring(unittest.TestCase):
         self.assertIn("%postun", rpm)
         for text in (deb, rpm, read("packaging/dpkg-guard")):
             self.assertIn("timeout -k 5", text)
+            # S-H3: con cuentas, el tope agotado (124, o 137 tras el KILL) es «negado»
+            self.assertIn('"accounts_since"', text)
+            self.assertIn("governed by Arx accounts", text)
 
 
 if __name__ == "__main__":

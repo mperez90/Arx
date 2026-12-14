@@ -201,7 +201,7 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
         return 1
     if args.check:
         import sys
-        ok, msg = up.check(args.check, args.to)
+        ok, msg = up.check(args.check, args.to, background=True)   # S-H3: decide antes de avisar
         if msg:
             print(msg, file=sys.stderr)
         return 0 if ok else 3   # 3 = negado: lo único que hace abortar al paquete (un Arx roto no bloquea quitarlo)
