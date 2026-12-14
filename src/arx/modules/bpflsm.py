@@ -543,13 +543,18 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # del destino.
 CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
-CG_FILES = ("cgroup.kill", "cgroup.freeze")
+CG_FILES = ("cgroup.kill", "cgroup.freeze", "cgroup.procs", "cgroup.threads")
+# Revisión 0.1.2 (S2): `cgroup.procs` y `cgroup.threads` también. Root metía su pid en el cgroup de Arx y pasaba por
+# Arx (la identidad ya no depende de eso: es el MainPID de systemd y su linaje), y además gastaría la memoria y las
+# tareas del techo de Arx. Escribirlos solo puede systemd, que coloca ahí los procesos al arrancar la unidad (negárselo
+# dejaría a Arx sin volver tras un fallo): su rol propio, ROLE_PROCS, deja pasar al pid 1 siempre.
+CG_PROCS_FILES = ("cgroup.procs", "cgroup.threads")
 HARMLESS_SIGNALS = (0, 17, 18, 23, 28)
 SIGTERM = 15
 PTRACE_MODE_ATTACH = 0x02
 PTRACE_MARK = 255          # en `tries`, «señal» 255 = un ptrace
 CG_MARK = 254              # 254 = escribir en cgroup.kill/freeze/procs de Arx
-ROLE_GUARD, ROLE_GATE = 1, 2
+ROLE_GUARD, ROLE_GATE, ROLE_PROCS = 1, 2, 3
 MAX_SELF = 512
 TRIES_VALUE = 48           # veces, señal, destino, uid/gid, comm[16]
 
@@ -593,6 +598,7 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
+            ("jeq_imm", 4, ROLE_PROCS, "allow"),   # cgroup.procs/threads: systemd coloca los procesos de la unidad
             ("jeq_imm", 4, ROLE_GATE, "allow"),
             ("jne_imm", 3, 0, "allow"),
         ]

@@ -357,7 +357,12 @@ class Uninstall(Base):
             os.makedirs(os.path.join(root, unit))
             with open(os.path.join(root, unit, "cgroup.procs"), "w") as f:
                 f.write(pids)
-        self.assertEqual(selfprotect.arx_procs(root), {100: 1, 101: 1, 200: 2})
+        # 0.1.2 (S2): estar en el cgroup no basta; son el MainPID de systemd y su descendencia
+        mains = {"arx.service": 100, "arx-gate.service": 200}
+        ppid = {100: 1, 101: 100, 200: 1}
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit: mains[unit]), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (ppid.get(pid, 0), 1) if pid in ppid else None):
+            self.assertEqual(selfprotect.arx_procs(root), {100: 1, 101: 1, 200: 2})
 
 
 if __name__ == "__main__":

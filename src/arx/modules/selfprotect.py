@@ -190,9 +190,10 @@ def _descendants(d: str) -> int | None:
     return None
 
 
-def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
-    """Los procesos de la unidad y de sus cgroups de dentro. rc12: el gate lo pide cada 2 s y os.walk listaba los ~35
-    ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los hay."""
+def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
+    """Los procesos del cgroup de la unidad y de sus cgroups de dentro. rc12: el gate lo pide cada 2 s y os.walk listaba
+    los ~35 ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los
+    hay. Estar aquí NO es ser Arx (revisión S2): ver `_procs_of`."""
     out: list[int] = []
     stack = [os.path.join(root, unit)]
     while stack:
@@ -210,6 +211,105 @@ def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
         except OSError:
             continue
     return out
+
+
+# ── quién es Arx: el MainPID de systemd y su descendencia (revisión 0.1.2, S2) ──
+# La pertenencia al cgroup la escribe cualquiera con root (cgroup.procs, un subgrupo, un ExecReload). La identidad es:
+#   · el MainPID que systemd da para la unidad (`NotifyAccess=main`: solo ese proceso lo puede cambiar), con el
+#     ejecutable (un intérprete de Python) y los argumentos de Arx (`… arx … guard` o `… gate run`): un drop-in que
+#     cambie ExecStart no hace «Arx» a su programa;
+#   · y lo que desciende de él por ppid (lo que lanza: nft, journalctl…). Nadie se hace hijo de un proceso ajeno.
+# El número del MainPID se pide a systemd solo cuando cambia (el que se recuerda murió, o su comienzo ya no cuadra:
+# un pid reciclado); en cada repaso solo se leen /proc/<pid>/stat de los miembros del cgroup.
+_main_cache: dict = {}
+_ROLE_ARGS = {"arx.service": ("guard",), "arx-gate.service": ("gate", "run")}
+
+
+def _stat(pid: int) -> tuple[int, int] | None:
+    """(ppid, comienzo en ticks) de /proc/<pid>/stat, o None si ya no existe."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+        rest = raw.rsplit(")", 1)[1].split()
+        return int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _exe_argv(pid: int) -> tuple[str, list[str]] | None:
+    try:
+        exe = os.path.realpath(f"/proc/{int(pid)}/exe")
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        return exe, argv
+    except (OSError, ValueError):
+        return None
+
+
+def _systemd_main(unit: str) -> int | None:
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", unit], capture_output=True, text=True,
+                           timeout=5)
+        pid = int((r.stdout or "").strip() or 0)
+        return pid if pid > 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _looks_like_arx(pid: int, unit: str) -> bool:
+    got = _exe_argv(pid)
+    if not got:
+        return False
+    exe, argv = got
+    if not os.path.basename(exe).startswith("python"):
+        return False
+    marks = [os.path.basename(a) for a in argv[:4]]
+    if not any(m == "arx" or m.startswith("arx.") or m == "arx.cli" for m in marks):
+        return False
+    want = _ROLE_ARGS.get(unit, ())
+    return all(w in argv for w in want)
+
+
+def _main_pid(unit: str) -> int | None:
+    """El MainPID de la unidad, comprobado (Arx de verdad y el mismo proceso que la última vez)."""
+    hit = _main_cache.get(unit)
+    if hit:
+        st = _stat(hit[0])
+        if st and st[1] == hit[1]:
+            return hit[0]
+        _main_cache.pop(unit, None)
+    pid = _systemd_main(unit)
+    st = _stat(pid) if pid else None
+    if not st or not _looks_like_arx(pid, unit):
+        return None
+    _main_cache[unit] = (pid, st[1])
+    return pid
+
+
+def _descends(pid: int, main: int, depth: int = 32) -> bool:
+    p = pid
+    for _ in range(depth):
+        if p == main:
+            return True
+        st = _stat(p)
+        if not st or st[0] <= 1:
+            return False
+        p = st[0]
+    return False
+
+
+def _procs_of(unit: str, root: str = CGROUP) -> list[int]:
+    """Los procesos que SON esa unidad de Arx: su MainPID (de systemd, comprobado) y lo que desciende de él, entre los
+    que están en su cgroup."""
+    main = _main_pid(unit)
+    if main is None:
+        return []
+    return [p for p in _cgroup_members(unit, root) if _descends(p, main)]
+
+
+def is_service(pid) -> bool:
+    """¿Ese pid es el guardián o algo que él lanzó?"""
+    return pid is not None and pid in _procs_of("arx.service")
 
 
 CGFILES_EVERY_S = 60.0
@@ -254,7 +354,8 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
             for name in bpflsm.CG_FILES:
                 if name in files:
                     try:
-                        out[os.stat(os.path.join(dirpath, name)).st_ino] = role
+                        out[os.stat(os.path.join(dirpath, name)).st_ino] = \
+                            bpflsm.ROLE_PROCS if name in bpflsm.CG_PROCS_FILES else role
                     except OSError:
                         continue
     for name in ("cgroup.kill", "cgroup.freeze"):
@@ -599,7 +700,7 @@ class Keeper:
             reply = self._unlock(str(req.get("word") or ""), req.get("minutes"), pid)
         elif op == "lock":
             reply = self._unlock_until(0.0, pid, "lock")
-        elif op == "shutdown" and pid in _procs_of("arx.service"):
+        elif op == "shutdown" and is_service(pid):
             self.shutdown = True
             if self.sg is not None:
                 self.sg.allow_systemd(True)
@@ -735,7 +836,7 @@ class Keeper:
         if key not in WATCHED:
             return {"ok": False, "why": "file"}
         g = self._grant(req.get("grant"), pid)
-        service = pid is not None and pid in _procs_of("arx.service")
+        service = is_service(pid)
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":
             try:
