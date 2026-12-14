@@ -196,9 +196,13 @@ exit 0
 EOF
 
 # 05-A7: el mismo .rpm con el mismo SOURCE_DATE_EPOCH (rpm ≥ 4.14): fecha de construcción y de los ficheros fijas, sin
-# el nombre de la máquina que construye
+# el nombre de la máquina que construye.
+# _rpmformat 4 (revisión 0.1.2, lab de la cadena): el runner de la CI (ubuntu-26.04, rpm 6.0.1) construía paquetes v6, y
+# rpmsign solo les pone la firma v6 (etiqueta OPENPGP), que rpm 4.16 no lee: desde v0.1.0, `dnf install arx` del
+# repositorio publicado fallaba en EL9 y Amazon Linux 2023 con «Package arx.noarch.rpm is not signed». Un paquete v4
+# lo instala y lo verifica todo rpm desde 4.14; un rpm anterior a 6 no conoce la macro y no cambia nada.
 if ! rpmbuild --define "_topdir $TOP" --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" \
-     --define "clamp_mtime_to_source_date_epoch 1" -bb "$TOP/SPECS/arx.spec" >"$TOP/build.log" 2>&1; then
+     --define "clamp_mtime_to_source_date_epoch 1" --define "_rpmformat 4" -bb "$TOP/SPECS/arx.spec" >"$TOP/build.log" 2>&1; then
   cat "$TOP/build.log" >&2
   exit 1
 fi

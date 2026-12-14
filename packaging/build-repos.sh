@@ -119,8 +119,11 @@ EOF
 # ── dnf ──
 NAME=$(basename "$RPM")
 cp "$RPM" "$OUT/rpm/$NAME"
-# %__gpg explícito: el rpm de Debian/Ubuntu apunta a /usr/bin/gpg2, que allí no existe.
-rpmsign --addsign --define "__gpg $(command -v gpg)" --define "_gpg_name $FIRST" --define "_gpg_digest_algo sha512" \
+# %__gpg explícito: el rpm de Debian/Ubuntu apunta a /usr/bin/gpg2, que allí no existe. --rpmv4 (rpm ≥ 6): también la
+# firma v4 en la cabecera aunque el paquete fuera v6; sin ella, rpm 4.16/4.19 (EL9, AL2023) lo ven «sin firmar».
+V4=""; rpmsign --help 2>/dev/null | grep -q -- '--rpmv4' && V4="--rpmv4"
+# shellcheck disable=SC2086
+rpmsign --addsign $V4 --define "__gpg $(command -v gpg)" --define "_gpg_name $FIRST" --define "_gpg_digest_algo sha512" \
   "$OUT/rpm/$NAME" >/dev/null
 createrepo_c --quiet "$OUT/rpm"
 gpg --batch --yes --local-user "$FIRST" --digest-algo SHA512 --armor --detach-sign \
@@ -157,4 +160,10 @@ rpmkeys --dbpath "$VERIFY/rpmdb" --import "$OUT/arx-archive-keyring.asc"
 # _pkgverify_level signature: sin él, rpm 4.x da por bueno un paquete SIN firma («digests OK»; comprobado en 4.16/4.19)
 rpmkeys --dbpath "$VERIFY/rpmdb" --define '_pkgverify_level signature' --checksig "$OUT/rpm/$NAME" >/dev/null \
   || { echo "the signed .rpm does not verify with the published key"; exit 1; }
+# El rpm de quien construye puede ver una firma que los clientes no ven: el de la CI (rpm 6) verificaba la firma v6 de un
+# paquete que rpm 4.16 da por no firmado. Lo que cuenta es la firma de cabecera v4 (RSAHEADER), la que leen todos los rpm
+# desde 4.14, y tiene que ser de la llave que firma (id de 16 hex). La CI, además, la verifica con rpm 4.16 (Rocky 9).
+KEYID=$(printf '%s' "${FIRST%!}" | tail -c 16 | tr 'A-F' 'a-f')
+rpm -qp --qf '%{RSAHEADER:pgpsig}\n' "$OUT/rpm/$NAME" 2>/dev/null | grep -qi "key id $KEYID" \
+  || { echo "the .rpm has no v4 header signature by $FIRST: rpm 4.x (EL9, Amazon Linux 2023) would see it unsigned"; exit 1; }
 echo "OK: $OUT (apt $VERSION, rpm $NAME) signed by ${SIGNERS[*]}; Valid-Until in ${VALID_DAYS} d"

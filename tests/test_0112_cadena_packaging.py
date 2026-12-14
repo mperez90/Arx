@@ -249,6 +249,21 @@ class PackageKeyring(unittest.TestCase):
         subprocess.run(["sh", self.script("postrm"), "remove"], capture_output=True, check=True)
         self.assertTrue(os.path.exists(self.k("sources", "arx.sources")))      # apt install arx sigue funcionando
 
+    def test_the_rpm_is_v4_and_its_signature_is_one_every_rpm_reads(self):
+        """Revisión 0.1.2 (lab de la cadena): el runner (rpm 6.0.1) construía paquetes v6 y rpmsign solo les ponía la firma
+        v6; rpm 4.16 (EL9, Amazon Linux 2023) los veía sin firmar y `dnf install arx` del repositorio publicado fallaba
+        desde v0.1.0. El paquete es v4, rpmsign añade la firma v4 si sabe, build-repos exige la de cabecera v4 de la
+        llave que firma, y la CI la verifica con rpm 4.16 antes de publicar."""
+        self.assertIn('--define "_rpmformat 4"', read("packaging/build-rpm.sh"))
+        repos = read("packaging/build-repos.sh")
+        self.assertIn("--rpmv4", repos)
+        self.assertIn("%{RSAHEADER:pgpsig}", repos)
+        self.assertIn('grep -qi "key id $KEYID"', repos)
+        for wf in (".github/workflows/ci.yml", ".github/workflows/repo-refresh.yml"):
+            text = read(wf)
+            self.assertIn("The signed .rpm verifies with rpm 4.16", text, wf)
+            self.assertIn("scripts/ci-image rocky9", text, wf)
+
     def test_both_packages_carry_the_published_key_and_ask_with_a_time_limit(self):
         deb, rpm = read("packaging/build-deb.sh"), read("packaging/build-rpm.sh")
         self.assertIn('pgp.py" dearmor "$ROOT/packaging/arx-archive-keyring.asc"', deb)
