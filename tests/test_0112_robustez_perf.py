@@ -28,6 +28,8 @@ class Base(unittest.TestCase):
         self.d = d
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "c")
+        from arx.modules import logchain
+        logchain._rot_backoff.update(fails=0, until=0.0)
 
 
 @unittest.skipUnless(os.path.isdir("/proc/self"), "sin /proc")

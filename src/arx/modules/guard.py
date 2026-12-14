@@ -103,7 +103,7 @@ LEARNING_KINDS = frozenset({
     "saturation", "sensor_loss", "intrusion", "reverse_shell", "fileless_exec", "attack_tool", "cryptominer",
     "rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
-    "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt"})
+    "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 

@@ -6,7 +6,9 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import json  # noqa: E402
 import shutil  # noqa: E402
+import time  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
@@ -18,7 +20,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from _fulldisk import FullDisk  # noqa: E402
 
 from arx import config  # noqa: E402
-from arx.modules import logchain, response  # noqa: E402
+from arx.modules import logchain, logcursor, response  # noqa: E402
 
 
 class Base(unittest.TestCase):
@@ -34,6 +36,7 @@ class Base(unittest.TestCase):
         logchain._queue.clear()
         logchain._qindex.clear()
         logchain._queue_dropped[0] = 0
+        logchain._rot_backoff.update(fails=0, until=0.0)
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
         config._unwritable_paths.clear()
         config._overlay.clear()
@@ -108,6 +111,259 @@ class StrictByDefault(Base):
                             and any(k.arg == "soft" for k in c.keywords):
                         soft.add(f"{os.path.relpath(path, src)}:{fn.name}")
         self.assertEqual(soft, SOFT_CALLS)
+
+
+T0 = 1_780_000_000.0
+
+
+class LogBase(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.multiple(logchain, ROTATE_BYTES=1500, ROTATE_MIN_BYTES=600, ROTATE_KEEP=12)
+        p.start()
+        self.addCleanup(p.stop)
+        logchain._early_removals.clear()
+
+    def add(self, detail, now):
+        return logchain.append(self.log, {"kind": "incident", "sev": "low", "detail": detail}, now=now)
+
+    def rows(self, f=None):
+        return [json.loads(x) for x in open(f or self.log, "rb").read().splitlines()]
+
+    def anchor(self):
+        a = logchain.anchor()
+        return a["id"], a["ep"], bytes.fromhex(a["key"])
+
+
+# ── bloque 2 · R3/R4/R12: verificación y retención ───────────────────────────
+class Retention(LogBase):
+    def test_r3_an_anchor_still_verifies_after_a_normal_retention(self):
+        """Revisión R3 (poc2): tras borrar la retención el fichero de la época del ancla, cada línea salía como
+        «esta línea se falsificó». Los pasos de la llave van sellados en `log_rotated` y el ancla sigue valiendo."""
+        self.add("a", T0)
+        anchor = self.anchor()
+        with mock.patch.object(logchain, "ROTATE_KEEP", 3):
+            for i in range(60):
+                self.add(f"cosa {i:03d}", T0 + 1200 * (i + 1))    # la llave avanza cada hora, con cabezas distintas
+        self.assertEqual(len(logchain.rotated_files(self.log)), 3)
+        rep = logchain.verify(self.log, anchor_key=anchor, history=True)
+        self.assertTrue(rep["ok"], rep["problems"][:3])
+        self.assertTrue(rep["anchored"])
+        self.assertEqual(rep["mac_ok"], rep["sealed"])
+
+    def test_r3_without_its_key_steps_the_anchor_is_said_to_be_older_never_forged(self):
+        self.add("a", T0)
+        anchor = self.anchor()
+        with mock.patch.object(logchain, "ROTATE_KEEP", 3), mock.patch.object(logchain, "_key_steps_of",
+                                                                             return_value=[]):
+            for i in range(60):
+                self.add(f"cosa {i:03d}", T0 + 1200 * (i + 1))
+        rep = logchain.verify(self.log, anchor_key=anchor, history=True)
+        self.assertTrue(rep["ok"], rep["problems"][:3])
+        self.assertIn("anterior al fichero más viejo", rep["anchor_note"])
+        self.assertFalse(rep["anchored"])
+        self.assertFalse([p for p in rep["problems"] if "falsific" in p["what"]])
+
+    def test_r4_removing_the_oldest_files_is_seen_by_verify_and_by_the_minute_check(self):
+        """Revisión R4 (poc1): borrar los apartados más viejos, o todos, no lo notaba nadie en el servidor."""
+        for i in range(30):
+            self.add(f"cosa {i:03d}", T0 + i)
+        rotated = logchain.rotated_files(self.log)
+        self.assertGreaterEqual(len(rotated), 3)
+        self.assertTrue(logchain.verify(self.log, history=True)["ok"])
+        for p in rotated[:2]:
+            os.unlink(p)
+        rep = logchain.verify(self.log, history=True)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(any("nunca borró" in p["what"] for p in rep["problems"]), rep["problems"])
+        logchain.tick(now=T0 + 100, path=self.log)
+        said = [r for r in self.rows() if r.get("kind") == "log_tamper"]
+        self.assertEqual(len(said), 2)
+        logchain.tick(now=T0 + 160, path=self.log)
+        self.assertEqual(len([r for r in self.rows() if r.get("kind") == "log_tamper"]), 2)   # una vez
+
+    def test_r4_the_retention_writes_its_sealed_record_before_deleting_and_never_without_it(self):
+        with mock.patch.object(logchain, "ROTATE_KEEP", 2):
+            for i in range(20):
+                self.add(f"cosa {i:03d}", T0 + i)
+            before = logchain.rotated_files(self.log)
+            real = logchain.append
+
+            def no_room(path, entry, now=None):
+                if (entry or {}).get("kind") == "log_rotated":
+                    raise OSError(28, "No space left on device")
+                return real(path, entry, now)
+            with mock.patch.object(logchain, "append", no_room):
+                self.assertEqual(logchain._trim_rotated(self.log), [])   # sin registro sellado, no se borra
+            self.assertEqual(logchain.rotated_files(self.log), before)
+        rep = logchain.verify(self.log, history=True)
+        self.assertTrue(rep["ok"], rep["problems"][:2])
+        removed = [n for f in [*logchain.rotated_files(self.log), self.log] for r in self.rows(f)
+                   if r.get("kind") == "log_rotated" for n in r["removed"]]
+        self.assertTrue(removed)
+
+    def test_r4_removing_a_young_file_is_a_medium_warning(self):
+        from arx.modules import vitals
+        vitals.reset()
+        self.addCleanup(vitals.reset)
+        with mock.patch.object(logchain, "ROTATE_KEEP", 2):
+            for i in range(20):
+                self.add(f"cosa {i:03d}", time.time() + i)
+        early = [r for f in [*logchain.rotated_files(self.log), self.log] for r in self.rows(f)
+                 if r.get("kind") == "log_rotated" and r.get("early")]
+        self.assertTrue(early)
+        self.assertEqual(early[0]["sev"], "med")
+        vitals.check_state()
+        got = vitals.take_findings()
+        self.assertEqual({f["kind"] for f in got}, {"log_flooded"})
+        self.assertEqual(got[0]["sev"], "med")
+
+
+# ── bloque 3 · R5: el orden de los apartados es el de la cadena ──────────────
+class Order(LogBase):
+    def test_r5_a_clock_that_goes_back_does_not_reorder_the_files_nor_lose_cursor_lines(self):
+        """Revisión R5 (poc3): el nombre salía del reloj; con el reloj hacia atrás, el apartado nuevo se ordenaba antes
+        y el cursor se lo saltaba (12 líneas perdidas en silencio)."""
+        self.add("a", T0)
+        cur = {"offset": 0, "seq": None, "id": None, "ino": os.stat(self.log).st_ino, "tail": None}
+        for i in range(12):
+            self.add(f"t1 {i:03d}", T0 + 10 + i)
+        for i in range(12):
+            self.add(f"t2 {i:03d}", T0 - 86400 + i)              # NTP, una VM restaurada
+        names = [p.name for p in logchain.rotated_files(self.log)]
+        self.assertEqual(names, sorted(names, key=lambda n: int(n.split("-")[1])))   # el contador manda, no la fecha
+        seen = []
+        for _ in range(200):
+            c = logcursor.revalidate(cur, self.log)
+            lines, new_off, last_seq, _w = logcursor.read_batch(c.get("path") or self.log, c["offset"], 4)
+            if not lines:
+                if c.get("path"):
+                    cur = {**cur, "offset": new_off, "ino": c["ino"]}
+                    continue
+                break
+            seen += [json.loads(x)["detail"] for x in lines]
+            cur = {"offset": new_off, "seq": last_seq, "id": c.get("id"), "ino": c["ino"],
+                   "tail": logcursor.tail_hash(lines[-1].encode())}
+        self.assertEqual(seen, ["a"] + [f"t1 {i:03d}" for i in range(12)] + [f"t2 {i:03d}" for i in range(12)])
+        self.assertTrue(logchain.verify(self.log, history=True)["ok"])
+
+    def test_r5_the_order_comes_from_the_chain_even_with_a_misleading_name(self):
+        for i in range(30):
+            self.add(f"cosa {i:03d}", T0 + i)
+        files = logchain.rotated_files(self.log)
+        self.assertGreaterEqual(len(files), 3)
+        # alguien (o una versión vieja) dejó un nombre que ordenaría mal: la cadena sigue mandando
+        odd = files[-1].with_name("incidents-000000-20991231.jsonl")
+        os.rename(files[-1], odd)
+        nxt = logchain._first_cont(self.log)
+        self.assertEqual(nxt["file"], files[-1].name)     # el actual sigue diciendo el nombre de antes
+        os.rename(odd, files[-1])
+        self.assertEqual([p.name for p in logchain.rotated_files(self.log)], [p.name for p in files])
+
+    def test_r5_trim_removes_the_oldest_by_the_chain(self):
+        with mock.patch.object(logchain, "ROTATE_KEEP", 2):
+            for i in range(12):
+                self.add(f"t1 {i:03d}", T0 + i)
+            for i in range(20):
+                self.add(f"t2 {i:03d}", T0 - 86400 + i)
+        rep = logchain.verify(self.log, history=True)
+        self.assertTrue(rep["ok"], rep["problems"][:2])
+        kept = {r["detail"] for f in [*logchain.rotated_files(self.log), self.log] for r in self.rows(f)
+                if r.get("kind") == "incident"}
+        self.assertIn("t2 019", kept)                              # lo último nunca se borra
+        self.assertNotIn("t1 000", kept)                           # lo más viejo, sí
+
+
+# ── bloque 6 · R9: cursores en todos los ficheros ────────────────────────────
+class Cursors(LogBase):
+    def test_r9_a_witness_asking_for_a_line_in_a_set_aside_file_gets_it_and_its_file(self):
+        for i in range(14):
+            self.add(f"cosa {i:03d}", T0 + i)
+        head = logchain.head()["id"]
+        where, off, exact, lost = logcursor.locate_any(self.log, head, 3)
+        self.assertNotEqual(where, self.log)
+        self.assertEqual((exact, lost), (True, 0))
+        lines = logcursor.read_batch(where, off)[0]
+        self.assertEqual(json.loads(lines[0])["logchain"]["seq"], 4)
+
+    def test_r9_an_exporter_whose_file_was_removed_goes_on_and_says_how_much_it_lost(self):
+        self.add("a", T0)
+        cur = logcursor.end_position(self.log)
+        with mock.patch.object(logchain, "ROTATE_KEEP", 1):
+            for i in range(30):
+                self.add(f"cosa {i:03d}", T0 + i + 1)
+        c = logcursor.revalidate(cur, self.log)
+        self.assertGreater(c.get("gap", 0), 0)
+        oldest = logchain.rotated_files(self.log)[0]
+        self.assertEqual(c.get("path"), str(oldest))               # el siguiente que queda, no el actual
+        first = json.loads(logcursor.read_batch(c["path"], c["offset"])[0][0])
+        self.assertEqual(first["logchain"]["seq"], cur["seq"] + c["gap"] + 1)
+
+
+# ── bloque 7 · R10/R12: cerrojos y rotación ──────────────────────────────────
+class LocksAndRotation(LogBase):
+    def test_r12_verify_while_the_log_rotates(self):
+        """Revisión R12: verify listaba y abría fuera del cerrojo; una rotación a la vez daba «no es el fichero que dejó
+        Arx» falsos. Ahora abre por descriptor dentro del cerrojo."""
+        for i in range(10):
+            self.add(f"cosa {i:03d}", T0 + i)
+        real = logchain._lines_of_fd
+        done = []
+
+        def rotate_meanwhile(fd, limit=None):
+            if not done:
+                done.append(1)
+                with mock.patch.object(logchain, "ROTATE_BYTES", 1):
+                    self.add("durante", T0 + 50)                     # rota mientras verify lee
+            yield from real(fd, limit)
+        with mock.patch.object(logchain, "_lines_of_fd", rotate_meanwhile):
+            rep = logchain.verify(self.log, history=True)
+        self.assertTrue(done)
+        self.assertTrue(rep["ok"], rep["problems"][:3])
+
+    @unittest.skipUnless(os.path.exists("/proc/locks"), "necesita /proc/locks (Linux)")
+    def test_r10_a_stopped_holder_costs_its_full_wait_once(self):
+        """Revisión R10: con un `arx` parado (Ctrl+Z) con el cerrojo, cada llamada esperaba el plazo entero."""
+        import signal
+        import subprocess
+        src = os.path.join(os.path.dirname(__file__), "..", "src")
+        code = ("import sys, time; sys.path.insert(0, %r); from arx import config\n"
+                "with config.locked():\n    print('ok', flush=True); time.sleep(60)\n") % src
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env=os.environ)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline().strip(), "ok")
+        os.kill(proc.pid, signal.SIGSTOP)
+        t = time.monotonic()
+        with self.assertRaises(config.LockTimeout):
+            with config.locked(timeout=1.5):
+                pass
+        self.assertGreaterEqual(time.monotonic() - t, 1.4)
+        t = time.monotonic()
+        with self.assertRaises(config.LockTimeout):
+            with config.locked(timeout=1.5):
+                pass
+        self.assertLess(time.monotonic() - t, 1.0)                  # el mismo parado: casi sin esperar
+        os.kill(proc.pid, signal.SIGCONT)
+        self.assertFalse(config._still_stopped("state"))           # ya no está parado: se espera otra vez
+        proc.kill()
+        proc.wait()
+        with config.locked(timeout=5):
+            pass
+
+    def test_r12_a_rotation_that_always_fails_waits_between_attempts(self):
+        for i in range(5):
+            self.add(f"cosa {i:03d}", T0 + i)
+        shas = []
+        real = logchain._sha_of
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "no")), \
+                mock.patch.object(logchain, "_sha_of", lambda fd, n: shas.append(n) or real(fd, n)), \
+                mock.patch.object(logchain, "ROTATE_BYTES", 100):
+            for i in range(20):
+                self.add(f"más {i:03d}", T0 + 10 + i)
+        self.assertEqual(len(shas), 1)                              # un intento, no veinte SHA-256 de 32 MiB
+        self.assertGreater(logchain._rot_backoff["until"], time.monotonic())
 
 
 SOFT_CALLS = {

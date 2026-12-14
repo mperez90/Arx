@@ -330,7 +330,22 @@ def disk_status() -> dict:
 
 
 # ── estado corrupto (M8) ─────────────────────────────────────────────────────
+def check_log_retention() -> None:
+    """R4: la retención del registro borró un apartado de menos de 30 días: alguien puede estar llenándolo para empujar
+    fuera las pruebas. Aviso medio (lo sellado ya lo dice en `log_rotated`)."""
+    from arx.modules import logchain
+    for ev in logchain.take_early_removals():
+        files = ", ".join(ev.get("files") or [])
+        _queue({"sev": "med", "kind": "log_flooded", "item": files,
+                "detail": tr("the incident log retention had to remove {files} although it was less than {d} days "
+                             "old: something is filling the log fast", files=files, d=logchain.RETENTION_EARLY_DAYS),
+                "why": tr("filling the incident log is a way to push the evidence of an attack out of this server; "
+                          "what already reached the witness or an export is safe"),
+                "target": {"files": ev.get("files")}, "fp_key": f"log_flooded|{files}"})
+
+
 def check_state() -> None:
+    check_log_retention()
     dirs = set()
     for kind in (config.state_dir, config.config_dir):
         try:

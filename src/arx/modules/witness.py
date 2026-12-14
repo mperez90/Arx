@@ -418,6 +418,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             lines, new_off, last_seq, waiting = read_batch(cur.get("path") or path, cur["offset"])
             head = logchain.head()
         extra = {"unsealed_waiting": waiting} if waiting else {}
+        if cur.get("gap"):   # R9: lo que tocaba ya lo borró la retención: el testigo lo anota como hueco, no como recorte
+            extra["gap_ok"] = True
         if _target_state(url).get("gap_ok"):
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
@@ -460,9 +462,17 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             # el testigo va por otro sitio (le falta algo o ya lo tiene): el cursor se recoloca donde dice
             want_retries += 1
             ack = resp.get("ack") or {}
-            off, exact = locate(path, ack.get("id") or cur.get("id"), int(resp["want_from"]) - 1)
-            _update_target(url, offset=off, seq=int(resp["want_from"]) - 1, id=ack.get("id") or cur.get("id"),
-                           gap_ok=not exact, tail=None)
+            # R9 (0.1.2): en todos los ficheros (lo pedido puede estar en uno apartado por la rotación), y el cursor
+            # se queda con el offset Y el inodo de ese fichero: un offset del actual aplicado a un apartado mandaba un
+            # trozo de línea (alerta crítica falsa en el testigo)
+            where, off, exact, lost = logcursor.locate_any(path, ack.get("id") or cur.get("id"),
+                                                           int(resp["want_from"]) - 1)
+            try:
+                wino = os.stat(where).st_ino
+            except OSError:
+                wino = None
+            _update_target(url, offset=off, ino=wino, seq=int(resp["want_from"]) - 1,
+                           id=ack.get("id") or cur.get("id"), gap_ok=not exact or bool(lost), tail=None)
             continue
         _console_back(url, console)
         return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],

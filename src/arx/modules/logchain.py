@@ -402,6 +402,11 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                         clean = True
                 if _needs_nl(fd, size):
                     out.append(b"\n")
+            rot_dirty = False
+            if entry is None and st.get("id"):   # el repaso de cada minuto mira también los apartados (R4)
+                listed = json.dumps(st.get("rotated"), sort_keys=True)
+                tampers += _check_rotated(st, path)
+                rot_dirty = json.dumps(st.get("rotated"), sort_keys=True) != listed
             before = (st.get("seq"), st.get("ep_at"))
             if st.get("seq") == seq_loaded:
                 # sin líneas selladas propias por anotar (04-A1): si se acaban de adoptar, la llave avanzaría desde una
@@ -424,7 +429,8 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
             if not any(x != b"\n" for x in out):
                 # solo comprobar y todo en orden. Si adoptó líneas propias (murió antes de anotarlas), se anota; si
                 # hay líneas sin sellar esperando, se dejan para la próxima sellada, que las ata
-                if extra is None and (size != int(st.get("size") or 0) or (st.get("seq"), st.get("ep_at")) != before):
+                if extra is None and (size != int(st.get("size") or 0) or (st.get("seq"), st.get("ep_at")) != before
+                                      or rot_dirty):
                     st.update(size=size, ino=fst.st_ino, dev=fst.st_dev)
                     _save_state(st)
                 elif extra is not None and st.get("ep_at") != before[1]:
@@ -645,15 +651,50 @@ def _unsealed_or_stop(path: Path, line: dict, err: Exception) -> bool:
 
 
 # ── rotación sellada (04-M9) ─────────────────────────────────────────────────
+# Revisión de la pista (R3, R4, R5, R12):
+#   · el nombre de un apartado lleva un contador que solo crece (`incidents-000007-20261214.jsonl`), y el orden se saca
+#     de la propia cadena (el `cont` de la primera línea de cada fichero dice cuál le precede), nunca del reloj: con la
+#     hora en el nombre, un reloj que volvía atrás desordenaba los apartados y el cursor se saltaba uno;
+#   · la retención escribe `log_rotated` (sellado) ANTES de borrar y, si no puede, no borra; ese registro lleva los
+#     nombres borrados y los pasos de la llave que había en ellos (época → cabeza con la que avanzó), para que un ancla
+#     anterior al fichero más viejo que queda siga verificando;
+#   · el estado lleva la lista de apartados (nombre, inodo, tamaño): si uno desaparece o cambia sin la retención, el
+#     repaso de cada minuto lo dice como `log_tamper`;
+#   · borrar un apartado de menos de RETENTION_EARLY_DAYS es raro (alguien llenando el registro para empujar fuera las
+#     pruebas): sale como aviso medio;
+#   · una rotación que falla siempre (p. ej. `link` no permitido) espera cada vez más entre intentos.
+RETENTION_EARLY_DAYS = 30
+KEY_STEPS_MAX = 20000
+_rot_backoff: dict = {"until": 0.0, "fails": 0}
+_early_removals: list[dict] = []   # para vitals: borrados de la retención antes de RETENTION_EARLY_DAYS
+
+
 def _rotation_due(st: dict, size: int, now: float) -> bool:
+    if time.monotonic() < _rot_backoff["until"]:
+        return False
     if size >= ROTATE_BYTES:
         return True
     return size >= ROTATE_MIN_BYTES and st.get("month") != time.strftime("%Y-%m", time.gmtime(now))
 
 
-def rotated_files(path: Path) -> list[Path]:
-    """Los ficheros apartados de `path`, del más viejo al más nuevo (sin el actual, aunque un corte haya dejado un
-    enlace suyo con nombre de apartado)."""
+def _rot_number(name: str, stem: str) -> int | None:
+    import re
+    m = re.fullmatch(re.escape(stem) + r"-(\d{6,})-\d{8}(?:-\d+)?\.jsonl", name)
+    return int(m.group(1)) if m else None
+
+
+def _first_cont(path: Path) -> dict | None:
+    try:
+        with open(path, "rb") as f:
+            first = f.readline(MAX_LINE).rstrip(b"\n")
+    except OSError:
+        return None
+    chain = (parse(first) or {}).get(FIELD)
+    cont = chain.get("cont") if isinstance(chain, dict) else None
+    return cont if isinstance(cont, dict) else None
+
+
+def _candidates(path: Path) -> list[Path]:
     path = Path(path)
     stem, suffix = path.stem, path.suffix
     try:
@@ -661,12 +702,12 @@ def rotated_files(path: Path) -> list[Path]:
         cur_id = (cur.st_dev, cur.st_ino)
     except OSError:
         cur_id = None
-    out = []
     try:
-        names = sorted(n for n in os.listdir(path.parent)
-                       if n.startswith(stem + "-") and n.endswith(suffix) and not n.startswith("."))
+        names = [n for n in os.listdir(path.parent)
+                 if n.startswith(stem + "-") and n.endswith(suffix) and not n.startswith(".")]
     except OSError:
         return []
+    out = []
     for n in names:
         p = path.parent / n
         try:
@@ -677,6 +718,26 @@ def rotated_files(path: Path) -> list[Path]:
             continue
         out.append(p)
     return out
+
+
+def rotated_files(path: Path) -> list[Path]:
+    """Los ficheros apartados de `path`, del más viejo al más nuevo, por la cadena: desde el actual, el `cont` de la
+    primera línea de cada uno dice cuál le precede. Lo que no esté en esa cadena (un resto, un fichero ajeno con el
+    mismo patrón) va delante, por su contador. Sin el actual, aunque un corte haya dejado un enlace suyo con nombre de
+    apartado."""
+    path = Path(path)
+    cands = {p.name: p for p in _candidates(path)}
+    chain: list[Path] = []
+    seen: set[str] = set()
+    cont = _first_cont(path)
+    while cont and cont.get("file") in cands and cont["file"] not in seen:
+        name = cont["file"]
+        seen.add(name)
+        chain.insert(0, cands[name])
+        cont = _first_cont(cands[name])
+    rest = sorted((p for n, p in cands.items() if n not in seen),
+                  key=lambda p: (_rot_number(p.name, path.stem) is None, _rot_number(p.name, path.stem) or 0, p.name))
+    return rest + chain
 
 
 def _sha_of(fd: int, size: int) -> str:
@@ -721,6 +782,27 @@ def _cleanup_rotation_leftovers(path: Path) -> None:
                     pass
 
 
+def _next_rotated_name(path: Path, st: dict, now: float) -> Path:
+    numbers = [n for n in (_rot_number(p.name, path.stem) for p in _candidates(path)) if n is not None]
+    n = max([int(st.get("rot_n") or 0), *numbers]) + 1
+    day = time.strftime("%Y%m%d", time.gmtime(now))
+    name = path.with_name(f"{path.stem}-{n:06d}-{day}{path.suffix}")
+    extra = 1
+    while name.exists():
+        name = path.with_name(f"{path.stem}-{n:06d}-{day}-{extra}{path.suffix}")
+        extra += 1
+    st["rot_n"] = n
+    return name
+
+
+def _file_ident(p: Path) -> dict | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return {"name": p.name, "ino": st.st_ino, "size": st.st_size}
+
+
 def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, now: float) -> dict | None:
     """Aparta el fichero de ahora y empieza uno nuevo cuya primera línea es `entry`, la siguiente de la cadena, con
     `cont` en el sello. None si no se pudo (se sigue escribiendo en el de ahora, como si no tocara).
@@ -733,14 +815,9 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
     path = Path(path)
     _cleanup_rotation_leftovers(path)
     size = os.fstat(fd).st_size
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
-    rotated = path.with_name(f"{path.stem}-{stamp}{path.suffix}")
-    n = 1
-    while rotated.exists():
-        rotated = path.with_name(f"{path.stem}-{stamp}-{n}{path.suffix}")
-        n += 1
-    tmp = path.with_name(f".{path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
     draft = dict(st)
+    rotated = _next_rotated_name(path, draft, now)
+    tmp = path.with_name(f".{path.name}.rot.{os.getpid()}.{secrets.token_hex(4)}")
     cont = {"id": st["id"], "file": rotated.name, "bytes": size, "sha256": _sha_of(fd, size)}
     line = _seal(entry, draft, k, {"cont": cont})
     linked = False
@@ -754,8 +831,9 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
         os.link(path, rotated, follow_symlinks=False)
         linked = True
         config._fsync_dir(path.parent)
-        pending = {**st, "rotating": {"ino": tst.st_ino, "dev": tst.st_dev, "size": tst.st_size,
-                                      "seq": draft["seq"], "head": draft["head"], "file": rotated.name}}
+        pending = {**st, "rot_n": draft["rot_n"],
+                   "rotating": {"ino": tst.st_ino, "dev": tst.st_dev, "size": tst.st_size,
+                                "seq": draft["seq"], "head": draft["head"], "file": rotated.name}}
         if not _save_state_or_raise(pending):
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         os.replace(tmp, path)
@@ -768,28 +846,24 @@ def _rotate(path: Path, fd: int, st: dict, k: tuple[int, bytes], entry: dict, no
         if st.get("rotating"):
             st.pop("rotating", None)
         _save_quietly(st)
+        _rot_backoff["fails"] += 1
+        _rot_backoff["until"] = time.monotonic() + min(3600.0, 60.0 * 2 ** (_rot_backoff["fails"] - 1))
         return None
+    _rot_backoff.update(fails=0, until=0.0)
     config._fsync_dir(path.parent)
+    listed = [e for e in (st.get("rotated") or []) if isinstance(e, dict)]
+    ident = _file_ident(rotated)
     final = {**draft, "size": tst.st_size, "ino": tst.st_ino, "dev": tst.st_dev,
-             "month": time.strftime("%Y-%m", time.gmtime(now))}
+             "month": time.strftime("%Y-%m", time.gmtime(now)),
+             "rotated": listed + ([ident] if ident else [])}
     final.pop("rotating", None)
     _save_quietly(final)   # si no cabe, el «rotando» del estado deja terminarla en la escritura siguiente
     st.clear()
     st.update(final)
-    removed = _trim_rotated(path)
     appended.notify()
-    info = {"seq": final["seq"], "head": final["head"], "ep": k[0], "id": final["id"], "tamper": False,
+    _trim_rotated(path, now)
+    return {"seq": final["seq"], "head": final["head"], "ep": k[0], "id": final["id"], "tamper": False,
             "rotated": rotated.name}
-    if removed:
-        try:
-            append(path, {"at": _now_iso(), "kind": "log_rotated", "sev": "info", "rotated": rotated.name,
-                          "fp_key": "log_rotated",
-                          "removed": removed,
-                          "detail": tr("the incident log was set aside as {name}; the oldest set-aside file(s) were "
-                                       "removed: {removed}", name=rotated.name, removed=", ".join(removed))})
-        except OSError:
-            pass
-    return info
 
 
 def _save_quietly(st: dict) -> None:
@@ -808,27 +882,128 @@ def _finish_rotation(st: dict, fst: os.stat_result, path: Path) -> dict:
     if (rot.get("ino"), rot.get("dev")) == (fst.st_ino, fst.st_dev) and fst.st_size >= int(rot.get("size") or 0):
         st.update(seq=rot["seq"], head=rot["head"], size=rot["size"], ino=rot["ino"], dev=rot["dev"],
                   month=time.strftime("%Y-%m", time.gmtime()))
+        ident = _file_ident(Path(path).with_name(str(rot.get("file") or "")))
+        if ident and not any(e.get("name") == ident["name"] for e in st.get("rotated") or [] if isinstance(e, dict)):
+            st["rotated"] = [*(st.get("rotated") or []), ident]
     else:
         _cleanup_rotation_leftovers(Path(path))
     _save_quietly(st)
     return st
 
 
-def _trim_rotated(path: Path) -> list[str]:
+def _key_steps_of(files: list[Path], following: Path | None = None) -> list[list]:
+    """Los pasos de la llave dentro de estos ficheros (del más viejo al más nuevo): [época desde, época hasta, cabeza]
+    = las llaves de esas épocas avanzaron con esa cabeza (la de la última línea escrita antes). Incluye los pasos que
+    ya traían los `log_rotated` de dentro (borrados anteriores), y el paso hasta la primera línea de `following` (el
+    fichero que queda): así son acumulativos y sin huecos entre un borrado y el siguiente."""
+    steps: list[list] = []
+    prev_ep, prev_head = None, None
+    for f in [*files, *([following] if following is not None else [])]:
+        last_file = following is not None and f == following
+        try:
+            for _n, raw in lines_of(f):
+                obj = parse(raw)
+                chain = (obj or {}).get(FIELD)
+                if not isinstance(chain, dict) or not isinstance(chain.get("ep"), int) or "seq" not in chain:
+                    continue
+                if obj.get("kind") == "log_rotated" and isinstance(obj.get("key_steps"), list) and not last_file:
+                    steps.extend(s for s in obj["key_steps"] if isinstance(s, list) and len(s) == 3)
+                ep = chain["ep"]
+                if prev_ep is not None and ep > prev_ep:
+                    steps.append([prev_ep, ep, prev_head])
+                prev_ep, prev_head = ep, head_of(obj)
+                if last_file:
+                    break   # del que queda, solo su primera línea: el paso desde lo borrado
+        except OSError:
+            continue
+    out: list[list] = []
+    for st in sorted(steps, key=lambda s: (s[0], s[1])):
+        if not out or st[0] >= out[-1][1]:
+            out.append(st)
+    return out[-KEY_STEPS_MAX:]
+
+
+def _trim_rotated(path: Path, now: float | None = None) -> list[str]:
+    """Lo que la retención quita, por la cadena (los más viejos). Antes de borrar se escribe `log_rotated` sellado
+    (qué se borra y los pasos de la llave que había dentro); si no se puede escribir, no se borra nada."""
+    now = time.time() if now is None else now
     files = rotated_files(path)
     keep = ROTATE_KEEP
     try:
         keep = max(1, int((config.load_config() or {}).get("log_keep_files") or ROTATE_KEEP))
     except (TypeError, ValueError):
         keep = ROTATE_KEEP
+    gone = files[:-keep]
+    if not gone:
+        return []
+    early = []
+    for p in gone:
+        try:
+            if now - os.stat(p).st_mtime < RETENTION_EARLY_DAYS * 86400:
+                early.append(p.name)
+        except OSError:
+            continue
+    names = [p.name for p in gone]
+    following = files[len(gone)] if len(files) > len(gone) else Path(path)
+    entry = {"at": _now_iso(), "kind": "log_rotated", "sev": "med" if early else "info", "removed": names,
+             "key_steps": _key_steps_of(gone, following), "fp_key": f"log_rotated|{names[-1]}",
+             "detail": (tr("the incident log retention removed {removed} although it was less than {d} days old: "
+                           "someone may be filling the log to push evidence out", removed=", ".join(early),
+                           d=RETENTION_EARLY_DAYS) if early else
+                        tr("the incident log retention removed the oldest set-aside file(s): {removed}",
+                           removed=", ".join(names)))}
+    if early:
+        entry["early"] = early
+    try:
+        append(path, entry)
+    except Exception:  # noqa: BLE001 - sin el registro sellado no se borra nada (se reintenta en la próxima rotación)
+        return []
     removed = []
-    for p in files[:-keep]:
+    for p in gone:
         try:
             os.unlink(p)
             removed.append(p.name)
         except OSError:
             continue
+    if early:
+        _early_removals.append({"at": now, "files": early})
+        del _early_removals[:-16]
+    with config.locked("logchain"):
+        st = _load_state()
+        if st:
+            st["rotated"] = [e for e in (st.get("rotated") or []) if isinstance(e, dict)
+                             and e.get("name") not in removed]
+            _save_quietly(st)
     return removed
+
+
+def _check_rotated(st: dict, path: Path) -> list[dict]:
+    """El repaso de cada minuto: los apartados que el estado conoce siguen ahí y como Arx los dejó. Una lista vieja
+    (sin `rotated`) se rellena con lo que hay, sin avisar."""
+    listed = st.get("rotated")
+    if listed is None:
+        st["rotated"] = [i for i in (_file_ident(p) for p in rotated_files(path)) if i]
+        return []
+    out, keep = [], []
+    for e in listed:
+        if not isinstance(e, dict):
+            continue
+        now = _file_ident(Path(path).with_name(str(e.get("name"))))
+        if now is None:
+            out.append(_tamper(tr("a set-aside incident log file disappeared without Arx's retention: {name}",
+                                  name=e.get("name")), st, {"file": e.get("name")}))
+            continue
+        if (now["ino"], now["size"]) != (e.get("ino"), e.get("size")):
+            out.append(_tamper(tr("a set-aside incident log file was replaced or changed: {name}", name=e.get("name")),
+                               st, {"file": e.get("name"), "size": now["size"]}))
+        keep.append(now)
+    st["rotated"] = keep
+    return out
+
+
+def take_early_removals() -> list[dict]:
+    out, _early_removals[:] = list(_early_removals), []
+    return out
 
 
 def tick(now: float | None = None, path: Path | None = None) -> int | None:
@@ -890,6 +1065,7 @@ class Verifier:
         self._pending = 0                 # líneas sin sellar desde la última sellada
         self._pending_hash = hashlib.sha256()
         self.continued: dict | None = None   # el fichero empieza a media cadena (rotación, 04-M9): de dónde viene
+        self.key_steps: list = []            # [desde, hasta, cabeza] de las épocas de ficheros ya borrados (R3)
         self._first_in_file = True
         self.file: str | None = None         # el fichero que se está leyendo (verify_all), para los problemas
         self._prev_file: dict | None = None  # {"name", "bytes", "sha256"} del fichero anterior (verify_all)
@@ -915,9 +1091,17 @@ class Verifier:
         if self.kkey is None or ep < self.kep or ep - self.kep > MAX_KEY_STEPS:
             return None
         while self.kep < ep:
-            self.kkey = evolve(self.kkey, self.head or "")
+            self.kkey = evolve(self.kkey, self._step_head(self.kep) or self.head or "")
             self.kep += 1
         return self.kkey
+
+    def _step_head(self, ep: int) -> str | None:
+        """La cabeza con la que avanzó la llave de la época `ep` si eso pasó en un fichero que la retención ya borró
+        (lo dice el `log_rotated` sellado que lo borró)."""
+        for a, b, head in self.key_steps:
+            if a <= ep < b:
+                return head
+        return None
 
     def _consume(self, raw: bytes) -> None:
         self._all.update(raw + b"\n")
@@ -1036,6 +1220,30 @@ def lines_of(path: Path, limit: int | None = None):
             yield n, raw.rstrip(b"\n")
 
 
+def _lines_of_fd(fd: int, limit: int | None = None):
+    """Como `lines_of`, desde un descriptor ya abierto (sin moverlo: pread). Lo abierto dentro del cerrojo sigue siendo
+    ese fichero aunque una rotación lo aparte mientras se lee (R12)."""
+    off, n, buf = 0, 0, b""
+    end = os.fstat(fd).st_size if limit is None else limit
+    while off < end:
+        chunk = os.pread(fd, min(1 << 20, end - off), off)
+        if not chunk:
+            break
+        off += len(chunk)
+        buf += chunk
+        *lines, buf = buf.split(b"\n")
+        for raw in lines:
+            n += 1
+            yield n, raw
+    if buf:
+        yield n + 1, buf
+
+
+def _digest_fd(fd: int, name: str) -> dict:
+    size = os.fstat(fd).st_size
+    return {"name": name, "bytes": size, "sha256": _sha_of(fd, size)}
+
+
 def _file_digest(path: Path) -> dict | None:
     h, n = hashlib.sha256(), 0
     try:
@@ -1048,45 +1256,104 @@ def _file_digest(path: Path) -> dict | None:
     return {"name": Path(path).name, "bytes": n, "sha256": h.hexdigest()}
 
 
+def _sealed_meta(opened: list[tuple[str, int]]) -> tuple[set, list, int | None]:
+    """Lo que los `log_rotated` sellados de los ficheros que quedan dicen: qué borró la retención y los pasos de la llave
+    de lo borrado; y la época de la primera línea sellada del fichero más viejo."""
+    removed: set = set()
+    steps: list = []
+    first_ep = None
+    for _name, fd in opened:
+        for _n, raw in _lines_of_fd(fd):
+            if b'"log_rotated"' not in raw and first_ep is not None:
+                continue
+            obj = parse(raw)
+            chain = (obj or {}).get(FIELD)
+            if first_ep is None and isinstance(chain, dict) and isinstance(chain.get("ep"), int) and "seq" in chain:
+                first_ep = chain["ep"]
+            if (obj or {}).get("kind") == "log_rotated" and isinstance(chain, dict) and "mac" in chain:
+                removed.update(str(x) for x in obj.get("removed") or [])
+                steps.extend(x for x in obj.get("key_steps") or [] if isinstance(x, list) and len(x) == 3)
+    return removed, steps, first_ep
+
+
 def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, history: bool = False) -> dict:
     """El fichero entero. Con `anchor_key` (id o None, época, llave) se comprueban los sellos desde esa época; en local,
     además, los de la época de ahora con la llave del disco. Compara el final con lo que Arx anotó (recortes,
     sustituciones). Con `history` (04-M9), antes los ficheros apartados por la rotación, del más viejo al más nuevo,
-    como una sola cadena: cada uno tiene que anclar exactamente el anterior."""
+    como una sola cadena: cada uno tiene que anclar exactamente el anterior, y el más viejo que quede tiene que
+    continuar uno que la retención dijo (sellado) que borraba."""
     path = Path(path)
     st, k, limit, ino = {}, None, None, None
-    if local:  # estado, llave y tamaño a la vez: una línea escrita mientras se lee no parece un recorte
-        with config.locked("logchain"):
-            st, k = _load_state(), _read_key()
+    opened: list[tuple[str, int]] = []
+
+    def _open(p: Path) -> int | None:
+        try:
+            return os.open(p, os.O_RDONLY | NOFOLLOW | CLOEXEC)
+        except OSError:
+            return None
+    try:
+        if local:  # estado, llave, lista de ficheros y descriptores a la vez: ni una línea ni una rotación a medias
+            with config.locked("logchain"):
+                st, k = _load_state(), _read_key()
+                for f in (rotated_files(path) if history else []):
+                    fd = _open(f)
+                    if fd is not None:
+                        opened.append((f.name, fd))
+                cur_fd = _open(path)
+                if cur_fd is not None:
+                    pst = os.fstat(cur_fd)
+                    limit, ino = pst.st_size, pst.st_ino
+        else:
+            for f in (rotated_files(path) if history else []):
+                fd = _open(f)
+                if fd is not None:
+                    opened.append((f.name, fd))
+            cur_fd = _open(path)
+        if cur_fd is not None:
+            opened.append((path.name, cur_fd))
+        removed, steps, first_ep = _sealed_meta(opened) if history else (set(), [], None)
+        keys: dict[int, bytes] = {}
+        keys_for = None
+        anchor_note = None
+        if anchor_key:
+            keys_for, ep, key = anchor_key
+            covered = any(a <= ep for a, _b, _h in steps)
+            if first_ep is not None and ep < first_ep and not covered and _starts_mid_chain(opened):
+                # R3: el ancla es de un fichero que la retención ya borró y no quedan sus pasos de llave: no se puede
+                # comprobar con ella, y eso no es una falsificación. Se comprueba con la llave local.
+                anchor_note = tr("the anchor is older than the oldest log file kept: the seals are checked with the "
+                                 "local key only")
+                keys_for, keys = None, {}
+            else:
+                keys[ep] = key
+        if k and st and (keys_for in (None, st.get("id"))):
+            keys_for = st.get("id")
+            keys.setdefault(k[0], k[1])
+        v = Verifier(keys, keys_for=keys_for)
+        v.key_steps = sorted(steps)
+        prev = None
+        for name, fd in opened:
+            is_current = fd == cur_fd
+            v.new_file(name, prev)
+            for n, raw in _lines_of_fd(fd, limit if is_current else None):
+                v.feed(raw, n)
+            if not is_current:
+                prev = _digest_fd(fd, name)
+        if cur_fd is None:
+            v._problem(0, None, tr("there is no incident log"))
+        v.finish()
+    finally:
+        for _name, fd in opened:
             try:
-                pst = os.stat(path)
-                limit, ino = pst.st_size, pst.st_ino
+                os.close(fd)
             except OSError:
                 pass
-    keys: dict[int, bytes] = {}
-    keys_for = None
-    if anchor_key:
-        keys_for, ep, key = anchor_key
-        keys[ep] = key
-    if k and st and (keys_for in (None, st.get("id"))):
-        keys_for = st.get("id")
-        keys.setdefault(k[0], k[1])
-    v = Verifier(keys, keys_for=keys_for)
-    files = rotated_files(path) if history else []
-    prev = None
-    for f in files:
-        v.new_file(f.name, prev)
-        for n, raw in lines_of(f):
-            v.feed(raw, n)
-        prev = _file_digest(f)
-    v.new_file(path.name, prev)
-    try:
-        for n, raw in lines_of(path, limit):
-            v.feed(raw, n)
-    except FileNotFoundError:
-        v._problem(0, None, tr("there is no incident log"))
-    v.finish()
     rep = v.report()
+    if history and v.continued and str(v.continued.get("file")) not in removed:
+        # R4: el más viejo que queda continúa uno que ninguna retención sellada borró: lo borró otro
+        rep["problems"].append({"line": 1, "seq": None, "file": opened[0][0] if opened else None,
+                                "what": tr("the oldest log file kept continues {name}, which Arx's retention never "
+                                           "removed: something else deleted it", name=v.continued.get("file"))})
     if st:
         if st.get("id") != rep["id"] or st.get("seq") != rep["seq"] or st.get("head") != rep["head"]:
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
@@ -1095,12 +1362,25 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
         elif limit is not None and (ino != st.get("ino") or limit != st.get("size")):
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log file is not the one Arx left (size or inode)")})
-        rep["ok"] = not rep["problems"] and not rep["tampers"]
-    rep["anchored"] = bool(anchor_key)
-    rep["files"] = [f.name for f in files] + [path.name]
+    rep["ok"] = not rep["problems"] and not rep["tampers"]
+    rep["anchored"] = bool(anchor_key) and anchor_note is None
+    if anchor_note:
+        rep["anchor_note"] = anchor_note
+    rep["files"] = [name for name, _fd in opened]
     if v.continued:
         rep["continued_from"] = v.continued
     return rep
+
+
+def _starts_mid_chain(opened: list[tuple[str, int]]) -> bool:
+    if not opened:
+        return False
+    try:
+        first = os.pread(opened[0][1], MAX_LINE, 0).split(b"\n", 1)[0]
+    except OSError:
+        return False
+    chain = (parse(first) or {}).get(FIELD)
+    return isinstance(chain, dict) and isinstance(chain.get("cont"), dict)
 
 
 def format_anchor(a: dict) -> str:

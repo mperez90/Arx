@@ -508,8 +508,8 @@ def holds(name: str = "state") -> bool:
     return (str(state_dir()), name) in _held_locks()
 
 
-def _lock_holder(fd: int) -> str:
-    """Quién tiene el `flock` de este fichero según /proc/locks: «pid 123 (arx, parado)». Vacío si no se sabe."""
+def _holder(fd: int) -> dict | None:
+    """Quién tiene el `flock` de este fichero según /proc/locks: {"pid", "comm", "state", "start"}; None si no se sabe."""
     try:
         st = os.fstat(fd)
         want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
@@ -518,39 +518,78 @@ def _lock_holder(fd: int) -> str:
                 parts = line.split()
                 if "FLOCK" in parts and want in parts:
                     pid = parts[parts.index(want) - 1]
-                    try:
-                        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as s:
-                            text = s.read()
-                        comm = text[text.index("(") + 1:text.rindex(")")]
-                        state = text[text.rindex(")") + 2:].split()[0]
-                    except (OSError, ValueError, IndexError):
-                        return tr("pid {pid}", pid=pid)
-                    if state in ("T", "t"):
-                        return tr("pid {pid} ({comm}, stopped)", pid=pid, comm=comm)
-                    return tr("pid {pid} ({comm})", pid=pid, comm=comm)
+                    info = _proc_state(pid)
+                    return {"pid": pid, **(info or {})}
     except (OSError, ValueError):
         pass
-    return ""
+    return None
+
+
+def _proc_state(pid) -> dict | None:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as s:
+            text = s.read()
+        rest = text[text.rindex(")") + 2:].split()
+        return {"comm": text[text.index("(") + 1:text.rindex(")")], "state": rest[0], "start": rest[19]}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _lock_holder(fd: int) -> str:
+    """«pid 123 (arx, parado)»; vacío si no se sabe."""
+    h = _holder(fd)
+    if not h:
+        return ""
+    if not h.get("comm"):
+        return tr("pid {pid}", pid=h["pid"])
+    if h.get("state") in ("T", "t"):
+        return tr("pid {pid} ({comm}, stopped)", pid=h["pid"], comm=h["comm"])
+    return tr("pid {pid} ({comm})", pid=h["pid"], comm=h["comm"])
+
+
+# R10 (revisión de la pista): con un `arx` parado (Ctrl+Z) que tiene el cerrojo, cada llamada esperaba sus 120 s; con
+# unos cuantos hallazgos por barrido, el watchdog de systemd mataba al guardián y al volver pasaba lo mismo. Vencido el
+# plazo por un titular PARADO, se recuerda: mientras siga siendo ese proceso y siga parado, la espera es casi cero.
+STOPPED_HOLDER_WAIT_S = 0.2
+_stopped_holders: dict[str, dict] = {}
+
+
+def _still_stopped(name: str) -> bool:
+    h = _stopped_holders.get(name)
+    if not h:
+        return False
+    now = _proc_state(h["pid"])
+    if now and now.get("state") in ("T", "t") and now.get("start") == h.get("start"):
+        return True
+    _stopped_holders.pop(name, None)
+    return False
 
 
 def _acquire(fd: int, timeout: float, name: str) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _stopped_holders.pop(name, None)
         return
     except BlockingIOError:
         pass
+    if _still_stopped(name):
+        timeout = min(timeout, STOPPED_HOLDER_WAIT_S)
     deadline = time.monotonic() + max(0.0, timeout)
     delay = _LOCK_POLL_MIN_S
     while True:
         now = time.monotonic()
         if now >= deadline:
+            h = _holder(fd)
+            if h and h.get("state") in ("T", "t"):
+                _stopped_holders[name] = h
             who = _lock_holder(fd)
             raise LockTimeout(errno.ETIMEDOUT, tr("Arx's {name} lock is still held after {s} s{who}", name=name,
-                                                  s=round(timeout), who=f" ({who})" if who else ""))
+                                                  s=round(timeout, 1), who=f" ({who})" if who else ""))
         time.sleep(min(delay, deadline - now))
         delay = min(delay * 2, _LOCK_POLL_MAX_S)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _stopped_holders.pop(name, None)
             return
         except BlockingIOError:
             continue

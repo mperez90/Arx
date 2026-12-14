@@ -17,6 +17,7 @@ import time
 from arx import config
 from arx.export import schema, sinks
 from arx.export.transports import Permanent, Transient
+from arx.i18n import tr
 from arx.modules import logchain, logcursor
 
 POLL_S = 2.0                  # sin aviso de este proceso (arx-gate escribe desde otro), se mira el tamaño cada 2 s
@@ -111,7 +112,20 @@ class Worker(threading.Thread):
                 else logcursor.end_position(path)
             update_state(self.name_, **start, since=time.time())
             saved = start
-        return logcursor.revalidate(saved, path)
+        cur = logcursor.revalidate(saved, path)
+        if cur.get("gap"):
+            # R9 (0.1.2): lo que tocaba enviar ya no está (la retención borró ese fichero antes de que saliera): se
+            # sigue por lo siguiente que queda y se dice cuántas líneas faltan, nunca en silencio
+            update_state(self.name_, gap_lines=int(sink_state(self.name_).get("gap_lines") or 0) + int(cur["gap"]),
+                         last_gap=time.time())
+            try:
+                from arx.modules import response
+                response.record({"kind": "export_gap", "sev": "med", "destination": self.name_, "lines": cur["gap"],
+                                 "detail": tr("export {name}: {n} incident line(s) were removed by the log retention "
+                                              "before they could be sent", name=self.name_, n=cur["gap"])})
+            except Exception:  # noqa: BLE001 - avisar no puede parar la exportación
+                pass
+        return cur
 
     def _advance(self, cur: dict, new_off: int, last_seq, lines: list[str], **counts) -> None:
         values = {"offset": new_off, "ino": cur.get("ino")}

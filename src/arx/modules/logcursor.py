@@ -49,6 +49,8 @@ def locate(path, chain_id: str | None, after_seq: int | None) -> tuple[int, bool
                 c = (obj or {}).get(logchain.FIELD)
                 if isinstance(c, dict) and "id" in c:
                     cur_id, current_start = c["id"], off
+                elif cur_id is None and isinstance(c, dict) and isinstance(c.get("cont"), dict):
+                    cur_id = c["cont"].get("id")   # un fichero que continúa la cadena desde un apartado
                 if isinstance(c, dict) and isinstance(c.get("seq"), int) and cur_id == chain_id:
                     if c["seq"] == after_seq:
                         after, next_seq = off + len(raw), None
@@ -64,6 +66,57 @@ def locate(path, chain_id: str | None, after_seq: int | None) -> tuple[int, bool
     if cur_id == chain_id and first_newer is not None:
         return first_newer, False
     return (current_start if current_start is not None else off), False
+
+
+def _scan(path, chain_id: str | None, after_seq: int | None) -> dict:
+    """En un fichero: dónde acaba la línea `after_seq` de la cadena y qué sigue; o la primera con un número mayor."""
+    out = {"after": None, "next": None, "newer_off": None, "newer_seq": None, "size": 0}
+    cur_id, off = None, 0
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                obj = logchain.parse(raw.rstrip(b"\n"))
+                c = (obj or {}).get(logchain.FIELD)
+                if isinstance(c, dict) and "id" in c:
+                    cur_id = c["id"]
+                elif cur_id is None and isinstance(c, dict) and isinstance(c.get("cont"), dict):
+                    cur_id = c["cont"].get("id")
+                if isinstance(c, dict) and isinstance(c.get("seq"), int) and cur_id == chain_id:
+                    if c["seq"] == after_seq:
+                        out["after"], out["next"] = off + len(raw), None
+                    elif out["after"] is not None and out["next"] is None:
+                        out["next"] = c["seq"]
+                    elif after_seq is not None and c["seq"] > after_seq and out["newer_off"] is None \
+                            and out["after"] is None:
+                        out["newer_off"], out["newer_seq"] = off, c["seq"]
+                off += len(raw)
+    except OSError:
+        pass
+    out["size"] = off
+    return out
+
+
+def locate_any(path, chain_id: str | None, after_seq: int | None) -> tuple[Path, int, bool, int]:
+    """Como `locate`, en todos los ficheros (los apartados por la rotación, por la cadena, y el actual). Devuelve
+    (fichero, offset, exacto, líneas perdidas): si la línea pedida ya no está en ninguno (la retención la borró), el
+    primer sitio con algo posterior y cuántas líneas de la cadena faltan hasta ahí (revisión R9: nunca un salto en
+    silencio)."""
+    path = Path(path)
+    files = [*logchain.rotated_files(path), path]
+    newer = None
+    for i, f in enumerate(files):
+        r = _scan(f, chain_id, after_seq)
+        if r["after"] is not None:
+            if r["after"] >= r["size"] and i + 1 < len(files):   # era la última de ese fichero: lo que sigue, en el siguiente
+                return files[i + 1], 0, True, 0
+            return f, r["after"], r["next"] in (None, (after_seq or 0) + 1), 0
+        if newer is None and r["newer_off"] is not None:
+            newer = (f, r["newer_off"], r["newer_seq"])
+    if newer is not None:
+        lost = max(0, int(newer[2]) - int(after_seq) - 1) if after_seq is not None else 0
+        return newer[0], newer[1], False, lost
+    off, exact = locate(path, chain_id, after_seq)
+    return path, off, exact, 0
 
 
 def read_batch(path, offset: int, max_lines: int = MAX_BATCH_LINES,
@@ -152,11 +205,10 @@ def _continues(path, rotated: Path) -> bool:
 
 
 def _next_of(path, rotated: Path) -> Path | None:
-    """El fichero que sigue a un apartado: otro apartado más nuevo o el actual, el que empiece continuándolo."""
+    """El fichero que sigue a un apartado: el que empiece continuándolo (por la cadena, no por el nombre: R5)."""
     for p in [*logchain.rotated_files(path), Path(path)]:
-        if p.name > rotated.name or p == Path(path):
-            if _continues(p, rotated):
-                return p
+        if p != rotated and _continues(p, rotated):
+            return p
     return None
 
 
@@ -192,7 +244,20 @@ def revalidate(saved: dict, path) -> dict:
                             "path": str(nxt)}
     if off > st.st_size or saved.get("ino") not in (None, st.st_ino) or (
             saved.get("tail") and tail_hash(line_before(path, off)) != saved["tail"]):
-        off = locate(path, saved.get("id"), saved.get("seq"))[0]
+        # el fichero del cursor ya no está (la retención lo borró) o no es el que era: se busca en todos, por la
+        # cadena, y si falta algo se dice cuánto (R9)
+        where, off, _exact, lost = locate_any(path, saved.get("id"), saved.get("seq"))
+        out = {"offset": off, "seq": saved.get("seq"), "id": saved.get("id")}
+        if lost:
+            out["gap"] = lost
+        if Path(where) != Path(path):
+            try:
+                out.update(ino=os.stat(where).st_ino, path=str(where))
+                return out
+            except OSError:
+                pass
+        out["ino"] = st.st_ino
+        return out
     return {"offset": off, "seq": saved.get("seq"), "id": saved.get("id"), "ino": st.st_ino}
 
 

@@ -35,6 +35,7 @@ class Base(unittest.TestCase):
         self.log = response._incidents_path()
         logchain._queue.clear()
         logchain._queue_dropped[0] = 0
+        logchain._rot_backoff.update(fails=0, until=0.0)
         config._unwritable.update(errno=None, path=None, since=None, last=None, fails=0, recovered=None)
         config._unwritable_paths.clear()
         config._overlay.clear()
@@ -387,6 +388,8 @@ class Rotation(Base):
         self.assertFalse(logchain._load_state().get("rotating"))
         rep = logchain.verify(self.log)
         self.assertTrue(rep["ok"], rep["problems"])
+        self.assertGreater(logchain._rot_backoff["until"], 0)   # R12: no se reintenta en cada línea (SHA de 32 MiB)
+        logchain._rot_backoff.update(fails=0, until=0.0)         # pasó la espera
         with mock.patch.object(logchain, "ROTATE_BYTES", os.path.getsize(self.log)):
             self.add("ahora sí")                            # y la siguiente vez rota bien
         self.assertEqual(len(logchain.rotated_files(self.log)), 1)

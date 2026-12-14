@@ -289,6 +289,8 @@ def _print_verify(rep: dict) -> int:
     files = rep.get("files") or []
     if len(files) > 1:
         print(tr("  files {n}: {first} … {last}", n=len(files), first=files[0], last=files[-1]))
+    if rep.get("anchor_note"):
+        print("  ⚠ " + printable(rep["anchor_note"]))
     if rep.get("continued_from"):
         print(tr("  starts in the middle of the chain: it continues {name} (no longer on this server)",
                  name=printable((rep["continued_from"] or {}).get("file") or "?")))

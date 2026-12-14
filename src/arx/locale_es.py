@@ -7237,4 +7237,22 @@ ES = {
         '{n} incidente(s) no se pudieron guardar mientras el disco estaba lleno: Arx guardó en memoria los {m} más graves y los escribió después',
     'license state not readable':
         'estado de la licencia ilegible',
+    'export {name}: {n} incident line(s) were removed by the log retention before they could be sent':
+        'exportación {name}: la retención del registro borró {n} línea(s) de incidentes antes de que se pudieran enviar',
+    'the incident log retention removed {removed} although it was less than {d} days old: someone may be filling the log to push evidence out':
+        'la retención del registro de incidentes borró {removed} aunque tenía menos de {d} días: alguien puede estar llenando el registro para empujar fuera las pruebas',
+    'the incident log retention removed the oldest set-aside file(s): {removed}':
+        'la retención del registro de incidentes borró el/los apartado(s) más viejo(s): {removed}',
+    'the anchor is older than the oldest log file kept: the seals are checked with the local key only':
+        'el ancla es anterior al fichero más viejo que se guarda: los sellos se comprueban solo con la llave local',
+    "the oldest log file kept continues {name}, which Arx's retention never removed: something else deleted it":
+        'el fichero más viejo que se guarda continúa {name}, que la retención de Arx nunca borró: lo borró otro',
+    "a set-aside incident log file disappeared without Arx's retention: {name}":
+        'un fichero apartado del registro de incidentes desapareció sin la retención de Arx: {name}',
+    'a set-aside incident log file was replaced or changed: {name}':
+        'un fichero apartado del registro de incidentes se sustituyó o cambió: {name}',
+    'the incident log retention had to remove {files} although it was less than {d} days old: something is filling the log fast':
+        'la retención del registro de incidentes tuvo que borrar {files} aunque tenía menos de {d} días: algo está llenando el registro deprisa',
+    'filling the incident log is a way to push the evidence of an attack out of this server; what already reached the witness or an export is safe':
+        'llenar el registro de incidentes es una forma de sacar de este servidor las pruebas de un ataque; lo que ya llegó al testigo o a una exportación está a salvo',
 }
