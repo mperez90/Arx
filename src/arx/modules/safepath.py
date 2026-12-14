@@ -509,7 +509,7 @@ def open_regular(path: str, expect: tuple[int, int] | None = None, beneath: str 
         finally:
             os.close(dfd)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino) or virtual_fd(fd):
             os.close(fd)
             return None
         return fd, st
@@ -535,7 +535,7 @@ def _reopen_checked(pfd: int, expect: tuple[int, int] | None = None) -> tuple[in
     `pfd`."""
     try:
         pst = os.fstat(pfd)
-        if not stat.S_ISREG(pst.st_mode) or virtual_fs(pst) \
+        if not stat.S_ISREG(pst.st_mode) or virtual_fd(pfd) \
                 or (expect is not None and (pst.st_dev, pst.st_ino) != tuple(expect)):
             return None
         fd = _proc_fd_reopen(pfd)
@@ -588,7 +588,66 @@ def open_source(source: str) -> tuple[int, os.stat_result] | None:
 _VIRTUAL_MOUNTS = ("/proc", "/sys", "/sys/kernel/debug", "/sys/kernel/tracing", "/sys/kernel/security",
                    "/sys/fs/cgroup", "/sys/fs/bpf", "/sys/fs/pstore", "/sys/kernel/config", "/sys/firmware/efi/efivars",
                    "/dev/mqueue")
-_virtual: dict = {"devs": None}
+_virtual: dict = {"devs": None, "fstatfs": None}
+# f_type de statfs(2) (include/uapi/linux/magic.h): lo que no es un sistema de ficheros de verdad
+_VIRTUAL_MAGIC = frozenset({
+    0x9FA0,        # proc
+    0x62656572,    # sysfs
+    0x64626720,    # debugfs
+    0x74726163,    # tracefs
+    0x73636673,    # securityfs
+    0x63677270,    # cgroup2
+    0x0027E0EB,    # cgroup (v1)
+    0xCAFE4A11,    # bpf
+    0x6165676C,    # pstore
+    0x62656570,    # configfs
+    0xDE5E81E4,    # efivarfs
+    0x19800202,    # mqueue
+    0x42494E4D,    # binfmt_misc
+    0xF97CFF8C,    # selinuxfs
+    0x43415D53,    # smackfs
+    0x65735543,    # fusectl
+    0x6E736673,    # nsfs
+    0x00001CD1,    # devpts
+})
+
+
+def _fs_type(fd: int) -> int | None:
+    """El f_type de fstatfs(2) de `fd` (por ctypes: os.fstatvfs no lo da), o None fuera de Linux o si falla. Es el
+    primer campo de struct statfs en todas las arquitecturas de Linux (un long; se queda en 32 bits)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    fn = _virtual["fstatfs"]
+    if fn is None:
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            raw = libc.fstatfs
+            raw.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            raw.restype = ctypes.c_int
+
+            def fn(fd_: int) -> int | None:
+                buf = ctypes.create_string_buffer(512)
+                if raw(fd_, buf) != 0:
+                    return None
+                return ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF
+        except (OSError, AttributeError, ImportError):
+            fn = False
+        _virtual["fstatfs"] = fn
+    return fn(fd) if fn else None
+
+
+def virtual_fd(fd: int) -> bool:
+    """¿Está `fd` en /proc, /sys o un sistema de ficheros parecido? Por su f_type (revisión de la pista, S-C): así
+    también OTRA instancia de proc o sysfs (la de un contenedor, la de un `unshare --mount-proc`), que no tiene el
+    st_dev de las del host. Sin fstatfs, por el st_dev de los montajes del host."""
+    kind = _fs_type(fd)
+    if kind is not None:
+        return kind in _VIRTUAL_MAGIC
+    try:
+        return virtual_fs(os.fstat(fd))
+    except OSError:
+        return True
 
 
 def virtual_fs(st) -> bool:

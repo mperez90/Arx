@@ -407,5 +407,34 @@ class FileCaps(Isolated):
         self.assertIn(caps, set_)
 
 
+# ── 9 · S-C: /proc y /sys por su tipo, también otra instancia ───────────────────────────────────────────────────
+class VirtualByType(Isolated):
+
+    @unittest.skipUnless(LINUX and os.path.exists("/proc/self/status") and os.path.isdir("/sys/kernel"), "Linux")
+    def test_proc_and_sysfs_are_recognized_by_their_type_not_by_the_hosts_st_dev(self):
+        from arx.modules import safepath
+        with mock.patch.dict(safepath._virtual, {"devs": set()}):     # como si fuera otra instancia (otro st_dev)
+            for path in ("/proc/self/status", "/sys/kernel/uevent_seqnum"):
+                fd = os.open(path, os.O_RDONLY)
+                self.addCleanup(os.close, fd)
+                self.assertTrue(safepath.virtual_fd(fd), path)
+            os.symlink("/proc/self/status", os.path.join(self.d, "ln"))
+            self.assertIsNone(safepath.open_regular(os.path.join(self.d, "ln"), trusted_link=True))
+        p = self.file("real")
+        fd = os.open(p, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        self.assertFalse(safepath.virtual_fd(fd))
+
+    @unittest.skipUnless(LINUX and ROOT and shutil.which("unshare"), "lab: root y unshare")
+    def test_another_proc_instance_is_not_opened(self):
+        from arx.modules import safepath
+        p = subprocess.Popen(["unshare", "-m", "-p", "-f", "--mount-proc", "sleep", "60"])
+        self.addCleanup(p.kill)
+        time.sleep(0.5)
+        inner = int(subprocess.check_output(["pgrep", "-n", "-x", "sleep"]).split()[0])
+        for name in ("kmsg", "sysrq-trigger", "kcore"):
+            self.assertIsNone(safepath.open_in_root(f"/proc/{inner}/root", f"/proc/{name}"), name)
+
+
 if __name__ == "__main__":
     unittest.main()
