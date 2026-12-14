@@ -326,41 +326,41 @@ def rules_text(present: str, group: int, cgroup_key: bool = True) -> str:
 
     Revisión 0.1.2 (S9): un límite POR CUENTA en el núcleo (un set dinámico con `limit` por uid; en FORWARD, por IP de
     origen), no uno común que cualquiera agota con ruido para esconder su petición; y el set de atribución lleva el
-    puerto de origen del flujo: cada petición se atribuye al cgroup de SU socket, no al último que usó la cuenta. Las
-    reglas de 0.1.2 previas (límite común, set `imds_seen`) se quitan por su handle."""
-    import re as _re
-    lines: list[str] = []
-    chain = None
-    for raw in present.splitlines():
-        m = _re.match(r"\s*chain (\w+) \{", raw)
-        if m:
-            chain = m.group(1)
-            continue
-        h = _re.search(r"# handle (\d+)", raw)
-        if h and chain and ("@imds_seen" in raw or ("daddr @imds_dst" in raw and "@imds_rl" not in raw)):
-            lines.append(f"delete rule inet arx {chain} handle {h.group(1)}")
-    if lines and "set imds_seen " in present:
+    puerto de origen del flujo: cada petición se atribuye al cgroup de SU socket, no al último que usó la cuenta. La
+    anotación del cgroup va en una regla aparte: si el socket no tiene cgroup de nivel 2, la petición se registra igual.
+    Si las reglas de salida y FORWARD no son estas (las de antes: límite común, set `imds_seen`), se quitan por su handle
+    y se ponen enteras."""
+    from arx.modules.netcover import rule_handles
+    rules = rule_handles(present, lambda t: "daddr @imds_dst" in t or "@imds_seen" in t)
+    texts = [t for _c, _h, t in rules]
+    ok = (not any("@imds_seen" in t or ("@imds_flow" in t and " log " in t)
+                  or ("limit rate" in t and "@imds_r" not in t) for t in texts)
+          and sum(f"@{RL_SET} " in t for t in texts) == 2
+          and sum("@imds_rlf" in t for t in texts) == 2
+          and sum(f"@{FLOW_SET} " in t for t in texts) == (2 if cgroup_key else 0))
+    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
+    if "set imds_seen " in present:
         lines.append("delete set inet arx imds_seen")
-    stale = bool(lines)
     if cgroup_key and f"set {FLOW_SET} " not in present:
         lines.append(f"add set inet arx {FLOW_SET} {{ typeof meta skuid . socket cgroupv2 level 2 . tcp sport; "
                      f"flags dynamic, timeout; timeout 10m; size 8192; }}")
-    for name, typ in ((RL_SET, "meta skuid"), (RL_FWD4, "ip saddr"), (RL_FWD6, "ip6 saddr")):
+    for name, typ in ((RL_SET, "uid"), (RL_FWD4, "ipv4_addr"), (RL_FWD6, "ipv6_addr")):
         if f"set {name} " not in present:
-            lines.append(f"add set inet arx {name} {{ typeof {typ}; flags dynamic, timeout; timeout 1m; size 4096; }}")
+            lines.append(f"add set inet arx {name} {{ type {typ}; flags dynamic, timeout; timeout 1m; size 4096; }}")
     for fam, addrs in (("ip", ADDRS4), ("ip6", ADDRS6)):
         dset = f"imds_dst{4 if fam == 'ip' else 6}"
         fwd = RL_FWD4 if fam == "ip" else RL_FWD6
+        match = f"{fam} daddr @{dset} tcp dport {PORT} tcp flags & psh == psh"
         if f"set {dset} " not in present:
             lines.append(f"add set inet arx {dset} {{ type {'ipv4_addr' if fam == 'ip' else 'ipv6_addr'}; "
                          f"elements = {{ {', '.join(addrs)} }}; }}")
-        if stale or f"daddr @{dset} " not in present:
-            flow = f"update @{FLOW_SET} {{ meta skuid . socket cgroupv2 level 2 . tcp sport }} " if cgroup_key else ""
-            lines.append(f"add rule inet arx output {fam} daddr @{dset} tcp dport {PORT} tcp flags & psh == psh "
-                         f"update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }} {flow}"
+        if not ok:
+            if cgroup_key:
+                lines.append(f"add rule inet arx output {match} "
+                             f"update @{FLOW_SET} {{ meta skuid . socket cgroupv2 level 2 . tcp sport }}")
+            lines.append(f"add rule inet arx output {match} update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }} "
                          f"log prefix \"{PREFIX_OUT}\" group {group}")
-            lines.append(f"add rule inet arx forward {fam} daddr @{dset} tcp dport {PORT} tcp flags & psh == psh "
-                         f"update @{fwd} {{ {fam} saddr limit rate {RATE_EACH} }} "
+            lines.append(f"add rule inet arx forward {match} update @{fwd} {{ {fam} saddr limit rate {RATE_EACH} }} "
                          f"log prefix \"{PREFIX_FWD}\" group {group}")
         if f"saddr @{dset} " not in present:
             lines.append(f"add rule inet arx input {fam} saddr @{dset} tcp sport {PORT} tcp flags & psh == psh "

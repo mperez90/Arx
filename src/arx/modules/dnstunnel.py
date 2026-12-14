@@ -15,18 +15,27 @@ Por cuenta y dominio registrable, en ventanas de 5 min:
     base32, base64 o hex), una parte grande de consultas TXT/NULL (el canal de vuelta de un túnel) o muchas NXDOMAIN
     (un generador de dominios o un túnel que pregunta por nombres que no existen);
   · alto si son datos codificados o TXT/NULL; medio si solo es volumen con NXDOMAIN.
-Exentos: las listas negras de correo (4.3.2.1.zen.spamhaus.org: un servidor de correo pregunta miles), las consultas de
-reputación de antivirus, `in-addr.arpa`, `_acme-challenge` y lo que se aprendió mientras la base maduraba (por cuenta y
-dominio, conjunto `dns_tunnel`, también con `arx accept`). Las cuentas de los resolutores locales (systemd-resolve,
-unbound, dnsmasq, named) repiten lo de las demás: no son el origen.
+Exentos: las listas negras de correo conocidas (4.3.2.1.zen.spamhaus.org: un servidor de correo pregunta miles), las
+consultas de reputación de antivirus, las zonas que no salen del sitio (`.local`, `cluster.local`, `.svc`, `.consul`,
+`.internal`), las búsquedas inversas bien formadas (IPv4 o los 32 nibbles de IPv6), `_acme-challenge`, `_dmarc` y
+`<selector>._domainkey` tal cual, y lo que se aprendió mientras la base maduraba (por cuenta y dominio, conjunto
+`dns_tunnel`, también con `arx accept`). Las cuentas de los resolutores locales (systemd-resolve, unbound, dnsmasq, named)
+repiten lo de las demás y las del correo preguntan miles de listas: se excluyen ya en el núcleo, por uid.
 
-DNS sobre HTTPS / TLS: una conexión al 443 o al 853 de un resolutor público conocido desde un programa que no es de ningún
-paquete (un implante que esconde su DNS) es medio; un navegador o un resolutor del sistema vienen de un paquete.
+Revisión 0.1.2 (S8, O11): las exenciones van por etiqueta exacta y sin datos de más (un `_acme-challenge.` o un
+`1.2.3.4.` delante ya no tapa un túnel); también TCP/53; el límite del núcleo es por cuenta (consultas) y por cgroup
+(respuestas), no uno común que cualquiera agota con ruido.
+
+DNS sobre HTTPS / TLS: una conexión al 443 o al 853 de un resolutor público conocido desde un programa que no es un
+navegador ni un resolutor de un paquete (un implante, pero también curl o python3 con un script) es medio; se aprende
+mientras la base madura y se avisa una vez al día.
 """
 from __future__ import annotations
 
 import collections
+import ipaddress
 import math
+import os
 import socket
 import struct
 import threading
@@ -35,7 +44,10 @@ import time
 from arx.modules import dnswatch
 
 PREFIX_Q, PREFIX_R = "arxdnsq:", "arxdnsr:"
-RATE = "100/second burst 200 packets"
+RATE = "100/second burst 200 packets"             # sin cgroup (antes de 5.13): común para las respuestas
+RATE_EACH = "100/second burst 200 packets"        # por cuenta (consultas) o por cgroup (respuestas)
+QUIET_SET, RL_SET, RLR_SET = "dns_quiet", "dns_rl", "dns_rlr"
+EXEMPT_UNIQUE_MAX = 100   # ACME/DMARC/DKIM tal cual por cuenta y dominio en 5 min (Let's Encrypt: 100 nombres por certificado)
 WINDOW_S = 300
 UNIQUE_MIN = 50
 LONG_NAME = 50          # longitud media del nombre completo
@@ -53,7 +65,8 @@ QTYPE_TXT, QTYPE_NULL, QTYPE_A, QTYPE_AAAA = 16, 10, 1, 28
 RESOLVER_USERS = frozenset({"systemd-resolve", "systemd-resolved", "unbound", "dnsmasq", "named", "bind", "pdns",
                             "pdns-recursor", "knot-resolver", "knot", "coredns", "_dnsmasq"})
 MAIL_USERS = frozenset({"postfix", "exim", "Debian-exim", "exim4", "rspamd", "_rspamd", "amavis", "debian-spamd",
-                        "spamd", "opendkim", "opendmarc", "clamav", "mailman", "dovecot"})
+                        "spamd", "opendkim", "opendmarc", "clamav", "mailman", "dovecot",
+                        "mail", "mailnull", "zimbra", "_smtpd", "_smtpq", "opensmtpd", "courier", "cyrus"})   # O11
 # listas negras de correo y reputación por DNS: su forma ES la de un túnel (un hash o una IP al revés como subdominio)
 EXEMPT_ZONES = ("spamhaus.org", "spamhaus.net", "spamcop.net", "sorbs.net", "barracudacentral.org", "uribl.com",
                 "surbl.org", "mailspike.net", "abuseat.org", "dnswl.org", "junkemailfilter.com", "senderscore.com",
@@ -61,12 +74,48 @@ EXEMPT_ZONES = ("spamhaus.org", "spamhaus.net", "spamcop.net", "sorbs.net", "bar
                 "sophosxl.net", "mcafee.com", "cymru.com", "shadowserver.org", "abuse.ch", "dnsbl.info",
                 "msrbl.net", "psbl.org", "gbudb.net", "blocklist.de", "lashback.com", "interserver.net",
                 "dronebl.org", "efnetrbl.org", "zen.spamhaus.org", "dbl.spamhaus.org", "ix.dnsbl.manitu.net",
-                "invaluement.com", "mxtoolbox.com", "apews.org", "anonmails.de", "0spam.org")
-DOH_RESOLVERS = frozenset({"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "9.9.9.11",
-                           "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15", "45.90.28.0",
-                           "45.90.30.0", "185.228.168.9", "76.76.2.0", "76.76.10.0", "2606:4700:4700::1111",
-                           "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe",
-                           "2620:fe::9", "2620:119:35::35", "2a10:50c0::ad1:ff", "2a07:a8c0::"})
+                "invaluement.com", "mxtoolbox.com", "apews.org", "anonmails.de", "0spam.org",
+                "httpbl.org", "dan.me.uk", "tornevall.org", "stopforumspam.org", "spamrats.com", "manitu.net",
+                "backscatterer.org", "uceprotect.net", "spfbl.net", "wpbl.info", "abusix.zone", "surriel.com",
+                "nether.net", "kempt.net", "megarbl.net", "konstant.no", "justspam.org", "inps.de", "v4bl.org",
+                "abuse.ro", "unsubscore.com", "drmx.org", "woody.ch", "zapbl.net", "suomispam.net",
+                "realtimeblacklist.com", "dnsrbl.org", "trendmicro.com", "bitdefender.net")
+# zonas que no salen del sitio: el servidor que contesta es el propio clúster o la red interna, no el de un atacante
+LOCAL_ZONES = (".local", ".localdomain", ".internal", ".lan", ".home.arpa", ".svc", ".consul", ".cluster.local")
+# los resolutores públicos con DNS sobre HTTPS/TLS (redes: NextDNS, Control D y Mullvad contestan desde un /24)
+DOH_NETS = (
+    # Cloudflare (1.1.1.1 y familia, cloudflare-dns.com, los de Firefox y Chrome)
+    "1.1.1.1/32", "1.0.0.1/32", "1.1.1.2/32", "1.0.0.2/32", "1.1.1.3/32", "1.0.0.3/32", "162.159.36.1/32",
+    "162.159.46.1/32", "104.16.248.249/32", "104.16.249.249/32", "162.159.61.3/32", "162.159.61.4/32",
+    "172.64.41.3/32", "172.64.41.4/32", "2606:4700:4700::/48", "2606:4700::6810:f8f9/128", "2606:4700::6810:f9f9/128",
+    # Google, Quad9, OpenDNS
+    "8.8.8.8/32", "8.8.4.4/32", "2001:4860:4860::/48", "9.9.9.9/32", "149.112.112.112/32", "9.9.9.10/32",
+    "149.112.112.10/32", "9.9.9.11/32", "149.112.112.11/32", "9.9.9.12/32", "149.112.112.12/32", "2620:fe::/48",
+    "208.67.222.222/32", "208.67.220.220/32", "208.67.222.123/32", "208.67.220.123/32", "146.112.41.2/32",
+    "2620:119:35::/48", "2620:119:53::/48", "2620:119:fc::/48",
+    # AdGuard, CleanBrowsing, NextDNS, Control D, Mullvad
+    "94.140.14.14/32", "94.140.15.15/32", "94.140.14.15/32", "94.140.15.16/32", "94.140.14.140/32",
+    "94.140.14.141/32", "2a10:50c0::/32", "185.228.168.9/32", "185.228.169.9/32", "185.228.168.10/32",
+    "185.228.169.11/32", "185.228.168.168/32", "185.228.169.168/32", "2a0d:2a00::/32", "45.90.28.0/24",
+    "45.90.30.0/24", "2a07:a8c0::/29", "76.76.2.0/24", "76.76.10.0/24", "2606:1a40::/32", "194.242.2.0/24",
+    "2a07:e340::/32",
+    # DNS.SB, Quad101, AliDNS, DNSPod, Yandex, Comodo, dns0.eu, DNS4EU, HE, UncensoredDNS, Digitale Gesellschaft,
+    # Applied Privacy, LibreDNS, Wikimedia
+    "185.222.222.222/32", "45.11.45.11/32", "2a09::/128", "2a11::/128", "101.101.101.101/32", "101.102.103.104/32",
+    "2001:de4::101/128", "223.5.5.5/32", "223.6.6.6/32", "2400:3200::1/128", "2400:3200:baba::1/128",
+    "1.12.12.12/32", "120.53.53.53/32", "77.88.8.8/32", "77.88.8.1/32", "77.88.8.88/32", "77.88.8.2/32",
+    "2a02:6b8::feed:ff/128", "8.26.56.26/32", "8.20.247.20/32", "193.110.81.0/32", "185.253.5.0/32",
+    "2a0f:fc80::/32", "86.54.11.0/24", "2a13:1001::/32", "74.82.42.42/32", "2001:470:20::2/128",
+    "91.239.100.100/32", "89.233.43.71/32", "185.95.218.42/32", "185.95.218.43/32", "146.255.56.98/32",
+    "116.202.176.26/32", "185.71.138.138/32", "2001:67c:930::1/128")
+# lo que habla DoH/DoT por diseño, si viene de un paquete: navegadores y resolutores (curl, python3 o node no: O11, S8)
+DOH_CLIENTS = frozenset({"firefox", "firefox-esr", "firefox-bin", "chrome", "chromium", "chromium-browser",
+                         "google-chrome", "brave", "brave-browser", "msedge", "opera", "vivaldi-bin",
+                         "systemd-resolved", "unbound", "dnsmasq", "stubby", "dnscrypt-proxy", "cloudflared", "kresd",
+                         "dnsdist", "AdGuardHome", "coredns", "blocky", "dnsproxy", "routedns", "tailscaled",
+                         "warp-svc", "named", "pdns_recursor", "smartdns", "https_dns_proxy", "doh-client",
+                         "doh-proxy"})
+DOH_TELL_EVERY_S = 24 * 3600
 DOH_PORTS = frozenset({443, 853})
 DOH_EVERY_S = 300
 
@@ -74,25 +123,39 @@ _lock = threading.Lock()
 _pairs: "collections.OrderedDict[tuple, dict]" = collections.OrderedDict()   # (uid, dominio) → estadística de la ventana
 _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  # (id, nombre) → (uid, dominio, cuándo)
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
-_state = {"queries": 0, "responses": 0, "listening": False, "told": {}}
+_state = {"queries": 0, "responses": 0, "listening": False, "told": {}, "told_doh": {}}
+_doh_nets: list = []
 
 
 # ── el paquete DNS ───────────────────────────────────────────────────────────
 def _udp(packet: bytes) -> tuple[int, int, bytes] | None:
-    """(puerto origen, puerto destino, carga UDP) de un paquete IPv4/IPv6."""
+    """(puerto origen, puerto destino, mensaje DNS) de un paquete IPv4/IPv6, por UDP o por TCP (S8: el DNS por TCP/53
+    pasaba sin verse; por TCP el mensaje va tras dos bytes de longitud)."""
     if not packet:
         return None
     v = packet[0] >> 4
-    if v == 4 and len(packet) >= 20 and packet[9] == 17:
-        u = (packet[0] & 0x0F) * 4
-    elif v == 6 and len(packet) >= 48 and packet[6] == 17:
-        u = 40
+    if v == 4 and len(packet) >= 20:
+        proto, u = packet[9], (packet[0] & 0x0F) * 4
+    elif v == 6 and len(packet) >= 40:
+        proto, u = packet[6], 40
     else:
         return None
-    if len(packet) < u + 8:
-        return None
-    sport, dport = struct.unpack_from("!HH", packet, u)
-    return sport, dport, packet[u + 8:]
+    if proto == 17:
+        if len(packet) < u + 8:
+            return None
+        sport, dport = struct.unpack_from("!HH", packet, u)
+        return sport, dport, packet[u + 8:]
+    if proto == 6:
+        if len(packet) < u + 20:
+            return None
+        sport, dport = struct.unpack_from("!HH", packet, u)
+        doff = (packet[u + 12] >> 4) * 4
+        data = packet[u + doff:] if doff >= 20 else b""
+        if len(data) < 2 + 12:
+            return None
+        n = struct.unpack_from("!H", data, 0)[0]
+        return sport, dport, data[2:2 + n]
+    return None
 
 
 def _name(dns: bytes, off: int, depth: int = 0) -> tuple[str | None, int]:
@@ -175,16 +238,56 @@ def entropy(text: str) -> float:
     return -sum(c / n * math.log2(c / n) for c in counts.values())
 
 
+def _reverse_ok(name: str) -> bool:
+    """Una búsqueda inversa bien formada: hasta 4 octetos en `in-addr.arpa`, hasta 32 nibbles en `ip6.arpa`. Con más
+    etiquetas o datos, no: quien tiene delegada la zona inversa de su red recibe lo que se pregunte debajo."""
+    if name.endswith(".in-addr.arpa"):
+        labels = name[:-len(".in-addr.arpa")].split(".")
+        return 1 <= len(labels) <= 4 and all(x.isdigit() and len(x) <= 3 and int(x) < 256 for x in labels)
+    labels = name[:-len(".ip6.arpa")].split(".")
+    return 1 <= len(labels) <= 32 and all(len(x) == 1 and x in "0123456789abcdef" for x in labels)
+
+
 def exempt(name: str) -> bool:
-    """Lo que tiene la forma de un túnel sin serlo: listas negras, reputación, búsquedas inversas, retos ACME."""
-    if dnswatch.ignored(name) or name.startswith("_acme-challenge.") or "._domainkey." in name \
-            or name.startswith("_dmarc."):
+    """Lo que tiene la forma de un túnel sin serlo y no puede llegar a un servidor de un atacante: listas negras y
+    reputación conocidas (contesta su dueño), zonas locales y búsquedas inversas bien formadas. Revisión 0.1.2 (S8): el
+    prefijo de una IP al revés ya no exime por sí solo, solo bajo una zona de listas negras conocida."""
+    if "." not in name or name == "localhost" or name == "cluster.local" or name.endswith(LOCAL_ZONES):
         return True
-    if any(name == z or name.endswith("." + z) for z in EXEMPT_ZONES):
-        return True
+    if name.endswith((".in-addr.arpa", ".ip6.arpa")):
+        return _reverse_ok(name)
+    return any(name == z or name.endswith("." + z) for z in EXEMPT_ZONES)
+
+
+def _plain(labels: list[str]) -> bool:
+    """Un nombre de host corriente, sin datos dentro: pocas etiquetas, cortas, sin aspecto aleatorio."""
+    if len(labels) > 3:
+        return False
+    return all(x and len(x) <= 24 and not (len(x) >= 12 and entropy(x) >= 3.3) for x in labels)
+
+
+def special(name: str) -> bool:
+    """`_acme-challenge.<host>`, `_dmarc.<host>` o `<selector>._domainkey.<host>` tal cual: la etiqueta en su sitio
+    exacto y lo variable con forma de nombre de host (S8: `_acme-challenge.<datos>.evil.com` ya no es un reto ACME)."""
     labels = name.split(".")
-    # cuatro etiquetas numéricas delante: una IP al revés, la consulta de una lista negra de correo
-    return len(labels) > 5 and all(x.isdigit() and int(x) < 256 for x in labels[:4])
+    nd = len(dnswatch.registrable(name).split("."))
+    if len(labels) <= nd:
+        return False
+    if labels[0] in ("_acme-challenge", "_dmarc"):
+        return _plain(labels[1:len(labels) - nd]) if len(labels) - nd > 1 else True
+    if len(labels) > nd + 1 and labels[1] == "_domainkey":
+        return _plain([labels[0], *labels[2:len(labels) - nd]])
+    return False
+
+
+def quiet_uids() -> list[int]:
+    """Los uid de los resolutores y del correo que existen: sus consultas no se registran en el núcleo (O11)."""
+    import pwd
+    names = RESOLVER_USERS | MAIL_USERS
+    try:
+        return sorted({p.pw_uid for p in pwd.getpwall() if p.pw_name in names and p.pw_uid != 0})
+    except OSError:
+        return []
 
 
 def _user(uid) -> str | None:
@@ -214,9 +317,14 @@ def note_query(uid, packet: bytes, now: float | None = None) -> tuple | None:
             if p is None and len(_pairs) >= PAIRS_MAX:
                 _pairs.popitem(last=False)
             p = {"start": now, "n": 0, "names": set(), "len": 0, "ent": 0.0, "txt": 0, "nx": 0, "answered": 0,
-                 "sample": []}
+                 "sample": [], "ex": set()}
             _pairs[key] = p
             _pairs.move_to_end(key)
+        if special(name):   # un reto ACME, DMARC o DKIM: no cuenta, hasta los que tendría un certificado de 100 nombres
+            ex = p.setdefault("ex", set())
+            if name in ex or len(ex) < EXEMPT_UNIQUE_MAX:
+                ex.add(name)
+                return q
         p["n"] += 1
         if sub and len(p["names"]) < NAMES_MAX and sub not in p["names"]:
             p["names"].add(sub)
@@ -275,7 +383,7 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
     for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
         told.pop(k, None)
     with _lock:
-        pairs = [(k, dict(v, names=len(v["names"]))) for k, v in _pairs.items()]
+        pairs = [(k, dict(v, names=len(v["names"]), ex=None)) for k, v in _pairs.items()]
         for k in [k for k, v in _pairs.items() if now - v["start"] > 2 * WINDOW_S]:
             _pairs.pop(k, None)
     out, learn = [], []
@@ -321,20 +429,50 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
 
 
 # ── DNS sobre HTTPS / TLS ────────────────────────────────────────────────────
-def doh(learning: bool, known=(), owners=None, package_of=None, recent=None, now: float | None = None) -> list[dict]:
-    """Conexiones a un resolutor público por 443/853 desde un programa que no es de ningún paquete. Solo se buscan los
-    dueños (cuesta recorrer /proc) si `netnew` recuerda un contacto reciente con uno de esos resolutores."""
+def doh_resolver(ip: str) -> bool:
+    """¿Es un resolutor público con DoH/DoT conocido? (por red: algunos contestan desde un /24)"""
+    if not _doh_nets:
+        _doh_nets.extend(ipaddress.ip_network(n) for n in DOH_NETS)
+    try:
+        a = ipaddress.ip_address(str(ip).removeprefix("::ffff:"))
+    except ValueError:
+        return False
+    return any(a.version == n.version and a in n for n in _doh_nets)
+
+
+def _doh_item(exe: str, pid, script_of=None) -> str:
+    """Qué se aprende o se acepta: el programa; si es un intérprete, el programa y su script (aceptar python3 no puede
+    valer para cualquier script)."""
+    from arx.modules import ttp
+    if not ttp.INTERPRETERS.match(os.path.basename(exe)):
+        return exe
+    if script_of is None:
+        from arx.modules import provenance
+        script_of = provenance._script
+    try:
+        script = script_of(int(pid)) if pid else None
+    except (TypeError, ValueError, OSError):
+        script = None
+    return f"{exe}|{script or '-'}"
+
+
+def doh(learning: bool, known=(), owners=None, package_of=None, recent=None, now: float | None = None,
+        script_of=None) -> tuple[list[dict], list[str]]:
+    """(hallazgos, lo que se aprende) de las conexiones a un resolutor público por 443/853 desde algo que no es un
+    navegador ni un resolutor de un paquete. Solo se buscan los dueños (cuesta recorrer /proc) si `netnew` recuerda un
+    contacto reciente con uno de esos resolutores. Revisión 0.1.2 (O11, S8): un ejecutable de paquete ya no basta (curl o
+    python3 con un script esconden su DNS igual), lo visto mientras la base madura se aprende, y el aviso es diario."""
     from arx.i18n import tr
     now = time.time() if now is None else now
     if recent is None:
         from arx.modules import netnew
         with netnew._recent_lock:
             recent = {(d, p) for per in netnew._recent.values() for (d, p), t in per.items() if now - t <= 600}
-    if not any(d in DOH_RESOLVERS and p in DOH_PORTS for d, p in recent):
-        return []
+    if not any(p in DOH_PORTS and doh_resolver(d) for d, p in recent):
+        return [], []
     if owners is None:   # recorrer /proc cuesta: como mucho cada DOH_EVERY_S (un resolutor con DoT habla sin parar)
         if now - _state.get("doh_at", 0.0) < DOH_EVERY_S:
-            return []
+            return [], []
         _state["doh_at"] = now
         from arx.modules import recon
         owners = recon.connection_owners(all_netns=False)
@@ -342,39 +480,73 @@ def doh(learning: bool, known=(), owners=None, package_of=None, recent=None, now
         from arx.modules import provenance
         package_of = provenance.package_of
     known = set(known or ())
-    told = _state["told"]
-    out, seen = [], set()
+    told = _state.setdefault("told_doh", {})
+    for k in [k for k, t in told.items() if now - t > DOH_TELL_EVERY_S]:
+        told.pop(k, None)
+    out, learn, seen = [], [], set()
     for c in owners:
         ip, port, exe = str(c.get("remote_ip") or "").removeprefix("::ffff:"), c.get("remote_port"), c.get("exe")
-        if ip not in DOH_RESOLVERS or port not in DOH_PORTS or not exe or exe in seen:
+        if port not in DOH_PORTS or not exe or not doh_resolver(ip):
             continue
-        seen.add(exe)
-        try:
-            if package_of(exe) or exe.startswith("/snap/"):
+        if os.path.basename(exe) in DOH_CLIENTS:
+            try:
+                if package_of(exe) or exe.startswith("/snap/"):
+                    continue
+            except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes no se acusa a nadie
                 continue
-        except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes no se acusa a nadie
+        item = _doh_item(exe, c.get("pid"), script_of)
+        if item in seen:
             continue
-        if exe in known or learning or f"doh|{exe}" in told:
+        seen.add(item)
+        if item in known:
             continue
-        told[f"doh|{exe}"] = now
+        if learning:
+            learn.append(item)
+            continue
+        if item in told:
+            continue
+        told[item] = now
         out.append({
-            "sev": "med", "kind": "dns_over_https", "set": "doh_clients", "item": exe,
+            "sev": "med", "kind": "dns_over_https", "set": "doh_clients", "item": item,
             "detail": tr("{exe} (pid {pid}) talks to the public DNS resolver {ip} over port {port}", exe=exe,
                          pid=c.get("pid"), ip=ip, port=port),
-            "why": tr("a program from no package that hides its DNS inside HTTPS or TLS is how implants dodge DNS "
-                      "watching; a browser or the system resolver come from a package. If it is yours: arx accept"),
-            "target": {"exe": exe, "pid": c.get("pid"), "ip": ip, "port": port},
-            "fp_key": f"dns_over_https|{exe}"})
-    return out
+            "why": tr("a program that is not a browser or a packaged resolver and hides its DNS inside HTTPS or TLS is "
+                      "how implants dodge DNS watching. If it is yours: arx accept"),
+            "target": {"exe": exe, "pid": c.get("pid"), "ip": ip, "port": port, "item": item},
+            "fp_key": f"dns_over_https|{item}"})
+    return out, sorted(set(learn))
 
 
 # ── las reglas ───────────────────────────────────────────────────────────────
-def rules_text(present: str, group: int) -> str:
-    lines = []
-    if f'"{PREFIX_Q}"' not in present:
-        lines.append(f"add rule inet arx output udp dport 53 limit rate {RATE} log prefix \"{PREFIX_Q}\" group {group}")
-    if f'"{PREFIX_R}"' not in present:
-        lines.append(f"add rule inet arx input udp sport 53 limit rate {RATE} log prefix \"{PREFIX_R}\" group {group}")
+def rules_text(present: str, group: int, cgroup_key: bool = True, quiet=()) -> str:
+    """Lo que falta en la tabla (idempotente; `present` con handles). Revisión 0.1.2 (S8, O11): UDP y TCP/53; las
+    consultas con un límite POR CUENTA y sin las de los resolutores y el correo (`dns_quiet`, por uid: el stub en `lo`
+    cuenta una vez, la del cliente); las respuestas con un límite por cgroup del socket que las recibe (5.13+). Si las
+    reglas de antes no son estas, se quitan por su handle y se ponen enteras."""
+    from arx.modules.netcover import rule_handles
+    rules = rule_handles(present, lambda t: f'"{PREFIX_Q}"' in t or f'"{PREFIX_R}"' in t)
+    q = [t for _c, _h, t in rules if PREFIX_Q in t]
+    r = [t for _c, _h, t in rules if PREFIX_R in t]
+    ok = (len(q) == 2 and all(f"@{RL_SET} " in t and f"@{QUIET_SET}" in t for t in q)
+          and len(r) == 2 and all((f"@{RLR_SET} " in t) == bool(cgroup_key) for t in r))
+    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in rules]
+    if f"set {QUIET_SET} " not in present:
+        lines.append(f"add set inet arx {QUIET_SET} {{ type uid; }}")
+        if quiet:
+            lines.append(f"add element inet arx {QUIET_SET} {{ {', '.join(str(int(u)) for u in quiet)} }}")
+    if f"set {RL_SET} " not in present:
+        lines.append(f"add set inet arx {RL_SET} {{ type uid; flags dynamic, timeout; timeout 1m; size 4096; }}")
+    if cgroup_key and f"set {RLR_SET} " not in present:
+        lines.append(f"add set inet arx {RLR_SET} {{ typeof socket cgroupv2 level 2; flags dynamic, timeout; "
+                     f"timeout 1m; size 4096; }}")
+    if not ok:
+        lim_q = f"meta skuid != @{QUIET_SET} update @{RL_SET} {{ meta skuid limit rate {RATE_EACH} }}"
+        lim_r = (f"update @{RLR_SET} {{ socket cgroupv2 level 2 limit rate {RATE_EACH} }}" if cgroup_key
+                 else f"limit rate {RATE}")
+        for match in ("udp dport 53", "tcp dport 53 tcp flags & psh == psh"):
+            lines.append(f"add rule inet arx output {match} {lim_q} log prefix \"{PREFIX_Q}\" group {group}")
+        for match in ("udp sport 53", "tcp sport 53 tcp flags & psh == psh"):
+            lines.append(f"add rule inet arx input {match} {lim_r} log prefix \"{PREFIX_R}\" group {group}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 

@@ -169,16 +169,29 @@ class Judge(unittest.TestCase):
 
     def test_rules(self):
         text = imds.rules_text("", 9)
-        self.assertIn("update @imds_rl { meta skuid limit rate 10/second burst 20 packets } "
-                      "update @imds_flow { meta skuid . socket cgroupv2 level 2 . tcp sport }", text)
+        # la anotación del cgroup del flujo, en una regla aparte: sin cgroup de nivel 2 la petición se registra igual
+        self.assertIn("tcp flags & psh == psh update @imds_flow { meta skuid . socket cgroupv2 level 2 . tcp sport }\n",
+                      text)
+        self.assertIn('update @imds_rl { meta skuid limit rate 10/second burst 20 packets } log prefix "arximds:"', text)
         self.assertIn("update @imds_rlf4 { ip saddr limit rate", text)
         self.assertIn('log prefix "arximdf:" group 9', text)
         self.assertIn('ip saddr @imds_dst4 tcp sport 80', text)
+        self.assertIn("add set inet arx imds_rl { type uid;", text)
         self.assertNotIn("cgroupv2", imds.rules_text("", 9, cgroup_key=False))
-        present = "set imds_flow {\nset imds_rl {\nset imds_rlf4 {\nset imds_rlf6 {\nset imds_dst4 {\nset imds_dst6 {\n" \
-                  "ip daddr @imds_dst4 update @imds_rl x\nip6 daddr @imds_dst6 update @imds_rl x\n" \
-                  "ip saddr @imds_dst4 x\nip6 saddr @imds_dst6 x"
+        chain = "table inet arx {\n\tchain output {\n"
+        rules = ["ip daddr @imds_dst4 tcp dport 80 update @imds_flow { x }",
+                 "ip6 daddr @imds_dst6 tcp dport 80 update @imds_flow { x }",
+                 'ip daddr @imds_dst4 update @imds_rl { meta skuid limit rate 10/second } log prefix "arximds:"',
+                 'ip6 daddr @imds_dst6 update @imds_rl { meta skuid limit rate 10/second } log prefix "arximds:"',
+                 'ip daddr @imds_dst4 update @imds_rlf4 { ip saddr limit rate 10/second } log prefix "arximdf:"',
+                 'ip6 daddr @imds_dst6 update @imds_rlf6 { ip6 saddr limit rate 10/second } log prefix "arximdf:"',
+                 "ip saddr @imds_dst4 x", "ip6 saddr @imds_dst6 x"]
+        present = "set imds_flow {\nset imds_rl {\nset imds_rlf4 {\nset imds_rlf6 {\nset imds_dst4 {\n" \
+                  "set imds_dst6 {\n" + chain + "".join(f"\t\t{r} # handle {i}\n" for i, r in enumerate(rules, 10))
         self.assertEqual(imds.rules_text(present, 9), "")
+        # la versión anterior de esta ronda (cgroup y log en la misma regla): se rehace
+        merged = present.replace("update @imds_flow { x }", 'update @imds_rl { y } update @imds_flow { x } log prefix')
+        self.assertIn("delete rule inet arx output handle 10", imds.rules_text(merged, 9))
 
     def test_rules_of_before_are_removed_by_their_handle(self):
         old = ("table inet arx {\n\tset imds_seen { # handle 30\n\t}\n\tchain output { # handle 2\n"

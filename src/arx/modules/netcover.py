@@ -137,6 +137,40 @@ def _nft_text(text: str) -> bool:
         return False
 
 
+def rule_handles(present: str, pred) -> list[tuple[str, str, str]]:
+    """(cadena, handle, texto) de las reglas de `present` (`nft -a -t list table`) que cumplen `pred`."""
+    import re
+    out, chain = [], None
+    for raw in present.splitlines():
+        m = re.match(r"\s*chain (\w+) \{", raw)
+        if m:
+            chain = m.group(1)
+            continue
+        h = re.search(r"# handle (\d+)\s*$", raw)
+        if h and chain and pred(raw):
+            out.append((chain, h.group(1), raw.strip()))
+    return out
+
+
+def unified_cgroups(root: str = "/sys/fs/cgroup") -> bool:
+    """¿Jerarquía cgroup v2 unificada con systemd? En un sistema híbrido (cgroup v1, p. ej. Ubuntu 20.04 con un núcleo
+    HWE) todos los sockets están en la raíz de v2 y `socket cgroupv2 level 2` no casa: la regla no registraría nada."""
+    return os.path.exists(os.path.join(root, "cgroup.controllers")) and os.path.isdir(os.path.join(root, "system.slice"))
+
+
+def _dns_quiet_sync(force: bool = False) -> None:
+    """Los uid de los resolutores y del correo en `dns_quiet` (una cuenta nueva, p. ej. tras instalar postfix)."""
+    from arx.modules import dnstunnel
+    want = dnstunnel.quiet_uids()
+    if not force and want == _state.get("dns_quiet"):
+        return
+    text = f"flush set inet arx {dnstunnel.QUIET_SET}\n"
+    if want:
+        text += f"add element inet arx {dnstunnel.QUIET_SET} {{ {', '.join(map(str, want))} }}\n"
+    if _nft_text(text):
+        _state["dns_quiet"] = want
+
+
 def _present() -> str | None:
     try:
         r = subprocess.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
@@ -153,14 +187,20 @@ def install() -> dict:
     if not response._nft_setup():
         return {"imds": False, "dns": False, "beacon": False, "cgroup": False}
     got = {}
-    cg = _state["cgroup"] if _state["cgroup"] is not None else True
+    cg = _state["cgroup"] if _state["cgroup"] is not None else unified_cgroups()
     present = _present() or ""
     ok = _nft_text(imds.rules_text(present, GROUP, cgroup_key=cg))
     if not ok and cg:   # un kernel sin `socket cgroupv2` (antes de 5.13): sin el cgroup
         cg = False
         ok = _nft_text(imds.rules_text(_present() or "", GROUP, cgroup_key=False))
     got["imds"] = ok
-    got["dns"] = _nft_text(dnstunnel.rules_text(_present() or "", GROUP))
+    quiet = dnstunnel.quiet_uids()
+    ok = _nft_text(dnstunnel.rules_text(_present() or "", GROUP, cgroup_key=cg, quiet=quiet))
+    if not ok and cg:
+        ok = _nft_text(dnstunnel.rules_text(_present() or "", GROUP, cgroup_key=False, quiet=quiet))
+    got["dns"] = ok
+    if ok:
+        _quiet(lambda: _dns_quiet_sync(force=True), None)
     ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg))
     if not ok and cg:
         ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=False))
@@ -201,6 +241,8 @@ def _recheck_rules() -> None:
     from arx.modules import response
     if _state["mode"] == "on" and _state["epoch"] != response.tracking_epoch():
         install()
+    elif _state["mode"] == "on" and _state["dns"]:
+        _dns_quiet_sync()
 
 
 # ── de un cgroup y una IP a quién ────────────────────────────────────────────
@@ -356,7 +398,9 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     found, learn = _quiet(lambda: dnstunnel.judge(learning, sets.get(dnstunnel.SET_KEY) or (), now), ([], []))
     out += found
     _quiet(lambda: _learn(dnstunnel.SET_KEY, learn), None)
-    out += _quiet(lambda: dnstunnel.doh(learning, sets.get("doh_clients") or (), now=now), [])
+    found, learn = _quiet(lambda: dnstunnel.doh(learning, sets.get("doh_clients") or (), now=now), ([], []))
+    out += found
+    _quiet(lambda: _learn("doh_clients", learn), None)
     # H12 · SSH saliente
     found, learn_out, learn_lat = _quiet(lambda: netnew.ssh_lateral(learning, sets.get("ssh_out") or (),
                                                                     sets.get("ssh_lateral") or (), now,

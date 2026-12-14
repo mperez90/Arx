@@ -7368,4 +7368,6 @@ ES = {
         'un script que escribió el servidor web y que alguien llama después: un webshell en uso, o un plugin recién instalado desde el panel (no lleva firma de webshell): míralo',
     'the caller is not blocked ({why}): only a 2xx answer, an address the kernel saw talking to the web, and a log the web server cannot write are trusted for that':
         'no se bloquea a quien llama ({why}): para eso solo valen una respuesta 2xx, una dirección que el núcleo vio hablar con la web y un registro que el servidor web no puede escribir',
+    'a program that is not a browser or a packaged resolver and hides its DNS inside HTTPS or TLS is how implants dodge DNS watching. If it is yours: arx accept':
+        'un programa que no es un navegador ni un resolutor de un paquete y esconde su DNS dentro de HTTPS o TLS es como los implantes esquivan la vigilancia del DNS. Si es tuyo: arx accept',
 }

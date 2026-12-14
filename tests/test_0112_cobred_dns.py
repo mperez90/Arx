@@ -103,6 +103,62 @@ class Tunnel(unittest.TestCase):
         self.assertEqual((found, learn), ([], ["test|company.com"]))
         self.assertEqual(dnstunnel.judge(False, known=set(learn), now=NOW + 30)[0], [])
 
+    def tunnel(self, fmt, uid=1001, qtype=16, n=80, seed=3):
+        rng = random.Random(seed)
+        for i in range(n):
+            data = "".join(rng.choice(string.ascii_lowercase + "234567") for _ in range(52))
+            dnstunnel.note_query(uid, query(fmt.format(data=data), qtype=qtype, qid=i), NOW + i)
+        return dnstunnel.judge(False, now=NOW + 100)[0]
+
+    def test_an_exempt_label_in_front_no_longer_hides_a_tunnel(self):
+        """S8: con `_acme-challenge.`, una IP al revés o `x._domainkey.` delante, el túnel seguía sin verse."""
+        for fmt in ("_acme-challenge.{data}.t.evil-tunnel.com", "1.2.3.4.{data}.evil-tunnel.com",
+                    "x._domainkey.{data}.evil-tunnel.com", "{data}.x._domainkey.evil-tunnel.com",
+                    "{data}._dmarc.evil-tunnel.com", "{data}.4.3.2.1.in-addr.arpa", "{data}.f.f.ip6.arpa"):
+            dnstunnel._pairs.clear()
+            dnstunnel._state["told"].clear()
+            found = self.tunnel(fmt)
+            self.assertEqual([f["sev"] for f in found], ["high"], fmt)
+
+    def test_the_real_forms_stay_exempt(self):
+        for i in range(90):
+            dnstunnel.note_query(1001, query(f"_acme-challenge.shop{i}.example.com", 16, qid=i), NOW)
+            dnstunnel.note_query(1001, query(f"s{i}._domainkey.example.org", 16, qid=i), NOW)
+            dnstunnel.note_query(1001, query(f"_dmarc.mail{i}.example.net", 16, qid=i), NOW)
+            dnstunnel.note_query(1001, query(f"{i}.2.0.192.in-addr.arpa", 12, qid=i), NOW)
+            dnstunnel.note_query(1001, query(".".join(f"{(i * 7 + k) % 16:x}" for k in range(32)) + ".ip6.arpa", 12,
+                                             qid=i), NOW)
+            dnstunnel.note_query(0, query(f"api{i}.example.com.default.svc.cluster.local", 1, qid=i), NOW)
+            dnstunnel.note_query(0, query(f"web-{i}.service.consul", 16, qid=i), NOW)
+            dnstunnel.note_query(0, query(f"x{i}.default.svc", 16, qid=i), NOW)
+        self.assertEqual(dnstunnel.judge(False, now=NOW + 10)[0], [])
+
+    def test_more_acme_names_than_a_certificate_has_count_again(self):
+        for i in range(dnstunnel.EXEMPT_UNIQUE_MAX + 60):
+            dnstunnel.note_query(1001, query(f"_acme-challenge.h{i}.example.com", 16, qid=i), NOW)
+        (f,) = dnstunnel.judge(False, now=NOW + 10)[0]
+        self.assertEqual((f["sev"], f["target"]["unique"]), ("high", 60))
+
+    def test_an_ip_prefix_only_exempts_under_a_known_blocklist(self):
+        self.assertTrue(dnstunnel.exempt("4.3.2.1.zen.spamhaus.org"))
+        self.assertTrue(dnstunnel.exempt("abcdefghijkl.4.3.2.1.dnsbl.httpbl.org"))
+        self.assertFalse(dnstunnel.exempt("4.3.2.1.bl.unknown-rbl.example"))
+        self.assertFalse(dnstunnel.exempt("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa"))
+
+    def test_dns_over_tcp_is_read(self):
+        dns = struct.pack("!HHHHHH", 5, 0x0100, 1, 0, 0, 0) + qname("a.b.example.com") + struct.pack("!HH", 16, 1)
+        tcp = struct.pack("!HHIIBBHHH", 50001, 53, 1, 0, 5 << 4, 0x18, 65535, 0, 0) + struct.pack("!H", len(dns)) + dns
+        ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0, 64, 6, 0, socket.inet_aton("10.0.0.4"),
+                         socket.inet_aton("9.9.9.9")) + tcp
+        self.assertEqual(dnstunnel.query_of(ip), (5, "a.b.example.com", 16))
+
+    def test_mail_accounts_of_cpanel_zimbra_and_mail_are_quiet(self):
+        self.assertTrue({"mailnull", "zimbra", "mail"} <= dnstunnel.MAIL_USERS)
+        users = [pwd.struct_passwd((n, "x", u, u, "", "/", "/bin/false")) for n, u in
+                 (("root", 0), ("mailnull", 47), ("systemd-resolve", 101), ("ana", 1000), ("zimbra", 990))]
+        with mock.patch("pwd.getpwall", return_value=users):
+            self.assertEqual(dnstunnel.quiet_uids(), [47, 101, 990])
+
     def test_resolved_addresses_feed_the_beacon_check(self):
         dnstunnel.note_query(1001, query("api.example.com", qid=9), NOW)
         dnstunnel.note_response(response("api.example.com", qid=9, ips=("198.51.100.7",)), NOW)
@@ -123,22 +179,75 @@ class Tunnel(unittest.TestCase):
         self.assertEqual(dnstunnel._state["queries"], before + 1)
 
     def test_rules(self):
-        text = dnstunnel.rules_text("", 9)
-        self.assertIn('udp dport 53 limit rate 100/second burst 200 packets log prefix "arxdnsq:" group 9', text)
-        self.assertIn('udp sport 53 limit rate', text)
-        self.assertEqual(dnstunnel.rules_text('"arxdnsq:" "arxdnsr:"', 9), "")
+        text = dnstunnel.rules_text("", 9, quiet=[101, 110])
+        q = ('meta skuid != @dns_quiet update @dns_rl { meta skuid limit rate 100/second burst 200 packets } '
+             'log prefix "arxdnsq:" group 9')
+        self.assertIn(f"output udp dport 53 {q}", text)
+        self.assertIn(f"output tcp dport 53 tcp flags & psh == psh {q}", text)
+        self.assertIn("input udp sport 53 update @dns_rlr { socket cgroupv2 level 2 limit rate", text)
+        self.assertIn("input tcp sport 53 tcp flags & psh == psh update @dns_rlr", text)
+        self.assertIn("add element inet arx dns_quiet { 101, 110 }", text)
+        self.assertIn("input udp sport 53 limit rate 100/second", dnstunnel.rules_text("", 9, cgroup_key=False))
+        self.assertNotIn("cgroupv2", dnstunnel.rules_text("", 9, cgroup_key=False))
+        present = ("set dns_quiet {\nset dns_rl {\nset dns_rlr {\ntable inet arx {\n\tchain output {\n"
+                   f'\t\tudp dport 53 {q} # handle 5\n\t\ttcp dport 53 {q} # handle 6\n\t}}\n\tchain input {{\n'
+                   '\t\tudp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 7\n'
+                   '\t\ttcp sport 53 update @dns_rlr { x } log prefix "arxdnsr:" # handle 8\n\t}\n}\n')
+        self.assertEqual(dnstunnel.rules_text(present, 9), "")
+
+    def test_the_rules_of_before_are_replaced_by_their_handle(self):
+        old = ("table inet arx {\n\tchain output {\n\t\tudp dport 53 limit rate 100/second burst 200 packets "
+               'log prefix "arxdnsq:" group 9 # handle 21\n\t}\n\tchain input {\n\t\tudp sport 53 limit rate '
+               '100/second burst 200 packets log prefix "arxdnsr:" group 9 # handle 22\n\t}\n}\n')
+        text = dnstunnel.rules_text(old, 9)
+        self.assertIn("delete rule inet arx output handle 21", text)
+        self.assertIn("delete rule inet arx input handle 22", text)
+        self.assertIn("add set inet arx dns_rl { type uid;", text)
+        self.assertEqual(text.count('log prefix "arxdnsq:"'), 2)
 
 
 class DoH(unittest.TestCase):
     def setUp(self):
-        dnstunnel._state.update(told={})
+        dnstunnel._state.update(told={}, told_doh={})
+
+    def test_cloudflare_dns_com_and_the_other_resolvers_are_known(self):
+        for ip in ("104.16.248.249", "1.1.1.2", "9.9.9.10", "45.90.28.17", "76.76.2.11", "194.242.2.4",
+                   "2606:4700:4700::1113", "::ffff:8.8.8.8", "146.112.41.2"):
+            self.assertTrue(dnstunnel.doh_resolver(ip), ip)
+        for ip in ("104.16.0.1", "203.0.113.9", "x"):
+            self.assertFalse(dnstunnel.doh_resolver(ip), ip)
+
+    def test_curl_or_python3_from_a_package_are_not_exempt_but_a_packaged_browser_or_resolver_is(self):
+        owners = [{"remote_ip": "104.16.248.249", "remote_port": 443, "exe": "/usr/bin/curl", "pid": 10},
+                  {"remote_ip": "1.1.1.1", "remote_port": 443, "exe": "/usr/bin/python3.12", "pid": 11},
+                  {"remote_ip": "1.1.1.1", "remote_port": 853, "exe": "/usr/lib/systemd/systemd-resolved", "pid": 12},
+                  {"remote_ip": "1.1.1.1", "remote_port": 443, "exe": "/opt/cf/cloudflared", "pid": 13}]
+        pkg = {"/usr/bin/curl": "curl", "/usr/bin/python3.12": "python3.12",
+               "/usr/lib/systemd/systemd-resolved": "systemd-resolved"}
+        scripts = {11: "/home/ana/exfil.py"}
+        found, learn = dnstunnel.doh(False, owners=owners, package_of=pkg.get, recent={("1.1.1.1", 443)}, now=NOW,
+                                     script_of=scripts.get)
+        self.assertEqual(learn, [])
+        self.assertEqual([f["item"] for f in found],
+                         ["/usr/bin/curl", "/usr/bin/python3.12|/home/ana/exfil.py", "/opt/cf/cloudflared"])
+
+    def test_it_learns_while_the_baseline_matures_and_tells_once_a_day(self):
+        owners = [{"remote_ip": "8.8.8.8", "remote_port": 443, "exe": "/usr/local/bin/health", "pid": 20}]
+        found, learn = dnstunnel.doh(True, owners=owners, package_of=lambda e: None, recent={("8.8.8.8", 443)},
+                                     now=NOW)
+        self.assertEqual((found, learn), ([], ["/usr/local/bin/health"]))
+        self.assertEqual(dnstunnel.doh(False, known=learn, owners=owners, package_of=lambda e: None,
+                                       recent={("8.8.8.8", 443)}, now=NOW)[0], [])
+        told = [len(dnstunnel.doh(False, owners=owners, package_of=lambda e: None, recent={("8.8.8.8", 443)},
+                                  now=NOW + t)[0]) for t in (0, 6 * 3600 + 1, 12 * 3600, 24 * 3600 + 2)]
+        self.assertEqual(told, [1, 0, 0, 1])
 
     def test_an_unpackaged_program_talking_to_a_public_resolver_on_443(self):
         owners = [{"remote_ip": "1.1.1.1", "remote_port": 443, "exe": "/tmp/.x/implant", "pid": 4242},
                   {"remote_ip": "1.1.1.1", "remote_port": 443, "exe": "/usr/bin/firefox", "pid": 7},
                   {"remote_ip": "203.0.113.9", "remote_port": 443, "exe": "/tmp/.x/other", "pid": 8}]
         pkg = {"/usr/bin/firefox": "firefox"}
-        found = dnstunnel.doh(False, owners=owners, package_of=pkg.get, recent={("1.1.1.1", 443)}, now=NOW)
+        found, _ = dnstunnel.doh(False, owners=owners, package_of=pkg.get, recent={("1.1.1.1", 443)}, now=NOW)
         self.assertEqual([(f["kind"], f["target"]["exe"]) for f in found], [("dns_over_https", "/tmp/.x/implant")])
         self.assertEqual(intrusion.signal_of({**found[0], "sev": "med"}), ("c2", 2))
 
@@ -157,7 +266,8 @@ class DoH(unittest.TestCase):
     def test_nothing_is_walked_without_a_recent_contact(self):
         def boom():
             raise AssertionError("no debía buscar dueños")
-        self.assertEqual(dnstunnel.doh(False, owners=None, package_of=boom, recent={("8.8.4.4", 53)}, now=NOW), [])
+        self.assertEqual(dnstunnel.doh(False, owners=None, package_of=boom, recent={("8.8.4.4", 53)}, now=NOW),
+                         ([], []))
 
 
 if __name__ == "__main__":
