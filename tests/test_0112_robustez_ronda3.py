@@ -425,5 +425,110 @@ class OverlayFlush(Base):
         self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["a", "b", "c"])
 
 
+# ── R-N6: la capa en memoria sobrevive a la muerte del servicio y la CLI la ve; la cuenta, antes en disco ──────
+class OverlayInRun(Base):
+    def setUp(self):
+        super().setUp()
+        os.environ["ARX_RUN_DIR"] = str(self.d / "run")
+        self.addCleanup(os.environ.pop, "ARX_RUN_DIR", None)
+        self.p = response._blocks_path()
+        config.write_json(self.p, [{"fp": "a"}])
+        config.degrade_when_unwritable(True)
+        with FullDisk(os.environ["ARX_STATE_DIR"], free=0):
+            self.assertFalse(config.write_json(self.p, [{"fp": "a"}, {"fp": "hold"}], soft=True))
+
+    def crash(self):
+        """El servicio muere: su memoria se va; /run (tmpfs) se queda."""
+        config._overlay.clear()
+        config.degrade_when_unwritable(False)
+
+    def test_rn6_the_cli_sees_what_the_service_could_not_write(self):
+        self.assertEqual(len(list((self.d / "run" / "overlay").iterdir())), 1)
+        self.crash()   # o, sin morir, la CLI es otro proceso: no tiene la memoria del servicio
+        self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["a", "hold"])
+
+    def test_rn6_a_restarted_service_takes_it_back_and_writes_it_when_there_is_room(self):
+        self.crash()
+        config.degrade_when_unwritable(True)
+        self.assertTrue(config.has_overlay(self.p))
+        self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["a", "hold"])
+        self.assertEqual(config.flush_overlays(), 1)
+        with open(self.p) as fh:
+            self.assertEqual([b["fp"] for b in json.load(fh)], ["a", "hold"])
+        self.assertEqual(list((self.d / "run" / "overlay").iterdir()), [])
+
+    def test_rn6_a_copy_older_than_the_disk_is_ignored_and_dropped(self):
+        self.crash()
+        with open(self.p, "w") as fh:   # alguien escribió después (ya había sitio): manda el disco
+            json.dump([{"fp": "z"}], fh)
+        self.assertEqual([b["fp"] for b in config.read_json(self.p)], ["z"])
+        config.degrade_when_unwritable(True)
+        self.assertFalse(config.has_overlay(self.p))
+        self.assertEqual(list((self.d / "run" / "overlay").iterdir()), [])
+
+
+class AccountLockIntent(Base):
+    def setUp(self):
+        super().setUp()
+        import types
+        self.calls = []
+
+        class R:
+            returncode, stderr, stdout = 0, "", ""
+
+        def fake_run(argv, **kw):
+            self.calls.append(list(argv))
+            return R()
+        for obj, name, value in ((response.subprocess, "run", fake_run), (response, "_shadow_state", lambda u: (False, "")),
+                                 (response, "_leaves_no_admin", lambda u: False),
+                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}"),
+                                 (response, "_samba_disable", lambda u: False)):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch("pwd.getpwnam", lambda u: types.SimpleNamespace(pw_name=u, pw_uid=1001, pw_shell="/bin/bash",
+                                                                       pw_dir=str(self.d)))
+        p.start()
+        self.addCleanup(p.stop)
+        config.degrade_when_unwritable(True)
+
+    def usermods(self):
+        return [c for c in self.calls if c and c[0] == "usermod"]
+
+    def test_rn6_with_the_disk_full_an_account_is_not_locked_without_its_record(self):
+        with FullDisk(os.environ["ARX_STATE_DIR"], free=0):
+            ok, msg = response._lock_account("ana", {"kind": "login_users", "detail": "x"})
+        self.assertFalse(ok)
+        self.assertIn("NO se bloqueó", msg)
+        self.assertEqual(self.usermods(), [])
+
+    def test_rn6_the_record_is_on_disk_before_usermod_runs_and_is_replaced_after(self):
+        seen = []
+        real = response.subprocess.run
+
+        def check_then_run(argv, **kw):
+            if argv and argv[0] == "usermod":
+                with open(response._blocks_path()) as fh:
+                    seen.append([b.get("intent") for b in json.load(fh)])
+            return real(argv, **kw)
+        with mock.patch.object(response.subprocess, "run", check_then_run):
+            ok, msg = response._lock_account("ana", {"kind": "login_users", "detail": "x"})
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0][0])   # la intención ya estaba en disco
+        blocks = response._load_blocks()
+        self.assertEqual(len(blocks), 1)
+        self.assertNotIn("intent", blocks[0])
+        self.assertEqual(blocks[0]["revert"]["user"], "ana")
+
+    def test_rn6_a_failed_usermod_leaves_no_record(self):
+        class Bad:
+            returncode, stderr, stdout = 1, "usermod: fallo", ""
+        with mock.patch.object(response.subprocess, "run", lambda argv, **kw: Bad()):
+            ok, _msg = response._lock_account("ana", {"kind": "login_users", "detail": "x"})
+        self.assertFalse(ok)
+        self.assertEqual(response._load_blocks(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

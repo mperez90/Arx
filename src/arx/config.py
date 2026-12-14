@@ -141,6 +141,14 @@ def read_json(path: Path, default=None):
         raw = _overlaid(path)
         if raw is not None:
             return _parse(raw)
+    if not _degrade[0] and _run_has_overlays():
+        # R-N6: la CLI ve lo que el servicio no pudo escribir (está en /run/arx mientras el disco no tenga sitio)
+        raw = _run_overlaid(path)
+        if raw is not None:
+            try:
+                return _parse(raw)
+            except ValueError:
+                pass
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except OSError:
@@ -343,6 +351,8 @@ def degrade_when_unwritable(on: bool = True) -> None:
     """El servicio: una escritura `soft` que no cabe (disco lleno, cuota, sistema de ficheros de solo lectura) devuelve
     False y queda en memoria, en vez de lanzar. Las demás lanzan siempre."""
     _degrade[0] = bool(on)
+    if on:
+        adopt_run_overlays()
 
 
 def in_service() -> bool:
@@ -406,11 +416,26 @@ def unwritable() -> dict:
 
 
 def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
+    sig = _file_sig(path)
+    evicted = []
     with _events_lock:
         _overlay.pop(key, None)
-        _overlay[key] = (raw, _file_sig(path))
+        _overlay[key] = (raw, sig)
         while sum(len(v[0]) for v in _overlay.values()) > OVERLAY_MAX_BYTES and len(_overlay) > 1:
-            _overlay.pop(next(iter(_overlay)))
+            old = next(iter(_overlay))
+            _overlay.pop(old)
+            evicted.append(old)
+    for old in evicted:
+        _run_forget(old)
+    _run_mirror(key, raw, sig)
+
+
+def _forget_overlay(key: str) -> None:
+    """Lo del disco vuelve a mandar: fuera de la capa en memoria y de su copia en /run."""
+    with _events_lock:
+        had = _overlay.pop(key, None)
+    if had is not None:
+        _run_forget(key)
 
 
 def _overlaid(path: Path):
@@ -420,10 +445,135 @@ def _overlaid(path: Path):
     if hit is None:
         return None
     if hit[1] != _file_sig(path):
-        with _events_lock:
-            _overlay.pop(key, None)
+        _forget_overlay(key)
         return None
     return hit[0]
+
+
+# R-N6 (0.1.2): la capa en memoria moría con el servicio (un fallo con el disco lleno perdía, entre otras cosas, el
+# registro de un proceso retenido o un aislamiento: sin dueño) y la CLI no la veía (`arx unblock` no encontraba un
+# bloqueo nuevo). Ahora cada entrada tiene una copia en /run/arx/overlay (tmpfs: en memoria, no en el disco lleno, 0700
+# root): el servicio la recupera al volver a arrancar y la CLI la lee. Lo que la capa protege y sobrevive a un reinicio
+# (el bloqueo de una cuenta) no depende de esto: se escribe en disco antes de actuar (response.lock_account).
+RUN_OVERLAY_MAX_BYTES = 16 << 20   # /run es pequeño (un 10 % de la RAM): lo que no quepa se queda solo en memoria
+
+
+def run_dir() -> Path | None:
+    """$ARX_RUN_DIR; con $ARX_STATE_DIR (pruebas, instalaciones a medida), dentro de él; si no, /run/arx (root)."""
+    env = os.environ.get("ARX_RUN_DIR")
+    if env:
+        return Path(env)
+    if os.environ.get("ARX_STATE_DIR"):
+        try:
+            return state_dir() / ".run"
+        except SystemExit:
+            return None
+    return Path("/run/arx")
+
+
+def _run_overlay_dir() -> Path | None:
+    d = run_dir()
+    return None if d is None else d / "overlay"
+
+
+def _run_file(key: str) -> Path | None:
+    d = _run_overlay_dir()
+    return None if d is None else d / (hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+                                       + ".json")
+
+
+def _run_mirror(key: str, raw: bytes, sig: tuple | None) -> None:
+    f = _run_file(key)
+    if f is None or len(raw) > RUN_OVERLAY_MAX_BYTES:
+        return
+    try:
+        f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        used = sum(p.stat().st_size for p in f.parent.iterdir() if p.name != f.name)
+        if used + len(raw) > RUN_OVERLAY_MAX_BYTES:
+            return
+        head = json.dumps({"path": key, "sig": list(sig) if sig is not None else None}).encode() + b"\n"
+        tmp = f.with_name(f".{f.name}.{os.getpid()}.{secrets.token_hex(4)}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(head + raw)
+            os.replace(tmp, f)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    except OSError:
+        return
+
+
+def _run_forget(key: str) -> None:
+    f = _run_file(key)
+    if f is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(f)
+
+
+def _run_read(f: Path) -> tuple[str, tuple | None, bytes] | None:
+    try:
+        st = os.lstat(f)
+        if not (st.st_mode & 0o170000 == 0o100000) or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+            return None   # solo un fichero normal del mismo dueño (root): nada que otro haya dejado ahí
+        data = f.read_bytes()
+        head, raw = data.split(b"\n", 1)
+        meta = json.loads(head)
+        sig = tuple(meta["sig"]) if isinstance(meta.get("sig"), list) else None
+        return str(meta["path"]), sig, raw
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _run_has_overlays() -> bool:
+    d = _run_overlay_dir()
+    if d is None:
+        return False
+    try:
+        with os.scandir(d) as it:
+            return any(True for _ in it)
+    except OSError:
+        return False
+
+
+def _run_overlaid(path: Path) -> bytes | None:
+    """La copia en /run de lo que el servicio no pudo escribir en `path`, si el fichero sigue siendo el de entonces."""
+    f = _run_file(str(path))
+    got = _run_read(f) if f is not None else None
+    if got is None or got[0] != str(path):
+        return None
+    if got[1] != _file_sig(path):
+        return None   # el fichero cambió después: manda el disco (el servicio la borra al recuperarla)
+    return got[2]
+
+
+def adopt_run_overlays() -> int:
+    """Al arrancar el servicio: lo que la vez anterior no pudo escribir vuelve a la capa en memoria (y se escribe en
+    cuanto quepa). Lo que el disco ya cambió desde entonces se descarta."""
+    d = _run_overlay_dir()
+    if d is None:
+        return 0
+    n = 0
+    try:
+        files = [p for p in d.iterdir() if p.suffix == ".json" and not p.name.startswith(".")]
+    except OSError:
+        return 0
+    for f in files:
+        got = _run_read(f)
+        if got is None:
+            continue
+        key, sig, raw = got
+        if sig != _file_sig(Path(key)) or key in _overlay:
+            if key not in _overlay:
+                with contextlib.suppress(OSError):
+                    os.unlink(f)
+            continue
+        with _events_lock:
+            _overlay[key] = (raw, sig)
+        n += 1
+    return n
 
 
 def flush_overlays() -> int:
@@ -531,8 +681,7 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
     prev = _last_written.get(key)
     if prev is not None and prev[0] == digest and prev[1] is not None and prev[1] == _file_sig(path):
         if _overlay:   # lo del disco vuelve a ser lo de ahora: lo que esperaba en memoria ya no vale
-            with _events_lock:
-                _overlay.pop(key, None)
+            _forget_overlay(key)
         return True, False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -556,8 +705,7 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
     _fsync_dir(path.parent)
     _note_written(path)
     if _overlay:
-        with _events_lock:
-            _overlay.pop(key, None)
+        _forget_overlay(key)
     if key not in _last_written and len(_last_written) >= WRITE_MEMORY_MAX:
         _last_written.pop(next(iter(_last_written)))  # acotado: lo más antiguo se olvida y se vuelve a escribir una vez
     _last_written[key] = (digest, _file_sig(path))

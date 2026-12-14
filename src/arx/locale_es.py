@@ -7279,4 +7279,6 @@ ES = {
         'si lo copiaste tú, muévelo a otro sitio; si no, mira quién lo dejó ahí',
     'a set-aside incident log file was changed before the retention removed it: the chain breaks at line {seq} ({files}); the witness copy keeps the original':
         'un apartado del registro de incidentes se cambió antes de que lo borrara la retención: la cadena se rompe en la línea {seq} ({files}); la copia del testigo guarda el original',
+    "could not write the record of the account lock to disk (disk full?): '{user}' was NOT locked, so it can never stay locked without Arx knowing how to open it":
+        "no se pudo escribir en disco el registro del bloqueo de la cuenta (¿disco lleno?): '{user}' NO se bloqueó, para que nunca quede cerrada sin que Arx sepa cómo abrirla",
 }

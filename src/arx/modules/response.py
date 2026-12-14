@@ -978,13 +978,42 @@ def _hold_worthy(finding: dict, revert: dict) -> bool:
     return False
 
 
+def _intend_block(finding: dict, revert: dict) -> str | None:
+    """R-N6 (0.1.2): lo que sobrevive a un reinicio sin caducar solo (una cuenta bloqueada) se anota en disco ANTES de
+    hacerlo, y de forma estricta: si el disco no lo admite, no se hace. Así nunca queda una cuenta cerrada sin que Arx
+    sepa cómo abrirla (la capa en memoria y su copia en /run mueren con un reinicio; el bloqueo de la cuenta, no).
+    Devuelve la marca de la intención, que register_block(replaces=…) sustituye por el bloqueo hecho; None si no cupo."""
+    token = secrets.token_hex(8)
+    rec = _block_record(finding, revert, None, _now(), None, None)
+    rec["intent"] = token
+    try:
+        config.write_json(_blocks_path(), [*_load_blocks(), rec])
+    except OSError:
+        return None
+    return token
+
+
+def _drop_intent(token: str) -> None:
+    """La acción no se hizo: fuera su intención."""
+    _save_blocks([b for b in _load_blocks() if b.get("intent") != token])
+
+
 def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TTL_MIN, now=None,
-                   decision: str | None = None, group: str | None = None) -> None:
+                   decision: str | None = None, group: str | None = None, replaces: str | None = None) -> None:
     """`decision`="pending": un bloqueo sin plazo que espera a una persona (mantener, permanente, levantar); `group`
-    junta los de una misma intrusión para decidirlos de una vez (botones del aviso)."""
+    junta los de una misma intrusión para decidirlos de una vez (botones del aviso). `replaces`: la intención anotada
+    antes de actuar (_intend_block), que este registro sustituye."""
     now = now or _now()
     blocks = _load_blocks()
-    blocks.append(
+    if replaces:
+        blocks = [b for b in blocks if b.get("intent") != replaces]
+    blocks.append(_block_record(finding, revert, ttl_min, now, decision, group))
+    _save_blocks(blocks)
+
+
+def _block_record(finding: dict, revert: dict, ttl_min: int | None, now, decision: str | None,
+                  group: str | None) -> dict:
+    return (
         {
             **({"decision": decision} if decision in BLOCK_DECISIONS else {}),
             **({"group": str(group)[:80]} if group else {}),
@@ -1003,7 +1032,6 @@ def register_block(finding: dict, revert: dict, ttl_min: int | None = DEFAULT_TT
             "expires_at": None if ttl_min is None else _iso(now + timedelta(minutes=ttl_min)),
         }
     )
-    _save_blocks(blocks)
 
 
 # ── reincidencia de orígenes de red y redes que atacan desde varias direcciones ──────────────────────────────────
@@ -2622,22 +2650,35 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         # se vuelve a cerrar y se conserva el estado de ANTES del primer bloqueo, que es lo que `unlock` restaura
         was_locked, expire = bool(prior["revert"].get("was_locked")), str(prior["revert"].get("expire") or "")
     keys = system and _has_keys(user)
+    base_revert = {"tool": "usermod", "user": user, "uid": uid, "was_locked": was_locked, "expire": expire,
+                   **({"system": True} if system else {}), **({"samba": True} if prior and prior["revert"].get("samba")
+                                                              else {})}
+    intent = _intend_block(finding, base_revert)   # R-N6: en disco antes de cerrarla, o no se cierra
+    if intent is None:
+        return False, tr("could not write the record of the account lock to disk (disk full?): '{user}' was NOT "
+                         "locked, so it can never stay locked without Arx knowing how to open it", user=user)
     argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
     note_own_write(shutil.which("usermod") or "usermod")
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        _drop_intent(intent)
+        raise
     if r.returncode != 0:   # el registro previo sigue: `arx unlock` sabrá restaurar el estado de antes
+        _drop_intent(intent)
         return False, tr("could not lock the account ({v})", v=r.stderr.strip()[:48])
     if prior:
         record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
                                                                        "open again: locked again", user=user)})
-        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user)])
+        _save_blocks([b for b in _load_blocks() if not (_is_account_lock(b) and b["revert"].get("user") == user
+                                                        and b.get("intent") != intent)])
     # Samba autentica con su propia base: sin esto, un PC infectado vuelve a entrar. Al volver a cerrarla, lo que Arx
     # ya deshabilitó la primera vez sigue siendo suyo (unlock lo devuelve)
     samba = _samba_disable(user) or bool(prior and prior["revert"].get("samba"))
     register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
                              "was_locked": was_locked, "expire": expire,
                              **({"system": True} if system else {}), **({"samba": True} if samba else {})},
-                   ttl_min=None)
+                   ttl_min=None, replaces=intent)
     if system and not keys:
         return True, (tr("system account '{user}' (uid {uid}) was used to log in: its password is locked, its "
                          "services and scheduled jobs keep running. It does not unlock on its own: your call with  "
