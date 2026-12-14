@@ -442,6 +442,98 @@ class Corruption(Base):
         self.assertEqual([f["kind"] for f in self.vitals.take_findings()], ["state_corrupt"])
 
 
+# ── bloque 8 · R11/G4/G8: avisos con histéresis ──────────────────────────────
+class Hysteresis(Base):
+    def setUp(self):
+        super().setUp()
+        from arx.modules import guard, vitals
+        self.g, self.v = guard, vitals
+        vitals.reset()
+        self.addCleanup(vitals.reset)
+
+    def test_g4_a_detector_failing_3_of_4_sweeps_alerts_once(self):
+        """Revisión G4 (flap.py): un detector que falla 3 de cada 4 barridos daba 10 avisos altos en 20 minutos."""
+        state = {"i": 0}
+
+        def flaky():
+            state["i"] += 1
+            if state["i"] % 4:
+                raise ValueError("a veces")
+            return []
+        alerts = 0
+        for _ in range(40):                                    # 40 vueltas (20 min a 30 s)
+            self.v.cycle_begin()
+            self.g._quietly(flaky, [])
+            self.v.cycle_end()
+            alerts += len([f for f in self.v.take_findings() if f["kind"] == "detector_failed"])
+        self.assertEqual(alerts, 1)
+
+    def test_g8_failures_count_per_sweep_not_per_call(self):
+        """Revisión G8: un envoltorio por elemento (uno por hallazgo) avisaba en cada barrido con 3 elementos rotos, o
+        nunca si se mezclaban con buenos."""
+        def per_item(x):
+            if x == "malo":
+                raise ValueError(x)
+            return x
+        import functools
+        for sweep in range(2):
+            self.v.cycle_begin()
+            for x in ("bueno", "malo", "bueno", "malo", "malo"):
+                self.g._quietly(functools.partial(per_item, x), None)
+            self.v.cycle_end()
+            self.assertEqual(self.v.take_findings(), [])         # dos barridos fallidos: aún no
+        self.v.cycle_begin()
+        self.g._quietly(functools.partial(per_item, "malo"), None)
+        self.v.cycle_end()
+        self.assertEqual([f["kind"] for f in self.v.take_findings()], ["detector_failed"])   # al tercer barrido
+
+    def test_r11_small_writes_that_fit_do_not_end_a_disk_full_episode(self):
+        """Revisión R11 (poc12): con el disco casi lleno, una escritura pequeña que cabía borraba el «disco lleno»;
+        salía un disk_full alto cada dos barridos (o ninguno)."""
+        config.degrade_when_unwritable(True)
+        big = config.state_dir() / "baseline.json"
+        small = config.state_dir() / "watch.json"
+        alerts = []
+        for sweep in range(10):
+            with FullDisk(self.state, free=0):
+                config.write_json(big, {"x": sweep}, soft=True)          # la grande no cabe
+            config.write_json(small, {"y": sweep}, soft=True)            # la pequeña sí
+            self.v.check_disk(self.state)
+            alerts += [f["kind"] for f in self.v.take_findings()]
+        self.assertEqual(alerts, ["disk_full"])
+        self.assertEqual([r["kind"] for r in self.v.take_records()], [])     # sigue lleno para la grande
+        config.write_json(big, {"x": "ya cabe"}, soft=True)
+        self.v.check_disk(self.state)
+        self.assertEqual([r["kind"] for r in self.v.take_records()], ["disk_recovered"])
+
+    def test_r11_episodes_close_together_are_one(self):
+        config.degrade_when_unwritable(True)
+        f = config.state_dir() / "a.json"
+        for _ in range(3):
+            with FullDisk(self.state, free=0):
+                config.write_json(f, {"x": 1}, soft=True)
+            self.v.check_disk(self.state)
+            config.write_json(f, {"x": 2}, soft=True)
+            self.v.check_disk(self.state)
+        self.assertEqual([x["kind"] for x in self.v.take_findings()], ["disk_full"])
+
+    def test_r11_without_room_to_spare_it_is_not_over(self):
+        config.degrade_when_unwritable(True)
+        f = config.state_dir() / "a.json"
+        with FullDisk(self.state, free=0):
+            config.write_json(f, {"x": 1}, soft=True)
+        self.v.check_disk(self.state)
+        config.write_json(f, {"x": 2}, soft=True)
+
+        class Tight:
+            f_bavail, f_frsize, f_blocks, f_favail, f_files = (300 << 20) // 4096, 4096, 10 ** 7, 10 ** 6, 10 ** 6
+        with mock.patch.object(self.v.os, "statvfs", return_value=Tight()):
+            self.v.check_disk(self.state)
+        self.assertEqual(self.v.take_records(), [])                      # 300 MB < 2×256 MB: aún no
+        self.v.check_disk(self.state)
+        self.assertEqual([r["kind"] for r in self.v.take_records()], ["disk_recovered"])
+
+
 SOFT_CALLS = {
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",
     "modules/response.py:_strike", "modules/response.py:_net_offender", "modules/response.py:_note_action",

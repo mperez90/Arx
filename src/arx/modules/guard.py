@@ -2810,6 +2810,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # cuenta (uno roto no deja sin barrido) y el conjunto dentro del mismo try que el barrido.
         last_start = time.monotonic()
         cpu0 = _cpu_now()
+        vitals.cycle_begin()   # G8: los fallos de un detector se cuentan por vuelta, no por llamada
         try:
             cfg_now = _quietly(config.load_config, None) or cfg   # B3: una lectura por vuelta, compartida
             if not once:
@@ -2868,9 +2869,11 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 raise
             print(tr("  ⚠ the sweep failed ({name}: {e}); still on guard.",
                      name=type(e).__name__, e=redact.printable(e)))
+            vitals.cycle_end()
             _sweep_failed(e, cfg)
             woken = _wait(interval, last_start)
             continue
+        vitals.cycle_end()
         if not once:
             _sweep_ok(cfg)
         if not once:

@@ -104,26 +104,75 @@ def _disk_error(e: BaseException | None) -> bool:
     return isinstance(e, OSError) and getattr(e, "errno", None) in config.UNWRITABLE_ERRNOS
 
 
+# Revisión de la pista (G4, G8):
+#   · se cuenta por detector y por VUELTA del guardián, no por llamada: un envoltorio por elemento (`_prepare` de cada
+#     hallazgo, `response.record` de cada registro) mezclaba éxitos y fallos de un mismo barrido. En una vuelta, un
+#     detector «falló» si alguna de sus llamadas falló. Lo que corre en otros hilos sigue contando por llamada;
+#   · el episodio se cierra solo tras DETECTOR_OK_AFTER vueltas buenas seguidas que además duren DETECTOR_OK_S: uno que
+#     falla 3 de cada 4 barridos daba 10 avisos altos en 20 minutos; ahora, uno.
+DETECTOR_OK_AFTER = 3
+DETECTOR_OK_S = 600.0
+_cycle: dict = {"thread": None, "seen": {}}
+
+
+def cycle_begin() -> None:
+    """El guardián empieza una vuelta (en su hilo)."""
+    _cycle["thread"] = threading.get_ident()
+    _cycle["seen"] = {}
+
+
+def cycle_end() -> None:
+    """Acaba la vuelta: cada detector que corrió cuenta una vez, como fallo si alguna de sus llamadas falló."""
+    seen, _cycle["seen"], _cycle["thread"] = _cycle["seen"], {}, None
+    for label, r in seen.items():
+        _apply(label, r["name"], r["error"])
+
+
 def detector_result(label: str, name: str, error: BaseException | None) -> None:
     """Lo llama `guard._quietly` tras cada llamada: `error` None si fue bien."""
+    if _cycle["thread"] == threading.get_ident():
+        rec = _cycle["seen"].get(label)
+        if rec is None:
+            if error is None and label not in _detectors:
+                return   # lo de siempre: nada que anotar
+            rec = _cycle["seen"][label] = {"name": name, "error": None}
+        if error is not None:
+            rec["name"], rec["error"] = name, error
+        return
     if error is None and label not in _detectors:
-        return   # lo de siempre: sin cerrojo ni nada que anotar
+        return
+    _apply(label, name, error)
+
+
+def _apply(label: str, name: str, error: BaseException | None) -> None:
     now = time.time()
     with _lock:
         d = _detectors.get(label)
         if error is None:
-            if d is None or not d["n"]:
+            if d is None or not (d["n"] or d["alerted"]):
                 return
-            was_alerted, n, since = d["alerted"], d["n"], d["since"]
-            d.update(n=0, alerted=False, since=None, error=None)
+            if not d["alerted"]:
+                d.update(n=0, since=None, error=None, ok=0, ok_since=None)
+                return
+            d["ok"] = int(d.get("ok") or 0) + 1
+            d["ok_since"] = d.get("ok_since") or now
+            if d["ok"] < DETECTOR_OK_AFTER or now - d["ok_since"] < DETECTOR_OK_S:
+                d["n"] = 0
+                return
+            n, since = d["fails_episode"], d["since"]
+            d.update(n=0, alerted=False, since=None, error=None, ok=0, ok_since=None, fails_episode=0)
+            closing = True
         else:
+            closing = False
             if d is None:
                 if len(_detectors) >= DETECTORS_MAX:
                     _detectors.pop(next(iter(_detectors)))
                 d = _detectors[label] = {"name": name, "n": 0, "since": None, "error": None, "alerted": False,
-                                         "total": 0}
+                                         "total": 0, "ok": 0, "ok_since": None, "fails_episode": 0}
             d["n"] += 1
             d["total"] += 1
+            d["fails_episode"] = int(d.get("fails_episode") or 0) + 1
+            d["ok"], d["ok_since"] = 0, None
             d["error"] = f"{type(error).__name__}: {error}"[:200]
             if d["since"] is None:
                 d["since"] = now
@@ -131,11 +180,10 @@ def detector_result(label: str, name: str, error: BaseException | None) -> None:
                 return
             d["alerted"] = True
             since, n, err = d["since"], d["n"], d["error"]
-    if error is None:
-        if was_alerted:
-            _note({"kind": "detector_recovered", "sev": "info", "detector": name, "failures": n,
-                   "fp_key": f"detector_recovered|{name}",
-                   "detail": tr("{name} works again after failing {n} time(s) in a row", name=name, n=n)})
+    if closing:
+        _note({"kind": "detector_recovered", "sev": "info", "detector": name, "failures": n,
+               "fp_key": f"detector_recovered|{name}",
+               "detail": tr("{name} works again after failing {n} time(s) in a row", name=name, n=n)})
         return
     _queue({"sev": "high", "kind": "detector_failed", "item": name,
             "detail": tr("{name} failed {n} times in a row ({error}): what it watches is not seen until it works "
@@ -269,6 +317,15 @@ def sensors_status() -> dict:
 
 
 # ── disco (A1) ───────────────────────────────────────────────────────────────
+# Revisión de la pista (R11, G4): «disco lleno» era un indicador único que cualquier escritura que salía bien borraba;
+# con el disco casi lleno (caben las pequeñas, no la línea base) daba un `disk_full` alto cada dos barridos, o ninguno.
+# Ahora va por ruta (config lleva qué rutas no se pudieron escribir y las quita cuando se vuelven a escribir), el
+# episodio acaba solo cuando no queda ninguna ruta pendiente Y hay 2×DISK_LOW libres, y un episodio que empieza menos
+# de DISK_EPISODE_GROUP_S después de acabar otro es el mismo (no se vuelve a avisar).
+DISK_EPISODE_GROUP_S = 3600.0
+DISK_STALE_PATH_S = 600.0     # una ruta que no ha vuelto a fallar en este tiempo, con sitio de sobra, se olvida
+
+
 def check_disk(path=None, now: float | None = None) -> None:
     """Cada barrido: sitio libre en el directorio de estado y si alguna escritura no cupo."""
     now = time.time() if now is None else now
@@ -279,24 +336,32 @@ def check_disk(path=None, now: float | None = None) -> None:
         ifree = v.f_favail if v.f_files else None
     except (OSError, AttributeError):
         free = size = ifree = None
-    u = config.unwritable()
     low_now = free is not None and (free < DISK_LOW_BYTES or (ifree is not None and ifree < DISK_LOW_INODES))
     back = free is not None and free >= 2 * DISK_LOW_BYTES and (ifree is None or ifree >= 2 * DISK_LOW_INODES)
+    if back:
+        config.forget_unwritable(DISK_STALE_PATH_S, now)
+    u = config.unwritable()
+    pending = bool(u.get("paths"))
     with _lock:
         _disk.update(free=free, size=size, inodes_free=ifree, checked=now)
-        was_low, alerted = _disk["low"], _disk["alerted_full"]
+        was_low = _disk["low"]
         if low_now and not was_low:
             _disk["low"] = True
         elif was_low and back:
             _disk["low"] = False
-        full_since = u.get("since")
-        _disk["full_since"] = full_since
-        new_full = full_since is not None and alerted != full_since
-        if new_full:
-            _disk["alerted_full"] = full_since
-        recovered = full_since is None and alerted is not None
-        if recovered:
-            _disk["alerted_full"] = None
+        episode = _disk.get("episode")
+        new_full = recovered = False
+        if pending and episode is None:
+            last_end = _disk.get("episode_end")
+            if last_end is not None and now - last_end < DISK_EPISODE_GROUP_S:
+                episode = _disk["episode"] = _disk.get("episode_last") or now   # el mismo episodio, sin otro aviso
+            else:
+                episode = _disk["episode"] = now
+                new_full = True
+        elif episode is not None and not pending and back:
+            _disk["episode"], _disk["episode_last"], _disk["episode_end"] = None, episode, now
+            recovered = True
+        _disk["full_since"] = _disk.get("episode")
     if low_now and not was_low:
         _queue({"sev": "med", "kind": "disk_low", "item": str(path),
                 "detail": tr("little room left where Arx keeps its state ({path}): {free} MB free", path=path,
@@ -313,8 +378,9 @@ def check_disk(path=None, now: float | None = None) -> None:
                              code=code, file=u.get("path")),
                 "why": tr("with the disk full Arx can no longer note what it does or sees; filling the disk is a "
                           "way to blind it"),
-                "target": {"path": str(path), "file": u.get("path"), "errno": code, "free": free},
-                "fp_key": f"disk_full|{path}|{_episode(full_since)}"})
+                "target": {"path": str(path), "file": u.get("path"), "errno": code, "free": free,
+                           "files": sorted(u.get("paths") or {})[:20]},
+                "fp_key": f"disk_full|{path}|{_episode(episode)}"})
     if recovered:
         _note({"kind": "disk_recovered", "sev": "info", "fails": u.get("fails"), "fp_key": "disk_recovered",
                "detail": tr("Arx can write its state again")})
@@ -324,9 +390,10 @@ def disk_status() -> dict:
     with _lock:
         d = dict(_disk)
     u = config.unwritable()
+    ep = d.get("episode")
     return {"free": d["free"], "size": d["size"], "inodes_free": d["inodes_free"], "low": d["low"],
-            "full": u.get("since") is not None, "full_since": _iso(u["since"]) if u.get("since") else None,
-            "write_failures": u.get("fails") or 0}
+            "full": ep is not None or bool(u.get("paths")), "full_since": _iso(ep) if ep else None,
+            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {})}
 
 
 # ── estado corrupto (M8) ─────────────────────────────────────────────────────
@@ -418,7 +485,8 @@ def reset() -> None:
         _records.clear()
         _sweep.update(consecutive=0, total=0, since=None, error=None, alerted=False)
         _disk.update(low=False, full_since=None, alerted_full=None, free=None, size=None, inodes_free=None,
-                     checked=None)
+                     checked=None, episode=None, episode_end=None, episode_last=None)
+        _cycle.update(thread=None, seen={})
         _corrupt_reported.clear()
 
 

@@ -76,7 +76,11 @@ class Detectors(Base):
         self.assertEqual(vitals.take_findings(), [])                    # una vez por episodio
         self.assertEqual(vitals.detectors_status()["test_0112_robustez_guard.detect_things"]["failing"], 8)
         broken["on"] = False
-        self.assertEqual(guard._quietly(detect_things, []), ["ok"])
+        with mock.patch.object(vitals, "DETECTOR_OK_S", 0):    # revisión G4: el episodio se cierra con histéresis
+            self.assertEqual(guard._quietly(detect_things, []), ["ok"])
+            self.assertEqual(vitals.take_records(), [])                    # un éxito no basta
+            for _ in range(vitals.DETECTOR_OK_AFTER - 1):
+                guard._quietly(detect_things, [])
         self.assertEqual([r["kind"] for r in vitals.take_records()], ["detector_recovered"])
         broken["on"] = True
         for _ in range(3):
