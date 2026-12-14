@@ -247,7 +247,9 @@ class Landlock(unittest.TestCase):
         exe = os.path.join(tmp, "prog")
         fake_elf(exe, b"/lib64/ld-linux-x86-64.so.2")
         self.assertEqual(landlock._elf_interp(exe), "/lib64/ld-linux-x86-64.so.2")
-        self.assertEqual(landlock._executables([exe]), [exe, "/lib64/ld-linux-x86-64.so.2"])
+        # con su ruta canónica: el lanzador rechaza los enlaces (y el cargador lo es con /usr fusionado)
+        self.assertEqual(landlock._executables([exe]),
+                         [os.path.realpath(exe), os.path.realpath("/lib64/ld-linux-x86-64.so.2")])
         script = os.path.join(tmp, "run.sh")
         with open(script, "w") as f:
             f.write("#!/bin/sh\necho hi\n")

@@ -321,20 +321,26 @@ def _elf_interp(path: str) -> str | None:
 
 
 def _executables(paths) -> list[str]:
-    """Los programas y lo que el kernel abre para ejecutarlos: su cargador ELF o el intérprete de su shebang."""
+    """Los programas y lo que el kernel abre para ejecutarlos: su cargador ELF o el intérprete de su shebang. Con su ruta
+    canónica (revisión S6: el lanzador rechaza los enlaces simbólicos, y `/lib/ld-linux-*.so.1` lo es con /usr fusionado:
+    sin el cargador, nada se ejecutaría)."""
     from arx.modules import execwatch
     out: list[str] = []
+
+    def add(x):
+        x = os.path.realpath(x)
+        if x not in out:
+            out.append(x)
     for p in paths:
-        if not p or not str(p).startswith("/") or p in out:
+        if not p or not str(p).startswith("/"):
             continue
-        out.append(p)
+        add(p)
         progs = [p] + sorted(execwatch._interpreters(p))   # un script: su intérprete (y lo que lanza env)
         for prog in progs:
-            if prog not in out:
-                out.append(prog)
+            add(prog)
             interp = _elf_interp(prog)
-            if interp and interp not in out:
-                out.append(interp)
+            if interp:
+                add(interp)
     return out
 
 
