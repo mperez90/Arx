@@ -21,6 +21,8 @@ const TX = {
   noPasskeyHere: ["Browsers only allow passkeys on a name: open http://localhost:{p} instead of an IP address.",
     "Los navegadores solo admiten passkeys con un nombre: abre http://localhost:{p} en vez de una dirección IP."],
   passkeyFailed: ["The passkey was not used (cancelled, or not available here).", "No se usó la passkey (cancelada, o no disponible aquí)."],
+  store: ["The console could not record it (is its disk full?): nothing was opened.",
+    "La consola no pudo apuntarlo (¿tiene el disco lleno?): no se abrió nada."],
   waiting: ["Waiting for a confirmation", "Esperan una confirmación"], confirm: ["Confirm", "Confirmar"],
   askedHere: ["asked from this console: confirm it from Telegram or on the server (sudo arx confirm {id})",
     "pedido desde esta consola: confírmalo desde Telegram o en el servidor (sudo arx confirm {id})"],
@@ -122,7 +124,7 @@ function waitText(s) { return s < 90 ? s + " s" : Math.ceil(s / 60) + " min"; }
 function loginError(r) {
   const e = r && r.data ? r.data.error : "";
   if (e === "wait") return t("wait", { s: waitText(r.data.wait_s || 1) });
-  if (e === "closed" || e === "setup") return t(e);
+  if (e === "closed" || e === "setup" || e === "store") return t(e);
   return t("bad");
 }
 

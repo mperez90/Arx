@@ -65,6 +65,9 @@ class Auth:
         self.now = now_fn or time.time
         self.behind_tls = behind_tls
         self._challenges: dict[str, dict] = {}     # desafíos vivos: solo en la memoria del proceso de la pantalla
+        # 0.1.2: el último código usado y los fallos, también en memoria. Si el disco no acepta nada (lleno), el mismo
+        # código no vale dos veces y quien prueba sigue esperando: lo que impide repetir o adivinar falla cerrado
+        self._mem: dict = {"counter": -1, "ip": {}, "pw": {}}
 
     @contextlib.contextmanager
     def _locked(self):
@@ -144,23 +147,46 @@ class Auth:
             pw = d.setdefault("throttle", {}).setdefault("pw", {})
             throttle.fail(pw, now)
             pw.update(streak=0, until=0)        # de la entrada global solo cuenta el tope de 30 días: la espera es por IP
-            if throttle.recent(pw, now) == throttle.WINDOW_MAX:
+        if self._save_quiet(d):                 # en disco: manda el disco
+            self._mem["ip"].pop(ip, None)
+            if password:
+                self._mem["pw"].clear()
+                if throttle.recent(pw, now) == throttle.WINDOW_MAX:
+                    out = "closed_now"
+            return out
+        mem = self._mem["ip"]                   # el disco no lo aceptó: se recuerda aquí y la espera sigue
+        if ip not in mem and len(mem) >= MAX_IPS:
+            mem.pop(next(iter(mem)))
+        throttle.fail(mem.setdefault(ip, {}), now)
+        if password:
+            throttle.fail(self._mem["pw"], now)
+            self._mem["pw"].update(streak=0, until=0)
+            if max(throttle.recent(pw, now), throttle.recent(self._mem["pw"], now)) == throttle.WINDOW_MAX:
                 out = "closed_now"
-        self._save(d)
         return out
 
+    def _save_quiet(self, d: dict) -> bool:
+        try:
+            self._save(d)
+            return True
+        except OSError:
+            return False
+
     def _gate(self, d: dict, ip: str, now: float, password: bool) -> str | None:
-        if throttle.blocked(((d.get("throttle") or {}).get("ip") or {}).get(ip), now):
+        if throttle.blocked(((d.get("throttle") or {}).get("ip") or {}).get(ip), now) \
+                or throttle.blocked(self._mem["ip"].get(ip), now):
             return "wait"
-        if password and throttle.recent((d.get("throttle") or {}).get("pw"), now) >= throttle.WINDOW_MAX:
+        if password and max(throttle.recent((d.get("throttle") or {}).get("pw"), now),
+                            throttle.recent(self._mem["pw"], now)) >= throttle.WINDOW_MAX:
             return "closed"
         return None
 
     # ── sesiones ──
-    def _open(self, d: dict, ip: str, agent: str, now: float, how: str) -> tuple[str, str]:
+    def _open(self, d: dict, ip: str, agent: str, now: float, how: str) -> tuple[str, str] | str:
         e = ((d.get("throttle") or {}).get("ip") or {}).get(ip)
         if isinstance(e, dict):
             throttle.ok(e)
+        self._mem["ip"].pop(ip, None)
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         sessions = d["sessions"]
         for k in [k for k, v in sessions.items() if not self._alive(v, now)]:
@@ -169,7 +195,8 @@ class Auth:
             sessions.pop(min(sessions, key=lambda k: sessions[k].get("last", 0)))
         sessions[_hash(token)] = {"sid": secrets.token_hex(4), "created": now, "last": now, "csrf": csrf,
                                   "agent": str(agent or "")[:120], "how": how, "ip": str(ip)[:45]}
-        self._save(d)
+        if not self._save_quiet(d):   # ni el código gastado ni la sesión quedaron apuntados: no se entra
+            return "store"
         return token, csrf
 
     def _alive(self, s: dict, now: float) -> bool:
@@ -217,10 +244,12 @@ class Auth:
                 return gate
             ok_pw = accounts.verify_pw(str(password or ""), c.get("password"))
             counter = totp.counter_for(str(code or "").strip(), str(c.get("totp")), now)
+            last = max(int(d.get("last_counter", -1)), self._mem["counter"])
             # el código solo se gasta si la clave también vale: un código bueno con una clave mala no deja fuera al dueño
-            if not ok_pw or counter is None or counter <= int(d.get("last_counter", -1)):
+            if not ok_pw or counter is None or counter <= last:
                 return self._fail(d, ip, now, True)
             d["last_counter"] = counter
+            self._mem["counter"] = counter      # gastado en este proceso, se pueda apuntar en disco o no
             return self._open(d, ip, agent, now, "password")
 
     # ── entrar con una passkey ──
@@ -281,7 +310,10 @@ class Auth:
             for k in c.get("passkeys") or []:
                 if isinstance(k, dict) and k.get("id") == cred["id"]:
                     k["sign_count"], k["used"] = out["sign_count"], now
-            self._save_conf(c)
+            try:   # el contador de la llave (lo que delata una copia) tiene que quedar apuntado
+                self._save_conf(c)
+            except OSError:
+                return "store"
             return self._open(d, ip, agent, now, "passkey")
 
     # ── dar de alta: la clave (en la terminal) y una passkey (con un código de alta de un solo uso) ──

@@ -7350,4 +7350,12 @@ ES = {
         '  cuentas        las comprueba el gate contra lo que él tiene ({n}): lo que se escriba a mano en /etc/arx no autoriza nada',
     '  accounts       checked on this side, against the files (the gate is not running or holds none)':
         '  cuentas        se comprueban aquí, contra los ficheros (el gate no corre o no tiene ninguna)',
+    'the use of this code could not be recorded (is the disk full?): nothing was done':
+        'no se pudo apuntar el uso de este código (¿el disco está lleno?): no se hizo nada',
+    'the Arx accounts file could not be written ({e}): codes and failures are kept in memory and what depends on them is refused':
+        'no se pudo escribir el fichero de cuentas de Arx ({e}): los códigos y los fallos se guardan en memoria y se rechaza lo que depende de ellos',
+    'The use of this code could not be recorded (is the disk full?). Nothing was done.':
+        'No se pudo apuntar el uso de este código (¿el disco está lleno?). No se hizo nada.',
+    'not done ({name})':
+        'no se hizo ({name})',
 }

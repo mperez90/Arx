@@ -252,10 +252,10 @@ def _tell(url: str, action: str, ref: str, ok: bool) -> None:
 
 def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
     """Ejecuta las acciones que devolvió la consola de `url`. Devuelve los resultados (también quedan guardados
-    para el latido siguiente)."""
+    para el latido siguiente). Revisión 0.1.2: una acción que falla por lo que sea (el disco lleno al apuntar el uso
+    de un código, una petición que no se puede guardar) se rechaza y se sigue con las demás: nunca tumba el latido."""
     if not isinstance(actions, list) or not actions:
         return []
-    from arx.modules import response
     results, done = [], []
     seen = set(_load().get("seen") or [])
     on = allowed(url, cfg)
@@ -266,65 +266,74 @@ def handle(url: str, actions, cfg: dict | None = None) -> list[dict]:
         if aid in seen or aid in done:
             continue                                    # la misma petición dos veces: una sola ejecución
         done.append(aid)
-        action, ref, code = a.get("action"), str(a.get("ref") or ""), str(a.get("code") or "")
-        if not on:
-            results.append({"id": aid, "ok": False, "msg": tr("actions from the console are off on this host "
-                                                               "(arx console actions on, there)")})
-            continue
-        if action not in ACTIONS or not valid_ref(action, ref):
-            results.append({"id": aid, "ok": False, "msg": tr("Unknown action.")})
-            continue
-        from arx.modules import confirm
-        if action == "confirm":
-            # 0.1.2 (01-M2): la consola confirma lo que se pidió por OTRO canal, con el código de su propia cuenta
-            entry = confirm.find(ref)
-            if entry is None or entry.get("via") == "console":
-                ok, msg = confirm.run(ref, via="console", by=_by())       # dice por qué no, sin gastar un código
-            else:
-                why = _check_code(code, str(entry.get("perm") or "decide")) if _CODE_RE.fullmatch(code) \
-                    else tr("This needs your 6-digit code.")
-                ok, msg = (False, why) if why else confirm.run(ref, via="console", by=_by())
-            results.append({"id": aid, "ok": bool(ok), "msg": _txt(msg, 400)})
-            continue
-        if action in NEEDS_CODE and confirm.needed(cfg):
-            # 0.1.2 (01-M2 y 01-M4): lo que afloja, pedido desde la consola, es una petición que se confirma por otro
-            # camino. Por la consola ya no viaja ningún código: ni se pide ni se mira el que llegue
-            from arx import accounts
-            perm = "maintain" if action == "mute" else "decide"
-            why = _check_code(None, perm)
-            if why:
-                results.append({"id": aid, "ok": False, "msg": why})
-                response.record({"kind": "console_action_refused", "sev": "med", "action": action, "ref": ref,
-                                 "detail": tr("the console asked to {a} {r}: {why}", a=action, r=ref, why=why)})
-                continue
-            if action == "mute":
-                try:
-                    ref = str(max(1, min(MUTE_MAX_H, int(ref))))
-                except ValueError:
-                    results.append({"id": aid, "ok": False, "msg": tr("say for how many hours (1-{n})", n=MUTE_MAX_H)})
-                    continue
-            entry = confirm.request("console", accounts.channel_account("console"), perm, [action, ref],
-                                    tr("from the console: {a} {r}", a=action, r=ref))
-            results.append({"id": aid, "ok": True, "msg": _txt(confirm.reply(entry), 400)})
-            continue
-        if action in NEEDS_CODE:
-            why = _check_code(code, "maintain" if action == "mute" else "decide") if _CODE_RE.fullmatch(code) \
-                else tr("This needs your 6-digit code.")
-        else:
-            why = _check_code(None, "operate")
-        if why:
-            results.append({"id": aid, "ok": False, "msg": why})
-            response.record({"kind": "console_action_refused", "sev": "med", "action": action, "ref": ref,
-                             "detail": tr("the console asked to {a} {r}: {why}", a=action, r=ref, why=why)})
-            continue
-        response.record({"kind": "operator_action", "sev": "info", "action": action, "ref": ref, "by": _by(),
-                         "detail": tr("from the console: {a} {r}", a=action, r=ref)})
         try:
-            ok, msg = _do(action, ref)
-        except Exception as e:  # noqa: BLE001 - una acción rota no tumba el latido
-            ok, msg = False, f"{type(e).__name__}"
-        results.append({"id": aid, "ok": bool(ok), "msg": _txt(msg, 400)})
-        if action in NEEDS_CODE:
-            _tell(url, action, ref, ok)
-    _remember(url, results, done)
+            results.append({"id": aid, **_one(url, a, on, cfg)})
+        except Exception as e:  # noqa: BLE001 - lo que no se pudo hacer, no se hizo: se dice y se sigue
+            results.append({"id": aid, "ok": False, "msg": tr("not done ({name})", name=type(e).__name__)})
+    try:
+        _remember(url, results, done)
+    except OSError:
+        pass   # sin disco, el resultado va en este latido y no se repite; las acciones ya no se vuelven a ejecutar
     return results
+
+
+def _refused(action: str, ref: str, why: str) -> dict:
+    from arx.modules import response
+    try:
+        response.record({"kind": "console_action_refused", "sev": "med", "action": action, "ref": ref,
+                         "detail": tr("the console asked to {a} {r}: {why}", a=action, r=ref, why=why)})
+    except OSError:
+        pass
+    return {"ok": False, "msg": why}
+
+
+def _one(url: str, a: dict, on: bool, cfg: dict | None) -> dict:
+    """Una acción de la consola: {ok, msg}."""
+    from arx.modules import confirm, response
+    action, ref, code = a.get("action"), str(a.get("ref") or ""), str(a.get("code") or "")
+    if not on:
+        return {"ok": False, "msg": tr("actions from the console are off on this host (arx console actions on, there)")}
+    if action not in ACTIONS or not valid_ref(action, ref):
+        return {"ok": False, "msg": tr("Unknown action.")}
+    if action == "confirm":
+        # 0.1.2 (01-M2): la consola confirma lo que se pidió por OTRO canal, con el código de su propia cuenta
+        entry = confirm.find(ref)
+        if entry is None or entry.get("via") == "console":
+            ok, msg = confirm.run(ref, via="console", by=_by())       # dice por qué no, sin gastar un código
+        else:
+            why = _check_code(code, str(entry.get("perm") or "decide")) if _CODE_RE.fullmatch(code) \
+                else tr("This needs your 6-digit code.")
+            ok, msg = (False, why) if why else confirm.run(ref, via="console", by=_by())
+        return {"ok": bool(ok), "msg": _txt(msg, 400)}
+    if action in NEEDS_CODE and confirm.needed(cfg):
+        # 0.1.2 (01-M2 y 01-M4): lo que afloja, pedido desde la consola, es una petición que se confirma por otro
+        # camino. Por la consola ya no viaja ningún código: ni se pide ni se mira el que llegue
+        from arx import accounts
+        perm = "maintain" if action == "mute" else "decide"
+        why = _check_code(None, perm)
+        if why:
+            return _refused(action, ref, why)
+        if action == "mute":
+            try:
+                ref = str(max(1, min(MUTE_MAX_H, int(ref))))
+            except ValueError:
+                return {"ok": False, "msg": tr("say for how many hours (1-{n})", n=MUTE_MAX_H)}
+        entry = confirm.request("console", accounts.channel_account("console"), perm, [action, ref],
+                                tr("from the console: {a} {r}", a=action, r=ref))
+        return {"ok": True, "msg": _txt(confirm.reply(entry), 400)}
+    if action in NEEDS_CODE:
+        why = _check_code(code, "maintain" if action == "mute" else "decide") if _CODE_RE.fullmatch(code) \
+            else tr("This needs your 6-digit code.")
+    else:
+        why = _check_code(None, "operate")
+    if why:
+        return _refused(action, ref, why)
+    response.record({"kind": "operator_action", "sev": "info", "action": action, "ref": ref, "by": _by(),
+                     "detail": tr("from the console: {a} {r}", a=action, r=ref)})
+    try:
+        ok, msg = _do(action, ref)
+    except Exception as e:  # noqa: BLE001 - una acción rota no tumba el latido
+        ok, msg = False, f"{type(e).__name__}"
+    if action in NEEDS_CODE:
+        _tell(url, action, ref, ok)
+    return {"ok": bool(ok), "msg": _txt(msg, 400)}

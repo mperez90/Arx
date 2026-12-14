@@ -227,6 +227,70 @@ def _seed_hash(ent: bytes) -> dict:
 
 
 # ── TOTP por cuenta ──────────────────────────────────────────────────────────
+# Lo que pasa si no se puede escribir (revisión 0.1.2, aviso del integrador: con el disco lleno, el contador de códigos
+# usados y los fallos no llegaban al disco; el mismo código valía una y otra vez y veinte fallos no bloqueaban nada).
+# Regla: lo que impide repetir o adivinar falla CERRADO. Un código cuyo uso no se puede apuntar se rechaza, y cada
+# proceso recuerda además en memoria los contadores usados y los fallos (el guardián, con el bot y el relevo de la
+# consola, vive mucho: ahí el retroceso funciona aunque el disco no acepte nada). Con el gate mandando no hay disco en
+# medio: sus contadores ya viven en su memoria.
+_MEM: dict = {"counters": {}, "fails": {}, "nonces": {}}
+MEM_MAX = 1024
+
+
+class Unsaved(Exception):
+    """No se pudo apuntar en disco algo que impide repetir o adivinar: lo que dependía de ello no se hace."""
+
+
+def _persist(d: dict) -> bool:
+    """Guarda accounts.json. False (y un aviso en el registro, si se puede) si el disco no lo acepta."""
+    try:
+        _save(d)
+        return True
+    except OSError as e:
+        _record("accounts_unsaved", "crit", tr("the Arx accounts file could not be written ({e}): codes and failures are "
+                                               "kept in memory and what depends on them is refused",
+                                               e=type(e).__name__))
+        return False
+
+
+def _ident(name: str) -> str:
+    """La cuenta tal como la recuerda la memoria: su nombre Y su secreto. Una cuenta recuperada (secreto nuevo) o
+    recreada con el mismo nombre empieza de cero, como en disco."""
+    return name + "|" + hashlib.sha256(_secret_of(name).encode()).hexdigest()[:16]
+
+
+def _mem_used(name: str) -> int:
+    return int(_MEM["counters"].get(_ident(name), -1))
+
+
+def _mem_spend(name: str, counter: int) -> None:
+    box = _MEM["counters"]
+    key = _ident(name)
+    if key not in box and len(box) >= MEM_MAX:
+        box.pop(next(iter(box)))
+    box[key] = max(int(box.get(key, -1)), int(counter))
+
+
+def _mem_fail(name: str, channel: str, now: float, saved: bool) -> None:
+    """Un fallo que el disco no aceptó se recuerda aquí; si el disco lo aceptó, manda el disco (y lo de aquí sobra:
+    así `arx account reopen` reabre de verdad también en el proceso del guardián)."""
+    box, key = _MEM["fails"], (_ident(name), channel)
+    if saved:
+        box.pop(key, None)
+        return
+    if key not in box and len(box) >= MEM_MAX:
+        box.pop(next(iter(box)))
+    throttle.fail(box.setdefault(key, {}), now)
+
+
+def _mem_blocked(name: str, channel: str, now: float) -> tuple[str, int] | None:
+    return throttle.blocked(_MEM["fails"].get((_ident(name), channel)), now, hard=channel != LOCAL)
+
+
+def _mem_ok(name: str, channel: str) -> None:
+    _MEM["fails"].pop((_ident(name), channel), None)
+
+
 def _wait_text(t: int) -> str:
     return tr("{n} s", n=t) if t < 90 else tr("{n} min", n=(t + 59) // 60)
 
@@ -281,14 +345,16 @@ def _channel_kind(channel: str) -> str:
 
 
 def _activate_if_pending(name: str) -> None:
-    """El gate acaba de dar por bueno el primer código de una cuenta «pendiente»: pasa a «activa» y se le anuncia."""
+    """El gate acaba de dar por bueno el primer código de una cuenta «pendiente»: pasa a «activa» y se le anuncia. Si
+    no se puede escribir, sigue «pendiente» (eso solo quita: una cuenta pendiente no actúa por un canal)."""
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
         if not a or a.get("status") != "pending":
             return
         a["status"] = "active"
-        _save(d)
+        if not _persist(d):
+            return
     announce("accounts", [name])
 
 
@@ -310,22 +376,28 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         if not a:
             return tr("unknown account")
         e = _entry(a, channel)
-        block = throttle.blocked(e, now, hard=channel != LOCAL)
+        block = throttle.blocked(e, now, hard=channel != LOCAL) or _mem_blocked(name, channel, now)
         if block:
             return _blocked_text(name, channel, block)
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
-        failed = counter is None or counter <= int(a.get("totp_counter", -1))
+        failed = counter is None or counter <= max(int(a.get("totp_counter", -1)), _mem_used(name))
         if failed:
             notes = _note_failure(name, channel, e, now)
         else:
             a["totp_counter"] = counter
+            _mem_spend(name, counter)                 # gastado en este proceso, se pueda apuntar en disco o no
             throttle.ok(e)
+            _mem_ok(name, channel)
             if a.get("status") == "pending":
                 a["status"] = "active"
-        _save(d)
+        saved = _persist(d)
+        if failed:
+            _mem_fail(name, channel, now, saved)
     if failed:
         _tell(name, channel, notes)
         return tr("wrong or already used code")
+    if not saved:     # el uso del código no quedó apuntado: otro proceso podría aceptarlo otra vez. Falla cerrado
+        return tr("the use of this code could not be recorded (is the disk full?): nothing was done")
     return None
 
 
@@ -729,7 +801,7 @@ def enroll(name: str, code: str, pw: str, language: str | None = None,
             a["invite_fails"] = int(a.get("invite_fails") or 0) + 1
             if a["invite_fails"] >= TOTP_FAILS_MAX:
                 a["status"] = "disabled"
-            _save(d)
+            _persist(d)
             return False, tr("wrong or expired enrollment code"), None, None
         secret, seed = totp.new_secret(), new_seed(language)
         a.update(pw=hash_pw(pw), seed=_seed_hash(seed_entropy(" ".join(seed))), status="pending")
@@ -961,7 +1033,7 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
             return False, tr("no account {name}", name=name), None, None
         if ent is None or not verify_pw(ent.hex(), a.get("seed")):
             a["seed_fails"] = int(a.get("seed_fails") or 0) + 1
-            _save(d)
+            _persist(d)
             _record("account_recover_failed", "high", tr("account {name}: wrong recovery seed", name=name), account=name)
             return False, tr("the recovery words do not match"), None, None
         secret, seed = totp.new_secret(), new_seed(language)
@@ -1235,7 +1307,7 @@ def authenticate(name: str, pw: str, code: str | None, now: float | None = None,
         if not a or a.get("status") == "disabled":
             return tr("unknown or disabled account")
         e = _entry(a, channel)
-        block = throttle.blocked(e, now, hard=channel != LOCAL)
+        block = throttle.blocked(e, now, hard=channel != LOCAL) or _mem_blocked(name, channel, now)
         if block:   # antes de calcular nada: una cuenta en espera no gasta CPU en scrypt
             return _blocked_text(name, channel, block)
         stored = a.get("pw")
@@ -1261,7 +1333,7 @@ def _auth_failed(name: str, channel: str, now: float, count: bool = True) -> Non
             a = d["accounts"].get(name)
             if a:
                 notes = _note_failure(name, channel, _entry(a, channel), now)
-                _save(d)
+                _mem_fail(name, channel, now, _persist(d))
     _record("account_auth_failed", "high", tr("account {name}: failed authentication through {channel}", name=name,
                                               channel=channel), account=name, channel=channel)
     _tell(name, channel, notes)
@@ -1284,19 +1356,26 @@ def _signature_ok(name: str, sig, challenge: dict | None, perm: str | None, now:
         fresh = (sig is not None and ch.get("account") == name and ch.get("perm") == perm
                  and isinstance(ch.get("text"), str) and f" nonce={ch.get('nonce')} " in ch["text"]
                  and f" account={name} " in ch["text"] and now <= float(ch.get("exp") or 0)
-                 and ch.get("nonce") not in [u[0] for u in used])
+                 and ch.get("nonce") not in [u[0] for u in used]
+                 and ch.get("nonce") not in _MEM["nonces"].get(name, ()))
         if fresh:
             ok, _why, _kid = check_signature(a, ch["text"], sig)
         if ok:
             a["nonces"] = (used + [[ch["nonce"], float(ch["exp"])]])[-NONCES_KEPT:]   # un desafío vale una vez
+            mine = _MEM["nonces"].setdefault(name, [])
+            mine.append(ch["nonce"])
+            del mine[:-NONCES_KEPT]
             throttle.ok(_entry(a, channel))
+            _mem_ok(name, channel)
             if a.get("status") == "pending":
                 a["status"] = "active"
         else:
             notes = _note_failure(name, channel, _entry(a, channel), now)
-        _save(d)
+        saved = _persist(d)
+        if not ok:
+            _mem_fail(name, channel, now, saved)
     _tell(name, channel, notes)
-    return ok
+    return ok and saved          # un desafío cuyo uso no quedó apuntado no vale: falla cerrado
 
 
 def _rehash_if_weak(name: str, pw: str, stored: dict | None) -> bool:

@@ -14,6 +14,7 @@ camino. El texto libre va al modelo, que no tiene actuadores.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -96,6 +97,19 @@ def _reply(cfg: dict, chat_id, text: str, post=_post) -> None:
 
 
 # ── códigos ──────────────────────────────────────────────────────────────────
+# Sin cuentas, el código del servidor: el último usado y los fallos, también en la memoria del proceso (el guardián
+# lleva el bot): si el disco no acepta nada, ni el mismo código vale dos veces ni se prueba sin freno (revisión 0.1.2)
+_MEM: dict = {"counter": {}, "fails": {}}   # por secreto: un secreto nuevo empieza de cero
+
+
+def _save_quiet(st: dict) -> bool:
+    try:
+        _save(st)
+        return True
+    except OSError:
+        return False
+
+
 def _by() -> str:
     """Quién actúa por el chat, para el registro sellado: la cuenta ligada a Telegram (rc14) o «telegram»."""
     from arx import accounts
@@ -123,20 +137,27 @@ def _check_code(code: str, now: float | None = None, perm: str = "decide") -> st
     st = _load()
     # revisión 0.1.2 (01-M1): retroceso exponencial y tope de 100 fallos en 30 días, como en las cuentas (antes: 5
     # intentos cada 15 minutos para siempre)
+    secret = config.load_secrets().get("telegram_totp", "")
+    key = hashlib.sha256(str(secret).encode()).hexdigest()[:16]
     e = st.get("throttle") if isinstance(st.get("throttle"), dict) else {}
-    block = throttle.blocked(e, now)
+    block = throttle.blocked(e, now) or throttle.blocked(_MEM["fails"].get(key), now)
     if block:
         return tr("Too many failed codes: none accepted for another {v} min.", v=block[1] // 60 + 1)
-    secret = config.load_secrets().get("telegram_totp", "")
     counter = totp.counter_for(code, secret, now)
-    if counter is None or counter <= st.get("last_counter", -1):
+    if counter is None or counter <= max(int(st.get("last_counter", -1)), int(_MEM["counter"].get(key, -1))):
         throttle.fail(e, now)
         st["throttle"] = e
-        _save(st)
+        if _save_quiet(st):
+            _MEM["fails"].pop(key, None)
+        else:                                    # el disco no lo aceptó: se recuerda aquí y el retroceso sigue
+            throttle.fail(_MEM["fails"].setdefault(key, {}), now)
         return tr("Wrong or already used code. Nothing was done.")
     throttle.ok(e)
+    _MEM["fails"].pop(key, None)
+    _MEM["counter"][key] = max(int(_MEM["counter"].get(key, -1)), counter)   # gastado aquí, se apunte en disco o no
     st["last_counter"], st["throttle"] = counter, e
-    _save(st)
+    if not _save_quiet(st):   # revisión 0.1.2: si no se puede apuntar el uso del código, el código no vale
+        return tr("The use of this code could not be recorded (is the disk full?). Nothing was done.")
     return None
 
 
@@ -561,7 +582,10 @@ def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = PO
         st["offset"] = int(up.get("update_id", 0)) + 1  # antes de actuar: un mensaje nunca se atiende dos veces
         _save(st)
         if up.get("callback_query"):
-            handled += _on_button(cfg, up["callback_query"], allowed, post, now)
+            try:
+                handled += _on_button(cfg, up["callback_query"], allowed, post, now)
+            except Exception:  # noqa: BLE001 - un botón roto (o el disco lleno) no para el canal: no se hizo nada
+                pass
             continue
         msg = up.get("message") or {}
         chat = (msg.get("chat") or {}).get("id")
