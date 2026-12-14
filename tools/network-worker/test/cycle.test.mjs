@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { b64decode, utf8 } from "../src/envelope.js";
-import { NOW, PY, bodies, call, keypair, makeEnv, post, pyKeypair, request, seal } from "./lib/helpers.mjs";
+import { NOW, PY, bodies, call, keypair, makeEnv, post, publishPanels, pyKeypair, request, seal } from "./lib/helpers.mjs";
 
 const COLUMNS = {
   nodes: ["node", "x25519", "env", "last_at", "rx_at", "asn", "country", "prefix_h", "born_at", "born_prefix", "seq"],
@@ -42,6 +42,7 @@ test("ciclo completo con Python: latido, informe, muestra, caso, voto y export p
   const sent = JSON.parse(utf8(b64decode(PY.sample.payload)));
   assert.deepEqual(c.body.samples, [{ sha256: PY.sample_sha256, blob: sent.blob, wrap: sent.wraps[PY.juror] }]);
 
+  publishPanels(env, { [PY.case_id]: [PY.juror] });   // 0.1.2 (02-H12): el jurado está en el panel publicado
   assert.deepEqual((await step(request("/network/v1/vote", PY.vote))).body, { ok: true });
 
   // export de 1 en 1 hasta que no quede nada

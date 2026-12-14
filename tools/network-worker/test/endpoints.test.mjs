@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { b64encode } from "../src/envelope.js";
-import { NOW, bodies, call, keypair, makeEnv, post, request, wrapFor } from "./lib/helpers.mjs";
+import { NOW, bodies, call, keypair, makeEnv, post, publishPanels, request, wrapFor } from "./lib/helpers.mjs";
 
 const count = (env, table) => env.DB.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
 
@@ -183,6 +183,8 @@ test("vote: si el caso existe y el jurado latió; único por (caso, jurado); ≤
   assert.deepEqual([stranger.status, stranger.body.error], [403, "unknown node"]);
   assert.equal(env.DB.db.prepare("SELECT COUNT(*) AS n FROM votes").get().n, 0);
   assert.equal((await post(env, "/network/v1/beat", bodies.beat(juror), juror, { ip: "198.18.9.9" })).status, 200);
+  const cases = [caseId, ...Array.from({ length: 50 }, (_, i) => i.toString(16).padStart(64, "0"))];
+  publishPanels(env, Object.fromEntries(cases.map((c) => [c, [juror.pub]])));   // 0.1.2: solo vota el panel
   assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId), juror)).body, { ok: true });
   assert.deepEqual((await post(env, "/network/v1/vote", bodies.vote(juror, caseId, NOW + 1), juror)).body,
     { ok: true, dup: true });
