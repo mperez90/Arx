@@ -6,7 +6,9 @@ proxy inverso con TLS (`--behind-tls`). Lo que se ve son los datos que el testig
 
 Defensas, todas a la vez:
   · `Host` tiene que ser uno de los permitidos (contra DNS rebinding); `Origin`, si viene, también.
-  · Entrar pide el código TOTP de la consola; luego una cookie HttpOnly y SameSite=Strict (en disco, su sha256).
+  · Entrar pide una passkey (WebAuthn, con PIN o huella) o la clave de la consola + su código TOTP, nunca solo el
+    código (revisión 0.1.2, 01-M3); los fallos cuentan por dirección, con retroceso. Luego una cookie HttpOnly y
+    SameSite=Strict (en disco, su sha256).
   · Todo POST: JSON (`Content-Type: application/json`, que un formulario de otro sitio no puede mandar), la sesión y
     el token CSRF en `X-Arx-CSRF`.
   · CSP sin nada en línea, `nosniff`, sin referrer, sin marcos; la API sin caché.
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -126,6 +129,14 @@ class Console:
         self.origins = {f"http://{h}" for h in self.hosts} | {f"https://{h}" for h in self.hosts}
         self._counts: dict[str, tuple[int, float, dict]] = {}   # aid → (líneas, cuándo, recuento de 24 h)
 
+    def webauthn_for(self, host: str) -> tuple[str, set[str]]:
+        """(rpId, orígenes válidos) de una passkey para quien entra por ese `Host` (ya comprobado). El rpId es el
+        nombre sin puerto; por un nombre de fuera, solo https (lo sirve el proxy con TLS); en este mismo host, http."""
+        name = host.rsplit(":", 1)[0].strip("[]") if not host.startswith("[") else host[1:host.index("]")]
+        if host in self.loopback:
+            return name, {f"http://{host}"}
+        return name, {f"https://{host}"}
+
     def _counts_24h(self, a: dict, now: float) -> dict:
         """Incidentes de las últimas 24 h por gravedad; se recalcula si llegaron líneas o pasó un minuto."""
         hit = self._counts.get(a["id"])
@@ -202,6 +213,10 @@ class Console:
                           for e in _l(cs.get("decisions"))[:50] if isinstance(e, dict)],
             "hardening": cs.get("hardening") if isinstance(cs.get("hardening"), int) else None,
             "actions": bool(cs.get("actions")), "muted": bool(cs.get("muted")), "brake": bool(cs.get("brake")),
+            # 0.1.2 (01-M2): si en ese servidor aflojar es una petición que se confirma por otro camino, y las que esperan
+            "loosen": "confirm" if cs.get("loosen") == "confirm" else "code",
+            "confirm": [{"id": _txt(e.get("id"), 12), "what": _txt(e.get("what"), 300), "via": _txt(e.get("via"), 20)}
+                        for e in _l(cs.get("confirm"))[:50] if isinstance(e, dict)],
             "results": [{k: _txt(r.get(k), 400) for k in ("id", "msg", "at")} | {"ok": bool(r.get("ok"))}
                         for r in (a.get("console_results") or [])[-20:]],
             "queued": len(a.get("console_queue") or []),
@@ -302,6 +317,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _session(self) -> dict | None:
         return self.server.console.auth.session(self._token())
 
+    def _ip(self) -> str:
+        """La dirección de quien entra, para contar SUS fallos. Detrás del proxy con TLS, la que el proxy apunta (la
+        última de X-Forwarded-For, y solo si quien conecta es este mismo host: nadie más puede decirlo)."""
+        peer = str(self.client_address[0])
+        if self.server.console.behind_tls and peer in ("127.0.0.1", "::1"):
+            last = (self.headers.get("X-Forwarded-For") or "").rsplit(",", 1)[-1].strip()
+            try:
+                return str(ipaddress.ip_address(last))
+            except ValueError:
+                pass
+        return peer
+
+    def _logged(self, r, c) -> None:
+        """Contesta a un intento de entrar: la sesión, o por qué no (y cuánto tiene que esperar ESA dirección)."""
+        if isinstance(r, str):
+            if r == "closed_now":           # el intento que cerró la clave por fallos: un aviso, no uno por intento
+                _notify_closed()
+                r = "closed"
+            wait = c.auth.wait_for(self._ip()) if r in ("wait", "bad", "closed") else 0
+            return self._json(403, {"error": r, "wait_s": wait})
+        token, csrf = r
+        return self._json(200, {"ok": True, "csrf": csrf}, {"Set-Cookie": self._cookie(token, IDLE_S)})
+
     def _cookie(self, value: str, max_age: int) -> str:
         secure = "; Secure" if self.server.console.behind_tls else ""
         return f"{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
@@ -332,8 +370,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._headers(200, ctype, len(data)) or self.wfile.write(data)
         if u.path == "/api/session":
             s = self._session()
-            locked = self.server.console.auth.locked_for()
-            return self._json(200, {"logged": bool(s), "csrf": s.get("csrf") if s else None, "locked_s": locked})
+            # 01-L6: sin sesión no se dice cuánto bloqueo queda (ni que lo hay): solo qué formas de entrar existen
+            return self._json(200, {"logged": bool(s), "csrf": s.get("csrf") if s else None,
+                                    "methods": self.server.console.auth.methods()})
         if not u.path.startswith("/api/"):
             return self._json(404, {"error": "not found"})
         if self._session() is None:
@@ -366,14 +405,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._json(400, {"error": "json"})
         c = self.server.console
         path = urllib.parse.urlsplit(self.path).path
+        agent = self.headers.get("User-Agent") or ""
+        rp_id, origins = c.webauthn_for(self.headers.get("Host") or "")
+        if path == "/api/login/begin":      # las opciones para firmar con una passkey
+            r = c.auth.begin(self._ip(), rp_id)
+            return self._json(200, r) if isinstance(r, dict) else self._logged(r, c)
         if path == "/api/login":
-            r = c.auth.login(str(body.get("code") or ""), self.headers.get("User-Agent") or "")
-            if isinstance(r, str):
-                if r == "lockout":            # el intento que empezó el bloqueo: un aviso, no uno por intento
-                    _notify_lockout(c)
-                return self._json(403, {"error": "locked" if r == "lockout" else r, "locked_s": c.auth.locked_for()})
-            token, csrf = r
-            return self._json(200, {"ok": True, "csrf": csrf}, {"Set-Cookie": self._cookie(token, IDLE_S)})
+            if body.get("id") is not None:
+                return self._logged(c.auth.login_passkey(body, self._ip(), agent, origins, rp_id), c)
+            return self._logged(c.auth.login_password(str(body.get("password") or ""), str(body.get("code") or ""),
+                                                      self._ip(), agent), c)
+        if path == "/api/passkey/begin":    # dar de alta una passkey con el código de `arx console passkey`
+            r = c.auth.enroll_begin(body.get("code"), self._ip(), rp_id)
+            return self._json(200, r) if isinstance(r, dict) else self._logged(r, c)
+        if path == "/api/passkey/finish":
+            return self._logged(c.auth.enroll_finish(body.get("code"), body, self._ip(), agent, origins, rp_id), c)
         s = self._session()
         if s is None:
             return self._json(401, {"error": "login"})
@@ -399,14 +445,16 @@ def _limit() -> dict:
     return {"max": None if witness_server._fleet_licensed() else witness_server.CONSOLE_LITE_MAX}
 
 
-def _notify_lockout(c: Console) -> None:
-    """5 códigos malos: alguien prueba a entrar. Se avisa por los canales de este host (si los hay)."""
+def _notify_closed() -> None:
+    """100 fallos de clave o código en 30 días: alguien prueba a entrar. Esa forma se cierra y se avisa por los canales
+    de este host (si los hay); con una passkey se sigue entrando."""
     try:
         from arx import notify
         from arx.i18n import tr
         if notify.channels():
-            notify.send(tr("🖥 Arx console: 5 wrong codes, login locked for 15 min. If it wasn't you, someone is "
-                           "trying to get into the console."), budget_s=10)
+            notify.send(tr("🖥 Arx console: 100 failed logins with the key and code in 30 days. That way in is closed "
+                           "until you set a new key (arx console password); a passkey still works. Someone is trying "
+                           "to get into the console."), budget_s=10)
     except Exception:  # noqa: BLE001
         pass
 
@@ -459,7 +507,8 @@ def start(witness, base: Path, ui: str | None = None) -> Server:
     from arx import config
     host, port = parse_ui(ui)
     c = config.read_json(base / "console.json", {}) or {}
-    console = Console(witness, Auth(base), list(c.get("hosts") or []), port, bool(c.get("behind_tls")))
+    console = Console(witness, Auth(base, behind_tls=bool(c.get("behind_tls"))), list(c.get("hosts") or []), port,
+                      bool(c.get("behind_tls")))
     cls = Server
     if ":" in host:
         import socket

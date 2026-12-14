@@ -4,11 +4,32 @@
 
 const ES = (navigator.language || "").toLowerCase().startsWith("es");
 const TX = {
-  login: ["Enter the console code", "Escribe el código de la consola"],
-  loginHint: ["The 6 digits of the console's authenticator entry.", "Los 6 dígitos de la entrada de la consola en tu autenticador."],
+  login: ["Sign in to the console", "Entrar en la consola"],
+  loginHint: ["With a passkey, or with the console key and the 6 digits of its authenticator entry.",
+    "Con una passkey, o con la clave de la consola y los 6 dígitos de su entrada en tu autenticador."],
+  password: ["Console key", "Clave de la consola"], codeShort: ["6-digit code", "Código de 6 dígitos"],
+  usePasskey: ["Use a passkey", "Usar una passkey"], addPasskey: ["Add a passkey", "Añadir una passkey"],
+  enrollCode: ["Enrollment code (arx console passkey, on the console host)",
+    "Código de alta (arx console passkey, en el host de la consola)"],
+  passkeyName: ["A name for it (phone, laptop…)", "Un nombre para ella (teléfono, portátil…)"],
+  bad: ["That did not work. Nothing says which part was wrong.", "No ha valido. No se dice qué parte falló."],
+  wait: ["Too many failed attempts from here: wait {s}.", "Demasiados intentos fallidos desde aquí: espera {s}."],
+  closed: ["The key and code are closed after too many failures: use a passkey, or set a new key on the console host (arx console password).",
+    "La clave y el código están cerrados por demasiados fallos: usa una passkey, o pon una clave nueva en el host de la consola (arx console password)."],
+  setup: ["This console has no way in yet. On its host: arx console passkey (or: arx console password). The code alone no longer opens it.",
+    "Esta consola aún no tiene forma de entrar. En su host: arx console passkey (o: arx console password). El código solo ya no abre."],
+  noPasskeyHere: ["Browsers only allow passkeys on a name: open http://localhost:{p} instead of an IP address.",
+    "Los navegadores solo admiten passkeys con un nombre: abre http://localhost:{p} en vez de una dirección IP."],
+  passkeyFailed: ["The passkey was not used (cancelled, or not available here).", "No se usó la passkey (cancelada, o no disponible aquí)."],
+  waiting: ["Waiting for a confirmation", "Esperan una confirmación"], confirm: ["Confirm", "Confirmar"],
+  askedHere: ["asked from this console: confirm it from Telegram or on the server (sudo arx confirm {id})",
+    "pedido desde esta consola: confírmalo desde Telegram o en el servidor (sudo arx confirm {id})"],
+  willAsk: ["It is not done yet: the server keeps it as a request until you confirm it from Telegram or on the server.",
+    "Aún no se hace: el servidor lo guarda como petición hasta que lo confirmes desde Telegram o en el servidor."],
+  codeConsole: ["6-digit code of the account the console acts as on THAT server",
+    "Código de 6 dígitos de la cuenta con la que la consola actúa en ESE servidor"],
   enter: ["Enter", "Entrar"], logout: ["Log out", "Salir"], fleet: ["Servers", "Servidores"],
   witness: ["Witness alerts", "Alertas del testigo"], badCode: ["Wrong or already used code.", "Código incorrecto o ya usado."],
-  locked: ["Too many wrong codes: wait {s} min.", "Demasiados códigos malos: espera {s} min."],
   host: ["Server", "Servidor"], status: ["Status", "Estado"], seen: ["Last beat", "Último latido"],
   mode: ["Mode", "Modo"], protect: ["protect", "proteger"], observe: ["observe", "observar"],
   inc24: ["Incidents 24 h", "Incidentes 24 h"], pending: ["Waiting on you", "Esperan tu decisión"],
@@ -21,8 +42,8 @@ const TX = {
   block: ["Block an IP", "Bloquear una IP"], code: ["6-digit code of THIS server (the one you use in Telegram)",
     "Código de 6 dígitos de ESTE servidor (el que usas en Telegram)"],
   send: ["Send", "Enviar"], cancel: ["Cancel", "Cancelar"],
-  queued: ["Queued: the server picks it up on its next beat and checks the code itself.",
-    "En cola: el servidor la recoge en su próximo latido y comprueba el código él mismo."],
+  queued: ["Queued: the server picks it up on its next beat and decides itself.",
+    "En cola: el servidor la recoge en su próximo latido y decide él mismo."],
   actionsOff: ["Actions are off on this server (arx console actions on, there).",
     "Las acciones están apagadas en este servidor (arx console actions on, allí)."],
   more: ["Older", "Anteriores"], minSev: ["Minimum severity", "Gravedad mínima"], kind: ["Kind", "Tipo"],
@@ -70,7 +91,7 @@ async function api(method, path, body) {
   const r = await fetch(path, opt);
   let data = {};
   try { data = await r.json(); } catch (e) { data = {}; }
-  if (r.status === 401) { CSRF = null; showLogin(); throw new Error("login"); }
+  if (r.status === 401) { CSRF = null; route(); throw new Error("login"); }
   return { status: r.status, data };
 }
 
@@ -83,31 +104,112 @@ function nav(logged) {
            el("button", { on: { click: logout } }, t("logout")));
 }
 
-function showLogin(msg) {
+// ── entrar: una passkey, o la clave de la consola y su código (nunca solo el código) ──
+function b64u(buf) {
+  let s = "";
+  for (const b of new Uint8Array(buf)) s += String.fromCharCode(b);
+  return btoa(s).split("+").join("-").split("/").join("_").split("=").join("");
+}
+function unb64u(text) {
+  const s = atob(String(text).split("-").join("+").split("_").join("/"));
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out.buffer;
+}
+const namedHost = () => !/^[0-9.]+$/.test(location.hostname) && !location.hostname.includes(":");
+const canPasskey = () => !!(window.PublicKeyCredential && navigator.credentials) && namedHost();
+function waitText(s) { return s < 90 ? s + " s" : Math.ceil(s / 60) + " min"; }
+function loginError(r) {
+  const e = r && r.data ? r.data.error : "";
+  if (e === "wait") return t("wait", { s: waitText(r.data.wait_s || 1) });
+  if (e === "closed" || e === "setup") return t(e);
+  return t("bad");
+}
+
+async function passkeyLogin(err) {
+  const b = await api("POST", "/api/login/begin", {}).catch(() => null);
+  if (!b || b.status !== 200) { err.textContent = loginError(b); return; }
+  let cred = null;
+  try {
+    cred = await navigator.credentials.get({ publicKey: {
+      challenge: unb64u(b.data.challenge), rpId: b.data.rpId, timeout: b.data.timeout, userVerification: "required",
+      allowCredentials: (b.data.allow || []).map((id) => ({ type: "public-key", id: unb64u(id) })) } });
+  } catch (e) { cred = null; }
+  if (!cred) { err.textContent = t("passkeyFailed"); return; }
+  const r = await api("POST", "/api/login", { id: b64u(cred.rawId), clientDataJSON: b64u(cred.response.clientDataJSON),
+    authenticatorData: b64u(cred.response.authenticatorData), signature: b64u(cred.response.signature) }).catch(() => null);
+  if (r && r.status === 200 && r.data.csrf) { CSRF = r.data.csrf; route(); return; }
+  err.textContent = loginError(r);
+}
+
+async function passkeyEnroll(code, label, err) {
+  const b = await api("POST", "/api/passkey/begin", { code }).catch(() => null);
+  if (!b || b.status !== 200) { err.textContent = loginError(b); return; }
+  const o = b.data;
+  let cred = null;
+  try {
+    cred = await navigator.credentials.create({ publicKey: {
+      challenge: unb64u(o.challenge), rp: o.rp, timeout: o.timeout, attestation: "none",
+      user: { id: unb64u(o.user.id), name: o.user.name, displayName: o.user.displayName },
+      pubKeyCredParams: o.pubKeyCredParams, authenticatorSelection: o.authenticatorSelection,
+      excludeCredentials: (o.exclude || []).map((id) => ({ type: "public-key", id: unb64u(id) })) } });
+  } catch (e) { cred = null; }
+  if (!cred) { err.textContent = t("passkeyFailed"); return; }
+  const r = await api("POST", "/api/passkey/finish", { code, label, clientDataJSON: b64u(cred.response.clientDataJSON),
+    attestationObject: b64u(cred.response.attestationObject) }).catch(() => null);
+  if (r && r.status === 200 && r.data.csrf) { CSRF = r.data.csrf; route(); return; }
+  err.textContent = loginError(r);
+}
+
+function showLogin(msg, methods) {
   nav(false);
+  const m = methods || { passkey: false, password: false };
   const err = el("div", { class: "error" }, msg || "");
-  const input = el("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6,
-                              "aria-label": t("login") });
-  const submit = async () => {
-    const code = input.value.trim();
-    if (!/^\d{6}$/.test(code)) { err.textContent = t("badCode"); return; }
-    const r = await api("POST", "/api/login", { code }).catch(() => null);
-    if (r && r.status === 200 && r.data.csrf) { CSRF = r.data.csrf; route(); return; }
-    const left = r && r.data.locked_s ? Math.ceil(r.data.locked_s / 60) : 0;
-    err.textContent = left ? t("locked", { s: left }) : t("badCode");
-    input.value = "";
-  };
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
-  clear(main()).append(el("div", { class: "card login" }, el("h1", {}, t("login")),
-    el("p", { class: "muted" }, t("loginHint")), input, err,
-    el("div", { class: "row" }, el("button", { class: "btn primary", on: { click: submit } }, t("enter")))));
-  input.focus();
+  const card = el("div", { class: "card login" }, el("h1", {}, t("login")));
+  if (!m.passkey && !m.password) card.append(el("p", { class: "muted" }, t("setup")));
+  else card.append(el("p", { class: "muted" }, t("loginHint")));
+  if (m.passkey && canPasskey()) {
+    card.append(el("div", { class: "row" },
+      el("button", { class: "btn primary", on: { click: () => passkeyLogin(err) } }, t("usePasskey"))));
+  }
+  let first = null;
+  if (m.password) {
+    const pw = el("input", { type: "password", autocomplete: "current-password", maxlength: 128, placeholder: t("password"),
+                             "aria-label": t("password") });
+    const code = el("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6,
+                               placeholder: t("codeShort"), "aria-label": t("codeShort") });
+    const submit = async () => {
+      const c = code.value.trim();
+      if (!pw.value || !/^\d{6}$/.test(c)) { err.textContent = t("bad"); return; }
+      const r = await api("POST", "/api/login", { password: pw.value, code: c }).catch(() => null);
+      if (r && r.status === 200 && r.data.csrf) { CSRF = r.data.csrf; route(); return; }
+      err.textContent = loginError(r);
+      code.value = "";
+    };
+    for (const i of [pw, code]) i.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    card.append(pw, code, el("div", { class: "row" }, el("button", { class: "btn", on: { click: submit } }, t("enter"))));
+    first = pw;
+  }
+  if (canPasskey()) {
+    const ecode = el("input", { type: "text", autocomplete: "off", maxlength: 24, placeholder: t("enrollCode"),
+                                "aria-label": t("enrollCode") });
+    const label = el("input", { type: "text", autocomplete: "off", maxlength: 40, placeholder: t("passkeyName") });
+    card.append(el("h3", {}, t("addPasskey")), ecode, label, el("div", { class: "row" },
+      el("button", { class: "btn", on: { click: () => passkeyEnroll(ecode.value.trim(), label.value.trim(), err) } },
+        t("addPasskey"))));
+    first = first || ecode;
+  } else if (!namedHost()) {
+    card.append(el("p", { class: "muted" }, t("noPasskeyHere", { p: location.port || "8446" })));
+  }
+  card.append(err);
+  clear(main()).append(card);
+  if (first) first.focus();
 }
 
 async function logout() {
   await api("POST", "/api/logout", {}).catch(() => null);
   CSRF = null;
-  showLogin();
+  route();
 }
 
 function sevPill(sev) { return el("span", { class: "pill sev-" + (sev || "info") }, sev || "info"); }
@@ -172,7 +274,18 @@ async function host(aid) {
   const tools = el("div", { class: "row" },
     el("button", { class: "btn", disabled: !h.actions, on: { click: () => askAction(h, "mute", null) } }, t("mute")),
     el("button", { class: "btn", disabled: !h.actions, on: { click: () => askAction(h, "block", null) } }, t("block")));
-  clear(main()).append(head, h.actions ? tools : el("p", { class: "muted" }, t("actionsOff")), tabs, body);
+  clear(main()).append(head, h.actions ? tools : el("p", { class: "muted" }, t("actionsOff")), confirmView(h), tabs, body);
+}
+
+function confirmView(h) {
+  // 0.1.2: lo que afloja es una petición. Lo pedido por otro canal (Telegram) se confirma aquí con el código de la
+  // cuenta de la consola en ese servidor; lo pedido desde aquí se confirma en otro sitio
+  const rows = (h.confirm || []).filter((c) => c.id).map((c) => el("tr", {},
+    el("td", {}, el("div", { class: "detail" }, c.what),
+      el("div", { class: "muted" }, c.via === "console" ? t("askedHere", { id: c.id }) : c.via + " · " + c.id)),
+    el("td", {}, c.via === "console" ? null : el("button", { class: "btn small", disabled: !h.actions,
+      on: { click: () => askAction(h, "confirm", c.id) } }, t("confirm")))));
+  return rows.length ? el("div", { class: "card" }, el("h3", {}, t("waiting")), el("table", {}, el("tbody", {}, rows))) : null;
 }
 
 async function incidents(box, aid, before, filters) {
@@ -249,10 +362,14 @@ function resultsView(box, h) {
 
 function askAction(h, action, ref) {
   const d = clear(document.getElementById("dialog"));
-  const needsCode = !["block", "hold", "permanent"].includes(action);   // endurecer no pide código; aflojar, sí
+  // endurecer no pide nada. Aflojar: donde el servidor lo guarda como petición (0.1.2), tampoco viaja ningún código
+  // por la consola: se confirma por otro camino; donde no, el código como antes. Confirmar lo pedido por otro canal sí
+  const loosens = !["block", "hold", "permanent", "confirm"].includes(action);
+  const asks = loosens && h.loosen === "confirm";
+  const needsCode = action === "confirm" || (loosens && !asks);
   const refInput = ref === null ? el("input", { type: "text", placeholder: action === "mute" ? t("hours") : t("ip") }) : null;
   const code = needsCode ? el("input", { type: "text", inputmode: "numeric", maxlength: 6, autocomplete: "one-time-code",
-                                         placeholder: t("code") }) : null;
+                                         placeholder: action === "confirm" ? t("codeConsole") : t("code") }) : null;
   const err = el("div", { class: "error" });
   const close = () => d.classList.add("hidden");
   const send = async () => {
@@ -264,11 +381,12 @@ function askAction(h, action, ref) {
     else err.textContent = (out && out.data.error) || "error";
   };
   d.append(el("div", { class: "card" }, el("h2", {}, t(action) + (ref ? " · " + ref : "")),
-    el("p", { class: "muted" }, h.host), refInput, code, err,
+    el("p", { class: "muted" }, h.host), asks ? el("p", { class: "muted" }, t("willAsk")) : null, refInput, code, err,
     el("div", { class: "row" }, el("button", { class: "btn", on: { click: close } }, t("cancel")),
       el("button", { class: "btn primary", on: { click: send } }, t("send")))));
   d.classList.remove("hidden");
-  (refInput || code).focus();
+  const focus = refInput || code;
+  if (focus) focus.focus();
 }
 
 async function witnessView() {
@@ -286,7 +404,7 @@ async function route() {
   if (timer) { clearInterval(timer); timer = null; }
   if (!CSRF) {
     const s = await api("GET", "/api/session").catch(() => null);
-    if (!s || !s.data.logged) { showLogin(); return; }
+    if (!s || !s.data.logged) { showLogin("", s ? s.data.methods : null); return; }
     CSRF = s.data.csrf;
   }
   nav(true);

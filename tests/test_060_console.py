@@ -44,6 +44,9 @@ class Clock:
         return self.t
 
 
+CPW = "la clave larga de la consola"
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
@@ -56,6 +59,12 @@ class Base(unittest.TestCase):
         for x in ("s", "c"):
             (self.d / x).mkdir()
         self.cfg, _ = ccli.ensure(self.d / "w")
+        # 0.1.2 (01-M3): a la pantalla ya no se entra con solo el código: la clave de la consola + el código (o una
+        # passkey: tests/test_0112_cuentas_consola.py). scrypt rápido para las pruebas
+        from arx import accounts
+        self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
+        accounts.SCRYPT_N = 2 ** 10
+        self.assertIsNone(cauth.Auth(self.d / "w").set_password(CPW))
         self.clock = Clock(time.time())
         self.w = ws.Witness(self.d / "w", notify_fn=lambda *_: None, now_fn=self.clock, quiet=True)
         p = mock.patch.object(witness, "post", self.route)
@@ -93,37 +102,41 @@ class Access(Base):
 
     def test_a_code_works_once(self):
         code = code_for(self.secret, self.clock.t)
-        token, csrf = self.a.login(code)
+        self.assertEqual(self.a.login_password("", code), "bad")                 # el código solo ya no abre
+        token, csrf = self.a.login_password(CPW, code)
         self.assertTrue(self.a.session(token))
-        self.assertEqual(self.a.login(code), "bad code")                         # el mismo código, otra vez: no
+        self.assertEqual(self.a.login_password(CPW, code), "bad")                # el mismo código, otra vez: no
         raw = json.loads((self.d / "w" / "console-auth.json").read_text())
         self.assertNotIn(token, json.dumps(raw))                                 # en disco, solo su hash
         self.assertTrue(self.a.csrf_ok(self.a.session(token), csrf))
         self.assertFalse(self.a.csrf_ok(self.a.session(token), "otro"))
         self.assertFalse(self.a.csrf_ok(self.a.session(token), None))
 
-    def test_five_wrong_codes_lock_everyone_out(self):
-        for _ in range(4):
-            self.assertEqual(self.a.login("000000"), "bad code")
-        self.assertEqual(self.a.login("000000"), "lockout")                     # el que empieza el bloqueo
-        self.assertEqual(self.a.login("000000"), "locked")                      # los demás, ya bloqueados
-        self.assertEqual(self.a.login(code_for(self.secret, self.clock.t)), "locked")   # ni el bueno, un rato
-        self.assertGreater(self.a.locked_for(), 800)
-        self.clock.t += cauth.LOCKOUT_S + 1
-        self.assertIsInstance(self.a.login(code_for(self.secret, self.clock.t)), tuple)
+    def test_wrong_tries_make_that_address_wait_and_nobody_else(self):
+        """0.1.2 (01-M3): antes, cinco códigos malos de cualquiera dejaban fuera a todos durante 15 minutos."""
+        from arx import throttle
+        for _ in range(throttle.FREE + 1):
+            self.assertEqual(self.a.login_password(CPW, "000000", ip="203.0.113.5"), "bad")
+        good = code_for(self.secret, self.clock.t)
+        self.assertEqual(self.a.login_password(CPW, good, ip="203.0.113.5"), "wait")       # esa dirección espera…
+        self.assertGreater(self.a.wait_for("203.0.113.5"), 0)
+        self.assertEqual(self.a.wait_for("198.51.100.7"), 0)
+        self.assertIsInstance(self.a.login_password(CPW, good, ip="198.51.100.7"), tuple)  # …y el operador entra
+        self.clock.t += throttle.BASE_S + 1
+        self.assertIsInstance(self.a.login_password(CPW, code_for(self.secret, self.clock.t), ip="203.0.113.5"), tuple)
 
     def test_sessions_expire_and_can_be_revoked(self):
-        token, _ = self.a.login(code_for(self.secret, self.clock.t))
+        token, _ = self.a.login_password(CPW, code_for(self.secret, self.clock.t))
         self.clock.t += cauth.IDLE_S + 1
         self.assertIsNone(self.a.session(token))                                 # 12 h sin uso
         self.clock.t += 31
-        token, _ = self.a.login(code_for(self.secret, self.clock.t))
+        token, _ = self.a.login_password(CPW, code_for(self.secret, self.clock.t))
         for _ in range(16):                                                       # en uso, pero 7 días como mucho
             self.clock.t += cauth.IDLE_S - 60
             self.a.session(token)
         self.assertIsNone(self.a.session(token))
         self.clock.t += 31
-        t2, _ = self.a.login(code_for(self.secret, self.clock.t))
+        t2, _ = self.a.login_password(CPW, code_for(self.secret, self.clock.t))
         sid = self.a.list_sessions()[0]["sid"]
         self.assertEqual(self.a.revoke(sid), 1)
         self.assertIsNone(self.a.session(t2))
@@ -161,7 +174,7 @@ class ScreenBase(Base):
         return r, raw
 
     def login(self):
-        r, raw = self.req("POST", "/api/login", {"code": code_for(self.cfg["totp"], time.time())})
+        r, raw = self.req("POST", "/api/login", {"password": CPW, "code": code_for(self.cfg["totp"], time.time())})
         self.assertEqual(r.status, 200, raw)
         self.cookie = r.getheader("Set-Cookie").split(";")[0]
         self.csrf = json.loads(raw)["csrf"]
@@ -257,14 +270,17 @@ class Screen(ScreenBase):
 
 
 class LockoutAlert(ScreenBase):
-    def test_one_alert_per_lockout_not_per_attempt(self):
-        """Revisión: cada intento durante el bloqueo mandaba otro aviso (y ocupaba un hilo 10 s)."""
+    def test_one_alert_when_the_key_is_closed_not_one_per_attempt(self):
+        """Revisión: cada intento durante el bloqueo mandaba otro aviso (y ocupaba un hilo 10 s). 0.1.2: el aviso es
+        del intento que cierra la clave por fallos (100 en 30 días; aquí, 3)."""
+        from arx import throttle
         sent = []
-        with mock.patch.object(web, "_notify_lockout", lambda c: sent.append(1)):
+        with mock.patch.object(web, "_notify_closed", lambda: sent.append(1)), \
+                mock.patch.object(throttle, "WINDOW_MAX", 3):
             for _ in range(9):
-                r, raw = self.req("POST", "/api/login", {"code": "000000"})
+                r, raw = self.req("POST", "/api/login", {"password": CPW, "code": "000000"})
         self.assertEqual(r.status, 403)
-        self.assertEqual(json.loads(raw)["error"], "locked")
+        self.assertIn(json.loads(raw)["error"], ("closed", "wait"))   # con el tope en 3, esa dirección también espera
         self.assertEqual(sent, [1])
 
 
@@ -272,7 +288,7 @@ class Revocation(Base):
     def test_a_revoked_session_does_not_come_back(self):
         """Revisión: el servidor guardaba su copia vieja y devolvía a la vida una sesión que la CLI revocó."""
         a, cli = cauth.Auth(self.d / "w", now_fn=self.clock), cauth.Auth(self.d / "w", now_fn=self.clock)
-        token, _ = a.login(code_for(self.cfg["totp"], self.clock.t))
+        token, _ = a.login_password(CPW, code_for(self.cfg["totp"], self.clock.t))
         self.clock.t += 120
         orig = a._save
 

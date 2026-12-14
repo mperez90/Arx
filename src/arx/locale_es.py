@@ -7314,4 +7314,36 @@ ES = {
         'Nada espera una confirmación.',
     '  {id}  through {via} ({a}), {m} min left: {what}':
         '  {id}  por {via} ({a}), quedan {m} min: {what}',
+    '🖥 Arx console: 100 failed logins with the key and code in 30 days. That way in is closed until you set a new key (arx console password); a passkey still works. Someone is trying to get into the console.':
+        '🖥 Consola de Arx: 100 entradas fallidas con la clave y el código en 30 días. Esa forma de entrar queda cerrada hasta que pongas una clave nueva (arx console password); con una passkey se sigue entrando. Alguien está intentando entrar en la consola.',
+    'Add this to your authenticator app (shown once). The code alone does not open the screen: it goes with the console key.':
+        'Añade esto a tu app de autenticación (se enseña una vez). El código solo no abre la pantalla: va con la clave de la consola.',
+    '  then choose how you get in:  arx console passkey  (a passkey: recommended)  ·  arx console password  (a key, used together with this code)':
+        '  después elige cómo entras:  arx console passkey  (una passkey: lo recomendado)  ·  arx console password  (una clave, que se usa junto con este código)',
+    'Open the console screen in your browser BY NAME (http://localhost:8446 through the SSH tunnel, or its https name; browsers refuse passkeys on an IP address), choose «Add a passkey» and type this code. It works once, for 15 minutes:':
+        'Abre la pantalla de la consola en tu navegador POR SU NOMBRE (http://localhost:8446 por el túnel SSH, o su nombre con https; los navegadores no admiten passkeys en una dirección IP), elige «Añadir una passkey» y escribe este código. Vale una vez, durante 15 minutos:',
+    'The passkey must ask for your PIN, fingerprint or face (user verification): that is its second factor.':
+        'La passkey tiene que pedirte tu PIN, tu huella o tu cara (verificación de usuario): ese es su segundo factor.',
+    'a one-time code to add a passkey to the screen from your browser':
+        'un código de un solo uso para añadir una passkey a la pantalla desde tu navegador',
+    'the passkeys enrolled':
+        'las passkeys dadas de alta',
+    'remove the passkey number N':
+        'quitar la passkey número N',
+    'set the console key: with the 6-digit code, the other way into the screen':
+        'poner la clave de la consola: con el código de 6 dígitos, la otra forma de entrar en la pantalla',
+    'New console key (12-128 characters; a phrase is fine): ':
+        'Clave nueva de la consola (12-128 caracteres; vale una frase): ',
+    '✓ Console key set (every session was closed). You get in with it AND the 6-digit code of the console.':
+        '✓ Clave de la consola puesta (se cerraron todas las sesiones). Se entra con ella Y con el código de 6 dígitos de la consola.',
+    'No passkey yet:  arx console passkey':
+        'Aún no hay ninguna passkey:  arx console passkey',
+    '✓ passkey removed.':
+        '✓ passkey quitada.',
+    'No passkey with that number:  arx console passkey --list':
+        'No hay ninguna passkey con ese número:  arx console passkey --list',
+    'added {a} · {label}':
+        'añadida el {a} · {label}',
+    'the console key needs 12 to 128 characters and cannot be one character repeated':
+        'la clave de la consola necesita de 12 a 128 caracteres y no puede ser un mismo carácter repetido',
 }

@@ -2537,6 +2537,8 @@ sudo arx console init                        # service on port 8445 (beats) + th
 sudo arx console pair                        # a one-time code (15 min) and the command for the server
 sudo arx console sessions [--revoke ID | --revoke-all]
 sudo arx console code --reset                # a new login code (closes every session)
+sudo arx console passkey                     # a one-time code to add a passkey from your browser (--list, --remove N)
+sudo arx console password                    # the console key: with the 6-digit code, the other way in
 ```
 
 On each server: `sudo arx witness add https://console:8445 --pin <sha256> --code <code>` (it is recognised as a

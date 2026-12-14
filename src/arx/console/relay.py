@@ -130,6 +130,7 @@ def summary(url: str, cfg: dict | None = None) -> dict:
     s["sensors"] = _sensors()
     try:   # 0.1.2 (01-M2): lo que espera una confirmación (lo pedido por otro canal se confirma desde aquí)
         from arx.modules import confirm
+        s["loosen"] = "confirm" if confirm.needed(cfg) else "code"
         s["confirm"] = [{"id": _txt(e.get("id"), 12), "what": _txt(e.get("what")), "via": _txt(e.get("via"), 20),
                          "until": int(float(e.get("until") or 0))} for e in confirm.pending()[:MAX_ITEMS]]
     except Exception:  # noqa: BLE001
