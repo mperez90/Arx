@@ -336,8 +336,8 @@ class Keeper:
     def _sync_kcover_locked(self) -> None:
         from arx.modules import bpflsm, kguard
         st = kguard.settings(self.cfg)
-        mode = st["mode"]
-        rank = {"off": 0, "observe": 1, "enforce": 2}
+        mode = "strict" if st["mode"] == "enforce" and st["strict"] else st["mode"]
+        rank = {"off": 0, "observe": 1, "enforce": 2, "strict": 3}   # bloque 11: kernel.strict también es más duro
         prev = getattr(self, "kc_mode", None)
         if prev is not None and rank[mode] < rank[prev] and self.mod_unlocked_until <= time.time():
             # como el guardián de módulos: aflojarlo es abrir antes la ventana con una cuenta de Arx
@@ -376,7 +376,8 @@ class Keeper:
                 print(tr("⚠ gate: the kernel cover could not load ({e})", e=self.kc_why), flush=True)
                 return
         try:
-            self.kc.set_policy(st["enforce_hooks"] if mode == "enforce" else ())
+            self.kc.set_policy(kguard.CREDENTIAL_HOOKS + kguard.STRICT_HOOKS if mode == "strict" else
+                               kguard.CREDENTIAL_HOOKS if mode == "enforce" else ())
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 

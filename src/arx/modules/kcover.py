@@ -52,7 +52,10 @@ STOP_WINDOW_S = 60
 STOP_MIN_UNITS = 5
 STOP_VERBS = ("stop", "disable", "mask", "kill")
 TIMESTOMP_SLACK_S = 60
-OBSERVE_DAYS = 3
+# revisión 0.1.2 (bloque 11): lo que se propone apagar del núcleo se mira antes 14 días (un cron mensual o una copia
+# semanal pueden no salir en 3); quitar del todo los espacios de nombres de usuario rompe contenedores y navegadores: 30
+OBSERVE_DAYS = 14
+OBSERVE_DAYS_ALL_USERNS = 30
 _PROC_MOUNT_RE = re.compile(r"^/proc/\d+(?:/|$)")
 _CRON_RE = re.compile(r"(?:^|/)(?:cron|crond|anacron|atd)\.service(?:/|$)")
 _SERVICE_RE = re.compile(r"(?:^|/)system\.slice/(?:[^/]+\.slice/)?[^/]+\.service(?:/|$)")
@@ -968,7 +971,8 @@ def conditional_sysctls() -> dict[str, tuple[str, str, str]]:
     out = {}
     u = d.get("io_uring") or {}
     cur = hardening.sysctl("kernel.io_uring_disabled")
-    if cur is not None and not u.get("users"):
+    # PostgreSQL 18 con io_method=io_uring lo necesita aunque en estos días no haya arrancado: nunca se propone
+    if cur is not None and not u.get("users") and not _io_uring_configured():
         want = "1" if u.get("root") else "2"
         if cur.strip() < want:
             out["kernel.io_uring_disabled"] = (
@@ -989,7 +993,7 @@ def conditional_sysctls() -> dict[str, tuple[str, str, str]]:
                 "most local kernel exploits of 2023-2025 start by creating a user namespace; no normal account here "
                 "used one")
         elif not n.get("root") and (hardening.sysctl("user.max_user_namespaces") or "0") != "0" and \
-                not _units_use_private_users():
+                _observed_days(d) >= OBSERVE_DAYS_ALL_USERNS and not _units_use_private_users():
             out["user.max_user_namespaces"] = (
                 "0", "no user namespaces at all",
                 "most local kernel exploits of 2023-2025 start by creating a user namespace; nothing here used one "
@@ -997,13 +1001,33 @@ def conditional_sysctls() -> dict[str, tuple[str, str, str]]:
     return out
 
 
-def _units_use_private_users() -> bool:
-    for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/system"):
-        for path in glob.glob(f"{d}/*.service") + glob.glob(f"{d}/*.d/*.conf"):
-            if re.search(r"^\s*(?:PrivateUsers|DynamicUser)\s*=\s*(?:yes|true|1|self|identity)", _read(path, 65536),
-                         re.M | re.I):
-                return True
-    return False
+_PRIVATE_USERS_RE = re.compile(r"^\s*(?:PrivateUsers|DynamicUser)\s*=\s*(?:yes|true|on|1|self|identity|full|"
+                               r"managed)\b", re.M | re.I)
+UNIT_DIRS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/system",
+             "/usr/local/lib/systemd/system", "/etc/systemd/user", "/usr/lib/systemd/user", "/run/systemd/user")
+
+
+def _units_use_private_users(dirs=UNIT_DIRS, homes: str = "/home") -> bool:
+    """¿Algo necesita espacios de nombres de usuario? Unidades del sistema y de usuario (también las de cada cuenta en
+    ~/.config/systemd/user) con PrivateUsers= (yes, self, identity, full, managed) o DynamicUser=, y los contenedores
+    de systemd-nspawn con PrivateUsers= (revisión 0.1.2, bloque 11)."""
+    paths: list[str] = []
+    for d in list(dirs) + glob.glob(f"{homes}/*/.config/systemd/user"):
+        paths += glob.glob(f"{d}/*.service") + glob.glob(f"{d}/*.d/*.conf")
+    paths += glob.glob("/etc/systemd/nspawn/*.nspawn") + glob.glob("/run/systemd/nspawn/*.nspawn")
+    return any(_PRIVATE_USERS_RE.search(_read(p, 65536)) for p in paths[:4096])
+
+
+PG_CONFS = ("/etc/postgresql/*/*/postgresql.conf", "/etc/postgresql/*/*/conf.d/*.conf",
+            "/var/lib/postgresql/*/*/postgresql.auto.conf", "/var/lib/pgsql/*/data/postgresql.conf",
+            "/var/lib/pgsql/*/data/postgresql.auto.conf", "/var/lib/pgsql/data/postgresql.conf",
+            "/var/lib/pgsql/data/postgresql.auto.conf")
+
+
+def _io_uring_configured(patterns=PG_CONFS) -> bool:
+    """¿Algo configurado para usar io_uring aunque no se haya visto (PostgreSQL 18: io_method = io_uring)?"""
+    rx = re.compile(r"^\s*io_method\s*=\s*'?io_uring", re.M)
+    return any(rx.search(_read(p, 1 << 20)) for pat in patterns for p in glob.glob(pat)[:64])
 
 
 def agent_forwarding_used() -> bool:

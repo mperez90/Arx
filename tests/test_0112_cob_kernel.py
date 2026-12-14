@@ -666,9 +666,10 @@ class KernelPrograms(unittest.TestCase):
         # una sesión de administración o una desconocida nunca se para (bloque 3)
         self.assertFalse(kguard.should_stop({**ev, "class": "admin"}))
         self.assertFalse(kguard.should_stop({**ev, "class": "unknown"}))
-        # un servicio: solo si lo negó el núcleo o corre desde un sitio temporal (bloque 11)
+        # un servicio: solo si lo negó el núcleo o su programa no es de un paquete o es temporal (bloque 11)
         blk = {"hook": "blk", "pid": 9, "loginuid": None, "denied": False, "class": "service"}
-        self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}))
+        with mock.patch.object(kguard, "_packaged", lambda exe: exe == "/usr/bin/dd" or None):
+            self.assertFalse(kguard.should_stop({**blk, "exe": "/usr/bin/dd"}))
         self.assertTrue(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper"}))
         self.assertFalse(kguard.should_stop({**blk, "exe": "/tmp/.x/wiper", "mode": "nolu"}))   # bloque 10
         self.assertFalse(kguard.should_stop({"hook": "ptrace", "pid": 9, "denied": False, "class": "service"}))
@@ -1317,20 +1318,57 @@ class Proposals(unittest.TestCase):
         from arx import config
         config.write_json(kcover._path(), {"since": time.time() - 3600, "io_uring": {}, "userns": {}})
         self.assertEqual(kcover.conditional_sysctls(), {})                 # aún no lleva días mirando
-        config.write_json(kcover._path(), {"since": time.time() - 5 * 86400, "io_uring": {"root": True},
+        config.write_json(kcover._path(), {"since": time.time() - 5 * 86400, "io_uring": {}, "userns": {}})
+        self.assertEqual(kcover.conditional_sysctls(), {})                 # bloque 11: 5 días no bastan (14)
+        config.write_json(kcover._path(), {"since": time.time() - 15 * 86400, "io_uring": {"root": True},
                                            "userns": {"root": True}})
-        got = kcover.conditional_sysctls()
+        with mock.patch.object(kcover, "_io_uring_configured", return_value=False):
+            got = kcover.conditional_sysctls()
         self.assertEqual(got["kernel.io_uring_disabled"][0], "1")         # solo root lo usó
         self.assertEqual(got["kernel.unprivileged_userns_clone"][0], "0")
         ids = {p["id"] for p in self.hardening.sysctl_proposals()}
         self.assertIn("sysctl:kernel.io_uring_disabled", ids)
-        config.write_json(kcover._path(), {"since": time.time() - 5 * 86400, "io_uring": {"users": True},
+        config.write_json(kcover._path(), {"since": time.time() - 15 * 86400, "io_uring": {"users": True},
                                            "userns": {"users": True}})
         self.assertEqual(kcover.conditional_sysctls(), {})
 
+    def test_postgresql_18_with_io_uring_and_units_that_need_user_namespaces(self):
+        """Bloque 11: PG18 con io_method=io_uring nunca ve la propuesta; PrivateUsers=full|managed y las unidades de
+        usuario (también las de cada cuenta) cuentan; quitar todos los espacios de nombres pide 30 días."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        conf = os.path.join(d, "pg", "18", "main", "postgresql.conf")
+        os.makedirs(os.path.dirname(conf))
+        with open(conf, "w") as f:
+            f.write("shared_buffers = 1GB\nio_method = 'io_uring'   # PG18\n")
+        self.assertTrue(kcover._io_uring_configured((os.path.join(d, "pg", "*", "*", "postgresql.conf"),)))
+        self.assertFalse(kcover._io_uring_configured((os.path.join(d, "nada", "*.conf"),)))
+        units = os.path.join(d, "user")
+        home = os.path.join(d, "home", "ana", ".config", "systemd", "user")
+        os.makedirs(units)
+        os.makedirs(home)
+        self.assertFalse(kcover._units_use_private_users((units,), homes=os.path.join(d, "home")))
+        with open(os.path.join(home, "x.service"), "w") as f:
+            f.write("[Service]\nPrivateUsers=managed\n")
+        self.assertTrue(kcover._units_use_private_users((units,), homes=os.path.join(d, "home")))
+        os.unlink(os.path.join(home, "x.service"))
+        with open(os.path.join(units, "y.service"), "w") as f:
+            f.write("[Service]\nPrivateUsers=full\n")
+        self.assertTrue(kcover._units_use_private_users((units,), homes=os.path.join(d, "home")))
+        self.put("kernel.io_uring_disabled", "0")
+        from arx import config
+        config.write_json(kcover._path(), {"since": time.time() - 15 * 86400, "io_uring": {}, "userns": {}})
+        with mock.patch.object(kcover, "_io_uring_configured", return_value=True):
+            self.assertNotIn("kernel.io_uring_disabled", kcover.conditional_sysctls())
+        self.put("user.max_user_namespaces", "1000")
+        with mock.patch.object(kcover, "_units_use_private_users", return_value=False):
+            self.assertNotIn("user.max_user_namespaces", kcover.conditional_sysctls())       # 15 días: no
+            config.write_json(kcover._path(), {"since": time.time() - 31 * 86400, "io_uring": {}, "userns": {}})
+            self.assertEqual(kcover.conditional_sysctls()["user.max_user_namespaces"][0], "0")
+
     def test_agent_forwarding(self):
         from arx import config
-        config.write_json(kcover._path(), {"since": time.time() - 5 * 86400})
+        config.write_json(kcover._path(), {"since": time.time() - 15 * 86400})
         self.assertFalse(kcover.agent_forwarding_used())
         kcover.agent_scan("Num ...\n0000: 2 0 10000 1 1 18 /tmp/ssh-AbC/agent.99\n")
         self.assertTrue(kcover.agent_forwarding_used())
@@ -1434,6 +1472,33 @@ class Settings(unittest.TestCase):
         self.assertEqual(kguard.settings({"kernel": {"guard": "nonsense"}})["mode"], "enforce")
         from arx.modules import config_cli
         self.assertEqual(config_cli._schema()["kernel.guard"]["default"], "enforce")
+
+    def test_defaults_of_0_1_2(self):
+        """Bloque 11: «enforce» niega solo en los ganchos de credenciales; memoria, discos y agentes, con kernel.strict."""
+        self.assertEqual(kguard.settings({})["enforce_hooks"], kguard.CREDENTIAL_HOOKS)
+        self.assertEqual(set(kguard.settings({"kernel": {"strict": True}})["enforce_hooks"]),
+                         set(kguard.CREDENTIAL_HOOKS + kguard.STRICT_HOOKS))
+        self.assertEqual(kguard.settings({"kernel": {"guard": "observe", "strict": True}})["enforce_hooks"], ())
+        from arx.modules import config_cli
+        self.assertIs(config_cli._schema()["kernel.strict"]["default"], False)
+        # parar: un servicio en un disco montado o un agente solo si su programa no es de un paquete o es temporal
+        ev = {"hook": "blk", "pid": 50, "class": "service", "denied": False, "exe": "/usr/sbin/backupd"}
+        with mock.patch.object(kguard, "_packaged", return_value=True):
+            self.assertFalse(kguard.should_stop(ev))
+            self.assertTrue(kguard.should_stop({**ev, "exe": "/dev/shm/x"}))
+        with mock.patch.object(kguard, "_packaged", return_value=False):
+            self.assertTrue(kguard.should_stop({**ev, "exe": "/opt/w/w"}))
+        with mock.patch.object(kguard, "_packaged", return_value=None):
+            self.assertFalse(kguard.should_stop({**ev, "exe": "/opt/w/w"}))   # sin saber, no se para
+
+    def test_strict_cannot_be_dropped_through_the_configuration(self):
+        from arx.modules import selfprotect
+        k = selfprotect.Keeper({"kernel": {"guard": "enforce"}})
+        k.kc_mode = "strict"
+        with mock.patch("arx.modules.bpflsm.available", return_value=(False, "test")):
+            k._sync_kcover()
+        self.assertEqual(k.kc_mode, "strict")
+        self.assertEqual(k.events[-1]["action"], "self_kcover_config_refused")
 
     def test_weakening_it_through_the_configuration_is_refused(self):
         from arx.modules import selfprotect

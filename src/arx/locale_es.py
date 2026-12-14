@@ -7116,8 +7116,10 @@ ES = {
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
     # 0.1.2 · cobertura-kernel
-    "the kernel refuses escalations with an abused capability, reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent, from sessions that do not administer (bpf-lsm)":
-        "el núcleo niega, a las sesiones de quien no administra, hacerse root con una capacidad abusada, leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona (bpf-lsm)",
+    "the kernel refuses becoming root or taking a group with an abused capability, from sessions that do not administer and from services (bpf-lsm); reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent are recorded":
+        "el núcleo niega hacerse root o tomar un grupo con una capacidad abusada, a las sesiones de quien no administra y a los servicios (bpf-lsm); leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona se apuntan",
+    "with kernel.guard enforce, also refuse reading the memory of sshd or sudo, writing a mounted disk and using another person's SSH agent to sessions that do not administer":
+        "con kernel.guard en enforce, negar también leer la memoria de sshd o sudo, escribir un disco montado y usar el agente de SSH de otra persona a las sesiones de quien no administra",
     "a session of {user}, who does not administer":
         "una sesión de {user}, que no administra",
     "a cron job":

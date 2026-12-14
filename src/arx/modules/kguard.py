@@ -1049,8 +1049,9 @@ def should_stop(ev: dict) -> bool:
         return False
     if ev.get("denied"):
         return True
-    if cls == "service" and hook in ("blk", "blkpg", "agent") and temp_exe(ev.get("exe")):
-        return True
+    if cls == "service" and hook in ("blk", "blkpg", "agent") and (temp_exe(ev.get("exe")) or
+                                                                  _packaged(ev.get("exe")) is False):
+        return True   # bloque 11: un servicio, solo si su programa no es de ningún paquete o corre desde un sitio temporal
     return False
 
 
