@@ -254,6 +254,9 @@ and webhooks, the text is plain.
 | `ARX_COLOR=always` | colors even through a pipe (for example `ARX_COLOR=always arx status \| less -R`) |
 | `TERM=dumb` | no colors |
 
+Output for machines never has colors, whatever the setting: `--json` (and `arx forensics --indicators`,
+`arx metrics --public`) is plain JSON even on a terminal or with `ARX_COLOR=always` (since 0.1.2).
+
 ### 4.2 Language
 
 Arx speaks English and Spanish. The language is chosen in this order:
@@ -2197,10 +2200,14 @@ mode, any domain made permissive, how many profiles enforce, and whether the pol
 the host (clock, disk, nftables, cgroup v2). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
-**The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung (the exec, DNS,
-new-listener and new-connection watchers and the SSH log follower are restarted on their own; failing twice within an
-hour is a `✗` and a high `sensor_down` notice), a detector that failed three sweeps in a row (`detector_failed`), whole
+**The `vitals` line is the guard's own health** (since 0.1.2): a sensor thread that died or hung, a detector that
+failed three sweeps in a row (`detector_failed`, high; closed after a few good sweeps, not at the first one), whole
 sweeps failing, and the room left where Arx keeps its state. `arx status` shows the same in its `guard health` line.
+Five live sensors have a heartbeat and are restarted by the guard when they die, hang or lose their kernel
+subscription: the exec watch, the DNS watch, the new-listener watch, the new-connection watch and the SSH log
+follower (failing twice within an hour is a `✗` and a high `sensor_down` notice). The others (the auditd wake-up, the
+ransomware and sensitive-file watchers, the outbound-cut watch and the gate's wake-up) report their own state in their
+lines of `arx doctor` and `arx status`, but the guard does not restart them.
 
 It only reads, except what `--model` and `--send-test` do on purpose, and one thing: to check the
 isolation of Arx's helpers it creates a short-lived systemd scope in `arx-maintenance.slice` (it runs

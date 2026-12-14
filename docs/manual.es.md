@@ -258,6 +258,9 @@ de Telegram y los webhooks, el texto va sin color.
 | `ARX_COLOR=always` | colores incluso por una tubería (por ejemplo `ARX_COLOR=always arx status \| less -R`) |
 | `TERM=dumb` | sin colores |
 
+La salida para máquinas nunca lleva colores, sea cual sea el ajuste: `--json` (y `arx forensics --indicators`,
+`arx metrics --public`) es JSON limpio también en una terminal o con `ARX_COLOR=always` (desde 0.1.2).
+
 ### 4.2 Idioma
 
 Arx habla español e inglés. El idioma se elige en este orden:
@@ -2230,11 +2233,14 @@ negó algo a Arx) y el host (reloj, disco, nftables, cgroup v2). Cada problema v
 arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
 
-**La línea `vitals` es la salud del propio guardián** (desde 0.1.2): un hilo de sensor que murió o se colgó (los
-vigías de exec, DNS, puertos nuevos y conexiones nuevas y el seguidor del registro de SSH se relanzan solos; fallar dos
-veces en una hora es `✗` y un aviso alto `sensor_down`), un detector que falló tres barridos seguidos
-(`detector_failed`), barridos enteros que fallan y el sitio que queda donde Arx guarda su estado. `arx status` dice lo
-mismo en su línea `salud`.
+**La línea `vitals` es la salud del propio guardián** (desde 0.1.2): un hilo de sensor que murió o se colgó, un
+detector que falló tres barridos seguidos (`detector_failed`, alto; se cierra tras unos cuantos barridos buenos, no al
+primero), barridos enteros que fallan y el sitio que queda donde Arx guarda su estado. `arx status` dice lo mismo en
+su línea `salud`. Cinco sensores en vivo tienen latido y el guardián los relanza si mueren, se cuelgan o pierden su
+suscripción al núcleo: el vigía de exec, el de DNS, el de puertos nuevos, el de conexiones nuevas y el seguidor del
+registro de SSH (fallar dos veces en una hora es `✗` y un aviso alto `sensor_down`). Los demás (el despertar de
+auditd, los vigías de ransomware y de ficheros sensibles, el de conexiones cortadas y el despertar del gate) dicen su
+estado en sus propias líneas de `arx doctor` y `arx status`, pero el guardián no los relanza.
 
 Solo lee, salvo lo que hacen a propósito `--model` y `--send-test`, y una cosa: para comprobar el
 aislamiento de los auxiliares de Arx crea un scope breve de systemd en `arx-maintenance.slice` (ejecuta
