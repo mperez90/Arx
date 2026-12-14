@@ -316,18 +316,25 @@ class Quota(Isolated):
         self.assertEqual(response.list_quarantine(), [])
         self.assertIsNone(response.forget_quarantined(qid))
 
-    def test_doctor_warns_from_80_percent(self):
+    def test_doctor_warns_from_80_percent_even_without_a_sealed_baseline(self):
         from arx.modules import doctor
         crit = self.file("etc/passwd", b"root:x:0:0\n")
-        response.backup_critical({"passwd": [crit]})
-        base = {"meta": {"sealed": True, "samples": 3}, "integrity_files": {crit: {}}}
-        with mock.patch.object(baseline, "load", lambda: base), \
+        response.backup_critical({"passwd": [crit]})                   # hay vault, no hay base sellada
+        with mock.patch.object(baseline, "load", lambda: None), \
+                mock.patch.object(doctor, "_systemd", lambda: False), \
+                mock.patch.object(doctor, "_run", lambda *a, **k: None), \
                 mock.patch.object(response, "_vault_limits", lambda cfg=None: (100 << 20, 64 << 20)), \
-                mock.patch.object(response, "vault_usage", lambda fresh=False: 90 << 20), \
-                mock.patch.object(response, "load_findings", lambda: {}):
-            c = doctor.check_baseline({"now": response._now()})
+                mock.patch.object(response, "vault_usage", lambda fresh=False: 90 << 20):
+            c = doctor.check_host({"now": response._now()})
         self.assertIn("90 de sus 100 MiB", c["detail"])
-        self.assertIn("--forget", c["fix"])
+        self.assertNotEqual(c["status"], doctor.OK)
+
+    def test_the_quota_counts_evidence_not_the_backups_of_watched_files(self):
+        crit = self.file("etc/grande", os.urandom(2 << 20))
+        response.backup_critical({"x": [crit]})
+        self.assertEqual(response.vault_usage(fresh=True), 0)            # el respaldo no cuenta
+        response.quarantine_file(self.file("tmp/d", os.urandom(1 << 20)))
+        self.assertGreater(response.vault_usage(fresh=True), 1 << 19)
 
 
 # ── 9 · un enlace absoluto de un contenedor se resuelve en su raíz ───────────────────────────────────────────────

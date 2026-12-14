@@ -7160,8 +7160,6 @@ ES = {
         '{path} en cuarentena (arx restore {q} lo devuelve)',
     '{q} forgotten: it is no longer in the vault':
         '{q} olvidado: ya no está en el vault',
-    '{path} could not be kept in the vault: left where it is with no permissions and owned by root, it can no longer run or be read (arx restore {q} gives them back)':
-        '{path} no cabía en el vault: se quedó en su sitio sin permisos y de root, ya no se puede ejecutar ni leer (arx restore {q} se los devuelve)',
     'copy kept in quarantine: {q}; the file could not be removed from {path}':
         'copia guardada en cuarentena: {q}; el fichero no se pudo quitar de {path}',
     'the copy limit of this containment was reached':
@@ -7174,8 +7172,6 @@ ES = {
         '{n} copias de solo evidencia sacadas del vault',
     'a copy was kept, but the file could not be removed from its place (it changed, or the path is not safe)':
         'se guardó una copia, pero el fichero no se pudo quitar de su sitio (cambió, o la ruta no es segura)',
-    'it did not fit in the vault ({why}): left where it is with no permissions and owned by root; arx restore {q} gives them back':
-        'no cabía en el vault ({why}): se quedó en su sitio sin permisos y de root; arx restore {q} se los devuelve',
     ' (no confinement possible: the processes seen were suspended one by one, by pid and birth)':
         ' (sin confinamiento posible: los procesos vistos se suspendieron uno a uno, por pid y nacimiento)',
     'the vault uses {used} of its {quota} MiB':
@@ -7204,8 +7200,6 @@ ES = {
         '{base} es un programa compartido o del sistema: no se termina nada por su nombre, solo los procesos concretos que Arx retuvo',
     'could not turn SYN cookies on ({e}): do it with  sysctl -w net.ipv4.tcp_syncookies=1  (and net.ipv4.tcp_syncookies = 1 in /etc/sysctl.d/ to keep it)':
         'no se pudieron encender las SYN cookies ({e}): hazlo con  sysctl -w net.ipv4.tcp_syncookies=1  (y net.ipv4.tcp_syncookies = 1 en /etc/sysctl.d/ para que dure)',
-    '{n} file(s) it left were NOT moved (too large for the vault, or the vault is full): {paths}':
-        '{n} fichero(s) que dejó NO se movieron (demasiado grandes para el vault, o el vault está lleno): {paths}',
     'files left by {user}':
         'ficheros que dejó {user}',
     '      only its hash and metadata: too large or the vault was full; the file was not moved':

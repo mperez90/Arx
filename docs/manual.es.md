@@ -913,14 +913,24 @@ dentro de un contenedor, un minero. Arx lo copió sin quitar nada, así que no h
 `restore` se niega. En un contenedor, la ruta es la de dentro del contenedor, no la de tu host.
 
 La evidencia nunca llena el disco. Cuenta lo que un fichero ocupa de verdad (uno de 65 MB que es un gran hueco ocupa
-unos KB y se mueve como siempre). Un fichero que ocupa más de 64 MB, o uno que llevaría el vault por encima de 2 GB,
-guarda **solo su hash y sus metadatos**. Si había que retirarlo (un dropper, una webshell), se **neutraliza en su
-sitio**: sin ningún permiso y de root, ya no se puede ejecutar ni leer; `arx restore <id>` le devuelve sus permisos y
-su dueño, y borrarlo lo decides tú cuando lo hayas mirado. Antes, Arx hace sitio sacando las copias de solo evidencia
-más antiguas (su hash se queda). La copia conserva los huecos de un fichero disperso, y un mismo contenido se guarda una
+unos KB y se mueve como siempre), y aun así se calcula su SHA-256 entero para los informes y las vacunas. La persistencia
+pequeña (un cron, una unidad, un sudoers de hasta 1 MB) se copia siempre; lo demás le deja libre una octava parte de la
+cuota, y el barrido tras una intrusión copia hasta la mitad de la cuota. Un fichero que ocupa más de 64 MB, o uno que ya
+no cabe, guarda **solo su hash y sus metadatos**. Si había que retirarlo:
+
+- un dropper o una webshell se **neutraliza en su sitio**: sin ningún permiso y de root, su cuenta ya no lo puede
+  ejecutar ni leer (root sí); un enlace duro de la misma cuenta recibe lo mismo y ese nombre se quita;
+- lo que lee root (un cron, una unidad, un script de profile, un sudoers) además se **aparta en su mismo directorio**
+  con un nombre oculto acabado en `~` que cron, systemd, sudo y la shell ignoran, y Arx comprueba que surtió efecto (una
+  unidad tiene que quedar en `LoadState=not-found` tras recargar; si no, un aviso crítico lo dice).
+
+`arx restore <id>` le devuelve su nombre, sus permisos, su dueño y sus capacidades de fichero; borrarlo lo decides tú
+cuando lo hayas mirado. Para hacer sitio a lo que hay que retirar, Arx rota antes las copias de solo evidencia más
+antiguas (su hash se queda), nunca las del incidente que está conteniendo y siempre dejando las dos más recientes de cada
+incidente, con un aviso alto. La copia conserva los huecos de un fichero disperso, y un mismo contenido se guarda una
 vez. Los dos topes son claves de `arx config` (`vault.max_file_mb`, `vault.quota_mb`); `arx doctor` avisa desde el 80 %
-de la cuota. Las copias de los ficheros que Arx vigila no cuentan para la cuota, pero un fichero vigilado por encima
-del tope por fichero no se respalda.
+de la cuota, con la base sellada o sin ella. Las copias de los ficheros que Arx vigila no cuentan para la cuota, pero un
+fichero vigilado por encima del tope por fichero no se respalda.
 
 Un **enlace** plantado como persistencia (una unidad habilitada en `*.wants/`, un `systemctl link`) se pone en
 cuarentena él mismo: su destino nunca se abre, y `restore` devuelve el enlace. Arx lee estos ficheros como root sin
@@ -1873,11 +1883,14 @@ bloquea el origen y cierra esa sesión. La cuenta sigue abierta.
 - Una cuenta no se puede bloquear si eso dejara el servidor sin nadie que pueda administrarlo.
 - Un origen de red que vuelve tras caducar su bloqueo se bloquea otra vez y más tiempo (hasta 7 días); cualquier otra
   amenaza que vuelve se escala a ti, no se vuelve a bloquear en bucle, y una con señales claras de daño se suspende
-  otra vez y queda retenida. Un proceso retenido está en un cgroup congelado propio: `kill -CONT` no lo reanuda, y matar
-  a uno de sus hermanos tampoco. `arx undo` lo descongela y lo devuelve a su propio cgroup (su servicio, su sesión); lo
-  retenido no caduca. Donde no hay congelador de cgroup (en un contenedor, sin systemd), un proceso retenido que alguien
-  reanuda se suspende de nuevo en el barrido siguiente. Una cuenta que Arx bloqueó y alguien abre por fuera de
-  `arx unlock` se bloquea otra vez.
+  otra vez y queda retenida. Un proceso retenido está en un cgroup congelado propio: `kill -CONT` no lo reanuda, ni
+  matar a uno de sus hermanos, ni terminar su hilo principal. Esas celdas viven en `arxhold.service` (bajo
+  `arxconfine.slice`), una unidad transitoria que arranca systemd con un `sleep infinity` que la mantiene; **parar
+  `arxhold.service` o `arxconfine.slice` termina todo lo retenido**. `arx undo` lo descongela y lo devuelve a su propio
+  cgroup (su servicio, su sesión); si ese servicio o esa sesión ya no existe, lo termina, como habría hecho parar el
+  servicio. Lo retenido no caduca, y desinstalar Arx lo suelta. Donde no hay congelador de cgroup (en un contenedor, sin
+  systemd o con un núcleo anterior al 5.2), un proceso retenido que alguien reanuda se suspende de nuevo en el barrido
+  siguiente. Una cuenta que Arx bloqueó y alguien abre por fuera de `arx unlock` se bloquea otra vez.
 - Perder el contacto con nuestros servidores nunca desarma Arx: la licencia falla abierta, como mucho
   a Core.
 

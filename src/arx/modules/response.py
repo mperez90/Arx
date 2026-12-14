@@ -2262,15 +2262,18 @@ USAGE_TTL_S = 30
 
 
 def vault_usage(fresh: bool = False) -> int:
-    """Lo que ocupa el vault en disco (bloques de verdad: un fichero disperso cuenta lo que tiene, y un contenido
-    repetido, enlazado, una vez). Se mide como mucho cada USAGE_TTL_S y se suma lo que Arx copia entre medias: el
-    barrido de una intrusión no recorre el vault una vez por fichero."""
+    """Lo que ocupa la evidencia del vault en disco (bloques de verdad: un fichero disperso cuenta lo que tiene, y un
+    contenido repetido, enlazado, una vez; los respaldos de lo vigilado, no: tienen su propio tope por fichero y nunca
+    se les niega sitio). Se mide como mucho cada USAGE_TTL_S y se suma lo que Arx copia entre medias: el barrido de
+    una intrusión no recorre el vault una vez por fichero."""
     if not fresh and _usage["t"] is not None and time.monotonic() - _usage["t"] < USAGE_TTL_S:
         return _usage["n"]
     seen, total = set(), 0
     try:
         with os.scandir(_vault_dir()) as it:
             for e in it:
+                if not e.name.startswith("q-"):
+                    continue   # la cuota es de la evidencia: los respaldos de lo vigilado (*.bak) no cuentan (O-11)
                 try:
                     st = e.stat(follow_symlinks=False)
                 except OSError:

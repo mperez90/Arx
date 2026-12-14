@@ -906,13 +906,24 @@ container, a miner. Arx copied it without removing anything, so there is nothing
 `restore` refuses. For a container, the path is the one inside the container, not on your host.
 
 Evidence never fills the disk. What counts is the space a file really takes (a 65 MB file that is one big hole takes a
-few KB and is moved as usual). A file that takes more than 64 MB, or one that would take the vault over 2 GB, keeps
-**only its hash and metadata**. If it had to be removed (a dropper, a webshell), it is **neutralized where it is**: no
-permissions at all and owned by root, so it can no longer run or be read; `arx restore <id>` gives its permissions and
-owner back, and deleting it is up to you once you have looked at it. Before that, Arx makes room by dropping the oldest
-evidence-only copies (their hash stays). The copy keeps the holes of a sparse file, and the same content is stored
-once. Both limits are `arx config` keys (`vault.max_file_mb`, `vault.quota_mb`); `arx doctor` warns from 80 % of the
-quota. The backups of the files Arx watches do not count against the quota, but a watched file over the per-file limit
+few KB and is moved as usual), and its full SHA-256 is still computed for reports and vaccines. Small persistence (a
+cron file, a unit, a sudoers drop-in of up to 1 MB) is always copied; anything else leaves an eighth of the quota free
+for it, and the sweep after an intrusion copies up to half the quota. A file that takes more than 64 MB, or one that no
+longer fits, keeps **only its hash and metadata**. If it had to be removed:
+
+- a dropper or a webshell is **neutralized where it is**: no permissions at all and owned by root, so its account can
+  neither run nor read it (root still can); a hard link of the same account gets the same treatment and that name is
+  removed;
+- something root reads (a cron file, a unit, a profile script, a sudoers drop-in) is also **renamed in its own
+  directory** to a hidden name ending in `~` that cron, systemd, sudo and the shell ignore, and Arx checks it took
+  effect (a unit must show `LoadState=not-found` after a reload; if not, a critical alert says so).
+
+`arx restore <id>` gives back its name, permissions, owner and file capabilities; deleting it is up to you once you
+have looked at it. To make room for what has to be removed, Arx first rotates the oldest evidence-only copies (their
+hash stays), never those of the incident it is containing and always keeping the two newest of each incident, with a
+high alert. The copy keeps the holes of a sparse file, and the same content is stored once. Both limits are
+`arx config` keys (`vault.max_file_mb`, `vault.quota_mb`); `arx doctor` warns from 80 % of the quota, sealed baseline or
+not. The backups of the files Arx watches do not count against the quota, but a watched file over the per-file limit
 is not backed up.
 
 A **link** planted as persistence (a unit enabled in `*.wants/`, a `systemctl link`) is quarantined as the link itself:
@@ -1851,10 +1862,13 @@ and closes that session. The account itself stays open.
 - A network source that returns after its block expires is blocked again for longer (up to 7 days); any other threat
   that returns is escalated to you, not re-blocked in a loop, and one with clear signs of harm is suspended again and
   held. A held process sits in a frozen cgroup of its own: `kill -CONT` does not resume it, and neither does killing
-  one of its siblings. `arx undo` thaws it and puts it back in its own cgroup (its service, its session); held
-  processes do not expire. Where there is no cgroup freezer (in a container, without systemd), a held process that
-  someone resumes is suspended again on the next sweep. An account Arx locked that someone opens outside `arx unlock`
-  is locked again.
+  one of its siblings or ending its main thread. These cells live in `arxhold.service` (under `arxconfine.slice`), a
+  transient unit systemd starts with a `sleep infinity` that keeps it in place; **stopping `arxhold.service` or
+  `arxconfine.slice` ends every held process**. `arx undo` thaws it and puts it back in its own cgroup (its service,
+  its session); if that service or session no longer exists, it is ended instead, as stopping the service would have
+  done. Held processes do not expire, and uninstalling Arx releases them. Where there is no cgroup freezer (in a
+  container, without systemd, or a kernel older than 5.2), a held process that someone resumes is suspended again on
+  the next sweep. An account Arx locked that someone opens outside `arx unlock` is locked again.
 - Losing contact with our servers never disarms Arx: licensing fails open, at worst to Core.
 
 ### 10.4 Floods and saturation
