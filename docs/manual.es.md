@@ -1365,6 +1365,19 @@ resumen:
 | «/var/log/… se borró / se vació (sin rotación)» (alto) | Avisó | Alguien está borrando huellas: guarda la evidencia (`arx forensics`) antes que nada |
 | «Se borró el diario del sistema …» o «se borraron de golpe N de M ficheros archivados del diario …» (alto) | Avisó. La rotación de journald y su poda de los más viejos, no | Lo mismo: primero guarda la evidencia |
 | «journald ya no guarda los registros en disco (Storage=none)» (alto) | Avisó: un reinicio borraría el diario | Vuelve a poner `Storage=` (o quita el drop-in que lo cambió); si fuiste tú, `sudo arx accept <id>` |
+| «… pasó de la cuenta X a root sin ninguna razón del sistema» (crítico) (desde 0.1.2) | Congeló ese proceso en el instante en que el núcleo avisó del cambio (menos de un milisegundo), lo que lanzó y su scope, también sin `--enforce`; la historia de la cuenta lo cuenta como de X (no pasa a ser «de root»), así que con una señal más X queda contenida | Un exploit local: trata el servidor como comprometido (`arx explain <id>`). `sudo arx undo <id>` lo suelta |
+| «… pidió hacerse root con setuid()…» o «… tomó el grupo shadow/disk/docker…» (crítico) (desde 0.1.2) | El núcleo lo negó (a un servicio o a una sesión que no administra) y Arx paró el proceso | Un programa con una capacidad que no debería tener (`getcap -r /`): quítasela con `setcap -r` |
+| «… lanzó sudo con --chroot (-R) sin administrar» (crítico) (desde 0.1.2) | Congeló ese sudo y lo que lanzó | El exploit de CVE-2025-32463: actualiza sudo a 1.9.17p1 o posterior |
+| «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico; alto desde la sesión de un administrador) (desde 0.1.2) | Desde una sesión que no administra lo negó el núcleo; si no, suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo) | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Un depurador tuyo: `sudo arx accept <id>` |
+| «… se conectó al agente de SSH de …» (crítico) (desde 0.1.2) | Desde una sesión que no administra lo negó el núcleo; si no, lo suspendió | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
+| «… abrió para escribir un disco montado» (crítico) (desde 0.1.2) | El núcleo lo negó antes del primer byte (sesión que no administra), o Arx lo congeló (un servicio que no es una herramienta de discos) | Un borrador: guarda la evidencia y reconstruye. Un administrador ampliando un disco: alto, nada parado |
+| «… borró N ficheros en M directorios en 20 s sin escribir nada» o «… machacó ficheros del sistema con datos al azar» (crítico) (desde 0.1.2) | Lo congeló, con lo que lanzó y su scope, también sin `--enforce` (borrar tu propio proyecto con `rm -rf` no cuenta: solo datos de otras cuentas o varias carpetas de datos) | Un borrador: recupera de la copia. Una herramienta de copias podando su repositorio: `sudo arx undo <id>` y «Es normal» |
+| «… paró o desactivó N servicios en un minuto» (alto) (desde 0.1.2) | Avisó, con el script que lo hizo | Si no fuiste tú: así se prepara el malware para borrar o cifrar |
+| «… puso a mano las fechas de … (touch -r/-d)» (medio), o «sus fechas parecen falsificadas» añadido a otra alerta (un nivel más, como mucho alto) (desde 0.1.2) | Avisó | Un fichero plantado escondiéndose entre sus vecinos: mira qué más hizo esa cuenta |
+| «hay algo montado sobre /proc/N» (crítico) o «/proc esconde ahora los procesos de las demás cuentas» (alto) (desde 0.1.2) | Avisó | Guarda la evidencia y desmóntalo (`umount`): alguien con root está escondiendo un proceso |
+| «un programa BPF … desde una sesión de X, que no administra» (crítico si se negó) (desde 0.1.2) | El núcleo lo negó; lo que llama el programa se mira al momento | Un rootkit eBPF instalándose: trata el servidor como comprometido |
+| «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
+| «… usa io_uring y no es de un paquete» (medio) (desde 0.1.2) | Avisó | Si es tuyo (una base de datos, un agente): `sudo arx accept <id>` |
 | Arx se detuvo, o cambiaron su unidad o sus ficheros | Te avisó por tus canales | Si no fuiste tú, asume que alguien tiene root: trabaja desde otra máquina |
 
 ---
@@ -1947,6 +1960,31 @@ ninguno se deshace sin reiniciar:
   `systemd-modules-load`.
 - **El LSM bpf (`bpf` en la lista `lsm=` del núcleo):** lo que permite a Arx frenar en el núcleo lo que paró por
   ransomware y que no se le pueda matar sin tu cuenta. Debian 13 y Rocky 9 lo traen activo; Ubuntu no.
+
+### 10.6 La cobertura del núcleo: escaladas, memoria, borradores (desde 0.1.2)
+
+Arx ya escuchaba el conector de procesos del núcleo por cada programa que arranca; ahora escucha además cada cambio de
+cuenta (`setuid`, un programa set-uid, o el fallo del núcleo que usa un exploit) y sabe **por qué** cada proceso es
+root: un programa set-uid de un paquete (sudo, su, pkexec, passwd…) o uno aprendido en la base, un padre que era root,
+un servicio que vuelve al root que ya tenía, o que arrancó antes que Arx. Un paso a root sin ninguna de esas razones
+es un exploit local: el proceso se para en menos de un milisegundo y se congela con lo que lanzó, y la historia de la
+intrusión lo sigue contando como la cuenta de la que vino. Un proceso root en la sesión de quien no administra del que
+el núcleo nunca avisó (credenciales escritas en memoria) se encuentra cada minuto.
+
+Con el LSM bpf (sección 10.5), cinco ganchos más del núcleo niegan, **solo a las sesiones de cuentas que no
+administran** (y a los servicios en el primero), lo que nada legítimo hace ahí: hacerse root con una capacidad
+abusada; abrir la memoria de sshd, sudo o un agente de claves (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`); abrir
+para escribir un disco montado; conectarse al agente de SSH de otra persona; y cargar un programa BPF. Las sesiones de
+administración se apuntan, no se niegan. También se apuntan los espacios de nombres de usuario: uno creado justo antes
+de una escalada dice cómo empezó. Sin el LSM bpf, lo mismo se ve más tarde por auditd. Para aflojarlo
+(`kernel.guard: observe` u `off`) abre antes la ventana con una cuenta de Arx: `sudo arx protect modules unlock` y
+después `sudo arx config set kernel.guard observe`.
+
+Cada hora se vuelven a comprobar, sin caché, contra el resumen de su paquete ~50 programas y bibliotecas que un intruso
+troyaniza (sshd, sudo, su, login, bash, ps, ls, ss, cron, systemd, PAM, libc, libssl, liblzma, libkeyutils…).
+
+`arx proposals` añade, solo tras días mirando y si nada los usó: `kernel.io_uring_disabled`, cerrar los espacios de
+nombres de usuario a las cuentas normales y `AllowAgentForwarding no` en sshd.
 
 ## 11. Herramientas
 
