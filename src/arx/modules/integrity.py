@@ -84,12 +84,16 @@ GROUPS_0_1_0 = ("systemd_user", "motd", "pam", "pam_modules", "udev", "kmod_conf
                 "rpm_repos", "rpm_keys", "dnf_conf", "dnf_plugins", "cron_spool", "rc_local_rhel", "shell_init_rhel",
                 # W12: reglas, configuración y plugins de auditd
                 "audit_conf")
+# 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9): persistencias que ningún grupo veía. Como en 0.1.0, cada lugar va en
+# un grupo NUEVO: lo que ya hubiera al actualizar se adopta una vez y se dice (no sale como «nuevo»).
+GROUPS_0_1_2 = ("sshrc", "python_startup", "logrotate", "net_hooks", "pam_env", "polkit", "boot", "boot_menu", "fstab",
+                "gitconfig")
 GROUP_NAMES = ("authorized_keys_root", "authorized_keys_users", "sudoers", "sudoers_d", "passwd", "ld_preload",
                "cron", "systemd", "apt_sources", "apt_conf", "apt_keys", "rc_local", "shell_init", "ld_conf", "ssh_ca",
-               *GROUPS_0_1_0)
+               *GROUPS_0_1_0, *GROUPS_0_1_2)
 # Grupos que se vigilan desde después de la primera base por fichero (0.0.9rc3): una base de entonces no guarda
 # `meta.integrity_groups` y no los conocía. Sus ficheros no son «nuevos» al actualizar: ya estaban (piloto A).
-ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0})
+ADDED_AFTER_PER_FILE = frozenset({"rc_local", "shell_init", "ld_conf", "ssh_ca", *GROUPS_0_1_0, *GROUPS_0_1_2})
 
 
 def known_groups(meta: dict) -> set[str]:
@@ -330,6 +334,59 @@ def groups() -> dict[str, list[str]]:
         "audit_conf": ["/etc/audit/auditd.conf", *glob.glob("/etc/audit/rules.d/*"),
                        *glob.glob("/etc/audit/plugins.d/*"), "/etc/audisp/audispd.conf",
                        *glob.glob("/etc/audisp/plugins.d/*")],
+        **_groups_0_1_2(),
+    }
+
+
+# ── 0.1.2 · cobertura-red (revisión 0.1.2, 06-H9) ────────────────────────────
+# Las rutas de las cuentas se nombran a partir de su directorio (no con glob sobre /home/*/…): lo que se lee pasa por
+# `_read_safely` (sin seguir el último enlace, sin bloquearse, acotado), como todo lo demás de este módulo.
+_PY_SITE_GLOBS = ("/usr/lib/python3/dist-packages", "/usr/lib/python3*/site-packages", "/usr/lib/python3*/dist-packages",
+                  "/usr/lib64/python3*/site-packages", "/usr/local/lib/python3*/dist-packages",
+                  "/usr/local/lib/python3*/site-packages", "/usr/local/lib64/python3*/site-packages")
+
+
+def _py_site_dirs() -> list[str]:
+    out = []
+    for pattern in _PY_SITE_GLOBS:
+        out += [d for d in sorted(glob.glob(pattern)) if os.path.isdir(d) and not os.path.islink(d)]
+    return list(dict.fromkeys(out))
+
+
+def _groups_0_1_2() -> dict[str, list[str]]:
+    homes = [h for _u, h in _account_homes()]
+    py = _py_site_dirs()
+    user_py = [d for h in homes for d in glob.glob(f"{h}/.local/lib/python3*/site-packages")]
+    return {
+        # sshd ejecuta /etc/ssh/sshrc (o ~/.ssh/rc) en cada inicio de sesión SSH, antes de la shell (T1546.004)
+        "sshrc": ["/etc/ssh/sshrc", *(f"{h}/.ssh/rc" for h in homes)],
+        # Python ejecuta las líneas «import» de cada .pth y sitecustomize/usercustomize en CADA arranque (T1546.018)
+        "python_startup": [*(p for d in py + user_py for p in glob.glob(f"{d}/*.pth")),
+                           *(f"{d}/{n}" for d in py + user_py for n in ("sitecustomize.py", "usercustomize.py")),
+                           *glob.glob("/etc/python3*/sitecustomize.py")],
+        # postrotate/prerotate corren como root cada día
+        "logrotate": ["/etc/logrotate.conf", *glob.glob("/etc/logrotate.d/*")],
+        # scripts que corren como root con cada evento de red: NetworkManager, dhclient, networkd-dispatcher, ifupdown
+        "net_hooks": [*glob.glob("/etc/NetworkManager/dispatcher.d/*"), *glob.glob("/etc/NetworkManager/dispatcher.d/*/*"),
+                      *glob.glob("/etc/dhcp/dhclient-enter-hooks.d/*"), *glob.glob("/etc/dhcp/dhclient-exit-hooks.d/*"),
+                      *glob.glob("/etc/dhcp/dhclient.d/*"), "/etc/dhclient-enter-hooks", "/etc/dhclient-exit-hooks",
+                      *glob.glob("/etc/networkd-dispatcher/*.d/*"),
+                      *(p for d in ("if-up.d", "if-down.d", "if-pre-up.d", "if-post-down.d")
+                        for p in glob.glob(f"/etc/network/{d}/*"))],
+        # variables de entorno de cada inicio de sesión (LD_PRELOAD en pam_env.conf es una puerta trasera)
+        "pam_env": ["/etc/security/pam_env.conf", *(f"{h}/.pam_environment" for h in homes)],
+        # una regla de polkit que devuelve YES da privilegios sin contraseña
+        "polkit": [*glob.glob("/etc/polkit-1/rules.d/*"), *glob.glob("/usr/share/polkit-1/rules.d/*"),
+                   *glob.glob("/etc/polkit-1/localauthority/*/*.pkla"),
+                   *glob.glob("/var/lib/polkit-1/localauthority/*/*.pkla")],
+        # el arranque: init=, apagar AppArmor/SELinux o la firma de módulos; y la línea con la que arrancó este kernel
+        "boot": ["/etc/default/grub", *glob.glob("/etc/default/grub.d/*"), *glob.glob("/etc/grub.d/*"), "/proc/cmdline"],
+        # el menú que genera update-grub: solo cuenta una opción peligrosa (cambia con cada kernel)
+        "boot_menu": ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"],
+        # montajes: quitar noexec/nosuid de /tmp, o tapar /proc/<pid> con un bind (T1564.013)
+        "fstab": ["/etc/fstab"],
+        # core.hooksPath o core.fsmonitor: código que corre en cada git de quien lo usa (root incluido)
+        "gitconfig": ["/etc/gitconfig", *(f"{h}/.gitconfig" for h in homes), *(f"{h}/.config/git/config" for h in homes)],
     }
 
 
