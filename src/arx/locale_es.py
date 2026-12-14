@@ -7116,6 +7116,8 @@ ES = {
     "check the model name (a retired model, a parameter it no longer takes):  arx ai key set {prov} --model <model>":
         "revisa el nombre del modelo (un modelo retirado, un parámetro que ya no admite):  arx ai key set {prov} --model <modelo>",
     # 0.1.2 · contención-acciones
+    "its root is unknown (the process already ended outside the host's view): no copy":
+        'su raíz es desconocida (el proceso ya terminó y no veía lo mismo que el host): sin copia',
     'released, but its service or session ({origin}) no longer exists: ended instead of resuming it outside any unit':
         'soltado, pero su servicio o su sesión ({origin}) ya no existe: terminado en vez de reanudarlo fuera de toda unidad',
     ' · {n} ended: their service or session no longer exists':

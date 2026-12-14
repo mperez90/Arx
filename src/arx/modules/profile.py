@@ -1801,6 +1801,7 @@ def _exec_finding(ev: dict, why: str) -> dict:
                                                                   "shell, interpreter or downloader: alert only")}
                           if why == "verified" else {}),
                        **({"script": ev["script"]} if ev.get("script") else {}),
+                       **({"script_root": ev["script_root"]} if ev.get("script") and ev.get("script_root") else {}),
                        **({"alert_only": True, "alert_reason": tr("this service runs whatever it is given (cron, "
                                                                   "at): alert only")}
                           if ev.get("script_alert_only") else {}),

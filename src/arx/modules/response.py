@@ -312,7 +312,7 @@ def _suspend_tracer(target: dict, finding: dict) -> tuple[str, dict | None]:
     return _suspended_text(finding, revert, 1) + held, revert
 
 
-def _keep_script(path: str, pid=None) -> str:
+def _keep_script(path: str, pid=None, root_hint: str | None = None) -> str:
     """Copia de evidencia (sin moverlo: lo ve quien investiga) del script que leyó un intérprete. La ruta la eligió el
     atacante: se abre UNA vez, sin seguir un enlace en el último tramo, vista desde la raíz de ese proceso (su espacio
     de montajes, si vive), y se copia de ese mismo descriptor: cambiarla por un enlace a /etc/shadow entre la
@@ -324,6 +324,10 @@ def _keep_script(path: str, pid=None) -> str:
     proceso (como la ve él); sin openat2, no se sigue ningún enlace."""
     from arx.modules import safepath
     root = f"/proc/{pid}/root" if isinstance(pid, int) and pid > 1 and os.path.isdir(f"/proc/{pid}/root") else None
+    if root is None and isinstance(pid, int) and root_hint != "host":
+        # Tercera ronda (S-7): el proceso ya terminó y, al detectarlo, no veía el mismo sistema de ficheros que el host
+        # (o no se supo): su ruta en el host puede ser otro fichero. Se dice, no se copia lo del host
+        return tr("its root is unknown (the process already ended outside the host's view): no copy")
     got = safepath.open_in_root(root, path) if root else safepath.open_regular(path)
     if got is None:
         gone = not os.path.lexists(f"{root}{path}" if root else path)
@@ -6377,7 +6381,7 @@ def _execute_tier1(finding: dict, cfg: dict | None = None,
     if kind == "unexpected_exec":
         status, revert = _contain_process(target, finding)
         if target.get("script") and not str(target["script"]).startswith("|"):   # W12: el script es la prueba
-            status += " · " + _keep_script(str(target["script"]), target.get("pid"))
+            status += " · " + _keep_script(str(target["script"]), target.get("pid"), target.get("script_root"))
         return status, revert
     if kind == "ransomware":   # W6: congelado y sin red; el vigía ya lo congeló si podía (target.stopped)
         return _contain_process(target, {**finding, "harm": True})

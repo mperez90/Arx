@@ -461,5 +461,47 @@ class Rotation(Isolated):
         self.assertEqual(len(rec["result"]), 2)
 
 
+# ── 11 · S-7: el script de un proceso que ya terminó ────────────────────────────────────────────────────────────
+class ScriptOfAnEndedProcess(Isolated):
+
+    def test_an_ended_process_whose_root_is_not_known_to_be_the_host_is_not_copied_from_the_host(self):
+        p = self.file("etc/marca", b"HOST\n")
+        out = response._keep_script(p, NOPID)                           # ya terminó; al detectarlo no se supo
+        self.assertIn("desconocida", out)
+        self.assertEqual(response.list_quarantine(), [])
+        out = response._keep_script(p, NOPID, "own")                    # veía otra raíz (contenedor, chroot)
+        self.assertIn("desconocida", out)
+        out = response._keep_script(p, NOPID, "host")                   # veía lo mismo que el host: su ruta vale
+        self.assertIn("cuarentena", out)
+
+    @unittest.skipUnless(LINUX and os.path.exists("/proc/self/ns/mnt"), "/proc/<pid>/ns")
+    def test_the_root_is_seen_at_detection(self):
+        from arx.modules import execwatch
+        self.assertEqual(execwatch.script_root(os.getpid()), "host")
+        self.assertEqual(execwatch.script_root(NOPID), "unknown")
+
+    @unittest.skipUnless(LINUX and ROOT and shutil.which("unshare") and shutil.which("chroot"), "lab: root")
+    def test_a_chrooted_process_that_ended_does_not_copy_the_hosts_file(self):
+        from arx.modules import execwatch
+        r = os.path.join(self.d, "croot")
+        self.file("croot/etc/marca", b"CONTENEDOR\n")
+        sleep = shutil.which("sleep")
+        os.makedirs(os.path.join(r, "bin"))
+        shutil.copy(sleep, os.path.join(r, "bin", "sleep"))
+        for lib in subprocess.run(["ldd", sleep], capture_output=True, text=True).stdout.split():
+            if lib.startswith("/") and os.path.exists(lib):
+                os.makedirs(r + os.path.dirname(lib), exist_ok=True)
+                shutil.copy(lib, r + lib)
+        p = subprocess.Popen(["unshare", "-m", "chroot", r, "/bin/sleep", "60"])
+        time.sleep(0.5)
+        pid = int(subprocess.check_output(["pgrep", "-n", "-f", "/bin/sleep 60"]).split()[0])
+        hint = execwatch.script_root(pid)
+        self.assertEqual(hint, "own")
+        p.kill()
+        p.wait()
+        time.sleep(0.3)
+        self.assertIn("desconocida", response._keep_script("/etc/marca", pid, hint))
+
+
 if __name__ == "__main__":
     unittest.main()
