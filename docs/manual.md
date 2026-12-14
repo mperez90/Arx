@@ -417,14 +417,17 @@ listing it.
 4) Learning and engine
    Minimum days of learning before Arx seals the baseline by itself [3]:
    Daily soft budget for the AI operator, in tokens (0 = none; above it only high and critical incidents go to the model) [0]:
+   Daily HARD cap for the AI operator, in USD (models with a known price; it also stops at 2000000 tokens; the last 20% only for critical incidents; at the cap nothing more goes to the model that day and the defense goes on) [2]:
    Shadow mode for what is ambiguous: the AI operator records what it would do until its measured precision earns acting (what is plainly harm it decides from the start) (y/n) [y]:
 ```
 
 The minimum days are how long `arx learn --auto` keeps learning before it may seal by itself (it also waits
 until the baseline is mature, section 5.3); `--days` overrides it for one run. The model is only asked when
-something new appears. The real cap on spend is the limit you set at your provider for a key dedicated to Arx;
-the soft budget keeps low and medium incidents away from the model once it is reached, and critical ones always
-go. Shadow mode is explained in section 7.9.
+something new appears. The soft budget keeps low and medium incidents away from the model once it is reached. The
+**hard cap** (2 USD a day by default, and also 2 million tokens and 400 queries) is a ceiling for every query to the
+model: once it is reached nothing more goes out that day, and the deterministic defense carries on the same. Its last
+20% is kept for critical incidents. It cannot be removed, only raised (`arx config set ai.daily_usd 5`). A key
+dedicated to Arx with a spending limit at your provider is still a good idea. Shadow mode is explained in section 7.9.
 
 **Step 5: license.**
 
@@ -515,7 +518,7 @@ echo "$ARX_KEY" | sudo arx setup --answers answers.json --word-stdin   # or its 
 
 Keys: `lang`, `admin_name`, `admin_display`, `admin_key`, `admin_enroll_file`, `openai_key`/`anthropic_key`/`kimi_key` and
 their `*_model`, `scope`, `out_of_bounds`,
-`baseline_days`, `ai_soft_budget_tokens`, `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
+`baseline_days`, `ai_soft_budget_tokens`, `ai_daily_usd`, `ai_shadow`, `tier`, `license_key`, `telegram_token`, `telegram_chat_id`,
 `telegram_interactive`, `telegram_keep_key` (`n` = a new 6-digit code key), `webhook_url`, `min_sev`, `ip_response`,
 `llm_actions`, `telemetry`, `network` (join the Arx network), `vulns` (the daily vulnerability check), `review_now`
 (the security review with your model), `start_now` (triage and the service, right away). The daily budget of model
@@ -985,8 +988,17 @@ model. Kimi's prices come measured against a real account balance (USD per milli
 `kimi-k3.1-pro` 2/10 and 0.20 for cached input, `kimi-k3.1-pro-highspeed` 4/20, `kimi-k3` 3/15, measured 2026-12-09;
 `arx ai spend` shows the date); yours in `ai.prices` always win (`{"kimi-*": [2, 10, 0.2]}`: input, output and,
 optionally, cached input). For other models, set them in `ai.prices` to see money. A daily soft cap in
-`ai.soft_budget_usd` or `ai.soft_budget_tokens`: above it, low and medium incidents are not sent to the model; high
-and critical always are. Use a key dedicated to Arx with a spending limit at your provider. Optional:
+`ai.soft_budget_usd` or `ai.soft_budget_tokens`: above it, low and medium incidents are not sent to the model.
+
+**Hard cap.** Every query to a provider, from every part of Arx (incidents, hunts, pending items, the chat, reviews),
+counts against one daily hard cap: `ai.daily_usd` (2 by default, for models with a known price), `ai.daily_tokens`
+(2 million) and `ai.daily_calls` (400). The last `ai.critical_reserve` (20%) of each is kept for critical incidents.
+Once reached, the query does not go out and the defense goes on; Arx says so once a day (alert and incident
+`ai_budget_exhausted`), and `arx ai spend`, `arx ai` and `arx doctor` show today's spend against the cap. On top of
+that, at most `ai.serious_per_batch` (3) high or critical incidents of one batch go to the operator (the most severe
+first; the rest are alerted without it, with Arx's usual response) and at most `ai.steps_per_hour` (60) operator
+queries an hour. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
+Use a key dedicated to Arx with a spending limit at your provider as well. Optional:
 `ai.models.triage` and `ai.models.decision` (a cheap model to classify, a strong one to decide) and `ai.anonymize`
 (account names, host name and internal IPs go out as tokens). With `ai.deliberation: true`, high and critical
 incidents also go to a second model (another provider if you configured one; `ai.models.second` picks its model), with
@@ -1005,6 +1017,10 @@ The rules are enforced by code, whatever the model says:
   says which login session wrote it, sshd (or the console) opened that session, the account is in no intrusion, and
   the origin is one your baseline already knows. Then it still needs a benign verdict, the model's confidence ≥ 80 and
   three trustworthy facts cited (one about the author). A new login or a new program is never accepted by the AI.
+  **Nor is any file that grants access, privilege or persistence**: sudoers, PAM, the SSH configuration and every
+  `authorized_keys`, passwd/shadow/group, cron, systemd units, `ld.so.preload`, profile scripts and root's shell
+  files, package sources and keys, audit rules and the like. Those are only yours to accept, and the report says who
+  made the change, as code verified it (account, origin, audit session).
 - **Harden** (run a pending block, make a block permanent): needs a threat or suspicion verdict, certainty ≥ 70 and
   nothing protected.
 - **Amputate** (run a pending action that can affect the server: restore a file, quarantine, lock an account): only
@@ -1091,13 +1107,20 @@ The keys:
 | Key | Values | Default | What it does |
 |---|---|---|---|
 | `ai.anonymize` | true / false | false | account names, host name and internal IPs go to the model as tokens |
+| `ai.critical_reserve` | 0–0.9 | 0.2 | share of each daily cap that only critical incidents can use |
+| `ai.daily_calls` | 10–1000000 | 400 | the same hard cap in queries to the model a day |
+| `ai.daily_tokens` | 10000–1000000000000 | 2000000 | the same hard cap in tokens a day (every model, also those without a price) |
+| `ai.daily_usd` | 0.01–100000 | 2 | hard daily cap of the AI operator in USD (models with a known price); the last part is kept for critical incidents |
 | `ai.deliberation` | true / false | false | high and critical incidents also go to a second model; if they disagree, you are asked |
+| `ai.local_insecure_http` | true / false | false | allow the local model on another machine over plain http (whoever is in between reads and writes what the model sees and says) |
 | `ai.max_actions_per_hour` | 0–100 | 10 | at most this many automatic actions of the AI operator per hour |
 | `ai.pending` | auto / shadow / off | auto | the AI decides what has waited hours for you (auto), only reports (shadow) or nothing (off) |
 | `ai.pending_after_h` | 1–168 | 6 | hours something waits for you before the AI looks at it |
+| `ai.serious_per_batch` | 1–100 | 3 | high and critical incidents of one batch that go to the AI operator; the rest are alerted without it |
 | `ai.shadow_auto` | true / false | true | the AI operator may leave the shadow by itself when its measured precision earns it |
 | `ai.soft_budget_tokens` | 0–10000000000 | — | the same soft cap, in tokens a day |
 | `ai.soft_budget_usd` | 0–100000 | — | daily soft cap in USD: above it, low and medium incidents do not go to the model |
+| `ai.steps_per_hour` | 1–10000 | 60 | at most this many queries of the AI operator an hour |
 | `autonomy.decide_after_s` | 0–3600 | 60 | seconds Arx waits for you before deciding a held process on its own |
 | `autonomy.mode` | autonomous / assisted | autonomous | a confirmed intrusion: contained at once (autonomous) or after asking you (assisted) |
 | `crowdsec.lapi` | text | http://127.0.0.1:8080 | address of the CrowdSec API whose decisions Arx applies |
@@ -2030,14 +2053,20 @@ server is sent), from `https://telemetry.adsyslabs.com/vaccines/`:
 - **From ASL's decoys** (every 15 minutes): what a decoy server exposed to the internet just confirmed (the address
   of an intruder, the hash of what it dropped), so it protects your server within minutes. It is signed by a key the
   master key delegates for at most 30 days, and your host sets its own limits: single addresses and hashes only (no
-  networks, no rules), at most 50 addresses, gone after 72 hours, and **never an address your server knows as
-  legitimate** (its own, an open SSH session, an origin you logged in from). An address is only acted on if it
-  connects or scans; blocking it is reversible.
+  networks, no rules), at most 5 vaccines of 50 addresses per package and 500 live addresses from this channel on
+  your server, gone after 72 hours. An address is only acted on if it connects or scans; blocking it is reversible.
 - **From the Arx network** (every 30 minutes): addresses that a randomly drawn jury of other Arx hosts confirmed with
   their own evidence (11.4.1). It is signed by the network authority with a key the master key delegates for at
   most 30 days; your host counts the signed votes again before applying anything, and sets its own limits: single
   addresses only, gone after 7 days at most, never an address your server knows as legitimate. What the authority
   stops publishing is withdrawn.
+
+In every channel, **an address your server knows as legitimate is never acted on** (its own, its gateways, an open
+SSH session, an origin you logged in from), also when it became legitimate after the vaccine arrived. A vaccine never
+covers a network wider than a /24 (IPv4) or a /48 (IPv6). Rules are checked on your host in a separate process with
+a CPU limit, and a rule whose backtracking could hang Arx is refused. If the master key withdraws a delegated key,
+the withdrawal travels inside every package of the delegated channels: it reaches your server within 15 to 30 minutes,
+not the next day.
 
 `"vaccines_decoy": false` in `/etc/arx/config.json` turns off the second; `"network": {"feed": false}`, the third;
 `"vaccines_enabled": false`, all of them. The channels open with the version that carries ASL's public key.
