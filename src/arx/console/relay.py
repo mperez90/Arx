@@ -37,7 +37,7 @@ ACTIONS = ("undo", "authorize", "mute", "block", "hold", "permanent", "share", "
 NEEDS_CODE = {"undo", "authorize", "mute", "lift"}
 _DECISION_REF = re.compile(r"^[0-9A-Za-z_.:@\-]{1,100}$")   # intrusion:<cuenta>, una IP, IP:puerto o una huella
 _ID_RE = re.compile(r"^[0-9a-f]{16}$")
-_CODE_RE = re.compile(r"^\d{6}$")
+_CODE_RE = re.compile(r"[0-9]{6}")   # 0.1.2 (C1): «\d» casa también dígitos Unicode
 # lo que cada acción acepta como referencia (lo mismo en la consola y aquí): un id de `arx undo` puede llevar el
 # nombre de un fichero en cuarentena, con espacios; nunca caracteres de control
 _REFS = {"undo": re.compile(r"^[^\x00-\x1f\x7f]{1,200}$"), "authorize": re.compile(r"^[0-9A-Za-z_-]{1,40}$"),

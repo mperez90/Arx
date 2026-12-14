@@ -297,10 +297,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         c, host = self.server.console, self.headers.get("Host") or ""
         if host not in c.hosts:
             return False
-        # detrás de un proxy con TLS, por un nombre de fuera: solo si el proxy dice que llegó por https
-        if c.behind_tls and host not in c.loopback and self.headers.get("X-Forwarded-Proto") != "https":
+        # por un nombre de fuera, solo si el proxy dice que llegó por https. Revisión 0.1.2 (S12): un Host que no es de
+        # este mismo host implica TLS, se haya puesto --behind-tls o no (sin él: cookie sin Secure, sesión de 7 días y
+        # todos compartiendo 127.0.0.1 en el retroceso)
+        if host not in c.loopback and self.headers.get("X-Forwarded-Proto") != "https":
             return False
         return True
+
+    def _outside(self) -> bool:
+        return (self.headers.get("Host") or "") not in self.server.console.loopback
+
+    def _local(self) -> bool:
+        """Por el túnel SSH: desde este host, con un Host de este host y sin proxy delante."""
+        return str(self.client_address[0]) in ("127.0.0.1", "::1") and not self._outside() \
+            and not self.headers.get("X-Forwarded-For")
 
     def _origin_ok(self) -> bool:
         origin = self.headers.get("Origin")
@@ -321,7 +331,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         """La dirección de quien entra, para contar SUS fallos. Detrás del proxy con TLS, la que el proxy apunta (la
         última de X-Forwarded-For, y solo si quien conecta es este mismo host: nadie más puede decirlo)."""
         peer = str(self.client_address[0])
-        if self.server.console.behind_tls and peer in ("127.0.0.1", "::1"):
+        if (self.server.console.behind_tls or self._outside()) and peer in ("127.0.0.1", "::1"):
             last = (self.headers.get("X-Forwarded-For") or "").rsplit(",", 1)[-1].strip()
             try:
                 return str(ipaddress.ip_address(last))
@@ -341,7 +351,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "csrf": csrf}, {"Set-Cookie": self._cookie(token, IDLE_S)})
 
     def _cookie(self, value: str, max_age: int) -> str:
-        secure = "; Secure" if self.server.console.behind_tls else ""
+        secure = "; Secure" if self.server.console.behind_tls or self._outside() else ""
         return f"{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
 
     def _body(self) -> dict | None:
@@ -371,8 +381,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if u.path == "/api/session":
             s = self._session()
             # 01-L6: sin sesión no se dice cuánto bloqueo queda (ni que lo hay): solo qué formas de entrar existen
-            return self._json(200, {"logged": bool(s), "csrf": s.get("csrf") if s else None,
-                                    "methods": self.server.console.auth.methods()})
+            out = {"logged": bool(s), "csrf": s.get("csrf") if s else None, "methods": self.server.console.auth.methods()}
+            if self.server.console.behind_tls and not self._outside() and self.headers.get("X-Forwarded-For"):
+                out["proxy_host"] = True    # O11: el proxy manda «Host: 127.0.0.1»: las passkeys no funcionarán así
+            return self._json(200, out)
         if not u.path.startswith("/api/"):
             return self._json(404, {"error": "not found"})
         if self._session() is None:
@@ -407,19 +419,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         agent = self.headers.get("User-Agent") or ""
         rp_id, origins = c.webauthn_for(self.headers.get("Host") or "")
+        tls = self._outside() or c.behind_tls
         if path == "/api/login/begin":      # las opciones para firmar con una passkey
             r = c.auth.begin(self._ip(), rp_id)
+            if r == "other_name":           # O12: hay passkeys, pero para otro nombre: dilo
+                return self._json(403, {"error": "other_name", "names": c.auth.passkey_names()})
             return self._json(200, r) if isinstance(r, dict) else self._logged(r, c)
         if path == "/api/login":
             if body.get("id") is not None:
-                return self._logged(c.auth.login_passkey(body, self._ip(), agent, origins, rp_id), c)
-            return self._logged(c.auth.login_password(str(body.get("password") or ""), str(body.get("code") or ""),
-                                                      self._ip(), agent), c)
+                return self._logged(c.auth.login_passkey(body, self._ip(), agent, origins, rp_id, tls), c)
+            return self._logged(c.auth.login_password(body.get("password"), body.get("code"), self._ip(), agent,
+                                                      self._local(), tls), c)
         if path == "/api/passkey/begin":    # dar de alta una passkey con el código de `arx console passkey`
             r = c.auth.enroll_begin(body.get("code"), self._ip(), rp_id)
             return self._json(200, r) if isinstance(r, dict) else self._logged(r, c)
         if path == "/api/passkey/finish":
-            return self._logged(c.auth.enroll_finish(body.get("code"), body, self._ip(), agent, origins, rp_id), c)
+            return self._logged(c.auth.enroll_finish(body.get("code"), body, self._ip(), agent, origins, rp_id, tls), c)
         s = self._session()
         if s is None:
             return self._json(401, {"error": "login"})
@@ -433,7 +448,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             ref, code = str(body.get("ref") or ""), str(body.get("code") or "")
             from arx.console import relay
             if not _AID_RE.fullmatch(aid) or action not in ACTIONS or not relay.valid_ref(action, ref) or \
-                    (code and not re.fullmatch(r"\d{6}", code)):
+                    (code and not re.fullmatch(r"[0-9]{6}", code)):
                 return self._json(400, {"error": "bad action"})
             ok, out = c.w.queue_action(aid, action, ref, code)
             return self._json(200 if ok else 409, {"ok": ok, "queued": out} if ok else {"ok": False, "error": out})

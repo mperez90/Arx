@@ -151,13 +151,13 @@ class Passkeys(_Console):
         key, _ = self.enroll()
         opts = self.a.begin(IP, RP)
         signed = key.get(opts["challenge"])
-        self.assertEqual(self.a.login_passkey(signed, "198.51.100.7", "", {ORIGIN}, RP), "bad", "otra dirección")
-        self.assertEqual(self.a.login_passkey(signed, IP, "", {ORIGIN}, RP), "bad", "ya se gastó al intentarlo")
+        self.assertEqual(self.a.login_passkey(signed, "198.51.100.7", "", {ORIGIN}, RP), "challenge", "otra dirección")
+        self.assertEqual(self.a.login_passkey(signed, IP, "", {ORIGIN}, RP), "challenge", "ya se gastó al intentarlo")
         opts = self.a.begin(IP, RP)
         signed = key.get(opts["challenge"])
         self.clock.t += cauth.CHALLENGE_TTL_S + 1
-        self.assertEqual(self.a.login_passkey(signed, IP, "", {ORIGIN}, RP), "bad", "tarde")
-        self.assertEqual(self.a.login_passkey(key.get(webauthn.b64u(b"x" * 32)), IP, "", {ORIGIN}, RP), "bad",
+        self.assertEqual(self.a.login_passkey(signed, IP, "", {ORIGIN}, RP), "challenge", "tarde")
+        self.assertEqual(self.a.login_passkey(key.get(webauthn.b64u(b"x" * 32)), IP, "", {ORIGIN}, RP), "challenge",
                          "un desafío que no dimos")
 
     def test_a_signature_for_another_site_does_not_open_this_one(self):
@@ -166,7 +166,7 @@ class Passkeys(_Console):
         phish.secret, phish.public, phish.cred_id = key.secret, key.public, key.cred_id
         self.assertEqual(self.passkey_login(phish), "bad")
         self.assertEqual(self.passkey_login(key, origins={"https://consola.example"}), "bad")
-        self.assertEqual(self.a.begin(IP, "consola.example"), "setup", "una passkey es de UN nombre")
+        self.assertEqual(self.a.begin(IP, "consola.example"), "other_name", "una passkey es de UN nombre")
 
     def test_a_cloned_key_is_refused(self):
         key = FakeAuthenticator(rp_id=RP, origin=ORIGIN)

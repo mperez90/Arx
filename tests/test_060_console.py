@@ -278,7 +278,9 @@ class LockoutAlert(ScreenBase):
         with mock.patch.object(web, "_notify_closed", lambda: sent.append(1)), \
                 mock.patch.object(throttle, "WINDOW_MAX", 3):
             for _ in range(9):
-                r, raw = self.req("POST", "/api/login", {"password": CPW, "code": "000000"})
+                # desde fuera (con un proxy delante): por el túnel SSH no cuenta para el tope global (0.1.2, S12)
+                r, raw = self.req("POST", "/api/login", {"password": CPW, "code": "000000"},
+                                  headers={"X-Forwarded-For": "203.0.113.9"})
         self.assertEqual(r.status, 403)
         self.assertIn(json.loads(raw)["error"], ("closed", "wait"))   # con el tope en 3, esa dirección también espera
         self.assertEqual(sent, [1])

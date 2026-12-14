@@ -21,6 +21,13 @@ const TX = {
   noPasskeyHere: ["Browsers only allow passkeys on a name: open http://localhost:{p} instead of an IP address.",
     "Los navegadores solo admiten passkeys con un nombre: abre http://localhost:{p} en vez de una dirección IP."],
   passkeyFailed: ["The passkey was not used (cancelled, or not available here).", "No se usó la passkey (cancelada, o no disponible aquí)."],
+  noWebauthn: ["This browser cannot use passkeys: use another browser, or the console key and the 6-digit code.",
+    "Este navegador no admite passkeys: usa otro, o la clave de la consola y el código de 6 dígitos."],
+  otherName: ["The passkeys of this console were added for {names}: open it by that name.",
+    "Las passkeys de esta consola se dieron de alta para {names}: ábrela por ese nombre."],
+  proxyHost: ["Your reverse proxy sends «Host: 127.0.0.1»: passkeys will not work. Make it pass the real name (nginx: proxy_set_header Host $host;).",
+    "Tu proxy inverso manda «Host: 127.0.0.1»: las passkeys no funcionarán. Haz que pase el nombre real (nginx: proxy_set_header Host $host;)."],
+  challenge: ["That took too long or was already used: try again.", "Tardó demasiado o ya se usó: vuelve a intentarlo."],
   store: ["The console could not record it (is its disk full?): nothing was opened.",
     "La consola no pudo apuntarlo (¿tiene el disco lleno?): no se abrió nada."],
   waiting: ["Waiting for a confirmation", "Esperan una confirmación"], confirm: ["Confirm", "Confirmar"],
@@ -124,7 +131,8 @@ function waitText(s) { return s < 90 ? s + " s" : Math.ceil(s / 60) + " min"; }
 function loginError(r) {
   const e = r && r.data ? r.data.error : "";
   if (e === "wait") return t("wait", { s: waitText(r.data.wait_s || 1) });
-  if (e === "closed" || e === "setup" || e === "store") return t(e);
+  if (e === "closed" || e === "setup" || e === "store" || e === "challenge") return t(e);
+  if (e === "other_name") return t("otherName", { names: (r.data.names || []).join(", ") });
   return t("bad");
 }
 
@@ -173,7 +181,10 @@ function showLogin(msg, methods) {
   if (m.passkey && canPasskey()) {
     card.append(el("div", { class: "row" },
       el("button", { class: "btn primary", on: { click: () => passkeyLogin(err) } }, t("usePasskey"))));
+  } else if (m.passkey && namedHost()) {
+    card.append(el("p", { class: "muted" }, t("noWebauthn")));
   }
+  if (m.proxyHost) card.append(el("p", { class: "error" }, t("proxyHost")));
   let first = null;
   if (m.password) {
     const pw = el("input", { type: "password", autocomplete: "current-password", maxlength: 128, placeholder: t("password"),
@@ -406,7 +417,10 @@ async function route() {
   if (timer) { clearInterval(timer); timer = null; }
   if (!CSRF) {
     const s = await api("GET", "/api/session").catch(() => null);
-    if (!s || !s.data.logged) { showLogin("", s ? s.data.methods : null); return; }
+    if (!s || !s.data.logged) {
+      showLogin("", s ? Object.assign({}, s.data.methods, { proxyHost: !!s.data.proxy_host }) : null);
+      return;
+    }
     CSRF = s.data.csrf;
   }
   nav(true);

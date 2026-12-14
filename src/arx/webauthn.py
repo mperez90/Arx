@@ -185,9 +185,10 @@ def _client_data(raw: bytes, kind: str, challenge: bytes, origins) -> dict:
         raise Bad("clientData") from None
     if not isinstance(c, dict) or c.get("type") != kind:
         raise Bad("type")
-    if not isinstance(c.get("challenge"), str) or not hmac.compare_digest(c["challenge"], b64u(challenge)):
+    got = c.get("challenge")
+    if not isinstance(got, str) or not got.isascii() or not hmac.compare_digest(got, b64u(challenge)):
         raise Bad("challenge")
-    if c.get("origin") not in set(origins):
+    if not isinstance(c.get("origin"), str) or c["origin"] not in set(origins):   # 0.1.2 (C5): una lista lanzaba
         raise Bad("origin")
     if c.get("crossOrigin") is True or c.get("topOrigin") is not None:
         raise Bad("crossOrigin")       # la pantalla no vive dentro de un marco de otro sitio (CSP frame-ancestors)
@@ -206,6 +207,23 @@ def _check_flags(auth: dict, rp_id: str, require_uv: bool) -> None:
 
 
 # ── registro (§7.1) y entrada (§7.2) ─────────────────────────────────────────
+def _edge(fn):
+    """Revisión 0.1.2 (C5): en el borde, cualquier cosa que no sea `Bad` también es `Bad` (un tipo raro en lo que manda
+    el navegador lanzaba TypeError, la conexión moría sin respuesta y el fallo no contaba)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapped(*a, **k):
+        try:
+            return fn(*a, **k)
+        except Bad:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise Bad("error") from e
+    return wrapped
+
+
+@_edge
 def verify_registration(client_data_json: bytes, attestation_object: bytes, challenge: bytes, origins, rp_id: str,
                         require_uv: bool = True) -> dict:
     """La credencial nueva: {id (base64url), alg, public (hex), sign_count, flags}. `Bad` si algo no cuadra."""
@@ -221,6 +239,7 @@ def verify_registration(client_data_json: bytes, attestation_object: bytes, chal
             "flags": auth["flags"]}
 
 
+@_edge
 def verify_assertion(credential: dict, client_data_json: bytes, authenticator_data: bytes, signature: bytes,
                      challenge: bytes, origins, rp_id: str, require_uv: bool = True) -> dict:
     """{sign_count, flags} de una entrada válida con esa credencial ({alg, public, sign_count}). `Bad` si no."""

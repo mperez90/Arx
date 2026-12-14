@@ -359,7 +359,8 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
     parts = text.strip().split()
     if not parts:
         return HELP
-    if len(parts) == 1 and parts[0].isdigit() and len(parts[0]) == 6 and (waiting := _awaiting(now)):
+    if len(parts) == 1 and parts[0].isascii() and parts[0].isdigit() and len(parts[0]) == 6 \
+            and (waiting := _awaiting(now)):
         return _confirm_with_code(waiting, parts[0], now)
     typed = parts[0].split("@")[0].lower()
     cmd = _ALIASES.get(typed, typed)
