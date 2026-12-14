@@ -178,6 +178,41 @@ class OnlyWhatTheKernelSaw(Kernel):
         self.assertIn("api.telegram.org", " ".join(out))
 
 
+class OnlyProvenC2HasNoTimeLimit(Kernel):
+    """Revisión S5: «visto por el kernel» es cualquier conexión de la cuenta: sus copias, su SMTP, su LDAP. Sin plazo
+    solo lo que es un C2 con pruebas; lo demás, con plazo."""
+
+    def actor(self, signals=()):
+        return {"signals": [{"at": response._now().isoformat()}, *signals]}
+
+    def test_a_destination_it_merely_talked_to_is_cut_for_a_day(self):
+        netnew.remember(ME.pw_uid, "45.9.148.25", 587, time.time())          # su SMTP
+        intrusion._cut_c2(ME.pw_name, self.actor())
+        (b,) = response._load_blocks()
+        self.assertIsNotNone(b["expires_at"])
+        self.assertNotIn("decision", b)
+        self.assertIn(f"timeout {intrusion.C2_OBSERVED_TTL_MIN + 1}m", self.kernel[("c2_out4", "45.9.148.25 . 587")])
+
+    def test_proven_c2_waits_for_a_person(self):
+        netnew.remember(ME.pw_uid, C2, 80, time.time())                         # el cron del bot…
+        signal = {"at": response._now().isoformat(), "finding": {"kind": "reverse_shell",
+                                                                  "target": {"ip": "91.92.93.94", "port": 4444}}}
+        intrusion._cut_c2(ME.pw_name, self.actor([signal]), extra=[(C2, 80)])   # …que nombra su script
+        by_ip = {b["revert"]["ip"]: b for b in response._load_blocks()}
+        self.assertEqual({ip: b.get("decision") for ip, b in by_ip.items()}, {C2: "pending", "91.92.93.94": "pending"})
+        with mock.patch.object(intrusion, "_vaccinated", lambda ip: ip == "45.9.148.30"):
+            netnew.remember(ME.pw_uid, "45.9.148.30", 8443, time.time())
+            intrusion._cut_c2(ME.pw_name, self.actor())
+        self.assertEqual([b.get("decision") for b in response._load_blocks() if b["revert"]["ip"] == "45.9.148.30"],
+                         ["pending"])
+
+    def test_shared_looks_at_everything_remembered_not_only_since_the_first_signal(self):
+        now = time.time()
+        netnew.remember(ME.pw_uid, MIRROR, 443, now)
+        netnew.remember(0, MIRROR, 443, now - 20 * 3600)                        # root lo usó hace 20 h
+        self.assertIsNotNone(response.c2_keep_reason(MIRROR, 443, ME.pw_uid, since=now - 3600))
+
+
 class LongNativeTimeoutRenewed(Kernel):
     def test_the_cut_has_a_long_native_timeout_and_no_time_limit_for_arx(self):
         msg = response.cut_c2(C2, 80, "test")

@@ -7160,4 +7160,6 @@ ES = {
         "una dirección de confianza para este servidor (sus redes, sesiones o accesos aprendidos), y un escaneo se puede falsificar: solo se avisa",
     "that address completed connections with this server before these SYN packets, and a scan can be forged: alert only":
         "esa dirección completó conexiones con este servidor antes de estos SYN, y un escaneo se puede falsificar: solo se avisa",
+    "lifted: it is a destination Arx itself needs (or this host's own address)":
+        "levantado: es un destino que el propio Arx necesita (o una dirección de este servidor)",
 }

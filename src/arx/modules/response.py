@@ -3108,7 +3108,8 @@ def c2_keep_reason(ip: str, port: int, uid: int | None = None, pids=(), since: f
                       "it for them too")
     if uid is not None:
         from arx.modules import netnew
-        if netnew.shared(c, port, uid, since if since is not None else time.time() - netnew.KEEP_S):
+        window = time.time() - netnew.KEEP_S   # revisión S5: todo lo que se recuerda, no solo desde la primera señal
+        if netnew.shared(c, port, uid, min(since, window) if since is not None else window):
             return tr("another account or a system service talked to it recently: cutting it would cut it for them "
                       "too")
     return None
@@ -4263,6 +4264,48 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
                           capture_output=True, text=True, timeout=15)
 
 
+_LIFTABLE_TOOLS = ("nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net")
+
+
+def _untouchable_inside(rv: dict) -> str | None:
+    if rv.get("tool") == "nft_net":
+        try:
+            net = _net_of(rv)
+        except ValueError:
+            return None
+        hit = next((ip for ip in selfnet.raw() if ipaddress.ip_address(ip) in net), None)
+        return selfnet.untouchable(hit) if hit else None
+    return selfnet.untouchable(rv.get("ip")) if rv.get("ip") else None
+
+
+def lift_untouchable(now=None) -> list[dict]:
+    """Revisión S8: lo intocable solo se comprobaba al bloquear. Un bloqueo que ya estaba sobre una IP que ahora resuelve
+    a un destino de Arx (el proveedor de IA cambió de dirección, un espejo nuevo) seguía cortando, renovado. Se levanta y
+    se avisa alto: lo que Arx necesita no lo puede tener bloqueado él mismo."""
+    hits = [b for b in _load_blocks() if isinstance(b.get("revert"), dict)
+            and b["revert"].get("tool") in _LIFTABLE_TOOLS and _untouchable_inside(b["revert"])]
+    if not hits:
+        return []
+    lifted = []
+    with config.locked():
+        blocks = _load_blocks()
+        for b in hits:
+            if b not in blocks:
+                continue
+            if _is_linux_root() and _apply_revert(b.get("revert")) is None:
+                continue   # no se pudo quitar del kernel: sigue y se reintenta en el barrido siguiente
+            blocks.remove(b)
+            lifted.append(b)
+        if lifted:
+            _save_blocks(blocks)
+            _drop_permanent(lifted)
+    for b in lifted:
+        record({"kind": "block_lifted_untouchable", "sev": "high", "detail": b.get("detail"),
+                "why": _untouchable_inside(b["revert"]), "reverted": b.get("revert"),
+                "result": tr("lifted: it is a destination Arx itself needs (or this host's own address)")})
+    return lifted
+
+
 def renew_native(now=None) -> int:
     """03-H5: renueva en el kernel el plazo largo de lo que sigue «sin plazo» para Arx (lo que espera, se mantiene o es
     permanente), cuando ha pasado RENEW_AFTER_MIN desde la última vez; y lo que una versión anterior dejó SIN timeout
@@ -4376,6 +4419,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
     renew_native(now)   # 03-H5: lo que sigue sin plazo para Arx, renovado en el kernel antes de que caduque allí
     try:
         selfnet.destinations()   # 03-H2: los destinos de Arx, resueltos al arrancar y cada hora (en segundo plano)
+        lift_untouchable(now)    # revisión S8: lo que se bloqueó antes de saber que Arx lo necesita
     except Exception:  # noqa: BLE001
         pass
     blocks = _load_blocks()

@@ -166,6 +166,61 @@ class ArxDestinations(Isolated):
         self.assertIn("Telegram", response.protected_reason(f, {}))
 
 
+class UntouchableAfterTheFact(Isolated):
+    """Revisión S8: lo intocable solo se miraba al bloquear; y en una instalación nueva no había nada resuelto."""
+
+    def test_a_block_on_an_address_that_now_resolves_to_arx_is_lifted_with_a_notice(self):
+        response._save_blocks([
+            {"fp": "a", "kind": "auth_bruteforce", "detail": "fuerza bruta", "revert": {"tool": "nft_ip",
+                                                                                        "ip": "160.79.104.10"},
+             "applied_at": response._iso(response._now()), "expires_at": None, "decision": "kept"},
+            {"fp": "b", "kind": "auth_bruteforce", "detail": "otra", "revert": {"tool": "nft_ip", "ip": "45.9.148.4"},
+             "applied_at": response._iso(response._now()), "expires_at": None, "decision": "kept"}])
+        records = []
+        self.patch(response, "record", lambda e: records.append(e))
+        self.assertEqual(response.lift_untouchable(), [])                 # aún no es de Arx
+        self.patch(selfnet, "hosts", lambda cfg=None: {"api.anthropic.com": "AI provider"})
+        selfnet.refresh(wait=True, resolver=lambda h: ["160.79.104.10"])
+        (lifted,) = response.lift_untouchable()
+        self.assertEqual(lifted["fp"], "a")
+        self.assertEqual([b["fp"] for b in response._load_blocks()], ["b"])
+        self.assertEqual((records[-1]["kind"], records[-1]["sev"]), ("block_lifted_untouchable", "high"))
+
+    def test_the_first_resolution_of_a_new_install_is_waited_for(self):
+        calls = []
+        self.patch(selfnet, "_may_resolve", lambda: True)
+        self.patch(selfnet, "hosts", lambda cfg=None: {"api.telegram.org": "Telegram"})
+        self.patch(selfnet, "_resolve", lambda h: calls.append(h) or ["149.154.167.220"])
+        self.assertIn("149.154.167.220", selfnet.destinations())       # sin esperar a un hilo
+        self.assertEqual(calls, ["api.telegram.org"])
+
+
+class CloudMirrors(Isolated):
+    def test_debian_cloud_mirror_files_and_amazon_linux_variables(self):
+        """Revisión O10: `mirror+file://` de las imágenes cloud de Debian 12/13 y `$awsregion` de AL2023."""
+        mirrors = os.path.join(self.d, "debian.list")
+        with open(mirrors, "w") as f:
+            f.write("# espejos\nhttps://cdn-aws.deb.debian.org/debian\n")
+        src = os.path.join(self.d, "debian.sources")
+        with open(src, "w") as f:
+            f.write(f"Types: deb\nURIs: mirror+file://{mirrors}\nSuites: trixie\nComponents: main\n")
+        varsdir = os.path.join(self.d, "vars")
+        os.makedirs(varsdir)
+        for k, v in (("awsregion", "eu-west-1"), ("awsdomain", "amazonaws.com")):
+            with open(os.path.join(varsdir, k), "w") as f:
+                f.write(v + "\n")
+        repo = os.path.join(self.d, "amzn2023.repo")
+        with open(repo, "w") as f:
+            f.write("[amazonlinux]\nmirrorlist=https://al2023-repos-$awsregion-de612dc2.s3.dualstack.$awsregion."
+                    "$awsdomain/core/mirrors/$releasever/$basearch/mirror.list\n")
+        self.patch(selfnet, "APT_SOURCES", (src,))
+        self.patch(selfnet, "YUM_REPOS", (repo,))
+        self.patch(selfnet, "DNF_VARS", (varsdir,))
+        hosts = {selfnet._host_of(u) for u in selfnet._mirror_urls()}
+        self.assertIn("cdn-aws.deb.debian.org", hosts)
+        self.assertIn("al2023-repos-eu-west-1-de612dc2.s3.dualstack.eu-west-1.amazonaws.com", hosts)
+
+
 class ScanOnlyCutsNewConnections(Isolated):
     def setUp(self):
         super().setUp()

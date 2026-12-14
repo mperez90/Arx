@@ -810,6 +810,18 @@ def _artifact_c2(user: str) -> list[tuple[str, int]]:
 # Las señales cuyo destino (ip, puerto) lo vio el kernel salir de un proceso del actor (sus sockets en /proc/net): una
 # reverse shell, un minero conectado a su pool, un contacto con un C2 conocido. Lo demás (una línea de log) no.
 _KERNEL_SEEN_KINDS = frozenset({"reverse_shell", "cryptominer", "c2_contact", "attack_tool", "fileless_exec"})
+# …y las que prueban que ese destino es un C2 (sin plazo hasta que decida una persona); lo demás, C2_OBSERVED_TTL_MIN
+C2_EVIDENCE_KINDS = frozenset({"reverse_shell", "cryptominer", "c2_contact", "intel_ip"})
+C2_OBSERVED_TTL_MIN = 24 * 60
+
+
+def _vaccinated(ip: str) -> bool:
+    """¿Lo nombra una vacuna vigente? (lo ha visto atacar otro Arx y ASL lo revisó)"""
+    try:
+        from arx.modules import vaccines
+        return bool(vaccines._vaccine_for_ip(ip, vaccines._active()))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _live_destinations(uid: int) -> list[tuple[str, int]]:
@@ -852,20 +864,31 @@ def _cut_c2(user: str, actor: dict, extra: list | None = None) -> list[str]:
     actor_pids = sorted({p for s in actor.get("signals") or [] for p in _recorded_pids((s.get("finding") or {})
                                                                                          .get("target") or {})})
     seen_by_kernel = list(netnew.destinations(uid, since)) + _live_destinations(uid)
+    evidence: set = set()   # revisión S5: lo que es un C2 con pruebas (no solo «la cuenta habló con él»)
     for s in actor.get("signals") or []:   # lo que ya traía una señal (una reverse shell, una conexión de minero)
         fi = s.get("finding") or {}
         t = fi.get("target") or {}
         if t.get("ip") and isinstance(t.get("port"), int) and fi.get("kind") in _KERNEL_SEEN_KINDS:
             seen_by_kernel.append((str(t["ip"]), t["port"]))
+            if fi.get("kind") in C2_EVIDENCE_KINDS:
+                evidence.add((selfnet.canon(t["ip"]), t["port"]))
+    named_ips = {selfnet.canon(ip) for ip, _port in extra or []}
+    window = min(since, time.time() - netnew.KEEP_S)   # revisión S5: lo que otra cuenta usó en todo lo que se recuerda
     out, seen = [], set()
     for ip, port in seen_by_kernel:
         ip = selfnet.canon(ip)
         if ip is None or (ip, port) in seen or port in C2_SKIP_PORTS or len(seen) >= C2_MAX:
             continue
         seen.add((ip, port))
-        if not ipaddress.ip_address(ip).is_global or netnew.shared(ip, port, uid, since):
+        if not ipaddress.ip_address(ip).is_global or netnew.shared(ip, port, uid, window):
             continue   # lo que también usa otra cuenta (un espejo, un DNS) ni se intenta; cut_c2 mira además los sockets
-        done = response.cut_c2(ip, port, user, uid=uid, since=since, pids=actor_pids)
+        # sin plazo solo un C2 con pruebas: el canal de una reverse shell, el pool de un minero, un C2 conocido, una
+        # dirección de una vacuna, o una a la que habló y que nombran los ficheros que dejó (el cron del bot del
+        # señuelo). Lo demás que vio el kernel (sus copias, su SMTP, su LDAP) se corta con plazo: no lo elige el
+        # atacante cortar siete días los destinos de la aplicación (revisión S5)
+        proven = (ip, port) in evidence or ip in named_ips or _vaccinated(ip)
+        done = response.cut_c2(ip, port, user, ttl_min=None if proven else C2_OBSERVED_TTL_MIN, uid=uid,
+                               since=since, pids=actor_pids)
         if done:
             out.append(done)
     named = []

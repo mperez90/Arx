@@ -47,6 +47,8 @@ STATIC_TTL_S = 30.0         # lo leído de /proc y de resolv.conf vale esto (se 
 RESOLV_FILES = ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf")
 APT_SOURCES = ("/etc/apt/sources.list", "/etc/apt/sources.list.d/*.list", "/etc/apt/sources.list.d/*.sources")
 YUM_REPOS = ("/etc/yum.repos.d/*.repo", "/etc/dnf/repos.d/*.repo")
+DNF_VARS = ("/etc/dnf/vars", "/etc/yum/vars")   # $awsregion, $awsdomain… (Amazon Linux 2023)
+FIRST_BUDGET_S = 8.0   # la primera resolución de una instalación nueva, esperando (revisión S8)
 _URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>\]]+", re.I)
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)*[A-Za-z0-9-]{1,63}\.?$")
 
@@ -135,6 +137,7 @@ def clear_cache() -> None:
         _static.update(at=None, v={}, src=None)
         _dynamic.update(sig=None, v={})
         _worker["kicked"] = None
+        _worker["first"] = False
 
 
 # ── los destinos del propio Arx ──────────────────────────────────────────────
@@ -174,8 +177,40 @@ def _mirror_urls() -> list[str]:
                         continue
                 elif not low.startswith(("baseurl", "mirrorlist", "metalink")):
                     continue
-                urls += _URL_RE.findall(s)
+                found = _URL_RE.findall(_dnf_vars(s)) if path.endswith(".repo") else _URL_RE.findall(s)
+                # revisión O10: `mirror+file:///etc/apt/mirrors/debian.list` (imágenes cloud de Debian 12/13): los
+                # espejos de verdad están en ese fichero, una URL por línea
+                for m in re.findall(r"\bmirror\+file://(/[^\s\"']+)", s)[:8]:
+                    found += _mirror_file(m)
+                urls += found
     return urls
+
+
+def _mirror_file(path: str) -> list[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(64 * 1024)
+    except OSError:
+        return []
+    return [u for line in text.splitlines() if not line.lstrip().startswith("#") for u in _URL_RE.findall(line)][:32]
+
+
+def _dnf_vars(text: str) -> str:
+    """Las variables de dnf/yum de una URL ($awsregion, ${awsdomain}…) con su valor de /etc/dnf/vars; lo que quede sin
+    valor deja la URL inservible (y se descarta: un nombre con `$` no es un nombre)."""
+    if "$" not in text:
+        return text
+    values: dict[str, str] = {}
+    for d in DNF_VARS:
+        for p in glob.glob(os.path.join(d, "*"))[:64]:
+            try:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    v = f.read(256).strip().splitlines()
+            except OSError:
+                continue
+            if v and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", v[0]):
+                values.setdefault(os.path.basename(p), v[0])
+    return re.sub(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", lambda m: values.get(m.group(1), m.group(0)), text)
 
 
 def hosts(cfg: dict | None = None) -> dict[str, str]:
@@ -271,7 +306,8 @@ def _load_state() -> dict:
     return st
 
 
-def refresh(cfg: dict | None = None, wait: bool = False, resolver=None, now: float | None = None) -> bool:
+def refresh(cfg: dict | None = None, wait: bool = False, resolver=None, now: float | None = None,
+            budget: float | None = None) -> bool:
     """Vuelve a resolver los destinos de Arx. En segundo plano (un hilo, nunca dos a la vez) salvo con `wait`.
     `resolver(host) -> [ip]` para las pruebas. Devuelve si se lanzó (o, con `wait`, si terminó)."""
     with _lock:
@@ -282,7 +318,7 @@ def refresh(cfg: dict | None = None, wait: bool = False, resolver=None, now: flo
 
     def run() -> None:
         try:
-            _refresh_now(cfg, resolver or _resolve, time.time() if now is None else now)
+            _refresh_now(cfg, resolver or _resolve, time.time() if now is None else now, budget)
         except Exception:  # noqa: BLE001 - resolver nunca tumba al guardián
             pass
 
@@ -296,9 +332,9 @@ def refresh(cfg: dict | None = None, wait: bool = False, resolver=None, now: flo
     return True
 
 
-def _refresh_now(cfg: dict | None, resolver, now: float) -> None:
+def _refresh_now(cfg: dict | None, resolver, now: float, budget: float | None = None) -> None:
     names = hosts(cfg)
-    deadline = time.monotonic() + RESOLVE_BUDGET_S
+    deadline = time.monotonic() + (RESOLVE_BUDGET_S if budget is None else budget)
     st = _load_state()
     old = st.get("hosts") or {}
     fresh: dict[str, dict[str, float]] = {}
@@ -332,6 +368,15 @@ def destinations(kick: bool = True, now: float | None = None) -> dict[str, str]:
         sig = os.stat(_state_path()).st_mtime_ns
     except OSError:
         sig = None
+        # revisión S8: en una instalación nueva no hay nada resuelto: la primera vez se espera (acotada), para que lo
+        # que Arx necesita sea intocable desde la primera decisión y no desde la primera hora
+        if kick and not _worker.get("first") and _may_resolve():
+            _worker["first"] = True
+            refresh(wait=True, budget=FIRST_BUDGET_S)
+            try:
+                sig = os.stat(_state_path()).st_mtime_ns
+            except OSError:
+                sig = None
     with _lock:
         hit = _dynamic["v"] if _dynamic["sig"] == sig and sig is not None else None
     st = None
