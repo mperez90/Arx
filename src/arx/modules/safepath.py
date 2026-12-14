@@ -110,8 +110,17 @@ def _write(fd: int, data) -> None:
                 view = view[os.write(fd, view):]
 
 
+def _set_caps(target, caps: bytes | None) -> None:
+    """security.capability, si la había (necesita CAP_SETFCAP: root). Va lo último: un chown la borraría."""
+    if caps and hasattr(os, "setxattr"):
+        try:
+            os.setxattr(target, "security.capability", caps)
+        except OSError:
+            pass
+
+
 def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple[int, int] | None = None,
-               label: str | None = None) -> bool:
+               label: str | None = None, caps: bytes | None = None) -> bool:
     """Escribe `data` (bytes, o un fichero abierto que se copia por bloques) en `path` (creándolo; con `exclusive`,
     solo si no existe) y le pone `mode` (y, si se dan, dueño y etiqueta SELinux) sobre el propio descriptor. False si
     la ruta no es de fiar o no se pudo. Nunca sigue un enlace en el último componente."""
@@ -134,6 +143,7 @@ def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple
                 selinux.set_label(fd, label)
             _write(fd, data)
             _apply(fd, mode, owner, None)
+            _set_caps(fd, caps)
             return True
         except OSError:
             return False
@@ -702,7 +712,8 @@ def link_existing(src: str, dst: str, expect: tuple[int, int]) -> bool:
                 os.close(h[0])
 
 
-def chmod_inode(path: str, expect: tuple[int, int], mode: int, owner: tuple[int, int] | None = None) -> bool:
+def chmod_inode(path: str, expect: tuple[int, int], mode: int, owner: tuple[int, int] | None = None,
+                caps: bytes | None = None) -> bool:
     """Dueño y modo de `path` solo si sigue siendo el inodo `expect` (dev, ino) y un fichero regular, sin seguir enlaces
     y sin abrirlo para leer (un fichero sin permisos: lo que `arx restore` devuelve a uno neutralizado). El dueño va
     antes que el modo (chown quita setuid y setgid)."""
@@ -721,6 +732,7 @@ def chmod_inode(path: str, expect: tuple[int, int], mode: int, owner: tuple[int,
                 if owner is not None:
                     _chown_soft(magic, owner)
                 os.chmod(magic, mode & 0o7777)
+                _set_caps(magic, caps)
                 return True
             finally:
                 os.close(pfd)
@@ -734,6 +746,12 @@ def chmod_inode(path: str, expect: tuple[int, int], mode: int, owner: tuple[int,
                 if os.geteuid() == 0:
                     raise
         os.chmod(name, mode & 0o7777, dir_fd=dfd, follow_symlinks=False)
+        if caps:
+            fd = os.open(name, READ | NOFOLLOW, dir_fd=dfd)
+            try:
+                _set_caps(fd, caps)
+            finally:
+                os.close(fd)
         return True
     except (OSError, NotImplementedError):
         return False

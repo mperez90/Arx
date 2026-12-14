@@ -376,5 +376,36 @@ class HoldAreaBySystemd(Isolated):
             self.assertTrue(response._can_freeze())
 
 
+# ── 8 · O-N6: las capacidades de fichero vuelven con él ─────────────────────────────────────────────────────────
+class FileCaps(Isolated):
+
+    def test_neutralizing_keeps_its_capabilities_and_restore_puts_them_back(self):
+        import base64
+        from arx.modules import safepath
+        self.cfg(max_file_mb=1)
+        p = self.file("opt/app/ping", os.urandom(2 << 20), 0o755)
+        caps = b"\x01\x00\x00\x02\x00\x20\x00\x00"   # cap_net_raw+ep, como la deja setcap
+        set_ = []
+        with mock.patch.object(response, "_file_caps", lambda fd: base64.b64encode(caps).decode()), \
+                mock.patch.object(safepath, "_set_caps", lambda target, c: set_.append(c)):
+            q = response.quarantine_file(p)
+            self.assertEqual(q.how, "neutralized")
+            self.assertTrue(response.restore_quarantined(os.path.basename(q)).startswith("restaurado"))
+        self.assertEqual(set_, [caps])
+
+    def test_a_moved_file_gets_its_capabilities_back_too(self):
+        import base64
+        from arx.modules import safepath
+        p = self.file("opt/app/tool", b"\x7fELF tool", 0o755)
+        caps = b"\x01\x00\x00\x02\x00\x10\x00\x00"
+        set_ = []
+        with mock.patch.object(response, "_file_caps", lambda fd: base64.b64encode(caps).decode()), \
+                mock.patch.object(safepath, "_set_caps", lambda target, c: set_.append(c)):
+            q = response.quarantine_file(p)
+            self.assertEqual(q.how, "moved")
+            response.restore_quarantined(os.path.basename(q))
+        self.assertIn(caps, set_)
+
+
 if __name__ == "__main__":
     unittest.main()

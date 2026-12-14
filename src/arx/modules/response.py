@@ -2530,6 +2530,9 @@ def _keep(fd: int, st: os.stat_result, path: str, remove: bool, restorable: bool
     label = selinux.label_of(fd)  # la del fichero que se leyó, para devolverlo como era
     if label:
         meta["selinux"] = label
+    caps = _file_caps(fd)   # tercera ronda (O-N6): sus capacidades vuelven con él (un chown las borra)
+    if caps:
+        meta["caps"] = caps
     # Revisión de la pista: el tope era por tamaño lógico y `truncate -s 65M` (4 KiB de verdad) dejaba en su sitio una
     # webshell o un dropper. Ahora cuenta lo que ocupa (bloques); el hash, aparte y acotado.
     alloc = st.st_blocks * 512
@@ -2692,6 +2695,25 @@ def _check_removed(path: str) -> str:
     return "gone"
 
 
+def _file_caps(fd: int) -> str | None:
+    """Las capacidades de fichero (security.capability) en base64, o None. El fchown que neutraliza las borra."""
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        import base64
+        return base64.b64encode(os.getxattr(fd, "security.capability")).decode("ascii")
+    except OSError:
+        return None
+
+
+def _caps_bytes(meta: dict) -> bytes | None:
+    try:
+        import base64
+        return base64.b64decode(meta["caps"]) if meta.get("caps") else None
+    except (ValueError, TypeError):
+        return None
+
+
 def _other_names(path: str, st: os.stat_result, limit: int = 4096) -> list[str]:
     """Los otros nombres de ese mismo inodo en su directorio (lo habitual de un `ln` del atacante), para devolverlo."""
     d, base = os.path.dirname(path), os.path.basename(path)
@@ -2790,7 +2812,7 @@ def restore_quarantined(qid: str) -> str | None:
                     # sin seguir enlaces y con el modo sobre el propio descriptor: el directorio puede ser de
                     # www-data. Vuelve con su dueño y su etiqueta de entonces (W9)
                     ok = safepath.write_file(dest, src, mode, exclusive=True, owner=_restore_owner(dest, meta),
-                                             label=_restore_label(dest, meta, mode))
+                                             label=_restore_label(dest, meta, mode), caps=_caps_bytes(meta))
                 if not ok:
                     return tr("could not restore {dest} ({strerror})", dest=printable(dest),
                               strerror=tr("the path goes through a link someone else controls"))
@@ -2825,7 +2847,7 @@ def _unneutralize(dest: str, meta: dict) -> str | None:
         # se quitó ese nombre (tenía otros enlaces duros): vuelve a tenerlo, desde uno de sus otros nombres
         if not any(safepath.link_existing(str(o), dest, expect) for o in meta.get("other_names") or []):
             return tr("{dest}: its other names are gone, so it cannot be given back", dest=printable(dest))
-    if not safepath.chmod_inode(dest, expect, mode, owner=owner):
+    if not safepath.chmod_inode(dest, expect, mode, owner=owner, caps=_caps_bytes(meta)):
         return tr("{dest} is no longer the file Arx neutralized: nothing to give back", dest=printable(dest))
     return None
 
