@@ -808,20 +808,56 @@ def sudo_exec(pid: int, argv: list[str], enforce=None) -> dict | None:
     return _elevation(pid, birth, ppid, _exe(pid), origin, 0, enforce, "uid", via="sudo-chroot")
 
 
+# Las opciones de sudo, como las lee su getopt_long (src/parse_args.c de sudo: «+Aa:BbC:c:D:Eeg:Hh::iKklNnPp:R:r:SsT:t:
+# U:u:Vv» y su tabla de opciones largas). Revisión 0.1.2 (S12): `sudo -u root -R w w`, `--user root -R`, `-p x -R` o la
+# abreviatura `--chr=w` se escapaban: el «-R» se buscaba sin saber qué opciones se comen la palabra siguiente.
+SUDO_ARG_SHORT = frozenset("aCcDgpRrTtUu")          # llevan argumento (pegado o la palabra siguiente)
+SUDO_OPT_SHORT = frozenset("h")                     # argumento opcional: solo pegado (-hhost)
+SUDO_LONG = {"background": 0, "preserve-env": 2, "edit": 0, "set-home": 0, "login": 0, "remove-timestamp": 0,
+             "list": 0, "preserve-groups": 0, "shell": 0, "other-user": 1, "validate": 0, "askpass": 0,
+             "auth-type": 1, "bell": 0, "close-from": 1, "login-class": 1, "chdir": 1, "group": 1, "help": 0,
+             "host": 1, "reset-timestamp": 0, "no-update": 0, "non-interactive": 0, "prompt": 1, "chroot": 1,
+             "role": 1, "stdin": 0, "command-timeout": 1, "type": 1, "user": 1, "version": 0}
+
+
+def _long_opt(name: str) -> str | None:
+    """El nombre completo de una opción larga como la resuelve getopt_long: exacto, o un prefijo de una sola."""
+    if name in SUDO_LONG:
+        return name
+    hits = [n for n in SUDO_LONG if n.startswith(name)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _sudo_chroot(argv: list[str]) -> bool:
-    """¿Lleva -R / --chroot entre las opciones de sudo (antes de la orden)?"""
-    for a in argv[1:]:
-        if a == "--":
-            return False
-        if a == "--chroot" or a.startswith("--chroot="):
-            return True
+    """¿Lleva -R / --chroot (o un prefijo que getopt_long acepte, --chr=) entre las opciones de sudo, antes de la orden?
+    Las opciones que llevan argumento se saltan con él (la palabra siguiente no es una opción)."""
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--" or not a.startswith("-") or a == "-":
+            return False                                  # «+»: la primera palabra que no es opción es la orden
         if a.startswith("--"):
-            continue
-        if a.startswith("-") and len(a) > 1:
-            if "R" in a[1:]:
+            name, eq, _val = a[2:].partition("=")
+            full = _long_opt(name)
+            if full == "chroot":
                 return True
+            if full is not None and SUDO_LONG[full] == 1 and not eq:
+                i += 1                                    # su argumento es la palabra siguiente
+            i += 1
             continue
-        return False
+        j = 1
+        while j < len(a):
+            c = a[j]
+            if c == "R":
+                return True
+            if c in SUDO_ARG_SHORT:
+                if j == len(a) - 1:
+                    i += 1                                # -u root: la siguiente es su argumento
+                break                                     # -uroot: el resto de la palabra es su argumento
+            if c in SUDO_OPT_SHORT:
+                break
+            j += 1
+        i += 1
     return False
 
 

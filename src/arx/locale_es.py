@@ -7128,8 +7128,10 @@ ES = {
         "{who} paró o desactivó {n} servicios en un minuto ({units}), desde {req}",
     "before destroying or encrypting, malware stops the services that hold files open (databases, backups, the defenses); an update or an administrator does this from a package or a session of their own":
         "antes de borrar o cifrar, el malware para los servicios que tienen ficheros abiertos (bases de datos, copias de seguridad, las defensas); una actualización o un administrador lo hacen desde un paquete o desde su propia sesión",
-    " · its dates look forged: modified {m} but created {b} (touch -d/-r, or copied keeping its date)":
-        " · sus fechas parecen falsificadas: modificado el {m} pero creado el {b} (touch -d/-r, o copiado conservando su fecha)",
+    " · modified {m} but created {b} (copied keeping its date, or set by hand)":
+        " · modificado el {m} pero creado el {b} (copiado conservando su fecha, o puesta a mano)",
+    " · its dates were forged: modified {m} but created {b}, and touch set them by hand":
+        " · sus fechas son falsas: modificado el {m} pero creado el {b}, y touch se las puso a mano",
     "BPF program {id} exists (the kernel opens it by its id) but its own list skips it":
         "el programa BPF {id} existe (el núcleo lo abre por su id) pero su propia lista se lo salta",
     "the kernel lists every loaded program; one that answers by its id and is missing from the list means the bpf() system call itself is hooked to hide it (ebpfkit)":

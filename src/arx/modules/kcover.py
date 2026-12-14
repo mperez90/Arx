@@ -364,18 +364,43 @@ def _auid(f: dict) -> int | None:
 
 
 # ── H8 y H7: lo que kexec apuntó en el exec ──────────────────────────────────
+# las opciones largas de touch (coreutils): getopt_long acepta cualquier prefijo que sea de una sola (revisión 0.1.2,
+# S21: `--ref=`, `--da=` pasaban)
+TOUCH_LONG = {"time": 1, "no-create": 0, "date": 1, "no-dereference": 0, "reference": 1, "help": 0, "version": 0}
+TOUCH_ARG_SHORT = frozenset("drt")
+
+
+def _touch_args(argv: list[str]) -> tuple[str | None, list[str]]:
+    """La opción de `touch` que pone una fecha elegida (-r/--reference, -d/--date, -t), o None; y los ficheros que
+    toca (lo que no es opción ni su argumento)."""
+    forge, files, i, opts = None, [], 1, True
+    while i < len(argv):
+        a = argv[i]
+        if opts and a == "--":
+            opts = False
+        elif opts and a.startswith("--"):
+            name, eq, _v = a[2:].partition("=")
+            hits = [n for n in TOUCH_LONG if n == name] or [n for n in TOUCH_LONG if n.startswith(name)]
+            full = hits[0] if len(hits) == 1 else None
+            if full in ("reference", "date"):
+                forge = forge or f"--{full}"
+            if full is not None and TOUCH_LONG[full] and not eq:
+                i += 1
+        elif opts and a.startswith("-") and len(a) > 1:
+            for j, c in enumerate(a[1:], 1):
+                if c in TOUCH_ARG_SHORT:
+                    forge = forge or f"-{c}"
+                    if j == len(a) - 1:
+                        i += 1
+                    break
+        else:
+            files.append(a)
+        i += 1
+    return forge, files
+
+
 def _touch_forges(argv: list[str]) -> str | None:
-    """La opción de `touch` que pone una fecha elegida (-r/--reference, -d/--date, -t), o None."""
-    for a in argv[1:]:
-        if a == "--":
-            return None
-        if a.startswith("--reference") or a.startswith("--date"):
-            return a.split("=", 1)[0]
-        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
-            hit = next((c for c in a[1:] if c in "rdt"), None)
-            if hit:
-                return f"-{hit}"
-    return None
+    return _touch_args(argv)[0]
 
 
 def _context(r: dict, admins) -> str | None:
@@ -414,11 +439,12 @@ def judge_execs(admins, recs: list[dict] | None = None, now: float | None = None
     for r in recs:
         base = os.path.basename(str(r.get("exe") or ""))
         if base == "touch":
-            opt = _touch_forges(r.get("argv") or [])
+            opt, files = _touch_args(r.get("argv") or [])
             ctx = _context(r, admins) if opt else None
             if not ctx:
                 continue
-            files = [a for a in (r.get("argv") or [])[1:] if not a.startswith("-")][-3:]
+            _note_touched(files, r.get("cwd"), now)
+            files = files[-3:]
             out.append({"kind": "timestomp", "sev": "med",
                         "detail": tr("{who} set the dates of {files} by hand (touch {opt})", who=_ctx_text(ctx, r),
                                      files=", ".join(files) or "?", opt=opt),
@@ -434,11 +460,57 @@ def judge_execs(admins, recs: list[dict] | None = None, now: float | None = None
     return out
 
 
-def _stop_units(argv: list[str]) -> tuple[str | None, list[str]]:
+_GLOB = re.compile(r"[*?\[]")
+ISOLATE_STOPS = ("rescue", "emergency", "rescue.target", "emergency.target")
+
+
+def _units_matching(pattern: str, sys_cgroup: str = "/sys/fs/cgroup", unit_dirs=None) -> set[str]:
+    """Lo que `systemctl stop '<patrón>'` alcanzaría: las unidades en marcha (sus cgroup) y las instaladas."""
+    import fnmatch
+    if "." not in pattern.rsplit("/", 1)[-1]:
+        pattern += ".service"
+    names: set[str] = set()
+    for base in (os.path.join(sys_cgroup, "system.slice"),):
+        try:
+            for e in os.scandir(base):
+                names.add(e.name)
+                if e.name.endswith(".slice") and e.is_dir(follow_symlinks=False):
+                    names.update(x.name for x in os.scandir(e.path))
+        except OSError:
+            pass
+    for d in unit_dirs or ("/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system",
+                           "/lib/systemd/system"):
+        try:
+            names.update(os.listdir(d))
+        except OSError:
+            continue
+    return {n for n in names if fnmatch.fnmatchcase(n, pattern) and not n.endswith((".wants", ".requires", ".d"))}
+
+
+def _stop_units(argv: list[str], expand=_units_matching) -> tuple[str | None, list[str]]:
+    """El verbo de parada y las unidades que para: un patrón (`'*.service'`) cuenta lo que alcanza (revisión 0.1.2,
+    S21); `isolate rescue.target`/`emergency` y `systemctl rescue`/`emergency` paran casi todo: cuentan como una parada
+    masiva."""
     words = [a for a in argv[1:] if not a.startswith("-")]
-    if not words or words[0] not in STOP_VERBS:
+    if not words:
         return None, []
-    return words[0], words[1:]
+    verb = words[0]
+    if verb in ("rescue", "emergency") or (verb == "isolate" and len(words) > 1 and words[1] in ISOLATE_STOPS):
+        target = words[1] if verb == "isolate" else f"{verb}.target"
+        return verb, [f"{target}#{i}" for i in range(STOP_MIN_UNITS)]   # pesa lo que una parada masiva
+    if verb not in STOP_VERBS:
+        return None, []
+    units: list[str] = []
+    for u in words[1:]:
+        hit = sorted(expand(u))[:256] if _GLOB.search(u) else []
+        units += hit or [u]
+    return verb, units
+
+
+# quien pide las paradas a través de estos no dice nada por ser de un paquete: `service x stop`, `xargs`, `bash -c`
+STOP_WRAPPERS = frozenset({"service", "invoke-rc.d", "xargs", "env", "timeout", "nohup", "sudo", "su", "doas", "find",
+                           "parallel", "setsid", "flock", "nice", "ionice", "chroot", "busybox", "stdbuf", "runuser",
+                           "watch", "systemd-run", "run0", "pkexec", "script"})
 
 
 def _requester(r: dict) -> str:
@@ -469,7 +541,8 @@ def _stops(r: dict, admins, now: float) -> list[dict]:
     if len(mine) < STOP_MIN_UNITS or (key, len(mine) // STOP_MIN_UNITS) in _state["reported"]:
         return []
     req = key[2]
-    if ctx != "session" and req.startswith("/"):
+    generic = os.path.basename(req) in STOP_WRAPPERS or _INTERP_RE.match(os.path.basename(req))
+    if ctx != "session" and req.startswith("/") and not generic:
         from arx.modules import provenance
         try:
             if provenance.package_of(req):
@@ -477,13 +550,14 @@ def _stops(r: dict, admins, now: float) -> list[dict]:
         except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, se avisa igual
             pass
     _state["reported"].add((key, len(mine) // STOP_MIN_UNITS))
+    shown = sorted({u.split("#", 1)[0] for u in mine})
     return [{"kind": "service_stop", "sev": "high",
              "detail": tr("{who} stopped or disabled {n} services in a minute ({units}), from {req}",
-                          who=_ctx_text(ctx, r), n=len(mine), units=", ".join(mine[:8]), req=req or "?"),
+                          who=_ctx_text(ctx, r), n=len(mine), units=", ".join(shown[:8]), req=req or "?"),
              "why": tr("before destroying or encrypting, malware stops the services that hold files open (databases, "
                        "backups, the defenses); an update or an administrator does this from a package or a session "
                        "of their own"),
-             "target": {"pid": r.get("pid"), "exe": r.get("exe"), "units": mine[:32], "requester": req,
+             "target": {"pid": r.get("pid"), "exe": r.get("exe"), "units": shown[:32], "requester": req,
                         "loginuid": r.get("loginuid"), "context": ctx, "uid": r.get("uid")},
              "fp_key": f"service_stop|{ctx}|{req}|{r.get('loginuid')}"}]
 
@@ -585,6 +659,27 @@ def times(path: str) -> dict | None:
     return {"btime": ts(80), "ctime": ts(96), "mtime": ts(112)}
 
 
+TOUCHED_TTL_S = 6 * 3600
+TOUCHED_MAX = 1024
+
+
+def _note_touched(files: list[str], cwd: str | None, now: float) -> None:
+    """Las rutas a las que un `touch -d/-r/-t` (de quien se juzga) puso fecha: con ellas, unas fechas imposibles en un
+    fichero nuevo dejan de ser solo texto (O12)."""
+    d = _state["timestomp"]
+    for f in files[:64]:
+        path = os.path.normpath(f if f.startswith("/") else os.path.join(cwd or "/", f))
+        d[path] = now
+    if len(d) > TOUCHED_MAX:
+        for k in sorted(d, key=d.get)[:len(d) - TOUCHED_MAX]:
+            d.pop(k, None)
+
+
+def _touched(path: str, now: float | None = None) -> bool:
+    at = _state["timestomp"].get(os.path.normpath(path))
+    return at is not None and (time.time() if now is None else now) - at <= TOUCHED_TTL_S
+
+
 def forged(path: str) -> dict | None:
     """Las fechas, si su modificación es anterior a su creación (más de un minuto): alguien se la puso a mano (touch -d,
     -r) o el fichero se copió conservándola (cp -p, tar, rsync)."""
@@ -610,13 +705,16 @@ def _finding_path(f: dict) -> str | None:
 
 
 def mark_timestomp(findings: list[dict]) -> list[dict]:
-    """H8: en los hallazgos de un fichero nuevo o cambiado, la marca «fechas falsificadas» (T1070.006) si su
-    modificación es anterior a su creación; sube un nivel, hasta alto: nunca decide sola. Lo que instaló un paquete
+    """H8: en los hallazgos de un fichero nuevo o cambiado cuya modificación es anterior a su creación. Revisión 0.1.2
+    (O12): eso es lo normal en todo lo copiado conservando fechas (tar, rsync -a, cp -p, un despliegue): solo una línea
+    de texto, sin subir nivel ni contar como daño. Si además se vio un `touch -d/-r/-t` sobre esa misma ruta, es la
+    marca «fechas falsificadas» (T1070.006): sube un nivel, hasta alto (nunca decide sola). Lo que instaló un paquete
     (dpkg y rpm ponen la fecha del paquete) no se marca."""
     from arx.modules import pkgdb, response
     busy = None
     for f in findings:
-        if f.get("kind") not in _FILE_KINDS or f.get("timestomp"):
+        if f.get("kind") not in _FILE_KINDS or f.get("timestomp") or \
+                (isinstance(f.get("target"), dict) and f["target"].get("dates_kept")):
             continue
         path = _finding_path(f)
         if not path:
@@ -633,12 +731,18 @@ def mark_timestomp(findings: list[dict]) -> list[dict]:
                 continue
         except Exception:  # noqa: BLE001 - sin respuesta del gestor de paquetes, no se marca
             continue
+        dates = {"mtime": int(t["mtime"]), "btime": int(t["btime"])}
+        m = time.strftime("%Y-%m-%d", time.gmtime(t["mtime"]))
+        b = time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["btime"]))
+        if not _touched(path):
+            f.setdefault("target", {})["dates_kept"] = dates
+            f["detail"] = str(f.get("detail") or "") + tr(" · modified {m} but created {b} (copied keeping its date, "
+                                                          "or set by hand)", m=m, b=b)
+            continue
         f["timestomp"] = True
-        f.setdefault("target", {})["timestomp"] = {"mtime": int(t["mtime"]), "btime": int(t["btime"])}
-        f["detail"] = str(f.get("detail") or "") + tr(" · its dates look forged: modified {m} but created {b} "
-                                                      "(touch -d/-r, or copied keeping its date)",
-                                                      m=time.strftime("%Y-%m-%d", time.gmtime(t["mtime"])),
-                                                      b=time.strftime("%Y-%m-%d %H:%M", time.gmtime(t["btime"])))
+        f.setdefault("target", {})["timestomp"] = dates
+        f["detail"] = str(f.get("detail") or "") + tr(" · its dates were forged: modified {m} but created {b}, and "
+                                                      "touch set them by hand", m=m, b=b)
         f["sev"] = _UP.get(str(f.get("sev")), f.get("sev"))
         f["harm"] = list(f.get("harm") or []) + [tr("its dates look forged")]
     return findings
@@ -925,4 +1029,5 @@ def status() -> dict:
     from arx.modules import kexec, privwatch
     d = _load()
     return {"privwatch": privwatch.status(), "exec_tap": kexec.status(), "observed_days": round(_observed_days(d), 1),
+            "touched": len(_state["timestomp"]),
             "io_uring": d.get("io_uring") or {}, "userns": d.get("userns") or {}}

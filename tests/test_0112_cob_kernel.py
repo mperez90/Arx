@@ -298,6 +298,19 @@ class Elevation(unittest.TestCase):
         self.assertTrue(privwatch._sudo_chroot(["sudo", "--chroot=/x", "id"]))
         self.assertTrue(privwatch._sudo_chroot(["sudo", "-sR", "x"]))
         self.assertFalse(privwatch._sudo_chroot(["sudo", "id", "-R"]))       # -R de la orden, no de sudo
+
+    def test_sudo_chroot_parsing_like_sudos_getopt(self):
+        """S12 (SudoChrootParsing): las opciones con argumento se comen la palabra siguiente; --chr= es --chroot."""
+        yes = (["sudo", "-u", "root", "-R", "w", "w"], ["sudo", "--user", "root", "-R", "w", "id"],
+               ["sudo", "-p", "x", "-R", "w", "id"], ["sudo", "--chr=w", "id"], ["sudo", "--chroot", "w", "id"],
+               ["sudo", "-nR/w", "id"], ["sudo", "-E", "-R", "w", "id"], ["sudo", "--preserve-env", "-R", "w", "id"],
+               ["sudo", "-uroot", "-R", "w", "id"], ["sudo", "--prompt=x", "--chro", "w", "id"])
+        no = (["sudo", "-u", "-R", "id"], ["sudo", "-uR", "id"], ["sudo", "--ch=w", "id"], ["sudo", "id", "-R", "w"],
+              ["sudo", "--", "-R", "w"], ["sudo", "-g", "R", "id"], ["sudo", "-hR", "id"])
+        for argv in yes:
+            self.assertTrue(privwatch._sudo_chroot(argv), argv)
+        for argv in no:
+            self.assertFalse(privwatch._sudo_chroot(argv), argv)
         self.assertFalse(privwatch._sudo_chroot(["sudo", "--", "-R"]))
 
     def test_a_privileged_group_without_a_set_gid_program(self):
@@ -826,6 +839,53 @@ class ExecTap(unittest.TestCase):
         self.assertEqual([f["target"]["context"] for f in got], ["service", "cron", "session"])
         self.assertEqual({f["kind"] for f in got}, {"timestomp"})
 
+    def test_touch_options_like_its_getopt(self):
+        """S21: `--ref=`, `--da=`, `--d` (abreviaturas que getopt_long acepta) ponen fecha; --time no."""
+        self.assertEqual(kcover._touch_forges(["touch", "--ref=/bin/ls", "f"]), "--reference")
+        self.assertEqual(kcover._touch_forges(["touch", "--da=2019-01-01", "f"]), "--date")
+        self.assertEqual(kcover._touch_forges(["touch", "--d", "2019-01-01", "f"]), "--date")
+        self.assertIsNone(kcover._touch_forges(["touch", "--t=atime", "f"]))
+        self.assertIsNone(kcover._touch_forges(["touch", "--", "-d"]))
+        self.assertEqual(kcover._touch_args(["touch", "-d", "2019-01-01", "f"])[1], ["f"])
+        self.assertEqual(kcover._touch_args(["touch", "-cr", "/bin/ls", "a", "b"])[1], ["a", "b"])
+        self.assertEqual(kcover._touch_args(["touch", "--reference", "/bin/ls", "a"])[1], ["a"])
+
+    def test_globs_rescue_and_wrappers_in_service_stops(self):
+        """S21: `systemctl stop '*.service'` cuenta lo que alcanza; `isolate rescue.target`/`emergency`, también; y que
+        quien pide sea `service` (de un paquete) o `bash -c` no lo exime."""
+        cron = {"exe": "/usr/bin/systemctl", "loginuid": None, "cgroup": "system.slice/cron.service",
+                "parent_exe": "/usr/bin/bash", "parent_argv": ["bash", "-c", "x"], "package": False}
+        many = {f"u{i}.service" for i in range(7)}
+        verb, units = kcover._stop_units(["systemctl", "stop", "*.service"], expand=lambda pat: many)
+        self.assertEqual((verb, len(units)), ("stop", 7))
+        self.assertEqual(len(kcover._stop_units(["systemctl", "isolate", "rescue.target"])[1]), kcover.STOP_MIN_UNITS)
+        self.assertEqual(len(kcover._stop_units(["systemctl", "emergency"])[1]), kcover.STOP_MIN_UNITS)
+        self.assertEqual(kcover._stop_units(["systemctl", "isolate", "multi-user.target"]), (None, []))
+        from arx.modules import provenance
+        with mock.patch.object(provenance, "package_of", return_value="pkg"):
+            got = kcover.judge_execs({0}, [{**cron, "argv": ["systemctl", "isolate", "rescue.target"]}], now=5000.0)
+            self.assertEqual([f["kind"] for f in got], ["service_stop"])
+            self.assertEqual(got[0]["target"]["units"], ["rescue.target"])
+            svc = {**cron, "parent_exe": "/usr/sbin/service", "parent_argv": ["service", "x", "stop"]}
+            got = []
+            for i, u in enumerate(("mysql", "postgresql", "nginx", "cron", "arx")):
+                got += kcover.judge_execs({0}, [{**svc, "argv": ["systemctl", "stop", u]}], now=6000.0 + i)
+            self.assertEqual([f["kind"] for f in got], ["service_stop"])
+            # un programa concreto de un paquete (needrestart) sí exime
+            nr = {**cron, "parent_exe": "/usr/sbin/needrestart", "parent_argv": ["needrestart"]}
+            self.assertEqual(kcover.judge_execs({0}, [{**nr, "argv": ["systemctl", "stop", "a", "b", "c", "d", "e"]}],
+                                                now=7000.0), [])
+
+    def test_one_queue_per_command_and_what_does_not_fit_is_counted(self):
+        self.p.add(20, 1, 5, exe="/usr/bin/touch", argv=["touch", "f"])
+        self.p.add(21, 1, 5, exe="/usr/bin/systemctl", argv=["systemctl", "stop", "x"])
+        kexec.observe_exec(21, proc=self.p.root)
+        before = kexec.status()["dropped"]
+        for _ in range(kexec.MAX + 40):
+            kexec.observe_exec(20, proc=self.p.root)
+        self.assertEqual(kexec.status()["dropped"] - before, 40)
+        self.assertIn("/usr/bin/systemctl", [r["exe"] for r in kexec.drain()])
+
     def test_a_burst_of_service_stops(self):
         base = {"exe": "/usr/bin/systemctl", "loginuid": 1001, "cgroup": "user.slice/user-1001.slice/session-4.scope",
                 "parent_exe": "/usr/bin/bash", "parent_argv": ["bash", "/tmp/wipe.sh"], "package": False}
@@ -882,11 +942,27 @@ class Timestomp(unittest.TestCase):
               {"kind": "executables", "sev": "med", "detail": "otro", "target": {"exe": fine}},
               {"kind": "listen_ports", "sev": "med", "detail": "puerto", "target": {"path": path}}]
         from arx.modules import pkgdb
+        kcover._state["timestomp"].clear()
+        self.addCleanup(kcover._state["timestomp"].clear)
+
+        def fresh():
+            return [{"kind": "executables", "sev": "med", "detail": "nuevo", "target": {"exe": path}},
+                    {"kind": "suid_new", "sev": "high", "detail": "suid", "target": {"path": path}},
+                    {"kind": "executables", "sev": "med", "detail": "otro", "target": {"exe": fine}},
+                    {"kind": "listen_ports", "sev": "med", "detail": "puerto", "target": {"path": path}}]
         with mock.patch.object(pkgdb, "owner", return_value=None), \
                 mock.patch.object(response, "_package_manager_running", return_value=False):
-            kcover.mark_timestomp(fs)
+            # O12: copiado conservando la fecha (tar, rsync -a, cp -p) es lo normal: solo texto
+            fs = kcover.mark_timestomp(fresh())
+            self.assertEqual([f["sev"] for f in fs], ["med", "high", "med", "med"])
+            self.assertTrue(fs[0]["target"].get("dates_kept") and "timestomp" not in fs[0])
+            self.assertNotIn("harm", fs[0])
+            self.assertNotIn("T1070.006", attack.technique_ids("executables", fs[0]["target"]))
+            # con un touch -d/-r visto sobre esa ruta (relativa a donde se lanzó), sube un nivel
+            kcover._note_touched([os.path.basename(path)], d, time.time())
+            fs = kcover.mark_timestomp(fresh())
         self.assertEqual([f["sev"] for f in fs], ["high", "high", "med", "med"])
-        self.assertTrue(fs[0]["timestomp"] and "falsificadas" in fs[0]["detail"])
+        self.assertTrue(fs[0]["timestomp"] and "falsas" in fs[0]["detail"])
         self.assertNotIn("timestomp", fs[2])
         self.assertIn("T1070.006", attack.technique_ids("executables", fs[0]["target"]))
 

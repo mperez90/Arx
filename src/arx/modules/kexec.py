@@ -23,8 +23,10 @@ WATCHED = ("touch", "systemctl")
 SUDO = ("sudo", "sudo-rs")
 MAX = 512
 _lock = threading.Lock()
-_seen: collections.deque = collections.deque(maxlen=MAX)
-_state = {"execs": 0, "kept": 0}
+# una cola por orden (revisión 0.1.2, S21): mil `touch` no echan de la cola los `systemctl stop` que importan; lo que no
+# cabe se cuenta
+_seen: dict[str, collections.deque] = {w: collections.deque(maxlen=MAX) for w in WATCHED}
+_state = {"execs": 0, "kept": 0, "dropped": 0}
 _enforce: list = [None]   # si se puede actuar ahora (lo pone execwatch al arrancar)
 
 
@@ -103,17 +105,26 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
     rec = {"pid": pid, "start": start, "exe": exe, "argv": argv, "ppid": ppid, "parent_exe": pexe,
            "parent_argv": pargv, "loginuid": None if lu in (-1, 0xFFFFFFFF) else lu, "uid": uid, "cgroup": cg,
            "package": bool(pkg), "at": time.time() if now is None else now}
+    if base == "touch":
+        try:   # sus ficheros pueden ir relativos: dónde estaba (para saber qué ruta tocó, O12)
+            rec["cwd"] = os.readlink(f"{proc}/{pid}/cwd")
+        except OSError:
+            pass
     with _lock:
-        _seen.append(rec)
+        q = _seen[base]
+        if len(q) == q.maxlen:
+            _state["dropped"] += 1
+        q.append(rec)
     _state["kept"] += 1
     return rec
 
 
 def drain() -> list[dict]:
     with _lock:
-        out = list(_seen)
-        _seen.clear()
-    return out
+        out = [r for q in _seen.values() for r in q]
+        for q in _seen.values():
+            q.clear()
+    return sorted(out, key=lambda r: r.get("at") or 0)
 
 
 def status() -> dict:
