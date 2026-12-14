@@ -2105,6 +2105,10 @@ def _follow_reader(proc) -> None:
             if not isinstance(e, dict):
                 continue
             with _follow["lock"]:
+                cur = _follow.get("proc")
+                if cur is not None and cur is not proc:
+                    return   # G-N5: un lector de un journalctl ya sustituido no añade nada a la cola del nuevo (lo
+                    # que añada entre follow_stop y el arranque siguiente lo vacía follow_start)
                 if len(_follow["lines"]) < FOLLOW_MAX_LINES:
                     _follow["lines"].append(_compact(e))
                     if isinstance(e.get("__CURSOR"), str):
@@ -2145,8 +2149,15 @@ def follow_start() -> bool:
     except OSError:
         return False
     t = threading.Thread(target=_follow_reader, args=(proc,), name="arx-journal", daemon=True)
-    _follow.update(proc=proc, started=time.monotonic(), on=True, thread=t, started_wall=time.time(), last_at=None,
-                   paused_at=None, error=None)
+    with _follow["lock"]:
+        # G-N5 (0.1.2): en TODO arranque, no solo en follow_restart: el relanzado propio de _follow_drain dejaba las
+        # líneas del viejo en la cola y el nuevo `journalctl` las releía desde el cursor del disco (que solo avanza al
+        # consumir): líneas dobles y una fuerza bruta que contaba el doble
+        _follow["lines"] = []
+        _follow["cursor"] = None
+        _follow["lost"] = 0
+        _follow.update(proc=proc, started=time.monotonic(), on=True, thread=t, started_wall=time.time(),
+                       last_at=None, paused_at=None, error=None)
     t.start()
     return True
 

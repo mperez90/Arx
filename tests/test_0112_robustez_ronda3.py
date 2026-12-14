@@ -900,5 +900,53 @@ class DiskEpisodes(Base):
         self.assertEqual(vitals.take_records(), [])
 
 
+# ── G-N5: el seguidor del journal relanzado por su cuenta tampoco duplica líneas ─────────────────────────────
+class FollowerDrain(Base):
+    def setUp(self):
+        super().setUp()
+        import threading
+        from arx.modules import sensors
+        self.s = sensors
+        saved = dict(sensors._follow)
+        self.addCleanup(lambda: (sensors._follow.clear(), sensors._follow.update(saved)))
+        (self.d / "s" / "journal-sshd.cursor").write_text("s=1;i=0")
+        sensors._follow.update(lock=threading.Lock(), on=True, started=time.monotonic() - 999, thread=None, lost=0,
+                               lines=[{"MESSAGE": "Failed password for root from 203.0.113.9 port 1 ssh2"}] * 3,
+                               cursor="s=1;i=3")
+
+    class Dead:
+        stdout = iter(())
+
+        def poll(self):
+            return 1
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 1
+
+    def test_gn5_the_drain_restarting_a_dead_journalctl_drops_the_old_queue(self):
+        """g6_drain: con journalctl muerto, el relanzado de _follow_drain dejaba 3 de 3 líneas viejas en la cola y el
+        nuevo las releía desde el cursor del disco."""
+        self.s._follow["proc"] = self.Dead()
+        with mock.patch.object(self.s.shutil, "which", return_value="/bin/journalctl"), \
+                mock.patch.object(self.s.os.path, "exists", return_value=True), \
+                mock.patch.object(self.s.subprocess, "Popen", return_value=self.Dead()):
+            self.assertIsNone(self.s._follow_drain())
+        self.assertEqual(self.s._follow["lines"], [])
+        self.assertIsNone(self.s._follow["cursor"])
+
+    def test_gn5_an_old_reader_adds_nothing_after_it_was_replaced(self):
+        import io
+        old_proc = type("P", (), {"stdout": io.StringIO(json.dumps({"MESSAGE": "Failed password for x from 1.2.3.4",
+                                                                      "__CURSOR": "s=viejo"}) + "\n")})()
+        self.s._follow["proc"] = object()   # ya hay otro journalctl
+        self.s._follow["lines"] = []
+        self.s._follow_reader(old_proc)
+        self.assertEqual(self.s._follow["lines"], [])
+        self.assertEqual(self.s._follow["cursor"], "s=1;i=3")   # ni su cursor
+
+
 if __name__ == "__main__":
     unittest.main()
