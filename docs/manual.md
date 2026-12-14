@@ -1351,14 +1351,15 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "The system journal … was deleted" or "N of M archived journal files … were deleted at once" (high) | Alerted. journald's own rotation and pruning of the oldest files are not | The same: keep the evidence first |
 | "journald no longer keeps the logs on disk (Storage=none)" (high) | Alerted: a reboot would erase the journal | Put `Storage=` back (or remove the drop-in that set it); if it was you, `sudo arx accept <id>` |
 | "… went from account X to root with no reason the system gives" (critical) (since 0.1.2) | Froze that process at the instant the kernel reported the change (under a millisecond), what it launched and its scope, also without `--enforce`; the account's story counts it as X's (it does not become "root's"), so with one more sign X is contained | A local exploit: treat the server as compromised (`arx explain <id>`). `sudo arx undo <id>` releases it |
-| "… asked to become root with setuid()…" or "… took group shadow/disk/docker…" (critical) (since 0.1.2) | The kernel refused it (from a service or a session that does not administer) and Arx stopped the process | A program with a capability it should not have (`getcap -r /`): remove it with `setcap -r` |
+| "… asked to become root with setuid()…" or "… took group shadow/disk/docker…" (critical) (since 0.1.2) | The kernel refused it (from a service or a session that does not administer) and Arx stopped the process. A program whose file capability was learned in the baseline (SSSD's `selinux_child`) is let through and only recorded | A program with a capability it should not have (`getcap -r /`): remove it with `setcap -r` |
 | "… ran sudo with --chroot (-R) without being an administrator" (critical) (since 0.1.2) | Froze that sudo and what it launched | The CVE-2025-32463 exploit: update sudo to 1.9.17p1 or later |
-| "… opened the memory of sshd/sudo/ssh-agent…" or "… attached to …" (critical; high from an administrator's session) (since 0.1.2) | From a session that does not administer the kernel refused it; otherwise suspended the reader (ended it instead if it left its victim stopped, so sshd keeps serving) | Someone stealing passwords or keys from memory: find how they got root. A debugger of yours: `sudo arx accept <id>` |
-| "… connected to the SSH agent of …" (critical) (since 0.1.2) | The kernel refused it from a session that does not administer; otherwise suspended it | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
-| "… opened a mounted disk for writing" (critical) (since 0.1.2) | The kernel refused it before the first byte (session that does not administer), or Arx froze it (a service that is not a disk tool) | A wiper: keep the evidence and rebuild. An administrator resizing a disk: high, nothing stopped |
-| "… deleted N files in M directories in 20 s without writing anything" or "… overwrote system files with random data" (critical) (since 0.1.2) | Froze it, what it launched and its scope, also without `--enforce` (deleting your own project with `rm -rf` does not count: only other accounts' data or several data folders) | A wiper: restore from backup. A backup tool pruning its repository: `sudo arx undo <id>` and «It is normal» |
-| "… stopped or disabled N services in a minute" (high) (since 0.1.2) | Alerted, with the script that did it | Not yours: malware prepares to destroy or encrypt this way |
-| "… set the dates of … by hand (touch -r/-d)" (medium), or "its dates look forged" added to another alert (one level up, at most high) (since 0.1.2) | Alerted | A planted file hiding among its neighbours: look at what else that account did |
+| "… gave root to an account and it is a set-uid program that no package installed …" (high) (since 0.1.2) | Alerted, nothing stopped: a set-uid root program outside the system folders (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) that only root can change is let through and checked against its package | Yours: `sudo arx accept <id>`. If you did not install it, someone with root planted a backdoor |
+| "… opened the memory of sshd/sudo/ssh-agent…" or "… attached to …" (critical; high from a service whose program is from a package; info from an administrator's session; medium from an account not yet checked) (since 0.1.2) | Critical: suspended the reader (ended it instead if it left its victim stopped, so sshd keeps serving). High (an EDR, KernelCare, CRIU): alert only. The kernel refuses it only with `kernel.strict: true` | Someone stealing passwords or keys from memory: find how they got root. A tool of yours: `sudo arx accept <id>` |
+| "… connected to the SSH agent of …" (critical; info from an administrator's session) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from /tmp or /dev/shm. With `kernel.strict: true` the kernel refuses it to a session that does not administer | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
+| "… opened a mounted disk for writing", "… changed the partitions of a mounted disk with BLKPG" or "… opened the pass-through device of a mounted disk" (critical; high from a packaged service; low for disk tools and package transactions) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from a temp path. With `kernel.strict: true` the kernel refuses it before the first byte to a session that does not administer | A wiper: keep the evidence and rebuild. grub-install from an update or an administrator resizing a disk: nothing stopped |
+| "… deleted N files in M directories in 20 s while writing little or nothing" or "… overwrote system files with random data or zeros, or emptied them" (critical; high from root or a service; medium from an account not yet checked; info from an administrator's session) (since 0.1.2) | Critical: froze it, what it launched and its scope, also without `--enforce`. That is a session that does not administer, or root or a service when something else backs it up: a bait touched, a program from no package or from /tmp or /dev/shm, or system files destroyed at the same time. Root or a service alone (rsnapshot, `doveadm expunge`, Puppet purge): alert only. Counted per process and also per session, person and account (`xargs -n39 rm` does not escape). Deleting your own project with `rm -rf` does not count, nor shared folders (Samba, NFS, group-writable), git objects under /etc (etckeeper), LUKS keys or systemd credentials | A wiper: restore from backup. A backup tool pruning its repository: `sudo arx accept <id>` (it accepts that program on that folder, never `rm` or `find` in general) |
+| "… stopped or disabled N services in a minute" (high) (since 0.1.2) | Alerted, with the script that did it (a glob such as `'*.service'` counts what it reaches; `isolate rescue.target` or `emergency` counts as stopping everything; going through `service`, `xargs` or `bash -c` does not excuse it) | Not yours: malware prepares to destroy or encrypt this way |
+| "… set the dates of … by hand (touch -r/-d)" (medium), or "its dates were forged" added to another alert (one level up, at most high) when touch was seen on that same file (since 0.1.2) | Alerted. A new file merely modified before it was created (copied with `tar`, `rsync -a`, `cp -p`) gets one line of text, nothing more | A planted file hiding among its neighbours: look at what else that account did |
 | "something is mounted over /proc/N" (critical) or "/proc now hides the processes of other accounts" (high) (since 0.1.2) | Alerted | Keep the evidence, then `umount` it: someone with root is hiding a process |
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
@@ -1940,21 +1941,53 @@ set-uid program of a package (sudo, su, pkexec, passwd…) or one learned in the
 service that goes back to the root it already had, or started before Arx. A change to root with none of those reasons
 is a local exploit: the process is stopped in under a millisecond and frozen with what it launched, and the intrusion
 story keeps it as the account it came from. A root process in the session of someone who does not administer that the
-kernel never reported (credentials written in memory) is found every minute.
+kernel never reported (credentials written in memory) is found every minute. A set-uid root program outside the system
+folders (Oracle, SAP, PBS in /opt) that only root can change is a reason too, checked against its package afterwards:
+if no package installed it, you get a high alert and nothing is stopped.
 
-With the bpf LSM (section 10.5), five more kernel hooks refuse, **only to sessions of accounts that do not administer**
-(and to services for the first one), what nothing legitimate does there: becoming root through an abused capability;
-opening the memory of sshd, sudo or a key agent (`ptrace`, `/proc/<pid>/mem`, `process_vm_readv`); opening a mounted
-disk for writing; connecting to another person's SSH agent; and loading a BPF program. Administrators' sessions are
-recorded, not refused. User namespaces are recorded too: one created right before an escalation says how it started.
-Without the bpf LSM, the same is seen later through auditd. To loosen it (`kernel.guard: observe` or `off`) open the
-window first with an Arx account: `sudo arx protect modules unlock`, then `sudo arx config set kernel.guard observe`.
+**What the kernel refuses and what it only records.** With the bpf LSM (section 10.5) and `kernel.guard: enforce` (the
+default):
+
+| | Session of someone who does not administer | Service (no login session) | Administrator's session |
+|---|---|---|---|
+| Becoming root or taking a group with an abused capability (`setuid`, `setgid`, `setgroups`) | **Refused** and stopped | **Refused** and stopped | Recorded (info) |
+| Loading a BPF program (modguard) | **Refused** | Recorded | Recorded |
+| Opening the memory of sshd, sudo or a key agent | Recorded (critical: the reader is suspended) | Recorded (high if its program is from a package) | Recorded (info) |
+| Writing a mounted disk, BLKPG, its pass-through device | Recorded (critical: frozen) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |
+| Connecting to another person's SSH agent | Recorded (critical: frozen) | Recorded; stopped only from a temp path or a program in no package | Recorded (info) |
+| Creating a user namespace | Recorded per account (it explains an escalation that follows) | Recorded | Recorded |
+
+`sudo arx config set kernel.strict true` also refuses the memory, disk and agent rows to sessions that do not
+administer. A program whose file capability with `cap_setuid`/`cap_setgid` was learned in the baseline (SSSD's
+`selinux_child` since 2.10) is let through: the gate checks the capability on the file itself and the kernel recognises
+the file by its inode. On a kernel without `bpf_get_current_task_btf` (before 5.11) the hooks load without the login
+session and only record; `arx protect modules status` says so per hook ("records only").
+
+**Who counts as administering.** uid 0 and every account in the `sudo`, `wheel` or `admin` group or with sudo rights
+in sudoers (`sudo -l`); a system account (uid below 1000) outside those groups counts as not checked. The gate checks
+each account itself when its first session appears (and every login uid it sees in a record), and again whenever
+passwd, group, sudoers, doas.conf or `pam.d/su` change. A session that became root with an authenticated `su`, `sudo`,
+`doas` or `pkexec` counts as an administrator's session. An account not checked yet (an LDAP account before its first
+session) is never refused anything by the kernel, and its alerts are medium unless something else backs them up.
+
+**Emergency exit.** If the kernel refuses something legitimate, open the window with an Arx account and loosen it:
+`sudo arx protect modules unlock`, then `sudo arx config set kernel.guard observe` (it records everything and refuses
+nothing) or `off`. Editing config.json as root does not loosen it: the gate keeps the stricter mode and reports the
+attempt. `sudo arx config set kernel.strict false` goes the same way.
 
 Every hour, ~50 programs and libraries an intruder trojanizes (sshd, sudo, su, login, bash, ps, ls, ss, cron, systemd,
 PAM, libc, libssl, liblzma, libkeyutils…) are checked again against their package's digest, without cache.
 
-`arx proposals` adds, only after days of watching and only if nothing used them: `kernel.io_uring_disabled`, closing
-user namespaces to normal accounts, and `AllowAgentForwarding no` in sshd.
+`arx proposals` adds, only after 14 days of watching (30 to close user namespaces altogether) and only if nothing used
+them: `kernel.io_uring_disabled` (never with PostgreSQL 18 set to `io_method = io_uring`), closing user namespaces to
+normal accounts (never while a unit, also a user unit, has `PrivateUsers=` or `DynamicUser=`), and
+`AllowAgentForwarding no` in sshd.
+
+**What it does not cover.** Someone who is already root has other ways into memory (`/proc/kcore`, the swap, a BPF
+program from a service) and can stop Arx's view of a process with its own kernel code; that is what lockdown and
+`kernel.modules_disabled` (section 10.5) close. A wiper that deletes slowly (fewer than 40 files in 20 s) or only its
+own account's data is not this rule's: the backups are. Programs with a capability learned in the baseline are trusted
+as they are.
 
 ## 11. Tools
 
