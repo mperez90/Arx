@@ -7259,4 +7259,6 @@ ES = {
         '{name} estaba dañado: Arx NO volvió solo a su copia anterior (podría devolver una cuenta borrada o una clave revocada) y no autoriza nada hasta que se arregle. Si la copia está bien:  sudo cp {bak} {path}  ·  si no:  sudo arx account init <nombre>  ·  el dañado se guarda como {aside}',
     '{name} was found damaged and set aside as {aside}':
         '{name} estaba dañado y se apartó como {aside}',
+    'its subscription was refused':
+        'su suscripción fue rechazada',
 }

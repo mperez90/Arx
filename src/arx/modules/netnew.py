@@ -334,16 +334,23 @@ def parse(data: bytes) -> int:
 
 
 def _subscribe() -> socket.socket:
+    """Revisión G1, como dnswatch: el enlace del grupo y el modo piden ACK (un EPERM porque otro socket ya lo tiene
+    lanza, en vez de dejar este sordo)."""
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, dnswatch.NETLINK_NETFILTER)
-    sock.bind((0, 0))
-    attr = dnswatch._attr
-    # el manejador de NFLOG por familia ya lo enlaza dnswatch (y enlazarlo otra vez no cambia nada)
-    for fam in (socket.AF_INET, socket.AF_INET6):
-        dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)))
-    # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
-    dnswatch._config(sock, socket.AF_UNSPEC, GROUP, attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE, 2,
-                                                                                            0)))
+    try:
+        sock.bind((0, 0))
+        attr = dnswatch._attr
+        # el manejador de NFLOG por familia ya lo enlaza dnswatch (y enlazarlo otra vez no cambia nada)
+        for fam in (socket.AF_INET, socket.AF_INET6):
+            dnswatch._config(sock, fam, 0, attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_PF_BIND)))
+        dnswatch._config(sock, socket.AF_UNSPEC, GROUP,
+                         attr(dnswatch.NFULA_CFG_CMD, struct.pack("=B", dnswatch.CMD_BIND)), ack=True)
+        # las cabeceras (dirección y puerto) del SYN que se registra: ningún contenido de nadie
+        dnswatch._config(sock, socket.AF_UNSPEC, GROUP,
+                         attr(dnswatch.NFULA_CFG_MODE, struct.pack("!IBB", COPY_RANGE, 2, 0)), ack=True)
+    except BaseException:
+        sock.close()
+        raise
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
     except OSError:
@@ -381,6 +388,21 @@ RECREATE_AFTER = 3
 _gen = [0]
 _thread: list = [None]
 _wake_fn: list = [None]
+_sock: list = [None]   # el socket suscrito ahora (restart lo cierra antes de suscribir otro: G1)
+
+
+def _resubscribe(sock):
+    """Cierra el viejo y suscribe uno nuevo, en ese orden (G1). None si no se pudo: «sordo», y vitals lo ve."""
+    dnswatch._close(sock)
+    try:
+        new = _subscribe()
+    except (OSError, AttributeError) as e:
+        _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
+        _sock[0] = None
+        return None
+    _state.update(deaf=False)
+    _sock[0] = new
+    return new
 
 
 def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
@@ -391,6 +413,8 @@ def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
     while not _stop.is_set() and _gen[0] == gen:
         _state["beat"] = time.monotonic()
         try:
+            if sock is None:
+                raise OSError(errno.EBADF, "no subscription")
             data = sock.recv(1 << 16)
             fails = 0
         except socket.timeout:
@@ -402,16 +426,8 @@ def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
             fails += 1
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
             time.sleep(min(30.0, 0.5 * 2 ** (fails - 1)))
-            if fails % RECREATE_AFTER == 0:
-                try:
-                    new = _subscribe()
-                except (OSError, AttributeError):
-                    continue
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                sock = new
+            if (sock is None or fails % RECREATE_AFTER == 0) and _gen[0] == gen:
+                sock = _resubscribe(sock)
             continue
         evs, egress = scan(data)
         if egress:
@@ -433,23 +449,24 @@ def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
             wake("conn")
     if _gen[0] == gen:
         _state["mode"] = "off"
-    try:
-        sock.close()
-    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
-        pass
+    if _sock[0] is not sock:
+        dnswatch._close(sock)
 
 
 def health() -> dict:
     t = _thread[0]
     beat = _state.get("beat")
-    return {"alive": t is not None and t.is_alive() and _state.get("mode") == "on",
+    return {"alive": t is not None and t.is_alive() and _state.get("mode") == "on" and not _state.get("deaf"),
             "idle_s": None if beat is None else time.monotonic() - beat, "stale_s": STALE_S,
-            "error": _state.get("error")}
+            "error": _state.get("error"), "deaf": bool(_state.get("deaf"))}
 
 
 def restart(wake=None) -> bool:
+    """El socket viejo se cierra ANTES de suscribir otro (G1)."""
     _gen[0] += 1
     _state["mode"] = "restarting"
+    dnswatch._close(_sock[0])
+    _sock[0] = None
     return start(wake if wake is not None else _wake_fn[0])
 
 
@@ -466,8 +483,9 @@ def start(wake) -> bool:
     except (OSError, AttributeError) as e:
         _state.update(mode="unavailable", error=type(e).__name__)
         return False
+    _sock[0] = sock
     _stop.clear()
-    _state.update(mode="on", error=None)
+    _state.update(mode="on", error=None, deaf=False)
     try:
         seed_from_kernel()
     except Exception:  # noqa: BLE001 - sin semilla, la memoria empieza vacía como antes

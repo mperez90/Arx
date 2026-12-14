@@ -14,6 +14,7 @@ from __future__ import annotations
 import collections
 import errno
 import math
+import os
 import re
 import socket
 import struct
@@ -135,9 +136,54 @@ def parse(data: bytes) -> list[tuple[str, bytes]]:
     return out
 
 
-def _config(sock: socket.socket, family: int, res_id: int, attrs: bytes) -> None:
+NLM_F_REQUEST, NLM_F_ACK, NLMSG_ERROR = 1, 4, 2
+ACK_WAIT_S = 2.0
+_seq = [0]
+
+
+def _config(sock: socket.socket, family: int, res_id: int, attrs: bytes, ack: bool = False) -> None:
+    """Un mensaje de configuración de NFLOG. Con `ack` (revisión G1), se pide y se lee la respuesta del kernel: un
+    fallo (EPERM porque otro socket ya tiene ese grupo, EBUSY…) lanza OSError en vez de quedar sin leer."""
     body = struct.pack("=BBH", family, 0, socket.htons(res_id)) + attrs
-    sock.send(struct.pack("=IHHII", 16 + len(body), (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_CONFIG, 1, 0, 0) + body)
+    _seq[0] = (_seq[0] + 1) & 0x7FFFFFFF
+    seq = _seq[0]
+    flags = NLM_F_REQUEST | (NLM_F_ACK if ack else 0)
+    sock.send(struct.pack("=IHHII", 16 + len(body), (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_CONFIG, flags, seq, 0)
+              + body)
+    if ack:
+        _read_ack(sock, seq)
+
+
+def _read_ack(sock: socket.socket, seq: int) -> None:
+    """Espera el NLMSG_ERROR de ese mensaje (0 = bien). Lo demás que llegue entre medias (paquetes) se descarta: la
+    suscripción aún no está en uso."""
+    old = sock.gettimeout()
+    deadline = time.monotonic() + ACK_WAIT_S
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise OSError(errno.ETIMEDOUT, "NFLOG: no answer from the kernel")
+            sock.settimeout(left)
+            data = sock.recv(1 << 16)
+            off = 0
+            while off + 16 <= len(data):
+                length, mtype, _flags, mseq, _pid = struct.unpack_from("=IHHII", data, off)
+                if length < 16:
+                    break
+                if mtype == NLMSG_ERROR and mseq == seq and off + 20 <= len(data):
+                    code = struct.unpack_from("=i", data, off + 16)[0]
+                    if code:
+                        raise OSError(-code, f"NFLOG: {os.strerror(-code)}")
+                    return
+                off += (length + 3) & ~3
+    except socket.timeout:
+        raise OSError(errno.ETIMEDOUT, "NFLOG: no answer from the kernel") from None
+    finally:
+        try:
+            sock.settimeout(old)
+        except OSError:
+            pass
 
 
 def _attr(atype: int, value: bytes) -> bytes:
@@ -146,13 +192,21 @@ def _attr(atype: int, value: bytes) -> bytes:
 
 
 def _subscribe() -> socket.socket:
+    """Un socket suscrito al grupo de NFLOG de DNS. Revisión G1: el kernel rechaza (EPERM) enlazar un grupo que ya tiene
+    otro socket, y sin ACK nadie lo leía: el socket nuevo quedaba sordo y, al cerrarse el viejo, el grupo sin nadie.
+    Ahora el enlace del grupo y el modo piden ACK y un fallo lanza (quien llama cierra el viejo ANTES y reintenta)."""
     sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
-    sock.bind((0, 0))
-    for fam in (socket.AF_INET, socket.AF_INET6):
-        _config(sock, fam, 0, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_PF_UNBIND)))
-        _config(sock, fam, 0, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_PF_BIND)))
-    _config(sock, socket.AF_UNSPEC, GROUP, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_BIND)))
-    _config(sock, socket.AF_UNSPEC, GROUP, _attr(NFULA_CFG_MODE, struct.pack("!IBB", 512, COPY_PACKET, 0)))
+    try:
+        sock.bind((0, 0))
+        for fam in (socket.AF_INET, socket.AF_INET6):   # sin efecto desde Linux 3.17: su respuesta no importa
+            _config(sock, fam, 0, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_PF_UNBIND)))
+            _config(sock, fam, 0, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_PF_BIND)))
+        _config(sock, socket.AF_UNSPEC, GROUP, _attr(NFULA_CFG_CMD, struct.pack("=B", CMD_BIND)), ack=True)
+        _config(sock, socket.AF_UNSPEC, GROUP, _attr(NFULA_CFG_MODE, struct.pack("!IBB", 512, COPY_PACKET, 0)),
+                ack=True)
+    except BaseException:
+        sock.close()
+        raise
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
     except OSError:
@@ -171,6 +225,34 @@ RECREATE_AFTER = 3
 BACKOFF_MAX_S = 30.0
 _gen = [0]
 _thread: list = [None]
+_sock: list = [None]   # el socket suscrito ahora (restart lo cierra antes de suscribir otro: G1)
+
+
+def _close(sock) -> None:
+    try:
+        if sock is not None:
+            sock.close()
+    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
+        pass
+
+
+def _resubscribe(sock):
+    """Cierra el socket viejo y suscribe uno nuevo (en ese orden: con el viejo abierto el kernel niega el grupo).
+    Devuelve el nuevo, o None si no se pudo (queda «sordo» hasta el próximo intento, y vitals lo ve)."""
+    _close(sock)
+    try:
+        new = _subscribe()
+    except (OSError, AttributeError) as e:
+        _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
+        _sock[0] = None
+        return None
+    _state.update(deaf=False)
+    _sock[0] = new
+    try:
+        new.settimeout(IDLE_BEAT_S)
+    except OSError:
+        pass
+    return new
 
 
 def _backoff(fails: int) -> float:
@@ -187,6 +269,8 @@ def _listen(sock: socket.socket, gen: int | None = None) -> None:
     while _gen[0] == gen:
         _state["beat"] = time.monotonic()
         try:
+            if sock is None:
+                raise OSError(errno.EBADF, "no subscription")
             data = sock.recv(1 << 16)
             fails = 0
         except socket.timeout:
@@ -198,41 +282,32 @@ def _listen(sock: socket.socket, gen: int | None = None) -> None:
             fails += 1
             _state.update(error=type(e).__name__, errors=int(_state.get("errors") or 0) + 1)
             time.sleep(_backoff(fails))
-            if fails % RECREATE_AFTER == 0:
-                try:
-                    new = _subscribe()
-                except (OSError, AttributeError):
-                    continue
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-                sock = new
-                try:
-                    sock.settimeout(IDLE_BEAT_S)
-                except OSError:
-                    pass
+            if (sock is None or fails % RECREATE_AFTER == 0) and _gen[0] == gen:
+                sock = _resubscribe(sock)
             continue
         for unit, packet in parse(data):
             name = qname(packet)
             if name and _UNIT_RE.match(unit) and not ignored(name):
                 _events.append((unit, name))
-    try:
-        sock.close()
-    except Exception:  # noqa: BLE001 - cerrar lo que ya no se usa nunca falla hacia fuera
-        pass
+    if _sock[0] is not sock:
+        _close(sock)   # el de una generación vieja (el de ahora es de otro hilo y lo cierra restart)
 
 
 def health() -> dict:
     t = _thread[0]
     beat = _state.get("beat")
-    return {"alive": t is not None and t.is_alive(), "idle_s": None if beat is None else time.monotonic() - beat,
-            "stale_s": STALE_S, "error": _state.get("error")}
+    return {"alive": t is not None and t.is_alive() and not _state.get("deaf"),
+            "idle_s": None if beat is None else time.monotonic() - beat, "stale_s": STALE_S,
+            "error": _state.get("error"), "deaf": bool(_state.get("deaf"))}
 
 
 def restart() -> bool:
+    """Un hilo y un socket nuevos. El socket viejo se cierra ANTES de suscribir el nuevo (G1); si el kernel aún no lo
+    soltó (el hilo viejo sigue dentro de su recv), falla y vitals lo reintenta con su espera."""
     _gen[0] += 1
     _state["running"] = False
+    _close(_sock[0])
+    _sock[0] = None
     return start()
 
 
@@ -241,8 +316,11 @@ def start() -> bool:
         return True
     try:
         sock = _subscribe()
-    except (OSError, AttributeError):
+    except (OSError, AttributeError) as e:
+        _state.update(deaf=True, error=f"{type(e).__name__}: {e}"[:120])
         return False
+    _sock[0] = sock
+    _state.update(deaf=False)
     _state["beat"] = time.monotonic()
     t = threading.Thread(target=_listen, args=(sock, _gen[0]), name="arx-dns", daemon=True)
     _thread[0] = t

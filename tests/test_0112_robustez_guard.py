@@ -271,7 +271,7 @@ class SensorWatchdog(Base):
         class Broken:
             def recv(self, n):
                 recvs.append(1)
-                if len(recvs) >= 9:
+                if len(recvs) >= 10:
                     module._gen[0] += 1      # que el bucle termine
                 raise OSError(errno.EBADF, "Bad file descriptor")
 
@@ -284,8 +284,8 @@ class SensorWatchdog(Base):
                 mock.patch.object(module.time, "sleep", lambda s: sleeps.append(s)):
             gen = module._gen[0]
             listen(Broken(), *args, gen)
-        self.assertEqual(len(recvs), 9)
-        self.assertEqual(len(sleeps), 9)                                 # nunca sin pausa
+        self.assertEqual(len(recvs), 10)
+        self.assertEqual(len(sleeps), 10)                                # nunca sin pausa
         self.assertGreater(sleeps[-1], sleeps[0])                       # retroceso
         self.assertEqual(len(made), 3)                                  # al tercero seguido, un socket nuevo
 

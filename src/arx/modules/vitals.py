@@ -264,6 +264,8 @@ def check_sensors(now: float | None = None) -> None:
         except Exception as e:  # noqa: BLE001 - preguntar por la salud nunca tumba al guardián
             h = {"alive": False, "error": f"{type(e).__name__}: {e}"}
         idle, stale = h.get("idle_s"), h.get("stale_s")
+        if h.get("deaf"):   # G1: hilo vivo pero sin suscripción (el kernel la negó): también es un fallo
+            h = {**h, "alive": False, "error": h.get("error") or tr("its subscription was refused")}
         stuck = h.get("alive") and idle is not None and stale is not None and idle > stale
         s["idle_s"] = idle
         if h.get("alive") and not stuck:
