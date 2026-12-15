@@ -325,6 +325,25 @@ def _identity(path):
     return {"file": (_kdev(st.st_dev), st.st_ino), "parent": parent, "mnt": mnt}
 
 
+def _read_cstr(pid, addr, limit=4096):
+    """Una cadena C de la memoria del proceso, página a página: leer de un golpe más allá del final de su pila (donde
+    están argv y el entorno) fallaba entero (EIO) y la tarea quedaba «sin saber qué abre»."""
+    out = b""
+    try:
+        with open("/proc/%d/mem" % pid, "rb", buffering=0) as m:
+            while len(out) < limit:
+                m.seek(addr + len(out))
+                chunk = m.read(4096 - (addr + len(out)) % 4096)
+                if not chunk:
+                    break
+                if b"\0" in chunk:
+                    return (out + chunk.split(b"\0", 1)[0]).decode("utf-8", "surrogateescape")
+                out += chunk
+    except (OSError, ValueError, OverflowError):
+        pass
+    return out.decode("utf-8", "surrogateescape") if out and len(out) < limit else None
+
+
 def target_of(pid, tid):
     """Lo que abre o ejecuta la tarea, parada a mitad de la llamada: {"file", "parent", "mnt", "exec"} o None si no se
     sabe (otra llamada, memoria ilegible, un fichero que ya no está)."""
@@ -337,12 +356,7 @@ def target_of(pid, tid):
     if spec is None:
         return None
     dirarg, patharg, is_exec = spec
-    try:
-        with open("/proc/%d/mem" % pid, "rb") as m:
-            m.seek(args[patharg])
-            path = m.read(4096).split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
-    except (OSError, ValueError, OverflowError):
-        return None
+    path = _read_cstr(pid, args[patharg])
     if not path:
         return None
     if path.startswith("/"):
