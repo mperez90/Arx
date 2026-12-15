@@ -2313,6 +2313,7 @@ sudo arx canaries echo                           # mirar ahora: zonas, cebos con
 sudo arx canaries rotate                         # tokens nuevos; los cebos viejos siguen escuchando un año
 sudo arx canaries rotate --new-key               # también llave nueva (si pudieron leer el estado)
 sudo arx canaries trust AS64512                  # un escáner de secretos tuyo: sus ecos son medios (pide tu cuenta)
+sudo arx canaries known-reader /usr/bin/restic   # un respaldo tuyo que lee la llave de los canarios: sin aviso (pide tu cuenta)
 ```
 
 **Qué se planta, sin romper nada tuyo.** Un cebo con eco por sitio (el home de cada usuario y `/root`), en turno:
@@ -2328,8 +2329,9 @@ que se sellan sus ecos (una por cebo); el token del fichero se deriva de ese val
 quien tiene el fichero no puede registrar el cebo ni reconocer su eco en el canal. Ni la identidad de tu servidor, ni su
 nombre, ni su IP, ni qué cebos van juntos. Un cebo nuevo cuesta un poco de trabajo (o un ticket ciego, si el servidor
 participa en la red de Arx: la autoridad lo firma sin verlo, así que nadie sabe qué servidor lo usó). La llave de la que
-salen los cebos nunca deja el servidor y, donde la máquina tiene TPM, va sellada con él: una copia del disco o un
-respaldo no sirve en otra máquina. Un eco lleva la hora, la red (número y nombre del AS), el país y la IP de quien usó la
+salen los cebos nunca deja el servidor y, donde la máquina tiene TPM, va sellada con él; con ella va cifrada también la lista de los
+cebos con eco (y nunca entra en el fichero de reglas de auditoría de /etc): una copia del disco o un respaldo no dice en
+otra máquina qué ficheros son cebos (los cebos en sí sí están en la copia, como cualquier fichero). Un eco lleva la hora, la red (número y nombre del AS), el país y la IP de quien usó la
 credencial, el tipo de cliente, su agente de usuario (100 caracteres) y el método; nada más. Se sella al llegar: ni la
 base del relevo ni la autoridad lo tienen nunca en claro.
 
@@ -2346,20 +2348,24 @@ base del relevo ni la autoridad lo tienen nunca en claro.
 Un uso es un aviso: los ecos de un mismo cebo, origen y red se juntan en episodios (más de 6 horas sin ecos es otro). Si
 esa dirección tiene ahora mismo una conexión abierta con este servidor, la historia lo dice y propone
 `sudo arx block <ip>`; Arx nunca la bloquea solo (puedes ser tú probando el cebo desde tu portátil). Si auditd vio qué
-cuenta leyó el cebo, la historia de intrusión de esa cuenta recibe el eco como una señal propia: sola nunca confirma una
-intrusión, pero con otra (un acceso desde un sitio nuevo, algo ejecutado desde `/tmp`) sí.
+cuenta leyó el cebo desde una sesión de entrada, la historia de intrusión de esa cuenta recibe el eco como una señal
+propia; es grave solo si esa sesión está ligada a su origen SSH, y sola nunca confirma una intrusión. Las lecturas de un
+servicio nunca se atribuyen a una cuenta.
 
 **Arx te dice cuándo el eco no puede funcionar.** Sin un canal firmado y fresco durante 6 horas (media) o 24 (alta); una
 llave que falta, se cambió o no abre en esta máquina (alta); el relevo inundado después de los tres primeros usos de un
 cebo (alta: el cebo está en uso); un cebo registrado por otro (alta: el estado salió del servidor); y una lectura de la
-llave o del registro de los cebos por algo que no es Arx (alta, y los cebos se rotan solos con llave nueva, como mucho una vez por semana, salvo que
-la llave esté sellada con el TPM).
+llave o del registro de los cebos por algo que no es Arx: alta la primera vez que un programa lo hace (y, con la llave en
+disco, los cebos se rotan solos con llave nueva); media una vez por episodio si vuelve el mismo, como un respaldo nocturno
+(excluye de él `canary.keys` y `canaries*.json`, o `sudo arx canaries known-reader <programa>`). También se avisa de una
+llave en disco en una máquina con TPM.
 
 **Lo que no ve.** Un intruso que nunca usa lo que se llevó, o que lo prueba contra el servicio real en vez de contra la
 dirección del fichero. Las zonas del eco son públicas (van en el canal firmado): un atacante que las conozca puede evitar
 estos cebos, pero no la detección local al abrirlos. El relevo guarda los ecos 7 días.
 
-Configuración: `canaries.echo` (true/false, por defecto true) lo apaga; `canaries.trust` (lista de `AS…` o redes);
+Configuración: `canaries.echo` (true/false, por defecto true) lo apaga; `canaries.trust` (lista de `AS…` o redes no
+más anchas que un /16 o un /32 de IPv6);
 `canaries.echo_zone`, `canaries.echo_url` y `canaries.echo_pow_bits` son solo para un laboratorio.
 
 ### 11.2 `arx scan`: ¿es malicioso este fichero?
@@ -3542,7 +3548,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
-| `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |
+| `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |
 | `arx scan` | `<ruta>` | análisis estático, nunca ejecuta el fichero |
 | `arx forensics` | `--since <iso>`, `--verify <ruta>`, `--indicators` | informe sellado |
 | `arx vaccines` | `list`, `update`, `remove <id>` | vacunas firmadas |

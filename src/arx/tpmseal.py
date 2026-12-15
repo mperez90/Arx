@@ -33,8 +33,9 @@ def _creds() -> str | None:
 
 
 def available() -> bool:
-    """¿Hay TPM2 utilizable por systemd-creds aquí (y somos root)? Se mira una vez por proceso."""
-    if _state["available"] is None:
+    """¿Hay TPM2 utilizable por systemd-creds aquí (y somos root)? Un «sí» se recuerda; un «no», nunca (verificación de
+    la pista, T1: un fallo pasajero al arrancar no puede dejar el proceso entero sin TPM)."""
+    if not _state["available"]:
         ok = False
         tool = _creds()
         if tool and (os.geteuid() == 0 or os.environ.get("ARX_SYSTEMD_CREDS")):

@@ -39,11 +39,35 @@ def _path():
 
 
 def _load() -> dict:
-    return config.read_json(_path())
+    """El registro de los señuelos. Los de eco van cifrados en disco (verificación de la pista, B4): sus rutas se abren
+    aquí con la llave del llavero (sellado con el TPM donde lo hay), así que una copia de /var/lib/arx no dice qué
+    ficheros son cebos. Uno cuya llave ya no está queda con `path` vacío y `locked`: nadie lo toca."""
+    d = config.read_json(_path())
+    recs = d.get("canaries") if isinstance(d, dict) else None
+    if isinstance(recs, list) and any(isinstance(c, dict) and "enc" in c for c in recs):
+        from arx.modules import canaryecho
+        d["canaries"] = [canaryecho.open_record(c) if isinstance(c, dict) and "enc" in c else c for c in recs]
+    return d
 
 
 def _save(d: dict) -> None:
+    recs = d.get("canaries") if isinstance(d, dict) else None
+    if isinstance(recs, list) and any(isinstance(c, dict) and isinstance(c.get("echo"), dict) for c in recs):
+        from arx.modules import canaryecho
+        d = {**d, "canaries": [canaryecho.seal_record(c) if isinstance(c, dict) and isinstance(c.get("echo"), dict)
+                               else c for c in recs]}
     config.write_json(_path(), d, soft=True)
+
+
+def paths() -> list[str]:
+    """Las rutas de los señuelos (abiertas), para las reglas de auditd."""
+    return [c["path"] for c in _load().get("canaries", []) if isinstance(c, dict) and c.get("path")]
+
+
+def private_paths() -> set[str]:
+    """Las de los cebos con eco: van a las reglas cargadas en el núcleo, nunca al fichero de reglas en /etc (B4)."""
+    return {c["path"] for c in _load().get("canaries", []) if isinstance(c, dict) and isinstance(c.get("echo"), dict)
+            and c.get("path")}
 
 
 def _decoy_content(name: str, token: str) -> str:
@@ -168,7 +192,7 @@ def _plan_echo(locations: list[str]) -> None:
 
 
 def _note_local(c: dict, what: str, at_ns: int | None = None, by: str | None = None, user: str | None = None,
-                sweep: bool = False) -> bool:
+                sweep: bool = False, ses: str | None = None, origin: str | None = None) -> bool:
     """Lo que se vio en local de un cebo con eco (las 5 últimas): la historia del eco lo cita, y así la detección local
     y la externa se refuerzan en vez de avisar dos veces por lo mismo."""
     if not isinstance(c.get("echo"), dict):
@@ -178,13 +202,14 @@ def _note_local(c: dict, what: str, at_ns: int | None = None, by: str | None = N
         return False
     at = int((at_ns / 1e9) if at_ns else datetime.now(timezone.utc).timestamp())
     same = [e for e in local if e.get("what") == what and abs(int(e.get("at") or 0) - at) <= 1]
+    extra = {**({"user": user} if user else {}), **({"sweep": True} if sweep else {}), **({"ses": ses} if ses else {}),
+             **({"origin": origin} if origin else {})}
     if same:   # lo mismo visto otra vez (otro barrido, o auditd y el atime de la misma lectura): se completa, no se repite
         if by and not same[-1].get("by"):
-            same[-1].update({"by": by, **({"user": user} if user else {}), **({"sweep": True} if sweep else {})})
+            same[-1].update({"by": by, **extra})
             return True
         return False
-    c["local"] = (local + [{"what": what, "at": at, **({"by": by} if by else {}), **({"user": user} if user else {}),
-                            **({"sweep": True} if sweep else {})}])[-5:]
+    c["local"] = (local + [{"what": what, "at": at, **({"by": by} if by else {}), **extra}])[-5:]
     return True
 
 
@@ -240,13 +265,34 @@ def audit_fields(ev: list[str]) -> dict | None:
     except ValueError:
         op = "read"
     auid = sc.get("auid") if sc.get("auid") not in (None, "", "4294967295", "-1") else None
-    return {"ts": ts, "pid": sc.get("pid"), "uid": sc.get("uid"), "auid": auid, "exe": sc.get("exe"),
+    ses = sc.get("ses") if sc.get("ses") not in (None, "", "4294967295", "-1") else None
+    return {"ts": ts, "pid": sc.get("pid"), "uid": sc.get("uid"), "auid": auid, "ses": ses, "exe": sc.get("exe"),
             "comm": sc.get("comm"), "success": sc.get("success"), "names": names, "op": op}
 
 
+def _session_origin(auid, ses) -> str | None:
+    """T3: el origen (IP) de la sesión SSH de auditoría `ses` de la cuenta `auid`, por logind y su sshd verificado. None
+    si no se puede ligar (la sesión ya no está, no es SSH, o no es de esa cuenta)."""
+    from arx.modules import response, selfnet
+    try:
+        uid, sid = int(auid), int(ses)
+        for sess in response.logind_sessions(uid):
+            if sess.get("audit") == sid and sess.get("remote") and sess.get("service") == "sshd" \
+                    and selfnet.canon(sess.get("remote_host")) and response._verified_sshd(sess.get("leader")):
+                return selfnet.canon(sess["remote_host"])
+    except Exception:  # noqa: BLE001 - sin poder ligarla, la lectura queda como evidencia, nunca como clase grave
+        return None
+    return None
+
+
 def own_event(a: dict) -> bool:
-    """H13: lo que hace el propio Arx (este proceso: el guardián lee y comprueba sus cebos) no es un acceso de nadie."""
-    return str(a.get("pid")) == str(os.getpid())
+    """H13/T2: lo que hace el propio Arx no es un acceso de nadie: este proceso (el guardián comprueba sus cebos) o la
+    CLI de Arx como root (plant, rotate, echo: comm «arx» bajo un intérprete de Python). Root puede fingir lo segundo,
+    pero root vivo ya lo puede todo (diseño §14)."""
+    if str(a.get("pid")) == str(os.getpid()):
+        return True
+    return a.get("comm") == "arx" and os.path.basename(str(a.get("exe") or "")).startswith("python") \
+        and str(a.get("uid")) == "0"
 
 
 def who_of(a: dict) -> str:
@@ -263,7 +309,8 @@ def note_audit(events: list[list[str]]) -> None:
         return
     with config.locked(LOCK):
         st = _load()
-        by_path = {c["path"]: c for c in st.get("canaries", []) if isinstance(c, dict) and isinstance(c.get("echo"), dict)}
+        by_path = {c["path"]: c for c in st.get("canaries", []) if isinstance(c, dict) and isinstance(c.get("echo"), dict)
+                   and c.get("path")}
         if not by_path:
             return
         opened: dict[str, list[float]] = {}
@@ -277,12 +324,15 @@ def note_audit(events: list[list[str]]) -> None:
             times = sorted(opened.get(str(a.get("pid")), []))
             sweep = any(times[i + SWEEP_N - 1] - times[i] < SWEEP_S for i in range(len(times) - SWEEP_N + 1)) or \
                 os.path.basename(str(a.get("exe") or "")) in _BACKUP_EXES
-            user = _account(a.get("auid") or a.get("uid"))
+            # T3: la cuenta se atribuye SOLO con una sesión de entrada (auid y ses de auditd), nunca por el uid de un
+            # demonio; y la sesión se liga a su origen SSH si se puede (eso hace grave la señal en intrusion.py)
+            user = _account(a["auid"]) if a.get("auid") and a.get("ses") else None
+            origin = _session_origin(a["auid"], a["ses"]) if user else None
             for name in a["names"]:
                 c = by_path.get(name)
                 if c is not None:
                     dirty = _note_local(c, _OP_WHAT[a["op"]], int(a["ts"] * 1e9), by=who_of(a), user=user,
-                                        sweep=sweep) or dirty
+                                        sweep=sweep, ses=a.get("ses") if user else None, origin=origin) or dirty
         if dirty:
             _save(st)
 
@@ -326,6 +376,8 @@ def _check_local() -> list[dict]:
     st = _load()
     dirty = False
     for c in st.get("canaries", []):
+        if c.get("locked") or not c.get("path"):
+            continue   # B4: un cebo de eco cuya llave ya no está (lo avisa canary_echo_key): no se puede mirar
         p = Path(c["path"])
         try:
             cur = _stat_record(p)

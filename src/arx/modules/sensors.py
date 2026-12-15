@@ -417,6 +417,12 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
     if not create and not os.path.exists(ARX_AUDIT_RULES):
         return False
     rules = _wanted_rules(canary_paths) if wanted is None else wanted
+    try:   # 0.1.2 · canarios (B4): las rutas de los cebos con eco van al núcleo, nunca al fichero de reglas de /etc
+        from arx.modules import canaries
+        private = canaries.private_paths()
+        rules = [r for r in rules if not (len(r) > 1 and r[0] == "-w" and r[1] in private)]
+    except Exception:  # noqa: BLE001
+        pass
     if current is None:
         current = recon._run(["auditctl", "-l"]) or ""
     loaded = [r for r in rules if _rule_present(r, current)]

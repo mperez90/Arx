@@ -147,8 +147,8 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
         return (str(t.get("user") or "") or None), []
     if kind in _COB_RED and t.get("user"):   # 0.1.2 · cobertura-red: la cuenta que hizo la petición o la conexión
         return str(t["user"]), ([str(t["ip"])] if kind == "webshell_invoked" and t.get("ip") else [])
-    if kind in _CANARY_KINDS and t.get("user"):   # 0.1.2 · canarios: la cuenta que leyó el cebo (auditd)
-        return str(t["user"]), []
+    if kind in _CANARY_KINDS and t.get("user"):   # 0.1.2 · canarios: la cuenta que leyó el cebo (auditd) y su origen
+        return str(t["user"]), ([str(t["session_origin"])] if t.get("session_origin") else [])
     if kind in ("kernel_code_denied", "kernel_code_load") and t.get("user"):   # rc10: la cuenta de la sesión
         return str(t["user"]), []
     if kind == "attack_tool" and t.get("user"):   # la cuenta con la que se entró (loginuid), o la del servicio
@@ -279,9 +279,12 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         return EVASION, 4
     if kind == "kernel_code_load" and sev >= 3:
         return EVASION, 3
-    if kind in _CANARY_KINDS:   # 0.1.2 · canarios: solo con la cuenta que lo leyó aquí
+    if kind in _CANARY_KINDS:   # 0.1.2 · canarios: solo con la cuenta que lo leyó aquí desde una sesión de entrada
         cls, cap, _tac = _CANARY_KINDS[kind]
-        return (cls, min(sev, cap)) if t.get("user") else None
+        if not t.get("user"):
+            return None
+        # verificación de la pista (T3): grave solo si la sesión que lo leyó se ligó a su origen SSH; si no, evidencia
+        return cls, (min(sev, cap) if t.get("session_origin") else min(sev, 2))
     if kind in _COB_RED:   # 0.1.2 · cobertura-red
         cls, cap, _tac = _COB_RED[kind]
         if kind == "imds_access" and (str(t.get("principal") or "").startswith("unit:") or

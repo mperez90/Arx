@@ -400,6 +400,27 @@ class Severity(Base):
         self.assertEqual(f[0]["target"]["origin"], "self")
         self.assertNotEqual(fams[0], fams[1])   # una vuelta por IPv4 y otra por IPv6
 
+    def test_b2_trust_is_never_wider_than_a_16_or_a_32(self):
+        for bad in ("10.0.0.0/8", "0.0.0.0/0", "2001:db8::/16", "1.2.3"):
+            self.assertFalse(ce.trust(bad), bad)
+        for good in ("AS64512", "203.0.113.0/24", "198.51.0.0/16", "2001:db8::/32"):
+            self.assertTrue(ce.trust(good), good)
+        self.assertEqual(len(ce._trust_list({"trust": ["10.0.0.0/8", "203.0.113.0/24", "AS1"]})), 2)
+
+    def test_t2_cli_operations_are_not_accesses(self):
+        """PoC T2: plantar o rotar desde la CLI de Arx (otro pid) no es un acceso de nadie: ni historia ni aviso."""
+        t = int(self.now)
+        ev = [f'type=SYSCALL msg=audit({t}.0:9): arch=c000003e syscall=257 success=yes a2=241 pid={os.getpid() + 1} '
+              f'auid=1000 uid=0 ses=3 comm="arx" exe="/usr/bin/python3.12" key="arx_canary"',
+              f'type=PATH msg=audit({t}.0:9): item=1 name="{self.c["path"]}" nametype=CREATE']
+        self.assertTrue(canaries.own_event(canaries.audit_fields(ev)))
+        canaries.note_audit([ev])
+        self.assertIsNone(self.echo_canaries()[0].get("local"))
+        from arx.modules import sensors
+        with mock.patch.object(sensors, "_audit_new", side_effect=lambda k: [ev] if k == "arx_canary" else []), \
+                mock.patch.object(sensors, "_audit_text_raw", side_effect=lambda evs: ["x"] * len(evs)):
+            self.assertEqual([x for x in sensors.read_auditd_events() if x.get("kind") == "canary"], [])
+
     def test_h16_a_scanner_is_critical_unless_trusted(self):
         self.echo(self.c, ip="203.0.113.50", client="scanner", ua="TruffleHog", asn=64512)
         f = self.run_echoes()
@@ -437,10 +458,11 @@ class Severity(Base):
         a = f"msg=audit({t}.123:9001)"
         rel = os.path.relpath(self.c["path"], self.home)
         ev = [f'type=SYSCALL {a}: arch=c000003e syscall=257 success=yes exit=3 a0=ffffff9c a1=1 a2=0 '
-              f'pid=999999 auid={os.getuid()} uid=0 comm="cat" exe="/usr/bin/cat" key="arx_canary"',
+              f'pid=999999 auid={os.getuid()} uid=0 ses=42 comm="cat" exe="/usr/bin/cat" key="arx_canary"',
               f'type=CWD {a}: cwd="{self.home}"',
               f'type=PATH {a}: item=0 name="{rel}" inode=1 dev=08:01 mode=0100600 nametype=NORMAL']
-        canaries.note_audit([ev])
+        with mock.patch("arx.modules.canaries._session_origin", return_value="198.18.7.7"):   # su sesión SSH
+            canaries.note_audit([ev])
         rec = self.echo_canaries()[0]
         self.assertEqual(rec["local"][0]["what"], "read")
         self.assertEqual(rec["local"][0]["user"], me)
@@ -450,7 +472,30 @@ class Severity(Base):
         self.assertEqual(f["target"]["user"], me)
         from arx.modules import intrusion
         self.assertEqual(intrusion.signal_of(f), ("canary", 3))
-        self.assertEqual(intrusion.actor_of(f), (me, []))
+        self.assertEqual(intrusion.actor_of(f), (me, ["198.18.7.7"]))
+
+    def test_t3_attribution_needs_a_login_session(self):
+        """T3: sin sesión de entrada (auid/ses de auditd) no hay cuenta; sin ligarla a su origen SSH, solo evidencia."""
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        t = int(self.now) - 300
+
+        def ev(serial, extra):
+            a = f"msg=audit({t + serial}.0:{serial})"
+            return [f'type=SYSCALL {a}: arch=c000003e syscall=257 success=yes a2=0 pid=5{serial} uid=0 {extra} '
+                    f'comm="cat" exe="/usr/bin/cat" key="arx_canary"',
+                    f'type=PATH {a}: item=0 name="{self.c["path"]}" nametype=NORMAL']
+        canaries.note_audit([ev(1, "auid=4294967295 ses=4294967295")])   # un demonio: lectura, sin cuenta
+        self.assertNotIn("user", self.echo_canaries()[0]["local"][-1])
+        with mock.patch("arx.modules.canaries._session_origin", return_value=None):
+            canaries.note_audit([ev(20, f"auid={os.getuid()} ses=7")])    # sesión sin origen SSH ligado
+        self.assertEqual(self.echo_canaries()[0]["local"][-1]["user"], me)
+        self.echo(self.c, ip="203.0.113.9", asn=64500)
+        f = self.run_echoes()[0]
+        from arx.modules import intrusion
+        self.assertEqual(intrusion.signal_of(f), ("canary", 2))         # evidencia, no clase grave
+        sig = [{"cls": "canary", "sev": 2, "kind": "canary_echo"}, {"cls": "access", "sev": 2, "kind": "login_users"}]
+        self.assertFalse(intrusion.confirmed(sig, "user"))
 
     def test_h13_own_pid_writes_and_sweeps(self):
         t = int(self.now) - 300
@@ -561,6 +606,55 @@ class Keys(Base):
         tpmseal._state["available"] = False
         self.assertEqual(ce._keys_mode(open(ce._keys_path(), "rb").read()), "tpm2")
 
+    def test_t1_the_sealed_keyring_never_downgrades(self):
+        """PoC T1: un fallo pasajero del TPM no deja el llavero en claro: se queda el sellado y no hay llave nueva."""
+        fake = os.path.join(self.tmp, "systemd-creds")
+        flag = os.path.join(self.tmp, "tpm-broken")
+        with open(fake, "w") as f:
+            f.write(f"#!/bin/sh\ncase \"$1\" in has-tpm2) exit 0;; encrypt) [ -e {flag} ] && exit 1; printf 'TPM:'; "
+                    "base64;; decrypt) sed 's/^TPM://' | base64 -d;; esac\n")
+        os.chmod(fake, 0o755)
+        with mock.patch.dict(os.environ, {"ARX_SYSTEMD_CREDS": fake}):
+            tpmseal._state["available"] = None
+            self.plant()
+            kid0 = ce.keyring()["current"]
+            self.assertEqual(ce.keyring()["mode"], "tpm2")
+            open(flag, "w").close()
+            self.assertIsNone(ce._new_key())
+            self.assertEqual((ce.keyring()["mode"], ce.keyring()["current"]), ("tpm2", kid0))
+            self.assertTrue(open(ce._keys_path(), "rb").read().startswith(b"arx-sealed-v1 tpm2"))
+        tpmseal._state["available"] = None
+
+    def test_t1_plain_key_with_a_tpm_is_reported(self):
+        self.plant()
+        fake = os.path.join(self.tmp, "systemd-creds")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\ncase \"$1\" in has-tpm2) exit 0;; esac\nexit 1\n")
+        os.chmod(fake, 0o755)
+        ce._tpm_memo["at"] = 0.0
+        with mock.patch.dict(os.environ, {"ARX_SYSTEMD_CREDS": fake}):
+            tpmseal._state["available"] = None
+            kinds = [f["fp_key"] for f in ce.findings(now=self.now)]
+        tpmseal._state["available"] = None
+        ce._tpm_memo["at"] = 0.0
+        self.assertIn("canary_echo_key|plain_with_tpm", kinds)
+        self.assertFalse(tpmseal._state["available"])   # un «no» no se recuerda como «no»: se vuelve a mirar
+
+    def test_b4_bait_paths_are_not_in_clear_in_the_registry(self):
+        self.plant([self.home])
+        raw = open(canaries._path()).read()
+        self.assertNotIn("credentials.bak", raw)            # el cebo de eco (el local de siempre sigue igual)
+        self.assertNotIn(os.path.join(self.home, ".aws") + "/", raw)
+        c = self.echo_canaries()[0]
+        self.assertTrue(c["path"].endswith("/.aws/credentials.bak"))   # abierto con la llave al leerlo
+        self.assertIn(c["path"], canaries.paths())
+        self.assertIn(c["path"], canaries.private_paths())
+        os.unlink(ce._keys_path())
+        ce._ring_cache["stamp"] = None
+        locked = [x for x in canaries._load()["canaries"] if x.get("echo")][0]
+        self.assertTrue(locked["locked"])
+        self.assertEqual([f for f in canaries._check_local()], [])   # sin su llave no se mira (H6 lo avisa)
+
     def test_r5_plain_without_tpm(self):
         kid, k = ce.current_key()
         self.assertTrue(open(ce._keys_path(), "rb").read().startswith(b"arx-sealed-v1 plain\n"))
@@ -583,10 +677,31 @@ class Keys(Base):
         self.assertEqual(ce.note_key_read([own], now=self.now + 9 * 86400), [])   # el propio Arx: nada
         cli = [ev[0].replace('comm="cp" exe="/usr/bin/cp"', 'comm="arx" exe="/usr/bin/python3.12"'), ev[1]]
         self.assertEqual(ce.note_key_read([cli], now=self.now + 9 * 86400), [])   # sudo arx canaries echo: nada
-        reg = [ev[0], ev[1].replace(str(ce._keys_path()), str(canaries._path()))]
-        f = ce.note_key_read([reg], now=self.now + 20 * 86400)   # el registro de los cebos: alto también
+        reg = [ev[0].replace('exe="/usr/bin/cp"', 'exe="/usr/bin/scp"'), ev[1].replace(str(ce._keys_path()),
+                                                                                      str(canaries._path()))]
+        f = ce.note_key_read([reg], now=self.now + 20 * 86400)   # el registro de los cebos, por otro lector: alto
         self.assertEqual((f[0]["sev"], f[0]["target"]["path"]), ("high", str(canaries._path())))
         self.assertIn(str(canaries._path()), ce.key_paths())
+
+    def test_t4_a_nightly_backup_is_one_high_then_medium_episodes_and_can_be_known(self):
+        """PoC T4: 14 noches de un respaldo que lee la llave: un alto y una rotación la primera; después, un medio por
+        episodio y sin rotar; marcado como conocido, nada."""
+        self.plant()
+        sevs, rot = [], 0
+        for day in range(14):
+            t = int(self.now + day * 86400)
+            ev = [f'type=SYSCALL msg=audit({t}.0:5): arch=c000003e syscall=257 success=yes a2=0 pid=4242 '
+                  f'auid=4294967295 uid=0 comm="restic" exe="/usr/bin/restic" key="arx_canarykey"',
+                  f'type=PATH msg=audit({t}.0:5): item=0 name="{ce._keys_path()}" nametype=NORMAL']
+            before = ce.current_key()[0]
+            f = ce.note_key_read([ev], now=t)
+            sevs.append(f[0]["sev"] if f else None)
+            rot += ce.current_key()[0] != before
+        self.assertEqual((sevs.count("high"), rot), (1, 1))
+        self.assertEqual(sevs.count("med"), 13)
+        self.assertIn("known-reader", ce.note_key_read([ev], now=t + 7 * 3600)[0]["why"])
+        self.assertTrue(ce.known_reader("/usr/bin/restic"))
+        self.assertEqual(ce.note_key_read([ev], now=t + 20 * 3600), [])
 
     def test_the_keyring_is_read_once_while_unchanged(self):
         ce.current_key()
@@ -713,6 +828,9 @@ class Tickets(Base):
         ce._save(st)
         blinded = ce.ticket_requests(self.now)
         self.assertEqual(len(blinded), 4)
+        pend = ce.load()["ticket_pending"][0]
+        self.assertTrue(base64.b64decode(pend["msg"])[32:].startswith(f"arx-ticket-v1|{int(self.now // 604800)}|"
+                                                                      .encode()))
         # la autoridad firma a ciegas lo que ve (el cegado), y el relevo se lo devuelve a este nodo
         self.relay_tickets = [{"h": hashlib.sha256(base64.b64decode(b)).hexdigest(),
                                "sig": base64.b64encode(bs.blind_sign(self.tkey, base64.b64decode(b))).decode()}
@@ -725,6 +843,9 @@ class Tickets(Base):
         self.assertEqual(r["planted"], 1)
         self.assertEqual(len(self.seen_msgs), 1)              # se dio de alta con un ticket
         self.assertEqual(len(ce.load()["tickets"]), 3)
+        # W3: a las cuatro semanas ya no valen: el host no los presenta
+        self.assertTrue(all(ce._ticket_valid(t, self.now) for t in ce.load()["tickets"]))
+        self.assertFalse(any(ce._ticket_valid(t, self.now + 4 * 604800) for t in ce.load()["tickets"]))
         # lo que vio la autoridad (cegado) no es lo que se presentó (el mensaje): no se enlazan
         self.assertNotIn(self.seen_msgs[0], [base64.b64decode(b) for b in blinded])
 

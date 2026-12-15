@@ -7997,6 +7997,18 @@ ES = {
     "run install.sh again: it switches it to the local key file (manual, 3.2): sudo ARX_FROM=repo sh install.sh":
         "vuelve a ejecutar install.sh: lo pasa al fichero local de la llave (manual, 3.2): sudo ARX_FROM=repo sh install.sh",
     # 0.1.2 · canarios
+    'canary echo key on disk in clear although this machine has a TPM':
+        'llave del eco de los canarios en claro en disco aunque esta máquina tiene TPM',
+    'a copy of /var/lib/arx would carry it: seal it with the TPM by rotating with a new key:  sudo arx canaries rotate --new-key':
+        'una copia de /var/lib/arx se la llevaría: séllala con el TPM rotando con llave nueva:  sudo arx canaries rotate --new-key',
+    'no rotation: this reader was seen before ({when} UTC); if it is your backup, exclude canary.keys and canaries*.json from it, or mark it:  sudo arx canaries known-reader {exe}':
+        'sin rotar: este lector ya se vio antes ({when} UTC); si es tu respaldo, excluye de él canary.keys y canaries*.json, o márcalo:  sudo arx canaries known-reader {exe}',
+    '✓ reads of the canary key by {v} will not alert (exclude canary.keys from its backups anyway)':
+        '✓ las lecturas de la llave de los canarios por {v} no avisarán (excluye igualmente canary.keys de sus respaldos)',
+    'a program of yours (a backup) that reads the canary key: no alert (account)':
+        'un programa tuyo (un respaldo) que lee la llave de los canarios: sin aviso (cuenta)',
+    "Give the program's full path:  sudo arx canaries known-reader /usr/bin/restic":
+        'Da la ruta completa del programa:  sudo arx canaries known-reader /usr/bin/restic',
     "Arx's canary registry was read by {who}":
         'el registro de los canarios de Arx lo leyó {who}',
     '  key            {m}':

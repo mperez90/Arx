@@ -259,11 +259,20 @@ def _trust_list(c: dict) -> list:
         if re.fullmatch(r"(?i)as[0-9]{1,10}", s):
             out.append(int(s[2:]))
             continue
-        try:
-            out.append(ipaddress.ip_network(s, strict=False))
-        except ValueError:
-            continue
+        net = _trust_net(s)
+        if net is not None:
+            out.append(net)
     return out
+
+
+def _trust_net(s: str):
+    """B2: una red de confianza no puede ser más ancha que un /16 (IPv4) o un /32 (IPv6): un proveedor entero no es
+    «un escáner tuyo»."""
+    try:
+        net = ipaddress.ip_network(s, strict=False)
+    except ValueError:
+        return None
+    return net if net.prefixlen >= (16 if net.version == 4 else 32) else None
 
 
 def settings(cfg: dict | None) -> dict:
@@ -382,9 +391,19 @@ def _read_keyring() -> dict:
 
 
 def _write_keyring(ring: dict) -> str:
-    """El llavero sellado (tpmseal), escritura atómica 0600. Devuelve el modo con que quedó."""
+    """El llavero sellado (tpmseal), escritura atómica 0600. Devuelve el modo con que quedó.
+
+    Verificación de la pista, T1: nunca baja de nivel. Si el que hay va sellado con el TPM y el sellado nuevo sale en
+    claro (un fallo pasajero del TPM o de su gestor), no se escribe: se queda el viejo y se lanza OSError."""
     blob = tpmseal.seal("arx-canary-keys", json.dumps({"v": 1, "keys": ring["keys"], "current": ring["current"]},
                                                       sort_keys=True).encode())
+    try:
+        with open(_keys_path(), "rb") as f:
+            old_mode = _keys_mode(f.read(64))
+    except FileNotFoundError:
+        old_mode = None
+    if old_mode == "tpm2" and _keys_mode(blob) != "tpm2":
+        raise OSError("the TPM did not seal the canary key: the sealed one stays")
     path = str(_keys_path())
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -428,14 +447,17 @@ def key_for(kid: str | None) -> bytes | None:
     return bytes.fromhex(v) if v else None
 
 
-def _new_key() -> str:
-    """Una llave nueva en vigor; las viejas se quedan (sus cebos siguen escuchando)."""
+def _new_key() -> str | None:
+    """Una llave nueva en vigor; las viejas se quedan (sus cebos siguen escuchando). None si el TPM no la selló (T1)."""
     with config.locked(_canaries().LOCK):
         ring = keyring()
         k = os.urandom(32)
         ring["keys"][_kid(k)] = k.hex()
         ring["current"] = _kid(k)
-        _write_keyring(ring)
+        try:
+            _write_keyring(ring)
+        except OSError:
+            return None
         return ring["current"]
 
 
@@ -446,7 +468,46 @@ def _prune_keys(used: set[str]) -> None:
         keep = {k: v for k, v in ring["keys"].items() if k in used or k == ring["current"]}
         if keep != ring["keys"]:
             ring["keys"] = keep
-            _write_keyring(ring)
+            try:
+                _write_keyring(ring)
+            except OSError:
+                pass   # T1: sin sellar no se reescribe; se poda en otra vuelta
+
+
+# ── B4: el registro de los cebos de eco, cifrado en disco con una llave del llavero ──
+def _paths_key(kid: str | None) -> bytes | None:
+    k = key_for(kid)
+    return hmac.new(k, b"arx-canary-paths-v1", hashlib.sha256).digest() if k else None
+
+
+def seal_record(c: dict) -> dict:
+    """Un cebo de eco para canaries.json: su ruta y su hogar, cifrados (ChaCha20-Poly1305, llave derivada de la de su
+    época, nonce aleatorio, AAD = su pubid). El resto (pubid, caja, stat) no dice dónde está."""
+    e = c.get("echo") or {}
+    kid = e.get("kid")
+    pk = _paths_key(kid)
+    if pk is None or not c.get("path"):
+        return {k: v for k, v in c.items() if k != "locked"}
+    nonce = os.urandom(12)
+    blob = sealbox.aead_encrypt(pk, nonce, json.dumps({"path": c["path"], "home": c.get("home")}).encode(),
+                                str(e.get("pubid")).encode())
+    return {**{k: v for k, v in c.items() if k not in ("path", "home", "locked")},
+            "enc": base64.b64encode(nonce + blob).decode()}
+
+
+def open_record(c: dict) -> dict:
+    """Lo contrario de seal_record. Sin su llave (borrada, otro TPM): `path` vacío y `locked` (H6 lo avisa)."""
+    e = c.get("echo") or {}
+    pk = _paths_key(e.get("kid"))
+    try:
+        raw = base64.b64decode(c.get("enc") or "", validate=True)
+        d = json.loads(sealbox.aead_decrypt(pk, raw[:12], raw[12:], str(e.get("pubid")).encode())) if pk else None
+    except (ValueError, TypeError):
+        d = None
+    out = {k: v for k, v in c.items() if k != "enc"}
+    if not isinstance(d, dict) or not isinstance(d.get("path"), str):
+        return {**out, "path": "", "home": None, "locked": True, "enc": c.get("enc")}
+    return {**out, "path": d["path"], "home": d.get("home")}
 
 
 # ── transporte (con la familia de direcciones elegida: H11, alternar IPv4/IPv6) ──
@@ -755,6 +816,18 @@ def _jwk_pk(j) -> dict | None:
 
 # ── R1: tickets ciegos (solo para un host que late en la red: peers) ─────────
 TICKET_STOCK = 8
+TICKET_WEEK_S = 7 * 86400
+TICKET_WEEKS = 4
+
+
+def _ticket_valid(t: dict, now: float) -> bool:
+    try:
+        body = base64.b64decode(t["msg"])[32:].decode("ascii")
+        w = int(body.split("|")[1]) if body.startswith("arx-ticket-v1|") else -1
+    except (KeyError, ValueError, IndexError, TypeError, UnicodeDecodeError):
+        return False
+    cur = int(now // TICKET_WEEK_S)
+    return cur - TICKET_WEEKS < w <= cur
 
 
 def ticket_requests(now: float | None = None) -> list[str]:
@@ -771,8 +844,10 @@ def ticket_requests(now: float | None = None) -> list[str]:
         pend = [p for p in st.get("ticket_pending") or [] if now - float(p.get("at") or 0) < 7 * 86400]
         have = len(st.get("tickets") or []) + len(pend)
         out = []
+        week = int(now // TICKET_WEEK_S)
         for _ in range(max(0, min(4, TICKET_STOCK - have))):
-            msg = blindsig.prepare(os.urandom(32))
+            # W3: la semana va dentro del mensaje (el relevo acepta esa y las 3 siguientes)
+            msg = blindsig.prepare(f"arx-ticket-v1|{week}|{os.urandom(16).hex()}".encode())
             blinded, inv = blindsig.blind(pk, msg)
             pend.append({"h": hashlib.sha256(blinded).hexdigest(), "msg": base64.b64encode(msg).decode(),
                          "inv": hex(inv), "at": now})
@@ -1143,7 +1218,7 @@ def sync(cfg: dict | None = None, post=None, fetch=None, now: float | None = Non
                     renew.append({"pubid": e["pubid"], "r": kr[1], "box": e["box"]})
     with config.locked(canaries.LOCK):   # R1: los tickets que haya se gastan aquí (uno por alta)
         st2 = load()
-        stock = [t for t in st2.get("tickets") or [] if isinstance(t, dict)]
+        stock = [t for t in st2.get("tickets") or [] if isinstance(t, dict) and _ticket_valid(t, now)]
         items = _pow_items(pending, bits, stock)
         st2["tickets"] = stock
         _save(st2)
@@ -1272,52 +1347,83 @@ def sync_safely(cfg: dict | None) -> None:
 
 # ── R5: lecturas ajenas de la llave (auditd, regla arx_canarykey) ────────────
 def note_key_read(events: list[list[str]], now: float | None = None) -> list[dict]:
-    """Una lectura de canary.keys o del registro de los cebos (canaries.json, canary_echo.json) que no es de Arx: quien
-    la hace sabe qué ficheros son cebos y, con la llave en claro, puede calcular sus tokens → alto y rotate --new-key
-    solo (como mucho una vez por semana). Con la llave sellada con el TPM2 (el sobre copiado no abre en otra máquina) →
-    medio, sin rotar. Una lectura fallida (sin permiso) es un intento: medio."""
+    """Una lectura de canary.keys o del registro de los cebos (canaries.json, canary_echo.json) que no es de Arx.
+
+    Verificación de la pista, T4: un aviso por LECTOR (programa y cuenta) y episodio. La primera vez que un lector
+    aparece: alto (con la llave en claro, además rotación con llave nueva, como mucho una vez por semana); si vuelve (un
+    respaldo nocturno): medio y sin rotar, una vez por episodio, con cómo excluirlo del respaldo o darlo por conocido
+    (`arx canaries known-reader <programa>`, con cuenta); uno conocido, nada. Sellada con el TPM, todo un nivel menos:
+    el sobre copiado no abre en otra máquina. Una lectura denegada es un intento: medio."""
     from arx.modules import canaries
     now = time.time() if now is None else now
     out = []
     for ev in events:
         a = canaries.audit_fields(ev)
-        if a is None or canaries.own_event(a) or _arx_cli(a):
+        if a is None or canaries.own_event(a):
             continue
         ok = a.get("success") == "yes"
+        if a.get("op") != "read" and ok:
+            continue   # escribir o cambiar atributos de lo de Arx lo cubre la autoprotección; aquí, quién LEE
+        who = canaries.who_of(a)
+        rkey = f"{a.get('exe') or '?'}|{a.get('auid') or ('uid' + str(a.get('uid')))}"
+        registry = not any(os.path.basename(n) == KEYS_NAME for n in a.get("names") or [])
         with config.locked(canaries.LOCK):
             mode = keyring()["mode"]
             st = load()
-            last = float(st.get("key_rotated_at") or 0)
-        who = canaries.who_of(a)
-        registry = not any(os.path.basename(n) == KEYS_NAME for n in a.get("names") or [])
-        if a.get("op") != "read" and ok:
-            continue   # escribir o cambiar atributos de lo de Arx lo cubre la autoprotección; aquí, quién LEE
-        if ok and mode == "plain" and now - last >= KEY_ROTATE_MIN_S:
+            readers = st.setdefault("key_readers", {})
+            r = readers.get(rkey)
+            known = r is not None and r.get("known") or str(a.get("exe")) in (st.get("known_readers") or [])
+            first = r is None
+            episode = first or now - float(r.get("last") or 0) > EPISODE_GAP_S
+            readers[rkey] = {"first": (r or {}).get("first", now), "last": now, **({"known": True} if known else {})}
+            st["key_readers"] = dict(sorted(readers.items(), key=lambda kv: kv[1]["last"])[-64:])
+            last_rot = float(st.get("key_rotated_at") or 0)
+            _save(st)
+        if known or not episode:
+            continue
+        action = ""
+        if ok and first and mode == "plain" and now - last_rot >= KEY_ROTATE_MIN_S:
             rotate(new_key=True, now=now)
             with config.locked(canaries.LOCK):
                 st = load()
                 st["key_rotated_at"] = now
                 _save(st)
             action = tr("the echo baits were rotated with a new key on their own")
+        elif not ok:
+            action = tr("the read was denied")
+        elif mode == "tpm2":
+            action = tr("no rotation: the key is sealed with this machine's TPM")
+        elif not first:
+            action = tr("no rotation: this reader was seen before ({when} UTC); if it is your backup, exclude "
+                        "canary.keys and canaries*.json from it, or mark it:  sudo arx canaries known-reader {exe}",
+                        when=_when(float(readers[rkey]["first"])), exe=a.get("exe") or "?")
         else:
-            action = tr("no rotation: the key is sealed with this machine's TPM") if mode == "tpm2" else \
-                (tr("no rotation: it was already rotated less than a week ago") if ok else tr("the read was denied"))
-        sev = "high" if ok and (mode == "plain" or registry) else "med"
+            action = tr("no rotation: it was already rotated less than a week ago")
+        sev = "high" if ok and first and (mode == "plain" or registry) else "med"
+        if mode == "tpm2" and not registry and sev == "high":
+            sev = "med"
         out.append({"sev": sev, "kind": "canary_key_read", "target": {"path": (a.get("names") or [""])[0], "by": who},
                     "detail": tr("Arx's canary registry was read by {who}", who=who) if registry else
                     tr("the canary key was read by {who}", who=who),
                     "why": tr("whoever reads it knows which files are baits and can compute their tokens; a backup of "
                               "/var/lib/arx copies it too (exclude canary.keys from backups). {action}",
                               action=action),
-                    "fp_key": f"canary_key_read|{who}|{int(now // 86400)}"})
+                    "fp_key": f"canary_key_read|{rkey}|{int(now // EPISODE_GAP_S)}"})
     return out
 
 
-def _arx_cli(a: dict) -> bool:
-    """La propia CLI de Arx como root (`sudo arx canaries echo`, que muestra si la llave va sellada): comm «arx» bajo un
-    intérprete de Python. Root puede fingirlo, pero root vivo ya lo puede todo (límite de §14 del diseño)."""
-    return a.get("comm") == "arx" and os.path.basename(str(a.get("exe") or "")).startswith("python") \
-        and str(a.get("uid")) == "0"
+def known_reader(exe: str) -> bool:
+    """T4: da por conocido un lector (un respaldo tuyo) de la llave y el registro de los cebos: sus lecturas no avisan."""
+    if not isinstance(exe, str) or not exe.startswith("/") or len(exe) > 4096:
+        return False
+    with config.locked(_canaries().LOCK):
+        st = load()
+        st["known_readers"] = sorted(set(st.get("known_readers") or []) | {exe})[-64:]
+        for k, r in (st.get("key_readers") or {}).items():
+            if k.split("|", 1)[0] == exe:
+                r["known"] = True
+        _save(st)
+    return True
 
 
 def key_paths() -> list[str]:
@@ -1412,6 +1518,12 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
         # H6: la llave de algún cebo ya no está o ya no es la suya; o llegan sobres nuestros que no abren. Se recalcula
         # solo si cambió el llavero o los cebos (X25519 en Python: unos ms por cebo, en cada barrido no)
         broken = _broken_keys(tracked)
+        if _plain_with_tpm():   # T1: la llave en claro en una máquina con TPM (se selló antes, o el TPM falló al crearla)
+            out.append({"sev": "high", "kind": "canary_echo_key", "target": {"mode": "plain"},
+                        "detail": tr("canary echo key on disk in clear although this machine has a TPM"),
+                        "why": tr("a copy of /var/lib/arx would carry it: seal it with the TPM by rotating with a new "
+                                  "key:  sudo arx canaries rotate --new-key"),
+                        "fp_key": "canary_echo_key|plain_with_tpm"})
         if broken or (int(st.get("rejected") or 0) > 0 and now - float(st.get("rejected_at") or 0) <= ECHO_LIVE_S):
             out.append({"sev": "high", "kind": "canary_echo_key", "target": {"paths": broken[:8],
                                                                               "rejected": int(st.get("rejected") or 0)},
@@ -1442,6 +1554,21 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
 
 
 _broken_memo: dict = {"sig": None, "broken": []}
+_tpm_memo: dict = {"at": 0.0, "plain_with_tpm": False}
+
+
+def _plain_with_tpm() -> bool:
+    """¿Llavero en claro con un TPM utilizable? Mirado como mucho cada hora (has-tpm2 es un proceso)."""
+    now = time.monotonic()
+    if now - _tpm_memo["at"] >= 3600 or not _tpm_memo["at"]:
+        try:
+            with open(_keys_path(), "rb") as f:
+                mode = _keys_mode(f.read(64))
+        except OSError:
+            mode = None
+        _tpm_memo["plain_with_tpm"] = mode == "plain" and tpmseal.available()
+        _tpm_memo["at"] = now
+    return _tpm_memo["plain_with_tpm"]
 
 
 def _broken_keys(tracked: dict) -> list[str]:
@@ -1534,17 +1661,21 @@ def _echo_finding(pubid: str, origin: str, net, hs: list[dict], rec: dict) -> di
             target[f] = v   # `from_ip`, no `ip`: nada automático bloquea ni comparte por un eco (doctrina)
     actor = _actor_of(reads, first["at"])
     if actor and origin in ("outside", "scanner", "self", "dns"):
-        target["user"] = actor   # decisión 5: la cuenta que lo leyó aquí (auditd), para la historia de intrusión
+        # decisión 5 + T3: la cuenta que lo leyó aquí desde una sesión de entrada (auditd); si esa sesión se ligó a su
+        # origen SSH, la señal es grave en intrusion.py; si no, solo evidencia
+        target["user"] = actor["user"]
+        if actor.get("origin"):
+            target["session_origin"] = actor["origin"]
     return {"sev": sev, "kind": "canary_echo", "detail": detail, "why": " · ".join(story), "target": target,
             "fp_key": f"canary_echo|{pubid[:16]}|{origin}|{net}|{int(first['at'] // EPISODE_GAP_S)}"}
 
 
-def _actor_of(reads: list[dict], at: float) -> str | None:
+def _actor_of(reads: list[dict], at: float) -> dict | None:
     """Decisión 5 del informe: la cuenta (auid) que leyó ESTE cebo en los 7 días antes del eco, si auditd la vio y no
     es un barrido (un lector que abrió ≥ 3 cebos en < 60 s: un respaldo, un grep) ni un programa de respaldo."""
-    cand = [e for e in reads if e.get("what") == "read" and e.get("user") and 0 <= at - float(e.get("at") or 0)
-            <= 7 * 86400 and not e.get("sweep")]
-    return cand[-1]["user"] if cand else None
+    cand = [e for e in reads if e.get("what") == "read" and e.get("user") and e.get("ses")
+            and 0 <= at - float(e.get("at") or 0) <= 7 * 86400 and not e.get("sweep")]
+    return {"user": cand[-1]["user"], "origin": cand[-1].get("origin")} if cand else None
 
 
 # ── rotar ────────────────────────────────────────────────────────────────────
@@ -1591,7 +1722,7 @@ def rotate(new_key: bool = False, now: float | None = None) -> dict:
 def trust(item: str) -> bool:
     """H16: añade un origen de confianza (un escáner tuyo) a la configuración: «AS123» o un CIDR."""
     s = str(item).strip()
-    if not (re.fullmatch(r"(?i)as[0-9]{1,10}", s) or _is_net(s)):
+    if not (re.fullmatch(r"(?i)as[0-9]{1,10}", s) or _trust_net(s) is not None):
         return False
     cfg = config.load_config() or {}
     if not isinstance(cfg.get("canaries"), dict):
@@ -1603,14 +1734,6 @@ def trust(item: str) -> bool:
     c["trust"] = lst[-64:]
     config.save_config(cfg)
     return True
-
-
-def _is_net(s: str) -> bool:
-    try:
-        ipaddress.ip_network(s, strict=False)
-        return True
-    except ValueError:
-        return False
 
 
 # ── estado para la CLI ───────────────────────────────────────────────────────
