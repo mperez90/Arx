@@ -434,6 +434,33 @@ class Lifecycle(Base):
         self.assertEqual(len(new), 1)
         self.assertNotEqual(new[0]["token"], old["token"])
 
+    def test_the_key_is_one_even_when_created_at_once(self):
+        import threading
+        got, barrier = [], threading.Barrier(8)
+
+        def make():
+            barrier.wait()
+            got.append(ce.key())
+        threads = [threading.Thread(target=make) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(set(got)), 1)            # con replace, la última pisaba a las demás
+        self.assertEqual(ce.key(), got[0])
+        self.assertEqual([n for n in os.listdir(os.environ["ARX_STATE_DIR"]) if n.startswith(".canary.key")], [])
+
+    def test_an_echo_keeps_its_path_after_a_new_key(self):
+        self.plant([self.home])
+        c = self.echo_canaries()[0]
+        self.echo(c, ip="203.0.113.9", asn=64500)
+        self.serial += 1
+        self.publish()
+        self.sync()
+        ce.rotate(new_key=True, now=self.now)
+        f = [x for x in ce.findings(now=self.now) if x["kind"] == "canary_echo"]
+        self.assertEqual(f[0]["target"]["path"], c["path"])
+
     def test_due_only_with_echo_baits(self):
         self.assertFalse(ce.due(self.cfg, now=self.now))
         self.plant([self.home])

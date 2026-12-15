@@ -248,15 +248,32 @@ def key(create: bool = True) -> bytes | None:
         pass
     if not create:
         return None
+    # completa en un temporal y enlazada en su sitio solo si no hay otra (link falla si existe): dos procesos que la
+    # crean a la vez acaban con la MISMA llave (con replace, la segunda pisaría a la primera y las cajas ya registradas
+    # con la primera no abrirían nunca sus ecos)
     secret = os.urandom(32)
-    tmp = path.with_name(f".canary.key.{os.getpid()}")
+    tmp = path.with_name(f".canary.key.{os.getpid()}.{threading.get_ident()}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(secret.hex() + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    return secret
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(secret.hex() + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass   # otra la creó antes: vale la suya
+        else:
+            return secret
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    got = key(create=False)
+    if got is None:
+        raise OSError("canary.key unreadable")
+    return got
 
 
 # ── transporte ───────────────────────────────────────────────────────────────
@@ -404,8 +421,8 @@ def plan(locations: list[str], now: float | None = None) -> list[dict]:
     """Un cebo de eco por sitio (en turno de tipo), pendiente hasta que el Worker confirme su registro: el fichero no
     se escribe antes (si alguien viera el token sin registrar, podría registrarlo él y quedarse con el eco)."""
     now = time.time() if now is None else now
-    k = key()
     with config.locked(_canaries().LOCK):
+        k = key()
         st = load()
         cs = _canaries()._load()
         busy = {c.get("home") for c in _live(cs)} | {p.get("home") for p in st.get("pending") or []}
@@ -582,7 +599,7 @@ def process(entries: list, tracked: dict, k: bytes, net: str, issued: float, now
             continue
         if plain["at"] < now - HIT_MAX_AGE_S or plain["at"] > issued + CLOCK_SKEW_S:
             continue
-        hit = {"tid": tid, "hid": hid, "rx": now, **_clean(plain)}
+        hit = {"tid": tid, "hid": hid, "rx": now, "path": tracked[tid].get("path"), **_clean(plain)}
         hit["origin"] = origin_of(hit, own)
         new.append(hit)
     if len(seen) > SEEN_MAX or any(now - float(v) > SEEN_KEEP_S for v in seen.values()):
@@ -630,8 +647,7 @@ def _reset_for_clone(st: dict, cs: dict) -> None:
     for c in cs.get("canaries", []):
         if isinstance(c, dict) and isinstance(c.get("echo"), dict):
             _remove_decoy(c)
-            homes.append(os.path.dirname(c["path"]) if not FILES.get(c["echo"].get("kind"), ("", ""))[0]
-                         else os.path.dirname(os.path.dirname(c["path"])))
+            homes.append(c.get("home"))
             continue
         keep.append(c)
     cs["canaries"] = keep
@@ -880,7 +896,7 @@ _LOCAL_TEXT = {"read": lambda: tr("read on {when} UTC"), "touched": lambda: tr("
 
 def _echo_finding(tid: str, origin: str, net, hs: list[dict], rec: dict) -> dict:
     first, last = hs[0], hs[-1]
-    path = rec.get("path") or "?"
+    path = rec.get("path") or last.get("path") or "?"
     where = _where(last)
     client = last.get("client") or "other"
     ua = f" · {last['ua']}" if last.get("ua") else ""
@@ -896,7 +912,13 @@ def _echo_finding(tid: str, origin: str, net, hs: list[dict], rec: dict) -> dict
     story.append(tr("used {n} time(s) from {where} between {first} and {last} UTC, with {client}{ua}", n=len(hs),
                     where=where, first=_when(first["at"]), last=_when(last["at"]), client=client, ua=ua))
     ip = last.get("ip")
-    links = _live_links(ip) if ip and origin in ("outside", "scanner") else []
+    links, linked_ip = [], None
+    if origin in ("outside", "scanner"):
+        for addr in list(dict.fromkeys(h["ip"] for h in reversed(hs) if h.get("ip")))[:5]:
+            links = _live_links(addr)
+            if links:
+                linked_ip = addr
+                break
     sev = {"outside": "crit", "scanner": "high", "dns": "high", "self": "med"}.get(origin, "high")
     if origin == "self":
         near = any(abs(float(e.get("at") or 0) - first["at"]) <= SELF_LOCAL_WINDOW_S for e in reads)
@@ -917,7 +939,7 @@ def _echo_finding(tid: str, origin: str, net, hs: list[dict], rec: dict) -> dict
         detail = tr("canary used from outside: {path} · {where}", path=path, where=where)
     if links:
         story.append(tr("that address has a connection open to this server right now ({links}): if it is not yours, "
-                        "cut it:  sudo arx block {ip}", links=", ".join(links), ip=ip))
+                        "cut it:  sudo arx block {ip}", links=", ".join(links), ip=linked_ip))
     if rec.get("retired"):
         story.append(tr("it is a bait already rotated: it was copied before the rotation"))
     if origin in ("outside", "scanner", "dns"):
